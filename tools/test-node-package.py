@@ -37,6 +37,23 @@ def node_action(opener, origin, csrf, **payload):
         raise AssertionError(f'{operation} returned HTTP {error.code}: {detail}') from error
 
 
+def trace_fixture_port(origin, phase):
+    if os.name != 'nt':
+        return
+    port = origin.rsplit(':', 1)[1]
+    tool = Path(os.environ['SystemRoot']) / 'System32/netstat.exe'
+    result = subprocess.run([tool, '-ano', '-p', 'tcp'], capture_output=True, timeout=10)
+    counts = {}
+    for line in result.stdout.decode(errors='replace').splitlines():
+        columns = line.split()
+        if len(columns) == 5 and columns[0] == 'TCP':
+            for endpoint, direction in zip(columns[1:3], ('server', 'client')):
+                if endpoint == '127.0.0.1:' + port:
+                    key = f'{direction}/{columns[3]}'
+                    counts[key] = counts.get(key, 0) + 1
+    print(f'Isolated fixture TCP state after {phase}: {counts}', flush=True)
+
+
 def verify_panel_events(opener, origin, csrf):
     with opener.open(origin + '/api/nodes-events', timeout=15) as stream:
         assert stream.headers.get_content_type() == 'text/event-stream'
@@ -375,6 +392,7 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
                 optional.rename(hidden / optional.name)
                 moved.append(optional)
         subprocess.run([*command, 'start', '--state', str(state)], env=env, check=True, timeout=45, capture_output=True)
+        trace_fixture_port(origin, 'native launch')
         with opener.open(origin + '/api/nodes', timeout=5) as response:
             panel = json.load(response)
         assert panel['local']['protocol'] == 1
@@ -403,11 +421,14 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
             else:
                 raise AssertionError('Native copy worker did not finish.')
             assert (destination / source.name).read_bytes() == source.read_bytes()
+        trace_fixture_port(origin, 'terminal and storage')
         verify_panel_events(opener, origin, panel['csrf'])
+        trace_fixture_port(origin, 'SSE stream')
     finally:
         try:
             if (state / 'node.pid').is_file():
                 subprocess.run([*command, 'stop', '--state', str(state)], check=True, timeout=60, env=env)
+                trace_fixture_port(origin, 'native stop')
         finally:
             for optional in moved:
                 (hidden / optional.name).rename(optional)
