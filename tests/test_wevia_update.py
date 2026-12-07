@@ -670,27 +670,13 @@ class NativeSlotTest(unittest.TestCase):
             shutil.copy2(native, initial)
             # A native fixture supplies release metadata and ZIPs on every OS.
             # Its idle mode represents a worker still using a previous installation.
-            source = root / 'fixture.rs'
-            source.write_text('''
-use std::{env, fs, io::{self, Read}, path::Path};
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let root = env::var_os("WEVIA_TEST_FIXTURES").unwrap();
-    let root = Path::new(&root);
-    match args[0].as_str() {
-        "api" => print!("{}", fs::read_to_string(root.join("release.json")).unwrap()),
-        "release" => { fs::copy(root.join("fixture.zip"), args.last().unwrap()).unwrap(); }
-        "hold" => { io::stdin().read_to_end(&mut Vec::new()).unwrap(); }
-        "agent-install" => { println!("{}", args.join("\\n")); std::process::exit(23); }
-        _ => std::process::exit(2),
-    }
-}
-''')
+            source = Path(__file__).with_name('fixtures')/'native-update-release.rs'
             gh = root / ('gh' + suffix)
             subprocess.run(['rustc', str(source), '-o', str(gh)], check=True, capture_output=True)
             port = available_port()
             env = {**os.environ, 'HOME': str(root), 'USERPROFILE': str(root), 'LOCALAPPDATA': str(root),
-                   'WEVIA_TEST_FIXTURES': str(root), 'WEVIA_LOOPBACK_PORT': str(port)}
+                   'WEVIA_TEST_FIXTURES': str(root), 'WEVIA_LOOPBACK_PORT': str(port),
+                   'WORKBENCH_TERMINAL_HOME': str(root/'terminal')}
             if os.name == 'nt':
                 system = Path(os.environ['SYSTEMROOT'])/'System32'
                 search = [root, system, system/'WindowsPowerShell/v1.0']
@@ -720,25 +706,25 @@ fn main() {
                                env=env, timeout=35, capture_output=True)
                 active = initial
                 before = update.health(origin)
-                for version, broken in [(NEXT, False), ('9.0.1', True)]:
+                for version, fault in [(NEXT, ''), ('9.0.1', 'identity'), ('9.0.2', 'pid')]:
+                    broken = bool(fault)
+                    env['WEVIA_TEST_TRIAL_FAILURE'] = fault
                     archive = root/'fixture.zip'
                     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as out:
-                        if broken:
-                            out.writestr(name, b'invalid executable')
-                        else:
-                            out.write(native, name)
+                        out.write(gh if broken else native, name)
                         out.writestr('app/wevia-release.json', json.dumps({**manifest, 'version': version}))
                         out.writestr('app/web/nodes.html', '<title>Node</title>')
                         for component in ('workbench', 'workbench-terminal'):
                             file = component + suffix
-                            out.write(native.parent/file, f'app/terminal-bin/{ARCH}/{file}')
+                            # The separate package test owns persistent terminal lifetimes.
+                            out.write(gh, f'app/terminal-bin/{ARCH}/{file}')
                     asset = {'name': manifest['archives'][ARCH].format(version=version), 'size': archive.stat().st_size,
                              'digest': 'sha256:' + hashlib.sha256(archive.read_bytes()).hexdigest()}
                     (root/'release.json').write_text(json.dumps({'tag_name': 'v' + version, 'assets': [asset]}))
                     pid = (state/'node.pid').read_text().strip()
                     def perform(action):
                         return subprocess.run([str(active), '__update', action, str(state), pid, version],
-                                              env=env, timeout=55, capture_output=True)
+                                              env=env, timeout=75, capture_output=True)
                     self.assertEqual(perform('check').returncode, 0)
                     self.assertEqual(update.status(state)['latest'], version)
                     result = perform('install')
@@ -753,8 +739,9 @@ fn main() {
                     self.assertEqual(record['version'], NEXT)
                     if broken:
                         self.assertIn('已恢复旧版', update.status(state)['message'])
+                        self.assertTrue((root/('checked-' + fault)).is_file())
                         self.assertEqual(active.parent.name, record['slot'])
-                        self.assertFalse(any(versions.glob('v9.0.1-*')))
+                        self.assertFalse(any(versions.glob('v' + version + '-*')))
                     active = versions/record['slot']/name
             finally:
                 holder.stdin.close()

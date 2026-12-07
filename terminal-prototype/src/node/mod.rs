@@ -259,6 +259,15 @@ pub fn read_pid(state: &Path) -> Result<Option<u32>> {
     }
 }
 
+// A node publishes a numeric PID after binding. A truncated older file
+// does not identify an owner while a new child is starting.
+fn startup_pid(state: &Path) -> Result<Option<u32>> {
+    match read_pid(state) {
+        Err(e) if e.is::<std::num::ParseIntError>() => Ok(None),
+        other => other,
+    }
+}
+
 pub fn stop(state: &Path) -> Result<()> {
     let Some(pid) = read_pid(state)? else {
         return Ok(());
@@ -294,7 +303,7 @@ fn wait_stopped(state: &Path, pid: u32) -> Result<()> {
 pub fn start(app: &Path, state: &Path, workbench: bool, open: bool) -> Result<()> {
     let local = LocalNode::new()?;
     let id = state_id(state)?;
-    if let Ok(Some(pid)) = read_pid(state) {
+    if let Some(pid) = startup_pid(state)? {
         if state.join(format!("node-stop-{pid}")).exists() {
             wait_stopped(state, pid)?;
         }

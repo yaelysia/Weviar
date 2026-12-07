@@ -645,7 +645,7 @@ mod windows_socket {
             match socket.bind(&address) {
                 Ok(()) => break,
                 Err(e)
-                    if e.kind() == io::ErrorKind::AddrInUse
+                    if matches!(e.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied)
                         && std::time::Instant::now() < until =>
                 {
                     std::thread::sleep(Duration::from_millis(25))

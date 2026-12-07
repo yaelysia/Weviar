@@ -25,12 +25,12 @@
 | 范围 | 可重复验证的行为 | 验证入口 |
 | --- | --- | --- |
 | 资源与进程 | 保持内存口径、卷筛选和终止时的启动身份校验。覆盖长时间累计 CPU 计数与后备 GPU 名称去重。 | Rust 系统单元测试、`tests.test_native_system` |
-| 节点与管理 | 核对 33 项管理操作及其参数；检查配对、控制连接、后台探测、增量推送与持久终端。状态与配置可以独立于存储目录读取。 | `tests.test_native_http`、`tests.test_native_peer`、`tests.test_wevia_manage` |
+| 节点与管理 | 核对 33 项管理操作及其参数；在两个独立 Rust 节点间验证配对、控制连接复用、定向管理、存储任务查询与 MCP 能力调用，并检查后台探测和增量推送。状态与配置可以独立于存储目录读取。 | `tests.test_native_http`、`tests.test_native_peer`、`tests.test_wevia_manage` |
 | 存储 | 验证只读连接池、跨页目录、配置异常时的复制预检、冲突保护、空目录、云盘配额和实际传输计量。 | Rust 存储测试、`tests.test_storage_peer`、发行包中的真实 Rclone |
 | Agent | 验证任务中断后保留已有输出、问题重试、恢复与分叉、只读配对派单、CLI 与 WSL 路径及独立工作进程生命周期。 | `tests.test_native_codex`、`tests.test_node_codex_dispatch` |
-| 启动与更新 | 实际启动器处理异常残留 PID、旧入口的安装参数，以及活动槽的 CLI 委派。合成发布包验证下载、摘要、切换、保留在用槽及失败后恢复原指针和节点身份。 | `tests.test_wevia_update.NativeSlotTest`、`tools/test-node-package.py` |
+| 启动与更新 | 实际启动器处理异常残留 PID、旧入口的安装参数，以及活动槽的 CLI 委派。合成发布包验证下载、摘要、切换、保留在用槽，并在候选报告错误身份或留下损坏 PID 后恢复原指针和节点身份。 | `tests.test_wevia_update.NativeSlotTest`、`tools/test-node-package.py` |
 
-真实模型响应、真实异地网络和真实设备升级未纳入此次验收。WSL 路径转换使用合成 CLI，GPU 专项数据通过夹具检查。
+真实模型响应、真实异地网络和真实设备升级未纳入此次验收。双节点用例在回环上替代 SSH 传输与 Agent 服务，WSL 路径转换使用合成 CLI，GPU 名称与计数边界由夹具检查。
 
 在同一 Linux 隔离环境，在切换发行入口的开发包中用同一套组件、空配对目录分别启动 Python 服务与 Rust 服务。只统计节点主进程，PSS 分别为 25.23 MiB、7.22 MiB。每次新建本机连接并验证账户，40 次 `GET /api/nodes` 的中位数分别为 3.17 ms、2.12 ms。该测量不含网络对端、独立终端、Rclone 或可选 Agent 的内存。
 
