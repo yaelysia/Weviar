@@ -85,18 +85,33 @@ def discover(state, program, *, node_state=None, cached=False):
         if auth.returncode == 1 or status.get('loggedIn') is False:
             return report('Claude Code 待登录', '请在节点服务使用的用户账户中完成登录。')
         version_text = version.stdout.strip().splitlines()[0][:100]
+        return ensure_dashboard(state, program, cli, version_text, node_state)
+    except subprocess.TimeoutExpired as error:
+        return report('Claude Code 检测超时', f'{stage}超过 {error.timeout} 秒。')
+    except (OSError, subprocess.SubprocessError) as error:
+        return report('Claude Code 检测失败', f'{stage}失败：{error}')
+
+
+def ensure_dashboard(state, program, cli, version_text, node_state=None):
+    from wevia_update import VERSION
+    stage = '检查已运行的控制台'
+    try:
         base = f'http://127.0.0.1:{PORT}'
-        stage = '检查已运行的控制台'
         account = getpass.getuser()
         state = Path(os.environ.get('WEVIA_CLAUDE_STATE') or state).resolve()
         try:
             current = capabilities.component_json(base, '/health', timeout=.5)
         except (OSError, ValueError):
             current = None
+        expected = {'app': capabilities.CAPABILITIES[capabilities.CLAUDE]['application'], 'owner': account,
+                    'root': str(ROOT), 'state': str(state), 'version': VERSION}
+        def ready(health):
+            return isinstance(health, dict) and all(health.get(k) == v for k, v in expected.items())
         if current is not None and (not isinstance(current, dict) or current.get('app') != capabilities.CAPABILITIES[capabilities.CLAUDE]['application'] or
-                        current.get('owner') != account or current.get('state', str(state)) != str(state)):
+                        current.get('owner') != account or (current.get('state') is not None and current['state'] != str(state))
+                        or not isinstance(current.get('root'), str) or not Path(current['root']).is_absolute()):
             return report('Claude Code 控制台端口已占用', '该端口由其他账户、状态目录或程序使用。')
-        if not current or not capabilities.component_ready(base, capabilities.CLAUDE, account):
+        if not ready(current):
             if not program.is_file():
                 return report('缺少织域会话服务', '此平台的节点包需要包含 workbench-terminal。')
             state.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -108,6 +123,17 @@ def discover(state, program, *, node_state=None, cached=False):
             if not python or 'windowsapps' in Path(python).parts[-2].lower():
                 python = sys.executable
             command = [python, '-B', '-X', 'utf8', str(ROOT / 'dashboard.py')]
+            if current and current.get('state') is None:
+                # Old health records omitted the state directory. Only the process
+                # registered under this exact state's supervisor key can be retired.
+                import wevia_process
+                try:
+                    pid = int((state / 'dashboard.pid').read_text(encoding='utf-8').strip())
+                    managed = wevia_process.call('process-status', state, env=env)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    managed, pid = {}, 0
+                if not (pid > 0 and managed.get('running') is True and managed.get('pid') == pid):
+                    return report('Claude Code 控制台端口已占用', '无法确认旧控制台的状态目录。')
             if current:
                 stage = '停止旧控制台'
                 # Only the managed dashboard for our state key is stopped. CLI session workers have separate keys.
@@ -121,17 +147,14 @@ def discover(state, program, *, node_state=None, cached=False):
                                             stdout=output, stderr=output, **BACKGROUND)
                 except subprocess.TimeoutExpired:
                     # The component has its own managed process and may already serve requests.
-                    if not capabilities.component_ready(base, capabilities.CLAUDE, account):
+                    if not ready(capabilities.component_json(base, '/health', timeout=1)):
                         raise
                 else:
                     if result.returncode:
                         return report('Claude Code 控制台启动失败', '请查看此节点的 dashboard-start.log。')
             stage = '读取新控制台状态'
             current = capabilities.component_json(base, '/health', timeout=1)
-            from wevia_update import VERSION
-            expected = {'app': capabilities.CAPABILITIES[capabilities.CLAUDE]['application'], 'owner': account,
-                        'root': str(ROOT), 'state': str(state), 'version': VERSION}
-            if not isinstance(current, dict) or any(current.get(key) != value for key, value in expected.items()):
+            if not ready(current):
                 return report('Claude Code 控制台身份不匹配', '请检查控制台版本、安装位置、账户和状态目录。')
         if current.get('native_history') is not True:
             return {**report('Claude Code 可用 · 原生历史受限', version_text +
@@ -149,5 +172,9 @@ if __name__ == '__main__':
     parser.add_argument('state', type=Path)
     parser.add_argument('program', type=Path)
     parser.add_argument('--node-state', type=Path)
+    parser.add_argument('--verified-version', help=argparse.SUPPRESS)
     args = parser.parse_args()
-    print(json.dumps(discover(args.state, args.program, node_state=args.node_state), ensure_ascii=True))
+    result = (ensure_dashboard(args.state, args.program, os.environ['WEVIA_CLAUDE_CLI'],
+                               args.verified_version, args.node_state) if args.verified_version is not None
+              else discover(args.state, args.program, node_state=args.node_state))
+    print(json.dumps(result, ensure_ascii=True))

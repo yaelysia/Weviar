@@ -23,7 +23,7 @@ impl Default for Limits {
 
 pub type Manifest = BTreeMap<String, u64>;
 
-fn name_key(name: &str) -> String {
+pub(super) fn name_key(name: &str) -> String {
     use caseless::Caseless;
     name.nfd().default_case_fold().collect()
 }
@@ -41,7 +41,7 @@ pub fn portable_name(name: &str) -> bool {
     !matches!(port, Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
 }
 
-fn ordinary(metadata: &fs::Metadata) -> bool {
+pub(super) fn ordinary(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

@@ -94,6 +94,17 @@ fn utilization(previous: (u64, u64), current: (u64, u64)) -> Option<f64> {
 static CPU: Mutex<Option<(u64, u64)>> = Mutex::new(None);
 static MODEL: OnceLock<String> = OnceLock::new();
 
+pub(crate) fn logical_cpus()->Option<u32>{
+    #[cfg(windows)]
+    let count=unsafe{
+        use windows_sys::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
+        GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)
+    };
+    #[cfg(unix)]
+    let count=u32::try_from(unsafe {libc::sysconf(libc::_SC_NPROCESSORS_ONLN)}).ok()?;
+    (count!=0).then_some(count)
+}
+
 pub(crate) fn snapshot() -> String {
     let load = platform::cpu_ticks().and_then(|now| {
         let mut last = CPU.lock().unwrap_or_else(|e| e.into_inner());

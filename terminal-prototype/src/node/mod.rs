@@ -10,6 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub mod manage;
 pub mod update;
 
 pub const POLL: Duration = Duration::from_millis(200);
@@ -104,13 +105,27 @@ pub fn active_app(app: &Path, state: &Path) -> PathBuf {
         } else {
             candidate
         };
-        (entry.join("workbench_node.py").is_file() && version(&entry).ok()?.as_str() == v)
-            .then_some(entry)
+        (has_entry(&entry) && version(&entry).ok()?.as_str() == v).then_some(entry)
     })();
     selected.unwrap_or_else(|| app.to_owned())
 }
 
+fn native_manifest(app: &Path) -> bool {
+    json_file(&app.join("wevia-release.json")).is_ok_and(|v| v["node_runtime"] == "rust")
+}
+fn has_entry(app: &Path) -> bool {
+    if native_manifest(app) {
+        launcher(app).is_ok_and(|p| p.is_file())
+    } else {
+        app.join("workbench_node.py").is_file()
+    }
+}
 pub fn node_command(app: &Path, action: &str) -> Command {
+    if native_manifest(app) {
+        let mut command = Command::new(launcher(app).expect("absolute installation path"));
+        command.arg(action);
+        return command;
+    }
     let python = if cfg!(windows) {
         app.join("runtime/python.exe")
     } else {
@@ -305,7 +320,23 @@ pub fn configure(state: &Path, port: Option<u16>, offers: &[String]) -> Result<(
     Ok(())
 }
 
-pub mod manage;
 pub mod components;
 pub mod peers;
 pub mod transport;
+
+mod resources;
+pub mod service;
+
+pub fn launcher(app: &Path) -> Result<PathBuf> {
+    Ok(app
+        .parent()
+        .context("节点包缺少入口目录。")?
+        .join(if cfg!(windows) { "Wevia.exe" } else { "wevia" }))
+}
+
+pub mod events;
+
+pub mod http;
+
+#[cfg(windows)]
+mod compat;

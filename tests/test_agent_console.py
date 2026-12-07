@@ -58,7 +58,8 @@ class AgentConsoleTest(unittest.TestCase):
             with patch.dict(sys.modules, {'claude_agent_sdk': sdk}):
                 self.assertEqual(native_features.session_capabilities(),
                                  {'native_history': expected, 'native_rename': False, 'native_fork': False})
-        current = {'app': 'wevia-claude', 'owner': 'me', 'native_history': False}
+        current = {'app': 'wevia-claude', 'owner': 'me', 'native_history': False,
+                   'root':str(wevia_claude.ROOT), 'state':str(Path('unused').resolve()), 'version':wevia_update.VERSION}
         with patch.object(wevia_claude, 'cli_path', return_value='claude'), \
                 patch.object(wevia_claude.getpass, 'getuser', return_value='me'), \
                 patch.object(wevia_claude.capabilities, 'component_json', return_value=current), \

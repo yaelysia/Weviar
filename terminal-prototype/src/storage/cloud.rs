@@ -1,0 +1,294 @@
+//! Cloud policy and traffic ledger, retaining the original SQLite schema.
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, Datelike, Days, NaiveDate, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+const MAX: u64 = (1 << 53) - 1;
+const FIELDS: [&str; 6] = ["upload_limit","download_limit","upload_rate","download_rate","upload_day_limit","download_day_limit"];
+const DIRECTIONS: [&str; 2] = ["upload","download"];
+
+pub fn default_policy() -> Value {
+    let mut p = json!({"zone":"UTC+00:00","reset":"00:00"});
+    for key in FIELDS { p[key] = Value::Null; }
+    p
+}
+
+fn hm(s: &str) -> Option<(i64,i64)> {
+    let s = s.as_bytes();
+    if s.len() != 5 || s[2] != b':' || ![s[0],s[1],s[3],s[4]].iter().all(u8::is_ascii_digit) { return None; }
+    let pair = |a:u8,b:u8| i64::from(a-b'0')*10 + i64::from(b-b'0');
+    let m = pair(s[3],s[4]);
+    (m < 60).then(|| (pair(s[0],s[1]),m))
+}
+
+fn shift(p: &Value) -> Result<i64> {
+    let zone = p["zone"].as_str().unwrap_or_default();
+    let (sign, body) = zone.strip_prefix("UTC+").map(|s|(1,s)).or_else(||
+        zone.strip_prefix("UTC-").map(|s|(-1,s))).context("统计时区必须是 UTC 固定偏移。")?;
+    let (h,m) = hm(body).context("统计时区必须是 UTC 固定偏移。")?;
+    let offset = sign*(h*60+m);
+    ensure!((-720..=840).contains(&offset), "统计时区超出 UTC-12:00 至 UTC+14:00。");
+    let (h,m) = p["reset"].as_str().and_then(hm).filter(|(h,_)| *h < 24).context("重置时刻必须为 HH:MM。")?;
+    Ok(offset - (h*60+m))
+}
+
+pub fn normalize(value: &Value) -> Result<Value> {
+    let obj = value.as_object().context("云盘限制参数无效。")?;
+    ensure!(FIELDS[..4].iter().all(|k| obj.contains_key(*k)) &&
+        obj.keys().all(|k| FIELDS.contains(&k.as_str()) || matches!(k.as_str(),"zone"|"reset")), "云盘限制参数无效。");
+    let mut p = default_policy();
+    for (key,v) in obj { p[key] = v.clone(); }
+    for key in FIELDS {
+        ensure!(p[key].is_null() || p[key].as_u64().is_some_and(|n| n <= MAX && (!key.ends_with("_rate") || n != 0)),
+                "限额需为非负整数、限速需为正整数；不限时留空。");
+    }
+    shift(&p)?;
+    Ok(p)
+}
+
+pub fn quota_fields(value: &Value) -> Result<Value> {
+    ensure!(value.is_object(), "云盘未返回有效容量。");
+    let mut quota = json!({});
+    for key in ["total","used","free","trashed","other"] {
+        if let Some(n) = value[key].as_u64().filter(|n| *n <= MAX) { quota[key] = json!(n); }
+    }
+    if quota["free"].is_null() && quota["trashed"].as_u64().unwrap_or(0) == 0 &&
+        quota["other"].as_u64().unwrap_or(0) == 0 {
+        if let (Some(total),Some(used)) = (quota["total"].as_u64().filter(|t| *t > 0),quota["used"].as_u64()) {
+            quota["free"] = json!(total.saturating_sub(used));
+            quota["free_estimated"] = json!(true);
+        }
+    }
+    Ok(quota)
+}
+
+pub fn scope<'a>(source: &'a Value, destination: &'a Value) -> Vec<(&'a str, &'static str)> {
+    [(source,"download"), (destination,"upload")].into_iter().filter_map(|(v,d)|
+        v["source"].as_str()?.strip_prefix("remote/").filter(|n| !n.is_empty()).map(|n| (n,d))).collect()
+}
+
+#[derive(Default)]
+struct Scan {
+    file: Option<same_file::Handle>, offset: u64, count: Option<u64>, speed: Option<u64>,
+    buckets: BTreeMap<i64,u64>, uncertain: bool,
+}
+
+impl Scan {
+    fn update(&mut self, path: &Path, created: f64, now: f64) {
+        let Ok(file) = File::open(path) else { return };
+        let Ok(info) = file.metadata() else { return };
+        let Ok(id) = file.try_clone().and_then(same_file::Handle::from_file) else { return };
+        if self.file.as_ref() != Some(&id) || info.len() < self.offset {
+            *self = Self { file: Some(id), ..Self::default() };
+        }
+        if info.len() == self.offset { return; }
+        let Ok(next) = super::traffic::scan(file, self.offset, self.count, created, now, false) else { return };
+        self.offset = next.offset;
+        if next.count.is_some() { self.count = next.count; self.speed = next.speed; }
+        self.uncertain |= next.uncertain;
+        for (minute, n) in next.buckets { *self.buckets.entry(minute).or_default() += n; }
+    }
+}
+
+pub struct Ledger {
+    path: PathBuf,
+    scans: HashMap<String,Scan>,
+}
+
+impl Ledger {
+    pub fn new(state: &Path) -> Self {
+        Self { path: state.join("cloud-traffic.sqlite"), scans: HashMap::new() }
+    }
+    fn open(&self) -> Result<Connection> {
+        let db = Connection::open(&self.path)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS policy (remote TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS traffic(job TEXT NOT NULL,remote TEXT NOT NULL,direction TEXT NOT NULL,
+            month TEXT NOT NULL,bytes INTEGER NOT NULL,uncertain INTEGER NOT NULL,timed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(job,remote,direction));
+            CREATE INDEX IF NOT EXISTS traffic_period ON traffic(month,remote,direction);
+            CREATE TABLE IF NOT EXISTS traffic_minutes(job TEXT NOT NULL,remote TEXT NOT NULL,direction TEXT NOT NULL,
+            minute INTEGER NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(job,remote,direction,minute));
+            CREATE INDEX IF NOT EXISTS traffic_minutes_remote ON traffic_minutes(remote,minute,direction);")?;
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('traffic') WHERE name='timed')",[],|r|r.get::<_,bool>(0))? {
+            db.execute("ALTER TABLE traffic ADD COLUMN timed INTEGER NOT NULL DEFAULT 0",[])?;
+        }
+        Ok(db)
+    }
+
+    pub fn save(&self, remote:&str, value:&Value) -> Result<()> {
+        let p = normalize(value)?;
+        self.open()?.execute("INSERT OR REPLACE INTO policy VALUES(?,?)",params![remote,p.to_string()])?;
+        Ok(())
+    }
+
+    fn policy(db:&Connection, remote:&str) -> Result<Value> {
+        let value: Option<String> = db.query_row("SELECT value FROM policy WHERE remote=?", [remote], |r|r.get(0)).optional()?;
+        match value { Some(v) => normalize(&serde_json::from_str(&v)?), None => Ok(default_policy()) }
+    }
+
+    fn scan(&mut self, job:&Value, folder:&Path, now:f64) -> Option<&Scan> {
+        let created = job["created"].as_f64().filter(|v| (0.0..=now).contains(v))?;
+        let id = job["id"].as_str()?;
+        let s = self.scans.entry(id.to_owned()).or_default();
+        s.update(&folder.join(id).join("transfer.log"), created, now);
+        Some(s)
+    }
+
+    fn settle(&mut self, db:&Connection, jobs:&[Value], folder:&Path, now:f64) -> Result<()> {
+        for job in jobs {
+            let Some(month) = job["cloud_month"].as_str().filter(|m| !m.is_empty()) else { continue };
+            if job["phase"] == "running" { continue; }
+            let id = job["id"].as_str().context("复制任务编号无效。")?;
+            let remotes = scope(&job["source"], &job["destination"]);
+            if remotes.is_empty() { continue; }
+            let stored: Option<(u64,bool,bool)> = db.query_row("SELECT bytes,timed,uncertain FROM traffic WHERE job=? LIMIT 1",[id],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            if let Some((count,true,uncertain)) = stored {
+                if count != 0 || !uncertain || db.query_row("SELECT EXISTS(SELECT 1 FROM traffic_minutes WHERE job=?)",[id],|r|r.get::<_,bool>(0))? {
+                    self.scans.remove(id); continue;
+                }
+            }
+            let scan = self.scan(job, folder, now);
+            let count = [stored.map(|r|r.0), job["cloud_bytes"].as_u64(), scan.and_then(|s|s.count)].into_iter().flatten().max();
+            let timed = scan.is_some();
+            let mut uncertain = count.is_none() || !timed || scan.is_some_and(|s|s.uncertain) ||
+                job["phase"] != "complete" || stored.is_some_and(|r|r.2);
+            let mut buckets = scan.map(|s|s.buckets.clone()).unwrap_or_default();
+            let minute = (job["created"].as_f64().unwrap_or(0.0)/60.0).floor() as i64;
+            if timed {
+                let missing = count.unwrap_or(0).saturating_sub(buckets.values().sum());
+                if missing > 0 { *buckets.entry(minute).or_default() += missing; uncertain = true; }
+                if uncertain && buckets.is_empty() { buckets.insert(minute,0); }
+            }
+            for (remote,direction) in remotes {
+                db.execute("INSERT OR REPLACE INTO traffic(job,remote,direction,month,bytes,uncertain,timed) VALUES(?,?,?,?,?,?,?)",
+                    params![id,remote,direction,month,count.unwrap_or(0),uncertain,timed])?;
+                let mut insert = db.prepare_cached("INSERT OR REPLACE INTO traffic_minutes VALUES(?,?,?,?,?)")?;
+                for (at,n) in &buckets { insert.execute(params![id,remote,direction,at,n])?; }
+            }
+            self.scans.remove(id);
+        }
+        Ok(())
+    }
+
+    pub fn retain(&mut self, jobs:&[Value], folder:&Path, now:f64) -> Result<()> {
+        if jobs.iter().any(|j|j["phase"] != "running" && j["cloud_month"].is_string()) {
+            let mut db = self.open()?;
+            let tx = db.transaction()?;
+            self.settle(&tx,jobs,folder,now)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub fn summary(&mut self, names:&[String], jobs:&[Value], folder:&Path, now:f64) -> Result<Value> {
+        let mut db = self.open()?;
+        let tx = db.transaction()?;
+        self.settle(&tx,jobs,folder,now)?;
+        let mut active = HashMap::new();
+        let mut running = HashSet::new();
+        for job in jobs.iter().filter(|j|j["phase"] == "running" && j["cloud_month"].is_string()) {
+            let id = job["id"].as_str().context("复制任务编号无效。")?;
+            running.insert(id);
+            if self.scan(job,folder,now).is_some() {
+                for key in scope(&job["source"], &job["destination"]) { active.insert(key,id); }
+            }
+        }
+        self.scans.retain(|key,_|running.contains(key.as_str()));
+        let mut rows = Vec::new();
+        for remote in names {
+            let policy = Self::policy(&tx,remote)?;
+            let mut result = usage(&tx,remote,&policy,now,|direction|active.get(&(remote,direction)).and_then(|id|self.scans.get(*id)))?;
+            result["name"] = json!(remote); result["policy"] = policy;
+            rows.push(result);
+        }
+        tx.commit()?;
+        Ok(json!({"remotes":rows}))
+    }
+
+    pub fn flags(&mut self, remotes:&[(&str,&str)], jobs:&[Value], folder:&Path, now:f64, expected:Option<u64>,
+                 disabled:&str) -> Result<Vec<String>> {
+        let mut flags = Vec::new();
+        if remotes.is_empty() { return Ok(flags); }
+        let mut db = self.open()?;
+        let tx = db.transaction()?;
+        self.settle(&tx,jobs,folder,now)?;
+        let (mut limits,mut rates) = (Vec::new(),Vec::new());
+        for &(remote,dir) in remotes {
+            let p = Self::policy(&tx,remote)?;
+            if let Some(rate) = p[format!("{dir}_rate")].as_u64() { rates.push(rate); }
+            let u = usage(&tx,remote,&p,now,|_|None)?;
+            for (label,key) in [("今日","day_remaining"),("本月","remaining")] {
+                if let Some(r) = u["usage"][dir][key].as_u64() {
+                    if r == 0 { bail!("{remote} 的{label}{}流量额度已用完。",if dir=="upload" {"上传"}else{"下载"}); }
+                    limits.push(r);
+                }
+            }
+        }
+        tx.commit()?;
+        if let Some(r) = limits.into_iter().min() {
+            ensure!(!expected.is_some_and(|n|n>r),"所选文件超过云盘日/月剩余流量额度。");
+            let mut features = Vec::new();
+            for f in disabled.split(',').map(str::trim).filter(|f|!f.is_empty()).chain(["Copy","Move"]) {
+                if !features.contains(&f) { features.push(f); }
+            }
+            flags.extend(["--max-transfer".into(),format!("{r}B"),"--cutoff-mode".into(),"HARD".into(),"--disable".into(),features.join(",")]);
+        }
+        if let Some(rate) = rates.into_iter().min() { flags.extend(["--bwlimit".into(),format!("{rate}B")]); }
+        Ok(flags)
+    }
+}
+
+fn usage<'a>(db:&Connection, remote:&str, p:&Value, now:f64, active:impl Fn(&'static str)->Option<&'a Scan>) -> Result<Value> {
+    let shift = shift(p)?;
+    let date = DateTime::<Utc>::from_timestamp(now.floor() as i64 + 60*shift,0).context("云盘统计时间无效。")?.date_naive();
+    let start = |d:NaiveDate| d.and_hms_opt(0,0,0).unwrap().and_utc().timestamp()/60-shift;
+    let day = start(date);
+    let month = start(date.with_day(1).unwrap());
+    let period = date.format("%Y-%m").to_string();
+    let last = (now/60.0).floor() as i64;
+    let first = day-6*1440;
+    let mut history: Vec<Value> = (0..7).map(|i|json!({"date":(date-Days::new(6-i)).format("%m/%d").to_string(),
+        "upload":0,"download":0})).collect();
+    let (mut out, mut legacy) = (json!({}),0u64);
+    for dir in DIRECTIONS {
+        let (mut today,mut monthly):(u64,u64) = db.query_row("SELECT COALESCE(SUM(CASE WHEN minute>=? THEN bytes ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN minute>=? THEN bytes ELSE 0 END),0) FROM traffic_minutes
+            WHERE remote=? AND direction=? AND minute BETWEEN ? AND ?",params![day,month,remote,dir,day.min(month),last],
+            |r|Ok((r.get(0)?,r.get(1)?)))?;
+        let mut q = db.prepare_cached("SELECT (minute-?)/1440 AS d,SUM(bytes) FROM traffic_minutes
+            WHERE remote=? AND direction=? AND minute BETWEEN ? AND ? GROUP BY d")?;
+        for pair in q.query_map(params![first,remote,dir,first,last],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,u64>(1)?)))? {
+            let (i,bytes) = pair?; if i<7 { history[i][dir]=json!(bytes); }
+        }
+        let (old,mut uncertain):(u64,u64) = db.query_row("SELECT COALESCE(SUM(bytes),0),COALESCE(SUM(uncertain),0)
+            FROM traffic WHERE remote=? AND direction=? AND month=? AND timed=0",params![remote,dir,period],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        monthly += old; legacy += old;
+        uncertain += db.query_row("SELECT COALESCE(SUM(t.uncertain),0) FROM traffic t WHERE t.remote=? AND t.direction=? AND t.timed=1 AND
+            (EXISTS(SELECT 1 FROM traffic_minutes b WHERE b.job=t.job AND b.remote=t.remote AND b.direction=t.direction AND b.minute BETWEEN ? AND ?)
+            OR(t.bytes=0 AND t.month=? AND NOT EXISTS(SELECT 1 FROM traffic_minutes b WHERE b.job=t.job AND b.remote=t.remote AND b.direction=t.direction)))",
+            params![remote,dir,day.min(month),last,period],|r|r.get::<_,u64>(0))?;
+        let run = active(dir);
+        if let Some(s) = run {
+            for (&minute,&bytes) in &s.buckets {
+                if (day..=last).contains(&minute) { today+=bytes; }
+                if (month..=last).contains(&minute) { monthly+=bytes; }
+                if (first..=last).contains(&minute) {
+                    let i=((minute-first)/1440) as usize;
+                    history[i][dir]=json!(history[i][dir].as_u64().unwrap_or(0)+bytes);
+                }
+            }
+            uncertain+=u64::from(s.uncertain);
+        }
+        out[dir]=json!({"today":today,"bytes":monthly,"active":run.and_then(|s|s.count).unwrap_or(0),
+            "running":run.is_some(),"speed":run.map_or(Some(0),|s|s.speed),"uncertain":uncertain,
+            "remaining":p[format!("{dir}_limit")].as_u64().map(|n|n.saturating_sub(monthly)),
+            "day_remaining":p[format!("{dir}_day_limit")].as_u64().map(|n|n.saturating_sub(today))});
+    }
+    Ok(json!({"usage":out,"history":history,"legacy_unallocated":legacy}))
+}

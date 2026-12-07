@@ -141,7 +141,7 @@ def release_fixture(root, arch, fail=False):
         output.writestr(node, WINDOWS_NODE if windows else NODE)
         output.writestr(updater, (update.ROOT / updater).read_bytes())
         output.writestr('nodes.html', '<title>Fixture</title>')
-        output.writestr('wevia-release.json', json.dumps({**update.RELEASE, 'version': NEXT}))
+        output.writestr('wevia-release.json', json.dumps({**update.RELEASE, 'version': NEXT, 'node_runtime': 'legacy'}))
         for binary in ('workbench', 'workbench-terminal'):
             output.writestr(f'terminal-bin/{arch}/{binary}{extension}', b'fixture')
         if fail:
@@ -475,7 +475,7 @@ class WeviaUpdateTest(unittest.TestCase):
                 old = root / 'old'
                 old.mkdir()
                 (old / 'workbench_node.py').write_text(NODE)
-                (old / 'wevia-release.json').write_text(json.dumps(update.RELEASE))
+                (old / 'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'node_runtime': 'legacy'}))
                 port = available_port()
                 health = update.health
                 arch = update.target()
@@ -572,7 +572,7 @@ if (!$response.closed) { throw 'Disconnected response was not closed' }
                 (root / 'state').mkdir()
                 (old / 'workbench-node.ps1').write_text(WINDOWS_NODE, encoding='utf-8-sig')
                 shutil.copyfile(update.ROOT / 'wevia-update.ps1', old / 'wevia-update.ps1')
-                (old / 'wevia-release.json').write_text(json.dumps(update.RELEASE))
+                (old / 'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'node_runtime': 'legacy'}))
                 _, release = release_fixture(root, 'windows-x86_64', fail)
                 (root / 'release.json').write_text(json.dumps(release))
                 driver = root / 'verify.ps1'
@@ -604,7 +604,7 @@ class NativeUpdaterTest(unittest.TestCase):
                 launcher = root / 'wevia'
                 shutil.copy2(binary, launcher)
                 (app / 'workbench_node.py').write_text(server)
-                (app / 'wevia-release.json').write_text(json.dumps(update.RELEASE))
+                (app / 'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'node_runtime': 'legacy'}))
                 with patch(__name__ + '.NODE', server):
                     archive, release = release_fixture(root, update.ARCH, fail)
                 (root / 'release.json').write_text(json.dumps(release))

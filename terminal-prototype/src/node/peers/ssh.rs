@@ -216,8 +216,9 @@ impl Peers {
             if id == "local" || (!id.is_empty() && (local["endpoint"] == id || reg.owner == id)) {
                 drop(reg);
                 let base = format!("http://127.0.0.1:{port}");
+                let state = super::super::components::claude_state(&self.state)?;
                 ensure!(
-                    health(&base, application, owner, Some((app, version))),
+                    health(&base, application, owner, Some((app, version, &state))),
                     "当前节点的 Claude Code 协作组件尚未启动"
                 );
                 return Ok(base);
@@ -236,18 +237,28 @@ impl Peers {
             let tunnel = lock(&self.tunnels).0.entry(key).or_default().clone();
             (pair.entry["ssh_user"].as_str().unwrap().to_string(), tunnel)
         };
-        let mut slot = lock(&tunnel.process);
-        ensure!(
-            !tunnel.closed.load(Ordering::Acquire),
-            "设备配对已更改，请重新探测"
-        );
-        if let Some((child, old_port)) = slot.as_mut() {
-            let base = format!("http://127.0.0.1:{old_port}");
-            if child.0.try_wait()?.is_none() && health(&base, application, &user, None) {
+        // Serialize starters for this pairing, but allow revocation to interrupt a
+        // slow SSH setup or health request without taking the node's registry offline.
+        let _starter = lock(&tunnel.starter);
+        tunnel.check()?;
+        let existing = {
+            let mut slot = lock(&tunnel.process);
+            match slot.as_mut() {
+                Some((child, port)) => child.0.try_wait()?.is_none().then_some(*port),
+                _ => None,
+            }
+        };
+        if let Some(port) = existing {
+            let base = format!("http://127.0.0.1:{port}");
+            if health(&base, application, &user, None) {
+                tunnel.check()?;
                 return Ok(base);
             }
         }
-        let previous = slot.take().map(|(_, port)| port).unwrap_or(0);
+        let previous = lock(&tunnel.process)
+            .take()
+            .map(|(_, port)| port)
+            .unwrap_or(0);
         let socket = TcpListener::bind(("127.0.0.1", previous))
             .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
         let listen = socket.local_addr()?.port();
@@ -276,27 +287,36 @@ impl Peers {
         cmd.stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
-        let mut child = Process::spawn(&mut cmd)?;
-        let deadline = Instant::now() + Duration::from_secs(18);
-        while Instant::now() < deadline
-            && !tunnel.closed.load(Ordering::Acquire)
-            && child.0.try_wait()?.is_none()
         {
+            let mut slot = lock(&tunnel.process);
+            tunnel.check()?;
+            *slot = Some((Process::spawn(&mut cmd)?, listen));
+        }
+        let deadline = Instant::now() + Duration::from_secs(18);
+        while Instant::now() < deadline {
+            tunnel.check()?;
+            let running = {
+                let mut slot = lock(&tunnel.process);
+                match slot.as_mut() {
+                    Some((child, _)) => child.0.try_wait()?.is_none(),
+                    None => false,
+                }
+            };
+            if !running {
+                break;
+            }
             if health(&base, application, &user, None) {
-                ensure!(
-                    !tunnel.closed.load(Ordering::Acquire),
-                    "设备配对已更改，请重新探测"
-                );
-                *slot = Some((child, listen));
+                tunnel.check()?;
                 return Ok(base);
             }
             thread::sleep(Duration::from_millis(150));
         }
+        lock(&tunnel.process).take();
         bail!("无法打开对端的 Claude Code 组件，请检查配对连接和对端服务")
     }
 }
 
-fn health(base: &str, app: &str, owner: &str, local: Option<(&Path, &str)>) -> bool {
+fn health(base: &str, app: &str, owner: &str, local: Option<(&Path, &str, &Path)>) -> bool {
     let http = ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .redirects(0)
@@ -313,8 +333,10 @@ fn health(base: &str, app: &str, owner: &str, local: Option<(&Path, &str)>) -> b
     };
     data["app"] == app
         && data["owner"] == owner
-        && local.is_none_or(|(path, version)| {
-            data["version"] == version && data["root"].as_str() == path.to_str()
+        && local.is_none_or(|(path, version, state)| {
+            data["version"] == version
+                && data["root"].as_str() == path.to_str()
+                && data["state"].as_str() == state.to_str()
         })
 }
 
@@ -335,8 +357,19 @@ impl Tunnels {
 }
 #[derive(Default)]
 struct Tunnel {
+    starter: Mutex<()>,
     closed: AtomicBool,
     process: Mutex<Option<(Process, u16)>>,
+}
+
+impl Tunnel {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            !self.closed.load(Ordering::Acquire),
+            "设备配对已更改，请重新探测"
+        );
+        Ok(())
+    }
 }
 
 struct Process(GroupChild);

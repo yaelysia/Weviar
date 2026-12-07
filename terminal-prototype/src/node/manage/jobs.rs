@@ -96,34 +96,15 @@ fn cli(app: &Path, name: &str) -> Option<PathBuf> {
         }
     }
     if name == "claude" {
-        if let Ok(raw) = env::var("WEVIA_CLAUDE_CLI") {
-            let p = raw
-                .strip_prefix("~/")
-                .map(|s| home.join(s))
-                .unwrap_or_else(|| PathBuf::from(raw));
-            return executable(&p.to_string_lossy());
-        }
+        return components::claude_cli();
     }
     executable(name).or_else(|| {
-        let mut paths = vec![home
-            .join(".local/bin")
-            .join(format!("{name}{}", env::consts::EXE_SUFFIX))];
-        if name == "claude" {
-            if cfg!(windows) {
-                paths.push(
-                    PathBuf::from(env::var_os("APPDATA").unwrap_or_default())
-                        .join("npm/claude.cmd"),
-                );
-            } else {
-                paths.extend([
-                    PathBuf::from("/opt/homebrew/bin/claude"),
-                    PathBuf::from("/usr/local/bin/claude"),
-                ]);
-            }
-        }
-        paths
-            .into_iter()
-            .find_map(|p| executable(&p.to_string_lossy()))
+        executable(
+            &home
+                .join(".local/bin")
+                .join(format!("{name}{}", env::consts::EXE_SUFFIX))
+                .to_string_lossy(),
+        )
     })
 }
 pub(super) fn version(app: &Path, name: &str) -> Value {

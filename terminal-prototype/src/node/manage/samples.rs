@@ -68,7 +68,7 @@ fn environment(app: &Path) -> Result<Value> {
         "rclone",
     ];
     let mut rows =
-        vec![json!({"name":"节点 Rust","installed":true,"version":env!("CARGO_PKG_VERSION")})];
+        vec![json!({"name":"节点 Rust","installed":true,"version":super::super::version(app)?})];
     // Four simultaneous CLI version probes match the old sampler's ceiling.
     for chunk in tools.chunks(4) {
         std::thread::scope(|s| {
@@ -91,9 +91,7 @@ fn environment(app: &Path) -> Result<Value> {
 }
 
 fn rows() -> Result<Value> {
-    let n = std::thread::available_parallelism()
-        .map(|v| v.get() as u32)
-        .unwrap_or(1);
+    let n = crate::system::logical_cpus().unwrap_or(1);
     let raw = crate::system::processes(n)?;
     Ok(serde_json::from_str(&raw)?)
 }

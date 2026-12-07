@@ -1,0 +1,900 @@
+//! Resident node state. Pairings and transfer jobs have their own owners. The
+//! lifecycle lock covers admission of operations that must not overlap a switch.
+use super::{
+    components, manage,
+    peers::Peers,
+    resources::{self, Cache},
+    transport::{self, Receiver, Transport},
+    update,
+};
+use crate::{
+    capabilities,
+    storage::{self, runtime},
+};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Lifecycle {
+    updater: Option<(String, Child)>,
+    busy: bool,
+    enabled: bool,
+    running: bool,
+    endpoint: String,
+    port: u16,
+    retry: Instant,
+    backoff: u64,
+    message: String,
+    generation: u64,
+}
+pub struct Node {
+    pub app: PathBuf,
+    pub state: PathBuf,
+    pub port: u16,
+    pub workbench: bool,
+    pub version: String,
+    pub csrf: String,
+    pub trial: AtomicBool,
+    pub exit: AtomicBool,
+    stopping: AtomicBool,
+    slot: Option<String>,
+    state_id: String,
+    owner: String,
+    hostname: String,
+    this: Weak<Node>,
+    lifecycle: Mutex<Lifecycle>,
+    receiver: Mutex<Receiver>,
+    transport: Arc<Transport>,
+    peers: Arc<Peers>,
+    storage: runtime::Runtime,
+    management: manage::Snapshots,
+    resources: Arc<Cache>,
+    agents: Arc<Cache>,
+    claude: Arc<Cache>,
+    storage_ready: AtomicBool,
+}
+fn accepted() -> Value {
+    json!({"accepted":true})
+}
+fn platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    }
+}
+fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v[k].as_str().context("请求字段无效。")
+}
+fn active(v: &Value) -> bool {
+    matches!(
+        v["phase"].as_str(),
+        Some("queued" | "running" | "checking" | "downloading" | "switching")
+    )
+}
+fn recover_device(state: &Path) -> Result<()> {
+    let path = state.join("device.json");
+    let mut device = super::json_file(&path).unwrap_or_else(|_| json!({}));
+    if !device.is_object() {
+        return Ok(());
+    }
+    let valid = |s: &str| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if device["endpoint"].as_str().is_some_and(valid) {
+        return Ok(());
+    }
+    let Ok(key) = fs::read_to_string(components::home()?.join(".ssh/pigeons_ed25519.pub")) else {
+        return Ok(());
+    };
+    let key = key.trim();
+    if key.len() != 52 {
+        return Ok(());
+    }
+    let mut value = 0u16;
+    let mut bits = 0;
+    let mut bytes = Vec::new();
+    for c in key.bytes() {
+        let Some(i) = b"ybndrfg8ejkmcpqxot1uwisza345h769"
+            .iter()
+            .position(|x| *x == c)
+        else {
+            return Ok(());
+        };
+        value = ((value & 255) << 5) | i as u16;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((value >> bits) as u8);
+        }
+    }
+    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let log = fs::read_to_string(state.join("roost.out")).unwrap_or_default();
+    if transport::roost_endpoint(&log).is_none_or(|reported| reported == id) {
+        device["endpoint"] = id.into();
+        super::write_json(&path, &device)?;
+    }
+    Ok(())
+}
+
+impl Node {
+    pub fn open(app: &Path, state: &Path, port: u16, workbench: bool) -> Result<Arc<Self>> {
+        super::private_directory(state)?;
+        let version = super::version(app)?;
+        let slot = app
+            .strip_prefix(state.join("updates/versions"))
+            .ok()
+            .and_then(|p| p.components().next())
+            .and_then(|p| p.as_os_str().to_str())
+            .filter(|s| update::valid_slot(s, &version))
+            .map(str::to_owned);
+        let pointer = super::json_file(&state.join("updates/current.json")).unwrap_or_default();
+        let trial = slot.as_deref().is_some_and(|s| pointer["slot"] != s);
+        recover_device(state)?;
+        let mut receiver = Receiver::load(state);
+        let (running, endpoint) = receiver.status(state);
+        let life = Lifecycle {
+            updater: None,
+            busy: false,
+            enabled: receiver.enabled,
+            running,
+            endpoint,
+            port: receiver.port,
+            retry: Instant::now(),
+            backoff: 2,
+            message: String::new(),
+            generation: 0,
+        };
+        let transport = Arc::new(Transport::new(state));
+        let factory = transport.clone();
+        let peers = Peers::open(
+            state.to_owned(),
+            port,
+            Arc::new(move |id, user| factory.ssh(id, user)),
+        )?;
+        let mut random = [0; 32];
+        getrandom::getrandom(&mut random).map_err(|e| anyhow::anyhow!("{e}"))?;
+        use base64::Engine;
+        let csrf = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
+        let owner = manage::account_name()?;
+        let state_id = super::state_id(state)?;
+        let hostname = hostname::get()?.to_string_lossy().into_owned();
+        let node = Arc::new_cyclic(|weak| Self {
+            app: app.to_owned(),
+            state: state.to_owned(),
+            port,
+            workbench,
+            version,
+            csrf,
+            trial: trial.into(),
+            exit: false.into(),
+            stopping: false.into(),
+            slot,
+            state_id,
+            owner,
+            hostname,
+            this: weak.clone(),
+            lifecycle: Mutex::new(life),
+            receiver: Mutex::new(receiver),
+            transport,
+            peers,
+            storage: runtime::Runtime::new(app.to_owned(), state.to_owned()),
+            management: Default::default(),
+            resources: Cache::new(Value::Null),
+            agents: Cache::new(json!({})),
+            claude: Cache::new(json!({"label":"正在检测 Claude Code","message":"","ready":false})),
+            storage_ready: false.into(),
+        });
+        if !trial {
+            node.install();
+        }
+        Ok(node)
+    }
+    fn install(&self) {
+        for (name, outcome) in [
+            ("Terminal", components::ensure_terminal(&self.app)),
+            ("Devices", self.peers.install_devices()),
+            (
+                "CLI",
+                components::install_cli(&self.app, &self.state, self.port),
+            ),
+        ] {
+            if let Err(e) = outcome {
+                eprintln!("{name}: {e}");
+            }
+        }
+        if storage::rclone::program(&self.app).is_some() {
+            match storage::helper::install(&self.app) {
+                Ok(()) => self.storage_ready.store(true, Ordering::Release),
+                Err(e) => eprintln!("Storage helper: {e}"),
+            }
+        }
+        self.probe(false);
+    }
+    fn probe(&self, force: bool) {
+        let app = self.app.clone();
+        let state = self.state.clone();
+        self.claude
+            .refresh(force, 60, move || components::claude(&app, &state, force));
+        let provider = super::data_home().map(|p| {
+            p.join("bin")
+                .join(format!("workbench{}", std::env::consts::EXE_SUFFIX))
+        });
+        let weak = self.this.clone();
+        self.agents.refresh(force, 5, move || {
+            let node = weak.upgrade().context("节点已退出。")?;
+            let codex = provider.is_ok_and(|p| crate::agent::probe::ready(&p, force));
+            let term = components::terminal_ready();
+            let claude = node.claude.value()["ready"] == true
+                && node
+                    .peers
+                    .component_url(
+                        "local",
+                        capabilities::CLAUDE,
+                        &json!({}),
+                        &node.owner,
+                        &node.app,
+                        &node.version,
+                    )
+                    .is_ok();
+            Ok(json!({"codex":codex,"terminal":term,"claude":claude}))
+        });
+    }
+    pub fn resources(&self, force: bool) -> Value {
+        self.resources.refresh(force, 15, resources::collect)
+    }
+    fn device(&self) -> Value {
+        self.peers.device()
+    }
+    pub fn local(&self) -> Result<Value> {
+        let (running, endpoint, port) = {
+            let l = self.lifecycle.lock().unwrap();
+            (l.running, l.endpoint.clone(), l.port)
+        };
+        let mut caps = vec!["node.management.v1"];
+        if !endpoint.is_empty() {
+            caps.push("terminal.ssh");
+        }
+        if self.storage_ready.load(Ordering::Acquire) {
+            caps.push("storage.peer-transfer.v1");
+        }
+        let agents = self.agents.value();
+        if agents["terminal"] == true {
+            caps.push("terminal.sessions");
+        }
+        let offered = super::json_file(&self.state.join("providers.json")).unwrap_or_default();
+        if agents["codex"] == true
+            || (offered
+                .as_array()
+                .is_some_and(|a| a.iter().any(|s| s == "agent.codex"))
+                && components::executable("codex").is_some())
+        {
+            caps.push("agent.codex");
+        }
+        if agents["codex"] == true {
+            caps.push("agent.codex.delegate");
+        }
+        let discovery = self.claude.value();
+        if agents["claude"] == true && discovery["ready"] == true {
+            caps.extend(["agent.claude-code", capabilities::CLAUDE]);
+            if discovery["native_history"] == true {
+                caps.push("agent.claude-code.history");
+            }
+        }
+        let device = self.device();
+        let name = device["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&self.hostname);
+        Ok(
+            json!({"protocol":1,"endpoint":endpoint,"name":name,"platform":platform(),"version":self.version,"capabilities":caps,
+            "mode":if self.workbench{"workbench"}else{"node"},"running":running,"ssh_port":port,
+            "ssh_public_key":fs::read_to_string(self.state.join("ssh_ed25519.pub")).unwrap_or_default().trim()}),
+        )
+    }
+    pub fn health(&self) -> Value {
+        json!({"protocol":1,"version":self.version,"endpoint":self.lifecycle.lock().unwrap().endpoint,"state_id":self.state_id})
+    }
+    pub fn info(&self) -> Result<Value> {
+        let mut v = self.local()?;
+        v.as_object_mut()
+            .unwrap()
+            .retain(|k, _| !matches!(k.as_str(), "running" | "ssh_port" | "ssh_public_key"));
+        if v["endpoint"].as_str().is_some_and(|s| !s.is_empty()) {
+            if let Ok(d) = self.peers.directory_digest(&v) {
+                v["directory_digest"] = d.into();
+            }
+        }
+        v["directory_version"] = 1.into();
+        v["control_version"] = 1.into();
+        v["resources"] = self.resources(false);
+        Ok(v)
+    }
+    pub fn directory_post(&self, data: &Value) -> Result<Value> {
+        let local = self.local()?;
+        ensure!(
+            local["endpoint"].as_str().is_some_and(|s| !s.is_empty())
+                && data["recipient"] == local["endpoint"],
+            "节点身份不匹配。"
+        );
+        let incoming = data.get("devices").context("缺少设备目录。")?;
+        Ok(
+            json!({"endpoint":local["endpoint"],"devices":self.peers.directory(&local,Some(incoming))?.0}),
+        )
+    }
+    pub fn panel(&self) -> Result<Value> {
+        let local = self.local()?;
+        let peers = self.peers.panel();
+        let directory = self.peers.directory(&local, None)?.0;
+        let device = self.device();
+        let owner = if local["endpoint"] == "" {
+            device["endpoint"].clone()
+        } else {
+            local["endpoint"].clone()
+        };
+        let bound = if self.workbench {
+            fs::read_to_string(self.state.join("workbench-endpoint"))
+                .ok()
+                .map(|s| s.trim_start_matches('\u{feff}').trim().to_ascii_lowercase())
+                .filter(|id| peers.iter().any(|p| p["endpoint"] == id.as_str()))
+        } else {
+            None
+        };
+        let devices = self.storage.device_sources(self)?;
+        let (busy, message) = {
+            let life = self.lifecycle.lock().unwrap();
+            (life.busy, life.message.clone())
+        };
+        Ok(
+            json!({"local":local,"peers":peers,"directory":directory,"directory_self":owner,"csrf":self.csrf,
+            "busy":busy,"storage_devices":devices,"message":message,"agent_skills":components::managed_skills(&self.state),
+            "custom_name":device["name"].as_str().unwrap_or(""),"claude_discovery":self.claude.value(),"update":update::status(&self.state),
+            "can_exit":true,"workbench_endpoint":bound}),
+        )
+    }
+    pub fn events_panel(&self) -> Result<(Value, bool)> {
+        let mut v = self.panel()?;
+        v["local_resources"] = self.resources(false);
+        v["storage_status"] = self.storage.status()?;
+        let mut jobs = json!({});
+        for kind in ["claude-code", "codex", "power"] {
+            jobs[kind] = manage::job_status(&self.state, kind)?;
+        }
+        let busy = v["busy"] == true
+            || active(&v["update"])
+            || jobs.as_object().unwrap().values().any(active)
+            || v["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["checking"] == true)
+            || v["storage_status"]["jobs"]
+                .as_array()
+                .is_some_and(|jobs| jobs.iter().any(active));
+        v["management_jobs"] = jobs;
+        Ok((v, busy))
+    }
+    pub fn tick(&self) -> Result<()> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // The updater verifies the live receiver identity before committing a
+        // slot. Restore the receiver even while shared component installs wait.
+        {
+            let mut l = self.lifecycle.lock().unwrap();
+            if !l.busy {
+                let mut r = self.receiver.lock().unwrap();
+                (l.running, l.endpoint) = r.status(&self.state);
+                l.enabled = r.enabled;
+                l.port = r.port;
+                drop(r);
+                if l.enabled {
+                    self.resources(false);
+                    if !l.running && Instant::now() >= l.retry {
+                        let port = l.port;
+                        l.retry = Instant::now() + Duration::from_secs(l.backoff);
+                        l.backoff = (l.backoff * 2).min(60);
+                        self.receiver_job(&mut l, ReceiverAction::Enable(port));
+                    }
+                }
+            }
+        }
+        if self.trial.load(Ordering::Acquire) {
+            if super::json_file(&self.state.join("updates/current.json")).unwrap_or_default()
+                ["slot"]
+                .as_str()
+                != self.slot.as_deref()
+            {
+                return Ok(());
+            }
+            self.install();
+            self.trial.store(false, Ordering::Release);
+        }
+        self.storage.reap();
+        self.probe(false);
+        self.peers.tick(&self.local()?)
+    }
+    pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.claude.close();
+        self.agents.close();
+        self.resources.close();
+        self.peers.close();
+        self.storage.close();
+        let mut receiver = self.receiver.lock().unwrap();
+        if !cfg!(windows) || self.exit.load(Ordering::Acquire) {
+            let _ = receiver.close();
+            if cfg!(windows) {
+                let _ = fs::remove_file(self.state.join("roost.pid"));
+            }
+        }
+    }
+    fn transition(&self, l: &mut Lifecycle, install_only: bool) -> Result<bool> {
+        if let Some((kind, child)) = &mut l.updater {
+            if child.try_wait()?.is_none() {
+                return Ok(!install_only || kind != "check");
+            }
+            l.updater = None;
+        }
+        let status = update::status(&self.state);
+        Ok((if install_only {
+            matches!(status["phase"].as_str(), Some("downloading" | "switching"))
+        } else {
+            active(&status)
+        }) || active(&manage::job_status(&self.state, "power")?))
+    }
+    fn idle(&self, l: &mut Lifecycle) -> Result<()> {
+        ensure!(
+            !self.exit.load(Ordering::Acquire)
+                && !l.busy
+                && !self.transition(l, false)?
+                && !self.storage.copying()?,
+            "节点正在更新、复制或变更接入。"
+        );
+        Ok(())
+    }
+    fn receiver_job(&self, l: &mut Lifecycle, action: ReceiverAction) {
+        l.busy = true;
+        l.generation = l.generation.wrapping_add(1);
+        l.message.clear();
+        let node = self.this.upgrade().unwrap();
+        thread::spawn(move || {
+            let mut r = node.receiver.lock().unwrap();
+            if node.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            let result = match action {
+                ReceiverAction::Enable(p) => r.start(&node.transport, p),
+                ReceiverAction::Disable => r.disable(&node.state),
+                ReceiverAction::Switch(p) => {
+                    thread::sleep(Duration::from_secs(2));
+                    let (previous, enabled) = (r.port, r.enabled);
+                    r.close()
+                        .and_then(|_| r.start(&node.transport, p))
+                        .map_err(|e| {
+                            let _ = r.close();
+                            r.port = previous;
+                            r.enabled = enabled;
+                            if enabled {
+                                if let Err(f) = r.start(&node.transport, previous) {
+                                    return anyhow::anyhow!(
+                                        "接入切换失败：{e}，原端口恢复失败：{f}"
+                                    );
+                                }
+                            }
+                            e
+                        })
+                }
+            };
+            let (running, id) = r.status(&node.state);
+            let (port, enabled) = (r.port, r.enabled);
+            drop(r);
+            let mut life = node.lifecycle.lock().unwrap();
+            life.running = running;
+            life.endpoint = id;
+            life.port = port;
+            life.enabled = enabled;
+            life.busy = false;
+            if let Err(e) = result {
+                life.message = e.to_string();
+            } else {
+                life.backoff = 2;
+                life.message = if running {
+                    "本机接入已启动。"
+                } else {
+                    "本机接入已关闭。"
+                }
+                .into();
+            }
+        });
+    }
+    pub fn operate(&self, v: &Value) -> Result<Value> {
+        let op = str_field(v, "action")?;
+        let id = v["endpoint"].as_str().unwrap_or("");
+        match op {
+            "node-manage" => manage::invoke(
+                self,
+                id,
+                str_field(v, "operation")?,
+                &v["params"],
+                &v["connection"],
+            ),
+            "refresh-resources" => {
+                self.resources(true);
+                self.peers
+                    .operate(&json!({"action":"recheck"}), &self.local()?)
+            }
+            op if op.starts_with("storage-") => self.storage.operate(self, v),
+            "update-check" | "update-install" | "node-restart" => {
+                let mut l = self.lifecycle.lock().unwrap();
+                ensure!(
+                    !self.exit.load(Ordering::Acquire) && !self.transition(&mut l, false)?,
+                    "已有更新或管理操作在进行。"
+                );
+                if op != "update-check" {
+                    ensure!(
+                        !l.busy && !self.storage.copying()?,
+                        "请等本机接入或复制操作结束后再更新。"
+                    );
+                }
+                let action = match op {
+                    "update-check" => "check",
+                    "update-install" => "install",
+                    _ => "restart",
+                };
+                l.updater = Some((
+                    action.into(),
+                    update::spawn(
+                        &self.app,
+                        &self.state,
+                        action,
+                        v["version"].as_str().unwrap_or(""),
+                        self.workbench,
+                    )?,
+                ));
+                Ok(accepted())
+            }
+            "exit-node" => {
+                let mut l = self.lifecycle.lock().unwrap();
+                ensure!(
+                    !self.transition(&mut l, true)?,
+                    "织域正在切换，请稍后退出。"
+                );
+                self.exit.store(true, Ordering::Release);
+                Ok(accepted())
+            }
+            "claude-open" => {
+                Ok(json!({"url":format!("{}/",self.component(id,capabilities::CLAUDE)?)}))
+            }
+            "detect-claude" => {
+                self.probe(true);
+                Ok(accepted())
+            }
+            "rename-node" => {
+                self.peers.rename(&v["name"])?;
+                self.peers.directory(&self.local()?, None)?;
+                Ok(accepted())
+            }
+            "agent-install" => {
+                components::install_cli(&self.app, &self.state, self.port)?;
+                self.peers.install_devices()?;
+                components::install_skill(&self.app, &self.state, str_field(v, "agent")?)
+            }
+            "terminal" | "terminal-list" | "terminal-new" | "terminal-attach"
+            | "terminal-close" => self.terminal(id, op, v["session_id"].as_str().unwrap_or("")),
+            "enable" | "disable" => {
+                let mut l = self.lifecycle.lock().unwrap();
+                ensure!(
+                    !l.busy
+                        && !self.exit.load(Ordering::Acquire)
+                        && !self.transition(&mut l, true)?,
+                    "本机接入正在更新。"
+                );
+                let port = v
+                    .get("ssh_port")
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|v| u16::try_from(v).ok())
+                            .filter(|p| *p > 0)
+                            .context("SSH 端口无效。")
+                    })
+                    .transpose()?
+                    .unwrap_or(22);
+                self.receiver_job(
+                    &mut l,
+                    if op == "enable" {
+                        ReceiverAction::Enable(port)
+                    } else {
+                        ReceiverAction::Disable
+                    },
+                );
+                Ok(accepted())
+            }
+            "save" | "forget" => self.change_pair(v, None),
+            _ => self.peers.operate(v, &self.local()?),
+        }
+    }
+    fn change_pair(&self, request: &Value, expected: Option<&Value>) -> Result<Value> {
+        let endpoint = str_field(request, "endpoint")?;
+        let previous = self.peers.pairing(endpoint).ok().map(|(key, _)| key);
+        let result = self
+            .peers
+            .operate_bound(request, &self.local()?, expected)?;
+        if previous.is_some() && previous != self.peers.pairing(endpoint).ok().map(|(key, _)| key) {
+            self.storage.forget(endpoint);
+        }
+        Ok(result)
+    }
+    fn component(&self, id: &str, cap: &str) -> Result<String> {
+        self.peers.component_url(
+            id,
+            cap,
+            &self.local()?,
+            &self.owner,
+            &self.app,
+            &self.version,
+        )
+    }
+    fn terminal(&self, id: &str, action: &str, sid: &str) -> Result<Value> {
+        let op = action.strip_prefix("terminal-").unwrap_or("");
+        if matches!(op, "attach" | "close") {
+            ensure!(
+                sid.len() == 16
+                    && sid
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+                "终端会话 ID 无效。"
+            );
+        }
+        let sid = if matches!(op, "attach" | "close") {
+            sid
+        } else {
+            ""
+        };
+        let command = if id == "local" {
+            ensure!(!op.is_empty(), "请选择已配对的节点。");
+            let mut args = vec![
+                components::terminal_program()?
+                    .to_string_lossy()
+                    .into_owned(),
+                op.into(),
+            ];
+            if !sid.is_empty() {
+                args.push(sid.into());
+            }
+            args
+        } else {
+            let (token, peer) = self.peers.pairing(id)?;
+            let user = str_field(&peer, "ssh_user")?;
+            if op.is_empty() {
+                return components::open_terminal(&self.peers.ssh(id, user, &token)?);
+            }
+            let node = &peer["result"]["node"];
+            ensure!(
+                node["capabilities"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "terminal.sessions")),
+                "对端尚未公布终端会话服务。"
+            );
+            if op != "attach" && node["control_version"] == 1 {
+                return manage::invoke(
+                    self,
+                    id,
+                    action,
+                    &if op == "close" {
+                        json!({"session_id":sid})
+                    } else {
+                        json!({})
+                    },
+                    &json!(token),
+                );
+            }
+            let mut args = self.peers.ssh(id, user, &token)?;
+            if op != "attach" {
+                args.truncate(args.len() - 2);
+                args.extend(["-n".into(), "-T".into(), "peer".into()]);
+            }
+            let tail = if sid.is_empty() {
+                op.to_string()
+            } else {
+                format!("{op} {sid}")
+            };
+            args.push(match node["platform"].as_str(){
+                Some("windows")=>format!(r#"powershell.exe -NoLogo -NoProfile -NonInteractive -Command "& (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ClaudeWorkbench\terminal\workbench-terminal.exe') {tail}""#),
+                Some("linux"|"darwin")=>format!(r#"exec "$HOME/.local/share/claude-workbench/terminal/workbench-terminal" {tail}"#),_=>bail!("未识别对端终端平台。")
+            });
+            args
+        };
+        if op == "attach" {
+            components::open_terminal(&command)
+        } else {
+            components::terminal_command(&command, op)
+        }
+    }
+}
+enum ReceiverAction {
+    Enable(u16),
+    Disable,
+    Switch(u16),
+}
+impl runtime::Host for Node {
+    fn device(&self) -> Value {
+        let v = self.device();
+        let live = self.lifecycle.lock().unwrap().endpoint.clone();
+        let endpoint = if live.is_empty() {
+            v["endpoint"].as_str().unwrap_or("")
+        } else {
+            &live
+        };
+        json!({"endpoint":endpoint,"name":v["name"].as_str().filter(|s|!s.is_empty()).unwrap_or(&self.hostname),"platform":platform()})
+    }
+    fn peers(&self) -> Result<Vec<runtime::Peer>> {
+        Ok(self.peers.storage_peers())
+    }
+    fn ssh(&self, id: &str, token: &str) -> Result<Vec<String>> {
+        let (_, peer) = self.peers.pairing(id)?;
+        self.peers.ssh(id, str_field(&peer, "ssh_user")?, token)
+    }
+    fn authorize_copy(
+        &self,
+        bindings: &[(String, String)],
+        start: impl FnOnce() -> Result<Value>,
+    ) -> Result<Value> {
+        let mut l = self.lifecycle.lock().unwrap();
+        ensure!(
+            !self.exit.load(Ordering::Acquire) && !self.transition(&mut l, true)?,
+            "节点正在退出或安装更新。"
+        );
+        self.peers.with_pairings(bindings, start)
+    }
+}
+impl manage::Host for Node {
+    fn state(&self) -> &Path {
+        &self.state
+    }
+    fn app(&self) -> &Path {
+        &self.app
+    }
+    fn local(&self) -> Result<Value> {
+        Node::local(self)
+    }
+    fn panel(&self) -> Result<Value> {
+        Node::panel(self)
+    }
+    fn operate(&self, r: &Value) -> Result<Value> {
+        Node::operate(self, r)
+    }
+    fn terminal(&self, id: &str, a: &str, sid: &str) -> Result<Value> {
+        Node::terminal(self, id, a, sid)
+    }
+    fn snapshots(&self) -> &manage::Snapshots {
+        &self.management
+    }
+    fn manage_resources(&self, force: bool) -> Result<Value> {
+        Ok(self.resources(force))
+    }
+    fn manage_peers(&self) -> Vec<Value> {
+        self.peers.peer_rows()
+    }
+    fn manage_flags(&self) -> Result<(bool, bool)> {
+        let mut l = self.lifecycle.lock().unwrap();
+        Ok((self.transition(&mut l, false)?, self.storage.copying()?))
+    }
+    fn manage_peer(&self, id: &str) -> Result<Option<(Value, Value)>> {
+        Ok(self.peers.pairing(id).ok().map(|(t, p)| (p, json!(t))))
+    }
+    fn manage_control(&self, id: &str, user: &str, t: &Value, p: &Value) -> Result<(u16, Value)> {
+        self.peers
+            .control(id, user, t.as_str().context("配对无效。")?, p)
+    }
+    fn manage_ssh(&self, id: &str, user: &str, t: &Value) -> Result<Vec<String>> {
+        self.peers.ssh(id, user, t.as_str().context("配对无效。")?)
+    }
+    fn manage_pair(&self, op: &str, p: &Value) -> Result<Value> {
+        let action = if op == "pair-save" { "save" } else { "forget" };
+        self.change_pair(&json!({"action":action,"endpoint":str_field(p,"peer")?,"name":p["name"],"ssh_user":p["ssh_user"]}),Some(&p["connection"]))
+    }
+    fn manage_port(&self, port: u16) -> Result<Value> {
+        let (running, old, generation) = {
+            let mut l = self.lifecycle.lock().unwrap();
+            self.idle(&mut l)?;
+            if !l.enabled && !l.running {
+                let mut receiver = self.receiver.lock().unwrap();
+                super::write_json(
+                    &self.state.join("receiver.json"),
+                    &json!({"enabled":false,"port":port}),
+                )?;
+                receiver.port = port;
+                l.port = port;
+                l.generation = l.generation.wrapping_add(1);
+                return Ok(json!({"accepted":true,"message":"已保存转发端口，接入仍然关闭。"}));
+            }
+            if l.running && port == l.port {
+                return Ok(accepted());
+            }
+            (l.running, l.port, l.generation)
+        };
+        fn keys(port: u16) -> Result<HashSet<(String, String)>> {
+            let bytes = update::output(
+                Command::new(transport::ssh_program("ssh-keyscan")).args([
+                    "-T",
+                    "3",
+                    "-p",
+                    &port.to_string(),
+                    "127.0.0.1",
+                ]),
+                6,
+                256 << 10,
+            )?;
+            let set: HashSet<_> = String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter_map(|l| {
+                    let mut cols = l.split_whitespace();
+                    let host = cols.next()?;
+                    if host.starts_with('#') {
+                        return None;
+                    }
+                    let k = cols.next()?;
+                    let v = cols.next()?;
+                    cols.next()
+                        .is_none()
+                        .then(|| (k.to_string(), v.to_string()))
+                })
+                .collect();
+            ensure!(!set.is_empty(), "未能读取 SSH 主机密钥。");
+            Ok(set)
+        }
+        let new = keys(port)?;
+        if running {
+            ensure!(
+                keys(old)?.is_subset(&new),
+                "无法确认新旧端口提供相同的 SSH 主机密钥。"
+            );
+        }
+        let mut l = self.lifecycle.lock().unwrap();
+        self.idle(&mut l)?;
+        ensure!(
+            l.generation == generation && l.running == running && l.port == old,
+            "接入状态已变化，请刷新后重试。"
+        );
+        self.receiver_job(&mut l, ReceiverAction::Switch(port));
+        Ok(accepted())
+    }
+    fn manage_power(&self, action: &str) -> Result<Value> {
+        let mut l = self.lifecycle.lock().unwrap();
+        self.idle(&mut l)?;
+        manage::start_job(&self.app, &self.state, "power", action)
+    }
+}
+impl capabilities::Host for &Node {
+    fn devices(&mut self) -> std::result::Result<Value, String> {
+        let value = (|| -> Result<Value> {
+            let local = self.local()?;
+            let mut rows = self.peers.directory(&local, None)?.0;
+            if local["endpoint"] == ""
+                && self.device()["endpoint"].as_str().is_none_or(str::is_empty)
+            {
+                rows.insert(0,json!({"id":"local","name":local["name"],"platform":local["platform"],"capabilities":local["capabilities"]}));
+            }
+            Ok(json!(rows))
+        })();
+        value.map_err(|e| e.to_string())
+    }
+    fn component_url(&mut self, device: &Value, cap: &str) -> std::result::Result<String, String> {
+        self.component(device.as_str().ok_or("设备 ID 无效。")?, cap)
+            .map_err(|e| e.to_string())
+    }
+}

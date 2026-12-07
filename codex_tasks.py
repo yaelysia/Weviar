@@ -227,19 +227,21 @@ def submit(route, arguments):
     with wb.job_lock(target) as lock:
         bridge.save(target / 'request.json', {**options, 'project': project, 'native_questions': True})
         bridge.save(target / 'status.json', status)
+        start_requested = False
         try:
             command = worker_command(target, device, managed)
             if managed:
                 import wevia_process
                 wevia_process.ensure()
+                start_requested = True
                 wevia_process.start_command(wb.ROOT, target, target / 'worker.log', command[1:], program=command[0])
             else:
                 with (target / 'worker.log').open('ab') as log:
                     worker = subprocess.Popen(command,
                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, pass_fds=(lock.fileno(),))
                 threading.Thread(target=worker.wait, daemon=True).start()
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            if managed:
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            if start_requested:
                 # The service may have accepted startup before the transport failed.
                 status['stage'] = '启动结果待核验'
                 bridge.save(target / 'status.json', status)

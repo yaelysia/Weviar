@@ -149,6 +149,8 @@ def verify_component_switch(app, state, release, environment, origin, dashboard)
     slot = f'v{version}-' + 'a' * 32
     staged = state / 'updates/versions' / slot / 'app'
     shutil.copytree(old_app, staged)
+    launcher = 'Wevia.exe' if os.name == 'nt' else 'wevia'
+    shutil.copy2(app / launcher, staged.parent / launcher)
     (staged / 'wevia-release.json').write_text(json.dumps({**release, 'version': version}), encoding='utf-8')
     python = old_app / 'runtime/python.exe' if os.name == 'nt' else sys.executable
     terminal = next((old_app / 'terminal-bin').glob('*/workbench-terminal' + ('.exe' if os.name == 'nt' else '')))
@@ -166,22 +168,30 @@ def verify_storage_helper(app, environment, root):
     windows = os.name == 'nt'
     home = root / ('ClaudeWorkbench' if windows else '.local/share/claude-workbench')
     binding = json.loads((home / 'storage-helper-v1.json').read_text(encoding='utf-8'))
+    launcher = (app.parent / ('Wevia.exe' if windows else 'wevia')).resolve()
+    assert Path(binding['native']).resolve() == launcher
     assert Path(binding['helper']).resolve() == (app / 'wevia_storage_peer.py').resolve()
-    if windows:
+    if windows and (app / 'runtime/python.exe').is_file():
         assert Path(binding['python']).resolve() == (app / 'runtime/python.exe').resolve()
     driver = 'import sys,wevia_storage_peer as p; print(p.helper_command(sys.argv[1]))'
     system = 'windows' if windows else platform.system().lower()
-    command = subprocess.check_output([binding['python'], '-B', '-X', 'utf8', '-c', driver, system],
+    command = subprocess.check_output([sys.executable, '-B', '-X', 'utf8', '-c', driver, system],
                                       cwd=app, env=environment, text=True, timeout=10).strip()
     folder = root.as_posix()
     if windows:
         folder = '/' + folder
     request = {'op': 'upload', 'directory': True, 'folder': folder, 'target': folder + '/helper-check'}
-    result = subprocess.run(command, shell=True, cwd=root, env=environment, timeout=20, capture_output=True,
-                            input=(json.dumps(request) + '\n{"start":false}\n').encode())
-    assert result.returncode == 2, (result.stdout, result.stderr)
-    assert json.loads(result.stdout.splitlines()[0])['proofs'], result.stdout
-    assert not list(root.glob('.wevia-path-*')) and not (root / 'helper-check').exists()
+    payload = (json.dumps(request) + '\n{"start":false}\n').encode()
+    # Direct Rust entry needs only the packaged Rust and Rclone binaries.
+    # Also exercise the exact bootstrap that already-paired older nodes send.
+    for argv, shell, env in (([str(launcher), '__storage-helper'], False, {**environment, 'PATH': ''}),
+                             (command, True, environment)):
+        result = subprocess.run(argv, shell=shell, cwd=root, env=env, timeout=20,
+                                capture_output=True, input=payload)
+        assert result.returncode == 2, (result.stdout, result.stderr)
+        hello = json.loads(result.stdout.splitlines()[0])
+        assert hello['protocol'] == 2 and hello['proofs']
+        assert not list(root.glob('.wevia-path-*')) and not (root / 'helper-check').exists()
 
 
 def verify_storage(operate, root):
@@ -246,6 +256,119 @@ def report_package_logs(root):
             if path.is_file():
                 print(f'{name}:\n{path.read_text(encoding="utf-8", errors="replace")[-12000:]}', file=sys.stderr)
         raise
+
+
+def verify_legacy_pid(package, installed, state, version, environment, origin, opener):
+    """An old updater verifies and rolls back precisely the process it launched."""
+    windows = os.name == 'nt'
+    slot = state / 'updates/versions' / (f'v{version}-' + 'b'*32)
+    app = slot / 'app'
+    app.mkdir(parents=True)
+    native = 'Wevia.exe' if windows else 'wevia'
+    for src, target in [(installed / native, slot / native),
+                        *((installed / 'app' / name, app / name) for name in ('workbench_node.py', 'wevia-release.json'))]:
+        shutil.copy2(src, target)
+    if windows:
+        library, = (installed / 'app/terminal-bin').glob('windows-*/workbench_terminal_prototype.dll')
+        dest = app / library.relative_to(installed / 'app')
+        dest.parent.mkdir(parents=True)
+        shutil.copy2(library, dest)
+    python = installed / 'app/runtime/python.exe' if windows else Path(sys.executable)
+    commands = [([str(python), '-B', str(app/'workbench_node.py'), 'serve', '--state', str(state)], False)]
+    archive = package.with_name(package.name.replace('wevia-', 'wevia-node-', 1))
+    if archive != package and archive.is_file():
+        bridge = 'workbench-node.ps1' if windows else 'workbench_node.py'
+        with zipfile.ZipFile(archive) as legacy:
+            legacy.extract(bridge, slot)
+        if windows:
+            powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+            commands.append(([str(powershell), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                              '-File', str(slot / bridge), '-Action', 'Serve', '-StateDirectory', str(state)], True))
+        else:
+            commands.append(([str(python), '-B', str(slot / bridge), 'serve', '--state', str(state)], False))
+    for argv, powershell in commands:
+        with tempfile.TemporaryFile() as log, subprocess.Popen(argv, env=environment, stdin=subprocess.DEVNULL,
+                                                               stdout=log, stderr=log) as child:
+            try:
+                until = time.monotonic() + 20
+                while time.monotonic() < until and child.poll() is None:
+                    try:
+                        with opener.open(origin + '/api/node-health', timeout=1) as response:
+                            health = json.load(response)
+                        if health.get('version') == version and health.get('state_id'):
+                            break
+                    except OSError:
+                        pass
+                    time.sleep(.1)
+                else:
+                    log.seek(0)
+                    raise AssertionError(log.read(8192).decode(errors='replace') or 'Legacy update trial did not start')
+                assert int((state / 'node.pid').read_text()) == child.pid
+                if powershell:
+                    assert int((state / 'nodes.pid').read_text()) == child.pid
+                    child.terminate()  # 0.7 rolls back by terminating the tracked PowerShell.
+                else:
+                    (state / f'node-stop-{child.pid}').touch()
+                child.wait(timeout=10)
+                try:
+                    opener.open(origin + '/api/node-health', timeout=1).close()
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError('A candidate node survived its tracked updater process')
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+    print('Legacy updater candidate kept the verified PID and stopped with its owner.')
+
+
+def verify_without_python(app, command, environment, root, opener, origin, bundled_rclone):
+    """Run the extracted node using only its native entry points and assets."""
+    hidden = root / 'optional-adapter'
+    hidden.mkdir()
+    core_path = root / 'system-tools'
+    core_path.mkdir()
+    if os.name == 'nt':
+        # Windows needs its own system tools for ConPTY; the CI runner's
+        # Python and the Store's App Execution Aliases are outside this path.
+        path = environment['PATH']
+    else:
+        for program in ('sh', 'uname'):
+            (core_path / program).symlink_to(shutil.which(program))
+        path = str(core_path)
+    env = {**environment, 'PATH': path, 'WEVIA_CLAUDE_CLI': str(root / 'absent-cli')}
+    assert all(shutil.which(name, path=path) is None for name in ('python3', 'python', 'python.exe'))
+    state = root / 'native-only-state'
+    moved = []
+    try:
+        for optional in [*app.glob('*.py'), app / 'runtime']:
+            if optional.exists():
+                optional.rename(hidden / optional.name)
+                moved.append(optional)
+        subprocess.run([*command, 'start', '--state', str(state)], env=env, check=True, timeout=45, capture_output=True)
+        with opener.open(origin + '/api/nodes', timeout=5) as response:
+            panel = json.load(response)
+        assert panel['local']['protocol'] == 1
+        def operate(**value):
+            return node_action(opener, origin, panel['csrf'], **value)
+        manage = operate(action='node-manage', endpoint='local', operation='status', params={})
+        assert manage['version'] == panel['local']['version']
+        created = operate(action='terminal-new', endpoint='local')['session']
+        assert any(row['id'] == created['id'] for row in operate(action='terminal-list', endpoint='local')['sessions'])
+        operate(action='terminal-close', endpoint='local', session_id=created['id'])
+        if bundled_rclone:
+            listing = operate(action='storage-browse', location={'source': 'local', 'path': str(app)}, query='wevia-release')
+            assert any(row['name'] == 'wevia-release.json' for row in listing['entries'])
+        verify_panel_events(opener, origin, panel['csrf'])
+    finally:
+        try:
+            if (state / 'node.pid').is_file():
+                subprocess.run([*command, 'stop', '--state', str(state)], check=True, timeout=60, env=env)
+        finally:
+            for optional in moved:
+                (hidden / optional.name).rename(optional)
+    print('Packaged node passed startup, management, PTY, SSE and local browsing without Python.')
 
 
 def verify(package, require_rclone=False):
@@ -315,6 +438,8 @@ def verify(package, require_rclone=False):
         with socket.socket() as available:
             available.bind(('127.0.0.1', component['port']))
         try:
+            verify_legacy_pid(package, app, root / 'legacy-state', release['version'], environment, origin, opener)
+            verify_without_python(app / 'app', command, environment, root, opener, origin, bundled_rclone)
             subprocess.run(command + ['start', '--state', str(state)], env=environment,
                            capture_output=True, check=True, timeout=45)
             with opener.open(origin + '/api/nodes', timeout=5) as response:

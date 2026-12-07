@@ -4,20 +4,19 @@
 
 ## 当前迁移
 
-节点已通过同一进程内动态库接入 Rust 资源采样、磁盘容量、进程管理、Linux 回环连接账户校验，以及面板 SSE 快照与增量帧。库与节点包一起构建，动态库 ABI 为 3。当前节点协议为 1，发行配置版本为 0.8.14。
+发行入口 `wevia`（Windows 为 `Wevia.exe`）直接运行 Rust 节点。节点协议为 1，发行配置为 0.8.14。普通节点可在没有 Python 的环境中管理设备、打开持久终端、浏览和复制存储。Claude Code 控制台及其 SDK 使用可选的 Python 适配。
 
-| 阶段 | 当前业务入口 | 后续边界 |
+| 阶段 | 正常业务入口 | 状态与兼容性 |
 | --- | --- | --- |
-| R1 系统接口 | `wevia_resources.collect` 在三平台从 Rust 取得挂载卷及容量。进程管理按启动身份执行。 | 三平台由原生库识别回环客户端账户。旧作业及文件锁仍由原持有者管理。GPU 遥测继续使用现有工具。 |
-| R2 节点核心 | `/api/nodes-events` 已接入 Rust 快照与增量帧。 | HTTP、授权、面板取样和节点主循环仍在 Python。 |
+| R1 系统接口 | `terminal-prototype/src/system/`、`node/resources.rs` | 三平台原生采样、挂载卷、回环连接账户校验。进程终止核对启动身份。保留原内存口径及现有 GPU 遥测工具。 |
+| R2 节点核心 | `node/http.rs`、`service.rs`、`events.rs`、`peers.rs`、`node/manage/` | HTTP、配对、设备目录、管理操作、MCP 和共享 SSE 采样由 Rust 运行。OpenSSH 控制连接复用已有配对与主机密钥。 |
+| R3 存储 | `storage/runtime.rs`、`browse.rs`、`copy.rs`、`transfer.rs` | 原生目录索引、分页和精确失效，常驻只读 Rclone 连接，SQLite 流量账本，预检、限额、限速与独立复制进程。 |
+| R4 Agent 运行时 | `agent/worker.rs`、`agent/journal.rs`、`codex_provider.rs` | Codex App Server、配对中继、审批/提问、取消、恢复和归档使用独立 Rust 工作进程。可选 Claude 控制台继续使用原有会话授权。 |
+| R5 启动与更新 | `src/bin/wevia.rs`、`node/update.rs` | Rust 选择启动槽并核验状态目录。独立更新进程校验发行包和试运行实例，成功后切换，失败后恢复。持久终端、复制与 Agent 任务分别管理自己的生命周期。 |
 
-本批在 Linux 上对比了原 SSE 路径与新版。128 个合成节点、1 个订阅者，仅本机资源字段变化时，每轮比对和组帧从 1.505 ms 降至 0.051 ms。全部设备同时改变检查状态时为 1.631 ms 与 1.533 ms。每组 200 轮，取四组中耗时最短一组的平均值，范围限于进程内发布和编码。
+**验收入口**　`tools/test-node-package.py` 通过解压后的入口验证管理、存储、SSE 及持久终端，并在旧终端和任务仍运行时切换安装槽。无 Python 用例移出包内适配器和运行时，使用不含 Python 的 PATH 启动同一节点。真实模型、设备升级与正式发布均独立于这组测试。
 
-发行入口的启动、停止、状态目录核验和活动安装槽选择已迁入 Rust。安装包从节点面板发起检查、下载、验证、重启及回滚时启动独立 Rust 更新进程。当前服务端业务仍由 Python 运行。
-
-**下个检查点**
-
-现有节点已经调用 Rust 的 OpenSSH 控制连接池、配对目录合并、MCP 路由、目录分页索引、小文件清单验证和流量增量解析。Codex 任务通过独立的 `workbench codex-task` 工作进程运行。可用 `tests.test_native_peer` 与 `tests.test_native_codex` 运行合成配对、断线写操作和任务生命周期回归。后续从 `terminal-prototype/src/node/` 接入独立 HTTP 服务，并验证完整发行包在没有 Python 的情况下运行。
+在同一 Linux 隔离环境，用相同的空设备目录和节点包比较 Python 服务与 Rust 服务。只统计节点主进程，PSS 分别为 25.23 MiB、7.22 MiB。每次新建本机连接并验证账户，40 次 `GET /api/nodes` 的中位数分别为 3.17 ms、2.12 ms。该测量不含网络对端、独立终端、Rclone 或可选 Agent 的内存。
 
 本仓库采用独立、脱敏的源码快照，不继承其他仓库的 Git 历史。设备配置、凭据、用户项目、日志、缓存和部署数据不进入仓库。
 
@@ -28,7 +27,7 @@
 ```sh
 cargo test --locked --manifest-path terminal-prototype/Cargo.toml
 cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml
-python -B -m unittest -v tests.test_native_system
+python -B -m unittest -v tests.test_native_system tests.test_native_http tests.test_native_peer tests.test_native_codex
 python -B tools/build-node-release.py --build-native --with-rclone
 ```
 

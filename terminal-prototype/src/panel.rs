@@ -34,7 +34,36 @@ impl PanelFrame {
         Some(next)
     }
 
-    fn event(&self, previous: Option<&Self>) -> Vec<u8> {
+    /// Build an immutable publication from Rust node values. Retain encoded
+    /// bytes for fields that compare equal to the preceding producer sample.
+    pub(crate) fn capture(
+        previous: Option<&Self>,
+        before: Option<&serde_json::Map<String, serde_json::Value>>,
+        current: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<Self> {
+        let mut next = previous.is_none().then(Self::default);
+        for (key, value) in current {
+            if before.and_then(|m| m.get(key)) == Some(value) {
+                continue;
+            }
+            let frame = next.get_or_insert_with(|| previous.cloned().unwrap_or_default());
+            let key: Arc<[u8]> = serde_json::to_vec(key).ok()?.into();
+            frame
+                .fields
+                .insert(key, serde_json::to_vec(value).ok()?.into());
+        }
+        if let Some(before) = before {
+            for key in before.keys().filter(|k| !current.contains_key(*k)) {
+                let frame = next.get_or_insert_with(|| previous.cloned().unwrap_or_default());
+                frame
+                    .fields
+                    .remove(serde_json::to_vec(key).ok()?.as_slice());
+            }
+        }
+        next
+    }
+
+    pub(crate) fn event(&self, previous: Option<&Self>) -> Vec<u8> {
         let mut out = Vec::new();
         for (key, value) in &self.fields {
             if let Some(before) = previous {
@@ -123,9 +152,15 @@ mod tests {
             &first.fields[b"\"other\"".as_slice()],
             &last.fields[b"\"other\"".as_slice()]
         ));
-        assert_eq!(last.event(Some(&first)), b"event: patch\ndata: {\"new\":true}\n\n");
+        assert_eq!(
+            last.event(Some(&first)),
+            b"event: patch\ndata: {\"new\":true}\n\n"
+        );
         let removed = PanelFrame::apply(Some(&last), b"\"new\"\n").unwrap();
         assert_eq!(removed.event(Some(&first)), b": heartbeat\n\n");
-        assert_eq!(removed.event(None), b"event: snapshot\ndata: {\"key\":1,\"other\":[]}\n\n");
+        assert_eq!(
+            removed.event(None),
+            b"event: snapshot\ndata: {\"key\":1,\"other\":[]}\n\n"
+        );
     }
 }

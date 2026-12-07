@@ -1,11 +1,12 @@
 //! Authenticated node control over the stdin/stdout of an OpenSSH forward.
 //! The caller supplies the pairing-scoped SSH configuration; this module owns
 //! connection reuse, request serialization, deadlines and process teardown.
+use command_group::{CommandGroup, GroupChild};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -179,7 +180,7 @@ struct Work {
 }
 
 struct Transport {
-    child: Child,
+    child: GroupChild,
     requests: mpsc::Sender<Work>,
     cancel: pipe::Cancellation,
     route: Arc<AtomicU8>,
@@ -204,13 +205,13 @@ impl Transport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let mut group = cmd.group();
         #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        }
+        group
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .kill_on_drop(true);
         let cancel = pipe::Cancellation::new()?;
-        let child = cmd.spawn()?;
+        let child = group.spawn()?;
         let (tx, rx) = mpsc::channel::<Work>();
         let route = Arc::new(AtomicU8::new(0));
         let mut transport = Self {
@@ -222,15 +223,15 @@ impl Transport {
         };
         let mut input = transport
             .cancel
-            .pipe(transport.child.stdin.take().unwrap())?;
+            .pipe(transport.child.inner().stdin.take().unwrap())?;
         let mut output = BufReader::new(
             transport
                 .cancel
-                .pipe(transport.child.stdout.take().unwrap())?,
+                .pipe(transport.child.inner().stdout.take().unwrap())?,
         );
         let stderr = transport
             .cancel
-            .pipe(transport.child.stderr.take().unwrap())?;
+            .pipe(transport.child.inner().stderr.take().unwrap())?;
         let io_thread = thread::Builder::new()
             .name("peer-control-io".into())
             .spawn(move || {
@@ -258,8 +259,12 @@ impl Drop for Transport {
         self.cancel.stop();
         let (empty, _) = mpsc::channel();
         drop(std::mem::replace(&mut self.requests, empty));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Keep ownership of the leader until signalling the group. A cached
+        // process-group number must never be used after reaping its leader.
+        if !matches!(self.child.inner().try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.inner().wait();
+        }
         for worker in self.workers.drain(..) {
             pipe::join(worker);
         }
@@ -343,7 +348,7 @@ impl Channel {
                 return Err(Error::Closed);
             }
             let needs_start = match &mut state.transport {
-                Some(t) => !matches!(t.child.try_wait(), Ok(None)),
+                Some(t) => !matches!(t.child.inner().try_wait(), Ok(None)),
                 None => true,
             };
             if needs_start {
@@ -410,25 +415,16 @@ impl Channel {
         Err(Error::Disconnected)
     }
 
-    fn close(&self) {
+    fn retire(&self, idle_only: bool, jobs: &mut Vec<Transport>) -> bool {
         let mut state = lock(&self.state);
-        state.closed = true;
-        let old = state.transport.take();
-        self.ready.notify_all();
-        drop(state);
-        drop(old);
-    }
-
-    fn close_if_idle(&self) -> bool {
-        let mut state = lock(&self.state);
-        if state.busy || state.used_at.elapsed() <= Duration::from_secs(65) {
+        if idle_only && (state.busy || state.used_at.elapsed() <= Duration::from_secs(65)) {
             return false;
         }
         state.closed = true;
-        let old = state.transport.take();
+        if let Some(transport) = state.transport.take() {
+            jobs.push(transport);
+        }
         self.ready.notify_all();
-        drop(state);
-        drop(old);
         true
     }
 }
@@ -454,20 +450,20 @@ impl Pool {
     }
 
     pub fn forget(&self, endpoint: Option<&str>) {
+        let mut jobs = Vec::new();
         lock(&self.0).channels.retain(|key, channel| {
-            if endpoint.is_none_or(|ep| ep == key.0) {
-                channel.close();
-                false
-            } else {
-                true
-            }
+            !endpoint.is_none_or(|ep| ep == key.0) || !channel.retire(false, &mut jobs)
         });
+        // Waiting for the SSH processes happens outside the pool lock.
+        drop(jobs);
     }
 
     pub fn reap(&self) {
+        let mut jobs = Vec::new();
         lock(&self.0)
             .channels
-            .retain(|_, channel| !channel.close_if_idle());
+            .retain(|_, channel| !channel.retire(true, &mut jobs));
+        drop(jobs);
     }
 
     pub fn close(&self) {

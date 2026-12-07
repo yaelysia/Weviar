@@ -1176,7 +1176,7 @@ class Storage:
                 worker_env = {**env, 'RCLONE_LOG_FILE': '', 'RCLONE_SYSLOG': 'false', 'RCLONE_LOG_SYSTEMD': 'false'}
                 launcher = ROOT.parent / ('Wevia.exe' if WINDOWS else 'wevia')
                 worker_args = ([str(launcher), '__storage-transfer', str(job)]
-                               if plan is None and ROOT.name == 'app' and launcher.is_file()
+                               if ROOT.name == 'app' and launcher.is_file()
                                else [sys.executable, '-B', '-X', 'utf8', str(Path(__file__).resolve()), str(job)])
                 worker = subprocess.Popen(worker_args,
                                           env=worker_env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,

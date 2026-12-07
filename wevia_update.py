@@ -62,11 +62,14 @@ def version_key(value):
 
 def node_entry(root):
     nested = root / 'app/workbench_node.py'
-    return nested if nested.is_file() else root / 'workbench_node.py'
+    return nested if nested.is_file() or (root / 'app/wevia-release.json').is_file() else root / 'workbench_node.py'
 
 
 def node_command(root, state, workbench=False, *, action='serve'):
     entry = node_entry(root)
+    if read_json(entry.parent / 'wevia-release.json', {}).get('node_runtime') == 'rust':
+        launcher = entry.parent.parent / ('Wevia.exe' if WINDOWS else 'wevia')
+        return [str(launcher), action, '--state', str(state)] + (['--workbench'] if workbench else [])
     runtime = entry.parent / 'runtime/python.exe'
     python = str(runtime) if WINDOWS and runtime.is_file() else sys.executable
     command = [python, '-B', '-X', 'utf8', str(entry), action, '--state', str(state)]
@@ -83,7 +86,7 @@ def active_root(state):
             version = selected.get('version')
             entry = node_entry(candidate)
             if (version_key(version) >= version_key(VERSION) and slot.startswith(f'v{version}-') and
-                    entry.is_file() and read_json(entry.parent / 'wevia-release.json', {}).get('version') == version):
+                    (entry.is_file() or (candidate / ('Wevia.exe' if WINDOWS else 'wevia')).is_file()) and read_json(entry.parent / 'wevia-release.json', {}).get('version') == version):
                 return candidate
         except ValueError:
             pass
@@ -243,13 +246,16 @@ def extract(archive, destination, version, arch):
                     installed_file.chmod(stat.S_IMODE(installed_file.stat().st_mode) | stat.S_IXUSR)
     app = node_entry(destination).parent
     web = app / 'web' if (app / 'web').is_dir() else app
-    for name in ('workbench_node.py', 'wevia_update.py', f'terminal-bin/{arch}/workbench{SUFFIX}',
-                 f'terminal-bin/{arch}/workbench-terminal{SUFFIX}'):
+    native = read_json(app / 'wevia-release.json', {}).get('node_runtime') == 'rust'
+    if native and not (destination / ('Wevia.exe' if WINDOWS else 'wevia')).is_file():
+        raise ValueError('安装包缺少 Rust 节点入口。')
+    required = [] if native else ['workbench_node.py', 'wevia_update.py']
+    for name in [*required, f'terminal-bin/{arch}/workbench{SUFFIX}', f'terminal-bin/{arch}/workbench-terminal{SUFFIX}']:
         if not (app / name).is_file():
             raise ValueError('安装包缺少此平台的组件。')
     if not (web / 'nodes.html').is_file():
         raise ValueError('安装包缺少织域界面。')
-    if WINDOWS and not (app / 'runtime/python.exe').is_file():
+    if WINDOWS and not native and not (app / 'runtime/python.exe').is_file():
         raise ValueError('安装包缺少 Windows 节点运行时。')
     if read_json(app / 'wevia-release.json', {}).get('version') != version:
         raise ValueError('安装包版本与发布标签不一致。')

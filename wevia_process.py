@@ -23,9 +23,10 @@ def stop_agent(child):
         bridge.stop_process_group(child)
 
 
-def environment():
-    state = Path(os.environ['WEVIA_CLAUDE_STATE'])
-    return {**os.environ, 'WORKBENCH_TERMINAL_HOME': str(state / 'managed-sessions')}
+def environment(env=None):
+    env = os.environ if env is None else env
+    state = Path(env['WEVIA_CLAUDE_STATE'])
+    return {**env, 'WORKBENCH_TERMINAL_HOME': str(state / 'managed-sessions')}
 
 
 def ensure():
@@ -38,11 +39,12 @@ def ensure():
                        stdout=output, stderr=output, env=env, timeout=8, check=True)
 
 
-def call(action, control, payload=None):
-    program = os.environ['WEVIA_SESSION_PROGRAM']
+def call(action, control, payload=None, *, env=None):
+    env = environment(env)
+    program = env['WEVIA_SESSION_PROGRAM']
     key = hashlib.sha256(os.fsencode(control.resolve())).hexdigest()[:16]
     result = subprocess.run([program, action, key], input=payload if payload is not None else b'',
-                            capture_output=True, env=environment(), timeout=8)
+                            capture_output=True, env=env, timeout=8)
     if result.returncode:
         raise RuntimeError('织域会话服务：' + result.stderr.decode(errors='replace').strip())
     return json.loads(result.stdout)

@@ -1,0 +1,235 @@
+//! Rclone CLI and isolated, authenticated read-only RC client pool.
+use anyhow::{bail, ensure, Context, Result};
+use base64::Engine;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub type Env = BTreeMap<String,String>;
+const REPLY: u64 = 8*1024*1024;
+
+pub fn program(app: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "rclone.exe" } else { "rclone" };
+    [app.join("tool-bin").join(crate::node::arch()).join(name), app.join("output/rclone").join(crate::node::arch()).join(name)]
+        .into_iter().chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).map(|p|p.join(name)))
+        .find(|p|p.is_file())
+}
+
+pub fn token() -> Result<String> {
+    let mut bytes=[0;16];
+    getrandom::getrandom(&mut bytes).map_err(|e|anyhow::anyhow!("{e}"))?;
+    Ok(bytes.iter().map(|b|format!("{b:02x}")).collect())
+}
+
+pub fn cli(program:&Path, op:&str, paths:&[&str], flags:&[&str]) -> Vec<String> {
+    let mut args = vec![program.to_string_lossy().into(),op.into(),"--ask-password=false".into(),"--contimeout=15s".into(),"--timeout=60s".into()];
+    args.extend(flags.iter().map(|s|s.to_string()));
+    args.push("--".into());
+    args.extend(paths.iter().map(|s|s.to_string()));
+    args
+}
+
+fn base_cmd(program: &Path, env:&Env)->Command {
+    let mut cmd = Command::new(program);
+    cmd.envs(env).stdin(Stdio::null());
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
+pub fn query(program:&Path, env:&Env, op:&str, paths:&[&str], flags:&[&str]) -> Result<File> {
+    let mut out = tempfile::tempfile()?;
+    let mut err = tempfile::tempfile()?;
+    let args = cli(program,op,paths,flags);
+    let mut process=base_cmd(program,env).args(&args[1..]).stdout(out.try_clone()?).stderr(err.try_clone()?).spawn()?;
+    let deadline=Instant::now()+Duration::from_secs(50);
+    loop {
+        if let Some(status)=process.try_wait()? {
+            if !status.success() {
+                let len=err.seek(SeekFrom::End(0))?;err.seek(SeekFrom::Start(len.saturating_sub(32768)))?;
+                let mut bytes=Vec::new();err.take(32768).read_to_end(&mut bytes)?;
+                bail!("{}",super::transfer::failure_bytes(&bytes)["message"].as_str().unwrap_or("Rclone 执行失败。"));
+            }
+            break;
+        }
+        if Instant::now()>=deadline {let _=process.kill();let _=process.wait();bail!("读取存储超时，请检查设备连接后重试。");}
+        thread::sleep(Duration::from_millis(5));
+    }
+    out.rewind()?;Ok(out)
+}
+
+pub fn valid_remote(s:&str)->bool {
+    !s.is_empty() && s.as_bytes()[0].is_ascii() && (s.as_bytes()[0].is_ascii_alphanumeric()||s.starts_with('_')) &&
+        s.bytes().all(|b|b.is_ascii_alphanumeric()||b" ._@+-".contains(&b))
+}
+
+pub fn pool_allowed(env:&Env)->bool {
+    let custom=|k:&str|k.starts_with("RCLONE_") && k!="RCLONE_CONFIG" && !k.starts_with("RCLONE_CONFIG_");
+    !env.keys().any(|k|custom(k)) && !std::env::vars_os().any(|(k,_)|custom(&k.to_string_lossy()))
+}
+
+pub fn stamp(path:&Path)->std::io::Result<String> {
+    let m=path.metadata()?;
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        Ok(format!("{}:{}:{}:{}:{}:{}:{}:{}",m.dev(),m.ino(),m.ctime(),m.ctime_nsec(),m.mtime(),m.mtime_nsec(),m.len(),m.mode()))
+    }
+    #[cfg(windows)] {
+        use std::hash::{DefaultHasher, Hash, Hasher};use std::os::windows::fs::MetadataExt;
+        let mut hash=DefaultHasher::new();same_file::Handle::from_path(path)?.hash(&mut hash);
+        Ok(format!("{}:{}:{}:{}:{}",hash.finish(),m.creation_time(),m.last_write_time(),m.file_size(),m.file_attributes()))
+    }
+}
+
+pub fn config_key(program:&Path,env:&Env)->Result<String>{
+    use sha2::{Digest,Sha256};
+    let mut digest=Sha256::new();
+    let mut add=|v:&[u8]|{digest.update((v.len()as u64).to_be_bytes());digest.update(v);};
+    add(program.as_os_str().as_encoded_bytes());
+    let vars:BTreeMap<_,_>=std::env::vars_os().chain(env.iter().map(|(k,v)|(k.into(),v.into()))).collect();
+    let mut paths=Vec::new();
+    if let Some(explicit)=vars.get(std::ffi::OsStr::new("RCLONE_CONFIG")){if !explicit.is_empty(){paths.push(PathBuf::from(explicit));}}
+    else{
+        paths.push(program.with_file_name("rclone.conf"));
+        for key in ["APPDATA","XDG_CONFIG_HOME"]{if key!="APPDATA"||cfg!(windows){if let Some(v)=vars.get(std::ffi::OsStr::new(key)).filter(|v|!v.is_empty()){paths.push(PathBuf::from(v).join("rclone/rclone.conf"));}}}
+        if let Some(home)=std::env::home_dir(){paths.extend([home.join(".config/rclone/rclone.conf"),home.join(".rclone.conf")]);}paths.push(".rclone.conf".into());
+    }
+    for path in paths{add(path.as_os_str().as_encoded_bytes());match stamp(&path){
+        Ok(s)=>add(s.as_bytes()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>add(b"absent"),Err(_)=>return token(),}}
+    for(k,v)in vars{add(k.as_encoded_bytes());add(v.as_encoded_bytes());}
+    Ok(format!("{:x}",digest.finalize()))
+}
+
+pub fn remotes(program:&Path,env:&Env)->Result<Vec<String>> {
+    let mut names=String::new();
+    query(program,env,"listremotes",&[],&[])?.read_to_string(&mut names)?;
+    Ok(names.lines().filter_map(|line|line.strip_suffix(':')).filter(|s|valid_remote(s)).map(str::to_owned).collect())
+}
+
+pub(super) fn listing_path(argument:&str,windows:bool)->Option<(String,String)>{
+    let (alias,path)=argument.split_once(':')?;
+    if path.starts_with("//")||path==".."||path.starts_with("../"){return None;}
+    if windows && path.len()>=4 && path.as_bytes()[0]==b'/' && path.as_bytes()[1].is_ascii_alphabetic() && path.as_bytes().get(2..4)==Some(b":/") {
+        return Some((format!("{alias}:{}",&path[..4]),path[4..].into()));
+    }
+    let (root,rest)=path.strip_prefix('/').map_or(("",path),|s|("/",s));
+    Some((format!("{alias}:{root}"),rest.into()))
+}
+
+struct Reader { child:Mutex<Child>, ready:Mutex<mpsc::Receiver<u16>>, port:OnceLock<Option<u16>>, auth:String, http:ureq::Agent }
+impl Reader {
+    fn open(program:&Path,env:&Env)->Result<Self> {
+        let password=token()?+&token()?;
+        let auth=format!("Basic {}",base64::engine::general_purpose::STANDARD.encode(format!("wevia:{password}")));
+        let mut cmd=base_cmd(program,env);
+        let mut child=cmd.args(["rcd","--rc-addr=127.0.0.1:0","--rc-user=wevia","--rc-no-auth=false","--ask-password=false",
+            "--contimeout=15s","--timeout=60s","--sftp-idle-timeout=3m","--fs-cache-expire-duration=3m","--log-level=NOTICE","--use-json-log"])
+            .env("RCLONE_RC_PASS",password).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+        let stderr=child.stderr.take().context("Rclone log missing")?;
+        let (send,recv)=mpsc::sync_channel(1);
+        thread::spawn(move||{
+            let mut send=Some(send);
+            for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
+                if let Some(port)=line.split_once("Serving remote control on http://127.0.0.1:")
+                    .and_then(|(_,v)|v.split_once('/')).and_then(|(v,_)|v.parse::<u16>().ok()) {
+                    if let Some(tx)=send.take(){let _=tx.send(port);}
+                }
+            }
+        });
+        let http=ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0).timeout(Duration::from_secs(50)).build();
+        Ok(Self {child:Mutex::new(child),ready:Mutex::new(recv),port:OnceLock::new(),auth,http})
+    }
+    fn alive(&self)->bool{self.child.lock().unwrap_or_else(|e|e.into_inner()).try_wait().is_ok_and(|s|s.is_none())}
+    fn close(&self){let mut p=self.child.lock().unwrap_or_else(|e|e.into_inner());if p.try_wait().ok().flatten().is_none(){let _=p.kill();let _=p.wait();}}
+}
+impl Drop for Reader {fn drop(&mut self){self.close();}}
+
+#[derive(Default)]
+struct Workers { cache:HashMap<String,(String,Instant,Arc<Reader>)>, failures:HashMap<String,(String,Instant)> }
+
+#[derive(Default)]
+pub struct Pool { workers:Mutex<Workers> }
+impl Pool {
+    pub fn forget(&self,source:&str){
+        let mut w=self.workers.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some((_,_,r))=w.cache.remove(source){r.close();}
+        w.failures.remove(source);
+    }
+    pub fn reap(&self){
+        let mut w=self.workers.lock().unwrap_or_else(|e|e.into_inner());
+        w.cache.retain(|_,(_,used,r)|r.alive()&&(Arc::strong_count(r)>1||used.elapsed()<Duration::from_secs(120)));
+        w.failures.retain(|_,(_,t)|*t>Instant::now());
+    }
+    pub fn close(&self){
+        let mut w=self.workers.lock().unwrap_or_else(|e|e.into_inner());
+        for (_,(_,_,reader)) in w.cache.drain(){reader.close();}w.failures.clear();
+    }
+    pub fn call(&self,source:&str,identity:&str,program:&Path,env:&Env,operation:&str,params:&Value)->Result<Option<Value>>{
+        ensure!(matches!(operation,"list"|"about"|"fsinfo"|"stat"),"未知存储读取操作。");
+        let reader={
+            let now=Instant::now();
+            let mut workers=self.workers.lock().unwrap_or_else(|e|e.into_inner());
+            workers.cache.retain(|_,(_,used,r)|r.alive()&&(Arc::strong_count(r)>1||used.elapsed()<Duration::from_secs(120)));
+            workers.failures.retain(|_,(_,expires)|*expires>now);
+            if workers.cache.get(source).is_some_and(|(id,_,_)|id!=identity) {
+                if let Some((_,_,r))=workers.cache.remove(source){r.close();}
+            }
+            if workers.failures.get(source).is_some_and(|(id,_)|id==identity){return Ok(None);}
+            if let Some((_,used,r))=workers.cache.get_mut(source){*used=now;Arc::clone(r)}
+            else {
+                if workers.cache.len()>=6 {
+                    let victim=workers.cache.iter().filter(|(_,(_,_,r))|Arc::strong_count(r)==1)
+                        .min_by_key(|(_,(_,used,_))|*used).map(|(k,_)|k.clone());
+                    match victim{Some(k)=>{workers.cache.remove(&k);},None=>return Ok(None)}
+                }
+                let Ok(r)=Reader::open(program,env) else {
+                    workers.failures.insert(source.into(),(identity.into(),now+Duration::from_secs(30)));return Ok(None);
+                };
+                let r=Arc::new(r);workers.cache.insert(source.into(),(identity.into(),now,Arc::clone(&r)));r
+            }
+        };
+        let Some(port)=reader.port.get_or_init(||reader.ready.lock().unwrap().recv_timeout(Duration::from_secs(5)).ok())else{
+            let mut workers=self.workers.lock().unwrap_or_else(|e|e.into_inner());
+            if workers.cache.get(source).is_some_and(|(_,_,r)|Arc::ptr_eq(r,&reader)){
+                workers.cache.remove(source);workers.failures.insert(source.into(),(identity.into(),Instant::now()+Duration::from_secs(30)));
+            }
+            return Ok(None);
+        };
+        match reader.http.post(&format!("http://127.0.0.1:{port}/operations/{operation}")).set("Authorization",&reader.auth).send_json(params) {
+            Ok(reply)=>{
+                let mut bytes=Vec::new();reply.into_reader().take(REPLY+1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64>REPLY{return Ok(None);}
+                Ok(serde_json::from_slice::<Value>(&bytes).ok().filter(Value::is_object))
+            }
+            Err(ureq::Error::Status(_, _))=>Ok(None),
+            Err(ureq::Error::Transport(e))=>{
+                let mut workers=self.workers.lock().unwrap_or_else(|e|e.into_inner());
+                if workers.cache.get(source).is_some_and(|(_,_,r)|Arc::ptr_eq(r,&reader)){
+                    workers.cache.remove(source);workers.failures.insert(source.into(),(identity.into(),Instant::now()+Duration::from_secs(30)));
+                }
+                if e.to_string().to_ascii_lowercase().contains("timed out"){bail!("读取存储超时，请检查设备连接后重试。");}
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn listing(&self,source:&str,id:&str,program:&Path,env:&Env,arg:&str,windows:bool)->Result<Option<File>>{
+        let Some((fs,remote))=listing_path(arg,windows) else{return Ok(None);};
+        let Some(mut v)=self.call(source,id,program,env,"list",&json!({"fs":fs,"remote":remote,"opt":{"noMimeType":true,"recurse":false}}))? else{return Ok(None);};
+        let Some(rows)=v["list"].as_array_mut() else{return Ok(None);};
+        if !rows.iter().all(|r|r["Name"].is_string()&&r["IsDir"].is_boolean()&&r["Size"].is_i64()){return Ok(None);}
+        rows.sort_by(|a,b|a["Name"].as_str().cmp(&b["Name"].as_str()));
+        let mut file=tempfile::tempfile()?;
+        {let mut out=std::io::BufWriter::new(&file);
+         for r in rows{serde_json::to_writer(&mut out,r)?;writeln!(out)?;}out.flush()?;}
+        file.rewind()?;Ok(Some(file))
+    }
+}

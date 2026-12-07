@@ -1,0 +1,277 @@
+//! State and integration boundary for the node's storage API.
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
+use std::sync::{Mutex,OnceLock,atomic::{AtomicBool,AtomicUsize,Ordering}};
+use std::time::{Duration,Instant};
+use super::{cloud,locations,rclone};
+
+#[derive(Clone, Debug)]
+pub struct Peer {
+    pub endpoint: String,
+    pub name: String,
+    pub platform: String,
+    pub status: String,
+    pub connection: String,
+    pub can_transfer: bool,
+}
+
+pub trait Host {
+    fn device(&self) -> Value;
+    fn peers(&self) -> Result<Vec<Peer>>;
+    fn ssh(&self, endpoint: &str, connection: &str) -> Result<Vec<String>>;
+    fn authorize_copy(&self, bindings: &[(String, String)], start: impl FnOnce() -> Result<Value>) -> Result<Value>;
+}
+
+pub struct Runtime {
+    pub app: PathBuf,
+    pub state: PathBuf,
+    prefix:OnceLock<String>,
+    pub(super) pool:rclone::Pool,
+    pub(super) browse_cache:super::browse::Cache,
+    pub(super) ledger:Mutex<cloud::Ledger>,
+    remotes:Mutex<Option<(String,Instant,Vec<String>)>>,
+    capacities:Mutex<HashMap<String,(String,Instant,Value)>>,
+    capacity_slots:AtomicUsize,
+    finished:Mutex<std::collections::HashSet<String>>,
+    pub(super) jobs:Mutex<()>,
+    pub(super) closed:AtomicBool,
+}
+
+pub(super) fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(super) fn records(folder: &Path) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    let children = match fs::read_dir(folder) {
+        Ok(children) => children,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(rows),
+        Err(e) => return Err(e.into()),
+    };
+    for child in children {
+        let child = child?;
+        let id = child.file_name().to_string_lossy().into_owned();
+        if !valid_id(&id) { continue; }
+        let path = child.path().join("job.json");
+        let Ok(mut row) = crate::node::json_file(&path) else { continue };
+        if row["phase"] == "running" {
+            let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+                .open(child.path().join("worker.lock"))?;
+            match lock.try_lock() {
+                Ok(()) => {
+                    row = crate::node::json_file(&path)?;
+                    if row["phase"] == "running" && (row["started"].as_bool() == Some(true) ||
+                        row["created"].as_f64().is_some_and(|t| now() - t > 15.0)) {
+                        let message = "复制进程已中断。已写入的文件保留，可查看文件明细。";
+                        row["phase"] = json!("error");
+                        row["error"] = json!(message);
+                        row["failure"] = json!({"code":"interrupted","message":message});
+                        crate::node::write_json(&path, &row)?;
+                    }
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+            }
+        }
+        if !row.is_object() { continue; }
+        if row["phase"] == "error" && row.get("failure").is_none() {
+            let message = row["error"].as_str().unwrap_or("Rclone 执行失败。");
+            let code = match message {
+                "目标已有同名文件，原文件已保留。可改用其他目标目录。" => "conflict",
+                "无法确认 SSH 主机密钥。请在设备页核对目标设备和配对后再重试。" => "host_key",
+                "此 Rclone 版本缺少复制所需的临时写入支持。请使用节点随包的 Rclone 或升级 PATH 中的版本。" => "unsupported_version",
+                "复制进程已中断。已写入的文件保留，可查看文件明细。" => "interrupted",
+                _ => "transfer_failed",
+            };
+            row["failure"] = json!({"code":code,"message":message});
+        }
+        row["id"] = json!(id);
+        rows.push(row);
+    }
+    rows.sort_by(|a,b| b["created"].as_f64().unwrap_or(0.0).total_cmp(&a["created"].as_f64().unwrap_or(0.0)));
+    Ok(rows)
+}
+
+impl Runtime {
+    pub fn new(app: PathBuf, state: PathBuf) -> Self { Self {app,ledger:Mutex::new(cloud::Ledger::new(&state)),state,
+        prefix:OnceLock::new(),pool:rclone::Pool::default(),browse_cache:Default::default(),remotes:Mutex::new(None),capacities:Mutex::new(HashMap::new()),
+        capacity_slots:AtomicUsize::new(0),finished:Mutex::new(Default::default()),jobs:Mutex::new(()),closed:AtomicBool::new(false)} }
+
+    pub(super) fn folder(&self) -> PathBuf { self.state.join("storage-transfers") }
+    pub(super) fn alias_prefix(&self)->Result<&str>{
+        if self.prefix.get().is_none(){let _=self.prefix.set(rclone::token()?);}
+        Ok(self.prefix.get().unwrap())
+    }
+    pub fn copying(&self)->Result<bool>{Ok(records(&self.folder())?.iter().any(|j|j["phase"]=="running"))}
+    pub fn reap(&self){self.pool.reap();}
+    pub fn close(&self){self.closed.store(true,Ordering::Release);self.pool.close();}
+    pub fn forget(&self,endpoint:&str){self.pool.forget(&format!("peer/{endpoint}"));}
+    pub(super) fn invalidate(&self,row:&Value){
+        self.browse_cache.invalidate(row);
+        let mut cache=self.capacities.lock().unwrap();
+        for (remote,_) in cloud::scope(&row["source"],&row["destination"]){cache.remove(remote);}
+    }
+    pub fn device_sources(&self,host:&impl Host)->Result<Vec<Value>>{
+        let local=host.device();let mut sources=vec![json!({"id":"local","name":local["name"],"path":locations::home()?,
+            "kind":"local","platform":crate::node::arch().split('-').next(),"status":"online"})];
+        for p in host.peers()?{sources.push(json!({"id":format!("peer/{}",p.endpoint),"name":p.name,"path":"/","kind":"peer",
+            "platform":p.platform,"status":p.status,"connection":p.connection,"roots":["/"],"shortcuts":[]}));}
+        Ok(sources)
+    }
+    pub(super) fn program(&self)->Result<PathBuf>{rclone::program(&self.app).context("此设备缺少 Rclone，请使用包含 Rclone 的织域安装包，或将 rclone 安装到 PATH。")}
+    pub(super) fn remotes(&self,exe:&Path,refresh:bool)->Result<Vec<String>>{
+        let env=rclone::Env::new();let stamp=super::rclone::config_key(exe,&env)?;
+        if !refresh {if let Some((key,t,names))=self.remotes.lock().unwrap().as_ref(){if *key==stamp&&t.elapsed()<Duration::from_secs(10){return Ok(names.clone());}}}
+        let names=rclone::remotes(exe,&env)?;
+        if rclone::config_key(exe,&env)?==stamp{*self.remotes.lock().unwrap()=Some((stamp,Instant::now(),names.clone()));}
+        Ok(names)
+    }
+
+    fn cloud_capacity(&self,exe:&Path,name:&str,refresh:bool)->Result<Value>{
+        let env=rclone::Env::new();let key=rclone::config_key(exe,&env)?;
+        if !refresh{if let Some((k,t,v))=self.capacities.lock().unwrap().get(name){if k==&key&&*t>Instant::now(){return Ok(v.clone());}}}
+        let _slot=Slot::acquire(&self.capacity_slots,2,"云盘容量查询繁忙，请稍后刷新。")?;
+        let data=(||->Result<Value>{
+            let arg=format!("{name}:");
+            let v=if rclone::pool_allowed(&env){self.pool.call(&format!("remote/{name}"),&key,exe,&env,"about",&json!({"fs":arg}))?}else{None};
+            let v=match v{Some(v)=>v,None=>serde_json::from_reader(rclone::query(exe,&env,"about",&[&arg],&["--json","--retries=1","--low-level-retries=1"])?)?};
+            let quota=cloud::quota_fields(&v)?;let mut result=json!({"quota":quota,"sampled_at":now()});
+            if quota.as_object().is_some_and(|o|o.is_empty()){result["warning"]=json!("云盘未提供容量数据。");}
+            Ok(result)
+        })();
+        let result=data.unwrap_or_else(|e|json!({"quota":{},"warning":e.to_string().chars().take(500).collect::<String>()}));
+        if rclone::config_key(exe,&env)?==key{
+            let mut cache=self.capacities.lock().unwrap();
+            if cache.len()>=64{if let Some(old)=cache.iter().min_by_key(|(_,(_,t,_))|*t).map(|(n,_)|n.clone()){cache.remove(&old);}}
+            let ttl=if result.get("warning").is_some(){30}else{120};
+            cache.insert(name.into(),(key,Instant::now()+Duration::from_secs(ttl),result.clone()));
+        }
+        Ok(result)
+    }
+
+    fn job(&self, id: &Value) -> Result<PathBuf> {
+        let id = id.as_str().filter(|s| valid_id(s)).context("复制任务编号无效。")?;
+        let folder = self.folder().join(id);
+        ensure!(folder.join("job.json").is_file(), "找不到复制任务。");
+        Ok(folder)
+    }
+
+    fn results(&self, request: &Value) -> Result<Value> {
+        let folder = self.job(&request["job"])?;
+        let mut offset = request.get("offset").unwrap_or(&json!(0)).as_u64().context("文件明细位置无效。")?;
+        let mut rows = Vec::new();
+        let mut file = match File::open(folder.join("transfer.log")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({"entries":[],"next":null})),
+            Err(e) => return Err(e.into()),
+        };
+        file.seek(SeekFrom::Start(offset))?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let bytes = reader.read_until(b'\n', &mut line)?;
+            if bytes == 0 { break; }
+            offset += bytes as u64;
+            let Ok(item) = serde_json::from_slice::<Value>(&line) else { continue };
+            if item["object"].as_str().is_some_and(|s| !s.is_empty()) &&
+                matches!(item["level"].as_str(), Some("info" | "error" | "critical")) {
+                rows.push(json!({"name":item["object"],"message":item["msg"].as_str().unwrap_or("").chars().take(500).collect::<String>()}));
+                if rows.len() == 100 { return Ok(json!({"entries":rows,"next":offset})); }
+            }
+        }
+        Ok(json!({"entries":rows,"next":null}))
+    }
+
+    pub fn status(&self) -> Result<Value> {
+        let folder = self.folder();
+        let mut jobs = records(&folder)?;
+        let mut finished=self.finished.lock().unwrap();
+        let mut current=std::collections::HashSet::new();
+        for row in jobs.iter().filter(|j|j["phase"]!="running"){
+            if let Some(id)=row["id"].as_str(){if !finished.contains(id){self.invalidate(row);}current.insert(id.to_owned());}
+        }
+        *finished=current;drop(finished);
+        for row in &mut jobs {
+            if row["phase"] != "running" { continue; }
+            let job = folder.join(row["id"].as_str().unwrap_or(""));
+            if let Ok(mut file) = File::open(job.join("transfer.log")) {
+                let len = file.seek(SeekFrom::End(0))?;
+                file.seek(SeekFrom::Start(len.saturating_sub(32768)))?;
+                let mut bytes = Vec::new();
+                file.take(32768).read_to_end(&mut bytes)?;
+                for line in bytes.rsplit(|&b| b == b'\n') {
+                    let Ok(event) = serde_json::from_slice::<Value>(line) else { continue };
+                    if let Some(stats) = event["stats"].as_object() {
+                        row["bytes"] = stats.get("bytes").cloned().unwrap_or(json!(0));
+                        row["total"] = stats.get("totalBytes").cloned().unwrap_or(json!(0));
+                        row["speed"] = stats.get("speed").cloned().unwrap_or(Value::Null);
+                        if matches!(event["weviaStage"].as_str(), Some("upload" | "materialize")) {
+                            row["stage"] = event["weviaStage"].clone();
+                        }
+                        break;
+                    }
+                }
+            }
+            if job.join("archive.sent").is_file() { row["stage"] = json!("materialize"); }
+        }
+        Ok(json!({"jobs":jobs}))
+    }
+
+    pub fn operate(&self, host: &impl Host, request: &Value) -> Result<Value> {
+        match request["action"].as_str() {
+            Some("storage-browse")=>self.browse(host,request),
+            Some("storage-copy")=>self.copy(host,request),
+            Some("storage-sources")=>{
+                let mut sources=self.device_sources(host)?;
+                sources[0]["roots"]=json!(locations::roots());sources[0]["shortcuts"]=json!(locations::shortcuts(&locations::home()?));
+                let Some(exe)=rclone::program(&self.app)else{return Ok(json!({"available":false,"sources":sources,"warning":"此设备缺少 Rclone，请安装后刷新。"}));};
+                let mut warning=String::new();
+                match rclone::remotes(&exe,&rclone::Env::new()){
+                    Ok(names)=>for n in names{sources.push(json!({"id":format!("remote/{n}"),"name":n,"path":"","kind":"remote","status":"configured","roots":[""],"shortcuts":[]}));},
+                    Err(e)=>warning=e.to_string(),
+                }
+                Ok(json!({"available":true,"sources":sources,"warning":warning}))
+            }
+            Some("storage-cloud-summary")=>{
+                let names=self.remotes(&self.program()?,false)?;let folder=self.folder();
+                self.ledger.lock().unwrap().summary(&names,&records(&folder)?,&folder,now())
+            }
+            Some(op@("storage-cloud-capacity"|"storage-cloud-policy"))=>{
+                let name=request["remote"].as_str().filter(|s|rclone::valid_remote(s)).context("找不到这个 Rclone 云盘。")?;
+                let exe=self.program()?;ensure!(self.remotes(&exe,false)?.iter().any(|n|n==name),"找不到这个 Rclone 云盘。");
+                if op=="storage-cloud-policy"{self.ledger.lock().unwrap().save(name,&request["policy"])?;Ok(json!({"accepted":true}))}
+                else{let refresh=request.get("refresh").map_or(Some(false),Value::as_bool).context("容量刷新参数无效。")?;
+                    self.cloud_capacity(&exe,name,refresh)}
+            }
+            Some("storage-status") => self.status(),
+            Some("storage-results") => self.results(request),
+            Some("storage-cancel") => {
+                let job = self.job(&request["job"])?;
+                if crate::node::json_file(&job.join("job.json"))?["phase"] == "running" {
+                    OpenOptions::new().append(true).create(true).open(job.join("cancel"))?;
+                }
+                Ok(json!({"accepted":true}))
+            }
+            _ => bail!("未知存储操作。"),
+        }
+    }
+}
+
+pub(super) struct Slot<'a>(&'a AtomicUsize);
+impl<'a> Slot<'a>{
+    pub fn acquire(n:&'a AtomicUsize,limit:usize,message:&str)->Result<Self>{
+        if n.fetch_update(Ordering::AcqRel,Ordering::Acquire,|v|(v<limit).then_some(v+1)).is_err(){bail!("{}",message);}
+        Ok(Self(n))
+    }
+}
+impl Drop for Slot<'_>{fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}}

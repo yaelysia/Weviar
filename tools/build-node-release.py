@@ -44,22 +44,39 @@ RCLONE_ASSETS = {
 RCLONE_LICENSE = '8cd2e9e750b90a04b7d82dbbca3930c696ae0309d7c10464f90a44f45754cd04'
 WINDOWS_COMPAT = r'''param([string]$Action='Start',[string]$StateDirectory,[int]$SshPort,[switch]$Workbench,[string]$Agent)
 $ErrorActionPreference='Stop'
-$arguments=@($Action.ToLowerInvariant(),'--state',$StateDirectory)
+$arguments=@($Action.ToLowerInvariant())
+if ($StateDirectory) { $arguments+=@('--state',$StateDirectory) }
 if ($Action -eq 'InstallAgent') { $arguments[0]='agent-install'; $arguments+=@('--agent',$Agent) }
 if ($SshPort) { $arguments+=@('--ssh-port',$SshPort) }
 if ($Workbench) { $arguments+='--workbench' }
-if ($Action -eq 'Serve') { $env:WEVIA_COMPAT_PID=[string]$PID }
-& (Join-Path $PSScriptRoot 'app\runtime\python.exe') -B -X utf8 (Join-Path $PSScriptRoot 'app\workbench_node.py') @arguments
+if ($Action -eq 'Serve') {
+    # The 0.7 updater owns and may terminate this PowerShell PID.
+    $app = (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'app')).FullName
+    if (!$StateDirectory) {
+        if ($Workbench) { $StateDirectory = Join-Path $app '.state/pigeons' }
+        else { $StateDirectory = Join-Path $env:LOCALAPPDATA 'ClaudeWorkbench/pigeons' }
+    }
+    $state = [IO.Path]::GetFullPath($StateDirectory)
+    $dll = @(Get-ChildItem -Path (Join-Path $app 'terminal-bin/windows-*/workbench_terminal_prototype.dll'))
+    if ($dll.Count -ne 1) { throw 'The update package must contain its Windows node library.' }
+    $location = $dll[0].FullName.Replace('"','""')
+    Add-Type -Namespace Wevia -Name Compatibility -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport(@"$location", CallingConvention=System.Runtime.InteropServices.CallingConvention.Cdecl,
+    CharSet=System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling=true)]
+public static extern int wevia_node_serve_windows(string app, uint appLength, string state, uint stateLength,
+    uint workbench, uint legacy, ushort sshPort);
+"@
+    $status = [Wevia.Compatibility]::wevia_node_serve_windows($app,$app.Length,$state,$state.Length,[uint32]$Workbench.IsPresent,1,$SshPort)
+    exit $status
+}
+& (Join-Path $PSScriptRoot 'Wevia.exe') @arguments
 exit $LASTEXITCODE
 '''
 POSIX_COMPAT = '''import os
-import platform
-import re
 from pathlib import Path
 import sys
-import subprocess
-entry = Path(__file__).resolve().parent / 'app/workbench_node.py'
-os.execv(sys.executable, [sys.executable, '-B', str(entry), *sys.argv[1:]])
+entry = Path(__file__).resolve().parent / 'wevia'
+os.execv(str(entry), [str(entry), *sys.argv[1:]])
 '''
 
 
@@ -186,13 +203,14 @@ def bundle_rclone(output, arch):
 
 def application_files():
     tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT).decode('utf-8').split('\0')
-    modules = {name for name in tracked if '/' not in name and name.endswith('.py')}
+    modules = {name for name in tracked if '/' not in name and name.endswith('.py') and name != 'workbench_node.py'}
     selected = {'wevia-release.json', 'wevia-capabilities.json', 'wevia-mcp-tools.json', 'nodes.html', 'dashboard.html'}
     for page in ('nodes.html', 'dashboard.html'):
         html = (ROOT / page).read_text(encoding='utf-8')
         selected.update(re.findall(r'(?:src|href)="/(?:assets/)?([\w.-]+\.(?:js|css))"', html))
     selected.discard('markdown-it.min.js')  # The dashboard serves this from vendor/.
-    pending = ['workbench_node.py', 'wevia_update.py', 'dashboard.py', 'remote_session.py']
+    # The legacy SSH helper is independently installed by older peers.
+    pending = ['wevia_update.py', 'dashboard.py', 'wevia_claude.py', 'remote_session.py', 'wevia_storage_peer.py']
     while pending:
         name = pending.pop()
         if name in selected:
@@ -208,7 +226,7 @@ def application_files():
                 # Some RPC workers are passed to another process by filename.
                 references.add(node.value)
         pending.extend((references & modules) - selected)
-    return {name: ROOT / name for name in selected}
+    return {**{name: ROOT / name for name in selected}, 'workbench_node.py': ROOT / 'tools/node-compat.py'}
 
 
 def native_manifest(binaries, arch, revision):

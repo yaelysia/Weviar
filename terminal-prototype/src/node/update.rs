@@ -47,7 +47,7 @@ pub fn valid_slot(slot: &str, version: &str) -> bool {
         })
 }
 
-pub(super) fn output(cmd: &mut Command, timeout: u64, limit: u64) -> Result<Vec<u8>> {
+pub(crate) fn output(cmd: &mut Command, timeout: u64, limit: u64) -> Result<Vec<u8>> {
     let mut file = tempfile::tempfile()?;
     #[cfg(windows)]
     {
@@ -242,13 +242,13 @@ fn unpack(archive: &Path, destination: &Path, new: &str, target: &str) -> Result
         );
     }
     ensure!(
-        app.join("workbench_node.py").is_file()
-            && app.join("wevia_update.py").is_file()
+        super::has_entry(&app)
+            && (super::native_manifest(&app) || app.join("wevia_update.py").is_file())
             && (app.join("web/nodes.html").is_file() || app.join("nodes.html").is_file()),
         "安装包缺少节点组件。"
     );
     ensure!(
-        !cfg!(windows) || app.join("runtime/python.exe").is_file(),
+        !cfg!(windows) || super::native_manifest(&app) || app.join("runtime/python.exe").is_file(),
         "安装包缺少 Windows 节点运行时。"
     );
     ensure!(version(&app)? == new, "安装包版本与发布标签不一致。");
@@ -305,7 +305,17 @@ fn stop_old(local: &LocalNode, state: &Path, pid: u32) -> Result<()> {
     result
 }
 
-fn terminate_child(child: &mut Child) -> Result<()> {
+fn terminate_child(child: &mut Child, state: &Path) -> Result<()> {
+    if child.try_wait()?.is_none() && read_pid(state)? == Some(child.id()) {
+        // Let a failed candidate reap its own receiver and close open pools.
+        let marker = state.join(format!("node-stop-{}", child.id()));
+        File::create(&marker)?;
+        let until = Instant::now() + Duration::from_secs(8);
+        while child.try_wait()?.is_none() && Instant::now() < until {
+            thread::sleep(POLL);
+        }
+        let _ = fs::remove_file(marker);
+    }
     if child.try_wait()?.is_none() {
         if let Err(err) = child.kill() {
             if child.try_wait()?.is_none() {
@@ -358,7 +368,7 @@ fn switch(
             {
                 bail!("节点服务已重启，原接入身份尚未恢复，节点将继续重试。");
             }
-            terminate_child(&mut child)?;
+            terminate_child(&mut child, state)?;
             return Err(error);
         }
         return Ok(());
@@ -376,7 +386,7 @@ fn switch(
     })();
     if let Err(error) = attempt {
         if let Some(child) = candidate_process.as_mut() {
-            terminate_child(child)?;
+            terminate_child(child, state)?;
         }
         let now = local.health();
         let current_pid = read_pid(state)?;
@@ -549,4 +559,65 @@ mod tests {
         assert!(valid_slot(&format!("v1.0.0-{}", "a".repeat(32)), "1.0.0"));
         assert!(!valid_slot("../v1.0.0", "1.0.0"));
     }
+}
+
+pub fn status(state: &Path) -> Value {
+    let path = state.join("updates/status.json");
+    let read = || json_file(&path).unwrap_or_else(|_| json!({"phase":"idle"}));
+    let active = |v: &Value| {
+        matches!(
+            v["phase"].as_str(),
+            Some("checking" | "downloading" | "switching")
+        )
+    };
+    let current = read();
+    if active(&current) {
+        if let Ok(file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(state.join("updates/operation.lock"))
+        {
+            if file.try_lock().is_ok() {
+                let mut value = read();
+                if active(&value) {
+                    value["phase"] = "error".into();
+                    value["message"] = "上次更新已中断，可以重新检查。".into();
+                }
+                return value;
+            }
+        }
+    }
+    current
+}
+
+pub fn spawn(
+    app: &Path,
+    state: &Path,
+    action: &str,
+    expected: &str,
+    workbench: bool,
+) -> Result<Child> {
+    if action == "install" {
+        version_key(expected)?;
+    }
+    let folder = state.join("updates");
+    private_directory(&folder)?;
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("update.log"))?;
+    let mut cmd = Command::new(super::launcher(app)?);
+    cmd.arg("__update")
+        .arg(action)
+        .arg(state)
+        .arg(std::process::id().to_string())
+        .arg(expected)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    if workbench {
+        cmd.arg("--workbench");
+    }
+    super::detached(&mut cmd);
+    Ok(cmd.spawn()?)
 }

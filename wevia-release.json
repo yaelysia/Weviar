@@ -1,5 +1,6 @@
 {
   "version": "0.8.14",
+  "node_runtime": "rust",
   "repository": "yaelysia/Weviar",
   "archives": {
     "windows-x86_64": "wevia-windows-x64-{version}.zip",

@@ -2,6 +2,15 @@
 pub mod traffic;
 pub mod listing;
 pub mod batch;
+pub mod transfer;
+pub mod runtime;
+pub mod rclone;
+mod locations;
+mod browse;
+mod copy;
+pub mod helper;
+mod controller;
+pub mod cloud;
 
 use std::ffi::{c_char, CString};
 use std::fs::File;

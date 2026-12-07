@@ -14,18 +14,40 @@ class ComponentUpdateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             state, program = Path(root).resolve() / 'state', Path(root).resolve() / 'worker'
             program.touch()
-            old = {'app': 'wevia-claude', 'root': '/previous', 'owner': 'node'}
+            import wevia_process
+            state.mkdir()
+            (state / 'dashboard.pid').write_text('42', encoding='utf-8')
+            old = {'app': 'wevia-claude', 'root': str(Path(root).resolve() / 'previous'), 'owner': 'node'}
             new = {**old, 'root': str(cc.ROOT), 'version': VERSION, 'state': str(state.resolve())}
             def cmd(args, **kwargs):
                 output = {'--version': '2.0', 'status': '{"loggedIn":true}'}.get(args[-1], '')
                 return subprocess.CompletedProcess(args, 0, output, '')
             with patch.object(cc, 'cli_path', return_value='claude'), patch.object(cc.getpass, 'getuser', return_value='node'), \
-                    patch.object(caps, 'component_json', side_effect=[old, old, new]), \
+                    patch.object(wevia_process, 'call', return_value={'running':True, 'pid':42}) as managed, \
+                    patch.object(caps, 'component_json', side_effect=[old, new]), \
                     patch.object(cc.subprocess, 'run', side_effect=cmd) as run:
                 self.assertTrue(cc.discover(state, program, node_state=Path(root) / 'node')['ready'])
+                self.assertEqual(managed.call_args.args, ('process-status', state))
                 self.assertEqual([record.args[0][-1] for record in run.call_args_list], ['--version', 'status', 'stop', 'start'])
                 self.assertEqual(run.call_args_list[-2].kwargs['env']['WEVIA_CLAUDE_STATE'], str(state.resolve()))
                 self.assertEqual(run.call_args_list[-1].kwargs['env']['WEVIA_NODE_STATE_DIR'], str((Path(root) / 'node').resolve()))
+
+    def test_missing_or_mismatched_dashboard_state_cannot_be_adopted(self):
+        import wevia_process
+        with tempfile.TemporaryDirectory() as root:
+            state, program = Path(root).resolve() / 'state', Path(root).resolve() / 'worker'
+            state.mkdir()
+            program.touch()
+            (state / 'dashboard.pid').write_text('42', encoding='utf-8')
+            health = {'app':'wevia-claude','owner':'node','root':str(cc.ROOT),'version':VERSION}
+            for record in (health, {**health,'state':str(state.parent)}):
+                with patch.object(cc.getpass, 'getuser', return_value='node'), \
+                        patch.object(caps,'component_json',return_value=record), \
+                        patch.object(wevia_process,'call',return_value={'running':True,'pid':43}), \
+                        patch.object(cc.subprocess,'run') as start:
+                    result=cc.ensure_dashboard(state,program,'fixture','fixture-cli')
+                    self.assertFalse(result['ready'])
+                    start.assert_not_called()
 
     def test_launch_timeout_adopts_only_the_expected_managed_component(self):
         with tempfile.TemporaryDirectory() as root:

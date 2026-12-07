@@ -45,45 +45,25 @@ struct Update {
     workbench: bool,
 }
 
-fn forward(app: &Path, state: &Path, opts: &Options) -> Result<()> {
-    let mut cmd = node::node_command(app, &opts.action);
-    cmd.arg("--state").arg(state);
-    if opts.workbench {
-        cmd.arg("--workbench");
-    }
-    if let Some(peer) = &opts.peer {
-        cmd.arg("--peer").arg(peer);
-    }
-    if let Some(user) = &opts.ssh_user {
-        cmd.arg("--ssh-user").arg(user);
-    }
-    if let Some(agent) = &opts.agent {
-        cmd.arg("--agent").arg(agent);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        Err(cmd.exec().into())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-        ensure!(
-            cmd.status()?.success(),
-            "节点操作未完成，请查看 nodes.log。"
-        );
-        Ok(())
-    }
-}
-
 fn launch() -> Result<()> {
-    let program = env::current_exe()?;
+    let program = dunce::canonicalize(env::current_exe()?)?;
     let app = program.parent().context("安装目录不存在。")?.join("app");
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
     if args.iter().any(|v| v == "--version") {
         println!("{}", node::version(&app)?);
         return Ok(());
+    }
+    if args.first().is_some_and(|v| v == "__storage-helper") ||
+        (args.len()==4 && args[0]=="-B" && args[1]=="-X" && args[2]=="utf8" &&
+         Path::new(&args[3]).file_name().is_some_and(|name|name=="wevia_storage_peer.py")) {
+        std::process::exit(workbench_terminal_prototype::storage::helper::receive(&app)?);
+    }
+    if args.first().is_some_and(|v| v == "__storage-transfer") {
+        ensure!(args.len() == 2, "复制工作进程缺少任务目录。");
+        return workbench_terminal_prototype::storage::transfer::worker(
+            Path::new(&args[1]),
+            std::io::stdin().lock(),
+        );
     }
     if args.first().is_some_and(|v| v == "__update") {
         let opts = Update::try_parse_from(args)?;
@@ -116,12 +96,45 @@ fn launch() -> Result<()> {
         "start" => node::start(&app, &state, opts.workbench, opts.open),
         "stop" => node::stop(&state),
         "agent-install" => {
-            if opts.agent.is_none() {
-                bail!("agent-install requires --agent");
-            }
-            forward(&node::active_app(&app, &state), &state, &opts)
+            let agent = opts
+                .agent
+                .as_deref()
+                .context("agent-install requires --agent")?;
+            let selected = node::active_app(&app, &state);
+            node::components::install_cli(&selected, &state, node::LocalNode::new()?.port)?;
+            let peers = node::peers::Peers::open(
+                state.clone(),
+                node::LocalNode::new()?.port,
+                std::sync::Arc::new(|_, _| bail!("仅安装节点 CLI。")),
+            )?;
+            peers.install_devices()?;
+            println!(
+                "{}",
+                node::components::install_skill(&selected, &state, agent)?
+            );
+            Ok(())
         }
-        _ => forward(&app, &state, &opts),
+        "terminal" => {
+            let transport = node::transport::Transport::new(&state);
+            let args = transport.ssh(
+                opts.peer.as_deref().context("缺少节点 ID。")?,
+                opts.ssh_user.as_deref().context("缺少 SSH 用户名。")?,
+            )?;
+            let mut cmd = std::process::Command::new(&args[0]);
+            cmd.args(&args[1..]);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                Err(cmd.exec().into())
+            }
+            #[cfg(windows)]
+            {
+                let code = cmd.status()?;
+                std::process::exit(code.code().unwrap_or(1))
+            }
+        }
+        "serve" => node::http::serve(&app, &state, node::LocalNode::new()?.port, opts.workbench),
+        _ => bail!("未知节点操作。"),
     }
 }
 

@@ -129,6 +129,10 @@ pub struct Snapshot<'a> {
 }
 
 impl Directory {
+    pub fn get(&self, id: &str) -> Option<&Record> {
+        self.rows.get(id)
+    }
+
     pub fn from_records(records: &[Value]) -> Self {
         let mut dir = Self::default();
         merge(

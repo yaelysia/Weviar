@@ -1,10 +1,6 @@
 //! Install the independent terminal and CLI. Python is used only to discover
 //! and start the optional Claude SDK dashboard when a Claude CLI is present.
-use super::{
-    arch, data_home, private_directory,
-    transport::{atomic, quiet},
-    write_json,
-};
+use super::{arch, data_home, private_directory, transport::atomic, write_json};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -265,75 +261,5 @@ pub fn terminal_command(command: &[String], op: &str) -> Result<Value> {
     })
 }
 
-pub fn claude(app: &Path, state: &Path) -> Result<Value> {
-    let report = |label: &str, msg: &str| json!({"label":label,"message":msg,"ready":false});
-    let home = home()?;
-    let cli = if let Some(p) = env::var_os("WEVIA_CLAUDE_CLI") {
-        executable(&p.to_string_lossy())
-    } else {
-        executable("claude").or_else(|| {
-            [
-                home.join(".local/bin").join(if cfg!(windows) {
-                    "claude.exe"
-                } else {
-                    "claude"
-                }),
-                PathBuf::from("/opt/homebrew/bin/claude"),
-                PathBuf::from("/usr/local/bin/claude"),
-                env::var_os("APPDATA")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| home.clone())
-                    .join("npm/claude.cmd"),
-            ]
-            .into_iter()
-            .find(|p| executable(&p.to_string_lossy()).is_some())
-        })
-    };
-    let Some(cli) = cli else {
-        return Ok(report(
-            "未找到 Claude Code",
-            "请在节点服务使用的用户账户中安装 CLI，或配置 WEVIA_CLAUDE_CLI。",
-        ));
-    };
-    let python = if cfg!(windows) && app.join("runtime/python.exe").is_file() {
-        Some(app.join("runtime/python.exe"))
-    } else {
-        executable(if cfg!(windows) {
-            "python.exe"
-        } else {
-            "python3"
-        })
-    };
-    let Some(python) = python else {
-        return Ok(report(
-            "缺少 Claude 适配运行时",
-            "本机 Claude Code 适配需要 Python。",
-        ));
-    };
-    let managed = state.join("managed").join(format!(
-        "workbench-terminal-{}{}",
-        super::version(app)?,
-        env::consts::EXE_SUFFIX
-    ));
-    if !managed.is_file() {
-        install_binary(&bin(app, "workbench-terminal")?, &managed)?;
-    }
-    let mut cmd = Command::new(python);
-    cmd.args(["-B", "-X", "utf8"])
-        .arg(app.join("wevia_claude.py"))
-        .arg(
-            state
-                .parent()
-                .context("状态目录无效")?
-                .join("claude-console"),
-        )
-        .arg(managed)
-        .arg("--node-state")
-        .arg(state)
-        .env("WEVIA_CLAUDE_CLI", cli);
-    Ok(serde_json::from_slice(&super::update::output(
-        quiet(&mut cmd),
-        55,
-        1 << 20,
-    )?)?)
-}
+mod discovery;
+pub use discovery::{claude, claude_cli, claude_state};

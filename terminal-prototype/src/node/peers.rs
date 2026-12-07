@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,6 +28,7 @@ struct Pair {
 struct Registry {
     pairs: IndexMap<String, Pair>,
     owner: String,
+    device: Value,
     dir: Directory,
     cached: Option<(Vec<Value>, String)>,
     dirty_dir: bool,
@@ -45,6 +46,7 @@ pub struct Peers {
     pool: Pool,
     tunnels: Mutex<ssh::Tunnels>,
     stopped: AtomicBool,
+    probes_done: Condvar,
 }
 
 fn random_key() -> Result<String> {
@@ -84,7 +86,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn load(path: &Path, default: Value) -> Result<Value> {
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(default);
     }
     match json_file(path) {
@@ -191,14 +193,20 @@ impl Registry {
         if let Some(id) = local["endpoint"].as_str().filter(|id| endpoint(id)) {
             if self.owner != id {
                 let path = state.join("device.json");
-                let mut device = load(&path, json!({}))?;
+                let mut device = self.device.clone();
                 device["endpoint"] = id.into();
                 write_json(&path, &device)?;
                 self.owner = id.into();
+                self.device = device;
             }
         }
         // Only directory metadata is needed between probes.
-        self.local = json!({"platform":local["platform"],"name":local["name"],"capabilities":local["capabilities"]});
+        let local_name = self.device["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or(local["name"].as_str())
+            .unwrap_or("");
+        self.local = json!({"platform":local["platform"],"name":local_name,"capabilities":local["capabilities"]});
         Ok(())
     }
 
@@ -276,7 +284,24 @@ impl Peers {
         super::private_directory(&state)?;
         let peers = load(&state.join("nodes.json"), json!([]))?;
         let disk = load(&state.join("directory.json"), json!([]))?;
-        let device = load(&state.join("device.json"), json!({}))?;
+        let mut device = load(&state.join("device.json"), json!({}))?;
+        let fields = device.as_object_mut().unwrap();
+        if !fields
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .is_some_and(endpoint)
+        {
+            fields.remove("endpoint");
+        }
+        match fields.get("name").map(name).transpose() {
+            Ok(normalized) => {
+                let value = Value::from(normalized.unwrap_or(""));
+                fields.insert("name".into(), value);
+            }
+            Err(_) => {
+                fields.remove("name");
+            }
+        }
         let owner = device["endpoint"]
             .as_str()
             .filter(|id| endpoint(id))
@@ -315,6 +340,7 @@ impl Peers {
             inner: Mutex::new(Registry {
                 pairs,
                 owner,
+                device,
                 dir,
                 cached: None,
                 dirty_dir,
@@ -327,6 +353,7 @@ impl Peers {
             pool: Pool::default(),
             tunnels: Mutex::default(),
             stopped: false.into(),
+            probes_done: Condvar::new(),
         }))
     }
 
@@ -334,12 +361,17 @@ impl Peers {
         let name = name(value)?;
         let mut r = lock(&self.inner);
         let path = self.state.join("device.json");
-        let mut device = load(&path, json!({}))?;
+        let mut device = r.device.clone();
         device["name"] = name.into();
         write_json(&path, &device)?;
+        r.device = device;
         r.next = Instant::now();
         Ok(())
     }
+    pub fn device(&self) -> Value {
+        lock(&self.inner).device.clone()
+    }
+
     pub fn install_devices(&self) -> Result<()> {
         let r = lock(&self.inner);
         r.write_devices(&self.state)
@@ -360,6 +392,52 @@ impl Peers {
         let p = r.pairs.get(id).context("节点尚未配对。")?;
         Ok((p.generation.clone(), p.entry.clone()))
     }
+    pub fn storage_peers(&self) -> Vec<crate::storage::runtime::Peer> {
+        let reg = lock(&self.inner);
+        let now = now();
+        reg.pairs
+            .iter()
+            .map(|(id, pair)| {
+                let entry = &pair.entry;
+                let info = &entry["result"]["node"];
+                let record = reg.dir.get(id);
+                let name = record
+                    .map(|r| r.name.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| info["name"].as_str().filter(|s| !s.is_empty()))
+                    .or_else(|| entry["name"].as_str().filter(|s| !s.is_empty()))
+                    .unwrap_or(&id[..12]);
+                let status = match entry["last_checked"]
+                    .as_str()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                {
+                    Some(t) if now.signed_duration_since(t).num_seconds() < 120 => {
+                        if entry["result"]["ssh_connected"] == true {
+                            "online"
+                        } else {
+                            "offline"
+                        }
+                    }
+                    _ => "unknown",
+                };
+                crate::storage::runtime::Peer {
+                    endpoint: id.clone(),
+                    name: name.into(),
+                    status: status.into(),
+                    platform: info["platform"]
+                        .as_str()
+                        .or_else(|| record.map(|r| r.platform.as_str()))
+                        .unwrap_or("")
+                        .into(),
+                    connection: pair.generation.clone(),
+                    can_transfer: info["capabilities"]
+                        .as_array()
+                        .is_some_and(|caps| caps.iter().any(|s| s == "storage.peer-transfer.v1")),
+                }
+            })
+            .collect()
+    }
+
     pub fn peer_rows(&self) -> Vec<Value> {
         let r = lock(&self.inner);
         r.pairs.iter().map(|(id,p)|{
@@ -463,6 +541,7 @@ impl Peers {
     fn finish_probe(self: &Arc<Self>, id: &str, generation: &str, found: Result<Value>) {
         let mut reg = lock(&self.inner);
         reg.active.remove(id);
+        self.probes_done.notify_all();
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -610,6 +689,14 @@ impl Peers {
         self.stopped.store(true, Ordering::Release);
         self.pool.close();
         lock(&self.tunnels).forget(None);
+        // Wait until interrupted legacy SSH children and their proxies have
+        // been reaped before the calling node process exits.
+        let reg = lock(&self.inner);
+        drop(
+            self.probes_done
+                .wait_while(reg, |r| !r.active.is_empty())
+                .unwrap_or_else(|e| e.into_inner()),
+        );
     }
 }
 
