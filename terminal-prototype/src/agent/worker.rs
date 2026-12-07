@@ -70,6 +70,7 @@ fn turn(
     r: &Value,
     cwd: &str,
     images: &[String],
+    output: &Path,
     archive: &mut std::collections::BTreeSet<String>,
 ) -> io::Result<(i32, Value)> {
     client.call("initialize",json!({"clientInfo":{"name":"claude-workbench","version":"1"},"capabilities":{"experimentalApi":true}}))?;
@@ -161,6 +162,9 @@ fn turn(
                 _ => None,
             })
     });
+    if let Some(reply) = reply.filter(|s| !s.is_empty()) {
+        fs::write(output, reply)?;
+    }
     if complete["status"] == "interrupted" {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -171,7 +175,7 @@ fn turn(
             1
         },
         json!({"codex_session_id":thread,"usage":usage(&summary["usage"]),
-        "thread_usage":usage(&summary["thread_usage"]),"error":complete["error"]["message"],"reply":reply}),
+        "thread_usage":usage(&summary["thread_usage"]),"error":complete["error"]["message"]}),
     ))
 }
 
@@ -205,6 +209,29 @@ fn capture(mut command: Command, timeout: u64, input: Option<&[u8]>) -> io::Resu
         ));
     }
     Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+pub fn wsl_path(flag: &str, value: &str) -> io::Result<String> {
+    let mut path = Command::new("wslpath");
+    path.args([flag, value]);
+    Ok(String::from_utf8(capture(path, 5, None)?)
+        .map_err(io::Error::other)?
+        .trim_end_matches(['\n', '\r'])
+        .to_owned())
+}
+
+/// Translate already validated task paths at the Windows App Server boundary.
+pub fn cli_path(command: &Command, value: &str) -> io::Result<String> {
+    if cfg!(target_os = "linux")
+        && Path::new(command.get_program())
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+    {
+        #[cfg(target_os = "linux")]
+        return wsl_path("-w", value);
+    }
+    Ok(value.to_owned())
 }
 
 fn field(out: &mut impl Write, s: &str) -> io::Result<()> {
@@ -342,6 +369,16 @@ pub fn run(
     } else {
         Some(store::lock(&target.join("runner.lock"), true)?)
     };
+    #[cfg(unix)]
+    if inherited {
+        // Python keeps the runner lock across exec. Only this supervisor owns it.
+        if let Ok(value) = std::env::var("WEVIA_CODEX_RUNNER_FD") {
+            let fd: i32 = value.parse().map_err(io::Error::other)?;
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
     let req = store::read(&target.join("request.json"))?;
     let mut status = store::read(&target.join("status.json"))?;
     // A duplicate launch must not replay an already completed mutation.
@@ -392,12 +429,22 @@ pub fn run(
         };
         let mut workspace = string(&req, "workspace")?.to_owned();
         let mut cwd = string(&req, "cwd")?.to_owned();
+        let cli_cwd;
         let (group, pipes) = if remote {
             let (group, pipes) = transport::spawn(&mut relay_command("serve")?, &errors)?;
-            let (pipes, mut paths) = handshake(pipes, &req, &images, target)?;
+            let (pipes, mut paths) = handshake(pipes, &req, &images, target).map_err(|e| {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    return e;
+                }
+                match excerpt(&target.join("stderr.log"), 4096) {
+                    Ok(detail) if !detail.trim().is_empty() => error(detail.trim()),
+                    _ => e,
+                }
+            })?;
             let mut tail = paths.drain(..);
             workspace = tail.next().unwrap();
             cwd = tail.next().unwrap();
+            cli_cwd = cwd.clone();
             images = tail.collect();
             (group, pipes)
         } else {
@@ -422,26 +469,11 @@ pub fn run(
                 return Err(error("当前目录不在 Git 工作树内"));
             }
             let mut cmd = resolve()?;
-            #[cfg(target_os = "linux")]
-            if Path::new(cmd.get_program())
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
-            {
-                let translate = |value: &str| -> io::Result<String> {
-                    let mut path = Command::new("wslpath");
-                    path.args(["-w", value]);
-                    Ok(String::from_utf8(capture(path, 5, None)?)
-                        .map_err(io::Error::other)?
-                        .trim_end()
-                        .to_owned())
-                };
-                cwd = translate(&cwd)?;
-                images = images
-                    .iter()
-                    .map(|s| translate(s))
-                    .collect::<io::Result<_>>()?;
-            }
+            cli_cwd = cli_path(&cmd, &cwd)?;
+            images = images
+                .iter()
+                .map(|s| cli_path(&cmd, s))
+                .collect::<io::Result<_>>()?;
             cmd.args([
                 "app-server",
                 "--stdio",
@@ -453,7 +485,14 @@ pub fn run(
         };
         let mut client = Transport::new(group, pipes, target, req["write"] == true)?;
         let mut archive = std::collections::BTreeSet::new();
-        let result = turn(&mut client, &req, &cwd, &images, &mut archive);
+        let result = turn(
+            &mut client,
+            &req,
+            &cli_cwd,
+            &images,
+            &target.join("result.txt"),
+            &mut archive,
+        );
         let closed = client.close();
         let mut warnings = vec![];
         for id in archive {
@@ -476,9 +515,6 @@ pub fn run(
         }
         let (code, mut native) = result?;
         closed?;
-        if let Some(reply) = native["reply"].as_str().filter(|s| !s.is_empty()) {
-            fs::write(target.join("result.txt"), reply)?;
-        }
         if !warnings.is_empty() {
             native["archive_warnings"] = json!(warnings);
         }

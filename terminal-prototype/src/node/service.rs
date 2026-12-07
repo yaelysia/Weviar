@@ -221,21 +221,22 @@ impl Node {
                 Err(e) => eprintln!("Storage helper: {e}"),
             }
         }
-        self.probe(false);
+        self.probe(false, false);
     }
-    fn probe(&self, force: bool) {
+    fn probe(&self, force_claude: bool, force_agents: bool) {
         let app = self.app.clone();
         let state = self.state.clone();
-        self.claude
-            .refresh(force, 60, move || components::claude(&app, &state, force));
+        self.claude.refresh(force_claude, 60, move || {
+            components::claude(&app, &state, force_claude)
+        });
         let provider = super::data_home().map(|p| {
             p.join("bin")
                 .join(format!("workbench{}", std::env::consts::EXE_SUFFIX))
         });
         let weak = self.this.clone();
-        self.agents.refresh(force, 5, move || {
+        self.agents.refresh(force_agents, 5, move || {
             let node = weak.upgrade().context("节点已退出。")?;
-            let codex = provider.is_ok_and(|p| crate::agent::probe::ready(&p, force));
+            let codex = provider.is_ok_and(|p| crate::agent::probe::ready(&p, force_agents));
             let term = components::terminal_ready();
             let claude = node.claude.value()["ready"] == true
                 && node
@@ -279,7 +280,7 @@ impl Node {
             || (offered
                 .as_array()
                 .is_some_and(|a| a.iter().any(|s| s == "agent.codex"))
-                && components::executable("codex").is_some())
+                && components::user_executable("codex").is_some())
         {
             caps.push("agent.codex");
         }
@@ -352,6 +353,10 @@ impl Node {
         } else {
             None
         };
+        let mut discovery = self.claude.value();
+        if self.claude.manual_refresh_in_progress() {
+            discovery["label"] = "正在检测 Claude Code".into();
+        }
         let devices = self.storage.device_sources(self)?;
         let (busy, message) = {
             let life = self.lifecycle.lock().unwrap();
@@ -360,7 +365,7 @@ impl Node {
         Ok(
             json!({"local":local,"peers":peers,"directory":directory,"directory_self":owner,"csrf":self.csrf,
             "busy":busy,"storage_devices":devices,"message":message,"agent_skills":components::managed_skills(&self.state),
-            "custom_name":device["name"].as_str().unwrap_or(""),"claude_discovery":self.claude.value(),"update":update::status(&self.state),
+            "custom_name":device["name"].as_str().unwrap_or(""),"claude_discovery":discovery,"update":update::status(&self.state),
             "can_exit":true,"workbench_endpoint":bound}),
         )
     }
@@ -422,8 +427,10 @@ impl Node {
             self.install();
             self.trial.store(false, Ordering::Release);
         }
+        #[cfg(unix)]
+        components::reap_terminal_launchers();
         self.storage.reap();
-        self.probe(false);
+        self.probe(false, false);
         self.peers.tick(&self.local()?)
     }
     pub fn shutdown(&self) {
@@ -579,7 +586,7 @@ impl Node {
                 Ok(json!({"url":format!("{}/",self.component(id,capabilities::CLAUDE)?)}))
             }
             "detect-claude" => {
-                self.probe(true);
+                self.probe(true, false);
                 Ok(accepted())
             }
             "rename-node" => {
@@ -773,8 +780,11 @@ impl manage::Host for Node {
     fn local(&self) -> Result<Value> {
         Node::local(self)
     }
-    fn panel(&self) -> Result<Value> {
-        Node::panel(self)
+    fn manage_state(&self) -> Value {
+        let device = self.device();
+        let life = self.lifecycle.lock().unwrap();
+        json!({"custom_name":device["name"].as_str().unwrap_or(""),
+            "port":life.port,"running":life.running,"busy":life.busy,"message":life.message})
     }
     fn operate(&self, r: &Value) -> Result<Value> {
         Node::operate(self, r)
@@ -784,6 +794,9 @@ impl manage::Host for Node {
     }
     fn snapshots(&self) -> &manage::Snapshots {
         &self.management
+    }
+    fn refresh_agents(&self) {
+        self.probe(true, true);
     }
     fn manage_resources(&self, force: bool) -> Result<Value> {
         Ok(self.resources(force))

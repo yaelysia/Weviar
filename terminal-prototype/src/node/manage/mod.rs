@@ -17,12 +17,13 @@ pub trait Host {
     fn state(&self) -> &Path;
     fn app(&self) -> &Path;
     fn local(&self) -> Result<Value>;
-    fn panel(&self) -> Result<Value>;
+    fn manage_state(&self) -> Value;
     fn operate(&self, request: &Value) -> Result<Value>;
     fn terminal(&self, endpoint: &str, action: &str, id: &str) -> Result<Value>;
     fn snapshots(&self) -> &Snapshots;
     fn manage_peers(&self) -> Vec<Value>;
     fn manage_flags(&self) -> Result<(bool, bool)>;
+    fn refresh_agents(&self);
     fn manage_resources(&self, force: bool) -> Result<Value>;
     fn manage_peer(&self, id: &str) -> Result<Option<(Value, Value)>>;
     fn manage_control(
@@ -301,14 +302,14 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             h.terminal("local", action, p["session_id"].as_str().unwrap_or(""))
         }
         "status" => {
-            let panel = h.panel()?;
-            let local = &panel["local"];
+            let state = h.manage_state();
+            let local = h.local()?;
             let (updating, copying) = h.manage_flags()?;
             Ok(
-                json!({"name":local["name"],"custom_name":panel["custom_name"],"version":local["version"],"platform":local["platform"],
+                json!({"name":local["name"],"custom_name":state["custom_name"],"version":local["version"],"platform":local["platform"],
                 "owner":account_name()?,"running":local["running"],"ssh_port":local["ssh_port"],"capabilities":local["capabilities"],
-                "update":panel["update"],"updating":updating,"copying":copying,
-                "busy":panel["busy"],"resources":h.manage_resources(false)?}),
+                "update":super::update::status(h.state()),"updating":updating,"copying":copying,
+                "busy":state["busy"],"resources":h.manage_resources(false)?}),
             )
         }
         "resources" => Ok(json!({"accepted":true,"resources":h.manage_resources(true)?})),
@@ -346,11 +347,8 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
         }
         "agent-refresh" => {
             h.snapshots().invalidate_agents();
-            let provider = super::data_home()?
-                .join("bin")
-                .join(format!("workbench{}", std::env::consts::EXE_SUFFIX));
-            let _ = crate::agent::probe::ready(&provider, true);
-            h.operate(&json!({"action":"detect-claude"}))
+            h.refresh_agents();
+            Ok(json!({"accepted":true}))
         }
         "environment" | "environment-refresh" => {
             h.snapshots()
@@ -390,9 +388,9 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
         }
         "network-check" => h.operate(&json!({"action":"check","endpoint":p["peer"]})),
         "config" => {
-            let panel = h.panel()?;
+            let state = h.manage_state();
             Ok(
-                json!({"peers":h.manage_peers(),"port":panel["local"]["ssh_port"],"running":panel["local"]["running"],"message":panel["message"],"busy":panel["busy"]}),
+                json!({"peers":h.manage_peers(),"port":state["port"],"running":state["running"],"message":state["message"],"busy":state["busy"]}),
             )
         }
         "pair-save" | "pair-forget" => h.manage_pair(action, p),
@@ -451,8 +449,8 @@ mod tests {
         fn local(&self) -> Result<Value> {
             Ok(json!({"endpoint":"synthetic","capabilities":["terminal.sessions"]}))
         }
-        fn panel(&self) -> Result<Value> {
-            Ok(json!({"local":self.local()?,"peers":[],"busy":false}))
+        fn manage_state(&self) -> Value {
+            json!({"custom_name":"node","port":2222,"running":false,"busy":false,"message":"ready"})
         }
         fn operate(&self, req: &Value) -> Result<Value> {
             Ok(req.clone())
@@ -466,6 +464,7 @@ mod tests {
         fn manage_flags(&self) -> Result<(bool, bool)> {
             Ok((false, false))
         }
+        fn refresh_agents(&self) {}
         fn manage_resources(&self, _: bool) -> Result<Value> {
             Ok(json!({"sampler":"rust"}))
         }

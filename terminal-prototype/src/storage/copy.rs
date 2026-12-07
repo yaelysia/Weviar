@@ -58,18 +58,30 @@ pub(super) fn canonical(path: &Path) -> Result<PathBuf> {
     }
     Ok(out)
 }
+#[cfg(unix)]
+fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> std::io::Result<same_file::Handle> {
+    same_file::Handle::from_path(path)
+}
+
 pub(super) fn overlaps(left: &Path, right: &Path, directory: bool) -> Result<bool> {
     if left == right || (directory && right.starts_with(left)) {
         return Ok(true);
     }
-    let Ok(a) = same_file::Handle::from_path(left) else {
+    let Ok(a) = file_identity(left) else {
         return Ok(false);
     };
     for p in right
         .ancestors()
         .take(if directory { usize::MAX } else { 1 })
     {
-        match same_file::Handle::from_path(p) {
+        match file_identity(p) {
             Ok(b) if b == a => return Ok(true),
             Ok(_) => {}
             Err(e)
@@ -195,7 +207,7 @@ impl Runtime {
                 .is_some_and(|s| s.starts_with("remote/"))
         });
         let config = if uses_remote {
-            Some(rclone::config_key(&exe, &env)?)
+            rclone::config_key(&exe, &env)
         } else {
             None
         };
@@ -355,7 +367,7 @@ impl Runtime {
         host.authorize_copy(&binds,||{
             let _jobs=self.jobs.lock().unwrap();
             ensure!(!self.closed.load(Ordering::Acquire),"节点正在退出。");
-            if let Some(s)=config {ensure!(rclone::config_key(&exe,&Env::new())?==s,"云盘配置已变化，请重新浏览并选择文件。");}
+            if config.is_some() {ensure!(rclone::config_key(&exe,&Env::new())==config,"云盘配置已变化，请重新浏览并选择文件。");}
             crate::node::private_directory(&folder)?;let jobs=records(&folder)?;
             ensure!(!jobs.iter().any(|r|r["phase"]=="running"),"已有文件复制正在进行。");
             let now=now();let remotes=cloud::scope(&src,&dst);let old=&jobs[11.min(jobs.len())..];
@@ -388,5 +400,23 @@ impl Runtime {
                 crate::node::write_json(&job.join("job.json"),&row)?;return Err(err);}
             self.invalidate(&row);Ok(json!({"job":id}))
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hard_link_overlap_needs_only_metadata_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let alias = tmp.path().join("alias");
+        fs::write(&source, []).unwrap();
+        fs::hard_link(&source, &alias).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o200)).unwrap();
+        assert!(overlaps(&source, &alias, false).unwrap());
+        assert!(!overlaps(&source, &tmp.path().join("new"), false).unwrap());
     }
 }

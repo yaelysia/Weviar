@@ -108,10 +108,10 @@ pub(crate) fn logical_cpus()->Option<u32>{
 }
 
 pub(crate) fn snapshot() -> String {
-    let load = platform::cpu_ticks().and_then(|now| {
+    let load = {
         let mut last = CPU.lock().unwrap_or_else(|e| e.into_inner());
-        last.replace(now).and_then(|before| utilization(before, now))
-    });
+        platform::cpu_ticks().and_then(|now| last.replace(now).and_then(|before| utilization(before, now)))
+    };
     let memory = platform::memory().filter(|(total, available)| *total > 0 && available <= total)
         .map(|(total, available)| format!(r#"{{"total":{total},"available":{available},"used":{}}}"#, total-available))
         .unwrap_or_else(|| "{}".into());

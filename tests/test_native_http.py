@@ -105,6 +105,14 @@ class NativeHttpTest(unittest.TestCase):
         return status, json.loads(body)
 
     def test_trial_activation_control_pool_and_panel_stream(self):
+        # A user can offer Codex from ~/.local/bin without having it on PATH or
+        # being logged in for delegation. This fixture is never executed.
+        local_bin = self.home / '.local/bin'
+        local_bin.mkdir(parents=True)
+        cli = local_bin / ('codex.exe' if os.name == 'nt' else 'codex')
+        cli.write_bytes(b'synthetic CLI')
+        cli.chmod(0o700)
+        (self.state / 'providers.json').write_text('["agent.codex"]', encoding='utf-8')
         self.start()
         health = json.loads(self.await_get('/api/node-info', 200))
         self.assertEqual(set(health), {'protocol', 'version', 'state_id', 'endpoint'})
@@ -117,6 +125,24 @@ class NativeHttpTest(unittest.TestCase):
         self.assertEqual(self.request('GET', '/'), (200, b'fixture panel'))
         self.assertEqual(self.request('GET', '/', headers={'Host': 'invalid.example'})[0], 403)
         self.assertEqual(self.action({'action': 'exit-node'}, 'invalid')[0], 403)
+
+        self.assertIn('agent.codex', panel['local']['capabilities'])
+        self.assertNotIn('agent.codex.delegate', panel['local']['capabilities'])
+
+        def manage(operation):
+            status, value = self.action({'action': 'node-manage', 'endpoint': 'local',
+                                         'operation': operation, 'params': {}}, csrf)
+            self.assertEqual(status, 200, value)
+            return value
+
+        status = manage('status')
+        self.assertEqual(status['name'], panel['local']['name'])
+        self.assertEqual(status['capabilities'], panel['local']['capabilities'])
+        self.assertEqual(status['custom_name'], panel['custom_name'])
+        self.assertEqual(manage('config'), {
+            'peers': [], 'port': panel['local']['ssh_port'], 'running': panel['local']['running'],
+            'message': panel['message'], 'busy': panel['busy'],
+        })
 
         ctrl = HTTPConnection('127.0.0.1', self.port, timeout=3)
         self.addCleanup(ctrl.close)

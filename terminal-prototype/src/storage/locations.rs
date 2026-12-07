@@ -281,6 +281,46 @@ pub(super) fn roots() -> Vec<String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn xdg_directory(value: &str, home: &Path) -> PathBuf {
+    let suffix = if value == "$HOME" {
+        return home.to_owned();
+    } else {
+        value.strip_prefix("$HOME/")
+    };
+    let mut decoded = String::new();
+    let mut chars = suffix.unwrap_or(value).chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) {
+            decoded.push(chars.next().unwrap());
+        } else {
+            decoded.push(c);
+        }
+    }
+    if suffix.is_some() {
+        home.join(decoded.trim_start_matches('/'))
+    } else {
+        PathBuf::from(decoded)
+    }
+}
+
+#[cfg(windows)]
+fn shell_directory(value: &[u16]) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+    if !value.contains(&0) {
+        return None;
+    }
+    let mut expanded = vec![0; 32768];
+    let n = unsafe {
+        ExpandEnvironmentStringsW(value.as_ptr(), expanded.as_mut_ptr(), expanded.len() as u32)
+    } as usize;
+    if n == 0 || n > expanded.len() {
+        return None;
+    }
+    Some(std::ffi::OsString::from_wide(&expanded[..n - 1]).into())
+}
+
 pub(super) fn shortcuts(home: &Path) -> Vec<Value> {
     let mut values = [
         ("desktop", "桌面", home.join("Desktop")),
@@ -290,6 +330,7 @@ pub(super) fn shortcuts(home: &Path) -> Vec<Value> {
     #[cfg(target_os = "linux")]
     {
         let config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"))
             .join("user-dirs.dirs");
@@ -306,29 +347,13 @@ pub(super) fn shortcuts(home: &Path) -> Vec<Value> {
                 "XDG_DOWNLOAD_DIR" => 2,
                 _ => continue,
             };
-            let mut decoded = String::new();
-            let mut chars = value.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '\\' && matches!(chars.peek(), Some('"' | '\\' | '$' | '\u{60}')) {
-                    decoded.push(chars.next().unwrap());
-                } else {
-                    decoded.push(c);
-                }
-            }
-            values[i].2 = if let Some(rest) = decoded.strip_prefix("$HOME/") {
-                home.join(rest)
-            } else if decoded == "$HOME" {
-                home.to_owned()
-            } else {
-                PathBuf::from(decoded)
-            };
+            values[i].2 = xdg_directory(value, home);
         }
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStringExt;
         use windows_sys::Win32::System::Registry::{
-            RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+            RegGetValueW, HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
         };
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
         let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders");
@@ -347,17 +372,16 @@ pub(super) fn shortcuts(home: &Path) -> Vec<Value> {
                     HKEY_CURRENT_USER,
                     key.as_ptr(),
                     wide(name).as_ptr(),
-                    RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                    RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
                     std::ptr::null_mut(),
                     data.as_mut_ptr().cast(),
                     &mut bytes,
                 )
             } == 0
             {
-                values[i].2 = std::ffi::OsString::from_wide(
-                    &data[..data.iter().position(|c| *c == 0).unwrap_or(data.len())],
-                )
-                .into();
+                if let Some(path) = shell_directory(&data) {
+                    values[i].2 = path;
+                }
             }
         }
     }
@@ -368,4 +392,35 @@ pub(super) fn shortcuts(home: &Path) -> Vec<Value> {
         }
     }
     result
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xdg_shortcuts_expand_only_an_unescaped_home_prefix() {
+        let home = Path::new("/fixture-home");
+        assert_eq!(xdg_directory("$HOME", home), home);
+        assert_eq!(
+            xdg_directory(r"$HOME/Project\$box", home),
+            home.join("Project$box")
+        );
+        assert_eq!(
+            xdg_directory(r"\$HOME/Documents", home),
+            Path::new("$HOME/Documents")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_shortcut_expands_a_plain_registry_string() {
+        let value = r"%SYSTEMROOT%\Documents"
+            .encode_utf16()
+            .chain([0])
+            .collect::<Vec<_>>();
+        let path = PathBuf::from(std::env::var_os("SYSTEMROOT").unwrap()).join("Documents");
+        assert_eq!(shell_directory(&value).as_deref(), Some(path.as_path()));
+    }
 }

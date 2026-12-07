@@ -20,17 +20,50 @@ pub fn program(app: &Path) -> Option<PathBuf> {
     } else {
         "rclone"
     };
-    [
+    let packaged = [
         app.join("tool-bin").join(crate::node::arch()).join(name),
         app.join("output/rclone")
             .join(crate::node::arch())
             .join(name),
-    ]
-    .into_iter()
-    .chain(
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).map(|p| p.join(name)),
-    )
-    .find(|p| p.is_file())
+    ];
+    packaged
+        .into_iter()
+        .find(|p| executable(p, true))
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|p| p.join(name))
+                .find(|p| executable(p, false))
+        })
+}
+
+#[cfg(unix)]
+fn executable(path: &Path, packaged: bool) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let can_run = || unsafe { libc::access(name.as_ptr(), libc::X_OK) == 0 };
+    if can_run() {
+        return true;
+    }
+    packaged
+        && std::fs::set_permissions(
+            path,
+            std::fs::Permissions::from_mode(meta.permissions().mode() | 0o100),
+        )
+        .is_ok()
+        && can_run()
+}
+
+#[cfg(windows)]
+fn executable(path: &Path, _packaged: bool) -> bool {
+    path.is_file()
 }
 
 pub fn token() -> Result<String> {
@@ -151,7 +184,7 @@ pub fn stamp(path: &Path) -> std::io::Result<String> {
     }
 }
 
-pub fn config_key(program: &Path, env: &Env) -> Result<String> {
+pub fn config_key(program: &Path, env: &Env) -> Option<String> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     let mut add = |v: &[u8]| {
@@ -168,7 +201,7 @@ pub fn config_key(program: &Path, env: &Env) -> Result<String> {
             paths.push(PathBuf::from(explicit));
         }
     } else {
-        paths.push(program.with_file_name("rclone.conf"));
+        paths.push(program.canonicalize().ok()?.with_file_name("rclone.conf"));
         for key in ["APPDATA", "XDG_CONFIG_HOME"] {
             if key != "APPDATA" || cfg!(windows) {
                 if let Some(v) = vars
@@ -192,14 +225,14 @@ pub fn config_key(program: &Path, env: &Env) -> Result<String> {
         match stamp(&path) {
             Ok(s) => add(s.as_bytes()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => add(b"absent"),
-            Err(_) => return token(),
+            Err(_) => return None,
         }
     }
     for (k, v) in vars {
         add(k.as_encoded_bytes());
         add(v.as_encoded_bytes());
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Some(format!("{:x}", digest.finalize()))
 }
 
 pub fn remotes(program: &Path, env: &Env) -> Result<Vec<String>> {
@@ -318,6 +351,7 @@ impl Drop for Reader {
 
 #[derive(Default)]
 struct Workers {
+    closed: bool,
     cache: HashMap<String, (String, Instant, Arc<Reader>)>,
     failures: HashMap<String, (String, Instant)>,
 }
@@ -343,6 +377,7 @@ impl Pool {
     }
     pub fn close(&self) {
         let mut w = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        w.closed = true;
         for (_, (_, _, reader)) in w.cache.drain() {
             reader.close();
         }
@@ -364,6 +399,9 @@ impl Pool {
         let reader = {
             let now = Instant::now();
             let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            if workers.closed {
+                return Ok(None);
+            }
             workers.cache.retain(|_, (_, used, r)| {
                 r.alive() && (Arc::strong_count(r) > 1 || used.elapsed() < Duration::from_secs(120))
             });
@@ -424,18 +462,7 @@ impl Pool {
                 .recv_timeout(Duration::from_secs(5))
                 .ok()
         }) else {
-            let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-            if workers
-                .cache
-                .get(source)
-                .is_some_and(|(_, _, r)| Arc::ptr_eq(r, &reader))
-            {
-                workers.cache.remove(source);
-                workers.failures.insert(
-                    source.into(),
-                    (identity.into(), Instant::now() + Duration::from_secs(30)),
-                );
-            }
+            self.failed(source, identity, &reader);
             return Ok(None);
         };
         match reader
@@ -446,36 +473,50 @@ impl Pool {
         {
             Ok(reply) => {
                 let mut bytes = Vec::new();
-                reply
-                    .into_reader()
-                    .take(REPLY + 1)
-                    .read_to_end(&mut bytes)?;
+                if let Err(e) = reply.into_reader().take(REPLY + 1).read_to_end(&mut bytes) {
+                    self.failed(source, identity, &reader);
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) {
+                        bail!("读取存储超时，请检查设备连接后重试。");
+                    }
+                    return Ok(None);
+                }
                 if bytes.len() as u64 > REPLY {
                     return Ok(None);
                 }
-                Ok(serde_json::from_slice::<Value>(&bytes)
+                let value = serde_json::from_slice::<Value>(&bytes)
                     .ok()
-                    .filter(Value::is_object))
+                    .filter(Value::is_object);
+                if value.is_none() {
+                    self.failed(source, identity, &reader);
+                }
+                Ok(value)
             }
             Err(ureq::Error::Status(_, _)) => Ok(None),
             Err(ureq::Error::Transport(e)) => {
-                let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-                if workers
-                    .cache
-                    .get(source)
-                    .is_some_and(|(_, _, r)| Arc::ptr_eq(r, &reader))
-                {
-                    workers.cache.remove(source);
-                    workers.failures.insert(
-                        source.into(),
-                        (identity.into(), Instant::now() + Duration::from_secs(30)),
-                    );
-                }
+                self.failed(source, identity, &reader);
                 if e.to_string().to_ascii_lowercase().contains("timed out") {
                     bail!("读取存储超时，请检查设备连接后重试。");
                 }
                 Ok(None)
             }
+        }
+    }
+
+    fn failed(&self, source: &str, identity: &str, reader: &Arc<Reader>) {
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if workers
+            .cache
+            .get(source)
+            .is_some_and(|(_, _, cached)| Arc::ptr_eq(cached, reader))
+        {
+            workers.cache.remove(source);
+            workers.failures.insert(
+                source.into(),
+                (identity.into(), Instant::now() + Duration::from_secs(30)),
+            );
         }
     }
 
@@ -523,5 +564,135 @@ impl Pool {
         }
         file.rewind()?;
         Ok(Some(file))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_key_tracks_file_changes_and_uninspectable_candidates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("rclone");
+        std::fs::write(&exe, []).unwrap();
+        let mut env = Env::new();
+        let config = tmp.path().join("configured.conf");
+        env.insert("RCLONE_CONFIG".into(), config.to_str().unwrap().into());
+        let absent = config_key(&exe, &env).unwrap();
+        assert_eq!(config_key(&exe, &env).as_ref(), Some(&absent));
+        std::fs::write(&config, b"[fixture]\ntype = local\n").unwrap();
+        assert_ne!(config_key(&exe, &env).unwrap(), absent);
+        // POSIX distinguishes ENOTDIR from a missing config. Windows may
+        // report a missing path for the same fixture.
+        #[cfg(unix)]
+        {
+            env.insert(
+                "RCLONE_CONFIG".into(),
+                config.join("child").to_str().unwrap().into(),
+            );
+            assert!(config_key(&exe, &env).is_none());
+        }
+    }
+
+    #[test]
+    fn closed_pool_does_not_attempt_to_start_readers() {
+        let pool = Pool::default();
+        pool.close();
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(pool
+            .call(
+                "remote/demo",
+                "config",
+                &tmp.path().join("missing"),
+                &Env::new(),
+                "about",
+                &json!({})
+            )
+            .unwrap()
+            .is_none());
+        let workers = pool.workers.lock().unwrap();
+        assert!(workers.failures.is_empty() && workers.cache.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_packaged_programs_recover_the_execute_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp
+            .path()
+            .join("tool-bin")
+            .join(crate::node::arch())
+            .join("rclone");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!executable(&exe, false));
+        assert_eq!(program(tmp.path()).as_deref(), Some(exe.as_path()));
+        assert_eq!(exe.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disconnected_read_retires_only_its_reader_and_allows_cli_fallback() {
+        use std::net::TcpListener;
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let reply = thread::spawn(move || {
+            let (mut client, _) = server.accept().unwrap();
+            let mut input = BufReader::new(client.try_clone().unwrap());
+            let mut line = String::new();
+            let mut size = 0;
+            loop {
+                line.clear();
+                if input.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = n.trim().parse().unwrap();
+                }
+            }
+            let mut request = vec![0; size];
+            input.read_exact(&mut request).unwrap();
+            client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"list\":").unwrap();
+        });
+        let (send, recv) = mpsc::channel();
+        send.send(port).unwrap();
+        let child = Command::new("sh")
+            .args(["-c", "read item"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reader = Arc::new(Reader {
+            child: Mutex::new(child),
+            ready: Mutex::new(recv),
+            port: OnceLock::new(),
+            auth: "fixture".into(),
+            http: ureq::AgentBuilder::new()
+                .try_proxy_from_env(false)
+                .timeout(Duration::from_secs(3))
+                .build(),
+        });
+        let pool = Pool::default();
+        pool.workers.lock().unwrap().cache.insert(
+            "remote/demo".into(),
+            ("config".into(), Instant::now(), reader),
+        );
+        assert!(pool
+            .call(
+                "remote/demo",
+                "config",
+                Path::new("unused"),
+                &Env::new(),
+                "list",
+                &json!({})
+            )
+            .unwrap()
+            .is_none());
+        reply.join().unwrap();
+        let workers = pool.workers.lock().unwrap();
+        assert!(workers.cache.is_empty());
+        assert!(workers.failures.contains_key("remote/demo"));
     }
 }

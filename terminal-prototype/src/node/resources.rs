@@ -10,11 +10,15 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+type Probe = Box<dyn FnOnce() -> Result<Value> + Send>;
+
 struct Sample {
     value: Value,
     due: Option<Instant>,
     running: bool,
+    manual: bool,
     closed: bool,
+    pending: Option<(u64, Probe)>,
 }
 pub struct Cache {
     inner: Mutex<Sample>,
@@ -27,7 +31,9 @@ impl Cache {
                 value,
                 due: None,
                 running: false,
+                manual: false,
                 closed: false,
+                pending: None,
             }),
             finished: Condvar::new(),
         })
@@ -35,9 +41,13 @@ impl Cache {
     pub fn value(&self) -> Value {
         self.inner.lock().unwrap().value.clone()
     }
+    pub fn manual_refresh_in_progress(&self) -> bool {
+        self.inner.lock().unwrap().manual
+    }
     pub fn close(&self) {
         let mut sample = self.inner.lock().unwrap();
         sample.closed = true;
+        sample.pending = None;
         drop(self.finished.wait_while(sample, |s| s.running).unwrap());
     }
     pub fn refresh(
@@ -47,21 +57,35 @@ impl Cache {
         probe: impl FnOnce() -> Result<Value> + Send + 'static,
     ) -> Value {
         let mut inner = self.inner.lock().unwrap();
-        if !inner.closed
-            && !inner.running
-            && (force || inner.due.is_none_or(|at| Instant::now() >= at))
-        {
+        if inner.closed {
+            return inner.value.clone();
+        }
+        inner.manual |= force;
+        if inner.running {
+            if force {
+                inner.pending = Some((period, Box::new(probe)));
+            }
+        } else if force || inner.due.is_none_or(|at| Instant::now() >= at) {
             inner.running = true;
             let cache = self.clone();
             thread::spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(probe));
-                let mut row = cache.inner.lock().unwrap();
-                if let Ok(Ok(value)) = result {
-                    row.value = value;
+                let mut work: (u64, Probe) = (period, Box::new(probe));
+                loop {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work.1));
+                    let mut row = cache.inner.lock().unwrap();
+                    if let Ok(Ok(value)) = result {
+                        row.value = value;
+                    }
+                    if let Some(next) = row.pending.take() {
+                        work = next;
+                    } else {
+                        row.due = Some(Instant::now() + Duration::from_secs(work.0));
+                        row.running = false;
+                        row.manual = false;
+                        cache.finished.notify_all();
+                        return;
+                    }
                 }
-                row.due = Some(Instant::now() + Duration::from_secs(period));
-                row.running = false;
-                cache.finished.notify_all();
             });
         }
         inner.value.clone()
@@ -73,6 +97,12 @@ fn command(name: &str, args: &[&str], seconds: u64) -> String {
         .map(|v| String::from_utf8_lossy(&v).into_owned())
         .unwrap_or_default()
 }
+fn gpu_labels<'a>(names: impl Iterator<Item = &'a str>) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    names.filter(|name| !name.is_empty() && seen.insert(*name))
+        .map(|name| json!({"name":name})).collect()
+}
+
 fn gpu_names() -> Vec<Value> {
     if cfg!(target_os = "macos") {
         let v = serde_json::from_str::<Value>(&command(
@@ -81,26 +111,45 @@ fn gpu_names() -> Vec<Value> {
             6,
         ))
         .unwrap_or_default();
-        return v["SPDisplaysDataType"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|r| r["sppci_model"].as_str().map(|s| json!({"name":s})))
-            .collect();
+        return gpu_labels(v["SPDisplaysDataType"].as_array().into_iter().flatten()
+            .filter_map(|r| r["sppci_model"].as_str()));
     }
-    command("lspci", &[], 6)
-        .lines()
-        .filter_map(|s| {
-            let (_, name) = s.split_once(' ')?;
-            let (kind, name) = name.split_once(": ")?;
-            matches!(
-                kind,
-                "VGA compatible controller" | "3D controller" | "Display controller"
-            )
-            .then(|| json!({"name":name}))
-        })
-        .collect()
+    let listing = command("lspci", &[], 6);
+    gpu_labels(listing.lines().filter_map(|row| {
+        let (_, description) = row.split_once(char::is_whitespace)?;
+        let (kind, name) = description.trim_start().split_once(':')?;
+        matches!(kind, "VGA compatible controller" | "3D controller" | "Display controller")
+            .then(|| name.trim())
+    }))
 }
+pub(super) fn os_release() -> &'static str {
+    static OS: OnceLock<String> = OnceLock::new();
+    OS.get_or_init(|| {
+        let name = if cfg!(windows) {
+            "Windows"
+        } else if cfg!(target_os = "macos") {
+            "Darwin"
+        } else {
+            "Linux"
+        };
+        let release = if cfg!(windows) {
+            command("cmd.exe", &["/d", "/c", "ver"], 3)
+        } else {
+            command("uname", &["-r"], 3)
+        };
+        format!("{name} {}", release.trim()).trim().into()
+    })
+    .as_str()
+}
+pub(super) fn machine() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "arm64",
+        ("windows", "x86_64") => "AMD64",
+        ("windows", "aarch64") => "ARM64",
+        (_, arch) => arch,
+    }
+}
+
 pub fn collect() -> Result<Value> {
     let mut v: Value = serde_json::from_str(&crate::system::snapshot())?;
     v["disks"] = v
@@ -108,32 +157,8 @@ pub fn collect() -> Result<Value> {
         .unwrap()
         .remove("volumes")
         .unwrap_or_default();
-    static OS: OnceLock<String> = OnceLock::new();
-    v["os"] = OS
-        .get_or_init(|| {
-            let name = if cfg!(windows) {
-                "Windows"
-            } else if cfg!(target_os = "macos") {
-                "Darwin"
-            } else {
-                "Linux"
-            };
-            let release = if cfg!(windows) {
-                command("cmd.exe", &["/d", "/c", "ver"], 3)
-            } else {
-                command("uname", &["-r"], 3)
-            };
-            format!("{name} {}", release.trim()).trim().into()
-        })
-        .as_str()
-        .into();
-    v["arch"] = (match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "arm64",
-        ("windows", "x86_64") => "AMD64",
-        ("windows", "aarch64") => "ARM64",
-        (_, arch) => arch,
-    })
-    .into();
+    v["os"] = os_release().into();
+    v["arch"] = machine().into();
     v["cpu"]["logical"] = json!(crate::system::logical_cpus());
     if !cfg!(windows) {
         static GPU: OnceLock<Vec<Value>> = OnceLock::new();
@@ -190,4 +215,42 @@ pub fn collect() -> Result<Value> {
         .into();
     v["sampler"] = "rust".into();
     Ok(valid_resources(&v).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fallback_gpu_names_preserve_first_seen_order() {
+        let names = ["GPU B", "", "GPU A", "GPU B"];
+        assert_eq!(gpu_labels(names.into_iter()), [json!({"name":"GPU B"}), json!({"name":"GPU A"})]);
+    }
+
+
+    #[test]
+    fn a_manual_refresh_during_sampling_runs_once_with_the_latest_request() {
+        let cache = Cache::new(json!(0));
+        let (release, blocked) = std::sync::mpsc::channel();
+        cache.refresh(false, 60, move || {
+            blocked.recv()?;
+            Ok(json!(1))
+        });
+        let (superseded, previously_queued) = std::sync::mpsc::channel();
+        cache.refresh(true, 60, move || {
+            superseded.send(())?;
+            Ok(json!(99))
+        });
+        let (called, result) = std::sync::mpsc::channel();
+        cache.refresh(true, 60, move || {
+            called.send(())?;
+            Ok(json!(2))
+        });
+        assert!(cache.manual_refresh_in_progress());
+        release.send(()).unwrap();
+        result.recv_timeout(Duration::from_secs(5)).unwrap();
+        cache.close();
+        assert!(!cache.manual_refresh_in_progress());
+        assert_eq!(cache.value(), 2);
+        assert!(previously_queued.try_recv().is_err());
+    }
 }

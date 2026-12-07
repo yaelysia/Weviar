@@ -38,21 +38,32 @@ pub fn executable(name: &str) -> Option<PathBuf> {
             path.is_file().then_some(path)
         }
     };
-    if p.components().count() > 1 {
-        return check(p.to_owned());
-    }
-    for folder in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
-        for suffix in if cfg!(windows) {
-            &["", ".exe", ".cmd", ".bat"][..]
-        } else {
-            &[""][..]
-        } {
-            if let Some(path) = check(folder.join(format!("{name}{suffix}"))) {
-                return Some(path);
+    let locate = |path: PathBuf| {
+        // npm installs a Unix shell shim alongside the Windows launcher.
+        #[cfg(windows)]
+        if path.extension().is_none() {
+            for ext in ["com", "exe", "bat", "cmd"] {
+                if let Some(found) = check(path.with_extension(ext)) {
+                    return Some(found);
+                }
             }
         }
+        check(path)
+    };
+    if p.components().count() > 1 {
+        return locate(p.to_owned());
     }
-    None
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .find_map(|folder| locate(folder.join(p)))
+}
+
+pub fn user_executable(name: &str) -> Option<PathBuf> {
+    executable(name).or_else(|| {
+        let path = home().ok()?
+            .join(".local/bin")
+            .join(format!("{name}{}", env::consts::EXE_SUFFIX));
+        executable(path.to_str()?)
+    })
 }
 
 pub fn install_binary(source: &Path, to: &Path) -> Result<()> {
@@ -187,6 +198,28 @@ pub fn show_argv(command: &[String]) -> String {
         shell_words::join(command)
     }
 }
+#[cfg(unix)]
+static TERMINAL_LAUNCHERS: std::sync::Mutex<Vec<std::process::Child>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn launch_terminal(cmd: &mut Command) -> Result<()> {
+    super::detached(cmd);
+    let child = cmd.stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null())
+        .spawn()?;
+    TERMINAL_LAUNCHERS.lock().unwrap().push(child);
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn reap_terminal_launchers() {
+    TERMINAL_LAUNCHERS
+        .lock()
+        .unwrap()
+        .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+}
+
 pub fn open_terminal(command: &[String]) -> Result<Value> {
     let display = show_argv(command);
     let mut launched = false;
@@ -211,15 +244,13 @@ pub fn open_terminal(command: &[String]) -> Result<Value> {
         let script="on run argv\n tell application \"Terminal\"\n do script item 1 of argv\n activate\n end tell\nend run";
         let mut cmd = Command::new("osascript");
         cmd.args(["-e", script, &display]);
-        super::detached(&mut cmd);
-        cmd.stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .stdin(Stdio::null())
-            .spawn()?;
+        launch_terminal(&mut cmd)?;
         launched = true;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
-    if env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some() {
+    if ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| {
+        env::var_os(name).is_some_and(|display| !display.is_empty())
+    }) {
         for (name, flag) in [
             ("x-terminal-emulator", "-e"),
             ("gnome-terminal", "--"),
@@ -229,11 +260,7 @@ pub fn open_terminal(command: &[String]) -> Result<Value> {
             if let Some(bin) = executable(name) {
                 let mut cmd = Command::new(bin);
                 cmd.arg(flag).args(command);
-                super::detached(&mut cmd);
-                cmd.stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .stdin(Stdio::null())
-                    .spawn()?;
+                launch_terminal(&mut cmd)?;
                 launched = true;
                 break;
             }
@@ -275,3 +302,20 @@ fn terminal_reply(op: &str, data: &[u8]) -> Result<Value> {
 
 mod discovery;
 pub use discovery::{claude, claude_cli, claude_state};
+
+#[cfg(all(test, unix))]
+mod launcher_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn reaps_finished_terminal_launchers() {
+        launch_terminal(Command::new("/bin/sh").args(["-c", "exit 0"])).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !TERMINAL_LAUNCHERS.lock().unwrap().is_empty() {
+            reap_terminal_launchers();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}

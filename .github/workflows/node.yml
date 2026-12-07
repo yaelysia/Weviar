@@ -59,7 +59,7 @@ jobs:
           cargo test --locked --manifest-path terminal-prototype/Cargo.toml
           cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml
       - name: 验证原生业务入口及兼容适配
-        run: python -B -m unittest -v tests.test_native_system tests.test_native_peer tests.test_native_codex tests.test_native_http
+        run: python -B -m unittest -v tests.test_native_system tests.test_native_peer tests.test_native_codex tests.test_native_http tests.test_node_codex_dispatch
       - name: 验证节点能力与更新流程
         shell: bash
         run: |

@@ -132,14 +132,14 @@ pub(crate) fn codex() -> io::Result<Command> {
         }
     }
     #[cfg(target_os = "linux")]
-    if env::var_os("WSL_DISTRO_NAME").is_some() {
+    {
         if let Some(exe) = workbench_terminal_prototype::node::components::executable("codex.exe") {
             return Ok(Command::new(exe));
         }
         let powershell = Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
         if powershell.is_file() {
             let found = Command::new(powershell).args(["-NoProfile", "-NonInteractive", "-Command",
-                "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $p=Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1; if ($p) { Join-Path $p.InstallLocation 'app\\resources\\codex.exe' }"])
+                "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $cli=Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue; if ($cli) { $cli.Source; exit }; $p=Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1; if ($p) { Join-Path $p.InstallLocation 'app\\resources\\codex.exe' }"])
                 .stdin(Stdio::null()).output()?;
             let windows = String::from_utf8_lossy(&found.stdout);
             if found.status.success() && !windows.trim().is_empty() {
@@ -289,6 +289,16 @@ fn serve() -> io::Result<i32> {
         ));
     }
     let root = resolve_worktree(&canonical(workspace)?, &worktree)?;
+    // Repeated remote requests carry the cwd returned by the previous handshake.
+    #[cfg(target_os = "linux")]
+    let cwd = if cwd.starts_with(r"\\")
+        || (cwd.as_bytes().get(1) == Some(&b':')
+            && matches!(cwd.as_bytes().get(2), Some(b'/' | b'\\')))
+    {
+        workbench_terminal_prototype::agent::worker::wsl_path("-u", &cwd)?
+    } else {
+        cwd
+    };
     let cwd = inside(&root, &cwd, false)?;
     let images: Vec<_> = images
         .iter()
@@ -308,17 +318,19 @@ fn serve() -> io::Result<i32> {
     }
     let mut header = Vec::new();
     write_value(&mut header, "workbench-codex-1")?;
-    for path in std::iter::once(&root)
-        .chain(std::iter::once(&cwd))
-        .chain(&images)
-    {
-        write_value(
-            &mut header,
-            path.to_str()
-                .ok_or_else(|| error("Codex paths must be UTF-8"))?,
-        )?;
+    let mut command = codex()?;
+    let utf8 = |p: &Path| {
+        p.to_str()
+            .ok_or_else(|| error("Codex paths must be UTF-8"))
+            .map(str::to_owned)
+    };
+    write_value(&mut header, &utf8(&root)?)?;
+    for path in std::iter::once(&cwd).chain(&images) {
+        let cli_path =
+            workbench_terminal_prototype::agent::worker::cli_path(&command, &utf8(path)?)?;
+        write_value(&mut header, &cli_path)?;
     }
-    workbench_terminal_prototype::agent::relay(codex()?.args(APP_SERVER).current_dir(&cwd), &header)
+    workbench_terminal_prototype::agent::relay(command.args(APP_SERVER).current_dir(&cwd), &header)
 }
 
 fn code(status: ExitStatus) -> i32 {
