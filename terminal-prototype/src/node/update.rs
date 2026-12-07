@@ -423,7 +423,24 @@ fn switch(
     Ok(())
 }
 
-fn prune(versions: &Path, old: &Path, installed: &Path) {
+fn process_commands() -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile","-NonInteractive","-Command",
+        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (Get-CimInstance Win32_Process -Property CommandLine -ErrorAction Stop).CommandLine"]);
+        c
+    };
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new("ps");
+        c.args(["-axww", "-o", "command="]);
+        c
+    };
+    output(&mut cmd, 8, 32 << 20)
+}
+
+fn prune(versions: &Path, old: &Path, installed: &Path, snapshot: impl FnOnce() -> Result<Vec<u8>>) {
     let Ok(items) = fs::read_dir(versions) else {
         return;
     };
@@ -448,22 +465,13 @@ fn prune(versions: &Path, old: &Path, installed: &Path) {
     if unused.is_empty() {
         return;
     }
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = Command::new("powershell.exe");
-        c.args(["-NoProfile","-NonInteractive","-Command",
-        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (Get-CimInstance Win32_Process).CommandLine"]);
-        c
-    };
-    #[cfg(unix)]
-    let mut cmd = {
-        let mut c = Command::new("ps");
-        c.args(["-axww", "-o", "command="]);
-        c
-    };
-    let Ok(raw) = output(&mut cmd, 8, 32 << 20) else {
+    let Ok(raw) = snapshot() else {
         return;
     };
+    // Even the enumerator itself would appear in a successful process list.
+    if raw.iter().all(u8::is_ascii_whitespace) {
+        return;
+    }
     let commands = String::from_utf8_lossy(&raw);
     #[cfg(windows)]
     let commands = commands.to_ascii_lowercase();
@@ -542,7 +550,7 @@ pub fn run(
         report(json!({"phase":"switching","latest":v}))?;
         switch(app, state, pid, Some((&next, v, &slot)), workbench)?;
         report(json!({"phase":"complete","latest":v}))?;
-        prune(&versions, app, &next);
+        prune(&versions, app, &next, process_commands);
         Ok(())
     };
     if let Err(e) = perform() {
@@ -555,6 +563,30 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prune_keeps_active_slots_and_defers_cleanup_without_a_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let versions = tmp.path();
+        let slot = |n: u8| {
+            let path = versions.join(format!("v1.2.3-{n:032x}"));
+            fs::create_dir(&path).unwrap();
+            path
+        };
+        let old = slot(1);
+        let installed = slot(2);
+        let worker = slot(3);
+        let idle = slot(4);
+        let previous_app = old.join("app");
+        prune(versions, &previous_app, &installed, || bail!("snapshot unavailable"));
+        assert!(idle.is_dir() && worker.is_dir());
+        prune(versions, &previous_app, &installed, || Ok(b"\r\n ".to_vec()));
+        assert!(idle.is_dir() && worker.is_dir());
+        let command = format!("worker {}/app/run", worker.file_name().unwrap().to_str().unwrap());
+        prune(versions, &previous_app, &installed, || Ok(command.into_bytes()));
+        assert!(old.is_dir() && installed.is_dir() && worker.is_dir());
+        assert!(!idle.exists());
+    }
+
     #[test]
     fn interrupted_update_is_recognized_only_after_the_owner_releases_the_lock() {
         let state = tempfile::tempdir().unwrap();

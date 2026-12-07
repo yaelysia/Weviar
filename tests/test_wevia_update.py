@@ -686,10 +686,8 @@ class NativeSlotTest(unittest.TestCase):
             origin = f'http://127.0.0.1:{port}'
             pointer = state/'updates/current.json'
             kept = versions/('v8.0.0-' + 'a'*32)
-            discarded = versions/('v8.0.0-' + 'b'*32)
             kept_app = kept/'app'
             kept_app.mkdir(parents=True)
-            discarded.mkdir()
             (kept_app/'wevia-release.json').write_text(json.dumps({**manifest, 'version': '8.0.0'}))
             shutil.copy2(gh, kept/name)
             pointer.write_text(json.dumps({'version': '8.0.0', 'slot': kept.name}))
@@ -733,8 +731,8 @@ class NativeSlotTest(unittest.TestCase):
                     health = update.health(origin)
                     self.assertEqual(health['version'], NEXT)
                     self.assertEqual(health['state_id'], before['state_id'])
+                    self.assertIsNone(holder.poll())
                     self.assertTrue(kept.is_dir())
-                    self.assertFalse(discarded.exists())
                     record = json.loads(pointer.read_text())
                     self.assertEqual(record['version'], NEXT)
                     if broken:
