@@ -18,6 +18,20 @@
 
 **验收入口**　`tools/test-node-package.py` 通过解压后的入口验证管理、存储、SSE 及持久终端，并在旧终端和任务仍运行时切换安装槽。无 Python 用例移出包内适配器和运行时，使用不含 Python 的 PATH 启动同一节点。真实模型、设备升级与正式发布均独立于这组测试。
 
+### 迁移兼容性复核
+
+以公开提交 `e384a4a` 的节点行为为基准，复核 `4acee9b` 的默认 Rust 节点。以下用例使用合成账户状态、临时目录和独立子进程。
+
+| 范围 | 可重复验证的行为 | 验证入口 |
+| --- | --- | --- |
+| 资源与进程 | 保持内存口径、卷筛选和终止时的启动身份校验。覆盖长时间累计 CPU 计数与后备 GPU 名称去重。 | Rust 系统单元测试、`tests.test_native_system` |
+| 节点与管理 | 核对 33 项管理操作及其参数；在两个独立 Rust 节点间验证配对、控制连接复用、定向管理、存储任务查询与 MCP 能力调用，并检查后台探测和增量推送。状态与配置可以独立于存储目录读取。 | `tests.test_native_http`、`tests.test_native_peer`、`tests.test_wevia_manage` |
+| 存储 | 验证只读连接复用、跨页目录、配置异常时的复制预检、冲突保护、空目录与云盘配额计量。Linux/macOS 另用 OpenSSH SFTP 子系统对比配对复制的两端字节。 | Rust 存储测试、`tests.test_storage_peer`、发行包中的真实 Rclone |
+| Agent | 验证任务中断后保留已有输出、问题重试、恢复与分叉、只读配对派单、CLI 与 WSL 路径及独立工作进程生命周期。 | `tests.test_native_codex`、`tests.test_node_codex_dispatch` |
+| 启动与更新 | 实际启动器处理异常残留 PID、旧工作台默认状态目录、含方括号的安装路径，以及活动槽的 CLI 委派。合成发布包验证下载、摘要、切换、保留在用槽，并在候选报告错误身份或留下损坏 PID 后恢复原指针和节点身份。 | `tests.test_wevia_update.NativeSlotTest`、`tools/test-node-package.py` |
+
+真实模型响应、真实异地网络和真实设备升级未纳入此次验收。双节点用例在回环上替代 SSH 传输与 Agent 服务，WSL 路径转换使用合成 CLI，GPU 名称与计数边界由夹具检查。
+
 在同一 Linux 隔离环境，在切换发行入口的开发包中用同一套组件、空配对目录分别启动 Python 服务与 Rust 服务。只统计节点主进程，PSS 分别为 25.23 MiB、7.22 MiB。每次新建本机连接并验证账户，40 次 `GET /api/nodes` 的中位数分别为 3.17 ms、2.12 ms。该测量不含网络对端、独立终端、Rclone 或可选 Agent 的内存。
 
 在同一 Linux 工作区，20,000 条合成 Rclone 目录记录从冷加载、按名称排序到取首 201 行，5 次中位数为 Python 150.4 ms、Rust 21.1 ms。测量范围为解析与索引，排除 Rclone、磁盘和网络传输。

@@ -21,6 +21,9 @@ from pathlib import Path
 root = Path(__file__).parent
 thread = '00000000-0000-4000-8000-000000000001'
 turn = 'fixture-turn'
+scenario = (root/'scenario').read_text() if (root/'scenario').exists() else ''
+source = '00000000-0000-4000-8000-000000000002'
+unarchived = False
 def send(v):
     print(json.dumps(v), flush=True)
 def note(method, **params):
@@ -28,9 +31,10 @@ def note(method, **params):
 def finish():
     note('item/completed', item={'type':'agentMessage','text':'合成答复'})
     note('thread/tokenUsage/updated', tokenUsage={'total':{'inputTokens':12},'last':{'inputTokens':2}})
-    note('turn/completed', turn={'id':turn, 'status':'completed'})
+    note('turn/completed', turn={'id':turn, 'status':'interrupted' if scenario == 'interrupt' else 'completed'})
 if sys.argv[1:2] == ['archive']:
-    (root/'archived').write_text(sys.argv[2])
+    with (root/'archived').open('a') as f:
+        print(sys.argv[2], file=f)
     sys.exit()
 if sys.argv[1:2] == ['codex-relay']:
     assert sys.argv[2:4] == ['a'*64, 'fixture']
@@ -42,6 +46,8 @@ if sys.argv[1:2] == ['codex-relay']:
         sys.exit()
     assert sys.argv[4] == 'serve'
     fields = [field() for _ in range(7)]
+    if scenario == 'bad-worktree':
+        sys.exit('Target Git HEAD does not match the requested revision')
     assert fields == ['workbench-codex-1', '/workspace', '', '.', '', '1', '0']
     for s in ('workbench-codex-1', '/workspace', '/workspace'):
         sys.stdout.buffer.write(str(len(s)).encode()+b'\n'+s.encode())
@@ -51,13 +57,33 @@ else:
 for line in sys.stdin:
     m = json.loads(line)
     method = m.get('method')
+    with (root/'requests.jsonl').open('a', encoding='utf-8') as f:
+        print(json.dumps(m), file=f)
     if method == 'initialized':
         continue
     if method == 'initialize':
         send({'id':m['id'], 'result':{}})
+    elif method == 'thread/unarchive':
+        assert m['params']['threadId'] == source
+        unarchived = True
+        send({'id':m['id'], 'result':{}})
+    elif method in ('thread/resume','thread/fork'):
+        assert m['params']['threadId'] == source and m['params']['excludeTurns']
+        if not unarchived:
+            send({'id':m['id'], 'error':{'message':f'session {source} is archived.'}})
+        else:
+            if method == 'thread/resume':
+                thread = source
+            send({'id':m['id'], 'result':{'thread':{'id':thread}}})
     elif method == 'thread/start':
         assert m['params']['sandbox'] in ('read-only', 'workspace-write')
         send({'id':m['id'], 'result':{'thread':{'id':thread}}})
+    elif method == 'review/start':
+        assert m['params']['target'] == {'type':'baseBranch', 'branch':'main'}
+        assert m['params']['delivery'] == 'inline'
+        send({'id':m['id'], 'result':{'turn':{'id':turn}}})
+        note('turn/completed', turn={'id':turn, 'status':'completed',
+             'items':[{'type':'exitedReviewMode','review':'合成审查结果'}]})
     elif method == 'turn/start':
         send({'id':m['id'], 'result':{'turn':{'id':turn}}})
         note('item/started', item={'id':'item', 'type':'fileChange'})
@@ -99,14 +125,19 @@ class NativeCodexTest(unittest.TestCase):
         self.request = {'workspace':str(self.root), 'cwd':str(self.root), 'task':'fixture',
                         'project':'fixture', 'skip_git_repo_check':True, 'images':[]}
 
-    def launch(self, device=None):
+    def launch(self, device=None, *, env=None, lock=None):
         (self.target/'request.json').write_text(json.dumps(self.request), encoding='utf-8')
         (self.target/'status.json').write_text(json.dumps({'id':self.target.name,'status':'working'}), encoding='utf-8')
         with patch.object(codex_tasks, '__file__', str(self.app)), patch.object(
                 codex_tasks.codex_remote, 'local_cli', return_value=str(self.peer)):
-            cmd = codex_tasks.worker_command(self.target, device, managed=True)
+            cmd = codex_tasks.worker_command(self.target, device, managed=lock is None)
         self.assertEqual(cmd[1], 'codex-task')
-        child = subprocess.Popen(cmd, env={**os.environ, 'WORKBENCH_CODEX':str(self.peer)})
+        child_env = {**os.environ, 'WORKBENCH_CODEX': str(self.peer), **(env or {})}
+        child_options = {}
+        if lock is not None:
+            child_env['WEVIA_CODEX_RUNNER_FD'] = str(lock.fileno())
+            child_options['pass_fds'] = (lock.fileno(),)
+        child = subprocess.Popen(cmd, env=child_env, **child_options)
         def cleanup():
             if child.poll() is None:
                 (self.target/'cancel').touch()
@@ -137,8 +168,111 @@ class NativeCodexTest(unittest.TestCase):
         result = status['result']
         self.assertEqual(result['content'][1]['text'], '合成答复')
         self.assertEqual(json.loads(result['content'][0]['text'])['usage'], {'input_tokens':12})
-        self.assertEqual((self.root/'archived').read_text(), status['codex_session_id'])
+        self.assertEqual((self.root/'archived').read_text().splitlines(), [status['codex_session_id']])
         self.assertFalse(marker.exists())
+
+    def test_interrupted_provider_keeps_partial_output_and_archives_thread(self):
+        (self.root/'scenario').write_text('interrupt')
+        status = self.result(self.launch())
+        self.assertEqual(status['status'], 'cancelled')
+        self.assertEqual((self.target/'result.txt').read_text(encoding='utf-8'), '合成答复')
+        self.assertTrue((self.root/'archived').is_file())
+
+    def test_resume_and_fork_restore_archive_and_review_fallback_output(self):
+        source = '00000000-0000-4000-8000-000000000002'
+        for action in ('resume', 'fork'):
+            with self.subTest(action=action):
+                self.request.update(session={'action':action}, source_thread=source,
+                                    review={'target':'base','ref':'main'})
+                status = self.result(self.launch())
+                self.assertEqual(status['status'], 'completed', status.get('error'))
+                self.assertEqual(status['result']['content'][1]['text'], '合成审查结果')
+                thread = status['codex_session_id']
+                self.assertEqual(thread == source, action == 'resume')
+                self.assertCountEqual((self.root/'archived').read_text().splitlines(), {source, thread})
+                (self.root/'archived').unlink()
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux WSL compatibility')
+    def test_windows_cli_uses_translated_paths_but_preserves_local_task_directory(self):
+        self.peer.rename(self.root/'codex.exe')
+        converter = self.root/'wslpath'
+        converter.write_text('#!/bin/sh\nprintf "windows:%s\\n" "$2"\n')
+        converter.chmod(0o700)
+        img = self.root/'fixture.png'
+        img.touch()
+        self.request.update(images=[str(img)], ephemeral=True, model='fixture-model',
+                            output_schema={'type':'object'}, reasoning_effort='low')
+        status = self.result(self.launch(env={'WORKBENCH_CODEX':'', 'HOME':str(self.root),
+                                             'NVM_DIR':str(self.root), 'PATH':str(self.root)}))
+        self.assertEqual(status['status'], 'completed', status.get('error'))
+        self.assertNotIn('codex_session_id', status)
+        self.assertFalse((self.root/'archived').exists())
+        self.assertEqual(json.loads(status['result']['content'][0]['text'])['cwd'],str(self.root))
+        rows = [json.loads(v) for v in (self.root/'requests.jsonl').read_text().splitlines()]
+        settings, = [v['params'] for v in rows if v.get('method') == 'thread/start']
+        self.assertEqual(settings['cwd'], 'windows:' + str(self.root))
+        self.assertEqual(settings['runtimeWorkspaceRoots'], [settings['cwd']])
+        turn, = [v['params'] for v in rows if v.get('method') == 'turn/start']
+        self.assertEqual(turn['input'][1], {'type':'localImage','path':'windows:' + str(img)})
+        self.assertEqual(turn['outputSchema'], {'type':'object'})
+        self.assertEqual(turn['effort'], 'low')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux WSL compatibility')
+    def test_paired_windows_provider_accepts_cwd_from_previous_handshake(self):
+        from codex_remote import frame, read_field
+        from io import BytesIO
+        self.peer.rename(self.root/'codex.exe')
+        converter = self.root/'wslpath'
+        converter.write_text("#!/bin/sh\ncase \"$1\" in\n"
+                             "  -w) printf 'C:%s\\n' \"$2\";;\n"
+                             "  -u) printf '%s\\n' \"${2#C:}\";;\nesac\n")
+        converter.chmod(0o700)
+        cwd = self.root/'project'
+        cwd.mkdir()
+        img = cwd/'input.png'
+        img.touch()
+        binary = self.app.parent / 'terminal-bin' / ARCH / ('workbench' + SUFFIX)
+        env = {**os.environ,'WORKBENCH_CODEX':str(self.root/'codex.exe'),'PATH':str(self.root)}
+        for requested in ('project', 'C:' + str(cwd)):
+            inputs = ['workbench-codex-1', str(self.root), '', requested, '', '1', '1', str(img)]
+            reply = subprocess.run([binary, 'codex-provider','serve'], input=b''.join(map(frame,inputs)),
+                                   capture_output=True, timeout=8, env=env)
+            self.assertEqual(reply.returncode, 0, reply.stderr)
+            header = BytesIO(reply.stdout)
+            self.assertEqual([read_field(header) for _ in range(4)],
+                             ['workbench-codex-1', str(self.root), 'C:' + str(cwd), 'C:' + str(img)])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows executable lookup')
+    def test_windows_npm_shim_prefers_launchable_wrapper(self):
+        (self.root/'codex').write_text('#!/bin/sh\n')
+        (self.root/'peer.py').write_text('print("fixture-version")\n')
+        binary = self.app.parent / 'terminal-bin' / ARCH / ('workbench' + SUFFIX)
+        for setting in ('codex', str(self.root/'codex')):
+            probe = subprocess.run([binary, 'codex-provider', 'cli-info'], capture_output=True, check=True,
+                                   timeout=8, env={**os.environ,'WORKBENCH_CODEX':setting,'PATH':str(self.root)})
+            cli, version = probe.stdout.split(b'\0',1)
+            self.assertEqual(Path(os.fsdecode(cli)), self.peer)
+            self.assertEqual(version.strip(), b'fixture-version')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux descriptor inspection')
+    def test_inherited_runner_lock_only_belongs_to_the_worker(self):
+        script = self.root/'peer.py'
+        script.write_text("import os\nfrom pathlib import Path\n"
+                          "fds = Path('/proc/self/fd').iterdir()\n"
+                          "assert not any(str(p.resolve()).endswith('runner.lock') for p in fds)\n"
+                          + PEER, encoding='utf-8')
+        with codex_tasks.wb.job_lock(self.target) as lock:
+            child = self.launch(lock=lock)
+        status = self.result(child)
+        self.assertEqual(status['status'], 'completed', status.get('error'))
+
+    def test_paired_handshake_failure_reports_remote_reason(self):
+        peer = {'id':'a'*64,'account':'fixture','name':'fixture'}
+        self.request.update(execution_device=peer, workspace='/workspace', cwd='.')
+        (self.root/'scenario').write_text('bad-worktree')
+        status = self.result(self.launch(peer))
+        self.assertEqual(status['status'], 'failed')
+        self.assertIn('Target Git HEAD does not match', status['error'])
 
     def test_readonly_paired_task_uses_relay_and_returned_workspace(self):
         peer = {'id':'a'*64,'account':'fixture','name':'fixture'}
@@ -193,6 +327,39 @@ class NativeCodexTest(unittest.TestCase):
         self.assertFalse((self.target/'events.jsonl').exists())
 
 class NativeManagementJobTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', 'nvm service environment')
+    def test_codex_install_reports_version_with_provider_nvm_environment(self):
+        worker = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release/workbench'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            provider = root/'.local/share/claude-workbench/bin/workbench'
+            provider.parent.mkdir(parents=True)
+            shutil.copy2(worker, provider)
+            tools = root/'tools'
+            tools.mkdir()
+            nvm = root/'.nvm'
+            nvm_bin = nvm/'bin'
+            nvm_bin.mkdir(parents=True)
+            (nvm/'nvm.sh').write_text('nvm() { printf "%s\\n" "$NVM_DIR/bin/node"; }\n')
+            (tools/'bash').symlink_to(shutil.which('bash'))
+            node = nvm_bin/'node'
+            node.write_text('#!/bin/sh\nprintf "nvm-fixture-version\\n"\n')
+            node.chmod(0o700)
+            npm = tools/'npm'
+            npm.write_text('#!/bin/sh\nprintf "#!/usr/bin/env node\\n" > "$NVM_DIR/bin/codex"\n'
+                           '/bin/chmod 700 "$NVM_DIR/bin/codex"\n')
+            npm.chmod(0o700)
+            job = root/'management-jobs/codex'
+            job.mkdir(parents=True)
+            record = {'id':'fixture-job','phase':'queued','action':'install'}
+            (job/'status.json').write_text(json.dumps(record))
+            env = {**os.environ, 'WORKBENCH_CODEX':'','HOME':str(root),'NVM_DIR':str(nvm),'PATH':str(tools)}
+            subprocess.run([worker,'manage-job',root,root,'codex',record['id'],'install'],
+                           env=env, timeout=10, check=True)
+            value = json.loads((job/'status.json').read_bytes())
+            self.assertEqual(value.get('phase'), 'complete', value.get('message'))
+            self.assertEqual(value['version'], 'nvm-fixture-version')
+
     def test_detached_agent_update_uses_the_selected_cli_and_records_its_version(self):
         worker = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release' / ('workbench' + SUFFIX)
         with tempfile.TemporaryDirectory() as folder:
@@ -304,6 +471,23 @@ class NativeTaskStateTest(unittest.TestCase):
             self.assertTrue((self.target / 'cancel').exists())
             codex_tasks.answer(route, self.id, private['id'], None)
             self.assertEqual(codex_tasks.questions_for(route), [])
+
+    def test_dashboard_retry_finishes_an_issued_receipt_without_an_answer_file(self):
+        import bridge
+        qid = 'c' * 32
+        answer = {'scope':'原回答'}
+        bridge.save(self.target / 'questions.json', [{'id':qid, 'questions':[{'id':'scope','question':'范围'}]}])
+        bridge.save(self.target / f'issued-{qid}.json',
+                    {'id':qid, 'answer_key':codex_tasks.codex_questions.answer_key(answer)})
+        with codex_tasks.wb.job_lock(self.target):
+            with self.assertRaises(ValueError):
+                codex_tasks.answer('fixture', self.id, qid, {'scope':'其他回答'})
+            destination = self.target / f'answer-{qid}.json'
+            self.assertFalse(destination.exists())
+            codex_tasks.answer('fixture', self.id, qid, answer)
+            self.assertEqual(json.loads(destination.read_bytes()), {'answers':{'scope':{'answers':['原回答']}}})
+            with self.assertRaises(ValueError):
+                codex_tasks.answer('fixture', self.id, qid, answer)
 
     def test_manager_status_errors_leave_working_record_available_for_retry(self):
         import bridge

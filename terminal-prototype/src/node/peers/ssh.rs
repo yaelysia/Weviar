@@ -102,19 +102,9 @@ impl Peers {
                     status.code() != Some(255),
                     "SSH 握手或登录失败，请检查对端接入和公钥授权。"
                 );
-                let route = String::from_utf8_lossy(&err)
-                    .lines()
-                    .filter_map(|line| {
-                        let (_, rest) = line.split_once("iroh::_events::path::selected:")?;
-                        let (_, rest) = rest.split_once("network_path=")?;
-                        if rest.starts_with("Ip(") {
-                            Some("direct")
-                        } else if rest.starts_with("Relay(") {
-                            Some("relay")
-                        } else {
-                            None
-                        }
-                    })
+                let route = err
+                    .split(|b| *b == b'\n')
+                    .filter_map(crate::peer_control::selected_route)
                     .next_back()
                     .unwrap_or("")
                     .to_owned();

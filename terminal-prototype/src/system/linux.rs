@@ -107,6 +107,12 @@ fn pidfds() -> bool {
     *SUPPORTED.get_or_init(|| pidfd(std::process::id()).is_ok())
 }
 
+fn cpu_nanoseconds(ticks: u64, hz: i64) -> Option<u64> {
+    let hz = u128::try_from(hz).ok()?;
+    let nanos = (u128::from(ticks) * 1_000_000_000).checked_div(hz)?;
+    u64::try_from(nanos).ok()
+}
+
 pub fn processes() -> io::Result<Vec<Process>> {
     let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -115,7 +121,7 @@ pub fn processes() -> io::Result<Vec<Process>> {
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
         let Some((name, ppid, stamp, cpu, rss)) = stat(pid) else { continue };
         rows.push(Process { pid, ppid, name, stamp: Some(stamp),
-            cpu_ns: (tick > 0).then(|| cpu.saturating_mul(1_000_000_000) / tick as u64),
+            cpu_ns: cpu_nanoseconds(cpu, tick),
             rss: (page > 0 && rss >= 0).then(|| (rss as u64).saturating_mul(page as u64)),
             terminable: pidfds() });
     }
@@ -176,6 +182,15 @@ pub fn socket_owner(client: u32, cp: u16, server: u32, sp: u16) -> bool {
 mod tests {
     use super::{mount_paths, OsStr, OsString};
     use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn process_clock_keeps_advancing_on_busy_long_running_processes() {
+        let ticks = 20_000_000_000;
+        let nanos = super::cpu_nanoseconds(ticks, 100).unwrap();
+        assert_eq!(nanos, 200_000_000_000_000_000);
+        assert_eq!(super::cpu_nanoseconds(ticks + 1, 100), Some(nanos + 10_000_000));
+        assert_eq!(super::cpu_nanoseconds(ticks, 0), None);
+    }
 
     #[test]
     fn selects_local_volumes_over_bind_aliases() {

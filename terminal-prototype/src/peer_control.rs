@@ -148,6 +148,26 @@ fn request_bytes(port: u16, route: &str, payload: Option<&[u8]>) -> Vec<u8> {
     out
 }
 
+pub(crate) fn selected_route(line: &[u8]) -> Option<&'static str> {
+    let clean;
+    let raw = if line.contains(&0x1b) {
+        clean = strip_ansi_escapes::strip(line);
+        &clean[..]
+    } else {
+        line
+    };
+    let log = String::from_utf8_lossy(raw);
+    let (_, after) = log.split_once("iroh::_events::path::selected:")?;
+    let (_, path) = after.split_once("network_path=")?;
+    if path.starts_with("Ip(") {
+        Some("direct")
+    } else if path.starts_with("Relay(") {
+        Some("relay")
+    } else {
+        None
+    }
+}
+
 fn route_hints(stderr: impl Read, route: Arc<AtomicU8>) {
     let mut stream = BufReader::new(stderr);
     let mut line = Vec::new();
@@ -161,15 +181,10 @@ fn route_hints(stderr: impl Read, route: Arc<AtomicU8>) {
         ) {
             break;
         }
-        let log = String::from_utf8_lossy(&line);
-        if let Some((_, after)) = log.split_once("iroh::_events::path::selected:") {
-            if let Some((_, path)) = after.split_once("network_path=") {
-                if path.starts_with("Ip(") {
-                    route.store(1, Ordering::Relaxed);
-                } else if path.starts_with("Relay(") {
-                    route.store(2, Ordering::Relaxed);
-                }
-            }
+        match selected_route(&line) {
+            Some("direct") => route.store(1, Ordering::Relaxed),
+            Some("relay") => route.store(2, Ordering::Relaxed),
+            _ => {}
         }
     }
 }
@@ -482,6 +497,18 @@ impl Drop for Pool {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn colored_pigeons_log_reports_the_last_selected_path() {
+        let hints = b"iroh::_events::path::selected: network_path=Ip(fixture)\n\x1b[32miroh::_events::path::selected\x1b[0m: network_path\x1b[0m=Relay(fixture)\n";
+        let last = Arc::new(AtomicU8::new(0));
+        route_hints(&hints[..], last.clone());
+        assert_eq!(last.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            hints.split(|b| *b == b'\n').filter_map(selected_route).next_back(),
+            Some("relay")
+        );
+    }
 
     #[test]
     fn consumes_one_framed_reply_and_rejects_ambiguous_lengths() {

@@ -38,12 +38,15 @@ pub(super) fn canonical(path: &Path) -> Result<PathBuf> {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
+            // A Windows disk prefix such as \\?\C: is not its volume root.
+            // Open only complete filesystem paths after their root is present.
+            Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
             Component::ParentDir => {
                 out.pop();
             }
             Component::CurDir => {}
-            other => {
-                out.push(other.as_os_str());
+            Component::Normal(name) => {
+                out.push(name);
                 match dunce::canonicalize(&out) {
                     Ok(p) => out = p,
                     Err(e)
@@ -58,18 +61,46 @@ pub(super) fn canonical(path: &Path) -> Result<PathBuf> {
     }
     Ok(out)
 }
+#[cfg(windows)]
+fn backend_root(path: &str) -> PathBuf {
+    // SFTP on the local Windows endpoint may report /C:/..., and Rclone
+    // local/alias backends can report the extended root with forward slashes.
+    let bytes = path.as_bytes();
+    let path = if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        &path[1..]
+    } else {
+        path
+    };
+    PathBuf::from(path.replace('/', "\\"))
+}
+#[cfg(unix)]
+fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> std::io::Result<same_file::Handle> {
+    same_file::Handle::from_path(path)
+}
+
 pub(super) fn overlaps(left: &Path, right: &Path, directory: bool) -> Result<bool> {
     if left == right || (directory && right.starts_with(left)) {
         return Ok(true);
     }
-    let Ok(a) = same_file::Handle::from_path(left) else {
+    let Ok(a) = file_identity(left) else {
         return Ok(false);
     };
     for p in right
         .ancestors()
         .take(if directory { usize::MAX } else { 1 })
     {
-        match same_file::Handle::from_path(p) {
+        match file_identity(p) {
             Ok(b) if b == a => return Ok(true),
             Ok(_) => {}
             Err(e)
@@ -157,14 +188,11 @@ impl Runtime {
             .as_str()
             .context("Rclone 返回了无效的后端根路径。")?;
         if info["Features"]["IsLocal"] == true || loc.source == format!("peer/{endpoint}") {
-            let path = if cfg!(windows) && path.as_bytes().get(2) == Some(&b':') {
-                path.trim_start_matches('/')
-            } else {
-                path
-            };
+            #[cfg(windows)]
+            let path = backend_root(path);
             return Ok((
                 "local".into(),
-                canonical(&Path::new(path).join(child))?
+                canonical(&Path::new(&path).join(child))?
                     .to_string_lossy()
                     .into(),
             ));
@@ -195,7 +223,7 @@ impl Runtime {
                 .is_some_and(|s| s.starts_with("remote/"))
         });
         let config = if uses_remote {
-            Some(rclone::config_key(&exe, &env)?)
+            rclone::config_key(&exe, &env)
         } else {
             None
         };
@@ -355,7 +383,7 @@ impl Runtime {
         host.authorize_copy(&binds,||{
             let _jobs=self.jobs.lock().unwrap();
             ensure!(!self.closed.load(Ordering::Acquire),"节点正在退出。");
-            if let Some(s)=config {ensure!(rclone::config_key(&exe,&Env::new())?==s,"云盘配置已变化，请重新浏览并选择文件。");}
+            if config.is_some() {ensure!(rclone::config_key(&exe,&Env::new())==config,"云盘配置已变化，请重新浏览并选择文件。");}
             crate::node::private_directory(&folder)?;let jobs=records(&folder)?;
             ensure!(!jobs.iter().any(|r|r["phase"]=="running"),"已有文件复制正在进行。");
             let now=now();let remotes=cloud::scope(&src,&dst);let old=&jobs[11.min(jobs.len())..];
@@ -388,5 +416,49 @@ impl Runtime {
                 crate::node::write_json(&job.join("job.json"),&row)?;return Err(err);}
             self.invalidate(&row);Ok(json!({"job":id}))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_overlap_needs_only_metadata_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let alias = tmp.path().join("alias");
+        fs::write(&source, []).unwrap();
+        fs::hard_link(&source, &alias).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o200)).unwrap();
+        assert!(overlaps(&source, &alias, false).unwrap());
+        assert!(!overlaps(&source, &tmp.path().join("new"), false).unwrap());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn local_alias_identity_preserves_the_complete_windows_volume_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = dunce::canonicalize(tmp.path()).unwrap();
+        let verbatim = fs::canonicalize(tmp.path()).unwrap();
+        let file = "fixture.txt";
+        let expected = parent.join(file);
+        let root = verbatim.to_str().unwrap();
+        for spelling in [
+            root.to_owned(),
+            root.replace('\\', "/"),
+            parent.to_string_lossy().into_owned(),
+        ] {
+            let candidate = backend_root(&spelling).join(file);
+            assert_eq!(canonical(&candidate).unwrap(), expected);
+        }
+        let plain = parent.to_string_lossy().replace('\\', "/");
+        if plain.as_bytes().get(1) == Some(&b':') {
+            let sftp = backend_root(&format!("/{plain}")).join(file);
+            assert_eq!(canonical(&sftp).unwrap(), expected);
+        }
+        fs::write(&expected, []).unwrap();
+        assert!(overlaps(&expected, &canonical(&verbatim.join(file)).unwrap(), false).unwrap());
     }
 }

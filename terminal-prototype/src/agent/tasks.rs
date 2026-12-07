@@ -159,7 +159,7 @@ impl Task {
         let key = answer_key(answers)?;
         if let Some(committed) = issued.as_ref().and_then(|r| r["answer_key"].as_str()) {
             ensure!(
-                mcp && committed == key,
+                committed == key,
                 if mcp { ANSWER_CHANGED } else { QUESTION_GONE }
             );
         }

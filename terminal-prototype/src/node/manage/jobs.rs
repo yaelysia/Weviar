@@ -62,23 +62,30 @@ fn text_output(cmd: &mut Command) -> String {
         .unwrap_or_default()
 }
 
+// cli-info runs the version probe with the provider's resolved environment
+// (including an nvm Node directory when the node service lacks it in PATH).
+fn provider_info(provider: &Path) -> Option<(PathBuf, String)> {
+    let bytes = output(
+        Command::new(provider).args(["codex-provider", "cli-info"]),
+        8,
+        None,
+        65_536,
+    )
+    .ok()?;
+    let (path, version) = std::str::from_utf8(&bytes).ok()?.split_once('\0')?;
+    Some((PathBuf::from(path), version.trim().to_owned()))
+}
+fn installed_provider() -> Option<PathBuf> {
+    let path = data_home()
+        .ok()?
+        .join("bin")
+        .join(format!("workbench{}", env::consts::EXE_SUFFIX));
+    path.is_file().then_some(path)
+}
 fn cli(app: &Path, name: &str) -> Option<PathBuf> {
-    let home = components::home().ok()?;
     if name == "codex" {
-        let provider = data_home()
-            .ok()?
-            .join("bin")
-            .join(format!("workbench{}", env::consts::EXE_SUFFIX));
-        if provider.is_file() {
-            let v = output(
-                Command::new(provider).args(["codex-provider", "cli-info"]),
-                8,
-                None,
-                65_536,
-            )
-            .ok()?;
-            let end = v.iter().position(|&b| b == 0)?;
-            return Some(PathBuf::from(std::str::from_utf8(&v[..end]).ok()?));
+        if let Some(provider) = installed_provider() {
+            return provider_info(&provider).map(|(path, _)| path);
         }
         if let Some(value) = env::var_os("WORKBENCH_CODEX") {
             return executable(&value.to_string_lossy());
@@ -98,16 +105,17 @@ fn cli(app: &Path, name: &str) -> Option<PathBuf> {
     if name == "claude" {
         return components::claude_cli();
     }
-    executable(name).or_else(|| {
-        executable(
-            &home
-                .join(".local/bin")
-                .join(format!("{name}{}", env::consts::EXE_SUFFIX))
-                .to_string_lossy(),
-        )
-    })
+    components::user_executable(name)
 }
 pub(super) fn version(app: &Path, name: &str) -> Value {
+    if name == "codex" {
+        if let Some(provider) = installed_provider() {
+            return match provider_info(&provider) {
+                Some((_, version)) => version_row(true, &version),
+                None => version_row(false, ""),
+            };
+        }
+    }
     let path = cli(app, name);
     let value = path
         .as_ref()
@@ -121,7 +129,10 @@ pub(super) fn version(app: &Path, name: &str) -> Value {
             )
         })
         .unwrap_or_default();
-    json!({"installed":path.is_some(),"version":value.lines().next().filter(|s|!s.is_empty()).map(|s|s.chars().take(256).collect::<String>())})
+    version_row(path.is_some(), &value)
+}
+fn version_row(installed: bool, value: &str) -> Value {
+    json!({"installed":installed,"version":value.lines().next().filter(|s|!s.is_empty()).map(|s|s.chars().take(256).collect::<String>())})
 }
 
 fn folder(state: &Path, kind: &str) -> Result<PathBuf> {

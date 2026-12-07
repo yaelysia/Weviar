@@ -145,7 +145,9 @@ impl Runtime {
         if loc.source == "local" || !rclone::pool_allowed(env) {
             return Ok(None);
         }
-        let config = rclone::config_key(exe, env)?;
+        let Some(config) = rclone::config_key(exe, env) else {
+            return Ok(None);
+        };
         if let Some(p) = &loc.peer {
             if !matches!(p.platform.as_str(), "windows" | "linux" | "darwin") {
                 return Ok(None);
@@ -191,9 +193,9 @@ impl Runtime {
             .as_str()
             .is_some_and(|s| s.starts_with("remote/"));
         let config = if configured {
-            rclone::config_key(&exe, &env)?
+            rclone::config_key(&exe, &env)
         } else {
-            String::new()
+            None
         };
         let names = if configured {
             self.remotes(&exe, refresh)?
@@ -265,15 +267,12 @@ impl Runtime {
         } else if let Some(peer) = &loc.peer {
             let trust = rclone::stamp(&self.state.join("known_hosts")).ok();
             let key = rclone::stamp(&self.state.join("ssh_ed25519")).ok();
-            trust.zip(key).map(|(t, k)| {
-                format!(
-                    "{}:{k}:{t}:{}",
-                    peer.connection,
-                    rclone::config_key(&exe, &env).unwrap_or_default()
-                )
-            })
+            trust
+                .zip(key)
+                .zip(rclone::config_key(&exe, &env))
+                .map(|((t, k), config)| format!("{}:{k}:{t}:{config}", peer.connection))
         } else {
-            Some(config.clone())
+            config.clone()
         };
         let key = key_id.map(|i| (loc.source.clone(), loc.path.clone(), i));
         let owner = key
@@ -317,7 +316,7 @@ impl Runtime {
                     .time
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
             if key.is_some()
-                && (!configured || rclone::config_key(&exe, &Env::new())? == config)
+                && (!configured || rclone::config_key(&exe, &Env::new()) == config)
                 && size <= BUDGET as u64
                 && !retry
             {

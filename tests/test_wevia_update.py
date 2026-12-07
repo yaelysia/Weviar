@@ -648,3 +648,103 @@ class NativeUpdaterTest(unittest.TestCase):
                     if old.poll() is None:
                         old.terminate()
                     old.wait(timeout=5)
+
+
+class NativeSlotTest(unittest.TestCase):
+    def test_native_slots_install_preserve_live_worker_and_restore_prior_pointer(self):
+        suffix = '.exe' if os.name == 'nt' else ''
+        native = update.ROOT / 'terminal-prototype/target/release' / ('wevia' + suffix)
+        if not native.is_file():
+            self.skipTest('Build the native launcher first')
+        name = 'Wevia.exe' if os.name == 'nt' else 'wevia'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            state = root / 'state'
+            versions = state / 'updates/versions'
+            versions.mkdir(parents=True)
+            app = root / 'app'
+            app.mkdir()
+            manifest = {**update.RELEASE, 'node_runtime': 'rust'}
+            (app/'wevia-release.json').write_text(json.dumps(manifest))
+            initial = root / name
+            shutil.copy2(native, initial)
+            # A native fixture supplies release metadata and ZIPs on every OS.
+            # Its idle mode represents a worker still using a previous installation.
+            source = Path(__file__).with_name('fixtures')/'native-update-release.rs'
+            gh = root / ('gh' + suffix)
+            subprocess.run(['rustc', str(source), '-o', str(gh)], check=True, capture_output=True)
+            port = available_port()
+            env = {**os.environ, 'HOME': str(root), 'USERPROFILE': str(root), 'LOCALAPPDATA': str(root),
+                   'WEVIA_TEST_FIXTURES': str(root), 'WEVIA_LOOPBACK_PORT': str(port),
+                   'WORKBENCH_TERMINAL_HOME': str(root/'terminal')}
+            if os.name == 'nt':
+                system = Path(os.environ['SYSTEMROOT'])/'System32'
+                search = [root, system, system/'WindowsPowerShell/v1.0']
+            else:
+                search = [root, Path('/usr/bin'), Path('/bin')]
+            env['PATH'] = os.pathsep.join(map(str, search))
+            origin = f'http://127.0.0.1:{port}'
+            pointer = state/'updates/current.json'
+            kept = versions/('v8.0.0-' + 'a'*32)
+            discarded = versions/('v8.0.0-' + 'b'*32)
+            kept_app = kept/'app'
+            kept_app.mkdir(parents=True)
+            discarded.mkdir()
+            (kept_app/'wevia-release.json').write_text(json.dumps({**manifest, 'version': '8.0.0'}))
+            shutil.copy2(gh, kept/name)
+            pointer.write_text(json.dumps({'version': '8.0.0', 'slot': kept.name}))
+            result = subprocess.run([str(initial), 'agent-install', '--workbench', '--state', str(state),
+                                     '--agent', 'codex'], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 23, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ['agent-install', '--state', str(state),
+                                                         '--agent', 'codex', '--workbench'])
+            pointer.unlink()
+            holder = subprocess.Popen([str(gh), 'hold', kept.name + '/app/relative-worker'], env=env,
+                                      cwd=versions, stdin=subprocess.PIPE)
+            try:
+                subprocess.run([str(initial), 'start', '--state', str(state)], check=True,
+                               env=env, timeout=35, capture_output=True)
+                active = initial
+                before = update.health(origin)
+                for version, fault in [(NEXT, ''), ('9.0.1', 'identity'), ('9.0.2', 'pid')]:
+                    broken = bool(fault)
+                    env['WEVIA_TEST_TRIAL_FAILURE'] = fault
+                    archive = root/'fixture.zip'
+                    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as out:
+                        out.write(gh if broken else native, name)
+                        out.writestr('app/wevia-release.json', json.dumps({**manifest, 'version': version}))
+                        out.writestr('app/web/nodes.html', '<title>Node</title>')
+                        for component in ('workbench', 'workbench-terminal'):
+                            file = component + suffix
+                            # The separate package test owns persistent terminal lifetimes.
+                            out.write(gh, f'app/terminal-bin/{ARCH}/{file}')
+                    asset = {'name': manifest['archives'][ARCH].format(version=version), 'size': archive.stat().st_size,
+                             'digest': 'sha256:' + hashlib.sha256(archive.read_bytes()).hexdigest()}
+                    (root/'release.json').write_text(json.dumps({'tag_name': 'v' + version, 'assets': [asset]}))
+                    pid = (state/'node.pid').read_text().strip()
+                    def perform(action):
+                        return subprocess.run([str(active), '__update', action, str(state), pid, version],
+                                              env=env, timeout=75, capture_output=True)
+                    self.assertEqual(perform('check').returncode, 0)
+                    self.assertEqual(update.status(state)['latest'], version)
+                    result = perform('install')
+                    self.assertEqual(result.returncode == 0, not broken, update.status(state))
+                    self.assertEqual(update.status(state)['phase'], 'error' if broken else 'complete')
+                    health = update.health(origin)
+                    self.assertEqual(health['version'], NEXT)
+                    self.assertEqual(health['state_id'], before['state_id'])
+                    self.assertTrue(kept.is_dir())
+                    self.assertFalse(discarded.exists())
+                    record = json.loads(pointer.read_text())
+                    self.assertEqual(record['version'], NEXT)
+                    if broken:
+                        self.assertIn('已恢复旧版', update.status(state)['message'])
+                        self.assertTrue((root/('checked-' + fault)).is_file())
+                        self.assertEqual(active.parent.name, record['slot'])
+                        self.assertFalse(any(versions.glob('v' + version + '-*')))
+                    active = versions/record['slot']/name
+            finally:
+                holder.stdin.close()
+                holder.wait(timeout=5)
+                subprocess.run([str(initial), 'stop', '--state', str(state)], env=env, timeout=60,
+                               check=True, capture_output=True)

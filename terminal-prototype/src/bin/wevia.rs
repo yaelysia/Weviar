@@ -79,13 +79,16 @@ fn launch() -> Result<()> {
     if args.is_empty() {
         args.extend(["start".into(), "--open".into()]);
     }
-    let opts = Options::try_parse_from(std::iter::once(program.into_os_string()).chain(args))?;
+    let opts = Options::parse_from(std::iter::once(program.into_os_string()).chain(args));
     ensure!(
         !opts.claude || matches!(opts.action.as_str(), "start" | "serve"),
         "--claude 仅用于启动节点。"
     );
     let state = match opts.state.as_ref() {
-        Some(path) => path.to_owned(),
+        Some(path) => match path.strip_prefix("~") {
+            Ok(rest) => env::home_dir().context("无法确定节点账户的主目录。")?.join(rest),
+            Err(_) => path.to_owned(),
+        },
         None if opts.workbench => app.join(".state/pigeons"),
         None => node::data_home()?.join("pigeons"),
     };
@@ -101,6 +104,14 @@ fn launch() -> Result<()> {
                 .as_deref()
                 .context("agent-install requires --agent")?;
             let selected = node::active_app(&app, &state);
+            if dunce::canonicalize(&selected)? != dunce::canonicalize(&app)? {
+                let mut command = node::node_command(&selected, "agent-install");
+                command.arg("--state").arg(&state).args(["--agent", agent]);
+                if opts.workbench {
+                    command.arg("--workbench");
+                }
+                std::process::exit(command.status()?.code().unwrap_or(1));
+            }
             node::components::install_cli(&selected, &state, node::LocalNode::new()?.port)?;
             let peers = node::peers::Peers::open(
                 state.clone(),

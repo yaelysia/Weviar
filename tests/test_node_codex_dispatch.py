@@ -84,9 +84,9 @@ for line in sys.stdin:
             cli.write_text(f'#!{sys.executable}\n' + script.read_text())
             cli.chmod(0o700)
         children = []
-        def start(cwd, target, log_file, args):
+        def start(cwd, target, log_file, args, *, program=None):
             with log_file.open('wb') as log:
-                child = subprocess.Popen([sys.executable, *args], cwd=cwd, stdout=log, stderr=log)
+                child = subprocess.Popen([program or sys.executable, *args], cwd=cwd, stdout=log, stderr=log)
             children.append(child)
             self.addCleanup(child.wait, 5)
         env = {'WEVIA_SESSION_PROGRAM': 'test', 'WEVIA_CLAUDE_STATE': str(wb.STATE), 'WORKBENCH_CODEX': str(cli)}
@@ -95,6 +95,7 @@ for line in sys.stdin:
                 patch.object(wevia_process, 'call', side_effect=lambda *args: {'running': children[0].poll() is None}):
             created = self.request('tools/call', name='delegate_to_codex',
                                    arguments={'task': 'check', 'skip_git_repo_check': True, 'ephemeral': True})
+            self.assertIn('taskId', created['result'], created['result'])
             task = created['result']['taskId']
             self.assertEqual(self.request('tasks/get', route=self.other, taskId=task)['error']['code'], -32602)
             children[0].wait(8)

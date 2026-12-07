@@ -200,9 +200,9 @@ def verify_storage_helper(app, environment, root):
 
 
 def verify_storage(operate, root):
-    def copy(path, directory=False):
+    def copy(path, directory=False, target=None):
         result = operate(action='storage-copy', source={'source': 'local', 'path': str(path)},
-                         destination={'source': 'local', 'path': str(destination)}, directory=directory)
+                         destination=target or {'source': 'local', 'path': str(destination)}, directory=directory)
         for _ in range(50):
             rows = operate(action='storage-status')['jobs']
             job = next(item for item in rows if item['id'] == result['job'])
@@ -226,6 +226,47 @@ def verify_storage(operate, root):
     assert listing['breadcrumbs'][-1]['path'] == str(root)
     remote = operate(action='storage-browse', location={'source': 'remote/storagefixture', 'path': ''})
     assert any(item['name'] == source.name for item in remote['entries'])
+    pages = root / 'paginated'
+    pages.mkdir()
+    names = [f'row-{i:03d}' for i in range(203)]
+    for name in names:
+        (pages / name).touch()
+    view = dict(action='storage-browse', location={'source': 'remote/storagefixture', 'path': pages.name},
+                query='ROW-', sort='size', order='desc')
+    first_page = operate(**view)
+    assert first_page['matched'] == first_page['total'] == len(names)
+    assert len(first_page['entries']) == 200 and first_page['next']
+    last_page = operate(after=first_page['next'], **view)
+    assert last_page['next'] is None
+    assert [r['name'] for r in first_page['entries'] + last_page['entries']] == names[::-1]
+
+    remote_target = {'source': 'remote/storagefixture', 'path': pages.name}
+    def summary():
+        return next(r for r in operate(action='storage-cloud-summary')['remotes']
+                    if r['name'] == 'storagefixture')
+
+    policy = summary()['policy']
+
+    def set_policy(**changes):
+        assert operate(action='storage-cloud-policy', remote='storagefixture',
+                       policy={**policy, **changes})['accepted']
+
+    set_policy(upload_limit=source.stat().st_size - 1)
+    try:
+        copy(source, target=remote_target)
+    except AssertionError as error:
+        assert '超过云盘' in str(error), error
+    else:
+        raise AssertionError('Cloud copy ignored the remaining quota.')
+    set_policy(upload_limit=4096)
+    upload = copy(source, target=remote_target)
+    assert upload['phase'] == 'complete', upload
+    assert (pages / source.name).read_bytes() == source.read_bytes()
+    usage = summary()['usage']['upload']
+    assert usage['bytes'] == source.stat().st_size and usage['remaining'] == 4096 - usage['bytes'], usage
+    refreshed = operate(action='storage-browse', location=remote_target, query=source.name)
+    assert refreshed['matched'] == 1 and refreshed['total'] == len(names) + 1
+    set_policy()
     first = copy(source)
     assert first['phase'] == 'complete', first
     assert first['source'] == {'source': 'local', 'name': by_id['local']['name'], 'path': str(source)}
@@ -279,7 +320,9 @@ def verify_legacy_pid(package, installed, state, version, environment, origin, o
         dest.parent.mkdir(parents=True)
         shutil.copy2(library, dest)
     python = installed / 'app/runtime/python.exe' if windows else Path(sys.executable)
-    commands = [([str(python), '-B', str(app/'workbench_node.py'), 'serve', '--state', str(state)], False)]
+    offers = ['agent.codex', 'agent.claude-code']
+    commands = [([str(python), '-B', str(app/'workbench_node.py'), 'serve', '--state', str(state),
+                  '--open', '--offer', offers[0], '--offer', offers[1]], False, state, None)]
     archive = package.with_name(package.name.replace('wevia-', 'wevia-node-', 1))
     if archive != package and archive.is_file():
         bridge = 'workbench-node.ps1' if windows else 'workbench_node.py'
@@ -287,10 +330,15 @@ def verify_legacy_pid(package, installed, state, version, environment, origin, o
             legacy.extract(bridge, slot)
         if windows:
             powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
-            commands.append(([str(powershell), '-NoProfile', '-NonInteractive', '-File', str(slot / bridge), '-Action', 'Serve', '-StateDirectory', str(state)], True))
+            entry = [str(powershell), '-NoProfile', '-NonInteractive', '-File', str(slot / bridge), '-Action']
+            commands.append(([*entry, 'Serve', '-StateDirectory', str(state)], True, state, None))
+            workbench = ['-Workbench']
         else:
-            commands.append(([str(python), '-B', str(slot / bridge), 'serve', '--state', str(state)], False))
-    state_id = hashlib.sha256(os.fsencode(os.path.normcase(state.resolve()))).hexdigest()
+            entry = [str(python), '-B', str(slot / bridge)]
+            commands.append(([*entry, 'serve', '--state', str(state)], False, state, None))
+            workbench = ['--workbench']
+        # 0.7 keeps its project-mode identity beside the original entry.
+        commands.append(([*entry, 'serve', *workbench], windows, slot/'.state/pigeons', [*entry, 'stop', *workbench]))
     endpoint = 'cd'*32 if windows else ''
     if windows:
         # Use the protocol reader from this package as an idle process. Its
@@ -307,7 +355,9 @@ def verify_legacy_pid(package, installed, state, version, environment, origin, o
             (state / 'roost.pid').write_text(str(receiver.pid), encoding='ascii')
             (state / 'roost.out').write_bytes(b'legacy log \xff\nroost is running! id: ' + endpoint.encode('ascii'))
             (state / 'receiver.json').write_text('{"enabled":true,"port":2222}', encoding='utf-8-sig')
-        for argv, powershell in commands:
+        for argv, powershell, active_state, stop in commands:
+            state_id = hashlib.sha256(os.fsencode(os.path.normcase(active_state.resolve()))).hexdigest()
+            expected_endpoint = endpoint if active_state == state else ''
             # The historical 0.7 entry is a local .ps1. 0.8 and newer entry points
             # must also work under the process's Restricted PowerShell policy.
             env = {**environment, 'PSExecutionPolicyPreference':'RemoteSigned'} if powershell else environment
@@ -319,7 +369,7 @@ def verify_legacy_pid(package, installed, state, version, environment, origin, o
                         try:
                             with opener.open(origin + '/api/node-health', timeout=1) as response:
                                 health = json.load(response)
-                            if health.get('version') == version and health.get('state_id') == state_id and health.get('endpoint') == endpoint:
+                            if health.get('version') == version and health.get('state_id') == state_id and health.get('endpoint') == expected_endpoint:
                                 break
                         except OSError:
                             pass
@@ -327,14 +377,20 @@ def verify_legacy_pid(package, installed, state, version, environment, origin, o
                     else:
                         log.seek(0)
                         raise AssertionError(log.read(8192).decode(errors='replace') or 'Legacy update trial did not start')
-                    with opener.open(origin + '/api/node-info', timeout=2) as response:
-                        assert json.load(response) == health  # Old updater's pre-commit endpoint.
-                    assert int((state / 'node.pid').read_text()) == child.pid
+                    if active_state == state:
+                        with opener.open(origin + '/api/node-info', timeout=2) as response:
+                            assert json.load(response) == health  # Old updater's pre-commit endpoint.
+                    assert int((active_state / 'node.pid').read_text()) == child.pid
+                    if argv == commands[0][0]:
+                        assert json.loads((state / 'providers.json').read_text(encoding='utf-8')) == offers
                     if powershell:
-                        assert int((state / 'nodes.pid').read_text()) == child.pid
+                        assert int((active_state / 'nodes.pid').read_text()) == child.pid
+                    if stop:
+                        subprocess.run(stop, env=env, check=True, timeout=60)
+                    elif powershell:
                         child.terminate()  # 0.7 rolls back by terminating the tracked PowerShell.
                     else:
-                        (state / f'node-stop-{child.pid}').touch()
+                        (active_state / f'node-stop-{child.pid}').touch()
                     child.wait(timeout=10)
                     if receiver is not None:
                         assert receiver.poll() is None, "Update stopped the independent receiver"
@@ -368,13 +424,16 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
     env = {**environment, 'PATH': path, 'WEVIA_CLAUDE_CLI': str(root / 'absent-cli')}
     assert all(shutil.which(name, path=path) is None for name in ('python3', 'python', 'python.exe'))
     state = root / 'native-only-state'
+    state.mkdir()
+    (state / 'node.pid').write_text('2147483647')
+    (state / 'node-stop-2147483647').touch()
     moved = []
     try:
         for optional in [*app.glob('*.py'), app / 'runtime']:
             if optional.exists():
                 optional.rename(hidden / optional.name)
                 moved.append(optional)
-        subprocess.run([*command, 'start', '--state', str(state)], env=env, check=True, timeout=45, capture_output=True)
+        subprocess.run([*command, 'start', '--state', '~/native-only-state'], env=env, check=True, timeout=25, capture_output=True)
         with opener.open(origin + '/api/nodes', timeout=5) as response:
             panel = json.load(response)
         assert panel['local']['protocol'] == 1
@@ -481,8 +540,10 @@ def verify(package, require_rclone=False):
         with socket.socket() as available:
             available.bind(('127.0.0.1', component['port']))
         try:
-            verify_legacy_pid(package, app, root / 'legacy-state', release['version'], environment, origin, opener)
+            verify_legacy_pid(package, app, root / 'legacy [旧版]', release['version'], environment, origin, opener)
             verify_without_python(app / 'app', command, environment, root, opener, origin, bundled_rclone)
+            state.mkdir(exist_ok=True)
+            (state / 'node.pid').write_text('incomplete')
             subprocess.run(command + ['start', '--state', str(state)], env=environment,
                            capture_output=True, check=True, timeout=45)
             with opener.open(origin + '/api/nodes', timeout=5) as response:

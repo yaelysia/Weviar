@@ -259,6 +259,15 @@ pub fn read_pid(state: &Path) -> Result<Option<u32>> {
     }
 }
 
+// A node publishes a numeric PID after binding. A truncated older file
+// does not identify an owner while a new child is starting.
+fn startup_pid(state: &Path) -> Result<Option<u32>> {
+    match read_pid(state) {
+        Err(e) if e.is::<std::num::ParseIntError>() => Ok(None),
+        other => other,
+    }
+}
+
 pub fn stop(state: &Path) -> Result<()> {
     let Some(pid) = read_pid(state)? else {
         return Ok(());
@@ -268,7 +277,6 @@ pub fn stop(state: &Path) -> Result<()> {
 }
 
 fn wait_stopped(state: &Path, pid: u32) -> Result<()> {
-    #[cfg(windows)]
     let port = LocalNode::new()?.port;
     let end = Instant::now() + Duration::from_secs(55);
     loop {
@@ -282,6 +290,10 @@ fn wait_stopped(state: &Path, pid: u32) -> Result<()> {
             }
             #[cfg(not(windows))]
             return Ok(());
+        } else if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+            // A crash can leave both the PID file and its stop marker behind.
+            // The serving process owns this port until after PID cleanup.
+            return Ok(());
         }
         ensure!(Instant::now() < end, "节点进程 {pid} 的监听仍在退出，请查看 nodes.log。");
         thread::sleep(POLL);
@@ -291,7 +303,7 @@ fn wait_stopped(state: &Path, pid: u32) -> Result<()> {
 pub fn start(app: &Path, state: &Path, workbench: bool, open: bool) -> Result<()> {
     let local = LocalNode::new()?;
     let id = state_id(state)?;
-    if let Some(pid) = read_pid(state)? {
+    if let Some(pid) = startup_pid(state)? {
         if state.join(format!("node-stop-{pid}")).exists() {
             wait_stopped(state, pid)?;
         }

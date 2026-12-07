@@ -44,6 +44,7 @@ RCLONE_ASSETS = {
 RCLONE_LICENSE = '8cd2e9e750b90a04b7d82dbbca3930c696ae0309d7c10464f90a44f45754cd04'
 WINDOWS_COMPAT = r'''param([string]$Action='Start',[string]$StateDirectory,[int]$SshPort,[switch]$Workbench,[string]$Agent)
 $ErrorActionPreference='Stop'
+if (!$StateDirectory -and $Workbench) { $StateDirectory = Join-Path $PSScriptRoot '.state/pigeons' }
 $arguments=@($Action.ToLowerInvariant())
 if ($StateDirectory) { $arguments+=@('--state',$StateDirectory) }
 if ($Action -eq 'InstallAgent') { $arguments[0]='agent-install'; $arguments+=@('--agent',$Agent) }
@@ -53,11 +54,11 @@ if ($Action -eq 'Serve') {
     # The 0.7 updater owns and may terminate this PowerShell PID.
     $app = (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'app')).FullName
     if (!$StateDirectory) {
-        if ($Workbench) { $StateDirectory = Join-Path $app '.state/pigeons' }
-        else { $StateDirectory = Join-Path $env:LOCALAPPDATA 'ClaudeWorkbench/pigeons' }
+        $StateDirectory = Join-Path $env:LOCALAPPDATA 'ClaudeWorkbench/pigeons'
     }
     $state = [IO.Path]::GetFullPath($StateDirectory)
-    $dll = @(Get-ChildItem -Path (Join-Path $app 'terminal-bin/windows-*/workbench_terminal_prototype.dll'))
+    $dll = @(Get-ChildItem -LiteralPath (Join-Path $app 'terminal-bin') -Directory -Filter 'windows-*' |
+        ForEach-Object { Get-Item -LiteralPath (Join-Path $_.FullName 'workbench_terminal_prototype.dll') -ErrorAction SilentlyContinue })
     if ($dll.Count -ne 1) { throw 'The update package must contain its Windows node library.' }
     $location = $dll[0].FullName.Replace('"','""')
     Add-Type -Namespace Wevia -Name Compatibility -MemberDefinition @"
@@ -75,8 +76,12 @@ exit $LASTEXITCODE
 POSIX_COMPAT = '''import os
 from pathlib import Path
 import sys
-entry = Path(__file__).resolve().parent / 'wevia'
-os.execv(str(entry), [str(entry), *sys.argv[1:]])
+root = Path(__file__).resolve().parent
+entry = root / 'wevia'
+args = sys.argv[1:]
+if '--workbench' in args and not any(arg == '--state' or arg.startswith('--state=') for arg in args):
+    args += ['--state', str(root / '.state/pigeons')]
+os.execv(str(entry), [str(entry), *args])
 '''
 
 

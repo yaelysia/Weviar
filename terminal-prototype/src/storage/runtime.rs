@@ -204,16 +204,16 @@ impl Runtime {
     }
     pub(super) fn remotes(&self, exe: &Path, refresh: bool) -> Result<Vec<String>> {
         let env = rclone::Env::new();
-        let stamp = super::rclone::config_key(exe, &env)?;
+        let stamp = rclone::config_key(exe, &env);
         if !refresh {
             if let Some((key, t, names)) = self.remotes.lock().unwrap().as_ref() {
-                if *key == stamp && t.elapsed() < Duration::from_secs(10) {
+                if Some(key) == stamp.as_ref() && t.elapsed() < Duration::from_secs(10) {
                     return Ok(names.clone());
                 }
             }
         }
         let names = rclone::remotes(exe, &env)?;
-        if rclone::config_key(exe, &env)? == stamp {
+        if let Some(stamp) = stamp.filter(|s| rclone::config_key(exe, &env).as_ref() == Some(s)) {
             *self.remotes.lock().unwrap() = Some((stamp, Instant::now(), names.clone()));
         }
         Ok(names)
@@ -221,10 +221,10 @@ impl Runtime {
 
     fn cloud_capacity(&self, exe: &Path, name: &str, refresh: bool) -> Result<Value> {
         let env = rclone::Env::new();
-        let key = rclone::config_key(exe, &env)?;
+        let key = rclone::config_key(exe, &env);
         if !refresh {
             if let Some((k, t, v)) = self.capacities.lock().unwrap().get(name) {
-                if k == &key && *t > Instant::now() {
+                if Some(k) == key.as_ref() && *t > Instant::now() {
                     return Ok(v.clone());
                 }
             }
@@ -232,10 +232,10 @@ impl Runtime {
         let _slot = Slot::acquire(&self.capacity_slots, 2, "云盘容量查询繁忙，请稍后刷新。")?;
         let data = (|| -> Result<Value> {
             let arg = format!("{name}:");
-            let v = if rclone::pool_allowed(&env) {
+            let v = if let Some(id) = key.as_deref().filter(|_| rclone::pool_allowed(&env)) {
                 self.pool.call(
                     &format!("remote/{name}"),
-                    &key,
+                    id,
                     exe,
                     &env,
                     "about",
@@ -264,7 +264,7 @@ impl Runtime {
         let result = data.unwrap_or_else(
             |e| json!({"quota":{},"warning":e.to_string().chars().take(500).collect::<String>()}),
         );
-        if rclone::config_key(exe, &env)? == key {
+        if let Some(key) = key.filter(|s| rclone::config_key(exe, &env).as_ref() == Some(s)) {
             let mut cache = self.capacities.lock().unwrap();
             if cache.len() >= 64 {
                 if let Some(old) = cache

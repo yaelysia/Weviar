@@ -241,7 +241,8 @@ def submit(route, arguments):
             else:
                 with (target / 'worker.log').open('ab') as log:
                     worker = subprocess.Popen(command,
-                        stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, pass_fds=(lock.fileno(),))
+                        stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                        pass_fds=(lock.fileno(),), env={**os.environ, 'WEVIA_CODEX_RUNNER_FD': str(lock.fileno())})
                 threading.Thread(target=worker.wait, daemon=True).start()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             if start_requested:

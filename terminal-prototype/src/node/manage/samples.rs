@@ -87,7 +87,7 @@ fn environment(app: &Path) -> Result<Value> {
             }
         });
     }
-    Ok(json!({"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"tools":rows}))
+    Ok(json!({"platform":super::super::resources::os_release(),"arch":super::super::resources::machine(),"tools":rows}))
 }
 
 fn rows() -> Result<Value> {
@@ -126,7 +126,7 @@ impl Snapshots {
             move || environment(&app),
         );
         let fallback =
-            json!({"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"tools":[]});
+            json!({"platform":super::super::resources::os_release(),"arch":super::super::resources::machine(),"tools":[]});
         for (k, v) in value.as_deref().unwrap_or(&fallback).as_object().unwrap() {
             status[k] = v.clone();
         }
@@ -174,8 +174,8 @@ impl Snapshots {
         *self.versions.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     pub(super) fn agents(&self, h: &impl Host) -> Result<Value> {
-        let panel = h.panel()?;
-        let local = &panel["local"];
+        let local = h.local()?;
+        let skills = super::super::components::managed_skills(h.state());
         let mut jobs = vec![];
         for kind in ["claude-code", "codex"] {
             jobs.push(jobs::job_status(h.state(), kind)?);
@@ -209,13 +209,10 @@ impl Snapshots {
                     }))
                 })
                 .into();
-            v["skill"] = panel["agent_skills"]
-                .as_array()
-                .is_some_and(|s| s.contains(&json!(kind)))
-                .into();
+            v["skill"] = skills.iter().any(|s| s == kind).into();
             v["job"] = job;
         }
-        Ok(json!({"agents":values,"npm":super::super::components::executable("npm").is_some()}))
+        Ok(json!({"agents":values,"npm":super::super::components::user_executable("npm").is_some()}))
     }
 }
 pub(super) fn terminate(params: &Value) -> Result<Value> {

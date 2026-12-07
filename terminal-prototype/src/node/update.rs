@@ -279,9 +279,10 @@ fn verify(
     let end = Instant::now() + Duration::from_secs(25);
     loop {
         ensure!(child.try_wait()?.is_none(), "节点进程已退出。");
-        if read_pid(state)? == Some(child.id()) {
+        if super::startup_pid(state)? == Some(child.id()) {
             let now = local.health();
-            if now["version"] == v && same_identity(before, &now) {
+            if now["version"] == v && same_identity(before, &now)
+                && child.try_wait()?.is_none() && read_pid(state)? == Some(child.id()) {
                 return Ok(());
             }
         }
@@ -299,14 +300,15 @@ fn stop_old(local: &LocalNode, state: &Path, pid: u32) -> Result<()> {
             ensure!(Instant::now() < end, "旧节点尚未退出。");
             thread::sleep(POLL);
         }
-        Ok(())
+        // The Windows listener can briefly outlive publication of a clean PID file.
+        super::wait_stopped(state, pid)
     })();
     let _ = fs::remove_file(marker);
     result
 }
 
 fn terminate_child(child: &mut Child, state: &Path) -> Result<()> {
-    if child.try_wait()?.is_none() && read_pid(state)? == Some(child.id()) {
+    if child.try_wait()?.is_none() && read_pid(state).ok().flatten() == Some(child.id()) {
         // Let a failed candidate reap its own receiver and close open pools.
         let marker = state.join(format!("node-stop-{}", child.id()));
         File::create(&marker)?;
@@ -389,7 +391,11 @@ fn switch(
             terminate_child(child, state)?;
         }
         let now = local.health();
-        let current_pid = read_pid(state)?;
+        let current_pid = if candidate_process.is_some() {
+            super::startup_pid(state)?
+        } else {
+            read_pid(state)?
+        };
         let same_state = before["state_id"].as_str().is_some_and(|s| !s.is_empty())
             && before["state_id"] == now["state_id"];
         if current_pid.is_some()
@@ -459,8 +465,12 @@ fn prune(versions: &Path, old: &Path, installed: &Path) {
         return;
     };
     let commands = String::from_utf8_lossy(&raw);
+    #[cfg(windows)]
+    let commands = commands.to_ascii_lowercase();
     for path in unused {
-        if !commands.contains(path.to_string_lossy().as_ref()) {
+        // Workers may have been launched with a relative path. The validated
+        // slot name includes its random installation ID.
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|slot| !commands.contains(slot)) {
             let _ = fs::remove_dir_all(path);
         }
     }
