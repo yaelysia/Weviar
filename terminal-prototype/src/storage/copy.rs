@@ -453,6 +453,11 @@ mod tests {
             let candidate = backend_root(&spelling).join(file);
             assert_eq!(canonical(&candidate).unwrap(), expected);
         }
+        let plain = parent.to_string_lossy().replace('\\', "/");
+        if plain.as_bytes().get(1) == Some(&b':') {
+            let sftp = backend_root(&format!("/{plain}")).join(file);
+            assert_eq!(canonical(&sftp).unwrap(), expected);
+        }
         fs::write(&expected, []).unwrap();
         assert!(overlaps(&expected, &canonical(&verbatim.join(file)).unwrap(), false).unwrap());
     }
