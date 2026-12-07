@@ -48,8 +48,8 @@ def call(action, control, payload=None):
     return json.loads(result.stdout)
 
 
-def start_command(cwd, control, log, command):
-    arguments = [str(cwd.resolve()), str(log.resolve()), sys.executable,
+def start_command(cwd, control, log, command, *, program=None):
+    arguments = [str(cwd.resolve()), str(log.resolve()), str(program or sys.executable),
                  str(len(os.environ))]
     arguments.extend(item for pair in os.environ.items() for item in pair)
     arguments.extend(command)

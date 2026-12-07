@@ -197,6 +197,18 @@ def request_options(route, workspace, arguments):
             **({'execution_device': device, 'worktree': worktree} if device else {})}
 
 
+def worker_command(target, device, managed):
+    from wevia_platform import ARCH, SUFFIX
+    binary = Path(__file__).resolve().parent / 'terminal-bin' / ARCH / ('workbench' + SUFFIX)
+    if binary.is_file():
+        command = [str(binary), 'codex-task', str(target), 'managed' if managed else 'inherited']
+        if device:
+            command.append(codex_remote.local_cli())
+        return command
+    # A source checkout can still run without a compiled worker.
+    return [sys.executable, '-B', str(Path(__file__).resolve()), str(target), *(['--managed'] if managed else [])]
+
+
 def submit(route, arguments):
     wb.folder(route)
     project = wb.sessions.project_id(route)
@@ -216,14 +228,14 @@ def submit(route, arguments):
         bridge.save(target / 'request.json', {**options, 'project': project, 'native_questions': True})
         bridge.save(target / 'status.json', status)
         try:
+            command = worker_command(target, device, managed)
             if managed:
                 import wevia_process
                 wevia_process.ensure()
-                wevia_process.start_command(wb.ROOT, target, target / 'worker.log',
-                                            ['-B', str(Path(__file__).resolve()), str(target), '--managed'])
+                wevia_process.start_command(wb.ROOT, target, target / 'worker.log', command[1:], program=command[0])
             else:
                 with (target / 'worker.log').open('ab') as log:
-                    worker = subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), str(target)],
+                    worker = subprocess.Popen(command,
                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, pass_fds=(lock.fileno(),))
                 threading.Thread(target=worker.wait, daemon=True).start()
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:

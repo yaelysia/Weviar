@@ -304,3 +304,8 @@ pub fn configure(state: &Path, port: Option<u16>, offers: &[String]) -> Result<(
     }
     Ok(())
 }
+
+pub mod manage;
+pub mod components;
+pub mod peers;
+pub mod transport;

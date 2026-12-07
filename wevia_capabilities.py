@@ -2,6 +2,8 @@
 import json
 import re
 from pathlib import Path
+import wevia_native_capabilities
+import wevia_native_system
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -94,6 +96,9 @@ TASKS_EXTENSION = 'io.modelcontextprotocol/tasks'
 
 def session_rpc(node, route, bearer, request):
     """Expose session-owned tasks only through the credential originally issued by its dashboard."""
+    lib = wevia_native_system.library()
+    if lib is not None:
+        return wevia_native_capabilities.dispatch(lib, node, request, VERSION, route, bearer)
     if 'id' not in request:
         return None
     if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', route) or not bearer.startswith('Bearer '):
@@ -126,6 +131,9 @@ def session_rpc(node, route, bearer, request):
 
 
 def rpc(node, request):
+    lib = wevia_native_system.library()
+    if lib is not None:
+        return wevia_native_capabilities.dispatch(lib, node, request, VERSION)
     method, params = request.get('method'), request.get('params', {})
     if 'id' not in request:
         return None

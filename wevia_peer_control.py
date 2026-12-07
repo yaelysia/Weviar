@@ -9,15 +9,14 @@ import subprocess
 import threading
 import time
 
+import wevia_native_peer
+import wevia_native_system
+from wevia_native_peer import ConnectionLost
 from wevia_platform import BACKGROUND
 
 ROUTES = {'/api/node-info', '/api/directory', '/api/node-manage'}
 ROUTE_HINT = re.compile(rb'iroh::_events::path::selected:.*?network_path=(Ip|Relay)\(')
 MAX_REPLY = 8 * 1024 * 1024
-
-
-class ConnectionLost(RuntimeError):
-    pass
 
 
 class BorrowedReader:
@@ -151,7 +150,7 @@ class Channel:
             outcome.put(error)
 
 
-class Pool:
+class SourcePool:
     def __init__(self):
         self.channels = {}
         self.closed = False
@@ -178,3 +177,8 @@ class Pool:
     def close(self):
         self.closed = True
         self.forget()
+
+
+def Pool():
+    lib = wevia_native_system.library()
+    return wevia_native_peer.Pool(lib) if lib is not None else SourcePool()

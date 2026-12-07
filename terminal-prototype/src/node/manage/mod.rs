@@ -1,0 +1,580 @@
+//! The receiving node validates its own identity before dispatch. Requests
+//! forwarded through the controller are bound to the current pairing.
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::net::{Ipv4Addr, UdpSocket};
+use std::path::Path;
+use std::process::Command;
+
+mod jobs;
+mod samples;
+pub use jobs::{job_status, run_job, start_job};
+pub use samples::Snapshots;
+
+pub trait Host {
+    fn state(&self) -> &Path;
+    fn app(&self) -> &Path;
+    fn local(&self) -> Result<Value>;
+    fn panel(&self) -> Result<Value>;
+    fn operate(&self, request: &Value) -> Result<Value>;
+    fn terminal(&self, endpoint: &str, action: &str, id: &str) -> Result<Value>;
+    fn snapshots(&self) -> &Snapshots;
+    fn manage_peers(&self) -> Vec<Value>;
+    fn manage_flags(&self) -> Result<(bool, bool)>;
+    fn manage_resources(&self, force: bool) -> Result<Value>;
+    fn manage_peer(&self, id: &str) -> Result<Option<(Value, Value)>>;
+    fn manage_control(
+        &self,
+        id: &str,
+        account: &str,
+        pairing: &Value,
+        payload: &Value,
+    ) -> Result<(u16, Value)>;
+    fn manage_ssh(&self, id: &str, account: &str, pairing: &Value) -> Result<Vec<String>>;
+    fn manage_pair(&self, action: &str, params: &Value) -> Result<Value>;
+    fn manage_port(&self, port: u16) -> Result<Value>;
+    fn manage_power(&self, action: &str) -> Result<Value>;
+}
+
+fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v[k].as_str()
+        .ok_or_else(|| anyhow!("无效的节点管理参数 {k}"))
+}
+fn fields(v: &Value, keys: &[&str]) -> bool {
+    v.as_object()
+        .is_some_and(|m| m.len() == keys.len() && keys.iter().all(|k| m.contains_key(*k)))
+}
+fn arguments(action: &str, params: &Value) -> Result<()> {
+    let keys: &[&str] = match action {
+        "status"
+        | "update-check"
+        | "restart"
+        | "resources"
+        | "cloud-summary"
+        | "transfer-list"
+        | "agent-info"
+        | "agent-refresh"
+        | "environment"
+        | "environment-refresh"
+        | "power-info"
+        | "network"
+        | "config"
+        | "terminal-list"
+        | "terminal-new" => &[],
+        "rename" => &["name"],
+        "update-install" => &["version"],
+        "cloud-capacity" => &["remote", "refresh"],
+        "cloud-policy" => &["remote", "policy"],
+        "logs" => &["kind"],
+        "transfer-log" => &["job"],
+        "agent-install" => &["agent"],
+        "agent-cli" => &["agent", "mode"],
+        "process-list" | "process-refresh" => &["query"],
+        "process-terminate" => &["pid", "identity"],
+        "power-action" => &["action"],
+        "power-wake" => &["mac", "broadcast"],
+        "network-check" => &["peer"],
+        "pair-save" => &["peer", "ssh_user", "name", "connection"],
+        "pair-forget" => &["peer", "connection"],
+        "receiver-port" => &["port"],
+        "terminal-close" => &["session_id"],
+        _ => bail!("未知节点管理操作。"),
+    };
+    ensure!(fields(params, keys), "节点管理参数不匹配。");
+    Ok(())
+}
+
+pub fn account_name() -> Result<String> {
+    whoami::fallible::username_os()?
+        .into_string()
+        .map_err(|_| anyhow!("无法读取节点运行账户。"))
+}
+fn tail(path: &Path) -> Result<Value> {
+    const LIMIT: u64 = 32768;
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({"text":"","truncated":false}))
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let size = f.metadata()?.len();
+    f.seek(SeekFrom::Start(size.saturating_sub(LIMIT)))?;
+    let mut buf = Vec::new();
+    f.take(LIMIT).read_to_end(&mut buf)?;
+    Ok(json!({"text":String::from_utf8_lossy(&buf),"truncated":size>LIMIT}))
+}
+pub fn target_request(h: &impl Host, req: &Value) -> Result<Value> {
+    ensure!(
+        fields(req, &["recipient", "account", "operation", "params"]),
+        "节点管理请求无效。"
+    );
+    let local = h.local()?;
+    let id = text(&local, "endpoint")?;
+    ensure!(
+        !id.is_empty() && req["recipient"] == id,
+        "目标节点身份不匹配。"
+    );
+    let supplied = text(req, "account")?;
+    let owner = account_name()?;
+    #[cfg(windows)]
+    let matches =
+        caseless::default_case_fold_str(supplied) == caseless::default_case_fold_str(&owner);
+    #[cfg(not(windows))]
+    let matches = supplied == owner;
+    ensure!(matches, "SSH 账户与目标节点运行账户不匹配。");
+    Ok(json!({"endpoint":id,"result":execute(h,text(req,"operation")?,&req["params"])?}))
+}
+fn response(endpoint: &str, v: Value) -> Result<Value> {
+    ensure!(v.is_object(), "目标节点未返回有效管理响应。");
+    if let Some(e) = v["error"].as_str() {
+        bail!("{e}");
+    }
+    ensure!(
+        v["endpoint"] == endpoint && v.get("result").is_some(),
+        "管理响应的节点身份不匹配。"
+    );
+    Ok(v["result"].clone())
+}
+pub fn invoke(
+    h: &impl Host,
+    id: &str,
+    action: &str,
+    params: &Value,
+    pairing: &Value,
+) -> Result<Value> {
+    arguments(action, params)?;
+    if id == "local" {
+        return execute(h, action, params);
+    }
+    let (peer, current) = h
+        .manage_peer(id)?
+        .context("目标设备尚未配对或未公布远程管理能力，请探测或升级。")?;
+    let info = peer["result"]
+        .get("node")
+        .filter(|v| v.is_object())
+        .unwrap_or(&peer["last_node"]);
+    let terminal = action.starts_with("terminal-");
+    ensure!(
+        info["capabilities"].as_array().is_some_and(|items| items
+            .iter()
+            .any(|v| v == "node.management.v1" || (terminal && v == "terminal.sessions"))),
+        "目标设备尚未配对或未公布远程管理能力，请探测或升级。"
+    );
+    ensure!(
+        !current.is_null() && &current == pairing,
+        "设备配对已变化，请重新选择目标。"
+    );
+    let account = text(&peer, "ssh_user")?;
+    let req = json!({"recipient":id,"account":account,"operation":action,"params":params});
+    if info["control_version"] == 1 {
+        let (code, reply) = h
+            .manage_control(id, account, pairing, &req)
+            .context("未收到节点管理结果，请先读取实际状态。")?;
+        if code != 403 {
+            return response(id, reply);
+        }
+    }
+    let ssh = h.manage_ssh(id, account, pairing)?;
+    ensure!(ssh.len() >= 3, "无效的 SSH 连接。");
+    // A 403 precedes execution. Legacy terminal RPCs use the standalone
+    // terminal binary over the same verified account and host key.
+    if terminal && info["control_version"] == 1 {
+        ensure!(
+            matches!(
+                info["platform"].as_str(),
+                Some("windows" | "linux" | "darwin")
+            ),
+            "未识别对端终端平台。"
+        );
+        let sid = params["session_id"].as_str().unwrap_or("");
+        ensure!(
+            action != "terminal-close" || valid_id(sid, 16),
+            "终端会话编号无效。"
+        );
+        let mut command = Command::new(&ssh[0]);
+        command
+            .args(&ssh[1..ssh.len() - 2])
+            .args(["-n", "-T", "peer"]);
+        let op = &action["terminal-".len()..];
+        let arg = if sid.is_empty() {
+            String::new()
+        } else {
+            format!(" {sid}")
+        };
+        let remote = if info["platform"] == "windows" {
+            format!(
+                r#"powershell.exe -NoLogo -NoProfile -NonInteractive -Command "& (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ClaudeWorkbench\terminal\workbench-terminal.exe') {op}{arg}""#
+            )
+        } else {
+            format!(
+                r#"exec "$HOME/.local/share/claude-workbench/terminal/workbench-terminal" {op}{arg}"#
+            )
+        };
+        command.arg(remote);
+        let bytes = jobs::output(&mut command, 30, None, 1024 * 1024)?;
+        return Ok(match op {
+            "list" => json!({"sessions":serde_json::from_slice::<Value>(&bytes)?}),
+            "new" => json!({"session":serde_json::from_slice::<Value>(&bytes)?}),
+            _ => json!({"accepted":true}),
+        });
+    }
+    let curl = if info["platform"] == "windows" {
+        "curl.exe"
+    } else {
+        "curl"
+    };
+    let remote = format!(
+        r#"{curl} -q --silent --show-error --noproxy 127.0.0.1 --max-time 65 -H Content-Type:application/json -H X-Wevia-Management:1 --data-binary "@-" http://127.0.0.1:18769/api/node-manage"#
+    );
+    let mut command = Command::new(&ssh[0]);
+    command.args(&ssh[1..ssh.len() - 2]).args([
+        "-T",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "peer",
+        &remote,
+    ]);
+    let bytes = jobs::output(
+        &mut command,
+        90,
+        Some(&serde_json::to_vec(&req)?),
+        usize::MAX,
+    )
+    .context("目标节点管理请求未取得结果，请重新探测。操作可能已受理，勿盲目重复提交。")?;
+    response(
+        id,
+        serde_json::from_slice(&bytes).context("目标节点未返回有效管理响应。")?,
+    )
+}
+fn valid_id(id: &str, len: usize) -> bool {
+    id.len() == len
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn wake(params: &Value) -> Result<Value> {
+    let mac = text(params, "mac")?;
+    let bytes: Vec<_> = match mac.len() {
+        12 => mac.as_bytes().chunks_exact(2).collect(),
+        17 if mac
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i % 3 != 2 || matches!(b, b':' | b'-')) =>
+        {
+            mac.as_bytes().chunks(3).map(|b| &b[..2]).collect()
+        }
+        _ => bail!("MAC 地址无效。"),
+    };
+    let mac = bytes
+        .into_iter()
+        .map(|v| -> Result<u8> { Ok(u8::from_str_radix(std::str::from_utf8(v)?, 16)?) })
+        .collect::<Result<Vec<_>>>()?;
+    let dest = text(params, "broadcast")?.parse::<Ipv4Addr>()?;
+    ensure!(
+        !dest.is_unspecified() && !dest.is_multicast(),
+        "请选择有效 IPv4 广播地址。"
+    );
+    let mut msg = vec![255; 6];
+    for _ in 0..16 {
+        msg.extend(&mac);
+    }
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.set_broadcast(true)?;
+    socket.send_to(&msg, (dest, 9))?;
+    Ok(json!({"accepted":true,"message":"唤醒包已发送；是否唤醒取决于目标设备及网络配置。"}))
+}
+
+pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
+    arguments(action, p)?;
+    match action {
+        "terminal-list" | "terminal-new" | "terminal-close" => {
+            ensure!(
+                h.local()?["capabilities"]
+                    .as_array()
+                    .is_some_and(|v| v.contains(&json!("terminal.sessions"))),
+                "此节点未公布终端会话服务。"
+            );
+            h.terminal("local", action, p["session_id"].as_str().unwrap_or(""))
+        }
+        "status" => {
+            let panel = h.panel()?;
+            let local = &panel["local"];
+            let (updating, copying) = h.manage_flags()?;
+            Ok(
+                json!({"name":local["name"],"custom_name":panel["custom_name"],"version":local["version"],"platform":local["platform"],
+                "owner":account_name()?,"running":local["running"],"ssh_port":local["ssh_port"],"capabilities":local["capabilities"],
+                "update":panel["update"],"updating":updating,"copying":copying,
+                "busy":panel["busy"],"resources":h.manage_resources(false)?}),
+            )
+        }
+        "resources" => Ok(json!({"accepted":true,"resources":h.manage_resources(true)?})),
+        "logs" => {
+            let path = match text(p, "kind")? {
+                "node" => "nodes.log",
+                "update" => "updates/update.log",
+                "receiver" => "roost.out",
+                "connections" => "component-tunnels.log",
+                "agent-claude" => "management-jobs/claude-code/job.log",
+                "agent-codex" => "management-jobs/codex/job.log",
+                "power" => "management-jobs/power/job.log",
+                _ => bail!("未知日志类型。"),
+            };
+            tail(&h.state().join(path))
+        }
+        "transfer-list" => {
+            Ok(json!({"jobs":h.operate(&json!({"action":"storage-status"}))?["jobs"]}))
+        }
+        "transfer-log" => {
+            let id = text(p, "job")?;
+            ensure!(valid_id(id, 32), "复制任务编号无效。");
+            let dir = h.state().join("storage-transfers").join(id);
+            ensure!(dir.join("job.json").is_file(), "找不到复制任务。");
+            tail(&dir.join("transfer.log"))
+        }
+        "agent-info" => h.snapshots().agents(h),
+        "agent-cli" => {
+            let kind = text(p, "agent")?;
+            ensure!(
+                matches!(kind, "codex" | "claude-code"),
+                "请选择支持的 Agent。"
+            );
+            start_job(h.app(), h.state(), kind, text(p, "mode")?)
+        }
+        "agent-refresh" => {
+            h.snapshots().invalidate_agents();
+            let provider = super::data_home()?
+                .join("bin")
+                .join(format!("workbench{}", std::env::consts::EXE_SUFFIX));
+            let _ = crate::agent::probe::ready(&provider, true);
+            h.operate(&json!({"action":"detect-claude"}))
+        }
+        "environment" | "environment-refresh" => {
+            h.snapshots()
+                .environment(h.app(), h.state(), action == "environment-refresh")
+        }
+        "process-list" | "process-refresh" => h
+            .snapshots()
+            .processes(text(p, "query")?, action == "process-refresh"),
+        "process-terminate" => {
+            let v = samples::terminate(p)?;
+            let _ = h.snapshots().processes("", true);
+            Ok(v)
+        }
+        "power-info" => {
+            Ok(json!({"supported":jobs::supported_power(),"job":job_status(h.state(),"power")?}))
+        }
+        "power-action" => h.manage_power(text(p, "action")?),
+        "power-wake" => wake(p),
+        "network" => {
+            let status = h.operate(&json!({"action":"storage-status"}))?;
+            let transfers: Vec<_> = status["jobs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["phase"] == "running")
+                .map(|v| {
+                    let mut row = json!({});
+                    for k in ["id", "name", "bytes", "total", "speed", "stage"] {
+                        row[k] = v[k].clone();
+                    }
+                    row
+                })
+                .collect();
+            Ok(
+                json!({"hostname":samples::hostname(),"interfaces":jobs::network_interfaces(),"peers":h.manage_peers(),"transfers":transfers}),
+            )
+        }
+        "network-check" => h.operate(&json!({"action":"check","endpoint":p["peer"]})),
+        "config" => {
+            let panel = h.panel()?;
+            Ok(
+                json!({"peers":h.manage_peers(),"port":panel["local"]["ssh_port"],"running":panel["local"]["running"],"message":panel["message"],"busy":panel["busy"]}),
+            )
+        }
+        "pair-save" | "pair-forget" => h.manage_pair(action, p),
+        "receiver-port" => h.manage_port(
+            u16::try_from(p["port"].as_u64().context("SSH 端口无效。")?)
+                .ok()
+                .filter(|v| *v != 0)
+                .context("SSH 端口无效。")?,
+        ),
+        _ => {
+            let mapped = match action {
+                "rename" => "rename-node",
+                "restart" => "node-restart",
+                "cloud-summary" => "storage-cloud-summary",
+                "cloud-capacity" => "storage-cloud-capacity",
+                "cloud-policy" => "storage-cloud-policy",
+                a => a,
+            };
+            let mut req = p.clone();
+            req["action"] = mapped.into();
+            h.operate(&req)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    struct TestHost {
+        root: tempfile::TempDir,
+        samples: Snapshots,
+        control: Cell<usize>,
+        lose: Cell<bool>,
+    }
+    impl TestHost {
+        fn new() -> Self {
+            Self {
+                root: tempfile::tempdir().unwrap(),
+                samples: Snapshots::default(),
+                control: Cell::new(0),
+                lose: Cell::new(false),
+            }
+        }
+    }
+    impl Host for TestHost {
+        fn state(&self) -> &Path {
+            self.root.path()
+        }
+        fn app(&self) -> &Path {
+            self.root.path()
+        }
+        fn snapshots(&self) -> &Snapshots {
+            &self.samples
+        }
+        fn local(&self) -> Result<Value> {
+            Ok(json!({"endpoint":"synthetic","capabilities":["terminal.sessions"]}))
+        }
+        fn panel(&self) -> Result<Value> {
+            Ok(json!({"local":self.local()?,"peers":[],"busy":false}))
+        }
+        fn operate(&self, req: &Value) -> Result<Value> {
+            Ok(req.clone())
+        }
+        fn terminal(&self, _: &str, action: &str, _: &str) -> Result<Value> {
+            Ok(json!({"action":action}))
+        }
+        fn manage_peers(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn manage_flags(&self) -> Result<(bool, bool)> {
+            Ok((false, false))
+        }
+        fn manage_resources(&self, _: bool) -> Result<Value> {
+            Ok(json!({"sampler":"rust"}))
+        }
+        fn manage_peer(&self, id: &str) -> Result<Option<(Value, Value)>> {
+            Ok((id=="paired").then(||(
+            json!({"last_node":{"capabilities":["node.management.v1"],"control_version":1},"ssh_user":"fixture"}),json!("live"))))
+        }
+        fn manage_control(
+            &self,
+            id: &str,
+            account: &str,
+            _: &Value,
+            req: &Value,
+        ) -> Result<(u16, Value)> {
+            self.control.set(self.control.get() + 1);
+            ensure!(
+                req["recipient"] == id && req["account"] == account && !self.lose.get(),
+                "connection lost"
+            );
+            Ok((200, json!({"endpoint":id,"result":{"accepted":true}})))
+        }
+        fn manage_ssh(&self, _: &str, _: &str, _: &Value) -> Result<Vec<String>> {
+            panic!("must not replay over SSH")
+        }
+        fn manage_pair(&self, _: &str, _: &Value) -> Result<Value> {
+            bail!("unused")
+        }
+        fn manage_port(&self, _: u16) -> Result<Value> {
+            bail!("unused")
+        }
+        fn manage_power(&self, _: &str) -> Result<Value> {
+            bail!("unused")
+        }
+    }
+
+    #[test]
+    fn only_bound_accounts_recipients_and_typed_operations_reach_dispatch() {
+        let host = TestHost::new();
+        let mut req = json!({"recipient":"synthetic","account":account_name().unwrap(),"operation":"rename","params":{"name":"fixture"}});
+        assert_eq!(
+            target_request(&host, &req).unwrap()["result"],
+            json!({"action":"rename-node","name":"fixture"})
+        );
+        req["extra"] = true.into();
+        assert!(target_request(&host, &req).is_err());
+        req.as_object_mut().unwrap().remove("extra");
+        req["params"]["extra"] = true.into();
+        assert!(target_request(&host, &req).is_err());
+        req["params"] = json!({});
+        req["operation"] = "node-manage".into();
+        assert!(target_request(&host, &req).is_err());
+        req["operation"] = "resources".into();
+        req["recipient"] = "other".into();
+        assert!(target_request(&host, &req).is_err());
+        req["recipient"] = "synthetic".into();
+        req["account"] = "".into();
+        assert!(target_request(&host, &req).is_err());
+    }
+    #[test]
+    fn stale_pairing_and_uncertain_remote_writes_never_replay() {
+        let h = TestHost::new();
+        let params = json!({"name":"new"});
+        assert!(invoke(&h, "paired", "rename", &params, &json!("old")).is_err());
+        assert_eq!(h.control.get(), 0);
+        assert_eq!(
+            invoke(&h, "paired", "rename", &params, &json!("live")).unwrap(),
+            json!({"accepted":true})
+        );
+        h.lose.set(true);
+        assert!(invoke(&h, "paired", "rename", &params, &json!("live")).is_err());
+        assert_eq!(h.control.get(), 2);
+    }
+    #[test]
+    fn logs_and_process_handles_keep_their_boundaries() {
+        let h = TestHost::new();
+        std::fs::write(h.state().join("nodes.log"), vec![b'x'; 33000]).unwrap();
+        let log = execute(&h, "logs", &json!({"kind":"node"})).unwrap();
+        assert_eq!(log["text"].as_str().unwrap().len(), 32768);
+        assert_eq!(log["truncated"], true);
+        assert!(execute(&h, "logs", &json!({"kind":"other"})).is_err());
+        assert!(execute(&h, "transfer-log", &json!({"job":"invalid"})).is_err());
+        assert!(execute(
+            &h,
+            "process-terminate",
+            &json!({"pid":std::process::id(),"identity":"none"})
+        )
+        .is_err());
+        assert!(execute(
+            &h,
+            "process-terminate",
+            &json!({"pid":123,"identity":"native-v1:234:0"})
+        )
+        .is_err());
+    }
+    #[test]
+    fn detached_job_status_checks_the_operation_lock_after_restarts() {
+        let h = TestHost::new();
+        let dir = h.state().join("management-jobs/codex");
+        std::fs::create_dir_all(&dir).unwrap();
+        super::super::write_json(
+            &dir.join("status.json"),
+            &json!({"id":"fixture","phase":"running"}),
+        )
+        .unwrap();
+        let file = File::create(dir.join("operation.lock")).unwrap();
+        file.lock().unwrap();
+        assert_eq!(job_status(h.state(), "codex").unwrap()["phase"], "running");
+        drop(file);
+        assert_eq!(job_status(h.state(), "codex").unwrap()["phase"], "error");
+        assert!(job_status(h.state(), "unknown").is_err());
+    }
+}

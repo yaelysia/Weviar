@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import json
 import os
 import shutil
+import json
+import tempfile
 import socket
 import subprocess
 import sys
@@ -17,6 +19,8 @@ import wevia_loopback
 import wevia_manage_system as management
 import wevia_native_system as native
 import wevia_resources as resources
+import wevia_native_storage as native_storage
+import wevia_cloud
 import wevia_native_panel
 from wevia_panel_events import HEARTBEAT, PanelEvents
 
@@ -32,6 +36,34 @@ class NativeSystemTest(unittest.TestCase):
         patcher = patch.object(native, 'library', return_value=self.lib)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_native_storage_indexes_and_streams_the_same_rclone_listing(self):
+        rows = [{'Name': 'Straße', 'IsDir': False, 'Size': n, 'ID': str(n)} for n in (3, 1, 2)]
+        with tempfile.TemporaryFile('w+b') as listing:
+            listing.write(('[\n' + ',\n'.join(map(json.dumps, rows)) + '\n]').encode())
+            listing.flush()
+            index = native_storage.DirectoryIndex.read(self.lib, listing, 10240, lambda _: True)
+            view = index.view('strasse', 'name', True)
+            after = dict(directory=False, value='strasse', folded='strasse', name='Straße', id='3')
+            indexed = view.page(after, 0, 2)
+            streamed = native_storage.DirectoryStream(self.lib, listing, ('strasse', 'name', 'desc')).page(after, 0, 2)
+            self.assertEqual(streamed, {'total': 3, 'matched': 3, 'entries': indexed})
+            self.assertEqual([e['size'] for e in indexed], [2, 1])
+            self.assertTrue(all(e['ambiguous'] for e in indexed))
+
+    def test_native_cloud_accounting_keeps_partial_appended_records(self):
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / 'transfer.log'
+            log.write_bytes(b'{"stats":{"bytes":100,"serverSideCopyBytes":10}}\n{"stats":{"bytes":125}}')
+            scanner = wevia_cloud.TrafficScan()
+            with patch.object(wevia_cloud, 'network_bytes', side_effect=AssertionError('legacy cloud log parser')):
+                scanner.read(log, 120, 240)
+                self.assertEqual(scanner.buckets, {2: 90})
+                with log.open('ab') as stream:
+                    stream.write(b'\n')
+                scanner.read(log, 120, 240)
+                self.assertEqual(scanner.buckets, {2: 125})
+                self.assertEqual(wevia_cloud.measure_file(log), 125)
 
     def test_native_resources_are_used_without_legacy_platform_probes(self):
         with patch.object(resources, 'windows', side_effect=AssertionError('CIM invoked')), \

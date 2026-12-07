@@ -1,0 +1,251 @@
+//! Compact, reusable indexes over Rclone's depth-one lsjson stream.
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::cmp::Ordering;
+use std::io::{self, BufRead};
+use std::mem::size_of;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RcloneEntry {
+    name: String,
+    is_dir: bool,
+    size: i64,
+    mod_time: Option<String>,
+    #[serde(rename = "ID")]
+    id: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Entry {
+    pub name: String,
+    pub folded: String,
+    pub directory: bool,
+    pub extension: String,
+    pub size: i64,
+    pub modified: Option<String>,
+    pub object_id: String,
+    pub ambiguous: bool,
+    #[serde(skip)]
+    modified_key: Option<String>,
+}
+
+fn folded(value: &str) -> String {
+    caseless::default_case_fold_str(value)
+}
+
+fn entry(row: RcloneEntry) -> Option<Entry> {
+    let name = row.name;
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.bytes().any(|b| b < 32) {
+        return None;
+    }
+    // posixpath.splitext skips a run of leading dots before the first stem.
+    let extension = name.rsplit_once('.').filter(|(stem, _)| !row.is_dir && !stem.trim_start_matches('.').is_empty())
+        .map(|(_, ext)| folded(ext)).unwrap_or_default();
+    let modified = row.mod_time.filter(|s| !s.is_empty() && !s.starts_with("0001-01-01"));
+    let modified_key = match &modified {
+        Some(s) => DateTime::parse_from_rfc3339(s).ok().map(|d| {
+            let utc = d.with_timezone(&Utc);
+            utc.format("%Y-%m-%dT%H:%M:%S%9f").to_string()
+        }),
+        None => Some(String::new()),
+    };
+    Some(Entry {
+        folded: folded(&name), name, directory: row.is_dir, extension, size: row.size,
+        modified, modified_key, object_id: row.id.unwrap_or_default(), ambiguous: false,
+    })
+}
+
+fn read_entries(reader: impl BufRead) -> impl Iterator<Item = io::Result<Entry>> {
+    let mut lines = reader.lines();
+    let mut pending: Option<Entry> = None;
+    std::iter::from_fn(move || loop {
+        let raw = match lines.next() {
+            Some(Ok(line)) => line,
+            Some(Err(error)) => return Some(Err(error)),
+            None => return pending.take().map(Ok),
+        };
+        let raw = raw.trim();
+        if matches!(raw, "" | "[" | "]" | "[]") { continue; }
+        let row = match serde_json::from_str::<RcloneEntry>(raw.trim_end_matches(',')) {
+            Ok(row) => row,
+            Err(error) => return Some(Err(error.into())),
+        };
+        let Some(mut row) = entry(row) else { continue };
+        let mut previous = pending.take();
+        if let Some(prev) = &mut previous {
+            if prev.name == row.name {
+                prev.ambiguous = true;
+                row.ambiguous = true;
+            }
+        }
+        pending = Some(row);
+        if let Some(prev) = previous { return Some(Ok(prev)); }
+    })
+}
+
+pub struct Index {
+    entries: Vec<Entry>,
+}
+
+impl Index {
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+
+    /// Charge retained capacities and space for both cached sorted views.
+    /// An unavailable reservation drops the partial index and allows streaming.
+    pub fn load(reader: impl BufRead, budget: usize, mut reserve: impl FnMut(usize) -> bool) -> io::Result<Option<Self>> {
+        let mut rows: Vec<Entry> = Vec::new();
+        let mut charge = 1024usize;
+        let mut reserved = 0;
+        for row in read_entries(reader) {
+            let row = row?;
+            charge += row.name.capacity() + row.folded.capacity() + row.extension.capacity() + row.object_id.capacity()
+                + row.modified.as_ref().map_or(0, String::capacity) + row.modified_key.as_ref().map_or(0, String::capacity)
+                + 2 * size_of::<usize>();
+            if rows.len() == rows.capacity() {
+                // Grow in blocks so small directories don't reserve the largest
+                // cache line and a very large scan doesn't repeatedly copy rows.
+                let grow = rows.capacity().clamp(8, 2048);
+                if charge + grow * size_of::<Entry>() > budget { return Ok(None); }
+                let old = rows.capacity();
+                rows.reserve_exact(grow);
+                charge += (rows.capacity() - old) * size_of::<Entry>();
+            }
+            if charge > budget { return Ok(None); }
+            if charge - reserved >= 256 * 1024 {
+                if !reserve(charge - reserved) { return Ok(None); }
+                reserved = charge;
+            }
+            rows.push(row);
+        }
+        if charge > budget || !reserve(charge - reserved) { return Ok(None); }
+        Ok(Some(Self { entries: rows }))
+    }
+
+    pub fn view(&self, query: &str, column: Column, descending: bool) -> io::Result<View> {
+        let mut rows: Vec<usize> = self.entries.iter().enumerate()
+            .filter(|(_, e)| e.folded.contains(query)).map(|(i, _)| i).collect();
+        if column == Column::Modified && rows.iter().any(|&i| self.entries[i].modified_key.is_none()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid modification timestamp"));
+        }
+        rows.sort_unstable_by(|&a, &b| {
+            let (x, y) = (&self.entries[a], &self.entries[b]);
+            column.compare(x, y, descending).then(a.cmp(&b))
+        });
+        Ok(View { rows, column, descending })
+    }
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Column { Name, Type, Size, Modified }
+
+impl Column {
+    pub(super) fn text(self, entry: &Entry) -> &str {
+        match self {
+            Self::Modified => entry.modified_key.as_deref().unwrap_or(""),
+            Self::Type => &entry.extension,
+            _ => &entry.folded,
+        }
+    }
+
+    fn compare(self, x: &Entry, y: &Entry, descending: bool) -> Ordering {
+        let order = match self {
+            Self::Size => x.size.cmp(&y.size),
+            _ => self.text(x).cmp(self.text(y)),
+        }.then_with(|| x.folded.cmp(&y.folded)).then_with(|| x.name.cmp(&y.name))
+            .then_with(|| x.object_id.cmp(&y.object_id));
+        y.directory.cmp(&x.directory).then(if descending { order.reverse() } else { order })
+    }
+
+    fn compare_boundary(self, e: &Entry, key: &Boundary, descending: bool) -> Ordering {
+        let order = match self {
+            Self::Size => {
+                if let Some(n) = key.value.as_i64() { e.size.cmp(&n) }
+                else if key.value.as_f64().is_some_and(|v| v.is_sign_negative()) { Ordering::Greater }
+                else { Ordering::Less }
+            }
+            _ => self.text(e).cmp(key.value.as_str().unwrap_or("")),
+        }.then_with(|| e.folded.cmp(&key.folded)).then_with(|| e.name.cmp(&key.name))
+            .then_with(|| key.id.as_ref().map_or(Ordering::Equal, |id| e.object_id.cmp(id)));
+        key.directory.cmp(&e.directory).then(if descending { order.reverse() } else { order })
+    }
+}
+
+pub struct View {
+    rows: Vec<usize>,
+    column: Column,
+    descending: bool,
+}
+
+#[derive(Deserialize)]
+pub struct Boundary {
+    pub directory: bool,
+    pub value: Value,
+    pub folded: String,
+    pub name: String,
+    pub id: Option<String>,
+}
+
+impl View {
+    pub fn len(&self) -> usize { self.rows.len() }
+    pub fn is_empty(&self) -> bool { self.rows.is_empty() }
+
+    pub fn page<'a>(&self, index: &'a Index, after: Option<&Boundary>, consumed: usize, limit: usize) -> Vec<&'a Entry> {
+        let start = after.map_or(0, |key| {
+            let compare = |&i: &usize| self.column.compare_boundary(&index.entries[i], key, self.descending);
+            let end = self.rows.partition_point(|i| compare(i) != Ordering::Greater);
+            if consumed == 0 { return end; }
+            self.rows.partition_point(|i| compare(i) == Ordering::Less).saturating_add(consumed).min(end)
+        });
+        self.rows[start..].iter().take(limit).map(|&i| &index.entries[i]).collect()
+    }
+}
+
+#[derive(Serialize)]
+pub struct Page {
+    pub total: usize,
+    pub matched: usize,
+    pub entries: Vec<Entry>,
+}
+
+/// Count a complete uncacheable directory and hold at most two pages of
+/// candidates. Sequence numbers preserve provider order for equal, ID-less keys.
+pub fn stream_page(reader: impl BufRead, query: &str, column: Column, descending: bool,
+                   after: Option<&Boundary>, consumed: usize, limit: usize) -> io::Result<Page> {
+    let mut candidates = Vec::new();
+    let (mut total, mut matched, mut equal) = (0, 0, 0);
+    let compare = |(i, a): &(usize, Entry), (j, b): &(usize, Entry)| {
+        column.compare(a, b, descending).then(i.cmp(j))
+    };
+    for item in read_entries(reader) {
+        let item = item?;
+        total += 1;
+        if !item.folded.contains(query) { continue; }
+        matched += 1;
+        if column == Column::Modified && item.modified_key.is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid modification timestamp"));
+        }
+        if let Some(key) = after {
+            match column.compare_boundary(&item, key, descending) {
+                Ordering::Less => continue,
+                Ordering::Equal => {
+                    equal += 1;
+                    if consumed == 0 || equal <= consumed { continue; }
+                }
+                Ordering::Greater => {}
+            }
+        }
+        if limit == 0 { continue; }
+        candidates.push((total, item));
+        if candidates.len() >= limit.saturating_mul(2) {
+            candidates.select_nth_unstable_by(limit, compare);
+            candidates.truncate(limit);
+        }
+    }
+    candidates.sort_unstable_by(compare);
+    let entries = candidates.into_iter().take(limit).map(|(_, entry)| entry).collect();
+    Ok(Page { total, matched, entries })
+}

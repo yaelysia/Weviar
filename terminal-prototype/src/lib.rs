@@ -234,8 +234,13 @@ impl Drop for Session {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-mod system;
+pub mod system;
 
 mod panel;
 
+pub mod agent;
+pub mod peer_control;
+pub mod storage;
 pub mod node;
+pub mod peer_directory;
+pub mod capabilities;

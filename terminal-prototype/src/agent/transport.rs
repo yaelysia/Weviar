@@ -1,0 +1,267 @@
+use super::{questions::Questions, Event, Session};
+use command_group::{CommandGroup, GroupChild};
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub fn error(message: impl Into<String>) -> io::Error {
+    io::Error::other(message.into())
+}
+pub fn cancelled(target: &Path) -> io::Result<()> {
+    if target.join("cancel").exists() {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) struct ChildGroup {
+    child: GroupChild,
+    reaped: bool,
+}
+impl ChildGroup {
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        let mut builder = command.group();
+        #[cfg(windows)]
+        builder.kill_on_drop(true);
+        #[cfg(windows)]
+        builder.creation_flags(0x08000000);
+        Ok(Self {
+            child: builder.spawn()?,
+            reaped: false,
+        })
+    }
+    pub fn inner(&mut self) -> &mut std::process::Child {
+        self.child.inner()
+    }
+    pub fn wait_for(&mut self, timeout: Duration) -> io::Result<Option<std::process::ExitStatus>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                self.reaped = true;
+                return Ok(Some(status));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+impl Drop for ChildGroup {
+    fn drop(&mut self) {
+        // Keep the leader unreaped until group termination when it may have
+        // left children behind. A reaped PID must never be signalled again.
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.inner().wait();
+        }
+    }
+}
+
+pub type Pipes = (ChildStdin, BufReader<ChildStdout>);
+
+pub struct Transport {
+    group: ChildGroup,
+    input: Option<ChildStdin>,
+    events: Receiver<io::Result<Vec<u8>>>,
+    log: File,
+    target: PathBuf,
+    pub session: Session,
+    pub thread: Option<String>,
+    completed: std::collections::HashMap<String, Value>,
+    questions: Questions,
+    writable: bool,
+    sequence: u64,
+    check_at: Instant,
+}
+
+fn send(output: &mut ChildStdin, value: &Value) -> io::Result<()> {
+    serde_json::to_writer(&mut *output, value)?;
+    output.write_all(b"\n")?;
+    output.flush()
+}
+
+pub fn spawn(command: &mut Command, errors: &File) -> io::Result<(ChildGroup, Pipes)> {
+    let mut group = ChildGroup::spawn(
+        command
+            .stderr(errors.try_clone()?)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    )?;
+    let child = group.inner();
+    let input = child.stdin.take().unwrap();
+    let output = BufReader::new(child.stdout.take().unwrap());
+    Ok((group, (input, output)))
+}
+
+impl Transport {
+    pub fn new(
+        group: ChildGroup,
+        (input, mut reader): Pipes,
+        target: &Path,
+        writable: bool,
+    ) -> io::Result<Self> {
+        let log = File::create(target.join("events.jsonl"))?;
+        let (tx, events) = mpsc::sync_channel(256);
+        thread::spawn(move || loop {
+            let mut line = Vec::new();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            group,
+            input: Some(input),
+            events,
+            log,
+            target: target.into(),
+            session: Session::default(),
+            thread: None,
+            completed: Default::default(),
+            questions: Questions::new(target),
+            writable,
+            sequence: 0,
+            check_at: Instant::now(),
+        })
+    }
+
+    pub fn send(&mut self, value: &Value) -> io::Result<()> {
+        send(self.input.as_mut().unwrap(), value)
+    }
+
+    pub fn bind(&mut self, thread: String, fresh: bool) {
+        self.session.bind(&thread, fresh);
+        self.thread = Some(thread);
+    }
+
+    fn pump(&mut self) -> io::Result<(Option<Value>, bool)> {
+        if Instant::now() >= self.check_at {
+            cancelled(&self.target)?;
+            let input = self.input.as_mut().unwrap();
+            self.questions.answers(|value| send(input, &value))?;
+            self.check_at = Instant::now() + Duration::from_millis(100);
+        }
+        let line = match self.events.recv_timeout(Duration::from_millis(100)) {
+            Ok(v) => v?,
+            Err(RecvTimeoutError::Timeout) => return Ok((None, false)),
+            Err(_) => return Err(error("Codex App Server 提前关闭输出")),
+        };
+        self.log.write_all(&line)?;
+        let event = self.session.ingest(&line).map_err(error)?;
+        let mut active = true;
+        match event {
+            Event::Ignore => active = false,
+            Event::Activity => {}
+            Event::Response(value) => return Ok((Some(value), false)),
+            Event::Request(value) => {
+                active = self.thread.is_some()
+                    && value["params"]["threadId"].as_str() == self.thread.as_deref();
+                if let Some(reply) =
+                    self.questions
+                        .request(&value, self.thread.as_deref(), self.writable)?
+                {
+                    self.send(&reply)?;
+                }
+            }
+            Event::Resolved(id) => self.questions.resolved(&id)?,
+            Event::Completed(turn) => {
+                self.completed
+                    .insert(turn["id"].as_str().unwrap().into(), turn);
+            }
+        }
+        Ok((None, active))
+    }
+
+    pub fn call(&mut self, method: &str, params: Value) -> io::Result<Value> {
+        self.sequence += 1;
+        let id = self.sequence;
+        self.send(&json!({"id":id,"method":method,"params":params}))?;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline {
+            let Some(mut value) = self.pump()?.0 else {
+                continue;
+            };
+            if value["id"].as_u64() != Some(id) {
+                continue;
+            }
+            if let Some(e) = value.get("error") {
+                return Err(error(e["message"].as_str().unwrap_or(method)));
+            }
+            return value
+                .as_object_mut()
+                .and_then(|v| v.remove("result"))
+                .ok_or_else(|| error("无效的 Codex RPC 响应"));
+        }
+        Err(error(format!("Codex App Server 响应超时：{method}")))
+    }
+
+    pub fn wait_turn(&mut self, turn: &str) -> io::Result<Value> {
+        let mut deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Some(result) = self.completed.remove(turn) {
+                return Ok(result);
+            }
+            let (_, active) = self.pump()?;
+            if active {
+                deadline = Instant::now() + Duration::from_secs(90);
+            }
+            if Instant::now() >= deadline {
+                let thread = self.call(
+                    "thread/read",
+                    json!({"threadId":self.thread,"includeTurns":false}),
+                )?;
+                if !self.completed.contains_key(turn)
+                    && matches!(
+                        thread["thread"]["status"]["type"].as_str(),
+                        Some("idle" | "systemError" | "notLoaded")
+                    )
+                {
+                    let history = self.call(
+                        "thread/read",
+                        json!({"threadId":self.thread,"includeTurns":true}),
+                    )?;
+                    if let Some(entry) = history["thread"]["turns"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|v| {
+                            v["id"] == turn
+                                && matches!(
+                                    v["status"].as_str(),
+                                    Some("completed" | "interrupted" | "failed")
+                                )
+                        })
+                    {
+                        return Ok(entry.clone());
+                    }
+                    if !self.completed.contains_key(turn) {
+                        return Err(error("Codex 原生会话已停止工作，未获得本轮的完成记录"));
+                    }
+                }
+                deadline = Instant::now() + Duration::from_secs(90);
+            }
+        }
+    }
+
+    pub fn close(mut self) -> io::Result<()> {
+        let result = self.questions.close();
+        drop(self.input.take());
+        self.group.wait_for(Duration::from_secs(2))?;
+        result
+    }
+}

@@ -148,5 +148,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('state', type=Path)
     parser.add_argument('program', type=Path)
+    parser.add_argument('--node-state', type=Path)
     args = parser.parse_args()
-    print(json.dumps(discover(args.state, args.program), ensure_ascii=True))
+    print(json.dumps(discover(args.state, args.program, node_state=args.node_state), ensure_ascii=True))

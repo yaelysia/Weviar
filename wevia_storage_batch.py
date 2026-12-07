@@ -11,6 +11,7 @@ import unicodedata
 import zipfile
 
 from wevia_platform import BACKGROUND
+import wevia_native_storage
 
 
 MIN_FILES = 128
@@ -18,6 +19,11 @@ MAX_ENTRIES = 16384
 MAX_FILE_BYTES = 1024 * 1024
 MAX_CONTENT_BYTES = 64 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 96 * 1024 * 1024
+
+
+def limits():
+    return dict(min_files=MIN_FILES, max_entries=MAX_ENTRIES, max_file_bytes=MAX_FILE_BYTES,
+                max_content_bytes=MAX_CONTENT_BYTES)
 
 
 def portable_name(name):
@@ -34,6 +40,9 @@ def name_key(name):
 
 
 def source_manifest(source, cancel):
+    lib = wevia_native_storage.native.library()
+    if lib is not None:
+        return wevia_native_storage.source_manifest(lib, source, cancel, limits())
     root = Path(source)
     if not root.is_absolute() or not ordinary(root.lstat(), stat.S_ISDIR):
         return None
@@ -74,6 +83,9 @@ def ordinary(info, accepts_mode):
 
 def archive_manifest(path):
     """Validate member names, types and expanded sizes before Rclone sees the ZIP."""
+    lib = wevia_native_storage.native.library()
+    if lib is not None:
+        return wevia_native_storage.archive_manifest(lib, Path(path), limits())
     entries = {}
     tree = {}
     total = 0

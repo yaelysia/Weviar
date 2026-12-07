@@ -32,6 +32,7 @@ import wevia_claude
 import wevia_codex_probe
 import wevia_directory as directory
 import wevia_peer_control
+import wevia_native_directory
 import wevia_panel_events
 import wevia_storage
 import wevia_resources
@@ -311,6 +312,7 @@ class Node:
             {**entry['last_node'], 'id': endpoint, 'revision': 0}
             for endpoint, entry in self.peers.items() if entry.get('last_node')
         ][:directory.LIMIT], self.device.get('endpoint'))
+        self._native_directory = wevia_native_directory.open_directory(self.directory)
         self._directory_snapshot = None
         self.exchange_at = 0
         self.update_job = None
@@ -377,6 +379,16 @@ class Node:
                 device = {**self.device, 'endpoint': owner}
                 save(self.device_file, device)
                 self.device = device
+            if self._native_directory is not None:
+                protected = ([ep for ep, peer in self.peers.items() if peer.get('last_node')]
+                             if incoming is not None or direct is not None else [])
+                snap = self._native_directory.apply(local, owner, protected, incoming, direct)
+                if snap is not None:
+                    rows = tuple(snap['rows'])
+                    self.directory = {row['id']: row for row in rows}
+                    self._directory_snapshot = rows, snap['digest']
+                    self._directory_dirty |= snap['changed']
+                return self._persist_directory_snapshot()
             # Validate the batch before changing the local record or its cached snapshot.
             if incoming is not None:
                 directory.check_batch(incoming)
@@ -414,10 +426,13 @@ class Node:
                 # the rows it describes stay paired across concurrent probes.
                 self._directory_snapshot = rows, directory.digest(rows)
                 self._directory_dirty |= changed
-            if self._directory_dirty:
-                save(self.directory_file, self._directory_snapshot[0])
-                self._directory_dirty = False
-            return self._directory_snapshot
+            return self._persist_directory_snapshot()
+
+    def _persist_directory_snapshot(self):
+        if self._directory_dirty:
+            save(self.directory_file, self._directory_snapshot[0])
+            self._directory_dirty = False
+        return self._directory_snapshot
 
     def directory_rows(self, local=None, incoming=None, direct=None):
         rows, _ = self.directory_snapshot(local, incoming, direct)

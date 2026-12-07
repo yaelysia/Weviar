@@ -1,0 +1,411 @@
+use super::*;
+use crate::capabilities;
+use crate::peer_control::{Channel, Reply};
+use command_group::{CommandGroup, GroupChild};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek};
+use std::net::TcpListener;
+use std::process::{Command, ExitStatus, Stdio};
+
+type Credential = (String, String, String);
+fn as_json(body: &serde_json::value::RawValue) -> Result<Value> {
+    Ok(serde_json::from_str(body.get())?)
+}
+
+impl Peers {
+    pub fn with_pairings<T>(
+        &self,
+        expected: &[(String, String)],
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let reg = lock(&self.inner);
+        ensure!(!self.stopped.load(Ordering::Acquire), "节点正在退出。");
+        for (id, token) in expected {
+            ensure!(
+                reg.pairs.get(id).is_some_and(|p| &p.generation == token),
+                "设备配对已变化。"
+            );
+        }
+        action()
+    }
+
+    fn checked<'a>(
+        &self,
+        reg: &'a Registry,
+        id: &str,
+        user: &str,
+        token: &str,
+    ) -> Result<&'a Pair> {
+        ensure!(!self.stopped.load(Ordering::Acquire), "节点正在退出。");
+        reg.pairs
+            .get(id)
+            .filter(|p| p.generation == token && p.entry["ssh_user"] == user)
+            .context("设备配对已变化。")
+    }
+
+    pub fn ssh(&self, id: &str, user: &str, pairing: &str) -> Result<Vec<String>> {
+        self.checked(&lock(&self.inner), id, user, pairing)?;
+        let command = (self.ssh)(id, user)?;
+        self.checked(&lock(&self.inner), id, user, pairing)?;
+        ensure!(command.len() >= 3, "节点 SSH 命令无效。");
+        Ok(command)
+    }
+
+    fn channel(&self, id: &str, user: &str, token: &str) -> Result<Arc<Channel>> {
+        let reg = lock(&self.inner);
+        self.checked(&reg, id, user, token)?;
+        self.pool
+            .channel((id.into(), user.into(), token.into()))
+            .map_err(|_| anyhow!("设备配对已变化。"))
+    }
+
+    pub fn control(
+        &self,
+        id: &str,
+        user: &str,
+        pairing: &str,
+        payload: &Value,
+    ) -> Result<(u16, Value)> {
+        let channel = self.channel(id, user, pairing)?;
+        let make = || self.ssh(id, user, pairing).map_err(std::io::Error::other);
+        let Reply(status, value, _) = channel
+            .request(
+                make,
+                self.port,
+                "/api/node-manage",
+                Some(&serde_json::to_vec(payload)?),
+                Duration::from_secs(70),
+            )
+            .map_err(|_| anyhow!("未收到节点管理结果，请先读取实际状态。"))?;
+        Ok((status, as_json(&value)?))
+    }
+
+    pub(super) fn probe(&self, id: &str, user: &str, token: &str) -> Result<Value> {
+        let native = self.ssh(id, user, token)?;
+        let started = Instant::now();
+        let ch = self.channel(id, user, token)?;
+        let make = || Ok(native.clone());
+        let shared = ch.request(
+            make,
+            self.port,
+            "/api/node-info",
+            None,
+            Duration::from_secs(30),
+        );
+        let (status, value, route, shared) = match shared {
+            Ok(Reply(status, raw, route)) => (status, as_json(&raw)?, route.to_owned(), true),
+            Err(_) => {
+                self.checked(&lock(&self.inner), id, user, token)?;
+                let (status,bytes,err)=legacy(&native,&["-n","-T","peer","curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:18769/api/node-info"],None,30,&self.stopped)?;
+                ensure!(
+                    status.code() != Some(255),
+                    "SSH 握手或登录失败，请检查对端接入和公钥授权。"
+                );
+                let route = String::from_utf8_lossy(&err)
+                    .lines()
+                    .filter_map(|line| {
+                        let (_, rest) = line.split_once("iroh::_events::path::selected:")?;
+                        let (_, rest) = rest.split_once("network_path=")?;
+                        if rest.starts_with("Ip(") {
+                            Some("direct")
+                        } else if rest.starts_with("Relay(") {
+                            Some("relay")
+                        } else {
+                            None
+                        }
+                    })
+                    .next_back()
+                    .unwrap_or("")
+                    .to_owned();
+                (
+                    if status.success() { 200 } else { 502 },
+                    serde_json::from_slice(&bytes).unwrap_or_default(),
+                    route,
+                    false,
+                )
+            }
+        };
+        let mut message = "SSH 已连接，未收到节点服务信息。".to_owned();
+        let mut node = Value::Null;
+        if status == 200 {
+            if value["protocol"] == 1 && value["endpoint"] == id {
+                if let Some(info) = Record::parse(&value, id, 0) {
+                    node = json!({"name":info.name,"platform":info.platform,"capabilities":info.capabilities,
+                        "version":value["version"].as_str().unwrap_or("")});
+                    if shared && value["control_version"] == 1 {
+                        node["control_version"] = 1.into();
+                    }
+                    message.clear();
+                }
+            } else {
+                message = "节点协议或设备 ID 不匹配。".into();
+            }
+        }
+        let mut directory = Value::Null;
+        if node.is_object() && value["directory_version"] == 1 {
+            let exchange = (|| -> Result<Value> {
+                let outgoing = {
+                    let mut reg = lock(&self.inner);
+                    self.checked(&reg, id, user, token)?;
+                    reg.apply(None, None, &self.state)?;
+                    let (rows, digest) = reg.cached.as_ref().unwrap();
+                    if value["directory_digest"].as_str() == Some(digest.as_str()) {
+                        return Ok(Value::Array(
+                            rows.iter()
+                                .filter(|r| r["id"] == id || r["id"] == reg.owner)
+                                .cloned()
+                                .collect(),
+                        ));
+                    }
+                    serde_json::to_vec(&json!({"recipient":id,"devices":rows}))?
+                };
+                let data = if shared {
+                    let Reply(code, body, _) = ch
+                        .request(
+                            make,
+                            self.port,
+                            "/api/directory",
+                            Some(&outgoing),
+                            Duration::from_secs(30),
+                        )
+                        .map_err(|_| anyhow!("与目标节点的控制连接已断开。"))?;
+                    ensure!(code == 200, "对端未返回有效目录。");
+                    as_json(&body)?
+                } else {
+                    let (code,raw,_)=legacy(&native,&["-T","peer","curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 8 -H Content-Type:application/json --data-binary @- http://127.0.0.1:18769/api/directory"],Some(&outgoing),22,&self.stopped)?;
+                    ensure!(code.success(), "对端未返回有效目录。");
+                    serde_json::from_slice(&raw)?
+                };
+                ensure!(
+                    data["endpoint"] == id
+                        && data["devices"].as_array().is_some_and(|d| d.len() <= 512),
+                    "对端未返回有效目录。"
+                );
+                Ok(data["devices"].clone())
+            })();
+            match exchange {
+                Ok(v) => directory = v,
+                Err(e) => message = format!("SSH 已连接，共享目录未同步：{e}"),
+            }
+        }
+        let mut result = json!({"ssh_connected":true,"node":node,"message":message,"route":route,
+            "elapsed_ms":started.elapsed().as_millis() as u64,"ssh_command":super::super::components::show_argv(&native),"directory":directory});
+        if result["node"].is_object() {
+            if let Some(sample) = valid_resources(&value["resources"]) {
+                result["resources"] = sample;
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn component_url(
+        &self,
+        id: &str,
+        cap: &str,
+        local: &Value,
+        owner: &str,
+        app: &Path,
+        version: &str,
+    ) -> Result<String> {
+        let def = capabilities::definition(cap).context("未知节点能力。")?;
+        let port = def["port"].as_u64().context("组件端口无效。")? as u16;
+        let application = def["application"].as_str().context("组件标识无效。")?;
+        let (user, tunnel) = {
+            let reg = lock(&self.inner);
+            if id == "local" || (!id.is_empty() && (local["endpoint"] == id || reg.owner == id)) {
+                drop(reg);
+                let base = format!("http://127.0.0.1:{port}");
+                ensure!(
+                    health(&base, application, owner, Some((app, version))),
+                    "当前节点的 Claude Code 协作组件尚未启动"
+                );
+                return Ok(base);
+            }
+            let pair = reg
+                .pairs
+                .get(id)
+                .context("此设备尚未配对或未公布该能力，请重新探测")?;
+            ensure!(
+                pair.entry["result"]["node"]["capabilities"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|s| s == cap)),
+                "此设备尚未配对或未公布该能力，请重新探测"
+            );
+            let key = (id.into(), pair.generation.clone(), cap.into());
+            let tunnel = lock(&self.tunnels).0.entry(key).or_default().clone();
+            (pair.entry["ssh_user"].as_str().unwrap().to_string(), tunnel)
+        };
+        let mut slot = lock(&tunnel.process);
+        ensure!(
+            !tunnel.closed.load(Ordering::Acquire),
+            "设备配对已更改，请重新探测"
+        );
+        if let Some((child, old_port)) = slot.as_mut() {
+            let base = format!("http://127.0.0.1:{old_port}");
+            if child.0.try_wait()?.is_none() && health(&base, application, &user, None) {
+                return Ok(base);
+            }
+        }
+        let previous = slot.take().map(|(_, port)| port).unwrap_or(0);
+        let socket = TcpListener::bind(("127.0.0.1", previous))
+            .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
+        let listen = socket.local_addr()?.port();
+        drop(socket);
+        let base = format!("http://127.0.0.1:{listen}");
+        let argv = (self.ssh)(id, &user)?;
+        ensure!(argv.len() >= 3, "节点 SSH 命令无效。");
+        ensure!(
+            !tunnel.closed.load(Ordering::Acquire),
+            "设备配对已更改，请重新探测"
+        );
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..argv.len() - 2]).args([
+            "-N",
+            "-T",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-L",
+            &format!("127.0.0.1:{listen}:127.0.0.1:{port}"),
+            "peer",
+        ]);
+        let log = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.state.join("component-tunnels.log"))?;
+        cmd.stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log);
+        let mut child = Process::spawn(&mut cmd)?;
+        let deadline = Instant::now() + Duration::from_secs(18);
+        while Instant::now() < deadline
+            && !tunnel.closed.load(Ordering::Acquire)
+            && child.0.try_wait()?.is_none()
+        {
+            if health(&base, application, &user, None) {
+                ensure!(
+                    !tunnel.closed.load(Ordering::Acquire),
+                    "设备配对已更改，请重新探测"
+                );
+                *slot = Some((child, listen));
+                return Ok(base);
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        bail!("无法打开对端的 Claude Code 组件，请检查配对连接和对端服务")
+    }
+}
+
+fn health(base: &str, app: &str, owner: &str, local: Option<(&Path, &str)>) -> bool {
+    let http = ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .redirects(0)
+        .timeout(Duration::from_millis(500))
+        .build();
+    let Ok(reply) = http.get(&format!("{base}/health")).call() else {
+        return false;
+    };
+    if !(200..300).contains(&reply.status()) {
+        return false;
+    }
+    let Ok(data) = reply.into_json::<Value>() else {
+        return false;
+    };
+    data["app"] == app
+        && data["owner"] == owner
+        && local.is_none_or(|(path, version)| {
+            data["version"] == version && data["root"].as_str() == path.to_str()
+        })
+}
+
+#[derive(Default)]
+pub(super) struct Tunnels(HashMap<Credential, Arc<Tunnel>>);
+impl Tunnels {
+    pub(super) fn forget(&mut self, id: Option<&str>) {
+        self.0.retain(|(endpoint, _, _), t| {
+            if id.is_none_or(|id| id == endpoint) {
+                t.closed.store(true, Ordering::Release);
+                lock(&t.process).take();
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+#[derive(Default)]
+struct Tunnel {
+    closed: AtomicBool,
+    process: Mutex<Option<(Process, u16)>>,
+}
+
+struct Process(GroupChild);
+impl Process {
+    fn spawn(cmd: &mut Command) -> Result<Self> {
+        let mut group = cmd.group();
+        #[cfg(windows)]
+        {
+            group.creation_flags(0x08000000).kill_on_drop(true);
+        }
+        Ok(Self(group.spawn()?))
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn legacy(
+    argv: &[String],
+    tail: &[&str],
+    body: Option<&[u8]>,
+    seconds: u64,
+    stop: &AtomicBool,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    // Anonymous files keep synchronous SSH I/O from bypassing the deadline.
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..argv.len() - 2])
+        .args(tail)
+        .env("RUST_LOG", "iroh=debug");
+    if let Some(body) = body {
+        let mut input = tempfile::tempfile()?;
+        input.write_all(body)?;
+        input.rewind()?;
+        cmd.stdin(input);
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(stdout.try_clone()?).stderr(stderr.try_clone()?);
+    let mut child = Process::spawn(&mut cmd)?;
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let status = loop {
+        if let Some(status) = child.0.try_wait()? {
+            break status;
+        }
+        ensure!(
+            !stop.load(Ordering::Acquire) && Instant::now() < deadline,
+            "等待目标节点响应超时。"
+        );
+        ensure!(
+            stdout.metadata()?.len() <= 8 * 1024 * 1024
+                && stderr.metadata()?.len() <= 8 * 1024 * 1024,
+            "节点响应过大。"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    fn read(f: &mut File) -> Result<Vec<u8>> {
+        ensure!(f.metadata()?.len() <= 8 * 1024 * 1024, "节点响应过大。");
+        f.rewind()?;
+        let mut bytes = Vec::new();
+        f.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 8 * 1024 * 1024, "节点响应过大。");
+        Ok(bytes)
+    }
+    Ok((status, read(&mut stdout)?, read(&mut stderr)?))
+}

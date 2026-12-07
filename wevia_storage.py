@@ -30,6 +30,7 @@ from wevia_platform import ARCH, BACKGROUND, DETACHED, SUFFIX, WINDOWS
 from wevia_update import fcntl, read_json, write_json
 import wevia_cloud
 import wevia_browse_pool
+import wevia_native_storage
 
 ROOT = Path(__file__).resolve().parent
 RC_NAME = 'rclone' + SUFFIX
@@ -101,7 +102,11 @@ class DirectorySnapshot:
         if ordered is None:
             if len(self.indexes) >= BROWSE_CACHE_VIEWS:
                 self.indexes.popitem(last=False)
-            query, _, order = view
+            query, sort, order = view
+            if isinstance(self.entries, wevia_native_storage.DirectoryIndex):
+                ordered = self.entries.view(query, sort, order == 'desc')
+                self.indexes[view] = ordered
+                return ordered
             # Descending pages traverse the ascending index backwards. Reverse
             # the input too so duplicate names with equal keys stay stable.
             rows = reversed(self.entries) if order == 'desc' else self.entries
@@ -110,6 +115,12 @@ class DirectorySnapshot:
             ordered = sorted(rows, key=entry_key)
         self.indexes[view] = ordered
         return ordered
+
+
+def streaming_listing(listing, view):
+    lib = wevia_native_storage.native.library()
+    return (wevia_native_storage.DirectoryStream(lib, listing, view) if lib is not None
+            else listing_entries(listing))
 
 
 def file_stamp(path):
@@ -654,6 +665,20 @@ class Storage:
         # Reserve in small batches so concurrent cold reads share the budget.
         charge = 1024
         try:
+            lib = wevia_native_storage.native.library()
+            if lib is not None:
+                def reserve(extra):
+                    nonlocal reserved
+                    if not self.reserve_browse_bytes(key, snapshot, extra):
+                        return False
+                    reserved += extra
+                    return True
+                index = wevia_native_storage.DirectoryIndex.read(lib, listing, BROWSE_CACHE_BYTES, reserve)
+                if index is None:
+                    return False
+                snapshot.entries, charge = index, reserved
+                snapshot.expires = time.monotonic() + BROWSE_CACHE_SECONDS
+                return True
             for row in listing_entries(listing):
                 charge += sys.getsizeof(row) + sum(map(sys.getsizeof, row)) + 16 * (1 + BROWSE_CACHE_VIEWS)
                 if charge > BROWSE_CACHE_BYTES:
@@ -751,7 +776,7 @@ class Storage:
                     # The subprocess can load a replacement config after the
                     # cache key was taken. Never store its rows under that key.
                     if config_key is not None and self.browse_config_key(env) != config_key:
-                        yield listing_entries(listing), None
+                        yield streaming_listing(listing, view), None
                         return
                     # A listing can fit on disk but exceed the decoded budget.
                     # Stream its next pages directly rather than displacing the
@@ -763,7 +788,7 @@ class Storage:
                             snapshot.expires = time.monotonic() + BROWSE_CACHE_SECONDS
                     if snapshot.entries is None:
                         listing.seek(0)
-                        yield listing_entries(listing), None
+                        yield streaming_listing(listing, view), None
                         return
             total = len(snapshot.entries)
             ordered = snapshot.sorted_view(view, entry_key)
@@ -862,7 +887,19 @@ class Storage:
         cache_key = self.directory_cache_key(location, path, env, config_key)
         with self.directory_listing(cache_key, argument, env, refresh, (query, sort, order), entry_key, config_key) as (listing, count):
             limit = BROWSE_PAGE + 1
-            if count is None:
+            if isinstance(listing, (wevia_native_storage.DirectoryView, wevia_native_storage.DirectoryStream)):
+                boundary = None
+                if after_key is not None:
+                    flag, value, folded, name, *object_id = after_key
+                    boundary = dict(directory=flag if descending else not flag, value=value, folded=folded,
+                                    name=name, id=object_id[0] if object_id else None)
+                native = listing.page(boundary, consumed, limit)
+                if count is None:
+                    total, matched, rows = native['total'], native['matched'], native['entries']
+                else:
+                    total, matched, rows = count, len(listing), native
+                page = [BrowseEntry(**entry) for entry in rows]
+            elif count is None:
                 select = heapq.nlargest if descending else heapq.nsmallest
                 page = [entry for _, entry in select(limit, streaming_rows(listing), key=lambda pair: pair[0])]
             else:
@@ -1137,7 +1174,11 @@ class Storage:
                 # Progress, errors and cloud receipts all use this worker's JSON log.
                 # Keep account-wide log redirection outside the detached transfer.
                 worker_env = {**env, 'RCLONE_LOG_FILE': '', 'RCLONE_SYSLOG': 'false', 'RCLONE_LOG_SYSTEMD': 'false'}
-                worker = subprocess.Popen([sys.executable, '-B', '-X', 'utf8', str(Path(__file__).resolve()), str(job)],
+                launcher = ROOT.parent / ('Wevia.exe' if WINDOWS else 'wevia')
+                worker_args = ([str(launcher), '__storage-transfer', str(job)]
+                               if plan is None and ROOT.name == 'app' and launcher.is_file()
+                               else [sys.executable, '-B', '-X', 'utf8', str(Path(__file__).resolve()), str(job)])
+                worker = subprocess.Popen(worker_args,
                                           env=worker_env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                           stderr=subprocess.DEVNULL, **DETACHED)
                 self.jobs[identifier] = {'process': worker}

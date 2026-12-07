@@ -58,8 +58,8 @@ jobs:
         run: |
           cargo test --locked --manifest-path terminal-prototype/Cargo.toml
           cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml
-      - name: 验证 Rust 系统采样与 Python 接入
-        run: python -B -m unittest -v tests.test_native_system
+      - name: 验证原生业务入口及兼容适配
+        run: python -B -m unittest -v tests.test_native_system tests.test_native_peer tests.test_native_codex
       - name: 验证节点能力与更新流程
         shell: bash
         run: |

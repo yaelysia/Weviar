@@ -3,9 +3,12 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import os
 import re
 import sqlite3
 import time
+
+import wevia_native_storage
 
 FIELDS = ('upload_limit', 'download_limit', 'upload_rate', 'download_rate', 'upload_day_limit', 'download_day_limit')
 # Keep values exact in both Python and browser JSON.
@@ -133,6 +136,9 @@ def active_stats(lines):
 def measure_file(path):
     try:
         with path.open('rb') as stream:
+            native = wevia_native_storage.scan_traffic(stream, 0, None, 0, 0, finished=True)
+            if native is not None:
+                return native['count']
             return measure(stream)
     except OSError:
         return None
@@ -168,11 +174,23 @@ class TrafficScan:
     def read(self, path, created, now):
         try:
             with path.open('rb') as stream:
-                info = path.stat()
+                info = os.fstat(stream.fileno())
                 identity = (info.st_dev, info.st_ino)
                 if self.identity != identity or info.st_size < self.offset:
                     self.__init__()
                     self.identity = identity
+                if info.st_size == self.offset:
+                    return self
+                native = wevia_native_storage.scan_traffic(stream, self.offset, self.count, created, now)
+                if native is not None:
+                    self.offset = native['offset']
+                    if native['count'] is not None:
+                        self.count, self.speed = native['count'], native['speed']
+                    for minute, amount in native['buckets'].items():
+                        minute = int(minute)
+                        self.buckets[minute] = self.buckets.get(minute, 0) + amount
+                    self.uncertain |= native['uncertain']
+                    return self
                 stream.seek(self.offset)
                 while True:
                     line = stream.readline()

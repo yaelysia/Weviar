@@ -94,7 +94,7 @@ fn utilization(previous: (u64, u64), current: (u64, u64)) -> Option<f64> {
 static CPU: Mutex<Option<(u64, u64)>> = Mutex::new(None);
 static MODEL: OnceLock<String> = OnceLock::new();
 
-fn snapshot() -> String {
+pub(crate) fn snapshot() -> String {
     let load = platform::cpu_ticks().and_then(|now| {
         let mut last = CPU.lock().unwrap_or_else(|e| e.into_inner());
         last.replace(now).and_then(|before| utilization(before, now))
@@ -116,7 +116,7 @@ struct ProcessSample {
 }
 static PROCESSES: Mutex<Option<ProcessSample>> = Mutex::new(None);
 
-fn processes(logical: u32) -> std::io::Result<String> {
+pub(crate) fn processes(logical: u32) -> std::io::Result<String> {
     // Serialize samples so overlapping management requests do not reorder them.
     let mut previous = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
     let rows = platform::processes()?;

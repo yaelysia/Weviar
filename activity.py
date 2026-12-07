@@ -9,6 +9,7 @@ import sqlite3
 import threading
 
 import attachments
+import wevia_native_journal
 
 LOCKS = {}
 INDEX_VERSION = '4'
@@ -196,6 +197,26 @@ def observe(db, event, fallback=None, log_offset=None):
     return changed
 
 
+def source_events(stream, offset, end):
+    stream.seek(offset)
+    session = None
+    while stream.tell() < end:
+        at = stream.tell()
+        line = stream.readline()
+        if not line.endswith(b'\n'):
+            break
+        try:
+            event = json.loads(line)
+        except ValueError:
+            yield (), stream.tell()
+            continue
+        if not isinstance(event, dict):
+            yield (), stream.tell()
+            continue
+        session = event.get('session_id') or session
+        yield ((at, session, event),), stream.tell()
+
+
 def scan(route):
     source = wb().folder(route) / 'stream.jsonl'
     if not source.exists():
@@ -214,20 +235,12 @@ def scan(route):
         changed = False
         fallback = wb().state(route).get('session_id')
         with source.open('rb') as stream:
-            stream.seek(offset)
-            while stream.tell() < end:
-                line_offset = stream.tell()
-                line = stream.readline()
-                if not line.endswith(b'\n'):
-                    break
-                offset = stream.tell()
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if event.get('session_id'):
-                    fallback = event['session_id']
-                changed = observe(db, event, fallback, line_offset) or changed
+            pages = wevia_native_journal.activity_events(stream, offset, end)
+            if pages is None:
+                pages = source_events(stream, offset, end)
+            for records, offset in pages:
+                for at, session, event in records:
+                    changed = observe(db, event, session or fallback, at) or changed
         db.execute("INSERT OR REPLACE INTO meta VALUES ('offset',?)", (str(offset),))
     if changed:
         wb().bridge.save(wb().folder(route) / 'activity-stamp.json', {'offset': offset})

@@ -181,6 +181,21 @@ fn run(args: &[String]) -> io::Result<i32> {
             return codex_provider::run(operation);
         }
     }
+    if let [op, app, state, kind, id, action] = args {
+        if op == "manage-job" {
+            workbench_terminal_prototype::node::manage::run_job(Path::new(app), Path::new(state), kind, id, action)
+                .map_err(io::Error::other)?;
+            return Ok(0);
+        }
+    }
+    if let [op, target, mode, tail @ ..] = args {
+        if op == "codex-task" && matches!(mode.as_str(), "managed" | "inherited") && tail.len() <= 1 {
+            workbench_terminal_prototype::agent::worker::run(
+                Path::new(target), mode == "inherited", tail.first().map(Path::new), codex_provider::codex,
+            )?;
+            return Ok(0);
+        }
+    }
     let directory = state_directory()?;
     let index = fs::read_to_string(directory.join("agent-devices.tsv"))?;
     let devices = devices(&index)?;

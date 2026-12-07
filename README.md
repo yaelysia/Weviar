@@ -17,7 +17,7 @@
 
 **下个检查点**
 
-从 `wevia_peer_control.py` 的 `Channel.request` 与 `Pool` 接续 R2 控制连接生命周期。先以 `tests.test_node_performance.NodePerformanceTest.test_probe_directory_and_authorized_management_share_one_ssh_channel` 的本地中继夹具测量复用请求，再迁移串行调度与超时回收。保留 OpenSSH、配对标识、断线后写请求不重放等既有行为。
+现有节点已经调用 Rust 的 OpenSSH 控制连接池、配对目录合并、MCP 路由、目录分页索引、小文件清单验证和流量增量解析。Codex 任务通过独立的 `workbench codex-task` 工作进程运行。可用 `tests.test_native_peer` 与 `tests.test_native_codex` 运行合成配对、断线写操作和任务生命周期回归。后续从 `terminal-prototype/src/node/` 接入独立 HTTP 服务，并验证完整发行包在没有 Python 的情况下运行。
 
 本仓库采用独立、脱敏的源码快照，不继承其他仓库的 Git 历史。设备配置、凭据、用户项目、日志、缓存和部署数据不进入仓库。
 

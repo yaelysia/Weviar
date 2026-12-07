@@ -1,0 +1,459 @@
+//! Pigeons provides connectivity. OpenSSH remains responsible for authentication,
+//! host keys and the remote account; a directory record never grants access.
+use super::{json_file, private_directory, write_json};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const VERSION: &str = "v0.2.4";
+pub fn ssh_program(name: &str) -> String {
+    if cfg!(windows) {
+        PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
+            .join("System32/OpenSSH")
+            .join(format!("{name}.exe"))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+pub fn quiet(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command
+}
+
+pub fn atomic(path: &Path, data: &[u8], executable: bool) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("文件缺少父目录")?)?;
+    tmp.write_all(data)?;
+    tmp.flush()?;
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    let _ = executable;
+    let end = Instant::now() + Duration::from_secs(1);
+    loop {
+        match tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && matches!(e.error.raw_os_error(), Some(5 | 32 | 33))
+                    && Instant::now() < end =>
+            {
+                tmp = e.file;
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.error.into()),
+        }
+    }
+}
+
+pub struct Transport {
+    state: PathBuf,
+    installed: Mutex<Option<PathBuf>>,
+}
+
+impl Transport {
+    pub fn new(state: &Path) -> Self {
+        Self {
+            state: state.to_owned(),
+            installed: Mutex::new(None),
+        }
+    }
+    pub fn ensure(&self) -> Result<PathBuf> {
+        let mut guard = self.installed.lock().unwrap();
+        let base = self
+            .state
+            .join(format!("pigeons{}", std::env::consts::EXE_SUFFIX));
+        let win = self.state.join(format!("pigeons-{VERSION}.exe"));
+        let mut binary = if cfg!(windows) && win.is_file() {
+            win.clone()
+        } else {
+            base
+        };
+        let cached = guard.as_ref() == Some(&binary) && binary.is_file();
+        if !cached {
+            let existing = binary.is_file()
+                && super::update::output(quiet(Command::new(&binary).arg("version")), 5, 65536)
+                    .ok()
+                    .is_some_and(|v| {
+                        String::from_utf8_lossy(&v).trim() == format!("pigeons {VERSION}")
+                    });
+            if !existing {
+                let (target, checksum) = match (std::env::consts::OS, std::env::consts::ARCH) {
+                    ("windows", _) => (
+                        "windows-x86_64",
+                        "7ded7b7362e74d3c327596e9f8ad145d94bebfa9592fd0ce4de15014852e6b8b",
+                    ),
+                    ("linux", "x86_64") => (
+                        "linux-x86_64",
+                        "15c2fce476e5ecb79c8f2034033eac5cb136fee0ab5ca5a51881cf55658514be",
+                    ),
+                    ("linux", "aarch64") => (
+                        "linux-aarch64",
+                        "001ca075c06b94c80a358f942467438edbbb478ad708bb9506bff3e3d2f81d2a",
+                    ),
+                    ("macos", "x86_64") => (
+                        "darwin-x86_64",
+                        "82bffa68083e244890956f5270bb7c0c699190f0628159bc53e39249cbb9d8e4",
+                    ),
+                    ("macos", "aarch64") => (
+                        "darwin-aarch64",
+                        "c5a30c55a177e09ba563a615dee8aa8690852cc1cb968bc6ff6971fed99dec38",
+                    ),
+                    _ => bail!("此平台缺少 Pigeons 安装包。"),
+                };
+                let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
+                let url = format!("https://github.com/n0-computer/pigeons/releases/download/{VERSION}/pigeons-{VERSION}-{target}.{ext}");
+                let mut data = Vec::new();
+                ureq::get(&url)
+                    .timeout(Duration::from_secs(25))
+                    .call()?
+                    .into_reader()
+                    .take((32 << 20) + 1)
+                    .read_to_end(&mut data)?;
+                ensure!(
+                    format!("{:x}", Sha256::digest(&data)) == checksum,
+                    "官方 Pigeons 安装包的 SHA-256 不一致。"
+                );
+                let mut image = Vec::new();
+                if cfg!(windows) {
+                    let mut zip = zip::ZipArchive::new(Cursor::new(data))?;
+                    let names: Vec<_> = zip
+                        .file_names()
+                        .filter(|n| n.rsplit('/').next() == Some("pigeons.exe"))
+                        .map(str::to_owned)
+                        .collect();
+                    ensure!(names.len() == 1, "找不到唯一的 Pigeons 程序。");
+                    zip.by_name(&names[0])?.read_to_end(&mut image)?;
+                    if binary.exists() {
+                        binary = win;
+                    }
+                } else {
+                    let mut tar =
+                        tar::Archive::new(flate2::read::GzDecoder::new(Cursor::new(data)));
+                    let mut n = 0;
+                    for entry in tar.entries()? {
+                        let mut entry = entry?;
+                        if entry.header().entry_type().is_file()
+                            && entry.path()?.file_name() == Some("pigeons".as_ref())
+                        {
+                            n += 1;
+                            entry.read_to_end(&mut image)?;
+                        }
+                    }
+                    ensure!(n == 1, "找不到唯一的 Pigeons 程序。");
+                }
+                atomic(&binary, &image, true)?;
+            }
+            *guard = Some(binary.clone());
+        }
+        let identity = self.state.join("ssh_ed25519");
+        if !identity.is_file() {
+            super::update::output(
+                Command::new(ssh_program("ssh-keygen"))
+                    .args([
+                        "-q",
+                        "-t",
+                        "ed25519",
+                        "-N",
+                        "",
+                        "-C",
+                        "Claude-Workbench",
+                        "-f",
+                    ])
+                    .arg(identity),
+                10,
+                65536,
+            )?;
+        }
+        Ok(binary)
+    }
+
+    pub fn ssh(&self, endpoint: &str, user: &str) -> Result<Vec<String>> {
+        ensure!(
+            endpoint.len() == 64
+                && endpoint
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "请输入完整的 Pigeons 设备 ID。"
+        );
+        ensure!(
+            !user.is_empty()
+                && user.len() <= 64
+                && user
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| b.is_ascii_alphanumeric()
+                        || b == b'_'
+                        || (i > 0 && (b == b'.' || b == b'-'))),
+            "请输入有效的 SSH 用户名。"
+        );
+        let binary = self.ensure()?;
+        let native = |p: &Path| {
+            if cfg!(windows) {
+                p.to_string_lossy().replace('\\', "/")
+            } else {
+                p.to_string_lossy().into_owned()
+            }
+        };
+        let cmd = native(&binary);
+        let proxy = if cfg!(windows) {
+            format!("\"{cmd}\"")
+        } else {
+            shell_words::quote(&cmd).into_owned()
+        };
+        let identity = native(&self.state.join("ssh_ed25519"));
+        let known = native(&self.state.join("known_hosts"));
+        ensure!(
+            ![&identity, &known, &cmd]
+                .iter()
+                .any(|s| s.contains(['\r', '\n', '"'])),
+            "状态目录无法表示为 SSH 配置。"
+        );
+        let config = self.state.join(format!("peer-{endpoint}-{user}.conf"));
+        let body=format!("Host peer\n    HostName {endpoint}\n    HostKeyAlias pigeons-{endpoint}\n    User {user}\n    ProxyCommand {proxy} fly --stdio {endpoint}\n    IdentityFile \"{identity}\"\n    UserKnownHostsFile \"{known}\"\n    IdentitiesOnly yes\n    BatchMode yes\n    StrictHostKeyChecking accept-new\n    ConnectTimeout 22\n    ServerAliveInterval 15\n    ServerAliveCountMax 2\n");
+        if fs::read(&config).ok().as_deref() != Some(body.as_bytes()) {
+            atomic(&config, body.as_bytes(), false)?;
+        }
+        Ok(vec![
+            ssh_program("ssh"),
+            "-F".into(),
+            config.to_string_lossy().into_owned(),
+            "-tt".into(),
+            "peer".into(),
+        ])
+    }
+}
+
+enum Process {
+    Child(Child),
+    #[cfg(windows)]
+    Existing(windows_receiver::Existing),
+}
+impl Process {
+    fn live(&mut self) -> bool {
+        match self {
+            Self::Child(child) => matches!(child.try_wait(), Ok(None)),
+            #[cfg(windows)]
+            Self::Existing(child) => child.live(),
+        }
+    }
+    fn stop(&mut self) -> Result<()> {
+        match self {
+            Self::Child(child) => {
+                if child.try_wait()?.is_none() {
+                    child.kill()?;
+                }
+                child.wait()?;
+                Ok(())
+            }
+            #[cfg(windows)]
+            Self::Existing(child) => child.stop(),
+        }
+    }
+}
+
+pub struct Receiver {
+    pub enabled: bool,
+    pub port: u16,
+    process: Option<Process>,
+    endpoint: String,
+}
+impl Receiver {
+    pub fn load(state: &Path) -> Self {
+        let settings = json_file(&state.join("receiver.json")).unwrap_or_default();
+        let port = settings["port"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|p| *p != 0)
+            .unwrap_or(22);
+        #[cfg(windows)]
+        let process = windows_receiver::Existing::open(state).map(Process::Existing);
+        #[cfg(not(windows))]
+        let process = None;
+        Self {
+            enabled: settings["enabled"] == true,
+            port,
+            process,
+            endpoint: String::new(),
+        }
+    }
+    pub fn status(&mut self, state: &Path) -> (bool, String) {
+        if !self.process.as_mut().is_some_and(Process::live) {
+            self.endpoint.clear();
+            return (false, String::new());
+        }
+        if self.endpoint.is_empty() {
+            let text = fs::read_to_string(state.join("roost.out")).unwrap_or_default();
+            self.endpoint = roost_endpoint(&text).unwrap_or_default();
+        }
+        (true, self.endpoint.clone())
+    }
+    pub fn start(&mut self, t: &Transport, port: u16) -> Result<()> {
+        ensure!(port > 0, "SSH 端口无效。");
+        if self.status(&t.state).0 {
+            ensure!(self.port == port, "请先停止接入再更改 SSH 端口。");
+            return Ok(());
+        }
+        TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            Duration::from_secs(3),
+        )
+        .context("本机没有可连接的 SSH 服务。")?;
+        let binary = t.ensure()?;
+        private_directory(&t.state)?;
+        let log = File::create(t.state.join("roost.out"))?;
+        let child = quiet(
+            Command::new(binary)
+                .arg("roost")
+                .arg("--ssh-port")
+                .arg(port.to_string()),
+        )
+        .stdin(Stdio::null())
+        .stderr(log.try_clone()?)
+        .stdout(log)
+        .spawn()?;
+        #[cfg(windows)]
+        atomic(
+            &t.state.join("roost.pid"),
+            child.id().to_string().as_bytes(),
+            false,
+        )?;
+        self.process = Some(Process::Child(child));
+        self.port = port;
+        self.endpoint.clear();
+        for _ in 0..60 {
+            let (live, id) = self.status(&t.state);
+            if !id.is_empty() {
+                self.enabled = true;
+                return write_json(
+                    &t.state.join("receiver.json"),
+                    &json!({"enabled":true,"port":port}),
+                );
+            }
+            if !live {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        self.close()?;
+        bail!("Pigeons 尚未报告节点 ID，请查看 roost.out。")
+    }
+    pub fn close(&mut self) -> Result<()> {
+        if let Some(p) = self.process.as_mut() {
+            p.stop()?;
+        }
+        self.process = None;
+        self.endpoint.clear();
+        Ok(())
+    }
+    pub fn disable(&mut self, state: &Path) -> Result<()> {
+        self.enabled = false;
+        self.close()?;
+        #[cfg(windows)]
+        let _ = fs::remove_file(state.join("roost.pid"));
+        write_json(
+            &state.join("receiver.json"),
+            &json!({"enabled":false,"port":self.port}),
+        )
+    }
+}
+
+pub fn roost_endpoint(text: &str) -> Option<String> {
+    let stripped = strip_ansi_escapes::strip_str(text);
+    stripped
+        .split("roost is running! id:")
+        .skip(1)
+        .filter_map(|tail| {
+            let tail = tail.trim_start();
+            let id = tail.get(..64)?;
+            (id.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && !tail[64..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+            .then(|| id.to_owned())
+        })
+        .last()
+}
+
+#[cfg(windows)]
+mod windows_receiver {
+    use super::*;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::*;
+    pub(super) struct Existing(OwnedHandle);
+    impl Existing {
+        pub fn open(state: &Path) -> Option<Self> {
+            let pid = fs::read_to_string(state.join("roost.pid"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()?;
+            unsafe {
+                let h = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+                    0,
+                    pid,
+                );
+                if h.is_null() {
+                    return None;
+                }
+                let handle = OwnedHandle::from_raw_handle(h.cast());
+                let mut buf = vec![0u16; 32768];
+                let mut len = buf.len() as u32;
+                if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) == 0 {
+                    return None;
+                }
+                let image =
+                    dunce::canonicalize(String::from_utf16_lossy(&buf[..len as usize])).ok()?;
+                if !image
+                    .parent()?
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&dunce::canonicalize(state).ok()?.to_string_lossy())
+                {
+                    return None;
+                }
+                let name = image.file_name()?.to_str()?.to_ascii_lowercase();
+                if name != "pigeons.exe"
+                    && !name
+                        .strip_prefix("pigeons-v")
+                        .and_then(|s| s.strip_suffix(".exe"))
+                        .is_some_and(|s| super::super::update::version_key(s).is_ok())
+                {
+                    return None;
+                }
+                let this = Self(handle);
+                this.live().then_some(this)
+            }
+        }
+        pub fn live(&self) -> bool {
+            unsafe { WaitForSingleObject(self.0.as_raw_handle().cast(), 0) == 258 }
+        }
+        pub fn stop(&self) -> Result<()> {
+            unsafe {
+                let h = self.0.as_raw_handle().cast();
+                if self.live() && TerminateProcess(h, 0) == 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                ensure!(WaitForSingleObject(h, 3000) == 0, "接入进程仍在退出。");
+            }
+            Ok(())
+        }
+    }
+}

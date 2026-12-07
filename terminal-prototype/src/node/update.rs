@@ -47,7 +47,7 @@ pub fn valid_slot(slot: &str, version: &str) -> bool {
         })
 }
 
-fn output(cmd: &mut Command, timeout: u64, limit: u64) -> Result<Vec<u8>> {
+pub(super) fn output(cmd: &mut Command, timeout: u64, limit: u64) -> Result<Vec<u8>> {
     let mut file = tempfile::tempfile()?;
     #[cfg(windows)]
     {

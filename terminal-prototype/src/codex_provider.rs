@@ -56,12 +56,15 @@ Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue |
     executable(&path).then_some(path)
 }
 
-fn codex() -> io::Result<Command> {
-    if let Some(path) = env::var_os("WORKBENCH_CODEX") {
-        if !executable(Path::new(&path)) {
-            return Err(error("WORKBENCH_CODEX does not point to an executable"));
+pub(crate) fn codex() -> io::Result<Command> {
+    if let Some(path) = env::var_os("WORKBENCH_CODEX").filter(|p| !p.is_empty()) {
+        if let Some(found) = path
+            .to_str()
+            .and_then(workbench_terminal_prototype::node::components::executable)
+        {
+            return Ok(Command::new(found));
         }
-        return Ok(Command::new(path));
+        return Err(error("WORKBENCH_CODEX does not point to an executable"));
     }
     let path = env::var_os("PATH").unwrap_or_default();
     #[cfg(unix)]
@@ -123,6 +126,31 @@ fn codex() -> io::Result<Command> {
                             );
                             return Ok(command);
                         }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if env::var_os("WSL_DISTRO_NAME").is_some() {
+        if let Some(exe) = workbench_terminal_prototype::node::components::executable("codex.exe") {
+            return Ok(Command::new(exe));
+        }
+        let powershell = Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
+        if powershell.is_file() {
+            let found = Command::new(powershell).args(["-NoProfile", "-NonInteractive", "-Command",
+                "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $p=Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1; if ($p) { Join-Path $p.InstallLocation 'app\\resources\\codex.exe' }"])
+                .stdin(Stdio::null()).output()?;
+            let windows = String::from_utf8_lossy(&found.stdout);
+            if found.status.success() && !windows.trim().is_empty() {
+                let translated = Command::new("wslpath")
+                    .args(["-u", windows.trim()])
+                    .stdin(Stdio::null())
+                    .output()?;
+                if translated.status.success() {
+                    let path = PathBuf::from(String::from_utf8_lossy(&translated.stdout).trim());
+                    if executable(&path) {
+                        return Ok(Command::new(path));
                     }
                 }
             }

@@ -1,0 +1,684 @@
+//! The node's private SSH pairings and public gossip directory have distinct
+//! owners. Only the former grants access to a control channel or component.
+use super::{json_file, write_json};
+use crate::peer_control::Pool;
+use crate::peer_directory::{Directory, Record};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
+use indexmap::IndexMap;
+use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+mod ssh;
+mod telemetry;
+pub use telemetry::valid_resources;
+pub type SshFactory = Arc<dyn Fn(&str, &str) -> Result<Vec<String>> + Send + Sync>;
+
+struct Pair {
+    entry: Value,
+    generation: String,
+}
+struct Registry {
+    pairs: IndexMap<String, Pair>,
+    owner: String,
+    dir: Directory,
+    cached: Option<(Vec<Value>, String)>,
+    dirty_dir: bool,
+    dirty_pairs: bool,
+    local: Value,
+    pending: VecDeque<String>,
+    active: HashSet<String>,
+    next: Instant,
+}
+pub struct Peers {
+    state: PathBuf,
+    port: u16,
+    ssh: SshFactory,
+    inner: Mutex<Registry>,
+    pool: Pool,
+    tunnels: Mutex<ssh::Tunnels>,
+    stopped: AtomicBool,
+}
+
+fn random_key() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::getrandom(&mut bytes).map_err(|e| anyhow!("{e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+fn now() -> DateTime<Utc> {
+    SystemTime::now().into()
+}
+fn stamp() -> String {
+    now().to_rfc3339_opts(SecondsFormat::Micros, false)
+}
+fn endpoint(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn account(user: &str) -> bool {
+    (1..=64).contains(&user.len())
+        && (user.as_bytes()[0].is_ascii_alphanumeric() || user.as_bytes()[0] == b'_')
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+fn name(v: &Value) -> Result<&str> {
+    let s = v.as_str().context("设备名称无效。")?;
+    ensure!(
+        s.trim().chars().count() <= 80 && !s.chars().any(|c| c < ' ' || c == '\x7f'),
+        "设备名称最多 80 个字符，且不能包含控制字符。"
+    );
+    Ok(s.trim())
+}
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn load(path: &Path, default: Value) -> Result<Value> {
+    if !path.exists() {
+        return Ok(default);
+    }
+    match json_file(path) {
+        Ok(value)
+            if value.is_array() == default.is_array()
+                && value.is_object() == default.is_object() =>
+        {
+            Ok(value)
+        }
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some() => Err(e),
+        _ => {
+            let invalid = path.with_file_name(format!(
+                "{}.invalid-{}",
+                path.file_name().unwrap().to_string_lossy(),
+                &random_key()?[..8]
+            ));
+            fs::rename(path, invalid)?;
+            Ok(default)
+        }
+    }
+}
+
+fn validated_entry(mut entry: Value) -> Option<(String, Value)> {
+    let id = entry["endpoint"].as_str()?.to_string();
+    if !endpoint(&id) || !account(entry["ssh_user"].as_str()?) {
+        return None;
+    }
+    let empty = Value::from("");
+    entry["name"] = name(entry.get("name").unwrap_or(&empty)).ok()?.into();
+    for key in ["result", "last_node"] {
+        if !entry[key].is_object() {
+            entry[key] = Value::Null;
+        }
+    }
+    let reported = entry["result"]["node"]
+        .as_object()
+        .filter(|v| !v.is_empty())
+        .or_else(|| entry["last_node"].as_object());
+    if let Some(v) = reported {
+        let n = Value::Object(v.clone());
+        if Record::parse(&n, &id, 0).is_some() {
+            entry["last_node"] = n;
+        } else {
+            entry["last_node"] = Value::Null;
+            entry["result"] = Value::Null;
+        }
+    }
+    if entry.get("last_resources").is_some() {
+        entry["last_resources"] = valid_resources(&entry["last_resources"]).unwrap_or_default();
+    }
+    if entry["result"].get("resources").is_some() {
+        entry["result"]["resources"] =
+            valid_resources(&entry["result"]["resources"]).unwrap_or_default();
+    }
+    if !entry["last_checked"]
+        .as_str()
+        .is_some_and(|s| DateTime::parse_from_rfc3339(s).is_ok())
+    {
+        entry["last_checked"] = Value::Null;
+    }
+    Some((id, entry))
+}
+
+impl Registry {
+    fn apply(
+        &mut self,
+        incoming: Option<&Value>,
+        direct: Option<(&str, &Value)>,
+        state: &Path,
+    ) -> Result<()> {
+        let protected = if incoming.is_some() || direct.is_some() {
+            self.pairs
+                .iter()
+                .filter(|(_, p)| p.entry["last_node"].is_object())
+                .map(|(id, _)| id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(snap) = self
+            .dir
+            .apply(&self.local, &self.owner, &protected, incoming, direct)
+            .map_err(|e| anyhow!(e))?
+        {
+            let rows = snap
+                .rows
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            self.cached = Some((rows, snap.digest));
+            self.dirty_dir |= snap.changed;
+        }
+        if self.dirty_dir {
+            write_json(
+                &state.join("directory.json"),
+                &json!(&self.cached.as_ref().unwrap().0),
+            )?;
+            self.dirty_dir = false;
+        }
+        Ok(())
+    }
+
+    fn local(&mut self, local: &Value, state: &Path) -> Result<()> {
+        if let Some(id) = local["endpoint"].as_str().filter(|id| endpoint(id)) {
+            if self.owner != id {
+                let path = state.join("device.json");
+                let mut device = load(&path, json!({}))?;
+                device["endpoint"] = id.into();
+                write_json(&path, &device)?;
+                self.owner = id.into();
+            }
+        }
+        // Only directory metadata is needed between probes.
+        self.local = json!({"platform":local["platform"],"name":local["name"],"capabilities":local["capabilities"]});
+        Ok(())
+    }
+
+    fn persist_pairs(&mut self, state: &Path) -> Result<()> {
+        if !self.dirty_pairs {
+            return Ok(());
+        }
+        let values: Vec<_> = self.pairs.values().map(|p| &p.entry).collect();
+        write_json(&state.join("nodes.json"), &json!(values))?;
+        self.write_devices(state)?;
+        self.dirty_pairs = false;
+        Ok(())
+    }
+    fn write_devices(&self, state: &Path) -> Result<()> {
+        let mut tsv = Vec::new();
+        for (i, (id, p)) in self.pairs.iter().enumerate() {
+            let entry = &p.entry;
+            let node = reported(entry);
+            let name = entry["name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .or(node["name"].as_str())
+                .unwrap_or(&id[..12]);
+            let mut caps = vec!["terminal.ssh"];
+            for s in node["capabilities"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !caps.contains(&s) {
+                    caps.push(s);
+                }
+            }
+            let joined = caps.join(",");
+            let fields = [
+                id,
+                entry["ssh_user"].as_str().unwrap_or(""),
+                name,
+                node["platform"].as_str().unwrap_or(""),
+                &joined,
+            ];
+            if i > 0 {
+                tsv.write_all(b"\n")?;
+            }
+            let line = fields
+                .map(|s| {
+                    s.chars()
+                        .map(|c| {
+                            if c < ' ' || ('\u{7f}'..='\u{9f}').contains(&c) {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
+                        .collect::<String>()
+                })
+                .join("\t");
+            tsv.write_all(line.as_bytes())?;
+        }
+        super::transport::atomic(&state.join("agent-devices.tsv"), &tsv, false)?;
+        Ok(())
+    }
+}
+
+fn reported(entry: &Value) -> &Value {
+    entry["result"]
+        .get("node")
+        .filter(|v| v.is_object())
+        .unwrap_or(&entry["last_node"])
+}
+
+impl Peers {
+    pub fn open(state: PathBuf, port: u16, ssh: SshFactory) -> Result<Arc<Self>> {
+        super::private_directory(&state)?;
+        let peers = load(&state.join("nodes.json"), json!([]))?;
+        let disk = load(&state.join("directory.json"), json!([]))?;
+        let device = load(&state.join("device.json"), json!({}))?;
+        let owner = device["endpoint"]
+            .as_str()
+            .filter(|id| endpoint(id))
+            .unwrap_or("")
+            .to_owned();
+        let mut pairs = IndexMap::new();
+        for row in peers.as_array().unwrap() {
+            if let Some((id, entry)) = validated_entry(row.clone()) {
+                pairs.insert(
+                    id,
+                    Pair {
+                        entry,
+                        generation: random_key()?,
+                    },
+                );
+            }
+        }
+        let mut dir = Directory::from_records(disk.as_array().unwrap());
+        let mut known = Vec::new();
+        for (id, p) in &pairs {
+            if p.entry["last_node"].is_object() {
+                let mut r = p.entry["last_node"].clone();
+                r["id"] = id.as_str().into();
+                r["revision"] = 0.into();
+                known.push(r);
+                if known.len() == 512 {
+                    break;
+                }
+            }
+        }
+        let dirty_dir = dir.restore_peers(&known, &owner);
+        Ok(Arc::new(Self {
+            state,
+            port,
+            ssh,
+            inner: Mutex::new(Registry {
+                pairs,
+                owner,
+                dir,
+                cached: None,
+                dirty_dir,
+                dirty_pairs: false,
+                local: Value::Null,
+                pending: VecDeque::new(),
+                active: HashSet::new(),
+                next: Instant::now(),
+            }),
+            pool: Pool::default(),
+            tunnels: Mutex::default(),
+            stopped: false.into(),
+        }))
+    }
+
+    pub fn rename(&self, value: &Value) -> Result<()> {
+        let name = name(value)?;
+        let mut r = lock(&self.inner);
+        let path = self.state.join("device.json");
+        let mut device = load(&path, json!({}))?;
+        device["name"] = name.into();
+        write_json(&path, &device)?;
+        r.next = Instant::now();
+        Ok(())
+    }
+    pub fn install_devices(&self) -> Result<()> {
+        let r = lock(&self.inner);
+        r.write_devices(&self.state)
+    }
+    pub fn panel(&self) -> Vec<Value> {
+        let reg = lock(&self.inner);
+        reg.pairs
+            .iter()
+            .map(|(id, p)| {
+                let mut v = p.entry.clone();
+                v["checking"] = reg.active.contains(id).into();
+                v
+            })
+            .collect()
+    }
+    pub fn pairing(&self, id: &str) -> Result<(String, Value)> {
+        let r = lock(&self.inner);
+        let p = r.pairs.get(id).context("节点尚未配对。")?;
+        Ok((p.generation.clone(), p.entry.clone()))
+    }
+    pub fn peer_rows(&self) -> Vec<Value> {
+        let r = lock(&self.inner);
+        r.pairs.iter().map(|(id,p)|{
+            let entry=&p.entry;
+            let result=&entry["result"];
+            let name=result["node"]["name"].as_str().filter(|s|!s.is_empty()).or_else(||entry["name"].as_str().filter(|s|!s.is_empty())).unwrap_or(&id[..12]);
+            json!({"endpoint":id,"name":name,"remark":entry["name"],"ssh_user":entry["ssh_user"],"connection":p.generation,
+                "checked":entry["last_checked"],"online":result["node"].is_object(),"route":result["route"],"elapsed_ms":result["elapsed_ms"],
+                "checking":r.active.contains(id),"error":entry["error"].as_str().unwrap_or("")})
+        }).collect()
+    }
+
+    pub fn directory(
+        &self,
+        local: &Value,
+        incoming: Option<&Value>,
+    ) -> Result<(Vec<Value>, String)> {
+        let mut reg = lock(&self.inner);
+        reg.local(local, &self.state)?;
+        reg.apply(incoming, None, &self.state)?;
+        Ok(reg.cached.as_ref().unwrap().clone())
+    }
+
+    /// The common node-info probe only needs the digest; keep the row vector
+    /// in the cache for peers that actually request an exchange.
+    pub fn directory_digest(&self, local: &Value) -> Result<String> {
+        let mut r = lock(&self.inner);
+        r.local(local, &self.state)?;
+        r.apply(None, None, &self.state)?;
+        Ok(r.cached.as_ref().unwrap().1.clone())
+    }
+
+    pub fn tick(self: &Arc<Self>, local: &Value) -> Result<()> {
+        self.pool.reap();
+        let mut reg = lock(&self.inner);
+        reg.local(local, &self.state)?;
+        if reg.dirty_pairs {
+            reg.persist_pairs(&self.state)?;
+        }
+        if reg.dirty_dir {
+            reg.apply(None, None, &self.state)?;
+        }
+        if Instant::now() >= reg.next {
+            reg.next = Instant::now() + Duration::from_secs(20);
+            let mut ids: Vec<_> = reg
+                .pairs
+                .iter()
+                .filter(|(_, p)| stale(&p.entry, 20))
+                .map(|(id, p)| {
+                    (
+                        p.entry["last_checked"].as_str().unwrap_or("").to_owned(),
+                        id.clone(),
+                    )
+                })
+                .collect();
+            ids.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, id) in ids {
+                self.enqueue(&mut reg, &id, true);
+            }
+        }
+        self.pump(&mut reg);
+        Ok(())
+    }
+
+    fn enqueue(&self, reg: &mut Registry, id: &str, queue: bool) {
+        if !reg.active.contains(id)
+            && !reg.pending.iter().any(|s| s == id)
+            && (queue || reg.active.len() + reg.pending.len() < 4)
+        {
+            reg.pending.push_back(id.to_owned());
+        }
+    }
+
+    fn pump(self: &Arc<Self>, reg: &mut Registry) {
+        while reg.active.len() < 4 && !self.stopped.load(Ordering::Acquire) {
+            let Some(id) = reg.pending.pop_front() else {
+                break;
+            };
+            let Some(pair) = reg.pairs.get(&id) else {
+                continue;
+            };
+            let generation = pair.generation.clone();
+            let user = pair.entry["ssh_user"].as_str().unwrap().to_owned();
+            let worker = self.clone();
+            let target = id.clone();
+            reg.active.insert(id.clone());
+            if let Err(e) = thread::Builder::new()
+                .name("node-peer-probe".into())
+                .spawn(move || {
+                    let found = worker.probe(&target, &user, &generation);
+                    worker.finish_probe(&target, &generation, found);
+                })
+            {
+                reg.active.remove(&id);
+                reg.pairs[&id].entry["error"] = e.to_string().into();
+                reg.dirty_pairs = true;
+            }
+        }
+    }
+
+    fn finish_probe(self: &Arc<Self>, id: &str, generation: &str, found: Result<Value>) {
+        let mut reg = lock(&self.inner);
+        reg.active.remove(id);
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if reg
+            .pairs
+            .get(id)
+            .is_some_and(|p| p.generation == generation)
+        {
+            let checked = stamp();
+            reg.pairs[id].entry["last_checked"] = checked.clone().into();
+            let outcome = found.and_then(|mut probe| {
+                let node = probe["node"].clone();
+                let shared = probe
+                    .as_object_mut()
+                    .and_then(|v| v.remove("directory"))
+                    .filter(|v| v.is_array())
+                    .unwrap_or_else(|| json!([]));
+                if node.is_object() {
+                    reg.pairs[id].entry["last_node"] = node.clone();
+                    reg.apply(Some(&shared), Some((id, &node)), &self.state)?;
+                }
+                if probe["resources"].is_object() {
+                    reg.pairs[id].entry["last_resources"] = probe["resources"].clone();
+                }
+                Ok(probe)
+            });
+            let entry = &mut reg.pairs[id].entry;
+            match outcome {
+                Ok(p) => {
+                    entry["result"] = p;
+                    entry["error"] = "".into();
+                    entry["last_seen"] = checked.into();
+                }
+                Err(e) => {
+                    entry["result"] = Value::Null;
+                    entry["error"] = e.to_string().into();
+                }
+            }
+            reg.dirty_pairs = true;
+            if reg.persist_pairs(&self.state).is_err() {
+                reg.dirty_pairs = true;
+            }
+        }
+        self.pump(&mut reg);
+    }
+
+    pub fn operate(self: &Arc<Self>, request: &Value, local: &Value) -> Result<Value> {
+        self.operate_bound(request, local, None)
+    }
+
+    /// expected is present for management writes originating from a selected
+    /// pairing generation, including JSON null when creating a new pairing.
+    pub fn operate_bound(
+        self: &Arc<Self>,
+        request: &Value,
+        local: &Value,
+        expected: Option<&Value>,
+    ) -> Result<Value> {
+        let mut r = lock(&self.inner);
+        r.local(local, &self.state)?;
+        let id = request["endpoint"].as_str().unwrap_or("");
+        if let Some(expected) = expected {
+            let actual = r
+                .pairs
+                .get(id)
+                .map(|p| Value::from(p.generation.as_str()))
+                .unwrap_or_default();
+            ensure!(
+                &actual == expected,
+                "目标节点的配对已变化，请刷新节点配置。"
+            );
+        }
+        match request["action"].as_str() {
+            Some("save") => {
+                ensure!(endpoint(id), "请输入完整的 Pigeons 设备 ID。");
+                let user = request["ssh_user"].as_str().unwrap_or("");
+                ensure!(account(user), "请输入有效的 SSH 用户名。");
+                let empty = Value::from("");
+                let remark = name(request.get("name").unwrap_or(&empty))?;
+                ensure!(id != r.owner, "这是本机节点。");
+                ensure!(!r.active.contains(id), "此节点正在探测。");
+                if let Some(pair) = r.pairs.get_mut(id).filter(|p| p.entry["ssh_user"] == user) {
+                    pair.entry["name"] = remark.into();
+                } else {
+                    let gen = random_key()?;
+                    if let Some(old) = r.pairs.get(id) {
+                        self.revoke(id, old.entry["ssh_user"].as_str().unwrap())?;
+                    }
+                    r.pairs.insert(
+                        id.into(),
+                        Pair {
+                            generation: gen,
+                            entry: json!({"endpoint":id,"ssh_user":user,"name":remark,
+                        "result":null,"last_checked":null,"last_seen":null,"error":""}),
+                        },
+                    );
+                }
+                r.dirty_pairs = true;
+                r.persist_pairs(&self.state)?;
+                self.enqueue(&mut r, id, true);
+            }
+            Some("check") => {
+                ensure!(r.pairs.contains_key(id), "节点不存在。");
+                ensure!(
+                    r.active.contains(id) || r.active.len() < 4,
+                    "正在核验其他节点，请稍后再试。"
+                );
+                self.enqueue(&mut r, id, true);
+            }
+            Some("forget") => {
+                ensure!(!r.active.contains(id), "此节点正在探测。");
+                let old = r.pairs.get(id).context("节点不存在。")?;
+                self.revoke(id, old.entry["ssh_user"].as_str().unwrap())?;
+                r.pending.retain(|s| s != id);
+                r.pairs.shift_remove(id);
+                r.dirty_pairs = true;
+                r.persist_pairs(&self.state)?;
+            }
+            Some(action @ ("refresh" | "recheck")) => {
+                let ids: Vec<_> = r
+                    .pairs
+                    .iter()
+                    .filter(|(_, p)| action == "recheck" || stale(&p.entry, 60))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in ids {
+                    self.enqueue(&mut r, &id, action == "recheck");
+                }
+            }
+            _ => bail!("未知节点操作。"),
+        }
+        self.pump(&mut r);
+        Ok(json!({"accepted":true}))
+    }
+
+    fn revoke(&self, id: &str, user: &str) -> Result<()> {
+        self.pool.forget(Some(id));
+        lock(&self.tunnels).forget(Some(id));
+        match fs::remove_file(self.state.join(format!("peer-{id}-{user}.conf"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+    pub fn close(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.pool.close();
+        lock(&self.tunnels).forget(None);
+    }
+}
+
+fn stale(row: &Value, seconds: i64) -> bool {
+    row["last_checked"]
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_none_or(|checked| checked < now() - chrono::TimeDelta::seconds(seconds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_keeps_pairing_generation_out_of_gossip_and_restores_unknown_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let peer = "b".repeat(64);
+        let local =
+            json!({"endpoint":"a".repeat(64),"name":"本机","platform":"linux","capabilities":[]});
+        let raw = json!([{"endpoint":peer,"name":"别名","ssh_user":"fixture","extension":"preserved",
+                        "last_checked":"bad","last_node":{"name":"对端","platform":"darwin","capabilities":[]}}]);
+        write_json(&tmp.path().join("nodes.json"), &raw).unwrap();
+        let factory: SshFactory = Arc::new(|_, _| bail!("synthetic offline"));
+        let peers = Peers::open(tmp.path().into(), 18769, factory.clone()).unwrap();
+        let (generation, entry) = peers.pairing(&peer).unwrap();
+        assert!(entry["last_checked"].is_null());
+        assert_eq!(entry["extension"], "preserved");
+        let (rows, digest) = peers.directory(&local, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(peers.directory_digest(&local).unwrap(), digest);
+        assert!(!serde_json::to_string(&rows).unwrap().contains(&generation));
+        let update = json!({"action":"save","endpoint":peer,"ssh_user":"other","name":"远端"});
+        assert!(peers
+            .operate_bound(&update, &local, Some(&Value::Null))
+            .is_err());
+        peers
+            .operate_bound(&update, &local, Some(&Value::from(generation.clone())))
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while peers.panel()[0]["checking"] == true && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (next, entry) = peers.pairing(&peer).unwrap();
+        assert_ne!(next, generation);
+        assert_eq!(entry["error"], "synthetic offline");
+        assert!(peers.ssh(&peer, "other", &generation).is_err());
+        assert!(peers
+            .with_pairings(&[(peer.clone(), generation)], || Ok(()))
+            .is_err());
+        peers
+            .with_pairings(&[(peer.clone(), next.clone())], || Ok(()))
+            .unwrap();
+        let persisted = json_file(&tmp.path().join("nodes.json")).unwrap();
+        assert_eq!(persisted[0]["ssh_user"], "other");
+        assert_eq!(persisted[0]["last_checked"], entry["last_checked"]);
+        assert!(fs::read_to_string(tmp.path().join("agent-devices.tsv"))
+            .unwrap()
+            .contains("\tother\t远端"));
+        let forgot = json!({"action":"forget","endpoint":peer});
+        peers
+            .operate_bound(&forgot, &local, Some(&Value::from(next)))
+            .unwrap();
+        assert!(peers.pairing(&peer).is_err());
+        assert_eq!(peers.directory(&local, None).unwrap().0.len(), 2);
+        peers.close();
+        assert!(Peers::open(tmp.path().into(), 18769, factory)
+            .unwrap()
+            .panel()
+            .is_empty());
+    }
+}
