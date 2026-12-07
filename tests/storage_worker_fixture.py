@@ -10,40 +10,87 @@ import sys
 import tempfile
 
 
+def trace(stage, **values):
+    # Report only protocol stages, byte counts and exit codes from this synthetic
+    # job. Proof tokens and machine paths never enter Actions output.
+    with open(os.environ['WEVIA_FIXTURE_TRACE'], 'a', encoding='utf-8') as out:
+        out.write(json.dumps({'stage': stage, **values}) + '\n')
+
+
 def ssh(launcher, mode):
-    if mode != 'lost':
-        if mode == 'readonly':
-            print('fixture declined before writing', file=sys.stderr, flush=True)
-        return subprocess.call([launcher, '__storage-helper'])
-    # The receiver writes the target and sends COMPLETE. Simulate a connection
-    # loss between that acknowledgement and the sender reading it.
+    if mode == 'readonly':
+        print('fixture declined before writing', file=sys.stderr, flush=True)
+    trace('ssh')
     with subprocess.Popen([launcher, '__storage-helper'], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE) as receiver:
-        def forward():
-            line = sys.stdin.buffer.readline()
+                          stdout=subprocess.PIPE, stderr=sys.stderr.buffer) as receiver:
+        def forward_start(line):
             receiver.stdin.write(line)
             receiver.stdin.flush()
-        forward()
+
+        request = sys.stdin.buffer.readline()
+        forward_start(request)
         hello = receiver.stdout.readline()
+        if not hello:
+            trace('no-hello', code=receiver.wait(timeout=10))
+            return receiver.returncode
+        metadata = json.loads(hello)
+        trace('hello', protocol=metadata.get('protocol'), proofs=len(metadata.get('proofs', [])),
+              size=metadata.get('sourceRead'))
         sys.stdout.buffer.write(hello)
         sys.stdout.buffer.flush()
-        forward()
-        assert json.loads(receiver.stdout.readline()) == {'complete': True}
-        assert receiver.wait(timeout=15) == 0
-    return 1
+        start = sys.stdin.buffer.readline()
+        if not start:
+            receiver.stdin.close()
+            code = receiver.wait(timeout=10)
+            trace('before-start', code=code)
+            return code
+        forward_start(start)
+        size = json.loads(start).get('size', 0)
+        trace('start', size=size)
+        remaining = size
+        while remaining:
+            block = sys.stdin.buffer.read(min(remaining, 256 * 1024))
+            if not block:
+                receiver.stdin.close()
+                return receiver.wait(timeout=10)
+            receiver.stdin.write(block)
+            remaining -= len(block)
+        receiver.stdin.flush()
+        reply = receiver.stdout.readline()
+        code = receiver.wait(timeout=30)
+        phase = 'no-reply' if not reply else next(iter(json.loads(reply)), 'empty')
+        trace('receiver', phase=phase, code=code)
+        if mode == 'lost':
+            # The receiver wrote the target. Drop its reply on the return path.
+            assert phase == 'complete' and code == 0
+            return 1
+        sys.stdout.buffer.write(reply)
+        sys.stdout.buffer.flush()
+        return code
 
 
 def probe(args):
-    if args[0] == 'copyto' and os.environ['WEVIA_FIXTURE_MODE'] == 'readonly':
+    operation = args[0]
+    if operation == 'copyto' and os.environ['WEVIA_FIXTURE_MODE'] == 'readonly':
+        trace('write-denied')
         return 1
-    # Only the synthetic transport mapping changes. All reads, permission
-    # samples, archive creation and receiver writes use the packaged Rclone.
     for i, value in enumerate(args):
         if value.startswith('fixture:'):
             parts = value[len('fixture:'):]
-            args[i] = parts[1:] if os.name == 'nt' else parts
-    return subprocess.call([os.environ['WEVIA_FIXTURE_RCLONE'], *args])
-
+            args[i] = os.fspath(Path(parts[1:] if os.name == 'nt' else parts))
+    # In particular on Windows, explicitly attach each inherited standard handle.
+    # The Rust caller captures cat in a seekable file and ZIP in a binary pipe.
+    output = subprocess.PIPE if operation == 'cat' else sys.stdout.buffer
+    result = subprocess.run([os.environ['WEVIA_FIXTURE_RCLONE'], *args],
+                            stdin=subprocess.DEVNULL, stdout=output, stderr=sys.stderr.buffer)
+    if operation == 'cat':
+        trace('source-tail' if '--tail=1' in args else 'marker', code=result.returncode,
+              size=len(result.stdout))
+        sys.stdout.buffer.write(result.stdout)
+        sys.stdout.buffer.flush()
+    else:
+        trace(operation, code=result.returncode)
+    return result.returncode
 
 def protocol(path):
     return ('/' if os.name == 'nt' else '') + path.as_posix()
@@ -108,12 +155,14 @@ def verify(launcher, rclone, root):
             }
             request = {'peer': plan, 'commands': [[sys.executable, '-B', script, 'fallback', str(fallback)]]}
             env = {**os.environ, 'WEVIA_FIXTURE_MODE': mode, 'WEVIA_FIXTURE_RCLONE': str(rclone),
+                   'WEVIA_FIXTURE_TRACE': str(folder / 'trace.jsonl'),
                    'PATH': str(Path(rclone).parent) + os.pathsep + os.environ.get('PATH', '')}
             subprocess.run([launcher, '__storage-transfer', job], input=json.dumps(request).encode(),
                            env=env, timeout=90, check=True)
             receipt = json.loads((job / 'job.json').read_text(encoding='utf-8'))
-            assert receipt['phase'] == ('error' if mode == 'lost' else 'complete'), (mode, receipt)
-            assert fallback.exists() == (mode == 'readonly'), (mode, receipt)
+            traces = (folder / 'trace.jsonl').read_text(encoding='utf-8').splitlines() if (folder / 'trace.jsonl').exists() else []
+            assert receipt['phase'] == ('error' if mode == 'lost' else 'complete'), (mode, receipt, traces)
+            assert fallback.exists() == (mode == 'readonly'), (mode, receipt, traces)
             if directory:
                 assert (job / 'archive.sent').exists()
                 assert (target / 'empty').is_dir()
