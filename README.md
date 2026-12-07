@@ -4,7 +4,18 @@
 
 ## 当前迁移
 
-第一批：系统资源和进程管理下沉 Rust，通过进程内 C ABI 接入现有节点。现有 Pigeons/OpenSSH、Rclone、portable-pty/vt100、Web UI 与 Agent 适配保持兼容。Windows/macOS 的连接账户校验、既有作业与文件锁及 Python 主节点暂保留；不会为迁移语言重写成熟传输组件。
+节点已通过同一进程内动态库接入 Rust 资源采样、磁盘容量、进程管理、Linux 回环连接账户校验，以及面板 SSE 快照与增量帧。库与节点包一起构建，动态库 ABI 为 2。当前节点协议为 1，发行配置版本为 0.8.14。
+
+| 阶段 | 当前业务入口 | 后续边界 |
+| --- | --- | --- |
+| R1 系统接口 | `wevia_resources.collect` 在三平台从 Rust 取得挂载卷及容量。进程管理按启动身份执行。 | Windows/macOS 的回环账户校验、进程作业与文件锁仍沿用现有实现。GPU 遥测继续使用现有工具。 |
+| R2 节点核心 | `/api/nodes-events` 已接入 Rust 快照与增量帧。 | HTTP、授权、面板取样和节点主循环仍在 Python。 |
+
+本批在 Linux 上对比了原 SSE 路径与新版。128 个合成节点、1 个订阅者，仅本机资源字段变化时，每轮比对和组帧从 1.505 ms 降至 0.051 ms。全部设备同时改变检查状态时为 1.631 ms 与 1.533 ms。每组 200 轮，取四组中耗时最短一组的平均值，范围限于进程内发布和编码。
+
+**下个检查点**
+
+从 `wevia_peer_control.py` 的 `Channel.request` 与 `Pool` 接续 R2 控制连接生命周期。先以 `tests.test_node_performance.NodePerformanceTest.test_probe_directory_and_authorized_management_share_one_ssh_channel` 的本地中继夹具测量复用请求，再迁移串行调度与超时回收。保留 OpenSSH、配对标识、断线后写请求不重放等既有行为。
 
 本仓库采用独立、脱敏的源码快照，不继承其他仓库的 Git 历史。设备配置、凭据、用户项目、日志、缓存和部署数据不进入仓库。
 

@@ -235,3 +235,5 @@ impl Drop for Session {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod system;
+
+mod panel;

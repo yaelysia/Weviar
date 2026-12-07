@@ -1,10 +1,15 @@
-"""Exercise the actual compiled Rust system ABI and the migrated node paths."""
+"""Exercise the packaged Rust system and panel interfaces through node code."""
 from pathlib import Path
+from types import SimpleNamespace
+import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
+import weakref
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +17,8 @@ import wevia_loopback
 import wevia_manage_system as management
 import wevia_native_system as native
 import wevia_resources as resources
+import wevia_native_panel
+from wevia_panel_events import HEARTBEAT, PanelEvents
 
 
 class NativeSystemTest(unittest.TestCase):
@@ -30,6 +37,8 @@ class NativeSystemTest(unittest.TestCase):
         with patch.object(resources, 'windows', side_effect=AssertionError('CIM invoked')), \
                 patch.object(resources, 'darwin', side_effect=AssertionError('legacy vm_stat invoked')), \
                 patch.object(resources, 'linux', side_effect=AssertionError('legacy Linux probe invoked')), \
+                patch.object(resources, 'linux_mounts', side_effect=AssertionError('Python mount discovery invoked')), \
+                patch.object(resources, 'volume', side_effect=AssertionError('Python disk capacity probe invoked')), \
                 patch.object(resources, 'nvidia_gpus', return_value=[]), \
                 patch.object(resources, 'other_gpu_names', return_value=[]):
             start = time.perf_counter()
@@ -41,6 +50,13 @@ class NativeSystemTest(unittest.TestCase):
             self.assertGreaterEqual(ram['available'], 0)
             self.assertEqual(ram['used'] + ram['available'], ram['total'])
             self.assertTrue(sample['cpu']['logical'])
+            self.assertTrue(sample['disks'])
+            disk = sample['disks'][0]
+            if sys.platform == 'linux':
+                self.assertEqual(disk['path'], '/')
+            self.assertEqual(disk['total'], shutil.disk_usage(disk['path']).total)
+            self.assertIsInstance(disk['used'], int)
+            self.assertIsInstance(disk['available'], int)
             time.sleep(.12)
             second = resources.collect()
             self.assertIsNotNone(second['cpu']['percent'])
@@ -95,3 +111,67 @@ class NativeSystemTest(unittest.TestCase):
                     self.assertTrue(wevia_loopback.owned_by_node_account(accepted))
                     bad = ('127.0.0.2', client.getsockname()[1])
                     self.assertFalse(native.linux_owner(bad, accepted.getsockname()))
+
+    def test_native_panel_frames_track_each_readers_last_delivery(self):
+        capture = wevia_native_panel.capture_function()
+        panel = {'peers': [{'name': '节点\n一', 'busy': False}], 'message': 'ready'}
+        first = capture(panel, None)
+        self.assertIsInstance(first, wevia_native_panel.NativeFrame)
+        encoded = first.event(None)
+        self.assertTrue(encoded.startswith(b'event: snapshot\ndata: '))
+        self.assertEqual(json.loads(encoded.splitlines()[1][6:]), panel)
+        self.assertIs(first.event(None), encoded)
+        self.assertIs(capture(panel, first), first)
+
+        panel['peers'][0]['busy'] = True
+        middle = capture(panel, first)
+        patch_bytes = middle.event(first)
+        self.assertEqual(json.loads(patch_bytes.splitlines()[1][6:]), {'peers': panel['peers']})
+        self.assertIs(middle.event(first), patch_bytes)
+        panel['peers'][0]['busy'] = False
+        panel['message'] = 'done'
+        latest = capture(panel, middle)
+        self.assertEqual(json.loads(latest.event(first).splitlines()[1][6:]), {'message': 'done'})
+        self.assertEqual(json.loads(latest.event(middle).splitlines()[1][6:]), panel)
+        # A sampling failure clears the current publication. Existing streams
+        # still compare the recovered frame to their last successful delivery.
+        recovered = capture(panel, None)
+        self.assertEqual(recovered.event(latest), HEARTBEAT)
+        self.assertEqual(json.loads(recovered.event(None).splitlines()[1][6:]), panel)
+
+    def test_last_panel_disconnect_releases_frames_and_reconnects_fresh(self):
+        message = 'before'
+        node = SimpleNamespace(state=None, storage=SimpleNamespace(status=lambda: {'jobs': []}),
+                               panel=lambda: {'busy': False, 'peers': [], 'update': {}, 'message': message})
+        events = PanelEvents(node)
+        with patch.object(resources.sampler, 'snapshot', return_value=None), \
+                patch.object(management, 'job_status', return_value={}):
+            try:
+                self.assertTrue(events.subscribe())
+                with events.changed:
+                    self.assertTrue(events.changed.wait_for(lambda: events.current is not None, 5))
+                    self.assertIsInstance(events.current, wevia_native_panel.NativeFrame)
+                message = object()  # A transient value the JSON encoder cannot publish.
+                events.wake()
+                with events.changed:
+                    self.assertTrue(events.changed.wait_for(lambda: events.current is None, 5))
+                message = 'recovered'
+                events.wake()
+                with events.changed:
+                    self.assertTrue(events.changed.wait_for(lambda: events.current is not None, 5))
+                    self.assertEqual(json.loads(events.current.event(None).splitlines()[1][6:])['message'], message)
+                    freed = threading.Event()
+                    weakref.finalize(events.current, freed.set)
+                events.unsubscribe()
+                self.assertTrue(freed.wait(5))
+                message = 'after'
+                self.assertTrue(events.subscribe())
+                with events.changed:
+                    self.assertTrue(events.changed.wait_for(lambda: events.current is not None, 5))
+                    snapshot = json.loads(events.current.event(None).splitlines()[1][6:])
+                    self.assertEqual(snapshot['message'], 'after')
+                events.unsubscribe()
+            finally:
+                events.close()
+                events.thread.join(5)
+                self.assertFalse(events.thread.is_alive())

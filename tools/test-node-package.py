@@ -36,6 +36,32 @@ def node_action(opener, origin, csrf, **payload):
         raise AssertionError(f'{operation} returned HTTP {error.code}: {detail}') from error
 
 
+def verify_panel_events(opener, origin, csrf):
+    with opener.open(origin + '/api/nodes-events', timeout=15) as stream:
+        assert stream.headers.get_content_type() == 'text/event-stream'
+
+        def wait_for(name, field, expected):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                line = stream.readline()
+                if not line:
+                    break
+                if line == b'event: ' + name + b'\n':
+                    payload = stream.readline()
+                    assert payload.startswith(b'data: ')
+                    data = json.loads(payload[6:])
+                    if data.get(field) == expected:
+                        return data
+            raise AssertionError('Missing packaged panel event: ' + name.decode())
+
+        snapshot = wait_for(b'snapshot', 'csrf', csrf)
+        assert 'management_jobs' in snapshot
+        name = '验收节点'
+        node_action(opener, origin, csrf, action='rename-node', name=name)
+        patch = wait_for(b'patch', 'custom_name', name)
+        assert 'csrf' not in patch
+
+
 def verify_terminal(operate, home, while_detached):
     session = operate(action='terminal-new', endpoint='local')['session']
     session_id = session['id']
@@ -310,6 +336,7 @@ def verify(package, require_rclone=False):
                     panel = json.load(response)
             ram = panel['local_resources']['memory']
             assert ram['total'] > 0 and ram['used'] + ram['available'] == ram['total'], ram
+            verify_panel_events(opener, origin, panel['csrf'])
             assert panel['agent_skills'] == ['codex'], panel['agent_skills']
             expected = source_skill.read_text(encoding='utf-8').replace('__WORKBENCH_COMMAND__', invocation)
             assert codex_skill.read_text(encoding='utf-8') == expected

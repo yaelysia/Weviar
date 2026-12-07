@@ -211,26 +211,17 @@ def other_gpu_names(system):
     return list(dict.fromkeys(names))
 
 
-def native_resources(system):
+def native_resources():
     value = wevia_native_system.snapshot()
     if value is None:
         return None
-    volumes = value['volumes']
-    if system == 'Linux':
-        paths = ['/']
-        with suppress(OSError):
-            paths = linux_mounts(Path('/proc/self/mountinfo').read_text(errors='replace'))
-        volumes = [{'path': path, 'name': path} for path in paths]
-    elif system == 'Darwin' and not volumes:
-        volumes = [{'path': '/', 'name': '/'}]
-    return {'cpu': value['cpu'], 'memory': value['memory'],
-            'disks': [row for item in (volumes or [])[:128] if (row := volume(item['path'], item['name']))],
+    return {'cpu': value['cpu'], 'memory': value['memory'], 'disks': value['volumes'],
             'gpus': value['gpus'], 'sampler': 'rust'}
 
 
 def collect():
     system = platform.system()
-    result = native_resources(system)
+    result = native_resources()
     if result is None:
         result = {'cpu': {}, 'memory': {}, 'disks': []}
         if system == 'Linux':

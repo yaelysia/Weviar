@@ -1,4 +1,4 @@
-use super::{Process, Termination};
+use super::{Process, Termination, Volume};
 use std::{io, mem, ptr};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Threading::{GetProcessTimes, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
@@ -7,14 +7,14 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW,
     Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_MIRRORING_DRIVER};
 
 struct Handle(HANDLE);
 impl Handle {
     fn new(value: HANDLE) -> Option<Self> {
-        (!value.is_null() && value != INVALID_HANDLE_VALUE).then_some(Self(value))
+        (!value.is_null() && value != INVALID_HANDLE_VALUE).then(|| Self(value))
     }
 }
 impl Drop for Handle {
@@ -53,10 +53,9 @@ pub fn memory() -> Option<(u64,u64)> {
     }
 }
 
-pub fn volumes() -> Option<Vec<(String,String)>> {
+pub fn volumes() -> Vec<Volume> {
     unsafe {
         let mask = GetLogicalDrives();
-        if mask == 0 { return None; }
         let mut rows = Vec::new();
         for i in 0..26 {
             if mask & (1u32 << i) == 0 { continue; }
@@ -68,9 +67,19 @@ pub fn volumes() -> Option<Vec<(String,String)>> {
             let ok = GetVolumeInformationW(root.as_ptr(), label.as_mut_ptr(), label.len() as u32,
                 ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0) != 0;
             let name = if ok { string(&label) } else { String::new() };
-            rows.push((path.clone(), if name.is_empty() { path } else { name }));
+            let (mut total, mut free) = (0, 0);
+            // Match shutil.disk_usage: total bytes and total free bytes.
+            if GetDiskFreeSpaceExW(root.as_ptr(), ptr::null_mut(), &mut total, &mut free) != 0 {
+                rows.push(Volume {
+                    name: if name.is_empty() { path.clone() } else { name },
+                    path,
+                    total: total.into(),
+                    used: i128::from(total) - i128::from(free),
+                    available: free.into(),
+                });
+            }
         }
-        Some(rows)
+        rows
     }
 }
 
@@ -105,6 +114,7 @@ pub fn processes() -> io::Result<Vec<Process>> {
         entry.dwSize = mem::size_of_val(&entry) as u32;
         if Process32FirstW(snap.0, &mut entry) == 0 { return Err(io::Error::last_os_error()); }
         let mut rows = Vec::new();
+        let mut image = vec![0u16; 32768];
         loop {
             let pid = entry.th32ProcessID;
             if pid > 0 {
@@ -113,7 +123,6 @@ pub fn processes() -> io::Result<Vec<Process>> {
                 // Bind the displayed executable name to the opened process,
                 // not a ToolHelp entry that could have been recycled.
                 let actual_name = handle.as_ref().and_then(|h| {
-                    let mut image = vec![0u16; 32768];
                     let mut length = image.len() as u32;
                     if QueryFullProcessImageNameW(h.0, 0, image.as_mut_ptr(), &mut length) == 0 { return None; }
                     let path = String::from_utf16_lossy(&image[..length as usize]);
@@ -140,6 +149,21 @@ pub fn processes() -> io::Result<Vec<Process>> {
             if Process32NextW(snap.0, &mut entry) == 0 { break; }
         }
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_INVALID_PARAMETER};
+
+    #[test]
+    fn failed_handle_acquisition_preserves_the_api_error() {
+        for invalid in [ptr::null_mut(), INVALID_HANDLE_VALUE] {
+            unsafe { SetLastError(ERROR_INVALID_PARAMETER); }
+            assert!(Handle::new(invalid).is_none());
+            assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+        }
     }
 }
 

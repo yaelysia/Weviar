@@ -9,7 +9,7 @@ import sys
 
 from wevia_platform import ARCH, WINDOWS
 
-ABI = 1
+ABI = 2
 LIBRARY_NAME = ('workbench_terminal_prototype.dll' if WINDOWS else
                 'libworkbench_terminal_prototype.dylib' if sys.platform == 'darwin' else
                 'libworkbench_terminal_prototype.so')

@@ -1,5 +1,7 @@
-use super::{Process, Termination};
+use super::{unix_volume, Process, Termination, Volume};
 use std::{ffi::CStr, io, mem, ptr};
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::sync::OnceLock;
 
 // Mach port symbols are provided by libSystem; some libc releases do not
@@ -64,7 +66,7 @@ pub fn memory() -> Option<(u64, u64)> {
     }
 }
 
-pub fn volumes() -> Option<Vec<(String,String)>> {
+fn mount_paths() -> Option<Vec<OsString>> {
     unsafe {
         let count = libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT);
         if count <= 0 || count > 65536 { return None; }
@@ -72,12 +74,18 @@ pub fn volumes() -> Option<Vec<(String,String)>> {
         let n = libc::getfsstat(rows.as_mut_ptr(), (rows.len()*mem::size_of::<libc::statfs>()) as i32, libc::MNT_NOWAIT);
         if n < 0 { return None; }
         Some(rows.iter().take(n as usize).filter_map(|row| {
-            let device = CStr::from_ptr(row.f_mntfromname.as_ptr()).to_string_lossy();
-            if !device.starts_with("/dev/") { return None; }
-            let path = CStr::from_ptr(row.f_mntonname.as_ptr()).to_string_lossy().into_owned();
-            Some((path.clone(), path))
-        }).collect())
+            let device = CStr::from_ptr(row.f_mntfromname.as_ptr()).to_bytes();
+            if !device.starts_with(b"/dev/") { return None; }
+            let path = CStr::from_ptr(row.f_mntonname.as_ptr()).to_bytes();
+            Some(OsStr::from_bytes(path).to_owned())
+        }).take(128).collect())
     }
+}
+
+pub fn volumes() -> Vec<Volume> {
+    let mut paths = mount_paths().unwrap_or_default();
+    if paths.is_empty() { paths.push(OsString::from("/")); }
+    paths.iter().filter_map(|path| unix_volume(path)).collect()
 }
 pub fn gpus() -> Vec<String> { Vec::new() }
 
@@ -124,6 +132,9 @@ pub fn processes() -> io::Result<Vec<Process>> {
         if n <= 0 { return Err(io::Error::last_os_error()); }
         let mut rows = Vec::new();
         for &pid in pids.iter().take(n as usize).filter(|p| **p > 0) {
+            // Bracket the task sample with pidversion: exec can change the
+            // displayed image while leaving the BSD start time unchanged.
+            let stamp = version(pid as u32);
             let mut info: libc::proc_taskallinfo = mem::zeroed();
             let len = mem::size_of_val(&info) as i32;
             let full = libc::proc_pidinfo(pid, libc::PROC_PIDTASKALLINFO, 0,
@@ -134,16 +145,7 @@ pub fn processes() -> io::Result<Vec<Process>> {
                     (&mut info.pbsd as *mut libc::proc_bsdinfo).cast(), len) != len { continue; }
             }
             let pid = pid as u32;
-            let stamp = version(pid);
-            // The BSD start timestamp and pidversion must describe the same
-            // process if a PID was recycled during the task info query.
-            let mut current: libc::proc_bsdinfo = mem::zeroed();
-            let len = mem::size_of_val(&current) as i32;
-            let valid = libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0,
-                (&mut current as *mut libc::proc_bsdinfo).cast(), len) == len &&
-                current.pbi_start_tvsec == info.pbsd.pbi_start_tvsec &&
-                current.pbi_start_tvusec == info.pbsd.pbi_start_tvusec && version(pid) == stamp;
-            if !valid { continue; }
+            if version(pid) != stamp { continue; }
             rows.push(Process { pid, ppid: info.pbsd.pbi_ppid, name: bsd_name(&info.pbsd),
                 stamp, cpu_ns: full.then(|| info.ptinfo.pti_total_user.saturating_add(info.ptinfo.pti_total_system)),
                 rss: full.then_some(info.ptinfo.pti_resident_size), terminable: signal_api().is_some() });

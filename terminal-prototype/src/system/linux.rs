@@ -1,4 +1,8 @@
-use super::{Process, Termination};
+use super::{unix_volume, Process, Termination, Volume};
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStringExt;
+use std::path::Path;
 use std::{fs, io};
 use std::sync::OnceLock;
 
@@ -27,9 +31,54 @@ pub fn memory() -> Option<(u64, u64)> {
     Some((get("MemTotal:")?, get("MemAvailable:")?))
 }
 
-// Linux volume selection already uses the existing native statvfs bridge and
-// mountinfo policy in Python. Preserve that policy until the storage migration.
-pub fn volumes() -> Option<Vec<(String, String)>> { None }
+fn mount_path(mut field: &[u8]) -> OsString {
+    let mut bytes = Vec::with_capacity(field.len());
+    while let Some((&first, rest)) = field.split_first() {
+        if let [b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', tail @ ..] = field {
+            bytes.push(((a - b'0') << 6) | ((b - b'0') << 3) | (c - b'0'));
+            field = tail;
+        } else {
+            bytes.push(first);
+            field = rest;
+        }
+    }
+    OsString::from_vec(bytes)
+}
+
+fn mount_paths(table: &[u8], is_dir: impl Fn(&OsStr) -> bool) -> Vec<OsString> {
+    let mut selected = HashMap::new();
+    for line in table.split(|&byte| byte == b'\n') {
+        let mut fields = line.split(|&byte| byte == b' ').filter(|f| !f.is_empty());
+        let (Some(id), Some(root), Some(path), Some(_options)) =
+            (fields.nth(2), fields.next(), fields.next(), fields.next()) else { continue };
+        if !fields.any(|f| f == b"-") { continue; }
+        let (Some(kind), Some(source)) = (fields.next(), fields.next()) else { continue };
+        if path != b"/" && !source.starts_with(b"/dev/") && kind != b"zfs" && kind != b"bcachefs" {
+            continue;
+        }
+        let key = if kind == b"zfs" { source } else { id };
+        let path = mount_path(path);
+        let depth = root.strip_suffix(b"/").unwrap_or(root).iter().filter(|&&b| b == b'/').count();
+        let rank = (depth, path.to_string_lossy().chars().count(), path);
+        // Prefer a mount of the whole volume, then its shortest directory alias.
+        if selected.get(key).is_some_and(|previous| previous <= &rank) { continue; }
+        if root == b"/" || is_dir(&rank.2) {
+            selected.insert(key, rank);
+        }
+    }
+    let mut paths: Vec<_> = selected.into_values().map(|(_, _, path)| path).collect();
+    paths.push(OsString::from("/"));
+    paths.sort();
+    paths.dedup();
+    paths.truncate(128);
+    paths
+}
+
+pub fn volumes() -> Vec<Volume> {
+    let table = fs::read("/proc/self/mountinfo").unwrap_or_default();
+    mount_paths(&table, |path| Path::new(path).is_dir())
+        .iter().filter_map(|path| unix_volume(path)).collect()
+}
 pub fn gpus() -> Vec<String> { Vec::new() }
 
 fn stat(pid: u32) -> Option<(String, u32, u64, u64, i64)> {
@@ -89,21 +138,35 @@ pub fn terminate(pid: u32, stamp: u64) -> Termination {
     else { Termination::Denied }
 }
 
+fn tcp_table_owner(mut table: impl io::BufRead, local: &str, remote: &str, uid: u32) -> Option<bool> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if table.read_line(&mut line).ok()? == 0 { return None; }
+        let mut fields = line.split_ascii_whitespace();
+        if fields.nth(1) != Some(local) || fields.next() != Some(remote) || fields.next() != Some("01") {
+            continue;
+        }
+        // Fields 7 and 9 are the socket UID and inode.
+        let owner = fields.nth(3).and_then(|s| s.parse::<u32>().ok());
+        if matches!(fields.nth(1), Some(inode) if inode != "0") {
+            return Some(owner == Some(uid));
+        }
+    }
+}
+
 pub fn socket_owner(client: u32, cp: u16, server: u32, sp: u16) -> bool {
     let uid = unsafe { libc::geteuid() };
     let mapped = u32::from_ne_bytes([0,0,255,255]);
     for (path, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
-        let Ok(text) = fs::read_to_string(path) else { continue };
+        let Ok(file) = fs::File::open(path) else { continue };
         let address = |ip: u32, port: u16| if v6 {
             format!("0000000000000000{mapped:08X}{ip:08X}:{port:04X}")
         } else { format!("{ip:08X}:{port:04X}") };
         let local = address(client, cp);
         let remote = address(server, sp);
-        for line in text.lines().skip(1) {
-            let f: Vec<_> = line.split_whitespace().collect();
-            if f.len() > 9 && f[1] == local && f[2] == remote && f[3] == "01" && f[9] != "0" {
-                return f[7].parse::<u32>().ok() == Some(uid);
-            }
+        if let Some(owned) = tcp_table_owner(io::BufReader::new(file), &local, &remote, uid) {
+            return owned;
         }
     }
     false
@@ -111,6 +174,60 @@ pub fn socket_owner(client: u32, cp: u16, server: u32, sp: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{mount_paths, OsStr, OsString};
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn selects_local_volumes_over_bind_aliases() {
+        let table = br"1 0 0:1 / / rw - overlay overlay rw
+2 1 8:1 /deep /b rw shared:1 - ext4 /dev/disk rw
+3 1 8:1 / /mnt/My\040Disk rw - ext4 /dev/disk rw
+4 1 8:2 /file /etc/example rw - ext4 /dev/other rw
+5 1 0:2 / /proc rw - proc proc rw
+6 1 0:3 / /share rw - nfs server:/share rw
+7 1 0:4 / /zfs/one rw - zfs pool/one rw
+8 1 0:4 / /zfs/two rw - zfs pool/two rw
+9 1 0:5 / /cache\134data rw - bcachefs UUID=example rw
+10 1 8:1 / /mnt/longer-alias rw - ext4 /dev/disk rw
+11 1 8:3 / /nonutf\377 rw - ext4 /dev/demo rw
+malformed";
+        let paths = mount_paths(table, |path| path != OsStr::new("/etc/example"));
+        let expected = vec![
+            OsString::from("/"), OsString::from(r"/cache\data"), OsString::from("/mnt/My Disk"),
+            OsString::from_vec(b"/nonutf\xff".to_vec()), OsString::from("/zfs/one"),
+            OsString::from("/zfs/two"),
+        ];
+        assert_eq!(paths, expected);
+    }
+
+    #[test]
+    fn root_survives_missing_mountinfo_and_path_limit() {
+        assert_eq!(mount_paths(b"", |_| false), [OsString::from("/")]);
+        let table: String = (0..140).map(|id|
+            format!("1 0 8:{id} / /v{id:03} rw - ext4 /dev/example rw\n")).collect();
+        let paths = mount_paths(table.as_bytes(), |_| false);
+        assert_eq!(paths.len(), 128);
+        assert_eq!(paths[0], OsStr::new("/"));
+        assert_eq!(paths[127], OsStr::new("/v126"));
+    }
+
+    #[test]
+    fn socket_owner_stops_at_the_first_established_outbound_socket() {
+        let local = "0100007F:1357";
+        let remote = "0100007F:2468";
+        let rows = format!(
+            "0: {remote} {local} 01 0 0 0 2000 0 42\n\
+             1: {local} {remote} 06 0 0 0 2000 0 43\n\
+             2: {local} {remote} 01 0 0 0 2000 0 0\n\
+             3: {local} {remote} 01 0 0 0 1000 0 44\n"
+        );
+        let mut table = std::io::Cursor::new(format!("{rows}remaining rows\n"));
+        assert_eq!(super::tcp_table_owner(&mut table, local, remote, 1000), Some(true));
+        assert_eq!(table.position(), rows.len() as u64);
+        table.set_position(0);
+        assert_eq!(super::tcp_table_owner(&mut table, local, remote, 2000), Some(false));
+    }
+
     #[test]
     fn current_process_has_native_stamp() {
         assert!(super::stat(std::process::id()).is_some());

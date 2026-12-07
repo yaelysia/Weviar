@@ -16,6 +16,37 @@ mod platform;
 #[path = "system/windows.rs"]
 mod platform;
 
+pub(super) struct Volume {
+    path: String,
+    name: String,
+    total: i128,
+    used: i128,
+    available: i128,
+}
+
+#[cfg(unix)]
+fn unix_volume(path: &std::ffi::OsStr) -> Option<Volume> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_bytes()).ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(c_path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let stats = unsafe { stats.assume_init() };
+    let unit = i128::from(stats.f_frsize);
+    let blocks = i128::from(stats.f_blocks);
+    let path = path.to_string_lossy().into_owned();
+    // Keep reserved blocks separate: shutil.disk_usage uses bfree for
+    // occupied space and bavail for space available to the caller.
+    Some(Volume {
+        name: path.clone(),
+        path,
+        total: blocks * unit,
+        used: (blocks - i128::from(stats.f_bfree)) * unit,
+        available: i128::from(stats.f_bavail) * unit,
+    })
+}
+
 pub(super) struct Process {
     pub pid: u32,
     pub ppid: u32,
@@ -71,14 +102,12 @@ fn snapshot() -> String {
     let memory = platform::memory().filter(|(total, available)| *total > 0 && available <= total)
         .map(|(total, available)| format!(r#"{{"total":{total},"available":{available},"used":{}}}"#, total-available))
         .unwrap_or_else(|| "{}".into());
-    let volumes = platform::volumes().map(|rows| {
-        let values: Vec<_> = rows.iter().map(|(path, name)| format!(
-            r#"{{"path":{},"name":{}}}"#, quote(path), quote(name))).collect();
-        format!("[{}]", values.join(","))
-    }).unwrap_or_else(|| "null".into());
+    let volumes: Vec<_> = platform::volumes().iter().map(|v| format!(
+        r#"{{"path":{},"name":{},"total":{},"used":{},"available":{}}}"#,
+        quote(&v.path), quote(&v.name), v.total, v.used, v.available)).collect();
     let gpus: Vec<_> = platform::gpus().iter().map(|name| format!(r#"{{"name":{}}}"#, quote(name))).collect();
-    format!(r#"{{"cpu":{{"model":{},"percent":{}}},"memory":{},"volumes":{},"gpus":[{}]}}"#,
-        quote(MODEL.get_or_init(platform::model)), number(load), memory, volumes, gpus.join(","))
+    format!(r#"{{"cpu":{{"model":{},"percent":{}}},"memory":{},"volumes":[{}],"gpus":[{}]}}"#,
+        quote(MODEL.get_or_init(platform::model)), number(load), memory, volumes.join(","), gpus.join(","))
 }
 
 struct ProcessSample {
@@ -130,7 +159,7 @@ fn export(f: impl FnOnce() -> Option<String> + std::panic::UnwindSafe) -> *mut c
 }
 
 #[no_mangle]
-pub extern "C" fn wevia_system_abi() -> u32 { 1 }
+pub extern "C" fn wevia_system_abi() -> u32 { 2 }
 
 #[no_mangle]
 pub extern "C" fn wevia_system_snapshot() -> *mut c_char {

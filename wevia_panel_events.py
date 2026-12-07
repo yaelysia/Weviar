@@ -4,6 +4,29 @@ import json
 import threading
 import time
 
+import wevia_native_panel
+
+
+HEARTBEAT = b': heartbeat\n\n'
+
+
+class SourceFrame:
+    """Development checkouts can run without the packaged native library."""
+    def __init__(self, value):
+        self.value = deepcopy(value)
+
+    @classmethod
+    def capture(cls, value, previous):
+        return previous if previous is not None and previous.value == value else cls(value)
+
+    def event(self, previous):
+        delta = self.value if previous is None else {
+            k: v for k, v in self.value.items() if v != previous.value.get(k)}
+        if not delta:
+            return HEARTBEAT
+        kind = 'snapshot' if previous is None else 'patch'
+        return (f'event: {kind}\ndata: ' + json.dumps(delta, ensure_ascii=False) + '\n\n').encode()
+
 
 class PanelEvents:
     def __init__(self, node):
@@ -46,8 +69,13 @@ class PanelEvents:
     def sample(self):
         from wevia_manage import system
         from wevia_resources import sampler
+        capture = None
         while True:
             with self.changed:
+                if not self.clients or self.closed:
+                    # The sampler alone owns the baseline. Retire it and the
+                    # last publication only after any in-flight capture ends.
+                    self.current = value = capture = None
                 self.changed.wait_for(lambda: self.clients or self.closed)
                 if self.closed:
                     return
@@ -67,11 +95,12 @@ class PanelEvents:
                           or value['update'].get('phase') in ('checking', 'downloading', 'switching')
                           or any(job['phase'] == 'running' for job in value['storage_status']['jobs'])
                           or any(job.get('phase') in system.ACTIVE for job in value['management_jobs'].values()))
-                value = deepcopy(value)
-            except (OSError, ValueError, RuntimeError):
+                capture = capture or wevia_native_panel.capture_function() or SourceFrame.capture
+                value = capture(value, self.current)
+            except (OSError, TypeError, ValueError, RuntimeError):
                 value, active = None, True
             with self.changed:
-                if value != self.current:
+                if value is not self.current:
                     self.current = value
                     self.revision += 1
                     self.changed.notify_all()
@@ -86,13 +115,8 @@ class PanelEvents:
                 if self.closed:
                     return
                 revision, value = self.revision, self.current
-            if value is None:
-                data = b': heartbeat\n\n'
-            else:
-                delta = value if previous is None else {key: item for key, item in value.items()
-                                                        if item != previous.get(key)}
-                event = 'snapshot' if previous is None else 'patch'
-                data = (f'event: {event}\ndata: ' + json.dumps(delta, ensure_ascii=False) + '\n\n').encode() if delta else b': heartbeat\n\n'
+            data = HEARTBEAT if value is None or value is previous else value.event(previous)
+            if value is not None:
                 previous = value
             output.write(data)
             output.flush()
