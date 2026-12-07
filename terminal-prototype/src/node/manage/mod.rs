@@ -306,7 +306,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             let local = h.local()?;
             let (updating, copying) = h.manage_flags()?;
             Ok(
-                json!({"name":local["name"],"custom_name":state["custom_name"],"version":local["version"],"platform":local["platform"],
+                json!({"name":local["name"],"custom_name":state["custom_name"],"version":local["version"],"platform":local["platform"],"arch":super::arch(),
                 "owner":account_name()?,"running":local["running"],"ssh_port":local["ssh_port"],"capabilities":local["capabilities"],
                 "update":super::update::status(h.state()),"updating":updating,"copying":copying,
                 "busy":state["busy"],"resources":h.manage_resources(false)?}),

@@ -32,6 +32,10 @@ async function exerciseExplorer() {
         warm: {value: {quota: {free: 8192}, sampled_at: Date.now()/1000}, ttl_ms: 90000}
     };
     let panelDevices = [source];
+    let managementPeers = [];
+    const installed = new Map([['local', '0.8.14'], ['update-peer', '0.8.14'], ['current-peer', '0.8.15']]);
+    const installing = new Set();
+    const updateTrace = [];
     let cloudPolicy = {upload_limit: null, download_limit: null, upload_day_limit: null, download_day_limit: null,
         upload_rate: null, download_rate: null, zone: 'UTC+05:45', reset: '00:00'};
     function listing(location, name, next = null) {
@@ -46,13 +50,30 @@ async function exerciseExplorer() {
             data = {local: {name: '本机', platform: 'linux'}, local_resources: {sampled_at: Date.now()/1000,
                 cpu: {logical: 8, percent: 25}, memory: {total: 2048, used: 1024, available: 1024}, gpus: [],
                 disks: [{path: '/', total: 4096, used: 1024, available: 3072}]},
-                csrf: 'fixture', peers: [], directory: [], storage_devices: panelDevices};
+                csrf: 'fixture', peers: managementPeers, directory: [], storage_devices: panelDevices};
         } else {
             check(options.method === 'POST' && options.headers['X-Workbench-Node'] === 'fixture', 'Missing node API headers');
             const payload = JSON.parse(options.body);
             const {action, location} = payload;
             calls.push(payload);
             if (action === 'refresh') data = {};
+            else if (action === 'update-catalog') data = {latest: '0.8.15', targets: ['linux-x86_64']};
+            else if (action === 'node-manage') {
+                const {endpoint, operation, params} = payload;
+                if (operation === 'update-install') {
+                    check(installed.get(endpoint) === '0.8.14' && params.version === '0.8.15', 'Wrong installation target or version');
+                    updateTrace.push('install ' + endpoint);
+                    installing.add(endpoint);
+                    data = {accepted: true};
+                } else {
+                    check(operation === 'status', 'Batch check asked an individual node to query GitHub');
+                    if (installing.delete(endpoint)) {
+                        installed.set(endpoint, '0.8.15');
+                        updateTrace.push('complete ' + endpoint);
+                    }
+                    data = {version: installed.get(endpoint), arch: 'linux-x86_64', updating: false, update: {}};
+                }
+            }
             else if (action === 'storage-sources') data = {sources: [source, ...(peer ? [peer] : []), remote, warmRemote], available,
                 warning: available ? '' : '当前设备未提供存储功能'};
             else if (action === 'storage-cloud-summary') {
@@ -289,6 +310,32 @@ async function exerciseExplorer() {
         && byId('crossCopy').disabled, 'Unavailable storage kept stale entries or enabled copying');
     byId('splitBtn').click();
     check(panes().length === 1 && byId('crossCopy').hidden, 'Single-pane mode did not close the destination pane');
+
+    managementPeers = ['update-peer', 'current-peer'].map(endpoint => ({endpoint, name: endpoint,
+        result: {ssh_connected: true, node: {name: endpoint, version: installed.get(endpoint),
+            capabilities: ['node.management.v1']}}}));
+    panelDevices = [source, ...managementPeers.map(p => ({id: 'peer/' + p.endpoint, name: p.name,
+        kind: 'peer', path: '/', status: 'online', connection: p.endpoint}))];
+    await load();
+    document.getElementById('manage-batch').click();
+    const batch = document.getElementById('management-body');
+    const installLabel = '安装所选节点的更新';
+    await waitFor(() => batch.textContent.includes('等待检查更新'), 'Opening batch management did not read status');
+    textButton(batch, '全选').click();
+    check(textButton(batch, installLabel).disabled, 'Install was offered before checking the release');
+    textButton(batch, '检查更新').click();
+    await waitFor(() => !textButton(batch, installLabel).disabled, 'Shared release did not identify eligible nodes');
+    check(calls.filter(c => c.action === 'update-catalog').length === 1, 'Batch check fetched release metadata more than once');
+    const current = [...batch.querySelectorAll('tr')].find(row => row.textContent.includes('current-peer'));
+    check(current.children[3].textContent === '已是最新' && current.children[4].textContent === '—', 'Current node displayed an update');
+    window.confirm = () => true;
+    const schedule = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) => schedule(fn, ms === 2000 ? 10 : ms, ...args);
+    textButton(batch, installLabel).click();
+    await waitFor(() => updateTrace.length === 4, 'Batch did not observe the installation results');
+    check(updateTrace.join(',') === 'install update-peer,complete update-peer,install local,complete local',
+        'The dashboard restarted its controller before confirming remote installation');
+    window.setTimeout = schedule;
 }
 
 test('the storage explorer uses the node API and ignores stale browse and transfer responses', t => {

@@ -544,6 +544,7 @@ impl Node {
                     .operate(&json!({"action":"recheck"}), &self.local()?)
             }
             op if op.starts_with("storage-") => self.storage.operate(self, v),
+            "update-catalog" => update::catalog(&self.app),
             "update-check" | "update-install" | "node-restart" => {
                 let mut l = self.lifecycle.lock().unwrap();
                 ensure!(

@@ -294,6 +294,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
                     | "storage-sources"
                     | "storage-cloud-summary"
                     | "storage-cloud-capacity"
+                    | "update-catalog"
             )
         )
     };

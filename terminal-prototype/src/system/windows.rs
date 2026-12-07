@@ -214,8 +214,24 @@ pub(crate) fn port_owners(port: u16) -> Option<Vec<(u32,u32)>> {
             (r.dwLocalAddr == 0 || r.dwLocalAddr == loopback)).map(|r| (r.dwState,r.dwOwningPid)).collect())
 }
 
+fn socket_process_has_current_sid(pid: u32) -> bool {
+    use std::{path::PathBuf, process::Command};
+    let Some(root) = std::env::var_os("SystemRoot") else { return false; };
+    let program = PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let script = format!(concat!(
+        "$ErrorActionPreference='Stop';",
+        "$p=Get-CimInstance Win32_Process -Filter 'ProcessId={}' -OperationTimeoutSec 3;",
+        "if(!$p){{exit 1}};",
+        "$owner=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -OperationTimeoutSec 3;",
+        "if($owner.ReturnValue -ne 0 -or !$owner.Sid -or ",
+        "$owner.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value){{exit 1}}"
+    ), pid);
+    crate::node::update::output(Command::new(program).args(["-NoProfile", "-NonInteractive", "-Command", &script]), 5, 256).is_ok()
+}
+
 pub fn socket_owner(client: u32, cp: u16, server: u32, sp: u16) -> bool {
-    use windows_sys::Win32::{NetworkManagement::IpHelper::{MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB},
+    use windows_sys::Win32::{Foundation::{GetLastError, ERROR_ACCESS_DENIED},
+        NetworkManagement::IpHelper::{MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB},
         Networking::WinSock::{AF_INET, AF_INET6}, Security::{EqualSid, GetTokenInformation,
             TokenUser, TOKEN_QUERY, TOKEN_USER}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
     let pid_for = |family| unsafe {
@@ -246,7 +262,13 @@ pub fn socket_owner(client: u32, cp: u16, server: u32, sp: u16) -> bool {
     for family in [AF_INET, AF_INET6] {
         if let Some(pid) = pid_for(family) {
             unsafe {
-                let Some(process) = Handle::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)) else { return false; };
+                let Some(process) = Handle::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)) else {
+                    // OpenSSH session processes can deny a handle from the
+                    // desktop session even when their Windows account is identical.
+                    return GetLastError() == ERROR_ACCESS_DENIED
+                        && socket_process_has_current_sid(pid)
+                        && pid_for(family) == Some(pid);
+                };
                 if pid_for(family) != Some(pid) { return false; }
                 let (Some(caller), Some(owner)) = (token_user(process.0), token_user(GetCurrentProcess())) else { return false; };
                 return EqualSid((*caller.as_ptr().cast::<TOKEN_USER>()).User.Sid,

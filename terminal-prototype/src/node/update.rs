@@ -85,66 +85,81 @@ fn gh() -> Command {
     cmd
 }
 
-fn release() -> Result<(Value, bool)> {
-    let api = format!("repos/{REPOSITORY}/releases/latest");
+fn release(reference: &str) -> Result<Option<(Value, bool)>> {
+    let api = format!("repos/{REPOSITORY}/releases/{reference}");
     if let Ok(data) = output(gh().args(["api", &api]), 45, 8 << 20) {
-        return Ok((serde_json::from_slice(&data)?, true));
+        return Ok(Some((serde_json::from_slice(&data)?, true)));
     }
     let client = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(12))
         .user_agent("Wevia")
         .build();
-    let reply = client
+    let reply = match client
         .get(&format!("https://api.github.com/{api}"))
         .set("Accept", "application/vnd.github+json")
         .call()
-        .context("无法取得 Weviar 的 GitHub 发行信息。")?;
+    {
+        Ok(reply) => reply,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(error) => return Err(error).context("无法取得 Weviar 的 GitHub 发行信息。"),
+    };
     let mut data = Vec::new();
     reply
         .into_reader()
         .take((8 << 20) + 1)
         .read_to_end(&mut data)?;
     ensure!(data.len() <= 8 << 20, "发行信息过大。");
-    Ok((serde_json::from_slice(&data)?, false))
+    Ok(Some((serde_json::from_slice(&data)?, false)))
 }
 
-fn selected<'a>(
-    release: &'a Value,
-    config: &Value,
-    target: &str,
-) -> Result<(&'a str, Option<&'a Value>)> {
+fn release_version(release: &Value) -> Result<&str> {
     let new = release["tag_name"]
         .as_str()
-        .and_then(|t| t.strip_prefix('v'))
+        .and_then(|tag| tag.strip_prefix('v'))
         .context("发布标签无效。")?;
-    ensure!(
-        release["draft"] != true && release["prerelease"] != true,
-        "GitHub 未返回正式发行版。"
-    );
-    if version_key(new)? <= version_key(config["version"].as_str().context("当前版本无效。")?)?
-    {
-        return Ok((new, None));
-    }
+    ensure!(release["draft"] != true && release["prerelease"] != true, "GitHub 未返回正式发行版。");
+    version_key(new)?;
+    Ok(new)
+}
+
+fn release_asset<'a>(release: &'a Value, config: &Value, target: &str, new: &str) -> Result<&'a Value> {
     let name = config["archives"][target]
         .as_str()
         .context("最新版本暂无此平台的节点包。")?
         .replace("{version}", new);
     let asset = release["assets"]
         .as_array()
-        .and_then(|items| items.iter().find(|a| a["name"] == name))
+        .and_then(|items| items.iter().find(|asset| asset["name"] == name))
         .context("最新版本暂无此平台的节点包。")?;
     let hash = asset["digest"]
         .as_str()
-        .and_then(|s| s.strip_prefix("sha256:"))
+        .and_then(|hash| hash.strip_prefix("sha256:"))
         .unwrap_or("");
-    ensure!(
-        hash.len() == 64
-            && hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "GitHub 未提供此安装包的 SHA-256。"
-    );
-    Ok((new, Some(asset)))
+    ensure!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "GitHub 未提供此安装包的 SHA-256。");
+    ensure!(asset["size"].as_u64().is_some_and(|n| (1..=MAX_DOWNLOAD).contains(&n)), "安装包大小无效。");
+    Ok(asset)
+}
+
+fn selected<'a>(release: &'a Value, config: &Value, target: &str) -> Result<(&'a str, Option<&'a Value>)> {
+    let new = release_version(release)?;
+    if version_key(new)? <= version_key(config["version"].as_str().context("当前版本无效。")?)? {
+        return Ok((new, None));
+    }
+    Ok((new, Some(release_asset(release, config, target, new)?)))
+}
+
+pub fn catalog(app: &Path) -> Result<Value> {
+    let config = json_file(&app.join("wevia-release.json"))?;
+    let Some((release, _)) = release("latest")? else {
+        return Ok(json!({"latest":null,"targets":[]}));
+    };
+    let version = release_version(&release)?;
+    let targets: Vec<_> = config["archives"].as_object().context("发行包配置无效。")?
+        .keys()
+        .filter(|target| release_asset(&release, &config, target, version).is_ok())
+        .collect();
+    Ok(json!({"latest":version,"targets":targets}))
 }
 
 fn download(version: &str, asset: &Value, path: &Path, authenticated: bool) -> Result<()> {
@@ -520,13 +535,24 @@ pub fn run(
             config["repository"] == REPOSITORY,
             "发行配置不属于 Weviar。"
         );
-        let (release, authenticated) = release()?;
+        let reference = if action == "install" {
+            format!("tags/v{expected}")
+        } else {
+            "latest".into()
+        };
+        let Some((release, authenticated)) = release(&reference)? else {
+            if action == "install" {
+                bail!("该版本的正式发行包已不可用，请重新检查。");
+            }
+            return report(json!({"phase":"no_release","message":"Weviar 尚无正式发行。"}));
+        };
         let target = arch();
         let (v, asset) = selected(&release, &config, &target)?;
+        ensure!(action != "install" || v == expected, "发行包与所选版本不一致，请重新检查。");
         let Some(asset) = asset else {
             return report(json!({"phase":"up_to_date","latest":v}));
         };
-        if action == "check" || v != expected {
+        if action == "check" {
             return report(json!({"phase":"available","latest":v}));
         }
         report(json!({"phase":"downloading","latest":v}))?;

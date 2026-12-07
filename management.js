@@ -5,7 +5,7 @@
 (() => {
     const $m = id => document.getElementById('management-' + id);
     let target, label, page, generation = 0, pending = false, selectedCloud = '', processQuery = '', monitorTimer;
-    let batchRows = [], snapshotTimer;
+    let batchRows = [], batchCatalog, snapshotTimer;
     const retained = new Map();
     const batchSelected = new Set(), batchStatus = new Map();
     const tabs = [['node','节点与更新'],['cloud','云盘'],['agents','Agent'],['processes','进程'],['power','电源'],['network','网络'],['config','节点配置'],['environment','运行环境'],['logs','日志']];
@@ -48,7 +48,7 @@
         if (bindTarget(device.id).connection === device.connection)
             return perform({action:'check', endpoint:device.id});
     }
-    function jobText(job) { return ({idle:'空闲',queued:'已排队',running:'正在执行',complete:'已完成',error:'失败',checking:'检查中',downloading:'下载中',switching:'切换中',available:'有可用更新',up_to_date:'已是最新'})[job?.phase] || job?.phase || '未知'; }
+    function jobText(job) { return ({idle:'空闲',queued:'已排队',running:'正在执行',complete:'已完成',error:'失败',checking:'检查中',downloading:'下载中',switching:'切换中',available:'有可用更新',up_to_date:'已是最新',no_release:'尚无正式发行'})[job?.phase] || job?.phase || '未知'; }
     function watch(op) {
         clearTimeout(monitorTimer);
         const ticket=generation, watched=target, deadline=Date.now()+180000;
@@ -291,62 +291,143 @@
             ...snapshot.peers.filter(p=>(p.result?.node||p.last_node)?.capabilities?.includes('node.management.v1'))
                 .map(p=>({...bindTarget(p.endpoint),name:peerName(p),version:(p.result?.node||p.last_node).version}))];
     }
+    function batchVersion(status) {
+        if (!batchCatalog?.latest || !status?.version || status.error || status.updating || status.copying || status.busy) return null;
+        const arch = status.arch || status.platform + '-' + (status.resources?.arch || '').toLowerCase()
+            .replace(/^amd64$/, 'x86_64').replace(/^aarch64$/, 'arm64');
+        return batchCatalog.targets.includes(arch) && status.version.localeCompare(batchCatalog.latest, 'en', {numeric:true}) < 0
+            ? batchCatalog.latest : null;
+    }
+    function batchResult(status) {
+        if (status?.error || status?.progress) return status.error || status.progress;
+        if (!status) return '正在读取';
+        if (status.updating) return jobText(status.update);
+        if (batchVersion(status)) return '有可用更新';
+        if (status.copying || status.busy) return '节点有其他操作在进行';
+        if (batchCatalog?.latest && status.version.localeCompare(batchCatalog.latest, 'en', {numeric:true}) >= 0) return '已是最新';
+        if (batchCatalog?.latest) return '此平台暂无安装包';
+        if (batchCatalog) return 'Weviar 尚无正式发行';
+        return '等待检查更新';
+    }
     function drawBatch() {
         const rows=batchRows.map(t=>{
             const check=create('input');check.type='checkbox';check.checked=batchSelected.has(t.id);check.disabled=pending;
             check.setAttribute('aria-label','选择 '+t.name);
-            check.addEventListener('change',()=>{if(check.checked)batchSelected.add(t.id);else batchSelected.delete(t.id);});
-            const s=batchStatus.get(t.id);
-            return el('tr','',rowCell(check),rowCell(t.name),rowCell(s?.version||t.version||'未知'),
-                rowCell(s?.error||s?.submitted||jobText(s?.update)),rowCell(s?.update?.latest||'—'));
+            check.addEventListener('change',()=>{
+                if(check.checked)batchSelected.add(t.id);else batchSelected.delete(t.id);
+                install.disabled=pending||!batchRows.some(t=>batchSelected.has(t.id)&&batchVersion(batchStatus.get(t.id)));
+            });
+            const status=batchStatus.get(t.id);
+            return el('tr','',rowCell(check),rowCell(t.name),rowCell(status?.version||t.version||'未知'),
+                rowCell(batchResult(status)),rowCell(batchVersion(status)||'—'));
         });
-        $m('body').replaceChildren(el('p','quiet','只操作已选中的本机或直接配对节点。先检查更新，再安装实际返回的可用版本。'),
-            el('div','actions',control('全选',()=>{batchRows.forEach(t=>batchSelected.add(t.id));drawBatch();}),
-                control('读取选中状态',()=>runBatch('status')),control('批量检查更新',()=>runBatch('update-check')),
-                control('批量安装可用更新',()=>runBatch('update-install'),true)),
+        const install=control('安装所选节点的更新',()=>runBatch('update-install'),true);
+        install.disabled=pending||!batchRows.some(t=>batchSelected.has(t.id)&&batchVersion(batchStatus.get(t.id)));
+        const selection=control(batchSelected.size===batchRows.length?'取消全选':'全选',()=>{
+            if(batchSelected.size===batchRows.length)batchSelected.clear();
+            else batchRows.forEach(t=>batchSelected.add(t.id));
+            drawBatch();
+        });
+        $m('body').replaceChildren(
+            el('p','quiet',batchCatalog?.latest?'Weviar 最新正式版 '+batchCatalog.latest:'检查更新时统一读取 Weviar 的发行信息。'),
+            el('div','actions',selection,control('检查更新',()=>runBatch('update-check')),install),
             el('div','panel table-scroll',makeTable(['选择','节点','当前版本','状态 / 结果','可用版本'],rows)));
     }
     async function runBatch(op) {
-        const targetRows=batchRows.filter(t=>batchSelected.has(t.id)),ticket=generation;
-        if(!targetRows.length){message('请选择设备。');return;}
-        const localInstall = op==='update-install' && targetRows.find(t=>t.id==='local');
-        const queue = targetRows.filter(t=>t!==localInstall);
-        const current = ()=>ticket===generation && dialog.open;
-        setPending(true);drawBatch();message('正在处理选中的 '+targetRows.length+' 台设备…');
-        async function dispatch(t) {
-            try {
-                const s=await callTarget(t,'status');
-                if(!current())return;
-                if(op==='update-check'){
-                    await callTarget(t,op);
-                    s.submitted='已提交更新检查';
-                } else if(op==='update-install' && s.update?.phase==='available'){
-                    await callTarget(t,op,{version:s.update.latest});
-                    s.submitted='已提交安装';
-                }
-                if(current())batchStatus.set(t.id,s);
-            } catch(e) {
-                if(current())batchStatus.set(t.id,{error:e.message});
-            }
-            if(current())drawBatch();
+        const selected=batchRows.filter(t=>batchSelected.has(t.id));
+        const rows=op==='update-install'?selected.filter(t=>batchVersion(batchStatus.get(t.id))):batchRows;
+        if(!rows.length)return;
+        const ticket=generation, current=()=>ticket===generation&&dialog.open;
+        const local=op==='update-install'&&rows.find(t=>t.id==='local');
+        const queue=rows.filter(t=>t!==local);
+        const timeout=300000;
+        let unconfirmed=false;
+        setPending(true);drawBatch();
+        message(op==='update-install'?'正在安装所选节点…':op==='update-check'?'正在检查 Weviar 的正式发行…':'正在读取节点状态…');
+        function save(target,status) {
+            if(!current())return;
+            batchStatus.set(target.id,status);
+            drawBatch();
         }
-        async function worker(){
-            while(queue.length && current()) await dispatch(queue.shift());
+        async function install(target) {
+            const version=batchVersion(batchStatus.get(target.id));
+            if(!version)return;
+            let status=batchStatus.get(target.id), accepted=false, rejected, idleReads=0;
+            try {
+                await callTarget(target,'update-install',{version});
+                accepted=true;
+                save(target,{...status,progress:'已受理，等待安装进度'});
+            } catch(error) {
+                rejected=error.message;
+                // A dropped response can happen while the destination is switching. Confirm its state before offering any retry.
+                save(target,{...status,progress:'等待确认安装是否受理'});
+            }
+            const deadline=Date.now()+timeout;
+            while(current()&&Date.now()<deadline){
+                await new Promise(resolve=>setTimeout(resolve,2000));
+                if(!current())return;
+                try {
+                    const next=await callTarget(target,'status');
+                    status=next;
+                    if(!next.updating&&next.version===version){
+                        save(target,{...next,progress:'已更新到 '+version});
+                        return;
+                    }
+                    if(!next.updating&&accepted&&next.update?.phase==='error'){
+                        save(target,{...next,error:next.update.message||'安装失败'});
+                        return;
+                    }
+                    if(next.updating||['downloading','switching'].includes(next.update?.phase)){
+                        accepted=true;
+                        idleReads=0;
+                        save(target,{...next,progress:jobText(next.update)});
+                    } else if(!accepted&&++idleReads===2) {
+                        save(target,{...next,error:rejected});
+                        return;
+                    }
+                } catch(error){
+                    idleReads=0;
+                    save(target,{...status,progress:'暂时失联，等待节点恢复'});
+                    if(target.id==='local')await load().catch(()=>{});
+                }
+            }
+            if(current()){
+                unconfirmed=true;
+                save(target,{...status,error:'安装结果尚未确认，请刷新状态'});
+            }
+        }
+        async function worker() {
+            while (queue.length && current()) {
+                const target=queue.shift();
+                if(op==='update-install')await install(target);
+                else {
+                    try {save(target,await callTarget(target,'status'));}
+                    catch(error){save(target,{error:error.message});}
+                }
+            }
         }
         try {
-            await Promise.all([worker(),worker(),worker()]);
-            // Installing the controller can stop its HTTP server and reload this page.
-            if(localInstall && current())await dispatch(localInstall);
+            const workers=Promise.all([worker(),worker(),worker()]);
+            if(op==='update-check'){
+                batchCatalog=null;
+                try {batchCatalog=await api({action:'update-catalog'});}
+                catch(error){if(current())message(error.message);}
+            }
+            await workers;
+            if(local&&current()&&!unconfirmed)await install(local);
+            if(current()&&unconfirmed&&local)message('远端安装结果尚未确认，本机尚未开始更新。');
+            else if(current()&&(op!=='update-check'||batchCatalog))message('');
         } finally {
-            if(current()){setPending(false);drawBatch();message('本轮请求已返回；可读取状态确认各节点最终结果。');}
+            if(current()){setPending(false);drawBatch();}
         }
     }
     function openBatch(){
         if(!snapshot)return;
         generation++;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);target=null;label='选中的节点';page='batch';
         batchRows=batchTargets();
+        batchCatalog=null;
         batchSelected.clear();batchStatus.clear();$m('title').textContent='批量节点更新';
-        $m('context').textContent='按节点独立执行并展示结果。';nav();dialog.showModal();drawBatch();message('');
+        $m('context').textContent='按节点显示可用版本与安装进度。';nav();dialog.showModal();drawBatch();runBatch('status');
     }
     function open(id) {
         target=bindTarget(id);label=id==='local'?snapshot.local.name:peerName(findPeer(id));page='node';
