@@ -140,8 +140,12 @@ def start(state, operation, node_pid, expected='', workbench=False):
     folder = state / 'updates'
     folder.mkdir(exist_ok=True, mode=0o700)
     with (folder / 'update.log').open('ab') as log:
-        command = [sys.executable, '-B', '-X', 'utf8', str(Path(__file__).resolve()), operation,
-                   str(state), str(node_pid), expected]
+        launcher = ROOT.parent / ('Wevia.exe' if WINDOWS else 'wevia')
+        if ROOT.name == 'app' and launcher.is_file():
+            command = [str(launcher), '__update', operation, str(state), str(node_pid), expected]
+        else:
+            command = [sys.executable, '-B', '-X', 'utf8', str(Path(__file__).resolve()), operation,
+                       str(state), str(node_pid), expected]
         if workbench:
             command.append('--workbench')
         return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **DETACHED)

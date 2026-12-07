@@ -9,7 +9,7 @@ import sys
 
 from wevia_platform import ARCH, WINDOWS
 
-ABI = 2
+ABI = 3
 LIBRARY_NAME = ('workbench_terminal_prototype.dll' if WINDOWS else
                 'libworkbench_terminal_prototype.dylib' if sys.platform == 'darwin' else
                 'libworkbench_terminal_prototype.so')
@@ -27,8 +27,8 @@ def bind(path):
     lib.wevia_system_processes.restype = ctypes.c_void_p
     lib.wevia_system_terminate.argtypes = (ctypes.c_uint32, ctypes.c_uint64)
     lib.wevia_system_terminate.restype = ctypes.c_int
-    lib.wevia_system_linux_owner.argtypes = (ctypes.c_uint32, ctypes.c_uint16, ctypes.c_uint32, ctypes.c_uint16)
-    lib.wevia_system_linux_owner.restype = ctypes.c_int
+    lib.wevia_system_owner.argtypes = (ctypes.c_uint32, ctypes.c_uint16, ctypes.c_uint32, ctypes.c_uint16)
+    lib.wevia_system_owner.restype = ctypes.c_int
     lib.wevia_system_free.argtypes = (ctypes.c_void_p,)
     lib.wevia_system_free.restype = None
     return lib
@@ -76,10 +76,10 @@ def terminate(pid, stamp):
     raise PermissionError('目标账户无权结束该进程，或进程已退出。')
 
 
-def linux_owner(client, server):
+def socket_owner(client, server):
     lib = library()
-    if lib is None or sys.platform != 'linux':
+    if lib is None:
         return None
     def addr(value):
         return int.from_bytes(socket.inet_aton(value), sys.byteorder)
-    return lib.wevia_system_linux_owner(addr(client[0]), client[1], addr(server[0]), server[1]) == 1
+    return lib.wevia_system_owner(addr(client[0]), client[1], addr(server[0]), server[1]) == 1

@@ -99,18 +99,17 @@ class NativeSystemTest(unittest.TestCase):
                 child.wait()
             child.stdout.close()
 
-    @unittest.skipUnless(sys.platform == 'linux', 'Linux native socket ownership')
-    def test_linux_socket_owner_matches_the_actual_outbound_connection(self):
+    def test_socket_owner_matches_the_actual_outbound_connection(self):
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             listener.listen()
             with socket.create_connection(listener.getsockname(), timeout=2) as client:
                 accepted, _ = listener.accept()
                 with accepted:
-                    self.assertTrue(native.linux_owner(accepted.getpeername(), accepted.getsockname()))
+                    self.assertTrue(native.socket_owner(accepted.getpeername(), accepted.getsockname()))
                     self.assertTrue(wevia_loopback.owned_by_node_account(accepted))
                     bad = ('127.0.0.2', client.getsockname()[1])
-                    self.assertFalse(native.linux_owner(bad, accepted.getsockname()))
+                    self.assertFalse(native.socket_owner(bad, accepted.getsockname()))
 
     def test_native_panel_frames_track_each_readers_last_delivery(self):
         capture = wevia_native_panel.capture_function()

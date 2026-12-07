@@ -159,7 +159,7 @@ fn export(f: impl FnOnce() -> Option<String> + std::panic::UnwindSafe) -> *mut c
 }
 
 #[no_mangle]
-pub extern "C" fn wevia_system_abi() -> u32 { 2 }
+pub extern "C" fn wevia_system_abi() -> u32 { 3 }
 
 #[no_mangle]
 pub extern "C" fn wevia_system_snapshot() -> *mut c_char {
@@ -178,12 +178,16 @@ pub extern "C" fn wevia_system_terminate(pid: u32, stamp: u64) -> i32 {
         .unwrap_or(Termination::Denied as i32)
 }
 
+pub fn socket_owner(client: std::net::SocketAddrV4, server: std::net::SocketAddrV4) -> bool {
+    client.ip().is_loopback() && server.ip() == &std::net::Ipv4Addr::LOCALHOST &&
+        platform::socket_owner(u32::from_ne_bytes(client.ip().octets()), client.port(),
+            u32::from_ne_bytes(server.ip().octets()), server.port())
+}
+
 #[no_mangle]
-pub extern "C" fn wevia_system_linux_owner(client: u32, cp: u16, server: u32, sp: u16) -> i32 {
-    #[cfg(target_os = "linux")]
-    { std::panic::catch_unwind(|| platform::socket_owner(client, cp, server, sp) as i32).unwrap_or(0) }
-    #[cfg(not(target_os = "linux"))]
-    { let _ = (client, cp, server, sp); -1 }
+pub extern "C" fn wevia_system_owner(client: u32, cp: u16, server: u32, sp: u16) -> i32 {
+    let addr = |ip: u32, port| std::net::SocketAddrV4::new(std::net::Ipv4Addr::from(ip.to_ne_bytes()),port);
+    std::panic::catch_unwind(|| socket_owner(addr(client,cp), addr(server,sp)) as i32).unwrap_or(0)
 }
 
 /// # Safety

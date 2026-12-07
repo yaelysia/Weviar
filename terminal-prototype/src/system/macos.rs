@@ -166,3 +166,47 @@ pub fn terminate(pid: u32, stamp: u64) -> Termination {
         _ => Termination::Denied,
     }
 }
+
+pub fn socket_owner(client: u32, cp: u16, server: u32, sp: u16) -> bool {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static RECENT: AtomicI32 = AtomicI32::new(0);
+    extern "C" {
+        fn wevia_darwin_socket_match(pid: i32, fd: i32, client: u32, cp: u16, server: u32, sp: u16) -> i32;
+    }
+    unsafe {
+        let uid = libc::geteuid();
+        let matches = |pid: i32| {
+            if pid <= 0 { return false; }
+            let identity = || {
+                let mut info: libc::proc_bsdinfo = mem::zeroed();
+                let size = mem::size_of_val(&info) as i32;
+                if libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) != size || info.pbi_uid != uid {
+                    return None;
+                }
+                version(pid as u32)
+            };
+            let Some(before) = identity() else { return false; };
+            let bytes = libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0);
+            if bytes <= 0 || bytes > 32 << 20 { return false; }
+            let count = bytes as usize / mem::size_of::<libc::proc_fdinfo>() + 32;
+            let mut fds = vec![libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; count];
+            let n = libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(),
+                (count * mem::size_of::<libc::proc_fdinfo>()) as i32);
+            n > 0 && fds.iter().take(n as usize / mem::size_of::<libc::proc_fdinfo>()).any(|fd|
+                fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32 &&
+                wevia_darwin_socket_match(pid, fd.proc_fd, client, cp, server, sp) == 1) && identity() == Some(before)
+        };
+        let recent = RECENT.load(Ordering::Relaxed);
+        if matches(recent) { return true; }
+        const PROC_UID_ONLY: u32 = 4;
+        let size = libc::proc_listpids(PROC_UID_ONLY, uid, ptr::null_mut(), 0);
+        if size <= 0 || size > 4 << 20 { return false; }
+        let mut pids = vec![0i32; size as usize / 4 + 32];
+        let n = libc::proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), (pids.len()*4) as i32);
+        if n <= 0 { return false; }
+        for &pid in pids.iter().take(n as usize / 4) {
+            if pid != recent && matches(pid) { RECENT.store(pid, Ordering::Relaxed); return true; }
+        }
+    }
+    false
+}

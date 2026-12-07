@@ -23,9 +23,6 @@ def account_name():
 
 
 def linux_owner(client, server):
-    native = wevia_native_system.linux_owner(client, server)
-    if native is not None:
-        return native
     for table, family in (('/proc/net/tcp', socket.AF_INET), ('/proc/net/tcp6', socket.AF_INET6)):
         def address(endpoint):
             host, port = endpoint
@@ -140,6 +137,9 @@ def owned_by_node_account(connection):
         server = connection.getsockname()
         if server[0] != '127.0.0.1' or not client[0].startswith('127.'):
             return False
+        native = wevia_native_system.socket_owner(client, server)
+        if native is not None:
+            return native
         if sys.platform == 'linux':
             return linux_owner(client, server)
         if sys.platform == 'darwin':

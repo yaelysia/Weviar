@@ -1,0 +1,552 @@
+//! Detached updater. The selected slot changes only after its own PID, version,
+//! node identity and state directory have been verified over the loopback API.
+use super::{
+    arch, json_file, launch_node, node_log, private_directory, read_pid, version, write_json,
+    LocalNode, POLL,
+};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek};
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use zip::ZipArchive;
+
+const REPOSITORY: &str = "yaelysia/Weviar";
+const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
+const MAX_UNPACKED: u64 = 250 * 1024 * 1024;
+
+pub fn version_key(value: &str) -> Result<[u32; 3]> {
+    let mut parts = value.split('.');
+    let mut out = [0; 3];
+    for part in &mut out {
+        let field = parts.next().context("发布版本号无效。")?;
+        ensure!(
+            !field.is_empty()
+                && field.len() <= 6
+                && (field.len() == 1 || !field.starts_with('0'))
+                && field.bytes().all(|b| b.is_ascii_digit()),
+            "发布版本号无效。"
+        );
+        *part = field.parse()?;
+    }
+    ensure!(parts.next().is_none(), "发布版本号无效。");
+    Ok(out)
+}
+
+pub fn valid_slot(slot: &str, version: &str) -> bool {
+    version_key(version).is_ok()
+        && slot.strip_prefix(&format!("v{version}-")).is_some_and(|s| {
+            s.len() == 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+fn output(cmd: &mut Command, timeout: u64, limit: u64) -> Result<Vec<u8>> {
+    let mut file = tempfile::tempfile()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(file.try_clone()?)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "外部程序退出（{status}）。");
+            break;
+        }
+        if Instant::now() >= deadline || file.metadata()?.len() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("外部程序超时或输出超出上限。");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    ensure!(file.metadata()?.len() <= limit, "外部程序输出过大。");
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn gh() -> Command {
+    let mut cmd = Command::new("gh");
+    cmd.env("GH_PROMPT_DISABLED", "1");
+    cmd
+}
+
+fn release() -> Result<(Value, bool)> {
+    let api = format!("repos/{REPOSITORY}/releases/latest");
+    if let Ok(data) = output(gh().args(["api", &api]), 45, 8 << 20) {
+        return Ok((serde_json::from_slice(&data)?, true));
+    }
+    let client = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(12))
+        .user_agent("Wevia")
+        .build();
+    let reply = client
+        .get(&format!("https://api.github.com/{api}"))
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .context("无法取得 Weviar 的 GitHub 发行信息。")?;
+    let mut data = Vec::new();
+    reply
+        .into_reader()
+        .take((8 << 20) + 1)
+        .read_to_end(&mut data)?;
+    ensure!(data.len() <= 8 << 20, "发行信息过大。");
+    Ok((serde_json::from_slice(&data)?, false))
+}
+
+fn selected<'a>(
+    release: &'a Value,
+    config: &Value,
+    target: &str,
+) -> Result<(&'a str, Option<&'a Value>)> {
+    let new = release["tag_name"]
+        .as_str()
+        .and_then(|t| t.strip_prefix('v'))
+        .context("发布标签无效。")?;
+    ensure!(
+        release["draft"] != true && release["prerelease"] != true,
+        "GitHub 未返回正式发行版。"
+    );
+    if version_key(new)? <= version_key(config["version"].as_str().context("当前版本无效。")?)?
+    {
+        return Ok((new, None));
+    }
+    let name = config["archives"][target]
+        .as_str()
+        .context("最新版本暂无此平台的节点包。")?
+        .replace("{version}", new);
+    let asset = release["assets"]
+        .as_array()
+        .and_then(|items| items.iter().find(|a| a["name"] == name))
+        .context("最新版本暂无此平台的节点包。")?;
+    let hash = asset["digest"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .unwrap_or("");
+    ensure!(
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "GitHub 未提供此安装包的 SHA-256。"
+    );
+    Ok((new, Some(asset)))
+}
+
+fn download(version: &str, asset: &Value, path: &Path, authenticated: bool) -> Result<()> {
+    let size = asset["size"]
+        .as_u64()
+        .filter(|n| (1..=MAX_DOWNLOAD).contains(n))
+        .context("安装包大小无效。")?;
+    let name = asset["name"].as_str().context("安装包名称无效。")?;
+    if authenticated {
+        output(
+            gh().args([
+                "release",
+                "download",
+                &format!("v{version}"),
+                "--repo",
+                REPOSITORY,
+                "--pattern",
+                name,
+                "--output",
+            ])
+            .arg(path),
+            180,
+            1 << 20,
+        )?;
+    } else {
+        let reply = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(180))
+            .user_agent("Wevia")
+            .build()
+            .get(&format!(
+                "https://github.com/{REPOSITORY}/releases/download/v{version}/{name}"
+            ))
+            .call()?;
+        io::copy(
+            &mut reply.into_reader().take(size + 1),
+            &mut File::create(path)?,
+        )?;
+    }
+    let mut file = File::open(path)?;
+    ensure!(
+        file.metadata()?.len() == size,
+        "安装包大小与 GitHub 发布记录不符。"
+    );
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash)?;
+    ensure!(
+        asset["digest"] == format!("sha256:{:x}", hash.finalize()),
+        "安装包与 GitHub 发布的 SHA-256 不一致。"
+    );
+    Ok(())
+}
+
+fn unpack(archive: &Path, destination: &Path, new: &str, target: &str) -> Result<()> {
+    let mut zip = ZipArchive::new(File::open(archive)?)?;
+    ensure!(zip.len() <= 1000, "安装包解压后过大。");
+    private_directory(destination)?;
+    let mut left = MAX_UNPACKED;
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i)?;
+        let path = file.enclosed_name().context("安装包包含无效路径。")?;
+        ensure!(
+            !file.name().contains(['\\', ':'])
+                && !file.name().split('/').any(|p| p.starts_with('.'))
+                && !path.as_os_str().is_empty()
+                && (file.unix_mode().unwrap_or(0) & 0o170000 != 0o120000),
+            "安装包包含无效路径。"
+        );
+        let size = file.size();
+        left = left.checked_sub(size).context("安装包解压后过大。")?;
+        let at = destination.join(path);
+        if file.is_dir() {
+            private_directory(&at)?;
+            continue;
+        }
+        private_directory(at.parent().unwrap())?;
+        let mut to = File::create_new(&at)?;
+        ensure!(
+            io::copy(&mut (&mut file).take(size + 1), &mut to)? == size,
+            "安装包文件大小无效。"
+        );
+        #[cfg(unix)]
+        if file.unix_mode().unwrap_or(0) & 0o100 != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = to.metadata()?.permissions().mode() | 0o100;
+            to.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+    }
+    let app = app_dir(destination);
+    let bin = app.join("terminal-bin").join(target);
+    for item in ["workbench", "workbench-terminal"] {
+        ensure!(
+            bin.join(format!("{item}{}", std::env::consts::EXE_SUFFIX))
+                .is_file(),
+            "安装包缺少此平台的组件。"
+        );
+    }
+    ensure!(
+        app.join("workbench_node.py").is_file()
+            && app.join("wevia_update.py").is_file()
+            && (app.join("web/nodes.html").is_file() || app.join("nodes.html").is_file()),
+        "安装包缺少节点组件。"
+    );
+    ensure!(
+        !cfg!(windows) || app.join("runtime/python.exe").is_file(),
+        "安装包缺少 Windows 节点运行时。"
+    );
+    ensure!(version(&app)? == new, "安装包版本与发布标签不一致。");
+    Ok(())
+}
+
+fn app_dir(install: &Path) -> PathBuf {
+    if install.join("app/wevia-release.json").is_file() {
+        install.join("app")
+    } else {
+        install.to_owned()
+    }
+}
+
+fn same_identity(before: &Value, now: &Value) -> bool {
+    ["endpoint", "state_id"]
+        .iter()
+        .all(|key| before[key].as_str().unwrap_or("").is_empty() || before[key] == now[key])
+}
+
+fn verify(
+    local: &LocalNode,
+    child: &mut Child,
+    state: &Path,
+    v: &str,
+    before: &Value,
+) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(25);
+    loop {
+        ensure!(child.try_wait()?.is_none(), "节点进程已退出。");
+        if read_pid(state)? == Some(child.id()) {
+            let now = local.health();
+            if now["version"] == v && same_identity(before, &now) {
+                return Ok(());
+            }
+        }
+        ensure!(Instant::now() < end, "节点启动验证未通过。");
+        thread::sleep(POLL);
+    }
+}
+
+fn stop_old(local: &LocalNode, state: &Path, pid: u32) -> Result<()> {
+    let marker = state.join(format!("node-stop-{pid}"));
+    File::create(&marker)?;
+    let end = Instant::now() + Duration::from_secs(70);
+    let result = (|| -> Result<()> {
+        while read_pid(state)?.is_some() || !local.health().is_null() {
+            ensure!(Instant::now() < end, "旧节点尚未退出。");
+            thread::sleep(POLL);
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(marker);
+    result
+}
+
+fn terminate_child(child: &mut Child) -> Result<()> {
+    if child.try_wait()?.is_none() {
+        if let Err(err) = child.kill() {
+            if child.try_wait()?.is_none() {
+                return Err(err.into());
+            }
+        }
+        child.wait()?;
+    }
+    Ok(())
+}
+
+fn switch(
+    app: &Path,
+    state: &Path,
+    pid: u32,
+    candidate: Option<(&Path, &str, &str)>,
+    workbench: bool,
+) -> Result<()> {
+    let local = LocalNode::new()?;
+    let old = version(app)?;
+    let prepare = || -> Result<_> {
+        let before = local.health();
+        ensure!(
+            before["version"] == old && read_pid(state)? == Some(pid),
+            "节点面板进程已经变化，请重新检查。"
+        );
+        let log = node_log(state)?;
+        if candidate.is_none() {
+            thread::sleep(Duration::from_secs(1));
+        }
+        stop_old(&local, state, pid)?;
+        Ok((before, log))
+    };
+    let (before, log) = prepare().inspect_err(|_| {
+        // No candidate process has started, so its new slot can be removed.
+        if let Some((slot, _, _)) = candidate {
+            let _ = fs::remove_dir_all(slot);
+        }
+    })?;
+    let Some((next, new, slot)) = candidate else {
+        let mut child = launch_node(app, state, &log, workbench)?;
+        if let Err(error) = verify(&local, &mut child, state, &old, &before) {
+            let now = local.health();
+            if child.try_wait()?.is_none()
+                && read_pid(state)? == Some(child.id())
+                && now["version"] == old
+                && now["state_id"] == before["state_id"]
+                && before["endpoint"].as_str().is_some_and(|e| !e.is_empty())
+                && now["endpoint"].as_str().unwrap_or("").is_empty()
+            {
+                bail!("节点服务已重启，原接入身份尚未恢复，节点将继续重试。");
+            }
+            terminate_child(&mut child)?;
+            return Err(error);
+        }
+        return Ok(());
+    };
+    let mut candidate_process = None;
+    let attempt = (|| -> Result<()> {
+        let mut child = launch_node(&app_dir(next), state, &log, workbench)?;
+        let checked = verify(&local, &mut child, state, new, &before);
+        candidate_process = Some(child);
+        checked?;
+        write_json(
+            &state.join("updates/current.json"),
+            &json!({"version":new,"slot":slot}),
+        )
+    })();
+    if let Err(error) = attempt {
+        if let Some(child) = candidate_process.as_mut() {
+            terminate_child(child)?;
+        }
+        let now = local.health();
+        let current_pid = read_pid(state)?;
+        let same_state = before["state_id"].as_str().is_some_and(|s| !s.is_empty())
+            && before["state_id"] == now["state_id"];
+        if current_pid.is_some()
+            && (current_pid == Some(pid) || same_state)
+            && now["version"] == old
+            && same_identity(&before, &now)
+        {
+            let _ = fs::remove_dir_all(next);
+            bail!("新版启动失败：{error}，旧版节点已在线。");
+        }
+        ensure!(
+            now.is_null()
+                && (current_pid.is_none()
+                    || current_pid == candidate_process.as_ref().map(Child::id)),
+            "新版节点启动失败，发现其他节点状态，未另启旧版。"
+        );
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, local.port))
+            .context("节点端口仍在使用，未另启旧版。")?;
+        drop(probe);
+        let _ = fs::remove_dir_all(next);
+        let mut restored = launch_node(app, state, &log, workbench)?;
+        verify(&local, &mut restored, state, &old, &before).context("旧版恢复未通过验证。")?;
+        bail!("新版节点启动失败：{error}，已恢复旧版。");
+    }
+    Ok(())
+}
+
+fn prune(versions: &Path, old: &Path, installed: &Path) {
+    let Ok(items) = fs::read_dir(versions) else {
+        return;
+    };
+    let old_slot = old
+        .strip_prefix(versions)
+        .ok()
+        .and_then(|p| p.components().next())
+        .map(|c| versions.join(c));
+    let unused: Vec<_> = items
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (v, _) = name.strip_prefix('v')?.split_once('-')?;
+            let path = entry.path();
+            (path != installed
+                && Some(&path) != old_slot.as_ref()
+                && valid_slot(&name, v)
+                && entry.file_type().ok()?.is_dir())
+            .then_some(path)
+        })
+        .collect();
+    if unused.is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile","-NonInteractive","-Command",
+        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (Get-CimInstance Win32_Process).CommandLine"]);
+        c
+    };
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new("ps");
+        c.args(["-axww", "-o", "command="]);
+        c
+    };
+    let Ok(raw) = output(&mut cmd, 8, 32 << 20) else {
+        return;
+    };
+    let commands = String::from_utf8_lossy(&raw);
+    for path in unused {
+        if !commands.contains(path.to_string_lossy().as_ref()) {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+pub fn run(
+    app: &Path,
+    state: &Path,
+    action: &str,
+    pid: u32,
+    expected: &str,
+    workbench: bool,
+) -> Result<()> {
+    if action == "install" {
+        version_key(expected)?;
+    }
+    ensure!(
+        matches!(action, "restart" | "check" | "install"),
+        "未知更新操作。"
+    );
+    let folder = state.join("updates");
+    private_directory(&folder)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("operation.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => (),
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    let report = |value: Value| write_json(&folder.join("status.json"), &value);
+    let perform = || -> Result<()> {
+        report(json!({"phase":"checking"}))?;
+        if action == "restart" {
+            report(json!({"phase":"switching","message":"正在重启节点服务。"}))?;
+            switch(app, state, pid, None, workbench)?;
+            return report(json!({"phase":"complete","message":"节点服务已重启。"}));
+        }
+        let config = json_file(&app.join("wevia-release.json"))?;
+        ensure!(
+            config["repository"] == REPOSITORY,
+            "发行配置不属于 Weviar。"
+        );
+        let (release, authenticated) = release()?;
+        let target = arch();
+        let (v, asset) = selected(&release, &config, &target)?;
+        let Some(asset) = asset else {
+            return report(json!({"phase":"up_to_date","latest":v}));
+        };
+        if action == "check" || v != expected {
+            return report(json!({"phase":"available","latest":v}));
+        }
+        report(json!({"phase":"downloading","latest":v}))?;
+        let versions = folder.join("versions");
+        private_directory(&versions)?;
+        let temp = tempfile::Builder::new()
+            .prefix("download-")
+            .tempdir_in(&folder)?;
+        let archive = temp.path().join("node.zip");
+        let staging = temp.path().join("node");
+        download(v, asset, &archive, authenticated)?;
+        unpack(&archive, &staging, v, &target)?;
+        let mut bytes = [0u8; 16];
+        getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let slot = format!(
+            "v{v}-{}",
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        let next = versions.join(&slot);
+        fs::rename(&staging, &next)?;
+        report(json!({"phase":"switching","latest":v}))?;
+        switch(app, state, pid, Some((&next, v, &slot)), workbench)?;
+        report(json!({"phase":"complete","latest":v}))?;
+        prune(&versions, app, &next);
+        Ok(())
+    };
+    if let Err(e) = perform() {
+        report(json!({"phase":"error","message":e.to_string()}))?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn release_selection_binds_platform_version_and_digest() {
+        let config = json!({"version":"0.8.14","archives":{"test":"node-{version}.zip"}});
+        let asset = json!({"name":"node-1.0.0.zip","digest":format!("sha256:{}", "0".repeat(64))});
+        let mut release = json!({"tag_name":"v1.0.0","assets":[asset]});
+        assert!(selected(&release, &config, "test").unwrap().1.is_some());
+        release["assets"][0]["digest"] = json!("invalid");
+        assert!(selected(&release, &config, "test").is_err());
+        assert!(valid_slot(&format!("v1.0.0-{}", "a".repeat(32)), "1.0.0"));
+        assert!(!valid_slot("../v1.0.0", "1.0.0"));
+    }
+}

@@ -1,0 +1,306 @@
+//! Node installation layout and lifecycle shared by the launcher and updater.
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub mod update;
+
+pub const POLL: Duration = Duration::from_millis(200);
+
+pub fn private_directory(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(path)
+}
+
+pub fn data_home() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let path = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("USERPROFILE").map(|s| PathBuf::from(s).join("AppData/Local")))
+        .map(|p| p.join("ClaudeWorkbench"));
+    #[cfg(unix)]
+    let path = env::var_os("HOME").map(|s| PathBuf::from(s).join(".local/share/claude-workbench"));
+    path.context("无法确定节点账户的应用目录。")
+}
+
+pub fn arch() -> String {
+    let os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        env::consts::OS
+    };
+    let cpu = if cfg!(all(
+        target_arch = "aarch64",
+        any(windows, target_os = "macos")
+    )) {
+        "arm64"
+    } else {
+        env::consts::ARCH
+    };
+    format!("{os}-{cpu}")
+}
+
+pub fn json_file(path: &Path) -> Result<Value> {
+    let bytes = fs::read(path)?;
+    Ok(serde_json::from_slice(
+        bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes),
+    )?)
+}
+
+pub fn write_json(path: &Path, value: &Value) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("状态文件缺少父目录")?)?;
+    serde_json::to_writer(&mut temp, value)?;
+    writeln!(temp)?;
+    temp.flush()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match temp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && matches!(e.error.raw_os_error(), Some(5 | 32 | 33))
+                    && Instant::now() < deadline =>
+            {
+                temp = e.file;
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.error.into()),
+        }
+    }
+}
+
+pub fn version(app: &Path) -> Result<String> {
+    json_file(&app.join("wevia-release.json"))?["version"]
+        .as_str()
+        .map(str::to_owned)
+        .context("安装包缺少版本信息。")
+}
+
+pub fn active_app(app: &Path, state: &Path) -> PathBuf {
+    let selected = (|| -> Option<PathBuf> {
+        let record = json_file(&state.join("updates/current.json")).ok()?;
+        let (slot, v) = (record["slot"].as_str()?, record["version"].as_str()?);
+        if !update::valid_slot(slot, v)
+            || update::version_key(v).ok()? < update::version_key(&version(app).ok()?).ok()?
+        {
+            return None;
+        }
+        let candidate = state.join("updates/versions").join(slot);
+        let nested = candidate.join("app");
+        let entry = if nested.join("wevia-release.json").is_file() {
+            nested
+        } else {
+            candidate
+        };
+        (entry.join("workbench_node.py").is_file() && version(&entry).ok()?.as_str() == v)
+            .then_some(entry)
+    })();
+    selected.unwrap_or_else(|| app.to_owned())
+}
+
+pub fn node_command(app: &Path, action: &str) -> Command {
+    let python = if cfg!(windows) {
+        app.join("runtime/python.exe")
+    } else {
+        "python3".into()
+    };
+    let mut command = Command::new(python);
+    command
+        .args(["-B", "-X", "utf8"])
+        .arg(app.join("workbench_node.py"))
+        .arg(action);
+    command
+}
+
+pub fn detached(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x00000008 | 0x00000200);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Called in the child between fork and exec. setsid is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+}
+
+pub fn launch_node(app: &Path, state: &Path, log: &File, workbench: bool) -> Result<Child> {
+    let mut command = node_command(app, "serve");
+    command
+        .arg("--state")
+        .arg(state)
+        .current_dir(app)
+        .env_remove("WEVIA_COMPAT_PID")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?);
+    if workbench {
+        command.arg("--workbench");
+    }
+    detached(&mut command);
+    Ok(command.spawn()?)
+}
+
+pub fn node_log(state: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state.join("nodes.log"))
+}
+
+pub struct LocalNode {
+    pub port: u16,
+    pub origin: String,
+    http: ureq::Agent,
+}
+
+impl LocalNode {
+    pub fn new() -> Result<Self> {
+        let port = env::var("WEVIA_LOOPBACK_PORT")
+            .unwrap_or_else(|_| "18769".into())
+            .parse()?;
+        let http = ureq::AgentBuilder::new()
+            .try_proxy_from_env(false)
+            .redirects(0)
+            .timeout(Duration::from_secs(5))
+            .build();
+        Ok(Self {
+            port,
+            origin: format!("http://127.0.0.1:{port}"),
+            http,
+        })
+    }
+
+    pub fn health(&self) -> Value {
+        for path in ["/api/node-health", "/api/node-info"] {
+            match self.http.get(&format!("{}{path}", self.origin)).call() {
+                Ok(reply) => return reply.into_json().unwrap_or(Value::Null),
+                Err(ureq::Error::Status(404, _)) => continue,
+                Err(_) => break,
+            }
+        }
+        Value::Null
+    }
+}
+
+pub fn state_id(path: &Path) -> Result<String> {
+    let normalized = dunce::canonicalize(path)?;
+    #[cfg(windows)]
+    let bytes = normalized.to_string_lossy().to_lowercase().into_bytes();
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        normalized.as_os_str().as_bytes()
+    };
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+pub fn read_pid(state: &Path) -> Result<Option<u32>> {
+    match fs::read_to_string(state.join("node.pid")) {
+        Ok(s) => Ok(Some(s.trim().parse()?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn stop(state: &Path) -> Result<()> {
+    let Some(pid) = read_pid(state)? else {
+        return Ok(());
+    };
+    File::create(state.join(format!("node-stop-{pid}")))?;
+    let end = Instant::now() + Duration::from_secs(55);
+    while state.join("node.pid").exists() {
+        ensure!(Instant::now() < end, "节点服务仍在退出，请查看 nodes.log。");
+        thread::sleep(POLL);
+    }
+    Ok(())
+}
+
+pub fn start(app: &Path, state: &Path, workbench: bool, open: bool) -> Result<()> {
+    let local = LocalNode::new()?;
+    let id = state_id(state)?;
+    let ready = || -> Result<bool> {
+        let info = local.health();
+        if info["protocol"] != 1 {
+            return Ok(false);
+        }
+        let matches = match info["state_id"].as_str().filter(|s| !s.is_empty()) {
+            Some(other) => other == id,
+            None => ["node.pid", "nodes.pid"]
+                .iter()
+                .any(|p| state.join(p).is_file()),
+        };
+        ensure!(matches, "节点端口已被其他状态目录使用。");
+        Ok(true)
+    };
+    if !ready()? {
+        let mut child = launch_node(&active_app(app, state), state, &node_log(state)?, workbench)?;
+        let end = Instant::now() + Duration::from_secs(25);
+        while !ready()? {
+            if let Some(status) = child.try_wait()? {
+                bail!("节点进程已退出（{status}），请查看 nodes.log。");
+            }
+            ensure!(Instant::now() < end, "节点面板未能启动，请查看 nodes.log。");
+            thread::sleep(POLL);
+        }
+    }
+    let url = format!("{}/", local.origin);
+    println!("{url}");
+    if open {
+        #[cfg(windows)]
+        let mut browser = {
+            let mut c = Command::new("rundll32.exe");
+            c.arg("url.dll,FileProtocolHandler");
+            c
+        };
+        #[cfg(target_os = "macos")]
+        let mut browser = Command::new("open");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut browser = Command::new("xdg-open");
+        let _ = browser
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    Ok(())
+}
+
+pub fn configure(state: &Path, port: Option<u16>, offers: &[String]) -> Result<()> {
+    if let Some(port) = port {
+        if port == 0 {
+            return Err(anyhow!("SSH 端口必须在 1 到 65535 之间。"));
+        }
+        write_json(
+            &state.join("receiver.json"),
+            &json!({"enabled":true,"port":port}),
+        )?;
+    }
+    if !offers.is_empty() {
+        write_json(&state.join("providers.json"), &json!(offers))?;
+    }
+    Ok(())
+}

@@ -582,3 +582,65 @@ if (!$response.closed) { throw 'Disconnected response was not closed' }
                 result = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-File',str(driver)],
                                         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stdout.decode(errors='replace'))
+
+
+@unittest.skipIf(os.name == 'nt', 'The synthetic gh executable uses a POSIX shebang')
+class NativeUpdaterTest(unittest.TestCase):
+    def test_rust_updater_installs_and_rolls_back(self):
+        binary = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release/wevia'
+        if not binary.is_file():
+            self.skipTest('Build the native launcher to run the update integration test')
+        # Use the same fixture protocol as older installations, including the
+        # per-PID stop marker understood by deployed nodes.
+        server = NODE.replace('service.serve_forever()', """service.timeout = .1
+        while not (state / f'node-stop-{os.getpid()}').exists():
+            service.handle_request()""")
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                app, state = root / 'app', root / 'state'
+                app.mkdir()
+                state.mkdir()
+                launcher = root / 'wevia'
+                shutil.copy2(binary, launcher)
+                (app / 'workbench_node.py').write_text(server)
+                (app / 'wevia-release.json').write_text(json.dumps(update.RELEASE))
+                with patch(__name__ + '.NODE', server):
+                    archive, release = release_fixture(root, update.ARCH, fail)
+                (root / 'release.json').write_text(json.dumps(release))
+                gh = root / 'gh'
+                gh.write_text('#!' + sys.executable + '\nimport pathlib, shutil, sys\n'
+                              'root = pathlib.Path(__file__).parent\n'
+                              'if sys.argv[1] == "api": print((root/"release.json").read_text())\n'
+                              'else: shutil.copyfile(root/"fixture.zip", sys.argv[-1])\n')
+                gh.chmod(0o700)
+                port = available_port()
+                env = {**os.environ, 'WEVIA_LOOPBACK_PORT': str(port), 'WEVIA_TEST_PORT': str(port),
+                       'PATH': str(root) + os.pathsep + os.environ['PATH']}
+                origin = f'http://127.0.0.1:{port}'
+                old = subprocess.Popen([sys.executable, str(app/'workbench_node.py'), 'serve', '--state', str(state)],
+                                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    self.assertTrue(update.wait_until(lambda: update.health(origin), 8))
+                    def perform(action, expected=''):
+                        return subprocess.run([str(launcher),'__update',action,str(state),str(old.pid),expected],
+                                              env=env, timeout=50, capture_output=True)
+                    self.assertEqual(perform('check').returncode, 0)
+                    self.assertEqual(update.status(state)['latest'], NEXT)
+                    result = perform('install', NEXT)
+                    status = update.status(state)
+                    self.assertEqual(status['phase'], 'error' if fail else 'complete', status.get('message'))
+                    self.assertEqual(result.returncode == 0, not fail)
+                    self.assertEqual(update.health(origin)['version'], update.VERSION if fail else NEXT)
+                    self.assertEqual((state/'updates/current.json').is_file(), not fail)
+                    if fail:
+                        self.assertIn('已恢复旧版', status['message'])
+                        self.assertEqual(list((state/'updates/versions').iterdir()), [])
+                finally:
+                    pid = update.read_pid(state/'node.pid')
+                    if pid.isdecimal():
+                        (state/f'node-stop-{pid}').touch()
+                        update.wait_until(lambda: not (state/'node.pid').exists(), 5)
+                    if old.poll() is None:
+                        old.terminate()
+                    old.wait(timeout=5)
