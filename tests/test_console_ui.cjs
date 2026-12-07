@@ -296,7 +296,7 @@ async function exerciseManagement() {
         storage_devices:[{id:'peer/'+endpoint,kind:'peer',connection:'pair-1'}],
         peers:[{endpoint,ssh_user:'alice',result:{node:remote,route:'direct'},last_checked:new Date().toISOString()}]};
     const calls=[];
-    let failNetwork=false, remoteInstallGate;
+    let failNetwork=false, releaseLookups=0;
     window.confirm=()=>true;
     const usage={upload:{today:1024,bytes:4096,day_remaining:null,remaining:null,speed:0},
                  download:{today:2048,bytes:8192,day_remaining:null,remaining:null,speed:0}};
@@ -307,6 +307,10 @@ async function exerciseManagement() {
             const p=JSON.parse(options.body);
             check(options.headers['X-Workbench-Node']==='fixture','Lost CSRF');
             if(p.action==='storage-cloud-summary')value={remotes:[]};
+            else if(p.action==='update-catalog'){
+                releaseLookups++;
+                value={latest:'0.8.11',targets:['linux-x86_64']};
+            }
             else if(p.action==='check') {
                 check(p.endpoint===endpoint,'Rechecked an unrelated device');
                 value={accepted:true};
@@ -319,9 +323,10 @@ async function exerciseManagement() {
                     return new Response(JSON.stringify({error:'设备配对已变化'}),{status:409});
                 const target=p.endpoint===endpoint?remote:local;
                 value={accepted:true};
-                if(p.operation==='status')value={...target,custom_name:target.name,owner:'alice',running:true,update:{phase:'available',latest:'0.8.11'}};
+                if(p.operation==='status'){
+                    value={...target,arch:'linux-x86_64',custom_name:target.name,owner:'alice',running:true,update:{phase:'available',latest:'0.8.11'}};
+                }
                 if(p.operation==='rename')target.name=p.params.name;
-                if(p.operation==='update-install' && p.endpoint===endpoint)await remoteInstallGate;
                 if(p.operation==='cloud-summary')value={remotes:['drive','archive'].map(name=>({name,policy,usage,history:[]}))};
                 if(p.operation==='cloud-capacity' && p.params.remote==='archive')
                     return new Response(JSON.stringify({error:'无法读取容量'}),{status:503});
@@ -412,18 +417,14 @@ async function exerciseManagement() {
     dialog.close();
     click($id('workspace-tabs'),'总览');$id('manage-batch').click();
     check(body.querySelectorAll('input[type=checkbox]').length===2,'Batch must contain local and paired target only');
-    click(body,'全选');click(body,'批量检查更新');
+    await until(()=>!body.inert,'Batch did not read current node status');
+    click(body,'全选');click(body,'检查更新');
     // The browser can deliver the previous close event while these reads are pending.
     dialog.dispatchEvent(new Event('close'));
-    await until(()=>!body.inert&&calls.filter(p=>p.operation==='update-check').length===2,'Batch update did not route both targets');
-    check(new Set(calls.filter(p=>p.operation==='update-check').map(p=>p.endpoint)).size===2,'Batch duplicated a target');
-    let acknowledge;
-    remoteInstallGate=new Promise(resolve=>{acknowledge=resolve;});
-    click(body,'批量安装可用更新');
-    await until(()=>calls.some(p=>p.endpoint===endpoint&&p.operation==='update-install'),'Remote install not submitted');
-    check(!calls.some(p=>p.endpoint==='local'&&p.operation==='update-install'),'Controller updated before remote dispatch returned');
-    acknowledge();
-    await until(()=>!body.inert&&calls.some(p=>p.endpoint==='local'&&p.operation==='update-install'),'Controller update missing');
+    await until(()=>!body.inert&&buttonNamed('安装所选节点的更新')?.disabled===false,'Batch release did not match the nodes');
+    check(releaseLookups===1&&!calls.some(p=>p.operation==='update-check'),'Each node performed its own release lookup');
+    check(calls.some(p=>p.endpoint===endpoint&&p.operation==='status'&&p.connection==='pair-2'),
+        'New batch dialog did not capture the current pairing');
 }
 
 function browserCheck(t, file, exercise, claude = false, narrow = false) {
