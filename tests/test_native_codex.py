@@ -168,8 +168,8 @@ class NativeCodexTest(unittest.TestCase):
                 child.stdin.write(frame(field))
             child.stdin.flush()
             self.assertEqual(read_field(child.stdout),'workbench-codex-1')
-            self.assertEqual(Path(read_field(child.stdout)),self.root)
-            self.assertEqual(Path(read_field(child.stdout)),self.root)
+            self.assertTrue(self.root.samefile(read_field(child.stdout)))
+            self.assertTrue(self.root.samefile(read_field(child.stdout)))
             until=time.monotonic()+5
             while not (self.root/'started').exists() and child.poll() is None and time.monotonic()<until:
                 time.sleep(.02)
