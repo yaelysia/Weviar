@@ -103,6 +103,10 @@ jobs:
           subprocess.run([sys.executable, '-B', '-m', 'unittest', 'tests.test_storage_browse',
                           'tests.test_storage_metadata', 'tests.test_wevia_storage',
                           'tests.test_storage_peer', 'tests.test_storage_batch'], check=True)
+          if os.name == 'posix':
+              os.environ['WEVIA_TEST_PAIRED_RCLONE'] = str(binary_dir / 'rclone')
+              subprocess.run([sys.executable, '-B', '-m', 'unittest',
+                              'tests.test_native_http.NativeHttpTest.test_native_node_browses_and_copies_paired_sftp_bytes'], check=True)
       - name: 保存本次验收包（非正式发布）
         if: success()
         uses: actions/upload-artifact@v7

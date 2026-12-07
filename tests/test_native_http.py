@@ -37,12 +37,13 @@ class NodeFixture:
 
     def start(self):
         env = {
-            **os.environ, 'HOME': str(self.home), 'USERPROFILE': str(self.home),
+            **{k: v for k, v in os.environ.items() if not k.startswith('RCLONE_')},
+            'HOME': str(self.home), 'USERPROFILE': str(self.home),
             'LOCALAPPDATA': str(self.home), 'APPDATA': str(self.home), 'PATH': str(self.home),
             'WEVIA_CLAUDE_CLI': str(self.home / 'fixture-claude'),
             'WEVIA_CLAUDE_STATE': str(self.state.parent / 'claude-console'),
             'CLAUDE_CONFIG_DIR': str(self.home / '.claude'), 'CODEX_HOME': str(self.home / '.codex'),
-            'WEVIA_LOOPBACK_PORT': str(self.port),
+            'RCLONE_CONFIG': str(self.home / 'rclone.conf'), 'WEVIA_LOOPBACK_PORT': str(self.port),
         }
         self.child = subprocess.Popen(
             [self.exe, 'serve', '--state', str(self.state)], cwd=self.home, env=env,
@@ -95,6 +96,7 @@ class NodeFixture:
         settings = {'port': ssh.getsockname()[1], 'enabled': True}
         (self.state / 'receiver.json').write_text(json.dumps(settings), encoding='utf-8')
         (self.state / 'ssh_ed25519').write_text('fixture', encoding='utf-8')
+        (self.state / 'known_hosts').write_text('# synthetic host-key store\n', encoding='utf-8')
         pigeons = self.state / 'pigeons'
         pigeons.write_text(
             '#!/bin/sh\n'
@@ -157,7 +159,7 @@ class NodeFixture:
         cli.chmod(0o700)
         return capability
 
-    def forward_to(self, target):
+    def forward_to(self, target, sftp_server=None):
         from tests.test_wevia_capabilities import SSH_FIXTURE
 
         # The two nodes share a loopback address and therefore need different
@@ -165,16 +167,22 @@ class NodeFixture:
         # Pairings, HTTP authorization, directory exchange and operations run
         # through the release binaries on both ends.
         relay = self.home / 'ssh'
-        forward = f"import sys\nif '-L' in sys.argv:\n    exec({SSH_FIXTURE!r})\n    sys.exit(0)\n"
+        forward = """from pathlib import Path
+import os, pwd, sys
+config = Path(sys.argv[sys.argv.index('-F') + 1]).read_text().splitlines()
+owner = pwd.getpwuid(os.getuid()).pw_name
+if '    HostName ' + 'b' * 64 not in config or '    User ' + owner not in config:
+    sys.exit(2)
+"""
+        forward += f"if '-L' in sys.argv:\n    exec({SSH_FIXTURE!r})\n    sys.exit(0)\n"
+        if sftp_server:
+            forward += ("if sys.argv[-2:] == ['-s', 'sftp']:\n"
+                        "    with Path(__file__).with_suffix('.sftp').open('a') as log: log.write('sftp\\n')\n"
+                        f"    os.execv({str(sftp_server)!r}, ['sftp-server', '-d', {str(target.home)!r}])\n")
         relay.write_text(f'#!{sys.executable}\nTARGET_PORT = {target.port}\n' + forward + r'''
 from http.client import HTTPConnection, parse_headers
-from pathlib import Path
-import sys
 
 if '-W' not in sys.argv:
-    sys.exit(2)
-config = Path(sys.argv[sys.argv.index('-F') + 1]).read_text()
-if '    HostName ' + 'b' * 64 + '\n' not in config:
     sys.exit(2)
 trace = Path(__file__).with_suffix('.starts')
 with trace.open('a') as log:
@@ -313,11 +321,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
-    @unittest.skipUnless(os.name == 'posix', 'Unix test transport executable')
-    def test_two_nodes_route_management_storage_records_and_mcp_directory(self):
-        target = NodeFixture()
-        target.prepare(self.addCleanup)
-        capability = target.serve_agent_component()
+    def pair_nodes(self, target, capability=None, sftp_server=None):
         source_id, target_id = 'a' * 64, 'b' * 64
         for node, endpoint, name in [(target, target_id, 'target'), (self, source_id, 'source')]:
             node.transport(endpoint)
@@ -327,9 +331,10 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             node.start()
             node.await_get('/api/node-health', 200, lambda data: json.loads(data)['endpoint'] == endpoint)
 
-        target.await_get('/api/node-info', 200, lambda data: capability in json.loads(data)['capabilities'])
+        if capability:
+            target.await_get('/api/node-info', 200, lambda data: capability in json.loads(data)['capabilities'])
 
-        connections = self.forward_to(target)
+        connections = self.forward_to(target, sftp_server)
         panel = json.loads(self.await_get('/api/nodes', 200))
         token = panel['csrf']
 
@@ -351,6 +356,15 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
 
         paired = json.loads(self.await_get('/api/nodes', 200, connected))
         connection = next(s['connection'] for s in paired['storage_devices'] if s['id'] == 'peer/' + target_id)
+        return action, manage, connection, connections
+
+    @unittest.skipUnless(os.name == 'posix', 'Unix test transport executable')
+    def test_two_nodes_route_management_storage_records_and_mcp_directory(self):
+        target = NodeFixture()
+        target.prepare(self.addCleanup)
+        capability = target.serve_agent_component()
+        source_id, target_id = 'a' * 64, 'b' * 64
+        _, manage, connection, connections = self.pair_nodes(target, capability)
         self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'target')
         manage(target_id, 'rename', {'name': 'renamed target'}, connection)
         self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'renamed target')
@@ -386,3 +400,50 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertFalse(result['isError'], result)
         self.assertEqual(result['structuredContent'], {'projects': [{'id': 'target-project'}]})
         self.assertEqual(connections.read_text().splitlines(), ['channel'])
+
+    @unittest.skipUnless(os.name == 'posix' and os.environ.get('WEVIA_TEST_PAIRED_RCLONE'),
+                         'runs with the packaged Rclone and Unix OpenSSH SFTP subsystem')
+    def test_native_node_browses_and_copies_paired_sftp_bytes(self):
+        target = NodeFixture()
+        target.prepare(self.addCleanup)
+        rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
+        sftp_server = next((path for path in map(Path, ['/usr/lib/openssh/sftp-server',
+                                                         '/usr/libexec/sftp-server'])
+                            if path.is_file()), None)
+        self.assertIsNotNone(sftp_server, 'OpenSSH SFTP subsystem is required')
+        for node in (self, target):
+            (node.home / 'rclone').symlink_to(rclone)
+            (node.home / 'rclone.conf').touch()
+        action, _, connection, _ = self.pair_nodes(target, sftp_server=sftp_server)
+
+        directory = target.home / 'shared'
+        directory.mkdir()
+        payload = b'paired fixture\x00\r\n\xff'
+        remote_file = directory / 'source.bin'
+        remote_file.write_bytes(payload)
+        nested = directory / 'nested'
+        nested.mkdir()
+        (nested / 'second.bin').write_bytes(b'second entry')
+        bound = {'source': 'peer/' + 'b' * 64, 'connection': connection}
+        listing = action(action='storage-browse', location={**bound, 'path': str(directory)})
+        self.assertEqual({item['name'] for item in listing['entries']}, {'source.bin', 'nested'})
+        handshakes = self.home / 'ssh.sftp'
+        self.assertEqual(handshakes.read_text().splitlines(), ['sftp'])
+        second = action(action='storage-browse', location={**bound, 'path': str(nested)})
+        self.assertEqual([item['name'] for item in second['entries']], ['second.bin'])
+        self.assertEqual(handshakes.read_text().splitlines(), ['sftp'])
+
+        destination = self.home / 'received'
+        destination.mkdir()
+        job = action(action='storage-copy', source={**bound, 'path': str(remote_file)},
+                     destination={'source': 'local', 'path': str(destination)}, directory=False)['job']
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            row = next(row for row in action(action='storage-status')['jobs'] if row['id'] == job)
+            if row['phase'] != 'running':
+                break
+            time.sleep(.05)
+        self.assertEqual(row['phase'], 'complete', row.get('error'))
+        self.assertGreater(len(handshakes.read_text().splitlines()), 1)
+        self.assertEqual((destination / 'source.bin').read_bytes(), payload)
+        self.assertEqual(remote_file.read_bytes(), payload)
