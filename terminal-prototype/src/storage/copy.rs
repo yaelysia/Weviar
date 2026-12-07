@@ -38,12 +38,15 @@ pub(super) fn canonical(path: &Path) -> Result<PathBuf> {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
+            // A Windows disk prefix such as \\?\C: is not its volume root.
+            // Open only complete filesystem paths after their root is present.
+            Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
             Component::ParentDir => {
                 out.pop();
             }
             Component::CurDir => {}
-            other => {
-                out.push(other.as_os_str());
+            Component::Normal(name) => {
+                out.push(name);
                 match dunce::canonicalize(&out) {
                     Ok(p) => out = p,
                     Err(e)
@@ -57,6 +60,22 @@ pub(super) fn canonical(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(out)
+}
+#[cfg(windows)]
+fn backend_root(path: &str) -> PathBuf {
+    // SFTP on the local Windows endpoint may report /C:/..., and Rclone
+    // local/alias backends can report the extended root with forward slashes.
+    let bytes = path.as_bytes();
+    let path = if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        &path[1..]
+    } else {
+        path
+    };
+    PathBuf::from(path.replace('/', "\\"))
 }
 #[cfg(unix)]
 fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
@@ -169,14 +188,11 @@ impl Runtime {
             .as_str()
             .context("Rclone 返回了无效的后端根路径。")?;
         if info["Features"]["IsLocal"] == true || loc.source == format!("peer/{endpoint}") {
-            let path = if cfg!(windows) && path.as_bytes().get(2) == Some(&b':') {
-                path.trim_start_matches('/')
-            } else {
-                path
-            };
+            #[cfg(windows)]
+            let path = backend_root(path);
             return Ok((
                 "local".into(),
-                canonical(&Path::new(path).join(child))?
+                canonical(&Path::new(&path).join(child))?
                     .to_string_lossy()
                     .into(),
             ));
@@ -403,10 +419,11 @@ impl Runtime {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn hard_link_overlap_needs_only_metadata_access() {
         use std::os::unix::fs::PermissionsExt;
@@ -418,5 +435,25 @@ mod tests {
         fs::set_permissions(&source, fs::Permissions::from_mode(0o200)).unwrap();
         assert!(overlaps(&source, &alias, false).unwrap());
         assert!(!overlaps(&source, &tmp.path().join("new"), false).unwrap());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn local_alias_identity_preserves_the_complete_windows_volume_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = dunce::canonicalize(tmp.path()).unwrap();
+        let verbatim = fs::canonicalize(tmp.path()).unwrap();
+        let file = "fixture.txt";
+        let expected = parent.join(file);
+        let root = verbatim.to_str().unwrap();
+        for spelling in [
+            root.to_owned(),
+            root.replace('\\', "/"),
+            parent.to_string_lossy().into_owned(),
+        ] {
+            let candidate = backend_root(&spelling).join(file);
+            assert_eq!(canonical(&candidate).unwrap(), expected);
+        }
+        fs::write(&expected, []).unwrap();
+        assert!(overlaps(&expected, &canonical(&verbatim.join(file)).unwrap(), false).unwrap());
     }
 }

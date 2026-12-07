@@ -122,6 +122,10 @@ class NodeFixture:
                   'version': '1.2.3', 'native_history': True}
 
         class Component(BaseHTTPRequestHandler):
+            # The next package test must bind this exact port without reuse.
+            # Let each client close its framed response connection first.
+            protocol_version = 'HTTP/1.1'
+
             def do_GET(self):
                 if self.path == '/health':
                     result = health
@@ -148,6 +152,14 @@ class NodeFixture:
             if error.errno == errno.EADDRINUSE:
                 raise unittest.SkipTest('the fixture needs the published Claude component port') from error
             raise
+        # server_close waits for the clients' handlers after both nodes exit.
+        component.daemon_threads = False
+
+        def check_port_released():
+            with socket.socket() as listener:
+                listener.bind(component.server_address)
+
+        self.cleanup(check_port_released)
         self.cleanup(component.server_close)
         worker = threading.Thread(target=component.serve_forever)
         worker.start()
