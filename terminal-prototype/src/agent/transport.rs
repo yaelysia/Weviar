@@ -64,6 +64,44 @@ impl Drop for ChildGroup {
     }
 }
 
+/// Run the App Server on the selected execution device. Both directions
+/// signal EOF: a disconnected SSH client must also stop a quiet provider.
+pub fn relay(command: &mut Command, header: &[u8]) -> io::Result<i32> {
+    let mut group = ChildGroup::spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()))?;
+    let mut input = group.inner().stdin.take().unwrap();
+    let mut output = group.inner().stdout.take().unwrap();
+    {
+        let mut target = io::stdout().lock();
+        target.write_all(header)?;
+        target.flush()?;
+    }
+    let (sender, events) = mpsc::channel();
+    let inbound = sender.clone();
+    thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut input);
+        drop(input);
+        let _ = inbound.send(None);
+    });
+    thread::spawn(move || {
+        let mut dest = io::stdout().lock();
+        let result = io::copy(&mut output, &mut dest).and_then(|_| dest.flush());
+        let _ = sender.send(Some(result));
+    });
+    let first = events.recv().map_err(io::Error::other)?;
+    let drained = match first {
+        Some(result) => result,
+        None => match events.recv_timeout(Duration::from_secs(2)) {
+            Ok(Some(result)) => result,
+            _ => return Err(error("Codex 客户端已断开。")),
+        },
+    };
+    drained?;
+    Ok(group
+        .wait_for(Duration::from_secs(2))?
+        .and_then(|c| c.code())
+        .unwrap_or(1))
+}
+
 pub type Pipes = (ChildStdin, BufReader<ChildStdout>);
 
 pub struct Transport {

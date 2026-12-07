@@ -297,6 +297,10 @@ class WeviaUpdateTest(unittest.TestCase):
             pointer.write_text(json.dumps({'slot': slot, 'version': NEXT}))
             manifest.write_text(json.dumps({'version': NEXT}))
             self.assertEqual(update.active_root(state), app.parent)
+            manifest.write_text(json.dumps({'version': NEXT, 'node_runtime': 'rust'}))
+            self.assertEqual(update.active_root(state), update.ROOT)
+            (app.parent / ('Wevia.exe' if os.name == 'nt' else 'wevia')).touch()
+            self.assertEqual(update.active_root(state), app.parent)
 
     def test_trial_node_installs_shared_components_only_after_its_slot_is_committed(self):
         with tempfile.TemporaryDirectory() as directory:

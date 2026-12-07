@@ -256,6 +256,8 @@ fn run(args: &[String]) -> io::Result<i32> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    workbench_terminal_prototype::node::isolate_standard_handles();
     match run(&env::args().skip(1).collect::<Vec<_>>()) {
         Ok(code) => ExitCode::from(code as u8),
         Err(error) => {

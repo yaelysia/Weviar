@@ -301,8 +301,7 @@ impl Receiver {
             return (false, String::new());
         }
         if self.endpoint.is_empty() {
-            let text = fs::read_to_string(state.join("roost.out")).unwrap_or_default();
-            self.endpoint = roost_endpoint(&text).unwrap_or_default();
+            self.endpoint = logged_endpoint(state).unwrap_or_default();
         }
         (true, self.endpoint.clone())
     }
@@ -374,6 +373,11 @@ impl Receiver {
             &json!({"enabled":false,"port":self.port}),
         )
     }
+}
+
+pub(super) fn logged_endpoint(state: &Path) -> Option<String> {
+    let bytes = fs::read(state.join("roost.out")).ok()?;
+    roost_endpoint(&String::from_utf8_lossy(&bytes))
 }
 
 pub fn roost_endpoint(text: &str) -> Option<String> {

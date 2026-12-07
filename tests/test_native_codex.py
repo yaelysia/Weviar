@@ -149,6 +149,44 @@ class NativeCodexTest(unittest.TestCase):
         self.assertEqual(status['cwd'], '/workspace')
         self.assertFalse((self.target/'questions.json').exists())
 
+    def test_disconnecting_from_a_quiet_execution_provider_ends_its_process_tree(self):
+        import socket
+        from codex_remote import frame, read_field
+        (self.root/'listener.py').write_text(
+            'import socket,time\nfrom pathlib import Path\n'
+            'server=socket.socket()\nserver.bind(("127.0.0.1",0))\nserver.listen()\n'
+            'Path(__file__).with_name("started").write_text(str(server.getsockname()[1]))\ntime.sleep(10)\n')
+        (self.root/'peer.py').write_text(
+            'from pathlib import Path\nimport subprocess,sys,time\n'
+            'subprocess.Popen([sys.executable,"-I",str(Path(__file__).with_name("listener.py"))])\ntime.sleep(10)\n')
+        binary = self.app.parent / 'terminal-bin' / ARCH / ('workbench' + SUFFIX)
+        child = subprocess.Popen([str(binary),'codex-provider','serve'],
+                                 env={**os.environ,'WORKBENCH_CODEX':str(self.peer)},stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+        try:
+            for field in ['workbench-codex-1',str(self.root),'','.','','1','0']:
+                child.stdin.write(frame(field))
+            child.stdin.flush()
+            self.assertEqual(read_field(child.stdout),'workbench-codex-1')
+            self.assertEqual(Path(read_field(child.stdout)),self.root)
+            self.assertEqual(Path(read_field(child.stdout)),self.root)
+            until=time.monotonic()+5
+            while not (self.root/'started').exists() and child.poll() is None and time.monotonic()<until:
+                time.sleep(.02)
+            self.assertTrue((self.root/'started').exists())
+            child.stdin.close()
+            self.assertNotEqual(child.wait(timeout=4),0)
+            port = int((self.root/'started').read_text())
+            with socket.socket() as probe:
+                probe.settimeout(1)
+                self.assertNotEqual(probe.connect_ex(('127.0.0.1',port)), 0)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            child.stdin.close()
+            child.stdout.close()
+
     def test_precancelled_task_does_not_launch_the_provider(self):
         (self.target/'cancel').touch()
         self.assertEqual(self.result(self.launch())['status'], 'cancelled')
@@ -204,3 +242,154 @@ class NativeJournalTest(unittest.TestCase):
             with patch.object(native, 'library', return_value=None):
                 self.assertIsNone(journal.activity_events(log, 0, new_offset))
             self.assertEqual(list(activity.source_events(log, offset, new_offset))[0][1], new_offset)
+
+
+class NativeTaskStateTest(unittest.TestCase):
+    def setUp(self):
+        import bridge
+        import wevia_native_system as native
+
+        root = Path(__file__).resolve().parents[1]
+        lib = native.bind(root / 'terminal-prototype/target/release' / native.LIBRARY_NAME)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.id = 'codex_' + '2' * 24
+        self.target = self.folder / 'codex-tasks' / self.id
+        self.target.mkdir(parents=True)
+        self.state = {'session_id': 'fixture-session'}
+        for patched in (patch.object(native, 'library', return_value=lib),
+                        patch.object(codex_tasks.wb, 'runtime_folder', return_value=self.folder),
+                        patch.object(codex_tasks.wb, 'state', return_value=self.state),
+                        patch.object(codex_tasks.wb.live, 'notify')):
+            patched.start()
+            self.addCleanup(patched.stop)
+        self.record = {'id': self.id, 'status': 'working', 'name': '合成任务',
+                       'caller_session_id': self.state['session_id'], 'created_at': 'fixture'}
+        bridge.save(self.target / 'status.json', self.record)
+
+    def test_locked_worker_handoff_receipt_retry_and_session_bound_cancel(self):
+        import bridge
+        qid = 'a' * 32
+        private = {'id': 'b' * 32, 'questions': [{'id': 'secret', 'isSecret': True}], 'blocking': True}
+        item = {'id': qid, 'questions': [{'id': 'scope', 'question': '范围'}], 'blocking': True}
+        bridge.save(self.target / 'questions.json', [private, item])
+        route = 'fixture'
+        with codex_tasks.wb.job_lock(self.target):
+            result = codex_tasks.ticket_status(route, self.id)
+            question = json.loads(result['result']['content'][0]['text'])
+            self.assertEqual(question['request_id'], qid)
+            self.assertEqual(codex_tasks.status(route, self.id)['status'], 'working')
+            self.assertEqual(len(codex_tasks.questions_for(route)), 2)
+            answer = {'task_id': self.id, 'request_id': qid, 'answers': {'scope': '网站😀/\x7f'}}
+            stage = codex_tasks.answer_tool(route, answer)
+            receipt = json.loads((self.target / f'issued-{qid}.json').read_bytes())
+            self.assertEqual(receipt['answer_key'], codex_tasks.codex_questions.answer_key(answer['answers']))
+            self.assertEqual(stage['taskId'], self.id + '_' + qid)
+            self.assertEqual(codex_tasks.answer_tool(route, answer)['taskId'], stage['taskId'])
+            with self.assertRaises(ValueError):
+                codex_tasks.answer_tool(route, {**answer, 'answers': {'scope': '其他'}})
+            self.assertIn('协作台', codex_tasks.ticket_status(route, stage['taskId'])['statusMessage'])
+            self.assertEqual(codex_tasks.ticket_status(route, self.id)['result'], result['result'])
+            with self.assertRaises(ValueError):
+                codex_tasks.answer_tool(route, {**answer, 'request_id': private['id']})
+            self.state['session_id'] = 'another-session'
+            for operation in (codex_tasks.status, codex_tasks.cancel, codex_tasks.ticket_path):
+                with self.assertRaisesRegex(ValueError, '当前会话'):
+                    operation(route, self.id)
+            self.assertEqual(codex_tasks.questions_for(route), [])
+            self.assertFalse((self.target / 'cancel').exists())
+            self.state['session_id'] = self.record['caller_session_id']
+            codex_tasks.cancel(route, stage['taskId'])
+            self.assertTrue((self.target / 'cancel').exists())
+            codex_tasks.answer(route, self.id, private['id'], None)
+            self.assertEqual(codex_tasks.questions_for(route), [])
+
+    def test_manager_status_errors_leave_working_record_available_for_retry(self):
+        import bridge
+        import wevia_process
+
+        bridge.save(self.target / 'status.json', {**self.record, 'manager': 'wevia'})
+        with patch.object(wevia_process, 'call', side_effect=[RuntimeError('fixture unavailable'),
+                                                             {'running': True}, {'running': False}]) as service:
+            with self.assertRaisesRegex(RuntimeError, 'fixture unavailable'):
+                codex_tasks.status('fixture', self.id)
+            self.assertEqual(codex_tasks.status('fixture', self.id)['status'], 'working')
+            self.assertEqual(codex_tasks.status('fixture', self.id)['status'], 'failed')
+            self.assertEqual(codex_tasks.status('fixture', self.id)['status'], 'failed')
+            self.assertEqual(service.call_count, 3)
+
+    def test_cached_model_catalog_keeps_only_list_fields_on_both_routes(self):
+        hidden = 'synthetic-instructions-' * 5000
+        data = {'models': [{'slug': 'first', 'visibility': 'list', 'default_reasoning_level': None,
+                            'input_modalities': ['text'], 'base_instructions': hidden},
+                           {'slug': 'internal', 'visibility': 'hide', 'base_instructions': hidden}]}
+        source = json.dumps(data).encode()
+        cli = 'fixture-catalog'
+        answered = subprocess.CompletedProcess([cli], 0, stdout=source, stderr=b'')
+        expected = [{'slug': 'first', 'input_modalities': ['text'], 'default_reasoning_level': None}]
+        local = codex_tasks.read_local_models
+        remote = codex_tasks.codex_remote.read_models
+        for fetch in (local, remote):
+            fetch.cache_clear()
+            self.addCleanup(fetch.cache_clear)
+        with patch.object(subprocess, 'run', return_value=answered) as run:
+            first = local(cli, self.folder, (), (), 1)
+            self.assertEqual(local(cli, self.folder, (), (), 1), first)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(json.loads(first[1]), expected)
+            self.assertLess(len(first[1]), 100)
+            answered.stdout = b'cli_catalog\n' + source
+            self.assertEqual(remote((cli,), 1), first)
+            self.assertEqual(remote((cli,), 1), first)
+            self.assertEqual(run.call_count, 2)
+
+    def test_managed_service_uses_bound_directory_and_never_replays_uncertain_start(self):
+        import hashlib
+        import socket
+        import threading
+        import wevia_process
+
+        env = {'WEVIA_CLAUDE_STATE': str(self.folder), 'WEVIA_SESSION_PROGRAM': 'unused-fixture-client'}
+        home = self.folder / 'managed-sessions'
+        home.mkdir(mode=0o700)
+        key = hashlib.sha256(os.fsencode(self.target.resolve())).hexdigest()[:16]
+        listen = socket.socket()
+        self.addCleanup(listen.close)
+        listen.bind(('127.0.0.1', 0))
+        listen.listen(3)
+        listen.settimeout(3)
+        port = listen.getsockname()[1]
+        (home / 'server.info').write_text(f'{port} fixture\n', encoding='utf-8')
+        seen = []
+        errors = []
+
+        def responder():
+            try:
+                for op in ('ping', 'process-status', 'process-start'):
+                    conn, _ = listen.accept()
+                    with conn, conn.makefile('rb') as stream:
+                        def frame():
+                            return stream.read(int.from_bytes(stream.read(4), 'big'))
+                        seen.append(frame())
+                        if op == 'process-start':
+                            seen.append(frame())
+                            return  # Request accepted, response lost.
+                        body = b'+1' if op == 'ping' else b'+{"running":true}'
+                        conn.sendall(len(body).to_bytes(4, 'big') + body)
+            except OSError as exc:
+                errors.append(exc)
+
+        peer = threading.Thread(target=responder)
+        peer.start()
+        self.addCleanup(peer.join, 4)
+        with patch.dict(os.environ, env), patch.object(subprocess, 'run', side_effect=AssertionError('unexpected CLI')):
+            wevia_process.ensure()
+            self.assertEqual(wevia_process.call('process-status', self.target), {'running': True})
+            with self.assertRaises(RuntimeError):
+                wevia_process.call('process-start', self.target, b'fixture\0argv')
+        peer.join(4)
+        self.assertFalse(peer.is_alive())
+        self.assertFalse(errors)
+        self.assertEqual(seen, [b'fixture ping  1', f'fixture process-status {key} 1'.encode(),
+                                f'fixture process-start {key} 1'.encode(), b'fixture\0argv'])

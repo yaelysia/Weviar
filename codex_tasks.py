@@ -17,6 +17,7 @@ import codex_app_server
 import codex_delegate
 import codex_questions
 import codex_remote
+import wevia_native_codex_tasks as native_tasks
 import wevia_codex_probe
 import workbench as wb
 
@@ -91,6 +92,8 @@ NATIVE_OPTIONS = ('model', 'reasoning_effort', 'web_search', 'ephemeral', 'skip_
 
 
 def path(route, task_id):
+    if (lib := native_tasks.library()) is not None:
+        return Path(native_tasks.run(lib, route, 'path', task_id)[0])
     if not isinstance(task_id, str) or not re.fullmatch(PREFIX + r'[0-9a-f]{24}', task_id):
         raise ValueError('无效的 Codex 任务 ID')
     target = wb.runtime_folder(route) / 'codex-tasks' / task_id
@@ -252,6 +255,8 @@ def submit(route, arguments):
 
 
 def status(route, task_id):
+    if (lib := native_tasks.library()) is not None:
+        return native_tasks.run(lib, route, 'status', task_id)
     target = path(route, task_id)
     value = wb.read(target / 'status.json')
     if value['status'] == 'working':
@@ -269,6 +274,10 @@ def status(route, task_id):
 
 
 def answer(route, task_id, identifier, answers):
+    if (lib := native_tasks.library()) is not None:
+        native_tasks.run(lib, route, 'answer', task_id, request_id=identifier, answers=answers)
+        wb.live.notify(route)
+        return
     target = path(route, task_id)
     if status(route, task_id)['status'] != 'working' or not codex_questions.answer(target, identifier, answers):
         raise ValueError('该问题已回答、取消或结束，请查看最新状态')
@@ -276,6 +285,9 @@ def answer(route, task_id, identifier, answers):
 
 
 def ticket_path(route, ticket):
+    if (lib := native_tasks.library()) is not None:
+        target, stage = native_tasks.run(lib, route, 'ticket_path', ticket)
+        return Path(target), stage
     match = re.fullmatch(r'(codex_[0-9a-f]{24})(?:_([0-9a-f]{32}))?', ticket or '')
     if not match:
         raise ValueError('无效的 Codex 任务 ID')
@@ -286,6 +298,8 @@ def ticket_path(route, ticket):
 
 
 def ticket_status(route, ticket, *, creation=False):
+    if (lib := native_tasks.library()) is not None:
+        return native_tasks.run(lib, route, 'ticket', ticket, creation=creation)
     target, stage = ticket_path(route, ticket)
     result = status(route, target.name)
     result.update(taskId=ticket, resultType='task' if creation else 'complete')
@@ -313,6 +327,11 @@ def ticket_status(route, ticket, *, creation=False):
 def answer_tool(route, arguments):
     if not isinstance(arguments, dict) or set(arguments) != {'task_id', 'request_id', 'answers'}:
         raise ValueError('answer_codex_question 需要 task_id、request_id 和 answers')
+    if (lib := native_tasks.library()) is not None:
+        response = native_tasks.run(lib, route, 'answer_tool', arguments['task_id'],
+                                    request_id=arguments['request_id'], answers=arguments['answers'])
+        wb.live.notify(route)
+        return response
     target = path(route, arguments['task_id'])
     identifier = arguments['request_id']
     ticket = target.name + '_' + str(identifier)
@@ -327,6 +346,8 @@ def answer_tool(route, arguments):
 
 
 def questions_for(route):
+    if (lib := native_tasks.library()) is not None:
+        return native_tasks.run(lib, route, 'list')
     session_id = wb.state(route).get('session_id')
     base = wb.runtime_folder(route) / 'codex-tasks'
     questions = []
@@ -345,6 +366,8 @@ def questions_for(route):
 
 
 def cancel(route, task_id):
+    if (lib := native_tasks.library()) is not None:
+        return native_tasks.run(lib, route, 'cancel', task_id)
     target, _ = ticket_path(route, task_id)
     if wb.read(target / 'status.json')['status'] == 'working':
         (target / 'cancel').touch()
@@ -366,10 +389,7 @@ def list_models(route, arguments):
                        wevia_codex_probe.stamp(home/'config.toml'), wevia_codex_probe.stamp(workspace/'.codex/config.toml'))
         source, catalog = read_local_models(cli, workspace, tuple(sorted(env.items())), fingerprint,
                                             int(time.monotonic() // 120))
-    rows = json.loads(catalog)['models']
-    fields = ('slug', 'display_name', 'default_reasoning_level', 'supported_reasoning_levels', 'input_modalities')
-    return {'source': source, 'models': [{key: model[key] for key in fields if key in model}
-                                         for model in rows if model.get('visibility') == 'list']}
+    return {'source': source, 'models': json.loads(catalog)}
 
 
 @lru_cache(maxsize=12)
@@ -377,11 +397,11 @@ def read_local_models(cli, workspace, env, fingerprint, bucket):
     command = [cli, 'debug', 'models']
     try:
         result = subprocess.run(command, cwd=workspace, env=dict(env), capture_output=True, check=True, timeout=12)
-        return 'cli_catalog', result.stdout
+        return 'cli_catalog', native_tasks.project_catalog(result.stdout)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         result = subprocess.run([*command, '--bundled'], cwd=workspace, env=dict(env),
                                 capture_output=True, check=True, timeout=8)
-        return 'bundled_catalog', result.stdout
+        return 'bundled_catalog', native_tasks.project_catalog(result.stdout)
 
 
 def list_devices(_route, arguments):

@@ -1,173 +1,476 @@
-use super::{listing::{self,Index,View,Column,Boundary,Entry},locations::{self,Location},rclone::{self,Env},runtime::{Host,Runtime,Slot}};
-use anyhow::{ensure,Context,Result};
-use serde_json::{json,Value};
+use super::{
+    listing::{self, Boundary, Column, Entry, Index, View},
+    locations::{self, Location},
+    rclone::{self, Env},
+    runtime::{Host, Runtime, Slot},
+};
+use anyhow::{ensure, Context, Result};
+use blake2::{
+    digest::{Update, VariableOutput},
+    Blake2sVar,
+};
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::BufReader;
 use std::path::Path;
-use std::sync::{Arc, Mutex, atomic::{AtomicUsize,Ordering}};
-use std::time::{Instant,Duration};
-use blake2::{Blake2sVar,digest::{Update,VariableOutput}};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant};
 
-const BUDGET:usize=64*1024*1024;
-const PAGE:usize=200;
-const AMBIGUOUS:&str="此位置有多个同名项目，请先在存储服务中重命名，再打开或复制。";
-type Cached=Arc<Mutex<Snapshot>>;
-type Key=(String,String,String);
+const BUDGET: usize = 64 * 1024 * 1024;
+const PAGE: usize = 200;
+const AMBIGUOUS: &str = "此位置有多个同名项目，请先在存储服务中重命名，再打开或复制。";
+type Cached = Arc<Mutex<Snapshot>>;
+type Key = (String, String, String);
 #[derive(Default)]
-struct Snapshot{loaded:Option<(Index,Charge)>,views:VecDeque<((String,String,bool),View)>,time:Option<Instant>,stream_bytes:Option<u64>}
-struct Charge(Arc<AtomicUsize>,usize);
-impl Drop for Charge{fn drop(&mut self){self.0.fetch_sub(self.1,Ordering::AcqRel);}}
+struct Snapshot {
+    loaded: Option<(Index, Charge)>,
+    views: VecDeque<((String, String, bool), View)>,
+    time: Option<Instant>,
+    stream_bytes: Option<u64>,
+}
+struct Charge(Arc<AtomicUsize>, usize);
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::AcqRel);
+    }
+}
 #[derive(Default)]
-pub(super) struct Cache {keys:Mutex<VecDeque<(Key,Cached)>>,used:Arc<AtomicUsize>,slots:AtomicUsize}
+pub(super) struct Cache {
+    keys: Mutex<VecDeque<(Key, Cached)>>,
+    used: Arc<AtomicUsize>,
+    slots: AtomicUsize,
+}
 
 impl Cache {
-    fn folder(&self,key:&Key,refresh:bool)->Cached{
-        let mut keys=self.keys.lock().unwrap();
-        let old=keys.iter().position(|(k,_)|k==key).and_then(|i|keys.remove(i));
-        let entry=old.filter(|_|!refresh).map(|(_,e)|e).unwrap_or_default();
-        keys.push_back((key.clone(),Arc::clone(&entry)));while keys.len()>48{keys.pop_front();}entry
+    fn folder(&self, key: &Key, refresh: bool) -> Cached {
+        let mut keys = self.keys.lock().unwrap();
+        let old = keys
+            .iter()
+            .position(|(k, _)| k == key)
+            .and_then(|i| keys.remove(i));
+        let entry = old.filter(|_| !refresh).map(|(_, e)| e).unwrap_or_default();
+        keys.push_back((key.clone(), Arc::clone(&entry)));
+        while keys.len() > 48 {
+            keys.pop_front();
+        }
+        entry
     }
-    fn reserve(&self,owner:&Cached,charge:&mut Charge,bytes:usize)->bool{
-        let mut keys=self.keys.lock().unwrap();
-        if !keys.iter().any(|(_,e)|Arc::ptr_eq(e,owner)){return false;}
-        while self.used.load(Ordering::Acquire).saturating_add(bytes)>BUDGET {
-            let Some(i)=keys.iter().position(|(_,e)|!Arc::ptr_eq(e,owner)&&Arc::strong_count(e)==1)else{return false;};
+    fn reserve(&self, owner: &Cached, charge: &mut Charge, bytes: usize) -> bool {
+        let mut keys = self.keys.lock().unwrap();
+        if !keys.iter().any(|(_, e)| Arc::ptr_eq(e, owner)) {
+            return false;
+        }
+        while self.used.load(Ordering::Acquire).saturating_add(bytes) > BUDGET {
+            let Some(i) = keys
+                .iter()
+                .position(|(_, e)| !Arc::ptr_eq(e, owner) && Arc::strong_count(e) == 1)
+            else {
+                return false;
+            };
             keys.remove(i);
         }
-        self.used.fetch_add(bytes,Ordering::AcqRel);charge.1+=bytes;true
+        self.used.fetch_add(bytes, Ordering::AcqRel);
+        charge.1 += bytes;
+        true
     }
-    pub fn invalidate(&self,row:&Value){
-        let (Some(src),Some(folder),Some(target))=(row["destination"]["source"].as_str(),row["destination"]["path"].as_str(),row["target"].as_str())else{return;};
-        let sep=if src=="local"{std::path::MAIN_SEPARATOR}else{'/'};
-        let fold=(src=="local"&&cfg!(windows)) || (src.starts_with("peer/")&&folder.as_bytes().get(2)==Some(&b':'));
-        let norm=|s:&str|{let s=s.trim_end_matches(sep);if fold{caseless::default_case_fold_str(s)}else{s.into()}};
-        let folder=norm(folder);let target=norm(target);let prefix=format!("{target}{sep}");
-        self.keys.lock().unwrap().retain(|((s,p,_),_)|{if s!=src{return true;}let p=norm(p);
-            p!=folder && !(row["directory"]==true && (p==target||p.starts_with(&prefix)))});
+    pub fn invalidate(&self, row: &Value) {
+        let (Some(src), Some(folder), Some(target)) = (
+            row["destination"]["source"].as_str(),
+            row["destination"]["path"].as_str(),
+            row["target"].as_str(),
+        ) else {
+            return;
+        };
+        let sep = if src == "local" {
+            std::path::MAIN_SEPARATOR
+        } else {
+            '/'
+        };
+        let fold = (src == "local" && cfg!(windows))
+            || (src.starts_with("peer/") && folder.as_bytes().get(2) == Some(&b':'));
+        let norm = |s: &str| {
+            let s = s.trim_end_matches(sep);
+            if fold {
+                caseless::default_case_fold_str(s)
+            } else {
+                s.into()
+            }
+        };
+        let folder = norm(folder);
+        let target = norm(target);
+        let prefix = format!("{target}{sep}");
+        self.keys.lock().unwrap().retain(|((s, p, _), _)| {
+            if s != src {
+                return true;
+            }
+            let p = norm(p);
+            p != folder && !(row["directory"] == true && (p == target || p.starts_with(&prefix)))
+        });
     }
 }
 
-fn digest(values:&[Value])->Result<String>{
+fn digest(values: &[Value]) -> Result<String> {
     // Existing Python cursors use JSON ensure_ascii=True with a space after each comma.
-    let mut items=Vec::new();
+    let mut items = Vec::new();
     for value in values {
-        let mut s=String::new();
-        for c in serde_json::to_string(value)?.chars(){
-            if (c as u32)<127{s.push(c);}else {for cp in c.encode_utf16(&mut [0;2]){s.push_str(&format!("\\u{cp:04x}"));}}
+        let mut s = String::new();
+        for c in serde_json::to_string(value)?.chars() {
+            if (c as u32) < 127 {
+                s.push(c);
+            } else {
+                for cp in c.encode_utf16(&mut [0; 2]) {
+                    s.push_str(&format!("\\u{cp:04x}"));
+                }
+            }
         }
         items.push(s);
     }
-    let mut hash=Blake2sVar::new(12).unwrap();hash.update(format!("[{}]",items.join(", ")).as_bytes());
-    let mut out=[0;12];hash.finalize_variable(&mut out).unwrap();Ok(out.iter().map(|b|format!("{b:02x}")).collect())
+    let mut hash = Blake2sVar::new(12).unwrap();
+    hash.update(format!("[{}]", items.join(", ")).as_bytes());
+    let mut out = [0; 12];
+    hash.finalize_variable(&mut out).unwrap();
+    Ok(out.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 impl Runtime {
-    pub(super) fn pooled_id(&self,loc:&Location,exe:&Path,env:&Env)->Result<Option<String>>{
-        if loc.source=="local"||!rclone::pool_allowed(env){return Ok(None);}
-        let config=rclone::config_key(exe,env)?;
-        if let Some(p)=&loc.peer {
-            if !matches!(p.platform.as_str(),"windows"|"linux"|"darwin"){return Ok(None);}
-            let (Ok(key),Ok(trust))=(rclone::stamp(&self.state.join("ssh_ed25519")),rclone::stamp(&self.state.join("known_hosts")))else{return Ok(None);};
-            return Ok(Some(format!("{config}:{}:{key}:{trust}",p.connection)));
-        }Ok(Some(config))
+    pub(super) fn pooled_id(
+        &self,
+        loc: &Location,
+        exe: &Path,
+        env: &Env,
+    ) -> Result<Option<String>> {
+        if loc.source == "local" || !rclone::pool_allowed(env) {
+            return Ok(None);
+        }
+        let config = rclone::config_key(exe, env)?;
+        if let Some(p) = &loc.peer {
+            if !matches!(p.platform.as_str(), "windows" | "linux" | "darwin") {
+                return Ok(None);
+            }
+            let (Ok(key), Ok(trust)) = (
+                rclone::stamp(&self.state.join("ssh_ed25519")),
+                rclone::stamp(&self.state.join("known_hosts")),
+            ) else {
+                return Ok(None);
+            };
+            return Ok(Some(format!("{config}:{}:{key}:{trust}", p.connection)));
+        }
+        Ok(Some(config))
     }
 
-    pub(super) fn browse(&self,host:&impl Host,req:&Value)->Result<Value>{
-        let _slot=Slot::acquire(&self.browse_cache.slots,4,"目录查询繁忙，请稍后重试。")?;
-        let v=&req["location"];let exe=self.program()?;
-        let refresh=req.get("refresh").map_or(Some(false),Value::as_bool).context("刷新参数无效。")?;
-        let sort=req.get("sort").map_or(Some("name"),Value::as_str).context("目录搜索或排序参数无效。")?;
-        let col:Column=serde_json::from_value(json!(sort)).context("目录搜索或排序参数无效。")?;
-        let order=req.get("order").map_or(Some("asc"),Value::as_str).filter(|o|matches!(*o,"asc"|"desc")).context("目录搜索或排序参数无效。")?;
-        let desc=order=="desc";
-        let query=caseless::default_case_fold_str(req.get("query").map_or(Some(""),Value::as_str).context("目录搜索或排序参数无效。")?);
-        let mut env=Env::new();
-        let configured=v["source"].as_str().is_some_and(|s|s.starts_with("remote/"));
-        let config=rclone::config_key(&exe,&env)?;
-        let names=if configured{self.remotes(&exe,refresh)?}else{vec![]};
-        let loc=locations::resolve(self,host,v,&mut env,&names)?;
-        let connection=loc.peer.as_ref().map(|p|p.connection.clone());
-        let id=digest(&[json!(loc.source),json!(loc.path),json!(query),json!(sort),json!(order),json!(connection)])?;
-        let legacy=col==Column::Name&&!desc&&query.is_empty();
-        let a=&req["after"];let (mut after,mut consumed)=(None,0usize);
-        if !a.is_null(){
-            let (directory,name,value,object)=if legacy && a.as_array().is_some_and(|r|r.len()==2){
-                let n=a[1].as_str().context("无效的分页位置。")?;
-                (a[0].as_bool().context("无效的分页位置。")?,n,json!(caseless::default_case_fold_str(n)),None)
-            }else{
-                ensure!(a.is_object()&&a["view"]==id,"无效的分页位置。");
-                let val=&a["value"];ensure!(if col==Column::Size{val.is_i64()||val.is_u64()}else{val.is_string()},"无效的分页位置。");
-                consumed=a.get("consumed").map_or(Some(0),Value::as_u64).context("无效的分页位置。")?.try_into().unwrap_or(usize::MAX);
-                let object=match a.get("id"){Some(s)=>Some(s.as_str().context("无效的分页位置。")?.to_owned()),None=>None};
-                (a["directory"].as_bool().context("无效的分页位置。")?,a["name"].as_str().context("无效的分页位置。")?,val.clone(),object)
-            };
-            after=Some(Boundary{directory,folded:caseless::default_case_fold_str(name),name:name.into(),value,id:object});
+    pub(super) fn browse(&self, host: &impl Host, req: &Value) -> Result<Value> {
+        let _slot = Slot::acquire(&self.browse_cache.slots, 4, "目录查询繁忙，请稍后重试。")?;
+        let v = &req["location"];
+        let exe = self.program()?;
+        let refresh = req
+            .get("refresh")
+            .map_or(Some(false), Value::as_bool)
+            .context("刷新参数无效。")?;
+        let sort = req
+            .get("sort")
+            .map_or(Some("name"), Value::as_str)
+            .context("目录搜索或排序参数无效。")?;
+        let col: Column =
+            serde_json::from_value(json!(sort)).context("目录搜索或排序参数无效。")?;
+        let order = req
+            .get("order")
+            .map_or(Some("asc"), Value::as_str)
+            .filter(|o| matches!(*o, "asc" | "desc"))
+            .context("目录搜索或排序参数无效。")?;
+        let desc = order == "desc";
+        let query = caseless::default_case_fold_str(
+            req.get("query")
+                .map_or(Some(""), Value::as_str)
+                .context("目录搜索或排序参数无效。")?,
+        );
+        let mut env = Env::new();
+        let configured = v["source"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("remote/"));
+        let config = if configured {
+            rclone::config_key(&exe, &env)?
+        } else {
+            String::new()
+        };
+        let names = if configured {
+            self.remotes(&exe, refresh)?
+        } else {
+            vec![]
+        };
+        let loc = locations::resolve(self, host, v, &mut env, &names)?;
+        let connection = loc.peer.as_ref().map(|p| p.connection.clone());
+        let id = digest(&[
+            json!(loc.source),
+            json!(loc.path),
+            json!(query),
+            json!(sort),
+            json!(order),
+            json!(connection),
+        ])?;
+        let legacy = col == Column::Name && !desc && query.is_empty();
+        let a = &req["after"];
+        let (mut after, mut consumed) = (None, 0usize);
+        if !a.is_null() {
+            let (directory, name, value, object) =
+                if legacy && a.as_array().is_some_and(|r| r.len() == 2) {
+                    let n = a[1].as_str().context("无效的分页位置。")?;
+                    (
+                        a[0].as_bool().context("无效的分页位置。")?,
+                        n,
+                        json!(caseless::default_case_fold_str(n)),
+                        None,
+                    )
+                } else {
+                    ensure!(a.is_object() && a["view"] == id, "无效的分页位置。");
+                    let val = &a["value"];
+                    ensure!(
+                        if col == Column::Size {
+                            val.is_i64() || val.is_u64()
+                        } else {
+                            val.is_string()
+                        },
+                        "无效的分页位置。"
+                    );
+                    consumed = a
+                        .get("consumed")
+                        .map_or(Some(0), Value::as_u64)
+                        .context("无效的分页位置。")?
+                        .try_into()
+                        .unwrap_or(usize::MAX);
+                    let object = match a.get("id") {
+                        Some(s) => Some(s.as_str().context("无效的分页位置。")?.to_owned()),
+                        None => None,
+                    };
+                    (
+                        a["directory"].as_bool().context("无效的分页位置。")?,
+                        a["name"].as_str().context("无效的分页位置。")?,
+                        val.clone(),
+                        object,
+                    )
+                };
+            after = Some(Boundary {
+                directory,
+                folded: caseless::default_case_fold_str(name),
+                name: name.into(),
+                value,
+                id: object,
+            });
         }
-        let pool_id=self.pooled_id(&loc,&exe,&env)?;
-        let key_id=if loc.source=="local"{rclone::stamp(Path::new(&loc.path)).ok()}else if let Some(peer)=&loc.peer{
-            let trust=rclone::stamp(&self.state.join("known_hosts")).ok();let key=rclone::stamp(&self.state.join("ssh_ed25519")).ok();
-            trust.zip(key).map(|(t,k)|format!("{}:{k}:{t}:{}",peer.connection,rclone::config_key(&exe,&env).unwrap_or_default()))
-        }else{Some(config.clone())};
-        let key=key_id.map(|i|(loc.source.clone(),loc.path.clone(),i));
-        let owner=key.as_ref().map(|k|self.browse_cache.folder(k,refresh)).unwrap_or_default();
-        let mut snap=owner.lock().unwrap();
-        let view_key=(query.clone(),sort.to_owned(),desc);
-        let stream_result=if snap.loaded.is_none()||snap.time.is_none_or(|t|t.elapsed()>=Duration::from_secs(10)) {
-            snap.loaded=None;snap.views.clear();
-            let listing=if let Some(pool_id)=pool_id.as_deref(){self.pool.listing(&loc.source,pool_id,&exe,&env,&loc.argument,loc.windows_peer())?}else{None};
-            let mut file=match listing{Some(f)=>f,None=>rclone::query(&exe,&env,"lsjson",&[&loc.argument],&["--no-mimetype","--max-depth=1"])?};
-            let size=file.metadata()?.len();
-            let retry=snap.stream_bytes==Some(size)&&snap.time.is_some_and(|t|t.elapsed()<Duration::from_secs(10));
-            if key.is_some()&&(!configured||rclone::config_key(&exe,&Env::new())?==config)&&size<=BUDGET as u64&&!retry {
-                let mut charge=Charge(Arc::clone(&self.browse_cache.used),0);
-                let index=Index::load(BufReader::new(&file),BUDGET,|n|self.browse_cache.reserve(&owner,&mut charge,n))?;
-                snap.time=Some(Instant::now());if let Some(index)=index{snap.loaded=Some((index,charge));snap.stream_bytes=None;}else{snap.stream_bytes=Some(size);}
+        let pool_id = self.pooled_id(&loc, &exe, &env)?;
+        let key_id = if loc.source == "local" {
+            rclone::stamp(Path::new(&loc.path)).ok()
+        } else if let Some(peer) = &loc.peer {
+            let trust = rclone::stamp(&self.state.join("known_hosts")).ok();
+            let key = rclone::stamp(&self.state.join("ssh_ed25519")).ok();
+            trust.zip(key).map(|(t, k)| {
+                format!(
+                    "{}:{k}:{t}:{}",
+                    peer.connection,
+                    rclone::config_key(&exe, &env).unwrap_or_default()
+                )
+            })
+        } else {
+            Some(config.clone())
+        };
+        let key = key_id.map(|i| (loc.source.clone(), loc.path.clone(), i));
+        let owner = key
+            .as_ref()
+            .map(|k| self.browse_cache.folder(k, refresh))
+            .unwrap_or_default();
+        let mut snap = owner.lock().unwrap();
+        let view_key = (query.clone(), sort.to_owned(), desc);
+        let stream_result = if snap.loaded.is_none()
+            || snap
+                .time
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+        {
+            snap.loaded = None;
+            snap.views.clear();
+            let listing = if let Some(pool_id) = pool_id.as_deref() {
+                self.pool.listing(
+                    &loc.source,
+                    pool_id,
+                    &exe,
+                    &env,
+                    &loc.argument,
+                    loc.windows_peer(),
+                )?
+            } else {
+                None
+            };
+            let mut file = match listing {
+                Some(f) => f,
+                None => rclone::query(
+                    &exe,
+                    &env,
+                    "lsjson",
+                    &[&loc.argument],
+                    &["--no-mimetype", "--max-depth=1"],
+                )?,
+            };
+            let size = file.metadata()?.len();
+            let retry = snap.stream_bytes == Some(size)
+                && snap
+                    .time
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+            if key.is_some()
+                && (!configured || rclone::config_key(&exe, &Env::new())? == config)
+                && size <= BUDGET as u64
+                && !retry
+            {
+                let mut charge = Charge(Arc::clone(&self.browse_cache.used), 0);
+                let index = Index::load(BufReader::new(&file), BUDGET, |n| {
+                    self.browse_cache.reserve(&owner, &mut charge, n)
+                })?;
+                snap.time = Some(Instant::now());
+                if let Some(index) = index {
+                    snap.loaded = Some((index, charge));
+                    snap.stream_bytes = None;
+                } else {
+                    snap.stream_bytes = Some(size);
+                }
             }
-            if snap.loaded.is_none(){use std::io::Seek;file.rewind()?;
-                Some(listing::stream_page(BufReader::new(file),&query,col,desc,after.as_ref(),consumed,PAGE+1)?)
-            }else{None}
-        }else{None};
-        let (total,matched,page)=if let Some(result)=stream_result{
-            let entries=result.entries.iter().collect::<Vec<_>>();
-            (result.total,result.matched,render(&entries,col,&loc,&id,legacy,after.as_ref(),consumed))
-        }else{
-            let snapshot=&mut *snap;let index=&snapshot.loaded.as_ref().unwrap().0;
-            let previous=snapshot.views.iter().position(|(k,_)|k==&view_key).and_then(|i|snapshot.views.remove(i));
-            let view=match previous{Some((_,v))=>v,None=>index.view(&query,col,desc)?};
-            let n=view.len();let rows=view.page(index,after.as_ref(),consumed,PAGE+1);
-            let page=render(&rows,col,&loc,&id,legacy,after.as_ref(),consumed);
-            snapshot.views.push_back((view_key,view));while snapshot.views.len()>2{snapshot.views.pop_front();}
-            (index.len(),n,page)
+            if snap.loaded.is_none() {
+                use std::io::Seek;
+                file.rewind()?;
+                Some(listing::stream_page(
+                    BufReader::new(file),
+                    &query,
+                    col,
+                    desc,
+                    after.as_ref(),
+                    consumed,
+                    PAGE + 1,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (total, matched, page) = if let Some(result) = stream_result {
+            let entries = result.entries.iter().collect::<Vec<_>>();
+            (
+                result.total,
+                result.matched,
+                render(&entries, col, &loc, &id, legacy, after.as_ref(), consumed),
+            )
+        } else {
+            let snapshot = &mut *snap;
+            let index = &snapshot.loaded.as_ref().unwrap().0;
+            let previous = snapshot
+                .views
+                .iter()
+                .position(|(k, _)| k == &view_key)
+                .and_then(|i| snapshot.views.remove(i));
+            let view = match previous {
+                Some((_, v)) => v,
+                None => {
+                    if snapshot.views.len() == 2 {
+                        snapshot.views.pop_front();
+                    }
+                    index.view(&query, col, desc)?
+                }
+            };
+            let n = view.len();
+            let rows = view.page(index, after.as_ref(), consumed, PAGE + 1);
+            let page = render(&rows, col, &loc, &id, legacy, after.as_ref(), consumed);
+            snapshot.views.push_back((view_key, view));
+            (index.len(), n, page)
         };
         drop(snap);
-        if let Some(p)=&loc.peer{ensure!(host.peers()?.iter().any(|q|q.endpoint==p.endpoint&&q.connection==p.connection),"存储连接已变更，请重新浏览并选择文件。");}
-        let crumbs=loc.crumbs();let parent=if crumbs.len()>1{crumbs[crumbs.len()-2]["path"].clone()}else{json!(loc.path)};
-        let mut result=json!({"path":loc.path,"parent":parent,"breadcrumbs":crumbs,"entries":page.0,"next":page.1,"total":total,"matched":matched});
-        if connection.is_some(){result["connection"]=json!(connection);}Ok(result)
+        if let Some(p) = &loc.peer {
+            ensure!(
+                host.peers()?
+                    .iter()
+                    .any(|q| q.endpoint == p.endpoint && q.connection == p.connection),
+                "存储连接已变更，请重新浏览并选择文件。"
+            );
+        }
+        let crumbs = loc.crumbs();
+        let parent = if crumbs.len() > 1 {
+            crumbs[crumbs.len() - 2]["path"].clone()
+        } else {
+            json!(loc.path)
+        };
+        let mut result = json!({"path":loc.path,"parent":parent,"breadcrumbs":crumbs,"entries":page.0,"next":page.1,"total":total,"matched":matched});
+        if connection.is_some() {
+            result["connection"] = json!(connection);
+        }
+        Ok(result)
     }
 }
 
-fn render(rows:&[&Entry],col:Column,loc:&Location,view:&str,legacy:bool,after:Option<&Boundary>,consumed:usize)->(Vec<Value>,Value){
-    let value=|r:&Entry|if col==Column::Size{json!(r.size)}else{json!(col.text(r))};
-    let same=|a:&Entry,b:&Entry|a.name==b.name&&a.directory==b.directory && if col==Column::Size{a.size==b.size}else{col.text(a)==col.text(b)};
-    let mut entries=Vec::new();
-    for e in rows.iter().take(PAGE){let mut item=json!({"name":e.name,"type":e.extension,"size":e.size,"directory":e.directory,
+fn render(
+    rows: &[&Entry],
+    col: Column,
+    loc: &Location,
+    view: &str,
+    legacy: bool,
+    after: Option<&Boundary>,
+    consumed: usize,
+) -> (Vec<Value>, Value) {
+    let value = |r: &Entry| {
+        if col == Column::Size {
+            json!(r.size)
+        } else {
+            json!(col.text(r))
+        }
+    };
+    let same = |a: &Entry, b: &Entry| {
+        a.name == b.name
+            && a.directory == b.directory
+            && if col == Column::Size {
+                a.size == b.size
+            } else {
+                col.text(a) == col.text(b)
+            }
+    };
+    let mut entries = Vec::new();
+    for e in rows.iter().take(PAGE) {
+        let mut item = json!({"name":e.name,"type":e.extension,"size":e.size,"directory":e.directory,
         "modified":e.modified,"path":locations::join(&loc.path,&e.name,loc.source=="local")});
-        if e.ambiguous{item["path_error"]=json!(AMBIGUOUS);}else if !e.object_id.is_empty()&&!e.directory{item["object_id"]=json!(e.object_id);}
+        if e.ambiguous {
+            item["path_error"] = json!(AMBIGUOUS);
+        } else if !e.object_id.is_empty() && !e.directory {
+            item["object_id"] = json!(e.object_id);
+        }
         entries.push(item);
     }
-    let mut cursor=Value::Null;
-    if rows.len()>PAGE {
-        let (last,following)=(rows[PAGE-1],rows[PAGE]);let dup=same(last,following);
-        if legacy&&!dup{cursor=json!([last.directory,last.name]);}else{
-            let v=value(last);cursor=json!({"view":view,"directory":last.directory,"name":last.name,"value":v});
-            if dup{cursor["id"]=json!(last.object_id);}
-            if dup&&last.object_id==following.object_id {
-                let earlier=after.is_some_and(|a|a.directory==last.directory&&a.name==last.name&&a.value==v&&a.id.as_deref()==Some(&last.object_id));
-                let count=rows[..PAGE].iter().rev().take_while(|e|same(last,e)&&last.object_id==e.object_id).count();
-                cursor["consumed"]=json!(if earlier{consumed.saturating_add(count)}else{count});
+    let mut cursor = Value::Null;
+    if rows.len() > PAGE {
+        let (last, following) = (rows[PAGE - 1], rows[PAGE]);
+        let dup = same(last, following);
+        if legacy && !dup {
+            cursor = json!([last.directory, last.name]);
+        } else {
+            let v = value(last);
+            cursor = json!({"view":view,"directory":last.directory,"name":last.name,"value":v});
+            if dup {
+                cursor["id"] = json!(last.object_id);
+            }
+            if dup && last.object_id == following.object_id {
+                let earlier = after.is_some_and(|a| {
+                    a.directory == last.directory
+                        && a.name == last.name
+                        && a.value == v
+                        && a.id.as_deref() == Some(&last.object_id)
+                });
+                let count = rows[..PAGE]
+                    .iter()
+                    .rev()
+                    .take_while(|e| same(last, e) && last.object_id == e.object_id)
+                    .count();
+                cursor["consumed"] = json!(if earlier {
+                    consumed.saturating_add(count)
+                } else {
+                    count
+                });
             }
         }
     }
-    (entries,cursor)
+    (entries, cursor)
 }

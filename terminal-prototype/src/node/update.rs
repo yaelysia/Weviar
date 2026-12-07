@@ -483,10 +483,7 @@ pub fn run(
     );
     let folder = state.join("updates");
     private_directory(&folder)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(folder.join("operation.lock"))?;
+    let lock = operation_lock(&folder)?;
     match lock.try_lock() {
         Ok(()) => (),
         Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
@@ -549,6 +546,18 @@ pub fn run(
 mod tests {
     use super::*;
     #[test]
+    fn interrupted_update_is_recognized_only_after_the_owner_releases_the_lock() {
+        let state = tempfile::tempdir().unwrap();
+        let updates = state.path().join("updates");
+        private_directory(&updates).unwrap();
+        write_json(&updates.join("status.json"), &json!({"phase":"switching"})).unwrap();
+        let owner = operation_lock(&updates).unwrap();
+        owner.try_lock().unwrap();
+        assert_eq!(status(state.path())["phase"], "switching");
+        drop(owner);
+        assert_eq!(status(state.path())["phase"], "error");
+    }
+    #[test]
     fn release_selection_binds_platform_version_and_digest() {
         let config = json!({"version":"0.8.14","archives":{"test":"node-{version}.zip"}});
         let asset = json!({"name":"node-1.0.0.zip","digest":format!("sha256:{}", "0".repeat(64))});
@@ -559,6 +568,17 @@ mod tests {
         assert!(valid_slot(&format!("v1.0.0-{}", "a".repeat(32)), "1.0.0"));
         assert!(!valid_slot("../v1.0.0", "1.0.0"));
     }
+}
+
+// Windows LockFileEx requires read or write access. Append-only handles can
+// write the log but cannot hold the operation lock.
+fn operation_lock(folder: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join("operation.lock"))
 }
 
 pub fn status(state: &Path) -> Value {
@@ -572,11 +592,7 @@ pub fn status(state: &Path) -> Value {
     };
     let current = read();
     if active(&current) {
-        if let Ok(file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(state.join("updates/operation.lock"))
-        {
+        if let Ok(file) = operation_lock(&state.join("updates")) {
             if file.try_lock().is_ok() {
                 let mut value = read();
                 if active(&value) {

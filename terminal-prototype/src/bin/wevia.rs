@@ -155,6 +155,8 @@ fn show_error(message: &str) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    workbench_terminal_prototype::node::isolate_standard_handles();
     if let Err(error) = launch() {
         #[cfg(windows)]
         if env::args_os().len() == 1 {

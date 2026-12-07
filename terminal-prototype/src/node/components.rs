@@ -168,9 +168,10 @@ pub fn ensure_terminal(app: &Path) -> Result<()> {
     Ok(())
 }
 pub fn terminal_ready() -> bool {
-    terminal_program().ok().is_some_and(|cmd| {
-        cmd.is_file() && super::update::output(Command::new(cmd).arg("ping"), 3, 65536).is_ok()
-    })
+    terminal_program().is_ok_and(|program| program.is_file())
+        && crate::terminal_client::home()
+            .and_then(|dir| crate::terminal_client::client(&dir, "ping", ""))
+            .is_ok()
 }
 pub fn show_argv(command: &[String]) -> String {
     if cfg!(windows) {
@@ -250,10 +251,21 @@ pub fn terminal_command(command: &[String], op: &str) -> Result<Value> {
         "终端操作无效。"
     );
     let data = super::update::output(Command::new(&command[0]).args(&command[1..]), 30, 4 << 20)?;
+    terminal_reply(op, &data)
+}
+
+pub fn local_terminal(op: &str, id: &str) -> Result<Value> {
+    ensure!(matches!(op, "list" | "new" | "close"), "终端操作无效。");
+    let dir = crate::terminal_client::home()?;
+    let (_, data) = crate::terminal_client::client(&dir, op, id)?;
+    terminal_reply(op, &data)
+}
+
+fn terminal_reply(op: &str, data: &[u8]) -> Result<Value> {
     if op == "close" {
         return Ok(json!({"accepted":true}));
     }
-    let value: Value = serde_json::from_slice(&data)?;
+    let value: Value = serde_json::from_slice(data)?;
     Ok(if op == "list" {
         json!({"sessions":value})
     } else {

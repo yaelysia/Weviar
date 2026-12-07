@@ -3,12 +3,16 @@
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
+pub mod catalog;
 pub mod journal;
 pub mod probe;
 mod questions;
 mod store;
+pub mod tasks;
+mod tasks_ffi;
 pub(crate) mod transport;
 pub mod worker;
+pub use transport::relay;
 
 pub enum Event {
     Ignore,

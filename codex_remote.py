@@ -11,6 +11,7 @@ import time
 import bridge
 import workbench as wb
 import wevia_process
+from wevia_native_codex_tasks import project_catalog
 
 
 PROTOCOL = 'workbench-codex-1'
@@ -154,4 +155,4 @@ def read_models(command, bucket):
     source = source.rstrip(b'\r').decode('ascii')
     if source not in ('cli_catalog', 'bundled_catalog'):
         raise ValueError('接单设备返回的模型目录格式无效')
-    return source, catalog
+    return source, project_catalog(catalog)

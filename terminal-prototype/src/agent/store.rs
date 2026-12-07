@@ -5,7 +5,12 @@ use std::path::Path;
 use std::{fs, io};
 
 pub fn read(path: &Path) -> io::Result<Value> {
-    serde_json::from_reader(io::BufReader::new(File::open(path)?)).map_err(io::Error::other)
+    use io::BufRead;
+    let mut input = io::BufReader::new(File::open(path)?);
+    if input.fill_buf()?.starts_with(&[0xef, 0xbb, 0xbf]) {
+        input.consume(3);
+    }
+    serde_json::from_reader(input).map_err(io::Error::other)
 }
 
 pub fn save(path: &Path, value: &Value) -> io::Result<()> {

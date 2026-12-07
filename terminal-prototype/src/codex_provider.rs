@@ -306,39 +306,19 @@ fn serve() -> io::Result<i32> {
             "Target Git HEAD does not match the requested revision",
         ));
     }
-    let mut child = codex()?
-        .args(APP_SERVER)
-        .current_dir(&cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut child_input = child.stdin.take().expect("piped Codex stdin");
-    let mut child_output = child.stdout.take().expect("piped Codex stdout");
-    std::thread::spawn(move || {
-        let _ = io::copy(&mut io::stdin().lock(), &mut child_input);
-    });
-    let mut output = io::stdout().lock();
-    let forward = (|| {
-        write_value(&mut output, "workbench-codex-1")?;
-        for path in std::iter::once(&root)
-            .chain(std::iter::once(&cwd))
-            .chain(&images)
-        {
-            write_value(
-                &mut output,
-                path.to_str()
-                    .ok_or_else(|| error("Codex paths must be UTF-8"))?,
-            )?;
-        }
-        output.flush()?;
-        io::copy(&mut child_output, &mut output)?;
-        output.flush()
-    })();
-    if forward.is_err() {
-        let _ = child.kill();
+    let mut header = Vec::new();
+    write_value(&mut header, "workbench-codex-1")?;
+    for path in std::iter::once(&root)
+        .chain(std::iter::once(&cwd))
+        .chain(&images)
+    {
+        write_value(
+            &mut header,
+            path.to_str()
+                .ok_or_else(|| error("Codex paths must be UTF-8"))?,
+        )?;
     }
-    let status = child.wait()?;
-    forward.map(|_| code(status))
+    workbench_terminal_prototype::agent::relay(codex()?.args(APP_SERVER).current_dir(&cwd), &header)
 }
 
 fn code(status: ExitStatus) -> i32 {

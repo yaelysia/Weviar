@@ -36,29 +36,48 @@ pub fn scan(
 ) -> io::Result<TrafficDelta> {
     file.seek(SeekFrom::Start(offset))?;
     let mut stream = BufReader::new(file);
-    let mut result = TrafficDelta { offset, ..Default::default() };
+    let mut result = TrafficDelta {
+        offset,
+        ..Default::default()
+    };
     let mut high_water = previous.unwrap_or(0);
     let mut line = Vec::new();
     loop {
         line.clear();
         let bytes = stream.read_until(b'\n', &mut line)?;
-        if bytes == 0 || (!finished && line.last() != Some(&b'\n')) { break; }
+        if bytes == 0 || (!finished && line.last() != Some(&b'\n')) {
+            break;
+        }
         result.offset += bytes as u64;
-        let Ok(event) = serde_json::from_slice::<Value>(&line) else { continue };
+        let Ok(event) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
         let stats = &event["stats"];
-        let Some(count) = network_bytes(stats) else { continue };
+        let Some(count) = network_bytes(stats) else {
+            continue;
+        };
         let delta = count.saturating_sub(high_water);
         high_water = high_water.max(count);
         result.count = Some(high_water);
-        result.speed = stats["speed"].as_f64()
-            .filter(|rate| (0.0..=MAX_VALUE as f64).contains(rate)).map(|rate| rate as u64);
+        result.speed = stats["speed"]
+            .as_f64()
+            .filter(|rate| (0.0..=MAX_VALUE as f64).contains(rate))
+            .map(|rate| rate as u64);
         if delta > 0 && !finished {
-            let at = event["time"].as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+            let at = event["time"]
+                .as_str()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
             let minute = match at {
                 Some(t) => (t.timestamp() as f64).max(created).min(now),
-                None => { result.uncertain = true; created }
+                None => {
+                    result.uncertain = true;
+                    created
+                }
             };
-            *result.buckets.entry((minute / 60.0).floor() as i64).or_default() += delta;
+            *result
+                .buckets
+                .entry((minute / 60.0).floor() as i64)
+                .or_default() += delta;
         }
     }
     Ok(result)
@@ -75,7 +94,10 @@ mod tests {
         let mut data = first.to_vec();
         data.extend_from_slice(b"{\"stats\":{\"bytes\":110}}");
         let a = scan(Cursor::new(&data), 0, None, 0.0, 300.0, false).unwrap();
-        assert_eq!((a.offset, a.count, a.speed), (first.len() as u64, Some(81), Some(5)));
+        assert_eq!(
+            (a.offset, a.count, a.speed),
+            (first.len() as u64, Some(81), Some(5))
+        );
         assert_eq!(a.buckets.get(&1), Some(&81));
         assert!(!a.uncertain);
         let final_sample = scan(Cursor::new(&data), 0, None, 0.0, 300.0, true).unwrap();

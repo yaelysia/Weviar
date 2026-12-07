@@ -5,7 +5,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 
 use portable_pty::CommandBuilder;
 use workbench_terminal_prototype::{Session, Size};
+use workbench_terminal_prototype::terminal_client::{client,home,read_bounded_frame,read_frame,request,write_frame,MAX_FRAME,PROTOCOL};
+#[cfg(unix)]
+use workbench_terminal_prototype::terminal_client::check_directory;
 
-const PROTOCOL: &str = "1";
-const MAX_FRAME: usize = 2 * 1024 * 1024;
 const MAX_REQUEST_HEADER: usize = 128;
 const VIEW_INTERVAL: Duration = Duration::from_millis(40);
 const RESET_VIEW: &str =
@@ -35,19 +36,6 @@ fn error(message: &str) -> io::Error {
     io::Error::other(message)
 }
 
-fn home() -> io::Result<PathBuf> {
-    if let Some(path) = env::var_os("WORKBENCH_TERMINAL_HOME") {
-        return Ok(path.into());
-    }
-    #[cfg(unix)]
-    let path = env::var_os("HOME")
-        .map(|path| PathBuf::from(path).join(".local/share/claude-workbench/terminal"));
-    #[cfg(windows)]
-    let path = env::var_os("LOCALAPPDATA")
-        .map(|path| PathBuf::from(path).join("ClaudeWorkbench/terminal"));
-    path.ok_or_else(|| error("Terminal service directory unavailable"))
-}
-
 fn prepare_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -60,16 +48,6 @@ fn prepare_directory(path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     fs::create_dir_all(path)?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn check_directory(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let stat = fs::symlink_metadata(path)?;
-    if !stat.is_dir() || stat.uid() != unsafe { libc::geteuid() } || stat.mode() & 0o077 != 0 {
-        return Err(error("Terminal service directory must be private (0700)"));
-    }
     Ok(())
 }
 
@@ -98,83 +76,8 @@ fn nonce<const N: usize>() -> io::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
-    read_bounded_frame(reader, MAX_FRAME)
-}
-
-fn read_bounded_frame(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
-    let mut length = [0; 4];
-    reader.read_exact(&mut length)?;
-    let length = u32::from_be_bytes(length) as usize;
-    if length > limit {
-        return Err(error("Invalid terminal frame length"));
-    }
-    let mut data = vec![0; length];
-    reader.read_exact(&mut data)?;
-    Ok(data)
-}
-
-fn write_frame(writer: &mut impl Write, data: &[u8]) -> io::Result<()> {
-    if data.len() > MAX_FRAME {
-        return Err(error("Terminal frame too large"));
-    }
-    writer.write_all(&(data.len() as u32).to_be_bytes())?;
-    writer.write_all(data)
-}
-
 fn valid_id(value: &str) -> bool {
     value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn client(directory: &Path, operation: &str, id: &str) -> io::Result<(TcpStream, Vec<u8>)> {
-    request(directory, operation, id, None)
-}
-
-fn request(
-    directory: &Path,
-    operation: &str,
-    id: &str,
-    body: Option<&[u8]>,
-) -> io::Result<(TcpStream, Vec<u8>)> {
-    #[cfg(unix)]
-    check_directory(directory).map_err(|problem| {
-        if problem.kind() == io::ErrorKind::NotFound {
-            error("Terminal service is offline")
-        } else {
-            problem
-        }
-    })?;
-    let info = fs::read_to_string(directory.join("server.info"))
-        .map_err(|_| error("Terminal service is offline"))?;
-    let (port, token) = info
-        .trim()
-        .split_once(' ')
-        .ok_or_else(|| error("Invalid terminal service state"))?;
-    let port = port
-        .parse()
-        .map_err(|_| error("Invalid terminal service port"))?;
-    let mut stream =
-        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_secs(2))
-            .map_err(|_| error("Terminal service is offline"))?;
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    write_frame(&mut stream, format!("{token} {operation} {id} {PROTOCOL}").as_bytes())?;
-    if let Some(body) = body {
-        write_frame(&mut stream, body)?;
-    }
-    let response = read_frame(&mut stream)?;
-    match response.split_first() {
-        Some((b'+', body)) if operation == "ping" && !body.is_empty() && body != PROTOCOL.as_bytes() => {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "Incompatible terminal service protocol"))
-        }
-        Some((b'+', body)) => Ok((stream, body.to_vec())),
-        Some((b'-', body)) if body == b"Incompatible terminal service protocol" => Err(io::Error::new(
-            io::ErrorKind::Unsupported, "Incompatible terminal service protocol",
-        )),
-        Some((b'-', body)) => Err(error(&String::from_utf8_lossy(body))),
-        _ => Err(error("Invalid terminal service response")),
-    }
 }
 
 fn ensure(directory: &Path) -> io::Result<()> {
@@ -638,6 +541,8 @@ fn run_view(stream: &mut TcpStream, output: &mut impl Write, negotiated: bool) -
 }
 
 fn main() -> io::Result<()> {
+    #[cfg(windows)]
+    workbench_terminal_prototype::node::isolate_standard_handles();
     let directory = home()?;
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {

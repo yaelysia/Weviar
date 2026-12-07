@@ -1,5 +1,4 @@
-"""Real Rust node with a synthetic update slot and an empty executable search path."""
-from contextlib import ExitStack
+"""Exercise the installed Rust server in a synthetic slot with an empty PATH."""
 from http.client import HTTPConnection
 import json
 import os
@@ -13,102 +12,154 @@ import unittest
 
 
 class NativeHttpTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.state = root / 'state'
+        self.slot = 'v1.2.3-' + 'a' * 32
+        install = self.state / 'updates/versions' / self.slot
+        app = install / 'app'
+        app.mkdir(parents=True)
+        (app / 'wevia-release.json').write_text('{"version":"1.2.3"}', encoding='utf-8')
+        (app / 'nodes.html').write_text('fixture panel', encoding='utf-8')
+        exe = 'wevia.exe' if os.name == 'nt' else 'wevia'
+        binary = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release' / exe
+        self.exe = shutil.copy2(binary, install / exe)
+        self.home = root / 'home'
+        self.home.mkdir()
+        with socket.socket() as bound:
+            bound.bind(('127.0.0.1', 0))
+            self.port = bound.getsockname()[1]
+        self.origin = f'http://127.0.0.1:{self.port}'
+
+    def start(self):
+        env = {
+            **os.environ, 'HOME': str(self.home), 'USERPROFILE': str(self.home),
+            'LOCALAPPDATA': str(self.home), 'APPDATA': str(self.home), 'PATH': str(self.home),
+            'WEVIA_CLAUDE_CLI': str(self.home / 'missing'), 'WEVIA_LOOPBACK_PORT': str(self.port),
+        }
+        self.child = subprocess.Popen(
+            [self.exe, 'serve', '--state', str(self.state)], cwd=self.home, env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(self.reap)
+
+    def reap(self):
+        if self.child.poll() is None:
+            (self.state / f'node-stop-{self.child.pid}').touch()
+            try:
+                self.child.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+        self.child.wait(timeout=8)
+
+    def request(self, method, path, body=None, headers=None):
+        conn = HTTPConnection('127.0.0.1', self.port, timeout=3)
+        try:
+            conn.request(method, path, body, headers or {})
+            res = conn.getresponse()
+            return res.status, res.read()
+        finally:
+            conn.close()
+
+    def await_get(self, path, status, matches=lambda data: True):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline and self.child.poll() is None:
+            try:
+                code, data = self.request('GET', path)
+                if code == status and matches(data):
+                    return data
+            except OSError:
+                pass
+            time.sleep(.04)
+        self.fail(f'{path} did not return the expected {status} response, exit={self.child.poll()}')
+
+    def action(self, op, token):
+        status, body = self.request(
+            'POST', '/api/nodes', json.dumps(op),
+            {'Content-Type': 'application/json', 'Origin': self.origin, 'X-Workbench-Node': token},
+        )
+        return status, json.loads(body)
+
     def test_trial_activation_control_pool_and_panel_stream(self):
-        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
-            root = Path(tmp).resolve()
-            state = root / 'state'
-            slot = 'v1.2.3-' + 'a' * 32
-            install = state / 'updates/versions' / slot
-            app = install / 'app'
-            app.mkdir(parents=True)
-            (app / 'wevia-release.json').write_text('{"version":"1.2.3"}', encoding='utf-8')
-            (app / 'nodes.html').write_text('fixture panel', encoding='utf-8')
-            exe = 'wevia.exe' if os.name == 'nt' else 'wevia'
-            binary = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release' / exe
-            shutil.copy2(binary, install / exe)
-            home = root / 'home'
-            home.mkdir()
-            env = {**os.environ, 'HOME':str(home),'USERPROFILE':str(home),'LOCALAPPDATA':str(home),
-                   'APPDATA':str(home),'PATH':str(home),'WEVIA_CLAUDE_CLI':str(home/'missing')}
-            with socket.socket() as bound:
-                bound.bind(('127.0.0.1',0))
-                port = bound.getsockname()[1]
-            env['WEVIA_LOOPBACK_PORT']=str(port)
-            child = subprocess.Popen([str(install/exe),'serve','--state',str(state)],cwd=home,env=env,
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            def reap():
-                if child.poll() is None:
-                    child.kill()
-                child.wait(timeout=8)
-            cleanup.callback(reap)
-            def get(path, headers=None):
-                conn=HTTPConnection('127.0.0.1',port,timeout=3)
-                try:
-                    conn.request('GET',path,headers=headers or {})
-                    response=conn.getresponse()
-                    return response.status,response.read()
-                finally:
-                    conn.close()
-            def await_get(path, status):
-                until=time.monotonic()+12
-                while time.monotonic()<until and child.poll() is None:
-                    try:
-                        code,data=get(path)
-                        if code==status:
-                            return data
-                    except OSError:
-                        pass
-                    time.sleep(.04)
-                self.fail(f'{path} did not return {status}, exit={child.poll()}')
-            health=json.loads(await_get('/api/node-info',200))
-            self.assertEqual(set(health),{'protocol','version','state_id','endpoint'})
-            self.assertEqual(get('/')[0],503)
-            pointer=state/'updates/current.json'
-            pointer.write_text(json.dumps({'slot':slot,'version':'1.2.3'}),encoding='utf-8')
-            panel=json.loads(await_get('/api/nodes',200))
-            csrf=panel['csrf']
-            self.assertEqual(get('/'),(200,b'fixture panel'))
-            self.assertEqual(get('/',{'Host':'invalid.example'})[0],403)
-            origin=f'http://127.0.0.1:{port}'
-            def action(op, token):
-                conn=HTTPConnection('127.0.0.1',port,timeout=3)
-                try:
-                    conn.request('POST','/api/nodes',json.dumps(op),
-                                 {'Content-Type':'application/json','Origin':origin,'X-Workbench-Node':token})
-                    res=conn.getresponse()
-                    return res.status,json.loads(res.read())
-                finally:
-                    conn.close()
-            self.assertEqual(action({'action':'exit-node'},'invalid')[0],403)
-            ctrl=HTTPConnection('127.0.0.1',port,timeout=3)
-            cleanup.callback(ctrl.close)
-            for _ in range(2):
-                ctrl.request('GET','/api/node-info',headers={'X-Wevia-Control':'1'})
-                res=ctrl.getresponse()
-                self.assertEqual(json.loads(res.read())['control_version'],1)
-                self.assertFalse(res.will_close)
-            stream=HTTPConnection('127.0.0.1',port,timeout=8)
-            cleanup.callback(stream.close)
-            stream.request('GET','/api/nodes-events')
-            events=stream.getresponse()
-            cleanup.callback(events.close)
-            self.assertEqual(events.status,200)
-            def event(kind):
-                while line:=events.readline():
-                    if line==b'event: '+kind+b'\n':
-                        return json.loads(events.readline()[6:])
-                self.fail('missing SSE frame')
-            self.assertEqual(event(b'snapshot')['csrf'],csrf)
-            name='合成节点'
-            self.assertEqual(action({'action':'rename-node','name':name},csrf),(200,{'accepted':True}))
-            until=time.monotonic()+8
-            while time.monotonic()<until:
-                patch=event(b'patch')
-                if patch.get('custom_name')==name:
-                    self.assertNotIn('csrf',patch)
-                    break
-            else:
-                self.fail('missing renamed panel')
-            self.assertEqual(action({'action':'exit-node'},csrf),(200,{'accepted':True}))
-            self.assertEqual(child.wait(timeout=12),0)
-            self.assertFalse((state/'node.pid').exists())
+        self.start()
+        health = json.loads(self.await_get('/api/node-info', 200))
+        self.assertEqual(set(health), {'protocol', 'version', 'state_id', 'endpoint'})
+        self.assertEqual(self.request('GET', '/')[0], 503)
+
+        pointer = self.state / 'updates/current.json'
+        pointer.write_text(json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        panel = json.loads(self.await_get('/api/nodes', 200))
+        csrf = panel['csrf']
+        self.assertEqual(self.request('GET', '/'), (200, b'fixture panel'))
+        self.assertEqual(self.request('GET', '/', headers={'Host': 'invalid.example'})[0], 403)
+        self.assertEqual(self.action({'action': 'exit-node'}, 'invalid')[0], 403)
+
+        ctrl = HTTPConnection('127.0.0.1', self.port, timeout=3)
+        self.addCleanup(ctrl.close)
+        for _ in range(2):
+            ctrl.request('GET', '/api/node-info', headers={'X-Wevia-Control': '1'})
+            res = ctrl.getresponse()
+            self.assertEqual(json.loads(res.read())['control_version'], 1)
+            self.assertFalse(res.will_close)
+
+        stream = HTTPConnection('127.0.0.1', self.port, timeout=8)
+        self.addCleanup(stream.close)
+        stream.request('GET', '/api/nodes-events')
+        events = stream.getresponse()
+        self.addCleanup(events.close)
+        self.assertEqual(events.status, 200)
+
+        def event(kind):
+            while line := events.readline():
+                if line == b'event: ' + kind + b'\n':
+                    return json.loads(events.readline()[6:])
+            self.fail('missing SSE frame')
+
+        self.assertEqual(event(b'snapshot')['csrf'], csrf)
+        name = '合成节点'
+        self.assertEqual(self.action({'action': 'rename-node', 'name': name}, csrf), (200, {'accepted': True}))
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            patch = event(b'patch')
+            if patch.get('custom_name') == name:
+                self.assertNotIn('csrf', patch)
+                break
+        else:
+            self.fail('missing renamed panel')
+        self.assertEqual(self.action({'action': 'exit-node'}, csrf), (200, {'accepted': True}))
+        self.assertEqual(self.child.wait(timeout=12), 0)
+        self.assertFalse((self.state / 'node.pid').exists())
+
+    @unittest.skipIf(os.name == 'nt', 'Unix receivers restart with the candidate node')
+    def test_candidate_recovers_enabled_receiver_before_promotion(self):
+        ssh = socket.socket()
+        self.addCleanup(ssh.close)
+        ssh.bind(('127.0.0.1', 0))
+        ssh.listen(2)
+        endpoint = 'b' * 64
+        settings = {'port': ssh.getsockname()[1], 'enabled': True}
+        (self.state / 'receiver.json').write_text(json.dumps(settings), encoding='utf-8')
+        # An opaque stand-in keeps the node from invoking ssh-keygen. The
+        # fixture never speaks SSH or contacts an external Pigeons service.
+        (self.state / 'ssh_ed25519').write_text('fixture', encoding='utf-8')
+        pigeons = self.state / 'pigeons'
+        pigeons.write_text(
+            '#!/bin/sh\n'
+            'case "$1" in\n'
+            '  version) echo "pigeons v0.2.4" ;;\n'
+            f'  roost) echo "roost is running! id: {endpoint}"; echo "fixture pid $$"; exec /bin/sleep 45 ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac\n', encoding='utf-8',
+        )
+        pigeons.chmod(0o700)
+        self.start()
+        self.await_get('/api/node-health', 200, lambda data: json.loads(data)['endpoint'] == endpoint)
+        self.assertEqual(self.request('GET', '/api/nodes')[0], 503)
+        lines = (self.state / 'roost.out').read_text(encoding='utf-8').splitlines()
+        pid = int(next(s.removeprefix('fixture pid ') for s in lines if s.startswith('fixture pid ')))
+        (self.state / f'node-stop-{self.child.pid}').touch()
+        self.assertEqual(self.child.wait(timeout=12), 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)

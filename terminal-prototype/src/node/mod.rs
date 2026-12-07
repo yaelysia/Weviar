@@ -139,6 +139,25 @@ pub fn node_command(app: &Path, action: &str) -> Command {
     command
 }
 
+/// A Windows launcher can itself be the child of a pipe-capturing application.
+/// A detached grandchild must not retain an extra handle to that original pipe
+/// when its own stdout/stderr are redirected to a log.
+#[cfg(windows)]
+pub fn isolate_standard_handles() {
+    use windows_sys::Win32::{
+        Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE},
+        System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+    };
+    for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe {
+            let handle = GetStdHandle(stream);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
 pub fn detached(cmd: &mut Command) {
     #[cfg(windows)]
     {

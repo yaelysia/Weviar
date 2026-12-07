@@ -244,3 +244,5 @@ pub mod storage;
 pub mod node;
 pub mod peer_directory;
 pub mod capabilities;
+
+pub mod terminal_client;

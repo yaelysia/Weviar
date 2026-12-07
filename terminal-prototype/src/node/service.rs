@@ -122,8 +122,7 @@ fn recover_device(state: &Path) -> Result<()> {
         }
     }
     let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let log = fs::read_to_string(state.join("roost.out")).unwrap_or_default();
-    if transport::roost_endpoint(&log).is_none_or(|reported| reported == id) {
+    if transport::logged_endpoint(state).is_none_or(|reported| reported == id) {
         device["endpoint"] = id.into();
         super::write_json(&path, &device)?;
     }
@@ -666,6 +665,9 @@ impl Node {
         };
         let command = if id == "local" {
             ensure!(!op.is_empty(), "请选择已配对的节点。");
+            if op != "attach" {
+                return components::local_terminal(op, sid);
+            }
             let mut args = vec![
                 components::terminal_program()?
                     .to_string_lossy()

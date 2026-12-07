@@ -71,16 +71,22 @@ fn probe(provider: &Path) -> io::Result<bool> {
         };
         let _ = tx.send(run());
     });
-    let ready = rx
-        .recv_timeout(Duration::from_secs(5))
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(false);
+    let reply = rx.recv_timeout(Duration::from_secs(5));
     drop(group);
-    // A provider can die after spawning another process inheriting stdout.
-    // Dropping the group closes all remaining reader and writer pipe handles.
-    let _ = reader.join();
-    Ok(ready)
+    // Most readers stop when the process group closes its inherited pipes.
+    // Bound cleanup as well if an external process inherited a write handle.
+    match reply {
+        Ok(result) => {
+            let _ = reader.join();
+            result
+        }
+        Err(_) => {
+            if rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+                let _ = reader.join();
+            }
+            Ok(false)
+        }
+    }
 }
 
 pub fn ready(provider: &Path, force: bool) -> bool {
@@ -107,4 +113,34 @@ pub fn ready(provider: &Path, force: bool) -> bool {
     let result = probe(provider).unwrap_or(false);
     *cache = Some((key, Instant::now(), result));
     result
+}
+
+#[cfg(all(unix, test))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn account_probe_exchanges_only_metadata_with_the_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = dir.path().join("provider");
+        fs::write(
+            &command,
+            r#"#!/bin/sh
+[ "$1 $2" = "codex-provider probe-stdio" ] || exit 2
+read -r req
+case "$req" in *'"method":"initialize"'*) ;; *) exit 2;; esac
+echo '{"id":1,"result":{}}'
+read -r ack
+read -r req
+case "$req" in *'"method":"account/read"'*) ;; *) exit 2;; esac
+echo '{"id":2,"result":{"account":null,"requiresOpenaiAuth":false}}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&command, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(probe(&command).unwrap());
+        fs::write(&command, "#!/bin/sh\nexit 17\n").unwrap();
+        assert!(!probe(&command).unwrap_or(false));
+    }
 }

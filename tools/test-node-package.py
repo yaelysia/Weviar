@@ -1,6 +1,7 @@
 """Start a distribution through its native entry point on an isolated loopback port."""
 import argparse
-from contextlib import contextmanager
+import hashlib
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import platform
@@ -192,6 +193,10 @@ def verify_storage_helper(app, environment, root):
         hello = json.loads(result.stdout.splitlines()[0])
         assert hello['protocol'] == 2 and hello['proofs']
         assert not list(root.glob('.wevia-path-*')) and not (root / 'helper-check').exists()
+    rclone, = (app / 'tool-bin').glob('*/' + ('rclone.exe' if windows else 'rclone'))
+    fixture = Path(__file__).resolve().parents[1] / 'tests/storage_worker_fixture.py'
+    subprocess.run([sys.executable, '-B', fixture, 'verify', launcher, rclone.resolve(), root],
+                   cwd=root, env=environment, timeout=180, check=True)
 
 
 def verify_storage(operate, root):
@@ -282,45 +287,68 @@ def verify_legacy_pid(package, installed, state, version, environment, origin, o
             legacy.extract(bridge, slot)
         if windows:
             powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
-            commands.append(([str(powershell), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                              '-File', str(slot / bridge), '-Action', 'Serve', '-StateDirectory', str(state)], True))
+            commands.append(([str(powershell), '-NoProfile', '-NonInteractive', '-File', str(slot / bridge), '-Action', 'Serve', '-StateDirectory', str(state)], True))
         else:
             commands.append(([str(python), '-B', str(slot / bridge), 'serve', '--state', str(state)], False))
-    for argv, powershell in commands:
-        with tempfile.TemporaryFile() as log, subprocess.Popen(argv, env=environment, stdin=subprocess.DEVNULL,
-                                                               stdout=log, stderr=log) as child:
-            try:
-                until = time.monotonic() + 20
-                while time.monotonic() < until and child.poll() is None:
+    state_id = hashlib.sha256(os.fsencode(os.path.normcase(state.resolve()))).hexdigest()
+    endpoint = 'cd'*32 if windows else ''
+    if windows:
+        # Use the protocol reader from this package as an idle process. Its
+        # named executable and recorded PID represent a live 0.7/0.8 receiver.
+        fake = state / 'pigeons.exe'
+        packaged, = (installed / 'app/terminal-bin').glob('windows-*/workbench.exe')
+        shutil.copy2(packaged, fake)
+        service = subprocess.Popen([str(fake),'codex-provider','serve'], env=environment,
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        service = nullcontext(None)
+    with service as receiver:
+        if receiver is not None:
+            (state / 'roost.pid').write_text(str(receiver.pid), encoding='ascii')
+            (state / 'roost.out').write_bytes(b'legacy log \xff\nroost is running! id: ' + endpoint.encode('ascii'))
+            (state / 'receiver.json').write_text('{"enabled":true,"port":2222}', encoding='utf-8-sig')
+        for argv, powershell in commands:
+            # The historical 0.7 entry is a local .ps1. 0.8 and newer entry points
+            # must also work under the process's Restricted PowerShell policy.
+            env = {**environment, 'PSExecutionPolicyPreference':'RemoteSigned'} if powershell else environment
+            with tempfile.TemporaryFile() as log, subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
+                                                                   stdout=log, stderr=log) as child:
+                try:
+                    until = time.monotonic() + 20
+                    while time.monotonic() < until and child.poll() is None:
+                        try:
+                            with opener.open(origin + '/api/node-health', timeout=1) as response:
+                                health = json.load(response)
+                            if health.get('version') == version and health.get('state_id') == state_id and health.get('endpoint') == endpoint:
+                                break
+                        except OSError:
+                            pass
+                        time.sleep(.1)
+                    else:
+                        log.seek(0)
+                        raise AssertionError(log.read(8192).decode(errors='replace') or 'Legacy update trial did not start')
+                    with opener.open(origin + '/api/node-info', timeout=2) as response:
+                        assert json.load(response) == health  # Old updater's pre-commit endpoint.
+                    assert int((state / 'node.pid').read_text()) == child.pid
+                    if powershell:
+                        assert int((state / 'nodes.pid').read_text()) == child.pid
+                        child.terminate()  # 0.7 rolls back by terminating the tracked PowerShell.
+                    else:
+                        (state / f'node-stop-{child.pid}').touch()
+                    child.wait(timeout=10)
+                    if receiver is not None:
+                        assert receiver.poll() is None, "Update stopped the independent receiver"
                     try:
-                        with opener.open(origin + '/api/node-health', timeout=1) as response:
-                            health = json.load(response)
-                        if health.get('version') == version and health.get('state_id'):
-                            break
+                        opener.open(origin + '/api/node-health', timeout=1).close()
                     except OSError:
                         pass
-                    time.sleep(.1)
-                else:
-                    log.seek(0)
-                    raise AssertionError(log.read(8192).decode(errors='replace') or 'Legacy update trial did not start')
-                assert int((state / 'node.pid').read_text()) == child.pid
-                if powershell:
-                    assert int((state / 'nodes.pid').read_text()) == child.pid
-                    child.terminate()  # 0.7 rolls back by terminating the tracked PowerShell.
-                else:
-                    (state / f'node-stop-{child.pid}').touch()
-                child.wait(timeout=10)
-                try:
-                    opener.open(origin + '/api/node-health', timeout=1).close()
-                except OSError:
-                    pass
-                else:
-                    raise AssertionError('A candidate node survived its tracked updater process')
-            finally:
-                if child.poll() is None:
-                    child.kill()
-                    child.wait()
-    print('Legacy updater candidate kept the verified PID and stopped with its owner.')
+                    else:
+                        raise AssertionError('A candidate node survived its tracked updater process')
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+    print('Legacy updater verified the candidate PID and node identity.', flush=True)
 
 
 def verify_without_python(app, command, environment, root, opener, origin, bundled_rclone):
@@ -360,6 +388,21 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
         if bundled_rclone:
             listing = operate(action='storage-browse', location={'source': 'local', 'path': str(app)}, query='wevia-release')
             assert any(row['name'] == 'wevia-release.json' for row in listing['entries'])
+            destination = root / 'native-copy'
+            destination.mkdir()
+            source = app / 'wevia-release.json'
+            job = operate(action='storage-copy', source={'source': 'local', 'path': str(source)},
+                          destination={'source': 'local', 'path': str(destination)}, directory=False)['job']
+            until = time.monotonic() + 15
+            while time.monotonic() < until:
+                record = next(row for row in operate(action='storage-status')['jobs'] if row['id'] == job)
+                if record['phase'] != 'running':
+                    assert record['phase'] == 'complete', record.get('failure')
+                    break
+                time.sleep(.1)
+            else:
+                raise AssertionError('Native copy worker did not finish.')
+            assert (destination / source.name).read_bytes() == source.read_bytes()
         verify_panel_events(opener, origin, panel['csrf'])
     finally:
         try:
@@ -368,7 +411,7 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
         finally:
             for optional in moved:
                 (hidden / optional.name).rename(optional)
-    print('Packaged node passed startup, management, PTY, SSE and local browsing without Python.')
+    print('Native-only package passed startup, management, PTY, SSE, browsing and copy.', flush=True)
 
 
 def verify(package, require_rclone=False):
@@ -611,4 +654,13 @@ if __name__ == '__main__':
     parser.add_argument('package', type=Path)
     parser.add_argument('--require-rclone', action='store_true', help='Require and exercise the bundled storage component.')
     args = parser.parse_args()
-    verify(args.package.resolve(), args.require_rclone)
+    if os.name == 'nt':
+        # A descendant retaining a Windows pipe can keep communicate() blocked
+        # even after the launcher's own timeout. Emit the active call site.
+        import faulthandler
+        faulthandler.dump_traceback_later(180, repeat=True)
+    try:
+        verify(args.package.resolve(), args.require_rclone)
+    finally:
+        if os.name == 'nt':
+            faulthandler.cancel_dump_traceback_later()

@@ -303,7 +303,7 @@ fn inside(root: &Path, candidate: &str, file: bool) -> io::Result<String> {
     }
     path(&p)
 }
-fn store_status(target: &Path, status: &mut Value) -> io::Result<()> {
+pub(super) fn store_status(target: &Path, status: &mut Value) -> io::Result<()> {
     let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
     status["updated_at"] = now.to_rfc3339().into();
     store::save(&target.join("status.json"), status)
