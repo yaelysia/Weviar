@@ -281,7 +281,8 @@ fn verify(
         ensure!(child.try_wait()?.is_none(), "节点进程已退出。");
         if read_pid(state)? == Some(child.id()) {
             let now = local.health();
-            if now["version"] == v && same_identity(before, &now) {
+            if now["version"] == v && same_identity(before, &now)
+                && child.try_wait()?.is_none() && read_pid(state)? == Some(child.id()) {
                 return Ok(());
             }
         }
@@ -306,7 +307,7 @@ fn stop_old(local: &LocalNode, state: &Path, pid: u32) -> Result<()> {
 }
 
 fn terminate_child(child: &mut Child, state: &Path) -> Result<()> {
-    if child.try_wait()?.is_none() && read_pid(state)? == Some(child.id()) {
+    if child.try_wait()?.is_none() && read_pid(state).ok().flatten() == Some(child.id()) {
         // Let a failed candidate reap its own receiver and close open pools.
         let marker = state.join(format!("node-stop-{}", child.id()));
         File::create(&marker)?;
@@ -459,8 +460,12 @@ fn prune(versions: &Path, old: &Path, installed: &Path) {
         return;
     };
     let commands = String::from_utf8_lossy(&raw);
+    #[cfg(windows)]
+    let commands = commands.to_ascii_lowercase();
     for path in unused {
-        if !commands.contains(path.to_string_lossy().as_ref()) {
+        // Workers may have been launched with a relative path. The validated
+        // slot name includes its random installation ID.
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|slot| !commands.contains(slot)) {
             let _ = fs::remove_dir_all(path);
         }
     }

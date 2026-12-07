@@ -268,7 +268,6 @@ pub fn stop(state: &Path) -> Result<()> {
 }
 
 fn wait_stopped(state: &Path, pid: u32) -> Result<()> {
-    #[cfg(windows)]
     let port = LocalNode::new()?.port;
     let end = Instant::now() + Duration::from_secs(55);
     loop {
@@ -282,6 +281,10 @@ fn wait_stopped(state: &Path, pid: u32) -> Result<()> {
             }
             #[cfg(not(windows))]
             return Ok(());
+        } else if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+            // A crash can leave both the PID file and its stop marker behind.
+            // The serving process owns this port until after PID cleanup.
+            return Ok(());
         }
         ensure!(Instant::now() < end, "节点进程 {pid} 的监听仍在退出，请查看 nodes.log。");
         thread::sleep(POLL);
@@ -291,7 +294,7 @@ fn wait_stopped(state: &Path, pid: u32) -> Result<()> {
 pub fn start(app: &Path, state: &Path, workbench: bool, open: bool) -> Result<()> {
     let local = LocalNode::new()?;
     let id = state_id(state)?;
-    if let Some(pid) = read_pid(state)? {
+    if let Ok(Some(pid)) = read_pid(state) {
         if state.join(format!("node-stop-{pid}")).exists() {
             wait_stopped(state, pid)?;
         }

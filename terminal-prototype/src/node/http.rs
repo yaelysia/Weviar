@@ -694,6 +694,13 @@ pub(super) fn serve_in_process(
     let pid_file = state.join("node.pid");
     let marker = state.join(format!("node-stop-{pid}"));
     let result = (|| {
+        // The exclusive listener is ours. A marker left behind by an earlier
+        // process with this PID must not stop this new instance.
+        match fs::remove_file(&marker) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
         write_json(&pid_file, &json!(pid))?;
         if legacy_windows {
             write_json(&state.join("nodes.pid"), &json!(pid))?;
