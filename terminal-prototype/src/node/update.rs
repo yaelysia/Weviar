@@ -151,6 +151,7 @@ fn selected<'a>(release: &'a Value, config: &Value, target: &str) -> Result<(&'a
 
 pub fn catalog(app: &Path) -> Result<Value> {
     let config = json_file(&app.join("wevia-release.json"))?;
+    ensure!(config["repository"] == REPOSITORY, "发行配置不属于 Weviar。");
     let Some((release, _)) = release("latest")? else {
         return Ok(json!({"latest":null,"targets":[]}));
     };
@@ -628,9 +629,13 @@ mod tests {
     #[test]
     fn release_selection_binds_platform_version_and_digest() {
         let config = json!({"version":"0.8.14","archives":{"test":"node-{version}.zip"}});
-        let asset = json!({"name":"node-1.0.0.zip","digest":format!("sha256:{}", "0".repeat(64))});
+        let asset = json!({"name":"node-1.0.0.zip","size":1024,"digest":format!("sha256:{}", "0".repeat(64))});
         let mut release = json!({"tag_name":"v1.0.0","assets":[asset]});
         assert!(selected(&release, &config, "test").unwrap().1.is_some());
+        assert!(selected(&release, &config, "other-platform").is_err());
+        release["assets"][0]["size"] = json!(MAX_DOWNLOAD + 1);
+        assert!(selected(&release, &config, "test").is_err());
+        release["assets"][0]["size"] = json!(1024);
         release["assets"][0]["digest"] = json!("invalid");
         assert!(selected(&release, &config, "test").is_err());
         assert!(valid_slot(&format!("v1.0.0-{}", "a".repeat(32)), "1.0.0"));
