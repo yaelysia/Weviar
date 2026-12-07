@@ -12,6 +12,8 @@ import tempfile
 
 def ssh(launcher, mode):
     if mode != 'lost':
+        if mode == 'readonly':
+            print('fixture declined before writing', file=sys.stderr, flush=True)
         return subprocess.call([launcher, '__storage-helper'])
     # The receiver writes the target and sends COMPLETE. Simulate a connection
     # loss between that acknowledgement and the sender reading it.
@@ -92,6 +94,8 @@ def verify(launcher, rclone, root):
             target = dest / item.name
             fallback = folder / 'used-fallback'
             (job / 'job.json').write_text(json.dumps({'phase': 'running'}), encoding='utf-8')
+            if mode == 'readonly':
+                (job / 'transfer.log').write_bytes(b'previous receipt\n')
             plan = {
                 'op': 'upload' if directory else 'copy', 'remote': 'fixture', 'rclone': str(wrapper),
                 'platform': platform.system().lower(), 'directory': directory,
@@ -117,6 +121,7 @@ def verify(launcher, rclone, root):
                     p.name: p.read_bytes() for p in tree.glob('*.txt')}
             elif mode == 'readonly':
                 assert not target.exists()
+                assert (job / 'transfer.log').read_bytes() == b'previous receipt\n'
             else:
                 assert target.read_bytes() == source.read_bytes()
             assert not list(dest.glob('.wevia-path-*'))

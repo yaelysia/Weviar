@@ -1689,6 +1689,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shell-words",
+ "socket2",
  "strip-ansi-escapes",
  "subtle",
  "tar",

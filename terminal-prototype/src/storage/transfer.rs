@@ -157,13 +157,16 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
             .create(true)
             .open(&log_path)?;
         if let Some(plan) = peer {
-            let start = log.seek(SeekFrom::End(0))?;
+            let start = log.metadata()?.len();
             if let Some(phase) = super::controller::run(plan, folder, &mut log)? {
                 return Ok(phase);
             }
             // Handshake declined before any copy. Keep fallback receipts independent.
-            log.set_len(start)?;
-            log.seek(SeekFrom::Start(start))?;
+            // Windows append-only handles can write receipts but cannot truncate.
+            OpenOptions::new()
+                .write(true)
+                .open(&log_path)?
+                .set_len(start)?;
             let _ = std::fs::remove_file(folder.join("archive.sent"));
         }
         run(&commands, folder, &log)

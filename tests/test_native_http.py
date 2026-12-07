@@ -63,6 +63,28 @@ class NativeHttpTest(unittest.TestCase):
         finally:
             conn.close()
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows exclusive TCP binding')
+    def test_exclusive_fixed_port_restarts_after_client_reads_the_complete_response(self):
+        self.start()
+        self.await_get('/api/node-health', 200)
+        with socket.socket() as rival:
+            rival.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with self.assertRaises(OSError):
+                rival.bind(('127.0.0.1', self.port))
+        # A framed response remains complete even if read after stop begins.
+        conn = HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.request('GET', '/api/node-health')
+            response = conn.getresponse()
+            (self.state / f'node-stop-{self.child.pid}').touch()
+            time.sleep(.1)
+            self.assertEqual(json.loads(response.read())['version'], '1.2.3')
+        finally:
+            conn.close()
+        self.assertEqual(self.child.wait(5), 0)
+        self.start()
+        self.await_get('/api/node-health', 200)
+
     def await_get(self, path, status, matches=lambda data: True):
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline and self.child.poll() is None:

@@ -49,6 +49,8 @@ struct Connection {
     remote: SocketAddrV4,
     local: SocketAddrV4,
     control: Mutex<Option<OwnedSemaphorePermit>>,
+    #[cfg(windows)]
+    framed: Arc<AtomicBool>,
 }
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -317,6 +319,8 @@ async fn handle(
 ) -> Result<Reply, Infallible> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.to_string();
+    #[cfg(windows)]
+    let http11 = parts.version == Version::HTTP_11;
     let control = parts.version == Version::HTTP_11
         && peer_control::ROUTES.contains(&path.as_str())
         && header(&parts.headers, "x-wevia-control") == Some("1")
@@ -337,6 +341,11 @@ async fn handle(
     } else {
         false
     };
+    #[cfg(windows)]
+    connection.framed.store(
+        http11 || hyper::body::Body::size_hint(res.body()).exact().is_some(),
+        Ordering::Release,
+    );
     if !alive {
         res.headers_mut()
             .insert("connection", "close".parse().unwrap());
@@ -350,6 +359,10 @@ async fn handle(
 struct Socket {
     inner: TcpStream,
     write_timer: Option<Pin<Box<Sleep>>>,
+    #[cfg(windows)]
+    framed: Arc<AtomicBool>,
+    #[cfg(windows)]
+    close_timer: Option<Pin<Box<Sleep>>>,
 }
 impl Socket {
     fn pending<T>(
@@ -405,6 +418,26 @@ impl AsyncWrite for Socket {
         self.pending(cx, r)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        #[cfg(windows)]
+        if self.framed.load(Ordering::Acquire) {
+            // Content-Length or chunk framing already tells the client that
+            // its HTTP response is complete. Let it close first, so the
+            // accepted port is not pinned in server-side TIME_WAIT. Clients
+            // that wait for TCP EOF still get an orderly FIN after the grace.
+            let mut byte = [0u8; 1];
+            let mut input = ReadBuf::new(&mut byte);
+            if Pin::new(&mut self.inner)
+                .poll_read(cx, &mut input)
+                .is_pending()
+            {
+                let timer = self
+                    .close_timer
+                    .get_or_insert_with(|| Box::pin(sleep(Duration::from_millis(500))));
+                if timer.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+        }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -420,10 +453,14 @@ async fn connection(
     else {
         return;
     };
+    #[cfg(windows)]
+    let framed = Arc::new(AtomicBool::new(false));
     let cx = Arc::new(Connection {
         remote,
         local,
         control: Mutex::default(),
+        #[cfg(windows)]
+        framed: framed.clone(),
     });
     let first = Arc::new(AtomicBool::new(false));
     let seen = first.clone();
@@ -434,6 +471,10 @@ async fn connection(
     let socket = TokioIo::new(Socket {
         inner: socket,
         write_timer: None,
+        #[cfg(windows)]
+        framed,
+        #[cfg(windows)]
+        close_timer: None,
     });
     let future = http1::Builder::new()
         .timer(TokioTimer::new())
@@ -509,6 +550,11 @@ async fn run(listener: std::net::TcpListener, node: Arc<Node>, marker: &Path) ->
         tokio::select! {
             accepted=listener.accept()=>{
                 let (socket,_)=match accepted{Ok(v)=>v,Err(e)=>break Err(e.into())};
+                #[cfg(windows)]
+                if let Err(error) = windows_socket::private(&socket) {
+                    eprintln!("节点连接句柄不可用：{error}");
+                    continue;
+                }
                 if let Ok(slot)=slots.clone().try_acquire_owned(){tasks.spawn(connection(socket,server.clone(),slot,stop.subscribe()));}
                 else if let Ok(mut rejected)=socket.into_std(){let _=std::io::Write::write(&mut rejected,b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");}
             },
@@ -528,11 +574,76 @@ async fn run(listener: std::net::TcpListener, node: Arc<Node>, marker: &Path) ->
     outcome
 }
 
+#[cfg(windows)]
+mod windows_socket {
+    use super::*;
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::{
+        Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT},
+        Networking::WinSock::{
+            setsockopt, WSAGetLastError, SOCKET_ERROR, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+        },
+    };
+
+    pub(super) fn private(socket: &impl AsRawSocket) -> io::Result<()> {
+        if unsafe { SetHandleInformation(socket.as_raw_socket() as _, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn listen(port: u16) -> io::Result<std::net::TcpListener> {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        let yes = 1i32;
+        if unsafe {
+            setsockopt(
+                socket.as_raw_socket() as _,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&yes as *const i32).cast(),
+                std::mem::size_of_val(&yes) as i32,
+            )
+        } == SOCKET_ERROR
+        {
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        }
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into();
+        // The old node holds its listener through PID-file cleanup. Allow
+        // that last handle to close without racing the state-directory handoff.
+        let until = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match socket.bind(&address) {
+                Ok(()) => break,
+                Err(e)
+                    if e.kind() == io::ErrorKind::AddrInUse
+                        && std::time::Instant::now() < until =>
+                {
+                    std::thread::sleep(Duration::from_millis(25))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        socket.listen(128)?;
+        Ok(socket.into())
+    }
+}
+
 pub fn serve(app: &Path, state: &Path, port: u16, workbench: bool) -> Result<()> {
     serve_in_process(app, state, port, workbench, false)
 }
 
-pub(super) fn serve_in_process(app: &Path, state: &Path, port: u16, workbench: bool, legacy_windows: bool) -> Result<()> {
+pub(super) fn serve_in_process(
+    app: &Path,
+    state: &Path,
+    port: u16,
+    workbench: bool,
+    legacy_windows: bool,
+) -> Result<()> {
+    #[cfg(windows)]
+    let listener = windows_socket::listen(port)?;
+    #[cfg(not(windows))]
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
