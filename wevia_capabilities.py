@@ -1,0 +1,179 @@
+"""Wevia adapters for node-local components. Transports belong to the node service."""
+import json
+import re
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+
+ROOT = Path(__file__).resolve().parent
+CAPABILITIES = json.loads((ROOT / 'wevia-capabilities.json').read_text(encoding='utf-8'))
+TOOLS = json.loads((ROOT / 'wevia-mcp-tools.json').read_text(encoding='utf-8'))
+CLAUDE = 'agent.claude-code.console'
+VERSION = json.loads((ROOT / 'wevia-release.json').read_text(encoding='utf-8'))['version']
+PROTOCOL = '2025-11-25'
+STATELESS_PROTOCOL = '2026-07-28'
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+NO_PROXY = build_opener(ProxyHandler({}), NoRedirect())
+
+
+def component_json(base, path, payload=None, csrf=None, timeout=15):
+    headers = {}
+    if payload is not None:
+        headers.update({'Origin': base, 'X-Workspace-Token': csrf,
+                        'Content-Type': 'application/json'})
+    data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
+    try:
+        with NO_PROXY.open(Request(base + path, data=data, headers=headers), timeout=timeout) as response:
+            return json.load(response)
+    except HTTPError as error:
+        with error:
+            raw = error.read(8192)
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+        detail = body.get('error') if isinstance(body, dict) else None
+        if isinstance(detail, str) and detail.strip():
+            raise ValueError(detail.strip()) from error
+        raise
+
+
+def component_ready(base, capability, account=None):
+    try:
+        health = component_json(base, '/health', timeout=.5)
+        definition = CAPABILITIES[capability]
+        if not isinstance(health, dict) or health.get('app') != definition['application']:
+            return False
+        if base == f'http://127.0.0.1:{definition["port"]}':
+            from wevia_update import VERSION
+            if health.get('version') != VERSION or health.get('root') != str(ROOT):
+                return False
+        return account is None or health.get('owner') == account
+    except (OSError, ValueError):
+        return False
+
+
+def invoke(node, device, identifier, operation, arguments):
+    capability = CAPABILITIES.get(identifier)
+    action = capability['actions'].get(operation) if capability else None
+    if action is None or not isinstance(arguments, dict):
+        raise ValueError('未知的 Wevia 能力操作')
+    required = set(action.get('required', []))
+    allowed = required | set(action.get('optional', []))
+    if not required.issubset(arguments) or set(arguments) - allowed:
+        raise ValueError('能力参数不匹配，请先查询能力说明')
+    for key, value in arguments.items():
+        field = capability['parameters'][key]
+        kind = {'integer': int, 'string': str, 'object': dict}[field['type']]
+        if (type(value) is not kind or ('enum' in field and value not in field['enum'])
+                or ('minimum' in field and value < field['minimum'])):
+            raise ValueError(f'能力参数 {key} 无效')
+    base = node.component_url(device, identifier)
+    path = action['path']
+    if action['method'] == 'GET':
+        value = component_json(base, path + ('?' + urlencode(arguments) if arguments else ''))
+        if path == '/api/projects':
+            value.pop('csrf', None)
+        return value
+    csrf = component_json(base, '/api/projects')['csrf']
+    return component_json(base, path, {**action.get('defaults', {}), **arguments}, csrf)
+
+
+CODEX_TOOLS = {'delegate_to_codex', 'list_codex_devices', 'list_codex_models', 'get_codex_output',
+               'answer_codex_question'}
+TASKS_EXTENSION = 'io.modelcontextprotocol/tasks'
+
+
+def session_rpc(node, route, bearer, request):
+    """Expose session-owned tasks only through the credential originally issued by its dashboard."""
+    if 'id' not in request:
+        return None
+    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', route) or not bearer.startswith('Bearer '):
+        raise PermissionError('原生会话凭证无效')
+    method = request.get('method')
+    params = request.get('params', {})
+    meta = params.get('_meta', {}) if isinstance(params, dict) else {}
+    version = meta.get('io.modelcontextprotocol/protocolVersion') if isinstance(meta, dict) else None
+    discover = method == 'server/discover'
+    listing = method == 'tools/list' and version == STATELESS_PROTOCOL
+    call = method == 'tools/call' and isinstance(params, dict) and params.get('name') in CODEX_TOOLS
+    task = method in ('tasks/get', 'tasks/update', 'tasks/cancel') and isinstance(params, dict) and str(params.get('taskId', '')).startswith('codex_')
+    if not (discover or listing or call or task):
+        return rpc(node, request)
+    base = node.component_url('local', CLAUDE)
+    data = json.dumps(request, ensure_ascii=False).encode('utf-8')
+    headers = {'Authorization': bearer, 'Content-Type': 'application/json'}
+    with NO_PROXY.open(Request(base + '/mcp/' + route, data=data, headers=headers), timeout=30) as response:
+        delegated = json.load(response)
+    if 'result' not in delegated or not (listing or discover):
+        return delegated
+    public = rpc(node, request)
+    if listing:
+        public['result']['tools'] = [*public['result']['tools'], *(tool for tool in delegated['result']['tools']
+                                     if tool['name'] in CODEX_TOOLS)]
+    elif discover:
+        public['result']['capabilities']['extensions'] = {TASKS_EXTENSION: {}}
+        public['result']['instructions'] = '本原生会话可使用 delegate_to_codex 派单，并经 tasks/get 跟进。'
+    return public
+
+
+def rpc(node, request):
+    method, params = request.get('method'), request.get('params', {})
+    if 'id' not in request:
+        return None
+    response = {'jsonrpc': '2.0', 'id': request['id']}
+    if not isinstance(params, dict):
+        return {**response, 'error': {'code': -32602, 'message': 'Invalid params'}}
+    meta = params.get('_meta')
+    stateless = isinstance(meta, dict) and meta.get('io.modelcontextprotocol/protocolVersion') == STATELESS_PROTOCOL
+    shape = {'resultType': 'complete'} if stateless else {}
+    if method == 'server/discover':
+        return {**response, 'result': {'resultType': 'complete', 'supportedVersions': [STATELESS_PROTOCOL],
+            'capabilities': {'tools': {}}, '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'wevia', 'version': VERSION}},
+            'ttlMs': 60000, 'cacheScope': 'private'}}
+    if method == 'initialize':
+        requested = params.get('protocolVersion')
+        return {**response, 'result': {'protocolVersion': requested if requested in ('2025-06-18', PROTOCOL) else PROTOCOL,
+            'capabilities': {'tools': {}}, 'serverInfo': {'name': 'wevia', 'version': VERSION}}}
+    if method == 'tools/list':
+        return {**response, 'result': {**shape, 'tools': TOOLS}}
+    if method == 'ping':
+        return {**response, 'result': {}}
+    if method != 'tools/call':
+        return {**response, 'error': {'code': -32601, 'message': 'Method not found'}}
+    error = False
+    try:
+        name, args = params.get('name'), params.get('arguments', {})
+        if not isinstance(args, dict):
+            raise ValueError('工具参数应为对象')
+        if name == 'list_capabilities' and not args:
+            value = {'devices': node.device_capabilities(), 'mcp_capabilities': sorted(CAPABILITIES)}
+        elif name == 'describe_capability' and set(args) == {'capability'}:
+            capability = CAPABILITIES.get(args['capability'])
+            if capability is None:
+                raise ValueError('此能力暂未开放为 Wevia MCP 操作')
+            value = {'title': capability['title'], 'operations': {key: {
+                'description': action['description'], 'required': action.get('required', []),
+                'optional': action.get('optional', []),
+                'inputSchema': {'type': 'object', 'additionalProperties': False,
+                    'properties': {arg: capability['parameters'][arg] for arg in
+                                   [*action.get('required', []), *action.get('optional', [])]},
+                    'required': action.get('required', [])},
+            } for key, action in capability['actions'].items()}}
+        elif (name == 'call_capability' and {'device', 'capability', 'operation'} <= args.keys()
+              and args.keys() <= {'device', 'capability', 'operation', 'arguments'}):
+            value = invoke(node, args['device'], args['capability'], args['operation'], args.get('arguments', {}))
+        else:
+            raise ValueError('工具名称或参数无效')
+    except (ValueError, OSError, RuntimeError, KeyError, TypeError) as problem:
+        value, error = {'error': str(problem)}, True
+    return {**response, 'result': {**shape, 'content': [{'type': 'text', 'text': json.dumps(value, ensure_ascii=False)}],
+                                  'structuredContent': value, 'isError': error}}

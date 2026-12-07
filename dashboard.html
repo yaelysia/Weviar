@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="zh-CN" translate="no"><head><meta charset="utf-8"><meta name="google" content="notranslate"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Claude 项目协作台</title><link rel="stylesheet" href="/assets/wevia-ui.css"><link rel="stylesheet" href="/assets/sync-editor.css"><link rel="stylesheet" href="/assets/slash-commands.css"><link rel="stylesheet" href="/assets/session-ui.css"><link rel="stylesheet" href="/assets/runtime-ui.css"><link rel="stylesheet" href="/assets/desktop-ui.css"><link rel="stylesheet" href="/assets/usage-ui.css"><link rel="stylesheet" href="/assets/cache-ui.css"><link rel="stylesheet" href="/assets/project-sync.css"></head><body>
+<svg style="display:none" aria-hidden="true"><defs>
+<symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+<symbol id="i-code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-13-2 16"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m7 12 3 3 7-7"/></symbol>
+<symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8A8.5 8.5 0 0 1 12.5 20a8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8A8.5 8.5 0 0 1 8.7 3.9a8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-2L20 8M4 16l2.3 3A7 7 0 0 0 18 17"/></symbol>
+<symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z"/></symbol>
+<symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8m-8 4h6"/></symbol>
+<symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4.3 18a9 9 0 1 1 15.4 0M12 4v2M4 12h2m12 0h2m-8 2 4-6"/><circle cx="12" cy="14" r="1"/></symbol>
+<symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6Z"/><path d="m8 12 3 3 5-6"/></symbol>
+<symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+<symbol id="i-details" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
+<symbol id="i-settings" viewBox="0 0 24 24"><path d="M9 3h6l.5 3 2.5 1.5 2.8-.9 2 5.2-2.4 1.7-.5 2.9 1.8 2.2-4.5 3.2-2.4-1.8H12l-2.4 1.8-4.5-3.2 1.8-2.2-.5-2.9L4 11.8l2-5.2 2.8.9L9 3Z" transform="translate(-1 -1) scale(.95)"/><circle cx="12" cy="12" r="3"/></symbol></defs></svg>
+
+<header class="desktop-global-header">
+ <div class="wevia-brand"><svg class="wevia-brand-mark" aria-hidden="true" viewBox="0 0 24 24"><path d="m3 5 5 14 4-10 4 10 5-14M3 5l5 2m8 0 5-2"/></svg>Wevia 织域</div>
+ <div class="desktop-workspace-tab"><svg class="icon"><use href="#i-code"/></svg>Claude Code</div>
+ <span id="desktop-execution-device" class="desktop-execution-device">独立协作台</span>
+</header>
+<nav class="desktop-global-tools" aria-label="工作区操作">
+ <button class="button" id="pigeons-open">← 协作中控台</button><span class="desktop-separator"></span>
+ <button class="button" id="session-new"><span aria-hidden="true">＋</span>新建会话</button>
+ <button class="button" id="session-browser"><svg class="icon"><use href="#i-clock"/></svg>会话与历史</button>
+ <span class="desktop-grow"></span>
+ <button class="button" id="updates-open"><svg class="icon"><use href="#i-refresh"/></svg>版本与更新</button>
+ <button class="button" id="workspace-settings"><svg class="icon"><use href="#i-settings"/></svg>项目设置</button>
+</nav>
+<aside class="sidebar" id="workspace-sidebar" aria-label="项目与会话">
+ <div class="sidebar-project"><div class="sidebar-heading"><span>项目</span><button class="icon-button" id="add-project" aria-label="添加项目" title="添加项目">＋</button></div><select class="select project-select" id="project-select" aria-label="选择项目文件夹"><option value="">选择项目文件夹</option></select><div class="project-path" id="project-path">选择项目文件夹</div></div>
+ <div class="sidebar-sessions"><div class="sidebar-heading"><span>此项目的会话</span><button class="icon-button" id="desktop-session-refresh" aria-label="刷新会话列表" title="刷新会话列表">↻</button></div><div id="desktop-sessions"><p class="sidebar-note">正在读取会话…</p></div></div>
+ <div class="sidebar-bottom"><p class="sidebar-note" id="desktop-side-device">项目和会话保留在执行设备。</p><div class="connection"><i class="dot" id="connection-dot"></i><span id="connection-text">正在连接服务</span></div></div>
+</aside>
+<button class="sidebar-backdrop" id="sidebar-backdrop" aria-label="关闭侧栏"></button>
+<main class="main" id="overview">
+ <header class="topbar"><div class="desktop-title"><button class="icon-button" id="sidebar-toggle" aria-label="展开或收起侧栏" aria-controls="workspace-sidebar" aria-expanded="true"><svg class="icon"><use href="#i-sidebar"/></svg></button><h1 id="project-title">项目工作区</h1><span class="divider">/</span><span class="session-name" id="session-name">当前会话</span><button class="desktop-log-back" id="desktop-log-back" hidden>返回对话</button></div><div class="top-actions"><span id="desktop-status" class="header-status"></span><button class="button" id="desktop-files"><svg class="icon"><use href="#i-file"/></svg>改动 <span id="desktop-files-count">0</span></button><button class="button" id="desktop-usage-open" aria-label="使用情况" title="五小时与周额度" popovertarget="desktop-usage"><svg class="icon"><use href="#i-gauge"/></svg><span id="desktop-usage-value">用量</span></button><button class="icon-button" id="desktop-details" aria-label="展开或收起会话详情" aria-controls="evidence" aria-expanded="false" title="会话详情"><svg class="icon"><use href="#i-details"/></svg></button><button class="icon-button" id="desktop-menu-open" popovertarget="desktop-actions" aria-label="更多会话操作" title="更多会话操作">⋯</button></div></header>
+ <div id="desktop-session-tools" class="desktop-session-tools" aria-label="会话操作"></div>
+ <div class="error-banner" id="error" role="status" hidden></div>
+ <div class="notice quota-notice" id="quota-wait-notice" role="status" hidden><div><strong id="quota-wait-title"></strong><div class="hint" id="quota-wait-detail"></div></div><button class="button small" id="quota-cancel">取消本次自动续接</button></div>
+ <div class="notice project-notice" id="project-notice" hidden></div>
+ <section class="metrics" aria-label="项目运行摘要">
+  <div class="card metric"><div class="metric-top">会话状态</div><div class="metric-value status" id="status-value">未连接</div><div class="metric-foot" id="status-foot">发送指令后连接项目</div></div>
+  <div class="card metric"><div class="metric-top">模型与思考强度</div><div class="metric-value model" id="model-value">—</div><div class="metric-foot" id="model-foot">会话内部交互次数不限</div></div>
+  <div class="card metric"><div class="metric-top">五小时额度已用</div><div class="metric-value" id="quota-value">—</div><div class="quota-track"><div id="quota-bar"></div></div><div class="metric-foot" id="quota-foot">手动查询，不调用模型</div></div>
+  <div class="card metric"><div class="metric-top">周额度已用</div><div class="metric-value" id="weekly-value">—</div><div class="quota-track"><div id="weekly-bar"></div></div><div class="metric-foot" id="weekly-foot">手动查询，不调用模型</div></div>
+  <div class="card metric"><div class="metric-top">最近回复 Token</div><div class="metric-value" id="tokens-value">—</div><div class="metric-foot" id="tokens-foot">输入含缓存与输出</div></div>
+ </section>
+ <div class="work-grid">
+  <section class="card output-panel" id="conversation" aria-label="项目对话">
+   <div class="section-heading"><div class="tabs"><button class="tab active" data-view="chat">项目对话</button><button class="tab" data-view="log">会话日志</button></div>
+    <div class="session-controls"><select class="select" id="native-mode" aria-label="Claude 原生权限模式"><option value="auto">auto 自动审核</option><option value="default">default 询问</option><option value="acceptEdits">acceptEdits</option><option value="plan">plan 计划模式</option></select><button class="button small" id="native-commands">原生命令</button><button class="button small" id="interrupt-button">中断回复</button><button class="button small" id="connect-button">重新连接</button><button class="button small stop" id="stop-button">停止会话</button></div></div>
+   <div class="session-meta"><span id="session-label">同一项目持续对话</span><button class="button link" id="rules-button">查看会话指令</button></div>
+   <div class="native-panel" id="native-panel" aria-label="Claude 原生交互" hidden></div>
+   <div class="native-panel" id="codex-questions" aria-label="Codex 提问" hidden></div>
+   <div class="session-toolbar"><button class="button small" id="session-resume" hidden>继续此会话</button><button class="button small" id="session-fork">分叉</button><button class="button small" id="history-load">加载原生历史</button><button class="button small" id="extensions-open">MCP、技能与插件</button></div>
+   <div class="session-notice" id="session-notice" role="status" hidden></div>
+   <details class="context-panel" id="context-panel"><summary>上下文 <span id="native-context-summary">等待用量信息</span></summary><div class="context-body"><p id="context-description" class="hint">当前上下文与整轮累计 Token 分开统计。</p><div class="context-track"><div id="context-bar"></div></div><div id="context-categories"></div><div class="session-dialog-actions"><button class="button small" id="context-refresh">查询原生用量</button><button class="button small" id="context-compact">压缩上下文…</button><span class="hint" id="context-message" role="status"></span></div></div></details>
+   <div class="chat" id="chat" tabindex="0"></div>
+   <form class="composer" id="message-form"><label class="hint" for="message-input">给当前项目发送指令</label><div class="slash-input-wrap" id="slash-input-wrap"><textarea id="message-input" rows="3" placeholder="输入 / 查看原生命令，输入 @ 引用项目文件；可粘贴图片或拖入文件…" aria-autocomplete="list" aria-haspopup="listbox" aria-controls="slash-options" aria-expanded="false"></textarea>
+    <div class="slash-menu" id="slash-menu" hidden><div class="slash-menu-heading">原生命令 <span id="slash-count"></span></div><div class="slash-options" id="slash-options" role="listbox" aria-label="原生命令联想"></div><div class="slash-empty" id="slash-empty" hidden></div><div class="slash-menu-footer"><span id="slash-note">↑ ↓ 选择 · Tab / Enter 补全 · Esc 收起 · 点击发送执行</span><details id="slash-original"><summary>查看原始说明</summary><p id="slash-original-text"></p></details></div></div></div><div class="slash-hint" id="slash-hint" aria-live="polite" hidden></div>
+    <div class="file-mention-menu" id="file-mention-menu" hidden><div id="file-mention-note" class="hint" role="status"></div><div id="file-mention-options" role="listbox" aria-label="项目文件联想"></div></div>
+    <div class="input-attachments" id="input-attachments"></div><div class="attachment-controls"><button type="button" class="button small" id="attach-files">添加图片或文件</button><input type="file" id="attachment-picker" multiple hidden><span class="hint" id="attachment-status" role="status">附件在发送时传给当前会话；@ 引用云端项目文件</span></div>
+    <label class="hint" for="message-mode">本次发送方式<select class="select" id="message-mode"><option value="steer">引导当前任务</option><option value="queue">排队到本轮结束</option></select></label><div class="hint" id="message-mode-hint">引导：当前工具调用结束后，在同一轮接收新指令。</div>
+    <div class="composer-footer"><div><small>发送指令会使用 Claude 额度。</small><div class="hint" id="send-state" role="status"></div></div><div class="composer-actions"><div class="composer-models" aria-label="模型与思考强度"><button type="button" class="model-trigger" id="runtime-open" aria-label="选择模型" aria-haspopup="menu" aria-controls="runtime-picker" aria-expanded="false">模型 ▾</button><button type="button" class="model-trigger" id="runtime-effort-open" aria-label="调整思考强度" aria-haspopup="menu" aria-controls="runtime-picker" aria-expanded="false">中 ▾</button></div><button class="button primary" id="send-button" type="submit">发送指令</button></div></div><div id="runtime-notice" class="runtime-notice" role="status" hidden><span id="runtime-message"></span><button type="button" class="button small" id="runtime-refresh" hidden>刷新当前设置</button></div></form>
+   <div class="console-footer"><span id="output-state">等待项目输出</span><label><input type="checkbox" id="follow" checked>跟随输出</label></div>
+  </section>
+  <section class="card evidence" id="evidence" aria-label="项目文件与验证"><div class="desktop-rail-heading"><h2>会话详情</h2><button class="icon-button" id="desktop-evidence-close" aria-label="收起会话详情">×</button></div><div class="desktop-environment"><strong id="desktop-environment-name">SSH · VPS</strong><p id="desktop-environment-path"></p></div><div id="desktop-rail-context"></div>
+   <div class="evidence-tabs"><button class="tab active" data-evidence="files">文件改动 <span id="file-count" class="section-count">0</span></button><button class="tab" data-evidence="tests">验证记录 <span id="test-count" class="section-count">0</span></button><button class="tab" data-evidence="tools">工具执行</button><button class="tab" data-evidence="tasks">后台任务</button></div>
+   <div class="evidence-body" id="evidence-body"></div><div class="desktop-detail-meta" id="desktop-detail-meta"></div>
+  </section>
+ </div>
+ <section class="card settings" id="settings" aria-label="项目设置">
+  <div class="section-heading"><h2>项目设置</h2><div><span class="tag blue">按项目文件夹保存</span></div></div>
+  <form class="settings-body" id="settings-form">
+   <p class="help">发送方式用于下一次操作；默认模型与强度用于新会话，已有会话按 Claude Code 原生规则恢复。附加项目指令在下次启动时生效。保存不会重启会话。</p>
+   <div class="settings-grid">
+    <label for="cfg-name">项目显示名称<input id="cfg-name" required></label>
+    <label for="cfg-model">新会话默认模型<div class="model-config-field"><input id="cfg-model" placeholder="留空继承 Claude Code 配置，也可填写模型别名或 ID"><button class="button small" id="cfg-model-choose" type="button" aria-haspopup="menu" aria-controls="runtime-picker" aria-expanded="false">选择模型</button></div></label>
+    <label for="cfg-effort">思考强度<select id="cfg-effort"><option value="">CLI 默认</option></select></label>
+    <label for="cfg-message-mode">默认发送方式<select id="cfg-message-mode"><option value="steer">引导当前任务</option><option value="queue">排队到本轮结束</option></select></label>
+    <label class="field-wide" for="cfg-prompt">附加项目指令（可留空，项目规则由 Claude 原生加载）<textarea id="cfg-prompt" rows="5"></textarea></label>
+   </div>
+   <p class="help">使用 Claude Code 原生 auto 自动审核，协作台不追加工具白名单、目录写入限制或文件类别限制。文件同步范围单独配置。</p>
+   <details open><summary>额度恢复后续接</summary><label class="checkline"><input type="checkbox" id="cfg-auto-resume">五小时额度耗尽后，恢复时自动续接原任务</label><p class="help">保存后开关立即生效，无需重启会话。只在 CLI 明确因五小时额度停止后等待；到期先核验订阅额度，不用模型探测。关闭页面仍可等待，本地协作服务和电脑需要保持运行。</p>
+    <label for="cfg-resume-prompt">自动续接提示词</label><textarea id="cfg-resume-prompt" rows="3" required></textarea></details>
+   <details><summary>同步范围与来源配置</summary><p class="help">同步路径、固定来源和参考文件。此处控制文件同步，不管理 Claude 权限。项目文件夹是项目标识，换文件夹请添加项目。</p>
+    <label class="check"><input id="cfg-auto-refresh" type="checkbox">每轮结束后自动检查云端改动</label><label for="cfg-advanced">同步配置（JSON）</label><textarea class="code" id="cfg-advanced" rows="15" spellcheck="false" required></textarea></details>
+   <div class="settings-actions"><button class="button primary" id="save-settings" type="submit">保存项目设置</button><button class="button" id="reload-settings" type="button">重新载入</button><span class="settings-message" id="settings-message" role="status">选择项目后加载</span></div>
+  </form>
+ </section>
+ <footer class="footer"><span>仅在本机访问 · 关闭页面不停止云端会话</span><span id="updated-label">等待加载</span></footer>
+</main>
+<div id="desktop-actions" class="desktop-menu" popover="auto" aria-label="会话操作"><div class="menu-title">会话操作</div></div>
+<div id="desktop-usage" class="desktop-menu usage-panel" popover="auto" aria-label="使用情况"><h3>使用情况</h3><div id="desktop-usage-content"></div><section class="reset-cards"><h3>额度重置卡</h3><div id="reset-cards-list"></div><p id="reset-cards-detail" class="hint"></p><div class="reset-cards-actions"><button type="button" class="button" id="reset-cards-open">直连打开</button><button type="button" class="button" id="reset-cards-proxy">代理打开</button><button type="button" class="button" id="reset-cards-close">关闭 VPS 浏览器</button></div><p class="hint" id="reset-cards-browser-status" role="status">在 VPS 浏览器中查看或兑换。选择「代理打开」会消耗代理流量。</p></section><button class="button" id="quota-button">刷新订阅额度</button></div>
+<dialog id="workspace-settings-dialog" class="desktop-settings"><header><h3>项目设置</h3><div id="desktop-settings-actions"><button class="icon-button" id="desktop-settings-close" aria-label="关闭项目设置">×</button></div></header></dialog><div class="toast" id="toast" role="status" hidden></div>
+<div id="runtime-picker" class="model-picker" popover="auto"><div class="model-picker-heading"><div id="runtime-picker-title" class="model-picker-title">选择模型</div><button id="runtime-models-refresh" class="model-catalog-refresh" type="button" title="从已安装的 CLI 读取模型目录，不发送模型消息">刷新</button></div><p id="runtime-models-status" class="model-catalog-status" role="status" hidden></p><div id="runtime-options" class="model-options" role="menu" aria-labelledby="runtime-picker-title"></div><details id="runtime-custom" class="model-custom"><summary>自定义模型…</summary><form id="runtime-custom-form"><input id="runtime-custom-model" aria-label="自定义模型 ID" placeholder="模型别名或完整 ID" autocomplete="off" required><button type="submit" class="button small">选择</button></form></details></div>
+<dialog id="updates-dialog" class="session-dialog"><header><h3>Claude Code 版本与更新</h3><button class="button small" id="updates-close">关闭</button></header><div class="session-dialog-body"><p class="help">管理 VPS 上的原生 Claude Code CLI。自动检测新版本，点击更新后由原生更新器安装。</p><div class="update-versions"><div><span>服务器已安装</span><strong id="updates-installed">尚未检测</strong></div><div><span>当前会话运行版本</span><strong id="updates-running">尚未报告</strong></div><div><span id="updates-channel">官方 latest</span><strong id="updates-available">尚未检测</strong></div></div><p id="updates-status" role="status"></p><p class="hint" id="updates-detail"></p><div class="session-dialog-actions"><button class="button" id="updates-check">立即检测</button><button class="button primary" id="updates-install" disabled>更新 Claude Code</button></div><p class="help">更新保留当前会话。新版本会在下一次启动 CLI 时生效；可在本轮完成后停止并继续原会话。更新后会核对安装版本并检查原生控制协议，不发送模型提示词。</p><form id="updates-settings" class="update-settings"><label><input type="checkbox" id="updates-auto"> 自动检测更新</label><label for="updates-hours">检测间隔（小时）</label><input class="session-search" id="updates-hours" type="number" min="0" step="any" required><button class="button small" type="submit">保存检测设置</button><span id="updates-settings-message" class="hint" role="status"></span></form><details class="update-log"><summary>更新日志与安装位置</summary><p class="hint" id="updates-path"></p><pre id="updates-log" class="log-view">暂无更新日志</pre></details><p class="hint"><a href="https://code.claude.com/docs/en/setup#update-claude-code" target="_blank" rel="noopener">官方更新说明 ↗</a></p></div></dialog>
+<dialog id="extensions-dialog" class="session-dialog"><header><h3>MCP、技能与插件</h3><div><button class="button small" id="extensions-refresh">刷新状态</button><button class="button small" id="extensions-close">关闭</button></div></header><div class="session-dialog-body"><p class="hint" id="extensions-message" role="status">只查询原生状态，不发送模型提示词。</p><h4>MCP 服务</h4><div id="extension-servers"></div><div class="extension-heading"><h4>技能</h4><button class="button small" id="skills-reload">重新加载技能</button></div><div id="extension-skills"></div><div class="extension-heading"><h4>插件</h4><button class="button small" id="plugins-reload">重新加载插件</button></div><p class="hint">重载使用原生接口，可能改变工具定义并使部分提示词缓存失效。</p><div id="extension-plugins"></div></div></dialog>
+<dialog id="attachment-dialog" class="execution-dialog"><header><h3 id="attachment-title">附件预览</h3><button class="button small" id="attachment-close">关闭</button></header><div class="session-dialog-body" id="attachment-preview"></div></dialog>
+<dialog id="detail-dialog"><header><h3 id="dialog-title">详情</h3><div><button class="button small" id="dialog-more" hidden>继续读取</button><button class="button small" id="dialog-close" aria-label="关闭详情">关闭</button></div></header><pre id="dialog-content"></pre></dialog>
+<dialog id="session-dialog" class="session-dialog"><header><h3>项目会话</h3><div><button class="button small" id="sessions-refresh">刷新原生列表</button><button class="button small" id="sessions-close">关闭</button></div></header><div class="session-dialog-body"><input class="session-search" id="session-search" aria-label="搜索会话" placeholder="搜索名称、内容摘要、分支或会话 ID…"><p class="hint" id="sessions-message" role="status">读取原生会话，不启动模型。</p><div id="session-list"></div></div></dialog>
+<dialog id="session-command-dialog"><header><h3 id="session-command-title">会话操作</h3><button class="button small" id="session-command-close">关闭</button></header><form id="session-command-form" class="session-dialog-body"><p id="session-command-description" class="hint"></p><label for="session-title-input">会话名称</label><input class="session-search" id="session-title-input" autocomplete="off"><div class="session-dialog-actions"><button class="button primary" id="session-command-submit">确定</button><span id="session-command-message" class="hint" role="status"></span></div></form></dialog>
+<dialog id="compact-dialog"><header><h3>压缩当前上下文</h3><button class="button small" id="compact-close">关闭</button></header><form id="compact-form" class="session-dialog-body"><label for="compact-instructions">可选的总结要求</label><textarea class="session-search" rows="4" id="compact-instructions" placeholder="例如：重点保留尚未完成的工作、接口约定与验证结果。"></textarea><p class="hint">通过原生 /compact 执行，会使用模型额度。</p><button class="button primary" id="compact-submit">开始压缩</button></form></dialog>
+<dialog id="execution-dialog" class="execution-dialog"><header><h3 id="execution-title">执行详情</h3><div><button class="button small" id="execution-more" hidden>继续读取输出</button><button class="button small" id="execution-close">关闭</button></div></header><div class="session-dialog-body"><p class="hint" id="execution-meta"></p><details open id="execution-arguments"><summary>执行参数</summary><pre id="execution-input"></pre></details><div class="native-edit-diff" id="execution-edit" hidden><section><h4>原文本（编辑参数）</h4><pre id="execution-old"></pre></section><section><h4>新文本（编辑参数）</h4><pre id="execution-new"></pre></section></div><h4>输出</h4><div id="execution-images"></div><pre id="execution-output"></pre></div></dialog>
+<dialog id="sync-dialog" class="sync-dialog" aria-labelledby="sync-title">
+ <header><div><h3 id="sync-title">同步预览与合并</h3><div class="sync-subtitle" id="sync-summary">正在读取…</div></div><div class="sync-options"><button class="button small" id="sync-cancel" hidden>取消扫描</button><button class="button small" id="sync-rescan">重新扫描</button><button class="button small" id="sync-close">关闭</button></div></header>
+ <div id="sync-task-progress" class="sync-task-progress" role="status" hidden><strong id="sync-task-stage"></strong><span id="sync-task-elapsed"></span><span>可关闭窗口，后台任务继续运行。</span></div><p id="sync-stale" class="hint" hidden role="status" style="padding:0 22px;color:var(--accent)"></p>
+ <details class="sync-git" id="sync-git-panel" open><summary><strong>Git 历史</strong><span id="sync-git-summary">等待扫描</span></summary><div class="sync-git-body"><div id="sync-git-status" class="sync-git-status"></div><p class="hint">交换历史不移动分支。Git 快进或合并只更新按钮箭头左侧的当前分支，不自动创建分支。要合入其他分支，请先在该端切换分支后重新扫描。</p><div id="sync-git-actions" class="sync-options"></div><details id="sync-git-details"><summary>查看分支与提交差异</summary><div class="sync-git-columns"><section><h4>本机</h4><div id="sync-git-local-branches"></div><ol id="sync-git-local-log"></ol></section><section><h4>云端</h4><div id="sync-git-cloud-branches"></div><ol id="sync-git-cloud-log"></ol></section></div><p class="hint">提交差异显示最近 20 条；交换时完整保留可达历史。云端分支可在本机通过 workbench-cloud/分支名查看，本机分支在云端对应 workbench-local/分支名。</p></details></div></details>
+ <div class="sync-layout"><nav class="sync-files" id="sync-files" aria-label="待同步文件"></nav><section class="sync-main" id="sync-main">
+  <p class="sync-path" id="sync-path">选择文件查看差异</p><div class="hint" id="sync-file-status"></div>
+  <div class="sync-tabs"><button class="button small active" data-sync-view="versions">三方内容</button><button class="button small" data-sync-view="diffs">两端差异</button></div>
+  <div class="sync-versions" id="sync-versions"><section class="sync-version"><h4>共同基线 <span class="sync-file-meta" id="sync-base-meta"></span></h4><pre id="sync-base" tabindex="0"></pre></section><section class="sync-version"><h4>本机项目 <span class="sync-file-meta" id="sync-local-meta"></span></h4><pre id="sync-local" tabindex="0"></pre></section><section class="sync-version"><h4>云端工作区 <span class="sync-file-meta" id="sync-cloud-meta"></span></h4><pre id="sync-cloud" tabindex="0"></pre></section></div>
+  <div class="sync-diffs" id="sync-diffs" hidden><section class="sync-version"><h4>基线 → 本机</h4><pre class="sync-diff" id="sync-local-diff" tabindex="0"></pre></section><section class="sync-version"><h4>基线 → 云端</h4><pre class="sync-diff" id="sync-cloud-diff" tabindex="0"></pre></section></div>
+  <div class="sync-editor-heading"><h4>合并结果</h4><div class="sync-options"><select class="select" id="sync-choice" aria-label="选择合并方式"><option value="manual">编辑合并结果</option><option value="local">保留本机版本</option><option value="cloud">使用云端版本</option><option value="delete">删除文件</option></select><label><input type="checkbox" id="sync-executable">可执行文件</label><button class="button small primary" id="sync-save">保存此文件结果</button></div></div>
+  <textarea class="sync-result" id="sync-result" aria-label="编辑合并结果" spellcheck="false" wrap="off"></textarea><p class="hint" id="sync-save-status">保存结果只更新预览；点击下方应用后才写入两端项目。</p>
+ </section></div>
+ <footer class="sync-footer"><span class="sync-footer-message" id="sync-message" role="status">预览固定本次版本；应用前再次检查两端文件。</span><label class="sync-git-toggle" id="sync-git-toggle"><input type="checkbox" id="sync-include-git">同时交换 Git 历史</label><button class="button primary" id="sync-apply">应用合并并同步</button></footer>
+</dialog>
+<dialog id="add-dialog"><header><h3>添加项目文件夹</h3><button class="button small" id="add-close" type="button">关闭</button></header><form class="add-form" id="add-form"><label for="folder-input">项目文件夹路径</label><input id="folder-input" placeholder="/home/user/code/project 或 C:\code\project" required><p>支持当前 Ubuntu-22.04 的 WSL 路径、Windows 路径和 WSL UNC 路径。添加项目不会调用模型。</p><div class="settings-actions"><button class="button primary" id="add-submit" type="submit">添加项目</button><span id="add-message" class="hint" role="status"></span></div></form></dialog>
+<script nonce="__CSRF__" src="/assets/markdown-it.min.js"></script>
+<script nonce="__CSRF__" src="/assets/streaming-markdown.js"></script>
+<script nonce="__CSRF__">
+'use strict';
+let token='__CSRF__';const $=id=>document.getElementById(id);
+const node=(tag,cls,text)=>{const element=document.createElement(tag);if(cls)element.className=cls;if(text!==undefined)element.textContent=text;return element};
+const markdown=new window.markdownit({html:false,linkify:false,breaks:true});
+markdown.renderer.rules.link_open=(tokens,index,options,env,self)=>{tokens[index].attrSet('target','_blank');tokens[index].attrSet('rel','noopener noreferrer');return self.renderToken(tokens,index,options)};
+function messageBody(text,formatted){const body=node('div','body');if(formatted)body.innerHTML=markdown.render(text);else body.textContent=text;return body}
+const labels={stopping:'正在停止',stopped:'会话未运行',starting:'正在连接',syncing:'正在同步',working:'正在处理',waiting_input:'等待你的回复',idle:'等待新指令',quota_wait:'等待额度恢复',quota_paused:'自动续接已暂停',attention:'需要处理',error:'连接或运行错误'};
+let projectId=new URLSearchParams(location.search).get('project')||'',current=null,index=null,revision=null,busy=false,settingsBusy=false,view='chat',evidence='files',chatStamp='',lastProject='',settingsLoaded='';
+const messageDrafts=new Map(),messageSending=new Set();
+let liveSource=null,liveProject='',liveReady=false,lastLiveAt=0,painting=false,repaint=false;
+const messageModes=new Map();
+function renderMessageMode(){const mode=messageModes.get(projectId)||current?.config.message_mode||'steer';$('message-mode').value=mode;$('message-mode-hint').textContent=mode==='queue'?'排队：本轮任务结束后，再作为新一轮处理。':'引导：当前工具调用结束后，在同一轮接收新指令。'}
+function time(value,full=false){return value?new Date(value).toLocaleString('zh-CN',{...(full?{month:'2-digit',day:'2-digit'}:{}),hour:'2-digit',minute:'2-digit',timeZone:'Asia/Shanghai'}):'未提供'}
+function compact(value){return value>=1000000?(value/1000000).toFixed(2)+'M':value>=1000?(value/1000).toFixed(1)+'k':String(value)}
+function toast(text){$('toast').textContent=text;$('toast').hidden=false;setTimeout(()=>$('toast').hidden=true,5000)}
+const responseCache=new Map();
+async function request(path,payload){
+ if(typeof sessionRequest==='function')({path,payload}=sessionRequest(path,payload));
+ const cached=payload===undefined?responseCache.get(path):null;
+ const options=payload===undefined?{headers:cached?{'If-None-Match':cached.tag}:{}}:{method:'POST',headers:{'X-Workspace-Token':token,'Content-Type':'application/json'},body:JSON.stringify(payload)};
+ const response=await fetch(path,options);let value;
+ if(response.status===304&&cached)value=cached.value;
+ else{value=await response.json();if(!response.ok)throw Error(value.error||'请求失败');const tag=response.headers.get('ETag');if(payload===undefined&&tag){
+   responseCache.delete(path);responseCache.set(path,{tag,value});
+   if(responseCache.size>32)responseCache.delete(responseCache.keys().next().value);
+  }}
+ if(value.state){const now=response.headers.get('X-Workbench-Now');if(now)value.now=now;const updated=response.headers.get('X-Workbench-Updated-At'),polled=response.headers.get('X-Workbench-Poll-At');if(updated)value.state.updated_at=updated;if(polled)value.state.last_poll_at=polled}
+ return value;
+}
+let detailVersion=0;
+function dialog(title,text){detailVersion++;$('dialog-more').hidden=true;$('dialog-more').disabled=false;$('dialog-more').onclick=null;$('dialog-title').textContent=title;$('dialog-content').textContent=text;$('detail-dialog').showModal()}
+function quotaStamp(value){const stamp=typeof value==='number'?value*1000:Date.parse(value||'');return Number.isFinite(stamp)?stamp:null}
+function newerQuota(first,second){if(!first)return second;if(!second)return first;return (quotaStamp(first.checked_at)??-Infinity)>=(quotaStamp(second.checked_at)??-Infinity)?first:second}
+function quotaReading(key){
+ const instant=quotaStamp(current?.now)??Date.now(),cached=index?.quota,row=cached?.usage?.[key];
+ const queried=quotaStamp(cached?.checked_at),queryReset=quotaStamp(row?.resets_at);
+ let api=null,cli=null;
+ if(Number.isFinite(row?.utilization)&&queried!==null&&!(queryReset!==null&&queryReset<=instant&&queried<queryReset))
+  api={value:row.utilization,at:queried,reset:queryReset,source:'查询'};
+ const s=current?.state||{},info=s.last_rate_limit||{};
+ const window=info.unifiedWindows?.[key]||(info.rateLimitType===key?info:null);
+ const observed=quotaStamp(s.last_rate_limit_at||s.quota_wait?.detected_at),reset=quotaStamp(window?.resetsAt);
+ const value=Number.isFinite(window?.utilization)?Math.round(window.utilization*1000)/10:window?.status==='rejected'?100:null;
+ if(value!==null&&observed!==null&&reset!==null&&reset>instant)
+  cli={value,at:observed,reset,source:'CLI 报告'};
+ return cli&&(!api||cli.at>api.at)?cli:api;
+}
+function renderQuota(){
+ for(const [key,prefix] of [['five_hour','quota'],['seven_day','weekly']]){
+  const reading=quotaReading(key);
+  $(prefix+'-value').textContent=reading?reading.value+'%':'—';
+  $(prefix+'-bar').style.width=reading?Math.min(100,Math.max(0,reading.value))+'%':'0%';
+  $(prefix+'-foot').textContent=reading?time(new Date(reading.at).toISOString())+' '+reading.source+(reading.reset?' · '+time(new Date(reading.reset).toISOString(),key==='seven_day')+' 重置':''):'额度信息不可用或已过期，请查询';
+ }
+}
+function renderSummary(){const s=current.state,c=current.config,pending=current.jobs.filter(j=>j.status==='working').length;const phase=s.phase;$('project-title').textContent=c.name;$('project-path').textContent=c.workspace;$('status-value').textContent=s.connected===false&&['working','idle','starting'].includes(phase)?'连接恢复中':phase==='idle'&&pending?'等待验证结果':labels[phase]||phase;$('status-foot').textContent=s.error||s.connection_error||(pending?'后台验证 '+pending+' 项':'同一会话持续推进项目');const model=s.model||c.model;$('model-value').textContent=model==='claude-opus-5-5'?'Opus 5.5':model||'CLI 默认';$('model-foot').textContent=(s.effort||c.effort||'默认强度')+' · 交互次数不限';$('session-label').textContent=s.session_id?'会话 '+s.session_id.slice(0,12)+'…':s.tmux_session||'发送指令后启动常驻会话';$('stop-button').disabled=!['working','idle','starting','attention'].includes(phase);$('output-state').textContent=phase==='working'?'正在接收输出':pending?'验证完成后自动回传':'项目记录已保存';$('project-notice').hidden=!s.notice||current.jobs.some(j=>j.status==='completed');$('project-notice').textContent=s.notice||'';const u=s.last_usage||{},input=(u.input_tokens||0)+(u.cache_read_input_tokens||0)+(u.cache_creation_input_tokens||0),output=u.output_tokens||0;$('tokens-value').textContent=input+output?compact(input+output):'—';$('tokens-foot').textContent=input+output?'输入含缓存 '+compact(input)+' · 输出 '+compact(output):'最近一次回复，输入含缓存';$('file-count').textContent=current.project_sync?.pending?.length||0;$('test-count').textContent=current.jobs.length;$('updated-label').textContent='最近更新 '+time(current.now)}
+let nativeStamp='',nativeModePending=null,lastNativeError='',nativeProject='';
+function renderNative(){
+ if(typeof renderSlashCommands==='function')renderSlashCommands();
+ const scope=projectId+':'+(current?.state.session_id||'');if(nativeProject!==scope){nativeProject=scope;nativeModePending=null;lastNativeError=''}
+ const native=current?.state?.native||{},panel=$('native-panel'),requests=current.state.cli_alive===false?[]:native.requests||[];
+ const supported=native.api_version>=2&&current.state.cli_alive!==false;
+ $('native-mode').disabled=$('interrupt-button').disabled=!supported;
+ if(supported)$('stop-button').disabled=false;
+ const result=native.last_control_result;
+ if(nativeModePending&&result?.id===nativeModePending)nativeModePending=null;
+ if(result?.error&&result.id!==lastNativeError){toast(result.error);lastNativeError=result.id}
+ if(!nativeModePending)$('native-mode').value=native.permission_mode||'auto';
+ const initializationError=native.initialize_error||'';
+ if(initializationError&&initializationError!==lastNativeError){toast(initializationError);lastNativeError=initializationError}
+ const stamp=projectId+':'+JSON.stringify(requests);if(stamp===nativeStamp)return;nativeStamp=stamp;
+ panel.replaceChildren();panel.hidden=!requests.length;
+ for(const item of requests){
+  const request=item.request,tool=request.tool_name,input=request.input||{},isQuestion=tool==='AskUserQuestion';
+  const form=node('form','native-request');
+  form.append(node('h3','',isQuestion?'Claude 想确认几个问题':tool==='ExitPlanMode'?'Claude 请求确认计划':tool?'Claude 请求使用 '+tool:'Claude 原生请求：'+request.subtype));
+  if(request.description)form.append(messageBody(request.description,true));
+  const fields=[];
+  if(isQuestion){
+   for(const [index,question] of (input.questions||[]).entries()){
+    const field=node('fieldset',''),legend=node('legend','',question.question);field.append(legend);
+    const choices=[];
+    for(const option of question.options||[]){
+     const label=node('label','native-option'),control=document.createElement('input');control.type=question.multiSelect?'checkbox':'radio';control.name='answer-'+index;control.value=option.label;
+     const text=node('span','',option.label);if(option.description)text.append(node('small','',option.description));label.append(control,text);field.append(label);choices.push(control);
+    }
+    const other=document.createElement('textarea');other.placeholder='也可以直接填写你的回答';other.setAttribute('aria-label',question.question+'：自定义回答');field.append(other);
+    fields.push({question:question.question,choices,other});form.append(field);
+   }
+  }else{
+   if(input.plan)form.append(messageBody(input.plan,true));
+   const detail=node('details','');detail.append(node('summary','','查看 Claude 原始请求'),node('pre','',JSON.stringify(request,null,2)));form.append(detail);
+  }
+  const error=node('div','native-error'),actions=node('div','native-actions'),submit=node('button','button primary',isQuestion?'提交回答':tool==='ExitPlanMode'?'批准计划':tool?'允许本次':'返回响应');submit.type='submit';actions.append(submit);
+  let suggestions=null,raw=null;
+  if(tool&&!isQuestion&&request.permission_suggestions?.length){
+   const label=node('label','native-option');suggestions=document.createElement('input');suggestions.type='checkbox';label.append(suggestions,node('span','','同时采用 Claude 给出的权限建议'));form.append(label);
+  }
+  if(!tool){raw=document.createElement('textarea');raw.value='{}';raw.setAttribute('aria-label','原生响应 JSON');form.append(raw)}
+  const send=async(response)=>{
+   [...actions.querySelectorAll('button')].forEach(b=>b.disabled=true);error.textContent='';
+   try{await operation('/api/native-response',{request_id:item.id,response})}catch(e){error.textContent=e.message;[...actions.querySelectorAll('button')].forEach(b=>b.disabled=false)}
+  };
+  if(tool){const deny=node('button','button',isQuestion?'取消':'拒绝');deny.type='button';deny.addEventListener('click',()=>send({behavior:'deny',message:'用户取消了本次请求'}));actions.append(deny)}
+  form.addEventListener('submit',e=>{e.preventDefault();try{
+   if(raw){send(JSON.parse(raw.value));return}
+   const updatedInput={...input};
+   if(isQuestion){const answers={};for(const field of fields){const answer=field.other.value.trim()||field.choices.filter(c=>c.checked).map(c=>c.value).join(', ');if(!answer)throw Error('请回答：'+field.question);answers[field.question]=answer}updatedInput.answers=answers}
+   const response={behavior:'allow',updatedInput};if(suggestions?.checked)response.updatedPermissions=request.permission_suggestions;send(response);
+  }catch(e){error.textContent=e.message}});
+  form.append(actions,error);panel.append(form);
+ }
+}
+function renderCodexQuestions(){
+ const panel=$('codex-questions'), items=current.codex_questions||[], ids=new Set(items.map(item=>item.id));
+ for(const child of [...panel.children])if(!ids.has(child.dataset.request))child.remove();
+ for(const item of items){
+  if([...panel.children].some(child=>child.dataset.request===item.id))continue;
+  const form=node('form','native-request');form.dataset.request=item.id;
+  const title=item.approval_details?'Codex 审批':'Codex 提问';
+  form.append(node('h3','',item.device?item.device+' · '+title:title));
+  if(item.approval_details)form.append(node('pre','',JSON.stringify(item.approval_details,null,2)));
+  const fields=item.questions.map((question,index)=>{
+   const field=node('fieldset','');field.append(node('legend','',question.question));
+   const options=question.options||[], choices=[];
+   for(const option of options){
+    const label=node('label','native-option'), input=document.createElement('input');
+    input.type='radio';input.name='codex-'+index;input.value=option.label;
+    const text=node('span','',option.label);if(option.description)text.append(node('small','',option.description));
+    label.append(input,text);field.append(label);choices.push(input);
+   }
+   let other=null;
+   if(question.isOther||!options.length){
+    other=document.createElement(question.isSecret?'input':'textarea');
+    if(question.isSecret){other.type='password';other.autocomplete='off';other.className='input'}
+    other.placeholder=options.length&&!question.isSecret?'填写其他回答':'填写回答';
+    other.setAttribute('aria-label',question.question);field.append(other);
+   }
+   form.append(field);return {question,choices,other};
+  });
+  const actions=node('div','native-actions'), error=node('div','native-error');
+  const submit=node('button','button primary','提交回答'), skip=node('button','button','跳过');
+  submit.type='submit';skip.type='button';actions.append(submit,skip);form.append(actions,error);
+  async function send(answers){
+   submit.disabled=skip.disabled=true;error.textContent='';
+   try{await operation('/api/codex-answer',{task_id:item.task_id,request_id:item.id,answers});form.remove();panel.hidden=!panel.children.length}
+   catch(e){error.textContent=e.message;submit.disabled=skip.disabled=false}
+  }
+  skip.onclick=()=>send(null);
+  form.onsubmit=event=>{
+   event.preventDefault();const answers=Object.create(null);
+   for(const {question,choices,other} of fields){
+    const value=other?.value.trim()?other.value:choices.find(input=>input.checked)?.value;
+    if(!value){error.textContent='请回答：'+question.question;return}
+    answers[question.id]=value;
+   }
+   send(answers);
+  };
+  panel.append(form);
+ }
+ panel.hidden=!panel.children.length;
+}
+function renderDelivery(){
+ renderQuotaWait();
+ const s=current.state,ids=current.pending_message_ids||[],last=Date.parse(s.last_poll_at||s.updated_at||'');
+ const recovery=s.connection_recovery;
+ if(recovery&&['connecting','retrying'].includes(recovery.status)&&s.connected!==true&&!['stopped','stopping'].includes(s.phase)){
+  $('status-value').textContent='正在自动重连';
+  const seconds=recovery.retry_at?Math.max(0,Math.ceil(recovery.retry_at-Date.now()/1000)):0;
+  $('status-foot').textContent='第 '+recovery.attempt+' 次恢复'+(seconds?' · '+seconds+' 秒后重试':'')+' · 原会话保留';
+  $('send-state').textContent=ids.length?ids.length+' 条指令待发送，恢复后自动投递':'日志将从断点继续接收';return;
+ }
+ if(s.quota_wait){const enabled=current.config.auto_resume_on_limit&&!s.quota_wait.cancelled;$('status-value').textContent=enabled?'等待额度恢复':'自动续接已暂停';$('status-foot').textContent=s.quota_wait.last_error?'上次核验：'+s.quota_wait.last_error:'任务和原会话已保留';$('stop-button').disabled=false;$('send-state').textContent=ids.length?ids.length+' 条指令待发送，直接交给 CLI':'可随时发送新指令，由 CLI 判断额度';return}
+ if(current.sync_waiting_message_ids?.length){
+  $('send-state').textContent=current.project_sync?.phase==='paused'?'等待恢复项目同步后发送':'等待项目同步，完成后自动发送'+(current.project_sync?.phase==='conflict'?' · 请先确认冲突文件':'');
+  return;
+ }
+ const stale=['idle','working','queued','starting'].includes(s.phase)&&Number.isFinite(last)&&Date.parse(current.now)-last>45000;
+ if(stale){$('status-value').textContent='连接无响应';$('status-foot').textContent='云端状态超过 45 秒未更新，正在恢复连接'}
+ else if(ids.length&&s.phase==='queued')$('status-value').textContent='等待发送';
+ else if($('status-value').textContent==='连接无响应')renderSummary();
+ $('send-state').textContent=ids.length?ids.length+' 条指令待发送'+(stale||s.connected===false?'，连接恢复后自动投递':'，正在连接项目会话'):
+  (current.awaiting_cli_ids||[]).length?'已在云端排队，等待 CLI 确认':s.cli_confirmed_at?'指令已送达'+(s.phase==='working'?'，Claude 正在处理':''):'';
+}
+function renderQuotaWait(){
+ const q=current?.state?.quota_wait,notice=$('quota-wait-notice');notice.hidden=!q;if(!q)return;
+ const enabled=current.config.auto_resume_on_limit&&!q.cancelled;
+ const left=Math.max(0,Math.ceil(q.next_check_at-Date.now()/1000)),hours=Math.floor(left/3600),minutes=Math.floor(left%3600/60),seconds=left%60;
+ $('quota-wait-title').textContent=enabled?'任务因额度耗尽暂停，等待续接核验':'自动续接已暂停，任务已保留';
+ $('quota-wait-detail').textContent=(enabled?'下次自动续接核验 '+time(new Date(q.next_check_at*1000).toISOString(),true)+' · '+(hours?hours+' 小时 ':'')+minutes+' 分 '+seconds+' 秒'+(q.last_error?' · '+q.last_error:''):'任务与会话保留；可重新开启自动续接。')+' 新指令直接交给 CLI，不等待额度查询。';
+ $('quota-cancel').hidden=!enabled;
+}
+function chatAtBottom(box){return box.scrollHeight-box.clientHeight-box.scrollTop<=32}
+let chatRows=new Map(),chatContext='',chatPartial=null,chatPartialText='',chatEmpty=null,chatCompleted=[],chatMessages=null,chatEnds='',chatPending='',chatStream=null;
+function reconcileChat(box,wanted){
+ const keep=new Set(wanted);let changed=false;
+ for(const child of [...box.childNodes])if(!keep.has(child)){box.removeChild(child);changed=true}
+ for(let i=0;i<wanted.length;i++)if(box.childNodes[i]!==wanted[i]){box.insertBefore(wanted[i],box.childNodes[i]||null);changed=true}
+ return changed;
+}
+async function renderChat(){
+ renderDelivery();
+ const box=$('chat'),top=box.scrollTop,following=$('follow').checked&&chatAtBottom(box);
+ const context=view+':'+projectId+':'+(current.state.session_id||''),partial=current.state.partial_text||'',pendingStamp=JSON.stringify([current.pending_message_ids,current.awaiting_cli_ids]);
+ const ends=current.messages.length+':'+current.messages[0]?.id+':'+current.messages.at(-1)?.id;
+ const messagesChanged=chatMessages!==current.messages||chatEnds!==ends||chatPending!==pendingStamp||!chatStamp;
+ let changed=false;
+ if(chatContext!==context){chatContext=context;chatRows.clear();chatPartial=null;chatPartialText='';chatEmpty=null;chatMessages=null;chatCompleted=[];chatStream=null;box.replaceChildren();changed=true}
+ if(view==='log'){
+  const value=await request('/api/artifact?id='+encodeURIComponent(projectId)+'&kind=stream'),text=value.text||'尚无会话日志。';
+  if(context!==view+':'+projectId+':'+(current?.state.session_id||''))return;
+  if(box.firstChild?.textContent!==text){box.replaceChildren(node('div','log-view',text));changed=true}
+ }else if(messagesChanged||chatMessages===null||partial!==chatPartialText){
+  const wanted=[],ids=new Set(),pending=new Set(current.pending_message_ids||[]),awaiting=new Set(current.awaiting_cli_ids||[]);
+  if(messagesChanged||chatMessages===null){for(const item of current.messages){
+   ids.add(item.id);let cached=chatRows.get(item.id);const key=cached?.item===item?cached.key:JSON.stringify(item)+':'+pending.has(item.id);
+   const delivered=cached?.pending!==pending.has(item.id)||cached?.awaiting!==awaiting.has(item.id);
+   if(!cached||cached.key!==key||delivered){const row=node('div','message '+item.kind);if(['assistant','user'].includes(item.kind)){const author=node('div','author');author.append(node('strong','',item.kind==='user'?({quota_resume:'自动续接',github_event:'GitHub'}[item.origin]||'你'):'Claude'),node('span','',time(item.at)));if(item.message_mode)author.append(node('span','',item.message_mode==='queue'?'排队':'引导'));if(item.kind==='user'&&item.delivery==='queued')author.append(node('span','',pending.has(item.id)?'待发送':awaiting.has(item.id)?'云端排队':item.cli_confirmed?'已送达':'送达未确认'));row.append(author,messageBody(item.text,item.kind==='assistant'))}else row.textContent=item.text;cached={key,row,item,pending:pending.has(item.id),awaiting:awaiting.has(item.id)};chatRows.set(item.id,cached);changed=true}
+   if(typeof decorateNativeMessage==='function')decorateNativeMessage(cached.row,item);
+   if(typeof decorateMessageFiles==='function')decorateMessageFiles(cached.row,item);
+   wanted.push(cached.row);
+  }
+  for(const id of chatRows.keys())if(!ids.has(id))chatRows.delete(id);
+  chatCompleted=wanted.slice();chatMessages=current.messages;chatEnds=ends;chatPending=pendingStamp;
+  }else wanted.push(...chatCompleted);
+  if(partial){if(!chatPartial)chatPartial=node('div','message partial');if(partial!==chatPartialText){
+   if(typeof StreamingMarkdown!=='undefined'){
+    if(!chatStream){const body=node('div','body');chatStream={body,parser:new StreamingMarkdown(markdown),nodes:[]};chatPartial.replaceChildren(node('div','author','Claude'),body)}
+    updateStreamingBody(chatStream.body,chatStream,partial);
+   }else chatPartial.replaceChildren(node('div','author','Claude'),messageBody(partial,true));
+   chatPartialText=partial;changed=true}wanted.push(chatPartial)}
+  else{chatPartial=null;chatPartialText='';chatStream=null}
+  if(!wanted.length){if(!chatEmpty)chatEmpty=node('div','empty-state','想在这个项目里做些什么？');wanted.push(chatEmpty)}
+  const visible=typeof desktopConversationRows==='function'?desktopConversationRows(wanted,context):wanted;
+  changed=reconcileChat(box,visible)||changed;chatStamp='rendered';
+ }
+ if(changed)box.scrollTop=following?box.scrollHeight:top;
+}
+$('chat').addEventListener('scroll',()=>{$('follow').checked=chatAtBottom($('chat'))});
+$('follow').addEventListener('change',()=>{if($('follow').checked)$('chat').scrollTop=$('chat').scrollHeight});
+let evidenceStamp='';
+function renderEvidence(){
+ const body=$('evidence-body');
+ $('file-count').textContent=current.project_sync?.pending?.length||0;
+ if(typeof renderSyncEntry==='function')renderSyncEntry();
+ if(evidence==='tools'||evidence==='tasks'){evidenceStamp='';if(typeof renderNativeEvidence==='function')renderNativeEvidence(body);return}
+ if(typeof resetNativeEvidence==='function')resetNativeEvidence();
+ if(evidence==='files'){if(typeof renderProjectFiles==='function')renderProjectFiles();return}
+ const stamp=projectId+':tests:'+JSON.stringify(current.jobs);
+ if(stamp===evidenceStamp)return;
+ evidenceStamp=stamp;body.replaceChildren();
+ if(!current.jobs.length){body.append(node('div','empty-state','暂无历史验证记录。'));return}
+ for(const job of current.jobs){
+  const row=node('div','test-row'),head=node('div','test-title');
+  const status=job.status==='working'?({capturing:'固定快照',queued:'等待验证',syncing:'同步快照',preparing_data:'准备固定数据',testing:'正在测试'}[job.stage]||'运行中'):job.status==='completed'?(job.timed_out?'超时':job.passed?'通过':'未通过'):job.status==='cancelled'?'已取消':'执行失败';
+  head.append(node('span','',job.name),node('span','tag '+(job.status==='completed'?(job.passed?'green':'red'):'blue'),status));
+  row.append(head,node('div','snapshot',time(job.created_at,true)+' · '+job.id));
+  if(job.source?.worktree){
+   const source=node('div','snapshot',[job.source.worktree.split('/').pop(),job.source.branch,job.source.commit?.slice(0,10)].filter(Boolean).join(' · '));
+   source.title=job.source.worktree;row.append(source);
+  }
+  if(job.argv){const command=JSON.stringify(job.argv);row.append(node('div','snapshot',command.slice(0,180)+(command.length>180?'…':'')+' · cwd '+(job.cwd||'.')))}
+  if(job.budget?.enabled)row.append(node('div','hint','同步预算：'+job.budget.reason));
+  if(job.error)row.append(node('p','hint',job.error));
+  const details=node('div','test-details');if(job.seconds!==undefined){const total=(Date.parse(job.updated_at)-Date.parse(job.created_at))/1000;details.append(node('span','','执行 '+job.seconds.toFixed(2)+' 秒'+(Number.isFinite(total)?' · 全程 '+total.toFixed(2)+' 秒':'')))}
+  const log=node('button','button link','查看日志');log.addEventListener('click',()=>showValidationLog(job).catch(e=>toast(e.message)));details.append(log);
+  const inputs=node('button','button link','执行详情');inputs.addEventListener('click',async()=>{try{const value=await request('/api/artifact?id='+encodeURIComponent(projectId)+'&kind=request&job='+job.id);dialog(job.name+' · 执行详情',value.text)}catch(e){toast(e.message)}});details.append(inputs);
+  if(job.status==='working'){const cancel=node('button','button link','取消');cancel.addEventListener('click',()=>operation('/api/cancel-test',{job:job.id}));details.append(cancel)}
+  row.append(details);body.append(row);
+ }
+}
+async function showValidationLog(job){
+ const id=projectId;let stream='test';
+ const read=(offset)=>request('/api/test-output?id='+encodeURIComponent(id)+'&job='+job.id+'&offset='+offset+'&max_bytes=65536&stream='+stream);
+ let page=await read(0);if(!page.total_bytes){stream='worker';page=await read(0)}
+ dialog(job.name,page.text||job.error||'尚无日志');const version=detailVersion,more=$('dialog-more');
+ const update=()=>{more.hidden=page.eof;more.textContent='继续读取（'+page.next_offset+'/'+page.total_bytes+' 字节）'};update();
+ more.onclick=async()=>{more.disabled=true;try{const next=await read(page.next_offset);if(version!==detailVersion)return;const content=$('dialog-content'),top=content.scrollTop;content.textContent+=next.text;content.scrollTop=top;page=next;update()}catch(e){toast(e.message)}finally{if(version===detailVersion)more.disabled=false}};
+}
+function settingsMessage(text,error=false){$('settings-message').textContent=text;$('settings-message').classList.toggle('error',error)}
+function fillSettings(value){
+ revision=value.revision;const c=value.config;
+ $('cfg-name').value=c.name;$('cfg-model').value=c.model;renderProjectEffort(c.model,c.effort);$('cfg-message-mode').value=c.message_mode||'steer';
+ $('cfg-prompt').value=c.system_prompt;$('cfg-auto-resume').checked=c.auto_resume_on_limit;$('cfg-auto-refresh').checked=c.auto_refresh_cloud!==false;
+ $('cfg-resume-prompt').value=c.quota_resume_prompt;
+ const excluded=new Set(['name','model','effort','message_mode','system_prompt','auto_resume_on_limit','auto_refresh_cloud','quota_resume_prompt']);
+ $('cfg-advanced').value=JSON.stringify(Object.fromEntries(Object.entries(c).filter(([key])=>!excluded.has(key))),null,2);
+ settingsMessage('已载入项目设置');
+}
+async function loadSettings(){try{const id=projectId,value=await request('/api/settings?id='+encodeURIComponent(id));if(projectId!==id)return;fillSettings(value);settingsLoaded=id}catch(e){settingsMessage(e.message,true)}}
+function settingsDraft(){
+ return {...JSON.parse($('cfg-advanced').value),name:$('cfg-name').value,model:$('cfg-model').value,
+  effort:$('cfg-effort').value,message_mode:$('cfg-message-mode').value,system_prompt:$('cfg-prompt').value,
+  auto_resume_on_limit:$('cfg-auto-resume').checked,auto_refresh_cloud:$('cfg-auto-refresh').checked,
+  quota_resume_prompt:$('cfg-resume-prompt').value};
+}
+function stopRealtime(){if(liveSource)liveSource.close();liveSource=null;liveProject='';liveReady=false;liveMessages=null}
+let liveMessages=null; // Raw SSE window, before older native history is merged for display.
+let paintRegions=new Set(),liveDataVersion=0;
+async function paintProject(regions=null){
+ for(const key of regions||['all'])paintRegions.add(key);
+ if(document.hidden||!current)return;
+ if(painting){repaint=true;return}painting=true;
+ try{do{repaint=false;const dirty=paintRegions;paintRegions=new Set();const has=(...keys)=>dirty.has('all')||keys.some(key=>dirty.has(key));
+  if(has('messages','state_meta')&&typeof mergeSessionHistory==='function')mergeSessionHistory();
+  if(has('state_meta','config','jobs','changes'))renderSummary();
+  if(has('quota','state_meta'))renderQuota();
+  if(has('usage_ledger')&&typeof renderTokenUsage==='function')renderTokenUsage();
+  if(has('cache_management')&&typeof renderCaches==='function')renderCaches();
+  if(has('project_sync','config','sync','sync_task','cloud_diff','jobs','activity','github_watches','state_meta'))renderEvidence();
+  if(has('state_meta','config')){renderNative();renderMessageMode()}
+  if(has('codex_questions','state_meta')&&typeof renderCodexQuestions==='function')renderCodexQuestions();
+  if(has('messages','partial','pending_message_ids','awaiting_cli_ids','state_meta'))await renderChat();
+  if(has('quota','config','state_meta','messages','activity','context','runtime','updates','model_catalog','session_title','draft','changes','local_changes','jobs')&&typeof renderSessionUI==='function')renderSessionUI();
+  if(has('project_sync','historical','state_meta')&&typeof renderProjectSyncStatus==='function')renderProjectSyncStatus();
+  if(has('sync_waiting_message_ids','project_sync')&&typeof renderDelivery==='function')renderDelivery();
+ }while(repaint&&current&&!document.hidden)}finally{painting=false}
+}
+function acceptRealtime(kind,value,id){
+ if(id!==projectId)return;
+ lastLiveAt=Date.now();liveReady=true;
+ if(kind==='heartbeat'){if(current){current.now=value.now;renderDelivery();if(typeof renderQuota==='function')renderQuota();if(typeof renderDesktopStatus==='function')renderDesktopStatus()}return}
+ liveDataVersion++;
+ const {csrf,quota,state_update,partial_append,messages_append,...data}=value;
+ if(messages_append){
+  const {after,length,drop,rows}=messages_append;
+  if(!liveMessages||liveMessages.length!==length||liveMessages.at(-1)?.id!==after||
+     !Number.isInteger(drop)||drop<0||drop>=length||!Array.isArray(rows)){
+   stopRealtime();connectRealtime(id);return;
+  }
+  data.messages=liveMessages.slice(drop).concat(rows);
+ }
+ if(Object.hasOwn(data,'messages'))liveMessages=data.messages;
+ if(csrf)token=csrf;
+ if(Object.hasOwn(value,'quota'))index={...index,quota:newerQuota(quota,index?.quota)};
+ if(kind==='snapshot')current=data;
+ else if(current&&current.id===id){current={...current,...data};if(state_update){current.state={...current.state,...state_update.set};for(const key of state_update.remove)delete current.state[key]}}
+ if(partial_append&&current){const text=current.state.partial_text||'';if(text.length!==partial_append.offset){stopRealtime();connectRealtime(id);return}current.state={...current.state,partial_text:text+partial_append.text}}
+ const regions=Object.keys(data).filter(key=>key!=='now');if(Object.hasOwn(value,'quota'))regions.push('quota');
+ if(partial_append||Object.hasOwn(state_update?.set||{},'partial_text')||state_update?.remove?.includes('partial_text'))regions.push('partial');
+ if(state_update&&[...Object.keys(state_update.set),...state_update.remove].some(key=>!['partial_text','updated_at','last_poll_at'].includes(key)))regions.push('state_meta');
+ if(current){$('error').hidden=true;$('connection-text').textContent='协作服务在线 · 实时推送';$('connection-dot').style.background='var(--green)';paintProject(kind==='snapshot'?null:regions).catch(e=>toast(e.message))}
+}
+function connectRealtime(id){
+ if(liveSource&&liveProject===id+':'+(typeof selectedSessionId==='string'?selectedSessionId:''))return;
+ stopRealtime();if(typeof EventSource==='undefined')return;
+ liveProject=id+':'+(typeof selectedSessionId==='string'?selectedSessionId:'');const path='/api/events?id='+encodeURIComponent(id)+'&message_deltas=1';
+ const source=new EventSource(typeof sessionRequest==='function'?sessionRequest(path).path:path);liveSource=source;
+ for(const kind of ['snapshot','update','heartbeat'])source.addEventListener(kind,event=>{if(source!==liveSource)return;try{acceptRealtime(kind,JSON.parse(event.data),id)}catch(e){liveReady=false;toast(e.message)}});
+ source.onerror=()=>{if(source!==liveSource)return;liveReady=false;$('connection-text').textContent='实时推送重连中，临时轮询';$('connection-dot').style.background='#e59f25'};
+}
+async function choose(id){if(projectId)messageDrafts.set(projectId,$('message-input').value);if(typeof switchSessionProject==='function')switchSessionProject(projectId,id);stopRealtime();projectId=id;current=null;chatStamp='';settingsLoaded='';$('message-input').value=messageDrafts.get(id)||'';const url=new URL(location.href);url.searchParams.set('project',id);url.searchParams.delete('session');window.history.replaceState(null,'',url);await poll();await loadSettings()}
+async function poll(){
+ if(busy)return;busy=true;
+ const pageVersion=typeof sessionViewVersion==='number'?sessionViewVersion:0;
+ try{
+  const next=await request('/api/projects');next.quota=newerQuota(next.quota,index?.quota);index=next;
+  const exists=index.projects.some(p=>p.id===projectId);if(!exists)projectId=index.selected||index.projects[0]?.id||'';
+  const options=index.projects.map(p=>p.id+':'+p.name).join('|');
+  if($('project-select').dataset.items!==options){$('project-select').replaceChildren(...index.projects.map(p=>new Option(p.name+' — '+p.workspace,p.id)));$('project-select').dataset.items=options}
+  $('project-select').value=projectId;
+  if(projectId){
+   const id=projectId,liveAtRequest=liveDataVersion,value=await request('/api/project?id='+encodeURIComponent(id));if(id!==projectId||pageVersion!==(typeof sessionViewVersion==='number'?sessionViewVersion:0))return;
+   if(liveAtRequest===liveDataVersion||!current){current=value;await paintProject()}
+   connectRealtime(id);if(settingsLoaded!==id)await loadSettings();
+  }else{
+   current=null;renderQuota();$('project-title').textContent='添加项目文件夹';$('project-path').textContent='添加已有项目，随后直接发送指令推进工作。';
+   $('chat').replaceChildren(node('div','empty-state','从左侧添加一个项目文件夹，开始对话。'));
+  }
+  $('error').hidden=true;$('connection-text').textContent=liveReady?'协作服务在线 · 实时推送':'协作服务在线 · 等待推送连接';$('connection-dot').style.background='var(--green)';
+ }catch(e){$('error').textContent=e.message;$('error').hidden=false;$('connection-text').textContent='服务连接中断';$('connection-dot').style.background='var(--red)'}finally{busy=false}
+}
+async function operation(path,extra={}){if(!projectId)return;try{const value=await request(path,{id:projectId,...extra});if(value.message)toast(value.message);await poll();return value}catch(e){toast(e.message);throw e}}
+$('project-select').addEventListener('change',e=>choose(e.target.value));
+$('message-form').addEventListener('submit',async e=>{e.preventDefault();if(!projectId){toast('先添加项目文件夹');return}const text=$('message-input').value,files=typeof draftAttachments==='function'?draftAttachments():[];if(!text.trim()&&!files.length)return;if(typeof uploadsPending==='function'&&uploadsPending()){toast('附件仍在保存，请稍候');return}const id=projectId,mode=$('message-mode').value,key=typeof sessionKey==='function'?sessionKey():id;messageSending.add(key);$('send-button').disabled=true;const here=()=>projectId===id&&(typeof sessionKey!=='function'||sessionKey()===key);try{await request('/api/message',{id,text,message_mode:mode,sync_before:!!document.getElementById('sync-before-send')?.checked,...(files.length?{attachments:files.map(f=>f.id)}:{})});if(messageDrafts.get(id)===text)messageDrafts.delete(id);if(typeof clearSentSessionDraft==='function')clearSentSessionDraft(key,text);if(typeof clearSentAttachments==='function')clearSentAttachments(key,files);if(here()){if(document.getElementById('sync-before-send'))document.getElementById('sync-before-send').checked=false;messageModes.delete(id);if($('message-input').value===text)$('message-input').value='';$('send-state').textContent='指令待投递给 CLI · '+(mode==='queue'?'排队':'引导')}await poll()}catch(error){if(here())$('send-state').textContent=error.message}finally{messageSending.delete(key);if(typeof renderSessionUI==='function')renderSessionUI();else $('send-button').disabled=false}});
+$('message-mode').addEventListener('change',e=>{messageModes.set(projectId,e.target.value);renderMessageMode()});
+$('connect-button').addEventListener('click',()=>operation('/api/connect').catch(()=>{}));$('stop-button').addEventListener('click',()=>operation('/api/stop').catch(()=>{}));
+$('interrupt-button').addEventListener('click',()=>operation('/api/native-control',{request:{subtype:'interrupt'}}).catch(()=>{}));
+$('native-mode').addEventListener('change',async e=>{try{const value=await operation('/api/native-control',{request:{subtype:'set_permission_mode',mode:e.target.value}});nativeModePending=value.id}catch(e){renderNative()}});
+$('quota-cancel').addEventListener('click',()=>operation('/api/quota-cancel').catch(()=>{}));
+$('settings-form').addEventListener('submit',async e=>{e.preventDefault();if(settingsBusy||!projectId)return;const id=projectId;settingsBusy=true;$('save-settings').disabled=true;try{const value=await request('/api/settings',{id,revision,config:settingsDraft()});if(id!==projectId)return;fillSettings(value);settingsMessage('已保存，模型默认值用于新会话');await poll()}catch(error){if(id===projectId)settingsMessage(error.message,true)}finally{settingsBusy=false;$('save-settings').disabled=false}});
+$('settings-form').addEventListener('input',()=>settingsMessage('有未保存的项目设置'));$('reload-settings').addEventListener('click',loadSettings);
+$('rules-button').addEventListener('click',async()=>{
+ if(!projectId)return;
+ try{const value=await request('/api/rules?id='+encodeURIComponent(projectId));
+  const active=value.active_prompt==null?'会话尚未启动':value.active_prompt||'无附加指令';
+  dialog('项目会话指令','当前会话附加指令\n\n'+active+'\n\n已保存配置（下次启动生效）\n\n'+(value.project_prompt||'无附加指令')+'\n\n项目指令文件（具体加载由 Claude Code 原生设置决定）\n\n'+value.rules);
+ }catch(e){toast(e.message)}
+});
+$('quota-button').addEventListener('click',async()=>{const button=$('quota-button');button.disabled=true;try{const value=await request('/api/quota',{});index={...index,quota:newerQuota(value,index?.quota)};renderQuota();toast('订阅额度已更新，查询不调用模型')}catch(e){toast(e.message)}finally{button.disabled=false}});
+document.querySelectorAll('[data-view]').forEach(button=>button.addEventListener('click',()=>{view=button.dataset.view;document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b===button));chatStamp='';if(current)renderChat()}));
+document.querySelectorAll('[data-evidence]').forEach(button=>button.addEventListener('click',()=>{evidence=button.dataset.evidence;document.querySelectorAll('[data-evidence]').forEach(b=>b.classList.toggle('active',b===button));if(current)renderEvidence()}));
+document.querySelectorAll('.nav a').forEach(link=>link.addEventListener('click',()=>{document.querySelectorAll('.nav a').forEach(a=>a.classList.toggle('active',a===link))}));
+$('dialog-close').addEventListener('click',()=>$('detail-dialog').close());$('add-project').addEventListener('click',()=>$('add-dialog').showModal());$('add-close').addEventListener('click',()=>$('add-dialog').close());
+$('add-form').addEventListener('submit',async e=>{e.preventDefault();$('add-submit').disabled=true;$('add-message').textContent='正在添加…';try{const value=await request('/api/projects',{workspace:$('folder-input').value});$('add-dialog').close();$('folder-input').value='';await choose(value.id)}catch(error){$('add-message').textContent=error.message}finally{$('add-submit').disabled=false}});
+let lastRefreshAt=0;
+function refreshPage(){const now=Date.now();if(liveReady&&now-lastLiveAt<20000&&now-lastRefreshAt<30000)return;if(document.hidden&&now-lastRefreshAt<30000)return;lastRefreshAt=now;return poll()}
+refreshPage();setInterval(refreshPage,3000);setInterval(()=>{if(current&&!document.hidden)renderQuotaWait()},1000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){paintProject();refreshPage()}});
+window.addEventListener('pagehide',stopRealtime);
+</script><script nonce="__CSRF__" src="/assets/sync-editor.js"></script><script nonce="__CSRF__" src="/assets/native-commands.zh-CN.js"></script><script nonce="__CSRF__" src="/assets/slash-commands.js"></script><script nonce="__CSRF__" src="/assets/session-ui.js"></script><script nonce="__CSRF__" src="/assets/runtime-ui.js"></script><script nonce="__CSRF__" src="/assets/input-files.js"></script><script nonce="__CSRF__" src="/assets/update-ui.js"></script><script nonce="__CSRF__" src="/assets/desktop-ui.js"></script><script nonce="__CSRF__" src="/assets/usage-ui.js"></script><script nonce="__CSRF__" src="/assets/cache-ui.js"></script><script nonce="__CSRF__" src="/assets/project-sync.js"></script></body></html>

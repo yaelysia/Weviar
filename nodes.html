@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wevia 织域</title>
+<link rel="stylesheet" href="/wevia-ui.css">
+<link rel="stylesheet" href="/nodes.css">
+<link rel="stylesheet" href="/storage.css">
+<link rel="stylesheet" href="/resources.css">
+<script src="/storage.js" defer></script>
+<script src="/nodes.js" defer></script>
+<script src="/management.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <h1><svg class="storage-brand" aria-hidden="true" viewBox="0 0 24 24"><path d="m3 5 5 14 4-10 4 10 5-14M3 5l5 2m8 0 5-2"/></svg>Wevia 织域</h1>
+  <span id="current-device" class="quiet">正在读取本机信息…</span>
+</header>
+<div id="node-workspace" class="layout">
+  <main class="main">
+    <nav id="workspace-tabs" class="work-tabs" aria-label="工作区"></nav>
+    <div class="body">
+      <p id="api-error" class="notice error" role="alert" hidden></p>
+      <p id="operation-message" class="notice" role="status" hidden></p>
+      <div id="node-toolbar" class="console-toolbar" hidden role="group" aria-label="工作区操作">
+        <div id="device-tools" class="tool-group">
+          <button id="manage-device" type="button" disabled>节点管理</button>
+          <button id="add-peer" type="button" disabled>添加设备</button>
+          <button id="refresh" type="button" disabled>重新探测</button>
+          <span class="sep"></span>
+          <button id="edit-peer" type="button" disabled>编辑配对</button>
+          <button id="device-settings" type="button">连接设置</button>
+        </div>
+        <div id="settings-tools" class="tool-group" hidden>
+          <button id="back-device" type="button">返回设备</button><span class="sep"></span>
+          <button id="exit-node" type="button" hidden>退出织域</button>
+        </div>
+        <div id="work-actions" class="tool-group" hidden></div>
+          <div id="overview-tools" class="tool-group" hidden><button id="overview-refresh" type="button">刷新资源</button><button id="overview-devices-link" type="button">设备列表</button><button id="manage-batch" type="button">批量更新</button></div>
+          <div id="cloud-tools" class="tool-group" hidden><button id="cloud-refresh" type="button">刷新数据</button><button id="cloud-back-storage" type="button">返回存储</button></div>
+        <span class="grow"></span>
+        <button id="node-rail-toggle" type="button" aria-pressed="true">导航栏</button>
+        <button id="node-details-toggle" type="button" aria-pressed="true">连接详情</button>
+      </div>
+      <div id="workspace-content" class="workspace-content" hidden>
+        <aside class="sidebar" aria-label="导航栏">
+          <nav id="devices" class="devices" aria-label="设备"></nav>
+          <nav id="settings-nav" class="devices" aria-label="设置分类" hidden></nav>
+          <p id="rail-note" class="rail-note"></p>
+        </aside>
+        <div class="workspace-pages">
+
+      <section id="overview-view" aria-labelledby="overview-title" hidden>
+        <div class="crumbline">总览 <span aria-hidden="true">›</span> <strong>工作区资源</strong></div>
+        <div class="page-scroll"><div class="page-content wide overview-content">
+          <header class="pagehead compact-head"><div class="grow"><h2 id="overview-title">资源总览</h2><p class="kicker">比较节点的空闲算力、内存、显存及磁盘空间，快速选择执行设备。</p></div><span class="preview-status"><span class="indicator" data-tone="good"></span> 资源自动刷新</span></header>
+          <div id="overview-summary" class="summary-strip panel"></div>
+          <section class="resource-section"><div class="section-head"><h3>设备资源 <small id="overview-count"></small></h3><span class="quiet">可用容量 / 总量 · 点击设备查看详情</span></div>
+            <div class="panel table-scroll" id="overview-devices"></div></section>
+          <section class="resource-section"><div class="section-head"><h3>云盘状态 <small>当前节点</small></h3><button id="overview-cloud" type="button">云盘管理</button></div><div class="panel table-scroll" id="overview-clouds"></div></section>
+        </div></div>
+      </section>
+      <section id="cloud-view" aria-labelledby="cloud-title" hidden>
+        <div class="crumbline">云盘管理 <span aria-hidden="true">›</span> <strong>当前节点 · Rclone</strong></div>
+        <div class="page-scroll"><div class="page-content wide cloud-content">
+          <header class="pagehead compact-head"><div class="grow"><h2 id="cloud-title">云盘管理</h2><p class="kicker">容量、传输流量与额度统一查看 · 各云盘独立设置</p></div><span class="preview-status">当前节点 · Rclone</span></header>
+          <div id="cloud-summary" class="summary-strip panel"></div>
+          <div class="section-head cloud-list-head"><h3>已配置云盘 <small id="cloud-count"></small></h3><span class="quiet">用量 / 限额 · 日/月周期按各盘设置</span></div>
+          <p id="cloud-page-error" class="notice error" hidden></p>
+          <div id="cloud-table" class="panel table-scroll"></div>
+          <div id="cloud-details"></div>
+          <p class="quiet footnote">容量以云盘服务返回为准；日/月流量为当前节点通过织域传输的有效载荷估计，不是服务商账单。其他节点或客户端产生的流量不在此统计范围内。</p>
+        </div></div>
+      </section>
+      <section id="device-view" aria-labelledby="device-title" hidden>
+        <div class="crumbline">设备 <span aria-hidden="true">›</span> <strong id="device-crumb"></strong></div>
+        <div class="page-scroll"><div class="page-content wide">
+          <header class="pagehead">
+            <span class="hero-icon" id="device-icon" aria-hidden="true"></span>
+            <div class="grow"><h2 id="device-title"></h2><p class="kicker" id="device-platform"></p></div>
+            <span class="badge" id="device-status"></span>
+          </header>
+          <p id="device-message" class="notice device-message" hidden></p>
+          <div class="device-detail-layout" id="device-detail-layout">
+            <div class="device-main">
+              <div class="section-head"><h3>硬件与资源</h3><span id="device-sample-time" class="quiet"></span></div>
+              <div id="resource-detail" class="device-metrics"></div>
+              <div class="section-head"><h3>磁盘与挂载卷 <small id="device-volume-count"></small></h3><button id="device-open-storage" type="button">打开存储</button></div>
+              <div id="device-disks" class="panel table-scroll"></div>
+              <section class="resource-section" aria-labelledby="capabilities-title">
+                <div class="section-head"><h3 id="capabilities-title">可用能力 <small id="capability-count"></small></h3></div>
+                <div id="capabilities" class="cap-list compact-cap-list"></div>
+              </section>
+            </div>
+            <details id="connection-details" open>
+              <summary>连接详情</summary>
+              <dl id="device-facts" class="facts"></dl>
+              <p class="quiet connection-note">项目文件与 Agent 会话保留在实际执行设备。</p>
+            </details>
+          </div>
+        </div></div>
+      </section>
+      <section id="settings-view" aria-labelledby="settings-title" hidden>
+        <div class="crumbline">本机连接设置 <span aria-hidden="true">›</span> <strong id="settings-crumb"></strong></div>
+        <div class="page-scroll"><div class="page-content">
+        <header class="pagehead">
+          <span class="hero-icon" id="settings-icon" aria-hidden="true"></span>
+          <div class="grow"><h2 id="settings-title">本机连接设置</h2><p id="settings-description" class="kicker"></p></div>
+          <span id="settings-status" class="badge" hidden></span>
+        </header>
+        <section class="capability-section settings-panel" id="setting-updates" hidden aria-labelledby="updates-title">
+          <h3 id="updates-title">织域更新</h3>
+          <div class="capability">
+            <div>
+              <strong id="wevia-installed-version"></strong>
+              <p id="wevia-update-status" role="status"></p>
+            </div>
+            <div class="actions">
+              <button id="wevia-update-check" type="button">检查更新</button>
+              <button class="primary" id="wevia-update-install" type="button" hidden>更新织域</button>
+            </div>
+          </div>
+          <div id="local-service" hidden>
+            <h3 class="section-label">本机服务</h3>
+            <div class="panel setting-row">
+              <div class="grow"><strong>退出织域</strong><p>停止本机节点和 Pigeons 接入，保留配置及独立持久会话。</p></div>
+              <button id="exit-node-service" class="danger" type="button">退出织域</button>
+            </div>
+          </div>
+          <p class="notice">安装更新与文件复制互斥；检查更新不影响正在进行的文件传输。</p>
+        </section>
+        <section class="capability-section settings-panel" id="setting-name" hidden>
+          <h3>设备名称</h3>
+          <form id="name-form" class="local-form panel">
+            <div class="setting-row"><div class="grow"><label for="node-name"><strong>共享设备名称</strong></label>
+              <p class="quiet">名称同步到共享设备目录。清空后使用系统主机名。</p></div>
+              <div class="actions field-actions"><input id="node-name" maxlength="80" autocomplete="off" placeholder="默认使用系统主机名">
+              <button id="save-name" type="submit" class="primary">保存名称</button></div></div>
+          </form>
+          <div class="panel setting-row local-identity"><div class="grow"><strong>本机设备 ID</strong><p class="mono" id="local-device-id"></p></div><button id="copy-local-id" type="button">复制</button></div>
+        </section>
+        <section class="capability-section settings-panel" id="setting-ssh" hidden>
+          <h3>本机接入</h3>
+          <form id="local-form" class="local-form">
+            <div class="panel">
+              <div class="setting-row"><div class="grow"><strong>接入状态</strong><p id="local-connection-status" class="quiet diagnostic"></p></div>
+                <div class="actions"><button id="enable" type="submit" class="primary">启用接入</button><button id="disable" type="button">停止接入</button></div>
+              </div>
+              <div class="setting-row"><div class="grow"><label for="local-port"><strong>本机 SSH 端口</strong></label><p class="quiet">停止接入后可修改端口。</p></div>
+                <input id="local-port" type="number" min="1" max="65535" value="22" required></div>
+            </div>
+            <h3 class="section-label">登录公钥</h3>
+            <div class="panel key-panel">
+              <div class="heading"><label for="local-key"><strong>本机 SSH 登录公钥</strong></label><button id="copy-key" type="button">复制公钥</button></div>
+              <textarea id="local-key" class="mono" rows="2" readonly></textarea>
+              <p class="quiet">在对端 SSH 账户中授权此公钥后，本机即可登录该账户。</p>
+            </div>
+          </form>
+          <p class="notice">配对和凭证保留在本机。共享设备目录的传播不会自动授予其他设备访问权限。</p>
+        </section>
+        <section class="capability-section settings-panel" id="setting-pairs" hidden>
+          <div class="heading"><h3>本机配对</h3><button id="settings-pair" type="button">配对设备</button></div>
+          <div id="pairs"></div>
+        </section>
+        <section class="capability-section settings-panel" id="setting-agent" hidden>
+          <h3>Agent 接入</h3>
+          <div class="capability">
+            <div><strong>Wevia MCP</strong><p>本机 Agent 通过此地址发现设备并调用可访问的能力。是否已连接以 Agent 的 MCP 状态为准。</p>
+              <input id="mcp-address" class="mono" aria-label="本机 MCP 地址" readonly>
+            </div>
+            <button id="copy-mcp" type="button">复制地址</button>
+          </div>
+          <div class="capability">
+            <div><strong>旧版 SSH Skill</strong><p id="agent-skill-status"></p></div>
+            <button id="agent-settings" type="button">管理 Skill</button>
+          </div>
+        </section>
+        <section class="capability-section settings-panel" id="setting-claude" hidden>
+          <h3>Claude Code</h3>
+          <div class="capability">
+            <div><strong id="claude-discovery-status"></strong><p id="claude-discovery-message"></p></div>
+            <button id="detect-claude" type="button">重新检测</button>
+          </div>
+          <div class="capability">
+            <div><strong>节点控制台</strong><p id="settings-claude-console-note">打开独立的 Claude Code 节点控制台。</p></div>
+            <div id="settings-claude-action" class="setting-action"></div>
+          </div>
+          <div id="legacy-console"></div>
+          <p class="notice">Claude Code 是可选能力，不要求所有节点统一安装。</p>
+        </section>
+        </div></div>
+      </section>
+      <section id="work-view" aria-labelledby="work-title" hidden>
+        <div class="crumbline">设备 <span aria-hidden="true">›</span> <strong id="work-crumb"></strong></div>
+        <div class="page-scroll"><div class="page-content wide">
+        <header class="pagehead">
+          <span id="work-icon" class="hero-icon" aria-hidden="true"></span>
+          <div class="grow"><h2 id="work-title"></h2><p id="work-platform" class="kicker"></p></div>
+          <span class="badge" id="work-status"></span>
+        </header>
+        <p class="notice device-message" id="work-message" role="status"></p>
+        <div id="work-launch-card" class="panel work-card" hidden>
+          <span class="hero-icon" id="work-launch-icon" aria-hidden="true"></span>
+          <div class="grow"><h3>在系统终端中连接</h3><p class="quiet">命令在目标设备上执行。SSH 是否登录成功，以实际终端窗口中的结果为准。</p></div>
+          <button id="work-terminal-open" type="button" class="primary">打开系统终端</button>
+        </div>
+        <div id="work-session-section" class="capability-section" hidden>
+          <h3>终端会话 <small id="work-session-count"></small></h3>
+          <div id="work-sessions" aria-label="终端会话" hidden></div>
+        </div>
+        <div id="work-command-panel" class="command" hidden>
+          <label for="work-command"><strong>终端连接命令</strong></label>
+          <div class="actions"><input id="work-command" class="mono" readonly placeholder="尚未取得连接命令"><button id="copy-command" type="button">复制</button></div>
+          <p id="work-command-note" class="quiet">无法自动打开窗口时，可在本机终端运行此命令。</p>
+        </div>
+        <details class="work-connection">
+          <summary>连接详情</summary>
+          <dl id="work-facts" class="facts"></dl>
+        </details>
+        </div></div>
+      </section>
+        </div>
+      </div>
+      <footer id="node-footer" class="console-footer" hidden><span id="summary" role="status">正在读取节点…</span><span class="grow"></span><span id="footer-context"></span><span class="sep"></span><span id="footer-version"></span></footer>
+      <section id="storage-view" aria-label="存储资源管理器" hidden>
+        <div class="tabbar">
+          <div class="tabs" id="storage-tabs" aria-label="目录标签页"></div>
+          <button class="iconbtn plus" id="storage-newTab" title="新建标签页" aria-label="新建标签页" type="button"></button>
+          <div class="tabend">
+            <button class="iconbtn" id="storage-collapseRail" title="显示或隐藏导航栏" aria-label="显示或隐藏导航栏" type="button"></button>
+          </div>
+        </div>
+        <div class="toolbar" id="storage-toolbar" role="group" aria-label="文件操作">
+          <button class="tool" id="storage-copyBtn" type="button" title="复制 (Ctrl+C)" disabled></button>
+          <button class="tool" id="storage-pasteBtn" type="button" title="粘贴到当前目录 (Ctrl+V)" disabled></button>
+          <button class="tool" id="storage-crossCopy" type="button" title="复制选中项目到另一栏" hidden></button>
+          <div class="sep"></div>
+          <button class="tool" id="storage-sortBtn" type="button" aria-haspopup="menu"></button>
+          <button class="tool" id="storage-viewBtn" type="button" aria-haspopup="menu"></button>
+          <div id="storage-clipboard" class="clipboard" hidden></div>
+          <div class="toolright">
+            <button class="tool" id="storage-cloudBtn" type="button">云盘管理</button>
+            <button class="tool" id="storage-splitBtn" type="button"></button>
+            <button class="tool" id="storage-transferBtn" type="button" aria-controls="storage-transferDrawer"></button>
+          </div>
+        </div>
+        <p id="storage-error" class="notice error" role="alert" hidden></p>
+        <div class="work">
+          <aside class="rail" id="storage-rail" aria-label="存储位置"></aside>
+          <div class="panes" id="storage-panes" role="group" aria-label="文件浏览器"></div>
+        </div>
+        <footer class="footer">
+          <span class="status" id="storage-service" role="status">正在读取存储位置…</span>
+          <span class="grow"></span>
+          <button id="storage-transferFooter" type="button" aria-controls="storage-transferDrawer"></button>
+          <div class="sep"></div>
+          <button id="storage-detailsFooter" title="详细信息视图" aria-label="详细信息视图" type="button"></button>
+          <button id="storage-iconsFooter" title="图标视图" aria-label="图标视图" type="button"></button>
+        </footer>
+        <div class="dropdown" id="storage-menu" role="menu"></div>
+        <aside class="transfer" id="storage-transferDrawer" aria-label="传输记录"></aside>
+        <div class="toast" id="storage-toast" role="status"></div>
+      </section>
+    </div>
+  </main>
+</div>
+<main id="exit-view" class="body" hidden>
+  <p id="exit-status" class="notice" role="status"></p>
+</main>
+<dialog id="pair-dialog">
+  <form id="pair-form">
+    <header class="heading"><h2 id="pair-title">添加设备</h2><button id="pair-close" type="button">关闭</button></header>
+    <label for="peer-name">本机配对备注（可留空）</label><input id="peer-name" maxlength="80" autocomplete="off">
+    <label for="peer-endpoint">设备 ID</label><input class="mono" id="peer-endpoint" pattern="[A-Fa-f0-9]{64}" maxlength="64" required spellcheck="false" autocomplete="off">
+    <label for="peer-user">对端 SSH 账号</label><input id="peer-user" pattern="[a-zA-Z0-9_][a-zA-Z0-9_.\-]{0,63}" required autocomplete="off">
+    <p id="pair-error" class="form-message error" role="status"></p>
+    <button id="pair-save" type="submit" class="primary">保存并探测</button>
+  </form>
+</dialog>
+<dialog id="management-dialog" aria-labelledby="management-title">
+  <header class="heading"><h2 id="management-title">节点管理</h2><button id="management-close" type="button">关闭</button></header>
+  <p id="management-context" class="quiet"></p>
+  <div id="management-tabs" class="actions"></div>
+  <p id="management-message" class="notice" role="status" hidden></p>
+  <div id="management-body"></div>
+</dialog>
+<dialog id="cloud-policy-dialog" aria-labelledby="cloud-policy-title">
+  <form id="cloud-policy-form">
+    <header class="heading"><h2 id="cloud-policy-title">传输限制</h2><button id="cloud-policy-close" type="button">关闭</button></header>
+    <p class="quiet" id="cloud-policy-note"></p>
+    <div id="cloud-policy-fields"></div>
+    <div class="reset-settings">
+      <label for="cloud-reset-zone">统计时区<input id="cloud-reset-zone" list="cloud-reset-zones" placeholder="UTC+08:00" pattern="UTC(\+|-)[0-9]{2}:[0-5][0-9]" title="固定 UTC 偏移，例如 UTC+05:45" required></label>
+      <datalist id="cloud-reset-zones"><option value="UTC+00:00"></option><option value="UTC+08:00"></option><option value="UTC+09:00"></option><option value="UTC-08:00"></option></datalist>
+      <label for="cloud-reset-time">日额度重置时刻<input id="cloud-reset-time" type="time" required></label>
+    </div>
+    <p class="quiet policy-hint">留空表示不限；流量额度为 0 时禁止该方向新增传输。月额度每月 1 日按同一时刻重置。日/月额度取较严格的剩余量。</p>
+    <p id="cloud-policy-error" class="form-message error" role="status"></p>
+    <div class="actions policy-actions"><button id="cloud-policy-cancel" type="button">取消</button><button class="primary" type="submit">保存限制</button></div>
+  </form>
+</dialog>
+<dialog id="agent-dialog">
+  <form id="agent-form">
+    <header class="heading"><h2>接入 Agent</h2><button id="agent-close" type="button">关闭</button></header>
+    <p class="quiet">在当前设备的用户目录安装 Workbench Skill。新会话可用它查设备并通过 SSH 操作。</p>
+    <label for="agent-kind">Agent</label>
+    <select id="agent-kind" required>
+      <option value="codex">Codex</option>
+      <option value="claude-code">Claude Code</option>
+    </select>
+    <p class="form-message error" id="agent-error" role="status"></p>
+    <label for="agent-manual-command" id="agent-manual-label" hidden>PowerShell 安装命令</label>
+    <textarea id="agent-manual-command" class="mono" rows="3" readonly hidden></textarea>
+    <button id="agent-install" type="submit" class="primary">安装 Skill</button>
+  </form>
+</dialog>
+</body>
+</html>

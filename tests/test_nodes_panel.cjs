@@ -1,0 +1,133 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+function element() {
+    return {
+        children: [], dataset: {}, textContent: '', style: {}, classList: {toggle() {}, add() {}},
+        append(...nodes) { this.children.push(...nodes); },
+        replaceChildren(...nodes) { this.children = nodes; },
+        setAttribute(name, value) { this[name] = value; },
+        addEventListener(name, listener) { this['on' + name] = listener; }
+    };
+}
+
+async function check() {
+    const elements = new Map();
+    function get(id) {
+        if (!elements.has(id)) elements.set(id, element());
+        return elements.get(id);
+    }
+    const endpoint = 'a'.repeat(64);
+    let reply = {
+        local: {name: '本机', platform: 'linux', mode: 'workbench'},
+        peers: [{endpoint, ssh_user: 'old', name: '已配对设备'}],
+        directory: [], workbench_endpoint: endpoint
+    };
+    let fetchNodes = async () => ({ok: true, json: async () => reply});
+    const storageSnapshots = [];
+    let eventStream = null;
+    class EventStream {
+        constructor(url) { this.url = url; this.handlers = {}; eventStream = this; }
+        addEventListener(name, callback) { this.handlers[name] = callback; }
+        send(name, data) { this.handlers[name]({data: JSON.stringify(data)}); }
+        close() { this.closed = true; }
+    }
+    const statuses = [];
+    const context = vm.createContext({
+        storageView: {sync: value => storageSnapshots.push(value), show() {}, setCloudRows() {}, openLocation() {}, setStatusStream() {}, receiveStatus: data => statuses.push(data)},
+        document: {hidden: true, getElementById: get, createElement: element, addEventListener() {}},
+        location: {origin: 'http://localhost'}, setInterval() {}, endpoint, EventSource: EventStream,
+        fetch: (...args) => fetchNodes(...args), TypeError
+    });
+    vm.runInContext(fs.readFileSync('nodes.js', 'utf8'), context);
+    const run = script => vm.runInContext(script, context);
+    await run('load()');
+    run('selectDevice(endpoint)');
+    assert.equal(get('device-title').textContent, '已配对设备');
+    assert.equal(get('devices').children.flatMap(group => group.children.filter(row => row.className.startsWith('device-button'))).length, 2);
+    const actions = () => get('capabilities').children.map(row => row.children[1]?.textContent);
+    assert.ok(actions().includes('打开终端'));
+    assert.ok(actions().includes('打开同步协作台'));
+
+    reply = {...reply, directory: [{id: endpoint, name: '共享名称', platform: 'linux', capabilities: []}]};
+    await run('load()');
+    assert.equal(get('devices').children.flatMap(group => group.children.filter(row => row.className.startsWith('device-button'))).length, 2);
+    assert.equal(get('device-title').textContent, '共享名称');
+    const sampled = {sampled_at: Date.now()/1000, cpu: {model: 'Fixture CPU', logical: 8, percent: 25}, memory: {used: 1024, total: 2048}, disks: [{path: '/data', used: 512, total: 1024, available: 512}], gpus: []};
+    reply = {...reply, local_resources: sampled, peers: [{...reply.peers[0], last_resources: sampled}]};
+    await run('load()');
+    const flatten = node => typeof node === 'string' ? [node] : [node.textContent, ...node.children.flatMap(flatten)];
+    assert.ok(flatten(get('resource-detail')).includes('Fixture CPU'));
+    assert.ok(get('device-sample-time').textContent.includes('上次采样'));
+    assert.ok(flatten(get('device-disks')).includes('/data'));
+    assert.equal(get('overview-view').hidden, true);
+    run('activate(OVERVIEW)');
+    assert.equal(get('overview-devices').children[0].children[1].children.length, 2);
+    assert.equal(get('device-view').hidden, true);
+    const summaryValue = index => flatten(get('overview-summary').children[index].children[1]).at(-1);
+    assert.equal(summaryValue(2), '未知');
+    assert.equal(summaryValue(3), '未知');
+    reply = {...reply, local_resources: {...sampled, memory: {available: 0}, gpus: [{name: 'Fixture GPU', memory: {available: 0}}]}};
+    await run('load()');
+    assert.equal(summaryValue(2), '0 B');
+    assert.equal(summaryValue(3), '0 B');
+    run('selectDevice(endpoint)');
+    run("terminalResults.set('terminal:' + endpoint, {command: 'old'}); sessionPanels.set('sessions:' + endpoint, {items: []})");
+    reply = {...reply, peers: [{endpoint, ssh_user: 'new'}]};
+    await run('load()');
+    assert.equal(run('terminalResults.size + sessionPanels.size'), 0);
+    assert.equal(storageSnapshots.at(-1), reply);
+
+    run('document.hidden = false; startPanelEvents()');
+    assert.equal(eventStream.url, '/api/nodes-events');
+    eventStream.send('snapshot', {...reply, storage_status: {jobs: []}});
+    eventStream.send('patch', {message: '推送状态', storage_status: {jobs: [{id: 'sample'}]}});
+    assert.equal(run('snapshot.message'), '推送状态');
+    assert.equal(run('snapshot.peers[0].endpoint'), endpoint);
+    assert.equal(statuses.at(-1).jobs[0].id, 'sample');
+    run('document.hidden = true; stopPanelEvents()');
+    assert.equal(eventStream.closed, true);
+
+    const oldPanel = reply;
+    reply = null;
+    await assert.rejects(run('api()'), /无效的响应/);
+
+    reply = oldPanel;
+    run('activate(SETTINGS)');
+    assert.equal(get('exit-node').hidden, true);
+    reply = {...reply, can_exit: true, csrf: 'token'};
+    await run('load()');
+    assert.equal(get('exit-node').hidden, false);
+    fetchNodes = async (_url, options) => {
+        assert.equal(options.method, 'POST');
+        assert.equal(options.headers['X-Workbench-Node'], 'token');
+        assert.deepEqual(JSON.parse(options.body), {action: 'exit-node'});
+        return {ok: false, status: 400, json: async () => ({error: '正在安装更新'})};
+    };
+    await get('exit-node').onclick();
+    assert.equal(get('api-error').textContent, '正在安装更新');
+    assert.equal(get('exit-node').disabled, false);
+
+    fetchNodes = async () => ({ok: true, json: async () => ({accepted: true})});
+    await get('exit-node').onclick();
+    assert.equal(get('node-workspace').hidden, true);
+    assert.equal(get('exit-view').hidden, false);
+    assert.equal(get('exit-status').textContent, '正在退出织域…');
+    fetchNodes = async () => ({ok: false, status: 503, json: async () => ({error: '暂不可用'})});
+    await run('load()');
+    assert.equal(get('exit-status').textContent, '正在退出织域…');
+    fetchNodes = async () => { throw new TypeError('Network error'); };
+    await run('load()');
+    assert.match(get('exit-status').textContent, /织域已退出/);
+    context.document.hidden = false;
+    let polled = false;
+    fetchNodes = async () => {
+        polled = true;
+        throw new TypeError('Network error');
+    };
+    await run('update()');
+    assert.equal(polled, false);
+}
+
+check().catch(error => { console.error(error); process.exitCode = 1; });

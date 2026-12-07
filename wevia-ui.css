@@ -1,0 +1,24 @@
+/* Shared Wevia desktop palette. The node and Claude workspaces keep their own layout and behavior. */
+:root {
+  color-scheme: light;
+  --wevia-font: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  --wevia-chrome: #f1f3f6;
+  --wevia-tabs: #e9edf2;
+  --wevia-rail: #f9fafb;
+  --wevia-surface: #fff;
+  --wevia-ink: #22282f;
+  --wevia-dim: #66717e;
+  --wevia-quiet: #7c8794;
+  --wevia-line: #e3e7eb;
+  --wevia-hover: #f0f4f8;
+  --wevia-selected: #e4effc;
+  --wevia-blue: #2764aa;
+  --wevia-focus: #4787d6;
+  --wevia-green: #367e60;
+  --wevia-warn: #96743c;
+  --wevia-red: #a45a5a;
+  --wevia-footer: #f7f9fb;
+  --wevia-rail-width: 236px;
+  --wevia-header-height: 48px;
+  --wevia-toolbar-height: 49px;
+}

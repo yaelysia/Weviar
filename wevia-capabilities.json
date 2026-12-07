@@ -1,0 +1,85 @@
+{
+  "agent.claude-code.console": {
+    "title": "Claude Code",
+    "port": 18776,
+    "application": "wevia-claude",
+    "parameters": {
+      "id": {
+        "type": "string",
+        "description": "Project ID returned by projects or register_project."
+      },
+      "workspace": {
+        "type": "string",
+        "description": "Existing absolute directory on the execution device."
+      },
+      "session": {
+        "type": "string",
+        "description": "Native session ID returned by sessions or new_session."
+      },
+      "text": {
+        "type": "string"
+      },
+      "message_mode": {
+        "type": "string",
+        "enum": [
+          "steer",
+          "queue"
+        ]
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "request_id": {
+        "type": "string",
+        "description": "Pending request ID in session_state."
+      },
+      "response": {
+        "type": "object",
+        "description": "Use the response shape requested by the pending native event. Tool permissions accept allow or deny; for AskUserQuestion include updatedInput.answers keyed by the original question.",
+        "properties": {
+          "behavior": {
+            "type": "string",
+            "enum": [
+              "allow",
+              "deny"
+            ]
+          },
+          "updatedInput": {
+            "type": "object",
+            "properties": {
+              "answers": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "updatedPermissions": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "actions": {
+      "projects": {"method": "GET", "path": "/api/projects", "description": "List projects on the selected node."},
+      "register_project": {"method": "POST", "path": "/api/projects", "description": "Register an existing directory on the selected node.", "required": ["workspace"]},
+      "sessions": {"method": "GET", "path": "/api/sessions", "description": "List managed sessions. Nodes advertising agent.claude-code.history also discover sessions created outside Wevia.", "required": ["id"]},
+      "new_session": {"method": "POST", "path": "/api/session-new", "description": "Create a draft session. This does not start a model turn.", "required": ["id"]},
+      "resume_session": {"method": "POST", "path": "/api/session-resume", "description": "Continue a managed session. Opening an external native session requires agent.claude-code.history.", "required": ["id", "session"]},
+      "send": {"method": "POST", "path": "/api/message", "description": "Send a message. Use session_state to follow the turn.", "required": ["id", "session", "text"], "optional": ["message_mode"]},
+      "session_state": {"method": "GET", "path": "/api/project", "description": "Read delivery status, recent conversation, and pending native questions or permissions.", "required": ["id", "session"]},
+      "history": {"method": "GET", "path": "/api/session-history", "description": "Read native conversation history on a node advertising agent.claude-code.history.", "required": ["id", "session"], "optional": ["offset"]},
+      "respond": {"method": "POST", "path": "/api/native-response", "description": "Return an authorized response to a pending native request.", "required": ["id", "session", "request_id", "response"]},
+      "interrupt": {"method": "POST", "path": "/api/native-control", "description": "Interrupt the current turn without deleting the session.", "required": ["id", "session"], "defaults": {"request": {"subtype": "interrupt"}}}
+    }
+  }
+}

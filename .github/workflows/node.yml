@@ -1,0 +1,114 @@
+name: 节点与发行包验证
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  git-compat:
+    name: Ubuntu 22.04 Git 2.34.1 派单
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: 构建同平台 Workbench CLI
+        run: cargo build --locked --manifest-path terminal-prototype/Cargo.toml --bin workbench
+      - name: 用发行版 Git 验证本地派单、项目上下文和历史对齐
+        run: |
+          docker run --rm -v "$PWD:/wevia:ro" -w /wevia \
+            -e WEVIA_TEST_CODEX_PROVIDER=/wevia/terminal-prototype/target/debug/workbench \
+            ubuntu:22.04 bash -ec '
+              apt-get -qq update
+              DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends git python3
+              git --version
+              test "$(git --version)" = "git version 2.34.1"
+              python3 -B -m unittest -v tests.test_codex_worktrees tests.test_codex_delegation
+              python3 -B -m unittest -v \
+                tests.test_git_history.GitHistoryCheck.test_batch_alignment_keeps_git_filters_and_literal_paths \
+                tests.test_git_history.GitHistoryCheck.test_alignment_checks_missing_gitlink_even_if_diff_ignores_submodules \
+                tests.test_git_history.GitHistoryCheck.test_alignment_rejects_path_under_redirected_worktree_directory \
+                tests.test_git_history.GitHistoryCheck.test_context_round_trip_preserves_exact_ref_names_and_upgrades_legacy_receipts \
+                tests.test_git_history.GitHistoryCheck.test_context_incremental_bundle_and_missing_receiver_base_retry \
+                tests.test_git_history.GitHistoryCheck.test_context_initializes_missing_repository_and_preserves_unborn_repositories \
+                tests.test_git_history.GitHistoryCheck.test_context_initialization_retries_and_respects_a_concurrent_repository \
+                tests.test_git_history.GitHistoryCheck.test_context_refuses_symbolic_destinations_without_moving_cloud_branches \
+                tests.test_git_history.GitHistoryCheck.test_context_export_rejects_changed_head_while_creating_bundle
+            '
+  node:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            arch: linux-x86_64
+          - os: windows-latest
+            arch: windows-x86_64
+          - os: macos-15
+            arch: darwin-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 编译并验证原生终端
+        run: |
+          cargo test --locked --manifest-path terminal-prototype/Cargo.toml
+          cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml
+      - name: 验证 Rust 系统采样与 Python 接入
+        run: python -B -m unittest -v tests.test_native_system
+      - name: 验证节点能力与更新流程
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            export WEVIA_TEST_TERMINAL="$PWD/terminal-prototype/target/release/workbench-terminal"
+          fi
+          python -B -m unittest tests.test_wevia_manage tests.test_node_performance tests.test_wevia_capabilities tests.test_wevia_update tests.test_node_routing.NodeRoutingTest.test_panel_exit_stops_node_and_receiver_preserves_receiver_settings tests.test_agent_component_update tests.test_agent_job tests.test_agent_probe tests.test_agent_recovery.RecoveryTest.test_native_rejected_handshake_ends_worker_and_keeps_input tests.test_agent_console.AgentConsoleTest.test_history_and_each_sdk_mutation_are_independent tests.test_agent_platform.AgentPlatformTest.test_windows_cache_leaves_nested_junction_target_intact
+      - name: 验证协作台输入与浏览器回归
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python -B -m unittest tests.test_runtime_inputs tests.test_connection_recovery
+          python -B -m unittest tests.test_session_drafts tests.test_performance.ViewPerformanceCheck
+          node tests/test_runtime_inputs.cjs
+          node tests/test_session_ui.cjs
+          node tests/test_markdown.cjs
+          node tests/test_nodes_panel.cjs
+          node tests/test_storage_ui.cjs
+          node tests/test_console_ui.cjs
+      - name: 从本次构建生成 ZIP 并验证存储和原生入口
+        shell: python
+        env:
+          WEVIA_TARGET: ${{ matrix.arch }}
+        run: |
+          import json, os, subprocess, sys
+          from pathlib import Path
+          arch = os.environ['WEVIA_TARGET']
+          subprocess.run([sys.executable, '-B', 'tools/build-node-release.py', '--build-native', '--platform', arch, '--with-rclone'], check=True)
+          release = json.loads(Path('wevia-release.json').read_text(encoding='utf-8'))
+          package = Path('output/distribution') / release['version'] / release['archives'][arch].format(**release)
+          subprocess.run([sys.executable, '-B', 'tools/test-node-package.py', str(package), '--require-rclone'], check=True)
+      - name: 使用发行版 Rclone 验证存储和配对传输
+        shell: python
+        env:
+          WEVIA_TARGET: ${{ matrix.arch }}
+        run: |
+          import os, subprocess, sys
+          from pathlib import Path
+          binary_dir = Path('output/rclone', os.environ['WEVIA_TARGET']).resolve()
+          os.environ['PATH'] = str(binary_dir) + os.pathsep + os.environ['PATH']
+          subprocess.run([sys.executable, '-B', '-m', 'unittest', 'tests.test_storage_browse',
+                          'tests.test_storage_metadata', 'tests.test_wevia_storage',
+                          'tests.test_storage_peer', 'tests.test_storage_batch'], check=True)
+      - name: 保存本次验收包（非正式发布）
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: wevia-${{ matrix.arch }}
+          path: output/distribution/*/wevia-*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

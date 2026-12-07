@@ -1,0 +1,301 @@
+const assert = require('node:assert/strict');
+const {spawnSync} = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {pathToFileURL} = require('node:url');
+const test = require('node:test');
+
+// Run the shipped page and scripts in a browser, replacing only the network boundary.
+async function exerciseExplorer() {
+    const byId = id => document.getElementById('storage-' + id);
+    const textButton = (root, text) => [...root.querySelectorAll('button')].find(b => b.textContent.trim() === text);
+    const check = (condition, message) => { if (!condition) throw new Error(message); };
+    const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
+    async function waitFor(condition, message) {
+        for (let i = 0; i < 100; i++) {
+            if (condition()) return;
+            await tick(10);
+        }
+        throw new Error(message);
+    }
+    const source = {id: 'local', kind: 'local', name: '本机', path: '/home', status: 'online', roots: ['/'],
+        shortcuts: [{id: 'work', name: '工作目录', path: '/work'}]};
+    const remote = {id: 'remote/drive', kind: 'remote', name: '云盘', path: '', status: 'configured'};
+    const calls = [], polls = [];
+    const cursor = {view: 'token', directory: false, name: 'needle1.txt', value: 1};
+    let releaseOldBrowse, releaseSlowSearch, releaseCapacity, releaseReturn, holdReturn = false, available = true, peer = null, copyNumber = 0;
+    let cloudQuota = {used: 1024, free: 0};
+    let panelDevices = [source];
+    let cloudPolicy = {upload_limit: null, download_limit: null, upload_day_limit: null, download_day_limit: null,
+        upload_rate: null, download_rate: null, zone: 'UTC+05:45', reset: '00:00'};
+    function listing(location, name, next = null) {
+        const path = location.path;
+        return {path, connection: location.connection, parent: '/', breadcrumbs: [{name: path || '云盘', path}], total: 250, matched: 2,
+            entries: [{name, path: (path || '') + '/' + name, directory: false, size: 1, type: 'txt'}], next};
+    }
+    window.fetch = async (url, options) => {
+        check(url === '/api/nodes', 'Unexpected API URL: ' + url);
+        let data;
+        if (!options.body) {
+            data = {local: {name: '本机', platform: 'linux'}, local_resources: {sampled_at: Date.now()/1000,
+                cpu: {logical: 8, percent: 25}, memory: {total: 2048, used: 1024, available: 1024}, gpus: [],
+                disks: [{path: '/', total: 4096, used: 1024, available: 3072}]},
+                csrf: 'fixture', peers: [], directory: [], storage_devices: panelDevices};
+        } else {
+            check(options.method === 'POST' && options.headers['X-Workbench-Node'] === 'fixture', 'Missing node API headers');
+            const payload = JSON.parse(options.body);
+            const {action, location} = payload;
+            calls.push(payload);
+            if (action === 'refresh') data = {};
+            else if (action === 'storage-sources') data = {sources: [source, ...(peer ? [peer] : []), remote], available,
+                warning: available ? '' : '当前设备未提供存储功能'};
+            else if (action === 'storage-cloud-summary') data = {remotes: [{name: 'drive', policy: cloudPolicy,
+                history: [{date: '12/07', upload: 1024, download: 2048}],
+                usage: {upload: {bytes: 1024, today: 1024, speed: 0, running: false,
+                    remaining: cloudPolicy.upload_limit == null ? null : cloudPolicy.upload_limit - 1024,
+                    day_remaining: cloudPolicy.upload_day_limit == null ? null : cloudPolicy.upload_day_limit - 1024},
+                    download: {bytes: 2048, today: 2048, speed: 0, running: false, remaining: null, day_remaining: null}}}]};
+            else if (action === 'storage-cloud-capacity') {
+                if (!releaseCapacity) await new Promise(resolve => { releaseCapacity = resolve; });
+                data = {quota: cloudQuota};
+            }
+            else if (action === 'storage-cloud-policy') { cloudPolicy = payload.policy; data = {accepted: true}; }
+            else if (action === 'storage-status') data = await new Promise(resolve => polls.push(resolve));
+            else if (action === 'storage-copy') data = {job: ++copyNumber === 1 ? 'new' : 'new2'};
+            else if (action === 'storage-cancel') data = {accepted: true};
+            else if (action === 'storage-browse') {
+                if (location.path === '/home') await new Promise(resolve => { releaseOldBrowse = resolve; });
+                if (location.path === '/work' && holdReturn) await new Promise(resolve => { releaseReturn = resolve; });
+                if (payload.query === 'slow-first') await new Promise(resolve => { releaseSlowSearch = resolve; });
+                const searching = payload.query === 'needle';
+                const name = searching ? (payload.after ? 'needle2.txt' : 'needle1.txt') : 'sample.txt';
+                data = listing(location, name, searching && !payload.after ? cursor : null);
+                if (location.source.startsWith('peer/')) {
+                    data.entries = [{name: 'docs', path: '/docs', directory: true}];
+                }
+                if (location.source === remote.id) {
+                    data.entries[0].path_error = '此位置有多个同名项目，请先重命名。';
+                    data.entries.push({...data.entries[0], size: 99});
+                } else if (searching) data.entries[0].object_id = 'object-2';
+            } else throw new Error('Unexpected operation: ' + action);
+        }
+        return new Response(JSON.stringify(data));
+    };
+    await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once: true}));
+    const tabs = document.getElementById('workspace-tabs');
+    await waitFor(() => !document.getElementById('add-peer').disabled, 'No node snapshot');
+    textButton(tabs, '存储').click();
+    await waitFor(() => releaseOldBrowse && polls.length, 'Initial requests missing');
+    textButton(byId('rail'), '工作目录').click();
+    const panes = () => [...byId('panes').querySelectorAll('.pane')];
+    const row = (pane, name) => [...pane.querySelectorAll('[role="option"]')].find(el => el.querySelector('.name').textContent === name);
+    await waitFor(() => row(panes()[0], 'sample.txt'), 'New navigation waited for the obsolete directory');
+    check(calls.filter(c => c.action === 'storage-browse').length === 2, 'Latest navigation did not overtake the old read');
+    releaseOldBrowse();
+    await tick();
+    check(byId('rail').textContent.includes('3 KiB 可用') && panes()[0].querySelector('.current-volume').textContent.includes('3 KiB 可用'), 'Volume capacity missing from storage navigation or current directory');
+    check(row(panes()[0], 'sample.txt').dataset.path === '/work/sample.txt', 'A stale browse replaced the current directory');
+    holdReturn = true;
+    byId('newTab').click();
+    check(byId('tabs').children.length === 2 && row(panes()[0], 'sample.txt'),
+        'Cached directory did not render synchronously before its request completed');
+    check(panes()[0].querySelector('.panel-status').textContent.includes('正在刷新'), 'Cached page is not marked as refreshing');
+    row(panes()[0], 'sample.txt').click();
+    check(byId('copyBtn').disabled, 'A cached page allowed a copy before verification');
+    await waitFor(() => releaseReturn, 'Background refresh did not start');
+    holdReturn = false; releaseReturn();
+    await waitFor(() => !byId('copyBtn').disabled, 'Identical readback lost the selection or failed to unlock copying');
+    byId('tabs').querySelector('.active [aria-label="关闭标签页"]').click();
+    check(byId('tabs').children.length === 1 && panes().length === 1, 'Closing a tab did not restore the original pane');
+
+    byId('splitBtn').click();
+    await waitFor(() => panes().length === 2 && row(panes()[1], 'sample.txt'), 'Second pane did not load');
+    const [left, right] = panes();
+    check(right.querySelector('.current-volume').textContent.includes('容量未知'), 'Cloud capacity should be unknown before its probe returns');
+    const browsesBeforeCapacity = calls.filter(c => c.action === 'storage-browse').length;
+    releaseCapacity();
+    await waitFor(() => byId('rail').textContent.includes('0 B 可用') &&
+        right.querySelector('.current-volume').textContent.includes('0 B 可用'), 'Late capacity response did not update the cloud rail and open directory');
+    check(calls.filter(c => c.action === 'storage-browse').length === browsesBeforeCapacity, 'Cloud capacity update rescanned the directory');
+    const duplicates = right.querySelectorAll('[role="option"]');
+    duplicates[1].click();
+    check(right.querySelectorAll('[aria-selected="true"]').length === 1 && duplicates[1].classList.contains('selected'),
+        'Selecting one duplicate name selected multiple rows');
+    check(byId('copyBtn').disabled && byId('crossCopy').disabled && byId('toast').textContent.includes('同名'),
+        'A duplicate object was offered for a path-based copy');
+    const leftRect = left.getBoundingClientRect(), rightRect = right.getBoundingClientRect();
+    check(leftRect.width > 0 && rightRect.width > 0 && rightRect.left >= leftRect.right - 1
+        && Math.abs(rightRect.top - leftRect.top) <= 1, 'Desktop split panes are not side by side');
+    const search = left.querySelector('input[type="search"]');
+    const browseCalls = () => calls.filter(c => c.action === 'storage-browse');
+    left.querySelector('[aria-label="刷新目录"]').click();
+    await waitFor(() => browseCalls().at(-1).refresh && row(left, 'sample.txt'), 'Refresh did not request a fresh listing');
+    search.value = 'slow-first';
+    search.dispatchEvent(new Event('input', {bubbles: true}));
+    await waitFor(() => releaseSlowSearch, 'Slow search did not start');
+    const before = calls.filter(c => c.action === 'storage-browse').length;
+    for (const value of ['superseded', 'needle']) {
+        search.value = value;
+        search.dispatchEvent(new Event('input', {bubbles: true}));
+        await tick(20);
+    }
+    await waitFor(() => row(left, 'needle1.txt'), 'Latest search waited for the slow obsolete search');
+    check(calls.filter(c => c.action === 'storage-browse').length === before + 1, 'Obsolete searches accumulated');
+    releaseSlowSearch();
+    await tick();
+    check(!calls.some(c => c.query === 'superseded'), 'An obsolete pending search was executed');
+    check(left.querySelector('.panel-status').textContent.includes('2 / 250'), 'Missing server counts');
+    textButton(left, '下一页').click();
+    await waitFor(() => row(left, 'needle2.txt'), 'Second page did not load');
+    const page = calls.filter(c => c.action === 'storage-browse').at(-1);
+    check(page.query === 'needle' && page.location.path === '/work' && page.sort === 'name' && page.order === 'asc'
+        && !page.refresh && JSON.stringify(page.after) === JSON.stringify(cursor), 'Search or pagination contract was lost');
+    check(row(right, 'sample.txt'), 'Left navigation changed the destination pane');
+
+    row(left, 'needle2.txt').click();
+    byId('copyBtn').click();
+    check(!byId('clipboard').hidden && !calls.some(c => c.action === 'storage-copy'), 'Selecting Copy should only fill the clipboard');
+    byId('crossCopy').click();
+    await waitFor(() => polls.length >= 2, 'New transfer was not polled');
+    check(byId('transferDrawer').classList.contains('open'), 'The accepted copy did not open the transfer drawer');
+    const copies = calls.filter(c => c.action === 'storage-copy');
+    check(copies.length === 1 && copies[0].source.source === 'local' && copies[0].source.path === '/work/needle2.txt'
+        && copies[0].source.object_id === 'object-2'
+        && copies[0].destination.source === remote.id && copies[0].destination.path === '' && copies[0].directory === false,
+    'Copy did not preserve the backend source and destination');
+    polls[0]({jobs: []});
+    await tick();
+    check(byId('crossCopy').disabled && byId('toast').textContent.includes('已开始复制'), 'An old poll finished the new copy');
+    polls[1]({jobs: [{id: 'other', phase: 'complete', name: 'other', target: '/a'},
+        {id: 'new', phase: 'cancelled', name: 'needle2.txt', target: '/b'}]});
+    await waitFor(() => byId('toast').textContent.includes('已取消'), 'Missing terminal state for the selected job');
+
+    // The existing node snapshot refresh updates the rail and revokes old
+    // file references, without polling Rclone configuration on every probe.
+    const nav = name => [...byId('rail').querySelectorAll('.navrow')]
+        .find(item => item.querySelector('.nlabel').textContent === name);
+    peer = {id: 'peer/' + 'a'.repeat(64), kind: 'peer', name: '远端设备',
+        path: '/', roots: ['/'], status: 'online', connection: 'alice'};
+    panelDevices = [source, peer];
+    const sourceCalls = calls.filter(c => c.action === 'storage-sources').length;
+    await load();
+    check(nav('远端设备'), 'The paired device did not appear after the node refresh');
+    nav('远端设备').dispatchEvent(new Event('pointerenter'));
+    await waitFor(() => calls.some(c => c.action === 'storage-browse' && c.location.source === peer.id),
+        'Hover did not prefetch the peer root');
+    await tick();
+    nav('远端设备').click();
+    check(row(panes()[0], 'docs'), 'Prefetched peer root did not render on click');
+    await waitFor(() => !panes()[0].querySelector('.panel-status').textContent.includes('正在刷新'), 'Peer refresh did not finish');
+    check(calls.filter(c => c.action === 'storage-browse').at(-1).location.connection === 'alice', 'Peer browse was not bound');
+    row(panes()[0], 'docs').click();
+    byId('copyBtn').click();
+    const beforeRename = calls.filter(c => c.action === 'storage-browse').length;
+    peer = {...peer, name: '远端新名称', status: 'offline'};
+    panelDevices = [source, peer];
+    await load();
+    check(nav('远端新名称').classList.contains('offline') && !byId('clipboard').hidden
+        && row(panes()[0], 'docs').classList.contains('selected'), 'A metadata-only refresh lost the selection or status');
+    check(calls.filter(c => c.action === 'storage-browse').length === beforeRename, 'Metadata-only refresh scanned the directory');
+    peer = {...peer, status: 'online', connection: 'bob'};
+    panelDevices = [source, peer];
+    await load();
+    await waitFor(() => row(panes()[0], 'docs'), 'New pairing was not browsed');
+    check(byId('clipboard').hidden && byId('pasteBtn').disabled && byId('copyBtn').disabled
+        && panes()[0].querySelector('[aria-label="后退"]').disabled, 'Old pairing references or history survived');
+    check(calls.filter(c => c.action === 'storage-browse').at(-1).location.connection === 'bob', 'Browse reused the old pairing');
+    row(panes()[0], 'docs').click();
+    byId('copyBtn').click();
+    nav('工作目录').click();
+    await waitFor(() => row(panes()[0], 'sample.txt') && !panes()[0].querySelector('.panel-status').textContent.includes('正在刷新'), 'Return to local folder failed');
+    byId('pasteBtn').click();
+    await waitFor(() => calls.filter(c => c.action === 'storage-copy').length === 2, 'Paste did not submit a bound copy');
+    const boundCopy = calls.filter(c => c.action === 'storage-copy').at(-1);
+    check(boundCopy.source.connection === 'bob' && boundCopy.source.source === peer.id
+        && boundCopy.destination.source === 'local', 'Paste lost the pairing binding');
+    await tick();
+    polls.at(-1)({jobs: [{id: 'new2', phase: 'running', name: 'docs', target: '/work/docs', directory: true,
+        stage: 'materialize', bytes: 3, total: 8}]});
+    await waitFor(() => byId('transferDrawer').textContent.includes('正在目标设备写入文件 · '),
+        'Materializing an archive lost its stage when file byte counts arrived');
+    panes()[0].querySelector('[aria-label="编辑路径"]').click();
+    const address = panes()[0].querySelector('[aria-label="输入目录路径"]');
+    address.value = '/work/docs/current';
+    address.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+    await waitFor(() => row(panes()[0], 'sample.txt')?.dataset.path === '/work/docs/current/sample.txt',
+        'Could not open a nested destination while copying');
+    const beforeFinish = browseCalls().length;
+    const beforeCancel = polls.length;
+    textButton(byId('transferDrawer'), '取消').click();
+    await waitFor(() => polls.length > beforeCancel, 'Cancellation did not poll the worker');
+    polls.at(-1)({jobs: [{id: 'new2', phase: 'cancelled', name: 'docs', target: '/work/docs', directory: true}]});
+    await waitFor(() => byId('toast').textContent.includes('已取消'), 'Second copy did not settle');
+    check(browseCalls().length === beforeFinish + 1 && browseCalls().at(-1).location.path === '/work/docs/current',
+        'A partially written destination subtree retained its stale listing');
+    peer = null;
+    panelDevices = [source];
+    await load();
+    check(!nav('远端新名称') && byId('clipboard').hidden, 'Unpair did not invalidate the clipboard and rail');
+    check(calls.filter(c => c.action === 'storage-sources').length === sourceCalls, 'Node updates reran Rclone source discovery');
+
+    byId('cloudBtn').click();
+    const cloudPage = document.getElementById('cloud-view'), cloudTable = document.getElementById('cloud-table');
+    const dialog = document.getElementById('cloud-policy-dialog');
+    await waitFor(() => !cloudPage.hidden && cloudTable.textContent.includes('0 B 可用'), 'Cloud workspace did not preserve zero and unknown capacity');
+    check(cloudTable.textContent.includes('今日上传') && cloudTable.textContent.includes('本月下载') &&
+        document.getElementById('cloud-details').textContent.includes('近 7 日流量'), 'Cloud periods and history were not presented separately');
+    textButton(cloudTable, '编辑限制').click();
+    check(dialog.open, 'Selected cloud did not open policy editor');
+    check(document.getElementById('cloud-reset-zone').value === 'UTC+05:45', 'Editor lost the existing fractional UTC offset');
+    dialog.querySelector('[name="upload_day_limit"]').value = '2';
+    dialog.querySelector('[name="upload_limit"]').value = '5';
+    dialog.querySelector('[name="download_rate"]').value = '1.5';
+    document.getElementById('cloud-reset-zone').value = 'UTC-03:30';
+    document.getElementById('cloud-reset-time').value = '08:30';
+    textButton(dialog, '保存限制').click();
+    await waitFor(() => !dialog.open && cloudPolicy.upload_day_limit === 2 * 2 ** 30, 'Cloud policy did not save');
+    check(cloudPolicy.upload_limit === 5 * 2 ** 30 && cloudPolicy.download_rate === 1.5 * 2 ** 20 &&
+        cloudPolicy.upload_rate === null && cloudPolicy.zone === 'UTC-03:30' && cloudPolicy.reset === '08:30',
+        'Cloud policy periods, units or unlimited values are wrong');
+    cloudQuota = {total: 5 * 2 ** 30, used: 2 ** 30, free: 4 * 2 ** 30, free_estimated: true};
+    const cloudRefresh = document.getElementById('cloud-refresh');
+    await waitFor(() => !cloudRefresh.disabled, 'Cloud refresh did not finish');
+    cloudRefresh.click();
+    await waitFor(() => cloudTable.textContent.includes('约 4 GiB 可用'), 'Cloud workspace did not label estimated free space');
+    document.getElementById('cloud-back-storage').click();
+    check(cloudPage.hidden && !byId('view').hidden, 'Cloud management did not return to the storage workspace');
+    check(byId('rail').textContent.includes('约 4 GiB 可用'), 'Storage rail did not label estimated free space');
+    nav('云盘').click();
+    check(panes().some(pane => pane.querySelector('.current-volume').textContent.includes('约 4 GiB 可用')),
+        'Open cloud directory did not label estimated free space');
+
+    available = false;
+    byId('rail').querySelector('[aria-label="刷新存储位置"]').click();
+    await waitFor(() => !byId('error').hidden && byId('error').textContent === '当前设备未提供存储功能', 'Missing unavailable status');
+    check(!byId('panes').querySelector('[role="option"]') && byId('copyBtn').disabled && byId('pasteBtn').disabled
+        && byId('crossCopy').disabled, 'Unavailable storage kept stale entries or enabled copying');
+    byId('splitBtn').click();
+    check(panes().length === 1 && byId('crossCopy').hidden, 'Single-pane mode did not close the destination pane');
+}
+
+test('the storage explorer uses the node API and ignores stale browse and transfer responses', t => {
+    const browsers = process.env.CHROME_BIN ? [process.env.CHROME_BIN] : ['google-chrome', 'chromium', 'chromium-browser'];
+    const chrome = browsers.find(bin => spawnSync(bin, ['--version'], {encoding: 'utf8'}).status === 0);
+    assert.ok(chrome, 'Set CHROME_BIN to a Chrome or Chromium executable to run the storage UI regression.');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wevia-storage-ui-'));
+    t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+    const root = path.resolve(__dirname, '..');
+    const html = fs.readFileSync(path.join(root, 'nodes.html'), 'utf8').replace(/(href|src)="\/([^"/]+)"/g,
+        (_, attr, file) => `${attr}="${pathToFileURL(path.join(root, file)).href}"`);
+    const harness = `<script>(${exerciseExplorer.toString()})().then(() => { document.body.textContent = 'EXPLORER_PASS'; },
+        error => { document.body.textContent = 'EXPLORER_FAIL ' + error.stack; });</script>`;
+    const page = path.join(dir, 'index.html');
+    fs.writeFileSync(page, html.replace('<head>', '<head>' + harness));
+    const {stdout, stderr, status, error} = spawnSync(chrome, ['--headless', '--no-sandbox', '--disable-gpu',
+        '--disable-dev-shm-usage', '--window-size=1440,960', `--user-data-dir=${path.join(dir, 'profile')}`, '--virtual-time-budget=8000',
+        '--dump-dom', pathToFileURL(page).href], {encoding: 'utf8', timeout: 30000});
+    assert.ifError(error);
+    assert.equal(status, 0, stderr);
+    assert.match(stdout.slice(stdout.lastIndexOf('<body>')), /<body>EXPLORER_PASS<\/body>/);
+});

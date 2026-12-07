@@ -1,0 +1,80 @@
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import wevia_capabilities as caps
+import wevia_claude as cc
+from wevia_update import VERSION
+
+
+class ComponentUpdateTest(unittest.TestCase):
+    def test_old_managed_dashboard_restarts_separately_from_sessions(self):
+        with tempfile.TemporaryDirectory() as root:
+            state, program = Path(root).resolve() / 'state', Path(root).resolve() / 'worker'
+            program.touch()
+            old = {'app': 'wevia-claude', 'root': '/previous', 'owner': 'node'}
+            new = {**old, 'root': str(cc.ROOT), 'version': VERSION, 'state': str(state.resolve())}
+            def cmd(args, **kwargs):
+                output = {'--version': '2.0', 'status': '{"loggedIn":true}'}.get(args[-1], '')
+                return subprocess.CompletedProcess(args, 0, output, '')
+            with patch.object(cc, 'cli_path', return_value='claude'), patch.object(cc.getpass, 'getuser', return_value='node'), \
+                    patch.object(caps, 'component_json', side_effect=[old, old, new]), \
+                    patch.object(cc.subprocess, 'run', side_effect=cmd) as run:
+                self.assertTrue(cc.discover(state, program, node_state=Path(root) / 'node')['ready'])
+                self.assertEqual([record.args[0][-1] for record in run.call_args_list], ['--version', 'status', 'stop', 'start'])
+                self.assertEqual(run.call_args_list[-2].kwargs['env']['WEVIA_CLAUDE_STATE'], str(state.resolve()))
+                self.assertEqual(run.call_args_list[-1].kwargs['env']['WEVIA_NODE_STATE_DIR'], str((Path(root) / 'node').resolve()))
+
+    def test_launch_timeout_adopts_only_the_expected_managed_component(self):
+        with tempfile.TemporaryDirectory() as root:
+            state, program = Path(root).resolve() / 'state', Path(root).resolve() / 'worker'
+            program.touch()
+            def cmd(args, **kwargs):
+                if args[-1] == 'start':
+                    raise subprocess.TimeoutExpired(args, 20)
+                output = {'--version': '2.0', 'status': '{"loggedIn":true}'}[args[-1]]
+                return subprocess.CompletedProcess(args, 0, output, '')
+            expected = {'app': 'wevia-claude', 'root': str(cc.ROOT), 'owner': 'node', 'version': VERSION,
+                        'state': str(state), 'native_history': True}
+            for health, ready in ((expected, True), ({**expected, 'state': '/different'}, False)):
+                with patch.object(cc, 'cli_path', return_value='claude'), patch.object(cc.getpass, 'getuser', return_value='node'), \
+                        patch.object(caps, 'component_json', side_effect=[OSError(), health, health]), \
+                        patch.object(cc.subprocess, 'run', side_effect=cmd):
+                    self.assertIs(cc.discover(state, program)['ready'], ready)
+
+    def test_dashboard_health_ignores_proxy_and_loopback_reverse_dns(self):
+        import os
+        import socket
+        import threading
+        import dashboard
+        with patch.object(socket, 'getfqdn', side_effect=AssertionError('unexpected DNS')), \
+                patch.dict(os.environ, {'http_proxy': 'http://127.0.0.1:1', 'no_proxy': ''}), \
+                dashboard.LoopbackServer(('127.0.0.1', 0), dashboard.Handler) as server, \
+                patch.object(dashboard, 'PORT', server.server_port):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                dashboard.dashboard_health(1)
+            finally:
+                server.shutdown()
+
+    def test_local_version_check_does_not_restrict_paired_older_nodes(self):
+        old = {'app': 'wevia-claude', 'root': '/different', 'owner': 'node'}
+        with patch.object(caps, 'component_json', return_value=old):
+            self.assertFalse(caps.component_ready(f'http://127.0.0.1:{cc.PORT}', caps.CLAUDE, 'node'))
+            self.assertTrue(caps.component_ready('http://127.0.0.1:12346', caps.CLAUDE, 'node'))
+
+    def test_console_display_name_comes_from_explicit_node_state(self):
+        import json
+        import os
+        import socket
+        import dashboard
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'WEVIA_NODE_STATE_DIR': root}), \
+                patch.object(socket, 'gethostname', return_value='fallback'):
+            path = Path(root) / 'device.json'
+            self.assertEqual(dashboard.execution_device_name(), 'fallback')
+            path.write_text(json.dumps({'name': '织域设备 <A>'}), encoding='utf-8')
+            self.assertEqual(dashboard.execution_device_name(), '织域设备 <A>')
+            path.write_text('broken', encoding='utf-8')
+            self.assertEqual(dashboard.execution_device_name(), 'fallback')

@@ -1,0 +1,323 @@
+"""Incremental native tool/task index on the existing Linux runtime filesystem."""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import base64
+import json
+from pathlib import Path
+import re
+import sqlite3
+import threading
+
+import attachments
+
+LOCKS = {}
+INDEX_VERSION = '4'
+PAGE_CHARS = 16000
+
+
+def wb():
+    import workbench
+    return workbench
+
+
+@contextmanager
+def database(route):
+    connection = sqlite3.connect(wb().runtime_folder(route) / 'activity.sqlite', timeout=15)
+    connection.row_factory = sqlite3.Row
+    connection.executescript('''
+        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS tools (
+            session TEXT, id TEXT, name TEXT, native_uuid TEXT, input TEXT, output TEXT,
+            status TEXT, started TEXT, finished TEXT, duration REAL, exit_code INTEGER,
+            PRIMARY KEY(session,id));
+        CREATE TABLE IF NOT EXISTS tasks (
+            session TEXT, id TEXT, run_id TEXT NOT NULL, description TEXT, kind TEXT, status TEXT,
+            parent TEXT, tool_id TEXT, detail TEXT, updated TEXT,
+            PRIMARY KEY(session,id,run_id));
+        CREATE TABLE IF NOT EXISTS input_receipts (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS output_pages (
+            session TEXT, id TEXT, page INTEGER, text TEXT NOT NULL,
+            PRIMARY KEY(session,id,page)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS output_meta (
+            session TEXT, id TEXT, length INTEGER NOT NULL, detail TEXT,
+            PRIMARY KEY(session,id)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS contexts (session TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS native_catalog (session TEXT PRIMARY KEY, value TEXT);
+    ''')
+    try:
+        yield connection
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def confirm_input(route, identifier):
+    with database(route) as db:
+        db.execute('INSERT OR IGNORE INTO input_receipts VALUES (?)',(identifier,))
+
+
+def with_input_receipts(route, messages):
+    ids=[row['id'] for row in messages if row.get('delivery')=='queued']
+    if not ids or not (wb().runtime_folder(route)/'activity.sqlite').is_file():return messages
+    with database(route) as db:
+        placeholders=','.join('?' for _ in ids)
+        confirmed={r[0] for r in db.execute('SELECT id FROM input_receipts WHERE id IN ('+placeholders+')',ids)}
+    return [{**row,'cli_confirmed':True} if row['id'] in confirmed else row for row in messages]
+
+
+def timestamp(event):
+    return event.get('timestamp') or datetime.now(timezone.utc).isoformat()
+
+
+def output_text(content, omit_images=False):
+    if isinstance(content,str):return content
+    if isinstance(content,list):
+        return '\n'.join(b['text'] if isinstance(b,dict) and 'text' in b else json.dumps(b,ensure_ascii=False)
+                         for b in content if not (omit_images and image_sources([b])))
+    return json.dumps(content,ensure_ascii=False,indent=2)
+
+
+def store_pages(db, session, identifier, text, detail=None):
+    key=(session,identifier)
+    db.execute('DELETE FROM output_pages WHERE session=? AND id=?',key)
+    db.executemany('INSERT INTO output_pages VALUES (?,?,?,?)',
+                   ((*key,pos//PAGE_CHARS,text[pos:pos+PAGE_CHARS]) for pos in range(0,len(text),PAGE_CHARS)))
+    db.execute('INSERT OR REPLACE INTO output_meta VALUES (?,?,?,?)',
+               (*key,len(text),json.dumps(detail,ensure_ascii=False) if detail is not None else None))
+
+
+def output_page(db, key, length, offset, count):
+    end=min(offset+count,length)
+    rows=db.execute('SELECT text FROM output_pages WHERE session=? AND id=? AND page BETWEEN ? AND ? ORDER BY page',
+                    (*key,offset//PAGE_CHARS,(end-1)//PAGE_CHARS)) if offset<end else ()
+    text=''.join(row[0] for row in rows)
+    start=offset%PAGE_CHARS
+    return {'output':text[start:start+count],'offset':offset,'next_offset':end,'eof':end>=length}
+
+
+def image_sources(content):
+    if not isinstance(content,list):
+        return []
+    return [block['source'] for block in content
+            if isinstance(block,dict) and block.get('type')=='image'
+            and isinstance(block.get('source'),dict) and block['source'].get('type')=='base64'
+            and isinstance(block['source'].get('data'),str)]
+
+
+def observe(db, event, fallback=None, log_offset=None):
+    kind, subtype = event.get('type'), event.get('subtype')
+    if kind not in ('assistant', 'user', 'system', 'tool_progress', 'control_response'):
+        return False
+    session = event.get('session_id') or fallback or ''
+    at = timestamp(event)
+    changed = False
+    info = {}
+    if kind == 'system' and subtype == 'init':
+        info = {k: event[k] for k in ('tools', 'mcp_servers', 'plugins', 'skills', 'model', 'claude_code_version', 'capabilities') if k in event}
+    elif kind == 'system' and subtype in ('commands_changed', 'skills_changed'):
+        info = {k: event[k] for k in ('commands', 'skills') if k in event}
+    elif kind == 'control_response':
+        response = event.get('response', {})
+        value = response.get('response', {})
+        if response.get('subtype') == 'success':
+            info = {k: value[k] for k in ('models', 'commands', 'agents', 'plugins', 'claude_code_version') if k in value}
+    if info:
+        previous = db.execute('SELECT value FROM native_catalog WHERE session=?', (session,)).fetchone()
+        value = {**(json.loads(previous[0]) if previous else {}), **info}
+        db.execute('INSERT OR REPLACE INTO native_catalog VALUES (?,?)', (session, json.dumps(value, ensure_ascii=False)))
+        changed = True
+    if kind in ('assistant', 'user'):
+        message = event.get('message', {})
+        usage = message.get('usage')
+        if kind == 'assistant' and usage:
+            total = sum(usage.get(k, 0) or 0 for k in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
+            db.execute('INSERT OR REPLACE INTO contexts VALUES (?,?)', (session, json.dumps(
+                {'totalTokens': total, 'source': 'last_response', 'approximate': True, 'at': at, 'model': message.get('model'), 'usage': usage})))
+            changed = True
+        content = message.get('content', [])
+        for block in content if isinstance(content, list) else []:
+            if block.get('type') == 'tool_use':
+                db.execute('''INSERT INTO tools(session,id,name,native_uuid,input,status,started)
+                    VALUES (?,?,?,?,?,'running',?) ON CONFLICT(session,id) DO UPDATE SET
+                    name=excluded.name,native_uuid=excluded.native_uuid,input=excluded.input,
+                    started=COALESCE(tools.started,excluded.started)''',
+                    (session, block['id'], block.get('name', ''), event.get('uuid'), json.dumps(block.get('input', {}), ensure_ascii=False), at))
+                changed = True
+            elif block.get('type') == 'tool_result':
+                identifier = block.get('tool_use_id')
+                result = event.get('tool_use_result') or {}
+                result = result if isinstance(result, dict) else {}
+                duration = result.get('duration_ms', result.get('durationMs', result.get('elapsed_time_ms')))
+                code = result.get('exit_code', result.get('exitCode'))
+                db.execute('''INSERT INTO tools(session,id,name,output,status,finished,duration,exit_code)
+                    VALUES (?,?,'',?,?,?,?,?) ON CONFLICT(session,id) DO UPDATE SET
+                    output=excluded.output,status=excluded.status,finished=excluded.finished,
+                    duration=excluded.duration,exit_code=excluded.exit_code''',
+                    (session, identifier, None,
+                     'failed' if block.get('is_error') else 'completed', at, duration, code))
+                images = image_sources(block.get('content'))
+                detail = {'image_offset':log_offset,'image_count':len(images)} if images and log_offset is not None else None
+                store_pages(db,session,identifier,output_text(block.get('content'),omit_images=bool(detail)),detail)
+                changed = True
+    elif kind == 'tool_progress':
+        identifier = event['tool_use_id']
+        if event.get('heartbeat'):
+            identifier = re.sub(r'-heartbeat-\d+$', '', identifier)
+        seconds = event.get('elapsed_time_seconds')
+        duration = seconds * 1000 if isinstance(seconds, (int, float)) else None
+        db.execute('''INSERT INTO tools(session,id,name,status,started,duration)
+            VALUES (?,?,?,'running',?,?) ON CONFLICT(session,id) DO UPDATE SET
+            name=CASE WHEN tools.name='' THEN excluded.name ELSE tools.name END,
+            duration=CASE WHEN tools.status='running' THEN excluded.duration ELSE tools.duration END''',
+            (session, identifier, event.get('tool_name', ''), at, duration))
+        changed = True
+    elif subtype == 'background_tasks_changed':
+        for task in event.get('tasks', []):
+            changed = observe(db, {**event, **task, 'subtype': 'task_started', 'tasks': []}, session) or changed
+    elif subtype in ('task_started', 'task_progress', 'task_notification', 'task_updated'):
+        if subtype == 'task_updated':
+            event = {**event, **event.get('patch', {})}
+        identifier = event.get('task_id')
+        if identifier:
+            previous = db.execute('SELECT run_id FROM tasks WHERE session=? AND id=? ORDER BY rowid DESC LIMIT 1', (session,identifier)).fetchone()
+            run_id = event.get('run_id') or (previous[0] if previous else '')
+            existing = db.execute('SELECT detail,status FROM tasks WHERE session=? AND id=? AND run_id=?', (session,identifier,run_id)).fetchone()
+            status = event.get('status') or (existing[1] if existing and subtype != 'task_started' else 'running')
+            detail = {**(json.loads(existing[0]) if existing else {}), **event}
+            db.execute('''INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(session,id,run_id) DO UPDATE SET
+                description=CASE WHEN excluded.description!='' THEN excluded.description ELSE tasks.description END,
+                kind=COALESCE(excluded.kind,tasks.kind),status=excluded.status,
+                parent=COALESCE(excluded.parent,tasks.parent),tool_id=COALESCE(excluded.tool_id,tasks.tool_id),
+                detail=excluded.detail,updated=excluded.updated''',
+                (session, identifier, run_id, event.get('description') or event.get('summary') or '',
+                 event.get('task_type'), status, event.get('parent_task_id'), event.get('tool_use_id'), json.dumps(detail, ensure_ascii=False), at))
+            changed = True
+    return changed
+
+
+def scan(route):
+    source = wb().folder(route) / 'stream.jsonl'
+    if not source.exists():
+        return
+    with LOCKS.setdefault(route, threading.Lock()), database(route) as db:
+        version = db.execute("SELECT value FROM meta WHERE key='version'").fetchone()
+        if not version or version[0] != INDEX_VERSION:
+            for table in ('meta', 'tools', 'tasks', 'contexts', 'native_catalog','output_pages','output_meta'):
+                db.execute('DELETE FROM ' + table)
+            db.execute("INSERT INTO meta VALUES ('version',?)", (INDEX_VERSION,))
+        row = db.execute("SELECT value FROM meta WHERE key='offset'").fetchone()
+        offset = int(row[0]) if row else 0
+        end = source.stat().st_size
+        if offset >= end:
+            return
+        changed = False
+        fallback = wb().state(route).get('session_id')
+        with source.open('rb') as stream:
+            stream.seek(offset)
+            while stream.tell() < end:
+                line_offset = stream.tell()
+                line = stream.readline()
+                if not line.endswith(b'\n'):
+                    break
+                offset = stream.tell()
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if event.get('session_id'):
+                    fallback = event['session_id']
+                changed = observe(db, event, fallback, line_offset) or changed
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('offset',?)", (str(offset),))
+    if changed:
+        wb().bridge.save(wb().folder(route) / 'activity-stamp.json', {'offset': offset})
+        wb().live.notify(route)
+
+
+def snapshot(route, session_id=None):
+    if not (wb().runtime_folder(route) / 'activity.sqlite').exists():
+        return {'tools': [], 'tasks': [], 'context': None, 'native': {}}
+    session_id = session_id or wb().state(route).get('session_id') or ''
+    with database(route) as db:
+        tools = [dict(row) for row in db.execute('SELECT session,id,name,native_uuid,status,started,finished,duration,exit_code FROM tools WHERE session=? ORDER BY rowid DESC LIMIT 100', (session_id,))]
+        tasks = [dict(row) for row in db.execute('''SELECT t.* FROM tasks t WHERE session=? AND NOT EXISTS
+            (SELECT 1 FROM tasks newer WHERE newer.session=t.session AND newer.id=t.id AND newer.rowid>t.rowid)
+            ORDER BY updated DESC LIMIT 100''', (session_id,))]
+        context = db.execute('SELECT value FROM contexts WHERE session=?', (session_id,)).fetchone()
+        catalog = db.execute('SELECT value FROM native_catalog WHERE session=?', (session_id,)).fetchone()
+    for row in tasks:
+        row['detail'] = json.loads(row['detail'])
+    return {'tools': tools, 'tasks': tasks, 'context': json.loads(context[0]) if context else None, 'native': json.loads(catalog[0]) if catalog else {}}
+
+
+def native(route):
+    with database(route) as db:
+        row = db.execute('SELECT value FROM native_catalog WHERE session=?', (wb().state(route).get('session_id') or '',)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def save_native(route, value):
+    with LOCKS.setdefault(route, threading.Lock()), database(route) as db:
+        db.execute('INSERT OR REPLACE INTO native_catalog VALUES (?,?)', (wb().state(route).get('session_id') or '', json.dumps(value, ensure_ascii=False)))
+    wb().bridge.save(wb().folder(route) / 'activity-stamp.json', {'at': wb().now()})
+    wb().live.notify(route)
+
+
+def tool(route, identifier, session_id=None, offset=0, max_chars=16000):
+    session_id = session_id or wb().state(route).get('session_id') or ''
+    if type(offset) is not int or offset < 0 or type(max_chars) is not int or not 1 <= max_chars <= 65536:
+        raise ValueError('工具输出分页参数无效')
+    key=(session_id, identifier)
+    with database(route) as db:
+        row=db.execute('SELECT session,id,name,native_uuid,input,status,started,finished,duration,exit_code FROM tools WHERE session=? AND id=?',key).fetchone()
+        if row is None:raise ValueError('没有找到这次工具调用')
+        meta=db.execute('SELECT length,detail FROM output_meta WHERE session=? AND id=?',key).fetchone()
+        detail = json.loads(meta['detail']) if meta and meta['detail'] else {}
+        if meta is None:
+            # Convert older indexes on first access; later reads select only pages.
+            old=db.execute('SELECT output FROM tools WHERE session=? AND id=?',key).fetchone()[0]
+            text=output_text(json.loads(old).get('content','')) if old else ''
+            if old:
+                store_pages(db,*key,text)
+                db.execute('UPDATE tools SET output=NULL WHERE session=? AND id=?',key)
+            length=len(text)
+        else:length=meta[0]
+        return {**dict(row),'input':json.loads(row['input'] or '{}'),'image_count':detail.get('image_count',0),
+                **output_page(db,key,length,offset,max_chars)}
+
+
+def tool_image(route, session_id, identifier, index):
+    with database(route) as db:
+        row = db.execute('SELECT detail FROM output_meta WHERE session=? AND id=?',(session_id,identifier)).fetchone()
+    detail = json.loads(row['detail']) if row and row['detail'] else {}
+    if not 0<=index<detail.get('image_count',0):
+        raise ValueError('没有找到这张工具输出图片')
+    with (wb().folder(route)/'stream.jsonl').open('rb') as stream:
+        stream.seek(detail['image_offset'])
+        event = json.loads(stream.readline())
+    if event.get('session_id', session_id)==session_id:
+        for block in event['message']['content']:
+            if block.get('type')=='tool_result' and block.get('tool_use_id')==identifier:
+                images = image_sources(block.get('content'))
+                if index<len(images):
+                    raw = base64.b64decode(images[index]['data'],validate=True)
+                    kind = attachments.image_type(raw)
+                    if kind:
+                        return raw,kind
+    raise ValueError('没有找到有效的工具输出图片')
+
+
+def historical_tool(route, session, identifier, offset, fetch):
+    if type(offset) is not int or offset<0:raise ValueError('工具输出分页参数无效')
+    key=('history:'+session,identifier)
+    with database(route) as db:
+        meta=db.execute('SELECT length,detail FROM output_meta WHERE session=? AND id=?',key).fetchone()
+        if meta:return {**json.loads(meta['detail']),**output_page(db,key,meta['length'],offset,PAGE_CHARS)}
+    value=dict(fetch())
+    text=json.dumps(value.pop('output'),ensure_ascii=False,indent=2)
+    if value.get('status') in ('completed','failed'):
+        with database(route) as db:
+            store_pages(db,*key,text,value)
+            return {**value,**output_page(db,key,len(text),offset,PAGE_CHARS)}
+    end=min(offset+PAGE_CHARS,len(text))
+    return {**value,'output':text[offset:end],'offset':offset,'next_offset':end,'eof':end==len(text)}

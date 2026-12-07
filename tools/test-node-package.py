@@ -1,0 +1,462 @@
+"""Start a distribution through its native entry point on an isolated loopback port."""
+import argparse
+from contextlib import contextmanager
+import json
+import os
+import platform
+from pathlib import Path
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+import zipfile
+
+
+SKILL = Path('workbench-remote/SKILL.md')
+MANAGED = '<!-- Managed by Claude Workbench -->'
+
+
+def node_action(opener, origin, csrf, **payload):
+    request = Request(origin + '/api/nodes', data=json.dumps(payload).encode(), headers={
+        'Content-Type': 'application/json', 'Origin': origin, 'X-Workbench-Node': csrf})
+    try:
+        with opener.open(request, timeout=15) as answer:
+            return json.load(answer)
+    except HTTPError as error:
+        with error:
+            detail = error.read(2048).decode('utf-8', errors='replace')
+        operation = payload.get('operation', payload['action'])
+        raise AssertionError(f'{operation} returned HTTP {error.code}: {detail}') from error
+
+
+def verify_terminal(operate, home, while_detached):
+    session = operate(action='terminal-new', endpoint='local')['session']
+    session_id = session['id']
+    port, token = (home / 'server.info').read_text().split()
+    windows = os.name == 'nt'
+    commands = [
+        ("$env:WEVIA_PKG='READY'; Write-Output ('WEVIA-'+$env:WEVIA_PKG)" if windows
+         else "WEVIA_PKG=READY; printf 'WEVIA-%s\\n' \"$WEVIA_PKG\""),
+        ("Write-Output ('REATTACH-'+$env:WEVIA_PKG)" if windows else "printf 'REATTACH-%s\\n' \"$WEVIA_PKG\""),
+    ]
+    try:
+        for command, expected in zip(commands, (b'WEVIA-READY', b'REATTACH-READY')):
+            with socket.create_connection(('127.0.0.1', int(port)), timeout=8) as sock, sock.makefile('rb') as reader:
+                def send(data):
+                    sock.sendall(struct.pack('>I', len(data)) + data)
+
+                def read():
+                    length, = struct.unpack('>I', reader.read(4))
+                    if length > 4 * 1024 * 1024:
+                        raise AssertionError('Unexpected terminal frame length.')
+                    return reader.read(length)
+
+                send(f'{token} attach {session_id}'.encode())
+                assert read().startswith(b'+'), 'Failed to attach to new session'
+                send(b'I' + command.encode() + b'\r')
+                display = b''
+                deadline = time.monotonic() + 10
+                while expected not in display:
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(f'Terminal did not produce {expected!r}')
+                    display = (display + read())[-131072:]
+            if expected == b'WEVIA-READY':
+                while_detached()
+                entries = operate(action='terminal-list', endpoint='local')['sessions']
+                assert any(row['id'] == session_id and row['pid'] == session['pid'] for row in entries), entries
+    finally:
+        operate(action='terminal-close', endpoint='local', session_id=session_id)
+    assert not operate(action='terminal-list', endpoint='local')['sessions']
+
+
+def switch_with_running_worker(state_path, version, slot, origin, dashboard):
+    # This function runs under the original package interpreter, with the package on its import path.
+    import wevia_process
+    import wevia_update
+
+    state = Path(state_path)
+    candidate = state / 'updates/versions' / slot
+    control = state / 'test-worker'
+    control.mkdir()
+    worker = wevia_process.start_command(control, control, control / 'worker.log', ['-c', 'import time; time.sleep(240)'])
+    try:
+        assert worker['started']
+        wevia_update.switch(state, int((state / 'node.pid').read_text()), candidate, version, slot)
+        opener = build_opener(ProxyHandler({}))
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                with opener.open(origin + '/api/nodes', timeout=5) as response:
+                    panel = json.load(response)
+            except HTTPError as error:
+                if error.code != 503:
+                    raise
+            else:
+                if (panel['local']['version'] == version and
+                        'agent.claude-code.console' in panel['local']['capabilities']):
+                    break
+            time.sleep(.2)
+        else:
+            raise AssertionError('Updated node did not advertise its Claude dashboard.')
+        with opener.open(dashboard + '/health', timeout=5) as response:
+            health = json.load(response)
+        assert (health['version'], Path(health['root']).resolve()) == (version, (candidate / 'app').resolve()), health
+        status = wevia_process.call('process-status', control)
+        assert status['running'] and status['pid'] == worker['pid'], status
+        return panel
+    finally:
+        wevia_process.call('process-stop', control)
+
+
+def verify_component_switch(app, state, release, environment, origin, dashboard):
+    """Stage two versions of this build, then switch with a live PTY and managed worker."""
+    old_app = app / 'app'
+    major, minor, patch = map(int, release['version'].split('.'))
+    version = f'{major}.{minor}.{patch + 1}'
+    slot = f'v{version}-' + 'a' * 32
+    staged = state / 'updates/versions' / slot / 'app'
+    shutil.copytree(old_app, staged)
+    (staged / 'wevia-release.json').write_text(json.dumps({**release, 'version': version}), encoding='utf-8')
+    python = old_app / 'runtime/python.exe' if os.name == 'nt' else sys.executable
+    terminal = next((old_app / 'terminal-bin').glob('*/workbench-terminal' + ('.exe' if os.name == 'nt' else '')))
+    driver = ("import json,runpy,sys; switch=runpy.run_path(sys.argv[1])['switch_with_running_worker']; "
+              "print(json.dumps(switch(*sys.argv[2:])))")
+    result = subprocess.run([str(python), '-B', '-X', 'utf8', '-c', driver, str(Path(__file__).resolve()),
+                             str(state), version, slot, origin, dashboard], cwd=old_app, timeout=185,
+                            env={**environment, 'WEVIA_SESSION_PROGRAM': str(terminal)},
+                            capture_output=True, encoding='utf-8', errors='replace')
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def verify_storage_helper(app, environment, root):
+    windows = os.name == 'nt'
+    home = root / ('ClaudeWorkbench' if windows else '.local/share/claude-workbench')
+    binding = json.loads((home / 'storage-helper-v1.json').read_text(encoding='utf-8'))
+    assert Path(binding['helper']).resolve() == (app / 'wevia_storage_peer.py').resolve()
+    if windows:
+        assert Path(binding['python']).resolve() == (app / 'runtime/python.exe').resolve()
+    driver = 'import sys,wevia_storage_peer as p; print(p.helper_command(sys.argv[1]))'
+    system = 'windows' if windows else platform.system().lower()
+    command = subprocess.check_output([binding['python'], '-B', '-X', 'utf8', '-c', driver, system],
+                                      cwd=app, env=environment, text=True, timeout=10).strip()
+    folder = root.as_posix()
+    if windows:
+        folder = '/' + folder
+    request = {'op': 'upload', 'directory': True, 'folder': folder, 'target': folder + '/helper-check'}
+    result = subprocess.run(command, shell=True, cwd=root, env=environment, timeout=20, capture_output=True,
+                            input=(json.dumps(request) + '\n{"start":false}\n').encode())
+    assert result.returncode == 2, (result.stdout, result.stderr)
+    assert json.loads(result.stdout.splitlines()[0])['proofs'], result.stdout
+    assert not list(root.glob('.wevia-path-*')) and not (root / 'helper-check').exists()
+
+
+def verify_storage(operate, root):
+    def copy(path, directory=False):
+        result = operate(action='storage-copy', source={'source': 'local', 'path': str(path)},
+                         destination={'source': 'local', 'path': str(destination)}, directory=directory)
+        for _ in range(50):
+            rows = operate(action='storage-status')['jobs']
+            job = next(item for item in rows if item['id'] == result['job'])
+            if job['phase'] != 'running':
+                return job
+            time.sleep(.15)
+        raise AssertionError('Packaged Rclone did not finish.')
+
+    destination = root / 'output'
+    destination.mkdir()
+    source = root / '文件.txt'
+    source.write_bytes(b'Wevia storage fixture')
+    sources = operate(action='storage-sources')
+    assert sources['available']
+    by_id = {item['id']: item for item in sources['sources']}
+    assert by_id['local']['kind'] == 'local' and by_id['local']['roots']
+    assert by_id['remote/storagefixture']['kind'] == 'remote'
+    listing = operate(action='storage-browse', location={'source': 'local', 'path': str(root)}, query=source.name)
+    assert listing['matched'] == 1 and listing['total'] > 1
+    assert [item['path'] for item in listing['entries']] == [str(source)]
+    assert listing['breadcrumbs'][-1]['path'] == str(root)
+    remote = operate(action='storage-browse', location={'source': 'remote/storagefixture', 'path': ''})
+    assert any(item['name'] == source.name for item in remote['entries'])
+    first = copy(source)
+    assert first['phase'] == 'complete', first
+    assert first['source'] == {'source': 'local', 'name': by_id['local']['name'], 'path': str(source)}
+    assert first['destination'] == {'source': 'local', 'name': by_id['local']['name'], 'path': str(destination)}
+    target = destination / source.name
+    assert target.read_bytes() == source.read_bytes()
+    different = b'x' * source.stat().st_size
+    target.write_bytes(different)
+    os.utime(target, ns=(source.stat().st_atime_ns, source.stat().st_mtime_ns))
+    conflict = copy(source)
+    assert conflict['phase'] == 'error' and conflict['failure']['code'] == 'conflict', conflict
+    assert target.read_bytes() == different
+    assert list(destination.iterdir()) == [target]
+    empty = root / '空目录'
+    empty.mkdir()
+    empty_copy = copy(empty, directory=True)
+    assert empty_copy['phase'] == 'complete', empty_copy
+    assert (destination / empty.name).is_dir()
+    return first
+
+
+@contextmanager
+def report_package_logs(root):
+    try:
+        yield
+    except Exception as error:
+        if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)) and error.stderr:
+            print(error.stderr.decode(errors='replace') if isinstance(error.stderr, bytes) else error.stderr,
+                  file=sys.stderr)
+        for name in ('node state/nodes.log', 'terminal/server.log', 'claude-state/dashboard.log',
+                     'claude-state/managed-sessions/server.log'):
+            path = root / name
+            if path.is_file():
+                print(f'{name}:\n{path.read_text(encoding="utf-8", errors="replace")[-12000:]}', file=sys.stderr)
+        raise
+
+
+def verify(package, require_rclone=False):
+    windows = os.name == 'nt'
+    launcher = 'Wevia.exe' if windows else 'wevia'
+    with tempfile.TemporaryDirectory(prefix='wevia-package-check-') as folder, report_package_logs(Path(folder)):
+        root = Path(folder).resolve()
+        app = root / '织域 新安装'
+        state = root / 'node state'
+        terminal_home = root / 'terminal'
+        with zipfile.ZipFile(package) as archive:
+            assert {item.partition('/')[0] for item in archive.namelist()} == {launcher, 'README.md', 'app'}
+            source_skill = Path(__file__).resolve().parents[1] / 'skills' / SKILL
+            assert archive.read(f'app/skills/{SKILL.as_posix()}') == source_skill.read_bytes()
+            archive.extractall(app)
+            for info in archive.infolist():
+                if info.external_attr >> 16 & 0o100:
+                    (app / info.filename).chmod(0o700)
+            release = json.loads((app / 'app/wevia-release.json').read_text(encoding='utf-8'))
+            arch = f'{platform.system().lower()}-{platform.machine().lower().replace("amd64", "x86_64")}'
+            native_library = ('workbench_terminal_prototype.dll' if windows else
+                              'libworkbench_terminal_prototype.dylib' if sys.platform == 'darwin' else
+                              'libworkbench_terminal_prototype.so')
+            assert (app / 'app/terminal-bin' / arch / native_library).is_file(), 'Packaged Rust system library is missing.'
+            rclone = app / 'app/tool-bin' / arch / ('rclone.exe' if windows else 'rclone')
+            bundled_rclone = rclone.is_file() and os.access(rclone, os.X_OK)
+            if require_rclone and not bundled_rclone:
+                raise AssertionError('The storage-enabled package is missing its bundled Rclone.')
+        cli = state / 'agent-bin' / ('workbench.exe' if windows else 'workbench')
+        invocation = "& '" + str(cli).replace("'", "''") + "'" if windows else shlex.quote(str(cli))
+        codex_skill = root / '.agents/skills' / SKILL
+        claude_skill = root / '.claude/skills' / SKILL
+        for skill in (codex_skill, claude_skill):
+            skill.parent.mkdir(parents=True)
+        codex_skill.write_text(f'{MANAGED}\n{invocation} devices\n', encoding='utf-8-sig')
+        personal = b'Personal skill with the same name.'
+        claude_skill.write_bytes(personal)
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            port = listener.getsockname()[1]
+        origin = f'http://127.0.0.1:{port}'
+        # The fixture answers login and version probes without ever starting a model turn.
+        claude = root / ('claude.cmd' if windows else 'claude')
+        if windows:
+            claude.write_text('@echo off\nif "%~1"=="--version" (echo fixture 1.0.0& exit /b 0)\n'
+                              'if "%~1 %~2"=="auth status" (echo {"loggedIn":true}& exit /b 0)\nexit /b 1\n')
+        else:
+            claude.write_text("#!/bin/sh\ncase \"$*\" in --version) echo fixture-1.0.0;; "
+                              "'auth status') echo '{\"loggedIn\":true}';; *) exit 1;; esac\n")
+            claude.chmod(0o700)
+        claude_state = root / 'claude-state'
+        environment = {**os.environ, 'HOME': str(root), 'LOCALAPPDATA': str(root), 'USERPROFILE': str(root),
+                       'WORKBENCH_TERMINAL_HOME': str(terminal_home), 'WEVIA_LOOPBACK_PORT': str(port),
+                       'WEVIA_CLAUDE_STATE': str(claude_state), 'WEVIA_CLAUDE_CLI': str(claude)}
+        if bundled_rclone:
+            environment.update(RCLONE_CONFIG=str(root / 'rclone.conf'), RCLONE_CONFIG_STORAGEFIXTURE_TYPE='alias',
+                               RCLONE_CONFIG_STORAGEFIXTURE_REMOTE=str(root))
+        if not windows:
+            environment['SHELL'] = '/bin/sh'
+        if windows:
+            system = Path(environment['SYSTEMROOT']) / 'System32'
+            environment['PATH'] = os.pathsep.join(map(str, (system, system / 'WindowsPowerShell/v1.0')))
+            environment['PSExecutionPolicyPreference'] = 'Restricted'
+        command = [str(app / launcher)]
+        opener = build_opener(ProxyHandler({}))
+        component = json.loads((app / 'app/wevia-capabilities.json').read_text(encoding='utf-8'))['agent.claude-code.console']
+        with socket.socket() as available:
+            available.bind(('127.0.0.1', component['port']))
+        try:
+            subprocess.run(command + ['start', '--state', str(state)], env=environment,
+                           capture_output=True, check=True, timeout=45)
+            with opener.open(origin + '/api/nodes', timeout=5) as response:
+                panel = json.load(response)
+            assert panel['local']['version'] == release['version'], panel['local']['version']
+            deadline = time.monotonic() + 15
+            while 'terminal.sessions' not in panel['local']['capabilities']:
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"Packaged terminal was not advertised: {panel['local']['capabilities']}")
+                time.sleep(.2)
+                with opener.open(origin + '/api/nodes', timeout=8) as response:
+                    panel = json.load(response)
+            deadline = time.monotonic() + 35
+            while (panel.get('local_resources') or {}).get('sampler') != 'rust':
+                if time.monotonic() >= deadline:
+                    raise AssertionError('Packaged node did not return a Rust resource sample.')
+                time.sleep(.2)
+                with opener.open(origin + '/api/nodes', timeout=8) as response:
+                    panel = json.load(response)
+            ram = panel['local_resources']['memory']
+            assert ram['total'] > 0 and ram['used'] + ram['available'] == ram['total'], ram
+            assert panel['agent_skills'] == ['codex'], panel['agent_skills']
+            expected = source_skill.read_text(encoding='utf-8').replace('__WORKBENCH_COMMAND__', invocation)
+            assert codex_skill.read_text(encoding='utf-8') == expected
+            assert claude_skill.read_bytes() == personal
+            devices = subprocess.run([str(cli), 'devices'], env=environment, capture_output=True, check=True, timeout=5)
+            assert b'DEVICE ID' in devices.stdout
+            with opener.open(origin + '/', timeout=5) as response:
+                html = response.read().decode()
+                assert '织域更新' in html and '退出织域' in html
+            def operate(**payload):
+                return node_action(opener, origin, panel['csrf'], **payload)
+
+            assert (terminal_home / 'server.info').is_file(), 'The node did not start its terminal service.'
+            deadline = time.monotonic() + 40
+            while 'agent.claude-code.console' not in panel['local']['capabilities']:
+                if time.monotonic() >= deadline:
+                    logs = []
+                    for item in (claude_state / 'dashboard-start.log', claude_state / 'session-service.log',
+                                 claude_state / 'dashboard.log', claude_state / 'managed-sessions/server.log', state / 'nodes.log'):
+                        if item.is_file():
+                            with item.open('rb') as log:
+                                log.seek(max(0, item.stat().st_size - 4096))
+                                logs.append(item.name + '\n' + log.read().decode(errors='replace'))
+                    raise AssertionError(f"Packaged Claude dashboard was not advertised: {panel.get('claude_discovery')}\n"
+                                         + '\n'.join(logs))
+                time.sleep(.3)
+                with opener.open(origin + '/api/nodes', timeout=8) as response:
+                    panel = json.load(response)
+            dashboard = operate(action='claude-open', endpoint='local')['url'].rstrip('/')
+            with opener.open(dashboard + '/health', timeout=5) as response:
+                health = json.load(response)
+            assert health['app'] == component['application'] and Path(health['root']).resolve() == (app / 'app').resolve()
+            with opener.open(dashboard + '/api/projects', timeout=8) as response:
+                assert 'projects' in json.load(response)
+            with opener.open(dashboard + '/assets/session-ui.js', timeout=5) as response:
+                assert response.read(1), 'Packaged dashboard is missing its session UI.'
+            if bundled_rclone:
+                assert 'storage.peer-transfer.v1' in panel['local']['capabilities']
+                assert (app / 'app/wevia_storage_batch.py').is_file()
+                verify_storage_helper(app / 'app', environment, root)
+                with opener.open(origin + '/storage.js', timeout=5) as response:
+                    assert b'storage-copy' in response.read()
+                completed_copy = verify_storage(operate, root)
+
+            # Exercise the real packaged management entry and detached restart,
+            # including the new CSRF and unchanged installed version.
+            assert 'node.management.v1' in panel['local']['capabilities']
+            with opener.open(origin + '/management.js', timeout=5) as response:
+                assert b'node-manage' in response.read()
+            # The last copy can publish its receipt before its detached worker exits.
+            deadline = time.monotonic() + 15
+            while True:
+                managed = operate(action='node-manage', endpoint='local', operation='status', params={})
+                if not managed['copying']:
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError('Copy worker still holds the restart interlock after its final receipt.')
+                time.sleep(.1)
+            assert managed['version'] == release['version']
+            previous_pid = (state / 'node.pid').read_text().strip()
+            assert operate(action='node-manage', endpoint='local', operation='restart', params={})['accepted']
+            deadline = time.monotonic() + 85
+            while time.monotonic() < deadline:
+                try:
+                    if (state / 'node.pid').read_text().strip() != previous_pid:
+                        with opener.open(origin + '/api/nodes', timeout=5) as response:
+                            candidate = json.load(response)
+                        if candidate.get('update', {}).get('phase') == 'complete':
+                            panel = candidate
+                            break
+                except (OSError, ValueError):
+                    pass
+                time.sleep(.2)
+            else:
+                raise AssertionError('Packaged management restart did not restore the node.')
+            assert panel['local']['version'] == release['version']
+
+            def upgrade():
+                nonlocal panel
+                panel = verify_component_switch(app, state, release, environment, origin, dashboard)
+
+            verify_terminal(operate, terminal_home, upgrade)
+            if bundled_rclone:
+                active = json.loads((state / 'updates/current.json').read_text(encoding='utf-8'))['slot']
+                verify_storage_helper(state / 'updates/versions' / active / 'app', environment, root)
+                # The replacement node must serve both persisted locations for an earlier transfer.
+                restored = next(row for row in operate(action='storage-status')['jobs'] if row['id'] == completed_copy['id'])
+                assert restored['source'] == completed_copy['source'] and restored['destination'] == completed_copy['destination']
+            assert panel['can_exit'] is True
+            assert operate(action='exit-node') == {'accepted': True}
+            deadline = time.monotonic() + 15
+            while True:
+                with socket.socket() as connection:
+                    connection.settimeout(.5)
+                    if not (state / 'node.pid').exists() and connection.connect_ex(('127.0.0.1', port)) != 0:
+                        break
+                if time.monotonic() >= deadline:
+                    raise AssertionError('The isolated node is still running after panel exit.')
+                time.sleep(.15)
+            print(f'{launcher} {release["version"]} passed packaged startup, live upgrade and panel exit.')
+        finally:
+            try:
+                if (state / 'node.pid').is_file():
+                    result = subprocess.run(command + ['stop', '--state', str(state)], env=environment, timeout=60)
+                    if result.returncode and (state / 'node.pid').is_file():
+                        os.kill(int((state / 'node.pid').read_text()), signal.SIGTERM)
+                    assert not (state / 'node.pid').is_file(), 'Failed to stop the isolated node gracefully.'
+            finally:
+                dashboard_pid = claude_state / 'dashboard.pid'
+                if (claude_state / 'managed-sessions/server.info').is_file():
+                    python = app / 'app/runtime/python.exe' if windows else sys.executable
+                    terminal = next((app / 'app/terminal-bin').glob('*/workbench-terminal' + ('.exe' if windows else '')))
+                    try:
+                        stopped = subprocess.run([str(python), '-B', '-X', 'utf8', str(app / 'app/dashboard.py'), 'stop'],
+                                                 env={**environment, 'WEVIA_SESSION_PROGRAM': str(terminal)},
+                                                 capture_output=True, timeout=15)
+                    except subprocess.TimeoutExpired:
+                        pass  # Fall back to the PID recorded under this fresh fixture state.
+                    else:
+                        if stopped.returncode == 0:
+                            dashboard_pid.unlink(missing_ok=True)
+                for pid_file in (dashboard_pid, claude_state / 'managed-sessions/server.pid', terminal_home / 'server.pid'):
+                    if pid_file.is_file():
+                        try:
+                            os.kill(int(pid_file.read_text()), signal.SIGTERM)
+                        except OSError as error:
+                            if not isinstance(error, ProcessLookupError) and getattr(error, 'winerror', None) != 87:
+                                raise
+                for info in (terminal_home / 'server.info', claude_state / 'managed-sessions/server.info'):
+                    if info.is_file():
+                        service_port = int(info.read_text().split()[0])
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline:
+                            with socket.socket() as probe:
+                                probe.settimeout(.25)
+                                if probe.connect_ex(('127.0.0.1', service_port)) != 0:
+                                    break
+                            time.sleep(.05)
+                        else:
+                            raise AssertionError('Isolated package service did not stop.')
+        with socket.socket() as probe:
+            assert probe.connect_ex(('127.0.0.1', port)) != 0, 'The isolated port is still open.'
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('package', type=Path)
+    parser.add_argument('--require-rclone', action='store_true', help='Require and exercise the bundled storage component.')
+    args = parser.parse_args()
+    verify(args.package.resolve(), args.require_rclone)

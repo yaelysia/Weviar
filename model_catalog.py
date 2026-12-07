@@ -1,0 +1,64 @@
+"""Fresh native model metadata, independent of long-running session snapshots."""
+import threading
+import time
+
+import bridge
+import updater
+
+LOCK = threading.RLock()
+RUNNING = set()
+REFRESH_SECONDS = 1800
+
+
+def wb():
+    import workbench
+    return workbench
+
+
+def path(project):return updater.folder(project)/'models.json'
+
+
+def status(project):
+    target = path(project)
+    with LOCK:
+        return {**wb().read_cached(target, {}), 'refreshing':str(target) in RUNNING}
+
+
+def accept(project, value):
+    models = value.get('models')
+    if not isinstance(models,list) or not models or not all(isinstance(row,dict) and isinstance(row.get('value'),str) for row in models):
+        raise ValueError('CLI 未返回有效模型目录')
+    result = {'models':models, 'cli_version':value['cli_version'], 'checked_at':value.get('checked_at',time.time()), 'error':None}
+    with LOCK:bridge.save(path(project),result)
+    updater.notify(project)
+    return result
+
+
+def perform(project):
+    target = path(project)
+    try:
+        accept(project, wb().rpc(project,'cli_update_models'))
+    except Exception as error:
+        with LOCK:
+            value = wb().read_cached(target,{})
+            bridge.save(target,{**value,'error':str(error),'last_attempt_at':time.time()})
+    finally:
+        with LOCK:RUNNING.discard(str(target))
+        updater.notify(project)
+
+
+def refresh(project, force=False):
+    project = wb().sessions.project_id(project)
+    target = path(project)
+    with LOCK:
+        value = status(project)
+        if str(target) in RUNNING:return value
+        installed = updater.status(project).get('installed_version')
+        known = value.get('cli_version')
+        newer_cli = bool(installed and (not known or tuple(map(int,installed.split('.'))) > tuple(map(int,known.split('.')))))
+        if not force and value.get('models') and not newer_cli and time.time()-value.get('checked_at',0)<REFRESH_SECONDS:return value
+        if not force and value.get('error') and time.time()-value.get('last_attempt_at',0)<30:return value
+        RUNNING.add(str(target))
+        threading.Thread(target=perform,args=(project,),daemon=True).start()
+    updater.notify(project)
+    return status(project)

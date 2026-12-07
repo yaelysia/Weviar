@@ -1,0 +1,187 @@
+//! In-process system telemetry ABI. No shell commands or external service.
+//! A returned string belongs to this library and must be released here.
+use std::collections::HashMap;
+use std::ffi::{c_char, CString};
+use std::fmt::Write;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+#[cfg(target_os = "linux")]
+#[path = "system/linux.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "system/macos.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "system/windows.rs"]
+mod platform;
+
+pub(super) struct Process {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub stamp: Option<u64>,
+    pub cpu_ns: Option<u64>,
+    pub rss: Option<u64>,
+    pub terminable: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Termination {
+    Success = 0,
+    Changed = 1,
+    Denied = 2,
+    Unsupported = 3,
+}
+
+// Only serialize known structures; quote all arbitrary OS-provided strings.
+fn quote(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0}'..='\u{1f}' => { let _ = write!(out, "\\u{:04x}", c as u32); }
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn number<T: ToString>(value: Option<T>) -> String {
+    value.map(|n| n.to_string()).unwrap_or_else(|| "null".into())
+}
+
+fn utilization(previous: (u64, u64), current: (u64, u64)) -> Option<f64> {
+    let all = current.0.checked_sub(previous.0)?;
+    let idle = current.1.checked_sub(previous.1)?;
+    if all == 0 || idle > all { return None; }
+    Some(((all - idle) as f64 * 1000.0 / all as f64).round() / 10.0)
+}
+
+static CPU: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+static MODEL: OnceLock<String> = OnceLock::new();
+
+fn snapshot() -> String {
+    let load = platform::cpu_ticks().and_then(|now| {
+        let mut last = CPU.lock().unwrap_or_else(|e| e.into_inner());
+        last.replace(now).and_then(|before| utilization(before, now))
+    });
+    let memory = platform::memory().filter(|(total, available)| *total > 0 && available <= total)
+        .map(|(total, available)| format!(r#"{{"total":{total},"available":{available},"used":{}}}"#, total-available))
+        .unwrap_or_else(|| "{}".into());
+    let volumes = platform::volumes().map(|rows| {
+        let values: Vec<_> = rows.iter().map(|(path, name)| format!(
+            r#"{{"path":{},"name":{}}}"#, quote(path), quote(name))).collect();
+        format!("[{}]", values.join(","))
+    }).unwrap_or_else(|| "null".into());
+    let gpus: Vec<_> = platform::gpus().iter().map(|name| format!(r#"{{"name":{}}}"#, quote(name))).collect();
+    format!(r#"{{"cpu":{{"model":{},"percent":{}}},"memory":{},"volumes":{},"gpus":[{}]}}"#,
+        quote(MODEL.get_or_init(platform::model)), number(load), memory, volumes, gpus.join(","))
+}
+
+struct ProcessSample {
+    at: Instant,
+    values: HashMap<(u32, u64), u64>,
+}
+static PROCESSES: Mutex<Option<ProcessSample>> = Mutex::new(None);
+
+fn processes(logical: u32) -> std::io::Result<String> {
+    // Serialize samples so overlapping management requests do not reorder them.
+    let mut previous = PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
+    let rows = platform::processes()?;
+    let now = Instant::now();
+    let scale = if cfg!(windows) { logical.max(1) as f64 } else { 1.0 };
+    let mut values = HashMap::with_capacity(rows.len());
+    let mut json = String::from("[");
+    for (i, row) in rows.iter().enumerate() {
+        let mut percent = None;
+        if let (Some(stamp), Some(cpu)) = (row.stamp, row.cpu_ns) {
+            let key = (row.pid, stamp);
+            values.insert(key, cpu);
+            if let Some(old) = previous.as_ref() {
+                if let Some(delta) = old.values.get(&key).and_then(|v| cpu.checked_sub(*v)) {
+                    let elapsed = now.duration_since(old.at).as_secs_f64() * 1e9;
+                    if elapsed > 0.0 {
+                        let rate = delta as f64 * 100.0 / elapsed / scale;
+                        // Counter sampling can straddle a clock boundary.
+                        percent = Some((rate * 10.0).round() / 10.0);
+                    }
+                }
+            }
+        }
+        let identity = row.stamp.filter(|_| row.terminable)
+            .map(|stamp| quote(&format!("native-v1:{}:{stamp}", row.pid)))
+            .unwrap_or_else(|| "null".into());
+        if i != 0 { json.push(','); }
+        let _ = write!(json, r#"{{"pid":{},"ppid":{},"name":{},"cpu":{},"memory":{},"identity":{}}}"#,
+            row.pid, row.ppid, quote(&row.name), number(percent), number(row.rss), identity);
+    }
+    json.push(']');
+    *previous = Some(ProcessSample { at: now, values });
+    Ok(json)
+}
+
+fn export(f: impl FnOnce() -> Option<String> + std::panic::UnwindSafe) -> *mut c_char {
+    std::panic::catch_unwind(f).ok().flatten()
+        .and_then(|s| CString::new(s).ok())
+        .map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn wevia_system_abi() -> u32 { 1 }
+
+#[no_mangle]
+pub extern "C" fn wevia_system_snapshot() -> *mut c_char {
+    export(|| Some(snapshot()))
+}
+
+#[no_mangle]
+pub extern "C" fn wevia_system_processes(logical: u32) -> *mut c_char {
+    export(|| processes(logical).ok())
+}
+
+#[no_mangle]
+pub extern "C" fn wevia_system_terminate(pid: u32, stamp: u64) -> i32 {
+    if pid <= 1 || pid == std::process::id() { return Termination::Denied as i32; }
+    std::panic::catch_unwind(|| platform::terminate(pid, stamp) as i32)
+        .unwrap_or(Termination::Denied as i32)
+}
+
+#[no_mangle]
+pub extern "C" fn wevia_system_linux_owner(client: u32, cp: u16, server: u32, sp: u16) -> i32 {
+    #[cfg(target_os = "linux")]
+    { std::panic::catch_unwind(|| platform::socket_owner(client, cp, server, sp) as i32).unwrap_or(0) }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (client, cp, server, sp); -1 }
+}
+
+/// # Safety
+/// ptr must be null or returned exactly once by a matching export above.
+#[no_mangle]
+pub unsafe extern "C" fn wevia_system_free(ptr: *mut c_char) {
+    if !ptr.is_null() { drop(CString::from_raw(ptr)); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn counter_delta_and_unknown() {
+        assert_eq!(utilization((100, 30), (200, 100)), Some(30.0));
+        assert_eq!(utilization((100, 30), (100, 30)), None);
+        assert_eq!(utilization((100, 30), (90, 25)), None);
+    }
+    #[test]
+    fn escape_process_names() {
+        assert_eq!(quote("a\"\\\n\u{0}中"), "\"a\\\"\\\\\\u000a\\u0000中\"");
+    }
+    #[test]
+    fn live_native_data_and_protected_pid() {
+        assert!(platform::memory().is_some());
+        assert!(platform::cpu_ticks().is_some());
+        assert!(platform::processes().unwrap().iter().any(|p| p.pid == std::process::id()));
+        assert_eq!(wevia_system_terminate(std::process::id(), 0), Termination::Denied as i32);
+    }
+}

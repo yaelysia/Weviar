@@ -1,0 +1,755 @@
+#!/usr/bin/env python3
+"""Project workbench UI and a private MCP Tasks endpoint. Standard library only."""
+import argparse
+from datetime import datetime, timezone
+import hmac
+import html
+import hashlib
+import getpass
+import json
+import os
+import re
+from pathlib import Path
+import secrets
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+from urllib.parse import quote
+from socketserver import TCPServer
+
+import wevia_capabilities as capabilities
+
+import bridge
+import subscription
+import native_features
+import workbench as wb
+import live_updates as live
+import sessions
+import session_service
+import native_runtime
+import attachments
+import updater
+import model_catalog
+import remote_browser
+import pigeons_devices
+import sync_tasks
+import cloud_changes
+import codex_tasks
+import github_events
+import usage_ledger
+import cache_manager
+import local_rpc
+import ssh_exec
+
+ROOT = Path(__file__).resolve().parent
+WEB = ROOT / 'web' if (ROOT / 'web').is_dir() else ROOT
+STATE = wb.STATE
+PORT = wb.WEB_PORT
+CSRF = secrets.token_urlsafe(32)
+PROTOCOL = '2026-07-28'
+TASKS = 'io.modelcontextprotocol/tasks'
+GITHUB_RECEIVER = None
+
+
+def tail(path, limit=180000):
+    if not path.is_file() or path.is_symlink():
+        return ''
+    with path.open('rb') as source:
+        size = source.seek(0, 2)
+        source.seek(max(0, size - limit))
+        return ('[显示末尾内容]\n' if size > limit else '') + source.read().decode(errors='replace')
+
+
+USAGE_QUERY = subscription.USAGE_QUERY
+
+
+def execution_device_name():
+    # The launcher passes the actual node state, not a guessed sibling path.
+    state = os.environ.get('WEVIA_NODE_STATE_DIR')
+    if state:
+        try:
+            value = json.loads((Path(state) / 'device.json').read_text(encoding='utf-8-sig'))
+            name = value.get('name') if isinstance(value, dict) else None
+            if isinstance(name, str) and name.strip():
+                return name
+        except (OSError, ValueError):
+            pass
+    return socket.gethostname()
+
+
+def quota():
+    return subscription.query(STATE)
+
+
+def rpc_response(project_id, request):
+    identifier = request.get('id')
+    method = request.get('method')
+    params = request.get('params', {})
+    meta = params.get('_meta', {})
+    capabilities = meta.get('io.modelcontextprotocol/clientCapabilities', {}).get('extensions', {})
+    def answer(value):
+        return {'jsonrpc': '2.0', 'id': identifier, 'result': value}
+    def error(code, message, data=None):
+        value = {'code': code, 'message': message}
+        if data is not None:
+            value['data'] = data
+        return {'jsonrpc': '2.0', 'id': identifier, 'error': value}
+    if method == 'server/discover':
+        return answer({'resultType': 'complete', 'supportedVersions': [PROTOCOL],
+            'capabilities': {'tools': {}, 'extensions': {TASKS: {}}},
+            '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'project-workbench', 'version': '1.2'}},
+            'instructions': 'delegate_to_codex 可派单给 Codex。传入 device 和目标项目的绝对路径 workspace 可选择已配对设备。'
+                '遇到 state=question 时，用 answer_codex_question 回答并继续；'
+                'list_codex_devices 查看接单设备，list_codex_models 查询模型和思考档位，get_codex_output 查看日志。'
+                + github_events.INSTRUCTIONS,
+            'ttlMs': 60000, 'cacheScope': 'private'})
+    if meta.get('io.modelcontextprotocol/protocolVersion') != PROTOCOL:
+        return error(-32022, 'Unsupported protocol version', {'supportedVersions': [PROTOCOL]})
+    if method == 'tools/list':
+        return answer({'resultType': 'complete', 'tools': [
+            codex_tasks.TOOL, codex_tasks.DEVICES_TOOL, codex_tasks.MODELS_TOOL, codex_tasks.OUTPUT_TOOL,
+            codex_tasks.ANSWER_TOOL, github_events.TOOL]})
+    if method == 'notifications/initialized':
+        return None
+    if (method == 'tools/call' and params.get('name') in (
+            codex_tasks.TOOL['name'], codex_tasks.ANSWER_TOOL['name'], github_events.TOOL['name'])) or method.startswith('tasks/'):
+        if TASKS not in capabilities:
+            return error(-32021, 'MCP Tasks capability is required', {'requiredCapabilities': {'extensions': {TASKS: {}}}})
+    task_id = params.get('taskId')
+    codex_task = isinstance(task_id, str) and task_id.startswith(codex_tasks.PREFIX)
+    github_task = isinstance(task_id, str) and task_id.startswith(github_events.PREFIX)
+    try:
+        if method == 'tools/call':
+            arguments = params.get('arguments', {})
+            if params.get('name') == codex_tasks.TOOL['name']:
+                return answer(codex_tasks.submit(project_id, arguments))
+            if params.get('name') == codex_tasks.ANSWER_TOOL['name']:
+                return answer(codex_tasks.answer_tool(project_id, arguments))
+            if params.get('name') == github_events.TOOL['name']:
+                if GITHUB_RECEIVER is None:
+                    raise ValueError('GitHub Webhook 接收器未启动，请检查协作台的 GitHub Webhook 配置')
+                state = wb.state(project_id)
+                if not state.get('native', {}).get('github_event_watch'):
+                    raise ValueError('当前 Claude 会话尚未加载 GitHub 监听支持，请空闲后重新续接原会话')
+                return answer(github_events.Store(wb.STATE).submit(project_id, state.get('session_id'), arguments))
+            read = {codex_tasks.DEVICES_TOOL['name']: codex_tasks.list_devices,
+                    codex_tasks.MODELS_TOOL['name']: codex_tasks.list_models,
+                    codex_tasks.OUTPUT_TOOL['name']: codex_tasks.read_output}.get(params.get('name'))
+            if read:
+                return answer({'resultType':'complete','content':[{'type':'text','text':json.dumps(read(project_id, arguments),ensure_ascii=False)}]})
+            if params.get('name') == 'run_tests':
+                return error(-32602, 'run_tests 已退役。请通过原生终端或 Workbench SSH 在目标设备上执行测试。')
+            if params.get('name') == 'get_test_output':
+                return error(-32602, 'get_test_output 已退役。已有日志可在协作台的验证记录中查看。')
+            return error(-32602,'Unknown tool')
+        if github_task and method in ('tasks/get', 'tasks/cancel', 'tasks/update'):
+            store = github_events.Store(wb.STATE)
+            session = wb.state(project_id).get('session_id')
+            if method == 'tasks/cancel':
+                store.cancel(project_id, session, task_id)
+                return answer({'resultType': 'complete'})
+            status = store.status(project_id, session, task_id)
+            if method == 'tasks/get':
+                return answer(status)
+            return error(-32602, 'This task does not request client input')
+        if method == 'tasks/get':
+            return answer(codex_tasks.ticket_status(project_id, task_id) if codex_task else wb.task(project_id, task_id))
+        if method == 'tasks/cancel':
+            if codex_task:
+                codex_tasks.cancel(project_id, task_id)
+            else:
+                (wb.job_path(project_id, task_id) / 'cancel').touch()
+            return answer({'resultType': 'complete'})
+        if method == 'tasks/update':
+            if codex_task:
+                codex_tasks.ticket_path(project_id, task_id)
+            else:
+                wb.job_path(project_id, task_id)
+            return error(-32602, 'This task does not request client input')
+        if method in ('resources/list', 'prompts/list'):
+            return answer({'resultType': 'complete', 'resources' if method.startswith('resources') else 'prompts': []})
+        return error(-32601, 'Method not found')
+    except ValueError as exc:
+        return error(-32602, str(exc))
+    except Exception as exc:
+        return answer({'resultType': 'complete', 'content': [{'type': 'text', 'text': str(exc)}], 'isError': True})
+
+
+class HTTPHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send_value(self, code, value=None, kind='application/json; charset=utf-8', conditional=False, filename=None):
+        data = b'' if value is None else value if isinstance(value, bytes) else (json.dumps(value, ensure_ascii=False).encode() if not isinstance(value, str) else value.encode())
+        tag = None
+        heartbeat = {}
+        if conditional and code == 200:
+            comparable = data
+            if isinstance(value,dict) and isinstance(value.get('state'),dict) and 'now' in value:
+                heartbeat = {'X-Workbench-Now':value['now'],
+                             'X-Workbench-Updated-At':value['state'].get('updated_at',''),
+                             'X-Workbench-Poll-At':value['state'].get('last_poll_at','')}
+                comparable = json.dumps({**value,'now':None,'state':{
+                    k:v for k,v in value['state'].items() if k not in ('updated_at','last_poll_at')}},ensure_ascii=False).encode()
+            tag = 'W/"' + hashlib.sha256(comparable).hexdigest() + '"'
+            if self.headers.get('If-None-Match') == tag:
+                code = 304
+        self.send_response(code)
+        self.send_header('Content-Type', kind)
+        if filename:
+            self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + quote(filename))
+        if code != 304:
+            self.send_header('Content-Length', str(len(data)))
+        if tag:
+            self.send_header('ETag',tag)
+        for key,item in heartbeat.items():
+            self.send_header(key,item)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        if isinstance(self, Handler):
+            self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'nonce-" + CSRF +
+                             "'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+        if code != 304:
+            self.wfile.write(data)
+
+    def reject_post(self, code, reason):
+        # Respond before reading an unauthenticated body. Drain a small pending
+        # write so a TCP reset cannot truncate the JSON response on close.
+        self.send_value(code, {'error':reason})
+        self.wfile.flush()
+        try:
+            size=int(self.headers.get('Content-Length',0))
+            if size>0:
+                self.connection.settimeout(1)
+                self.rfile.read1(min(size,65536))
+        except (OSError,ValueError):
+            pass
+
+    def body(self):
+        length = int(self.headers.get('Content-Length', '0'))
+        if length <= 0:
+            raise ValueError('请求长度无效')
+        value = json.loads(self.rfile.read(length))
+        if not isinstance(value, dict):
+            raise ValueError('请求必须是 JSON 对象')
+        return value
+
+
+class MCPHandler(HTTPHandler):
+    def do_GET(self):
+        self.send_value(405, {'error': 'Use JSON-RPC POST'})
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        if not url.path.startswith('/mcp/'):
+            self.reject_post(404,'未知的 MCP 端点')
+            return
+        self.mcp(url)
+
+    def mcp(self, url):
+        project_id = url.path.removeprefix('/mcp/')
+        try:
+            expected = 'Bearer ' + wb.token(project_id)
+            if not hmac.compare_digest(self.headers.get('Authorization', ''), expected):
+                self.reject_post(401,'Unauthorized'); return
+            ports = (self.server.server_address[1], wb.FORWARD_PORT)
+            hosts = {f'{host}:{port}' for host in ('127.0.0.1', 'localhost') for port in ports}
+            origins = {'http://' + host for host in hosts}
+            if self.headers.get('Host') not in hosts or (self.headers.get('Origin') and self.headers['Origin'] not in origins):
+                self.reject_post(403,'Invalid origin'); return
+            request = self.body()
+            response = rpc_response(project_id, request)
+            self.send_value(202 if response is None else 200, response)
+        except ValueError as exc:
+            self.send_value(400, {'error': str(exc)})
+
+
+class Handler(HTTPHandler):
+    def local_host(self):
+        port = self.server.server_address[1]
+        if wb.NODE_STATE:
+            host = re.fullmatch(r'(?:127\.0\.0\.1|localhost):([0-9]{1,5})', self.headers.get('Host', ''))
+            return bool(host and 0 < int(host[1]) <= 65535)
+        return self.headers.get('Host') in (f'127.0.0.1:{port}', f'localhost:{port}')
+
+    def events(self, project_id, session_id=None, message_deltas=False):
+        route = sessions.resolve(project_id, session_id)
+        view = live.ProjectView(route, message_deltas=message_deltas) if route else None
+        initial = True
+        self.send_response(200)
+        self.send_header('Content-Type','text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control','no-store')
+        self.send_header('X-Accel-Buffering','no')
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.end_headers()
+        self.connection.settimeout(15)
+        self.close_connection = True
+        version = live.revision(route or project_id)
+        heartbeat = 0
+        try:
+            while True:
+                if view:
+                    kind,value = view.refresh()
+                elif initial:
+                    kind,value = 'snapshot',session_service.view(project_id, session_id)
+                else:
+                    kind,value = None,None
+                initial = False
+                if kind:
+                    if kind == 'snapshot':
+                        value = {**value,'id':project_id,'route_id':route,'historical':route is None,'csrf':CSRF}
+                    self.wfile.write(('event: '+kind+'\ndata: '+json.dumps(value,ensure_ascii=False)+'\n\n').encode())
+                    self.wfile.flush()
+                    heartbeat = time.monotonic()+5
+                elif time.monotonic() >= heartbeat:
+                    self.wfile.write(('event: heartbeat\ndata: '+json.dumps({'now':wb.now()})+'\n\n').encode())
+                    self.wfile.flush()
+                    heartbeat = time.monotonic()+5
+                version = live.wait(route or project_id,version,timeout=1)
+                # Coalesce adjacent token and state writes into one view update.
+                time.sleep(.05)
+        except (OSError,ValueError,KeyError):
+            return
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        if url.path.startswith('/mcp/'):
+            self.send_value(405, {'error': 'Use JSON-RPC POST'}); return
+        if not self.local_host():
+            self.send_value(403, {'error': '只允许本机访问'}); return
+        query = parse_qs(url.query)
+        try:
+            if url.path == '/':
+                page = (WEB / 'dashboard.html').read_text(encoding='utf-8').replace('__CSRF__', CSRF)
+                if wb.NODE_STATE:
+                    flags = native_features.session_capabilities()
+                    attributes = ' '.join(f'data-{key.replace("_", "-")}="{"available" if enabled else "unavailable"}"'
+                                          for key, enabled in flags.items())
+                    device = html.escape(execution_device_name(), quote=True)
+                    page = page.replace('<body>', f'<body class="wevia-node-claude" {attributes} data-execution-device="{device}">', 1)
+                    page = page.replace('Claude 项目协作台</title>',
+                                        'Claude Code · ' + device + '</title>', 1)
+                self.send_value(200, page, 'text/html; charset=utf-8')
+            elif url.path == '/assets/markdown-it.min.js':
+                self.send_value(200, (WEB / 'vendor/markdown-it.min.js').read_text(), 'application/javascript; charset=utf-8')
+            elif url.path in ('/assets/wevia-ui.css', '/assets/project-sync.js', '/assets/project-sync.css', '/assets/streaming-markdown.js', '/assets/sync-editor.js', '/assets/sync-editor.css', '/assets/slash-commands.js', '/assets/slash-commands.css', '/assets/native-commands.zh-CN.js', '/assets/session-ui.js', '/assets/session-ui.css', '/assets/runtime-ui.js', '/assets/runtime-ui.css', '/assets/input-files.js', '/assets/update-ui.js', '/assets/desktop-ui.js', '/assets/desktop-ui.css', '/assets/usage-ui.js', '/assets/usage-ui.css', '/assets/cache-ui.js', '/assets/cache-ui.css'):
+                filename = url.path.rsplit('/', 1)[1]
+                self.send_value(200, (WEB / filename).read_text(), 'application/javascript; charset=utf-8' if filename.endswith('.js') else 'text/css; charset=utf-8')
+            elif url.path == '/health':
+                self.send_value(200, {'app': 'wevia-claude' if wb.NODE_STATE else 'wevia-workbench',
+                                      'root': str(ROOT), **({'owner': getpass.getuser(), 'state': str(STATE),
+                                         'version': __import__('wevia_update').VERSION, **native_features.session_capabilities()} if wb.NODE_STATE else {})})
+            elif url.path == '/api/pigeons':
+                self.send_value(200, pigeons_devices.status())
+            elif url.path == '/api/projects':
+                rows = wb.projects()
+                self.send_value(200, {'projects': rows, 'selected': wb.read(STATE / 'projects.json', {}).get('selected'),
+                                     'quota': wb.read(STATE / 'quota.json'),
+                                     **({'csrf': CSRF} if wb.NODE_STATE else {})},conditional=True)
+            elif url.path == '/api/project':
+                self.send_value(200, session_service.view(query.get('id', [''])[0],query.get('session',[''])[0]),conditional=True)
+            elif url.path == '/api/events':
+                self.events(query.get('id',[''])[0],query.get('session',[''])[0], query.get('message_deltas') == ['1'])
+            elif url.path == '/api/sessions':
+                self.send_value(200, sessions.catalog(query.get('id',[''])[0],refresh=query.get('refresh',['0'])[0]=='1'))
+            elif url.path == '/api/session-history':
+                self.send_value(200, sessions.history(query.get('id',[''])[0],query.get('session',[''])[0],int(query.get('offset',['0'])[0])))
+            elif url.path == '/api/tool-detail':
+                self.send_value(200, session_service.tool(query.get('id',[''])[0],query.get('session',[''])[0],query.get('tool',[''])[0],int(query.get('offset',['0'])[0])))
+            elif url.path == '/api/tool-image':
+                data,kind = session_service.tool_image(query.get('id',[''])[0],query.get('session',[''])[0],
+                                                      query.get('tool',[''])[0],int(query.get('index',['0'])[0]))
+                self.send_value(200,data,kind)
+            elif url.path == '/api/native-task-output':
+                project=query.get('id',[''])[0]
+                route=sessions.resolve(project,query.get('session',[''])[0]) or project
+                self.send_value(200, wb.rpc(route,'task_output',session_id=query.get('session',[''])[0],task_id=query.get('task',[''])[0],offset=int(query.get('offset',['0'])[0])))
+            elif url.path in ('/api/attachment', '/api/attachment-preview'):
+                meta, file = attachments.find(query.get('id', [''])[0], query.get('session', [None])[0], query.get('attachment', [''])[0])
+                if url.path == '/api/attachment-preview':
+                    with file.open('rb') as stream:
+                        raw = stream.read(65536)
+                    try:
+                        text = raw.decode('utf-8')
+                    except UnicodeDecodeError as error:
+                        text = raw[:error.start].decode('utf-8') if error.reason == 'unexpected end of data' else None
+                    if text is not None and '\0' in text:
+                        text = None
+                    self.send_value(200, {'text': text, 'truncated': file.stat().st_size > len(raw)})
+                else:
+                    self.send_value(200, file.read_bytes(), meta['media_type'], filename=meta['name'] if meta['kind'] != 'image' else None)
+            elif url.path == '/api/file-suggestions':
+                route = sessions.resolve(query.get('id', [''])[0], query.get('session', [None])[0], require=True)
+                self.send_value(200, native_runtime.file_suggestions(route, query.get('query', [''])[0]))
+            elif url.path == '/api/settings':
+                identifier = query.get('id', [''])[0]
+                self.send_value(200, wb.settings_snapshot(identifier))
+            elif url.path == '/api/sync-plan':
+                self.send_value(200, {'plan': wb.sync_merge.current(query.get('id', [''])[0])})
+            elif url.path == '/api/project-sync':
+                import project_sync
+                self.send_value(200,project_sync.status(query.get('id',[''])[0]))
+            elif url.path == '/api/sync-tasks':
+                project=query.get('id',[''])[0];identifier=query.get('task',[''])[0]
+                self.send_value(200,{'task':sync_tasks.status(project,identifier) if identifier else sync_tasks.latest(project)})
+            elif url.path == '/api/token-usage':
+                self.send_value(200, usage_ledger.cached(), conditional=True)
+            elif url.path == '/api/caches':
+                self.send_value(200,cache_manager.status(query.get('id',[''])[0]),conditional=True)
+            elif url.path == '/api/sync-file':
+                self.send_value(200, wb.sync_merge.detail(query.get('id', [''])[0], query.get('plan', [''])[0], query.get('path', [''])[0]))
+            elif url.path == '/api/test-output':
+                route=session_service.job_route(query.get('id',[''])[0],query.get('session',[''])[0],query.get('job',[''])[0])
+                self.send_value(200,wb.test_output(route,query.get('job',[''])[0],
+                    int(query.get('offset',['0'])[0]),int(query.get('max_bytes',['16000'])[0]),query.get('stream',['test'])[0]))
+            elif url.path == '/api/artifact':
+                identifier = query.get('id', [''])[0]
+                if query.get('job'):
+                    identifier = session_service.job_route(identifier,query.get('session',[''])[0],query['job'][0])
+                elif query.get('kind',[''])[0]!='patch':
+                    route = sessions.resolve(identifier,query.get('session',[''])[0])
+                    if route is None:
+                        self.send_value(200,{'text':'历史会话请在项目对话中查看原生记录。'}); return
+                    identifier = route
+                base = wb.folder(identifier)
+                kind = query.get('kind', [''])[0]
+                if kind == 'patch':
+                    target = base / 'changes.patch'
+                elif kind == 'stderr':
+                    target = base / 'cli.stderr'
+                elif kind == 'stream':
+                    target = base / 'stream.jsonl'
+                elif kind == 'request':
+                    detail=wb.test_details(identifier,query.get('job',[''])[0])
+                    self.send_value(200,{'text':json.dumps(detail,ensure_ascii=False,indent=2)});return
+                elif kind in ('test', 'worker'):
+                    job = wb.job_path(identifier, query.get('job', [''])[0])
+                    target = job / ('round-1-check-1.log' if kind == 'test' else 'worker.log')
+                else:
+                    raise ValueError('无效的日志类型')
+                self.send_value(200, {'text': tail(target)},conditional=True)
+            elif url.path == '/api/rules':
+                identifier = query.get('id', [''])[0]
+                route = sessions.resolve(identifier, query.get('session', [None])[0])
+                files=wb.rpc(identifier,'rules')['files'] if wb.state(identifier).get('prepared') else []
+                self.send_value(200, {'project_prompt': wb.config(identifier)['system_prompt'],
+                    'active_prompt': wb.state(route).get('active_prompt') if route else None,
+                    'rules': '\n\n'.join(item['path']+'\n\n'+item['text'] for item in files) or '项目尚未提供指令文件；加载方式由 Claude Code 原生设置决定。'})
+            else:
+                self.send_value(404, {'error': '页面不存在'})
+        except ValueError as exc:
+            self.send_value(400, {'error': str(exc)})
+        except Exception as exc:
+            self.send_value(500, {'error': str(exc)})
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        if url.path.startswith('/mcp/'):
+            if wb.NODE_STATE:
+                MCPHandler.mcp(self, url)
+            else:
+                self.reject_post(404,'页面不存在')
+            return
+        if (not self.local_host() or self.headers.get('X-Workspace-Token') != CSRF
+                or self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')):
+            self.reject_post(403,'请求来源校验失败'); return
+        try:
+            value = self.body()
+            identifier = value.get('id', '')
+            project = identifier
+            if url.path in ('/api/message','/api/connect','/api/stop','/api/native-control','/api/native-response','/api/quota-cancel','/api/context-usage','/api/native-task','/api/github-watch-cancel',
+                    '/api/runtime-settings','/api/runtime-apply','/api/extensions','/api/extension-action','/api/attachment','/api/attachment-discard','/api/codex-answer'):
+                identifier=sessions.resolve(project,value.get('session'),require=True)
+            if url.path == '/api/projects':
+                result = wb.register(value.get('workspace', ''))
+            elif url.path == '/api/settings':
+                with wb.LOCK:
+                    if value.get('revision') != wb.settings_snapshot(identifier)['revision']:
+                        self.send_value(409, {'error': '配置已变化，请重新载入后保存'}); return
+                    wb.save_config(identifier, value['config'])
+                    result = {**wb.settings_snapshot(identifier), 'message': '已保存，会话参数在下次启动生效'}
+            elif url.path == '/api/message':
+                if type(value.get('sync_before',False)) is not bool:raise ValueError('同步后发送必须为开关值')
+                result = wb.send(identifier, value.get('text', ''), value.get('message_mode'), value.get('attachments'),value.get('sync_before',False))
+            elif url.path == '/api/github-watch-cancel':
+                store = github_events.Store(wb.STATE)
+                session = wb.state(identifier).get('session_id')
+                store.cancel(identifier, session, value.get('task_id'))
+                result = {'github_watches': store.list(identifier, session)}
+            elif url.path == '/api/attachment':
+                result = {'attachment': attachments.upload(identifier, value.get('name'), value.get('data'))}
+            elif url.path == '/api/attachment-discard':
+                attachments.discard(identifier, value.get('attachment'))
+                result = {'ok': True}
+            elif url.path == '/api/codex-answer':
+                if 'answers' not in value:
+                    raise ValueError('请提交回答或明确跳过')
+                codex_tasks.answer(identifier, value.get('task_id'), value.get('request_id'), value['answers'])
+                result = {'ok': True}
+            elif url.path == '/api/cli-update-check':
+                result = {'updates':updater.queue(identifier)}
+            elif url.path == '/api/models-refresh':
+                result = {'model_catalog':model_catalog.refresh(identifier,force=value.get('force') is True)}
+            elif url.path == '/api/cli-update-install':
+                result = {'updates':updater.queue(identifier,'install')}
+            elif url.path == '/api/cli-update-settings':
+                result = {'updates':updater.save_settings(identifier,value.get('settings'))}
+            elif url.path == '/api/runtime-settings':
+                result = {'runtime': native_runtime.settings(identifier)}
+            elif url.path == '/api/runtime-apply':
+                result = native_runtime.apply(identifier, value.get('settings'))
+            elif url.path == '/api/extensions':
+                result = {'runtime': native_runtime.extensions(identifier)}
+            elif url.path == '/api/extension-action':
+                result = native_runtime.extension_action(identifier, value.get('action'), value.get('server'))
+            elif url.path == '/api/session-new':
+                route=sessions.new_draft(project)
+                result={'session_id':wb.state(route)['session_id'],'route_id':route,'message':'已打开新会话草稿；发送首条消息后保存'}
+            elif url.path == '/api/session-resume':
+                result=sessions.activate(project,value.get('session'))
+            elif url.path == '/api/session-rename':
+                result=sessions.rename(project,value.get('session'),value.get('title'))
+            elif url.path == '/api/session-fork':
+                result=sessions.fork(project,value.get('session'),value.get('message_id'),value.get('title'))
+            elif url.path == '/api/context-usage':
+                result={'context':session_service.context_usage(identifier)}
+            elif url.path == '/api/native-task':
+                result=session_service.task_action(identifier,value.get('action'),value.get('task_id'),value.get('tool_id'))
+            elif url.path == '/api/connect':
+                wb.ensure_watch(identifier)
+                result = {'message': '正在连接已有会话；不会发送新指令'}
+            elif url.path == '/api/stop':
+                wb.stop(identifier)
+                result = {'message': '已请求停止会话'}
+            elif url.path == '/api/native-control':
+                result = wb.native_control(identifier,value.get('request'))
+            elif url.path == '/api/native-response':
+                result = wb.native_response(identifier,value.get('request_id'),value.get('response'))
+            elif url.path == '/api/context':
+                result = {'context':wb.sync_context(identifier),'message':'项目上下文已更新，现有云端文件保留'}
+            elif url.path == '/api/quota-cancel':
+                wb.cancel_quota_resume(identifier)
+                result = {'message': '已取消本次自动续接，任务保留'}
+            elif url.path == '/api/changes':
+                result = {'files': wb.refresh_changes(identifier)}
+            elif url.path == '/api/apply':
+                result = {'plan': wb.sync_merge.apply(identifier, value.get('plan'), value.get('revision'),value.get('include_git')),
+                          'message': '合并结果已同步到项目目录，双端同步基线已更新'}
+            elif url.path == '/api/sync-prepare':
+                result = {'plan': wb.sync_merge.prepare(identifier)}
+            elif url.path == '/api/sync-tasks':
+                self.send_value(202,{'task':sync_tasks.start(identifier,value.get('kind'),value.get('values'))});return
+            elif url.path == '/api/sync-task-cancel':
+                result={'task':sync_tasks.cancel(identifier,value.get('task'))}
+            elif url.path == '/api/sync-git':
+                result = wb.sync_merge.git_action(identifier,value.get('plan'),value.get('revision'),value.get('side'),value.get('action'),value.get('allow_unrelated',False))
+            elif url.path == '/api/sync-resolve':
+                result = {'plan': wb.sync_merge.resolve(identifier, value.get('plan'), value.get('revision'),
+                    value.get('path'), value.get('choice'), value.get('text'), value.get('executable', False))}
+            elif url.path == '/api/project-sync':
+                import project_sync
+                if value.get('action')=='confirm':
+                    result={'plan':project_sync.confirm(project,value.get('plan'),value.get('revision'),value.get('path'),
+                        value.get('choice'),value.get('text'),value.get('executable',False))}
+                elif value.get('action')=='settings':
+                    with wb.LOCK:
+                        snapshot=wb.settings_snapshot(project)
+                        c=snapshot['config']
+                        for key in ('automatic_sync','auto_git'):
+                            if key in value:
+                                if type(value[key]) is not bool:raise ValueError('同步设置必须为开关值')
+                                c[key]=value[key]
+                        wb.save_config(project,c)
+                        result={'ok':True,'previous_revision':snapshot['revision'],**wb.settings_snapshot(project)}
+                    project_sync.wake(project)
+                else:project_sync.wake(project);result={'ok':True}
+            elif url.path == '/api/cancel-test':
+                identifier = session_service.job_route(project,value.get('session'),value.get('job'))
+                (wb.job_path(identifier, value.get('job')) / 'cancel').touch()
+                result = {'message': '已请求取消验证'}
+            elif url.path == '/api/quota':
+                result = quota()
+            elif url.path == '/api/token-usage':
+                self.send_value(202, usage_ledger.refresh());return
+            elif url.path == '/api/caches':
+                self.send_value(202,cache_manager.start(identifier,value.get('action','scan'),value.get('revision'),value.get('items')));return
+            elif url.path == '/api/reset-cards-browser':
+                result = remote_browser.open_browser(value.get('route','direct'))
+            elif url.path == '/api/reset-cards-browser-close':
+                result = remote_browser.close_browser()
+            elif url.path == '/api/pigeons':
+                result = pigeons_devices.control(value)
+            else:
+                self.send_value(404, {'error': '操作不存在'}); return
+            self.send_value(200, result)
+        except (ValueError, KeyError) as exc:
+            self.send_value(400, {'error': str(exc)})
+        except Exception as exc:
+            self.send_value(500, {'error': str(exc)})
+
+
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+def dashboard_health(timeout):
+    base = f'http://127.0.0.1:{PORT}'
+    health = capabilities.component_json(base, '/health', timeout=timeout)
+    expected = {'root': str(ROOT), 'app': 'wevia-workbench'}
+    if wb.NODE_STATE:
+        from wevia_update import VERSION
+        expected.update(app='wevia-claude', state=str(STATE), owner=getpass.getuser(), version=VERSION)
+    if not isinstance(health, dict) or any(health.get(key) != value for key, value in expected.items()):
+        raise RuntimeError('端口已被其他控制台或程序占用')
+
+
+def launch_server():
+    if wb.NODE_STATE and os.environ.get('WEVIA_SESSION_PROGRAM'):
+        import wevia_process
+        wevia_process.ensure()
+        wevia_process.start_command(ROOT, STATE, STATE / 'dashboard.log',
+                                   ['-B', str(ROOT / 'dashboard.py'), 'serve'])
+        return
+    powershell = Path('/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe')
+    if not wb.NODE_STATE and os.environ.get('WSL_DISTRO_NAME') and powershell.is_file():
+        # Keep the Windows WSL launcher alive with the server, so its interop relay
+        # remains attached to a SessionLeader instead of becoming an orphan.
+        win_root = subprocess.run(['wslpath', '-w', str(ROOT)], check=True, capture_output=True, text=True).stdout.strip()
+        # The Windows broker owns the supervisor, outside Codex's process tree.
+        # It keeps WSL's interop relay alive for Windows SSH processes.
+        service = win_root + '\\workbench-service.ps1'
+        command = "& '" + service.replace("'", "''") + "' -Action Start -Distribution '" + os.environ['WSL_DISTRO_NAME'].replace("'", "''") + "' -LinuxUser '" + getpass.getuser().replace("'", "''") + "'"
+        subprocess.run([str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
+    else:
+        with (STATE / 'dashboard.log').open('ab') as log:
+            subprocess.Popen([sys.executable, '-B', str(ROOT / 'dashboard.py'), 'serve'], cwd=ROOT,
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+
+
+def main():
+    global GITHUB_RECEIVER
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('start', 'serve', 'stop'))
+    args = parser.parse_args()
+    STATE.mkdir(exist_ok=True)
+    wb.initialize()
+    pid_file = STATE / 'dashboard.pid'
+    if args.action == 'stop':
+        if wb.NODE_STATE and os.environ.get('WEVIA_SESSION_PROGRAM'):
+            import wevia_process
+            wevia_process.call('process-stop', STATE)
+            print('Claude Code 控制台已停止。')
+            return
+        powershell = Path('/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe')
+        if not wb.NODE_STATE and os.environ.get('WSL_DISTRO_NAME') and powershell.is_file():
+            win_service = subprocess.run(['wslpath','-w',str(ROOT/'workbench-service.ps1')],check=True,capture_output=True,text=True).stdout.strip()
+            subprocess.run([str(powershell),'-NoLogo','-NoProfile','-NonInteractive','-File',win_service,'-Action','Stop'],check=True,timeout=25,capture_output=True)
+        if pid_file.exists():
+            pid = int(pid_file.read_text())
+            try:
+                command = Path('/proc', str(pid), 'cmdline').read_bytes()
+                relative_server = b'dashboard.py\0' in command and Path('/proc',str(pid),'cwd').resolve() == ROOT
+                if (str(ROOT / 'dashboard.py').encode() in command or relative_server) and b'serve' in command:
+                    children = set()
+                    for task in Path('/proc', str(pid), 'task').iterdir():
+                        try:
+                            children.update((task / 'children').read_text().split())
+                        except OSError:
+                            pass
+                    os.kill(pid, signal.SIGTERM)
+                    for _ in range(50):
+                        try:
+                            if not Path('/proc',str(pid),'cmdline').read_bytes():break
+                        except OSError:break
+                        time.sleep(.1)
+                    for child in children:
+                        try:
+                            command = Path('/proc', child, 'cmdline').read_bytes()
+                            if b'ssh.exe' in command and b'python3 -c' in command:
+                                os.kill(int(child), signal.SIGTERM)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        tunnel_pid = STATE / 'reverse-tunnel.pid'
+        try:
+            pid = int(tunnel_pid.read_text())
+            command = Path('/proc', str(pid), 'cmdline').read_bytes()
+            forward = ('127.0.0.1:%s:127.0.0.1:%s' % (wb.FORWARD_PORT, wb.MCP_PORT)).encode()
+            if b'ssh.exe' in command and forward in command:
+                os.kill(pid, signal.SIGTERM)
+            tunnel_pid.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+        print('协作服务已停止；云端 tmux 保留，验证结果在服务重启后恢复连接。'); return
+    if args.action == 'start':
+        try:
+            dashboard_health(.5)
+        except OSError:
+            launch_server()
+            deadline = time.monotonic() + 10
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(f'协作服务启动超时，请查看 {STATE / "dashboard.log"}')
+                try:
+                    dashboard_health(min(remaining, .5))
+                    break
+                except OSError:
+                    time.sleep(min(remaining, .2))
+        print(f'http://127.0.0.1:{PORT}'); return
+    with (STATE / 'dashboard.log').open('ab', buffering=0) as log:
+        os.dup2(log.fileno(), sys.stdout.fileno())
+        os.dup2(log.fileno(), sys.stderr.fileno())
+    signal.signal(signal.SIGTERM,lambda *_:sys.exit(0))
+    server = mcp_server = None
+    try:
+        server = LoopbackServer(('127.0.0.1', PORT), Handler)
+        if not wb.NODE_STATE:
+            wb.retire_legacy_tunnel()
+            mcp_server = LoopbackServer(('127.0.0.1', wb.MCP_PORT), MCPHandler)
+            threading.Thread(target=mcp_server.serve_forever, name='mcp-http', daemon=True).start()
+        if (wb.STATE / github_events.CONFIG).is_file():
+            try:
+                GITHUB_RECEIVER = github_events.receiver(wb.STATE)
+                threading.Thread(target=GITHUB_RECEIVER.serve_forever, name='github-webhook-http', daemon=True).start()
+            except OSError as error:
+                print(f'GitHub Webhook 接收器未启动：{error}', flush=True)
+        wb.restore_watchers()
+        wb.start_connection_monitor()
+        if not wb.NODE_STATE:
+            local_rpc.start()
+            wb.start_validation_monitor()
+            sync_tasks.start_monitor()
+            import project_sync
+            project_sync.start_monitor()
+            ssh_exec.start_monitor()
+        updater.start_automatic_checks()
+        pid_file.write_text(str(os.getpid()))
+        server.serve_forever()
+    finally:
+        if GITHUB_RECEIVER is not None:
+            GITHUB_RECEIVER.shutdown()
+            GITHUB_RECEIVER.server_close()
+            GITHUB_RECEIVER = None
+        local_rpc.stop()
+        live.close_channels()
+        ssh_exec.close()
+        if server is not None:server.server_close()
+        if mcp_server is not None:
+            mcp_server.shutdown()
+            mcp_server.server_close()
+
+
+if __name__ == '__main__':
+    main()

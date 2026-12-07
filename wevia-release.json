@@ -1,0 +1,12 @@
+{
+  "version": "0.8.14",
+  "repository": "yaelysia/Weviar",
+  "archives": {
+    "windows-x86_64": "wevia-windows-x64-{version}.zip",
+    "windows-arm64": "wevia-windows-arm64-{version}.zip",
+    "linux-x86_64": "wevia-linux-x64-{version}.zip",
+    "linux-aarch64": "wevia-linux-arm64-{version}.zip",
+    "darwin-x86_64": "wevia-macos-x64-{version}.zip",
+    "darwin-arm64": "wevia-macos-arm64-{version}.zip"
+  }
+}

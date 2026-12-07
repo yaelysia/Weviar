@@ -1,0 +1,374 @@
+'use strict';
+
+// Management has its own selected target and in-flight state; ordinary panel
+// refreshes must not replace unsaved fields or redirect a pending operation.
+(() => {
+    const $m = id => document.getElementById('management-' + id);
+    let target, label, page, generation = 0, pending = false, selectedCloud = '', processQuery = '', monitorTimer;
+    let batchRows = [], snapshotTimer;
+    const retained = new Map();
+    const batchSelected = new Set(), batchStatus = new Map();
+    const tabs = [['node','节点与更新'],['cloud','云盘'],['agents','Agent'],['processes','进程'],['power','电源'],['network','网络'],['config','节点配置'],['environment','运行环境'],['logs','日志']];
+    const dialog = $m('dialog');
+    function setPending(value) {
+        pending = value;
+        $m('body').inert = value;
+        $m('body').setAttribute('aria-busy', String(value));
+        $m('tabs').querySelectorAll('button').forEach(b=>{b.disabled=value;});
+    }
+    function message(value) { $m('message').textContent = value || ''; $m('message').hidden = !value; }
+    function field(name, value, type='text') {
+        const input = create('input'); input.type = type; input.value = value ?? '';
+        input.setAttribute('aria-label', name); return el('label','management-field',name,input);
+    }
+    function control(name, fn, dangerous=false) {
+        return button(name, () => {
+            if (pending) return;
+            if (dangerous && !window.confirm(label + '：' + name + '？')) return;
+            fn();
+        }, dangerous?'danger':'');
+    }
+    function row(name, detail, ...controls) {
+        return el('div','setting-row',el('div','grow',el('strong','',name),el('p','quiet',detail)),el('div','actions',...controls));
+    }
+    function bindTarget(id) {
+        if (id === 'local') return {id};
+        const source = snapshot.storage_devices?.find(s => s.id === 'peer/' + id);
+        return {id, connection: source?.connection};
+    }
+    function call(op, params={}) {
+        return callTarget(target,op,params);
+    }
+    async function callTarget({id,connection}, op, params={}) {
+        if (id !== 'local' && !connection) throw Error('无法确认设备配对，请刷新设备后重新打开节点管理。');
+        return api({action:'node-manage',endpoint:id,connection,operation:op,params});
+    }
+    function refreshDevice(device) {
+        if (device.id === 'local') return load();
+        if (bindTarget(device.id).connection === device.connection)
+            return perform({action:'check', endpoint:device.id});
+    }
+    function jobText(job) { return ({idle:'空闲',queued:'已排队',running:'正在执行',complete:'已完成',error:'失败',checking:'检查中',downloading:'下载中',switching:'切换中',available:'有可用更新',up_to_date:'已是最新'})[job?.phase] || job?.phase || '未知'; }
+    function watch(op) {
+        clearTimeout(monitorTimer);
+        const ticket=generation, watched=target, deadline=Date.now()+180000;
+        const tick=async()=>{
+            if(ticket!==generation||!dialog.open)return;
+            if(pending){monitorTimer=setTimeout(tick,2500);return;}
+            setPending(true);
+            try {
+                const s=await callTarget(watched,'status');
+                if(ticket!==generation)return;
+                message('目标节点：'+jobText(s.update)+(s.update?.message?' · '+s.update.message:''));
+                if(!s.updating&&!['checking','downloading','switching','idle'].includes(s.update?.phase)){
+                    if(page==='node')await draw(ticket);
+                    if(ticket===generation && (op==='restart'||op==='update-install'))await refreshDevice(watched);
+                    return;
+                }
+            }catch(e){if(ticket===generation)message('目标节点暂未响应，正在重新读取状态。');}
+            finally{if(ticket===generation)setPending(false);}
+            if(ticket===generation){
+                if(Date.now()<deadline)monitorTimer=setTimeout(tick,3000);
+                else message('未确认任务最终状态，请手动刷新。');
+            }
+        };
+        monitorTimer=setTimeout(tick,3000);
+    }
+    async function action(op, params={}, refresh=true) {
+        if (pending) return;
+        const ticket=generation, device=target;
+        setPending(true); message('正在请求 '+label+'…');
+        try {
+            const value=await call(op,params);
+            if(ticket!==generation)return;
+            message(value?.message || '目标节点已受理。');
+            if(['update-check','update-install','restart'].includes(op))watch(op);
+            if(refresh) await draw(ticket);
+            if(ticket===generation && ['rename','resources'].includes(op))await refreshDevice(device);
+            return value;
+        } catch(e) { if(ticket===generation)message(e.message); }
+        finally { if(ticket===generation)setPending(false); }
+    }
+    function nav() {
+        $m('tabs').replaceChildren(...(page==='batch'?[['batch','批量更新']]:tabs).map(([key,name])=>{
+            const b=control(name,()=>{
+                if(page===key)return;
+                generation++;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);page=key;selectedCloud='';
+                $m('body').replaceChildren();
+                nav();refresh();
+            });
+            b.setAttribute('aria-pressed',String(key===page));b.disabled=pending;return b;
+        }));
+    }
+    async function refresh() {
+        if(pending)return;
+        if(page==='batch'){await runBatch('status');return;}
+        const ticket=generation;setPending(true);message('正在读取 '+label+'…');
+        try { await draw(ticket); if(ticket===generation)message(''); }
+        catch(e){if(ticket===generation)message(e.message);}
+        finally{if(ticket===generation)setPending(false);}
+    }
+    async function draw(ticket) {
+        const body=$m('body');
+        if(page==='batch'){drawBatch();return;}
+        if(page==='node') {
+            const s=await call('status');if(ticket!==generation)return;
+            label=s.name;
+            $m('title').textContent=label+' · 节点管理';
+            const name=field('共享名称',s.custom_name);
+            const update=s.update||{};
+            const blocked=s.copying?'文件复制尚未结束':s.updating?'已有节点操作在执行':s.busy?'接入正在变更':'';
+            const restart=control('重启 Wevia',()=>action('restart',{},false),true);
+            const install=control('安装 '+update.latest,()=>action('update-install',{version:update.latest},false),true);
+            const check=control('检查更新',()=>action('update-check',{},false));
+            restart.disabled=install.disabled=Boolean(blocked);
+            check.disabled=Boolean(s.updating);
+            const rows=[row('节点账户',s.owner+' · '+s.platform),
+                row('设备名称',s.name,name,control('保存名称',()=>action('rename',{name:name.querySelector('input').value}))),
+                row('Wevia '+s.version,jobText(update)+(update.message?' · '+update.message:''),
+                    check, ...(update.phase==='available'?[install]:[])),
+                row('节点服务',[s.running?'接入已启用':'接入未启用',blocked].filter(Boolean).join(' · '),restart),
+                row('资源采样',s.resources?new Date(s.resources.sampled_at*1000).toLocaleString():'等待采样',
+                    control('重新采样',()=>action('resources',{},false)),
+                    control('查看设备资源',()=>{dialog.close();selectDevice(target.id);}))];
+            body.replaceChildren(el('div','panel',...rows));
+        } else if(page==='cloud') {
+            const data=await call('cloud-summary');if(ticket!==generation)return;
+            const remotes=data.remotes||[];
+            if(!remotes.length){body.replaceChildren(el('p','quiet','目标节点未配置云盘。'));return;}
+            if(!remotes.some(c=>c.name===selectedCloud))selectedCloud=remotes[0].name;
+            const choose=create('select');
+            for(const c of remotes){const option=create('option',c.name);option.value=c.name;choose.append(option);}
+            choose.value=selectedCloud;choose.addEventListener('change',()=>{
+                selectedCloud=choose.value;
+                body.replaceChildren();
+                refresh();
+            });
+            const c=remotes.find(c=>c.name===selectedCloud);
+            const capacity=await call('cloud-capacity',{remote:c.name,refresh:false})
+                .catch(e=>({warning:e.message}));
+            if(ticket!==generation)return;
+            const q=capacity.quota||{};
+            const fields=[];
+            for(const d of ['upload','download'])for(const [suffix,caption,factor] of [['_day_limit','日额度 GiB',2**30],['_limit','月额度 GiB',2**30],['_rate','限速 MiB/s',2**20]]){
+                const key=d+suffix, f=field((d==='upload'?'上传':'下载')+' '+caption,c.policy[key]==null?'':c.policy[key]/factor,'number');
+                fields.push({key,f,factor});
+            }
+            const zone=field('统计时区',c.policy.zone),reset=field('重置时间',c.policy.reset,'time');
+            const save=control('保存限制',()=>{
+                const policy={zone:zone.querySelector('input').value,reset:reset.querySelector('input').value};
+                for(const {key,f,factor} of fields){const i=f.querySelector('input');policy[key]=i.value===''?null:Math.round(i.valueAsNumber*factor);
+                    if(policy[key]!==null&&(!Number.isSafeInteger(policy[key])||policy[key]<(key.endsWith('_rate')?1:0))){message('额度或限速无效。');return;}}
+                action('cloud-policy',{remote:c.name,policy});
+            });
+            body.replaceChildren(choose,el('div','panel',row(c.name,'总量 '+resourceBytes(q.total)+' · 已用 '+resourceBytes(q.used)+' · 可用 '+resourceBytes(q.free)+(capacity.warning?' · '+capacity.warning:'')),
+                row('日 / 月流量','上传 '+resourceBytes(c.usage.upload.today)+' / '+resourceBytes(c.usage.upload.bytes)+' · 下载 '+resourceBytes(c.usage.download.today)+' / '+resourceBytes(c.usage.download.bytes)),
+                cloudDetail(c),el('div','management-fields',...fields.map(x=>x.f),zone,reset),el('div','actions',save)));
+            // cloudDetail has its own local editor; do not expose that control
+            // for a remote account. All modifications here use this target.
+            body.querySelectorAll('.cloud-detail-section button').forEach(b=>b.remove());
+        } else if(page==='agents') {
+            const data=await call('agent-info');if(ticket!==generation)return;
+            const rows=data.agents.map(a=>row(a.id==='claude-code'?'Claude Code':'Codex',
+                (a.installed?(a.version||'已安装，版本未知'):'未安装')+' · '+(a.ready?'能力可用':'能力未就绪')+
+                ' · Skill '+(a.skill?'已接入':'未接入')+' · '+jobText(a.job)+(a.job?.message?' · '+a.job.message:''),
+                control(a.installed?'更新 CLI':'安装 CLI',()=>action('agent-cli',{agent:a.id,mode:a.installed?'update':'install'}),true),
+                control('安装 Wevia Skill',()=>action('agent-install',{agent:a.id}))));
+            body.replaceChildren(el('p','quiet','CLI 在目标账户执行安装/更新，不自动登录或调用模型。Codex 使用 npm 发行版；Claude 已安装时使用原生 update。'),
+                el('div','panel',...rows),control('重新检测能力',()=>action('agent-refresh',{},false)));
+        } else if(page==='environment'||page==='processes') {
+            await drawSnapshot(ticket);
+        } else if(page==='power') {
+            const data=await call('power-info');if(ticket!==generation)return;
+            const mac=field('目标 MAC 地址',''),broadcast=field('IPv4 广播地址','255.255.255.255');
+            const names={shutdown:'关机',reboot:'重启设备',sleep:'休眠 / 挂起'};
+            body.replaceChildren(el('div','panel',row('系统电源','使用目标账户现有系统权限；不会自动提升权限。'+jobText(data.job),
+                ...data.supported.map(a=>control(names[a],()=>action('power-action',{action:a},false),true))),
+                row('网络唤醒','由当前在线节点发送 Wake-on-LAN 魔术包到目标所在网络，不保证硬件实际唤醒。',mac,broadcast,
+                    control('发送唤醒包',()=>action('power-wake',{mac:mac.querySelector('input').value,broadcast:broadcast.querySelector('input').value},false)))));
+        } else if(page==='network') {
+            const data=await call('network');if(ticket!==generation)return;
+            const peers=data.peers.map(p=>el('tr','',rowCell(p.name),rowCell(p.checking?'探测中':p.online?'最近探测可达':'未连接'),
+                rowCell(route(p.route)),rowCell(p.elapsed_ms==null?'未知':p.elapsed_ms+' ms'),rowCell(time(p.checked)),
+                rowCell(control('探测',()=>action('network-check',{peer:p.endpoint},false)))));
+            body.replaceChildren(el('h3','',data.hostname+' · 网络接口'),create('pre',data.interfaces||'未取得系统网络接口信息','management-log'),
+                el('p','quiet','连接耗时包括 SSH 握手及节点状态读取，不是纯网络 RTT。'),
+                el('div','panel table-scroll',makeTable(['配对设备','状态','路径','连接耗时','最近探测','操作'],peers)),
+                el('h3','','当前文件传输'),...data.transfers.map(t=>row(t.name||t.id,resourceBytes(t.bytes)+' / '+resourceBytes(t.total)+' · '+speedText(t.speed))));
+        } else if(page==='config') {
+            const data=await call('config');if(ticket!==generation)return;
+            const port=field('SSH 接入转发端口',data.port,'number');
+            const peerId=field('目标节点 ID',''),account=field('目标 SSH 账户',''),remark=field('配对备注','');
+            const input=f=>f.querySelector('input');
+            const savePair=()=>{
+                const peer=input(peerId).value.trim().toLowerCase();
+                const selected=data.peers.find(p=>p.endpoint===peer);
+                return action('pair-save',{peer,connection:selected?.connection??null,
+                    ssh_user:input(account).value.trim(),name:input(remark).value});
+            };
+            const list=data.peers.map(p=>el('tr','',rowCell(el('div','',el('strong','',p.name),small(p.endpoint))),
+                rowCell(p.ssh_user),rowCell(p.checking?'探测中':p.online?'已连接':'未连接'),
+                rowCell(el('div','actions',control('编辑',()=>{input(peerId).value=p.endpoint;input(account).value=p.ssh_user;input(remark).value=p.remark;}),control('取消配对 '+p.name,()=>action('pair-forget',{peer:p.endpoint,connection:p.connection??null}),true)))));
+            body.replaceChildren(el('div','panel',row('SSH 接入',data.message|| (data.running?'接入已启用':'接入未启用'),port,
+                control('切换接入端口',()=>action('receiver-port',{port:input(port).valueAsNumber},false),true))),
+                el('p','quiet','切换在线接入时会核对 SSH 主机密钥并短暂断开。接入已关闭时只保存端口。配对列表和备注属于当前目标节点。'),
+                el('div','panel table-scroll',makeTable(['设备 / ID','SSH 账户','状态','操作'],list)),
+                el('div','management-fields',peerId,account,remark),control('保存配对',savePair));
+        } else if(page==='logs') {
+            const controls=el('div','actions');
+            const pre=create('pre','','management-log');
+            for(const [kind,name] of [['node','节点'],['update','更新'],['receiver','接入'],['connections','连接'],['agent-claude','Claude 更新'],['agent-codex','Codex 更新'],['power','电源']])controls.append(control(name,async()=>{
+                const current=generation;setPending(true);try{const r=await call('logs',{kind});if(current===generation)pre.textContent=(r.truncated?'[仅最近内容]\n':'')+(r.text||'暂无日志');}catch(e){if(current===generation)message(e.message);}finally{if(current===generation)setPending(false);}
+            }));
+            const value=await call('logs',{kind:'node'});if(ticket!==generation)return;
+            pre.textContent=value.text||'暂无日志';
+            const transfers=await call('transfer-list');if(ticket!==generation)return;
+            const select=create('select');const placeholder=create('option','选择传输日志');placeholder.value='';select.append(placeholder);
+            for(const job of transfers.jobs||[]){const o=create('option',job.name+' · '+job.phase);o.value=job.id;select.append(o);}
+            select.addEventListener('change',async()=>{if(pending||!select.value)return;const current=generation;setPending(true);try{const r=await call('transfer-log',{job:select.value});if(current===generation)pre.textContent=(r.truncated?'[仅最近内容]\n':'')+(r.text||'暂无日志');}catch(e){if(current===generation)message(e.message);}finally{if(current===generation)setPending(false);}});
+            body.replaceChildren(controls,select,pre);
+        }
+    }
+    function snapshotKey() {
+        return [target.id, target.connection || '', page, page === 'processes' ? processQuery : ''].join('/');
+    }
+    function renderSnapshot(data) {
+        const body=$m('body');
+        if(page==='environment') {
+            const updated = data.refreshing ? ' · 正在检测版本' : data.sampled_at ? ' · '+time(data.sampled_at) : '';
+            body.replaceChildren(el('p','quiet',data.platform+' · '+data.arch+updated),
+                makeTable(['工具','状态','版本'],data.tools.map(t=>el('tr','',rowCell(t.name),rowCell(t.installed?'已安装':'未安装'),rowCell(t.version||'未知')))));
+        } else {
+            const search=field('PID / 进程名称',processQuery);
+            const apply=()=>{processQuery=search.querySelector('input').value;search.querySelector('input').blur();refresh();};
+            search.querySelector('input').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();apply();}});
+            body.replaceChildren(el('div','actions',search,control('搜索',apply),
+                small(data.refreshing ? '正在采样 · 共 '+data.total+' 项' : '共 '+data.total+' 项，最多显示 300 项')),
+                el('p','quiet',data.cpu_note+' 结束进程可能中断正在执行的任务。'),
+                el('div','panel table-scroll management-processes',makeTable(['PID','进程','CPU','内存','操作'],data.processes.map(p=>{
+                    const stop=control('结束 '+p.pid+' '+p.name,()=>action('process-terminate',{pid:p.pid,identity:p.identity}),true);
+                    stop.textContent='结束';stop.title='结束 '+p.pid+' '+p.name;
+                    stop.disabled=!p.identity||p.pid<=1||p.pid===data.protected_pid;
+                    return el('tr','',rowCell(String(p.pid)),rowCell(p.name),rowCell(p.cpu==null?'未知':p.cpu.toFixed(1)+'%'),rowCell(resourceBytes(p.memory)),rowCell(stop));
+                }))));
+        }
+    }
+    async function drawSnapshot(ticket, force=false) {
+        clearTimeout(snapshotTimer);
+        const kind=page, key=snapshotKey(), cached=retained.get(key);
+        if(cached && $m('body').children.length===0) renderSnapshot(cached);
+        const params=kind==='processes'?{query:processQuery}:{};
+        const peer=target.id==='local'?null:findPeer(target.id);
+        const supports=target.id==='local'||(peer?.result?.node||peer?.last_node)?.control_version===1;
+        const operation=kind==='environment'?(force&&supports?'environment-refresh':'environment'):
+            (force&&supports?'process-refresh':'process-list');
+        const data=await call(operation,params);
+        if(ticket!==generation||key!==snapshotKey())return;
+        const changed=!cached||cached.sampled_at!==data.sampled_at||cached.refreshing!==data.refreshing
+            ||(data.sampled_at===undefined&&JSON.stringify(cached)!==JSON.stringify(data));
+        retained.set(key,data);
+        if(retained.size>24)retained.delete(retained.keys().next().value);
+        if(changed&&!drawingSearch())renderSnapshot(data);
+        if(data.warning)message(data.warning);
+        if(data.refreshing||(supports&&kind==='processes'&&!processQuery)) {
+            snapshotTimer=setTimeout(()=>{
+                if(ticket!==generation||!dialog.open)return;
+                if(pending||drawingSearch()){snapshotTimer=setTimeout(()=>pollSnapshot(ticket),750);return;}
+                pollSnapshot(ticket);
+            },data.refreshing?550:5000);
+        }
+    }
+    function drawingSearch() {
+        return page==='processes'&&document.activeElement?.getAttribute('aria-label')==='PID / 进程名称';
+    }
+    function pollSnapshot(ticket) {
+        if(ticket===generation&&dialog.open) drawSnapshot(ticket).catch(error=>{
+            if(ticket===generation)message(error.message);
+        });
+    }
+    function batchTargets() {
+        return [{id:'local',name:snapshot.local.name||'本机',version:snapshot.local.version},
+            ...snapshot.peers.filter(p=>(p.result?.node||p.last_node)?.capabilities?.includes('node.management.v1'))
+                .map(p=>({...bindTarget(p.endpoint),name:peerName(p),version:(p.result?.node||p.last_node).version}))];
+    }
+    function drawBatch() {
+        const rows=batchRows.map(t=>{
+            const check=create('input');check.type='checkbox';check.checked=batchSelected.has(t.id);check.disabled=pending;
+            check.setAttribute('aria-label','选择 '+t.name);
+            check.addEventListener('change',()=>{if(check.checked)batchSelected.add(t.id);else batchSelected.delete(t.id);});
+            const s=batchStatus.get(t.id);
+            return el('tr','',rowCell(check),rowCell(t.name),rowCell(s?.version||t.version||'未知'),
+                rowCell(s?.error||s?.submitted||jobText(s?.update)),rowCell(s?.update?.latest||'—'));
+        });
+        $m('body').replaceChildren(el('p','quiet','只操作已选中的本机或直接配对节点。先检查更新，再安装实际返回的可用版本。'),
+            el('div','actions',control('全选',()=>{batchRows.forEach(t=>batchSelected.add(t.id));drawBatch();}),
+                control('读取选中状态',()=>runBatch('status')),control('批量检查更新',()=>runBatch('update-check')),
+                control('批量安装可用更新',()=>runBatch('update-install'),true)),
+            el('div','panel table-scroll',makeTable(['选择','节点','当前版本','状态 / 结果','可用版本'],rows)));
+    }
+    async function runBatch(op) {
+        const targetRows=batchRows.filter(t=>batchSelected.has(t.id)),ticket=generation;
+        if(!targetRows.length){message('请选择设备。');return;}
+        const localInstall = op==='update-install' && targetRows.find(t=>t.id==='local');
+        const queue = targetRows.filter(t=>t!==localInstall);
+        const current = ()=>ticket===generation && dialog.open;
+        setPending(true);drawBatch();message('正在处理选中的 '+targetRows.length+' 台设备…');
+        async function dispatch(t) {
+            try {
+                const s=await callTarget(t,'status');
+                if(!current())return;
+                if(op==='update-check'){
+                    await callTarget(t,op);
+                    s.submitted='已提交更新检查';
+                } else if(op==='update-install' && s.update?.phase==='available'){
+                    await callTarget(t,op,{version:s.update.latest});
+                    s.submitted='已提交安装';
+                }
+                if(current())batchStatus.set(t.id,s);
+            } catch(e) {
+                if(current())batchStatus.set(t.id,{error:e.message});
+            }
+            if(current())drawBatch();
+        }
+        async function worker(){
+            while(queue.length && current()) await dispatch(queue.shift());
+        }
+        try {
+            await Promise.all([worker(),worker(),worker()]);
+            // Installing the controller can stop its HTTP server and reload this page.
+            if(localInstall && current())await dispatch(localInstall);
+        } finally {
+            if(current()){setPending(false);drawBatch();message('本轮请求已返回；可读取状态确认各节点最终结果。');}
+        }
+    }
+    function openBatch(){
+        if(!snapshot)return;
+        generation++;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);target=null;label='选中的节点';page='batch';
+        batchRows=batchTargets();
+        batchSelected.clear();batchStatus.clear();$m('title').textContent='批量节点更新';
+        $m('context').textContent='按节点独立执行并展示结果。';nav();dialog.showModal();drawBatch();message('');
+    }
+    function open(id) {
+        target=bindTarget(id);label=id==='local'?snapshot.local.name:peerName(findPeer(id));page='node';
+        generation++;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);selectedCloud='';processQuery='';
+        $m('title').textContent=label+' · 节点管理';$m('context').textContent='操作在目标节点运行账户下执行。';
+        $m('body').replaceChildren();nav();dialog.showModal();refresh();
+    }
+    document.getElementById('manage-device').addEventListener('click',()=>open(layout.selected));
+    document.getElementById('manage-batch').addEventListener('click',openBatch);
+    $m('close').addEventListener('click',()=>dialog.close());
+    dialog.addEventListener('close',()=>{
+        // A close notification can arrive after a new management dialog has opened.
+        if(dialog.open)return;
+        generation++;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);
+    });
+    document.addEventListener('wevia-management-jobs',()=>{
+        if(dialog.open&&target?.id==='local'&&['agents','power'].includes(page)&&!pending)refresh();
+    });
+    $m('tabs').after(control('刷新当前页',()=>{
+        if(['environment','processes'].includes(page)){
+            const ticket=generation;
+            drawSnapshot(ticket,true).catch(error=>{if(ticket===generation)message(error.message);});
+        }else refresh();
+    }));
+})();

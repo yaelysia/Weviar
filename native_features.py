@@ -1,0 +1,218 @@
+"""Remote native session helpers. Session files are handled by the official SDK."""
+import codecs
+import dataclasses
+from http.client import HTTPConnection, HTTPException
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+import uuid
+
+SDK_DIRECTORY = str(Path.home() / '.local/share/claude-workbench/sdk')
+
+
+def sdk():
+    if SDK_DIRECTORY not in sys.path:
+        sys.path.insert(0, SDK_DIRECTORY)
+    try:
+        import claude_agent_sdk
+        if not all(callable(getattr(claude_agent_sdk, name, None)) for name in ('list_sessions', 'get_session_messages')):
+            raise ImportError('SDK 缺少原生会话读取接口')
+    except ImportError as error:
+        raise ModuleNotFoundError('原生历史需要在控制台 Python 中安装支持会话读取的 claude-agent-sdk。',
+                                  name='claude_agent_sdk') from error
+    return claude_agent_sdk
+
+
+def session_capabilities():
+    try:
+        api = sdk()
+    except ModuleNotFoundError:
+        api = None
+    return {'native_history': api is not None,
+            'native_rename': callable(getattr(api, 'rename_session', None)),
+            'native_fork': callable(getattr(api, 'fork_session', None))}
+
+
+def plain(value):
+    return dataclasses.asdict(value) if dataclasses.is_dataclass(value) else vars(value)
+
+
+def session_workspaces():
+    workspaces = {}
+    for session in sdk().list_sessions(include_worktrees=False):
+        cwd = getattr(session, 'cwd', None)
+        if not cwd:
+            continue
+        path = Path(cwd)
+        if path.is_absolute() and path.is_dir():
+            workspaces[path.resolve()] = None
+    return tuple(workspaces)
+
+
+def session_operation(project, request):
+    api = sdk()
+    action = request['action']
+    directory = str(project)
+    if action == 'list':
+        rows=[]
+        for row in api.list_sessions(directory=directory,include_worktrees=False):
+            value=plain(row)
+            # Official message reads distinguish metadata-only transcripts from
+            # image-only conversations, whose first text prompt may be absent.
+            value['has_messages']=bool(value.get('first_prompt')) or bool(api.get_session_messages(
+                row.session_id,directory=directory,offset=0,limit=1))
+            rows.append(value)
+        return {'sessions':rows}
+    identifier = str(uuid.UUID(request['session_id']))
+    # Scope mutations and reads to this project's native store, including when
+    # SDK versions implement a global lookup fallback for a missing session.
+    if identifier not in {row.session_id for row in api.list_sessions(directory=directory, include_worktrees=False)}:
+        raise ValueError('此项目中没有找到原生会话')
+    if action in ('rename', 'fork') and not callable(getattr(api, action + '_session', None)):
+        raise ValueError(f'当前 Claude Agent SDK 缺少 {action}_session 接口。')
+    if action == 'rename':
+        title = request.get('title')
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError('请输入会话名称')
+        api.rename_session(identifier, title, directory=directory)
+        return {'renamed': True}
+    if action == 'fork':
+        point = request.get('message_id') or None
+        if point:
+            point = str(uuid.UUID(point))
+        result = api.fork_session(identifier, directory=directory, up_to_message_id=point, title=request.get('title') or None)
+        return {'session_id': result.session_id}
+    if action in ('history', 'tool'):
+        offset, limit = request.get('offset', 0), request.get('limit', 100)
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError('历史分页参数无效')
+        if action == 'history':
+            records = api.get_session_messages(identifier, directory=directory, offset=offset, limit=limit + 1)
+            return {'messages': [plain(row) for row in records[:limit]], 'offset': offset,
+                    'next_offset': offset + min(len(records), limit), 'more': len(records) > limit}
+        tool = None
+        for message in api.get_session_messages(identifier, directory=directory):
+            content = message.message.get('content', [])
+            for block in content if isinstance(content, list) else []:
+                if block.get('type') == 'tool_use' and block.get('id') == request['tool_id']:
+                    tool = {'tool_use_id': block['id'], 'name': block['name'], 'input': block.get('input', {}),
+                            'session_id': identifier, 'native_uuid': message.uuid, 'status': 'unknown', 'output': None}
+                elif block.get('type') == 'tool_result' and block.get('tool_use_id') == request['tool_id'] and tool:
+                    tool.update(output=block.get('content'), status='failed' if block.get('is_error') else 'completed')
+        if not tool:
+            raise ValueError('原生历史中没有找到该工具调用')
+        return tool
+    raise ValueError('未知的原生会话操作')
+
+
+def control_roundtrip(control, request, session_id=None, timeout=18, *, expected_generation=None):
+    state = json.loads((control / 'session.json').read_text())
+    if ((session_id and state.get('session_id') != session_id)
+            or (expected_generation and state.get('generation') != expected_generation)):
+        raise ValueError('运行中的会话已变化，请重新选择')
+    identifier = str(uuid.uuid4())
+    log = control / 'stream.jsonl'
+    offset = log.stat().st_size if log.exists() else 0
+    inbox = control / 'native-inbox'
+    inbox.mkdir(exist_ok=True)
+    payload = {'generation': state['generation'], 'wire': {'type': 'control_request', 'request_id': identifier, 'request': request}}
+    temporary = inbox / (identifier + '.tmp')
+    temporary.write_text(json.dumps(payload, ensure_ascii=False))
+    temporary.replace(inbox / (identifier + '.json'))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if log.exists():
+            with log.open('rb') as stream:
+                stream.seek(offset)
+                for line in stream:
+                    if not line.endswith(b'\n'):
+                        break
+                    offset = stream.tell()
+                    try:
+                        value = json.loads(line)
+                    except ValueError:
+                        continue
+                    response = value.get('response', {})
+                    if value.get('type') == 'control_response' and response.get('request_id') == identifier:
+                        if response.get('subtype') == 'error' or response.get('error'):
+                            raise ValueError(response.get('error') or 'CLI 未接受原生控制请求')
+                        return response.get('response', {})
+        time.sleep(.1)
+    raise ValueError('原生控制请求尚未返回；请求编号 ' + identifier)
+
+
+def failed_workbench(servers):
+    return any(server.get('name') == 'workbench' and server.get('status') in ('failed', 'disconnected')
+               for server in servers)
+
+
+def workbench_forward_ready(control):
+    try:
+        server = json.loads((control / 'mcp.json').read_text())['mcpServers']['workbench']
+        match = re.fullmatch(r'http://127\.0\.0\.1:18866(/mcp/[a-z0-9][a-z0-9_-]{0,63})', server['url'])
+        if not match:
+            return False
+        connection = HTTPConnection('127.0.0.1', 18866, timeout=2)
+        try:
+            connection.request('POST', match[1], json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'server/discover'}),
+                               {'Content-Type': 'application/json', 'Authorization': server['headers']['Authorization']})
+            response = connection.getresponse()
+            if response.status != 200:
+                return False
+            result = json.loads(response.read(65536))['result']['_meta']['io.modelcontextprotocol/serverInfo']
+            return result['name'] == 'project-workbench'
+        finally:
+            connection.close()
+    except (OSError, ValueError, TypeError, KeyError, HTTPException):
+        return False
+
+
+def recover_workbench_mcp(control, session, generation):
+    def idle_session():
+        state = json.loads((control / 'session.json').read_text())
+        return (state.get('session_id'), state.get('generation'), state.get('phase')) == (session, generation, 'idle')
+
+    if not session or not generation or not idle_session() or not workbench_forward_ready(control):
+        return {}
+
+    identity = {'session_id': session, 'expected_generation': generation}
+    status = control_roundtrip(control, {'subtype': 'mcp_status'}, timeout=4, **identity)
+    if not failed_workbench(status.get('mcpServers', [])) or not idle_session():
+        return status
+    control_roundtrip(control, {'subtype': 'mcp_reconnect', 'serverName': 'workbench'}, timeout=8, **identity)
+    return control_roundtrip(control, {'subtype': 'mcp_status'}, timeout=4, **identity)
+
+
+def task_output(project, session_id, task_id, offset=0, max_bytes=16000):
+    str(uuid.UUID(session_id))
+    if not isinstance(task_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', task_id):
+        raise ValueError('无效的原生任务 ID')
+    if type(offset) is not int or offset < 0 or type(max_bytes) is not int or not 4 <= max_bytes <= 65536:
+        raise ValueError('日志分页参数无效')
+    # Native task paths use a single encoded workspace directory, including on Windows.
+    names = [re.sub(r'[^A-Za-z0-9]', '-', str(project))]
+    original = str(project).replace('/', '-')
+    if original not in names and Path(original).name == original:
+        names.append(original)
+    temp_roots = [Path(tempfile.gettempdir())]
+    if sys.platform != 'win32' and temp_roots[0] != Path('/tmp'):
+        temp_roots.append(Path('/tmp'))
+    bases = [base for temp in temp_roots for base in temp.glob('claude-*') if not base.is_symlink()]
+    paths = (base / name / subdir / 'tasks' / (task_id + '.output')
+             for subdir in (session_id, '') for base in bases for name in names)
+    file = next((path for path in paths if path.is_file() and not path.is_symlink()), None)
+    if file is None:
+        return {'text': '', 'offset': offset, 'next_offset': offset, 'eof': True, 'available': False}
+    with file.open('rb') as stream:
+        stream.seek(offset)
+        raw = stream.read(max_bytes)
+        end = stream.tell()
+        size = stream.seek(0, 2)
+    decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+    value = decoder.decode(raw, final=end >= size)
+    next_offset = end - len(decoder.getstate()[0])
+    return {'text': value, 'offset': offset, 'next_offset': next_offset,
+            'eof': next_offset >= size, 'available': True}

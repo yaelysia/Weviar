@@ -1,0 +1,29 @@
+[
+  {
+    "name": "list_capabilities",
+    "description": "Discover Wevia devices and advertised capabilities. The mcp_capabilities list identifies capabilities callable here.",
+    "inputSchema": {"type": "object", "additionalProperties": false},
+    "annotations": {"readOnlyHint": true}
+  },
+  {
+    "name": "describe_capability",
+    "description": "Read the operations and parameter names of one Wevia capability.",
+    "inputSchema": {
+      "type": "object", "properties": {"capability": {"type": "string"}},
+      "required": ["capability"], "additionalProperties": false
+    },
+    "annotations": {"readOnlyHint": true}
+  },
+  {
+    "name": "call_capability",
+    "description": "Call a capability on a Wevia device using the operation described by describe_capability.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "device": {"type": "string", "description": "A device ID from list_capabilities, or local"},
+        "capability": {"type": "string"}, "operation": {"type": "string"}, "arguments": {"type": "object"}
+      },
+      "required": ["device", "capability", "operation"], "additionalProperties": false
+    }
+  }
+]

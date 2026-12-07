@@ -1,0 +1,257 @@
+"""Native runtime and multimodal input checks. No Claude requests or SSH."""
+import base64
+import json
+from pathlib import Path
+import threading
+import unittest
+from unittest.mock import patch
+from urllib.request import Request, urlopen
+import uuid
+import zlib
+
+import activity
+import attachments
+import dashboard as ui
+import native_runtime as native
+import remote_session as rs
+import sessions
+import session_service
+import live_updates
+from tests import test_dashboard as fixtures
+import workbench as wb
+
+PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=')
+
+
+class RuntimeInputCheck(unittest.TestCase):
+    def setUp(self):
+        self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp()
+        self.project=self.fixture.project_id;self.sid=str(uuid.uuid4())
+        wb.update_state(self.project,session_id=self.sid,cli_alive=True,native={'generation':'first'})
+
+    def tearDown(self):
+        self.fixture.tearDown()
+
+    def upload(self,name,data):
+        return attachments.upload(self.project,name,base64.b64encode(data).decode())
+
+    def test_runtime_settings_native_ack_then_readback_without_project_changes(self):
+        before=wb.settings_snapshot(self.project)
+        with patch.object(wb,'rpc',return_value={'application':{},'settings':{'applied':{'model':'resolved-native','effort':'high'},'effective':{'env':{'SECRET':'do-not-copy'}}}}) as rpc:
+            result=native.apply(self.project,{'model':'native-alias','effort':'high'})
+        self.assertEqual(rpc.call_count,1)
+        self.assertEqual(rpc.call_args.args[1],'runtime_settings')
+        self.assertEqual(rpc.call_args.kwargs['settings'],{'model':'native-alias','effortLevel':'high'})
+        self.assertEqual(result['runtime']['applied']['model'],'resolved-native')
+        self.assertEqual(wb.state(self.project)['effort'],'high')
+        self.assertNotIn('SECRET',json.dumps(result));self.assertEqual(wb.settings_snapshot(self.project),before)
+        wb.update_state(self.project,native={'generation':'second'})
+        value=native.save(self.project,mcp_servers=[])
+        self.assertNotIn('applied',value,'A restarted CLI must not inherit stale applied settings')
+
+    def test_acknowledged_settings_read_failure_is_reported_without_fake_applied_values(self):
+        with patch.object(wb,'rpc',side_effect=RuntimeError('readback offline')):
+            with self.assertRaisesRegex(ValueError,'切换未确认'):native.apply(self.project,{'effort':'high'})
+        value=wb.read(wb.folder(self.project)/'runtime.json')
+        self.assertIsNone(value['applied']);self.assertIn('offline',value['settings_read_error'])
+
+    def test_prelaunch_settings_are_saved_per_session_without_starting_cli(self):
+        route=sessions.create(self.project);other=sessions.create(self.project)
+        original=wb.state(self.project);defaults=wb.settings_snapshot(self.project)
+        with patch.object(wb,'rpc') as rpc,patch.object(wb,'ensure_watch') as watch:
+            native.apply(route,{'model':'haiku'})
+            result=native.apply(route,{'effort':'low'})
+        rpc.assert_not_called();watch.assert_not_called()
+        self.assertEqual(wb.state(route)['launch_settings'],{'model':'haiku','effort':'low'})
+        self.assertEqual(wb.state(route)['phase'],'stopped');self.assertFalse(wb.state(route)['cli_alive'])
+        self.assertIsNone(result['runtime']['applied']);self.assertEqual(result['runtime']['planned']['model'],'haiku')
+        self.assertNotIn('launch_settings',wb.state(other));self.assertEqual(wb.state(self.project),original)
+        self.assertEqual(wb.settings_snapshot(self.project),defaults)
+        self.assertEqual(session_service.view(self.project,wb.state(route)['session_id'])['state']['launch_settings']['effort'],'low')
+
+    def test_first_launch_uses_saved_selection_instead_of_project_defaults(self):
+        route=sessions.create(self.project);sid=wb.state(route)['session_id']
+        native.apply(route,{'model':'haiku','effort':'low'})
+        with patch.object(wb,'prepare'),patch.object(wb,'ensure_tunnel'),patch.object(wb,'rpc',return_value={'started':True}) as rpc:
+            wb.start_remote(route)
+        self.assertEqual(rpc.call_count,1)
+        args=rpc.call_args.kwargs
+        self.assertEqual((args['model'],args['effort']),('haiku','low'))
+        self.assertEqual(args['new_session_id'],sid);self.assertIsNone(args['session_id'])
+        self.assertFalse(wb.state(route)['launch_pending'])
+
+    def test_saved_selection_is_applied_if_remote_cli_was_already_running(self):
+        route=sessions.create(self.project);native.apply(route,{'model':'haiku','effort':'low'})
+        with patch.object(wb,'prepare'),patch.object(wb,'ensure_tunnel'),patch.object(wb,'rpc',side_effect=[{'already_running':True},{'application':{},'settings':{'applied':{'model':'resolved-haiku','effort':'low'}}}]) as rpc:
+            wb.start_remote(route)
+        self.assertEqual(rpc.call_args_list[1].kwargs['settings'],{'model':'haiku','effortLevel':'low'})
+        self.assertFalse(wb.state(route)['launch_pending'])
+        self.assertEqual(wb.state(route)['model'],'resolved-haiku')
+
+    def test_live_selection_is_retained_when_same_session_is_restarted(self):
+        with patch.object(wb,'rpc',return_value={'application':{},'settings':{'applied':{'model':'resolved-haiku','effort':'low'}}}):
+            native.apply(self.project,{'model':'haiku','effort':'low'})
+        wb.update_state(self.project,cli_alive=False,phase='stopped')
+        with patch.object(wb,'prepare'),patch.object(wb,'ensure_tunnel'),patch.object(wb,'rpc',return_value={'started':True}) as rpc:
+            wb.start_remote(self.project)
+        self.assertIsNone(rpc.call_args.kwargs['model']);self.assertIsNone(rpc.call_args.kwargs['effort'])
+        self.assertEqual(rpc.call_args.kwargs['session_id'],self.sid)
+
+    def test_start_and_selection_are_serialized_without_overwriting_launch_parameters(self):
+        route=sessions.create(self.project);native.apply(route,{'model':'haiku'})
+        entered=threading.Event();release=threading.Event();finished=threading.Event();errors=[]
+        def rpc(*args,**kwargs):entered.set();release.wait(3);return {'started':True}
+        def update():
+            try:native.apply(route,{'model':'sonnet'})
+            except ValueError as error:errors.append(str(error))
+            finally:finished.set()
+        with patch.object(wb,'prepare'),patch.object(wb,'ensure_tunnel'),patch.object(wb,'rpc',side_effect=rpc):
+            launch=threading.Thread(target=wb.start_remote,args=(route,));launch.start();self.assertTrue(entered.wait(2))
+            edit=threading.Thread(target=update);edit.start();self.assertFalse(finished.wait(.05))
+            release.set();launch.join(3);edit.join(3)
+        self.assertTrue(finished.is_set());self.assertTrue(errors)
+        self.assertEqual(wb.state(route)['launch_settings']['model'],'haiku')
+
+    def test_new_sessions_share_only_model_catalog_in_snapshot_and_push(self):
+        activity.save_native(self.project,{'models':[{'value':'haiku','resolvedModel':'native-haiku','displayName':'Haiku'}],
+            'tools':['Bash'],'skills':['private-skill'],'plugins':[{'name':'private-plugin'}]})
+        route=sessions.create(self.project)
+        with patch.object(wb,'rpc') as rpc:
+            snapshot=wb.overview(route)['activity'];kind,push=live_updates.ProjectView(route).refresh()
+        rpc.assert_not_called()
+        self.assertEqual(snapshot['native']['models'][0]['displayName'],'Haiku')
+        self.assertEqual(push['activity']['native']['models'],snapshot['native']['models'])
+        self.assertEqual(snapshot['tools'],[]);self.assertNotIn('skills',snapshot['native']);self.assertNotIn('plugins',snapshot['native'])
+
+    def test_mcp_details_exclude_credentials_and_preserve_native_tools_and_errors(self):
+        server={'name':'server with spaces','status':'failed','error':'connection reset','serverInfo':{'name':'test','version':'1.2'},'config':{'headers':{'Authorization':'secret'}},'tools':[{'name':'run','description':'Native description'}]}
+        with patch.object(wb,'rpc',side_effect=[{'mcpServers':[server]},{'skills':[{'name':'skill','state':'on'}]}]):
+            value=native.extensions(self.project)
+        self.assertNotIn('Authorization',json.dumps(value));self.assertNotIn('secret',json.dumps(value))
+        self.assertEqual(value['mcp_servers'][0]['tools'][0]['name'],'run')
+        with patch.object(wb,'rpc',side_effect=[{}, {'mcpServers':[]},{'skills':[]}]) as rpc:
+            native.extension_action(self.project,'reconnect','server with spaces')
+        self.assertEqual(rpc.call_args_list[0].kwargs['request'],{'subtype':'mcp_reconnect','serverName':'server with spaces'})
+
+    def test_catalog_keeps_native_models_skills_and_plugin_reload_commands(self):
+        events=[{'type':'system','subtype':'init','session_id':self.sid,'skills':['native-skill'],'plugins':[{'name':'plugin','version':'1'}]},
+                {'type':'control_response','response':{'subtype':'success','response':{'models':[{'value':'alias','supportsEffort':True}], 'commands':[{'name':'native-command'}],'account':{'token':'secret'}}}}]
+        path=wb.folder(self.project)/'stream.jsonl';path.write_text(''.join(json.dumps(e)+'\n' for e in events))
+        activity.scan(self.project);value=activity.native(self.project)
+        self.assertEqual(value['models'][0]['value'],'alias');self.assertNotIn('account',value)
+        with patch.object(wb,'rpc',side_effect=[{'plugins':[{'name':'new-plugin','version':'2'}],'commands':[{'name':'new-skill'}],'error_count':1},{'mcpServers':[]},{'skills':[]}]):
+            result=native.extension_action(self.project,'reload-plugins')
+        self.assertEqual(result['runtime']['plugin_errors'],1)
+        self.assertEqual(activity.native(self.project)['commands'][0]['name'],'new-skill')
+
+    def test_image_and_unicode_file_inputs_preserve_bytes_and_native_priority(self):
+        image=self.upload('截图.png',PNG);file=self.upload('中文 文档.txt','你好🙂\n'.encode())
+        with patch.object(wb,'ensure_watch'):
+            message=wb.send(self.project,'  请查看\n','queue',[image['id'],file['id']])
+        with self.assertRaisesRegex(ValueError, '已用于消息'):
+            attachments.discard(self.project, file['id'])
+        queued=wb.read(wb.folder(self.project)/'outbox'/(message['id']+'.json'))
+        self.assertNotIn('data',queued['attachments'][0]);self.assertNotIn(base64.b64encode(PNG).decode(),json.dumps(wb.messages(self.project)))
+        delivered=attachments.wire(self.project,queued)
+        control=self.fixture.base/'attachment-control';control.mkdir()
+        content=attachments.remote_content(control,delivered)
+        self.assertEqual(content[0],{'type':'text','text':'  请查看\n'})
+        self.assertEqual(base64.b64decode(content[1]['source']['data']),PNG)
+        self.assertEqual(content[1]['source']['media_type'],'image/png')
+        target=control/'attachments'/file['id']/file['name'];self.assertEqual(target.read_bytes(),'你好🙂\n'.encode())
+        wire=rs.user_input({**queued,'content':content},{'session_id':self.sid})
+        self.assertEqual(wire['priority'],'later');self.assertEqual(wire['message']['content'],content)
+        self.assertTrue(content[2]['text'].startswith('@"'))
+        with patch.object(wb,'ensure_watch'):self.assertEqual(wb.send(self.project,'',attachment_ids=[image['id']])['text'],'')
+
+    def test_selection_and_rejected_messages_leave_attachments_removable(self):
+        draft = self.upload('draft.txt', b'draft')
+        attachments.select(self.project, [draft['id']])
+        for text, mode in [('message', 'invalid'), (None, 'queue')]:
+            with self.subTest(text=text, mode=mode), self.assertRaises(ValueError):
+                wb.send(self.project, text, mode, [draft['id']])
+        attachments.discard(self.project, draft['id'])
+        self.assertFalse(attachments.path(self.project, draft['id']).exists())
+
+    def test_failed_outbox_write_leaves_attachment_removable(self):
+        draft = self.upload('draft.txt', b'draft')
+        outbox = wb.folder(self.project) / 'outbox'
+        outbox.mkdir(exist_ok=True)
+        identifier = uuid.uuid4()
+        collision = outbox / (str(identifier) + '.json')
+        collision.mkdir()
+        before = wb.messages(self.project)
+        with patch.object(wb.uuid, 'uuid4', return_value=identifier), self.assertRaises(OSError):
+            wb.send(self.project, 'message', attachment_ids=[draft['id']])
+        self.assertEqual(wb.messages(self.project), before)
+        attachments.discard(self.project, draft['id'])
+        self.assertFalse(attachments.path(self.project, draft['id']).exists())
+
+    def test_committed_outbox_keeps_attachment_across_interruption_and_delivery(self):
+        sent = self.upload('used.txt', b'message bytes')
+        save = wb.bridge.save
+        def interrupt_after_publish(path, data):
+            save(path, data)
+            if path.parent.name == 'outbox':
+                raise OSError('interrupted after queue publication')
+        with patch.object(wb.bridge, 'save', side_effect=interrupt_after_publish), self.assertRaisesRegex(OSError, 'interrupted'):
+            wb.send(self.project, 'message', attachment_ids=[sent['id']])
+        with self.assertRaisesRegex(ValueError, '已用于消息'):
+            attachments.discard(self.project, sent['id'])
+        finished = {'state': {'phase': 'stopped'}, 'alive': False, 'offset': 0, 'eof': True,
+                    'chunk': base64.b64encode(zlib.compress(b'')).decode(), 'stderr': ''}
+        with patch.object(wb, 'start_remote'), patch.object(wb, 'rpc', side_effect=[{'queued': True}, finished]):
+            wb.watch(self.project)
+        self.assertFalse(list((wb.folder(self.project) / 'outbox').glob('*.json')))
+        history = [item for item in wb.messages(self.project) if item['kind'] == 'user']
+        self.assertEqual([item['attachments'][0]['id'] for item in history], [sent['id']])
+        with self.assertRaisesRegex(ValueError, '已用于消息'):
+            attachments.discard(self.project, sent['id'])
+        self.assertEqual(attachments.get(self.project, sent['id'])[1].read_bytes(), b'message bytes')
+
+    def test_attachments_are_session_bound_and_immutable_while_queued(self):
+        file=self.upload('test.txt',b'original');other=sessions.create(self.project)
+        with self.assertRaisesRegex(ValueError,'没有找到'):attachments.get(other,file['id'])
+        with self.assertRaisesRegex(ValueError,'此会话'):attachments.find(self.project,wb.state(other)['session_id'],file['id'])
+        queued={'attachments':attachments.select(self.project,[file['id']])}
+        (attachments.path(self.project,file['id'])/'data').write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError,'变化'):attachments.wire(self.project,queued)
+        with self.assertRaisesRegex(ValueError,'名称'):self.upload('../outside.txt',b'x')
+
+    def test_file_suggestions_cache_and_gitignore_use_native_project_files(self):
+        with patch.object(wb,'rpc',return_value={'files':['src/中文.py','src/other.py','README.md']}) as rpc:
+            self.assertEqual(native.file_suggestions(self.project,'中文')['files'],['src/中文.py'])
+            native.file_suggestions(self.project,'src/');self.assertEqual(rpc.call_count,1)
+        with patch.object(rs,'root_paths',return_value=(self.fixture.base,self.fixture.cloud,self.fixture.base/'control')):
+            import subprocess
+            subprocess.run(['git','init','-q',str(self.fixture.cloud)],check=True)
+            (self.fixture.cloud/'.gitignore').write_text('ignored.txt\n')
+            (self.fixture.cloud/'ignored.txt').write_text('ignored')
+            result=rs.dispatch({'root':'fixture','op':'project_files'})
+        self.assertNotIn('ignored.txt',result['files']);self.assertIn('src/value.txt',result['files'])
+
+    def test_attachment_before_first_native_id_stays_with_original_session(self):
+        wb.update_state(self.project,session_id=None,cli_alive=False)
+        file=self.upload('first.txt',b'first attachment')
+        with patch.object(wb,'ensure_watch'):wb.send(self.project,'',attachment_ids=[file['id']])
+        wb.update_state(self.project,session_id=self.sid)
+        self.assertEqual(attachments.find(self.project,self.sid,file['id'])[0]['name'],'first.txt')
+        wb.update_state(self.project,session_id=str(uuid.uuid4()))
+        with self.assertRaisesRegex(ValueError,'另一个会话'):attachments.select(self.project,[file['id']])
+
+    def test_http_binary_preview_and_image_only_messages(self):
+        image=self.upload('截图.png',PNG);file=self.upload('note.txt','中文预览🙂'.encode())
+        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        base='http://127.0.0.1:'+str(server.server_address[1]);query='?id='+self.project+'&session='+self.sid+'&attachment='
+        try:
+            with urlopen(base+'/api/attachment'+query+image['id']) as response:
+                self.assertEqual(response.read(),PNG);self.assertEqual(response.headers['Content-Type'],'image/png')
+            with urlopen(base+'/api/attachment-preview'+query+file['id']) as response:self.assertEqual(json.load(response)['text'],'中文预览🙂')
+            with patch.object(wb,'ensure_watch'):
+                payload={'id':self.project,'session':self.sid,'text':'','attachments':[image['id']]}
+                with urlopen(Request(base+'/api/message',data=json.dumps(payload).encode(),headers={'X-Workspace-Token':ui.CSRF,'Origin':base})) as response:
+                    self.assertEqual(json.load(response)['attachments'][0]['id'],image['id'])
+        finally:server.shutdown();server.server_close();thread.join()
+
+
+if __name__=='__main__':unittest.main()
