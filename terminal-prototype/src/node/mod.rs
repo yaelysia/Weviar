@@ -264,17 +264,38 @@ pub fn stop(state: &Path) -> Result<()> {
         return Ok(());
     };
     File::create(state.join(format!("node-stop-{pid}")))?;
+    wait_stopped(state, pid)
+}
+
+fn wait_stopped(state: &Path, pid: u32) -> Result<()> {
+    #[cfg(windows)]
+    let port = LocalNode::new()?.port;
     let end = Instant::now() + Duration::from_secs(55);
-    while state.join("node.pid").exists() {
-        ensure!(Instant::now() < end, "节点服务仍在退出，请查看 nodes.log。");
+    loop {
+        if read_pid(state)? != Some(pid) {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP_STATE_LISTEN;
+                let pending = crate::system::port_owners(port)
+                    .is_some_and(|rows| rows.contains(&(MIB_TCP_STATE_LISTEN as u32, pid)));
+                if !pending { return Ok(()); }
+            }
+            #[cfg(not(windows))]
+            return Ok(());
+        }
+        ensure!(Instant::now() < end, "节点进程 {pid} 的监听仍在退出，请查看 nodes.log。");
         thread::sleep(POLL);
     }
-    Ok(())
 }
 
 pub fn start(app: &Path, state: &Path, workbench: bool, open: bool) -> Result<()> {
     let local = LocalNode::new()?;
     let id = state_id(state)?;
+    if let Some(pid) = read_pid(state)? {
+        if state.join(format!("node-stop-{pid}")).exists() {
+            wait_stopped(state, pid)?;
+        }
+    }
     let ready = || -> Result<bool> {
         let info = local.health();
         if info["protocol"] != 1 {

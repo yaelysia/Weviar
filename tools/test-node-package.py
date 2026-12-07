@@ -37,7 +37,7 @@ def node_action(opener, origin, csrf, **payload):
         raise AssertionError(f'{operation} returned HTTP {error.code}: {detail}') from error
 
 
-def trace_fixture_port(origin, phase):
+def trace_fixture_port(origin, phase, previous_pid=None):
     if os.name != 'nt':
         return
     port = origin.rsplit(':', 1)[1]
@@ -50,6 +50,19 @@ def trace_fixture_port(origin, phase):
             for endpoint, direction in zip(columns[1:3], ('server', 'client')):
                 if endpoint == '127.0.0.1:' + port:
                     key = f'{direction}/{columns[3]}'
+                    if columns[3] == 'LISTENING':
+                        pid = columns[4]
+                        if previous_pid == pid:
+                            key += '/original-node'
+                        tasklist = tool.with_name('tasklist.exe')
+                        tasks = subprocess.run([tasklist, '/fi', f'pid eq {pid}', '/fo', 'csv', '/nh'],
+                                               capture_output=True, timeout=10).stdout.lower()
+                        for image in (b'wevia.exe', b'workbench-terminal.exe', b'rclone.exe', b'python.exe', b'powershell.exe'):
+                            if b'"' + image + b'"' in tasks:
+                                key += '/' + image.decode('ascii')
+                                break
+                        else:
+                            key += '/exited-or-other'
                     counts[key] = counts.get(key, 0) + 1
     print(f'Isolated fixture TCP state after {phase}: {counts}', flush=True)
 
@@ -427,8 +440,11 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
     finally:
         try:
             if (state / 'node.pid').is_file():
-                subprocess.run([*command, 'stop', '--state', str(state)], check=True, timeout=60, env=env)
-                trace_fixture_port(origin, 'native stop')
+                previous_pid = (state / 'node.pid').read_text().strip()
+                try:
+                    subprocess.run([*command, 'stop', '--state', str(state)], check=True, timeout=60, env=env)
+                finally:
+                    trace_fixture_port(origin, 'native stop', previous_pid)
         finally:
             for optional in moved:
                 (hidden / optional.name).rename(optional)
@@ -666,6 +682,8 @@ def verify(package, require_rclone=False):
                             time.sleep(.05)
                         else:
                             raise AssertionError('Isolated package service did not stop.')
+                if sys.exc_info()[0] is not None:
+                    trace_fixture_port(origin, 'fixture process cleanup')
         with socket.socket() as probe:
             assert probe.connect_ex(('127.0.0.1', port)) != 0, 'The isolated port is still open.'
 

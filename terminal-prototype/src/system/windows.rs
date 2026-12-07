@@ -179,45 +179,59 @@ pub fn terminate(pid: u32, stamp: u64) -> Termination {
     }
 }
 
-pub fn socket_owner(client: u32, cp: u16, server: u32, sp: u16) -> bool {
+fn tcp_table(family: u16) -> Option<Vec<u32>> {
     use windows_sys::Win32::{Foundation::ERROR_INSUFFICIENT_BUFFER,
-        NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID,
-            MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB, TCP_TABLE_OWNER_PID_ALL},
+        NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL}};
+    let mut bytes = 0;
+    let mut buffer = Vec::<u32>::new();
+    for _ in 0..4 {
+        let ptr = if buffer.is_empty() { ptr::null_mut() } else { buffer.as_mut_ptr().cast() };
+        match unsafe { GetExtendedTcpTable(ptr, &mut bytes, 0, family as u32, TCP_TABLE_OWNER_PID_ALL, 0) } {
+            ERROR_INSUFFICIENT_BUFFER if (4..=64 << 20).contains(&bytes) => {
+                buffer.resize((bytes as usize).div_ceil(4), 0);
+            }
+            0 if !buffer.is_empty() => return Some(buffer),
+            _ => return None,
+        }
+    }
+    None
+}
+
+// T must match the requested Windows address family. Both OWNER_PID row
+// layouts consist of DWORD-aligned POD records following the entry count.
+unsafe fn tcp_rows<T>(buffer: &[u32]) -> Option<&[T]> {
+    let (&count, words) = buffer.split_first()?;
+    if count as usize > mem::size_of_val(words) / mem::size_of::<T>() { return None; }
+    Some(std::slice::from_raw_parts(words.as_ptr().cast::<T>(), count as usize))
+}
+
+pub(crate) fn port_owners(port: u16) -> Option<Vec<(u32,u32)>> {
+    use windows_sys::Win32::{NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID, Networking::WinSock::AF_INET};
+    let data = tcp_table(AF_INET)?;
+    let rows = unsafe { tcp_rows::<MIB_TCPROW_OWNER_PID>(&data)? };
+    let loopback = u32::from_ne_bytes(std::net::Ipv4Addr::LOCALHOST.octets());
+    Some(rows.iter().filter(|r| r.dwLocalPort == u32::from(port.to_be()) &&
+            (r.dwLocalAddr == 0 || r.dwLocalAddr == loopback)).map(|r| (r.dwState,r.dwOwningPid)).collect())
+}
+
+pub fn socket_owner(client: u32, cp: u16, server: u32, sp: u16) -> bool {
+    use windows_sys::Win32::{NetworkManagement::IpHelper::{MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB},
         Networking::WinSock::{AF_INET, AF_INET6}, Security::{EqualSid, GetTokenInformation,
             TokenUser, TOKEN_QUERY, TOKEN_USER}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
     let pid_for = |family| unsafe {
-        let mut bytes = 0;
-        let mut buffer = Vec::<u32>::new();
-        for _ in 0..4 {
-            let ptr = if buffer.is_empty() { ptr::null_mut() } else { buffer.as_mut_ptr().cast() };
-            match GetExtendedTcpTable(ptr, &mut bytes, 0, family as u32, TCP_TABLE_OWNER_PID_ALL, 0) {
-                ERROR_INSUFFICIENT_BUFFER if (4..=64 << 20).contains(&bytes) => {
-                    buffer.resize((bytes as usize).div_ceil(4), 0);
-                }
-                0 if !buffer.is_empty() => {
-                    let (count, words) = buffer.split_first()?;
-                    let state = MIB_TCP_STATE_ESTAB as u32;
-                    let local = u32::from(cp.to_be());
-                    let remote = u32::from(sp.to_be());
-                    // Both Windows owner-PID row layouts have DWORD alignment.
-                    if family == AF_INET {
-                        let rows = words.len()*4 / mem::size_of::<MIB_TCPROW_OWNER_PID>();
-                        if *count as usize > rows { return None; }
-                        return std::slice::from_raw_parts(words.as_ptr().cast::<MIB_TCPROW_OWNER_PID>(), *count as usize)
-                            .iter().find(|r| r.dwState == state && r.dwLocalPort == local && r.dwRemotePort == remote &&
-                                r.dwLocalAddr == client && r.dwRemoteAddr == server).map(|r| r.dwOwningPid);
-                    }
-                    let mapped = |ip: u32| std::net::Ipv4Addr::from(ip.to_ne_bytes()).to_ipv6_mapped().octets();
-                    let rows = words.len()*4 / mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
-                    if *count as usize > rows { return None; }
-                    return std::slice::from_raw_parts(words.as_ptr().cast::<MIB_TCP6ROW_OWNER_PID>(), *count as usize)
-                        .iter().find(|r| r.dwState == state && r.dwLocalPort == local && r.dwRemotePort == remote &&
-                            r.ucLocalAddr == mapped(client) && r.ucRemoteAddr == mapped(server)).map(|r| r.dwOwningPid);
-                }
-                _ => return None,
-            }
+        let buffer = tcp_table(family)?;
+        let state = MIB_TCP_STATE_ESTAB as u32;
+        let local = u32::from(cp.to_be());
+        let remote = u32::from(sp.to_be());
+        if family == AF_INET {
+            return tcp_rows::<MIB_TCPROW_OWNER_PID>(&buffer)?.iter().find(|r| r.dwState == state &&
+                r.dwLocalPort == local && r.dwRemotePort == remote && r.dwLocalAddr == client &&
+                r.dwRemoteAddr == server).map(|r| r.dwOwningPid);
         }
-        None
+        let mapped = |ip: u32| std::net::Ipv4Addr::from(ip.to_ne_bytes()).to_ipv6_mapped().octets();
+        tcp_rows::<MIB_TCP6ROW_OWNER_PID>(&buffer)?.iter().find(|r| r.dwState == state &&
+            r.dwLocalPort == local && r.dwRemotePort == remote && r.ucLocalAddr == mapped(client) &&
+            r.ucRemoteAddr == mapped(server)).map(|r| r.dwOwningPid)
     };
     let token_user = |process| unsafe {
         let mut token = ptr::null_mut();

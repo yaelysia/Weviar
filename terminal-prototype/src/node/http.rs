@@ -504,8 +504,7 @@ async fn exit_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn run(listener: std::net::TcpListener, node: Arc<Node>, marker: &Path) -> Result<()> {
-    let listener = TcpListener::from_std(listener)?;
+async fn run(listener: &TcpListener, node: Arc<Node>, marker: &Path) -> Result<()> {
     let host = format!("127.0.0.1:{}", node.port);
     let web = if node.app.join("web").is_dir() {
         node.app.join("web")
@@ -594,6 +593,34 @@ mod windows_socket {
         Ok(())
     }
 
+    fn occupants(port: u16) -> String {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            MIB_TCP_STATE_CLOSE_WAIT, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_LISTEN,
+            MIB_TCP_STATE_TIME_WAIT,
+        };
+        let Some(rows) = crate::system::port_owners(port) else {
+            return "无法读取 TCP 状态".into();
+        };
+        let states = rows
+            .into_iter()
+            .map(|(state, pid)| {
+                let name = match state as i32 {
+                    MIB_TCP_STATE_LISTEN => "LISTENING".into(),
+                    MIB_TCP_STATE_TIME_WAIT => "TIME_WAIT".into(),
+                    MIB_TCP_STATE_CLOSE_WAIT => "CLOSE_WAIT".into(),
+                    MIB_TCP_STATE_ESTAB => "ESTABLISHED".into(),
+                    n => format!("TCP({n})"),
+                };
+                format!("{name} PID {pid}")
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        if states.is_empty() {
+            "未发现 IPv4 TCP 记录".into()
+        } else {
+            states.into_iter().collect::<Vec<_>>().join(", ")
+        }
+    }
+
     pub(super) fn listen(port: u16) -> io::Result<std::net::TcpListener> {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
         let yes = 1i32;
@@ -609,6 +636,7 @@ mod windows_socket {
         {
             return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
         }
+        private(&socket)?;
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into();
         // The old node holds its listener through PID-file cleanup. Allow
         // that last handle to close without racing the state-directory handoff.
@@ -622,7 +650,13 @@ mod windows_socket {
                 {
                     std::thread::sleep(Duration::from_millis(25))
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    let states = occupants(port);
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("绑定节点端口 {port} 失败：{e}（{states}）"),
+                    ));
+                }
             }
         }
         socket.listen(128)?;
@@ -647,7 +681,14 @@ pub(super) fn serve_in_process(
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
-    let guard = listener.try_clone()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let listener = {
+        let _entered = rt.enter();
+        TcpListener::from_std(listener)?
+    };
     let node = Node::open(app, state, port, workbench)?;
     let pid = std::process::id();
     let pid_file = state.join("node.pid");
@@ -657,21 +698,20 @@ pub(super) fn serve_in_process(
         if legacy_windows {
             write_json(&state.join("nodes.pid"), &json!(pid))?;
         }
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-        let result = rt.block_on(run(listener, node.clone(), &marker));
-        rt.shutdown_timeout(Duration::from_secs(3));
-        result
+        rt.block_on(run(&listener, node.clone(), &marker))
     })();
     node.shutdown();
-    let _ = fs::remove_file(pid_file);
     let _ = fs::remove_file(marker);
     if legacy_windows {
         let _ = fs::remove_file(state.join("nodes.pid"));
     }
-    drop(guard);
+    // Keep a single listener through publication and cleanup of this PID.
+    // Deregister it from the reactor explicitly, with no duplicated Winsock
+    // provider handle surviving in independent component processes.
+    let _ = fs::remove_file(pid_file);
+    let released = listener.into_std().map(drop);
+    rt.shutdown_timeout(Duration::from_secs(3));
+    released?;
     result
 }
 

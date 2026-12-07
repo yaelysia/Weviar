@@ -9,6 +9,8 @@ use std::time::Instant;
 #[cfg(target_os = "linux")]
 #[path = "system/linux.rs"]
 mod platform;
+#[cfg(windows)]
+pub(crate) use platform::port_owners;
 #[cfg(target_os = "macos")]
 #[path = "system/macos.rs"]
 mod platform;
