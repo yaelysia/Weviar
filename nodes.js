@@ -514,15 +514,19 @@ function quotaCell(c,d,p,compact=false){
     else root.append(small('未设置额度'));
     return root;
 }
-function capacityCell(q, warning){
+function capacityCell(q, warning, stale){
     const available = availableSpaceText(q?.free, q?.free_estimated);
-    if (!Number.isFinite(q?.total)) {
-        return el('div', 'capacity-cell', el('strong', '', available),
-            small(Number.isFinite(q?.used) ? '已用 ' + resourceBytes(q.used) : (warning || '服务商未提供')));
+    const hasTotal = Number.isFinite(q?.total);
+    const root = el('div', 'capacity-cell');
+    if (hasTotal) {
+        root.append(el('div', 'quota-value', el('strong', '', available), small('/ ' + resourceBytes(q.total))),
+            bar(q.used, q.total, '云盘容量'));
+    } else {
+        root.append(el('strong', '', available));
     }
-    return el('div', 'capacity-cell',
-        el('div', 'quota-value', el('strong', '', available), small('/ ' + resourceBytes(q.total))),
-        bar(q.used, q.total, '云盘容量'), small('已用 ' + resourceBytes(q.used)));
+    root.append(small(hasTotal || Number.isFinite(q?.used) ? '已用 ' + resourceBytes(q.used) : (warning || '服务商未提供')));
+    if (stale) root.append(small('上次采样'));
+    return root;
 }
 function cloudName(c){
     return el('div','cloud-name',el('strong','',c.name),small(quotaPressure(c)?'额度接近上限':c.usage.upload.running||c.usage.download.running?'传输中':'Rclone 远端',quotaPressure(c)?'limit-text':''));
@@ -530,9 +534,12 @@ function cloudName(c){
 function publishCloud() {
     if (!cloudData) return;
     cloudData.remotes = cloudData.remotes.map(remote => {
-        const capacity = cloudCapacities.get(remote.name)?.value;
+        const cached = cloudCapacities.get(remote.name);
+        const capacity = cached?.value;
         return {...remote, quota: capacity?.quota || {}, capacity_warning: capacity?.warning,
-            capacity_sampled_at: capacity?.sampled_at};
+            capacity_sampled_at: capacity?.sampled_at,
+            capacity_stale: Boolean(capacity?.sampled_at && Object.keys(capacity.quota || {}).length &&
+                (capacity.stale || Date.now() >= cached.expires))};
     });
     storageView.setCloudRows(cloudData.remotes);
     if (layout.active === CLOUD) drawCloud();
@@ -553,10 +560,11 @@ async function refreshCloudCapacities(force = false) {
             try {
                 value = await api({action: 'storage-cloud-capacity', remote: name, refresh: force});
             } catch (error) {
-                value = {quota: {}, warning: error.message};
+                value = {...cloudCapacities.get(name)?.value, warning: error.message, stale: true};
             }
             if (!cloudData.remotes.some(row => row.name === name)) continue;
-            cloudCapacities.set(name, {value, expires: Date.now() + (value.warning ? 30000 : 120000)});
+            cloudCapacities.set(name, {value, expires: Date.now() + (value.warning ? 30000 : 120000),
+                receivedAt: performance.now()});
             publishCloud();
         }
     };
@@ -572,14 +580,26 @@ function refreshCloud(force = false) {
     $('cloud-refresh').disabled = true;
     cloudRequest = (async () => {
         try {
+            const startedAt = performance.now();
             const data = await api({action: 'storage-cloud-summary'});
             if (!Array.isArray(data.remotes)) throw new Error('云盘统计响应无效。');
             cloudData = data;
             const names = new Set(data.remotes.map(row => row.name));
             for (const name of cloudCapacities.keys()) if (!names.has(name)) cloudCapacities.delete(name);
+            if (data.capacities) {
+                for (const name of names) {
+                    if (cloudCapacities.get(name)?.receivedAt > startedAt) continue;
+                    const sample = Object.hasOwn(data.capacities, name) && data.capacities[name];
+                    if (sample && Number.isFinite(sample.ttl_ms)) {
+                        cloudCapacities.set(name, {value: sample.value, expires: Date.now() + sample.ttl_ms,
+                            receivedAt: startedAt});
+                    } else {
+                        cloudCapacities.delete(name);
+                    }
+                }
+            }
             if (!names.has(cloudSelected)) cloudSelected = data.remotes[0]?.name || '';
             cloudError = '';
-            if (force) for (const entry of cloudCapacities.values()) entry.expires = 0;
             publishCloud();
             refreshCloudCapacities(force);
         } catch (error) {
@@ -621,7 +641,7 @@ function renderOverview(){
 function drawOverviewClouds(){
     const rows=cloudData?.remotes;
     if(cloudError || !rows || !rows.length){rendered.delete('overview-clouds');$('overview-clouds').replaceChildren(el('p','missing-info quiet',cloudError || (rows ? '本机未配置 Rclone 云盘。' : '正在读取云盘信息…')));return;}
-    updateList('overview-clouds',rows,()=>[makeTable(['云盘','可用 / 总容量','今日上传','今日下载','当前传输','操作'],rows.map(c=>el('tr','',rowCell(cloudName(c)),rowCell(capacityCell(c.quota,c.capacity_warning)),rowCell(quotaCell(c,'upload','day')),rowCell(quotaCell(c,'download','day')),rowCell(el('div','speed-text',small('↑ '+speedText(c.usage.upload.speed)),small('↓ '+speedText(c.usage.download.speed)))),rowCell(button('管理',()=>{cloudSelected=c.name;activate(CLOUD);},'text-button')))),'data-table overview-cloud-table')]);
+    updateList('overview-clouds',rows,()=>[makeTable(['云盘','可用 / 总容量','今日上传','今日下载','当前传输','操作'],rows.map(c=>el('tr','',rowCell(cloudName(c)),rowCell(capacityCell(c.quota,c.capacity_warning,c.capacity_stale)),rowCell(quotaCell(c,'upload','day')),rowCell(quotaCell(c,'download','day')),rowCell(el('div','speed-text',small('↑ '+speedText(c.usage.upload.speed)),small('↓ '+speedText(c.usage.download.speed)))),rowCell(button('管理',()=>{cloudSelected=c.name;activate(CLOUD);},'text-button')))),'data-table overview-cloud-table')]);
 }
 function renderCloud(){drawCloud();refreshCloud();}
 function drawCloud(){
@@ -634,7 +654,7 @@ function drawCloud(){
     updateList('cloud-table',[rows,cloudSelected],()=>[makeTable(['云盘','存储容量（可用）','今日上传','今日下载','本月上传','本月下载','操作'],rows.map(c=>{
         const choose=button(c.name,()=>selectCloud(c.name),'text-button node-name');
         const identity=el('div','cloud-name',choose,small(quotaPressure(c)?'额度接近上限':c.usage.upload.running||c.usage.download.running?'传输中':'已配置',quotaPressure(c)?'limit-text':''));
-        const tr=el('tr','',rowCell(identity),rowCell(capacityCell(c.quota,c.capacity_warning)),rowCell(quotaCell(c,'upload','day')),rowCell(quotaCell(c,'download','day')),rowCell(quotaCell(c,'upload','month')),rowCell(quotaCell(c,'download','month')),rowCell(el('div','cloud-row-actions',button('编辑限制',()=>editCloudPolicy(c.name),'text-button'),button('打开目录',()=>openCloudStorage(c.name),'text-button'))));
+        const tr=el('tr','',rowCell(identity),rowCell(capacityCell(c.quota,c.capacity_warning,c.capacity_stale)),rowCell(quotaCell(c,'upload','day')),rowCell(quotaCell(c,'download','day')),rowCell(quotaCell(c,'upload','month')),rowCell(quotaCell(c,'download','month')),rowCell(el('div','cloud-row-actions',button('编辑限制',()=>editCloudPolicy(c.name),'text-button'),button('打开目录',()=>openCloudStorage(c.name),'text-button'))));
         tr.dataset.selected=String(c.name===cloudSelected);tr.addEventListener('click',e=>{if(!e.target.closest('button'))selectCloud(c.name);});return tr;
     }),'data-table cloud-table')]);
     const current=rows.find(c=>c.name===cloudSelected)||rows[0];

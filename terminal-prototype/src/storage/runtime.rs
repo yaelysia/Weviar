@@ -219,6 +219,22 @@ impl Runtime {
         Ok(names)
     }
 
+    fn capacity_snapshots(&self, names: &[String], config: Option<&str>) -> Value {
+        let cache = self.capacities.lock().unwrap();
+        let now = Instant::now();
+        let values: serde_json::Map<String, Value> = names
+            .iter()
+            .filter_map(|name| {
+                let (key, expires, value) = cache.get(name)?;
+                (Some(key.as_str()) == config).then(|| {
+                    let ttl_ms = expires.saturating_duration_since(now).as_millis() as u64;
+                    (name.clone(), json!({"value":value,"ttl_ms":ttl_ms}))
+                })
+            })
+            .collect();
+        Value::Object(values)
+    }
+
     fn cloud_capacity(&self, exe: &Path, name: &str, refresh: bool) -> Result<Value> {
         let env = rclone::Env::new();
         let key = rclone::config_key(exe, &env);
@@ -261,9 +277,19 @@ impl Runtime {
             }
             Ok(result)
         })();
-        let result = data.unwrap_or_else(
-            |e| json!({"quota":{},"warning":e.to_string().chars().take(500).collect::<String>()}),
-        );
+        let result = data.unwrap_or_else(|error| {
+            let cache = self.capacities.lock().unwrap();
+            let mut last = cache
+                .get(name)
+                .filter(|(cached, _, _)| Some(cached) == key.as_ref())
+                .map(|(_, _, value)| value.clone())
+                .unwrap_or_else(|| json!({"quota":{}}));
+            last["warning"] = json!(error.to_string().chars().take(500).collect::<String>());
+            if last.get("sampled_at").is_some() {
+                last["stale"] = json!(true);
+            }
+            last
+        });
         if let Some(key) = key.filter(|s| rclone::config_key(exe, &env).as_ref() == Some(s)) {
             let mut cache = self.capacities.lock().unwrap();
             if cache.len() >= 64 {
@@ -403,7 +429,7 @@ impl Runtime {
                     );
                 };
                 let mut warning = String::new();
-                match rclone::remotes(&exe, &rclone::Env::new()) {
+                match self.remotes(&exe, request["refresh"].as_bool() == Some(true)) {
                     Ok(names) => {
                         for n in names {
                             sources.push(json!({"id":format!("remote/{n}"),"name":n,"path":"","kind":"remote","status":"configured","roots":[""],"shortcuts":[]}));
@@ -414,12 +440,17 @@ impl Runtime {
                 Ok(json!({"available":true,"sources":sources,"warning":warning}))
             }
             Some("storage-cloud-summary") => {
-                let names = self.remotes(&self.program()?, false)?;
+                let exe = self.program()?;
+                let names = self.remotes(&exe, false)?;
                 let folder = self.folder();
-                self.ledger
+                let mut summary = self
+                    .ledger
                     .lock()
                     .unwrap()
-                    .summary(&names, &records(&folder)?, &folder, now())
+                    .summary(&names, &records(&folder)?, &folder, now())?;
+                let config = rclone::config_key(&exe, &rclone::Env::new());
+                summary["capacities"] = self.capacity_snapshots(&names, config.as_deref());
+                Ok(summary)
             }
             Some(op @ ("storage-cloud-capacity" | "storage-cloud-policy")) => {
                 let name = request["remote"]
@@ -480,5 +511,33 @@ impl<'a> Slot<'a> {
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_summary_reuses_fresh_and_expired_samples_for_current_config() {
+        let runtime = Runtime::new(PathBuf::new(), PathBuf::new());
+        let now = Instant::now();
+        let sample = json!({"quota":{"free":0},"sampled_at":123.0});
+        {
+            let mut cache = runtime.capacities.lock().unwrap();
+            let fresh_until = now + Duration::from_secs(60);
+            cache.insert("fresh".into(), ("current".into(), fresh_until, sample.clone()));
+            cache.insert("expired".into(), ("current".into(), now, sample.clone()));
+            cache.insert("changed".into(), ("old".into(), fresh_until, sample.clone()));
+            cache.insert("removed".into(), ("current".into(), now, sample.clone()));
+        }
+        let names = ["fresh", "expired", "changed"].map(str::to_owned);
+        let snapshot = runtime.capacity_snapshots(&names, Some("current"));
+        assert_eq!(snapshot["fresh"]["value"], sample);
+        assert!(snapshot["fresh"]["ttl_ms"].as_u64().unwrap() > 0);
+        assert_eq!(snapshot["expired"]["value"], sample);
+        assert_eq!(snapshot["expired"]["ttl_ms"], 0);
+        assert_eq!(snapshot.as_object().unwrap().len(), 2);
+        assert_eq!(runtime.capacity_snapshots(&names, None), json!({}));
     }
 }

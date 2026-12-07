@@ -4,7 +4,7 @@
 
 ## 当前迁移
 
-发行入口 `wevia`（Windows 为 `Wevia.exe`）直接运行 Rust 节点。节点协议为 1，发行配置为 0.8.14。普通节点可在没有 Python 的环境中管理设备、打开持久终端、浏览和复制存储。Claude Code 控制台及其 SDK 使用可选的 Python 适配。
+发行入口 `wevia`（Windows 为 `Wevia.exe`）直接运行 Rust 节点。节点协议为 1。普通节点可在没有 Python 的环境中管理设备、打开持久终端、浏览和复制存储。Claude Code 控制台及其 SDK 使用可选的 Python 适配。
 
 | 阶段 | 正常业务入口 | 状态与兼容性 |
 | --- | --- | --- |
@@ -49,4 +49,4 @@ python -B -m unittest -v tests.test_native_system tests.test_native_http tests.t
 python -B tools/build-node-release.py --build-native --with-rclone
 ```
 
-节点包与使用说明见 [NODE-README.md](NODE-README.md)，开发约定见 [AGENTS.md](AGENTS.md)。首次公开阶段仅做独立 CI 验证，尚未正式发布。
+正式安装包由 [Weviar Releases](https://github.com/yaelysia/Weviar/releases) 提供。节点使用说明见 [NODE-README.md](NODE-README.md)，开发约定见 [AGENTS.md](AGENTS.md)。

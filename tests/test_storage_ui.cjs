@@ -22,10 +22,15 @@ async function exerciseExplorer() {
     const source = {id: 'local', kind: 'local', name: '本机', path: '/home', status: 'online', roots: ['/'],
         shortcuts: [{id: 'work', name: '工作目录', path: '/work'}]};
     const remote = {id: 'remote/drive', kind: 'remote', name: '云盘', path: '', status: 'configured'};
+    const warmRemote = {...remote, id: 'remote/warm', name: '已缓存云盘'};
     const calls = [], polls = [];
     const cursor = {view: 'token', directory: false, name: 'needle1.txt', value: 1};
     let releaseOldBrowse, releaseSlowSearch, releaseCapacity, releaseReturn, holdReturn = false, available = true, peer = null, copyNumber = 0;
     let cloudQuota = {used: 1024, free: 0};
+    const capacitySnapshots = {
+        drive: {value: {quota: {free: 2048}, sampled_at: Date.now()/1000}, ttl_ms: 0},
+        warm: {value: {quota: {free: 8192}, sampled_at: Date.now()/1000}, ttl_ms: 90000}
+    };
     let panelDevices = [source];
     let cloudPolicy = {upload_limit: null, download_limit: null, upload_day_limit: null, download_day_limit: null,
         upload_rate: null, download_rate: null, zone: 'UTC+05:45', reset: '00:00'};
@@ -48,17 +53,21 @@ async function exerciseExplorer() {
             const {action, location} = payload;
             calls.push(payload);
             if (action === 'refresh') data = {};
-            else if (action === 'storage-sources') data = {sources: [source, ...(peer ? [peer] : []), remote], available,
+            else if (action === 'storage-sources') data = {sources: [source, ...(peer ? [peer] : []), remote, warmRemote], available,
                 warning: available ? '' : '当前设备未提供存储功能'};
-            else if (action === 'storage-cloud-summary') data = {remotes: [{name: 'drive', policy: cloudPolicy,
-                history: [{date: '12/07', upload: 1024, download: 2048}],
-                usage: {upload: {bytes: 1024, today: 1024, speed: 0, running: false,
-                    remaining: cloudPolicy.upload_limit == null ? null : cloudPolicy.upload_limit - 1024,
-                    day_remaining: cloudPolicy.upload_day_limit == null ? null : cloudPolicy.upload_day_limit - 1024},
-                    download: {bytes: 2048, today: 2048, speed: 0, running: false, remaining: null, day_remaining: null}}}]};
+            else if (action === 'storage-cloud-summary') {
+                const row = {name: 'drive', policy: cloudPolicy, history: [{date: '12/07', upload: 1024, download: 2048}],
+                    usage: {upload: {bytes: 1024, today: 1024, speed: 0, running: false,
+                        remaining: cloudPolicy.upload_limit == null ? null : cloudPolicy.upload_limit - 1024,
+                        day_remaining: cloudPolicy.upload_day_limit == null ? null : cloudPolicy.upload_day_limit - 1024},
+                        download: {bytes: 2048, today: 2048, speed: 0, running: false, remaining: null, day_remaining: null}}};
+                data = {remotes: [row, {...row, name: 'warm'}], capacities: capacitySnapshots};
+            }
             else if (action === 'storage-cloud-capacity') {
-                if (!releaseCapacity) await new Promise(resolve => { releaseCapacity = resolve; });
-                data = {quota: cloudQuota};
+                const name = payload.remote;
+                if (name === 'drive' && !releaseCapacity) await new Promise(resolve => { releaseCapacity = resolve; });
+                data = {quota: name === 'drive' ? cloudQuota : {free: 8192}, sampled_at: Date.now()/1000};
+                capacitySnapshots[name] = {value: data, ttl_ms: 120000};
             }
             else if (action === 'storage-cloud-policy') { cloudPolicy = payload.policy; data = {accepted: true}; }
             else if (action === 'storage-status') data = await new Promise(resolve => polls.push(resolve));
@@ -112,7 +121,10 @@ async function exerciseExplorer() {
     byId('splitBtn').click();
     await waitFor(() => panes().length === 2 && row(panes()[1], 'sample.txt'), 'Second pane did not load');
     const [left, right] = panes();
-    check(right.querySelector('.current-volume').textContent.includes('容量未知'), 'Cloud capacity should be unknown before its probe returns');
+    await waitFor(() => releaseCapacity && byId('rail').textContent.includes('8 KiB 可用'), 'Initial summary did not hydrate cached cloud capacities');
+    check(right.querySelector('.current-volume').textContent.includes('上次采样') &&
+        right.querySelector('.current-volume').textContent.includes('2 KiB 可用'), 'Expired capacity was cleared before its probe completed');
+    check(!calls.some(c => c.action === 'storage-cloud-capacity' && c.remote === 'warm'), 'Fresh capacity triggered an individual probe');
     const browsesBeforeCapacity = calls.filter(c => c.action === 'storage-browse').length;
     releaseCapacity();
     await waitFor(() => byId('rail').textContent.includes('0 B 可用') &&

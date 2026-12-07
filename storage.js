@@ -518,14 +518,14 @@ const storageView = (() => {
         if (started && loadedSources) reconcileSources(withDeviceSnapshot(sources, deviceSnapshot), available);
     }
 
-    async function loadSources() {
+    async function loadSources(refresh = false) {
         if (loadingSources) return;
         loadingSources = true;
         const epoch = deviceEpoch;
         renderRail();
         let next = [], usable = false;
         try {
-            const data = await api({action: 'storage-sources'});
+            const data = await api({action: 'storage-sources', refresh});
             next = annotateDevices(data.sources, snapshot);
             if (epoch !== deviceEpoch && deviceSnapshot) next = withDeviceSnapshot(next, deviceSnapshot);
             usable = data.available;
@@ -579,7 +579,7 @@ const storageView = (() => {
         if(source?.kind==='remote'){
             const c=cloudMetadata.get(source.id.slice(7)),q=c?.quota||{};
             return {name:source.name,total:q.total,used:q.used,available:q.free,
-                freeEstimated:q.free_estimated,cloud:c,stale:false};
+                freeEstimated:q.free_estimated,cloud:c,stale:c?.capacity_stale};
         }
         const volume=exact?exactVolume(source,path):findVolume(source,path);
         return volume?{...volume,stale:source.resource_stale || source.status==='offline'}:null;
@@ -622,7 +622,7 @@ const storageView = (() => {
         function heading(label, refresh = false) {
             const head = create('div', label, 'rail-heading');
             if (refresh) {
-                const control = iconButton('refresh', '刷新存储位置', loadSources);
+                const control = iconButton('refresh', '刷新存储位置', () => loadSources(true));
                 control.disabled = loadingSources;
                 head.append(control);
             }
