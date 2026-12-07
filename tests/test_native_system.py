@@ -49,8 +49,13 @@ class NativeSystemTest(unittest.TestCase):
             print(f'native resource collection: {elapsed*1000:.2f} ms')
 
     def test_live_process_rows_and_real_identity_guard(self):
-        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        # On macOS a Python launcher can exec the final interpreter after
+        # Popen returns, changing the kernel pidversion. Sample the process
+        # only after the disposable fixture has reached its stable image.
+        child = subprocess.Popen([sys.executable, '-c', 'import time; print("ready", flush=True); time.sleep(30)'],
+                                 stdout=subprocess.PIPE, text=True)
         try:
+            self.assertEqual(child.stdout.readline().strip(), 'ready')
             with patch.object(management, 'output', side_effect=AssertionError('external process enumeration')):
                 start = time.perf_counter()
                 rows = management.process_rows()
@@ -76,6 +81,7 @@ class NativeSystemTest(unittest.TestCase):
             if child.poll() is None:
                 child.kill()
                 child.wait()
+            child.stdout.close()
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux native socket ownership')
     def test_linux_socket_owner_matches_the_actual_outbound_connection(self):
