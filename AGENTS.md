@@ -27,5 +27,5 @@ Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行�
 
 - Rust：cargo test --locked --manifest-path terminal-prototype/Cargo.toml；cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml。
 - 原生系统接入：python -B -m unittest -v tests.test_native_system；使用上一步生成的动态库及隔离子进程。
-- 节点：tests.test_wevia_capabilities、tests.test_wevia_manage、tests.test_node_performance。存储：tests.test_storage_browse、tests.test_storage_metadata、tests.test_wevia_storage、tests.test_storage_batch 和 tests.test_native_http。界面：tests/test_*.cjs 对应回归。
+- 节点：tests.test_wevia_capabilities、tests.test_wevia_manage、tests.test_node_performance。存储：tests.test_storage_browse、tests.test_storage_metadata、tests.test_wevia_storage 和 tests.test_native_http。界面：tests/test_*.cjs 对应回归。
 - 发行包使用 `python -B tools/build-node-release.py --build-native --with-rclone` 构建，通过 `tools/test-node-package.py` 检查实际 ZIP 的启动、资源采样、存储、终端和更新。优先在自有设备验证，已有平台构建可提供本机缺失的目标产物。

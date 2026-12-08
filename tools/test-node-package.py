@@ -373,7 +373,8 @@ def verify(package, require_rclone=False):
         terminal_home = root / 'terminal'
         with zipfile.ZipFile(package) as archive:
             assert {item.partition('/')[0] for item in archive.namelist()} == {launcher, 'README.md', 'app'}
-            assert {'app/workbench_node.py', 'app/wevia_storage_peer.py'}.isdisjoint(archive.namelist())
+            assert {'app/workbench_node.py', 'app/wevia_storage_peer.py',
+                    'app/wevia_storage_batch.py'}.isdisjoint(archive.namelist())
             source_skill = Path(__file__).resolve().parents[1] / 'skills' / SKILL
             assert archive.read(f'app/skills/{SKILL.as_posix()}') == source_skill.read_bytes()
             archive.extractall(app)
@@ -496,7 +497,6 @@ def verify(package, require_rclone=False):
                 assert response.read(1), 'Packaged dashboard is missing its session UI.'
             if bundled_rclone:
                 assert 'storage.peer-transfer.v1' in panel['local']['capabilities']
-                assert (app / 'app/wevia_storage_batch.py').is_file()
                 verify_storage_helper(app / 'app', environment, root)
                 with opener.open(origin + '/storage.js', timeout=5) as response:
                     assert b'storage-copy' in response.read()

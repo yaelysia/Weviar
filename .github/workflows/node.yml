@@ -101,8 +101,7 @@ jobs:
           binary_dir = Path('output/rclone', os.environ['WEVIA_TARGET']).resolve()
           os.environ['PATH'] = str(binary_dir) + os.pathsep + os.environ['PATH']
           subprocess.run([sys.executable, '-B', '-m', 'unittest', 'tests.test_storage_browse',
-                          'tests.test_storage_metadata', 'tests.test_wevia_storage',
-                          'tests.test_storage_batch'], check=True)
+                          'tests.test_storage_metadata', 'tests.test_wevia_storage'], check=True)
           if os.name == 'posix':
               os.environ['WEVIA_TEST_PAIRED_RCLONE'] = str(binary_dir / 'rclone')
               subprocess.run([sys.executable, '-B', '-m', 'unittest',
