@@ -92,12 +92,12 @@ fn row(name: &str, info: &Metadata, directory_stat: bool) -> io::Result<Option<V
 }
 
 pub(super) fn stat(path: &Path) -> Result<Value, ReadError> {
-    let info = fs::symlink_metadata(path).map_err(|err| path_error(path, err))?;
     let changed = || ReadError::Reject(anyhow::anyhow!("来源项目已变化，请刷新后重新选择。"));
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(changed)?;
+    let info = fs::symlink_metadata(path).map_err(|err| path_error(path, err))?;
     row(name, &info, true)?.ok_or_else(changed)
 }
 
@@ -194,8 +194,14 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let invalid = temp.path().join(OsString::from_vec(vec![0xff]));
         let link = temp.path().join("link");
-        File::create(&invalid)?;
-        symlink(&invalid, &link)?;
+        // APFS rejects malformed names at creation. Linux filesystems may store
+        // the same raw bytes, in which case the real listing must skip them.
+        match File::create(&invalid) {
+            Ok(_) => (),
+            Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => (),
+            Err(e) => return Err(e.into()),
+        }
+        symlink(temp.path(), &link)?;
         assert!(matches!(stat(&invalid), Err(ReadError::Reject(_))));
         assert!(matches!(stat(&link), Err(ReadError::Reject(_))));
         let file = select(None, || listing(temp.path(), usize::MAX))?.unwrap();
