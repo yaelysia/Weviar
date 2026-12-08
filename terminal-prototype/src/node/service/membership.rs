@@ -23,6 +23,7 @@ pub(super) struct Runtime {
     schedule: Mutex<Schedule>,
 }
 struct Schedule {
+    projects_revision: u64,
     busy: bool,
     next: Instant,
     due: BTreeMap<String,(Instant,u32)>,
@@ -36,7 +37,7 @@ impl Runtime {
             #[cfg(windows)]
             ssh_grants_seen: AtomicBool::new(false),
             inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
-            schedule:Mutex::new(Schedule {busy:false,next:Instant::now(),due:BTreeMap::new(),
+            schedule:Mutex::new(Schedule {projects_revision:0,busy:false,next:Instant::now(),due:BTreeMap::new(),
                 signature:vec![],confirmed:BTreeSet::new(),reconcile:Instant::now()}) }
     }
 }
@@ -404,6 +405,13 @@ impl Node {
         self.fabric.ssh_grants_seen.store(true, Ordering::Release);
     }
 
+    pub(super) fn schedule_project_sync(&self) {
+        let mut schedule = self.fabric.schedule.lock().unwrap();
+        schedule.projects_revision = schedule.projects_revision.wrapping_add(1);
+        schedule.due.clear();
+        schedule.next = Instant::now();
+    }
+
     pub(super) fn tick_mesh(&self)->Result<()> {
         #[cfg(windows)]
         if !self.fabric.ssh_grants_seen.load(Ordering::Acquire)
@@ -441,6 +449,7 @@ impl Node {
             .min_by_key(|id|plan.due.get(*id).map(|(t,_)|*t)).cloned();
         let Some(id)=candidate else{return Ok(())};
         let before=plan.signature.clone();
+        let revision = plan.projects_revision;
         plan.busy=true;
         let node=self.this.upgrade().context("节点已关闭。")?;
         drop(plan);
@@ -455,7 +464,7 @@ impl Node {
             let now=Instant::now();
             let mut plan=node.fabric.schedule.lock().unwrap();
             plan.busy=false;
-            if before != plan.signature { return; }
+            if before != plan.signature || revision != plan.projects_revision { return; }
             if was_sync && result.is_ok() {plan.confirmed.insert(id.clone());}
             let attempts=if result.is_ok(){0}else{plan.due.get(&id).map_or(1,|(_,n)|n.saturating_add(1))};
             let delay=if attempts==0 {180} else {(4u64<<attempts.min(6)).min(240)};

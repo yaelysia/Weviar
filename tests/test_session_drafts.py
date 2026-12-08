@@ -45,6 +45,28 @@ class SessionDraftCheck(unittest.TestCase):
         names = {row['session_id']: row['title'] for row in sessions.catalog(self.project)['sessions']}
         self.assertEqual(names[sid], '更新的名字')
 
+    def test_weviar_same_directory_projects_have_distinct_native_routes(self):
+        import weviar_project_session as projects
+        workspace = str(self.fixture.workspace)
+        def args(project):
+            return {'project_id': project, 'main_directory': 'main', 'session': '',
+                    'request_id': 'a' * 24, 'context': {'working_directory': workspace, 'execution_device': 'node_a'}}
+        first = projects.owner_operation('open', args('project_a'))
+        other = projects.owner_operation('open', args('project_b'))
+        self.assertEqual(first, projects.owner_operation('open', args('project_a')))
+        self.assertNotEqual(first['session'], other['session'])
+        rows = projects.owner_operation('list', {'project_id': 'project_a'})['sessions']
+        self.assertEqual([row['id'] for row in rows], [first['session']])
+        self.rpc.return_value = {'session_id': str(uuid.uuid4())}
+        fork = sessions.fork(self.project, first['session'])
+        self.assertEqual(sessions.route_info(fork['route_id'])['weviar_project']['project_id'], 'project_a')
+        with self.assertRaises(ValueError):
+            projects.owner_operation('open', {**args('project_b'), 'session': first['session']})
+        with self.assertRaises(ValueError):
+            projects.owner_operation('open', {**args('project_a'), 'main_directory': 'changed', 'session': first['session']})
+        self.assertNotIn(sessions.new_draft(self.project), [sessions.runtime(self.project, row['session'])
+                                                           for row in (first, other)])
+
     def test_new_reuses_unsubmitted_draft_and_hides_it_from_history(self):
         with patch.object(wb,'start_remote') as start,patch.object(wb,'ensure_watch') as watch:
             route=sessions.new_draft(self.project)
@@ -176,3 +198,103 @@ class SessionDraftCheck(unittest.TestCase):
                 self.assertEqual(rows[0]['title'],'第一条实际消息');self.assertEqual(rows[0]['session_id'],one['session_id'])
                 start.assert_not_called()
         finally:server.shutdown();server.server_close();thread.join()
+
+class WeviarClaudeProtocolCheck(unittest.TestCase):
+    def test_transient_loss_keeps_known_definition_but_confirmed_removal_clears_it(self):
+        import weviar_project_session as projects
+        binding = {'project_id':'p','execution_device':'a','directory_id':'d','working_directory':'/project'}
+        previous = {'directories':[{'path':'/away'}]}
+        with patch.object(projects, 'current', side_effect=ConnectionRefusedError('offline')):
+            value = projects.snapshot(binding, previous)
+            self.assertEqual(value['directories'], previous['directories'])
+            self.assertEqual(value['snapshot_status'], 'last_known')
+        with patch.object(projects, 'current', side_effect=ValueError('项目已删除或不存在')):
+            self.assertEqual(projects.snapshot(binding, previous)['directories'], [])
+
+    def test_worker_reopens_same_native_session_and_updates_prompt_hook(self):
+        import os
+        import shlex
+        import sys
+        import tempfile
+        import remote_session as rs
+        import weviar_project_session as projects
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            ctrl = root / 'control'
+            ctrl.mkdir()
+            main = root / 'workspace'
+            main.mkdir()
+            dirs = [root / 'first folder', root / 'second folder']
+            for path in dirs:
+                path.mkdir()
+            native_id = str(uuid.uuid4())
+            binding = {'project_id':'project_a', 'directory_id':'main', 'working_directory':str(main), 'execution_device':'a'}
+            config = {'root': str(root), 'mcp_url':'http://127.0.0.1/mcp/fixture', 'system_prompt':'用户设置',
+                      'weviar_project':binding, 'new_session_id':native_id}
+            bridge.save(ctrl/'launch.json', config)
+            bridge.save(ctrl/'inbox/first.json', {'id':'first', 'text':'first'})
+            script = ctrl/'cli.py'
+            script.write_text(r"""
+import json, sys, time
+from pathlib import Path
+ctrl = Path(__file__).parent
+def emit(value):
+    print(json.dumps(value), flush=True)
+def record(value):
+    with (ctrl/'observed.jsonl').open('a', encoding='utf-8') as out:
+        print(json.dumps(value), file=out)
+record({'args':sys.argv[1:], 'system':(ctrl/'system.md').read_text(encoding='utf-8')})
+for line in sys.stdin:
+    message = json.loads(line)
+    if message['type'] == 'control_request':
+        emit({'type':'control_response','response':{'request_id':message['request_id'],'subtype':'success'}})
+    elif message['type'] == 'user':
+        text = message['message']['content']
+        emit({'type':'control_request','request_id':text, 'request':{'subtype':'hook_callback','callback_id':'wb-sync-UserPromptSubmit'}})
+    elif message['type'] == 'control_response':
+        reply = message['response']
+        record({'context':reply['response']['hookSpecificOutput']['additionalContext']})
+        if reply['request_id'] == 'first':
+            (ctrl/'changed').touch()
+            (ctrl/'inbox/second.json').write_text(json.dumps({'id':'second','text':'second'}))
+            time.sleep(.8)  # The next message arrives during the first turn.
+            emit({'type':'result'})
+        else:
+            (ctrl/'stop').touch()
+""", encoding='utf-8')
+            cli = ctrl / ('claude.cmd' if os.name == 'nt' else 'claude')
+            if os.name == 'nt':
+                cli.write_text(f'@"{sys.executable}" -u "%~dp0cli.py" %*\n', encoding='utf-8')
+            else:
+                cli.write_text('#!/bin/sh\nexec ' + shlex.join([sys.executable, str(script)]) + ' "$@"\n')
+                cli.chmod(0o700)
+            def context(_, previous):
+                changed = (ctrl/'changed').exists()
+                return {'project':{'id':'project_a','name':'updated' if changed else 'original'},
+                        'execution_device':'a','working_directory':str(main),
+                        'directories':[{'path':str(main),'access':'local','native_available':True},
+                                       {'path':str(dirs[int(changed)]),'access':'local','native_available':True},
+                                       {'path':'/remote','device_id':'b','access':'weviar_mcp'},
+                                       {'path':'/gone','device_id':'a','access':'local','native_available':False}]}
+            timeout = threading.Timer(12, (ctrl/'stop').touch)
+            timeout.start()
+            try:
+                with patch.object(rs,'root_paths',return_value=(root, main, ctrl)), \
+                     patch.dict(os.environ, {'WEVIA_CLAUDE_CLI':str(cli),'WEVIA_CLAUDE_STATE':str(root)}), \
+                     patch.object(projects, 'snapshot', side_effect=context):
+                    rs.worker(ctrl/'launch.json')
+            finally:
+                timeout.cancel()
+            records = [json.loads(line) for line in (ctrl/'observed.jsonl').read_text(encoding='utf-8').splitlines()]
+            launches = [row for row in records if 'args' in row]
+            self.assertEqual(len(launches), 2, records)
+            for i, (start, mode) in enumerate(zip(launches, ('--session-id','--resume'))):
+                args = start['args']
+                self.assertEqual(args[args.index(mode)+1], native_id)
+                self.assertEqual(args[args.index('--add-dir')+1], str(dirs[i]))
+                self.assertNotIn('/remote', args)
+                self.assertIn('/remote', start['system'])
+            contexts = [json.loads(row['context'].split('\n',1)[1]) for row in records if 'context' in row]
+            self.assertEqual([c['project']['name'] for c in contexts], ['original','updated'])
+            self.assertTrue(all(len(c['directories']) == 4 for c in contexts))

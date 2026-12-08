@@ -2,10 +2,10 @@
 
 // Management has its own selected target and in-flight state; ordinary panel
 // refreshes must not replace unsaved fields or redirect a pending operation.
-(() => {
+const nodeManagement = (() => {
     const $m = id => document.getElementById('management-' + id);
     let target, label, page, generation = 0, pending = false, selectedCloud = '', processQuery = '', monitorTimer;
-    let batchRows = [], batchCatalog, snapshotTimer;
+    let batchRows = [], batchCatalog, snapshotTimer, projectTask;
     const retained = new Map();
     const batchSelected = new Set(), batchStatus = new Map();
     const tabs = [['node','节点与更新'],['cloud','云盘'],['agents','Agent'],['processes','进程'],['power','电源'],['network','网络'],['config','节点配置'],['environment','运行环境'],['logs','日志']];
@@ -108,12 +108,58 @@
         catch(e){if(ticket===generation)message(e.message);}
         finally{if(ticket===generation)setPending(false);}
     }
-    async function monitorCodexTasks(ticket, panel) {
+    function ticketForm(taskId, request, answered) {
+        const form=el('form','project-ticket',el('h4','',request.approval?'待审批':'待回答'));
+        if (request.details) form.append(el('pre','project-task-output',JSON.stringify(request.details,null,2)));
+        const fields=new Map();
+        for (const q of request.questions || []) {
+            const options=q.options || [];
+            const input=create(options.length && !q.isOther?'select':'input');
+            if (input.tagName==='SELECT') {
+                const blank=create('option','请选择'); blank.value=''; input.append(blank);
+                for (const option of options) {
+                    const choice=create('option',option.label+(option.description?' · '+option.description:''));
+                    choice.value=option.label; input.append(choice);
+                }
+            } else {
+                input.type=q.isSecret?'password':'text';
+                if (options.length) input.placeholder=options.map(item=>item.label).join(' / ');
+            }
+            input.required=true;
+            fields.set(q.id,input);
+            form.append(el('label','',q.question,input));
+        }
+        const submit=create('button','提交答复','primary'); submit.type='submit'; form.append(submit);
+        form.addEventListener('submit',async event=>{
+            event.preventDefault();
+            if (pending || !form.isConnected) return;
+            const answers=Object.fromEntries([...fields].map(([key,field])=>[key,field.value]));
+            const accepted=await action('codex-task-respond',{id:taskId,request_id:request.id,answers},false);
+            if (accepted && form.isConnected) {form.inert=true;await answered();}
+        });
+        return form;
+    }
+
+    async function monitorCodexTasks(ticket, panel, detail) {
         clearTimeout(snapshotTimer);
         const watched=target;
         const current=()=>ticket===generation && dialog.open && panel.isConnected;
         const active=t=>['running','queued','waiting_input','unknown'].includes(t.phase);
-        let previous;
+        let previous, detailRead=0, displayedPhase;
+        async function readTask(id) {
+            projectTask=id;
+            const version=++detailRead;
+            const isCurrent=()=>current() && detailRead===version;
+            try {
+                const task=await callTarget(watched,'codex-task-get',{id});
+                if (!isCurrent()) return;
+                displayedPhase=task.phase;
+                const output=task.result?.content?.map(entry=>entry.text).filter(Boolean).join('\n\n');
+                detail.replaceChildren(el('div','setting-row',el('strong','grow',task.id),jobText(task),
+                    control('刷新任务',()=>readTask(id))),...(output?[el('pre','project-task-output',output)]:[]),
+                    ...(task.pending || []).map(request=>ticketForm(id,request,()=>readTask(id))));
+            } catch(error) { if(isCurrent())detail.replaceChildren(el('p','notice error',error.message)); }
+        }
         async function poll(first=false) {
             if(!current())return;
             if(!first && pending){snapshotTimer=setTimeout(poll,2500);return;}
@@ -126,11 +172,14 @@
                     panel.replaceChildren(el('h3','','实际执行账户的 Codex 任务'),
                         el('p','quiet','任务 '+tasks.jobs.length+' / '+tasks.total+' · 运行及等待交互的任务优先显示；完整列表可通过 MCP list_tasks 查询。'),
                         ...tasks.jobs.map(t=>row(t.id,jobText(t)+' · '+(t.cwd||t.workspace||'')+
-                            (t.cancel_requested?' · 已请求取消':''),...(active(t)&&!t.cancel_requested?
+                            (t.cancel_requested?' · 已请求取消':''),...(t.project_binding?
+                                [control('查看任务',()=>readTask(t.id))]:[]),...(active(t)&&!t.cancel_requested?
                                 [control('取消任务',()=>action('codex-task-cancel',{id:t.id}),true)]:[]))));
                     previous=version;
                 }
-                if(tasks.jobs.some(active))snapshotTimer=setTimeout(poll,3000);
+                const selected=tasks.jobs.find(t=>t.id===projectTask && t.project_binding);
+                if(selected && displayedPhase!==selected.phase) await readTask(selected.id);
+                if(current() && tasks.jobs.some(active))snapshotTimer=setTimeout(poll,3000);
             } catch(e) {
                 if(!current())return;
                 previous=undefined;
@@ -207,9 +256,10 @@
                 control(a.installed?'更新 CLI':'安装 CLI',()=>action('agent-cli',{agent:a.id,mode:a.installed?'update':'install'}),true),
                 control('安装 Wevia Skill',()=>action('agent-install',{agent:a.id}))));
             const taskPanel=data.codex_owner_tasks ? el('div','panel') : null;
+            const detail=el('section','project-task-detail');
             body.replaceChildren(el('p','quiet','CLI 在目标账户执行安装/更新，不自动登录或调用模型。Codex 使用 npm 发行版；Claude 已安装时使用原生 update。'),
-                el('div','panel',...rows),control('重新检测能力',()=>action('agent-refresh',{},false)),...(taskPanel?[taskPanel]:[]));
-            if(taskPanel)await monitorCodexTasks(ticket,taskPanel);
+                el('div','panel',...rows),control('重新检测能力',()=>action('agent-refresh',{},false)),...(taskPanel?[taskPanel,detail]:[]));
+            if(taskPanel)await monitorCodexTasks(ticket,taskPanel,detail);
         } else if(page==='environment'||page==='processes') {
             await drawSnapshot(ticket);
         } else if(page==='power') {
@@ -450,8 +500,9 @@
         batchSelected.clear();batchStatus.clear();$m('title').textContent='批量节点更新';
         $m('context').textContent='按节点显示可用版本与安装进度。';nav();dialog.showModal();drawBatch();runBatch('status');
     }
-    function open(id) {
-        target=bindTarget(id);label=id==='local'?snapshot.local.name:peerName(findPeer(id));page='node';
+    function open(id, initialPage='node', taskId) {
+        projectTask=taskId;
+        target=bindTarget(id);label=id==='local'?snapshot.local.name:peerName(findPeer(id));page=initialPage;
         generation++;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);selectedCloud='';processQuery='';
         $m('title').textContent=label+' · 节点管理';$m('context').textContent='操作在目标节点运行账户下执行。';
         $m('body').replaceChildren();nav();dialog.showModal();refresh();
@@ -481,4 +532,5 @@
             drawSnapshot(ticket,true).catch(error=>{if(ticket===generation)message(error.message);});
         }else refresh();
     }));
+    return {open};
 })();

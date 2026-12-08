@@ -440,11 +440,50 @@ class MeshTransportTest(unittest.TestCase):
             self.assertEqual([item['name'] for item in page['entries']], ['member.bin'])
             (folder / 'added-after-listing').touch()
             self.assertEqual(a.op('storage-browse', location=location)['entries'], page['entries'])
+            self.check_project_mcp(a, b, folder, bound)
             a.op('mesh-retire', endpoint=b.endpoint, incarnation=b.profile()['incarnation'], member=b.profile()['member'])
             code, body = a.action({'action':'storage-browse','location':location}, a.csrf)
             self.assertNotEqual(code, 200, body)
             self.assertIn('授权', body['error'])
             self.assertNotIn('entries', body)
+
+    def check_project_mcp(self, a, b, folder, remote_location):
+        # Use the authenticated nodes and the real SFTP filesystem from this fixture.
+        made = a.op('storage-mkdir', location={**remote_location, 'path': str(folder)}, name='project folder')
+        child = folder / 'project folder'
+        self.assertTrue(child.is_dir())
+        self.assertEqual(made['location']['path'], str(child))
+        (child / 'remote-file.txt').write_text('fixture')
+        local = a.op('project-create', name='联调项目', device_id=a.endpoint, path=str(a.home))
+        project = local['project_id']
+        remote = a.op('project-directory-add', project_id=project, device_id=b.endpoint, path=made['path'])
+
+        def context(node, primary):
+            return node.mcp('call_capability', {'id': 'project.workspace.get', 'arguments': {
+                'project_id': project, 'execution_device': node.endpoint, 'directory_id': primary}})
+
+        ctx = context(a, local['directory_id'])
+        self.assertEqual(ctx['working_directory'], str(a.home))
+        entries = {d['device_id']: d for d in ctx['directories']}
+        self.assertEqual(entries[a.endpoint]['access'], 'local')
+        self.assertEqual(entries[b.endpoint]['access'], 'weviar_mcp')
+        self.assertTrue(all(d['device_name'] for d in entries.values()))
+        files = a.mcp('browse_files', {'location': entries[b.endpoint]['storage_location']})
+        self.assertEqual([f['name'] for f in files['entries']], ['remote-file.txt'])
+
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            if any(p['id'] == project and len(p['directories']) == 2 for p in b.op('project-list')['projects']):
+                break
+            time.sleep(.2)
+        other = context(b, remote['directory_id'])
+        self.assertEqual(other['working_directory'], made['path'])
+        self.assertEqual({d['device_id']: d['access'] for d in other['directories']},
+                         {a.endpoint: 'weviar_mcp', b.endpoint: 'local'})
+        b.op('project-directory-remove', project_id=project, directory_id=local['directory_id'])
+        self.assertEqual([d['device_id'] for d in context(b, remote['directory_id'])['directories']], [b.endpoint])
+        b.op('project-remove', project_id=project)
+        self.assertTrue((child / 'remote-file.txt').is_file())
 
     def test_one_way_legacy_owner_connection_migrates_without_panel_action(self):
         self.check_one_way_migration(already_joined=False)
@@ -589,3 +628,71 @@ class MeshTransportTest(unittest.TestCase):
             probe=old_login()
             self.assertNotEqual(probe.returncode,0)
             self.assertIn(b'Permission denied',probe.stderr)
+
+
+class CatalogNode(MeshNode):
+    """Membership-only node. All member traffic uses the normal Rust gateway."""
+    def __init__(self, test, routes, letter):
+        self.prepare(test.addCleanup)
+        self.test = test
+        self.endpoint = letter * 64
+        self.env = {'HOME':str(self.home), 'PATH':str(self.home),
+                    'WEVIA_FIXTURE_ROUTES':str(routes), 'WEVIA_FIXTURE_ENDPOINT':self.endpoint}
+        (self.home/'ssh-keygen').symlink_to(shutil.which('ssh-keygen'))
+        key = self.home/'host_key'
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True)
+        scan = self.home/'ssh-keyscan'
+        scan.write_text('#!' + sys.executable + '\nfrom pathlib import Path\n'
+                        'print("localhost", *Path(__file__).with_name("host_key.pub").read_text().split()[:2])\n')
+        scan.chmod(0o700)
+        adapter = self.state/'pigeons'
+        adapter.write_text('#!' + sys.executable + '\n' + PIGEONS)
+        adapter.chmod(0o700)
+        (self.state/'updates/current.json').write_text(json.dumps({'slot':self.slot, 'version':'1.2.3'}))
+        self.restart()
+
+    def await_projects(self, matches):
+        deadline = time.monotonic() + 45
+        while True:
+            rows = self.op('project-list')['projects']
+            if matches(rows):
+                return rows
+            if time.monotonic() >= deadline:
+                self.test.fail(f'项目定义未收敛：{rows}')
+            time.sleep(.2)
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux member transport fixture')
+class ProjectRegistryTest(unittest.TestCase):
+    def test_projects_converge_after_offline_edits_without_ssh_and_survive_restart(self):
+        with tempfile.TemporaryDirectory() as routes:
+            a, b = (CatalogNode(self, routes, letter) for letter in 'ab')
+            a.op('mesh-create')
+            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            # Project sync uses the authenticated member channel even with SSH paused.
+            a.op('disable')
+            created = a.op('project-create', name='样例', device_id=a.endpoint, path=str(a.home))
+            pid = created['project_id']
+            original = b.await_projects(lambda rows: any(p['id'] == pid for p in rows))[0]
+            self.assertEqual(original['directories'][0]['id'], created['directory_id'])
+            b.reap()
+            a.op('project-directory-add', project_id=pid, device_id=a.endpoint, path='/a/addition')
+            a.op('project-directory-remove', project_id=pid, directory_id=created['directory_id'])
+            a.reap()
+            b.restart()
+            b.op('project-directory-update', project_id=pid, directory_id=created['directory_id'],
+                 device_id=b.endpoint, path='/stale')
+            b.op('project-directory-add', project_id=pid, device_id=b.endpoint, path='/b/addition')
+            b.op('project-rename', project_id=pid, name='新名称')
+            a.restart()
+            def merged(rows):
+                return len(rows) == 1 and rows[0]['name'] == '新名称' and {
+                    d['path'] for d in rows[0]['directories']} == {'/a/addition', '/b/addition'}
+            a.await_projects(merged)
+            b.await_projects(merged)
+            b.op('project-remove', project_id=pid)
+            a.await_projects(lambda rows: rows == [])
+            self.assertTrue(a.home.is_dir())
+            a.reap()
+            a.restart()
+            self.assertEqual(a.op('project-list')['projects'], [])

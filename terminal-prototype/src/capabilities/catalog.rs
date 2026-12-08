@@ -425,7 +425,7 @@ mod tests {
             assert!(names.insert(tool["name"].as_str().unwrap()));
         }
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(operations().len(),102);
+        assert_eq!(operations().len(),103);
         for op in operations() {
             assert!(ids.insert(op.id.as_str()));
             if let Some(name) = &op.direct_tool {
@@ -506,7 +506,7 @@ mod tests {
         assert_eq!(a["matches"][0]["id"],"storage.transfer.start");
         let first=call("list_capabilities",json!({"limit":1})).unwrap();
         let groups=first["groups"].as_array().unwrap();
-        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),102);
+        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),103);
         assert_eq!(groups.iter().map(|v|v["direct_tools"].as_u64().unwrap()).sum::<u64>(),31);
         let storage=call("list_capabilities",json!({"domain":"storage","limit":1})).unwrap();
         assert_eq!(storage["groups"].as_array().unwrap().iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),10);

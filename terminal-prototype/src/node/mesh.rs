@@ -124,7 +124,7 @@ pub fn has_history(state:&Path)->Result<bool> {
         dir.join("ssh-projected").try_exists()? || dir.join("departures").try_exists()?)
 }
 
-fn lock(state: &Path) -> Result<File> {
+pub(super) fn lock(state: &Path) -> Result<File> {
     let dir = directory(state);
     private_directory(&dir)?;
     let f = fs::OpenOptions::new().create(true).truncate(false).write(true).read(true)

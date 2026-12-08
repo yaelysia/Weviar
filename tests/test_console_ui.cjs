@@ -446,3 +446,137 @@ test('Claude workspace moves existing controls and live metric elements without 
 test('unified node tables and operations fit a 360px viewport with the rail open', t=>browserCheck(t,'nodes.html',exerciseNode,false,true));
 
 test('remote management keeps the selected device and routes batch updates independently', t=>browserCheck(t,'nodes.html',exerciseManagement));
+
+async function exerciseProjects() {
+    const id = key => document.getElementById(key);
+    const click = (parent,label) => {
+        const control = [...parent.querySelectorAll('button')].find(b=>b.textContent.trim()===label);
+        if (!control || control.disabled) throw Error('不能点击 '+label);
+        control.click();
+    };
+    const check = (condition,message) => { if (!condition) throw Error(message); };
+    const until = async (condition,message) => {
+        for (let i=0;i<100;i++) { if (condition()) return; await new Promise(r=>setTimeout(r,10)); }
+        throw Error(message);
+    };
+    const a = 'a'.repeat(64), b = 'b'.repeat(64);
+    const members = [a,b].map((endpoint,i)=>({endpoint,member:'member'+i,incarnation:'generation'+i,local:!i,name:i?'Windows 节点':'工作站'}));
+    const devices = members.map(m=>({...m,device_id:m.endpoint,device_name:m.name,available:true}));
+    const sources = [{id:'local',kind:'local',platform:'linux',path:'/work'},
+        {id:'peer/'+b,kind:'peer',platform:'windows',path:'/',connection:'connection-b'}];
+    const panel = {directory_self:a,csrf:'fixture',mesh:{domain:'fixture-domain',members},directory:[],
+        local:{name:'工作站',platform:'linux',capabilities:['terminal.sessions']},storage_devices:sources,
+        peers:[{endpoint:b,connection:'connection-b',result:{node:{name:'Windows 节点',capabilities:['terminal.sessions']}}}]};
+    const calls = [], projects = [];
+    let prompt = 'new-folder', opened, answered=false;
+    const task={id:'codex_fixture',project_binding:{id:'p'},phase:'waiting_input'};
+    window.prompt = ()=>prompt;
+    window.confirm = ()=>true;
+    window.open = ()=>({location:{replace(url){opened=url;}},close(){}});
+    window.fetch = async (_,options={})=>{
+        const p=options.body && JSON.parse(options.body);
+        let value=panel;
+        if (p) {
+            calls.push(p);
+            if (p.action==='project-list') value={projects,devices,local_device_id:a};
+            else if (p.action==='storage-browse') {
+                const path=p.location.path;
+                const entries=path==='/'?[{name:'W:',path:'/W:/',directory:true}]:[];
+                value={path,parent:path,connection:p.location.connection,entries,next:null};
+            } else if (p.action==='storage-mkdir') value={location:{...p.location,path:p.location.path+'/'+p.name}};
+            else if (p.action==='project-create' || p.action==='project-directory-add') {
+                const owner=devices.find(d=>d.device_id===p.device_id);
+                check(p.member===owner.member && p.incarnation===owner.incarnation,'目录未绑定选择的成员身份');
+                const d={...owner,id:'d'+projects.length,active:true,path:p.path};
+                if (p.action==='project-create') projects.push({id:'p',name:p.name,directories:[d]});
+                else projects[0].directories.push(d);
+                value={project_id:'p',directory_id:d.id};
+            } else if (p.operation==='project-agent-sessions') {
+                value={sessions:p.endpoint===b?[{id:'linked-session',label:'原生会话',path:'W:\\',main_directory:'d1'}]:[]};
+            } else if (p.operation==='project-agent-open') value=p.params.agent==='codex'?{record:task}:{route:'native-route',session:p.params.session};
+            else if (p.operation==='agent-info') value={agents:[],codex_owner_tasks:true};
+            else if (p.operation==='codex-task-list') value={jobs:[task],total:1};
+            else if (p.operation==='codex-task-get') value={...task,result:{content:[{text:'合成输出'}]},pending:answered?[]:[
+                {id:'ticket',questions:[{id:'confirm',question:'选择范围',options:[{label:'本目录'}]}]}]};
+            else if (p.operation==='codex-task-respond') {
+                check(p.endpoint===b && p.connection==='connection-b' && p.params.id===task.id && p.params.request_id==='ticket'
+                    && p.params.answers.confirm==='本目录','回答未绑定原始任务和设备');
+                answered=true;task.phase='complete';value={accepted:true};
+            }
+            else if (p.action==='claude-open') value={url:'http://127.0.0.1:18412/'};
+            else if (p.action==='terminal-new') value={session:{id:'1234567890abcdef'}};
+            else if (p.action==='terminal-attach') value={launched:false,ssh_command:'fixture'};
+            else value={};
+        }
+        return new Response(JSON.stringify(value));
+    };
+    await new Promise(r=>document.addEventListener('DOMContentLoaded',r,{once:true}));
+    await until(()=>!id('mesh-settings').disabled,'未初始化节点');
+    const tabs=id('workspace-tabs');
+    click(tabs,'项目');
+    await until(()=>!id('project-create').disabled,'项目未加载');
+    id('project-create').click();
+    check(id('picker-mkdir').closest('dialog')===id('project-picker'),'新建文件夹未包含在选择器');
+    id('picker-name').value='测试项目';
+    id('picker-name').dispatchEvent(new Event('input'));
+    await until(()=>!id('picker-mkdir').disabled,'不可新建文件夹');
+    id('picker-mkdir').click();
+    await until(()=>id('picker-path').value==='/work/new-folder' && !id('picker-confirm').disabled,'未选中新建目录');
+    check(!projects.length,'尚未确认就登记了目录');
+    id('picker-confirm').click();
+    await until(()=>!id('project-picker').open && id('project-title').textContent==='测试项目','创建项目失败');
+    id('project-add').click();
+    id('picker-device').value=b;
+    id('picker-device').dispatchEvent(new Event('change'));
+    await until(()=>id('picker-folders').textContent.includes('W:'),'未浏览远端盘符');
+    click(id('picker-folders'),'W:');
+    await until(()=>!id('picker-confirm').disabled,'未选中远端目录');
+    id('picker-confirm').click();
+    await until(()=>!id('project-picker').open && id('project-directories').children.length===2,'目录没有按设备分组');
+    check(projects[0].directories[1].path==='W:\\','SFTP 路径未转为设备原生路径');
+    click(id('project-directories').children[1],'打开终端');
+    await until(()=>calls.some(p=>p.action==='terminal-attach'),'未连接到新终端');
+    check(calls.some(p=>p.action==='terminal-new' && p.cwd==='W:\\' && p.endpoint===b && p.connection==='connection-b'),
+        '终端丢失工作目录或选错执行设备');
+    click(tabs,'项目');
+    id('project-agent').click();
+    id('agent-project-kind').value='claude';
+    id('agent-project-kind').dispatchEvent(new Event('change'));
+    id('agent-project-device').value=b;
+    id('agent-project-device').dispatchEvent(new Event('change'));
+    const sessions=id('agent-project-session');
+    await until(()=>sessions.options.length===2,'未加载指定执行节点的原生会话');
+    sessions.value='linked-session'; sessions.dispatchEvent(new Event('change'));
+    check(id('agent-project-main').disabled && id('agent-project-main').value==='d1','恢复未保留原生会话目录');
+    id('agent-project-form').requestSubmit();
+    await until(()=>opened,'未打开 Claude 控制台');
+    const url=new URL(opened);
+    check(url.searchParams.get('project')==='native-route' && url.searchParams.get('session')==='linked-session','恢复了错误会话');
+    const command=calls.find(p=>p.operation==='project-agent-open');
+    check(command?.endpoint===b && command.connection==='connection-b' && command.params.project_id==='p' &&
+        command.params.main_directory==='d1' && /^[a-f0-9]{24}$/.test(command.params.request_id),'Agent 目标身份或任务编号错误');
+    id('project-agent').click();
+    check(id('agent-project-device').value===b,'丢失本机默认执行设备');
+    id('agent-project-kind').value='codex';
+    id('agent-project-kind').dispatchEvent(new Event('change'));
+    id('agent-project-task').value='合成任务';
+    await until(()=>!id('agent-project-submit').disabled,'Codex 未取得主目录');
+    id('agent-project-form').requestSubmit();
+    const body=id('management-body');
+    await until(()=>body.querySelector('.project-ticket') && !body.inert,'未回到执行节点任务面板');
+    check(body.textContent.includes('合成输出'),'无法阅读 Codex 的回复');
+    const form=body.querySelector('.project-ticket');
+    form.querySelector('select').value='本目录';
+    form.requestSubmit();
+    await until(()=>answered && !body.querySelector('.project-ticket'),'无法回答执行节点的待办问题');
+    id('management-close').click();
+    devices[1]={...devices[1],incarnation:'replacement'};
+    panel.mesh.members[1]={...members[1],incarnation:'replacement'};
+    projects[0].directories[1].active=false;
+    id('project-refresh').click();
+    await until(()=>id('project-directories').textContent.includes('原成员已离开'),'身份接替未保留原登记');
+    const oldDirectory=id('project-directories').children[1];
+    check([...oldDirectory.querySelectorAll('button')].filter(c=>['打开文件夹','打开终端'].includes(c.textContent)).every(c=>c.disabled),
+        '旧目录错误指向替代设备');
+}
+test('项目选择器登记真实目录并在选定执行设备上恢复原生会话', t=>browserCheck(t,'nodes.html',exerciseProjects));

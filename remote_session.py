@@ -364,8 +364,13 @@ def follow(x, stopping=lambda:False, on_frame=None, request_stream=None):
 
 
 def worker(config_path):
-    import sync_runtime
     config = json.loads(Path(config_path).read_text())
+    while config is not None:
+        config = _worker(config)
+
+
+def _worker(config):
+    import sync_runtime
     root, project, control = session_paths(config)
     endpoint = {'type': 'http', 'url': config['mcp_url']}
     if config.get('mcp_token'):
@@ -373,7 +378,22 @@ def worker(config_path):
     (control / 'mcp.json').write_text(json.dumps({'mcpServers': {
         ('wevia' if os.environ.get('WEVIA_CLAUDE_STATE') else 'workbench'): endpoint}}))
     (control / 'mcp.json').chmod(0o600)
-    (control / 'system.md').write_text(config['system_prompt'], encoding='utf-8')
+    binding = config.get('weviar_project')
+    extra_dirs = []
+    prompt = config['system_prompt']
+    if binding:
+        import weviar_project_session as projects
+        last_known = config.get('project_snapshot')
+        def current_project():
+            nonlocal last_known
+            value = projects.snapshot(binding, last_known)
+            if not value.get('context_error') or value.get('snapshot_status') != 'last_known':
+                last_known = value
+            return value
+        context = current_project()
+        extra_dirs = projects.native_dirs(context)
+        prompt = prompt + '\n\n' + projects.render(context)
+    (control / 'system.md').write_text(prompt, encoding='utf-8')
     cli = os.environ.get('WEVIA_CLAUDE_CLI') or shutil.which('claude') or str(Path.home() / '.local/bin/claude')
     args = [cli, '-p', '--input-format', 'stream-json',
             '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--replay-user-messages',
@@ -381,7 +401,9 @@ def worker(config_path):
             '--permission-prompt-tool', 'stdio']
     if config.get('permission_mode'):
         args += ['--permission-mode', config['permission_mode']]
-    if config['system_prompt'].strip():
+    for folder in extra_dirs:
+        args += ['--add-dir', folder]
+    if prompt.strip():
         args += ['--append-system-prompt-file', str(control / 'system.md')]
     if config.get('model'):
         args += ['--model', config['model']]
@@ -411,6 +433,7 @@ def worker(config_path):
              'control_offset':(control/'stream.jsonl').stat().st_size if (control/'stream.jsonl').exists() else 0}
     lease = sync_runtime.TurnLease(root)
     child = None
+    restarting = False
     try:
         save(control/'session.json',state)
         while not lease.acquire():
@@ -445,6 +468,8 @@ def worker(config_path):
                         for event in ('UserPromptSubmit','Stop','StopFailure')}}})
             sent = control / 'sent'
             sent.mkdir(exist_ok=True)
+            has_history = bool(config.get('session_id')) or any(sent.glob('*.json'))
+            waiting_for_roots = False
             native_inbox = control/'native-inbox';native_inbox.mkdir(exist_ok=True)
             native_sent = control/'native-sent';native_sent.mkdir(exist_ok=True)
             deadline = time.monotonic() + 45
@@ -456,13 +481,18 @@ def worker(config_path):
                     if time.monotonic() >= deadline:
                         raise TimeoutError('Claude Code 初始化超时，待发送消息已保留')
                 for identifier,callback in list(hooks.items()):
+                    response = {}
                     if callback=='wb-sync-UserPromptSubmit':
                         if not lease.acquire():
                             state['phase']='waiting_sync';continue
                         turn_active=True;state['phase']='working'
+                        if binding:
+                            context = current_project()
+                            response = {'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit',
+                                                               'additionalContext': projects.render(context)}}
                     # Stop hooks are acknowledged promptly. Release at result,
                     # after the native stop-hook sequence actually finishes.
-                    write({'type':'control_response','response':{'subtype':'success','request_id':identifier,'response':{}}})
+                    write({'type':'control_response','response':{'subtype':'success','request_id':identifier,'response':response}})
                     hooks.pop(identifier)
                 if state['initialized'] and not turn_active and not active_tasks and not hooks:lease.release()
                 if (control / 'stop').exists():
@@ -473,10 +503,29 @@ def worker(config_path):
                 for message in sorted(pending,key=lambda p:p.stat().st_mtime_ns):
                     data=json.loads(message.read_text())
                     if message.parent!=native_inbox:
+                        if binding:
+                            busy = turn_active or bool(active_tasks) or bool(hooks)
+                            if waiting_for_roots and busy:
+                                continue
+                            latest = current_project()
+                            waiting_for_roots = (not latest.get('context_error')
+                                                 and projects.native_dirs(latest) != extra_dirs)
+                            if waiting_for_roots:
+                                if busy:
+                                    continue  # Keep this queued input until the current turn finishes.
+                                # --add-dir is a launch argument. Leave the input
+                                # in the inbox and retain the native session identity.
+                                finish_child(child, gentle=True)
+                                restarting = True
+                                renewed = {**config, 'project_snapshot':last_known}
+                                if has_history:
+                                    renewed.update(session_id=state['session_id'], new_session_id=None)
+                                return renewed
                         if not lease.acquire():continue
                         turn_active=True;state['phase']='working';save(control/'session.json',state)
                         write(user_input(data,state))
                         replace_file(message, sent/message.name)
+                        has_history = True
                         # The durable transcript and attachment files own the content.
                         # Only the receipt filename is needed for retry deduplication.
                         save(sent/message.name, {'id':data['id']})
@@ -516,7 +565,7 @@ def worker(config_path):
                 child.close_job()
             lease.close()
             code = child.returncode if child is not None else None
-            state.update(phase='stopped' if (control / 'stop').exists() else 'error',
+            state.update(phase='starting' if restarting else 'stopped' if (control / 'stop').exists() else 'error',
                          returncode=code, signal=signal.Signals(-code).name if code is not None and code < 0 else None)
             save(control / 'session.json', state)
 

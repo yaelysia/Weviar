@@ -617,6 +617,7 @@ function Handle($context) {
     try {
         $value = switch ("$($r.HttpMethod) $($r.Url.AbsolutePath)") {
             'GET /' { $asset = 'nodes.html'; $type = 'text/html' }
+            'GET /projects.js' { $asset = 'projects.js'; $type = 'application/javascript' }
             'GET /nodes.js' { $asset = 'nodes.js'; $type = 'application/javascript' }
             'GET /storage.css' { $asset = 'storage.css'; $type = 'text/css' }
             'GET /storage.js' { $asset = 'storage.js'; $type = 'application/javascript' }

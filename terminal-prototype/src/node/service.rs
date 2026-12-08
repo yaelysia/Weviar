@@ -593,11 +593,28 @@ impl Node {
             }
         });
     }
+    pub fn project_list(&self) -> Result<Value> {
+        let device = self.device();
+        super::projects::list(&self.state, &self.peers.panel(), device["name"].as_str().unwrap_or(&self.hostname))
+    }
+
+    pub fn project(&self, id: &str) -> Result<Value> {
+        self.project_list()?["projects"].as_array().and_then(|projects|
+            projects.iter().find(|p| p["id"] == id)).cloned().context("项目已删除或不存在。")
+    }
+
     pub fn operate(&self, v: &Value) -> Result<Value> {
         let op = str_field(v, "action")?;
         let id = v["endpoint"].as_str().unwrap_or("");
         if op.starts_with("mesh-") { return self.mesh_operation(op,v); }
         match op {
+            "project-list" => self.project_list(),
+            "project-create" | "project-rename" | "project-remove" | "project-directory-add"
+            | "project-directory-update" | "project-directory-remove" => {
+                let result = super::projects::edit(&self.state, op, v)?;
+                self.schedule_project_sync();
+                Ok(result)
+            }
             "node-manage" => manage::invoke(
                 self,
                 id,
@@ -689,6 +706,8 @@ impl Node {
                 self.peers.install_devices()?;
                 components::install_skill(&self.app, &self.state, str_field(v, "agent")?)
             }
+            "terminal-new" if v.get("cwd").is_some() => mcp::invoke(self, "terminal.session.create",
+                &json!({"device":id, "connection":v["connection"], "cwd":v["cwd"]})),
             "terminal" | "terminal-list" | "terminal-new" | "terminal-attach"
             | "terminal-close" => self.terminal(id, op, v["session_id"].as_str().unwrap_or(""), v.get("connection")),
             "enable" | "disable" => {
@@ -857,6 +876,10 @@ impl runtime::Host for Node {
         let (_, peer) = self.peers.pairing(id)?;
         self.peers.ssh(id, str_field(&peer, "ssh_user")?, token)
     }
+    fn mkdir_on_peer(&self, id: &str, connection: &str, parent: &str, name: &str) -> Result<()> {
+        manage::invoke(self, id, "storage-mkdir", &json!({"parent":parent, "name":name}), &json!(connection))?;
+        Ok(())
+    }
     fn authorize_copy(
         &self,
         bindings: &[(String, String)],
@@ -879,6 +902,9 @@ impl manage::Host for Node {
     }
     fn local(&self) -> Result<Value> {
         Node::local(self)
+    }
+    fn project_agent(&self, action: &str, params: &Value) -> Result<Value> {
+        project_agents::dispatch(self, action, params)
     }
     fn github_owner(&self, params: &Value) -> Result<Value> {
         let base = self.component_target("local", capabilities::CLAUDE)?.url;
@@ -1003,6 +1029,8 @@ impl manage::Host for Node {
     }
 }
 mod mcp;
+mod workspace_context;
+mod project_agents;
 mod membership;
 
 impl capabilities::Host for &Node {

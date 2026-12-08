@@ -60,7 +60,13 @@ if sys.argv[1:2] == ['codex-relay']:
         sys.stdout.buffer.write(str(len(s)).encode()+b'\n'+s.encode())
     sys.stdout.buffer.flush()
 else:
-    assert sys.argv[1:] == ['app-server', '--stdio', '--enable', 'default_mode_request_user_input']
+    assert sys.argv[1:5] == ['app-server', '--stdio', '--enable', 'default_mode_request_user_input']
+    if scenario == 'project-live':
+        assert sys.argv[5:] == ['-c', (root/'mcp-argument').read_text()]
+    elif scenario == 'project':
+        assert sys.argv[5:] == ['-c', 'mcp_servers.wevia={url="http://127.0.0.1:18769/mcp"}']
+    else:
+        assert not sys.argv[5:]
 # App Server stdio uses UTF-8 regardless of the Windows console code page.
 for line in sys.stdin.buffer:
     m = json.loads(line.decode('utf-8'))
@@ -271,6 +277,48 @@ class NativeCodexTest(unittest.TestCase):
         self.assertTrue(any(m.get('method')=='thread/resume' for m in requests))
         self.assertTrue(any(m.get('method')=='thread/fork' for m in requests))
 
+        # A caller using MCP with a raw native thread ID must recover its
+        # execution-local project association, even without the project page.
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        observed = []
+        root_path = str(self.root)
+        class ProjectNode(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_POST(self):
+                rpc = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                observed.append((self.path, rpc['params']['arguments']))
+                data = {'project':{'id':'fixture_project'}, 'execution_device':'node_a','mcp_access_device':'node_a',
+                        'working_directory':root_path, 'main_directory_id':'dir', 'directories':[]}
+                payload = json.dumps({'result':{'isError':False, 'structuredContent':data}}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length',str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+        node = ThreadingHTTPServer(('127.0.0.1',0), ProjectNode)
+        self.addCleanup(node.server_close)
+        threading.Thread(target=node.serve_forever,daemon=True).start()
+        self.addCleanup(node.shutdown)
+        binding = {'id':'fixture_project', 'execution_device':'node_a', 'main_directory':'dir','path':root_path,
+                   'mcp_url':f'http://127.0.0.1:{node.server_port}/mcp'}
+        source = '00000000-0000-4000-8000-000000000002'
+        association = home/'codex-tasks'/'threads'/source/'project.json'
+        association.parent.mkdir(parents=True, exist_ok=True)
+        association.write_text(json.dumps(binding))
+        extra = {'session':{'action':'resume','thread_id':source}}
+        error = call('codex-submit', error=True, request_id='6'*24, task='拒绝换目录', workspace=str(self.root/'src'), **extra)
+        self.assertIn('原主目录', error)
+        (self.root/'scenario').write_text('project-live')
+        (self.root/'mcp-argument').write_text('mcp_servers.wevia={url=' + json.dumps(binding['mcp_url']) + '}')
+        projected = call('codex-submit', request_id='7'*24, task='原生续接', **extra)
+        request = json.loads((home/'codex-tasks'/projected['id']/'request.json').read_bytes())
+        self.assertEqual(request['project_binding'], binding)
+        self.assertEqual(request['project_context']['project']['id'], 'fixture_project')
+        self.assertEqual(observed, [('/mcp', {'id':'project.workspace.get','arguments':{
+            'project_id':'fixture_project','execution_device':'node_a','directory_id':'dir'}})])
+        self.assertEqual(wait(projected['id'], lambda row:row['phase']=='complete')['codex_session_id'], source)
+
     def test_local_approval_and_persisted_completion(self):
         self.request['write'] = True
         child = self.launch()
@@ -309,6 +357,31 @@ class NativeCodexTest(unittest.TestCase):
                 self.assertEqual(thread == source, action == 'resume')
                 self.assertCountEqual((self.root/'archived').read_text().splitlines(), {source, thread})
                 (self.root/'archived').unlink()
+
+    def test_project_start_and_resume_use_native_local_roots_and_fresh_full_context(self):
+        (self.root/'scenario').write_text('project', encoding='utf-8')
+        extra = self.root / 'second folder'
+        extra.mkdir()
+        directories = [{'id': 'main', 'device_id': 'a', 'path': str(self.root), 'access': 'local', 'native_available': True},
+                       {'id': 'second', 'device_id': 'a', 'path': str(extra), 'access': 'local', 'native_available': True},
+                       {'id': 'away', 'device_id': 'b', 'path': '/elsewhere', 'access': 'weviar_mcp'},
+                       {'id': 'missing', 'device_id': 'a', 'path': str(self.root/'gone'), 'access': 'local', 'native_available': False}]
+        context = {'project': {'id': 'project_fixture', 'name': '首次'}, 'execution_device': 'a',
+                   'working_directory': str(self.root), 'directories': directories}
+        self.request.update(project_context=context, project_mcp_url='http://127.0.0.1:18769/mcp')
+        for action in ('start', 'resume'):
+            if action == 'resume':
+                context['project']['name'] = '已更新'
+                self.request.update(session={'action': 'resume'}, source_thread='00000000-0000-4000-8000-000000000002')
+            status = self.result(self.launch())
+            self.assertEqual(status['status'], 'completed', status)
+            requests = [json.loads(line) for line in (self.root/'requests.jsonl').read_text(encoding='utf-8').splitlines()]
+            thread = next(r for r in reversed(requests) if r.get('method') == 'thread/' + action)
+            self.assertEqual(thread['params']['runtimeWorkspaceRoots'], [str(self.root), str(extra)])
+            turn = next(r for r in reversed(requests) if r.get('method') == 'turn/start')
+            metadata, prompt = turn['params']['input']
+            self.assertEqual(json.loads(metadata['text'].split('\n', 1)[1]), context)
+            self.assertEqual(prompt['text'], self.request['task'])
 
     def test_explicit_resume_keeps_an_active_external_thread_unarchived(self):
         source = '00000000-0000-4000-8000-000000000002'

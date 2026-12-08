@@ -161,7 +161,7 @@ def catalog(project, refresh=False):
                 **({'warning': warning} if warning else {})}
 
 
-def create(project, identifier=None, title=None, fresh=True):
+def create(project, identifier=None, title=None, fresh=True, *, weviar_project=None):
     w = wb()
     project = project_id(project)
     with w.LOCK:
@@ -172,6 +172,8 @@ def create(project, identifier=None, title=None, fresh=True):
             return existing
         route = 'v_' + uuid.uuid4().hex
         info = {'project_id': project, 'session_id': identifier, 'title': title or '', 'created_at': w.now()}
+        if weviar_project is not None:
+            info['weviar_project'] = weviar_project
         data = routes()
         path = w.folder(project) / 'sessions' / route
         path.mkdir(parents=True)
@@ -191,6 +193,8 @@ def new_draft(project):
     w=wb();project=project_id(project)
     with w.LOCK:
         for route in runtimes(project)[1:]:
+            if (route_info(route) or {}).get("weviar_project"):
+                continue
             state=w.state(route)
             started=state.get('native',{}).get('generation') or state.get('stream_offset',0) or state.get('phase') in ('starting','stopping')
             if not state.get('cli_alive') and not started and state.get('fresh_session') and not has_conversation(route):
@@ -247,7 +251,9 @@ def rename(project, identifier, title):
 
 def fork(project, identifier, message_id=None, title=None):
     value = wb().rpc(project, 'session_operation', action='fork', session_id=validate_id(identifier), message_id=message_id, title=title)
-    route = create(project, value['session_id'], title=title, fresh=False)
+    source = runtime(project, identifier)
+    binding = (route_info(source) or {}).get('weviar_project') if source else None
+    route = create(project, value['session_id'], title=title, fresh=False, weviar_project=binding)
     return {'session_id': value['session_id'], 'route_id': route, 'message': '已分叉对话；项目文件仍共享'}
 
 

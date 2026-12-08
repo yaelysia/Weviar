@@ -915,6 +915,31 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             self.assertIn('error', target.mcp('call_capability', {'id': op, 'arguments': {}}, error=True))
 
     @unittest.skipUnless(os.name == 'posix', 'Unix account-local test transport')
+    def test_project_panel_creates_terminal_in_selected_peer_directory(self):
+        target = NodeFixture()
+        target.prepare(self.addCleanup)
+        target.start_terminal_fixture()
+        action, _, connection, _ = self.pair_nodes(target)
+        device = 'b' * 64
+        directory = target.home / 'project with spaces'
+        directory.mkdir()
+        created = action(action='terminal-new', endpoint=device, connection=connection, cwd=str(directory))
+        session = {'device': device, 'connection': connection, 'session_id': created['session']['id'],
+                   'owner_account': created['owner_account']}
+        try:
+            self.mcp('write_terminal', {**session, 'input': "pwd > panel-cwd.txt\r"})
+            marker = directory / 'panel-cwd.txt'
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                if marker.exists() and marker.read_text().strip() == str(directory):
+                    break
+                time.sleep(.05)
+            else:
+                self.fail('终端未在项目登记的远端目录中执行')
+        finally:
+            self.mcp('close_terminal', session)
+
+    @unittest.skipUnless(os.name == 'posix', 'Unix account-local test transport')
     def test_m2_remote_terminal_and_background_survive_control_restart(self):
         import base64
         import uuid

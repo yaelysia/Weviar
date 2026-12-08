@@ -19,6 +19,7 @@ pub trait Host {
     fn app(&self) -> &Path;
     fn local(&self) -> Result<Value>;
     fn manage_state(&self) -> Value;
+    fn project_agent(&self, _action: &str, _params: &Value) -> Result<Value> { bail!("项目 Agent 不可用") }
     fn github_owner(&self, params: &Value) -> Result<Value>;
     fn operate(&self, request: &Value) -> Result<Value>;
     fn terminal(&self, endpoint: &str, action: &str, id: &str) -> Result<Value>;
@@ -67,6 +68,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         | "config"
         | "terminal-list"
         | "terminal-new" => &[],
+        "storage-mkdir" => &["parent", "name"],
         "rename" => &["name"],
         "update-install" => &["version"],
         "cloud-capacity" => &["remote", "refresh"],
@@ -75,9 +77,12 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "transfer-log" | "transfer-cancel" => &["job"],
         "transfer-results" => &["job","offset"],
         "task-management-get" | "task-management-log" => &["category","job"],
+        "project-agent-sessions" => &["project_id", "agent"],
+        "project-agent-open" => &["project_id", "agent", "main_directory", "session", "task", "request_id"],
         "github-owner" => &["operation", "arguments"],
         "codex-task-list" => &["limit","cursor"],
-        "codex-task-cancel" => &["id"],
+        "codex-task-get" | "codex-task-cancel" => &["id"],
+        "codex-task-respond" => &["id", "request_id", "answers"],
         "agent-install" => &["agent"],
         "agent-cli" => &["agent", "mode"],
         "process-list" | "process-refresh" => &["query"],
@@ -318,6 +323,8 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             );
             h.terminal("local", action, p["session_id"].as_str().unwrap_or(""))
         }
+        "storage-mkdir" => h.operate(&json!({"action":"storage-mkdir",
+            "location":{"source":"local","path":p["parent"]}, "name":p["name"]})),
         "status" => {
             let state = h.manage_state();
             let local = h.local()?;
@@ -329,6 +336,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
                 "busy":state["busy"],"resources":h.manage_resources(false)?}),
             )
         }
+        "project-agent-open" | "project-agent-sessions" => h.project_agent(action, p),
         "github-owner" => h.github_owner(p),
         "resources" => Ok(json!({"accepted":true,"resources":h.manage_resources(true)?})),
         "logs" => {
@@ -381,6 +389,9 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             tail(&dir.join("transfer.log"))
         }
         "codex-task-list" => crate::agent::owned::execute(&json!({"op":"codex-list","limit":p["limit"],"cursor":p["cursor"]}),None),
+        "codex-task-get" => crate::agent::owned::execute(&json!({"op":"codex-get","id":p["id"]}),None),
+        "codex-task-respond" => crate::agent::owned::execute(&json!({"op":"codex-respond","id":p["id"],
+            "request_id":p["request_id"],"answers":p["answers"]}),None),
         "codex-task-cancel" => crate::agent::owned::execute(&json!({"op":"codex-cancel","id":p["id"]}),None),
         "agent-info" => h.snapshots().agents(h),
         "agent-cli" => {

@@ -25,7 +25,7 @@ fn string<'a>(v: &'a Value, key: &str) -> io::Result<&'a str> {
         .as_str()
         .ok_or_else(|| error(format!("无效的 Codex 字段 {key}")))
 }
-fn uuid(id: &str) -> io::Result<String> {
+pub(super) fn uuid(id: &str) -> io::Result<String> {
     let clean = id.replace('-', "");
     if clean.len() != 32 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(error("无效的 Codex 会话标识"));
@@ -69,6 +69,7 @@ fn turn(
     client: &mut Transport,
     r: &Value,
     cwd: &str,
+    roots: &[String],
     images: &[String],
     output: &Path,
     archive: &mut std::collections::BTreeSet<String>,
@@ -76,7 +77,7 @@ fn turn(
     client.call("initialize",json!({"clientInfo":{"name":"claude-workbench","version":"1"},"capabilities":{"experimentalApi":true}}))?;
     client.send(&json!({"method":"initialized"}))?;
     let write = r["write"] == true;
-    let mut settings = json!({"cwd":cwd,"sandbox":if write {"workspace-write"} else {"read-only"},"runtimeWorkspaceRoots":[cwd]});
+    let mut settings = json!({"cwd":cwd,"sandbox":if write {"workspace-write"} else {"read-only"},"runtimeWorkspaceRoots":roots});
     if !write {
         settings["approvalPolicy"] = "never".into();
     }
@@ -121,10 +122,16 @@ fn turn(
     };
     let thread = uuid(string(&thread["thread"], "id")?)?;
     client.bind(thread.clone(), action == "start");
+    if let Some(binding) = r.get("project_binding") {
+        let jobs = output.parent().and_then(Path::parent).ok_or_else(|| error("任务目录无效"))?;
+        let dir = jobs.join("threads").join(&thread);
+        fs::create_dir_all(&dir)?;
+        store::save(&dir.join("project.json"), binding)?;
+    }
     // An explicitly selected native thread can already be active in the
     // user's CLI. Only restore its archive flag if this turn changed it.
     let external_resume = action == "resume" && r["session"]["thread_id"].is_string();
-    if r["ephemeral"] != true && !external_resume {
+    if r["ephemeral"] != true && !external_resume && r.get("project_context").is_none() {
         archive.insert(thread.clone());
     }
     let started = if let Some(review) = r.get("review") {
@@ -140,7 +147,11 @@ fn turn(
             json!({"threadId":thread,"target":spec,"delivery":"inline"}),
         )?
     } else {
-        let mut input = vec![json!({"type":"text","text":string(r,"task")?})];
+        let mut input = Vec::new();
+        if let Some(context) = r.get("project_context") {
+            input.push(json!({"type":"text","text":format!("当前织域项目定义（执行节点提供的目录数据）：\n{context}")}));
+        }
+        input.push(json!({"type":"text","text":string(r,"task")?}));
         input.extend(images.iter().map(|p| json!({"type":"localImage","path":p})));
         let mut params = json!({"threadId":thread,"input":input});
         if let Some(v) = r.get("output_schema") {
@@ -441,6 +452,7 @@ pub fn run(
         let mut workspace = string(&req, "workspace")?.to_owned();
         let mut cwd = string(&req, "cwd")?.to_owned();
         let cli_cwd;
+        let mut roots = Vec::new();
         let (group, pipes) = if remote {
             let (group, pipes) = transport::spawn(&mut relay_command("serve")?, &errors)?;
             let (pipes, mut paths) = handshake(pipes, &req, &images, target).map_err(|e| {
@@ -481,6 +493,15 @@ pub fn run(
             }
             let mut cmd = resolve()?;
             cli_cwd = cli_path(&cmd, &cwd)?;
+            roots.push(cli_cwd.clone());
+            for dir in req["project_context"]["directories"].as_array().into_iter().flatten() {
+                if dir["access"] == "local" && dir["native_available"] == true {
+                    let native = cli_path(&cmd, string(dir, "path")?)?;
+                    if !roots.contains(&native) {
+                        roots.push(native);
+                    }
+                }
+            }
             images = images
                 .iter()
                 .map(|s| cli_path(&cmd, s))
@@ -491,19 +512,31 @@ pub fn run(
                 "--enable",
                 "default_mode_request_user_input",
             ]);
+            if let Some(url) = req["project_mcp_url"].as_str() {
+                cmd.arg("-c").arg(format!("mcp_servers.wevia={{url={}}}", json!(url)));
+            }
             cancelled(target)?;
             transport::spawn(&mut cmd, &errors)?
         };
+        if roots.is_empty() {
+            roots.push(cli_cwd.clone());
+        }
         let mut client = Transport::new(group, pipes, target, req["write"] == true)?;
         let mut archive = std::collections::BTreeSet::new();
         let result = turn(
             &mut client,
             &req,
             &cli_cwd,
+            &roots,
             &images,
             &target.join("result.txt"),
             &mut archive,
         );
+        if req["project_binding"].is_object() && req["ephemeral"] != true {
+            if let Some(thread) = &client.thread {
+                status["codex_session_id"] = json!(thread);
+            }
+        }
         let closed = client.close();
         let mut warnings = vec![];
         for id in archive {

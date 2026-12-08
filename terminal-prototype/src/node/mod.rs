@@ -353,6 +353,7 @@ pub mod components;
 pub mod peers;
 pub mod mesh;
 pub mod mesh_gateway;
+mod projects;
 mod mesh_keys;
 pub mod transport;
 

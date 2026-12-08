@@ -28,6 +28,7 @@ pub trait Host {
     fn device(&self) -> Value;
     fn peers(&self) -> Result<Vec<Peer>>;
     fn ssh(&self, endpoint: &str, connection: &str) -> Result<Vec<String>>;
+    fn mkdir_on_peer(&self, id: &str, connection: &str, parent: &str, name: &str) -> Result<()>;
     fn authorize_copy(
         &self,
         bindings: &[(String, String)],
@@ -439,6 +440,7 @@ impl Runtime {
 
     pub fn operate(&self, host: &impl Host, request: &Value) -> Result<Value> {
         match request["action"].as_str() {
+            Some("storage-mkdir") => self.mkdir(host, request),
             Some("storage-browse") => self.browse(host, request),
             Some("storage-copy") => self.copy(host, request),
             Some("storage-sources") => {

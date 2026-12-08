@@ -5,6 +5,7 @@ const STORE = 'workbench.console.v1';
 const DEVICE = 'devices';
 const SETTINGS = 'settings';
 const STORAGE = 'storage';
+const PROJECTS = 'projects';
 const LOCAL = 'local';
 const OVERVIEW = 'overview';
 const CLOUD = 'cloud';
@@ -57,7 +58,7 @@ function readLayout() {
         }
         return {
             selected: typeof data.selected === 'string' ? data.selected : '',
-            active: [SETTINGS, STORAGE, OVERVIEW, CLOUD, DEVICE].includes(data.active) || tabs.some(tab => keyFor(tab) === data.active) ? data.active : DEVICE,
+            active: [SETTINGS, STORAGE, PROJECTS, OVERVIEW, CLOUD, DEVICE].includes(data.active) || tabs.some(tab => keyFor(tab) === data.active) ? data.active : DEVICE,
             tabs
         };
     } catch {
@@ -319,7 +320,7 @@ function claudeLink(peer, local = false) {
 }
 
 function renderTabs() {
-    const state = [{key: OVERVIEW, label: '总览'}, {key: DEVICE, label: '设备'}, {key: STORAGE, label: '存储'}, {key: CLOUD, label: '云盘管理'}, {key: SETTINGS, label: '本机连接设置'}, ...layout.tabs.map(tab => {
+    const state = [{key: OVERVIEW, label: '总览'}, {key: DEVICE, label: '设备'}, {key: STORAGE, label: '存储'}, {key: PROJECTS, label: '项目'}, {key: CLOUD, label: '云盘管理'}, {key: SETTINGS, label: '本机连接设置'}, ...layout.tabs.map(tab => {
         const peer = findPeer(tab.endpoint);
         const name = tab.endpoint === LOCAL ? snapshot?.local.name : sharedDevice(tab.endpoint)?.name;
         return {key: keyFor(tab), label: (name || (peer ? peerName(peer) : tab.label || tab.endpoint.slice(0, 12))) + ' · ' + workKinds[tab.kind]};
@@ -328,10 +329,10 @@ function renderTabs() {
         const group = create('div', '', 'tab-group');
         group.dataset.selected = String(layout.active === row.key);
         const tab = button(row.label, () => activate(row.key), 'tab');
-        if (![DEVICE, STORAGE, SETTINGS, OVERVIEW, CLOUD].includes(row.key)) decorateButton(tab, row.key.startsWith('claude:') ? 'code' : 'terminal');
+        if (![DEVICE, STORAGE, PROJECTS, SETTINGS, OVERVIEW, CLOUD].includes(row.key)) decorateButton(tab, row.key.startsWith('claude:') ? 'code' : 'terminal');
         if (layout.active === row.key) tab.setAttribute('aria-current', 'page');
         group.append(tab);
-        if (![DEVICE, STORAGE, SETTINGS, OVERVIEW, CLOUD].includes(row.key)) {
+        if (![DEVICE, STORAGE, PROJECTS, SETTINGS, OVERVIEW, CLOUD].includes(row.key)) {
             const close = button('×', () => closeTab(row.key), 'close-tab');
             close.setAttribute('aria-label', '关闭 ' + row.label);
             group.append(close);
@@ -491,10 +492,10 @@ function resourceState(row){
     return statusText(row.id===LOCAL?'本机':'在线','good');
 }
 function volumeName(d){return d.name&&d.name!==d.path?d.path+' · '+d.name:d.path;}
-function openDeviceStorage(id,path){
+function openDeviceStorage(id,path,connection){
     const source=id===LOCAL?'local':'peer/'+id;
     activate(STORAGE);
-    storageView.openLocation(source,path);
+    storageView.openLocation(source,path,connection);
 }
 function metricCard(label,main,detail,used,total){
     return el('div','metric-card panel',small(label),el('strong','metric-main',main),bar(used,total,label),el('p','metric-sub quiet',detail));
@@ -1148,7 +1149,7 @@ function renderTerminalSessions(tab) {
     });
 }
 
-function changeTerminalSession(tab, action, id) {
+function changeTerminalSession(tab, action, id, cwd) {
     if (operation || exitStatus || !snapshot) return;
     const key = keyFor(tab);
     const state = sessionPanels.get(key) || {};
@@ -1159,7 +1160,7 @@ function changeTerminalSession(tab, action, id) {
     state.message = {list: '正在获取终端会话…', new: '正在新建终端…', attach: '正在打开终端…', close: '正在结束终端…'}[action];
     state.command = '';
     sessionPanels.set(key, state);
-    perform({action: `terminal-${action}`, endpoint: tab.endpoint, session_id: id, connection: findPeer(tab.endpoint)?.connection}, result => {
+    perform({action: `terminal-${action}`, endpoint: tab.endpoint, session_id: id, cwd, connection: findPeer(tab.endpoint)?.connection}, result => {
         if (sessionPanels.get(key) !== state) return;
         state.message = '';
         if (action === 'list') {
@@ -1204,24 +1205,26 @@ function render() {
         + ' 台设备 · 本机可连接 ' + online + ' 台';
     const tab = layout.tabs.find(item => keyFor(item) === layout.active);
     const storage = layout.active === STORAGE;
+    const projects = layout.active === PROJECTS;
     const settings = layout.active === SETTINGS;
     const overview = layout.active === OVERVIEW, cloud = layout.active === CLOUD;
     const full = overview || cloud;
     $('node-toolbar').hidden = $('workspace-content').hidden = $('node-footer').hidden = storage;
-    $('device-tools').hidden = storage || settings || full || !!tab;
+    $('device-tools').hidden = storage || projects || settings || full || !!tab;
     $('overview-tools').hidden = !overview;
     $('cloud-tools').hidden = !cloud;
     $('settings-tools').hidden = !settings;
     $('work-actions').hidden = !tab;
-    $('devices').hidden = settings;
+    $('devices').hidden = settings || projects;
+    $('project-tools').hidden = $('project-nav').hidden = $('project-view').hidden = !projects;
     $('settings-nav').hidden = !settings;
     $('workspace-content').className = 'workspace-content' + (railClosed || full ? ' rail-closed' : '');
     $('node-rail-toggle').hidden = full;
     $('node-rail-toggle').setAttribute('aria-pressed', String(!railClosed));
-    $('node-details-toggle').hidden = storage || settings || full || !!tab;
+    $('node-details-toggle').hidden = storage || projects || settings || full || !!tab;
     $('node-details-toggle').setAttribute('aria-pressed', String(deviceDetails));
     $('rail-note').textContent = '';
-    $('footer-context').textContent = tab ? workKinds[tab.kind] : settings ? '当前设备 ' + (local.name || '本机') : overview ? '资源总览' : cloud ? '云盘管理' : '设备';
+    $('footer-context').textContent = tab ? workKinds[tab.kind] : settings ? '当前设备 ' + (local.name || '本机') : projects ? '项目空间' : overview ? '资源总览' : cloud ? '云盘管理' : '设备';
     $('footer-version').textContent = local.version ? 'Wevia ' + local.version : '';
     $('mesh-settings').disabled = false;
     $('refresh').disabled = Boolean(operation);
@@ -1235,6 +1238,7 @@ function render() {
     if (tab) renderWork(tab);
     else if (layout.active === SETTINGS) renderSettings();
     else if (layout.active === STORAGE) { storageView.show(); refreshCloud(); }
+    else if (projects) projectView.show();
     else if (overview) renderOverview();
     else if (cloud) renderCloud();
     else renderDevice();
@@ -1495,6 +1499,7 @@ async function update() {
     if (document.hidden || exitStatus === 'stopped') return;
     if (!exitStatus && snapshot && layout.active === STORAGE) storageView.show();
     if (snapshot && [OVERVIEW,CLOUD,STORAGE].includes(layout.active)) refreshCloud();
+    if (snapshot && layout.active === PROJECTS) projectView.show();
     if (!panelLive && Date.now() >= nextRead) await load();
     startPanelEvents();
 }

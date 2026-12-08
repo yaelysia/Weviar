@@ -1,4 +1,4 @@
-use super::{mesh, wire::*};
+use super::{mesh, projects, wire::*};
 use super::super::transport::{quiet, Transport};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
@@ -126,7 +126,7 @@ fn exchange(
     if let Some(signature) = &c.ended {
         ensure!(action == Action::Depart, "目标成员已退出。");
         mesh::verify_ended_receipt(target,signature)?;
-        return Ok((flight,Reply { proof:None, applied:true }));
+        return Ok((flight,Reply { projects:None, proof:None, applied:true }));
     }
     ensure!(hex(&c.nonce,64) && (c.digest.is_empty() || hex(&c.digest,64)), "对端挑战无效。");
     mesh::verify(&target.member,&transcript("server",&hello,&c.nonce,&c.digest,"")?,&c.signature)?;
@@ -135,11 +135,47 @@ fn exchange(
     let signature = if action==Action::Depart { String::new() } else {
         sign_for(state,local,&transcript("client",&hello,&c.nonce,&c.digest,&hash)?)?
     };
-    let request = Request { proof:(hash != c.digest).then_some(proof), signature, departing };
+    // Old peers ignore the optional offer and retain their original signed receipt.
+    // Project bytes only follow a receipt from two still-active enrollments.
+    let catalog = if action == Action::Sync {
+        match projects::exchange(state, local, target, None) {
+            Ok(catalog) => Some(catalog),
+            Err(error) => {
+                eprintln!("无法同步项目总表：{error}");
+                None
+            }
+        }
+    } else { None };
+    let offer = catalog.as_ref().map(|table| -> Result<ProjectOffer> {
+        let digest = digest(table)?;
+        let signature = sign_for(state, local, &project_offer(&hello, &c.nonce, &digest)?)?;
+        Ok(ProjectOffer {digest, signature})
+    }).transpose()?;
+    let request = Request { proof:(hash != c.digest).then_some(proof), signature, departing, projects:offer };
     write(input,&request,PROOF_LIMIT)?;
     let signed:SignedReply = read(&mut flight.output,PROOF_LIMIT)?;
     let reply=signed.reply;
     mesh::verify(&target.member,&receipt(&hello,&c.nonce,&reply)?,&signed.signature)?;
+    if action == Action::Sync {
+        if let Some(proof) = &reply.proof {
+            if mesh::verify_removal(proof,target)? || mesh::verify_removal(proof,local)? {
+                mesh::merge(state,proof)?;
+            } else {
+                mesh::merge_from_active(state,proof,&target.endpoint,&target.member,&target.incarnation)?;
+            }
+        }
+        if let Some(remote_hash) = &reply.projects {
+            ensure!(hex(remote_hash, 64) && mesh::enrollments_active(state, local, target)?,
+                "项目同步成员身份已失效。");
+            let local_hash = &request.projects.as_ref().context("缺少本机项目摘要。")?.digest;
+            if remote_hash != local_hash {
+                catalog.as_ref().context("缺少本机项目总表。")?.send(input)?;
+                let remote = projects::Catalog::receive(&mut flight.output)?;
+                ensure!(&digest(&remote)? == remote_hash, "项目总表与成员签名不匹配。");
+                projects::exchange(state, local, target, Some(remote))?;
+            }
+        }
+    }
     ensure!(action != Action::Ssh || reply.applied,"目标尚未应用织域变更。");
     Ok((flight, reply))
 }
@@ -162,13 +198,6 @@ pub(super) fn sync(state:&Path, local:&mesh::Profile, target:&mesh::Profile) -> 
         return Ok(reply.applied);
     }
     let (_,reply) = exchange(state,local,target,Traffic::Sync)?;
-    if let Some(proof) = reply.proof {
-        if mesh::verify_removal(&proof,target)? || mesh::verify_removal(&proof,local)? {
-            mesh::merge(state,&proof)?;
-        } else {
-            mesh::merge_from_active(state,&proof,&target.endpoint,&target.member,&target.incarnation)?;
-        }
-    }
     Ok(reply.applied)
 }
 

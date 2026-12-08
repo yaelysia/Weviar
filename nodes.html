@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="/storage.css">
 <link rel="stylesheet" href="/resources.css">
 <script src="/storage.js" defer></script>
+<script src="/projects.js" defer></script>
 <script src="/nodes.js" defer></script>
 <script src="/management.js" defer></script>
 </head>
@@ -32,6 +33,9 @@
           <button id="retire-member" type="button" disabled>退役成员</button>
           <button id="device-settings" type="button">连接设置</button>
         </div>
+        <div id="project-tools" class="tool-group" hidden>
+          <button id="project-refresh" type="button">刷新项目</button>
+        </div>
         <div id="settings-tools" class="tool-group" hidden>
           <button id="back-device" type="button">返回设备</button><span class="sep"></span>
           <button id="exit-node" type="button" hidden>停止本机服务</button>
@@ -47,10 +51,31 @@
         <aside class="sidebar" aria-label="导航栏">
           <nav id="devices" class="devices" aria-label="设备"></nav>
           <nav id="settings-nav" class="devices" aria-label="设置分类" hidden></nav>
+          <nav id="project-nav" aria-label="项目列表" hidden>
+            <div class="rail-heading">项目<button id="project-create" type="button">创建项目</button></div>
+            <div id="project-list" class="devices"></div>
+          </nav>
           <p id="rail-note" class="rail-note"></p>
         </aside>
         <div class="workspace-pages">
 
+      <section id="project-view" aria-labelledby="project-title" hidden>
+        <div class="crumbline">项目 <span aria-hidden="true">›</span> <strong id="project-crumb">项目目录</strong></div>
+        <div class="page-scroll"><div class="page-content wide">
+          <header class="pagehead"><div class="grow"><h2 id="project-title">项目空间</h2><p id="project-summary" class="kicker"></p></div>
+            <div id="project-actions" class="actions" hidden>
+              <button id="project-rename" type="button">重命名</button><button id="project-remove" class="danger" type="button">删除项目</button>
+            </div>
+          </header>
+          <p id="project-error" class="notice error" role="alert" hidden></p>
+          <div id="project-detail" hidden>
+            <div class="section-head"><h3>项目目录</h3><div class="actions">
+              <button id="project-add" type="button">添加目录</button><button id="project-agent" type="button" class="primary">进入 Agent</button>
+            </div></div>
+            <div id="project-directories"></div>
+          </div>
+        </div></div>
+      </section>
       <section id="overview-view" aria-labelledby="overview-title" hidden>
         <div class="crumbline">总览 <span aria-hidden="true">›</span> <strong>工作区资源</strong></div>
         <div class="page-scroll"><div class="page-content wide overview-content">
@@ -287,6 +312,32 @@
 <main id="exit-view" class="body" hidden>
   <p id="exit-status" class="notice" role="status"></p>
 </main>
+<dialog id="project-picker" aria-labelledby="picker-title">
+  <header class="heading"><h2 id="picker-title">添加目录</h2><button id="picker-close" type="button">取消</button></header>
+  <label id="picker-name-label" for="picker-name" hidden>项目名称<input id="picker-name" autocomplete="off"></label>
+  <label for="picker-device">目录所在设备<select id="picker-device"></select></label>
+  <form id="picker-jump"><label for="picker-path">当前路径</label><div class="actions">
+    <input id="picker-path" class="mono grow" required autocomplete="off" spellcheck="false"><button type="submit">转到</button>
+  </div></form>
+  <div class="actions picker-tools"><button id="picker-up" type="button">上一级</button><button id="picker-mkdir" type="button">新建文件夹</button></div>
+  <div id="picker-folders" class="panel" aria-label="子目录"></div>
+  <button id="picker-more" type="button" hidden>加载更多</button>
+  <p id="picker-error" class="form-message error" role="alert"></p>
+  <button id="picker-confirm" type="button" class="primary" disabled>确认添加</button>
+</dialog>
+<dialog id="project-agent-dialog" aria-labelledby="project-agent-title">
+  <header class="heading"><h2 id="project-agent-title">进入 Agent</h2><button id="agent-project-close" type="button">取消</button></header>
+  <form id="agent-project-form">
+    <label for="agent-project-kind">Agent<select id="agent-project-kind"><option value="codex">Codex</option><option value="claude">Claude Code</option></select></label>
+    <label for="agent-project-device">执行设备<select id="agent-project-device" required></select></label>
+    <label for="agent-project-session">会话<select id="agent-project-session"></select></label>
+    <label for="agent-project-main">主工作目录<select id="agent-project-main" required></select></label>
+    <button id="agent-project-add" type="button" hidden>为此设备添加目录</button>
+    <label id="agent-project-task-label" for="agent-project-task">本轮指令 <span class="quiet">执行节点上的项目目录可写，审批沿用 Codex 原生策略。</span><textarea id="agent-project-task" rows="3" required></textarea></label>
+    <p id="agent-project-error" class="form-message error" role="alert"></p>
+    <button id="agent-project-submit" type="submit" class="primary">开始</button>
+  </form>
+</dialog>
 <dialog id="management-dialog" aria-labelledby="management-title">
   <header class="heading"><h2 id="management-title">节点管理</h2><button id="management-close" type="button">关闭</button></header>
   <p id="management-context" class="quiet"></p>

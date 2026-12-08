@@ -276,3 +276,21 @@ dialog button[type=submit] { margin-top: 7px }
 #management-body .actions .management-field { flex:1 1 120px; max-width:260px }
 
 #management-body[aria-busy=true] { opacity:.65; cursor:progress }
+
+#project-view .section-head { margin: 24px 0 12px }
+.project-group + .project-group { margin-top: 20px }
+.project-group h4 { display: flex; align-items: center; gap: 12px; margin: 0 0 7px; font-size: 13px }
+.project-group .setting-row { min-height: 52px; padding: 10px 14px }
+.project-group .mono { overflow-wrap: anywhere }
+#project-picker,#project-agent-dialog { max-height: 90vh; overflow: auto }
+#project-picker input,#project-agent-dialog textarea { width: 100% }
+#picker-jump .actions { flex-wrap: nowrap }
+.picker-tools { margin: 10px 0 }
+#picker-folders { max-height: 30vh; overflow: auto; padding: 4px }
+#picker-folders .quiet { padding: 8px }
+#picker-more,#agent-project-add { margin-top: 7px }
+.project-task-detail:not(:empty) { margin-top: 12px; border: 1px solid var(--line); border-radius: 6px }
+.project-task-output { max-height: 35vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 12px }
+.project-ticket { border-top: 1px solid var(--line); padding: 12px }
+.project-ticket h4 { margin: 0 }
+.project-ticket input { display: block; width: 100% }

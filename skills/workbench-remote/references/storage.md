@@ -16,3 +16,9 @@
 使用 list_capabilities(query="云盘容量",detail="schema") 或直接 call_capability(id="storage.cloud.capacity",arguments={device:实际设备,remote:实际名称})。remote 是该节点账户配置的 Rclone 名称，不带 remote/ 或冒号。storage.cloud.summary 查询实际容量采样、流量、额度和限速。
 
 storage.cloud.set_policy 先读取 summary 返回的完整 policy，仅修改用户要求的字段后完整提交。额度单位字节，速率字节/秒；null 不限，0 额度禁止新方向传输。保留时区及日重置设置。远端写操作带当前 connection。现有计量按节点和远端名称区分，不是服务商账单或跨节点共用额度。容量可能有警告、缺少采样或提供者不支持；不能据此虚构可用空间。
+
+## 织域项目空间
+
+从项目入口启动或恢复的会话会收到当前项目 ID、执行设备、主目录以及全部目录登记。通过 `call_capability(id="project.workspace.get", arguments={project_id,execution_device,directory_id})` 读取最新定义。主目录登记已移除时省略 directory_id 仍可读取整张项目目录表。
+
+`access=local` 的目录属于执行设备。对于 `weviar_mcp` 目录，将此次返回的 storage_location 原样作为 browse_files 的 location；读写文件内容时可用目标设备的已授权命令工具。位置中的 connection 绑定到本次连接，失效后重新查询项目。设备离线时仍保留登记，已退出或被替换的身份标记 unavailable。

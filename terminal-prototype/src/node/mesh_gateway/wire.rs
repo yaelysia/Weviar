@@ -41,10 +41,22 @@ pub(super) struct Challenge {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Request {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub projects: Option<ProjectOffer>,
     pub proof: Option<Value>,
     pub signature: String,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub departing: Option<mesh::Profile>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct ProjectOffer {
+    pub digest: String,
+    pub signature: String,
+}
+
+pub(super) fn project_offer(hello: &Hello, challenge: &str, digest: &str) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&("wevia-project-offer-v1", hello, challenge, digest))?)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,6 +67,8 @@ pub(super) struct SignedReply {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Reply {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub projects: Option<String>,
     pub proof: Option<Value>,
     pub applied: bool,
 }
@@ -69,8 +83,10 @@ pub(super) fn hex(v: &str, n: usize) -> bool {
     v.len() == n && v.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(super) fn digest(proof: &Value) -> Result<String> {
-    Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(proof)?)))
+pub(super) fn digest(proof: &impl Serialize) -> Result<String> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, proof)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 /// A concurrent re-enrollment may rotate the key between reading the
@@ -113,5 +129,8 @@ pub(super) struct Ticket {
 
 pub(super) fn receipt(hello: &Hello, challenge:&str, reply:&Reply) -> Result<Vec<u8>> {
     let hash=reply.proof.as_ref().map(digest).transpose()?;
+    if let Some(projects) = &reply.projects {
+        return Ok(serde_json::to_vec(&("wevia-project-receipt-v1", hello, challenge, reply.applied, hash, projects))?);
+    }
     Ok(serde_json::to_vec(&("wevia-member-receipt-v1",hello,challenge,reply.applied,hash))?)
 }

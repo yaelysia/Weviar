@@ -545,7 +545,7 @@ const storageView = (() => {
         // Remaining roots / subdirectories are fetched only on hover.
         if (usable) for (const source of sources.filter(s => s.kind === 'peer' && s.status === 'online').slice(0, 3))
             queueWarm(defaultLocation(source));
-        if(pendingLocation){const target=pendingLocation;pendingLocation=null;openStorageLocation(target.source,target.path);}
+        if(pendingLocation){const target=pendingLocation;pendingLocation=null;openStorageLocation(target.source,target.path,target.connection);}
     }
 
     function renderTabs() {
@@ -1299,9 +1299,10 @@ const storageView = (() => {
         loadSources();
     }
 
-    function openStorageLocation(id,path){
-        if(!loadedSources||!active){pendingLocation={source:id,path};return;}
+    function openStorageLocation(id,path,connection){
+        if(!loadedSources||!active){pendingLocation={source:id,path,connection};return;}
         const source=sources.find(s=>s.id===id);if(!source){notify('该存储位置当前不可用。');return;}
+        if(connection && source.connection!==connection){notify('此设备连接已变更，请重新选择目录。');return;}
         let target=path;
         if(target!=null && source.kind==='peer' && source.platform==='windows'){
             target=String(target).replace(/\\/g,'/');if(/^[a-z]:/i.test(target))target='/'+target;
@@ -1320,6 +1321,7 @@ const storageView = (() => {
             nextStatus = active ? Infinity : 0;
         },
         openLocation: openStorageLocation,
+        folderCreated(parent) { if (started) invalidateDestination(parent, {}); },
         setCloudRows(rows) {
             const next = new Map(rows.map(row => [row.name, row]));
             const changed = JSON.stringify([...cloudMetadata]) !== JSON.stringify([...next]);

@@ -974,6 +974,7 @@ def _start_remote(project_id):
         mcp_url = f'http://127.0.0.1:{PORT}/mcp/{project_id}'
     else:
         mcp_url = f'http://127.0.0.1:{FORWARD_PORT}/mcp/{project_id}'
+    binding = (sessions.route_info(project_id) or {}).get('weviar_project') if NODE_STATE else None
     update_state(project_id, phase='starting', error=None)
     result = rpc(project_id, 'start', id=project_id, source=(ROOT / 'remote_session.py').read_text(),
         model=selection.get('model'), effort=selection.get('effort'), session_id=None if s.get('fresh_session') else s.get('session_id'),
@@ -983,7 +984,9 @@ def _start_remote(project_id):
         features_source=(ROOT / 'native_features.py').read_text(encoding='utf-8'),
         sync_source=(ROOT / 'sync_runtime.py').read_text(encoding='utf-8'),
         mcp_url=mcp_url,
-        mcp_token=token(project_id))
+        mcp_token=token(project_id),
+        weviar_project=binding,
+        project_snapshot=read(folder(project_id) / 'project-snapshot.json', None) if binding else None)
     if result.get('started'):
         update_state(project_id, active_prompt=c['system_prompt'], **selection, launch_pending=False)
     elif result.get('already_running') and s.get('launch_pending'):

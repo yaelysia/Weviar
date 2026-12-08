@@ -7,6 +7,7 @@ mod copy;
 pub mod helper;
 pub mod listing;
 mod locations;
+mod mkdir;
 mod native;
 mod path_names;
 pub mod rclone;

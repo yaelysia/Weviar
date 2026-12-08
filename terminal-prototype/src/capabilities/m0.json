@@ -315,5 +315,23 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "project.workspace.get",
+    "description": "读取当前织域项目的完整目录、实际设备身份、可用状态及访问位置。按执行设备区分本地和远端。",
+    "keywords": ["项目空间", "项目目录", "项目上下文", "workspace", "project directories"],
+    "tags": ["development", "storage"],
+    "scope": "access_node",
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "project_id": {"type": "string", "minLength": 1, "description": "Weviar 项目 ID，来自启动或恢复时的项目上下文。"},
+        "execution_device": {"type": "string", "minLength": 1, "description": "实际执行设备完整 ID，默认 local（MCP 接入节点）。"},
+        "directory_id": {"type": "string", "minLength": 1, "description": "该执行设备上选中的主目录登记 ID，省略时读取完整目录集合。"}
+      },
+      "required": ["project_id"],
+      "additionalProperties": false
+    }
   }
 ]

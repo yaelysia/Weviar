@@ -127,6 +127,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/" => ("nodes.html", "text/html"),
         "/wevia-ui.css" => ("wevia-ui.css", "text/css"),
         "/nodes.css" => ("nodes.css", "text/css"),
+        "/projects.js" => ("projects.js", "application/javascript"),
         "/nodes.js" => ("nodes.js", "application/javascript"),
         "/storage.css" => ("storage.css", "text/css"),
         "/resources.css" => ("resources.css", "text/css"),
@@ -315,7 +316,8 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
         !matches!(
             data["action"].as_str(),
             Some(
-                "storage-browse"
+                "project-list"
+                    | "storage-browse"
                     | "storage-status"
                     | "storage-results"
                     | "storage-sources"

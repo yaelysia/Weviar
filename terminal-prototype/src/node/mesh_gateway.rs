@@ -1,6 +1,6 @@
 //! Framed membership traffic and authenticated SSH streams share one Pigeons
 //! endpoint. Pigeons' temporary dialer identity is never an access decision.
-use super::{mesh, service::Node};
+use super::{mesh, projects, service::Node};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -170,8 +170,9 @@ impl Gateway {
         let local = mesh::current_profile(&self.state)?.context("本机没有入域记录。")?;
         let target = mesh::last_profile(&self.state,endpoint)?.context("设备没有入域记录。")?;
         ensure!(target.member != local.member,"不能与本机同步。");
-        let remote_applied=client::sync(&self.state,&local,&target)?;
+        let sync=client::sync(&self.state,&local,&target);
         let _=node.apply_mesh();
+        let remote_applied=sync?;
         let active=mesh::enrollments_active(&self.state,&local,&target)?;
         let applied=if active {node.mesh_access_applied(&target.endpoint,&target.member,&target.incarnation)}
             else {node.mesh_revocations_applied()};
@@ -301,7 +302,7 @@ impl Gateway {
                     mesh::verify_self_departure(proof,old)?, "本次请求只能送达该身份已签署的退出记录。");
             }
             mesh::merge(&self.state,proof)?;
-            return respond(&mut socket, Reply { proof:None, applied:apply_revocations(node) });
+            return respond(&mut socket, Reply { projects:None, proof:None, applied:apply_revocations(node) });
         }
         if h.action == Action::Admit {
             let proof = req.proof.as_ref().context("缺少织域名册。")?;
@@ -322,7 +323,7 @@ impl Gateway {
             std::fs::remove_file(ticket_path(&self.state))?;
             drop(stored);
             let _ = node.apply_mesh();
-            return respond(&mut socket,Reply { proof:None,applied:node.mesh_access_applied(&h.from,&h.member,&h.incarnation) });
+            return respond(&mut socket,Reply { projects:None, proof:None,applied:node.mesh_access_applied(&h.from,&h.member,&h.incarnation) });
         }
         let matches = |p:&mesh::Profile| p.member == h.member && p.endpoint == h.from && p.incarnation == h.incarnation;
         let projected = if let Some(proof) = &req.proof { mesh::preview(&self.state,proof)? } else { before.clone() };
@@ -334,14 +335,14 @@ impl Gateway {
         if !present && h.action == Action::Sync {
             if let Some(proof) = req.proof.as_ref().filter(|p|mesh::verify_removal(p,&local).unwrap_or(false)) {
                 mesh::merge(&self.state,proof)?;
-                return respond(&mut socket,Reply {proof:None,applied:apply_revocations(node)});
+                return respond(&mut socket,Reply {projects:None,proof:None,applied:apply_revocations(node)});
             }
         }
         if !present && known.is_none() {
             if h.action == Action::Sync {
                 let old = mesh::history(&self.state)?.into_iter().find(matches).context("未知成员。")?;
                 let proof = mesh::removal_proof(&self.state,&old)?.context("未知成员。")?;
-                return respond(&mut socket,Reply {proof:Some(proof),applied:apply_revocations(node)});
+                return respond(&mut socket,Reply {projects:None,proof:Some(proof),applied:apply_revocations(node)});
             }
             bail!("成员已退役。");
         }
@@ -363,21 +364,45 @@ impl Gateway {
         if !effective.iter().any(matches) {
             ensure!(h.action == Action::Sync,"成员已退役。");
             let old=mesh::history(&self.state)?.into_iter().find(matches).context("未知成员。")?;
-            return respond(&mut socket,Reply {proof:mesh::removal_proof(&self.state,&old)?,
+            return respond(&mut socket,Reply {projects:None,proof:mesh::removal_proof(&self.state,&old)?,
                 applied:node.mesh_revocations_applied()});
         }
         if !effective.iter().any(|p|p.same_enrollment(&local)) {
             ensure!(h.action == Action::Sync,"本机已退出织域。");
-            return respond(&mut socket,Reply {proof:mesh::removal_proof(&self.state,&local)?,applied:node.mesh_revocations_applied()});
+            return respond(&mut socket,Reply {projects:None,proof:mesh::removal_proof(&self.state,&local)?,applied:node.mesh_revocations_applied()});
         }
         let proof = mesh::export_for(&self.state,&local,&h.from,&h.member,&h.incarnation)?;
         let changed = digest(&proof)? != supplied;
         let proof = changed.then_some(proof);
         if h.action == Action::Sync {
-            return respond(&mut socket,Reply {proof,applied:node.mesh_access_applied(&h.from,&h.member,&h.incarnation)});
+            let mut reply = Reply {projects:None,proof,applied:node.mesh_access_applied(&h.from,&h.member,&h.incarnation)};
+            if let Some(offer) = &req.projects {
+                ensure!(hex(&offer.digest, 64), "项目总表摘要无效。");
+                mesh::verify(&h.member, &project_offer(&h, &nonce, &offer.digest)?, &offer.signature)?;
+                let target = effective.iter().find(|p| matches(p)).context("项目同步成员已退役。")?;
+                let catalog = match projects::exchange(&self.state, &local, target, None) {
+                    Ok(catalog) => catalog,
+                    Err(error) => {
+                        eprintln!("无法同步项目总表：{error}");
+                        return respond(&mut socket, reply);
+                    }
+                };
+                let hash = digest(&catalog)?;
+                let changed = hash != offer.digest;
+                reply.projects = Some(hash);
+                respond(&mut socket, reply)?;
+                if changed {
+                    let incoming = projects::Catalog::receive(&mut socket)?;
+                    ensure!(digest(&incoming)? == offer.digest, "项目总表与成员签名不匹配。");
+                    projects::exchange(&self.state, &local, target, Some(incoming))?;
+                    catalog.send(&mut socket)?;
+                }
+                return Ok(());
+            }
+            return respond(&mut socket,reply);
         }
         ensure!(node.mesh_access_applied(&h.from,&h.member,&h.incarnation),"尚未应用此成员的 SSH 授权。");
-        let reply = Reply {proof,applied:true};
+        let reply = Reply {projects:None,proof,applied:true};
         let port = node.mesh_ssh_port().context("SSH 接入已暂停。")?;
         let service = connect_ssh(port)?;
         let id = self.next.fetch_add(1,Ordering::Relaxed);

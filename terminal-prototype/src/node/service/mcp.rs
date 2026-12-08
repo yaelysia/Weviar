@@ -136,6 +136,10 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
         return target.component_action(node, action, &Value::Object(params));
     }
     match id {
+        "project.workspace.get" => {
+            node.project_context(args["project_id"].as_str().context("缺少项目 ID")?,
+                args["execution_device"].as_str().unwrap_or("local"), args["directory_id"].as_str().unwrap_or(""))
+        }
         "device.directory.list" => devices(node,args),
         "device.directory.get" => {
             let id = args["device"].as_str().context("缺少目标设备")?;

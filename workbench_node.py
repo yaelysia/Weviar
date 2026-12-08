@@ -78,6 +78,7 @@ ASSETS = {
     '/': ('nodes.html', 'text/html'),
     '/wevia-ui.css': ('wevia-ui.css', 'text/css'),
     '/nodes.css': ('nodes.css', 'text/css'),
+    '/projects.js': ('projects.js', 'application/javascript'),
     '/nodes.js': ('nodes.js', 'application/javascript'),
     '/storage.css': ('storage.css', 'text/css'),
     '/resources.css': ('resources.css', 'text/css'),

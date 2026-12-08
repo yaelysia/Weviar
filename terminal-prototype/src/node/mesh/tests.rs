@@ -427,3 +427,67 @@ fn stale_signer_cannot_authorize_after_withdrawal_and_departure_proof_is_scoped(
     assert!(!serde_json::to_string(&proof).unwrap().contains(&pc.member));
     assert_eq!(checked(decode(&proof).unwrap()).unwrap().view.active(), vec![pa]);
 }
+
+#[test]
+fn offline_project_edits_merge_per_registration_and_deletions_survive_replay() {
+    use super::super::projects;
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let (pa, pb) = (participant(a.path(), 1, 1), participant(b.path(), 2, 1));
+    create(a.path(), &pa).unwrap();
+    admit(a.path(), &pb).unwrap();
+    adopt(b.path(), &export(a.path()).unwrap(), &pb).unwrap();
+
+    let first = projects::edit(a.path(), "project-create", &json!({
+        "name":"工具集","device_id":pa.endpoint,"path":a.path()
+    })).unwrap();
+    let pid = first["project_id"].as_str().unwrap();
+    let did = &first["directory_id"];
+    let start = projects::exchange(a.path(), &pa, &pb, None).unwrap();
+    projects::exchange(b.path(), &pb, &pa, Some(start.clone())).unwrap();
+    let edit = |dir: &Path, action: &str, devices: &Profile, path: &str| {
+        projects::edit(dir, action, &json!({
+            "project_id":pid,"directory_id":did,"device_id":devices.endpoint,"path":path,
+            "member":devices.member,"incarnation":devices.incarnation,"name":"已改名"
+        })).unwrap()
+    };
+    edit(a.path(), "project-directory-add", &pa, "/opt/assets");
+    edit(a.path(), "project-directory-remove", &pa, "");
+    edit(b.path(), "project-directory-update", &pb, r"D:\modified");
+    edit(b.path(), "project-directory-add", &pb, r"D:\scripts");
+    edit(b.path(), "project-rename", &pb, "");
+    let left = projects::exchange(a.path(), &pa, &pb, None).unwrap();
+    let right = projects::exchange(b.path(), &pb, &pa, None).unwrap();
+    let merged = projects::exchange(a.path(), &pa, &pb, Some(right)).unwrap();
+    let other = projects::exchange(b.path(), &pb, &pa, Some(left)).unwrap();
+    let mut wire = Vec::new();
+    merged.send(&mut wire).unwrap();
+    let decoded = projects::Catalog::receive(&mut wire.as_slice()).unwrap();
+    assert!(merged == decoded && decoded == other);
+    projects::exchange(a.path(), &pa, &pb, Some(start.clone())).unwrap();
+    let project = &projects::list(a.path(), &[], "本机").unwrap()["projects"][0];
+    assert_eq!(project["name"], "已改名");
+    let dirs = project["directories"].as_array().unwrap();
+    assert_eq!(dirs.len(), 2);
+    assert!(dirs.iter().all(|d| d["id"] != *did));
+    let remote = dirs.iter().find(|d| d["device_id"] == pb.endpoint.as_str()).unwrap();
+    assert_eq!(remote["path"], r"D:\scripts");
+    assert_eq!(remote["active"], true);
+    assert_eq!(remote["available"], false);
+
+    retire(a.path(), &pb.endpoint, &pb.incarnation).unwrap();
+    assert!(projects::exchange(a.path(), &pa, &pb, Some(start.clone())).is_err());
+    merge(b.path(), &export(a.path()).unwrap()).unwrap();
+    let replacement = participant(b.path(), 2, 2);
+    admit(a.path(), &replacement).unwrap();
+    adopt(b.path(), &export(a.path()).unwrap(), &replacement).unwrap();
+    let registered = projects::list(a.path(), &[], "本机").unwrap();
+    let old = registered["projects"][0]["directories"].as_array().unwrap().iter()
+        .find(|d| d["device_id"] == replacement.endpoint.as_str()).unwrap();
+    assert_eq!(old["member"], pb.member);
+    assert_eq!(old["active"], false);
+    assert_eq!(projects::list(b.path(), &[], "新身份").unwrap()["projects"], json!([]));
+    projects::edit(a.path(), "project-remove", &json!({"project_id":pid})).unwrap();
+    projects::exchange(a.path(), &pa, &replacement, Some(start)).unwrap();
+    assert_eq!(projects::list(a.path(), &[], "本机").unwrap()["projects"], json!([]));
+}

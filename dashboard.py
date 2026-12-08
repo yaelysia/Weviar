@@ -574,7 +574,7 @@ class Handler(HTTPHandler):
             else:
                 self.reject_post(404,'页面不存在')
             return
-        if wb.NODE_STATE and url.path == '/api/github-owner':
+        if wb.NODE_STATE and url.path in ('/api/github-owner', '/api/project-owner'):
             import wevia_loopback
             token = self.headers.get('X-Wevia-Github-Owner', '')
             if (not self.local_host() or self.headers.get('Origin') is not None
@@ -584,7 +584,11 @@ class Handler(HTTPHandler):
                 return
             try:
                 request = self.body()
-                result = github_owner_operation(request.get('operation'), request.get('arguments'))
+                if url.path == '/api/project-owner':
+                    import weviar_project_session
+                    result = weviar_project_session.owner_operation(request.get('operation'), request.get('arguments'))
+                else:
+                    result = github_owner_operation(request.get('operation'), request.get('arguments'))
                 self.send_value(200, result)
             except (ValueError, KeyError, TypeError) as error:
                 self.send_value(400, {'error': str(error)})
