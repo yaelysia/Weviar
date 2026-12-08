@@ -38,6 +38,7 @@ struct Registry {
     cached: Option<(Vec<Value>, String)>,
     dirty_dir: bool,
     dirty_pairs: bool,
+    last_pairs_write: Instant,
     local: Value,
     pending: VecDeque<String>,
     active: HashSet<String>,
@@ -158,6 +159,7 @@ fn validated_entry(mut entry: Value) -> Option<(String, Value)> {
 // Retirement state is not a v1 directory record and never grants/revokes
 // SSH authorization. A same-account management request is required for
 // remote writes; the regular public discovery endpoint remains unchanged.
+const PROBE_WRITE_INTERVAL: Duration = Duration::from_secs(2);
 const RETIRED_LIMIT: usize = 4096;
 const RETIRED_BATCH: usize = 96;
 fn retirement_digest(ids: &BTreeSet<String>) -> String {
@@ -201,7 +203,7 @@ impl Registry {
         incoming: Option<&Value>,
         direct: Option<(&str, &Value)>,
         state: &Path,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let protected = if incoming.is_some() || direct.is_some() {
             self.pairs
                 .iter()
@@ -238,8 +240,9 @@ impl Registry {
                 &json!(&self.cached.as_ref().unwrap().0),
             )?;
             self.dirty_dir = false;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn local(&mut self, local: &Value, state: &Path) -> Result<()> {
@@ -263,6 +266,15 @@ impl Registry {
         Ok(())
     }
 
+    fn flush_probe_results(&mut self, state: &Path) -> Result<()> {
+        if (self.active.is_empty() && self.pending.is_empty())
+            || self.last_pairs_write.elapsed() >= PROBE_WRITE_INTERVAL
+        {
+            self.persist_pairs(state)?;
+        }
+        Ok(())
+    }
+
     fn persist_pairs(&mut self, state: &Path) -> Result<()> {
         if !self.dirty_pairs {
             return Ok(());
@@ -270,6 +282,7 @@ impl Registry {
         write_pairs(state, &self.pairs, &self.local_retirements)?;
         self.write_devices(state)?;
         self.dirty_pairs = false;
+        self.last_pairs_write = Instant::now();
         Ok(())
     }
     fn write_devices(&self, state: &Path) -> Result<()> {
@@ -319,7 +332,13 @@ impl Registry {
                 .join("\t");
             tsv.write_all(line.as_bytes())?;
         }
-        super::transport::atomic(&state.join("agent-devices.tsv"), &tsv, false)?;
+        let path = state.join("agent-devices.tsv");
+        let unchanged = fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == tsv.len() as u64)
+            && fs::read(&path).is_ok_and(|old| old == tsv);
+        if !unchanged {
+            super::transport::atomic(&path, &tsv, false)?;
+        }
         Ok(())
     }
 }
@@ -424,6 +443,7 @@ impl Peers {
                 cached: None,
                 dirty_dir,
                 dirty_pairs: false,
+                last_pairs_write: Instant::now(),
                 local: Value::Null,
                 pending: VecDeque::new(),
                 active: HashSet::new(),
@@ -569,9 +589,7 @@ impl Peers {
         self.pool.reap();
         let mut reg = lock(&self.inner);
         reg.local(local, &self.state)?;
-        if reg.dirty_pairs {
-            reg.persist_pairs(&self.state)?;
-        }
+        reg.flush_probe_results(&self.state)?;
         if reg.dirty_dir {
             reg.apply(None, None, &self.state)?;
         }
@@ -640,6 +658,7 @@ impl Peers {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
+        let mut directory_changed = false;
         if reg
             .pairs
             .get(id)
@@ -657,10 +676,12 @@ impl Peers {
                 let retired = probe.as_object_mut().and_then(|v| v.remove("retirements"));
                 if node.is_object() {
                     if let Some(retired) = retired.as_ref().filter(|r| r.is_array()) {
+                        let previous = reg.retired.len();
                         reg.merge_retirements(retired, RETIRED_LIMIT, &self.state)?;
+                        directory_changed = reg.retired.len() != previous;
                     }
                     reg.pairs[id].entry["last_node"] = node.clone();
-                    reg.apply(Some(&shared), Some((id, &node)), &self.state)?;
+                    directory_changed |= reg.apply(Some(&shared), Some((id, &node)), &self.state)?;
                 }
                 if probe["resources"].is_object() {
                     reg.pairs[id].entry["last_resources"] = probe["resources"].clone();
@@ -680,11 +701,15 @@ impl Peers {
                 }
             }
             reg.dirty_pairs = true;
-            if reg.persist_pairs(&self.state).is_err() {
-                reg.dirty_pairs = true;
-            }
         }
         self.pump(&mut reg);
+        // Directory and retirement changes keep their synchronous persistence.
+        // A failed write leaves dirty_pairs set for the next tick.
+        let _ = if directory_changed || reg.dirty_dir {
+            reg.persist_pairs(&self.state)
+        } else {
+            reg.flush_probe_results(&self.state)
+        };
     }
 
     pub fn operate(self: &Arc<Self>, request: &Value, local: &Value) -> Result<Value> {
@@ -781,6 +806,7 @@ impl Peers {
                     pair.entry["replaces"] = id.into();
                 }
                 write_pairs(&self.state, &pairs, &local_retirements)?;
+                r.last_pairs_write = Instant::now();
                 r.pairs = pairs;
                 r.local_retirements = local_retirements;
                 r.pending.retain(|s| s != id);
@@ -839,12 +865,12 @@ impl Peers {
         lock(&self.tunnels).forget(None);
         // Wait until interrupted legacy SSH children and their proxies have
         // been reaped before the calling node process exits.
-        let reg = lock(&self.inner);
-        drop(
-            self.probes_done
-                .wait_while(reg, |r| !r.active.is_empty())
-                .unwrap_or_else(|e| e.into_inner()),
-        );
+        let mut reg = self.probes_done
+            .wait_while(lock(&self.inner), |r| !r.active.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = reg.persist_pairs(&self.state) {
+            eprintln!("退出时保存设备状态失败：{error}");
+        }
     }
 }
 
@@ -858,6 +884,77 @@ fn stale(row: &Value, seconds: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_batch_flushes_once_and_leaves_unchanged_device_index_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk = tmp.path().join("nodes.json");
+        let index = tmp.path().join("agent-devices.tsv");
+        let ids: Vec<_> = (1..=4).map(|n| format!("{n:064x}")).collect();
+        let original: Vec<_> = ids.iter()
+            .map(|id| json!({"endpoint":id,"ssh_user":"fixture","name":"peer"}))
+            .collect();
+        write_json(&disk, &json!(original)).unwrap();
+        let factory: SshFactory = Arc::new(|_, _| bail!("unexpected probe"));
+        let peers = Peers::open(tmp.path().into(), 18769, factory).unwrap();
+        peers.install_devices().unwrap();
+        fs::File::options().write(true).open(&index).unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+        let index_time = index.metadata().unwrap().modified().unwrap();
+
+        lock(&peers.inner).active.extend(ids.iter().cloned());
+        for (i, id) in ids.iter().enumerate() {
+            let (generation, _) = peers.pairing(id).unwrap();
+            peers.finish_probe(id, &generation, Err(anyhow!("offline")));
+            let stored = json_file(&disk).unwrap();
+            if i + 1 < ids.len() {
+                assert_eq!(stored, json!(original));
+            } else {
+                assert!(stored.as_array().unwrap().iter().all(|row| row["error"] == "offline"));
+            }
+        }
+        assert_eq!(index.metadata().unwrap().modified().unwrap(), index_time);
+        peers.close();
+    }
+
+    #[test]
+    fn probe_results_flush_on_the_timer_lifecycle_writes_and_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "b".repeat(64);
+        let other = "c".repeat(64);
+        let local = json!({"endpoint":"a".repeat(64),"name":"local","platform":"linux","capabilities":[]});
+        let disk = tmp.path().join("nodes.json");
+        write_json(&disk, &json!([
+            {"endpoint":id,"ssh_user":"fixture"},
+            {"endpoint":other,"ssh_user":"fixture"}
+        ])).unwrap();
+        let factory: SshFactory = Arc::new(|_, _| bail!("unexpected probe"));
+        let peers = Peers::open(tmp.path().into(), 18769, factory).unwrap();
+        let (generation, _) = peers.pairing(&id).unwrap();
+        // Keep another probe in flight across the timer and lifecycle writes.
+        {
+            let mut r = lock(&peers.inner);
+            r.active.insert(other.clone());
+            r.next = Instant::now() + Duration::from_secs(20);
+        }
+        peers.finish_probe(&id, &generation, Err(anyhow!("first")));
+        assert!(json_file(&disk).unwrap()[0]["error"].is_null());
+        lock(&peers.inner).last_pairs_write = Instant::now() - PROBE_WRITE_INTERVAL;
+        peers.tick(&local).unwrap();
+        assert_eq!(json_file(&disk).unwrap()[0]["error"], "first");
+
+        peers.finish_probe(&id, &generation, Err(anyhow!("second")));
+        assert_eq!(json_file(&disk).unwrap()[0]["error"], "first");
+        peers.operate(&json!({"action":"retire","endpoint":other}), &local).unwrap();
+        let stored = json_file(&disk).unwrap();
+        assert_eq!(stored[0]["error"], "second");
+        assert_eq!(stored[1]["local_retirements"], json!([other]));
+        peers.finish_probe(&id, &generation, Err(anyhow!("third")));
+        assert_eq!(json_file(&disk).unwrap()[0]["error"], "second");
+        lock(&peers.inner).active.clear();
+        peers.close();
+        assert_eq!(json_file(&disk).unwrap()[0]["error"], "third");
+    }
 
     #[test]
     fn registry_keeps_pairing_generation_out_of_gossip_and_restores_unknown_fields() {
