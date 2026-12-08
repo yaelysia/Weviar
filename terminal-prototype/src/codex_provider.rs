@@ -56,11 +56,11 @@ Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue |
     executable(&path).then_some(path)
 }
 
-pub(crate) fn codex() -> io::Result<Command> {
+pub fn codex() -> io::Result<Command> {
     if let Some(path) = env::var_os("WORKBENCH_CODEX").filter(|p| !p.is_empty()) {
         if let Some(found) = path
             .to_str()
-            .and_then(workbench_terminal_prototype::node::components::executable)
+            .and_then(crate::node::components::executable)
         {
             return Ok(Command::new(found));
         }
@@ -133,7 +133,7 @@ pub(crate) fn codex() -> io::Result<Command> {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(exe) = workbench_terminal_prototype::node::components::executable("codex.exe") {
+        if let Some(exe) = crate::node::components::executable("codex.exe") {
             return Ok(Command::new(exe));
         }
         let powershell = Path::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
@@ -195,7 +195,7 @@ fn git(path: &Path, args: &[&str]) -> io::Result<String> {
     Ok(line.to_owned())
 }
 
-fn resolve_worktree(workspace: &Path, hint: &str) -> io::Result<PathBuf> {
+pub(crate) fn resolve_worktree(workspace: &Path, hint: &str) -> io::Result<PathBuf> {
     if hint.is_empty() {
         return Ok(workspace.to_owned());
     }
@@ -234,7 +234,7 @@ fn resolve_worktree(workspace: &Path, hint: &str) -> io::Result<PathBuf> {
     ))
 }
 
-fn inside(root: &Path, value: &str, file: bool) -> io::Result<PathBuf> {
+pub(crate) fn inside(root: &Path, value: &str, file: bool) -> io::Result<PathBuf> {
     let path = Path::new(value);
     if path.components().any(|part| part == Component::ParentDir) {
         return Err(error("Use a path inside the selected worktree"));
@@ -295,7 +295,7 @@ fn serve() -> io::Result<i32> {
         || (cwd.as_bytes().get(1) == Some(&b':')
             && matches!(cwd.as_bytes().get(2), Some(b'/' | b'\\')))
     {
-        workbench_terminal_prototype::agent::worker::wsl_path("-u", &cwd)?
+        crate::agent::worker::wsl_path("-u", &cwd)?
     } else {
         cwd
     };
@@ -327,10 +327,10 @@ fn serve() -> io::Result<i32> {
     write_value(&mut header, &utf8(&root)?)?;
     for path in std::iter::once(&cwd).chain(&images) {
         let cli_path =
-            workbench_terminal_prototype::agent::worker::cli_path(&command, &utf8(path)?)?;
+            crate::agent::worker::cli_path(&command, &utf8(path)?)?;
         write_value(&mut header, &cli_path)?;
     }
-    workbench_terminal_prototype::agent::relay(command.args(APP_SERVER).current_dir(&cwd), &header)
+    crate::agent::relay(command.args(APP_SERVER).current_dir(&cwd), &header)
 }
 
 fn code(status: ExitStatus) -> i32 {

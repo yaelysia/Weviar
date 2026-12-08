@@ -248,3 +248,6 @@ pub mod capabilities;
 pub mod terminal_client;
 
 pub mod terminal_agent;
+
+#[doc(hidden)]
+pub mod codex_provider;

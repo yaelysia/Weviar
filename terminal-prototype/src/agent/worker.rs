@@ -315,7 +315,7 @@ fn path(path: &Path) -> io::Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| error("Codex 需要 UTF-8 路径"))
 }
-fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
+pub(super) fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("--no-optional-locks").arg("-C").arg(cwd).args(args);
     Ok(String::from_utf8(capture(cmd, 8, None)?)
@@ -474,7 +474,7 @@ pub fn run(
                 .iter()
                 .map(|s| cli_path(&cmd, s))
                 .collect::<io::Result<_>>()?;
-            cmd.args([
+            cmd.current_dir(&cwd).args([
                 "app-server",
                 "--stdio",
                 "--enable",
@@ -521,7 +521,9 @@ pub fn run(
         if req["ephemeral"] != true {
             status["codex_session_id"] = native["codex_session_id"].clone();
         }
-        if remote {
+        // Owned execution has resolved the workspace on this account.
+        // Preserve the paths for subsequent native resume/fork.
+        if remote || status["owner_managed"] == true {
             status["worktree"] = workspace.clone().into();
             status["cwd"] = cwd.clone().into();
         }

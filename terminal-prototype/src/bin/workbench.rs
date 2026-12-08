@@ -4,8 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
-#[path = "../codex_provider.rs"]
-mod codex_provider;
+use workbench_terminal_prototype::codex_provider;
 
 const USAGE: &str = "workbench devices | workbench ssh DEVICE [-- REMOTE_COMMAND] | workbench attach DEVICE SESSION_ID";
 

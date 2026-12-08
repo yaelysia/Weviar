@@ -104,7 +104,7 @@ fn run(cmd:&mut Command, out:&File, err:&File, timeout:Option<Duration>, cancel:
         }
     }
 }
-fn page(file:&mut File, offset:u64, limit:u64, format:&str)->Result<Value> {
+pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str)->Result<Value> {
     let size=file.metadata()?.len();
     ensure!(offset<=size,"输出位置超出已有内容");
     file.seek(SeekFrom::Start(offset))?;
@@ -171,6 +171,21 @@ fn status_at(dir:&Path)->Result<Value> {
     v["cancel_requested"]=dir.join("cancel").exists().into();
     Ok(v)
 }
+// Existing process-start protocol: exact account environment and no new
+// supervisor. Both command workers and Codex use this payload builder.
+pub(crate) fn managed_payload(dir:&Path,worker:&Path,args:&[&str])->Result<String> {
+    let mut fields=vec![dir.to_str().context("任务目录无法表示")?.to_owned(),
+        dir.join("worker.log").to_str().context("日志目录无法表示")?.to_owned(),
+        worker.to_str().context("组件路径无法表示")?.to_owned()];
+    let environment:Vec<_>=env::vars_os().filter_map(|(k,v)|Some((k.into_string().ok()?,v.into_string().ok()?))).collect();
+    ensure!(environment.len()<=512,"执行环境变量过多");
+    fields.push(environment.len().to_string());
+    for (k,v) in environment {fields.push(k);fields.push(v);}
+    fields.extend(args.iter().map(|s|s.to_string()));
+    let payload=fields.join("\0");
+    ensure!(payload.len()<=terminal::MAX_FRAME,"后台执行环境过大");
+    Ok(payload)
+}
 fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
     let id=string(v,"request_id")?;
     let dir=job_dir(id)?;
@@ -200,17 +215,7 @@ fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
     let mut bytes=[0u8;8];
     getrandom::getrandom(&mut bytes).map_err(|e|anyhow::anyhow!("{e}"))?;
     let worker_key:String=bytes.iter().map(|b|format!("{b:02x}")).collect();
-    let mut fields=vec![dir.to_str().context("任务目录无法表示")?.to_owned(),
-        dir.join("worker.log").to_str().context("日志目录无法表示")?.to_owned(),
-        worker.to_str().context("组件路径无法表示")?.to_owned()];
-    let environment:Vec<_>=env::vars_os().filter_map(|(k,v)|Some((k.into_string().ok()?,v.into_string().ok()?))).collect();
-    ensure!(environment.len()<=512,"执行环境变量过多");
-    fields.push(environment.len().to_string());
-    for (k,v) in environment {fields.push(k);fields.push(v);}
-    fields.push("command-worker".into());
-    fields.push(dir.to_str().unwrap().to_owned());
-    let payload=fields.join("\0");
-    ensure!(payload.len()<=terminal::MAX_FRAME,"后台执行环境过大");
+    let payload=managed_payload(&dir,&worker,&["command-worker",dir.to_str().context("任务目录无法表示")?])?;
     node::write_json(&request,&spec)?;
     node::write_json(&record,&json!({"id":id,"phase":"queued","created":now(),"worker_key":worker_key}))?;
     let submitted=terminal::request(&terminal::home()?,"process-start",&worker_key,Some(payload.as_bytes()));
@@ -302,7 +307,9 @@ fn terminal_op(v:&Value,op:&str)->Result<Value> {
     Ok(match op {"list"=>json!({"sessions":data}),"agent-new"=>json!({"session":data}),_=>data})
 }
 pub fn execute(v:&Value,worker_path:Option<&Path>)->Result<Value> {
-    match string(v,"op")? {
+    let op=string(v,"op")?;
+    if op.starts_with("codex-") {return crate::agent::owned::execute(v,worker_path);}
+    match op {
         "run"=>capture_short(&mut shell(v)?,number(v,"timeout_seconds",15,1,30)?,number(v,"output_limit",32768,1,MAX_OUTPUT)?),
         "session-list"=>terminal_op(v,"list"),
         "session-create"=>terminal_op(v,"agent-new"),
