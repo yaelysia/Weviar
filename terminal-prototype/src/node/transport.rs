@@ -77,13 +77,13 @@ fn invitation_key(text:&str) -> Result<String> {
     Ok(format!("ssh-ed25519 {}",base64::engine::general_purpose::STANDARD.encode(raw)))
 }
 
-fn append_key(path:&Path, key:&str, endpoint:&str) -> Result<bool> {
+fn append_key(path:&Path, key:&str, endpoint:&str, allow_create:bool) -> Result<bool> {
     // Preserve existing restrictions and comments; do not add an unrestricted
     // duplicate when the key is already present with authorized_keys options.
     static LOCK:Mutex<()>=Mutex::new(());
     let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut options=fs::OpenOptions::new();
-    options.read(true).append(true).create(true);
+    options.read(true).append(true).create(allow_create);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -115,25 +115,28 @@ pub fn authorize_invitation(state:&Path, endpoint:&str, text:&str, shared_admin:
     ensure!(!fs::read_to_string(state.join("ssh_ed25519.pub")).ok().and_then(|s|invitation_key(s.trim()).ok()).is_some_and(|own|own==key),
         "不能授权本机自己的登录公钥。");
     let home=std::env::home_dir().context("无法确定本机 SSH 账户目录。")?;
-    let mut path=home.join(".ssh/authorized_keys");
+    let default_path=home.join(".ssh/authorized_keys");
     #[cfg(windows)]
-    {
+    let (path,allow_create)= {
         // Windows OpenSSH's default administrator Match rule uses a shared
         // file. Never silently widen a per-account request to that file.
         let groups=super::update::output(Command::new("whoami.exe").args(["/groups","/fo","csv","/nh"]),5,1<<20)?;
         if String::from_utf8_lossy(&groups).contains("S-1-5-32-544") {
             ensure!(shared_admin,"当前为 Windows 管理员账户；默认 SSH 配置使用共享管理员公钥文件，请确认共享授权或手动配置。");
-            path=PathBuf::from(std::env::var_os("ProgramData").context("找不到 ProgramData。")?)
+            let path=PathBuf::from(std::env::var_os("ProgramData").context("找不到 ProgramData。")?)
                 .join("ssh/administrators_authorized_keys");
             // Do not create a shared administrator file with inherited ACLs.
             // Existing custom ACLs are left untouched.
             ensure!(path.is_file(),"管理员公钥文件尚不存在；请按 OpenSSH 要求创建并设置 ACL 后重试，或手动授权。");
+            (path,false)
+        } else {
+            (default_path,true)
         }
-    }
+    };
     #[cfg(not(windows))]
-    let _=shared_admin;
-    private_directory(path.parent().unwrap())?;
-    let added=append_key(&path,&key,endpoint).context("无法写入当前 SSH 账户的授权文件，请检查权限或手动授权。")?;
+    let (path,allow_create)={let _=shared_admin;(default_path,true)};
+    if allow_create { private_directory(path.parent().unwrap())?; }
+    let added=append_key(&path,&key,endpoint,allow_create).context("无法写入当前 SSH 账户的授权文件，请检查权限或手动授权。")?;
     Ok(json!({"accepted":true,"added":added,"path":path}))
 }
 
@@ -151,12 +154,14 @@ mod invitation_tests {
         assert!(invitation_key("ssh-ed25519 AAAA").is_err());
         let dir=tempfile::tempdir().unwrap();
         let path=dir.path().join("authorized_keys");
+        assert!(append_key(&path,&key,&"a".repeat(64),false).is_err());
+        assert!(!path.exists());
         fs::write(&path,format!("# existing\nrestrict {key} restricted")).unwrap();
-        assert!(!append_key(&path,&key,&"a".repeat(64)).unwrap());
+        assert!(!append_key(&path,&key,&"a".repeat(64),true).unwrap());
         assert!(fs::read_to_string(&path).unwrap().ends_with("restricted"));
         fs::write(&path,"# existing").unwrap();
-        assert!(append_key(&path,&key,&"a".repeat(64)).unwrap());
-        assert!(!append_key(&path,&key,&"a".repeat(64)).unwrap());
+        assert!(append_key(&path,&key,&"a".repeat(64),true).unwrap());
+        assert!(!append_key(&path,&key,&"a".repeat(64),true).unwrap());
         assert!(fs::read_to_string(&path).unwrap().starts_with("# existing\nssh-ed25519 "));
     }
 }

@@ -650,6 +650,21 @@ def verify(package, require_rclone=False):
                 panel = verify_component_switch(app, state, release, environment, origin, dashboard)
 
             verify_terminal(operate, terminal_home, upgrade)
+            active = json.loads((state / 'updates/current.json').read_text(encoding='utf-8'))['slot']
+            candidate_launcher = state / 'updates/versions' / active / launcher
+            deadline = time.monotonic() + 45
+            while True:
+                with opener.open(origin + '/api/nodes', timeout=5) as response:
+                    panel = json.load(response)
+                launcher_update = panel['launcher_update']
+                if launcher_update['phase'] == 'complete':
+                    break
+                assert launcher_update['phase'] != 'error', launcher_update
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"Top-level launcher was not synchronized: {launcher_update}")
+                time.sleep(.2)
+            assert Path(launcher_update['path']).resolve() == (app / launcher).resolve(), launcher_update
+            assert (app / launcher).read_bytes() == candidate_launcher.read_bytes()
             if bundled_rclone:
                 active = json.loads((state / 'updates/current.json').read_text(encoding='utf-8'))['slot']
                 verify_storage_helper(state / 'updates/versions' / active / 'app', environment, root)
