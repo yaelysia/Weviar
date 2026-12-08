@@ -58,6 +58,21 @@ fn devices(index: &str) -> io::Result<Vec<Device<'_>>> {
         .collect()
 }
 
+fn current_devices<'a>(directory: &Path, index: &'a str) -> io::Result<Vec<Device<'a>>> {
+    let mut rows = devices(index)?;
+    let registry = match workbench_terminal_prototype::node::json_file(&directory.join("nodes.json")) {
+        Ok(registry) => registry,
+        Err(error) if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => return Ok(rows),
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    let pairs = registry.as_array().ok_or_else(|| fail("Invalid Workbench pairing registry"))?;
+    let active: std::collections::HashSet<_> = pairs.iter().filter_map(|row| {
+        Some((row["endpoint"].as_str()?, row["ssh_user"].as_str()?))
+    }).collect();
+    rows.retain(|row| active.contains(&(row.id, row.account)));
+    Ok(rows)
+}
+
 fn device<'a>(devices: &'a [Device<'a>], name: &str) -> io::Result<&'a Device<'a>> {
     if let Some(peer) = devices.iter().find(|row| row.id.eq_ignore_ascii_case(name)) {
         return Ok(peer);
@@ -198,7 +213,7 @@ fn run(args: &[String]) -> io::Result<i32> {
     }
     let directory = state_directory()?;
     let index = fs::read_to_string(directory.join("agent-devices.tsv"))?;
-    let devices = devices(&index)?;
+    let devices = current_devices(&directory, &index)?;
     match args {
         [op] if op == "devices" => {
             println!("DEVICE\tPLATFORM\tSSH ACCOUNT\tCAPABILITIES\tDEVICE ID");
@@ -264,5 +279,27 @@ fn main() -> ExitCode {
             eprintln!("workbench: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stale_device_index_cannot_restore_a_retired_pairing() {
+        let state = tempfile::tempdir().unwrap();
+        let retired = "a".repeat(64);
+        let active = "b".repeat(64);
+        let index = format!("{retired}\towner\tOld\tlinux\tterminal.ssh\n{active}\towner\tActive\tlinux\tterminal.ssh");
+        assert_eq!(current_devices(state.path(), &index).unwrap().len(), 2);
+        workbench_terminal_prototype::node::write_json(&state.path().join("nodes.json"), &json!([
+            {"endpoint":active,"ssh_user":"owner"},
+            {"local_retirements":[retired]}
+        ])).unwrap();
+        let rows = current_devices(state.path(), &index).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, active);
     }
 }

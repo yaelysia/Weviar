@@ -22,6 +22,7 @@ mod telemetry;
 pub use telemetry::valid_resources;
 pub type SshFactory = Arc<dyn Fn(&str, &str) -> Result<Vec<String>> + Send + Sync>;
 
+#[derive(Clone)]
 struct Pair {
     entry: Value,
     generation: String,
@@ -31,6 +32,7 @@ struct Registry {
     owner: String,
     device: Value,
     dir: Directory,
+    local_retirements: BTreeSet<String>,
     retired: BTreeSet<String>,
     retired_digest: String,
     cached: Option<(Vec<Value>, String)>,
@@ -177,11 +179,15 @@ impl Registry {
         ensure!(next.len() <= RETIRED_LIMIT, "退役历史容量已满，未删除原记录。");
         if next != self.retired {
             write_json(&state.join("directory-retired.json"), &json!(&next))?;
-            self.retired_digest = retirement_digest(&next);
-            self.retired = next;
+            self.publish_retirements(next);
         }
-        self.dirty_dir |= self.dir.remove_retired(&self.retired, &self.owner);
         Ok(())
+    }
+
+    fn publish_retirements(&mut self, retired: BTreeSet<String>) {
+        self.retired_digest = retirement_digest(&retired);
+        self.retired = retired;
+        self.dirty_dir |= self.dir.remove_retired(&self.retired, &self.owner);
     }
 
     fn merge_retirements(&mut self, incoming: &Value, limit: usize, state: &Path) -> Result<()> {
@@ -261,8 +267,7 @@ impl Registry {
         if !self.dirty_pairs {
             return Ok(());
         }
-        let values: Vec<_> = self.pairs.values().map(|p| &p.entry).collect();
-        write_json(&state.join("nodes.json"), &json!(values))?;
+        write_pairs(state, &self.pairs, &self.local_retirements)?;
         self.write_devices(state)?;
         self.dirty_pairs = false;
         Ok(())
@@ -319,6 +324,21 @@ impl Registry {
     }
 }
 
+fn write_pairs(
+    state: &Path,
+    pairs: &IndexMap<String, Pair>,
+    local_retirements: &BTreeSet<String>,
+) -> Result<()> {
+    let mut rows: Vec<&Value> = pairs.values().map(|p| &p.entry).collect();
+    // Retiring a local pairing and publishing its directory record share one
+    // atomic write. Readers of the previous array format skip this metadata row.
+    let metadata = json!({"local_retirements": local_retirements});
+    if !local_retirements.is_empty() {
+        rows.push(&metadata);
+    }
+    write_json(&state.join("nodes.json"), &json!(rows))
+}
+
 fn reported(entry: &Value) -> &Value {
     entry["result"]
         .get("node")
@@ -355,7 +375,11 @@ impl Peers {
             .unwrap_or("")
             .to_owned();
         let mut pairs = IndexMap::new();
+        let mut local_retirements = BTreeSet::new();
         for row in peers.as_array().unwrap() {
+            if let Some(ids) = row.get("local_retirements").filter(|_| row.get("endpoint").is_none()) {
+                local_retirements.extend(retirement_ids(ids, RETIRED_LIMIT)?);
+            }
             if let Some((id, entry)) = validated_entry(row.clone()) {
                 pairs.insert(
                     id,
@@ -366,7 +390,9 @@ impl Peers {
                 );
             }
         }
-        let retired = retirement_ids(&load(&state.join("directory-retired.json"), json!([]))?, RETIRED_LIMIT)?;
+        let mut retired = retirement_ids(&load(&state.join("directory-retired.json"), json!([]))?, RETIRED_LIMIT)?;
+        retired.extend(local_retirements.iter().cloned());
+        ensure!(retired.len() <= RETIRED_LIMIT, "退役历史容量已满，未删除原记录。");
         let retired_digest = retirement_digest(&retired);
         let mut dir = Directory::from_records(disk.as_array().unwrap());
         let removed = dir.remove_retired(&retired, &owner);
@@ -392,6 +418,7 @@ impl Peers {
                 owner,
                 device,
                 dir,
+                local_retirements,
                 retired,
                 retired_digest,
                 cached: None,
@@ -741,25 +768,36 @@ impl Peers {
                 } else { None };
                 let mut next = r.retired.clone();
                 next.insert(id.to_owned());
-                // Persist the retirement before removing the active row, so
-                // a restart cannot restore it from an old directory snapshot.
-                r.replace_retirements(next, &self.state)?;
-                if let Some(old) = r.pairs.get(id) {
-                    self.revoke(id, old.entry["ssh_user"].as_str().unwrap())?;
-                }
-                r.pending.retain(|s| s != id);
-                r.pairs.shift_remove(id);
+                ensure!(next.len() <= RETIRED_LIMIT, "退役历史容量已满，未删除原记录。");
+                let mut local_retirements = r.local_retirements.clone();
+                local_retirements.insert(id.to_owned());
+                let mut pairs = r.pairs.clone();
+                let old = pairs.shift_remove(id);
                 if let Some((next, remark)) = replacement {
-                    let pair = r.pairs.get_mut(&next).unwrap();
+                    let pair = pairs.get_mut(&next).unwrap();
                     if pair.entry["name"].as_str().unwrap_or("").is_empty() {
                         pair.entry["name"] = remark.into();
                     }
                     pair.entry["replaces"] = id.into();
                 }
-                r.dirty_pairs = true;
-                r.persist_pairs(&self.state)?;
-                r.apply(None, None, &self.state)?;
+                write_pairs(&self.state, &pairs, &local_retirements)?;
+                r.pairs = pairs;
+                r.local_retirements = local_retirements;
+                r.pending.retain(|s| s != id);
+                r.publish_retirements(next);
                 r.next = Instant::now();
+
+                if let Some(old) = old {
+                    if let Err(error) = self.revoke(id, old.entry["ssh_user"].as_str().unwrap()) {
+                        eprintln!("设备已退役，清理 SSH 连接配置失败：{error}");
+                    }
+                }
+                r.dirty_pairs = r.write_devices(&self.state).inspect_err(|error| {
+                    eprintln!("设备已退役，更新设备索引失败，将重试：{error}");
+                }).is_err();
+                if let Err(error) = r.apply(None, None, &self.state) {
+                    eprintln!("设备已退役，更新共享目录缓存失败，将重试：{error}");
+                }
             }
             Some("forget") => {
                 ensure!(!r.active.contains(id), "此节点正在探测。");
@@ -878,6 +916,80 @@ mod tests {
             .panel()
             .is_empty());
     }
+    #[test]
+    fn failed_retirement_write_preserves_the_pairing_and_shared_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let peer = "b".repeat(64);
+        let replacement = "c".repeat(64);
+        let local = json!({"endpoint":"a".repeat(64),"name":"local","platform":"linux","capabilities":[]});
+        let node = json!({"name":"peer","platform":"linux","capabilities":[]});
+        let disk = tmp.path().join("nodes.json");
+        let original = tmp.path().join("original-nodes.json");
+        let ssh_config = tmp.path().join(format!("peer-{peer}-fixture.conf"));
+        write_json(&disk, &json!([
+            {"endpoint":peer,"ssh_user":"fixture","name":"old remark","last_node":node},
+            {"endpoint":replacement,"ssh_user":"fixture","name":"","last_node":node,"last_checked":stamp(),"result":{"node":node}}
+        ])).unwrap();
+        fs::write(&ssh_config, "original config").unwrap();
+        let factory: SshFactory = Arc::new(|_, _| bail!("synthetic offline"));
+        let peers = Peers::open(tmp.path().into(), 18769, factory.clone()).unwrap();
+        let (generation, _) = peers.pairing(&peer).unwrap();
+        let (replacement_generation, _) = peers.pairing(&replacement).unwrap();
+        let directory = peers.directory(&local, None).unwrap();
+        fs::rename(&disk, &original).unwrap();
+        fs::create_dir(&disk).unwrap();
+
+        for action in ["retire", "replace"] {
+            let request = json!({"action":action,"endpoint":peer,"replacement":replacement,
+                "replacement_connection":replacement_generation});
+            assert!(peers.operate_bound(&request, &local, Some(&json!(generation))).is_err());
+            assert_eq!(peers.pairing(&peer).unwrap().0, generation);
+            assert!(peers.pairing(&replacement).unwrap().1.get("replaces").is_none());
+            assert_eq!(fs::read_to_string(&ssh_config).unwrap(), "original config");
+            assert_eq!(peers.directory(&local, None).unwrap(), directory);
+            assert_eq!(peers.exchange_retirements(&local, &json!([])).unwrap()["retired"], json!([]));
+        }
+
+        peers.close();
+        fs::remove_dir(&disk).unwrap();
+        fs::rename(&original, &disk).unwrap();
+        let reopened = Peers::open(tmp.path().into(), 18769, factory).unwrap();
+        assert!(reopened.pairing(&peer).is_ok());
+        assert!(reopened.retirements(&local).unwrap().0.is_empty());
+        reopened.close();
+    }
+
+    #[test]
+    fn retirement_survives_cache_cleanup_failures_and_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let peer = "b".repeat(64);
+        let local = json!({"endpoint":"a".repeat(64),"name":"local","platform":"linux","capabilities":[]});
+        let node = json!({"name":"peer","platform":"linux","capabilities":[]});
+        write_json(&tmp.path().join("nodes.json"), &json!([
+            {"endpoint":peer,"ssh_user":"fixture","name":"old","last_node":node}
+        ])).unwrap();
+        fs::create_dir(tmp.path().join(format!("peer-{peer}-fixture.conf"))).unwrap();
+        let index = tmp.path().join("agent-devices.tsv");
+        fs::create_dir(&index).unwrap();
+        let factory: SshFactory = Arc::new(|_, _| bail!("synthetic offline"));
+        let peers = Peers::open(tmp.path().into(), 18769, factory.clone()).unwrap();
+        let (generation, _) = peers.pairing(&peer).unwrap();
+        assert_eq!(peers.operate_bound(&json!({"action":"retire","endpoint":peer}), &local,
+            Some(&json!(generation))).unwrap()["accepted"], true);
+        assert!(peers.pairing(&peer).is_err());
+        assert_eq!(peers.exchange_retirements(&local, &json!([])).unwrap()["retired"], json!([peer]));
+        assert!(lock(&peers.inner).dirty_pairs);
+        peers.close();
+
+        fs::remove_dir(&index).unwrap();
+        let reopened = Peers::open(tmp.path().into(), 18769, factory).unwrap();
+        assert!(reopened.pairing(&peer).is_err());
+        reopened.install_devices().unwrap();
+        assert_eq!(fs::read_to_string(&index).unwrap(), "");
+        assert_eq!(reopened.retirements(&local).unwrap().0, vec![peer]);
+        reopened.close();
+    }
+
     #[test]
     fn retired_history_is_separate_and_keeps_other_pairings() {
         let tmp=tempfile::tempdir().unwrap();
