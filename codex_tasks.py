@@ -16,6 +16,7 @@ import bridge
 import codex_app_server
 import codex_delegate
 import codex_questions
+import codex_owned
 import codex_remote
 import wevia_native_codex_tasks as native_tasks
 import wevia_codex_probe
@@ -131,7 +132,8 @@ def request_options(route, workspace, arguments):
         if session['action'] == 'resume' and arguments.get('ephemeral'):
             raise ValueError('原生续接会保存结果；需要临时会话时可使用 fork 和 ephemeral')
         previous_path = path(route, session['task_id'])
-        previous_status = wb.read(previous_path / 'status.json', {})
+        previous_status = (codex_owned.read_record(previous_path) if codex_owned.pointer(previous_path)
+                           else wb.read(previous_path / 'status.json', {}))
         thread = previous_status.get('codex_session_id')
         if previous_status.get('status') != 'completed' or not thread:
             raise ValueError('该任务未完成，或没有可继续的原生 Codex 会话')
@@ -215,8 +217,14 @@ def worker_command(target, device, managed):
 def submit(route, arguments):
     wb.folder(route)
     project = wb.sessions.project_id(route)
+    arguments = dict(arguments) if isinstance(arguments, dict) else arguments
+    requested = arguments.pop('request_id', None) if isinstance(arguments, dict) and codex_owned.enabled() else None
+    if requested is not None and (not isinstance(requested, str) or not re.fullmatch(r'[0-9a-f]{24}', requested)):
+        raise ValueError('request_id 必须为 24 位小写十六进制')
     options = request_options(route, None, arguments)
-    task_id = PREFIX + uuid.uuid4().hex[:24]
+    task_id = PREFIX + (requested or uuid.uuid4().hex[:24])
+    if codex_owned.enabled():
+        return codex_owned.submit(route, options, task_id)
     target = wb.runtime_folder(route) / 'codex-tasks' / task_id
     target.mkdir(mode=0o700, parents=True)
     device = options.get('execution_device')
@@ -256,6 +264,9 @@ def submit(route, arguments):
 
 
 def status(route, task_id):
+    target = path(route, task_id)
+    if codex_owned.pointer(target):
+        return codex_owned.status(target)
     if (lib := native_tasks.library()) is not None:
         return native_tasks.run(lib, route, 'status', task_id)
     target = path(route, task_id)
@@ -275,6 +286,11 @@ def status(route, task_id):
 
 
 def answer(route, task_id, identifier, answers):
+    target = path(route, task_id)
+    if codex_owned.pointer(target):
+        codex_owned.respond(target, identifier, answers)
+        wb.live.notify(route)
+        return
     if (lib := native_tasks.library()) is not None:
         native_tasks.run(lib, route, 'answer', task_id, request_id=identifier, answers=answers)
         wb.live.notify(route)
@@ -299,6 +315,9 @@ def ticket_path(route, ticket):
 
 
 def ticket_status(route, ticket, *, creation=False):
+    target, stage = ticket_path(route, ticket)
+    if codex_owned.pointer(target):
+        return codex_owned.ticket(target, stage, ticket, creation)
     if (lib := native_tasks.library()) is not None:
         return native_tasks.run(lib, route, 'ticket', ticket, creation=creation)
     target, stage = ticket_path(route, ticket)
@@ -328,6 +347,12 @@ def ticket_status(route, ticket, *, creation=False):
 def answer_tool(route, arguments):
     if not isinstance(arguments, dict) or set(arguments) != {'task_id', 'request_id', 'answers'}:
         raise ValueError('answer_codex_question 需要 task_id、request_id 和 answers')
+    target = path(route, arguments['task_id'])
+    if codex_owned.pointer(target):
+        identifier = arguments['request_id']
+        codex_owned.respond(target, identifier, arguments['answers'], mcp_ticket=True)
+        wb.live.notify(route)
+        return ticket_status(route, target.name + '_' + identifier, creation=True)
     if (lib := native_tasks.library()) is not None:
         response = native_tasks.run(lib, route, 'answer_tool', arguments['task_id'],
                                     request_id=arguments['request_id'], answers=arguments['answers'])
@@ -347,8 +372,9 @@ def answer_tool(route, arguments):
 
 
 def questions_for(route):
+    owned = codex_owned.questions_for(route)
     if (lib := native_tasks.library()) is not None:
-        return native_tasks.run(lib, route, 'list')
+        return native_tasks.run(lib, route, 'list') + owned
     session_id = wb.state(route).get('session_id')
     base = wb.runtime_folder(route) / 'codex-tasks'
     questions = []
@@ -363,10 +389,13 @@ def questions_for(route):
                               'blocking': item['blocking'], **({'approval_details': item['details']} if 'approval' in item else {}),
                               'device': (value.get('execution_device') or {}).get('name')}
                              for item in items)
-    return questions
+    return questions + owned
 
 
 def cancel(route, task_id):
+    target, _ = ticket_path(route, task_id)
+    if codex_owned.pointer(target):
+        return codex_owned.cancel(target)
     if (lib := native_tasks.library()) is not None:
         return native_tasks.run(lib, route, 'cancel', task_id)
     target, _ = ticket_path(route, task_id)
@@ -379,6 +408,12 @@ def list_models(route, arguments):
             'device' in arguments and (not isinstance(arguments['device'], str) or not arguments['device'].strip()
                                        or '\0' in arguments['device'])):
         raise ValueError('list_codex_models 参数无效')
+    if codex_owned.enabled():
+        if 'device' in arguments:
+            target = codex_remote.target(arguments['device'])
+            return codex_owned.capability('agent.codex.models', {'device': target['id']})
+        workspace = codex_delegate.project_path(wb.sessions.project_id(route), wb.STATE / 'projects.json')
+        return codex_owned.capability('agent.codex.models', {'device': 'local', 'workspace': str(workspace)})
     if 'device' in arguments:
         source, catalog = codex_remote.models(codex_remote.target(arguments['device']))
     else:
@@ -408,6 +443,9 @@ def read_local_models(cli, workspace, env, fingerprint, bucket):
 def list_devices(_route, arguments):
     if arguments != {}:
         raise ValueError('list_codex_devices 不接收参数')
+    if codex_owned.enabled():
+        result = codex_owned.capability('agent.codex.devices', {})
+        return {'devices': [row for row in result['devices'] if not row['local']]}
     return {'devices': codex_remote.devices()}
 
 
@@ -416,6 +454,8 @@ def read_output(route, arguments):
     if not isinstance(arguments, dict) or 'task_id' not in arguments or set(arguments) - allowed.keys():
         raise ValueError('get_codex_output 参数无效')
     target = path(route, arguments['task_id'])
+    if codex_owned.pointer(target):
+        return codex_owned.output(target, arguments)
     stream = arguments.get('stream', 'result')
     files = {'result': 'result.txt', 'events': 'events.jsonl', 'stderr': 'stderr.log'}
     if not isinstance(stream, str) or stream not in files:

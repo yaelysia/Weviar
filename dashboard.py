@@ -113,7 +113,7 @@ def rpc_response(project_id, request):
         return error(-32022, 'Unsupported protocol version', {'supportedVersions': [PROTOCOL]})
     if method == 'tools/list':
         return answer({'resultType': 'complete', 'tools': [
-            codex_tasks.TOOL, codex_tasks.DEVICES_TOOL, codex_tasks.MODELS_TOOL, codex_tasks.OUTPUT_TOOL,
+            codex_tasks.codex_owned.tool_schema(codex_tasks.TOOL), codex_tasks.DEVICES_TOOL, codex_tasks.MODELS_TOOL, codex_tasks.OUTPUT_TOOL,
             codex_tasks.ANSWER_TOOL, github_events.TOOL]})
     if method == 'notifications/initialized':
         return None

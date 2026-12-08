@@ -322,9 +322,8 @@ pub fn session_rpc(
     let discover = method == Some("server/discover");
     let listing = method == Some("tools/list") && stateless(params);
     let call = method == Some("tools/call")
-        && params["name"]
-            .as_str()
-            .is_some_and(|n| CODEX_TOOLS.contains(&n));
+        && params["name"].as_str().is_some_and(|n| CODEX_TOOLS.contains(&n))
+        && (stateless(params) || !host.native_catalog());
     let task = matches!(method, Some("tasks/get" | "tasks/update" | "tasks/cancel"))
         && params["taskId"]
             .as_str()

@@ -247,7 +247,8 @@ pub fn claude(app: &Path, state: &Path, force: bool) -> Result<Value> {
         .arg("--node-state")
         .arg(state)
         .arg(format!("--verified-version={version}"))
-        .env("WEVIA_CLAUDE_CLI", cli);
+        .env("WEVIA_CLAUDE_CLI", cli)
+        .env("WEVIA_CODEX_OWNER", "1");
     let result = super::super::update::output(&mut cmd, 40, 1 << 20)
         .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?));
     Ok(result.unwrap_or_else(|e| report("Claude Code 控制台检测失败", &e.to_string())))
