@@ -1,6 +1,6 @@
 # Weviar 工程指引
 
-Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行时迁入 Rust。普通节点保留原节点协议、状态格式、SSH 授权和能力注册；Agent 专用 SDK 继续由 Python 适配。使用简体中文沟通和提交。
+Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行时迁入 Rust。普通节点在保留业务协议与旧设备迁移能力的同时，为每个织域维护成员身份和 SSH 授权；Agent 专用 SDK 继续由 Python 适配。使用简体中文沟通和提交。
 
 ## 开发与发行
 
@@ -10,9 +10,9 @@ Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行�
 
 ## 工程边界
 
-- 所有节点拥有同一控制面板。Pigeons/Iroh 负责连通，OpenSSH 负责账户授权与主机密钥校验。共享设备目录不能赋予访问权限。管理写请求绑定目标及配对生命周期，断线后不自动重放不确定结果。
+- 所有节点拥有同一控制面板。Pigeons/Iroh 负责连通，OpenSSH 负责账户授权与主机密钥校验。共享发现只用于定位设备，成员名册用于配置受管访问。创建、加入、退出和退役均由面板办理，不在 MCP 增加或映射成员写操作。管理写请求绑定目标及当前连接代次，断线后不自动重放不确定结果。
 - Web 入口沿用 nodes.html/nodes.js/storage.js/management.js。正式节点从 terminal-prototype/src/bin/wevia.rs 进入 node/http.rs，业务编排在 node/service.rs，SSE 共享采样在 node/events.rs。系统接口见 system.rs 和 system/，Python 专项组件按需要使用 ABI 3 动态库。回环账户、进程启动身份与管理配对在执行端校验。
-- 配对和 SSH 控制通道见 node/peers.rs、peer_control.rs。存储见 storage/，Codex 通用工作进程见 agent/，安装与更新见 node/update.rs。独立工作进程通过原有状态文件交接，启动候选版本时保持旧安装槽可恢复。
+- 成员与接入见 node/mesh.rs、node/mesh_gateway.rs，SSH 控制连接见 node/peers.rs、peer_control.rs。存储见 storage/，Codex 通用工作进程见 agent/，安装与更新见 node/update.rs。独立工作进程通过原有状态文件交接，启动候选版本时保持旧安装槽可恢复。
 - Windows 的同账户跨会话管理走本机命名管道，管道 DACL 只允许节点账户 SID，远端仍经现有 SSH 配对。管道仅接受节点管理请求，保留目标节点和账户核验。普通回环 TCP 沿用进程账户核验。
 - 发行包的节点启动、在线更新及配对存储接收由 Rust 处理。仓库根的 `workbench_node.py` 用于源码开发和回归验证。新增节点业务接到 Rust 主入口。
 - 终端沿用 portable-pty、vt100 与独立的 workbench-terminal；节点重启保留持久终端。Rclone 负责实际存储传输，节点负责缓存、预检、限速和任务状态。保留只读连接池、目录预读、分页与精确缓存失效。节点最多并行两个互不冲突的复制任务。同一云盘共用一个复制名额，参与写入的重叠路径互斥。复制不能覆盖已有不同内容，安装更新和复制互斥。

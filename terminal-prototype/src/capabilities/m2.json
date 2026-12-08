@@ -30,7 +30,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         },
         "command": {
           "type": "string",
@@ -99,7 +99,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         },
         "owner_account": {
           "type": "string",
@@ -141,7 +141,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         },
         "cwd": {
           "type": "string",
@@ -195,7 +195,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         },
         "owner_account": {
           "type": "string",
@@ -242,7 +242,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         },
         "owner_account": {
           "type": "string",
@@ -292,7 +292,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         },
         "owner_account": {
           "type": "string",
@@ -352,7 +352,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         },
         "owner_account": {
           "type": "string",
@@ -401,7 +401,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         },
         "command": {
           "type": "string",
@@ -468,7 +468,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         },
         "kind": {
           "type": "string",
@@ -751,7 +751,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端取消必须携带当前配对代次，取自 get_device_status；本机省略。任务引用自身不携带连接代次。"
+          "description": "远端取消必须携带当前连接代次，取自 get_device_status；本机省略。任务引用自身不携带连接代次。"
         }
       },
       "required": [

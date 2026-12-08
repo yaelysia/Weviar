@@ -745,7 +745,8 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             self.assertEqual(code, 200)
             result = json.loads(data)['result']
             self.assertFalse(result['isError'], result)
-            self.assertEqual({d['id'] for d in result['structuredContent']['devices']}, {source_id, target_id})
+            self.assertEqual({d['id'] for d in result['structuredContent']['devices']},
+                             {source_id, target_id} if node is self else {target_id})
         # Enter through public MCP on the sender, then use its authenticated
         # component tunnel to read the paired target's synthetic Agent data.
         code, raw = self.request('POST', '/mcp', json.dumps({
@@ -801,9 +802,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(self.mcp('get_task_output', {'task': managed['task']})['text'], 'synthetic install result')
         (management / 'status.json').write_text(json.dumps({'id': '3' * 32, 'phase': 'complete'}), encoding='utf-8')
         self.assertIn('error', self.mcp('get_task', {'task': managed['task']}, error=True))
-        shared = target.mcp('get_device_status', {'device': source_id})
-        self.assertEqual(shared['connection_state'], 'unpaired')
-        self.assertFalse(shared['paired'])
+        self.assertIn('error', target.mcp('get_device_status', {'device': source_id}, error=True))
         self.assertIn('error', target.mcp('get_system_resources', {'device': source_id}, error=True))
         actual = self.mcp('call_capability', {'id': 'system.resources.get', 'arguments': {'device': target_id}})
         self.assertEqual(actual['device'], target_id)
@@ -900,12 +899,10 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(target.mcp('get_device_status', {'device': 'local'},
                                     path='/mcp/fixture-session', bearer='synthetic-session-token')['id'], target_id)
         self.assertEqual(connections.read_text().splitlines(), ['channel'])
-        # A shared-only device can be retired on the access node without inventing
-        # a pairing; the local retirement must remove it from MCP discovery.
-        self.assertTrue(target.mcp('call_capability', {
-            'id': 'device.lifecycle.retire',
-            'arguments': {'peer': source_id, 'peer_connection': None}})['accepted'])
-        self.assertIn('error', target.mcp('get_device_status', {'device': source_id}, error=True))
+        # Member management belongs to the panel, including on managed sessions.
+        for op in ('device.connection.pair', 'device.connection.unpair', 'device.connection.authorize_key',
+                   'device.lifecycle.invite', 'device.lifecycle.retire', 'device.lifecycle.replace'):
+            self.assertIn('error', target.mcp('call_capability', {'id': op, 'arguments': {}}, error=True))
 
     @unittest.skipUnless(os.name == 'posix', 'Unix account-local test transport')
     def test_m2_remote_terminal_and_background_survive_control_restart(self):

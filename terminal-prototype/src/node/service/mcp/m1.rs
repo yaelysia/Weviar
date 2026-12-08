@@ -22,29 +22,10 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
         "device.connection.network" => read("network", json!({})),
         "device.connection.probe" => read("network-check", json!({"peer":a["peer"]})),
         "device.connection.refresh" => access(node, if a["force"] == true {"recheck"}else{"refresh"}, json!({})),
-        "device.connection.pair" => write("pair-save", json!({"peer":a["peer"],
-            "ssh_user":a["ssh_user"],"name":a["name"].as_str().unwrap_or(""),"connection":a["peer_connection"]})),
-        "device.connection.unpair" => write("pair-forget", json!({"peer":a["peer"],"connection":a["peer_connection"]})),
         "device.connection.set_port" => write("receiver-port", json!({"port":a["port"]})),
         "device.connection.enable" => access(node,"enable",json!({"ssh_port":a["ssh_port"].as_u64().unwrap_or(22)})),
         "device.connection.disable" => access(node,"disable",json!({})),
-        "device.connection.authorize_key" => access(node,"authorize-peer-key",json!({"endpoint":a["peer"],"public_key":a["public_key"],
-            "shared_admin":a["shared_admin"].as_bool().unwrap_or(false)})),
         "device.lifecycle.rename" => write("rename",json!({"name":a["name"]})),
-        "device.lifecycle.retire" => access(node,"retire",json!({"endpoint":a["peer"],"connection":a["peer_connection"]})),
-        "device.lifecycle.replace" => access(node,"replace",json!({"endpoint":a["peer"],"connection":a["peer_connection"],
-            "replacement":a["replacement"],"replacement_connection":a["replacement_connection"]})),
-        "device.lifecycle.invite" => {
-            let local=node.local()?;
-            let endpoint=identity(node,&local);
-            ensure!(endpoint.len()==64 && endpoint.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-                "当前节点尚无可用接入身份");
-            ensure!(local["ssh_account"].as_str().is_some_and(|s|!s.is_empty()) &&
-                local["ssh_public_key"].as_str().is_some_and(|s|s.starts_with("ssh-ed25519 ")),
-                "当前节点尚无可用 SSH 登录公钥");
-            Ok(json!({"type":"wevia-invitation-v1","endpoint":endpoint,"ssh_user":local["ssh_account"],
-                "name":local["name"],"public_key":local["ssh_public_key"]}))
-        }
         "device.lifecycle.exit" => access(node,"exit-node",json!({})),
         "device.update.catalog" => access(node,"update-catalog",json!({})),
         "device.update.check" => read("update-check",json!({})),

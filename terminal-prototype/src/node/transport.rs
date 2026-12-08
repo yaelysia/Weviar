@@ -94,7 +94,7 @@ fn key_field(input: &str) -> Option<(&str, &str)> {
     (!quoted && !escape).then_some((input,""))
 }
 
-fn contains_authorized_key(line: &str, expected: &str) -> bool {
+pub(super) fn contains_authorized_key(line: &str, expected: &str) -> bool {
     let line = line.trim_start();
     if line.starts_with('#') { return false; }
     let Some((first,rest)) = key_field(line) else { return false; };
@@ -360,16 +360,38 @@ impl Transport {
         } else {
             shell_words::quote(&cmd).into_owned()
         };
-        let identity = native(&self.state.join("ssh_ed25519"));
-        let known = native(&self.state.join("known_hosts"));
-        ensure!(
-            ![&identity, &known, &cmd]
-                .iter()
-                .any(|s| s.contains(['\r', '\n', '"'])),
-            "状态目录无法表示为 SSH 配置。"
-        );
+        let target = super::mesh::active(&self.state)?.into_iter().find(|p|p.endpoint == endpoint);
+        let quote_arg = |path:&str| -> Result<String> {
+            ensure!(!path.contains(['\r','\n','"','\0']), "状态目录无法表示为 SSH 配置。");
+            let path = path.replace('%',"%%");
+            Ok(if cfg!(windows) { format!("\"{path}\"") } else { shell_words::quote(&path).into_owned() })
+        };
+        let (command,identity,known,alias,policy) = if let Some(target) = target {
+            ensure!(target.ssh_user == user, "目标成员的 SSH 账户已变化。");
+            let local = super::mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
+            ensure!(super::mesh::active(&self.state)?.contains(&local), "本机已退出织域。");
+            let helper = native(&std::env::current_exe()?);
+            let state = native(&self.state);
+            let command = format!("{} __mesh-proxy {} {} {}",quote_arg(&helper)?,quote_arg(&state)?,
+                endpoint,target.incarnation);
+            let alias = format!("weviar-{endpoint}-{}",target.incarnation);
+            let known = self.state.join("mesh").join(format!("hosts-{endpoint}-{}",target.incarnation));
+            let mut hosts = String::new();
+            for key in &target.host_keys { hosts.push_str(&format!("{alias} {key}\n")); }
+            if fs::read(&known).ok().as_deref() != Some(hosts.as_bytes()) { atomic(&known,hosts.as_bytes(),false)?; }
+            (command, native(&super::mesh::identity_path(&self.state,&local.incarnation)?), native(&known),alias,
+                "StrictHostKeyChecking yes\n    GlobalKnownHostsFile none\n    UpdateHostKeys no")
+        } else {
+            ensure!(!super::mesh::known(&self.state,endpoint)?, "目标已退出织域。");
+            (format!("{proxy} fly --stdio {endpoint}"),native(&self.state.join("ssh_ed25519")),
+                native(&self.state.join("known_hosts")),format!("pigeons-{endpoint}"),"StrictHostKeyChecking accept-new")
+        };
+        ensure!(![&identity,&known,&cmd].iter().any(|s|s.contains(['\r','\n','"'])),
+            "状态目录无法表示为 SSH 配置。");
+        let identity=identity.replace('%',"%%");
+        let known=known.replace('%',"%%");
         let config = self.state.join(format!("peer-{endpoint}-{user}.conf"));
-        let body=format!("Host peer\n    HostName {endpoint}\n    HostKeyAlias pigeons-{endpoint}\n    User {user}\n    ProxyCommand {proxy} fly --stdio {endpoint}\n    IdentityFile \"{identity}\"\n    UserKnownHostsFile \"{known}\"\n    IdentitiesOnly yes\n    BatchMode yes\n    StrictHostKeyChecking accept-new\n    ConnectTimeout 22\n    ServerAliveInterval 15\n    ServerAliveCountMax 2\n");
+        let body=format!("Host peer\n    HostName {endpoint}\n    HostKeyAlias {alias}\n    User {user}\n    ProxyCommand {command}\n    IdentityFile \"{identity}\"\n    UserKnownHostsFile \"{known}\"\n    IdentitiesOnly yes\n    BatchMode yes\n    {policy}\n    ConnectTimeout 22\n    ServerAliveInterval 15\n    ServerAliveCountMax 2\n");
         if fs::read(&config).ok().as_deref() != Some(body.as_bytes()) {
             atomic(&config, body.as_bytes(), false)?;
         }
@@ -416,6 +438,7 @@ pub struct Receiver {
     pub port: u16,
     process: Option<Process>,
     endpoint: String,
+    gateway_port: Option<u16>,
 }
 impl Receiver {
     pub fn load(state: &Path) -> Self {
@@ -434,6 +457,8 @@ impl Receiver {
             port,
             process,
             endpoint: String::new(),
+            // An inherited Windows roost has not been bound by this instance.
+            gateway_port: None,
         }
     }
     pub fn status(&mut self, state: &Path) -> (bool, String) {
@@ -447,16 +472,44 @@ impl Receiver {
         (true, self.endpoint.clone())
     }
     pub fn start(&mut self, t: &Transport, port: u16) -> Result<()> {
+        self.start_forward(t,port,None,true)
+    }
+
+    pub fn routes_gateway(&self, gateway_port:u16) -> bool {
+        self.gateway_port == Some(gateway_port) && self.process.is_some() && !self.endpoint.is_empty()
+    }
+
+    pub fn set_ssh_enabled(&mut self,state:&Path,enabled:bool)->Result<()> {
+        write_json(&state.join("receiver.json"),&json!({"enabled":enabled,"port":self.port,
+            "member_gateway":self.gateway_port.is_some()}))?;
+        self.enabled = enabled;
+        Ok(())
+    }
+
+    pub fn pause_ssh(&mut self,state:&Path)->Result<()> {
+        self.set_ssh_enabled(state,false)
+    }
+
+    pub fn start_gateway(&mut self,t:&Transport,ssh_port:u16,gateway_port:u16)->Result<()> {
+        self.start_forward(t,ssh_port,Some(gateway_port),self.enabled)
+    }
+
+    fn start_forward(&mut self,t:&Transport,port:u16,gateway:Option<u16>,enabled:bool)->Result<()> {
         ensure!(port > 0, "SSH 端口无效。");
+        let target = gateway.unwrap_or(port);
         if self.status(&t.state).0 {
-            ensure!(self.port == port, "请先停止接入再更改 SSH 端口。");
-            return Ok(());
+            if self.gateway_port == gateway && self.port == port { return Ok(()); }
+            if gateway.is_none() && self.gateway_port.is_none() {
+                bail!("请先停止接入再更改 SSH 端口。");
+            }
+            // Windows may keep a roost from the previous slot with the same
+            // endpoint but an obsolete forwarding port. Always rebind it.
+            self.close()?;
         }
         TcpStream::connect_timeout(
-            &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, target)),
             Duration::from_secs(3),
-        )
-        .context("本机没有可连接的 SSH 服务。")?;
+        ).context("无法连接本机接入端口。")?;
         let binary = t.ensure()?;
         private_directory(&t.state)?;
         let log = File::create(t.state.join("roost.out"))?;
@@ -464,7 +517,7 @@ impl Receiver {
             Command::new(binary)
                 .arg("roost")
                 .arg("--ssh-port")
-                .arg(port.to_string()),
+                .arg(target.to_string()),
         )
         .stdin(Stdio::null())
         .stderr(log.try_clone()?)
@@ -477,16 +530,13 @@ impl Receiver {
             false,
         )?;
         self.process = Some(Process::Child(child));
+        self.gateway_port = gateway;
         self.port = port;
         self.endpoint.clear();
         for _ in 0..60 {
             let (live, id) = self.status(&t.state);
             if !id.is_empty() {
-                self.enabled = true;
-                return write_json(
-                    &t.state.join("receiver.json"),
-                    &json!({"enabled":true,"port":port}),
-                );
+                return self.set_ssh_enabled(&t.state,enabled);
             }
             if !live {
                 break;
@@ -501,6 +551,7 @@ impl Receiver {
             p.stop()?;
         }
         self.process = None;
+        self.gateway_port = None;
         self.endpoint.clear();
         Ok(())
     }

@@ -122,7 +122,7 @@ async function exerciseExplorer() {
     };
     await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once: true}));
     const tabs = document.getElementById('workspace-tabs');
-    await waitFor(() => !document.getElementById('add-peer').disabled, 'No node snapshot');
+    await waitFor(() => !document.getElementById('mesh-settings').disabled, 'No node snapshot');
     textButton(tabs, '存储').click();
     await waitFor(() => releaseOldBrowse && polls.length, 'Initial requests missing');
     textButton(byId('rail'), '工作目录').click();

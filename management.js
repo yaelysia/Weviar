@@ -40,7 +40,7 @@
         return callTarget(target,op,params);
     }
     async function callTarget({id,connection}, op, params={}) {
-        if (id !== 'local' && !connection) throw Error('无法确认设备配对，请刷新设备后重新打开节点管理。');
+        if (id !== 'local' && !connection) throw Error('无法确认设备连接，请刷新设备后重新打开节点管理。');
         return api({action:'node-manage',endpoint:id,connection,operation:op,params});
     }
     function refreshDevice(device) {
@@ -227,27 +227,14 @@
                 rowCell(control('探测',()=>action('network-check',{peer:p.endpoint},false)))));
             body.replaceChildren(el('h3','',data.hostname+' · 网络接口'),create('pre',data.interfaces||'未取得系统网络接口信息','management-log'),
                 el('p','quiet','连接耗时包括 SSH 握手及节点状态读取，不是纯网络 RTT。'),
-                el('div','panel table-scroll',makeTable(['配对设备','状态','路径','连接耗时','最近探测','操作'],peers)),
+                el('div','panel table-scroll',makeTable(['已知连接','状态','路径','连接耗时','最近探测','操作'],peers)),
                 el('h3','','当前文件传输'),...data.transfers.map(t=>row(t.name||t.id,resourceBytes(t.bytes)+' / '+resourceBytes(t.total)+' · '+speedText(t.speed))));
         } else if(page==='config') {
             const data=await call('config');if(ticket!==generation)return;
             const port=field('SSH 接入转发端口',data.port,'number');
-            const peerId=field('目标节点 ID',''),account=field('目标 SSH 账户',''),remark=field('配对备注','');
-            const input=f=>f.querySelector('input');
-            const savePair=()=>{
-                const peer=input(peerId).value.trim().toLowerCase();
-                const selected=data.peers.find(p=>p.endpoint===peer);
-                return action('pair-save',{peer,connection:selected?.connection??null,
-                    ssh_user:input(account).value.trim(),name:input(remark).value});
-            };
-            const list=data.peers.map(p=>el('tr','',rowCell(el('div','',el('strong','',p.name),small(p.endpoint))),
-                rowCell(p.ssh_user),rowCell(p.checking?'探测中':p.online?'已连接':'未连接'),
-                rowCell(el('div','actions',control('编辑',()=>{input(peerId).value=p.endpoint;input(account).value=p.ssh_user;input(remark).value=p.remark;}),control('取消配对 '+p.name,()=>action('pair-forget',{peer:p.endpoint,connection:p.connection??null}),true)))));
-            body.replaceChildren(el('div','panel',row('SSH 接入',data.message|| (data.running?'接入已启用':'接入未启用'),port,
-                control('切换接入端口',()=>action('receiver-port',{port:input(port).valueAsNumber},false),true))),
-                el('p','quiet','切换在线接入时会核对 SSH 主机密钥并短暂断开。接入已关闭时只保存端口。配对列表和备注属于当前目标节点。'),
-                el('div','panel table-scroll',makeTable(['设备 / ID','SSH 账户','状态','操作'],list)),
-                el('div','management-fields',peerId,account,remark),control('保存配对',savePair));
+            body.replaceChildren(el('div','panel',row('SSH 接入',data.message || (data.running?'接入已启用':'接入未启用'),port,
+                control('切换接入端口',()=>action('receiver-port',{port:port.querySelector('input').valueAsNumber},false),true))),
+                el('p','quiet','切换端口会核对 SSH 主机密钥并短暂断开当前连接。'));
         } else if(page==='logs') {
             const controls=el('div','actions');
             const pre=create('pre','','management-log');

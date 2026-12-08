@@ -37,6 +37,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 tempfile = "3"
 ureq = { version = "2.12", features = ["json", "proxy-from-env"] }
+ring = "0.17"
 rawzip = "0.5"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 getrandom = "0.2"

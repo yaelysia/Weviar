@@ -269,6 +269,7 @@ fn unpack(archive: &Path, destination: &Path, new: &str, target: &str) -> Result
 fn same_identity(before: &Value, now: &Value) -> bool {
     before["state_id"] == now["state_id"]
         && (before["endpoint"] == "" || before["endpoint"] == now["endpoint"])
+        && (before["mesh_ingress"] != true || now["mesh_ingress"] == true)
 }
 
 fn verify(

@@ -1777,6 +1777,7 @@ dependencies = [
  "libc",
  "portable-pty",
  "rawzip",
+ "ring",
  "rusqlite",
  "same-file",
  "serde",

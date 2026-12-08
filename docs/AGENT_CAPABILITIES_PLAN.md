@@ -34,12 +34,12 @@
 
 ## M1 范围与接口约定
 
-在 M0 目录和分发机制上开放现有节点业务，不修改底层执行架构。新增 42 项原生操作，总计 58 项规范操作（含既有十项 Claude 操作）；新增八项直接工具，总计 15 项直接工具加三个通用工具。普通 MCP 不新增 Codex 派单能力（M3）。
+在 M0 目录和分发机制上开放现有节点业务，不修改底层执行架构。最初新增 42 项原生操作，总计 58 项规范操作（含既有十项 Claude 操作）；新增八项直接工具，总计 15 项直接工具加三个通用工具。普通 MCP 不新增 Codex 派单能力（M3）。
 
 | 能力组 | M1 操作 |
 | --- | --- |
-| device.connection | get、network、probe、refresh、pair、unpair、set_port、enable、disable、authorize_key |
-| device.lifecycle | status、rename、retire、replace、invite、exit |
+| device.connection | get、network、probe、refresh、set_port、enable、disable |
+| device.lifecycle | status、rename、exit（停止本机服务） |
 | device.update | catalog、check、install、restart、launcher_register、launcher_refresh |
 | device.component | install_skill、agent_cli |
 | device.logs | read |
@@ -50,7 +50,7 @@
 | storage.transfer | start、list、results、cancel、log |
 | storage.cloud | summary、set_policy（容量在 M0） |
 
-直接工具补齐设备选择与已有复制工作流；低频维护操作可通过目录检索和精确调用完成。所有远端管理写操作携带已选配对代次；配对更新与退役保留既有代次核验，远端存储复制位置保留各自配对代次。复制任务 owner_device 是当前启动复制工作进程的接入节点，不是源或目的节点。远端已有任务列表/日志保持原管理语义；跨节点通用结果、取消及任务所有权统一留给 M2。云盘策略仍按节点账户与名称完整替换，不实现共享账本。UI 内部浏览器打开、目录复制协议、退役传播及回滚等实现细节不公开为通用工具。权限、执行进程、持久状态、配额和冲突保护使用现有模块；成功的 MCP 写调用唤醒既有 SSE 采样。
+直接工具补齐设备选择与已有复制工作流；低频维护操作可通过目录检索和精确调用完成。成员管理在织域面板办理，先前 6 项配对、授权与退役操作已从当前 MCP 目录移除。所有远端管理写操作携带当前连接代次，远端存储复制位置保留各自配对代次。复制任务 owner_device 是当前启动复制工作进程的接入节点，不是源或目的节点。远端已有任务列表/日志保持原管理语义；跨节点通用结果、取消及任务所有权统一留给 M2。云盘策略仍按节点账户与名称完整替换，不实现共享账本。UI 内部浏览器打开、目录复制协议、退役传播及回滚等实现细节不公开为通用工具。权限、执行进程、持久状态、配额和冲突保护使用现有模块；成功的 MCP 写调用唤醒既有 SSE 采样。
 
 M1 验证复用已有三平台原生 HTTP 和发行包验收：目录与 Schema 一致性、实际本机及双节点管理读写、配对代次拒绝、跨设备真实 SFTP 复制、逐文件结果与取消入口、云盘额度拒绝与流量入账、原有 UI/Claude/Codex 兼容。电源、真实账户公钥授权、安装真实软件等破坏或外部依赖操作不在 CI 中实际执行，复用现有执行器与其隔离测试。
 

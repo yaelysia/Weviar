@@ -1,7 +1,7 @@
 [
   {
     "id": "agent.codex.devices",
-    "description": "查询本机及已配对、公布接单能力的 Codex 设备。返回缓存状态与实际连接代次，不代表当前一定接单成功。List Codex execution devices.",
+    "description": "查询本机及已连接、公布接单能力的 Codex 设备。返回缓存状态与实际连接代次，不代表当前一定接单成功。List Codex execution devices.",
     "keywords": [
       "Codex接单",
       "Codex设备",
@@ -52,7 +52,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         },
         "workspace": {
           "type": "string",
@@ -98,7 +98,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         },
         "request_id": {
           "type": "string",
@@ -259,7 +259,7 @@
             },
             "owner_account": {
               "type": "string",
-              "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+              "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更 SSH 账户访问原账户对象。"
             },
             "kind": {
               "type": "string",
@@ -293,7 +293,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         },
         "request_id": {
           "type": "string",

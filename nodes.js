@@ -22,11 +22,8 @@ let snapshot;
 let devices = new Map();
 let reading;
 let operation = '';
-let importedInvitation = null;
-const sshAccountPattern = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/;
 let exitStatus = '';
 let nextRead = 0;
-let nextCheck = 0;
 let portValue;
 let renderedDevice;
 let installedVersion;
@@ -35,8 +32,8 @@ let settingCategory = 'ssh', railClosed = false, deviceDetails = true;
 const selectedSessions = new Map();
 const settingCategories = [
     ['name','设备名称','computer','设置同步到共享设备目录的本机名称。'],
-    ['ssh','SSH 接入','shield','管理本机的接入状态、SSH 端口及公钥授权。'],
-    ['pairs','本机配对','link','管理本机已授权的设备连接。'],
+    ['ssh','SSH 接入','shield','管理本机 SSH 业务接入及端口。'],
+    ['members','织域成员','link','加入或退出织域，查看成员与本机授权状态。'],
     ['agent','Agent 接入','bot','管理本机 Agent 的接入地址及兼容 Skill。'],
     ['claude','Claude Code','code','检测本机执行账户的 Claude Code 和登录状态。'],
     ['updates','织域更新','refresh','检查并安装此设备的织域更新。'],
@@ -164,13 +161,17 @@ function findPeer(endpoint) {
 }
 
 function indexDevices(panel) {
-    const rows = new Map((panel.directory || []).map(device => [device.id, device]));
+    const directory = new Map((panel.directory || []).map(device => [device.id, device]));
+    const rows = new Map();
+    for (const member of panel.mesh?.members || []) {
+        const id = member.endpoint;
+        rows.set(id, {...directory.get(id), ...member, id, name: member.name || directory.get(id)?.name || id.slice(0, 12)});
+    }
+    const pending = new Set(panel.mesh?.migration_pending || []);
     for (const peer of panel.peers) {
-        if (!rows.has(peer.endpoint)) {
-            const node = peer.result?.node;
-            rows.set(peer.endpoint, {...node, id: peer.endpoint,
-                name: node?.name || peer.name || peer.endpoint.slice(0, 12)});
-        }
+        if (rows.has(peer.endpoint) || (panel.mesh && !pending.has(peer.endpoint))) continue;
+        const known = directory.get(peer.endpoint) || peer.result?.node || peer.last_node;
+        rows.set(peer.endpoint, {...known, id: peer.endpoint, name: known?.name || peer.name || peer.endpoint.slice(0, 12)});
     }
     return rows;
 }
@@ -201,8 +202,6 @@ function peerName(peer) {
 
 function peerState(peer) {
     if (peer.checking) return {label: '正在探测', tone: 'warn', hint: '正在核对 SSH 登录和对端节点服务。'};
-    if (peer.directory_retired)
-        return {label:'目录已退役',tone:'warn',hint:'共享目录已标记退役。本机原有 SSH 配对保留，可在连接设置中取消。'};
     if (!peer.last_checked) return {label: '尚未探测', tone: 'none', hint: '可以探测连接，也可以直接尝试打开终端。'};
     if (!fresh(peer)) return {label: '状态待更新', tone: 'warn', hint: '上次探测结果已过期。重新探测可确认设备当前状态。'};
     if (peer.result?.node) return {label: '在线', tone: 'good', hint: peer.result.message || ''};
@@ -331,21 +330,22 @@ function renderTabs() {
 
 function renderSidebar() {
     const chosen = layout.tabs.find(tab => keyFor(tab) === layout.active)?.endpoint || layout.selected;
-    const shared = [...devices.values()].filter(device => device.id !== snapshot.directory_self);
+    const localId = snapshot.directory_self || snapshot.local.endpoint;
+    const shared = [...devices.values()].filter(device => device.id !== localId);
     const rows = [{
         id: LOCAL, identity: snapshot.directory_self || snapshot.local.endpoint || LOCAL, name: snapshot.local.name || '本机',
         note: [platform(snapshot.local.platform), '当前设备'].filter(Boolean).join(' · '),
         hint: '本机', group: 'local', tone: snapshot.local.running ? 'good' : 'none'
     }, ...shared.map(device => {
         const peer = findPeer(device.id);
-        const state = peer ? peerState(peer) : {label: '未在本机配对', tone: 'none'};
+        const state = peer ? peerState(peer) : {label: '尚无连接采样', tone: 'none'};
         return {id: device.id, identity: device.id, name: device.name, tone: state.tone,
-            group: peer ? 'paired' : 'shared', hint: peer ? '' : '未配对',
+            group: device.incarnation ? 'members' : 'pending', hint: '',
             note: [platform(device.platform), state.label].filter(Boolean).join(' · ')};
     })].sort((left,right) => left.identity.localeCompare(right.identity));
     updateList('devices', [rows, chosen], () => {
         const groups = [];
-        for (const [key, label] of [['local','当前设备'],['paired','已配对设备'],['shared','共享设备 · 未配对']]) {
+        for (const [key, label] of [['local','当前设备'],['members','织域成员'],['pending','等待迁入']]) {
             const group = create('section', '', 'device-group');
             const heading = create('div', label, 'rail-heading');
             group.append(heading);
@@ -364,8 +364,8 @@ function renderSidebar() {
                 }
                 group.append(control);
             }
-            if (group.children.length > 1 || key === 'paired') {
-                if (key === 'paired' && group.children.length === 1) group.append(create('p', '尚未配对设备', 'rail-empty quiet'));
+            if (group.children.length > 1 || key === 'members') {
+                if (key === 'members' && group.children.length === 1) group.append(create('p', '暂无其他成员', 'rail-empty quiet'));
                 groups.push(group);
             }
         }
@@ -493,7 +493,7 @@ function renderResources(){
     $('device-sample-time').textContent=note;
     $('device-open-storage').disabled=!current;
     updateList('resource-detail',[layout.selected,current],()=>{
-        if(!s)return [el('div','panel missing-info',current?'等待节点资源采样。':'请先配对设备以获取资源数据。')];
+        if(!s)return [el('div','panel missing-info',current?'等待节点资源采样。':'等待设备连接并采样。')];
         const items=[metricCard('CPU · '+(s.cpu?.logical??'未知')+' 逻辑核',resourcePercent(s.cpu?.percent),s.cpu?.model||'型号未知',s.cpu?.percent,100),
             metricCard('内存 · 可用 / 总量',amountPair(s.memory?.available,s.memory?.total),memoryDetail(s.memory),s.memory?.used,s.memory?.total)];
         for(const g of s.gpus||[]){
@@ -728,13 +728,13 @@ function renderDevice() {
     $('connection-details').hidden = !deviceDetails;
     $('device-detail-layout').classList.toggle('no-details', !deviceDetails);
     const sample = isLocal ? snapshot.local_resources : peer?.result?.resources || peer?.last_resources;
-    $('device-platform').textContent = [isLocal ? '当前设备' : '共享设备', sample?.os || platform(source?.platform), sample?.arch].filter(Boolean).join(' · ');
+    $('device-platform').textContent = [isLocal ? '当前设备' : source?.incarnation ? '织域成员' : '等待迁入', sample?.os || platform(source?.platform), sample?.arch].filter(Boolean).join(' · ');
     const state = isLocal ? {
         label: snapshot.busy ? '正在更新接入' : local.running ? '接入已启用' : '接入未启用',
         tone: local.running && !snapshot.busy ? 'good' : 'warn',
         hint: snapshot.message || (local.running ? '' : '可在本机连接设置中启用接入。')
     } : peer ? peerState(peer) : {
-        label: '未在本机配对', tone: 'none', hint: '能力来自共享目录。要从本机操作此设备，请先配对。'
+        label: '等待授权', tone: 'warn', hint: '本机正在同步成员访问配置。'
     };
     badge('device-status', state);
     show('device-message', state.hint);
@@ -744,7 +744,8 @@ function renderDevice() {
         ['接入状态', local.running ? '接入已启用' : '接入未启用'],
         ['SSH 端口', local.ssh_port == null ? '—' : String(local.ssh_port)],
         ['设备 ID', snapshot.directory_self || local.endpoint || '启用接入后显示', true]
-    ] : peer ? peerFacts(peer) : [['设备 ID', layout.selected, true], ['配对状态', '未在本机配对']];
+    ] : peer ? peerFacts(peer) : [['设备 ID', layout.selected, true], ['成员状态', '正在同步访问配置']];
+    if (source?.incarnation) facts.push(['本机授权', source.applied === true ? '已就绪' : '待应用']);
     updateList('device-facts', facts, () => facts.map(fact));
     renderResources();
 
@@ -783,7 +784,6 @@ function renderDevice() {
             }
         }
         if (boundConsole && nativeConsole) rows.push(capability('项目同步', '管理本机与云端的文件和 Git 同步。', syncConsoleLink()));
-        if (!canOperate) rows.push(button('在本机配对', () => showPair(null, source.id)));
         $('capability-count').textContent = rows.filter(row => row.className === 'capability').length + ' 项';
         return rows.length ? rows : [create('p', '暂无可用能力', 'quiet')];
     });
@@ -793,8 +793,9 @@ function renderSettings() {
     const local = snapshot.local;
     renderSettingNavigation();
     renderUpdates();
+    const sshEnabled = local.ssh_enabled ?? local.running;
     $('settings-status').hidden = settingCategory !== 'ssh';
-    badge('settings-status', {label: local.running ? '接入已启用' : '接入未启用', tone: local.running ? 'good' : 'none'});
+    badge('settings-status', {label: sshEnabled ? 'SSH 已启用' : 'SSH 已暂停', tone: sshEnabled ? 'good' : 'none'});
     const localId = snapshot.directory_self || local.endpoint || '';
     $('local-device-id').textContent = localId || '启用接入后显示';
     $('copy-local-id').disabled = !localId;
@@ -809,17 +810,13 @@ function renderSettings() {
         portValue = local.ssh_port;
         $('local-port').value = portValue || 22;
     }
-    $('local-key').value = local.ssh_public_key || '';
-    $('local-key').placeholder = '启用接入或首次探测对端后显示';
-    $('copy-key').disabled = !local.ssh_public_key;
-    $('copy-invitation').disabled = !endpointPattern.test(localId) || !sshAccountPattern.test(local.ssh_account || '') || !local.ssh_public_key;
-    $('local-connection-status').textContent = snapshot.message || (local.running ? '接入已启用' : '接入未启用');
-    $('enable').hidden = Boolean(local.running);
-    $('disable').hidden = !local.running;
-    $('enable').disabled = snapshot.busy || local.running || !!operation;
-    $('disable').disabled = snapshot.busy || !local.running || !!operation;
-    $('local-port').disabled = snapshot.busy || local.running;
-    for (const id of ['settings-pair', 'save-name', 'agent-settings', 'detect-claude']) $(id).disabled = !!operation;
+    $('local-connection-status').textContent = snapshot.message || (sshEnabled ? 'SSH 已启用' : 'SSH 已暂停');
+    $('enable').hidden = Boolean(sshEnabled);
+    $('disable').hidden = !sshEnabled;
+    $('enable').disabled = snapshot.busy || sshEnabled || !!operation;
+    $('disable').disabled = snapshot.busy || !sshEnabled || !!operation;
+    $('local-port').disabled = snapshot.busy || sshEnabled;
+    for (const id of ['save-name', 'agent-settings', 'detect-claude']) $(id).disabled = !!operation;
     $('mcp-address').value = location.origin + '/mcp';
     const skills = (snapshot.agent_skills || []).map(id => capabilityNames['agent.' + id]).filter(Boolean);
     $('agent-skill-status').textContent = skills.length ? '已安装到 ' + skills.join('、') : '未安装';
@@ -838,42 +835,93 @@ function renderSettings() {
         if (!legacyClaude(previous)) return [];
         return [capability('已绑定的同步协作台', peerName(previous), syncConsoleLink())];
     });
-    const pairs = snapshot.peers.map(peer => ({peer, name: peerName(peer), state: peerState(peer)}));
-    updateList('pairs', [pairs, !!operation], () => {
-        if (!pairs.length) return [create('p', '本机尚未配对其他设备。', 'quiet empty')];
-        const table = create('div', '', 'pair-table');
-        const head = create('div', '', 'pair-table-head');
-        head.append(...['设备', 'SSH 账号', '连接状态', '操作'].map(label => create('span', label)));
+    renderMembers();
+}
+
+function retireMember(member) {
+    if (!member?.incarnation || operation) return;
+    if (!confirm('从整个织域退役 ' + (member.name || member.endpoint) + '？其他成员将同步撤销本次入域的访问授权。')) return;
+    return perform({action: 'mesh-retire', endpoint: member.endpoint, incarnation: member.incarnation}, () => {
+        if (layout.selected === member.endpoint) {
+            layout.selected = LOCAL;
+            saveLayout();
+        }
+        show('operation-message', '已提交成员退役，离线设备将在恢复连接后同步。');
+    });
+}
+
+function renderMembers() {
+    const mesh = snapshot.mesh || {};
+    const joined = Boolean(mesh.domain);
+    const locked = !snapshot.mesh || Boolean(operation);
+    const self = snapshot.directory_self || snapshot.local.endpoint;
+    $('mesh-domain').textContent = joined ? '织域 ID · ' + mesh.domain : mesh.left ? '本机已退出织域' : '本机尚未加入织域';
+    show('mesh-error', mesh.error || '');
+    $('mesh-admin').hidden = !mesh.requires_shared_admin;
+    $('mesh-admin').disabled = locked;
+    $('mesh-enroll').hidden = joined;
+    $('mesh-accept-form').hidden = $('mesh-leave').hidden = !joined;
+    for (const id of ['mesh-create','mesh-request','mesh-leave']) $(id).disabled = locked;
+    $('mesh-accept').disabled = locked || !previewApplication();
+    if (joined) {
+        $('mesh-request-result').hidden = true;
+        $('mesh-code').value = '';
+    }
+    const pending = mesh.migration_pending || [];
+    show('mesh-pending', pending.length ? '等待自动迁入 · ' + pending.map(id => devices.get(id)?.name || id).join('、') : '');
+    const unsynced = mesh.pending_sync || [];
+    show('mesh-propagation', unsynced.length ? (mesh.left ? '退出通知等待送达' : '成员变更等待同步') + ' · '
+        + unsynced.map(id => devices.get(id)?.name || id).join('、') : '');
+    const members = (mesh.members || []).map(member => {
+        const local = member.endpoint === self;
+        const peer = findPeer(member.endpoint);
+        const reachable = local ? '本机' : peer ? peerState(peer).label : '尚无连接采样';
+        return {member, local, reachable};
+    });
+    updateList('members', [members, locked], () => {
+        if (!members.length) return [create('p', '暂无成员', 'quiet empty')];
+        const table = create('div', '', 'member-table');
+        const head = create('div', '', 'member-table-head');
+        head.append(...['设备', 'SSH 账号', '本机授权 / 连接', '操作'].map(label => create('span', label)));
         table.append(head);
-        for (const {peer, name, state} of pairs) {
-            const row = create('div', '', 'pair-row');
-            const identity = create('div', '', 'pair-name');
-            const label = create('div', '', 'pair-name-text');
-            label.append(create('strong', name));
-            if (peer.name && peer.name !== name) label.append(create('small', '备注：' + peer.name));
+        for (const {member, local, reachable} of members) {
+            const row = create('div', '', 'member-row');
+            const identity = create('div', '', 'member-name');
+            const label = create('div', '', 'member-name-text');
+            label.append(create('strong', member.name || member.endpoint));
             identity.append(consoleIcon('computer'), label);
-            identity.title = peer.endpoint;
-            const account = create('span', peer.ssh_user || '—', 'mono pair-account');
-            const status = create('div', '', 'pair-state');
-            const marker = create('span', state.label, 'badge');
-            marker.dataset.tone = state.tone;
-            status.append(marker);
-            if (peer.error) status.append(create('p', peer.error, 'quiet pair-error'));
-            const actions = create('div', '', 'actions pair-actions');
-            const controls = [
-                button('打开终端', () => openTerminal(peer)),
-                button('探测', () => perform({action:'check', endpoint:peer.endpoint})),
-                button('编辑', () => showPair(peer)),
-                button('取消配对', () => perform({action:'forget', endpoint:peer.endpoint},
-                    () => show('operation-message', '已取消本机配对。共享设备记录仍保留。')), 'danger')
-            ];
-            for (const control of controls) control.disabled = peer.checking || !!operation;
-            actions.append(...controls);
-            row.append(identity, account, status, actions);
+            identity.title = member.endpoint;
+            const status = create('div', '', 'member-state');
+            status.append(create('span', local ? '本机' : member.applied === true ? '已就绪' : '待应用', 'badge'));
+            if (!local) status.append(create('p', reachable, 'quiet'));
+            const actions = create('div', '', 'actions member-actions');
+            if (!local) {
+                const open = button('查看设备', () => selectDevice(member.endpoint));
+                const retire = button('退役', () => retireMember(member), 'danger');
+                retire.disabled = locked;
+                actions.append(open, retire);
+            }
+            row.append(identity, create('span', member.ssh_user || '—', 'mono member-account'), status, actions);
             table.append(row);
         }
         return [table];
     });
+}
+
+function previewApplication() {
+    const code = ($('mesh-application').value || '').trim();
+    const prefix = 'wevia-join-v1.';
+    let profile;
+    if (code.startsWith(prefix) && code.length <= 65536) {
+        try {
+            const raw = atob(code.slice(prefix.length).replace(/-/g, '+').replace(/_/g, '/'));
+            const data = JSON.parse(new TextDecoder().decode(Uint8Array.from(raw, c => c.charCodeAt(0))));
+            if (endpointPattern.test(data.profile?.endpoint) && typeof data.profile.name === 'string') profile = data.profile;
+        } catch { /* The backend verifies the complete signed application. */ }
+    }
+    $('mesh-preview').textContent = profile ? (profile.name || '新设备') + ' · ' + profile.endpoint
+        : code ? '无法识别申请码，请从新设备重新复制。' : '';
+    return profile;
 }
 
 function renderUpdates() {
@@ -959,7 +1007,7 @@ function renderWork(tab) {
     const boundConsole = tab.kind === 'claude' && legacyClaude(peer);
     const nativeConsole = boundConsole && peer.result?.node?.capabilities?.includes('agent.claude-code.console');
     let message = '已恢复工作区。重新打开时会新建一个 SSH 连接。';
-    if (!peer && !local) message = '这台设备已不在配对列表。重新添加设备后可继续使用。';
+    if (!peer && !local) message = '当前没有此设备的可用连接。请查看织域成员状态。';
     else if (tab.kind === 'claude') {
         if (boundConsole && !nativeConsole) message = '继续已有项目、会话和文件同步。';
         else message = canOpenClaude(peer,local) ? '使用 ' + name + ' 上的项目目录和 Claude Code 会话。' : '这台设备还没有公布 Claude Code 工作区。';
@@ -1124,7 +1172,7 @@ function render() {
     if (exitStatus) {
         $('node-workspace').hidden = true;
         $('exit-view').hidden = false;
-        show('exit-status', exitStatus === 'stopped' ? '织域已退出。重新打开 Wevia 即可启动。' : '正在退出织域…');
+        show('exit-status', exitStatus === 'stopped' ? '本机服务已停止。重新打开 Wevia 即可启动。' : '正在停止本机服务…');
         return;
     }
     renderTabs();
@@ -1141,7 +1189,6 @@ function render() {
     const settings = layout.active === SETTINGS;
     const overview = layout.active === OVERVIEW, cloud = layout.active === CLOUD;
     const full = overview || cloud;
-    const peer = findPeer(layout.selected);
     $('node-toolbar').hidden = $('workspace-content').hidden = $('node-footer').hidden = storage;
     $('device-tools').hidden = storage || settings || full || !!tab;
     $('overview-tools').hidden = !overview;
@@ -1155,16 +1202,12 @@ function render() {
     $('node-rail-toggle').setAttribute('aria-pressed', String(!railClosed));
     $('node-details-toggle').hidden = storage || settings || full || !!tab;
     $('node-details-toggle').setAttribute('aria-pressed', String(deviceDetails));
-    $('rail-note').textContent = settings ? '这些设置仅作用于当前设备。' :
-        '共享目录中的设备不等于已获得访问权限。实际操作使用本机配对和目标设备授权。';
+    $('rail-note').textContent = '';
     $('footer-context').textContent = tab ? workKinds[tab.kind] : settings ? '当前设备 ' + (local.name || '本机') : overview ? '资源总览' : cloud ? '云盘管理' : '设备';
     $('footer-version').textContent = local.version ? 'Wevia ' + local.version : '';
-    $('add-peer').disabled = Boolean(operation);
+    $('mesh-settings').disabled = false;
     $('refresh').disabled = Boolean(operation);
-    $('edit-peer').disabled = !peer || peer.checking || Boolean(operation);
-    const canRetire = layout.selected !== LOCAL && (Boolean(peer) || (snapshot.directory || []).some(row=>row.id===layout.selected));
-    $('retire-peer').disabled = !canRetire || Boolean(operation);
-    $('replace-peer').disabled = !canRetire || Boolean(operation) || !snapshot.peers.some(p=>p.endpoint!==layout.selected && !p.directory_retired && fresh(p) && p.result?.node && !p.checking);
+    $('retire-member').disabled = !devices.get(layout.selected)?.incarnation || layout.selected === LOCAL || Boolean(operation);
     $('settings-view').hidden = layout.active !== SETTINGS;
     $('storage-view').hidden = layout.active !== STORAGE;
     $('device-view').hidden = layout.active !== DEVICE;
@@ -1241,7 +1284,11 @@ function applySnapshot(value, changes = value) {
         return;
     }
     installedVersion = value.local.version;
-    if (changes.peers || changes.storage_devices || changes.directory || changes.local || !snapshot) {
+    if (snapshot && changes.mesh && value.mesh?.domain !== snapshot.mesh?.domain) {
+        $('mesh-application').value = $('mesh-code').value = '';
+        $('mesh-request-result').hidden = true;
+    }
+    if (changes.mesh || changes.peers || changes.storage_devices || changes.directory || changes.local || !snapshot) {
         clearChangedConnections(snapshot, value);
         devices = indexDevices(value);
         storageView.sync(value);
@@ -1252,7 +1299,7 @@ function applySnapshot(value, changes = value) {
     show('api-error', '');
     $('summary').dataset.tone = 'good';
     if (changes.management_jobs) document.dispatchEvent(new Event('wevia-management-jobs'));
-    if (changes.local || changes.peers || changes.directory || changes.update || changes.busy !== undefined ||
+    if (changes.mesh || changes.local || changes.peers || changes.directory || changes.update || changes.busy !== undefined ||
             changes.claude_discovery || changes.agent_skills || changes.custom_name !== undefined || changes.message !== undefined) {
         render();
     } else if (changes.local_resources) {
@@ -1329,23 +1376,9 @@ function openTerminal(peer) {
     });
 }
 
-function showPair(peer, endpoint = '') {
-    $('pair-title').textContent = peer ? '编辑设备' : '添加设备';
-    $('peer-endpoint').value = peer?.endpoint || endpoint;
-    $('peer-endpoint').readOnly = Boolean(peer || endpoint);
-    $('peer-name').value = peer?.name || '';
-    $('peer-user').value = peer?.ssh_user || '';
-    $('pair-error').textContent = '';
-    $('peer-invitation').value = '';
-    $('peer-invitation').disabled = false;
-    $('read-invitation').disabled = false;
-    clearInvitation();
-    $('pair-dialog').showModal();
-}
-
-for (const [id,icon] of [['add-peer','plus'],['refresh','refresh'],['edit-peer','edit'],['device-settings','settings'],
+for (const [id,icon] of [['mesh-settings','link'],['refresh','refresh'],['device-settings','settings'],
     ['back-device','back'],['exit-node','power'],['node-rail-toggle','sidebar'],['node-details-toggle','details'],
-    ['copy-key','copy'],['copy-local-id','copy']]) decorateButton($(id), icon);
+    ['mesh-copy','copy'],['copy-local-id','copy']]) decorateButton($(id), icon);
 $('overview-refresh').addEventListener('click',()=>{perform({action:'refresh-resources'});refreshCloud(true);});
 $('overview-devices-link').addEventListener('click',()=>activate(DEVICE));
 $('overview-cloud').addEventListener('click',()=>activate(CLOUD));
@@ -1363,98 +1396,35 @@ $('node-details-toggle').addEventListener('click', () => {
 });
 $('device-settings').addEventListener('click', () => { settingCategory = 'ssh'; activate(SETTINGS); });
 $('back-device').addEventListener('click', () => activate(DEVICE));
-$('edit-peer').addEventListener('click', () => { const peer = findPeer(layout.selected); if (peer) showPair(peer); });
-$('copy-key').addEventListener('click', () => copyValue($('local-key').value, $('local-key')));
-$('copy-invitation').addEventListener('click', () => {
-    const local = snapshot.local;
-    const input=$('local-invitation');
-    input.hidden=false;
-    input.value=JSON.stringify({type:'wevia-invitation-v1', endpoint:snapshot.directory_self || local.endpoint,
-        ssh_user:local.ssh_account, name:local.name, public_key:local.ssh_public_key});
-    copyValue(input.value,input);
+$('mesh-settings').addEventListener('click', () => { settingCategory = 'members'; activate(SETTINGS); });
+$('mesh-create').addEventListener('click', () => perform({action:'mesh-create'}));
+$('mesh-request').addEventListener('click', () => perform({action:'mesh-join-request'}, reply => {
+    if (snapshot.mesh?.domain) return;
+    $('mesh-code').value = reply.code;
+    const minutes = Math.ceil(reply.expires_in / 60);
+    $('mesh-code-label').textContent = Number.isFinite(minutes) ? '本机入域申请码 · ' + minutes + ' 分钟内有效' : '本机入域申请码';
+    $('mesh-request-result').hidden = false;
+}));
+$('mesh-copy').addEventListener('click', () => copyValue($('mesh-code').value, $('mesh-code')));
+$('mesh-application').addEventListener('input', () => { $('mesh-accept').disabled = Boolean(operation) || !previewApplication(); });
+$('mesh-accept-form').addEventListener('submit', event => {
+    event.preventDefault();
+    if (!previewApplication() || !snapshot?.mesh?.domain) return;
+    const code = $('mesh-application').value.trim();
+    perform({action:'mesh-accept', code}, () => {
+        if ($('mesh-application').value.trim() === code) $('mesh-application').value = '';
+        show('operation-message', '已接纳设备。');
+    });
 });
-function parseInvitation(text) {
-    if (typeof text !== 'string' || text.length > 4096) throw new Error('邀请格式无效。');
-    const invite = JSON.parse(text);
-    if (!invite || invite.type !== 'wevia-invitation-v1' || typeof invite.endpoint !== 'string' || !endpointPattern.test(invite.endpoint)
-        || typeof invite.ssh_user !== 'string' || !sshAccountPattern.test(invite.ssh_user)
-        || typeof invite.public_key !== 'string' || !/^ssh-ed25519 [A-Za-z0-9+/]{68}(?: [^\r\n]*)?$/.test(invite.public_key))
-        throw new Error('邀请格式无效。');
-    const key = invite.public_key.split(' ')[1];
-    const raw = atob(key);
-    if (raw.length !== 51 || !raw.startsWith('\0\0\0\x0bssh-ed25519\0\0\0\x20'))
-        throw new Error('邀请公钥无效。');
-    return {endpoint:invite.endpoint.toLowerCase(),ssh_user:invite.ssh_user,
-        name:typeof invite.name==='string' && !/[\x00-\x1f\x7f]/.test(invite.name)?Array.from(invite.name.trim()).slice(0,80).join(''):'',
-        public_key:'ssh-ed25519 '+key};
-}
-function clearInvitation() {
-    importedInvitation = null;
-    $('authorize-invitation').disabled = $('copy-invitation-key').disabled = true;
-    $('invitation-key').textContent = '';
-}
-$('peer-invitation').addEventListener('input',clearInvitation);
-for (const id of ['peer-endpoint','peer-user']) $(id).addEventListener('input',()=>{
-    if (importedInvitation && ($('peer-endpoint').value.trim().toLowerCase()!==importedInvitation.endpoint
-        || $('peer-user').value.trim()!==importedInvitation.ssh_user)) clearInvitation();
+$('mesh-leave').addEventListener('click', () => {
+    if (confirm('本机退出织域并撤销本次入域的访问授权？')) perform({action:'mesh-leave'});
 });
-$('read-invitation').addEventListener('click', () => {
-    try {
-        const invite = parseInvitation($('peer-invitation').value);
-        if (invite.endpoint === (snapshot.directory_self || snapshot.local.endpoint)) throw new Error('这是本机邀请。');
-        if ($('peer-endpoint').readOnly && invite.endpoint!==$('peer-endpoint').value.toLowerCase())
-            throw new Error('邀请与当前选中的设备 ID 不一致。');
-        $('peer-endpoint').value = invite.endpoint;
-        $('peer-user').value = invite.ssh_user;
-        if (!$('peer-name').value.trim()) $('peer-name').value = invite.name;
-        importedInvitation=invite;
-        $('authorize-invitation').disabled=$('copy-invitation-key').disabled=false;
-        $('invitation-key').textContent = '对端登录公钥（请核对身份）：' + invite.public_key;
-        $('pair-error').textContent = '';
-    } catch (error) {
-        clearInvitation();
-        $('pair-error').textContent = error.message;
-    }
+$('mesh-admin').addEventListener('click', () => {
+    if (confirm('允许织域在 Windows 共享管理员 SSH 授权文件中维护成员公钥？此文件对本机管理员账户共享。'))
+        perform({action:'mesh-enable-shared-admin'});
 });
-$('copy-invitation-key').addEventListener('click',()=>{if(importedInvitation)copyValue(importedInvitation.public_key);});
-$('authorize-invitation').addEventListener('click',()=> {
-    const invite=importedInvitation;
-    if (!invite || operation || !confirm('允许此邀请中的公钥登录本机 SSH 账户？请先核对对端设备身份。')) return;
-    const stillSelected=()=>importedInvitation===invite && $('pair-dialog').open;
-    const authorize=shared_admin=>perform({action:'authorize-peer-key',endpoint:invite.endpoint,public_key:invite.public_key,shared_admin},
-        result=>{
-            if (!stillSelected()) return;
-            if (result.requires_shared_admin) {
-                if (confirm('Windows 默认管理员公钥文件由管理员账户共享。确认将此公钥授权到共享管理员公钥文件？'))
-                    queueMicrotask(()=>{if(stillSelected())authorize(true);});
-                return;
-            }
-            $('pair-error').textContent='';
-            $('invitation-key').textContent=(result.added?'已写入公钥：':'公钥已存在：')+result.path+'；请以对端实际 SSH 探测结果为准。';
-        },
-        message=>{if(stillSelected())$('pair-error').textContent=message;});
-    authorize(false);
-});
-$('retire-peer').addEventListener('click', () => {
-    const endpoint = layout.selected;
-    if (confirm('退役此设备？本机配对将解除，退役记录会随共享目录传播；其他节点的 SSH 授权不自动撤销。')) {
-        perform({action:'retire', endpoint, connection:findPeer(endpoint)?.connection ?? null}, () => {selectDevice(LOCAL); show('operation-message','设备已退役。');});
-    }
-});
-$('replace-peer').addEventListener('click', () => {
-    const endpoint = layout.selected;
-    const candidates = snapshot.peers.filter(p=>p.endpoint!==endpoint && !p.directory_retired && fresh(p) && p.result?.node && !p.checking);
-    if (!candidates.length) return;
-    const choice = prompt('选择已独立配对并探测成功的接替设备（输入编号）：\n' + candidates.map((p,i)=>(i+1)+'. '+peerName(p)+' · '+p.endpoint.slice(0,12)).join('\n'));
-    if (choice === null) return;
-    const selected = candidates[Number(choice)-1];
-    if (!selected || !/^\d+$/.test(choice.trim())) {show('operation-message','无效的设备编号。');return;}
-    if (confirm('将旧设备退役，由 '+peerName(selected)+' 接替？不继承旧 SSH 授权。')) {
-        perform({action:'replace', endpoint, connection:findPeer(endpoint)?.connection ?? null, replacement:selected.endpoint, replacement_connection:selected.connection},()=>{selectDevice(selected.endpoint);show('operation-message','设备身份已接替。');});
-    }
-});
+$('retire-member').addEventListener('click', () => retireMember(devices.get(layout.selected)));
 $('copy-local-id').addEventListener('click', () => copyValue(snapshot.directory_self || snapshot.local.endpoint));
-$('add-peer').addEventListener('click', () => showPair());
 $('launcher-register').addEventListener('click', () => {
     const path = prompt('填写原安装目录中用于双击的 Wevia.exe 或 wevia 的完整路径：',snapshot.launcher_update?.path || '');
     if (path?.trim()) perform({action:'launcher-register',path:path.trim()});
@@ -1467,7 +1437,6 @@ $('wevia-update-install').addEventListener('click', () => {
         perform({action:'update-install', version}, () => { nextRead = 0; });
     }
 });
-$('settings-pair').addEventListener('click', () => showPair());
 $('exit-node').addEventListener('click', () => perform({action: 'exit-node'}));
 $('exit-node-service').addEventListener('click', () => $('exit-node').click());
 $('work-terminal-open').addEventListener('click', () => {
@@ -1485,22 +1454,6 @@ $('copy-mcp').addEventListener('click', async () => {
     const input = $('mcp-address');
     try { await navigator.clipboard.writeText(input.value); }
     catch { input.focus(); input.select(); }
-});
-$('pair-close').addEventListener('click', () => $('pair-dialog').close());
-$('pair-dialog').addEventListener('close',clearInvitation);
-$('pair-form').addEventListener('submit', async event => {
-    event.preventDefault();
-    if (operation) return;
-    const payload = {action: 'save', endpoint: $('peer-endpoint').value.trim().toLowerCase(),
-        name: $('peer-name').value.trim(), ssh_user: $('peer-user').value.trim()};
-    $('pair-save').disabled = true;
-    $('pair-error').textContent = '';
-    await perform(payload, () => {
-        $('pair-dialog').close();
-        if (layout.active !== SETTINGS) selectDevice(payload.endpoint);
-        show('operation-message', '设备已保存，正在探测 SSH 连接。');
-    }, message => { $('pair-error').textContent = message; });
-    $('pair-save').disabled = false;
 });
 $('refresh').addEventListener('click', () => perform({action: 'recheck'}, () => show('operation-message', '已请求重新探测设备。')));
 $('local-form').addEventListener('submit', event => {
@@ -1526,10 +1479,6 @@ async function update() {
     if (snapshot && [OVERVIEW,CLOUD,STORAGE].includes(layout.active)) refreshCloud();
     if (!panelLive && Date.now() >= nextRead) await load();
     startPanelEvents();
-    if (snapshot && !operation && !exitStatus && !updateInProgress && Date.now() >= nextCheck) {
-        nextCheck = Date.now() + 60000;
-        try { await api({action: 'refresh'}); } catch {}
-    }
 }
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) stopPanelEvents();

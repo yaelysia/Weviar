@@ -33,7 +33,7 @@
   },
   {
     "id": "device.connection.get",
-    "description": "查询所选节点自己的配对配置及配对代次、接入端口和状态。Query pairing configuration.",
+    "description": "查询所选节点自己的配对配置及连接代次、接入端口和状态。Query pairing configuration.",
     "keywords": [
       "配对配置",
       "连接配置",
@@ -101,7 +101,7 @@
   },
   {
     "id": "device.connection.probe",
-    "description": "请求所选节点探测它已配对的另一个节点，返回受理状态，不代表连接已成功。Probe a paired peer.",
+    "description": "请求所选节点探测它已配对的另一个节点，返回受理状态，不代表连接已成功。Probe a known connection.",
     "keywords": [
       "连接探测",
       "检测连接",
@@ -138,7 +138,7 @@
   },
   {
     "id": "device.connection.refresh",
-    "description": "请求当前接入节点刷新配对设备的探测；force=true 时重新检查全部设备。Refresh peer probes.",
+    "description": "请求当前接入节点刷新已配置连接的设备的探测；force=true 时重新检查全部设备。Refresh peer probes.",
     "keywords": [
       "刷新设备",
       "批量探测",
@@ -157,116 +157,10 @@
       "properties": {
         "force": {
           "type": "boolean",
-          "description": "是否重新探测全部配对设备，默认 false。"
+          "description": "是否重新探测全部已配置连接的设备，默认 false。"
         }
       },
       "required": [],
-      "additionalProperties": false
-    }
-  },
-  {
-    "id": "device.connection.pair",
-    "description": "在所选节点创建或修改一个配对记录，必须保留原 SSH 账户授权边界。配对不会自动授权目标 SSH 账户。Save pairing.",
-    "keywords": [
-      "添加设备",
-      "修改配对",
-      "pair device"
-    ],
-    "tags": [
-      "management",
-      "device"
-    ],
-    "scope": "device",
-    "required_capabilities": [
-      "node.management.v1"
-    ],
-    "requires_rclone": false,
-    "read_only": false,
-    "destructive": true,
-    "schema": {
-      "type": "object",
-      "properties": {
-        "device": {
-          "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
-        },
-        "peer": {
-          "type": "string",
-          "description": "目标节点的完整设备 ID，不使用显示名称。"
-        },
-        "ssh_user": {
-          "type": "string",
-          "description": "对端实际 SSH 账户。"
-        },
-        "name": {
-          "type": "string",
-          "description": "可选备注，默认空。"
-        },
-        "peer_connection": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "从设备连接配置或状态查询取得的配对代次；仅新建或仅共享发现的未配对设备使用 null。"
-        }
-      },
-      "required": [
-        "device",
-        "peer",
-        "ssh_user",
-        "peer_connection"
-      ],
-      "additionalProperties": false
-    }
-  },
-  {
-    "id": "device.connection.unpair",
-    "description": "解除所选节点与 peer 的本地配对，保留共享目录及对端账户原有授权。Remove pairing.",
-    "keywords": [
-      "取消配对",
-      "删除配对",
-      "unpair"
-    ],
-    "tags": [
-      "management",
-      "device"
-    ],
-    "scope": "device",
-    "required_capabilities": [
-      "node.management.v1"
-    ],
-    "requires_rclone": false,
-    "read_only": false,
-    "destructive": true,
-    "schema": {
-      "type": "object",
-      "properties": {
-        "device": {
-          "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
-        },
-        "peer": {
-          "type": "string",
-          "description": "目标节点的完整设备 ID，不使用显示名称。"
-        },
-        "peer_connection": {
-          "type": "string",
-          "description": "所选节点配置返回的 peer 配对代次。"
-        }
-      },
-      "required": [
-        "device",
-        "peer",
-        "peer_connection"
-      ],
       "additionalProperties": false
     }
   },
@@ -298,7 +192,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         },
         "port": {
           "type": "integer",
@@ -370,47 +264,6 @@
     }
   },
   {
-    "id": "device.connection.authorize_key",
-    "description": "仅在用户明确确认对端身份、公钥及授权账户时，将邀请公钥写入当前 SSH 账户的授权文件。Windows 共享管理员授权须明确指定 shared_admin=true；不自动扩大授权范围。Authorize a verified invitation key.",
-    "keywords": [
-      "授权公钥",
-      "SSH授权",
-      "authorize key",
-      "invitation"
-    ],
-    "tags": [
-      "management",
-      "device"
-    ],
-    "scope": "access_node",
-    "required_capabilities": [],
-    "requires_rclone": false,
-    "read_only": false,
-    "destructive": true,
-    "schema": {
-      "type": "object",
-      "properties": {
-        "peer": {
-          "type": "string",
-          "description": "目标节点的完整设备 ID，不使用显示名称。"
-        },
-        "public_key": {
-          "type": "string",
-          "description": "经过身份核对的完整 ssh-ed25519 公钥，不能从不可信事件或日志自动采纳。"
-        },
-        "shared_admin": {
-          "type": "boolean",
-          "description": "明确同意 Windows 共享管理员公钥文件时才为 true，默认 false。"
-        }
-      },
-      "required": [
-        "peer",
-        "public_key"
-      ],
-      "additionalProperties": false
-    }
-  },
-  {
     "id": "device.lifecycle.rename",
     "description": "修改所选节点的共享名称。Rename device.",
     "keywords": [
@@ -438,7 +291,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         },
         "name": {
           "type": "string",
@@ -453,121 +306,9 @@
     }
   },
   {
-    "id": "device.lifecycle.retire",
-    "description": "退役当前设备目录中的旧设备，沿用现有退役记录传播和本机配对清理。Retire old device.",
-    "keywords": [
-      "设备退役",
-      "清理旧设备",
-      "retire"
-    ],
-    "tags": [
-      "management",
-      "device"
-    ],
-    "scope": "access_node",
-    "required_capabilities": [],
-    "requires_rclone": false,
-    "read_only": false,
-    "destructive": true,
-    "schema": {
-      "type": "object",
-      "properties": {
-        "peer": {
-          "type": "string",
-          "description": "目标节点的完整设备 ID，不使用显示名称。"
-        },
-        "peer_connection": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "从设备连接配置或状态查询取得的配对代次；仅新建或仅共享发现的未配对设备使用 null。"
-        }
-      },
-      "required": [
-        "peer",
-        "peer_connection"
-      ],
-      "additionalProperties": false
-    }
-  },
-  {
-    "id": "device.lifecycle.replace",
-    "description": "用已配对且探测成功的新设备接替旧设备的逻辑用途；不迁移 SSH 授权。Replace device identity.",
-    "keywords": [
-      "设备接替",
-      "重装接替",
-      "replace device"
-    ],
-    "tags": [
-      "management",
-      "device"
-    ],
-    "scope": "access_node",
-    "required_capabilities": [],
-    "requires_rclone": false,
-    "read_only": false,
-    "destructive": true,
-    "schema": {
-      "type": "object",
-      "properties": {
-        "peer": {
-          "type": "string",
-          "description": "目标节点的完整设备 ID，不使用显示名称。"
-        },
-        "peer_connection": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "从设备连接配置或状态查询取得的配对代次；仅新建或仅共享发现的未配对设备使用 null。"
-        },
-        "replacement": {
-          "type": "string",
-          "description": "新设备完整 ID。"
-        },
-        "replacement_connection": {
-          "type": "string",
-          "description": "新设备当前配对代次。"
-        }
-      },
-      "required": [
-        "peer",
-        "peer_connection",
-        "replacement",
-        "replacement_connection"
-      ],
-      "additionalProperties": false
-    }
-  },
-  {
-    "id": "device.lifecycle.invite",
-    "description": "读取当前接入节点的公开设备接入邀请（不包含私钥），用于核对身份后配对。Get local pairing invitation.",
-    "keywords": [
-      "设备邀请",
-      "快速接入",
-      "pairing invitation"
-    ],
-    "tags": [
-      "management",
-      "device"
-    ],
-    "scope": "access_node",
-    "required_capabilities": [],
-    "requires_rclone": false,
-    "read_only": true,
-    "schema": {
-      "type": "object",
-      "properties": {},
-      "required": [],
-      "additionalProperties": false
-    }
-  },
-  {
     "id": "device.lifecycle.exit",
     "description": "停止当前接入节点服务及 Pigeons 接入；独立终端继续由其服务持有。本 MCP 连接随后可能断开。Stop node.",
     "keywords": [
-      "退出织域",
       "停止节点",
       "stop node"
     ],
@@ -669,7 +410,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         },
         "version": {
           "type": "string",
@@ -710,7 +451,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         }
       },
       "required": [
@@ -800,7 +541,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         },
         "agent": {
           "type": "string",
@@ -847,7 +588,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         },
         "agent": {
           "type": "string",
@@ -1096,7 +837,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         },
         "pid": {
           "type": "integer",
@@ -1175,7 +916,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         }
       },
       "required": [
@@ -1211,7 +952,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         }
       },
       "required": [
@@ -1247,7 +988,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         }
       },
       "required": [
@@ -1284,7 +1025,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         },
         "mac": {
           "type": "string",
@@ -1339,7 +1080,7 @@
             },
             "connection": {
               "type": "string",
-              "description": "远端存储返回的配对连接代次，翻页时原样保留。"
+              "description": "远端存储返回的连接代次，翻页时原样保留。"
             },
             "path_error": {
               "type": [
@@ -1374,7 +1115,7 @@
             },
             "connection": {
               "type": "string",
-              "description": "远端存储返回的配对连接代次，翻页时原样保留。"
+              "description": "远端存储返回的连接代次，翻页时原样保留。"
             },
             "path_error": {
               "type": [
@@ -1437,7 +1178,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         }
       },
       "required": [
@@ -1485,7 +1226,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         }
       },
       "required": [
@@ -1529,7 +1270,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         }
       },
       "required": [
@@ -1571,7 +1312,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         }
       },
       "required": [
@@ -1644,7 +1385,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+          "description": "远端管理目标的连接代次，取自 get_device_status；远端写操作必填，本机不填。"
         },
         "remote": {
           "type": "string",

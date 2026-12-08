@@ -26,14 +26,21 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
             let id = v["id"].as_str()?.to_owned();
             (id != local_id).then_some((id,v))
         }).collect();
+    let mesh = node.mesh_panel();
+    let mut members: BTreeMap<&str, &Value> = mesh["members"].as_array().into_iter().flatten()
+        .filter_map(|m| Some((m["endpoint"].as_str()?, m))).collect();
+    members.remove(local_id.as_str());
+    let pending = mesh["migration_pending"].as_array();
     let mut rows = vec![json!({"id":local_id,"name":local["name"],"platform":local["platform"],
-        "version":local["version"],"local":true,"paired":false,"connection_state":"local","reachable":true,
+        "version":local["version"],"membership":if mesh["domain"].is_string() {"active"}else{"none"},"local":true,"paired":false,"connection_state":"local","reachable":true,
         "capabilities":local["capabilities"],"capability_source":"local","ssh_account":local["ssh_account"],
         "resources":node.resources.value(),"rclone_present":storage::rclone::program(&node.app).is_some()})];
     let now: DateTime<Utc> = std::time::SystemTime::now().into();
     for peer in node.peers.panel() {
         let Some(id) = peer["endpoint"].as_str() else { continue };
         if id == local_id { continue; }
+        let member = members.remove(id);
+        if member.is_none() && !pending.is_some_and(|ids| ids.iter().any(|v| v == id)) { continue; }
         let shared = directory.remove(id).unwrap_or_default();
         let current = &peer["result"]["node"];
         let reported = if current.is_object() { current } else { &peer["last_node"] };
@@ -53,10 +60,12 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
             .unwrap_or(id);
         let resources = if peer["result"]["resources"].is_object() { &peer["result"]["resources"] }
             else { &peer["last_resources"] };
-        rows.push(json!({"id":id,"name":name,"remark":peer["name"],"local":false,"paired":true,
+        rows.push(json!({"id":id,"name":member.and_then(|m| m["name"].as_str()).unwrap_or(name),
+            "membership":if member.is_some() {"active"}else{"migration_pending"},
+            "access_applied":member.map(|m| &m["applied"]), "local":false,"paired":true,
             "ssh_account":peer["ssh_user"],"platform":reported["platform"].as_str().or_else(||shared["platform"].as_str()),
             "version":reported["version"],"connection_state":state,
-            "directory_retired":peer["directory_retired"],"replaces":peer["replaces"],"connection":peer["connection"],
+            "connection":peer["connection"],
             "reachable":match state { "online"|"ssh_only"=>json!(true),"offline"=>json!(false),_=>Value::Null },
             "checked_at":peer["last_checked"],"last_seen":peer["last_seen"],"checking":peer["checking"],
             "route":peer["result"]["route"],"elapsed_ms":peer["result"]["elapsed_ms"],
@@ -64,10 +73,11 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
             "capability_source":source,
             "resources":resources}));
     }
-    for (id,shared) in directory {
-        rows.push(json!({"id":id,"name":shared["name"],"platform":shared["platform"],
-            "local":false,"paired":false,"connection_state":"unpaired","reachable":null,"connection":null,
-            "capabilities":shared["capabilities"],"capability_source":"shared_directory","resources":null}));
+    for (id, member) in members {
+        rows.push(json!({"id":id, "name":member["name"], "local":false, "paired":false,
+            "membership":"active", "access_applied":member["applied"], "ssh_account":member["ssh_user"],
+            "connection_state":"unknown", "reachable":null, "connection":null, "capabilities":[],
+            "capability_source":"membership","resources":null}));
     }
     rows[1..].sort_by(|a,b| a["id"].as_str().cmp(&b["id"].as_str()));
     Ok(rows)

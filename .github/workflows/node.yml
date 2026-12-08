@@ -58,6 +58,9 @@ jobs:
         run: |
           cargo test --locked --manifest-path terminal-prototype/Cargo.toml
           cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml
+      - name: 三节点离线入域、真实 SSH 和 SFTP 撤权
+        if: runner.os == 'Linux'
+        run: python -B -m unittest -v tests.test_native_mesh
       - name: 验证原生业务入口及兼容适配
         run: python -B -m unittest -v tests.test_native_system tests.test_native_peer tests.test_native_codex tests.test_native_http tests.test_node_codex_dispatch tests.test_github_events tests.test_skill_references
       - name: 验证节点能力与更新流程

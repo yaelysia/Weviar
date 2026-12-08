@@ -27,6 +27,7 @@ async function exerciseNode() {
         last_seen: new Date().toISOString(), result: {route: 'direct', node: {name: 'Server', platform: 'linux', version: '0.8.7', capabilities: caps}, ssh_command: 'ssh -F fixture peer'}};
     const panel = {local, peers: [peer], directory: [{id: peerId, name: 'Server', platform: 'linux', capabilities: caps},
         {id: sharedId, name: 'Shared only', platform: 'darwin', capabilities: caps}], csrf: 'fixture', can_exit: true,
+        mesh: {domain:'mesh',members:[{endpoint:peerId,incarnation:'v1',name:'Server',ssh_user:'ubuntu',applied:true}],migration_pending:[]},
         custom_name: 'Desk', update: {phase: 'available', latest: '0.8.8'}, agent_skills: ['codex'],
         claude_discovery: {label: 'Claude Code 可用', message: 'fixture'}};
     const calls = [];
@@ -68,6 +69,7 @@ async function exerciseNode() {
             }
             else if (p.action === 'terminal') value = {launched: false, ssh_command: launchCommand};
             else if (p.action === 'claude-open') value = {url: 'http://127.0.0.1:18776/'};
+            else if (p.action === 'mesh-retire') { check(p.incarnation === 'v1' && p.endpoint === peerId, 'wrong retirement subject'); }
             else if (p.action === 'check') value = {accepted: true};
             else if (p.action === 'exit-node') return new Response(JSON.stringify({error: '正在安装更新'}), {status: 400});
             else if (p.action === 'terminal-new') {
@@ -81,18 +83,16 @@ async function exerciseNode() {
         return new Response(JSON.stringify(value));
     };
     await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once:true}));
-    await until(() => !$id('add-peer').disabled, 'node snapshot not rendered');
+    await until(() => !$id('mesh-settings').disabled, 'node snapshot not rendered');
     const nav = $id('workspace-tabs');
     check(!$id('overview-view').hidden && $id('device-view').hidden, 'overview is not a separate initial workspace');
     clickText(nav, '设备');
     const topRect = nav.getBoundingClientRect();
     check(topRect.top === 0 && topRect.height === 48, 'global navigation is not in the 48px header');
     check($id('node-toolbar').getBoundingClientRect().height === 49, 'tool row does not match storage height');
-    check($id('devices').querySelectorAll('.device-group').length === 3, 'missing paired/shared groups');
+    check($id('devices').querySelectorAll('.device-group').length === 2, 'expected local and mesh members');
     const device = name => [...$id('devices').querySelectorAll('.device-button')].find(row => row.querySelector('.device-label').textContent === name);
-    device('Shared only').click();
-    check($id('edit-peer').disabled && !$id('capabilities').textContent.includes('管理会话'), 'shared directory grants unauthorized actions');
-    check($id('capabilities').textContent.includes('在本机配对'), 'no pairing entry for shared device');
+    check(!device('Shared only'), 'untrusted directory row offered as a member');
     device('Server').click();
     check($id('device-facts').textContent.includes('ubuntu') && $id('device-facts').textContent.includes('Iroh IP 直连'), 'missing actual connection fields');
     $id('node-details-toggle').click();
@@ -113,24 +113,22 @@ async function exerciseNode() {
     category('设备名称').click();
     $id('node-name').value = 'Desk renamed';
     category('SSH 接入').click();
-    check($id('local-port').disabled && !$id('disable').hidden && $id('local-key').value === local.ssh_public_key, 'SSH settings lost backend state');
+    check($id('local-port').disabled && !$id('disable').hidden, 'SSH settings lost backend state');
     category('设备名称').click();
     check($id('node-name').value === 'Desk renamed', 'switching categories discarded a draft');
     $id('name-form').requestSubmit();
     await until(() => local.name === 'Desk renamed' && !$id('save-name').disabled, 'rename not accepted');
     check(calls.some(p => p.action === 'rename-node' && p.name === 'Desk renamed'), 'rename changed its API');
-    category('本机配对').click();
-    const pairRow = $id('pairs').querySelector('.pair-row');
-    check(pairRow && pairRow.querySelector('.pair-name').textContent.includes('Server')
-        && pairRow.querySelector('.pair-account').textContent === 'ubuntu'
-        && pairRow.querySelector('.pair-state').textContent.includes('在线'), 'paired device columns do not reflect node snapshot');
-    check($id('pairs').querySelector('.pair-table-head').children.length === 4, 'paired device table does not have four columns');
-    checkTableFits($id('pairs'), '.pair-row');
-    clickText(pairRow, '编辑');
-    check($id('pair-dialog').open && $id('peer-endpoint').value === peerId && $id('peer-user').value === 'ubuntu', 'edit action used wrong pairing');
-    $id('pair-close').click();
-    clickText(pairRow, '探测');
-    await until(() => calls.some(p => p.action === 'check' && p.endpoint === peerId) && !operation, 'probe lost paired endpoint');
+    category('织域成员').click();
+    const memberRow = $id('members').querySelector('.member-row');
+    check(memberRow && memberRow.querySelector('.member-name').textContent.includes('Server')
+        && memberRow.querySelector('.member-account').textContent === 'ubuntu'
+        && memberRow.querySelector('.member-state').textContent.includes('在线'), 'missing member status');
+    checkTableFits($id('members'), '.member-row');
+    check(!$id('mesh-leave').hidden && $id('mesh-enroll').hidden, 'wrong membership lifecycle');
+    clickText(memberRow, '退役');
+    await until(() => calls.some(p => p.action === 'mesh-retire') && !operation, 'retirement not submitted');
+    clickText(nav, '本机连接设置');
     category('Claude Code').click();
     const ccButton = () => $id('settings-claude-action').querySelector('button');
     local.capabilities = caps.filter(cap => cap !== 'agent.claude-code.console');
@@ -292,7 +290,7 @@ async function exerciseManagement() {
     const caps=['node.management.v1','terminal.ssh'];
     const local={name:'Local',version:'0.8.10',platform:'linux',capabilities:caps};
     const remote={name:'Remote',version:'0.8.10',platform:'linux',capabilities:caps};
-    const panel={local,csrf:'fixture',directory:[{id:endpoint,...remote},{id:shared,name:'Shared',platform:'linux',capabilities:caps}],
+    const panel={local,csrf:'fixture',mesh:{domain:'mesh',members:[{endpoint,incarnation:'v1',name:'Remote',applied:true}],migration_pending:[]},directory:[{id:endpoint,...remote},{id:shared,name:'Shared',platform:'linux',capabilities:caps}],
         storage_devices:[{id:'peer/'+endpoint,kind:'peer',connection:'pair-1'}],
         peers:[{endpoint,ssh_user:'alice',result:{node:remote,route:'direct'},last_checked:new Date().toISOString()}]};
     const calls=[];
@@ -349,10 +347,10 @@ async function exerciseManagement() {
         return new Response(JSON.stringify(value));
     };
     await new Promise(resolve=>document.addEventListener('DOMContentLoaded',resolve,{once:true}));
-    await until(()=>$id('workspace-tabs').textContent.includes('设备')&&!$id('add-peer').disabled,'No node panel');
+    await until(()=>$id('workspace-tabs').textContent.includes('设备')&&!$id('mesh-settings').disabled,'No node panel');
     click($id('workspace-tabs'),'设备');
     const choose=name=>[...$id('devices').querySelectorAll('.device-button')].find(b=>b.querySelector('.device-label').textContent===name).click();
-    choose('Shared');check($id('manage-device').disabled,'Shared-only device got management');
+    check(!$id('devices').textContent.includes('Shared'), 'Discovery-only row offered as member');
     choose('Remote');check(!$id('manage-device').disabled,'Paired remote lacks management');
     $id('manage-device').click();
     const dialog=$id('management-dialog'),body=$id('management-body'),tabs=$id('management-tabs');
@@ -392,18 +390,8 @@ async function exerciseManagement() {
     check(!body.textContent.includes('重启设备'),'Power controls remained active on the failed network tab');
     failNetwork=false;click(dialog,'刷新当前页');
     await until(()=>!body.inert&&body.textContent.includes('eth0'),'Network retry failed');
-    await tab('节点配置','保存配对');
-    click(body,'编辑');click(body,'保存配对');
-    await until(()=>!body.inert&&calls.some(p=>p.operation==='pair-save'&&p.params.peer===shared&&
-        p.params.connection==='remote-pair-1'),'Edited pairing lost its target-side identity');
-    click(body,'取消配对 Inner');
-    await until(()=>!body.inert&&calls.some(p=>p.operation==='pair-forget'&&
-        p.params.connection==='remote-pair-1'),'Removed pairing lost its target-side identity');
-    body.querySelector('[aria-label="目标节点 ID"]').value='c'.repeat(64);
-    body.querySelector('[aria-label="目标 SSH 账户"]').value='carol';
-    click(body,'保存配对');
-    await until(()=>!body.inert&&calls.some(p=>p.operation==='pair-save'&&p.params.peer==='c'.repeat(64)&&
-        p.params.connection===null),'New pairing failed to require an absent entry');
+    await tab('节点配置','切换接入端口');
+    check(!body.textContent.includes('保存配对') && !body.textContent.includes('取消配对'), 'obsolete pairing controls are exposed');
     await tab('运行环境','git 2.56');
     await tab('日志','remote log');
     check(calls.every(p=>p.endpoint===endpoint),'Management escaped its selected node');

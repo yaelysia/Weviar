@@ -101,12 +101,12 @@ button .ui-icon { pointer-events: none }
 .capability-section { margin-top: 26px; min-width: 0 }
 .capability-section>h3,.section-label { margin-bottom: 11px }
 .capability-section h3 small { margin-left: 6px }
-.cap-list,.panel,#pairs,#work-sessions { border: 1px solid var(--line); border-radius: 6px; overflow: hidden }
-#pairs,#work-sessions { container-type: inline-size; overflow-x: auto }
+.cap-list,.panel,#members,#work-sessions { border: 1px solid var(--line); border-radius: 6px; overflow: hidden }
+#members,#work-sessions { container-type: inline-size; overflow-x: auto }
 .session-list-notice { padding: 12px 15px; overflow-wrap: anywhere }
 .session-list-notice.error { background: var(--error-surface); color: var(--error) }
 .session-list-notice+.session-table { border-top: 1px solid var(--line) }
-.cap-list>.quiet,#pairs>.quiet,#work-sessions>.quiet { padding: 15px }
+.cap-list>.quiet,#members>.quiet,#work-sessions>.quiet { padding: 15px }
 .cap-list>.button,.cap-list>button:not(.primary) { margin: 12px }
 .capability { display: flex; align-items: center; justify-content: space-between; gap: 13px; min-height: 76px; padding: 15px;
   overflow-wrap: anywhere }
@@ -155,19 +155,19 @@ details>summary { cursor: pointer; font-size: 14px; font-weight: 600; color: var
 .work-card .grow { flex: 1 1 180px }
 .danger { color: var(--error) }
 .capability>.setting-action { flex: none; min-width: 0 }
-.pair-table-head,.pair-row { display: grid; grid-template-columns: minmax(0,1.35fr) minmax(0,.7fr) minmax(0,1fr) auto;
+.member-table-head,.member-row { display: grid; grid-template-columns: minmax(0,1.35fr) minmax(0,.7fr) minmax(0,1fr) auto;
   gap: 12px; align-items: center; padding: 12px 15px }
-.pair-table-head { background: #f4f6f9; color: var(--dim); border-bottom: 1px solid var(--line); font-size: 12px }
-.pair-table-head span:last-child { text-align: right }
-.pair-row+.pair-row { border-top: 1px solid var(--line) }
-.pair-name { display: flex; align-items: center; gap: 8px; min-width: 0 }
-.pair-name-text { min-width: 0; overflow-wrap: anywhere }
-.pair-name-text small { display: block; font-size: 11px }
-.pair-account,.pair-state,.pair-error { min-width: 0; overflow-wrap: anywhere }
-.pair-error { margin-top: 4px }
-.pair-state .badge { white-space: normal }
-.pair-actions { justify-content: flex-end; gap: 5px }
-.pair-actions button { white-space: nowrap; padding: 4px 8px; min-height: 27px }
+.member-table-head { background: #f4f6f9; color: var(--dim); border-bottom: 1px solid var(--line); font-size: 12px }
+.member-table-head span:last-child { text-align: right }
+.member-row+.member-row { border-top: 1px solid var(--line) }
+.member-name { display: flex; align-items: center; gap: 8px; min-width: 0 }
+.member-name-text { min-width: 0; overflow-wrap: anywhere }
+.member-name-text small { display: block; font-size: 11px }
+.member-account,.member-state,.member-error { min-width: 0; overflow-wrap: anywhere }
+.member-error { margin-top: 4px }
+.member-state .badge { white-space: normal }
+.member-actions { justify-content: flex-end; gap: 5px }
+.member-actions button { white-space: nowrap; padding: 4px 8px; min-height: 27px }
 .command input { flex: 1 1 220px }
 .diagnostic { white-space: pre-wrap; overflow-wrap: anywhere }
 #mcp-address { margin-top: 6px; width: min(100%, 340px) }
@@ -186,7 +186,7 @@ input[type=number] { width: 100px }
 .session-name { display: flex; align-items: center; justify-content: flex-start; min-width: 0; border: 0; background: transparent; padding: 0; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .session-name>span:last-child { min-width: 0; overflow-wrap: anywhere; white-space: normal; text-align: left }
 .session-row>.badge { min-width: 0; white-space: normal; overflow-wrap: anywhere }
-.session-row>.badge:before,.pair-state .badge:before { flex: none }
+.session-row>.badge:before,.member-state .badge:before { flex: none }
 .session-row>.mono { min-width: 0 }
 .session-actions { flex-wrap: wrap; justify-content: flex-end; gap: 5px }
 .session-actions button { white-space: nowrap }
@@ -242,9 +242,9 @@ dialog button[type=submit] { margin-top: 7px }
 
 /* Adapt to the actual table width, including when the navigation rail is open. */
 @container (max-width: 620px) {
-  .pair-table-head,.pair-row { grid-template-columns: minmax(0,1.25fr) minmax(0,.8fr) minmax(0,1fr); gap: 8px; padding: 10px 9px }
-  .pair-row .pair-actions { grid-column: 1/-1; justify-content: flex-start }
-  .pair-table-head span:last-child { display: none }
+  .member-table-head,.member-row { grid-template-columns: minmax(0,1.25fr) minmax(0,.8fr) minmax(0,1fr); gap: 8px; padding: 10px 9px }
+  .member-row .member-actions { grid-column: 1/-1; justify-content: flex-start }
+  .member-table-head span:last-child { display: none }
 }
 @container (max-width: 420px) {
   .session-table-head,.session-row { grid-template-columns: minmax(0,1.45fr) minmax(0,1fr) minmax(0,.7fr); gap: 6px; padding: 10px 8px }
@@ -252,10 +252,10 @@ dialog button[type=submit] { margin-top: 7px }
   .session-table-head span:last-child { display: none }
 }
 @container (max-width: 280px) {
-  .session-name .ui-icon,.pair-name>.ui-icon { display: none }
-  .session-table-head,.pair-table-head { font-size: 11px }
-  .pair-actions button { padding-inline: 6px }
-  .pair-row .badge,.session-row>.badge { font-size: 11px }
+  .session-name .ui-icon,.member-name>.ui-icon { display: none }
+  .session-table-head,.member-table-head { font-size: 11px }
+  .member-actions button { padding-inline: 6px }
+  .member-row .badge,.session-row>.badge { font-size: 11px }
 }
 
 #management-dialog { width:min(940px,calc(100vw - 26px)); max-height:90vh; overflow:auto }

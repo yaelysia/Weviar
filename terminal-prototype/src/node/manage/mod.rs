@@ -87,6 +87,8 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "pair-save" => &["peer", "ssh_user", "name", "connection"],
         "pair-forget" => &["peer", "connection"],
         "directory-retirements" => &["retired"],
+        "legacy-mesh-status" | "legacy-mesh-request" => &[],
+        "legacy-mesh-admit" => &["code","endpoint"],
         "receiver-port" => &["port"],
         "terminal-close" => &["session_id"],
         _ => bail!("未知节点管理操作。"),
@@ -436,6 +438,9 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             )
         }
         "pair-save" | "pair-forget" => h.manage_pair(action, p),
+        "legacy-mesh-status" | "legacy-mesh-request" | "legacy-mesh-admit" => {
+            let mut req = p.clone(); req["action"] = action.replace("legacy-mesh-", "mesh-migrate-").into(); h.operate(&req)
+        }
         "directory-retirements" => h.operate(&json!({"action":action,"retired":p["retired"]})),
         "receiver-port" => h.manage_port(
             u16::try_from(p["port"].as_u64().context("SSH 端口无效。")?)

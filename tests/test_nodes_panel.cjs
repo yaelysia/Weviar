@@ -21,7 +21,8 @@ async function check() {
     const endpoint = 'a'.repeat(64);
     let reply = {
         local: {name: '本机', platform: 'linux', mode: 'workbench'},
-        peers: [{endpoint, ssh_user: 'old', name: '已配对设备'}],
+        peers: [{endpoint, ssh_user: 'old', name: '工作机'}],
+        mesh: {domain: 'mesh-a', members:[{endpoint, name:'工作机',incarnation:'v1',applied:true,ssh_user:'old'}],migration_pending:[]},
         directory: [], workbench_endpoint: endpoint
     };
     let fetchNodes = async () => ({ok: true, json: async () => reply});
@@ -38,32 +39,35 @@ async function check() {
         storageView: {sync: value => storageSnapshots.push(value), show() {}, setCloudRows() {}, openLocation() {}, setStatusStream() {}, receiveStatus: data => statuses.push(data)},
         document: {hidden: true, getElementById: get, createElement: element, addEventListener() {}},
         location: {origin: 'http://localhost'}, setInterval() {}, endpoint, EventSource: EventStream,
-        fetch: (...args) => fetchNodes(...args), TypeError, atob: globalThis.atob
+        fetch: (...args) => fetchNodes(...args), TypeError, TextDecoder, atob: globalThis.atob, confirm: () => true
     });
     vm.runInContext(fs.readFileSync('nodes.js', 'utf8'), context);
     const run = script => vm.runInContext(script, context);
-    const raw = Buffer.concat([Buffer.from([0,0,0,11]),Buffer.from('ssh-ed25519'),Buffer.from([0,0,0,32]),Buffer.alloc(32,42)]);
-    context.inviteText = JSON.stringify({type:'wevia-invitation-v1',endpoint,ssh_user:'fixture',public_key:'ssh-ed25519 '+raw.toString('base64')+' comment'});
-    assert.equal(run('parseInvitation(inviteText).endpoint'),endpoint);
-    assert.throws(()=>run('parseInvitation(inviteText.replace(/ssh-ed25519 [A-Za-z0-9+/]+/, "ssh-ed25519 AAAA"))'),/邀请格式无效/);
+    const code = 'wevia-join-v1.' + Buffer.from(JSON.stringify({profile: {name:'新设备',endpoint}})).toString('base64url');
+    get('mesh-application').value = code;
+    assert.equal(run('previewApplication().endpoint'), endpoint);
+    get('mesh-application').value = 'not a code';
+    assert.equal(run('previewApplication()'), undefined);
     await run('load()');
     run('selectDevice(endpoint)');
-    assert.equal(get('device-title').textContent, '已配对设备');
+    assert.equal(get('device-title').textContent, '工作机');
     assert.equal(get('devices').children.flatMap(group => group.children.filter(row => row.className.startsWith('device-button'))).length, 2);
     const actions = () => get('capabilities').children.map(row => row.children[1]?.textContent);
     assert.ok(actions().includes('打开终端'));
     assert.ok(actions().includes('打开同步协作台'));
 
-    reply = {...reply, directory: [{id: endpoint, name: '共享名称', platform: 'linux', capabilities: []}]};
+    const gossip = 'b'.repeat(64);
+    reply = {...reply, directory: [{id:gossip, name:'仅发现', platform:'linux', capabilities:[]}]};
     await run('load()');
-    assert.equal(get('devices').children.flatMap(group => group.children.filter(row => row.className.startsWith('device-button'))).length, 2);
-    assert.equal(get('device-title').textContent, '共享名称');
-    reply = {...reply, directory: [], peers: [{...reply.peers[0], directory_retired: true}]};
+    assert.equal(run('devices.has("' + gossip + '")'), false);
+    assert.equal(get('device-title').textContent, '工作机');
+    const mesh = reply.mesh;
+    reply = {...reply, mesh:{...mesh,members:[]}, peers:[]};
     await run('load()');
-    assert.equal(run('peerState(snapshot.peers[0]).label'), '目录已退役');
-    assert.ok(run('Boolean(findPeer(endpoint))'));
-    reply = {...reply, directory: [{id: endpoint, name: '共享名称', platform: 'linux', capabilities: []}], peers: [{...reply.peers[0], directory_retired: false}]};
+    assert.equal(run('layout.selected'), 'local');
+    reply = {...reply, mesh, peers:[{endpoint,ssh_user:'old',name:'工作机'}]};
     await run('load()');
+    run('selectDevice(endpoint)');
     const sampled = {sampled_at: Date.now()/1000, cpu: {model: 'Fixture CPU', logical: 8, percent: 25}, memory: {used: 1024, total: 2048}, disks: [{path: '/data', used: 512, total: 1024, available: 512}], gpus: []};
     reply = {...reply, local_resources: sampled, peers: [{...reply.peers[0], last_resources: sampled}]};
     await run('load()');
@@ -105,10 +109,48 @@ async function check() {
 
     reply = oldPanel;
     run('activate(SETTINGS)');
+    assert.equal(get('mesh-leave').hidden,false);
+    assert.equal(get('mesh-enroll').hidden,true);
     assert.equal(get('exit-node').hidden, true);
     reply = {...reply, can_exit: true, csrf: 'token'};
     await run('load()');
     assert.equal(get('exit-node').hidden, false);
+    const originalPanel = reply;
+    const membershipWrites = [];
+    fetchNodes = async (_url, options) => {
+        if (!options.body) return {ok: true, json: async () => reply};
+        const command = JSON.parse(options.body);
+        membershipWrites.push(command);
+        if (command.action === 'mesh-leave') reply = {...reply, mesh: {
+            domain: null, left: true, members: [], migration_pending: [], pending_sync:[endpoint]
+        }, peers: []};
+        return {ok: true, json: async () => command.action === 'mesh-join-request'
+            ? {code, expires_in:600} : {accepted:true}};
+    };
+    const settled = async () => { while (run('Boolean(operation)')) await new Promise(resolve => setImmediate(resolve)); };
+    get('mesh-application').value = code;
+    get('mesh-application').oninput();
+    assert.equal(get('mesh-accept').disabled, false);
+    get('mesh-accept-form').onsubmit({preventDefault() {}});
+    await settled();
+    assert.deepEqual(membershipWrites.pop(), {action:'mesh-accept',code});
+    assert.equal(get('mesh-application').value, '');
+    await run('retireMember(devices.get(endpoint))');
+    assert.deepEqual(membershipWrites.pop(), {action:'mesh-retire',endpoint,incarnation:'v1'});
+    get('mesh-leave').onclick();
+    await settled();
+    assert.deepEqual(membershipWrites.pop(), {action:'mesh-leave'});
+    assert.equal(get('node-workspace').hidden === true, false);
+    assert.equal(get('mesh-enroll').hidden,false);
+    assert.match(get('mesh-propagation').textContent,/退出通知/);
+    await get('mesh-request').onclick();
+    assert.equal(get('mesh-code').value,code);
+    assert.match(get('mesh-code-label').textContent,/10 分钟/);
+    assert.equal(get('mesh-request-result').hidden,false);
+    reply = originalPanel;
+    await run('load()');
+    assert.equal(get('mesh-code').value,'');
+    assert.equal(get('mesh-enroll').hidden,true);
     const managementTabs = get('management-tabs'), dialog = get('management-dialog');
     managementTabs.querySelectorAll = () => managementTabs.children;
     managementTabs.after = b => { managementTabs.refresh = b; };
@@ -167,13 +209,13 @@ async function check() {
     await get('exit-node').onclick();
     assert.equal(get('node-workspace').hidden, true);
     assert.equal(get('exit-view').hidden, false);
-    assert.equal(get('exit-status').textContent, '正在退出织域…');
+    assert.equal(get('exit-status').textContent, '正在停止本机服务…');
     fetchNodes = async () => ({ok: false, status: 503, json: async () => ({error: '暂不可用'})});
     await run('load()');
-    assert.equal(get('exit-status').textContent, '正在退出织域…');
+    assert.equal(get('exit-status').textContent, '正在停止本机服务…');
     fetchNodes = async () => { throw new TypeError('Network error'); };
     await run('load()');
-    assert.match(get('exit-status').textContent, /织域已退出/);
+    assert.match(get('exit-status').textContent, /本机服务已停止/);
     context.document.hidden = false;
     let polled = false;
     fetchNodes = async () => {

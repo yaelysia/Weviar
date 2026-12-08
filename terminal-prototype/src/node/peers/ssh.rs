@@ -207,6 +207,7 @@ impl Peers {
                 if let Some(info) = Record::parse(&value, id, 0) {
                     node = json!({"name":info.name,"platform":info.platform,"capabilities":info.capabilities,
                         "version":value["version"].as_str().unwrap_or("")});
+                    if value["mesh_migration_version"] == 1 { node["mesh_migration_version"] = 1.into(); }
                     if shared && value["control_version"] == 1 {
                         node["control_version"] = 1.into();
                     }

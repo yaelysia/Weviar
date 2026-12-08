@@ -27,7 +27,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端写操作使用 get_device_status 返回的当前配对代次。本机省略。"
+          "description": "远端写操作使用 get_device_status 返回的当前连接代次。本机省略。"
         }
       },
       "required": [
@@ -64,7 +64,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端写操作使用 get_device_status 返回的当前配对代次。本机省略。"
+          "description": "远端写操作使用 get_device_status 返回的当前连接代次。本机省略。"
         }
       },
       "required": [
@@ -104,7 +104,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "远端写操作使用 get_device_status 返回的当前配对代次。本机省略。"
+          "description": "远端写操作使用 get_device_status 返回的当前连接代次。本机省略。"
         },
         "id": {
           "type": "string",

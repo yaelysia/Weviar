@@ -86,6 +86,13 @@ fn launch() -> Result<()> {
         let port = args[1].to_str().context("管理端口无效。")?.parse()?;
         return node::relay_owner_pipe(port);
     }
+    if args.first().is_some_and(|v| v == "__mesh-proxy") {
+        ensure!(args.len() == 4, "织域 SSH 代理参数无效。");
+        return node::mesh_gateway::proxy(
+            Path::new(&args[1]), args[2].to_str().context("设备 ID 无效。")?,
+            args[3].to_str().context("入域标识无效。")?,
+        );
+    }
     if args.first().is_some_and(|v| v == "__storage-helper") {
         std::process::exit(workbench_terminal_prototype::storage::helper::receive(&app)?);
     }

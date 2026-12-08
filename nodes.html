@@ -26,17 +26,15 @@
       <div id="node-toolbar" class="console-toolbar" hidden role="group" aria-label="工作区操作">
         <div id="device-tools" class="tool-group">
           <button id="manage-device" type="button" disabled>节点管理</button>
-          <button id="add-peer" type="button" disabled>添加设备</button>
+          <button id="mesh-settings" type="button" disabled>织域成员</button>
           <button id="refresh" type="button" disabled>重新探测</button>
           <span class="sep"></span>
-          <button id="edit-peer" type="button" disabled>编辑配对</button>
-          <button id="retire-peer" type="button" disabled>退役设备</button>
-          <button id="replace-peer" type="button" disabled>身份接替</button>
+          <button id="retire-member" type="button" disabled>退役成员</button>
           <button id="device-settings" type="button">连接设置</button>
         </div>
         <div id="settings-tools" class="tool-group" hidden>
           <button id="back-device" type="button">返回设备</button><span class="sep"></span>
-          <button id="exit-node" type="button" hidden>退出织域</button>
+          <button id="exit-node" type="button" hidden>停止本机服务</button>
         </div>
         <div id="work-actions" class="tool-group" hidden></div>
           <div id="overview-tools" class="tool-group" hidden><button id="overview-refresh" type="button">刷新资源</button><button id="overview-devices-link" type="button">设备列表</button><button id="manage-batch" type="button">批量更新</button></div>
@@ -130,8 +128,8 @@
           <div id="local-service" hidden>
             <h3 class="section-label">本机服务</h3>
             <div class="panel setting-row">
-              <div class="grow"><strong>退出织域</strong><p>停止本机节点和 Pigeons 接入，保留配置及独立持久会话。</p></div>
-              <button id="exit-node-service" class="danger" type="button">退出织域</button>
+              <div class="grow"><strong>本机节点服务</strong><p>停止后保留织域成员身份，独立持久会话继续运行。重新启动即可恢复接入。</p></div>
+              <button id="exit-node-service" class="danger" type="button">停止本机服务</button>
             </div>
           </div>
           <p class="notice">安装更新与文件复制互斥；检查更新不影响正在进行的文件传输。</p>
@@ -151,26 +149,38 @@
           <form id="local-form" class="local-form">
             <div class="panel">
               <div class="setting-row"><div class="grow"><strong>接入状态</strong><p id="local-connection-status" class="quiet diagnostic"></p></div>
-                <div class="actions"><button id="enable" type="submit" class="primary">启用接入</button><button id="disable" type="button">停止接入</button></div>
+                <div class="actions"><button id="enable" type="submit" class="primary">启用 SSH</button><button id="disable" type="button">暂停 SSH</button></div>
               </div>
               <div class="setting-row"><div class="grow"><label for="local-port"><strong>本机 SSH 端口</strong></label><p class="quiet">停止接入后可修改端口。</p></div>
                 <input id="local-port" type="number" min="1" max="65535" value="22" required></div>
             </div>
-            <h3 class="section-label">登录公钥</h3>
-            <div class="panel key-panel">
-              <div class="heading"><label for="local-key"><strong>本机 SSH 登录公钥</strong></label><button id="copy-key" type="button">复制公钥</button></div>
-              <textarea id="local-key" class="mono" rows="2" readonly></textarea>
-              <p class="quiet">在对端 SSH 账户中授权此公钥后，本机即可登录该账户。</p>
-              <button id="copy-invitation" type="button">复制接入邀请</button>
-              <textarea id="local-invitation" rows="2" readonly hidden class="mono" aria-label="本机接入邀请"></textarea>
-              <p class="quiet">邀请包含设备 ID、SSH 账号和公钥，不包含私钥；双方确认身份并授权公钥后即可配对。</p>
-            </div>
           </form>
-          <p class="notice">配对和凭证保留在本机。共享设备目录的传播不会自动授予其他设备访问权限。</p>
         </section>
-        <section class="capability-section settings-panel" id="setting-pairs" hidden>
-          <div class="heading"><h3>本机配对</h3><button id="settings-pair" type="button">配对设备</button></div>
-          <div id="pairs"></div>
+        <section class="capability-section settings-panel" id="setting-members" hidden>
+          <p id="mesh-domain" class="quiet diagnostic"></p>
+          <p id="mesh-error" class="notice error" role="status" hidden></p>
+          <button id="mesh-admin" type="button" hidden>设置 Windows 管理员 SSH 授权</button>
+          <div id="mesh-enroll" class="panel">
+            <div class="setting-row"><div class="grow"><strong>加入已有织域</strong><p>在任一现有成员的面板中输入本机申请码。</p></div>
+              <button id="mesh-request" type="button" class="primary">生成申请码</button></div>
+            <div id="mesh-request-result" class="key-panel" hidden>
+              <label for="mesh-code" id="mesh-code-label">本机入域申请码</label><textarea id="mesh-code" rows="3" class="mono" readonly></textarea>
+              <button id="mesh-copy" type="button">复制申请码</button>
+            </div>
+            <div class="setting-row"><div class="grow"><strong>创建新织域</strong><p>本机将成为第一个成员。</p></div>
+              <button id="mesh-create" type="button">创建织域</button></div>
+          </div>
+          <form id="mesh-accept-form" class="panel key-panel" hidden>
+            <label for="mesh-application"><strong>接纳新设备</strong></label>
+            <textarea id="mesh-application" rows="3" spellcheck="false" autocomplete="off" required placeholder="粘贴新设备生成的申请码"></textarea>
+            <p id="mesh-preview" class="quiet diagnostic"></p>
+            <button id="mesh-accept" type="submit">接纳设备</button>
+          </form>
+          <h3 class="section-label">成员与授权状态</h3>
+          <div id="members"></div>
+          <p id="mesh-pending" class="quiet" hidden></p>
+          <p id="mesh-propagation" class="quiet" role="status" hidden></p>
+          <button id="mesh-leave" class="danger" type="button" hidden>本机退出织域</button>
         </section>
         <section class="capability-section settings-panel" id="setting-agent" hidden>
           <h3>Agent 接入</h3>
@@ -277,22 +287,6 @@
 <main id="exit-view" class="body" hidden>
   <p id="exit-status" class="notice" role="status"></p>
 </main>
-<dialog id="pair-dialog">
-  <form id="pair-form">
-    <header class="heading"><h2 id="pair-title">添加设备</h2><button id="pair-close" type="button">关闭</button></header>
-    <label for="peer-invitation">快速接入（可选）</label>
-    <textarea id="peer-invitation" rows="3" placeholder="粘贴对端复制的接入邀请"></textarea>
-    <button id="read-invitation" type="button">填入邀请信息</button>
-    <p id="invitation-key" class="quiet mono"></p>
-    <button id="authorize-invitation" type="button" disabled>授权此公钥到本机 SSH 账户</button>
-    <button id="copy-invitation-key" type="button" disabled>复制对端公钥（手动授权）</button>
-    <label for="peer-name">本机配对备注（可留空）</label><input id="peer-name" maxlength="80" autocomplete="off">
-    <label for="peer-endpoint">设备 ID</label><input class="mono" id="peer-endpoint" pattern="[A-Fa-f0-9]{64}" maxlength="64" required spellcheck="false" autocomplete="off">
-    <label for="peer-user">对端 SSH 账号</label><input id="peer-user" pattern="[a-zA-Z0-9_][a-zA-Z0-9_.\-]{0,63}" required autocomplete="off">
-    <p id="pair-error" class="form-message error" role="status"></p>
-    <button id="pair-save" type="submit" class="primary">保存并探测</button>
-  </form>
-</dialog>
 <dialog id="management-dialog" aria-labelledby="management-title">
   <header class="heading"><h2 id="management-title">节点管理</h2><button id="management-close" type="button">关闭</button></header>
   <p id="management-context" class="quiet"></p>

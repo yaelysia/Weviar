@@ -3,6 +3,7 @@
 use super::{
     components, manage,
     peers::Peers,
+    mesh, mesh_gateway::Gateway,
     resources::{self, Cache},
     transport::{self, Receiver, Transport},
     update,
@@ -59,6 +60,9 @@ pub struct Node {
     receiver: Mutex<Receiver>,
     transport: Arc<Transport>,
     peers: Arc<Peers>,
+    pub(super) gateway: Arc<Gateway>,
+    fabric: membership::Runtime,
+    mesh_mode: AtomicBool,
     storage: runtime::Runtime,
     management: manage::Snapshots,
     resources: Arc<Cache>,
@@ -145,6 +149,9 @@ impl Node {
         let pointer = super::json_file(&state.join("updates/current.json")).unwrap_or_default();
         let trial = slot.as_deref().is_some_and(|s| pointer["slot"] != s);
         recover_device(state)?;
+        let gateway = Gateway::open(state)?;
+        let mesh_mode = super::json_file(&state.join("receiver.json")).unwrap_or_default()["member_gateway"] == true
+            || mesh::domain(state)?.is_some();
         let mut receiver = Receiver::load(state);
         let (running, endpoint) = receiver.status(state);
         let life = Lifecycle {
@@ -190,6 +197,9 @@ impl Node {
             this: weak.clone(),
             lifecycle: Mutex::new(life),
             receiver: Mutex::new(receiver),
+            gateway: gateway.clone(),
+            fabric: membership::Runtime::new(),
+            mesh_mode: mesh_mode.into(),
             transport,
             peers,
             storage: runtime::Runtime::new(app.to_owned(), state.to_owned()),
@@ -201,7 +211,9 @@ impl Node {
             #[cfg(windows)]
             owner_pipe_version: 0.into(),
         });
+        gateway.attach(Arc::downgrade(&node));
         if !trial {
+            node.restore_mesh()?;
             node.install();
         }
         Ok(node)
@@ -266,9 +278,9 @@ impl Node {
         self.peers.device()
     }
     pub fn local(&self) -> Result<Value> {
-        let (running, endpoint, port) = {
+        let (running, endpoint, port, ssh_enabled) = {
             let l = self.lifecycle.lock().unwrap();
-            (l.running, l.endpoint.clone(), l.port)
+            (l.running, l.endpoint.clone(), l.port, l.enabled)
         };
         let mut caps = vec!["node.management.v1"];
         #[cfg(windows)]
@@ -277,7 +289,7 @@ impl Node {
             if version >= 1 { caps.push(crate::peer_control::WINDOWS_MANAGEMENT_PIPE); }
             if version >= 2 { caps.push(crate::peer_control::WINDOWS_NATIVE_MANAGEMENT_PIPE); }
         }
-        if !endpoint.is_empty() {
+        if !endpoint.is_empty() && ssh_enabled {
             caps.push("terminal.ssh");
         }
         if self.storage_ready.load(Ordering::Acquire) {
@@ -322,12 +334,14 @@ impl Node {
             .unwrap_or(&self.hostname);
         Ok(
             json!({"protocol":1,"endpoint":endpoint,"name":name,"platform":platform(),"version":self.version,"capabilities":caps,
-            "mode":if self.workbench{"workbench"}else{"node"},"running":running,"ssh_port":port,
+            "mode":if self.workbench{"workbench"}else{"node"},"running":running,"ssh_enabled":ssh_enabled,"ssh_port":port,
             "ssh_account":self.owner,"ssh_public_key":fs::read_to_string(self.state.join("ssh_ed25519.pub")).unwrap_or_default().trim()}),
         )
     }
     pub fn health(&self) -> Value {
-        json!({"protocol":1,"version":self.version,"endpoint":self.lifecycle.lock().unwrap().endpoint,"state_id":self.state_id})
+        let endpoint = self.lifecycle.lock().unwrap().endpoint.clone();
+        let mesh_ingress = self.receiver.lock().unwrap().routes_gateway(self.gateway.port());
+        json!({"protocol":1,"version":self.version,"endpoint":endpoint,"state_id":self.state_id,"mesh_ingress":mesh_ingress})
     }
     pub fn info(&self) -> Result<Value> {
         let mut v = self.local()?;
@@ -345,6 +359,7 @@ impl Node {
             v["directory_retired_digest"] = digest.into();
         }
         v["control_version"] = 1.into();
+        v["mesh_migration_version"] = 1.into();
         v["resources"] = self.resources(false);
         Ok(v)
     }
@@ -391,7 +406,7 @@ impl Node {
             json!({"local":local,"peers":peers,"directory":directory,"directory_self":owner,"csrf":self.csrf,
             "busy":busy,"storage_devices":devices,"message":message,"agent_skills":components::managed_skills(&self.state),
             "custom_name":device["name"].as_str().unwrap_or(""),"claude_discovery":discovery,"update":update::status(&self.state),"launcher_update":update::launcher_status(&self.state,&self.app),
-            "can_exit":true,"workbench_endpoint":bound}),
+            "mesh":self.mesh_panel(),"can_exit":true,"workbench_endpoint":bound}),
         )
     }
     pub fn events_panel(&self) -> Result<(Value, bool)> {
@@ -429,14 +444,16 @@ impl Node {
                 (l.running, l.endpoint) = r.status(&self.state);
                 l.enabled = r.enabled;
                 l.port = r.port;
+                let mesh_mode=self.mesh_mode.load(Ordering::Acquire);
+                let bound=!mesh_mode || r.routes_gateway(self.gateway.port());
                 drop(r);
-                if l.enabled {
+                if l.enabled || mesh_mode {
                     self.resources(false);
-                    if !l.running && Instant::now() >= l.retry {
+                    if (!l.running || !bound) && Instant::now() >= l.retry {
                         let port = l.port;
                         l.retry = Instant::now() + Duration::from_secs(l.backoff);
                         l.backoff = (l.backoff * 2).min(60);
-                        self.receiver_job(&mut l, ReceiverAction::Enable(port));
+                        self.receiver_job(&mut l, ReceiverAction::Restore(port));
                     }
                 }
             }
@@ -456,6 +473,7 @@ impl Node {
         components::reap_terminal_launchers();
         self.storage.reap();
         self.probe(false, false);
+        self.tick_mesh()?;
         self.peers.tick(&self.local()?)
     }
     pub fn shutdown(&self) {
@@ -463,10 +481,11 @@ impl Node {
         self.claude.close();
         self.agents.close();
         self.resources.close();
+        self.gateway.close();
         self.peers.close();
         self.storage.close();
         let mut receiver = self.receiver.lock().unwrap();
-        if !cfg!(windows) || self.exit.load(Ordering::Acquire) {
+        if !cfg!(windows) || self.exit.load(Ordering::Acquire) || receiver.routes_gateway(self.gateway.port()) {
             let _ = receiver.close();
             if cfg!(windows) {
                 let _ = fs::remove_file(self.state.join("roost.pid"));
@@ -507,20 +526,24 @@ impl Node {
             if node.stopping.load(Ordering::Acquire) {
                 return;
             }
+            let mesh_mode=node.mesh_mode.load(Ordering::Acquire);
+            let start=|r:&mut Receiver,p:u16| if mesh_mode { r.start_gateway(&node.transport,p,node.gateway.port()) } else {r.start(&node.transport,p)};
             let result = match action {
-                ReceiverAction::Enable(p) => r.start(&node.transport, p),
+                ReceiverAction::Restore(p) => start(&mut r,p),
+                ReceiverAction::Enable(p) => start(&mut r,p).and_then(|_|r.set_ssh_enabled(&node.state,true)),
+                ReceiverAction::Disable if mesh_mode => r.pause_ssh(&node.state),
                 ReceiverAction::Disable => r.disable(&node.state),
                 ReceiverAction::Switch(p) => {
                     thread::sleep(Duration::from_secs(2));
                     let (previous, enabled) = (r.port, r.enabled);
                     r.close()
-                        .and_then(|_| r.start(&node.transport, p))
+                        .and_then(|_| start(&mut r,p))
                         .map_err(|e| {
                             let _ = r.close();
                             r.port = previous;
                             r.enabled = enabled;
                             if enabled {
-                                if let Err(f) = r.start(&node.transport, previous) {
+                                if let Err(f) = start(&mut r,previous) {
                                     return anyhow::anyhow!(
                                         "接入切换失败：{e}，原端口恢复失败：{f}"
                                     );
@@ -555,6 +578,7 @@ impl Node {
     pub fn operate(&self, v: &Value) -> Result<Value> {
         let op = str_field(v, "action")?;
         let id = v["endpoint"].as_str().unwrap_or("");
+        if op.starts_with("mesh-") { return self.mesh_operation(op,v); }
         match op {
             "node-manage" => manage::invoke(
                 self,
@@ -570,6 +594,7 @@ impl Node {
             }
             op if op.starts_with("storage-") => self.storage.operate(self, v),
             "authorize-peer-key" => {
+                ensure!(!mesh::known(&self.state,id)?, "此设备由织域管理。");
                 ensure!(id != self.local()?["endpoint"].as_str().unwrap_or("")
                     && id != self.device()["endpoint"].as_str().unwrap_or(""),"这是本机设备。");
                 transport::authorize_invitation(&self.state,id,str_field(v,"public_key")?,v["shared_admin"]==true)
@@ -681,6 +706,7 @@ impl Node {
     }
     fn change_pair(&self, request: &Value, expected: Option<&Value>) -> Result<Value> {
         let endpoint = str_field(request, "endpoint")?;
+        ensure!(!mesh::known(&self.state,endpoint)?, "此设备的访问由织域成员名册管理。");
         let previous = self.peers.pairing(endpoint).ok().map(|(key, _)| key);
         let result = self
             .peers
@@ -781,6 +807,7 @@ impl Node {
     }
 }
 enum ReceiverAction {
+    Restore(u16),
     Enable(u16),
     Disable,
     Switch(u16),
@@ -949,6 +976,7 @@ impl manage::Host for Node {
     }
 }
 mod mcp;
+mod membership;
 
 impl capabilities::Host for &Node {
     fn native_catalog(&self) -> bool { true }
@@ -959,17 +987,9 @@ impl capabilities::Host for &Node {
         mcp::invoke(self, id, args).map_err(|e| e.to_string())
     }
     fn devices(&mut self) -> std::result::Result<Value, String> {
-        let value = (|| -> Result<Value> {
-            let local = self.local()?;
-            let mut rows = self.peers.directory(&local, None)?.0;
-            if local["endpoint"] == ""
-                && self.device()["endpoint"].as_str().is_none_or(str::is_empty)
-            {
-                rows.insert(0,json!({"id":"local","name":local["name"],"platform":local["platform"],"capabilities":local["capabilities"]}));
-            }
-            Ok(json!(rows))
-        })();
-        value.map_err(|e| e.to_string())
+        mcp::snapshot(self).map(|rows| json!(rows.into_iter().map(|row| json!({
+            "id":row["id"], "name":row["name"], "platform":row["platform"], "capabilities":row["capabilities"]
+        })).collect::<Vec<_>>())).map_err(|e| e.to_string())
     }
     fn component(&mut self, device: &Value, cap: &str) -> std::result::Result<capabilities::Component, String> {
         self.component_target(device.as_str().ok_or("设备 ID 无效。")?, cap)

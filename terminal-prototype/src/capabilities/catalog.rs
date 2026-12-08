@@ -152,7 +152,7 @@ fn operations() -> &'static [Operation] {
         for op in ops.iter_mut().filter(|op| op.component.is_some()) {
             op.schema["properties"]["connection"] = json!({
                 "type":"string",
-                "description":"Current pairing from get_device_status. Required for remote writes, optional for remote reads. Omit on the local node."
+                "description":"Current connection token from get_device_status. Required for remote writes, optional for remote reads. Omit on the local node."
             });
         }
         ops.sort_by(|a,b| a.id.cmp(&b.id));
@@ -425,7 +425,7 @@ mod tests {
             assert!(names.insert(tool["name"].as_str().unwrap()));
         }
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(operations().len(),108);
+        assert_eq!(operations().len(),102);
         for op in operations() {
             assert!(ids.insert(op.id.as_str()));
             if let Some(name) = &op.direct_tool {
@@ -461,8 +461,11 @@ mod tests {
         assert!(!mutates(&json!({"method":"tools/call","params":{"name":"list_devices"}})));
         assert!(call("copy_files",json!({"source":{"source":"local","path":"/a"},"destination":{"source":"local","path":"/b"},"directory":"false"})).is_err());
         assert!(call("call_capability",json!({"id":"system.process.terminate","arguments":{"device":"local","pid":1,"identity":"invalid"}})).is_err());
-        assert!(call("call_capability",json!({"id":"device.connection.pair","arguments":{"device":"local","peer":"p","ssh_user":"u"}})).is_err());
-        assert!(call("call_capability",json!({"id":"device.connection.pair","arguments":{"device":"local","peer":"p","ssh_user":"u","peer_connection":null}})).is_ok());
+        for id in ["device.connection.pair", "device.connection.unpair", "device.connection.authorize_key",
+            "device.lifecycle.invite", "device.lifecycle.retire", "device.lifecycle.replace"] {
+            assert!(find(id).is_err());
+            assert!(call("call_capability", json!({"id":id, "arguments":{}})).is_err());
+        }
         let policy=crate::storage::cloud::default_policy();
         assert!(call("call_capability",json!({"id":"storage.cloud.set_policy","arguments":{"device":"local","remote":"fixture","policy":policy}})).is_ok());
         assert!(call("call_capability",json!({"id":"storage.cloud.set_policy","arguments":{"device":"local","remote":"fixture","policy":{"upload_limit":0}}})).is_err());
@@ -503,7 +506,7 @@ mod tests {
         assert_eq!(a["matches"][0]["id"],"storage.transfer.start");
         let first=call("list_capabilities",json!({"limit":1})).unwrap();
         let groups=first["groups"].as_array().unwrap();
-        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),108);
+        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),102);
         assert_eq!(groups.iter().map(|v|v["direct_tools"].as_u64().unwrap()).sum::<u64>(),31);
         let storage=call("list_capabilities",json!({"domain":"storage","limit":1})).unwrap();
         assert_eq!(storage["groups"].as_array().unwrap().iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),10);

@@ -349,6 +349,9 @@ pub fn configure(state: &Path, port: Option<u16>, offers: &[String]) -> Result<(
 
 pub mod components;
 pub mod peers;
+pub mod mesh;
+pub mod mesh_gateway;
+mod mesh_keys;
 pub mod transport;
 
 mod resources;

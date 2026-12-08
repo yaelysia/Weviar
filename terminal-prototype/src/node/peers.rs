@@ -356,7 +356,9 @@ fn write_pairs(
     pairs: &IndexMap<String, Pair>,
     local_retirements: &BTreeSet<String>,
 ) -> Result<()> {
-    let mut rows: Vec<&Value> = pairs.values().map(|p| &p.entry).collect();
+    // Managed credentials are reconstructed from the signed roster on every boot.
+    // Never publish these as v1 pairs: an older slot would use the legacy identity.
+    let mut rows: Vec<&Value> = pairs.values().filter(|p| p.entry["mesh_incarnation"].is_null()).map(|p| &p.entry).collect();
     // Retiring a local pairing and publishing its directory record share one
     // atomic write. Readers of the previous array format skip this metadata row.
     let metadata = json!({"local_retirements": local_retirements});
@@ -496,6 +498,53 @@ impl Peers {
             })
             .collect()
     }
+    /// Keep existing consumers (storage, terminal, management) bound to a local
+    /// connection generation while deriving managed access solely from membership.
+    pub fn project_members(
+        &self, members: &[super::mesh::Profile], known: &HashSet<String>, left: bool
+    ) -> Result<Vec<String>> {
+        let mut r = lock(&self.inner);
+        let mut invalidated = Vec::new();
+        let wanted: HashSet<&str> = members.iter().map(|p| p.endpoint.as_str()).collect();
+        let remove: Vec<String> = r.pairs.iter().filter(|(id, pair)| !wanted.contains(id.as_str())
+            && (left || known.contains(id.as_str()) || !pair.entry["mesh_incarnation"].is_null()))
+            .map(|(id, _)| id.clone()).collect();
+        for id in remove {
+            if let Some(old) = r.pairs.shift_remove(&id) {
+                self.revoke(&id, old.entry["ssh_user"].as_str().unwrap_or(""))?;
+                invalidated.push(id);
+                r.dirty_pairs = true;
+            }
+        }
+        for member in members {
+            let id = &member.endpoint;
+            let old = r.pairs.get(id);
+            if old.is_some_and(|p| p.entry["mesh_incarnation"] == member.incarnation.as_str()
+                && p.entry["ssh_user"] == member.ssh_user.as_str() && p.entry["host_keys"] == json!(member.host_keys)
+                && p.entry["mesh_key"] == member.public_key.as_str()) {
+                if let Some(p) = r.pairs.get_mut(id) { p.entry["name"] = json!(member.name); }
+                continue;
+            }
+            if let Some(pair) = old {
+                self.revoke(id,pair.entry["ssh_user"].as_str().unwrap_or(""))?;
+                invalidated.push(id.clone());
+            }
+            r.pairs.insert(id.clone(), Pair { generation: random_key()?, entry: json!({
+                "endpoint":id,"name":member.name,"ssh_user":member.ssh_user,"mesh_incarnation":member.incarnation,
+                "host_keys":member.host_keys,"mesh_key":member.public_key,"result":null,"last_checked":null,"error":""
+            }) });
+            r.dirty_pairs = true;
+            // First probe populates capabilities; no recurring all-member sweep.
+            self.enqueue(&mut r,id,true);
+        }
+        r.pending.retain(|id| !invalidated.contains(id) || wanted.contains(id.as_str()));
+        r.persist_pairs(&self.state)?;
+        Ok(invalidated)
+    }
+    pub fn legacy_ids(&self) -> Vec<String> {
+        lock(&self.inner).pairs.iter().filter(|(_,p)|p.entry["mesh_incarnation"].is_null())
+            .map(|(id,_)| id.clone()).collect()
+    }
     pub fn pairing(&self, id: &str) -> Result<(String, Value)> {
         let r = lock(&self.inner);
         let p = r.pairs.get(id).context("节点尚未配对。")?;
@@ -608,7 +657,7 @@ impl Peers {
             let mut ids: Vec<_> = reg
                 .pairs
                 .iter()
-                .filter(|(_, p)| stale(&p.entry, 20))
+                .filter(|(_, p)| p.entry["mesh_incarnation"].is_null() && stale(&p.entry, 20))
                 .map(|(id, p)| {
                     (
                         p.entry["last_checked"].as_str().unwrap_or("").to_owned(),
