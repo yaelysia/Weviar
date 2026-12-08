@@ -86,6 +86,8 @@ def current(binding):
     context = _read({'project_id': binding['project_id'], 'execution_device': binding['execution_device'], 'allow_missing': True})
     if context.get('execution_device') != context.get('mcp_access_device') or context.get('execution_device') != binding['execution_device']:
         raise DefinitionRemoved('原执行节点身份已变化')
+    if any(context.get(f'execution_{key}') != binding[key] for key in ('member', 'incarnation') if key in binding):
+        raise DefinitionRemoved('原执行节点的成员身份已变化')
     main = next((d for d in context['directories'] if d['id'] == binding['directory_id']), None)
     if main and any(main.get(key) != binding[key] for key in ('member', 'incarnation') if key in binding):
         raise DefinitionRemoved('原主目录所属的成员身份已变化')

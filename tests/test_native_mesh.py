@@ -765,3 +765,10 @@ class ProjectRegistryTest(unittest.TestCase):
             a.reap()
             a.restart()
             self.assertEqual(a.op('project-list')['projects'], [])
+
+            b.op('mesh-leave')
+            view = b.mcp('call_capability', {'id':'project.workspace.get', 'arguments': {
+                'project_id':pid, 'execution_device':b.endpoint, 'allow_missing':True}})
+            self.assertEqual(view['definition_status'], 'unavailable')
+            self.assertEqual(view['directories'], [])
+            self.assertIn('没有有效的织域成员身份', view['reason'])

@@ -21,21 +21,21 @@ impl Node {
             }
         };
         let Some(access_node) = catalog["local_device_id"].as_str() else {
-            return unavailable("本机尚未加入织域");
+            return unavailable("本机没有有效的织域成员身份");
         };
         let execution = if execution == "local" {
             access_node
         } else {
             execution
         };
-        if !catalog["devices"]
+        let Some(executor) = catalog["devices"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|d| d["device_id"] == execution)
-        {
+            .find(|d| d["device_id"] == execution)
+        else {
             return unavailable("执行设备已退出织域");
-        }
+        };
         let Some(project) = catalog["projects"]
             .as_array()
             .into_iter()
@@ -89,6 +89,7 @@ impl Node {
         );
         Ok(
             json!({"project":{"id":project_id,"name":project["name"]}, "execution_device":execution,
+            "execution_member":executor["member"], "execution_incarnation":executor["incarnation"],
             "working_directory":cwd, "main_directory_id":(!directory_id.is_empty()).then_some(directory_id),
             "directories":directories, "mcp_access_device":access_node,
             "remote_access":{"browse_tool":"browse_files","location_field":"storage_location",

@@ -229,6 +229,18 @@ class WeviarClaudeProtocolCheck(unittest.TestCase):
         with patch('wevia_capabilities.owner_post', return_value=removed):
             self.assertEqual(projects.snapshot(binding, previous)['directories'], [])
 
+    def test_reenrolled_execution_device_cannot_supply_roots_to_an_old_session(self):
+        import weviar_project_session as projects
+        binding = {'project_id':'p', 'execution_device':'a', 'directory_id':'removed',
+                   'working_directory':'/work', 'member':'original', 'incarnation':'first'}
+        definition = {'execution_device':'a', 'mcp_access_device':'a',
+                      'execution_member':'new', 'execution_incarnation':'second',
+                      'directories':[{'id':'different','path':'/new-context'}]}
+        with patch.object(projects, '_read', return_value=definition):
+            result = projects.snapshot(binding, {'directories':[{'path':'/cached'}]})
+            self.assertEqual(result['directories'], [])
+            self.assertIn('原执行节点的成员身份已变化', result['context_error'])
+
     def test_worker_reopens_same_native_session_and_updates_prompt_hook(self):
         import os
         import shlex
@@ -263,7 +275,7 @@ def record(value):
     with (ctrl/'observed.jsonl').open('a', encoding='utf-8') as out:
         print(json.dumps(value), file=out)
 record({'args':sys.argv[1:], 'system':(ctrl/'system.md').read_text(encoding='utf-8')})
-for line in sys.stdin:
+for line in sys.stdin.buffer:
     message = json.loads(line)
     if message['type'] == 'control_request':
         emit({'type':'control_response','response':{'request_id':message['request_id'],'subtype':'success'}})

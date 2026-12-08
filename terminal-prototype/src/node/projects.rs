@@ -374,10 +374,14 @@ pub(super) fn edit(state: &Path, action: &str, v: &Value) -> Result<Value> {
 
 pub(super) fn list(state: &Path, peers: &[Value], local_name: &str, selected: Option<&str>) -> Result<Value> {
     let guard = mesh::lock(state)?;
+    let empty = || json!({"projects":[],"devices":[],"local_device_id":null});
     let Some((_, active, history, _)) = mesh::roster(state)? else {
-        return Ok(json!({"projects":[],"devices":[],"local_device_id":null}));
+        return Ok(empty());
     };
-    let (local, _) = enrolled(state)?;
+    let Some(local) = mesh::current_profile(state)?
+        .filter(|local| active.iter().any(|profile| profile.same_enrollment(local))) else {
+        return Ok(empty());
+    };
     let table = Catalog::load(state, &local)?;
     drop(guard);
 
