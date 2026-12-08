@@ -225,40 +225,101 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
     def test_windows_pipe_relay_keeps_http_and_target_checks(self):
         import base64
 
+        # Exercise paths containing cmd metacharacters as well as spaces.
+        self.home = self.home / 'profile & !fixture!'
+        self.home.mkdir()
         (self.state / 'updates/current.json').write_text(
             json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
         self.start()
-        self.await_get('/api/node-info', 200, lambda body:
-                       'node.management.windows-pipe.v1' in json.loads(body)['capabilities'])
+        info = self.await_get('/api/node-info', 200, lambda body:
+                              'node.management.windows-pipe.v2' in json.loads(body)['capabilities'])
+        self.assertIn('node.management.windows-pipe.v1', json.loads(info)['capabilities'])
         locator = self.home / 'ClaudeWorkbench' / f'node-management-{self.port}.json'
 
         script = Path(__file__).resolve().parents[1] / 'terminal-prototype/src/peer_control/owner-pipe.ps1'
         command = script.read_text(encoding='utf-8').replace('__PORT__', str(self.port))
         encoded = base64.b64encode(command.encode('utf-16le')).decode('ascii')
         powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        v1 = [powershell, '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded]
+        v2 = script.with_name('owner-pipe-v2.cmd').read_text().strip().replace('__PORT__', str(self.port))
+        env = {**os.environ, 'LOCALAPPDATA': str(self.home), 'USERPROFILE': str(self.home)}
 
-        def relay(path, method='POST', body=b'', headers=()):
+        def relay(cmd, path, method='POST', body=b'', headers=()):
             first = [f'{method} {path} HTTP/1.1', f'Host: 127.0.0.1:{self.port}',
                      'Connection: close', 'X-Wevia-Control: 1', f'Content-Length: {len(body)}', *headers]
             request = ('\r\n'.join(first) + '\r\n\r\n').encode('ascii') + body
-            client = subprocess.run([powershell, '-NoLogo', '-NoProfile', '-NonInteractive',
-                                     '-EncodedCommand', encoded],
-                                    env={**os.environ, 'LOCALAPPDATA': str(self.home)},
+            client = subprocess.run(cmd, env=env,
                                     input=request, capture_output=True, timeout=12)
-            self.assertEqual(client.returncode, 0, client.stderr.decode('ascii', errors='replace'))
+            self.assertEqual(client.returncode, 0, client.stderr)
+            self.assertTrue(client.stdout.startswith(b'HTTP/1.1 '), client.stdout[:100])
             status, _, payload = client.stdout.partition(b'\r\n\r\n')
             return int(status.split()[1]), json.loads(payload)
 
         headers = ('Content-Type: application/json', 'X-Wevia-Management: 1')
-        self.assertEqual(relay('/api/node-health', method='GET')[0], 403)
-        self.assertEqual(relay('/api/node-manage', body=b'{}')[0], 403)
         body = json.dumps({'recipient': 'f' * 64, 'account': 'fixture',
                            'operation': 'status', 'params': {}}).encode('ascii')
-        status, received = relay('/api/node-manage', body=body, headers=headers)
-        self.assertEqual(status, 400, received)
-        self.assertIn('身份不匹配', received['error'])
+        for name, cmd in [('v1', v1), ('v2', v2)]:
+            with self.subTest(relay=name):
+                self.assertEqual(relay(cmd, '/api/node-health', method='GET')[0], 403)
+                self.assertEqual(relay(cmd, '/api/node-manage', body=b'{}')[0], 403)
+                start = time.perf_counter()
+                status, received = relay(cmd, '/api/node-manage', body=body, headers=headers)
+                elapsed = (time.perf_counter() - start) * 1000
+                self.assertEqual(status, 400, received)
+                self.assertIn('身份不匹配', received['error'])
+                print(f'Windows management relay {name} (local exec, no SSH): {elapsed:.1f} ms')
+        # Windows OpenSSH supports both cmd.exe and a configured PowerShell as
+        # the account's default shell; neither should consume or recode the HTTP.
+        for shell in [f'cmd.exe /d /c {v2}', [powershell, '-NoProfile', '-NonInteractive', '-Command', v2]]:
+            self.assertEqual(relay(shell, '/api/node-manage', body=body, headers=headers)[0], 400)
         self.reap()
         self.assertFalse(locator.exists())
+        self.assertFalse((self.home / f'AppData/Local/ClaudeWorkbench/Wevia management-{self.port}.exe').exists())
+
+    def check_relay_rejection(self, suffix):
+        locator = self.home / 'ClaudeWorkbench' / f'node-management-{self.port}.json'
+        locator.parent.mkdir(exist_ok=True)
+        locator.write_text(json.dumps({'pipe': suffix}), encoding='utf-8')
+        client = subprocess.run([self.exe, '__owner-pipe-relay', str(self.port)],
+                                env={**os.environ, 'LOCALAPPDATA': str(self.home)},
+                                input=b'fixture', capture_output=True, timeout=8)
+        self.assertNotEqual(client.returncode, 0)
+        self.assertEqual(client.stdout, b'')
+        return client.stderr.decode('utf-8')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows named-pipe management')
+    def test_native_relay_rejects_invalid_locator_without_output(self):
+        self.assertIn('定位信息无效', self.check_relay_rejection('a' * 21 + '/'))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows named-pipe management')
+    def test_native_relay_rejects_another_owner_without_output(self):
+        import ctypes
+        from ctypes import wintypes
+        import secrets
+
+        class SecurityAttributes(ctypes.Structure):
+            _fields_ = [('size', wintypes.DWORD), ('descriptor', wintypes.LPVOID), ('inherit', wintypes.BOOL)]
+
+        advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        descriptor = wintypes.LPVOID()
+        # An elevated runner may assign the Administrators group as owner.
+        # The caller still has access, so rejection specifically tests the SID.
+        self.assertTrue(advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            'O:BAD:P(A;;GA;;;BA)', 1, ctypes.byref(descriptor), None))
+        self.addCleanup(kernel.LocalFree, descriptor)
+        security = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+        suffix = secrets.token_urlsafe(16)
+        kernel.CreateNamedPipeW.restype = wintypes.HANDLE
+        pipe = kernel.CreateNamedPipeW(r'\\.\pipe\wevia-manage-' + suffix, 3, 8, 1, 1024, 1024,
+                                       0, ctypes.byref(security))
+        if pipe == wintypes.HANDLE(-1).value:
+            err = ctypes.get_last_error()
+            if err in (5, 1307, 1314):
+                self.skipTest('requires permission to set a different pipe owner')
+            raise ctypes.WinError(err)
+        self.addCleanup(kernel.CloseHandle, wintypes.HANDLE(pipe))
+        self.assertIn('所有者不匹配', self.check_relay_rejection(suffix))
 
     @unittest.skipUnless(os.name == 'nt', 'Windows exclusive TCP binding')
     def test_exclusive_fixed_port_restarts_after_client_reads_the_complete_response(self):

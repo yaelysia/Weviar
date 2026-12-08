@@ -557,7 +557,7 @@ async fn pipe_connections(
             _ = tasks.join_next(), if !tasks.is_empty() => (),
         }
     };
-    server.node.owner_pipe_ready.store(false, Ordering::Release);
+    server.node.owner_pipe_version.store(0, Ordering::Release);
     drop(pipe);
     if let Err(error) = result {
         eprintln!("Windows 节点管理管道已关闭：{error}");
@@ -599,9 +599,9 @@ async fn run(listener: &TcpListener, node: Arc<Node>, marker: &Path) -> Result<(
     let (stop, _) = watch::channel(false);
     let mut tasks = JoinSet::new();
     #[cfg(windows)]
-    match super::owner_pipe::Listener::bind(node.port) {
+    match super::owner_pipe::Listener::bind(&node.app, node.port) {
         Ok(pipe) => {
-            node.owner_pipe_ready.store(true, Ordering::Release);
+            node.owner_pipe_version.store(pipe.version(), Ordering::Release);
             tasks.spawn(pipe_connections(pipe, server.clone(), slots.clone(), stop.subscribe()));
         }
         Err(error) => eprintln!("Windows 节点管理管道不可用：{error}"),

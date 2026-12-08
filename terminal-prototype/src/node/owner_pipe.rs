@@ -1,9 +1,10 @@
 //! A local Windows account can open its management pipe from any logon session.
-use super::{data_home, private_directory, write_json};
-use anyhow::{anyhow, Result};
+use super::{data_home, json_file, private_directory, write_json};
+use anyhow::{anyhow, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::json;
-use std::{fs, io, mem, path::PathBuf, ptr};
+use std::{fs, io::{self, Read, Write}, mem, os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf}, ptr, time::{Duration, Instant}};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
     Foundation::LocalFree,
@@ -55,15 +56,75 @@ fn instance(name: &str, sid: &str, first: bool) -> io::Result<NamedPipeServer> {
     }
 }
 
+fn bind_relay(app: &Path, port: u16) -> Result<PathBuf> {
+    // This fixed, account-private name lets SSH locate the exact serving binary
+    // without interpreting a path from the node report, request or installation.
+    let launcher = dunce::canonicalize(std::env::current_exe()?)?;
+    ensure!(same_file::is_same_file(&launcher, super::runtime_launcher(app)?)?,
+        "兼容宿主继续使用原有管理中继。");
+    // SSH can lack LOCALAPPDATA. Resolve the binding relative to the account
+    // profile in both logons; the pipe locator still uses the normal data home.
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from)
+        .filter(|path| path.is_absolute()).context("无法确定节点账户目录。")?;
+    let home = profile.join("AppData/Local/ClaudeWorkbench");
+    private_directory(&home)?;
+    let binding = home.join(format!("Wevia management-{port}.exe"));
+    let temp = tempfile::tempdir_in(&home)?;
+    let staging = temp.path().join("relay.exe");
+    // A separate file can be replaced or removed while the node image is mapped.
+    fs::copy(launcher, &staging)?;
+    fs::rename(staging, &binding)?;
+    Ok(binding)
+}
+
+pub fn relay(port: u16) -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY},
+        Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA,
+            FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, SECURITY_IDENTIFICATION},
+    };
+    let locator = json_file(&data_home()?.join(format!("node-management-{port}.json")))?;
+    let name = locator["pipe"].as_str().context("管理管道定位信息无效。")?;
+    ensure!(name.len() == 22 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
+        "管理管道定位信息无效。");
+    let path = format!(r"\\.\pipe\wevia-manage-{name}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut pipe = loop {
+        match fs::OpenOptions::new()
+            .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
+                | FILE_READ_EA | FILE_WRITE_EA | READ_CONTROL)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(&path)
+        {
+            Ok(file) => break file,
+            Err(e) if e.raw_os_error().is_some_and(|n| matches!(n as u32, ERROR_PIPE_BUSY | ERROR_FILE_NOT_FOUND)) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                ensure!(!left.is_zero(), "连接管理管道超时。");
+                std::thread::sleep(left.min(Duration::from_millis(20)));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    ensure!(crate::system::handle_owned_by_current_user(&pipe)?, "管理管道所有者不匹配。");
+    let mut request = Vec::new();
+    io::stdin().lock().read_to_end(&mut request)?;
+    pipe.write_all(&request)?;
+    let mut output = io::stdout().lock();
+    io::copy(&mut pipe, &mut output)?;
+    output.flush()?;
+    Ok(())
+}
+
 pub(super) struct Listener {
     locator: PathBuf,
+    binding: Option<PathBuf>,
     name: String,
     sid: String,
     server: NamedPipeServer,
 }
 
 impl Listener {
-    pub(super) fn bind(port: u16) -> Result<Self> {
+    pub(super) fn bind(app: &Path, port: u16) -> Result<Self> {
         let home = data_home()?;
         private_directory(&home)?;
         let locator = home.join(format!("node-management-{port}.json"));
@@ -74,7 +135,18 @@ impl Listener {
         let sid = crate::system::current_user_sid()?;
         let server = instance(&name, &sid, true)?;
         write_json(&locator, &json!({"pipe":suffix}))?;
-        Ok(Self { locator, name, sid, server })
+        let binding = match bind_relay(app, port) {
+            Ok(binding) => Some(binding),
+            Err(e) => {
+                eprintln!("Windows 原生管理中继不可用：{e}");
+                None
+            }
+        };
+        Ok(Self { locator, binding, name, sid, server })
+    }
+
+    pub(super) fn version(&self) -> u8 {
+        if self.binding.is_some() { 2 } else { 1 }
     }
 
     pub(super) async fn connect(&self) -> io::Result<()> {
@@ -90,5 +162,6 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.locator);
+        if let Some(binding) = &self.binding { let _ = fs::remove_file(binding); }
     }
 }

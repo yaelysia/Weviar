@@ -416,6 +416,8 @@ pub mod events;
 pub mod http;
 #[cfg(windows)]
 mod owner_pipe;
+#[cfg(windows)]
+pub use owner_pipe::relay as relay_owner_pipe;
 
 #[cfg(windows)]
 mod compat;

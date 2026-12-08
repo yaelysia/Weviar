@@ -80,6 +80,12 @@ fn launch() -> Result<()> {
         println!("{}", node::version(&selected)?);
         return Ok(());
     }
+    #[cfg(windows)]
+    if args.first().is_some_and(|v| v == "__owner-pipe-relay") {
+        ensure!(args.len() == 2, "管理中继需要一个端口。");
+        let port = args[1].to_str().context("管理端口无效。")?.parse()?;
+        return node::relay_owner_pipe(port);
+    }
     if args.first().is_some_and(|v| v == "__storage-helper") ||
         (args.len()==4 && args[0]=="-B" && args[1]=="-X" && args[2]=="utf8" &&
          Path::new(&args[3]).file_name().is_some_and(|name|name=="wevia_storage_peer.py")) {

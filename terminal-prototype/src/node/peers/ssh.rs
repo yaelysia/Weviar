@@ -1,6 +1,6 @@
 use super::*;
 use crate::capabilities;
-use crate::peer_control::{self, Channel, Reply, WINDOWS_MANAGEMENT_PIPE};
+use crate::peer_control::{self, Channel, Reply, WINDOWS_MANAGEMENT_PIPE, WINDOWS_NATIVE_MANAGEMENT_PIPE};
 use command_group::{CommandGroup, GroupChild};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -71,17 +71,22 @@ impl Peers {
             let reg = lock(&self.inner);
             let pair = self.checked(&reg, id, user, pairing)?;
             let node = reported(&pair.entry);
-            node["platform"] == "windows"
-                && node["capabilities"].as_array().is_some_and(|caps| {
-                    caps.iter().any(|cap| cap == WINDOWS_MANAGEMENT_PIPE)
-                })
+            node["capabilities"].as_array().filter(|_| node["platform"] == "windows").and_then(|caps| {
+                if caps.iter().any(|cap| cap == WINDOWS_NATIVE_MANAGEMENT_PIPE) {
+                    Some(true)
+                } else if caps.iter().any(|cap| cap == WINDOWS_MANAGEMENT_PIPE) {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
         };
         let body = serde_json::to_vec(payload)?;
-        if owner_pipe {
+        if let Some(native) = owner_pipe {
             // Windows SSH exec may drop subsequent writes while stdin stays
             // open. Deliver one complete request and EOF before reading back.
             let ssh = self.ssh(id, user, pairing)?;
-            let command = peer_control::windows_pipe_command(self.port);
+            let command = peer_control::windows_pipe_command(self.port, native);
             let request = peer_control::windows_management_request(self.port, &body);
             let (status, response, _) = legacy(
                 &ssh,

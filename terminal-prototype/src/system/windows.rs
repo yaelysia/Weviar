@@ -269,6 +269,24 @@ pub(crate) fn current_user_sid() -> io::Result<String> {
     }
 }
 
+pub(crate) fn handle_owned_by_current_user(file: &std::fs::File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::LocalFree, Security::{
+        Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT}, EqualSid, OWNER_SECURITY_INFORMATION, TOKEN_USER,
+    }, System::Threading::GetCurrentProcess};
+    let user = token_user(unsafe { GetCurrentProcess() }).ok_or_else(io::Error::last_os_error)?;
+    let mut owner = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    unsafe {
+        let result = GetSecurityInfo(file.as_raw_handle(), SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+            &mut owner, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), &mut descriptor);
+        if result != 0 { return Err(io::Error::from_raw_os_error(result as i32)); }
+        let matches = !owner.is_null() && EqualSid(owner, (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid) != 0;
+        LocalFree(descriptor);
+        Ok(matches)
+    }
+}
+
 pub fn socket_owner(client: u32, cp: u16, server: u32, sp: u16) -> bool {
     use windows_sys::Win32::{
         NetworkManagement::IpHelper::{MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB},

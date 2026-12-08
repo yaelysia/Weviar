@@ -21,7 +21,14 @@ const MAX_HEAD: usize = 64 * 1024;
 pub const ROUTES: [&str; 3] = ["/api/node-info", "/api/directory", "/api/node-manage"];
 pub(crate) const WINDOWS_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v1";
 
-pub(crate) fn windows_pipe_command(port: u16) -> String {
+pub(crate) const WINDOWS_NATIVE_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v2";
+
+pub(crate) fn windows_pipe_command(port: u16, native: bool) -> String {
+    if native {
+        // Only the numeric port is supplied by the controller. Resolve the
+        // account-private executable on the SSH host, independent of the slot.
+        return include_str!("peer_control/owner-pipe-v2.cmd").trim().replace("__PORT__", &port.to_string());
+    }
     let script = include_str!("peer_control/owner-pipe.ps1").replace("__PORT__", &port.to_string());
     let bytes: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}", STANDARD.encode(bytes))
