@@ -1,10 +1,12 @@
 """Start a distribution through its native entry point on an isolated loopback port."""
 import argparse
+from datetime import datetime
 import hashlib
 from contextlib import contextmanager, nullcontext
 import json
 import os
 import platform
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -199,7 +201,65 @@ def verify_storage_helper(app, environment, root):
                    cwd=root, env=environment, timeout=180, check=True)
 
 
-def verify_storage(operate, root):
+def verify_local_listing(operate, root, rclone):
+    fixture = root / 'local-listing'
+    fixture.mkdir()
+    for name in ('sample', 'empty', '.hidden', 'Cafe\u0301', 'Case', 'case'):
+        (fixture / name).write_bytes(b'' if name == 'empty' else b'local fixture')
+    nested = fixture / 'nested'
+    nested.mkdir()
+    (nested / 'child').touch()
+    (fixture / 'empty-dir').mkdir()
+    if os.name == 'nt':
+        # Directory junctions do not require symlink creation privileges.
+        link = fixture / 'junction'
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(nested)],
+                       capture_output=True, check=True)
+    else:
+        link = fixture / 'dir-link'
+        link.symlink_to(nested, target_is_directory=True)
+        (fixture / 'file-link').symlink_to(fixture / 'sample')
+        inaccessible = fixture / 'unreadable'
+        inaccessible.mkdir()
+        inaccessible.chmod(0)
+
+    def stamp(value):
+        # datetime stores microseconds; compare all nine fractional digits separately.
+        second, fraction, zone = re.fullmatch(r'(.{19})(?:\.(\d+))?(Z|[+-]\d\d:\d\d)', value).groups()
+        return datetime.fromisoformat(second + zone.replace('Z', '+00:00')), (fraction or '').ljust(9, '0')
+
+    def compare(folder):
+        expected = json.loads(subprocess.check_output(
+            [rclone, 'lsjson', '--no-mimetype', '--max-depth=1', '--', str(folder)], timeout=30))
+        page = operate(action='storage-browse', location={'source': 'local', 'path': str(folder)}, refresh=True)
+        assert page['total'] == len(expected)
+        assert {r['name']: (r['directory'], r['size'], stamp(r['modified'])) for r in page['entries']} == {
+            r['Name']: (r['IsDir'], r['Size'], stamp(r['ModTime'])) for r in expected}
+
+    try:
+        compare(fixture)
+        if os.name == 'nt':
+            deep = nested
+            while len(str(deep)) <= 260:
+                deep = deep / 'long-path-component'
+            deep.mkdir(parents=True)
+            (deep / 'file').touch()
+            compare(deep)
+        try:
+            operate(action='storage-copy', source={'source': 'local', 'path': str(link)}, directory=True,
+                    destination={'source': 'local', 'path': str(root)})
+        except AssertionError as error:
+            assert '来源项目已变化' in str(error), error
+        else:
+            raise AssertionError('Copy accepted a directory link.')
+    finally:
+        if os.name != 'nt':
+            inaccessible.chmod(0o700)
+
+
+def verify_storage(operate, root, rclone):
+    verify_local_listing(operate, root, rclone)
+
     def copy(path, directory=False, target=None):
         result = operate(action='storage-copy', source={'source': 'local', 'path': str(path)},
                          destination=target or {'source': 'local', 'path': str(destination)}, directory=directory)
@@ -610,7 +670,7 @@ def verify(package, require_rclone=False):
                 verify_storage_helper(app / 'app', environment, root)
                 with opener.open(origin + '/storage.js', timeout=5) as response:
                     assert b'storage-copy' in response.read()
-                completed_copy = verify_storage(operate, root)
+                completed_copy = verify_storage(operate, root, rclone)
 
             # Exercise the real packaged management entry and detached restart,
             # including the new CSRF and unchanged installed version.

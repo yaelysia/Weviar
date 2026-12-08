@@ -1,6 +1,7 @@
 use super::{
     cloud,
     locations::{self, Location},
+    native,
     rclone::{self, Env},
     runtime::{now, records, Host, Runtime},
 };
@@ -260,16 +261,20 @@ impl Runtime {
                     || source.source == local_peer
                     || dest.source == local_peer));
         let stat = || -> Result<Value> {
-            let pooled = self.pooled_query(&exe, &env, &source, &source.argument, "stat")?;
-            let actual = match pooled.filter(|v| v.get("item").is_some()) {
-                Some(v) => v["item"].clone(),
-                None => serde_json::from_reader(rclone::query(
-                    &exe,
-                    &env,
-                    "lsjson",
-                    &[&source.argument],
-                    &["--stat", "--no-mimetype"],
-                )?)?,
+            let actual = if let Some(row) = native::try_local(&source, &env, native::stat)? {
+                row
+            } else {
+                let pooled = self.pooled_query(&exe, &env, &source, &source.argument, "stat")?;
+                match pooled.filter(|v| v.get("item").is_some()) {
+                    Some(v) => v["item"].clone(),
+                    None => serde_json::from_reader(rclone::query(
+                        &exe,
+                        &env,
+                        "lsjson",
+                        &[&source.argument],
+                        &["--stat", "--no-mimetype"],
+                    )?)?,
+                }
             };
             ensure!(
                 actual["IsDir"].as_bool() == Some(directory),

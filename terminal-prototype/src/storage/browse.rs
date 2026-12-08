@@ -1,6 +1,7 @@
 use super::{
     listing::{self, Boundary, Column, Entry, Index, View},
     locations::{self, Location},
+    native,
     rclone::{self, Env},
     runtime::{Host, Runtime, Slot},
 };
@@ -298,7 +299,7 @@ impl Runtime {
                     loc.windows_peer(),
                 )?
             } else {
-                None
+                native::try_local(&loc, &env, |path| native::listing(path, BUDGET))?
             };
             let mut file = match listing {
                 Some(f) => f,

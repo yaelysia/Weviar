@@ -7,6 +7,7 @@ mod copy;
 pub mod helper;
 pub mod listing;
 mod locations;
+mod native;
 pub mod rclone;
 pub mod runtime;
 pub mod traffic;
