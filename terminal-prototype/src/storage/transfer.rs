@@ -168,6 +168,9 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
                 .open(&log_path)?
                 .set_len(start)?;
             let _ = std::fs::remove_file(folder.join("archive.sent"));
+            if plan["proof_notice"] == true {
+                File::create(folder.join("proofs.done"))?;
+            }
         }
         run(&commands, folder, &log)
     })();

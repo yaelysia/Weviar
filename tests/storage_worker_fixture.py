@@ -57,6 +57,11 @@ def ssh(launcher, mode):
             remaining -= len(block)
         receiver.stdin.flush()
         reply = receiver.stdout.readline()
+        if reply and json.loads(reply) == {'proofs_released': True}:
+            assert json.loads(request).get('proof_notice') is True
+            sys.stdout.buffer.write(reply)
+            sys.stdout.buffer.flush()
+            reply = receiver.stdout.readline()
         code = receiver.wait(timeout=30)
         phase = 'no-reply' if not reply else next(iter(json.loads(reply)), 'empty')
         trace('receiver', phase=phase, code=code)
@@ -145,6 +150,7 @@ def verify(launcher, rclone, root):
                 (job / 'transfer.log').write_bytes(b'previous receipt\n')
             plan = {
                 'op': 'upload' if directory else 'copy', 'remote': 'fixture', 'rclone': str(wrapper),
+                'proof_notice': mode == 'copy',
                 'platform': platform.system().lower(), 'directory': directory,
                 'source': str(item) if directory else protocol(item), 'folder': protocol(dest),
                 'target': protocol(target),
@@ -173,6 +179,8 @@ def verify(launcher, rclone, root):
                 assert (job / 'transfer.log').read_bytes() == b'previous receipt\n'
             else:
                 assert target.read_bytes() == source.read_bytes()
+            if mode == 'copy':
+                assert (job / 'proofs.done').is_file()
             assert not list(dest.glob('.wevia-path-*'))
 
 

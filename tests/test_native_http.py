@@ -189,7 +189,7 @@ if '    HostName ' + 'b' * 64 not in config or '    User ' + owner not in config
 """
         forward += f"if '-L' in sys.argv:\n    exec({SSH_FIXTURE!r})\n    sys.exit(0)\n"
         if sftp_server:
-            forward += ("if sys.argv[-2:] == ['-s', 'sftp']:\n"
+            forward += ("if '-s' in sys.argv and sys.argv[-1] == 'sftp':\n"
                         "    with Path(__file__).with_suffix('.sftp').open('a') as log: log.write('sftp\\n')\n"
                         f"    os.execv({str(sftp_server)!r}, ['sftp-server', '-d', {str(target.home)!r}])\n")
         relay.write_text(f'#!{sys.executable}\nTARGET_PORT = {target.port}\n' + forward + r'''
@@ -273,16 +273,21 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         # the account's default shell; neither should consume or recode the HTTP.
         for shell in [f'cmd.exe /d /c {v2}', [powershell, '-NoProfile', '-NonInteractive', '-Command', v2]]:
             self.assertEqual(relay(shell, '/api/node-manage', body=body, headers=headers)[0], 400)
+        # A desktop may redirect LocalAppData while SSH only sets USERPROFILE.
+        env.pop('LOCALAPPDATA')
+        self.assertEqual(relay(v2, '/api/node-manage', body=body, headers=headers)[0], 400)
         self.reap()
         self.assertFalse(locator.exists())
-        self.assertFalse((self.home / f'AppData/Local/ClaudeWorkbench/Wevia management-{self.port}.exe').exists())
+        native_home = self.home / 'AppData/Local/ClaudeWorkbench'
+        self.assertFalse((native_home / locator.name).exists())
+        self.assertFalse((native_home / f'Wevia management-{self.port}.exe').exists())
 
     def check_relay_rejection(self, suffix):
-        locator = self.home / 'ClaudeWorkbench' / f'node-management-{self.port}.json'
-        locator.parent.mkdir(exist_ok=True)
+        locator = self.home / 'AppData/Local/ClaudeWorkbench' / f'node-management-{self.port}.json'
+        locator.parent.mkdir(parents=True, exist_ok=True)
         locator.write_text(json.dumps({'pipe': suffix}), encoding='utf-8')
         client = subprocess.run([self.exe, '__owner-pipe-relay', str(self.port)],
-                                env={**os.environ, 'LOCALAPPDATA': str(self.home)},
+                                env={**os.environ, 'USERPROFILE': str(self.home)},
                                 input=b'fixture', capture_output=True, timeout=8)
         self.assertNotEqual(client.returncode, 0)
         self.assertEqual(client.stdout, b'')
@@ -549,8 +554,17 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
 
         destination = self.home / 'received'
         destination.mkdir()
-        job = action(action='storage-copy', source={**bound, 'path': str(remote_file)},
+        # Resolve the *server's* account-relative directory link for reservations.
+        # The Rclone display path and the sender's working directory both differ.
+        (target.home / 'shortcut').symlink_to(directory, target_is_directory=True)
+        job = action(action='storage-copy', source={**bound, 'path': 'shortcut/source.bin'},
                      destination={'source': 'local', 'path': str(destination)}, directory=False)['job']
+        receipt = json.loads((self.state / 'storage-transfers' / job / 'job.json').read_bytes())
+        expected = str(remote_file.resolve())
+        if sys.platform == 'darwin':
+            import unicodedata
+            expected = unicodedata.normalize('NFD', expected).casefold()
+        self.assertEqual(receipt['source_identity'], ['sftp:' + bound['source'], expected])
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             row = next(row for row in action(action='storage-status')['jobs'] if row['id'] == job)

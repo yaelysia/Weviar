@@ -1,9 +1,10 @@
 //! Generic MCP routing for deployed node capabilities. The host resolves the
 //! selected device through its existing pairing/forwarding policy.
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::Read;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod ffi;
@@ -41,11 +42,19 @@ fn tools() -> &'static Value {
     })
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
+pub struct Component {
+    pub url: String,
+    /// Pairing generation, "local" for the native local component, or None for
+    /// an older remote host callback that cannot verify a retry.
+    pub pairing: Option<String>,
+}
+
 pub trait Host {
     fn devices(&mut self) -> Result<Value, String>;
     /// Must enforce the same component/account and pairing checks as a local
     /// action. The resulting URL belongs to a local or SSH-forwarded listener.
-    fn component_url(&mut self, device: &Value, capability: &str) -> Result<String, String>;
+    fn component(&mut self, device: &Value, capability: &str) -> Result<Component, String>;
 }
 
 #[derive(Debug)]
@@ -113,18 +122,44 @@ fn fields<'a>(action: &'a Value, key: &str) -> Vec<&'a str> {
         .collect()
 }
 
-type TokenCache = Mutex<HashMap<String, (String, Instant)>>;
+type TokenSlot = Arc<OnceLock<Result<String, String>>>;
+type TokenCache = Mutex<HashMap<Component, (Instant, TokenSlot)>>;
 static COMPONENT_TOKENS: OnceLock<TokenCache> = OnceLock::new();
 
-fn component_token(base: &str, deadline: Duration) -> Result<String, String> {
-    let cache = COMPONENT_TOKENS.get_or_init(Default::default);
-    {
-        let mut tokens = cache.lock().unwrap();
-        tokens.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(600));
-        if let Some((token, _)) = tokens.get(base) {
-            return Ok(token.clone());
-        }
+fn token_slot(target: &Component) -> TokenSlot {
+    // A legacy host can give different peers the same forwarded port without
+    // exposing the pairing generation. Keep its token within this call.
+    if target.pairing.is_none() {
+        return TokenSlot::default();
     }
+    let mut cache = COMPONENT_TOKENS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap();
+    cache.retain(|_, (used, slot)| {
+        used.elapsed() < Duration::from_secs(600) || Arc::strong_count(slot) > 1
+    });
+    let (used, slot) = cache
+        .entry(target.clone())
+        .or_insert_with(|| (Instant::now(), TokenSlot::default()));
+    *used = Instant::now();
+    slot.clone()
+}
+
+fn forget_token(target: &Component, slot: &TokenSlot) {
+    let mut cache = COMPONENT_TOKENS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap();
+    if cache
+        .get(target)
+        .is_some_and(|(_, current)| Arc::ptr_eq(current, slot))
+    {
+        cache.remove(target);
+    }
+}
+
+fn fetch_token(base: &str, deadline: Duration) -> Result<String, String> {
     let projects = response(
         backend()
             .get(&format!("{base}/api/projects"))
@@ -133,25 +168,63 @@ fn component_token(base: &str, deadline: Duration) -> Result<String, String> {
         true,
     )
     .map_err(display)?;
-    let token = projects["csrf"]
+    projects["csrf"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or("组件缺少会话令牌")?
-        .to_owned();
-    cache
-        .lock()
-        .unwrap()
-        .insert(base.into(), (token.clone(), Instant::now()));
-    Ok(token)
+        .map(str::to_owned)
+        .ok_or_else(|| "组件缺少会话令牌".into())
+}
+
+fn component_token(
+    target: &Component,
+    deadline: Duration,
+    retry: bool,
+    validate: &mut impl FnMut() -> Result<(), String>,
+) -> Result<(TokenSlot, String), String> {
+    let slot = token_slot(target);
+    let was_cached = slot.get().is_some();
+    let mut fetched_here = false;
+    // Concurrent callers share the result of this GET, including failure.
+    // A failed fetch is removed so a later request can try again.
+    let token = slot
+        .get_or_init(|| {
+            let token = fetch_token(&target.url, deadline)?;
+            // A forwarding port can be reused while the projects GET is in flight.
+            validate()?;
+            fetched_here = true;
+            Ok(token)
+        })
+        .clone();
+    match token {
+        Ok(token) => {
+            if !fetched_here && (retry || !was_cached) {
+                validate()?;
+            }
+            Ok((slot, token))
+        }
+        Err(error) => {
+            forget_token(target, &slot);
+            Err(error)
+        }
+    }
 }
 
 fn component_write(
-    base: &str,
+    target: &Component,
     path: &str,
     body: Value,
     deadline: Duration,
+    mut resolve: impl FnMut() -> Result<Component, String>,
 ) -> Result<Value, String> {
-    let mut token = component_token(base, deadline)?;
+    let base = &target.url;
+    let mut validate = || {
+        if resolve()? == *target {
+            Ok(())
+        } else {
+            Err("组件地址或设备配对已变化，请重新操作。".into())
+        }
+    };
+    let (mut slot, mut token) = component_token(target, deadline, false, &mut validate)?;
     let mut retried = false;
     loop {
         let result = backend()
@@ -170,25 +243,15 @@ fn component_write(
         if message != "请求来源校验失败" {
             return Err(message);
         }
-        {
-            let mut cache = COMPONENT_TOKENS
-                .get_or_init(Default::default)
-                .lock()
-                .unwrap();
-            if cache
-                .get(base)
-                .is_some_and(|(current, _)| current == &token)
-            {
-                cache.remove(base);
-            }
-        }
-        if retried {
+        forget_token(target, &slot);
+        if retried || target.pairing.is_none() {
             return Err(message);
         }
-        let fresh = component_token(base, deadline)?;
+        let (current, fresh) = component_token(target, deadline, true, &mut validate)?;
         if fresh == token {
             return Err(message);
         }
+        slot = current;
         token = fresh;
         retried = true;
     }
@@ -235,7 +298,8 @@ fn invoke(host: &mut impl Host, args: &Map<String, Value>) -> Result<Value, Stri
             return Err(format!("能力参数 {k} 无效"));
         }
     }
-    let base = host.component_url(&args["device"], id)?;
+    let target = host.component(&args["device"], id)?;
+    let base = &target.url;
     let path = action["path"].as_str().ok_or("能力路径无效")?;
     let deadline = Duration::from_secs(15);
     if action["method"] == "GET" {
@@ -257,7 +321,9 @@ fn invoke(host: &mut impl Host, args: &Map<String, Value>) -> Result<Value, Stri
     } else {
         let mut merged = action["defaults"].as_object().cloned().unwrap_or_default();
         merged.extend(params.clone());
-        component_write(&base, path, Value::Object(merged), deadline)
+        component_write(&target, path, Value::Object(merged), deadline, || {
+            host.component(&args["device"], id)
+        })
     }
 }
 
@@ -385,8 +451,9 @@ pub fn session_rpc(
         return Ok(rpc(host, request, version));
     }
     let base = host
-        .component_url(&Value::from("local"), CLAUDE)
-        .map_err(Failure::Invalid)?;
+        .component(&Value::from("local"), CLAUDE)
+        .map_err(Failure::Invalid)?
+        .url;
     let delegated = response(
         backend()
             .post(&format!("{base}/mcp/{route}"))

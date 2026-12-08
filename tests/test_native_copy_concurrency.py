@@ -130,6 +130,34 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
             case_variant.mkdir()
             self.rejected(copy_request(case_variant, self.root / 'LEFT', directory=True), '重叠')
 
+    @unittest.skipUnless(os.name == 'posix', 'uses a POSIX control character and directory symlinks')
+    def test_encoded_reservations_use_rclone_physical_names_and_follow_alias_parents(self):
+        real = self.root / 'source' / 'tree\nfolder'
+        real.mkdir()
+        shortcut = self.root / 'shortcut'
+        shortcut.symlink_to(real, target_is_directory=True)
+        self.rejected(copy_request(self.root / 'source' / 'tree␊folder', shortcut, directory=True),
+                      '源和目标重叠')
+
+        raw = self.root / 'source' / 'note\nfile'
+        raw.write_bytes(b'encoded file')
+        job = self.accepted(copy_request(self.root / 'source' / 'note␊file', self.root / 'right'))['job']
+        until = time.monotonic() + 10
+        while self.jobs()[job] == 'running' and time.monotonic() < until:
+            time.sleep(.05)
+        self.assertEqual(self.jobs()[job], 'complete')
+        self.assertEqual((self.root / 'right' / raw.name).read_bytes(), raw.read_bytes())
+
+        cloud = self.root / 'cloud'
+        custom = cloud / 'folder？'
+        custom.mkdir()
+        (self.root / 'custom-shortcut').symlink_to(custom, target_is_directory=True)
+        with (self.home / 'rclone.conf').open('a', encoding='utf-8') as conf:
+            conf.write(f'[disk]\ntype = local\nencoding = Slash,Dot,Question\n'
+                       f'[linked]\ntype = alias\nremote = disk:{cloud}\n')
+        self.rejected(copy_request('folder?', self.root / 'custom-shortcut',
+                                   source_device='remote/linked', directory=True), '源和目标重叠')
+
     def test_cloud_direction_and_old_receipts(self):
         (self.root / 'cloud' / 'other').touch()
         self.accepted(copy_request(self.large, '', target_device='remote/fixture'))
@@ -152,3 +180,83 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
         temp.replace(path)
         self.rejected(copy_request(self.large, self.root / 'right'), '无法确定运行中复制任务的路径')
         self.assertEqual(self.jobs(), {job: 'running'})
+
+    def test_live_worker_keeps_reservation_and_can_cancel_without_a_readable_receipt(self):
+        job = self.accepted(copy_request(self.large, self.root / 'left'))['job']
+        path = self.folder / job / 'job.json'
+        deadline = time.monotonic() + 8
+        while not json.loads(path.read_bytes()).get('started'):
+            self.assertLess(time.monotonic(), deadline, 'copy worker did not start')
+            time.sleep(.05)
+        for broken in (b'{', b'{}', b'{"phase":"unknown"}', None):
+            with self.subTest(receipt=broken):
+                if broken is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(broken)
+                self.assertEqual(self.jobs(), {job: 'running'})
+                self.rejected(copy_request(self.large, self.root / 'right'), '无法确定运行中复制任务的路径')
+                self.rejected({'action': 'update-install'}, '复制操作结束')
+        self.accepted({'action': 'storage-cancel', 'job': job})
+        deadline = time.monotonic() + 10
+        while self.jobs().get(job) == 'running':
+            self.assertLess(time.monotonic(), deadline, 'worker did not cancel')
+            time.sleep(.05)
+        self.assertEqual(self.jobs().get(job), 'cancelled')
+
+
+class NativeLocalConfigurationTest(NodeFixture, unittest.TestCase):
+    """Bare OS paths inherit both Rclone's [local] settings and its environment."""
+
+    def check_encoding(self, from_env):
+        rclone = shutil.which('rclone')
+        if not rclone:
+            self.skipTest('requires the distribution Rclone')
+        self.prepare(self.addCleanup)
+        shutil.copy2(rclone, self.home / Path(rclone).name)
+        (self.state / 'updates/current.json').write_text(json.dumps({'slot': self.slot, 'version': '1.2.3'}))
+        folder = self.state.parent / 'files'
+        destination = self.state.parent / 'out'
+        folder.mkdir()
+        destination.mkdir()
+        disk_name = 'token；leaf'
+        display_name = 'token;leaf'
+        (folder / disk_name).write_bytes(b'local config fixture')
+        config = self.home / 'rclone.conf'
+        config.touch()
+        encoding = 'Slash,Dot,Semicolon'
+        self.start(**({'RCLONE_CONFIG_LOCAL_ENCODING': encoding} if from_env else {}))
+        token = json.loads(self.await_get('/api/nodes', 200))['csrf']
+
+        def accepted(op):
+            status, result = self.action(op, token)
+            self.assertEqual(status, 200, result)
+            return result
+
+        def names():
+            page = accepted({'action': 'storage-browse', 'location': {'source': 'local', 'path': str(folder)}})
+            return [entry['name'] for entry in page['entries']]
+
+        if not from_env:
+            self.assertEqual(names(), [disk_name])
+            config.write_text(f'[local]\ntype = local\nencoding = {encoding}\n')
+        self.assertEqual(names(), [display_name])
+        job = accepted(copy_request(folder / display_name, destination))['job']
+        deadline = time.monotonic() + 12
+        while True:
+            row = next(j for j in accepted({'action': 'storage-status'})['jobs'] if j['id'] == job)
+            if row['phase'] != 'running':
+                break
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.05)
+        self.assertEqual(row['phase'], 'complete', row)
+        self.assertEqual((destination / disk_name).read_bytes(), b'local config fixture')
+        if not from_env:
+            config.write_text('')
+            self.assertEqual(names(), [disk_name])
+
+    def test_bare_local_file_configuration_replaces_cached_native_view(self):
+        self.check_encoding(False)
+
+    def test_bare_local_environment_configuration(self):
+        self.check_encoding(True)

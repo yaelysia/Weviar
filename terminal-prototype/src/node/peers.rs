@@ -177,13 +177,14 @@ fn retirement_ids(value: &Value, limit: usize) -> Result<BTreeSet<String>> {
 }
 
 impl Registry {
-    fn replace_retirements(&mut self, next: BTreeSet<String>, state: &Path) -> Result<()> {
+    fn replace_retirements(&mut self, next: BTreeSet<String>, state: &Path) -> Result<bool> {
         ensure!(next.len() <= RETIRED_LIMIT, "退役历史容量已满，未删除原记录。");
         if next != self.retired {
             write_json(&state.join("directory-retired.json"), &json!(&next))?;
             self.publish_retirements(next);
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn publish_retirements(&mut self, retired: BTreeSet<String>) {
@@ -192,7 +193,7 @@ impl Registry {
         self.dirty_dir |= self.dir.remove_retired(&self.retired, &self.owner);
     }
 
-    fn merge_retirements(&mut self, incoming: &Value, limit: usize, state: &Path) -> Result<()> {
+    fn merge_retirements(&mut self, incoming: &Value, limit: usize, state: &Path) -> Result<bool> {
         let mut next = self.retired.clone();
         next.extend(retirement_ids(incoming, limit)?);
         self.replace_retirements(next, state)
@@ -243,6 +244,13 @@ impl Registry {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn refresh_directory(&mut self, incoming: Option<&Value>, state: &Path) -> Result<()> {
+        if self.apply(incoming, None, state)? {
+            self.persist_pairs(state)?;
+        }
+        Ok(())
     }
 
     fn local(&mut self, local: &Value, state: &Path) -> Result<()> {
@@ -558,7 +566,7 @@ impl Peers {
     ) -> Result<(Vec<Value>, String)> {
         let mut reg = lock(&self.inner);
         reg.local(local, &self.state)?;
-        reg.apply(incoming, None, &self.state)?;
+        reg.refresh_directory(incoming, &self.state)?;
         Ok(reg.cached.as_ref().unwrap().clone())
     }
 
@@ -571,8 +579,10 @@ impl Peers {
     pub fn exchange_retirements(&self, local: &Value, incoming: &Value) -> Result<Value> {
         let mut r = lock(&self.inner);
         r.local(local, &self.state)?;
-        r.merge_retirements(incoming, RETIRED_BATCH, &self.state)?;
-        r.apply(None, None, &self.state)?;
+        let changed = r.merge_retirements(incoming, RETIRED_BATCH, &self.state)?;
+        if r.apply(None, None, &self.state)? || changed {
+            r.persist_pairs(&self.state)?;
+        }
         Ok(json!({"retired":r.retired,"digest":r.retired_digest}))
     }
 
@@ -581,7 +591,7 @@ impl Peers {
     pub fn directory_digest(&self, local: &Value) -> Result<String> {
         let mut r = lock(&self.inner);
         r.local(local, &self.state)?;
-        r.apply(None, None, &self.state)?;
+        r.refresh_directory(None, &self.state)?;
         Ok(r.cached.as_ref().unwrap().1.clone())
     }
 
@@ -591,7 +601,7 @@ impl Peers {
         reg.local(local, &self.state)?;
         reg.flush_probe_results(&self.state)?;
         if reg.dirty_dir {
-            reg.apply(None, None, &self.state)?;
+            reg.refresh_directory(None, &self.state)?;
         }
         if Instant::now() >= reg.next {
             reg.next = Instant::now() + Duration::from_secs(20);
@@ -676,9 +686,7 @@ impl Peers {
                 let retired = probe.as_object_mut().and_then(|v| v.remove("retirements"));
                 if node.is_object() {
                     if let Some(retired) = retired.as_ref().filter(|r| r.is_array()) {
-                        let previous = reg.retired.len();
-                        reg.merge_retirements(retired, RETIRED_LIMIT, &self.state)?;
-                        directory_changed = reg.retired.len() != previous;
+                        directory_changed = reg.merge_retirements(retired, RETIRED_LIMIT, &self.state)?;
                     }
                     reg.pairs[id].entry["last_node"] = node.clone();
                     directory_changed |= reg.apply(Some(&shared), Some((id, &node)), &self.state)?;
@@ -945,12 +953,16 @@ mod tests {
 
         peers.finish_probe(&id, &generation, Err(anyhow!("second")));
         assert_eq!(json_file(&disk).unwrap()[0]["error"], "first");
+        peers.exchange_retirements(&local, &json!(["d".repeat(64)])).unwrap();
+        assert_eq!(json_file(&disk).unwrap()[0]["error"], "second");
+        peers.finish_probe(&id, &generation, Err(anyhow!("before local retirement")));
+        assert_eq!(json_file(&disk).unwrap()[0]["error"], "second");
         peers.operate(&json!({"action":"retire","endpoint":other}), &local).unwrap();
         let stored = json_file(&disk).unwrap();
-        assert_eq!(stored[0]["error"], "second");
+        assert_eq!(stored[0]["error"], "before local retirement");
         assert_eq!(stored[1]["local_retirements"], json!([other]));
         peers.finish_probe(&id, &generation, Err(anyhow!("third")));
-        assert_eq!(json_file(&disk).unwrap()[0]["error"], "second");
+        assert_eq!(json_file(&disk).unwrap()[0]["error"], "before local retirement");
         lock(&peers.inner).active.clear();
         peers.close();
         assert_eq!(json_file(&disk).unwrap()[0]["error"], "third");

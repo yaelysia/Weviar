@@ -56,17 +56,33 @@ fn instance(name: &str, sid: &str, first: bool) -> io::Result<NamedPipeServer> {
     }
 }
 
-fn bind_relay(app: &Path, port: u16) -> Result<PathBuf> {
+fn relay_home() -> Result<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from)
+        .filter(|path| path.is_absolute()).context("无法确定节点账户目录。")?;
+    Ok(profile.join("AppData/Local/ClaudeWorkbench"))
+}
+
+struct Binding {
+    program: PathBuf,
+    extra_locator: Option<PathBuf>,
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.program);
+        if let Some(path) = &self.extra_locator { let _ = fs::remove_file(path); }
+    }
+}
+
+fn bind_relay(app: &Path, port: u16, legacy_home: &Path, locator: &serde_json::Value) -> Result<Binding> {
     // This fixed, account-private name lets SSH locate the exact serving binary
     // without interpreting a path from the node report, request or installation.
     let launcher = dunce::canonicalize(std::env::current_exe()?)?;
     ensure!(same_file::is_same_file(&launcher, super::runtime_launcher(app)?)?,
         "兼容宿主继续使用原有管理中继。");
-    // SSH can lack LOCALAPPDATA. Resolve the binding relative to the account
-    // profile in both logons; the pipe locator still uses the normal data home.
-    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from)
-        .filter(|path| path.is_absolute()).context("无法确定节点账户目录。")?;
-    let home = profile.join("AppData/Local/ClaudeWorkbench");
+    // SSH and desktop logons can disagree on LOCALAPPDATA. The native relay
+    // uses one account-profile directory for both its executable and locator.
+    let home = relay_home()?;
     private_directory(&home)?;
     let binding = home.join(format!("Wevia management-{port}.exe"));
     let temp = tempfile::tempdir_in(&home)?;
@@ -74,6 +90,12 @@ fn bind_relay(app: &Path, port: u16) -> Result<PathBuf> {
     // A separate file can be replaced or removed while the node image is mapped.
     fs::copy(launcher, &staging)?;
     fs::rename(staging, &binding)?;
+    let mut binding = Binding { program: binding, extra_locator: None };
+    if !same_file::is_same_file(&home, legacy_home)? {
+        let path = home.join(format!("node-management-{port}.json"));
+        write_json(&path, locator)?;
+        binding.extra_locator = Some(path);
+    }
     Ok(binding)
 }
 
@@ -83,10 +105,17 @@ pub fn relay(port: u16) -> Result<()> {
         Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA,
             FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, SECURITY_IDENTIFICATION},
     };
-    let locator = json_file(&data_home()?.join(format!("node-management-{port}.json")))?;
+    let locator = json_file(&relay_home()?.join(format!("node-management-{port}.json")))?;
     let name = locator["pipe"].as_str().context("管理管道定位信息无效。")?;
     ensure!(name.len() == 22 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
         "管理管道定位信息无效。");
+    // The management body is capped at 8 KiB; Hyper's maximum HTTP/1 header
+    // is below 512 KiB. Stage one complete frame without occupying a pipe
+    // instance while SSH is still delivering stdin.
+    const MAX_REQUEST: usize = 1024 * 1024;
+    let mut request = Vec::new();
+    io::stdin().lock().take(MAX_REQUEST as u64 + 1).read_to_end(&mut request)?;
+    ensure!(request.len() <= MAX_REQUEST, "管理请求过大。");
     let path = format!(r"\\.\pipe\wevia-manage-{name}");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut pipe = loop {
@@ -106,8 +135,6 @@ pub fn relay(port: u16) -> Result<()> {
         }
     };
     ensure!(crate::system::handle_owned_by_current_user(&pipe)?, "管理管道所有者不匹配。");
-    let mut request = Vec::new();
-    io::stdin().lock().read_to_end(&mut request)?;
     pipe.write_all(&request)?;
     let mut output = io::stdout().lock();
     io::copy(&mut pipe, &mut output)?;
@@ -117,7 +144,7 @@ pub fn relay(port: u16) -> Result<()> {
 
 pub(super) struct Listener {
     locator: PathBuf,
-    binding: Option<PathBuf>,
+    binding: Option<Binding>,
     name: String,
     sid: String,
     server: NamedPipeServer,
@@ -134,8 +161,9 @@ impl Listener {
         let name = format!(r"\\.\pipe\wevia-manage-{suffix}");
         let sid = crate::system::current_user_sid()?;
         let server = instance(&name, &sid, true)?;
-        write_json(&locator, &json!({"pipe":suffix}))?;
-        let binding = match bind_relay(app, port) {
+        let descriptor = json!({"pipe":suffix});
+        write_json(&locator, &descriptor)?;
+        let binding = match bind_relay(app, port, &home, &descriptor) {
             Ok(binding) => Some(binding),
             Err(e) => {
                 eprintln!("Windows 原生管理中继不可用：{e}");
@@ -162,6 +190,5 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.locator);
-        if let Some(binding) = &self.binding { let _ = fs::remove_file(binding); }
     }
 }

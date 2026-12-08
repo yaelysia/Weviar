@@ -495,10 +495,11 @@ pub fn receive(app: &Path) -> Result<i32> {
             token: token.chars().rev().collect(),
             dir,
         };
-        send(
-            &mut out,
-            &json!({"protocol":2,"proofs":proofs,"overlap":overlap,"sourceRead":sampled.as_ref().map_or(0,|(v,_)|*v)}),
-        )?;
+        let mut hello = json!({"protocol":2,"proofs":proofs,"overlap":overlap,"sourceRead":sampled.as_ref().map_or(0,|(v,_)|*v)});
+        if plan["proof_notice"] == true {
+            hello["proof_notice"] = json!(true);
+        }
+        send(&mut out, &hello)?;
         let go = line(&mut input, 4096)?;
         if go["start"] != true {
             return Ok(2);
@@ -515,6 +516,9 @@ pub fn receive(app: &Path) -> Result<i32> {
         }
         go["size"].as_u64().unwrap_or(0)
     };
+    if plan["proof_notice"] == true {
+        send(&mut out, &json!({"proofs_released": true}))?;
+    }
     let temp = tempfile::Builder::new()
         .prefix("wevia-peer-copy-")
         .tempdir()?;

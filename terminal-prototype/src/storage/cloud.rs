@@ -214,10 +214,14 @@ impl Ledger {
             .and_then(|err| err.downcast_ref::<rusqlite::Error>())
             .and_then(rusqlite::Error::sqlite_error);
         if !sqlite_error.is_some_and(|err| {
-            err.extended_code == ffi::SQLITE_READONLY_DBMOVED
+            // Restoring an older SQLite backup in place can remove tables or
+            // columns without moving the inode. Reopen and migrate on next use.
+            err.extended_code == ffi::SQLITE_ERROR
                 || matches!(
                     err.code,
-                    ErrorCode::SystemIoFailure
+                    ErrorCode::SchemaChanged
+                        | ErrorCode::ReadOnly
+                        | ErrorCode::SystemIoFailure
                         | ErrorCode::CannotOpen
                         | ErrorCode::DatabaseCorrupt
                         | ErrorCode::NotADatabase
@@ -589,6 +593,30 @@ mod tests {
             |row| row.get::<_, bool>(0)
         )?);
         Ok(())
+    }
+
+    #[test]
+    fn write_after_readonly_handle_can_reopen() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ledger = Ledger::new(tmp.path());
+        ledger.save("fixture", &default_policy())?;
+        ledger.db = Some(Connection::open_with_flags(
+            &ledger.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?);
+        assert!(ledger.save("fixture", &default_policy()).is_err());
+        assert!(ledger.db.is_none());
+        ledger.save("fixture", &default_policy())
+    }
+
+    #[test]
+    fn restoring_schema_in_place_can_reinitialize() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ledger = Ledger::new(tmp.path());
+        ledger.save("fixture", &default_policy())?;
+        Connection::open(&ledger.path)?.execute_batch("DROP TABLE policy")?;
+        assert!(ledger.save("fixture", &default_policy()).is_err());
+        ledger.save("fixture", &default_policy())
     }
 
     #[test]

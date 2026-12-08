@@ -155,6 +155,7 @@ class NativeRegistryTest(unittest.TestCase):
         calls = []
         token = 'synthetic'
         timeout_release = threading.Event()
+        cold_started, cold_release = threading.Event(), threading.Event()
         class Component(BaseHTTPRequestHandler):
             def log_message(self, *unused):
                 pass
@@ -167,6 +168,9 @@ class NativeRegistryTest(unittest.TestCase):
                 self.wfile.write(data)
             def do_GET(self):
                 calls.append('GET')
+                if self.path == '/api/projects' and token == 'concurrent':
+                    cold_started.set()
+                    cold_release.wait(5)
                 self.reply(200, {'csrf':token, 'projects':[]})
             def do_POST(self):
                 value = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -190,10 +194,12 @@ class NativeRegistryTest(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
         node=Mock()
-        base=node.component_url.return_value=f'http://127.0.0.1:{server.server_port}'
-        def invoke(op, arguments):
+        base=f'http://127.0.0.1:{server.server_port}'
+        binding = {'url':base, 'pairing':'first'}
+        node.component_url.return_value = binding
+        def invoke(op, arguments, device='local'):
             return caps.rpc(node, {'method':'tools/call','id':42,'params':{'name':'call_capability',
-                'arguments':{'device':'local','capability':caps.CLAUDE,'operation':op,'arguments':arguments}}})['result']
+                'arguments':{'device':device,'capability':caps.CLAUDE,'operation':op,'arguments':arguments}}})['result']
         self.assertEqual(invoke('projects',{})['structuredContent'], {'projects':[]})
         self.assertEqual(invoke('register_project',{'workspace':'合成目录'})['structuredContent'], {'ok':True})
         self.assertEqual(received,[('/api/projects',base,'synthetic',{'workspace':'合成目录'})])
@@ -209,11 +215,51 @@ class NativeRegistryTest(unittest.TestCase):
         self.assertEqual(received[-1][2], token)
         self.assertTrue(register('forbidden')['isError'])
         self.assertEqual(calls, ['POST'])
+        # During a token refresh, the original port can belong to a new pairing.
+        # The rejected write must stay attached to the original generation.
+        token = 'next'
+        replacement = {**binding, 'pairing':'second'}
+        node.component_url.side_effect = [binding, replacement]
+        previous = received.copy()
+        response = register('moved')
+        self.assertIn('配对已变化', response['structuredContent']['error'])
+        self.assertEqual((calls, received), (['POST', 'GET'], previous))
+        node.component_url.side_effect = None
+        node.component_url.return_value = replacement
+        self.assertFalse(register('new pairing')['isError'])
+        self.assertEqual(calls, ['GET', 'POST'])
+
+        from concurrent.futures import ThreadPoolExecutor
+        token = 'concurrent'
+        barrier = threading.Barrier(2)
+        first_lookup = threading.local()
+        def resolve(*unused, **kwargs):
+            if not getattr(first_lookup, 'done', False):
+                first_lookup.done = True
+                barrier.wait(timeout=4)
+            return {**binding, 'pairing':'third'}
+        calls.clear()
+        node.component_url.side_effect = resolve
+        with ThreadPoolExecutor(2) as pool:
+            pending = [pool.submit(invoke, 'register_project', {'workspace':name}) for name in ('one', 'two')]
+            try:
+                self.assertTrue(cold_started.wait(4))
+            finally:
+                cold_release.set()
+            self.assertTrue(all(not reply.result(timeout=5)['isError'] for reply in pending))
+        self.assertEqual(calls, ['GET', 'POST', 'POST'])
+        node.component_url.side_effect = None
+        node.component_url.return_value = {**binding, 'pairing':'third'}
         try:
             self.assertTrue(register('timeout')['isError'])
             self.assertEqual(calls, ['POST'])
         finally:
             timeout_release.set()
+        node.component_url.return_value = base
+        calls.clear()
+        for peer in ('a' * 64, 'b' * 64):
+            self.assertFalse(invoke('register_project', {'workspace':'legacy'}, peer)['isError'])
+        self.assertEqual(calls, ['GET', 'POST', 'GET', 'POST'])
         self.assertTrue(invoke('register_project',{'workspace':0})['isError'])
         with self.assertRaises(HTTPError) as denied:
             caps.session_rpc(node,'fixture','Bearer test',{'method':'server/discover','id':1})

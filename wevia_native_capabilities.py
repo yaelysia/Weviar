@@ -29,7 +29,8 @@ def dispatch(lib, node, request, version, route=None, bearer=None):
             if params['op'] == 'devices':
                 value = node.device_capabilities()
             elif params['op'] == 'component_url':
-                value = node.component_url(params['device'], params['capability'])
+                options = {'binding': True} if params.get('binding') else {}
+                value = node.component_url(params['device'], params['capability'], **options)
             else:
                 raise ValueError('未知节点能力。')
             result = {'value': value}

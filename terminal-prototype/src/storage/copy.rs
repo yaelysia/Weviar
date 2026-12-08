@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -90,77 +90,189 @@ fn file_identity(path: &Path) -> std::io::Result<same_file::Handle> {
     same_file::Handle::from_path(path)
 }
 
+fn path_matches(left: &Path, right: &Path, directory: bool) -> bool {
+    left == right || (directory && right.starts_with(left))
+}
+
+#[cfg(target_os = "macos")]
+fn volume_folds_case(path: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // pathconf queries the mounted volume, including case-sensitive APFS.
+    unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) != 1 }
+}
+
 pub(super) fn overlaps(left: &Path, right: &Path, directory: bool) -> Result<bool> {
-    // Canonicalization cannot recover the casing of a destination that a
-    // running worker has not created yet.
+    if path_matches(left, right, directory) {
+        return Ok(true);
+    }
     #[cfg(windows)]
     {
         let left = caseless::default_case_fold_str(&left.to_string_lossy());
         let right = caseless::default_case_fold_str(&right.to_string_lossy());
-        if left == right || (directory && Path::new(&right).starts_with(&left)) {
+        if path_matches(Path::new(&left), Path::new(&right), directory) {
             return Ok(true);
         }
     }
-    if left == right || (directory && right.starts_with(left)) {
-        return Ok(true);
-    }
-    // A relative SFTP path on a self-pair is relative to the SSH account's
-    // home. Looking it up under the node worker's current directory is wrong.
     if !left.is_absolute() || !right.is_absolute() {
         return Ok(false);
     }
-    let Ok(a) = file_identity(left) else {
-        return Ok(false);
-    };
-    for p in right
-        .ancestors()
-        .take(if directory { usize::MAX } else { 1 })
-    {
-        match file_identity(p) {
-            Ok(b) if b == a => return Ok(true),
-            Ok(_) => {}
+    // A reserved name can still be absent. Compare its remainder under the
+    // deepest existing directory, including aliases such as bind mounts.
+    for anchor in left.ancestors() {
+        let id = match file_identity(anchor) {
+            Ok(v) => v,
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
+                ) =>
+            {
+                continue
+            }
             Err(e) => return Err(e.into()),
+        };
+        let suffix = left.strip_prefix(anchor)?;
+        #[cfg(target_os = "macos")]
+        let normalize = {
+            use unicode_normalization::UnicodeNormalization;
+            let fold = !suffix.as_os_str().is_empty() && volume_folds_case(anchor);
+            move |path: &Path| -> PathBuf {
+                let path = path.to_string_lossy();
+                if fold {
+                    super::batch::name_key(&path).into()
+                } else {
+                    path.nfd().collect::<String>().into()
+                }
+            }
+        };
+        for other in right.ancestors() {
+            let rest = right.strip_prefix(other)?;
+            #[cfg(target_os = "macos")]
+            let matches = path_matches(&normalize(suffix), &normalize(rest), directory);
+            #[cfg(windows)]
+            let matches = path_matches(
+                Path::new(&caseless::default_case_fold_str(&suffix.to_string_lossy())),
+                Path::new(&caseless::default_case_fold_str(&rest.to_string_lossy())),
+                directory,
+            );
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let matches = path_matches(suffix, rest, directory);
+            if matches {
+                match file_identity(other) {
+                    Ok(other_id) if other_id == id => return Ok(true),
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
+        break;
     }
     Ok(false)
 }
 
 type PathIdentity = (String, String);
 
+fn local_identity(exe: &Path, path: PathBuf, backend: &str) -> Result<PathIdentity> {
+    match super::path_names::local(exe, &path, backend) {
+        Some(physical) => physical_identity(&physical),
+        None => Ok((
+            "unverified:local".into(),
+            path.to_string_lossy().into_owned(),
+        )),
+    }
+}
+
+fn physical_identity(path: &Path) -> Result<PathIdentity> {
+    let path = canonical(path)?;
+    let value = path.to_str().context("规范路径含有不能区分的文件名。")?;
+    Ok(("physical:local".into(), value.into()))
+}
+
+fn namespace(value: &str) -> &str {
+    value
+        .strip_prefix("physical:")
+        .or_else(|| value.strip_prefix("sftp:"))
+        .or_else(|| value.strip_prefix("unverified:"))
+        .unwrap_or(value)
+}
+
 fn contains_path(parent: &PathIdentity, child: &PathIdentity, directory: bool) -> Result<bool> {
-    if parent.0 != child.0 {
+    if namespace(&parent.0) != namespace(&child.0) {
         return Ok(false);
     }
-    if parent.0 == "local" {
+    ensure!(
+        ![parent, child]
+            .iter()
+            .any(|p| p.0.starts_with("unverified:") || p.0.starts_with("peer/")),
+        "无法确认同一设备上的真实路径是否重叠，请使用可验证的路径。"
+    );
+    comparable_anchors(parent, child)?;
+    if namespace(&parent.0) == "local" {
         return overlaps(Path::new(&parent.1), Path::new(&child.1), directory);
     }
     let parent = parent.1.trim_end_matches('/');
     let child = child.1.trim_end_matches('/');
     let descendant = parent.is_empty()
-        || child.strip_prefix(parent).is_some_and(|suffix| suffix.starts_with('/'));
+        || child
+            .strip_prefix(parent)
+            .is_some_and(|suffix| suffix.starts_with('/'));
     Ok(parent == child || (directory && descendant))
 }
 
-fn paths_intersect(a: &PathIdentity, b: &PathIdentity) -> Result<bool> {
-    if a.0 == b.0 && (a.0 == "local" || a.0.starts_with("peer/")) {
+fn comparable_anchors(a: &PathIdentity, b: &PathIdentity) -> Result<()> {
+    let location = namespace(&a.0);
+    if location == namespace(&b.0) && (location == "local" || location.starts_with("peer/")) {
         // SFTP resolves relative paths against the SSH account's home, which
         // fsinfo does not expose. Different anchors cannot prove disjointness.
         let anchor = |path: &str| {
-            if a.0 == "local" {
+            if location == "local" {
                 let path = Path::new(path);
-                (path.is_absolute(), path.components().take_while(|c| *c == Component::ParentDir).count())
+                (
+                    path.is_absolute(),
+                    path.components()
+                        .take_while(|c| *c == Component::ParentDir)
+                        .count(),
+                )
             } else {
-                (path.starts_with('/'), path.split('/').take_while(|part| *part == "..").count())
+                (
+                    path.starts_with('/'),
+                    path.split('/').take_while(|part| *part == "..").count(),
+                )
             }
         };
         ensure!(
             anchor(&a.1) == anchor(&b.1),
             "无法确认同一设备上不同基准的路径是否重叠，请使用绝对路径或等待当前任务完成。"
+        );
+    }
+    Ok(())
+}
+
+fn paths_intersect(a: &PathIdentity, b: &PathIdentity) -> Result<bool> {
+    if namespace(&a.0) == namespace(&b.0) {
+        // Older paired receipts kept only the displayed path. A symlink or
+        // relative name may refer to the other task's canonical destination.
+        ensure!(
+            ![a, b]
+                .iter()
+                .any(|p| p.0.starts_with("peer/") || p.0.starts_with("unverified:")),
+            "无法确认同一设备上的真实路径是否重叠，请等待当前任务完成。"
+        );
+    }
+    if namespace(&a.0) == "local" && namespace(&b.0) == "local" {
+        ensure!(
+            [a, b]
+                .iter()
+                .all(|p| p.0 != "local" || super::path_names::stable_path(Path::new(&p.1))),
+            "无法确认本机编码路径是否重叠，请等待当前任务完成。"
         );
     }
     Ok(contains_path(a, b, true)? || contains_path(b, a, true)?)
@@ -204,6 +316,75 @@ fn check_running(
     Ok(())
 }
 
+// Protocol-2 helpers prove an accelerated same-peer source by briefly placing
+// a marker in its parent. A simultaneous directory reader must never copy it.
+fn source_proof_parent(plan: &Value, source: &PathIdentity) -> Option<PathIdentity> {
+    if plan["op"] != "copy" || super::helper::proof_dirs(plan).len() < 2 {
+        return None;
+    }
+    let parent = if namespace(&source.0) == "local" {
+        Path::new(&source.1).parent()?.to_string_lossy().into()
+    } else {
+        let (parent, _) = source.1.rsplit_once('/')?;
+        if parent.is_empty() {
+            "/".into()
+        } else {
+            parent.into()
+        }
+    };
+    Some((source.0.clone(), parent))
+}
+
+fn proofs_released(folder: &Path) -> bool {
+    if folder.join("proofs.done").is_file() {
+        return true;
+    }
+    if !folder.join("proofs.legacy").is_file() {
+        return false;
+    }
+    // Older helpers send no release notice. Their Rclone emits transfer
+    // statistics only after the proof markers have left scope.
+    (|| -> std::io::Result<bool> {
+        let mut log = fs::File::open(folder.join("transfer.log"))?;
+        let len = log.metadata()?.len();
+        log.seek(SeekFrom::Start(len.saturating_sub(32768)))?;
+        let mut bytes = Vec::new();
+        log.take(32768).read_to_end(&mut bytes)?;
+        Ok(bytes.split(|b| *b == b'\n').any(|line| {
+            serde_json::from_slice::<Value>(line).is_ok_and(|v| v["stats"].is_object())
+        }))
+    })()
+    .unwrap_or(false)
+}
+
+fn admit_source_proof(
+    job: &Value,
+    folder: &Path,
+    source: &PathIdentity,
+    directory: bool,
+    proposed: Option<&PathIdentity>,
+) -> Result<bool> {
+    if directory {
+        if let Some(value) = job.get("source_proof_parent") {
+            let parent = serde_json::from_value(value.clone())?;
+            ensure!(
+                !contains_path(source, &parent, true)?
+                    || proofs_released(
+                        &folder.join(job["id"].as_str().context("复制任务编号无效。")?)
+                    ),
+                "对端正在此目录中验证复制路径，请稍后重试。"
+            );
+        }
+    }
+    // If a reader got there first, issue an ordinary Rclone copy, which
+    // never writes into its source, instead of starting the helper.
+    if let Some(parent) = proposed.filter(|_| job["directory"] == true) {
+        let reader = serde_json::from_value(job["source_identity"].clone())?;
+        return Ok(!contains_path(&reader, parent, true)?);
+    }
+    Ok(true)
+}
+
 impl Runtime {
     pub(super) fn pooled_query(
         &self,
@@ -244,6 +425,7 @@ impl Runtime {
     }
     fn identity(
         &self,
+        ssh: Option<&[String]>,
         exe: &Path,
         env: &Env,
         loc: &Location,
@@ -252,29 +434,56 @@ impl Runtime {
         endpoint: &str,
     ) -> Result<PathIdentity> {
         if loc.source == "local" {
-            return Ok((
-                "local".into(),
-                canonical(&Path::new(arg).join(child))?
-                    .to_string_lossy()
-                    .into(),
-            ));
+            return local_identity(exe, Path::new(arg).join(child), "local");
         }
-        if let Some(peer) = loc.peer.as_ref().filter(|p| p.endpoint != endpoint) {
-            // Paired locations are direct SFTP mounts. Their Rclone name is
-            // random per node process; the endpoint remains stable on restart.
+        if let Some(peer) = &loc.peer {
             let (_, root) = arg.split_once(':').context("无效的对端存储路径。")?;
-            let mut path = if child.is_empty() {
-                root.to_owned()
+            let path = if child.is_empty() {
+                root.into()
             } else {
                 locations::join(root, child, false)
             };
+            let ordinary = path.split('/').all(|part| {
+                matches!(part, "" | "." | "..")
+                    || (peer.platform == "windows"
+                        && part.len() == 2
+                        && part.as_bytes()[0].is_ascii_alphabetic()
+                        && part.ends_with(':'))
+                    || super::batch::portable_name(part)
+            });
+            let verified = if ordinary && std::env::var_os("RCLONE_SFTP_ENCODING").is_none() {
+                ssh.and_then(|args| super::sftp_path::resolve(args, &path))
+            } else {
+                None
+            };
+            let resolved = verified.is_some();
+            let mut path = verified.unwrap_or(path);
+            if peer.endpoint == endpoint {
+                #[cfg(windows)]
+                let path = backend_root(&path);
+                if resolved {
+                    return physical_identity(&PathBuf::from(path));
+                }
+                return Ok((
+                    "unverified:local".into(),
+                    PathBuf::from(path).to_string_lossy().into(),
+                ));
+            }
             if peer.platform == "windows" {
                 path = caseless::default_case_fold_str(&path);
-            } else if matches!(peer.platform.as_str(), "linux" | "darwin") && path.starts_with("//") {
-                // POSIX SFTP resolves a leading double slash at its filesystem root.
+            } else if peer.platform == "darwin" {
+                // SFTP does not advertise APFS's volume-specific case setting.
+                path = super::batch::name_key(&path);
+            }
+            if peer.platform != "windows" && path.starts_with("//") {
                 path.remove(0);
             }
-            return Ok((loc.source.clone(), path));
+            let location = if resolved {
+                format!("sftp:{}", loc.source)
+            } else {
+                loc.source.clone()
+            };
+            return Ok((location, path));
         }
         let info = self.pooled_query(exe, env, loc, arg, "fsinfo")?;
         let info = match info.filter(|v| {
@@ -295,13 +504,11 @@ impl Runtime {
         let path = info["Root"]
             .as_str()
             .context("Rclone 返回了无效的后端根路径。")?;
-        let self_pair = loc.peer.as_ref().is_some_and(|peer| peer.endpoint == endpoint);
-        if info["Features"]["IsLocal"] == true || self_pair {
+        if info["Features"]["IsLocal"] == true {
             #[cfg(windows)]
             let path = backend_root(path);
             let path = Path::new(&path).join(child);
-            let key = if self_pair && !path.is_absolute() { path } else { canonical(&path)? };
-            return Ok(("local".into(), key.to_string_lossy().into()));
+            return local_identity(exe, path, name);
         }
         let mut value = if child.is_empty() {
             path.into()
@@ -341,7 +548,10 @@ impl Runtime {
         let source = locations::resolve(self, host, &req["source"], &mut env, &names)?;
         let dest = locations::resolve(self, host, &req["destination"], &mut env, &names)?;
         let name = &source.name;
-        ensure!(!name.is_empty(), "请选择目录中的文件或子目录。");
+        ensure!(
+            !matches!(name.as_str(), "" | "." | ".."),
+            "请选择目录中的文件或子目录。"
+        );
         ensure!(
             !(dest.windows_peer() || (cfg!(windows) && dest.source == "local"))
                 || !name.contains(['\\', ':']),
@@ -359,7 +569,7 @@ impl Runtime {
         let device = host.device();
         let endpoint = device["endpoint"].as_str().unwrap_or("");
         let stat = || -> Result<Value> {
-            let actual = if let Some(row) = native::try_local(&source, &env, native::stat)? {
+            let actual = if let Some(row) = native::source_stat(&source, &env, &exe)? {
                 row
             } else {
                 let pooled = self.pooled_query(&exe, &env, &source, &source.argument, "stat")?;
@@ -388,20 +598,59 @@ impl Runtime {
         let left = if directory {
             source.argument.clone()
         } else {
-            locations::resolve(self, host, &bind(&source, &source.parent), &mut env_left, &names)?.argument
+            locations::resolve(
+                self,
+                host,
+                &bind(&source, &source.parent),
+                &mut env_left,
+                &names,
+            )?
+            .argument
         };
-        let (actual, source_identity, target_identity) = std::thread::scope(|scope| -> Result<_> {
-            let stat = scope.spawn(stat);
-            let src = scope.spawn(|| {
-                self.identity(&exe, &env_left, &source, &left, if directory { "" } else { name }, endpoint)
-            });
-            let dst = self.identity(&exe, &env, &dest, &dest.argument, name, endpoint)?;
-            Ok((
-                stat.join().map_err(|_| anyhow::anyhow!("来源检查失败。"))??,
-                src.join().map_err(|_| anyhow::anyhow!("路径检查失败。"))??,
-                dst,
-            ))
-        })?;
+        let ssh_for = |location: &Location| {
+            location
+                .peer
+                .as_ref()
+                .map(|peer| host.ssh(&peer.endpoint, &peer.connection))
+                .transpose()
+        };
+        let source_ssh = ssh_for(&source)?;
+        let dest_ssh = if source.source == dest.source {
+            source_ssh.clone()
+        } else {
+            ssh_for(&dest)?
+        };
+        let (actual, source_identity, target_identity) =
+            std::thread::scope(|scope| -> Result<_> {
+                let stat = scope.spawn(stat);
+                let src = scope.spawn(|| {
+                    self.identity(
+                        source_ssh.as_deref(),
+                        &exe,
+                        &env_left,
+                        &source,
+                        &left,
+                        if directory { "" } else { name },
+                        endpoint,
+                    )
+                });
+                let dst = self.identity(
+                    dest_ssh.as_deref(),
+                    &exe,
+                    &env,
+                    &dest,
+                    &dest.argument,
+                    name,
+                    endpoint,
+                )?;
+                Ok((
+                    stat.join()
+                        .map_err(|_| anyhow::anyhow!("来源检查失败。"))??,
+                    src.join()
+                        .map_err(|_| anyhow::anyhow!("路径检查失败。"))??,
+                    dst,
+                ))
+            })?;
         ensure!(
             !contains_path(&source_identity, &target_identity, directory)?,
             "源和目标重叠，请选择其他目录。"
@@ -433,7 +682,13 @@ impl Runtime {
                 && (directory || actual["Size"].as_u64().is_some_and(|n| n >= 1024 * 1024))
             {
                 Some("copy")
-            } else if source.source == "local" && directory {
+            } else if source.source == "local"
+                && directory
+                && source_identity.0 == "physical:local"
+                && native::plain_local_path(Path::new(&source.path))
+                && canonical(Path::new(&source.path))
+                    .is_ok_and(|p| p == Path::new(&source_identity.1))
+            {
                 Some("upload")
             } else {
                 None
@@ -443,7 +698,7 @@ impl Runtime {
                 k.starts_with("RCLONE_") && k != "RCLONE_CONFIG"
             });
             if let Some(op) = op.filter(|_| !options) {
-                let mut ssh = host.ssh(&p.endpoint, &p.connection)?;
+                let mut ssh = dest_ssh.context("缺少已配对的 SSH 连接。")?;
                 let destination = ssh.pop().context("缺少 SSH 目标。")?;
                 ensure!(ssh.pop().as_deref() == Some("-tt"), "SSH 参数无效。");
                 ssh.extend([
@@ -466,6 +721,14 @@ impl Runtime {
             crate::node::private_directory(&folder)?;let jobs=records(&folder)?;
             let remotes = cloud::scope(&src, &dst);
             check_running(&jobs, &remotes, &source_identity, &target_identity)?;
+            let mut proof_parent = source_proof_parent(&plan, &source_identity);
+            for job in jobs.iter().filter(|row| row["phase"] == "running") {
+                if !admit_source_proof(job, &folder, &source_identity, directory, proof_parent.as_ref())? {
+                    plan = Value::Null;
+                    proof_parent = None;
+                }
+            }
+            if proof_parent.is_some() { plan["proof_notice"] = json!(true); }
             let now = now();
             let running = jobs.iter().filter(|row| row["phase"] == "running").count();
             // Keep eleven rows plus the task being created. A long-running
@@ -484,6 +747,7 @@ impl Runtime {
             let mut row=json!({"id":id,"name":name,"target":target.path,"phase":"running","created":now,
                 "source":src,"destination":dst,"directory":directory,
                 "source_identity":source_identity,"target_identity":target_identity});
+            if let Some(parent) = proof_parent { row["source_proof_parent"] = json!(parent); }
             if !remotes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(now as i64,0).unwrap().format("%Y-%m").to_string());}
             crate::node::write_json(&job.join("job.json"),&row)?;
             let launch=(||->Result<()>{
@@ -512,10 +776,18 @@ mod tests {
 
     #[test]
     fn concurrent_peer_writes_require_comparable_sftp_paths() {
-        let at = |path: &str| ("peer/fixture".to_owned(), path.to_owned());
+        let at = |path: &str| ("sftp:peer/fixture".to_owned(), path.to_owned());
         assert!(paths_intersect(&at("photos/image"), &at("/home/account/photos/image")).is_err());
         assert!(paths_intersect(&at("../account/photos/image"), &at("photos/image")).is_err());
         assert!(!paths_intersect(&at("photos/image"), &at("other/image")).unwrap());
+        assert!(contains_path(&at("photos"), &at("/home/account/photos/image"), true).is_err());
+        let unverified = ("peer/fixture".into(), "other/image".into());
+        assert!(paths_intersect(&unverified, &at("/canonical/place")).is_err());
+        assert!(!paths_intersect(
+            &unverified,
+            &("sftp:peer/other".into(), "other/image".into())
+        )
+        .unwrap());
         let local = |path: &Path| ("local".to_owned(), path.to_str().unwrap().to_owned());
         let temp = tempfile::tempdir().unwrap();
         assert!(paths_intersect(&local(temp.path()), &local(Path::new("photos/image"))).is_err());
@@ -523,17 +795,54 @@ mod tests {
 
     #[test]
     fn peer_path_reservations_use_device_identity_and_complete_components() {
-        let peer_a = format!("peer/{}", "a".repeat(64));
-        let peer_b = format!("peer/{}", "b".repeat(64));
+        let peer_a = format!("sftp:peer/{}", "a".repeat(64));
+        let peer_b = format!("sftp:peer/{}", "b".repeat(64));
         let at = |device: &str, path: &str| (device.to_owned(), path.to_owned());
         let source = at(&peer_a, "/shared/input");
         let target = at(&peer_a, "/shared/out");
-        let running = [json!({"phase":"running", "source_identity":source, "target_identity":target})];
+        let running =
+            [json!({"phase":"running", "source_identity":source, "target_identity":target})];
         assert!(check_running(&running, &[], &source, &at(&peer_b, "/shared/out")).is_ok());
         assert!(check_running(&running, &[], &source, &at(&peer_a, "/shared/outside")).is_ok());
         for path in ["/", "/shared", "/shared/out", "/shared/out/subdir"] {
             assert!(check_running(&running, &[], &source, &at(&peer_a, path)).is_err());
         }
+    }
+
+    #[test]
+    fn helpers_do_not_write_proofs_inside_running_directory_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let at = |path: &str| ("sftp:peer/fixture".into(), path.into());
+        let root = at("/photos");
+        let parent = at("/photos/album");
+        let file = at("/photos/album/picture");
+        let reader = json!({"directory":true, "source_identity":root});
+        assert!(!admit_source_proof(&reader, temp.path(), &file, false, Some(&parent)).unwrap());
+        assert!(
+            admit_source_proof(&reader, temp.path(), &file, false, Some(&at("/other"))).unwrap()
+        );
+        let active = json!({"id":"job","directory":false,"source_proof_parent":parent});
+        let folder = temp.path().join("job");
+        fs::create_dir(&folder).unwrap();
+        assert!(admit_source_proof(&active, temp.path(), &root, true, None).is_err());
+        fs::write(folder.join("proofs.done"), []).unwrap();
+        assert!(admit_source_proof(&active, temp.path(), &root, true, None).unwrap());
+        fs::remove_file(folder.join("proofs.done")).unwrap();
+        fs::write(folder.join("proofs.legacy"), []).unwrap();
+        fs::write(folder.join("transfer.log"), b"{\"stats\":{\"bytes\":2}}\n").unwrap();
+        assert!(admit_source_proof(&active, temp.path(), &root, true, None).unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn absent_mac_names_respect_volume_case_and_canonical_unicode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        assert_eq!(
+            overlaps(&base.join("Sample"), &base.join("sample/child"), true).unwrap(),
+            volume_folds_case(base)
+        );
+        assert!(overlaps(&base.join("café"), &base.join("cafe\u{301}/child"), true).unwrap());
     }
 
     #[cfg(unix)]

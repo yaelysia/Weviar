@@ -263,8 +263,11 @@ impl Runtime {
             });
         }
         let pool_id = self.pooled_id(&loc, &exe, &env)?;
+        let standard_local = loc.source == "local" && native::standard_local(&exe, &env);
         let key_id = if loc.source == "local" {
-            rclone::stamp(Path::new(&loc.path)).ok()
+            let path = Path::new(&loc.path);
+            // An encoded display path can name a different OS directory.
+            (standard_local && native::plain_local_path(path)).then(|| rclone::stamp(path).ok()).flatten()
         } else if let Some(peer) = &loc.peer {
             let trust = rclone::stamp(&self.state.join("known_hosts")).ok();
             let key = rclone::stamp(&self.state.join("ssh_ed25519")).ok();
@@ -299,7 +302,7 @@ impl Runtime {
                     loc.windows_peer(),
                 )?
             } else {
-                native::try_local(&loc, &env, |path| native::listing(path, BUDGET))?
+                native::local_listing(&loc, &env, &exe, BUDGET, standard_local)?
             };
             let mut file = match listing {
                 Some(f) => f,
@@ -351,7 +354,7 @@ impl Runtime {
         } else {
             None
         };
-        let (total, matched, page) = if let Some(result) = stream_result {
+        let (total, matched, mut page) = if let Some(result) = stream_result {
             let entries = result.entries.iter().collect::<Vec<_>>();
             (
                 result.total,
@@ -382,6 +385,7 @@ impl Runtime {
             (index.len(), n, page)
         };
         drop(snap);
+        native::mark_unaddressable(&loc, &env, &exe, &mut page.0, standard_local)?;
         if let Some(p) = &loc.peer {
             ensure!(
                 host.peers()?

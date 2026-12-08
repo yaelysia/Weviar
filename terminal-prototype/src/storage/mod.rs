@@ -8,8 +8,10 @@ pub mod helper;
 pub mod listing;
 mod locations;
 mod native;
+mod path_names;
 pub mod rclone;
 pub mod runtime;
+mod sftp_path;
 pub mod traffic;
 pub mod transfer;
 

@@ -186,7 +186,7 @@ struct Session {
     rx: mpsc::Receiver<Value>,
 }
 impl Session {
-    fn open(plan: &Value, log: &File) -> Result<Self> {
+    fn open(plan: &Value, folder: &Path, log: &File) -> Result<Self> {
         let args: Vec<String> = serde_json::from_value(plan["ssh"].clone())?;
         let (p, args) = args.split_first().context("缺少 SSH 程序。")?;
         let mut child = command(p)
@@ -200,10 +200,11 @@ impl Session {
             .spawn()?;
         let input = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
+        let notice = (plan["proof_notice"] == true).then(|| folder.join("proofs.done"));
         let (tx, rx) = mpsc::sync_channel(2);
         thread::spawn(move || {
             let mut stream = BufReader::new(stdout);
-            for _ in 0..2 {
+            for index in 0..(2 + usize::from(notice.is_some())) {
                 let mut bytes = Vec::new();
                 if (&mut stream)
                     .take(4096)
@@ -213,10 +214,15 @@ impl Session {
                 {
                     break;
                 }
-                if tx
-                    .send(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
-                    .is_err()
+                let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                if let Some(path) = notice
+                    .as_ref()
+                    .filter(|_| index == 1 && value == json!({"proofs_released":true}))
                 {
+                    let _ = File::create(path);
+                    continue;
+                }
+                if tx.send(value).is_err() {
                     break;
                 }
             }
@@ -258,12 +264,13 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
         if cancel.exists() {
             return Ok(Some("cancelled"));
         }
-        let mut ssh = Session::open(plan, log)?;
-        helper::send(
-            ssh.input.as_mut().unwrap(),
-            &json!({"op":plan["op"],"directory":plan["directory"],"source":plan["source"],
-            "folder":plan["folder"],"target":plan["target"],"sourceStat":plan["sourceStat"]}),
-        )?;
+        let mut ssh = Session::open(plan, folder, log)?;
+        let mut request = json!({"op":plan["op"],"directory":plan["directory"],"source":plan["source"],
+            "folder":plan["folder"],"target":plan["target"],"sourceStat":plan["sourceStat"]});
+        if plan["proof_notice"] == true {
+            request["proof_notice"] = json!(true);
+        }
+        helper::send(ssh.input.as_mut().unwrap(), &request)?;
         let deadline = Instant::now() + HANDSHAKE;
         let hello = loop {
             if cancel.exists() {
@@ -280,6 +287,9 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
         };
         if hello["protocol"] != 2 || !verify(plan, &hello, &cancel)? {
             return Ok(None);
+        }
+        if plan["proof_notice"] == true && hello["proof_notice"] != true {
+            File::create(folder.join("proofs.legacy"))?;
         }
         if hello["overlap"] == true {
             helper::send(

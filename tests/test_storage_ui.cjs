@@ -212,10 +212,14 @@ async function exerciseExplorer() {
     storageView.receiveStatus({jobs: []});
     check(byId('crossCopy').disabled, 'A buffered stream frame unlocked an unconfirmed copy');
     const missingRead = polls.at(-1);
+    storageView.receiveStatus({jobs: []});
+    check(polls.at(-1) === missingRead, 'Repeated buffered frames kept restarting the same readback');
     storageView.receiveStatus({jobs: [{id: 'other', phase: 'complete', name: 'other', target: '/a'},
         {id: 'new', phase: 'cancelled', name: 'needle2.txt', target: '/b'}]});
     missingRead({jobs: []});
     await waitFor(() => byId('toast').textContent.includes('已取消'), 'Missing terminal state for the selected job');
+    storageView.receiveStatus({jobs: [{id: 'new', phase: 'running', name: 'needle2.txt'}]});
+    check(!byId('transferFooter').textContent.includes('进行中'), 'A buffered frame revived a cancelled transfer');
     storageView.setStatusStream(false);
 
     // The existing node snapshot refresh updates the rail and revokes old
@@ -321,12 +325,25 @@ async function exerciseExplorer() {
         'Completing one transfer did not release its slot');
     check(browseCalls().length === beforeFinish + 1 && browseCalls().at(-1).location.path === '/work/docs/current',
         'A partially written destination subtree retained its stale listing');
-    const beforeReconnect = polls.length;
+    textButton(jobRow('docs'), '文件明细').click();
+    await waitFor(() => detailReplies.length === 3, 'Missing completed transfer details request');
+    detailReplies[2]({entries: [{name: 'docs/child', message: '已复制'}]});
+    await waitFor(() => jobRow('docs').textContent.includes('docs/child'), 'Missing completed transfer details');
     storageView.setStatusStream(true);
+    const beforeLateFrame = polls.length;
+    storageView.receiveStatus({jobs: [fileJob]});
+    await waitFor(() => polls.length > beforeLateFrame, 'A missing HTTP-confirmed completion was not checked');
+    check(jobRow('docs')?.textContent.includes('docs/child'), 'A late SSE frame closed completed transfer details');
+    polls.at(-1)({jobs: [fileJob, {...docsJob, phase: 'cancelled'}]});
+    await tick();
+    const beforeReconnect = polls.length;
     storageView.receiveStatus({jobs: []});
     await waitFor(() => polls.length > beforeReconnect, 'Missing jobs after reconnection were not checked');
+    check(jobRow('sample.txt') && byId('transferFooter').textContent.includes('1 项进行中'),
+        'A buffered snapshot hid the active transfer before the readback finished');
     polls.at(-1)({jobs: []});
-    await waitFor(() => !byId('pasteBtn').disabled, 'Pruned transfer history blocked submissions after reconnection');
+    await waitFor(() => !jobRow('sample.txt') && !jobRow('docs') && !byId('pasteBtn').disabled,
+        'Pruned transfer history blocked submissions after reconnection');
     storageView.setStatusStream(false);
     peer = null;
     panelDevices = [source];

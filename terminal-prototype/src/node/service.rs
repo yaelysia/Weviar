@@ -246,7 +246,7 @@ impl Node {
             let claude = node.claude.value()["ready"] == true
                 && node
                     .peers
-                    .component_url(
+                    .component(
                         "local",
                         capabilities::CLAUDE,
                         &json!({}),
@@ -613,7 +613,8 @@ impl Node {
                 Ok(accepted())
             }
             "claude-open" => {
-                Ok(json!({"url":format!("{}/",self.component(id,capabilities::CLAUDE)?)}))
+                let target = self.component_target(id, capabilities::CLAUDE)?;
+                Ok(json!({"url":format!("{}/", target.url)}))
             }
             "detect-claude" => {
                 self.probe(true, false);
@@ -679,8 +680,8 @@ impl Node {
         }
         result
     }
-    fn component(&self, id: &str, cap: &str) -> Result<String> {
-        self.peers.component_url(
+    fn component_target(&self, id: &str, cap: &str) -> Result<capabilities::Component> {
+        self.peers.component(
             id,
             cap,
             &self.local()?,
@@ -943,8 +944,8 @@ impl capabilities::Host for &Node {
         })();
         value.map_err(|e| e.to_string())
     }
-    fn component_url(&mut self, device: &Value, cap: &str) -> std::result::Result<String, String> {
-        self.component(device.as_str().ok_or("设备 ID 无效。")?, cap)
+    fn component(&mut self, device: &Value, cap: &str) -> std::result::Result<capabilities::Component, String> {
+        self.component_target(device.as_str().ok_or("设备 ID 无效。")?, cap)
             .map_err(|e| e.to_string())
     }
 }

@@ -86,7 +86,7 @@ fn entry(row: RcloneEntry) -> Option<Entry> {
     })
 }
 
-fn read_entries(reader: impl BufRead) -> impl Iterator<Item = io::Result<Entry>> {
+pub(super) fn read_entries(reader: impl BufRead) -> impl Iterator<Item = io::Result<Entry>> {
     let mut lines = reader.lines();
     let mut pending: Option<Entry> = None;
     std::iter::from_fn(move || loop {

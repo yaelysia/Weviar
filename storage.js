@@ -52,7 +52,8 @@ const storageView = (() => {
     let pendingLocation = null, cloudMetadata = new Map();
     let initializedRoots = false;
     let nextStatus = 0, statusRequest = 0, detail = null, toastTimer, statusStream = false;
-    let statusError = '';
+    let statusError = '', needsStatusRead = false;
+    let readbackIds = [];
     const cancelling = new Set();
     let deviceSnapshot = null, deviceEpoch = 0, loadedSources = false;
     let inflightBrowses = 0;
@@ -1149,17 +1150,16 @@ const storageView = (() => {
 
     function invalidateDestination(destination, job) {
         if (!destination) return;
-        const windows = sources.find(source => source.id === destination.source)?.platform === 'windows';
-        const normalize = path => {
-            const value = windows ? path.replaceAll('\\', '/').toLowerCase() : path;
-            return value.endsWith('/') ? value.slice(0, -1) : value;
-        };
+        const source = sources.find(item => item.id === destination.source);
+        const normalize = path => normalizeDiskPath(source, path);
         const folder = normalize(destination.path);
-        const target = job.directory && job.target ? normalize(job.target) : null;
+        const target = job.directory && job.target != null ? normalize(job.target) : null;
         const affected = location => {
-            if (location.source !== destination.source) return false;
+            if (location.source !== destination.source ||
+                (destination.connection && location.connection !== destination.connection)) return false;
             const current = normalize(location.path);
-            return current === folder || !!(target && (current === target || current.startsWith(target + '/')));
+            return current === folder || (target !== null &&
+                (target === '/' || current === target || current.startsWith(target + '/')));
         };
         invalidatePages(affected);
         for (const pane of [...tabs, secondary].filter(Boolean)) {
@@ -1178,10 +1178,27 @@ const storageView = (() => {
 
     function receiveStatus(data, readback = false) {
         if (!Array.isArray(data?.jobs)) return;
-        if (statusStream && !readback) ++statusRequest;
+        if (statusStream && !readback) {
+            const expected = [...submittedJobs.keys(), ...readbackIds];
+            if (detail) expected.push(detail.id);
+            if (expected.some(id => !data.jobs.some(job => job.id === id))) {
+                // A buffered frame can predate a POST or follow history pruning.
+                // Keep the visible transfers and their details until a fresh read resolves it.
+                if (!needsStatusRead || Date.now() >= nextStatus) {
+                    needsStatusRead = true;
+                    refreshStatus();
+                }
+                return;
+            }
+            ++statusRequest;
+        }
+        readbackIds = readback ? data.jobs.map(job => job.id) : [];
         const previous = jobs;
-        const changed = statusError || JSON.stringify(jobs) !== JSON.stringify(data.jobs);
-        jobs = data.jobs;
+        // An SSE frame sampled before the last HTTP read may still show a finished job as running.
+        jobs = data.jobs.map(job => job.phase === 'running'
+            ? previous.find(old => old.id === job.id && old.phase !== 'running') || job : job);
+        const changed = statusError || JSON.stringify(previous) !== JSON.stringify(jobs);
+        needsStatusRead = false;
         statusError = '';
         const finished = jobs.filter(job => job.phase !== 'running' &&
             (submittedJobs.has(job.id) || previous.some(old => old.id === job.id && old.phase === 'running')));
@@ -1197,18 +1214,24 @@ const storageView = (() => {
         if (readback) {
             // A fresh read after submission can also find that history was pruned
             // while disconnected. A buffered SSE frame can predate the submission.
-            for (const id of submittedJobs.keys()) {
-                if (!jobs.some(job => job.id === id)) submittedJobs.delete(id);
+            for (const old of previous) {
+                if (old.phase !== 'running' || jobs.some(job => job.id === old.id)) continue;
+                invalidateDestination(old.destination || submittedJobs.get(old.id), old);
+                submittedJobs.delete(old.id);
+            }
+            for (const [id, destination] of submittedJobs) {
+                if (jobs.some(job => job.id === id)) continue;
+                invalidateDestination(destination, {directory: true, target: destination.path});
+                submittedJobs.delete(id);
             }
         }
         if (detail && !jobs.some(job => job.id === detail.id)) detail = null;
         if (drawerOpen && changed) drawDrawer();
         toolbar();
-        if (statusStream && awaitingStatus()) refreshStatus();
     }
 
     async function refreshStatus() {
-        if (copying || (statusStream && !awaitingStatus())) return;
+        if (copying || (statusStream && !needsStatusRead && !awaitingStatus())) return;
         const request = ++statusRequest;
         nextStatus = Infinity;
         try {
@@ -1218,7 +1241,7 @@ const storageView = (() => {
         } catch (error) {
             if (request === statusRequest) { statusError = error.message; drawDrawer(); }
         } finally {
-            if (request === statusRequest) nextStatus = Date.now() + (awaitingStatus() || runningCount() ? 1600 : 8000);
+            if (request === statusRequest) nextStatus = Date.now() + (needsStatusRead || awaitingStatus() || runningCount() ? 1600 : 8000);
         }
     }
 
@@ -1292,6 +1315,7 @@ const storageView = (() => {
         setStatusStream(active) {
             if (statusStream === active) return;
             statusStream = active;
+            needsStatusRead = false;
             statusRequest++;
             nextStatus = active ? Infinity : 0;
         },

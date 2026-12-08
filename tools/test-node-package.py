@@ -221,16 +221,47 @@ def verify_local_listing(operate, root, rclone):
         second, fraction, zone = re.fullmatch(r'(.{19})(?:\.(\d+))?(Z|[+-]\d\d:\d\d)', value).groups()
         return datetime.fromisoformat(second + zone.replace('Z', '+00:00')), (fraction or '').ljust(9, '0')
 
-    def compare(folder):
-        expected = json.loads(subprocess.check_output(
+    def rclone_entries(folder):
+        return json.loads(subprocess.check_output(
             [rclone, 'lsjson', '--no-mimetype', '--max-depth=1', '--', str(folder)], timeout=30))
+
+    def compare(folder, expected=None):
+        if expected is None:
+            expected = rclone_entries(folder)
         page = operate(action='storage-browse', location={'source': 'local', 'path': str(folder)}, refresh=True)
         assert page['total'] == len(expected)
         assert {r['name']: (r['directory'], r['size'], stamp(r['modified'])) for r in page['entries']} == {
             r['Name']: (r['IsDir'], r['Size'], stamp(r['ModTime'])) for r in expected}
+        return page['entries']
 
     try:
         compare(fixture)
+        # Rclone displays a physical DEL as ␡ and quotes a literal ␡. The
+        # same display spelling can be a different type on the filesystem.
+        encoded = fixture / 'encoded'
+        encoded.mkdir()
+        (encoded / 'pair\x7fitem').write_bytes(b'encoded source')
+        (encoded / 'pair␡item').mkdir()
+        (encoded / 'pair␡item' / 'nested').touch()
+        (encoded / 'literal‛x').touch()
+        (encoded / 'real�').write_bytes(b'valid name')
+        expected = rclone_entries(encoded)
+        if sys.platform.startswith('linux'):
+            # JSON alone cannot distinguish these from a genuine U+FFFD.
+            for bad in (b'real\xff', b'only\xfe'):
+                with open(os.path.join(os.fsencode(encoded), bad), 'wb') as stream:
+                    stream.write(b'invalid')
+        entries = compare(encoded, expected)
+        unavailable, = (r for r in entries if r['name'] == 'literal‛‛x')
+        assert unavailable.get('path_error'), unavailable
+        try:
+            operate(action='storage-copy', source={'source': 'local', 'path': unavailable['path']},
+                    destination={'source': 'local', 'path': str(root)}, directory=False)
+        except AssertionError as error:
+            assert 'Rclone 无法按此名称读取项目' in str(error), error
+        else:
+            raise AssertionError('Copy accepted a file Rclone cannot open by its displayed name.')
+        compare(encoded / 'pair‛␡item')
         if os.name == 'nt':
             deep = nested
             while len(str(deep)) <= 260:
@@ -248,10 +279,11 @@ def verify_local_listing(operate, root, rclone):
     finally:
         if os.name != 'nt':
             inaccessible.chmod(0o700)
+    return encoded / 'pair␡item'
 
 
 def verify_storage(operate, root, rclone):
-    verify_local_listing(operate, root, rclone)
+    encoded_source = verify_local_listing(operate, root, rclone)
 
     def copy(path, directory=False, target=None):
         result = operate(action='storage-copy', source={'source': 'local', 'path': str(path)},
@@ -338,6 +370,9 @@ def verify_storage(operate, root, rclone):
     empty_copy = copy(empty, directory=True)
     assert empty_copy['phase'] == 'complete', empty_copy
     assert (destination / empty.name).is_dir()
+    encoded_copy = copy(encoded_source)
+    assert encoded_copy['phase'] == 'complete', encoded_copy
+    assert (destination / 'pair\x7fitem').read_bytes() == b'encoded source'
     return first
 
 
@@ -435,6 +470,13 @@ def verify(package, require_rclone=False):
             assert {item.partition('/')[0] for item in archive.namelist()} == {launcher, 'README.md', 'app'}
             assert {'app/workbench_node.py', 'app/wevia_storage_peer.py',
                     'app/wevia_storage_batch.py'}.isdisjoint(archive.namelist())
+            if windows:
+                dlls = {name.rsplit('/', 1)[-1].lower() for name in archive.namelist()
+                        if name.startswith('app/runtime/DLLs/')}
+                assert {'_ctypes.pyd', '_ssl.pyd'} <= dlls, 'Missing Python runtime extensions'
+                excluded = [name for name in dlls if re.fullmatch(
+                    r'(?:tcl.*|tk.*)\.dll|(?:_tkinter|_test.*|_ctypes_test.*|xxlimited.*|xxsubtype.*)\.pyd', name)]
+                assert not excluded, f'Unexpected Tcl/Tk or CPython test extensions: {sorted(excluded)}'
             source_skill = Path(__file__).resolve().parents[1] / 'skills' / SKILL
             assert archive.read(f'app/skills/{SKILL.as_posix()}') == source_skill.read_bytes()
             archive.extractall(app)

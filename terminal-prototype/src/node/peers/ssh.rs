@@ -172,7 +172,7 @@ impl Peers {
                 let outgoing = {
                     let mut reg = lock(&self.inner);
                     self.checked(&reg, id, user, token)?;
-                    reg.apply(None, None, &self.state)?;
+                    reg.refresh_directory(None, &self.state)?;
                     let (rows, digest) = reg.cached.as_ref().unwrap();
                     if value["directory_digest"].as_str() == Some(digest.as_str()) {
                         return Ok(Value::Array(
@@ -254,7 +254,7 @@ impl Peers {
         Ok(result)
     }
 
-    pub fn component_url(
+    pub fn component(
         &self,
         id: &str,
         cap: &str,
@@ -262,11 +262,11 @@ impl Peers {
         owner: &str,
         app: &Path,
         version: &str,
-    ) -> Result<String> {
+    ) -> Result<capabilities::Component> {
         let def = capabilities::definition(cap).context("未知节点能力。")?;
         let port = def["port"].as_u64().context("组件端口无效。")? as u16;
         let application = def["application"].as_str().context("组件标识无效。")?;
-        let (user, tunnel) = {
+        let (user, pairing, tunnel) = {
             let reg = lock(&self.inner);
             if id == "local" || (!id.is_empty() && (local["endpoint"] == id || reg.owner == id)) {
                 drop(reg);
@@ -276,7 +276,7 @@ impl Peers {
                     health(&base, application, owner, Some((app, version, &state))),
                     "当前节点的 Claude Code 协作组件尚未启动"
                 );
-                return Ok(base);
+                return Ok(capabilities::Component { url: base, pairing: Some("local".into()) });
             }
             let pair = reg
                 .pairs
@@ -290,7 +290,7 @@ impl Peers {
             );
             let key = (id.into(), pair.generation.clone(), cap.into());
             let tunnel = lock(&self.tunnels).0.entry(key).or_default().clone();
-            (pair.entry["ssh_user"].as_str().unwrap().to_string(), tunnel)
+            (pair.entry["ssh_user"].as_str().unwrap().to_string(), Some(pair.generation.clone()), tunnel)
         };
         // Serialize starters for this pairing, but allow revocation to interrupt a
         // slow SSH setup or health request without taking the node's registry offline.
@@ -307,7 +307,7 @@ impl Peers {
             let base = format!("http://127.0.0.1:{port}");
             if health(&base, application, &user, None) {
                 tunnel.check()?;
-                return Ok(base);
+                return Ok(capabilities::Component { url: base, pairing });
             }
         }
         let previous = lock(&tunnel.process)
@@ -362,7 +362,7 @@ impl Peers {
             }
             if health(&base, application, &user, None) {
                 tunnel.check()?;
-                return Ok(base);
+                return Ok(capabilities::Component { url: base, pairing });
             }
             thread::sleep(Duration::from_millis(150));
         }

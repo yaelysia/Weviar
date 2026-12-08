@@ -1,15 +1,17 @@
 //! Local lsjson rows for the existing directory index and copy preflight.
-use super::{batch, locations::Location, rclone};
+use super::{batch, listing, locations::Location, rclone};
+use anyhow::Context;
 use chrono::{DateTime, Local, SecondsFormat};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
-use std::io::{self, BufWriter, Seek, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug)]
 pub(super) enum ReadError {
+    UseRclone,
     Reject(anyhow::Error),
     Fallback(io::Error),
 }
@@ -32,12 +34,20 @@ fn path_error(path: &Path, error: io::Error) -> ReadError {
     }
 }
 
-pub(super) fn try_local<T>(
+pub(super) fn standard_local(exe: &Path, env: &rclone::Env) -> bool {
+    let local_option = |key: &str| key.to_ascii_uppercase().starts_with("RCLONE_CONFIG_LOCAL_");
+    rclone::pool_allowed(env)
+        && !env.keys().any(|key| local_option(key))
+        && !std::env::vars_os().any(|(key, _)| local_option(&key.to_string_lossy()))
+        && super::path_names::default_local_config(exe)
+}
+
+fn try_local<T>(
     loc: &Location,
-    env: &rclone::Env,
+    standard: bool,
     read: impl FnOnce(&Path) -> Result<T, ReadError>,
 ) -> anyhow::Result<Option<T>> {
-    if loc.source != "local" || !rclone::pool_allowed(env) {
+    if !standard {
         return Ok(None);
     }
     select(std::env::var_os("WEVIA_LOCAL_LISTING").as_deref(), || {
@@ -54,6 +64,7 @@ fn select<T>(
     }
     match read() {
         Ok(value) => Ok(Some(value)),
+        Err(ReadError::UseRclone) => Ok(None),
         Err(ReadError::Reject(error)) => Err(error),
         Err(ReadError::Fallback(error)) => {
             static WARNED: OnceLock<Mutex<HashSet<io::ErrorKind>>> = OnceLock::new();
@@ -68,6 +79,221 @@ fn select<T>(
             Ok(None)
         }
     }
+}
+
+// Rclone's Standard display encoding differs from its local backend encoding.
+// Let Rclone translate exceptional names, including its quote and control pictures.
+fn plain_name(name: &str) -> bool {
+    if name
+        .chars()
+        .any(|c| c.is_ascii_control() || matches!(c, '‛' | '␀'..='␡' | '／' | '．'))
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    if name.ends_with([' ', '.'])
+        || name.contains([
+            '<', '>', ':', '"', '|', '?', '*', '＜', '＞', '：', '＂', '＼', '｜', '？', '＊',
+        ])
+    {
+        return false;
+    }
+    true
+}
+
+pub(super) fn plain_local_path(path: &Path) -> bool {
+    path.components().all(|part| match part {
+        std::path::Component::Normal(name) => name.to_str().is_some_and(plain_name),
+        _ => true,
+    })
+}
+
+// JSON replaces malformed bytes with U+FFFD, making such names
+// indistinguishable from a real replacement character. lsf preserves the
+// original bytes. Its default name encoding escapes tabs and newlines.
+fn backend_listing(exe: &Path, env: &rclone::Env, path: &str) -> anyhow::Result<File> {
+    let flags = ["--no-mimetype", "--max-depth=1"];
+    let mut listing = rclone::query(exe, env, "lsjson", &[path], &flags)?;
+    // Most fallbacks, including very large directories, need just this one
+    // Rclone read. Inspect raw names only if JSON could have replaced a byte.
+    let mut replaced = false;
+    for line in BufReader::new(&listing).lines() {
+        let line = line?;
+        if line.contains('�') || line.contains("\\ufffd") || line.contains("\\uFFFD") {
+            replaced = true;
+            break;
+        }
+    }
+    listing.rewind()?;
+    if !replaced {
+        return Ok(listing);
+    }
+    let names = rclone::query(
+        exe,
+        env,
+        "lsf",
+        &[path],
+        &["--format=p", "--dir-slash=true", "--max-depth=1"],
+    )?;
+    let mut allowed = tempfile::NamedTempFile::new()?;
+    let mut invalid = false;
+    {
+        let mut writer = BufWriter::new(allowed.as_file_mut());
+        for line in BufReader::new(names).split(b'\n') {
+            let line = line?;
+            if std::str::from_utf8(&line).is_err() {
+                invalid = true;
+                continue;
+            }
+            writer.write_all(&line)?;
+            if line.ends_with(b"/") {
+                // --files-from includes directory ancestors of its file entries.
+                // With max-depth=1 this also keeps an empty directory.
+                writer.write_all(b"child")?;
+            }
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()?;
+    }
+    if invalid {
+        let path_arg = allowed.path().to_str().context("临时筛选文件路径无效。")?;
+        rclone::query(
+            exe,
+            env,
+            "lsjson",
+            &[path],
+            &[flags[0], flags[1], "--files-from-raw", path_arg],
+        )
+    } else {
+        Ok(listing)
+    }
+}
+
+pub(super) fn local_listing(
+    loc: &Location,
+    env: &rclone::Env,
+    exe: &Path,
+    budget: usize,
+    standard: bool,
+) -> anyhow::Result<Option<File>> {
+    let mut attempted = false;
+    let result = try_local(loc, standard, |path| {
+        attempted = true;
+        listing(path, budget)
+    })?;
+    if attempted && result.is_none() {
+        return backend_listing(exe, env, &loc.argument).map(Some);
+    }
+    Ok(result)
+}
+
+const UNADDRESSABLE: &str = "Rclone 无法按此名称读取项目，请在本机重命名。";
+
+pub(super) fn mark_unaddressable(
+    loc: &Location,
+    env: &rclone::Env,
+    exe: &Path,
+    rows: &mut [Value],
+    standard: bool,
+) -> anyhow::Result<()> {
+    if !standard || std::env::var_os("WEVIA_LOCAL_LISTING").as_deref() == Some("rclone".as_ref()) {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    for (i, row) in rows.iter_mut().enumerate() {
+        if !row["path_error"].is_null() {
+            continue;
+        }
+        let name = row["name"].as_str().unwrap_or_default();
+        // A Windows prefix or separator in a display name cannot identify a
+        // single child through the OS path used by locations::join.
+        if Path::new(name).file_name().and_then(|s| s.to_str()) != Some(name) {
+            row["path_error"] = json!(UNADDRESSABLE);
+            continue;
+        }
+        // A bare Rclone quoting character stored on disk is not necessarily a
+        // canonical local name. Rclone can list it but fail to open it by name.
+        if !name.contains("‛‛") && !(cfg!(windows) && name.ends_with([' ', '.'])) {
+            continue;
+        }
+        if row["directory"] == true {
+            let path = row["path"].as_str().unwrap_or_default();
+            if backend_stat(exe, env, path).is_none_or(|actual| actual["IsDir"] != true) {
+                row["path_error"] = json!(UNADDRESSABLE);
+            }
+        } else {
+            files.push(i);
+        }
+    }
+    if !files.is_empty() {
+        // Direct lookup, batched for all suspect files on this page. A
+        // directory scan would simply repeat the unreachable display name.
+        let mut names = tempfile::NamedTempFile::new()?;
+        for &i in &files {
+            writeln!(names, "{}", rows[i]["name"].as_str().unwrap())?;
+        }
+        let list = names.path().to_str().context("临时筛选文件路径无效。")?;
+        let found = rclone::query(
+            exe,
+            env,
+            "lsf",
+            &[&loc.argument],
+            &[
+                "--no-traverse",
+                "--files-from-raw",
+                list,
+                "--files-only",
+                "--format=p",
+                "--max-depth=1",
+            ],
+        )?;
+        let available = BufReader::new(found)
+            .lines()
+            .collect::<io::Result<HashSet<_>>>()?;
+        for i in files {
+            if !available.contains(rows[i]["name"].as_str().unwrap()) {
+                rows[i]["path_error"] = json!(UNADDRESSABLE);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn backend_stat(exe: &Path, env: &rclone::Env, path: &str) -> Option<Value> {
+    let row = rclone::query(exe, env, "lsjson", &[path], &["--stat", "--no-mimetype"]).ok()?;
+    serde_json::from_reader(row).ok()
+}
+
+pub(super) fn source_stat(
+    loc: &Location,
+    env: &rclone::Env,
+    exe: &Path,
+) -> anyhow::Result<Option<Value>> {
+    let standard = loc.source == "local" && standard_local(exe, env);
+    try_local(loc, standard, |path| {
+        if plain_local_path(path) {
+            return stat(path);
+        }
+        // A direct Rclone --stat follows directory links named as the root. A
+        // parent listing uses Rclone's actual name translation and skips links.
+        let rows = backend_listing(exe, env, &loc.parent).map_err(ReadError::Reject)?;
+        for row in listing::read_entries(BufReader::new(rows)) {
+            let row = row.map_err(|e| ReadError::Reject(e.into()))?;
+            if row.name == loc.name && !row.ambiguous {
+                let actual = backend_stat(exe, env, &loc.argument)
+                    .filter(|v| {
+                        v["IsDir"] == row.directory
+                            && (row.directory || v["Size"] == row.size)
+                            && v["ModTime"].as_str() == row.modified.as_deref()
+                    })
+                    .ok_or_else(|| ReadError::Reject(anyhow::anyhow!(UNADDRESSABLE)))?;
+                return Ok(actual);
+            }
+        }
+        Err(ReadError::Reject(anyhow::anyhow!(
+            "来源项目已变化，请刷新后重新选择。"
+        )))
+    })
 }
 
 fn row(name: &str, info: &Metadata, directory_stat: bool) -> io::Result<Option<Value>> {
@@ -102,6 +328,9 @@ pub(super) fn stat(path: &Path) -> Result<Value, ReadError> {
 }
 
 pub(super) fn listing(path: &Path, budget: usize) -> Result<File, ReadError> {
+    if !plain_local_path(path) {
+        return Err(ReadError::UseRclone);
+    }
     let entries = fs::read_dir(path).map_err(|err| path_error(path, err))?;
     list_names(
         path,
@@ -121,12 +350,18 @@ fn list_names(
         let Ok(name) = item?.into_string() else {
             continue;
         };
-        bytes += name.capacity() + std::mem::size_of::<String>();
-        if bytes > budget {
-            // Rclone can spool a larger listing for the existing streaming pager.
-            return Err(
-                io::Error::new(io::ErrorKind::FileTooLarge, "本机目录名称超过内存预算").into(),
-            );
+        if !plain_name(&name) {
+            return Err(ReadError::UseRclone);
+        }
+        bytes += name.capacity();
+        let slot = std::mem::size_of::<String>();
+        let available = budget.saturating_sub(bytes) / slot;
+        if available <= names.len() || available < names.capacity() {
+            return Err(ReadError::UseRclone);
+        }
+        if names.len() == names.capacity() {
+            let grow = names.len().clamp(8, 2048).min(available - names.len());
+            names.reserve_exact(grow);
         }
         names.push(name);
     }
@@ -135,10 +370,19 @@ fn list_names(
     {
         let mut writer = BufWriter::new(&mut file);
         for name in names {
-            let Ok(info) = fs::symlink_metadata(path.join(&name)) else {
-                continue;
+            let info = match fs::symlink_metadata(path.join(&name)) {
+                Ok(info) => info,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e.into()),
             };
-            let Ok(Some(item)) = row(&name, &info, false) else {
+            let Some(item) = row(&name, &info, false)? else {
                 continue;
             };
             serde_json::to_writer(&mut writer, &item).map_err(io::Error::from)?;
@@ -176,6 +420,15 @@ mod tests {
         assert!(select(None, || list_names(
             temp.path(),
             interrupted.into_iter(),
+            usize::MAX
+        ))?
+        .is_none());
+        // The opened directory can be replaced by a file during the scan.
+        // Its children then fail with ENOTDIR; publishing an empty view is wrong.
+        #[cfg(unix)]
+        assert!(select(None, || list_names(
+            &path,
+            [Ok("child".into())].into_iter(),
             usize::MAX
         ))?
         .is_none());

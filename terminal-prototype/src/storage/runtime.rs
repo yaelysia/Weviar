@@ -65,6 +65,52 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+// The worker holds its lock until it has published the terminal receipt.
+// A missing or unreadable receipt must not release a live transfer's reservation.
+fn receipt(folder: &Path) -> Result<Option<Value>> {
+    let path = folder.join("job.json");
+    let read = || {
+        crate::node::json_file(&path).ok().filter(|row| {
+            matches!(row["phase"].as_str(), Some("running" | "complete" | "cancelled" | "error"))
+        })
+    };
+    let row = read();
+    if row.as_ref().is_some_and(|row| row["phase"] != "running") {
+        return Ok(row);
+    }
+    let lock = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(row.is_some())
+        .truncate(false)
+        .open(folder.join("worker.lock"))
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    match lock.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => Ok(Some(row.unwrap_or_else(|| {
+            json!({"phase":"running", "name":"复制任务（状态暂不可读）"})
+        }))),
+        Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
+        Ok(()) => {
+            let Some(mut row) = read() else { return Ok(None) };
+            if row["phase"] == "running"
+                && (row["started"].as_bool() == Some(true)
+                    || row["created"].as_f64().is_some_and(|t| now() - t > 15.0))
+            {
+                let message = "复制进程已中断。已写入的文件保留，可查看文件明细。";
+                row["phase"] = json!("error");
+                row["error"] = json!(message);
+                row["failure"] = json!({"code":"interrupted","message":message});
+                crate::node::write_json(&path, &row)?;
+            }
+            Ok(Some(row))
+        }
+    }
+}
+
 pub(super) fn records(folder: &Path) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let children = match fs::read_dir(folder) {
@@ -78,38 +124,7 @@ pub(super) fn records(folder: &Path) -> Result<Vec<Value>> {
         if !valid_id(&id) {
             continue;
         }
-        let path = child.path().join("job.json");
-        let Ok(mut row) = crate::node::json_file(&path) else {
-            continue;
-        };
-        if row["phase"] == "running" {
-            let lock = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(child.path().join("worker.lock"))?;
-            match lock.try_lock() {
-                Ok(()) => {
-                    row = crate::node::json_file(&path)?;
-                    if row["phase"] == "running"
-                        && (row["started"].as_bool() == Some(true)
-                            || row["created"].as_f64().is_some_and(|t| now() - t > 15.0))
-                    {
-                        let message = "复制进程已中断。已写入的文件保留，可查看文件明细。";
-                        row["phase"] = json!("error");
-                        row["error"] = json!(message);
-                        row["failure"] = json!({"code":"interrupted","message":message});
-                        crate::node::write_json(&path, &row)?;
-                    }
-                }
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
-            }
-        }
-        if !row.is_object() {
-            continue;
-        }
+        let Some(mut row) = receipt(&child.path())? else { continue };
         if row["phase"] == "error" && row.get("failure").is_none() {
             let message = row["error"].as_str().unwrap_or("Rclone 执行失败。");
             let code = match message {
@@ -324,7 +339,7 @@ impl Runtime {
             .filter(|s| valid_id(s))
             .context("复制任务编号无效。")?;
         let folder = self.folder().join(id);
-        ensure!(folder.join("job.json").is_file(), "找不到复制任务。");
+        ensure!(folder.join("job.json").is_file() || folder.join("worker.lock").is_file(), "找不到复制任务。");
         Ok(folder)
     }
 
@@ -387,6 +402,7 @@ impl Runtime {
             if let Some(fields) = row.as_object_mut() {
                 fields.remove("source_identity");
                 fields.remove("target_identity");
+                fields.remove("source_proof_parent");
             }
             if row["phase"] != "running" {
                 continue;
@@ -481,7 +497,7 @@ impl Runtime {
             Some("storage-results") => self.results(request),
             Some("storage-cancel") => {
                 let job = self.job(&request["job"])?;
-                if crate::node::json_file(&job.join("job.json"))?["phase"] == "running" {
+                if receipt(&job)?.context("找不到复制任务。")?["phase"] == "running" {
                     OpenOptions::new()
                         .append(true)
                         .create(true)

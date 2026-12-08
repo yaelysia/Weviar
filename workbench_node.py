@@ -911,7 +911,7 @@ class Node:
         return rows if panel['directory_self'] else [
             {'id': 'local', 'name': local['name'], 'platform': local['platform'], 'capabilities': local['capabilities']}, *rows]
 
-    def component_url(self, endpoint, capability):
+    def component_url(self, endpoint, capability, *, binding=False):
         definition = capabilities.CAPABILITIES[capability]
         if not isinstance(endpoint, str) or not endpoint:
             raise ValueError('请选择 Wevia 节点')
@@ -920,13 +920,14 @@ class Node:
             base = f'http://127.0.0.1:{definition["port"]}'
             if not capabilities.component_ready(base, capability, getpass.getuser()):
                 raise ValueError('当前节点的 Claude Code 协作组件尚未启动')
-            return base
+            return {'url': base, 'pairing': 'local'} if binding else base
         with self.lock:
             peer = self.peers.get(endpoint)
             reported = ((peer or {}).get('result') or {}).get('node') or {}
             if not peer or capability not in reported.get('capabilities', []):
                 raise ValueError('此设备尚未配对或未公布该能力，请重新探测')
             account = peer['ssh_user']
+            pairing = self.storage.peer_connection(endpoint, peer) if binding else None
         key = (endpoint, account, capability)
         with self.component_lock:
             if self.peers.get(endpoint) is not peer:
@@ -934,7 +935,7 @@ class Node:
             cached = self.component_tunnels.get(key)
             if (cached and cached[0].poll() is None
                     and capabilities.component_ready(cached[1], capability, account)):
-                return cached[1]
+                return {'url': cached[1], 'pairing': pairing} if binding else cached[1]
             if cached:
                 self.stop_component_tunnel(cached[0])
                 self.component_tunnels.pop(key, None)
@@ -956,7 +957,7 @@ class Node:
                 while time.monotonic() < deadline and child.poll() is None:
                     if capabilities.component_ready(base, capability, account):
                         self.component_tunnels[key] = (child, base)
-                        return base
+                        return {'url': base, 'pairing': pairing} if binding else base
                     time.sleep(.15)
                 raise RuntimeError('无法打开对端的 Claude Code 组件，请检查配对连接和对端服务')
             finally:
