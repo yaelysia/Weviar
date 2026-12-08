@@ -113,7 +113,7 @@ pub(super) fn failure_bytes(bytes: &[u8]) -> Value {
     {
         (
             "host_key",
-            "无法确认 SSH 主机密钥。请在设备页核对目标设备和配对后再重试。",
+            "无法确认 SSH 主机密钥。请在设备页核对目标设备的连接身份后重试。",
         )
     } else {
         (

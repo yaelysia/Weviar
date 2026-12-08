@@ -181,7 +181,7 @@ pub(super) fn resolve(
                 .peers()?
                 .into_iter()
                 .find(|p| p.endpoint == key)
-                .context("请先配对这台设备。")?;
+                .context("本机尚未配置此设备的访问授权。")?;
             if let Some(connection) = v.get("connection") {
                 ensure!(
                     connection == &p.connection,

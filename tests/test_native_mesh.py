@@ -212,6 +212,18 @@ sys.exit(ssh.wait())
     def profile(self):
         return json.loads((self.state / 'mesh/profile.json').read_text())
 
+    def install_cli_index(self):
+        root=Path(__file__).resolve().parents[1]
+        binary=self.app/'terminal-bin/linux-x86_64/workbench'
+        binary.parent.mkdir(parents=True)
+        shutil.copy2(root/'terminal-prototype/target/release/workbench',binary)
+        shutil.copytree(root/'skills/workbench-remote',self.app/'skills/workbench-remote')
+        env={**os.environ,**self.env,'CODEX_HOME':str(self.home/'.codex'),'WEVIA_LOOPBACK_PORT':str(self.port)}
+        result=subprocess.run([self.exe,'agent-install','--state',self.state,'--agent','codex'],
+                              capture_output=True,env=env,timeout=20)
+        self.test.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
+        return {row.split('\t')[0] for row in (self.state/'agent-devices.tsv').read_text().splitlines()}
+
     def ssh_config(self, other):
         # Invoke the actual terminal CLI to generate its pinned config. Its input
         # is a short interactive shell command, never a preinstalled credential.
@@ -287,6 +299,7 @@ class MeshTransportTest(unittest.TestCase):
             self.assertEqual(sftp.returncode,0,sftp.stderr.decode(errors='replace'))
             self.assertEqual(source.read_bytes(),dest.read_bytes())
             b.ssh_config(c)
+            self.assertEqual(c.install_cli_index(),{a.endpoint,b.endpoint})
             old_config=c.home/'previous.conf'
             shutil.copy2(config,old_config)
             stream=subprocess.Popen(['ssh','-F',old_config,'-T','peer','printf "ready\\n"; cat'],

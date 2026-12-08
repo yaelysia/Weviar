@@ -230,7 +230,7 @@ fn component_write(
         if resolve()? == *target {
             Ok(())
         } else {
-            Err("组件地址或设备配对已变化，请重新操作。".into())
+            Err("组件地址或设备连接已变化，请重新操作。".into())
         }
     };
     let (mut slot, mut token) = component_token(target, deadline, false, &mut validate)?;

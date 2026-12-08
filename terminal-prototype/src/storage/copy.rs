@@ -699,7 +699,7 @@ impl Runtime {
                 k.starts_with("RCLONE_") && k != "RCLONE_CONFIG"
             });
             if let Some(op) = op.filter(|_| !options) {
-                let mut ssh = dest_ssh.context("缺少已配对的 SSH 连接。")?;
+                let mut ssh = dest_ssh.context("缺少目标设备的 SSH 连接。")?;
                 let destination = ssh.pop().context("缺少 SSH 目标。")?;
                 ensure!(ssh.pop().as_deref() == Some("-tt"), "SSH 参数无效。");
                 ssh.extend([

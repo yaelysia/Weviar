@@ -24,7 +24,7 @@ impl Peers {
         for (id, token) in expected {
             ensure!(
                 reg.pairs.get(id).is_some_and(|p| &p.generation == token),
-                "设备配对已变化。"
+                "设备连接已变化。"
             );
         }
         action()
@@ -41,7 +41,7 @@ impl Peers {
         reg.pairs
             .get(id)
             .filter(|p| p.generation == token && p.entry["ssh_user"] == user)
-            .context("设备配对已变化。")
+            .context("设备连接已变化。")
     }
 
     pub fn ssh(&self, id: &str, user: &str, pairing: &str) -> Result<Vec<String>> {
@@ -75,7 +75,7 @@ impl Peers {
             ||self.checked(&lock(&self.inner),id,user,token).is_err())
             .context("未收到目标账户的完整执行结果；写操作可能已受理，请查询原任务，勿盲目重试")?;
         self.checked(&lock(&self.inner),id,user,token)
-            .context("目标配对已变更；写操作可能已受理，请核对原任务")?;
+            .context("目标设备连接已变化。写操作可能已受理，请核对原任务。")?;
         ensure!(status.success(),"目标账户的 Workbench 结构化执行组件不可用或连接中断，请检查实际状态");
         let decoded=STANDARD.decode(std::str::from_utf8(&bytes)?.trim()).context("目标账户未返回有效结构化结果")?;
         let response:Value=serde_json::from_slice(&decoded)?;
@@ -92,7 +92,7 @@ impl Peers {
         let mut result=crate::terminal_agent::capture_short(&mut cmd,timeout,limit,
             ||self.checked(&lock(&self.inner),id,user,token).is_err())?;
         self.checked(&lock(&self.inner),id,user,token)
-            .context("目标配对已变更；远端命令结果未知，请核对原执行账户")?;
+            .context("目标设备连接已变化。远端命令结果未知，请核对原执行账户。")?;
         if result["phase"]=="timed_out" || result["exit_code"]==255 || result["exit_code"].is_null() {
             result["phase"]="unknown".into();
             result["exit_code"]=Value::Null;
@@ -107,7 +107,7 @@ impl Peers {
         self.checked(&reg, id, user, token)?;
         self.pool
             .channel((id.into(), user.into(), token.into()))
-            .map_err(|_| anyhow!("设备配对已变化。"))
+            .map_err(|_| anyhow!("设备连接已变化。"))
     }
 
     pub fn control(
@@ -350,15 +350,15 @@ impl Peers {
             let pair = reg
                 .pairs
                 .get(id)
-                .context("此设备尚未配对或未公布该能力，请重新探测")?;
+                .context("此设备尚未授权访问或未公布该能力，请重新探测。")?;
             if let Some((generation,account))=expected {
-                ensure!(pair.generation==generation && pair.entry["ssh_user"]==account,"设备配对或账户已变化");
+                ensure!(pair.generation==generation && pair.entry["ssh_user"]==account,"设备连接或账户已变化。");
             }
             ensure!(
                 pair.entry["result"]["node"]["capabilities"]
                     .as_array()
                     .is_some_and(|c| c.iter().any(|s| s == cap)),
-                "此设备尚未配对或未公布该能力，请重新探测"
+                "此设备尚未授权访问或未公布该能力，请重新探测。"
             );
             let key = (id.into(), pair.generation.clone(), cap.into());
             let tunnel = lock(&self.tunnels).0.entry(key).or_default().clone();
@@ -395,7 +395,7 @@ impl Peers {
         ensure!(argv.len() >= 3, "节点 SSH 命令无效。");
         ensure!(
             !tunnel.closed.load(Ordering::Acquire),
-            "设备配对已更改，请重新探测"
+            "设备连接已变化，请重新探测。"
         );
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..argv.len() - 2]).args([
@@ -439,7 +439,7 @@ impl Peers {
             thread::sleep(Duration::from_millis(150));
         }
         lock(&tunnel.process).take();
-        bail!("无法打开对端的 Claude Code 组件，请检查配对连接和对端服务")
+        bail!("无法打开对端的 Claude Code 组件，请检查设备连接和对端服务。")
     }
 }
 
@@ -493,7 +493,7 @@ impl Tunnel {
     fn check(&self) -> Result<()> {
         ensure!(
             !self.closed.load(Ordering::Acquire),
-            "设备配对已更改，请重新探测"
+            "设备连接已变化，请重新探测。"
         );
         Ok(())
     }

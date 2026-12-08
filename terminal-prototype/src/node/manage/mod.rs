@@ -163,7 +163,7 @@ pub fn invoke(
     }
     let (peer, current) = h
         .manage_peer(id)?
-        .context("目标设备尚未配对或未公布远程管理能力，请探测或升级。")?;
+        .context("目标设备尚未授权访问或未公布远程管理能力，请探测或升级。")?;
     let info = peer["result"]
         .get("node")
         .filter(|v| v.is_object())
@@ -177,11 +177,11 @@ pub fn invoke(
         info["capabilities"].as_array().is_some_and(|items| items
             .iter()
             .any(|v| v == "node.management.v1" || (terminal && v == "terminal.sessions"))),
-        "目标设备尚未配对或未公布远程管理能力，请探测或升级。"
+        "目标设备尚未授权访问或未公布远程管理能力，请探测或升级。"
     );
     ensure!(
         !current.is_null() && &current == pairing,
-        "设备配对已变化，请重新选择目标。"
+        "设备连接已变化，请重新选择目标。"
     );
     let account = text(&peer, "ssh_user")?;
     let req = json!({"recipient":id,"account":account,"operation":action,"params":params});

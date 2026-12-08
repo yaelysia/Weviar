@@ -53,6 +53,18 @@ def mcp_call(opener, origin, name, args=None):
     return result['structuredContent']
 
 
+def expected_operation_ids():
+    root = Path(__file__).resolve().parents[1]
+    catalogs = root / 'terminal-prototype/src/capabilities'
+    ids = {row['id'] for index in range(5)
+           for row in json.loads((catalogs / f'm{index}.json').read_text(encoding='utf-8'))}
+    manifest = json.loads((root / 'wevia-capabilities.json').read_text(encoding='utf-8'))
+    aliases = {'new_session': 'create', 'resume_session': 'resume', 'session_state': 'state'}
+    ids.update('agent.claude.' + aliases.get(action, action)
+               for action in manifest['agent.claude-code.console']['actions'])
+    return ids
+
+
 def verify_agent_discovery(opener,origin):
     # The actual ZIP, not a mock catalog. Check the two public protocol
     # forms and then discover/call existing business paths without a model.
@@ -71,7 +83,7 @@ def verify_agent_discovery(opener,origin):
     tools={t['name']:t for t in standard}
     assert len(tools)==len(standard)==34
     first=mcp_call(opener,origin,'list_capabilities',{'limit':50})
-    assert sum(group['total'] for group in first['groups'])==first['total']==108
+    assert sum(group['total'] for group in first['groups'])==first['total']
     assert sum(group['direct_tools'] for group in first['groups'])==len(tools)-3
     domains={g['domain'] for g in first['groups']}
     assert domains=={'device','system','terminal','storage','agent','event','task'}
@@ -81,7 +93,13 @@ def verify_agent_discovery(opener,origin):
         page=mcp_call(opener,origin,'list_capabilities',{'limit':50,'cursor':cursor})
         matches.extend(page['matches'])
         cursor=page['next_cursor']
-    assert len({row['id'] for row in matches})==len(matches)==first['total']
+    ids = {row['id'] for row in matches}
+    assert len(ids)==len(matches)==first['total']
+    expected = expected_operation_ids()
+    assert ids == expected, (ids - expected, expected - ids)
+    removed = {'device.connection.pair', 'device.connection.unpair', 'device.connection.authorize_key',
+               'device.lifecycle.invite', 'device.lifecycle.retire', 'device.lifecycle.replace'}
+    assert ids.isdisjoint(removed), ids & removed
     assert {row['direct_tool'] for row in matches if 'direct_tool' in row}==set(tools)-{
         'list_capabilities','describe_capability','call_capability'}
     for query,identifier,name in [('copy_files','storage.transfer.start','copy_files'),

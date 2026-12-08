@@ -222,7 +222,7 @@ class NativeRegistryTest(unittest.TestCase):
         node.component_url.side_effect = [binding, replacement]
         previous = received.copy()
         response = register('moved')
-        self.assertIn('配对已变化', response['structuredContent']['error'])
+        self.assertIn('连接已变化', response['structuredContent']['error'])
         self.assertEqual((calls, received), (['POST', 'GET'], previous))
         node.component_url.side_effect = None
         node.component_url.return_value = replacement

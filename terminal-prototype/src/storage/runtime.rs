@@ -129,7 +129,8 @@ pub(super) fn records(folder: &Path) -> Result<Vec<Value>> {
             let message = row["error"].as_str().unwrap_or("Rclone 执行失败。");
             let code = match message {
                 "目标已有同名文件，原文件已保留。可改用其他目标目录。" => "conflict",
-                "无法确认 SSH 主机密钥。请在设备页核对目标设备和配对后再重试。" => "host_key",
+                "无法确认 SSH 主机密钥。请在设备页核对目标设备和配对后再重试。"
+                | "无法确认 SSH 主机密钥。请在设备页核对目标设备的连接身份后重试。" => "host_key",
                 "此 Rclone 版本缺少复制所需的临时写入支持。请使用节点随包的 Rclone 或升级 PATH 中的版本。" => "unsupported_version",
                 "复制进程已中断。已写入的文件保留，可查看文件明细。" => "interrupted",
                 _ => "transfer_failed",

@@ -90,6 +90,9 @@ impl Gateway {
 
     pub fn prune(&self, active:&[(String,String)]) {
         let mut previous=self.last_members.lock().unwrap();
+        if previous.as_slice() == active && !self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let removal=previous.iter().any(|p| !active.contains(p));
         self.streams.lock().unwrap().retain(|_,stream| {
             // A legacy SSH stream has no authenticated member label until sshd

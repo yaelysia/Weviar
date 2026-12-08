@@ -346,6 +346,24 @@ impl Transport {
                         || (i > 0 && (b == b'.' || b == b'-'))),
             "请输入有效的 SSH 用户名。"
         );
+        let profiles = super::mesh::active(&self.state)?;
+        let target = profiles.iter().find(|p| p.endpoint == endpoint);
+        if super::mesh::domain(&self.state)?.is_some() {
+            let local = super::mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
+            ensure!(profiles.contains(&local), "本机已退出织域。");
+            if target.is_none() {
+                // The standalone terminal launcher also calls this factory.
+                // A raw SSH command is valid only for a still-pending legacy
+                // account, never for a removed or arbitrary destination.
+                ensure!(!super::mesh::known(&self.state, endpoint)?, "目标已退出织域。");
+                let frozen = json_file(&self.state.join("mesh-legacy-candidates.json"))?;
+                let pairs = json_file(&self.state.join("nodes.json"))?;
+                ensure!(frozen.as_array().is_some_and(|rows| rows.iter().any(|id| id == endpoint))
+                    && pairs.as_array().is_some_and(|rows| rows.iter().any(|p|
+                        p["endpoint"] == endpoint && p["ssh_user"] == user)),
+                    "目标不属于织域或原有待迁入连接。");
+            }
+        }
         let binary = self.ensure()?;
         let native = |p: &Path| {
             if cfg!(windows) {
@@ -360,7 +378,6 @@ impl Transport {
         } else {
             shell_words::quote(&cmd).into_owned()
         };
-        let target = super::mesh::active(&self.state)?.into_iter().find(|p|p.endpoint == endpoint);
         let quote_arg = |path:&str| -> Result<String> {
             ensure!(!path.contains(['\r','\n','"','\0']), "状态目录无法表示为 SSH 配置。");
             let path = path.replace('%',"%%");
@@ -369,7 +386,6 @@ impl Transport {
         let (command,identity,known,alias,policy) = if let Some(target) = target {
             ensure!(target.ssh_user == user, "目标成员的 SSH 账户已变化。");
             let local = super::mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
-            ensure!(super::mesh::active(&self.state)?.contains(&local), "本机已退出织域。");
             let helper = native(&std::env::current_exe()?);
             let state = native(&self.state);
             let command = format!("{} __mesh-proxy {} {} {}",quote_arg(&helper)?,quote_arg(&state)?,
@@ -382,7 +398,6 @@ impl Transport {
             (command, native(&super::mesh::identity_path(&self.state,&local.incarnation)?), native(&known),alias,
                 "StrictHostKeyChecking yes\n    GlobalKnownHostsFile none\n    UpdateHostKeys no")
         } else {
-            ensure!(!super::mesh::known(&self.state,endpoint)?, "目标已退出织域。");
             (format!("{proxy} fly --stdio {endpoint}"),native(&self.state.join("ssh_ed25519")),
                 native(&self.state.join("known_hosts")),format!("pigeons-{endpoint}"),"StrictHostKeyChecking accept-new")
         };

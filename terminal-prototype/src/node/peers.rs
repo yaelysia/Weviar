@@ -1,5 +1,5 @@
-//! The node's private SSH pairings and public gossip directory have distinct
-//! owners. Only the former grants access to a control channel or component.
+//! Project signed members and the remaining legacy connections into the local
+//! SSH registry. Directory discovery supplies display data and grants no access.
 use super::{json_file, write_json};
 use crate::peer_control::Pool;
 use crate::peer_directory::{Directory, Record};
@@ -294,8 +294,12 @@ impl Registry {
         Ok(())
     }
     fn write_devices(&self, state: &Path) -> Result<()> {
+        Self::write_device_rows(state, &self.pairs)
+    }
+
+    fn write_device_rows(state: &Path, pairs: &IndexMap<String, Pair>) -> Result<()> {
         let mut tsv = Vec::new();
-        for (i, (id, p)) in self.pairs.iter().enumerate() {
+        for (i, (id, p)) in pairs.iter().enumerate() {
             let entry = &p.entry;
             let node = reported(entry);
             let name = entry["name"]
@@ -485,6 +489,34 @@ impl Peers {
         let r = lock(&self.inner);
         r.write_devices(&self.state)
     }
+    /// A standalone launcher has no live probe registry. Rebuild its TSV from
+    /// the authenticated roster without changing the running service's pairs.
+    pub fn install_cli_devices(&self) -> Result<()> {
+        if super::mesh::domain(&self.state)?.is_none() {
+            return self.install_devices();
+        }
+        let active = super::mesh::active(&self.state)?;
+        let local = super::mesh::local_member(&self.state)?;
+        let enrolled = active.iter().any(|p| p.member == local);
+        let managed: HashSet<_> = super::mesh::history(&self.state)?
+            .into_iter().map(|p| p.endpoint).collect();
+        let registry = lock(&self.inner);
+        let mut rows = registry.pairs.clone();
+        rows.retain(|id, _| enrolled && !managed.contains(id));
+        if enrolled {
+            for member in active.into_iter().filter(|p| p.member != local) {
+                let record = registry.dir.get(&member.endpoint);
+                let entry = json!({
+                    "name": record.map(|r|r.name.as_str()).unwrap_or(&member.name),
+                    "ssh_user": member.ssh_user,
+                    "last_node": record
+                });
+                rows.insert(member.endpoint, Pair {entry, generation:String::new()});
+            }
+        }
+        Registry::write_device_rows(&self.state, &rows)
+    }
+
     pub fn panel(&self) -> Vec<Value> {
         let reg = lock(&self.inner);
         reg.pairs
@@ -553,7 +585,7 @@ impl Peers {
     }
     pub fn pairing(&self, id: &str) -> Result<(String, Value)> {
         let r = lock(&self.inner);
-        let p = r.pairs.get(id).context("节点尚未配对。")?;
+        let p = r.pairs.get(id).context("本机尚未配置此节点的访问授权。")?;
         Ok((p.generation.clone(), p.entry.clone()))
     }
     pub fn storage_peers(&self) -> Vec<crate::storage::runtime::Peer> {
@@ -798,7 +830,7 @@ impl Peers {
                 .unwrap_or_default();
             ensure!(
                 &actual == expected,
-                "目标节点的配对已变化，请刷新节点配置。"
+                "目标设备连接已变化，请刷新节点配置。"
             );
         }
         match request["action"].as_str() {
@@ -840,13 +872,13 @@ impl Peers {
             }
             Some(action @ ("retire" | "replace")) => {
                 ensure!(endpoint(id) && id != r.owner, "不能退役本机或无效设备。");
-                ensure!(r.pairs.contains_key(id) || r.dir.get(id).is_some(), "共享目录和本机配对中均无此设备。");
+                ensure!(r.pairs.contains_key(id) || r.dir.get(id).is_some(), "设备目录和本机连接记录中均无此设备。");
                 let replacement = if action == "replace" {
                     let next = request["replacement"].as_str().unwrap_or("");
                     ensure!(endpoint(next) && next != id && next != r.owner, "接替设备 ID 无效。");
-                    let pair = r.pairs.get(next).context("请先配对接替设备。")?;
+                    let pair = r.pairs.get(next).context("请先配置接替设备的访问授权。")?;
                     ensure!(request["replacement_connection"].as_str() == Some(pair.generation.as_str()),
-                        "接替设备配对已变化，请刷新设备。");
+                        "接替设备连接已变化，请刷新设备。");
                     ensure!(!r.retired.contains(next), "接替设备已在共享目录退役。");
                     ensure!(!r.active.contains(next) && !stale(&pair.entry, 120)
                         && pair.entry["result"]["node"].is_object(), "请先成功探测接替设备的 SSH 与节点身份。");

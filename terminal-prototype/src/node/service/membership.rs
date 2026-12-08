@@ -242,7 +242,12 @@ impl Node {
         let mut tasks:BTreeSet<String>=self.legacy_candidates().into_iter().collect();
         if mesh::domain(&self.state)?.is_some() {
             let local=self.membership_identity();
-            tasks.extend(mesh::history(&self.state)?.into_iter().filter(|p|p.endpoint!=local).map(|p|p.endpoint));
+            let active:BTreeSet<_>=plan.signature.iter().map(|(id,_)|id.as_str()).collect();
+            // Deliver a retirement to the old installation when it returns.
+            // After acknowledgement it no longer participates in regular sync.
+            tasks.extend(mesh::history(&self.state)?.into_iter()
+                .filter(|p|p.endpoint!=local && (active.contains(p.endpoint.as_str()) || !plan.confirmed.contains(&p.endpoint)))
+                .map(|p|p.endpoint));
         }
         let outbox=self.departures()?;
         if self.fabric.view.lock().unwrap()["left"]==true {tasks.clear();}

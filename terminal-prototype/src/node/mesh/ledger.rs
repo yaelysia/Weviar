@@ -287,13 +287,24 @@ impl Proof {
         check_domain(&all,&self.domain)?;
         let view=resolve(&ordered,&closure,&all)?;
         for &(i,_,_) in &unions {
-            if let Change::Unify{remote,..} = &ordered[i].change {
-                for (r,c) in ordered.iter().enumerate() {
-                    if let Change::Remove(target)=&c.change {
-                        if (target==&ordered[i].actor || target==&remote.actor) && view.removed.contains(target) {
-                            ensure!(contains(&closure[r],i), "旧入域身份不能追加原网络迁入授权。");
-                        }
-                    }
+            let c=ordered[i];
+            if let Change::Unify{local_heads,remote}=&c.change {
+                for (signer,frontier) in [(&c.actor,local_heads),(&remote.actor,&remote.heads)] {
+                    let unseen=ordered.iter().enumerate().any(|(r,change)|
+                        matches!(&change.change,Change::Remove(target) if target==signer && view.removed.contains(target))
+                            && !contains(&closure[r],i));
+                    if !unseen {continue;}
+                    // A previously trusted member on this side can confirm the
+                    // union just as it can confirm an ordinary roster change.
+                    // A foreign genesis or the withdrawn signer alone cannot.
+                    let prior=resolve(&ordered,&closure,&basis(frontier)?)?;
+                    let witnessed=ordered.iter().enumerate().any(|(j,entry)|
+                        matches!(&entry.change,Change::Confirm{..}) && contains(&closure[j],i)
+                            && entry.actor!=*signer && prior.permits(&entry.actor)
+                            && ordered.iter().enumerate().all(|(r,change)|
+                                !matches!(&change.change,Change::Remove(target) if *target==entry.actor &&
+                                    view.removed.contains(target)) || contains(&closure[r],j)));
+                    ensure!(witnessed, "旧入域身份不能追加未经确认的原网络迁入授权。");
                 }
             }
         }

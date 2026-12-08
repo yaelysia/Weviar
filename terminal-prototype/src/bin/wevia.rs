@@ -149,7 +149,7 @@ fn launch() -> Result<()> {
                 node::LocalNode::new()?.port,
                 std::sync::Arc::new(|_, _| bail!("仅安装节点 CLI。")),
             )?;
-            peers.install_devices()?;
+            peers.install_cli_devices()?;
             println!(
                 "{}",
                 node::components::install_skill(&selected, &state, agent)?

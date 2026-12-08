@@ -700,7 +700,7 @@ impl Node {
                 Ok(accepted())
             }
             "retire" | "replace" => {
-                let expected = v.get("connection").context("缺少目标设备配对标识，请刷新设备。")?;
+                let expected = v.get("connection").context("缺少目标设备连接标识，请刷新设备。")?;
                 self.change_pair(v, Some(expected))
             }
             "save" | "forget" => self.change_pair(v, None),
@@ -750,7 +750,7 @@ impl Node {
             ""
         };
         let command = if id == "local" {
-            ensure!(!op.is_empty(), "请选择已配对的节点。");
+            ensure!(!op.is_empty(), "请选择已获访问授权的节点。");
             if op != "attach" {
                 return components::local_terminal(op, sid);
             }
@@ -901,10 +901,10 @@ impl manage::Host for Node {
     }
     fn manage_control(&self, id: &str, user: &str, t: &Value, p: &Value) -> Result<(u16, Value)> {
         self.peers
-            .control(id, user, t.as_str().context("配对无效。")?, p)
+            .control(id, user, t.as_str().context("设备连接标识无效。")?, p)
     }
     fn manage_ssh(&self, id: &str, user: &str, t: &Value) -> Result<Vec<String>> {
-        self.peers.ssh(id, user, t.as_str().context("配对无效。")?)
+        self.peers.ssh(id, user, t.as_str().context("设备连接标识无效。")?)
     }
     fn manage_pair(&self, op: &str, p: &Value) -> Result<Value> {
         let action = if op == "pair-save" { "save" } else { "forget" };
