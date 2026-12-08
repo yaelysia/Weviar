@@ -96,6 +96,7 @@ fn operations() -> &'static [Operation] {
             serde_json::from_str(include_str!("m0.json")).expect("M0 capability catalog");
         ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m1.json")).expect("M1 capability catalog"));
         ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m2.json")).expect("M2 capability catalog"));
+        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m3.json")).expect("M3 capability catalog"));
         // The pre-existing Claude manifest remains the source of its exact
         // parameters and component routes. Canonical IDs are aliases, not new
         // implementations or a second manifest.
@@ -389,7 +390,7 @@ mod tests {
             assert!(names.insert(tool["name"].as_str().unwrap()));
         }
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(operations().len(),70);
+        assert_eq!(operations().len(),74);
         for op in operations() {
             assert!(ids.insert(op.id.as_str()));
             if let Some(name) = &op.direct_tool {
@@ -440,6 +441,8 @@ mod tests {
         assert!(call("run_command",json!({"device":"local","command":"exit 7","timeout_seconds":31})).is_err());
         assert!(call("create_terminal",json!({"device":"local","rows":0})).is_err());
         assert!(call("call_capability",json!({"id":"task.record.respond","arguments":{"task":task}})).is_err());
+        let codex=json!({"kind":"codex","owner_device":"device","owner_account":"fixture","id":"codex_".to_owned()+&"a".repeat(24)});
+        assert!(call("respond_to_task",json!({"task":codex,"connection":"gen","request_id":"question","answers":null})).is_ok());
     }
     #[test]
     fn search_group_and_pagination_with_honest_availability() {

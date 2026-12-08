@@ -364,15 +364,13 @@ pub fn session_rpc(
         let tools = delegated["result"]["tools"]
             .as_array()
             .ok_or_else(|| Failure::Invalid("组件工具列表无效。".into()))?;
-        public["result"]["tools"]
-            .as_array_mut()
-            .ok_or_else(|| Failure::Invalid("公共工具列表无效。".into()))?
-            .extend(
-                tools
-                    .iter()
-                    .filter(|t| t["name"].as_str().is_some_and(|n| CODEX_TOOLS.contains(&n)))
-                    .cloned(),
-            );
+        let public_tools=public["result"]["tools"].as_array_mut()
+            .ok_or_else(|| Failure::Invalid("公共工具列表无效。".into()))?;
+        // The original Claude-bound names keep their ticket/Tasks contract.
+        // Ordinary MCP and canonical calls use owner references instead.
+        public_tools.retain(|t| !t["name"].as_str().is_some_and(|n|
+            CODEX_TOOLS.contains(&n) && tools.iter().any(|other|other["name"]==n)));
+        public_tools.extend(tools.iter().filter(|t|t["name"].as_str().is_some_and(|n|CODEX_TOOLS.contains(&n))).cloned());
     } else {
         public["result"]["capabilities"]["extensions"] = json!({TASKS:{}});
         let instructions = public["result"]["instructions"].as_str().unwrap_or("");

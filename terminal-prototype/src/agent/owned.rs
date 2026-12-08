@@ -117,23 +117,34 @@ fn normalize(base:&Path,v:&Value)->Result<Value> {
         let action=text(session,"action")?;
         ensure!(matches!(action,"resume"|"fork"),"仅支持 resume 或 fork");
         ensure!(action!="resume"||v["ephemeral"]!=true,"原生续接不能设置 ephemeral");
-        let dir=folder(base,text(session,"task_id")?)?;
-        let prior=record(&dir)?;
-        ensure!(prior["status"]=="completed" && prior["codex_session_id"].is_string(),"原任务未完成或没有可恢复的原生会话");
-        let original=store::read(&dir.join("request.json"))?;
-        spec["source_thread"]=prior["codex_session_id"].clone();
-        for k in ["workspace","cwd"] {
-            if let Some(s)=v[k].as_str() {
-                let expected=Path::new(original[k].as_str().context("原任务路径缺失")?);
-                ensure!(provider::canonical(&expected.join(s))?==provider::canonical(expected)?,"续接必须使用原任务工作树和目录");
+        if session.get("task_id").is_some() {
+            let dir=folder(base,text(session,"task_id")?)?;
+            let prior=record(&dir)?;
+            ensure!(prior["status"]=="completed" && prior["codex_session_id"].is_string(),"原任务未完成或没有可恢复的原生会话");
+            let original=store::read(&dir.join("request.json"))?;
+            spec["source_thread"]=prior["codex_session_id"].clone();
+            for k in ["workspace","cwd"] {
+                if let Some(s)=v[k].as_str() {
+                    let expected=Path::new(original[k].as_str().context("原任务路径缺失")?);
+                    ensure!(provider::canonical(&expected.join(s))?==provider::canonical(expected)?,"续接必须使用原任务工作树和目录");
+                }
+                spec[k]=original[k].clone();
             }
-            spec[k]=original[k].clone();
+            ensure!(v.get("worktree").is_none(),"续接不能另选工作树");
+            if v.get("skip_git_repo_check").is_none() && original["skip_git_repo_check"]==true {
+                spec["skip_git_repo_check"]=true.into();
+            }
+            previous=Some(original);
+        } else {
+            // Native session identity is useful when continuing a historical
+            // caller-owned task or an existing Codex CLI thread. It is resolved
+            // only by this account's actual App Server, not by the caller.
+            let thread=text(session,"thread_id")?;
+            let clean=thread.replace('-',"");
+            ensure!(clean.len()==32&&clean.bytes().all(|b|b.is_ascii_hexdigit()),"原生 Codex 会话 ID 无效");
+            spec["source_thread"]=json!(thread);
+            previous=Some(Value::Null);
         }
-        ensure!(v.get("worktree").is_none(),"续接不能另选工作树");
-        if v.get("skip_git_repo_check").is_none() && original["skip_git_repo_check"]==true {
-            spec["skip_git_repo_check"]=true.into();
-        }
-        previous=Some(original);
     }
     if let Some(review)=v.get("review") {
         ensure!(review.as_object().is_some_and(|m|m.keys().all(|k|matches!(k.as_str(),"target"|"ref"))),"审查参数无效");
@@ -170,12 +181,13 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>)->Result<Value> {
     let dir=base.join(&task);
     node::private_directory(&dir)?;
     #[cfg(unix)] terminal::check_directory(&dir)?;
-    let _lock=store::lock(&dir.join("runner.lock"),false).context("原派单正在处理；请按 request_id 查询原任务")?;
+    let _submission=store::lock(&dir.join("submission.lock"),false).context("原派单正在提交；请按 request_id 查询原任务")?;
     let receipt=dir.join("submission.json");
     if receipt.is_file() {
         ensure!(store::read(&receipt)?==*v,"同一 request_id 已用于不同派单");
-        if dir.join("status.json").is_file(){drop(_lock);return snapshot(base,&task);}
+        if dir.join("status.json").is_file(){return snapshot(base,&task);}
     }
+    let _lock=store::lock(&dir.join("runner.lock"),false)?;
     let spec=normalize(base,v)?;
     let program=dunce::canonicalize(program.context("执行账户缺少 Workbench Worker")?)?;
     provider::codex()?;

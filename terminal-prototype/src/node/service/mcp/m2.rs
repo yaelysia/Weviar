@@ -6,7 +6,7 @@ use crate::terminal_agent;
 use anyhow::{bail,ensure,Context,Result};
 use serde_json::{json,Value};
 
-struct Target {
+pub(super) struct Target {
     id:String,
     account:String,
     connection:Option<String>,
@@ -16,7 +16,7 @@ struct Target {
 impl Target {
     fn local(&self)->bool {self.connection.is_none()}
     fn args(&self)->Value {json!({"device":self.id,"connection":self.connection})}
-    fn reference(&self,kind:&str,id:&Value,category:Option<&str>)->Value {
+    pub(super) fn reference(&self,kind:&str,id:&Value,category:Option<&str>)->Value {
         let mut result=json!({"kind":kind,"id":id,"owner_device":self.id,"owner_account":self.account});
         // The pairing generation changes on node restart. A durable task
         // reference must not embed that transient credential. Writes take a
@@ -24,7 +24,7 @@ impl Target {
         if let Some(c)=category {result["category"]=json!(c);}
         result
     }
-    fn terminal(&self,node:&Node,op:&str,args:&Value)->Result<Value> {
+    pub(super) fn terminal(&self,node:&Node,op:&str,args:&Value)->Result<Value> {
         let mut body=args.clone();
         let map=body.as_object_mut().context("终端参数无效")?;
         for field in ["device","connection","owner_account"] {map.remove(field);}
@@ -42,7 +42,7 @@ impl Target {
         }
     }
 }
-fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target> {
+pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target> {
     let local=node.local()?;
     let own=identity(node,&local);
     let id=args[key].as_str().context("缺少目标设备")?;
@@ -64,9 +64,11 @@ fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target> {
     }
     Ok(target)
 }
-fn wrap(target:&Target,kind:&str,row:Value,category:Option<&str>)->Value {
-    let ops=if kind=="management" || (kind=="transfer" && !target.task_access) {json!(["get","output"])}else{json!(["get","output","cancel"])};
-    let streams=match kind {"command"=>json!(["stdout","stderr"]),"transfer" if target.task_access=>json!(["results","log"]),_=>json!(["log"])};
+pub(super) fn wrap(target:&Target,kind:&str,row:Value,category:Option<&str>)->Value {
+    let ops=if kind=="management" || (kind=="transfer" && !target.task_access) {json!(["get","output"])}
+        else if kind=="codex" {json!(["get","output","cancel","respond"])}
+        else{json!(["get","output","cancel"])};
+    let streams=match kind {"command"=>json!(["stdout","stderr"]),"codex"=>json!(["result","events","stderr"]),"transfer" if target.task_access=>json!(["results","log"]),_=>json!(["log"])};
     json!({"task":target.reference(kind,&row["id"],category),"phase":row["phase"],"record":row,"operations":ops,"streams":streams})
 }
 fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
@@ -99,8 +101,8 @@ fn management_row(node:&Node,target:&Target,id:&Value,category:&str)->Result<Val
 fn task_list(node:&Node,a:&Value)->Result<Value> {
     let target=select(node,a,"owner_device",false)?;
     let kind=a["kind"].as_str().context("缺少任务类型")?;
-    if kind=="command" {
-        let mut r=target.terminal(node,"background-list",&json!({
+    if matches!(kind,"command"|"codex") {
+        let mut r=target.terminal(node,if kind=="command"{"background-list"}else{"codex-list"},&json!({
             "limit":a["limit"].as_u64().unwrap_or(50),"cursor":a["cursor"].as_u64().unwrap_or(0)}))?;
         let rows=r.as_object_mut().unwrap().remove("jobs").unwrap_or_default();
         r["tasks"]=json!(rows.as_array().context("后台命令列表无效")?.iter().cloned().map(|row|wrap(&target,kind,row,None)).collect::<Vec<_>>());
@@ -123,12 +125,13 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
     let task=&a["task"];
     let kind=task["kind"].as_str().context("缺少任务类型")?;
     let job=task["id"].as_str().context("缺少任务 ID")?;
-    ensure!(job.len()==32 && job.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"任务 ID 无效");
+    let raw=if kind=="codex"{job.strip_prefix("codex_").context("Codex 任务 ID 无效")?}else{job};
+    ensure!(raw.len()==if kind=="codex"{24}else{32} && raw.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"任务 ID 无效");
     let cancel=id=="task.record.cancel";
     let mut selected=task.clone();
     if cancel {selected["connection"]=a["connection"].clone();}
     let target=select(node,&selected,"owner_device",cancel)?;
-    if kind=="command" {ensure!(task["owner_account"].is_string(),"后台命令须保留原执行账户");}
+    if matches!(kind,"command"|"codex") {ensure!(task["owner_account"].is_string(),"任务须保留原执行账户");}
     let category=task["category"].as_str();
     if kind=="management" {ensure!(category.is_some(),"管理任务须携带类别");}
     else {ensure!(category.is_none(),"此任务不应携带管理类别");}
@@ -136,6 +139,7 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
     if cancel {
         let result=match kind {
             "command"=>target.terminal(node,"background-cancel",&json!({"id":job}))?,
+            "codex"=>target.terminal(node,"codex-cancel",&json!({"id":job}))?,
             "transfer"=>manage_write(node,&target.args(),"transfer-cancel",&json!({"job":job}))?,
             _=>bail!("此类型任务没有取消接口"),
         };
@@ -144,6 +148,7 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
     if id=="task.record.get" {
         let row=match kind {
             "command"=>target.terminal(node,"background-get",&json!({"id":job}))?,
+            "codex"=>target.terminal(node,"codex-get",&json!({"id":job}))?,
             "transfer"=>{
                 let r=manage_read(node,&target.args(),"transfer-list",&json!({}))?;
                 r["jobs"].as_array().context("复制任务列表无效")?.iter().find(|v|v["id"]==job).cloned().context("找不到复制任务")?
@@ -154,11 +159,11 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
         return Ok(wrap(&target,kind,row,category));
     }
     if id!="task.record.output" {bail!("未知任务操作");}
-    let stream=a["stream"].as_str().unwrap_or(match kind {"command"=>"stdout","transfer" if target.task_access=>"results",_=>"log"});
+    let stream=a["stream"].as_str().unwrap_or(match kind {"command"=>"stdout","codex"=>"result","transfer" if target.task_access=>"results",_=>"log"});
     let offset=a["offset"].as_u64().unwrap_or(0);
     let mut result=match kind {
-        "command"=>target.terminal(node,"background-output",&json!({"id":job,"stream":stream,"offset":offset,
-            "limit":a["limit"].as_u64().unwrap_or(65536),"format":a["format"].as_str().unwrap_or("text")}))?,
+        "command"|"codex"=>target.terminal(node,if kind=="command"{"background-output"}else{"codex-output"},&json!({"id":job,"stream":stream,"offset":offset,
+            "limit":a["limit"].as_u64().unwrap_or(if kind=="codex"{16000}else{65536}),"format":a["format"].as_str().unwrap_or("text")}))?,
         "transfer"=>{
             ensure!(a.get("format").is_none()&&a.get("limit").is_none(),"复制结果沿用原有分页大小和格式");
             match stream {

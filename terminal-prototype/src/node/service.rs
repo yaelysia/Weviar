@@ -282,7 +282,7 @@ impl Node {
             caps.push("storage.peer-transfer.v1");
         }
         let agents = self.agents.value();
-        caps.push("terminal.command.v1");
+        caps.extend(["terminal.command.v1","agent.codex.owned.v1"]);
         caps.push("node.task-access.v1");
         if agents["terminal"] == true {
             caps.extend(["terminal.sessions","terminal.background.v1"]);

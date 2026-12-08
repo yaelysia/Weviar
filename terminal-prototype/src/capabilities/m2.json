@@ -475,9 +475,10 @@
           "enum": [
             "command",
             "transfer",
-            "management"
+            "management",
+            "codex"
           ],
-          "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。"
+          "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。"
         },
         "limit": {
           "type": "integer",
@@ -537,9 +538,10 @@
               "enum": [
                 "command",
                 "transfer",
-                "management"
+                "management",
+                "codex"
               ],
-              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。"
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。"
             },
             "id": {
               "type": "string",
@@ -572,7 +574,7 @@
   },
   {
     "id": "task.record.output",
-    "description": "按任务类型读取结果。命令 stdout/stderr 支持字节游标与 base64 原始字节；复制 results 使用已有字节游标、log 为尾部；管理 log 仅为当前任务尾部。Read task output.",
+    "description": "按任务类型读取结果。命令 stdout/stderr 支持字节游标与 base64 原始字节；复制 results 使用已有字节游标、log 为尾部；管理 log 仅为当前任务尾部。Read task output. Codex 提供 result/events/stderr。",
     "keywords": [
       "任务输出",
       "任务日志",
@@ -609,9 +611,10 @@
               "enum": [
                 "command",
                 "transfer",
-                "management"
+                "management",
+                "codex"
               ],
-              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。"
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。"
             },
             "id": {
               "type": "string",
@@ -641,9 +644,11 @@
             "stdout",
             "stderr",
             "results",
-            "log"
+            "log",
+            "result",
+            "events"
           ],
-          "description": "命令默认 stdout，复制默认 results，管理默认 log。"
+          "description": "命令默认 stdout，复制默认 results，管理默认 log。 Codex 默认 result。"
         },
         "offset": {
           "type": "integer",
@@ -710,9 +715,10 @@
               "enum": [
                 "command",
                 "transfer",
-                "management"
+                "management",
+                "codex"
               ],
-              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。"
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。"
             },
             "id": {
               "type": "string",

@@ -1,0 +1,320 @@
+[
+  {
+    "id": "agent.codex.devices",
+    "description": "查询本机及已配对、公布接单能力的 Codex 设备。返回缓存状态与实际连接代次，不代表当前一定接单成功。List Codex execution devices.",
+    "keywords": [
+      "Codex接单",
+      "Codex设备",
+      "codex devices"
+    ],
+    "tags": [
+      "development",
+      "agent"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "read_only": true,
+    "destructive": false,
+    "direct_tool": "list_codex_devices",
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "agent.codex.models",
+    "description": "查询目标账户 Codex 模型目录、思考档位及输入类型，不启动模型轮次。List Codex models.",
+    "keywords": [
+      "Codex模型",
+      "思考强度",
+      "codex models"
+    ],
+    "tags": [
+      "development",
+      "agent"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.codex.owned.v1"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "direct_tool": "list_codex_models",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "workspace": {
+          "type": "string",
+          "description": "可选执行节点实际绝对目录，使用该项目配置读取模型目录。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "agent.codex.submit",
+    "description": "向选定执行账户提交持久 Codex 任务，执行节点持有原生轮次和日志。默认只读；获授权才 write=true。提交后使用 task 引用查询、读取输出和响应。Submit durable Codex delegation.",
+    "keywords": [
+      "Codex派单",
+      "代码审查",
+      "恢复Codex",
+      "分叉Codex",
+      "delegate",
+      "codex task"
+    ],
+    "tags": [
+      "development",
+      "agent"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.codex.owned.v1",
+      "agent.codex.delegate",
+      "terminal.background.v1"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "direct_tool": "delegate_to_codex",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "request_id": {
+          "type": "string",
+          "description": "调用方生成并保留的24位小写十六进制请求ID；同一提交重试复用，对应任务ID codex_<request_id>。"
+        },
+        "task": {
+          "type": "string",
+          "description": "给 Codex 的任务说明。固定目标 review 不填，其他必填。"
+        },
+        "workspace": {
+          "type": "string",
+          "description": "执行设备上实际已有绝对目录；通过此前 owner task_id 续接时可省略。"
+        },
+        "worktree": {
+          "type": "string",
+          "description": "属于 workspace 仓库的 Git 工作树根，可相对或绝对；续接已有任务不另选。"
+        },
+        "cwd": {
+          "type": "string",
+          "description": "所选工作树内的实际目录，默认根目录。"
+        },
+        "write": {
+          "type": "boolean",
+          "default": false,
+          "description": "授权时才使用 workspace-write；默认 read-only。"
+        },
+        "model": {
+          "type": "string",
+          "description": "实际模型 ID；省略沿用执行账户配置。"
+        },
+        "reasoning_effort": {
+          "type": "string",
+          "description": "模型实际支持的思考档位。"
+        },
+        "session": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "description": "恢复或分叉。",
+              "enum": [
+                "resume",
+                "fork"
+              ]
+            },
+            "task_id": {
+              "type": "string",
+              "description": "同一执行账户已完成的 codex_ 任务 ID。"
+            },
+            "thread_id": {
+              "type": "string",
+              "description": "同一执行账户已存在的原生线程 ID；用于旧任务或原生会话迁移，需指定 workspace。"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false,
+          "description": "task_id 或 thread_id 二选一。"
+        },
+        "review": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "description": "原生只读审查目标。",
+              "enum": [
+                "uncommitted",
+                "base",
+                "commit",
+                "custom"
+              ]
+            },
+            "ref": {
+              "type": "string",
+              "description": "base 分支或 commit 提交。"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        "images": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "执行账户所选工作树内的图片路径。"
+          },
+          "maxItems": 64
+        },
+        "output_schema": {
+          "type": "object",
+          "description": "原生最终输出 JSON Schema。"
+        },
+        "ephemeral": {
+          "type": "boolean",
+          "default": false
+        },
+        "web_search": {
+          "type": "string",
+          "description": "Codex 原生搜索模式。",
+          "enum": [
+            "disabled",
+            "cached",
+            "live"
+          ]
+        },
+        "skip_git_repo_check": {
+          "type": "boolean",
+          "default": false
+        },
+        "expect_head": {
+          "type": "string",
+          "description": "7—64 位十六进制 Git HEAD 前缀。"
+        },
+        "project": {
+          "type": "string",
+          "description": "可选项目关联标识，不作为目录或授权依据。"
+        }
+      },
+      "required": [
+        "device",
+        "request_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "task.record.respond",
+    "description": "回答执行节点上 Codex 的当前原生问题或审批；使用真实 pending ID 和原选项文本。审批必须按用户明确授权作答，null 表示跳过/拒绝；不自动批准。Respond to a pending Codex task.",
+    "keywords": [
+      "Codex问答",
+      "任务审批",
+      "回答问题",
+      "respond task"
+    ],
+    "tags": [
+      "development",
+      "agent"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.codex.owned.v1"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "direct_tool": "respond_to_task",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "object",
+          "properties": {
+            "owner_device": {
+              "type": "string",
+              "description": "真实任务所有者设备，优先使用返回的完整 ID。"
+            },
+            "owner_account": {
+              "type": "string",
+              "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "codex"
+              ],
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。"
+            },
+            "id": {
+              "type": "string",
+              "description": "实际后台任务 ID，不是 PID。"
+            },
+            "category": {
+              "type": "string",
+              "enum": [
+                "codex",
+                "claude-code",
+                "power"
+              ],
+              "description": "管理任务类别，仅 kind=management 时必填。"
+            }
+          },
+          "required": [
+            "owner_device",
+            "kind",
+            "id",
+            "owner_account"
+          ],
+          "additionalProperties": false,
+          "description": "Codex 所有者引用，原样保留 owner_device、owner_account、kind、id。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "request_id": {
+          "type": "string",
+          "description": "从 get_task.record.pending 返回的实际问题 ID。"
+        },
+        "answers": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "按问题 ID 填写答案；审批使用 decision 与原生选项；null 表示明确跳过/拒绝。"
+        }
+      },
+      "required": [
+        "task",
+        "request_id",
+        "answers"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

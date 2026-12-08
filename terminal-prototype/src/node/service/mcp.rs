@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 mod m1;
 mod m2;
+mod m3;
 
 fn identity(node: &Node, local: &Value) -> String {
     let device = node.device();
@@ -127,6 +128,7 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
             if id == "storage.directory.browse" { result["source"] = args["location"]["source"].clone(); }
             Ok(result)
         }
+        _ if id.starts_with("agent.codex.") || id=="task.record.respond" => m3::invoke(node,id,args),
         _ if id.starts_with("terminal.") || id.starts_with("task.") => m2::invoke(node,id,args),
         _ => m1::invoke(node,id,args),
     }
