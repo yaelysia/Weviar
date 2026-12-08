@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Runtime {
     projection: Mutex<()>,
-    departures: Mutex<Option<BTreeMap<String,(PathBuf,String)>>>,
+    departures: Mutex<Option<departures::Queue>>,
     legacy: Mutex<BTreeSet<String>>,
+    legacy_error: Mutex<Option<String>>,
     inbound: Mutex<BTreeSet<String>>,
     // Pre-upgrade SSH keys without a Wevia endpoint tag grant only access to
     // the original sshd challenge. They never become managed grants.
@@ -28,7 +29,7 @@ struct Schedule {
 }
 impl Runtime {
     pub(super) fn new() -> Self {
-        Self { projection:Mutex::new(()),departures:Default::default(),legacy:Default::default(),inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
+        Self { projection:Mutex::new(()),departures:Default::default(),legacy:Default::default(),legacy_error:Default::default(),inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
             schedule:Mutex::new(Schedule {busy:false,next:Instant::now(),due:BTreeMap::new(),
                 signature:vec![],confirmed:BTreeSet::new(),reconcile:Instant::now()}) }
     }
@@ -47,6 +48,7 @@ impl Node {
         self.legacy_candidates().iter().any(|id|id==endpoint) || self.fabric.inbound.lock().unwrap().contains(endpoint)
     }
     pub(crate) fn mesh_legacy_allowed(&self)->bool {
+        if self.fabric.legacy_error.lock().unwrap().is_some() { return false; }
         {
             let view = self.fabric.view.lock().unwrap();
             if view["left"] == true || view["unavailable"] == true || view["conflicted"] == true { return false; }
@@ -118,11 +120,15 @@ impl Node {
         let mut pending:BTreeSet<_>=plan.signature.iter().filter(|_|view["domain"].is_string()).map(|(id,_,_,_)|id.clone())
             .filter(|id| id!=&local && !plan.confirmed.contains(id)).collect();
         drop(plan);
-        if let Ok(departures)=self.departures() { pending.extend(departures.into_values().map(|(_,id)|id)); }
+        let queue=self.departures();
+        pending.extend(queue.pending.into_values().map(|(_,id)|id));
+        let errors = [view["error"].as_str().map(str::to_owned), self.fabric.legacy_error.lock().unwrap().clone(), queue.error];
+        let errors: Vec<_> = errors.into_iter().flatten().collect();
+        if !errors.is_empty() { view["error"]=errors.join("；").into(); }
         view["pending_sync"]=json!(pending);
         view
     }
-    pub(super) fn restore_mesh(&self)->Result<()> {
+    fn load_legacy_state(&self)->Result<()> {
         let migration_path=self.state.join("mesh-legacy-candidates.json");
         let frozen: BTreeSet<String>=if migration_path.try_exists()? {
             serde_json::from_value(json_file(&migration_path)?)?
@@ -162,6 +168,16 @@ impl Node {
             }
         } else { BTreeSet::new() };
         *self.fabric.unlabelled.lock().unwrap() = unlabelled;
+        Ok(())
+    }
+
+    fn refresh_legacy_state(&self) {
+        *self.fabric.legacy_error.lock().unwrap() = self.load_legacy_state().err()
+            .map(|e|format!("旧连接迁移记录无法读取：{e}"));
+    }
+
+    pub(super) fn restore_mesh(&self)->Result<()> {
+        self.refresh_legacy_state();
         if mesh::has_history(&self.state)? {
             // Ledger corruption blocks the managed path. Local projection failures
             // (e.g. Windows account ACL) stay visible and are retried by the node.
@@ -176,6 +192,7 @@ impl Node {
     }
     pub(crate) fn apply_mesh(&self)->Result<()> {
         let _apply=self.fabric.projection.lock().unwrap();
+        self.fabric.view.lock().unwrap()["revocations_applied"] = false.into();
         let (domain, active, history, conflicts) = match mesh::roster(&self.state) {
             Ok(Some(roster)) => roster,
             Ok(None) => return Ok(()),
@@ -254,7 +271,12 @@ impl Node {
             }) { errors.push(format!("旧登录密钥：{e}")); }
         }
 
-        let legacy = self.fabric.legacy.lock().unwrap().clone();
+        let mut legacy = self.fabric.legacy.lock().unwrap().clone();
+        if self.fabric.legacy_error.lock().unwrap().is_some() {
+            // Preserve disk records while migration metadata is unreadable.
+            // The frozen registry still controls which legacy connections can run.
+            legacy.extend(self.peers.legacy_ids());
+        }
         for peer in self.peers.panel() {
             let id = peer["endpoint"].as_str().unwrap_or("");
             let keep = wanted.iter().find(|p| p.endpoint == id);
@@ -301,9 +323,9 @@ impl Node {
         self.fabric.view.lock().unwrap()["revocations_applied"] == true
     }
 
-    pub(crate) fn mesh_access_applied(&self, endpoint: &str, incarnation: &str) -> bool {
+    pub(crate) fn mesh_access_applied(&self, endpoint: &str, member: &str, incarnation: &str) -> bool {
         self.fabric.view.lock().unwrap()["members"].as_array().is_some_and(|rows| rows.iter().any(|p|
-            p["endpoint"] == endpoint && p["incarnation"] == incarnation && p["local"] == false && p["applied"] == true))
+            p["endpoint"] == endpoint && p["member"] == member && p["incarnation"] == incarnation && p["local"] == false && p["applied"] == true))
     }
 
     fn membership_identity(&self)->String {
@@ -349,6 +371,8 @@ impl Node {
         let now=Instant::now();
         if self.fabric.schedule.lock().unwrap().reconcile<=now {
             self.fabric.schedule.lock().unwrap().reconcile=now+Duration::from_secs(60);
+            let retry_legacy = self.fabric.legacy_error.lock().unwrap().is_some();
+            if retry_legacy { self.refresh_legacy_state(); }
             if mesh::has_history(&self.state)? {let _=self.apply_mesh();}
         }
         let mut plan=self.fabric.schedule.lock().unwrap();
@@ -364,7 +388,7 @@ impl Node {
                 .filter(|p|p.endpoint!=local && (active.contains(p.endpoint.as_str()) || !plan.confirmed.contains(&p.endpoint)))
                 .map(|p|p.endpoint));
         }
-        let outbox=self.departures()?;
+        let outbox=self.departures().pending;
         {
             let view=self.fabric.view.lock().unwrap();
             if view["left"]==true || view["unavailable"]==true {tasks.clear();}

@@ -415,7 +415,11 @@ fn stale_signer_cannot_authorize_after_withdrawal_and_departure_proof_is_scoped(
     create(a.path(),&pa).unwrap();admit(a.path(),&pb).unwrap();
     adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
     retire(a.path(),&pb.endpoint,&pb.incarnation).unwrap();
+    assert!(export_for(a.path(),&pa,&pb.endpoint,&pb.member,&pb.incarnation).is_err());
     admit(b.path(),&pd).unwrap();
+    let before=export(a.path()).unwrap();
+    assert!(merge_from_active(a.path(),&export(b.path()).unwrap(),&pb.endpoint,&pb.member,&pb.incarnation).is_err());
+    assert_eq!(export(a.path()).unwrap(),before);
     merge(a.path(),&export(b.path()).unwrap()).unwrap();
     assert!(!active(a.path()).unwrap().contains(&pd));
     admit(a.path(),&pc).unwrap();

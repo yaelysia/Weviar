@@ -2,7 +2,7 @@
 use super::{mesh::Profile, private_directory, state_id, transport};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, fs, io::{Read, Write}, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::{Read, Seek, Write}, path::{Path, PathBuf}};
 
 fn location() -> Result<(PathBuf, bool)> {
     #[cfg(windows)]
@@ -161,7 +161,7 @@ fn rewrite(old: &[u8], tag: &str, wanted: &Grants, owned: &Grants, migrated: &Le
 
 fn apply_file(state: &Path, file: &Path, shared: bool, wanted: &Grants, migrated: &LegacyGrants) -> Result<BTreeSet<String>> {
     let marker = state.join("mesh/ssh-projected");
-    if !file.try_exists()? && wanted.is_empty() && migrated.is_empty() { return Ok(BTreeSet::new()); }
+    if !file.try_exists()? && wanted.is_empty() { return Ok(BTreeSet::new()); }
     let parent = file.parent().context("授权文件缺少父目录。")?;
     if !shared { private_directory(parent)?; }
     if let Ok(meta) = fs::symlink_metadata(file) { ensure!(meta.is_file(), "SSH 授权路径不是普通文件。"); }
@@ -181,6 +181,11 @@ fn apply_file(state: &Path, file: &Path, shared: bool, wanted: &Grants, migrated
         next.write_all(&plan.bytes)?;
         next.as_file().set_permissions(original.metadata()?.permissions())?;
         next.as_file().sync_all()?;
+        // Editors and other OpenSSH tools need not take Wevia's advisory lock.
+        // Retry a concurrent replacement or in-place change using its new contents.
+        original.rewind()?;
+        ensure!(same_file::Handle::from_file(original.try_clone()?)? == same_file::Handle::from_path(file)?
+            && read_keys(&mut original)? == old, "SSH 授权文件已被其他程序更新。");
         #[cfg(unix)]
         next.persist(file)?;
         #[cfg(windows)]
@@ -208,6 +213,7 @@ pub(super) fn apply(state: &Path, domain: &str, members: &[Profile], migrated: &
         return Ok(BTreeSet::new());
     }
     let (file, shared) = location()?;
+    if members.is_empty() && !file.try_exists()? { return Ok(BTreeSet::new()); }
     if shared {
         ensure!(state.join("mesh-shared-admin").is_file(), "需要确认使用本机 Windows 管理员共享 SSH 授权文件。");
         ensure!(file.is_file(), "管理员 SSH 授权文件尚未配置，请先创建并设置 OpenSSH 要求的 ACL。");

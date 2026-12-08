@@ -118,7 +118,10 @@ fn directory(state: &Path) -> PathBuf { state.join("mesh") }
 
 pub fn has_history(state:&Path)->Result<bool> {
     let dir=directory(state);
-    Ok(dir.join("ledger.json").try_exists()? || dir.join("enrolled").try_exists()?)
+    Ok(dir.join("ledger.json").try_exists()? || dir.join("enrolled").try_exists()? ||
+        // These persisted effects also identify installations of earlier
+        // builds, before the independent committed-ledger marker existed.
+        dir.join("ssh-projected").try_exists()? || dir.join("departures").try_exists()?)
 }
 
 fn lock(state: &Path) -> Result<File> {
@@ -391,7 +394,7 @@ fn load(state:&Path) -> Result<Option<Arc<Snapshot>>> {
     let file = match File::open(&path) {
         Ok(f) => f,
         Err(e) if e.kind()==std::io::ErrorKind::NotFound => {
-            ensure!(!directory(state).join("enrolled").try_exists()?, "本机已登记的织域名册缺失，请恢复原状态目录。");
+            ensure!(!has_history(state)?, "本机已登记的织域名册缺失，请恢复原状态目录。");
             return Ok(None);
         }
         Err(e) => return Err(e.into()),
@@ -470,12 +473,19 @@ pub fn domain(state:&Path) -> Result<Option<String>> {
 pub fn active(state:&Path) -> Result<Vec<Profile>> {
     Ok(load(state)?.map_or_else(Vec::new,|s|s.view.active()))
 }
+fn permits(view:&View,endpoint:&str,member:&str,incarnation:&str)->bool {
+    let id=Instance{member:member.to_owned(),incarnation:incarnation.to_owned()};
+    view.permits(&id) && view.members.get(&id).is_some_and(|p|p.endpoint==endpoint)
+}
 pub fn enrollments_active(state:&Path, local:&Profile, remote:&Profile)->Result<bool> {
     let Some(s)=load(state)? else {return Ok(false);};
-    Ok([local, remote].iter().all(|p| {
-        let id=Instance::from(*p);
-        s.view.permits(&id) && s.view.members.get(&id).is_some_and(|m|m.same_enrollment(p))
-    }))
+    Ok([local,remote].iter().all(|p|permits(&s.view,&p.endpoint,&p.member,&p.incarnation)))
+}
+pub fn export_for(state:&Path,local:&Profile,endpoint:&str,member:&str,incarnation:&str)->Result<Value> {
+    let s=load(state)?.context("本机尚未加入织域。")?;
+    ensure!(permits(&s.view,&local.endpoint,&local.member,&local.incarnation) &&
+        permits(&s.view,endpoint,member,incarnation),"成员身份已变化，无法提供现役名册。");
+    Ok(serde_json::to_value(&s.proof)?)
 }
 pub fn export(state:&Path) -> Result<Value> {
     Ok(serde_json::to_value(&load(state)?.context("本机尚未加入织域。")?.proof)?)
@@ -685,10 +695,19 @@ pub fn preview(state:&Path, remote:&Value)->Result<Vec<Profile>> {
     Ok(combined(&local,decode(remote)?)?.0.view.active())
 }
 pub fn merge(state:&Path, remote:&Value)->Result<bool> {
+    merge_bound(state,remote,None)
+}
+pub fn merge_from_active(state:&Path,remote:&Value,endpoint:&str,member:&str,incarnation:&str)->Result<bool> {
+    merge_bound(state,remote,Some((endpoint,member,incarnation)))
+}
+fn merge_bound(state:&Path,remote:&Value,sender:Option<(&str,&str,&str)>)->Result<bool> {
     let remote=decode(remote)?;
     let _lock=lock(state)?;
     let local=load(state)?.context("本机尚未加入织域。")?;
     let (next,changed)=combined(&local,remote)?;
+    if let Some((endpoint,member,incarnation))=sender {
+        ensure!(permits(&next.view,endpoint,member,incarnation),"发送此名册的成员授权已经失效。");
+    }
     if changed {save_confirmed(state,next)?;}
     Ok(changed)
 }

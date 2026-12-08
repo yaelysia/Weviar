@@ -128,6 +128,7 @@ impl Gateway {
         let result = json!({"code":format!("wevia-join-v1.{data}"),"profile":ticket.profile,"expires_in":600});
         let application=Application {ticket,expires:now()?+600,reserved_domain:None};
         let mut stored=self.ticket.lock().unwrap();
+        ensure!(mesh::current_profile(&self.state)?.as_ref()==Some(&application.ticket.profile),"本机入域资料已变化。");
         ensure!(!mesh::active(&self.state)?.iter().any(|r|r.member == application.ticket.profile.member),"本机已经加入织域。");
         super::write_json(&ticket_path(&self.state),&serde_json::to_value(&application)?)?;
         *stored=Some(application);
@@ -141,14 +142,23 @@ impl Gateway {
         ticket.profile.validate()?;
         ensure!(hex(&ticket.challenge,64), "申请码无效。");
         let local = mesh::current_profile(&self.state)?.context("请先创建或加入织域。")?;
-        ensure!(mesh::active(&self.state)?.iter().any(|p|p.same_enrollment(&local)), "本机成员身份已失效。");
+        let members=mesh::active(&self.state)?;
+        ensure!(members.iter().any(|p|p.same_enrollment(&local)), "本机成员身份已失效。");
         ensure!(ticket.profile.endpoint != local.endpoint && ticket.profile.member != local.member,"不能接纳本机。");
+        // A retried panel request can arrive after the receipt was lost and
+        // the applicant's background sync completed the same enrollment.
+        if let Some(enrolled)=members.iter().find(|p|p.same_enrollment(&ticket.profile)) {
+            let _=node.apply_mesh();
+            return Ok(json!({"accepted":true,"already_member":true,"profile":enrolled,
+                "authorization_error":(!node.mesh_access_applied(&enrolled.endpoint,&enrolled.member,&enrolled.incarnation))
+                    .then_some("本机 SSH 授权尚待应用。")}));
+        }
         let result = client::join(&self.state,&local,&ticket);
         // A lost response can follow a durably committed admission on either side.
         // Keep local authorizations retryable even when the response was lost.
         let projection = node.apply_mesh();
         let remote_applied=result?;
-        let error=if !node.mesh_access_applied(&ticket.profile.endpoint,&ticket.profile.incarnation) {
+        let error=if !node.mesh_access_applied(&ticket.profile.endpoint,&ticket.profile.member,&ticket.profile.incarnation) {
             Some(projection.err().map_or_else(||"本机 SSH 授权尚待应用。".to_owned(),|e|e.to_string()))
         } else {
             (!remote_applied).then(||"对端已加入，SSH 授权尚待应用。".to_owned())
@@ -161,8 +171,11 @@ impl Gateway {
         let target = mesh::last_profile(&self.state,endpoint)?.context("设备没有入域记录。")?;
         ensure!(target.member != local.member,"不能与本机同步。");
         let remote_applied=client::sync(&self.state,&local,&target)?;
-        node.apply_mesh()?;
-        ensure!(remote_applied,"名册已同步，目标本机授权仍待应用。");
+        let _=node.apply_mesh();
+        let active=mesh::enrollments_active(&self.state,&local,&target)?;
+        let applied=if active {node.mesh_access_applied(&target.endpoint,&target.incarnation)}
+            else {node.mesh_revocations_applied()};
+        ensure!(applied && remote_applied,"名册已同步，本次连接的授权仍待应用。");
         Ok(())
     }
 
@@ -236,6 +249,7 @@ impl Gateway {
             if let Some(ended)=mesh::ended_receipt(&self.state,&h.to,target,&h.target_incarnation)? {
                 // A retired recipient no longer needs this notice. Its old
                 // key signed this before rotation. No old roster crosses domains.
+                ensure!(apply_revocations(node), "本机旧入域身份仍有授权待清理。");
                 return write(&mut socket,&Challenge { nonce: String::new(), digest:String::new(),
                     signature:String::new(), ended:Some(ended) },HEADER_LIMIT);
             }
@@ -257,7 +271,7 @@ impl Gateway {
         if h.action == Action::Ssh { ensure!(before.iter().any(|p|p.same_enrollment(&local)),"本机已退出织域。"); }
         let local_hash = if matches!(h.action, Action::Admit|Action::Depart) { String::new() } else { digest(&mesh::export(&self.state)?)? };
         let nonce = nonce()?;
-        let signature = mesh::sign(&self.state,&transcript("server",&h,&nonce,&local_hash,"")?)?;
+        let signature = sign_for(&self.state,&local,&transcript("server",&h,&nonce,&local_hash,"")?)?;
         write(&mut socket,&Challenge { nonce:nonce.clone(),digest:local_hash.clone(),signature,ended:None },HEADER_LIMIT)?;
         let req:Request = read(&mut socket,PROOF_LIMIT)?;
         if let Some(proof)=&req.proof {
@@ -266,13 +280,13 @@ impl Gateway {
             ensure!(mesh::domain(&self.state)?.as_deref()==Some(h.domain.as_str()),"缺少织域变更证明。");
         }
         let supplied = req.proof.as_ref().map(digest).transpose()?.unwrap_or_else(||local_hash.clone());
-        ensure!(h.action == Action::Admit || h.digest == supplied,"织域名册摘要不匹配。");
+        ensure!(h.digest == supplied,"织域名册摘要不匹配。");
         if h.action != Action::Depart {
             ensure!(req.departing.is_none(), "无效的织域请求。");
             mesh::verify(&h.member,&transcript("client",&h,&nonce,&local_hash,&supplied)?,&req.signature)?;
         }
         let respond = |socket:&mut TcpStream,reply:Reply| -> Result<()> {
-            let signature=mesh::sign(&self.state,&receipt(&h,&nonce,&reply)?)?;
+            let signature=sign_for(&self.state,&local,&receipt(&h,&nonce,&reply)?)?;
             write(socket,&SignedReply {reply,signature},PROOF_LIMIT)
         };
         ensure!(!self.closed.load(Ordering::Acquire), "节点已停止接入。");
@@ -283,7 +297,7 @@ impl Gateway {
                 old.incarnation==h.incarnation && mesh::verify_self_departure(proof,old)?,
                 "本次请求只能送达该身份已签署的退出记录。");
             mesh::merge(&self.state,proof)?;
-            return respond(&mut socket, Reply { proof:None, applied:node.apply_mesh().is_ok() });
+            return respond(&mut socket, Reply { proof:None, applied:apply_revocations(node) });
         }
         if h.action == Action::Admit {
             let proof = req.proof.as_ref().context("缺少织域名册。")?;
@@ -304,7 +318,7 @@ impl Gateway {
             std::fs::remove_file(ticket_path(&self.state))?;
             drop(stored);
             let _ = node.apply_mesh();
-            return respond(&mut socket,Reply { proof:None,applied:node.mesh_access_applied(&h.from,&h.incarnation) });
+            return respond(&mut socket,Reply { proof:None,applied:node.mesh_access_applied(&h.from,&h.member,&h.incarnation) });
         }
         let matches = |p:&mesh::Profile| p.member == h.member && p.endpoint == h.from && p.incarnation == h.incarnation;
         let projected = if let Some(proof) = &req.proof { mesh::preview(&self.state,proof)? } else { before.clone() };
@@ -316,14 +330,14 @@ impl Gateway {
         if !present && h.action == Action::Sync {
             if let Some(proof) = req.proof.as_ref().filter(|p|mesh::verify_removal(p,&local).unwrap_or(false)) {
                 mesh::merge(&self.state,proof)?;
-                return respond(&mut socket,Reply {proof:None,applied:node.apply_mesh().is_ok()});
+                return respond(&mut socket,Reply {proof:None,applied:apply_revocations(node)});
             }
         }
         if !present && known.is_none() {
             if h.action == Action::Sync {
                 let old = mesh::history(&self.state)?.into_iter().find(matches).context("未知成员。")?;
                 let proof = mesh::removal_proof(&self.state,&old)?.context("未知成员。")?;
-                return respond(&mut socket,Reply {proof:Some(proof),applied:node.apply_mesh().is_ok()});
+                return respond(&mut socket,Reply {proof:Some(proof),applied:apply_revocations(node)});
             }
             bail!("成员已退役。");
         }
@@ -332,24 +346,33 @@ impl Gateway {
                 req.proof.as_ref().is_some_and(|proof|mesh::verify_removal(proof,old).unwrap_or(false))),
                 "已退役的身份只能送达其退出记录。");
         }
-        if let Some(proof) = &req.proof { mesh::merge(&self.state,proof)?; }
-        let applied = node.apply_mesh();
+        if let Some(proof) = &req.proof {
+            if present {
+                mesh::merge_from_active(&self.state,proof,&h.from,&h.member,&h.incarnation)?;
+            } else {
+                // The branch above verified this sender's single removal tip.
+                mesh::merge(&self.state,proof)?;
+            }
+        }
+        let _ = node.apply_mesh();
         let effective = mesh::active(&self.state)?;
         if !effective.iter().any(matches) {
             ensure!(h.action == Action::Sync,"成员已退役。");
-            return respond(&mut socket,Reply {proof:None,applied:applied.is_ok()});
+            let old=mesh::history(&self.state)?.into_iter().find(matches).context("未知成员。")?;
+            return respond(&mut socket,Reply {proof:mesh::removal_proof(&self.state,&old)?,
+                applied:node.mesh_revocations_applied()});
         }
         if !effective.iter().any(|p|p.same_enrollment(&local)) {
             ensure!(h.action == Action::Sync,"本机已退出织域。");
-            return respond(&mut socket,Reply {proof:mesh::removal_proof(&self.state,&local)?,applied:applied.is_ok()});
+            return respond(&mut socket,Reply {proof:mesh::removal_proof(&self.state,&local)?,applied:node.mesh_revocations_applied()});
         }
-        let proof = mesh::export(&self.state)?;
+        let proof = mesh::export_for(&self.state,&local,&h.from,&h.member,&h.incarnation)?;
         let changed = digest(&proof)? != supplied;
         let proof = changed.then_some(proof);
         if h.action == Action::Sync {
-            return respond(&mut socket,Reply {proof,applied:applied.is_ok()});
+            return respond(&mut socket,Reply {proof,applied:node.mesh_access_applied(&h.from,&h.member,&h.incarnation)});
         }
-        ensure!(node.mesh_access_applied(&h.from,&h.incarnation),"尚未应用此成员的 SSH 授权。");
+        ensure!(node.mesh_access_applied(&h.from,&h.member,&h.incarnation),"尚未应用此成员的 SSH 授权。");
         let reply = Reply {proof,applied:true};
         let port = node.mesh_ssh_port().context("SSH 接入已暂停。")?;
         let service = connect_ssh(port)?;
@@ -367,6 +390,11 @@ impl Gateway {
         self.streams.lock().unwrap().remove(&id);
         result
     }
+}
+
+fn apply_revocations(node:&Node)->bool {
+    let _ = node.apply_mesh();
+    node.mesh_revocations_applied()
 }
 
 fn connect_ssh(port:u16) -> Result<TcpStream> {

@@ -358,6 +358,25 @@ class MeshTransportTest(unittest.TestCase):
             fresh=b.wait_for_mesh(lambda v: len(v['members'])==1 and not v['pending_sync'])
             self.assertNotEqual(fresh['domain'], old_domain)
 
+    def test_exit_notice_completes_after_its_recipient_also_reenrolls(self):
+        with tempfile.TemporaryDirectory() as routes:
+            a,b=(MeshNode(self,routes,ch) for ch in 'ab')
+            a.op('mesh-create')
+            a.op('mesh-accept',code=b.op('mesh-join-request')['code'])
+            previous={node.endpoint:node.profile()['member'] for node in (a,b)}
+            for node in (a,b):
+                (Path(routes)/node.endpoint).unlink()
+            for node in (a,b):
+                node.op('mesh-leave')
+                node.op('mesh-create')
+                self.assertNotEqual(node.profile()['member'],previous[node.endpoint])
+            for node in (a,b):
+                node.reap()
+                node.restart()
+            for node in (a,b):
+                view=node.wait_for_mesh(lambda v:len(v['members'])==1 and not v['pending_sync'])
+                self.assertEqual(view['members'][0]['endpoint'],node.endpoint)
+
     def test_missing_committed_roster_suspends_and_restores_managed_ssh(self):
         with tempfile.TemporaryDirectory() as routes:
             a,b=(MeshNode(self,routes,ch) for ch in 'ab')

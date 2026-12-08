@@ -131,7 +131,7 @@ fn exchange(
 
     let hash = digest(&proof)?;
     let signature = if action==Action::Depart { String::new() } else {
-        mesh::sign(state,&transcript("client",&hello,&c.nonce,&c.digest,&hash)?)?
+        sign_for(state,local,&transcript("client",&hello,&c.nonce,&c.digest,&hash)?)?
     };
     let request = Request { proof:(hash != c.digest).then_some(proof), signature,
         departing:(action==Action::Depart).then(||local.clone()) };
@@ -155,7 +155,13 @@ pub(super) fn join(state:&Path, local:&mesh::Profile, t:&Ticket) -> Result<bool>
 
 pub(super) fn sync(state:&Path, local:&mesh::Profile, target:&mesh::Profile) -> Result<bool> {
     let (_,reply) = exchange(state,local,target,Action::Sync,None,None)?;
-    if let Some(proof) = reply.proof { mesh::merge(state,&proof)?; }
+    if let Some(proof) = reply.proof {
+        if mesh::verify_removal(&proof,target)? || mesh::verify_removal(&proof,local)? {
+            mesh::merge(state,&proof)?;
+        } else {
+            mesh::merge_from_active(state,&proof,&target.endpoint,&target.member,&target.incarnation)?;
+        }
+    }
     Ok(reply.applied)
 }
 

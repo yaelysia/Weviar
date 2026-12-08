@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::{io::{Read, Write},path::Path};
 
 pub(super) const MAGIC: &[u8; 4] = b"WVM1";
 pub(super) const PROOF_LIMIT: usize = 8 * 1024 * 1024;
@@ -71,6 +71,14 @@ pub(super) fn hex(v: &str, n: usize) -> bool {
 
 pub(super) fn digest(proof: &Value) -> Result<String> {
     Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(proof)?)))
+}
+
+/// A concurrent re-enrollment may rotate the key between reading the
+/// descriptor and signing. Never answer for an older enrollment with a new key.
+pub(super) fn sign_for(state:&Path, local:&mesh::Profile, message:&[u8]) -> Result<String> {
+    let signature=mesh::sign(state,message)?;
+    mesh::verify(&local.member,message,&signature).context("本机入域身份已变化。")?;
+    Ok(signature)
 }
 
 pub(super) fn transcript(role: &str, h: &Hello, n: &str, hash: &str, proof_hash: &str) -> Result<Vec<u8>> {

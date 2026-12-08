@@ -10,6 +10,13 @@ pub(super) struct Departure {
     proof: Value,
     recipients: Vec<mesh::Profile>,
 }
+#[derive(Clone)]
+pub(super) struct Queue {
+    pub(super) pending: BTreeMap<String,(PathBuf,String)>,
+    pub(super) error: Option<String>,
+    read_at: Instant,
+}
+
 impl Node {
     fn departure_dir(&self)->PathBuf {self.state.join("mesh/departures")}
     pub(super) fn queue_previous_exits(&self) -> Result<()> {
@@ -33,24 +40,36 @@ impl Node {
         *self.fabric.departures.lock().unwrap()=None;
         Ok(())
     }
-    pub(super) fn departures(&self)->Result<BTreeMap<String,(PathBuf,String)>> {
-        let mut cache=self.fabric.departures.lock().unwrap();
-        if let Some(cached)=cache.as_ref(){return Ok(cached.clone());}
-        let mut result=BTreeMap::new();
-        let dir=self.departure_dir();
-        if !dir.try_exists()? {*cache=Some(result.clone()); return Ok(result);}
-        for file in fs::read_dir(dir)? {
-            let path=file?.path();
-            if path.extension().is_none_or(|ext|ext!="json") {continue;}
-            let data=json_file(&path)?;
-            if data["complete"]==true {continue;}
-            let d:Departure=serde_json::from_value(data)?;
-            for target in d.recipients {
-                result.insert(format!("exit/{}/{}",d.local.incarnation,target.endpoint),(path.clone(),target.endpoint));
-            }
+    pub(super) fn departures(&self) -> Queue {
+        let mut cache = self.fabric.departures.lock().unwrap();
+        if let Some(q) = cache.as_ref() {
+            if q.error.is_none() || q.read_at.elapsed() < Duration::from_secs(10) {return q.clone();}
         }
-        *cache=Some(result.clone());
-        Ok(result)
+        let mut pending = BTreeMap::new();
+        let mut errors = Vec::new();
+        let dir = self.departure_dir();
+        let read = (|| -> Result<()> {
+            if !dir.try_exists()? {return Ok(());}
+            for file in fs::read_dir(&dir)? {
+                let path = file?.path();
+                if path.extension().is_none_or(|ext|ext != "json") {continue;}
+                let entry = (|| -> Result<()> {
+                    let data = json_file(&path)?;
+                    if data["complete"] == true {return Ok(());}
+                    let d: Departure = serde_json::from_value(data)?;
+                    for target in d.recipients {
+                        pending.insert(format!("exit/{}/{}",d.local.incarnation,target.endpoint),(path.clone(),target.endpoint));
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = entry {errors.push(format!("退出通知 {}：{e}",path.display()));}
+            }
+            Ok(())
+        })();
+        if let Err(e) = read {errors.push(format!("读取退出通知：{e}"));}
+        let q = Queue {pending, error: (!errors.is_empty()).then(||errors.join("；")), read_at:Instant::now()};
+        *cache = Some(q.clone());
+        q
     }
     pub(super) fn deliver_departure(&self,path:&Path,endpoint:&str)->Result<()> {
         let mut d:Departure=serde_json::from_value(json_file(path)?)?;

@@ -127,6 +127,7 @@ fn append_key(path:&Path, key:&str, endpoint:&str, allow_create:bool) -> Result<
     let mut file=options.open(path)?;
     ensure!(file.metadata()?.is_file(), "authorized_keys 不是普通文件。");
     file.try_lock().map_err(|e| anyhow::anyhow!("授权文件正在使用，请重试：{e}"))?;
+    ensure!(same_file::Handle::from_file(file.try_clone()?)? == same_file::Handle::from_path(path)?, "授权文件已被替换，请重试。");
     let mut data=Vec::new();
     (&mut file).take(4*1024*1024+1).read_to_end(&mut data)?;
     ensure!(data.len()<=4*1024*1024,"authorized_keys 文件过大，请手动授权。");
