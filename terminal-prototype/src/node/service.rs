@@ -283,7 +283,7 @@ impl Node {
         }
         let agents = self.agents.value();
         caps.push("terminal.command.v1");
-        caps.push("storage.task-access.v1");
+        caps.push("node.task-access.v1");
         if agents["terminal"] == true {
             caps.extend(["terminal.sessions","terminal.background.v1"]);
         }

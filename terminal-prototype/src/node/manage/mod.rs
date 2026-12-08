@@ -55,6 +55,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         | "resources"
         | "cloud-summary"
         | "transfer-list"
+        | "task-management-list"
         | "agent-info"
         | "agent-refresh"
         | "environment"
@@ -69,7 +70,9 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "cloud-capacity" => &["remote", "refresh"],
         "cloud-policy" => &["remote", "policy"],
         "logs" => &["kind"],
-        "transfer-log" => &["job"],
+        "transfer-log" | "transfer-cancel" => &["job"],
+        "transfer-results" => &["job","offset"],
+        "task-management-get" | "task-management-log" => &["category","job"],
         "agent-install" => &["agent"],
         "agent-cli" => &["agent", "mode"],
         "process-list" | "process-refresh" => &["query"],
@@ -159,6 +162,10 @@ pub fn invoke(
         .filter(|v| v.is_object())
         .unwrap_or(&peer["last_node"]);
     let terminal = action.starts_with("terminal-");
+    if matches!(action,"transfer-results"|"transfer-cancel"|"task-management-list"|"task-management-get"|"task-management-log") {
+        ensure!(info["capabilities"].as_array().is_some_and(|items|items.iter().any(|v|v=="node.task-access.v1")),
+            "目标节点尚不支持 M2 任务访问，请更新并重新探测");
+    }
     ensure!(
         info["capabilities"].as_array().is_some_and(|items| items
             .iter()
@@ -329,6 +336,32 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
         }
         "transfer-list" => {
             Ok(json!({"jobs":h.operate(&json!({"action":"storage-status"}))?["jobs"]}))
+        }
+        "transfer-results" => h.operate(&json!({"action":"storage-results","job":p["job"],"offset":p["offset"]})),
+        "transfer-cancel" => h.operate(&json!({"action":"storage-cancel","job":p["job"]})),
+        "task-management-list" => {
+            let mut rows=Vec::new();
+            for category in ["codex","claude-code","power"] {
+                let mut row=job_status(h.state(),category)?;
+                if row["id"].as_str().is_some_and(|id|valid_id(id,32)) {
+                    row["category"]=json!(category);
+                    rows.push(row);
+                }
+            }
+            Ok(json!({"jobs":rows}))
+        }
+        "task-management-get" | "task-management-log" => {
+            let category=text(p,"category")?;
+            ensure!(matches!(category,"codex"|"claude-code"|"power"),"未知管理任务类别");
+            let job=text(p,"job")?;
+            ensure!(valid_id(job,32),"管理任务 ID 无效");
+            let mut row=job_status(h.state(),category)?;
+            ensure!(row["id"]==job,"该管理任务已被替换或不存在");
+            row["category"]=json!(category);
+            if action=="task-management-get" {return Ok(row);}
+            let result=tail(&h.state().join("management-jobs").join(category).join("job.log"))?;
+            ensure!(job_status(h.state(),category)?["id"]==job,"管理任务已变更，请重新查询");
+            Ok(result)
         }
         "transfer-log" => {
             let id = text(p, "job")?;

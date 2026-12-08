@@ -299,6 +299,10 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
                     | "cloud-capacity"
                     | "agent-info"
                     | "transfer-list"
+                    | "transfer-results"
+                    | "task-management-list"
+                    | "task-management-get"
+                    | "task-management-log"
                     | "logs"
                     | "transfer-log"
             )

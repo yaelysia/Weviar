@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 mod m1;
+mod m2;
 
 fn identity(node: &Node, local: &Value) -> String {
     let device = node.device();
@@ -25,7 +26,7 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
         }).collect();
     let mut rows = vec![json!({"id":local_id,"name":local["name"],"platform":local["platform"],
         "version":local["version"],"local":true,"paired":false,"connection_state":"local","reachable":true,
-        "capabilities":local["capabilities"],"capability_source":"local",
+        "capabilities":local["capabilities"],"capability_source":"local","ssh_account":local["ssh_account"],
         "resources":node.resources(false),"rclone_present":storage::rclone::program(&node.app).is_some()})];
     let now: DateTime<Utc> = std::time::SystemTime::now().into();
     for peer in node.peers.panel() {
@@ -89,7 +90,7 @@ fn manage_operation(node:&Node,args:&Value,op:&str,params:&Value,write:bool) -> 
             bail!("本机管理操作不应携带远端配对代次");
         }
         ("local",Value::Null)
-    } else if write {
+    } else if write || !args["connection"].is_null() {
         let generation = args["connection"].as_str().filter(|s|!s.is_empty())
             .context("远端管理写操作须携带 get_device_status 返回的 connection")?;
         (id,json!(generation))
@@ -126,6 +127,7 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
             if id == "storage.directory.browse" { result["source"] = args["location"]["source"].clone(); }
             Ok(result)
         }
+        _ if id.starts_with("terminal.") || id.starts_with("task.") => m2::invoke(node,id,args),
         _ => m1::invoke(node,id,args),
     }
 }

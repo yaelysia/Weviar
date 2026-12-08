@@ -1434,6 +1434,10 @@
         "device": {
           "type": "string",
           "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         }
       },
       "required": [
@@ -1444,7 +1448,7 @@
   },
   {
     "id": "storage.transfer.results",
-    "description": "分页读取当前接入节点持有的复制任务逐文件结果，使用返回的 next 继续读取。Read transfer entries.",
+    "description": "分页读取实际所有者节点复制任务的逐文件结果；使用返回的 next 继续读取。Read transfer entries.",
     "keywords": [
       "传输明细",
       "逐文件结果",
@@ -1454,8 +1458,11 @@
       "storage",
       "file-transfer"
     ],
-    "scope": "access_node",
-    "required_capabilities": [],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1",
+      "node.task-access.v1"
+    ],
     "requires_rclone": false,
     "direct_tool": "get_transfer_results",
     "read_only": true,
@@ -1464,7 +1471,7 @@
       "properties": {
         "owner_device": {
           "type": "string",
-          "description": "实际持有复制任务的节点 ID；仅当前接入节点持有的任务支持本操作，也可用 local。"
+          "description": "持有复制任务的实际节点 ID 或 local，不是文件来源或目的地。"
         },
         "job": {
           "type": "string",
@@ -1475,6 +1482,10 @@
           "minimum": 0,
           "maximum": 9007199254740991,
           "description": "上次返回的 next 字节位置，默认 0。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         }
       },
       "required": [
@@ -1486,7 +1497,7 @@
   },
   {
     "id": "storage.transfer.cancel",
-    "description": "请求取消当前接入节点持有的复制任务；已复制文件按原业务规则保留。Cancel transfer.",
+    "description": "请求取消实际所有者节点持有的复制任务；保留已经复制的文件。Cancel transfer.",
     "keywords": [
       "取消传输",
       "取消复制",
@@ -1496,8 +1507,11 @@
       "storage",
       "file-transfer"
     ],
-    "scope": "access_node",
-    "required_capabilities": [],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1",
+      "node.task-access.v1"
+    ],
     "requires_rclone": false,
     "direct_tool": "cancel_transfer",
     "read_only": false,
@@ -1507,11 +1521,15 @@
       "properties": {
         "owner_device": {
           "type": "string",
-          "description": "实际持有复制任务的节点 ID；仅当前接入节点持有的任务支持本操作，也可用 local。"
+          "description": "持有复制任务的实际节点 ID 或 local，不是文件来源或目的地。"
         },
         "job": {
           "type": "string",
           "description": "已返回的复制任务 ID。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         }
       },
       "required": [
@@ -1550,6 +1568,10 @@
         "job": {
           "type": "string",
           "description": "已返回的复制任务 ID。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
         }
       },
       "required": [

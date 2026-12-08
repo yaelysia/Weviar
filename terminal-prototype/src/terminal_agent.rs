@@ -61,7 +61,8 @@ fn shell(v: &Value) -> Result<Command> {
         }
         _ => bail!("目标系统不支持所选 Shell"),
     };
-    if let Some(path)=cwd(v)? {cmd.current_dir(path);}
+    let dir=cwd(v)?.or_else(std::env::home_dir).context("找不到执行账户主目录")?;
+    cmd.current_dir(dir);
     Ok(cmd)
 }
 fn lock(path: &Path) -> Result<File> {
@@ -73,8 +74,8 @@ fn held(path:&Path)->Result<bool> {
     let f=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
     match f.try_lock() {
         Ok(())=>Ok(false),
-        Err(e) if e.kind()==io::ErrorKind::WouldBlock=>Ok(true),
-        Err(e)=>Err(e.into()),
+        Err(std::fs::TryLockError::WouldBlock)=>Ok(true),
+        Err(std::fs::TryLockError::Error(e))=>Err(e.into()),
     }
 }
 fn run(cmd:&mut Command, out:&File, err:&File, timeout:Option<Duration>, cancel:impl Fn()->bool) -> Result<Value> {
@@ -165,9 +166,6 @@ fn status_at(dir:&Path)->Result<Value> {
 fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
     let id=string(v,"request_id")?;
     let dir=job_dir(id)?;
-    let _=shell(v)?; // validate on the execution account before accepting
-    number(v,"timeout_seconds",0,0,604800)?;
-    let worker=dunce::canonicalize(worker.context("当前执行账户缺少 Workbench 工作进程组件")?)?;
     node::private_directory(&dir)?;
     #[cfg(unix)]
     terminal::check_directory(&dir)?;
@@ -182,13 +180,17 @@ fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
             drop(_submission);
             return status_at(&dir);
         }
-    }else{node::write_json(&request,&spec)?;}
+    }
+    // Validate new submissions only; querying an existing receipt must still
+    // work when its original directory or executable has since disappeared.
+    let _=shell(v)?;
+    number(v,"timeout_seconds",0,0,604800)?;
+    let worker=dunce::canonicalize(worker.context("当前执行账户缺少 Workbench 工作进程组件")?)?;
     // The durable receipt precedes submission; retry with the same ID never
     // launches a second process even when the transport result is unknown.
     let mut bytes=[0u8;8];
     getrandom::getrandom(&mut bytes).map_err(|e|anyhow::anyhow!("{e}"))?;
     let worker_key:String=bytes.iter().map(|b|format!("{b:02x}")).collect();
-    node::write_json(&record,&json!({"id":id,"phase":"queued","created":now(),"worker_key":worker_key}))?;
     let mut fields=vec![dir.to_str().context("任务目录无法表示")?.to_owned(),
         dir.join("worker.log").to_str().context("日志目录无法表示")?.to_owned(),
         worker.to_str().context("组件路径无法表示")?.to_owned()];
@@ -199,6 +201,9 @@ fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
     fields.push("command-worker".into());
     fields.push(dir.to_str().unwrap().to_owned());
     let payload=fields.join("\0");
+    ensure!(payload.len()<=terminal::MAX_FRAME,"后台执行环境过大");
+    node::write_json(&request,&spec)?;
+    node::write_json(&record,&json!({"id":id,"phase":"queued","created":now(),"worker_key":worker_key}))?;
     let submitted=terminal::request(&terminal::home()?,"process-start",&worker_key,Some(payload.as_bytes()));
     drop(_submission);
     let mut result=status_at(&dir)?;

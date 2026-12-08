@@ -2,7 +2,7 @@
 //! The adapters preserve the distinction between the access node, a managed
 //! target, and the actual owner of a storage transfer.
 use super::{identity, manage_read, manage_write, Node};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
 
 fn access(node: &Node, action: &str, mut params: Value) -> Result<Value> {
@@ -11,13 +11,6 @@ fn access(node: &Node, action: &str, mut params: Value) -> Result<Value> {
     let mut result = node.operate(&params)?;
     result["access_device"] = local.into();
     Ok(result)
-}
-
-fn transfer_owner(node: &Node, args: &Value) -> Result<String> {
-    let local = identity(node, &node.local()?);
-    let owner = args["owner_device"].as_str().context("缺少复制任务所有者")?;
-    ensure!(owner == "local" || owner == local, "此接口仅访问当前接入节点持有的复制任务；远端可查询任务列表与日志");
-    Ok(local)
 }
 
 pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
@@ -83,7 +76,8 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
             }
             let owner=identity(node,&node.local()?);
             let mut result=access(node,"storage-copy",json!({"source":a["source"],"destination":a["destination"],"directory":a["directory"]}))?;
-            result["owner_device"]=owner.into();
+            result["owner_device"]=owner.clone().into();
+            result["task"]=json!({"kind":"transfer","id":result["job"],"owner_device":owner,"owner_account":node.owner});
             Ok(result)
         }
         "storage.transfer.list" | "storage.transfer.log" => {
@@ -94,15 +88,7 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
             if id=="storage.transfer.log" {result["job"]=a["job"].clone();}
             Ok(result)
         }
-        "storage.transfer.results" | "storage.transfer.cancel" => {
-            let owner=transfer_owner(node,a)?;
-            let mut result=if id=="storage.transfer.results" {
-                access(node,"storage-results",json!({"job":a["job"],"offset":a["offset"].as_u64().unwrap_or(0)}))?
-            } else {access(node,"storage-cancel",json!({"job":a["job"]}))?};
-            result["owner_device"]=owner.into();
-            result["job"]=a["job"].clone();
-            Ok(result)
-        }
+        "storage.transfer.results" | "storage.transfer.cancel" => super::m2::transfer(node,a,id=="storage.transfer.cancel"),
         "storage.cloud.summary" => read("cloud-summary",json!({})),
         "storage.cloud.set_policy" => write("cloud-policy",json!({"remote":a["remote"],"policy":a["policy"]})),
         _ => bail!("未知原生能力操作"),

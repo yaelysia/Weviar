@@ -1,0 +1,758 @@
+[
+  {
+    "id": "terminal.command.run",
+    "description": "执行短命令并返回退出码、分别的 stdout/stderr、字节数、截断和超时状态；默认 15 秒，最长 30 秒。Run a short command on the selected account.",
+    "keywords": [
+      "运行命令",
+      "远端执行",
+      "Shell",
+      "run command",
+      "SSH command"
+    ],
+    "tags": [
+      "development",
+      "remote-execution"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "terminal.command.v1"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "run_command",
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "command": {
+          "type": "string",
+          "description": "在明确选择的 Shell 中执行的命令文本；按用户授权执行，不将普通命令返回的非零退出码当作 MCP 失败。"
+        },
+        "cwd": {
+          "type": "string",
+          "description": "执行账户可访问的绝对工作目录；默认执行账户主目录。"
+        },
+        "shell": {
+          "type": "string",
+          "enum": [
+            "native",
+            "sh",
+            "powershell",
+            "ssh"
+          ],
+          "description": "native：Unix /bin/sh、Windows PowerShell；sh/powershell 显式选择；ssh：仅远端原生 SSH 命令，不需要目标 helper、不可另传 cwd，超时/SSH 255 代表远端结果未知。"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30,
+          "description": "最长等待执行秒数，默认15；ssh 模式包含连接时间。"
+        },
+        "output_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536,
+          "description": "每个输出流返回的最大字节数，默认32768。"
+        }
+      },
+      "required": [
+        "device",
+        "command"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "terminal.session.list",
+    "description": "查询所选执行账户的实际持久终端列表，不启动或抢占终端。List persistent terminals.",
+    "keywords": [
+      "终端列表",
+      "持久会话",
+      "list terminals"
+    ],
+    "tags": [
+      "development",
+      "remote-execution"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "terminal.sessions"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "list_terminals",
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "owner_account": {
+          "type": "string",
+          "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "terminal.session.create",
+    "description": "创建持久交互终端，可指定工作目录及初始行列数；后续可通过 UI/CLI 接管。Create persistent terminal.",
+    "keywords": [
+      "创建终端",
+      "持久终端",
+      "create terminal"
+    ],
+    "tags": [
+      "development",
+      "remote-execution"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "terminal.agent.v1"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "create_terminal",
+    "read_only": false,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "cwd": {
+          "type": "string",
+          "description": "执行账户可访问的绝对工作目录；默认执行账户主目录。"
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300,
+          "description": "行数，默认30。"
+        },
+        "cols": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "description": "列数，默认100。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "terminal.session.read",
+    "description": "读取当前 vt100 可见屏幕、光标、修订号及输出关闭状态，不抢占现有交互窗口；不是完整命令日志。Read terminal screen.",
+    "keywords": [
+      "读取终端",
+      "屏幕输出",
+      "read terminal"
+    ],
+    "tags": [
+      "development",
+      "remote-execution"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "terminal.agent.v1"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "read_terminal",
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "owner_account": {
+          "type": "string",
+          "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+        },
+        "session_id": {
+          "type": "string",
+          "description": "目标账户持久终端的实际 16 位十六进制会话 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "session_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "terminal.session.write",
+    "description": "将 UTF-8 输入（含显式回车或控制字符）加入该持久终端的有界输入队列；accepted 表示入队，不保证 Shell 已执行。Write terminal input.",
+    "keywords": [
+      "终端输入",
+      "发送命令",
+      "write terminal"
+    ],
+    "tags": [
+      "development",
+      "remote-execution"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "terminal.agent.v1"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "write_terminal",
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "owner_account": {
+          "type": "string",
+          "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+        },
+        "session_id": {
+          "type": "string",
+          "description": "目标账户持久终端的实际 16 位十六进制会话 ID。"
+        },
+        "input": {
+          "type": "string",
+          "description": "1—8192 字节 UTF-8 文本；需执行命令时包含实际回车，例如 JSON 转义 \\r。"
+        }
+      },
+      "required": [
+        "device",
+        "session_id",
+        "input"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "terminal.session.resize",
+    "description": "修改实际 PTY 行列大小；交互查看器会看到变化。Resize terminal.",
+    "keywords": [
+      "终端尺寸",
+      "resize terminal"
+    ],
+    "tags": [
+      "development",
+      "remote-execution"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "terminal.agent.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "owner_account": {
+          "type": "string",
+          "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+        },
+        "session_id": {
+          "type": "string",
+          "description": "目标账户持久终端的实际 16 位十六进制会话 ID。"
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300,
+          "description": "行数。"
+        },
+        "cols": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "description": "列数。"
+        }
+      },
+      "required": [
+        "device",
+        "session_id",
+        "rows",
+        "cols"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "terminal.session.close",
+    "description": "关闭持久终端及其 Shell，可能终止正在运行的交互程序。Close terminal.",
+    "keywords": [
+      "关闭终端",
+      "close terminal"
+    ],
+    "tags": [
+      "development",
+      "remote-execution"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "terminal.sessions"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "close_terminal",
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "owner_account": {
+          "type": "string",
+          "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+        },
+        "session_id": {
+          "type": "string",
+          "description": "目标账户持久终端的实际 16 位十六进制会话 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "session_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "terminal.background.start",
+    "description": "在实际执行账户的独立持久进程服务启动后台命令；请求 ID 为任务 ID，重复相同请求不重跑。断开控制节点后继续运行，使用返回的 task 查询。Start durable command.",
+    "keywords": [
+      "后台命令",
+      "后台执行",
+      "长时间编译",
+      "background command",
+      "durable task"
+    ],
+    "tags": [
+      "development",
+      "remote-execution"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "terminal.background.v1"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "start_background_command",
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "command": {
+          "type": "string",
+          "description": "在明确选择的 Shell 中执行的命令文本；按用户授权执行，不将普通命令返回的非零退出码当作 MCP 失败。"
+        },
+        "cwd": {
+          "type": "string",
+          "description": "执行账户可访问的绝对工作目录；默认执行账户主目录。"
+        },
+        "shell": {
+          "type": "string",
+          "enum": [
+            "native",
+            "sh",
+            "powershell"
+          ],
+          "description": "native、sh 或 powershell。"
+        },
+        "request_id": {
+          "type": "string",
+          "description": "调用方生成并保留的 32 位小写十六进制请求 ID；重试同一提交时必须复用。"
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 604800,
+          "description": "0 或省略表示不限定执行时长；否则为秒。"
+        }
+      },
+      "required": [
+        "device",
+        "command",
+        "request_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "task.record.list",
+    "description": "按实际所有者与种类列出任务及其支持的操作；不把交互终端或原生会话当作任务。List tasks on an owner.",
+    "keywords": [
+      "任务列表",
+      "后台任务",
+      "复制任务",
+      "list tasks"
+    ],
+    "tags": [
+      "scheduling",
+      "development",
+      "file-transfer"
+    ],
+    "scope": "device",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "direct_tool": "list_tasks",
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "owner_device": {
+          "type": "string",
+          "description": "任务所有者节点 ID 或 local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "command",
+            "transfer",
+            "management"
+          ],
+          "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "任务列表每页数量，默认50。"
+        },
+        "cursor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "上一页 next_cursor，默认0。"
+        }
+      },
+      "required": [
+        "owner_device",
+        "kind"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "task.record.get",
+    "description": "读取任务所有者实际记录。目标不可达时返回调用错误，不把失联伪装成任务失败；管理任务仅保存当前记录。Get task status.",
+    "keywords": [
+      "任务状态",
+      "任务进度",
+      "get task"
+    ],
+    "tags": [
+      "scheduling",
+      "development",
+      "file-transfer"
+    ],
+    "scope": "device",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "direct_tool": "get_task",
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "object",
+          "properties": {
+            "owner_device": {
+              "type": "string",
+              "description": "真实任务所有者设备，优先使用返回的完整 ID。"
+            },
+            "owner_account": {
+              "type": "string",
+              "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+            },
+            "connection": {
+              "type": "string",
+              "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "command",
+                "transfer",
+                "management"
+              ],
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。"
+            },
+            "id": {
+              "type": "string",
+              "description": "实际后台任务 ID，不是 PID。"
+            },
+            "category": {
+              "type": "string",
+              "enum": [
+                "codex",
+                "claude-code",
+                "power"
+              ],
+              "description": "管理任务类别，仅 kind=management 时必填。"
+            }
+          },
+          "required": [
+            "owner_device",
+            "kind",
+            "id"
+          ],
+          "additionalProperties": false,
+          "description": "原创建或列表返回的 task 引用；跨接入节点时可在核对同一所有者账户后更新 connection。"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "task.record.output",
+    "description": "按任务类型读取结果。命令 stdout/stderr 支持字节游标与 base64 原始字节；复制 results 使用已有字节游标、log 为尾部；管理 log 仅为当前任务尾部。Read task output.",
+    "keywords": [
+      "任务输出",
+      "任务日志",
+      "逐文件结果",
+      "get task output"
+    ],
+    "tags": [
+      "scheduling",
+      "development",
+      "file-transfer"
+    ],
+    "scope": "device",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "direct_tool": "get_task_output",
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "object",
+          "properties": {
+            "owner_device": {
+              "type": "string",
+              "description": "真实任务所有者设备，优先使用返回的完整 ID。"
+            },
+            "owner_account": {
+              "type": "string",
+              "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+            },
+            "connection": {
+              "type": "string",
+              "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "command",
+                "transfer",
+                "management"
+              ],
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。"
+            },
+            "id": {
+              "type": "string",
+              "description": "实际后台任务 ID，不是 PID。"
+            },
+            "category": {
+              "type": "string",
+              "enum": [
+                "codex",
+                "claude-code",
+                "power"
+              ],
+              "description": "管理任务类别，仅 kind=management 时必填。"
+            }
+          },
+          "required": [
+            "owner_device",
+            "kind",
+            "id"
+          ],
+          "additionalProperties": false,
+          "description": "原创建或列表返回的 task 引用；跨接入节点时可在核对同一所有者账户后更新 connection。"
+        },
+        "stream": {
+          "type": "string",
+          "enum": [
+            "stdout",
+            "stderr",
+            "results",
+            "log"
+          ],
+          "description": "命令默认 stdout，复制默认 results，管理默认 log。"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "命令或复制结果的字节游标，默认0。"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536,
+          "description": "仅命令输出，每次最多65536字节。"
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "text",
+            "base64"
+          ],
+          "description": "仅命令输出，text 为 UTF-8 尽力解码，base64 为精确字节。"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "task.record.cancel",
+    "description": "向实际所有者请求取消后台命令或复制任务。accepted 是请求受理，不是已经停止；管理任务当前不支持取消。Cancel task.",
+    "keywords": [
+      "取消任务",
+      "取消后台命令",
+      "cancel task"
+    ],
+    "tags": [
+      "scheduling",
+      "development",
+      "file-transfer"
+    ],
+    "scope": "device",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "direct_tool": "cancel_task",
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "object",
+          "properties": {
+            "owner_device": {
+              "type": "string",
+              "description": "真实任务所有者设备，优先使用返回的完整 ID。"
+            },
+            "owner_account": {
+              "type": "string",
+              "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+            },
+            "connection": {
+              "type": "string",
+              "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "command",
+                "transfer",
+                "management"
+              ],
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。"
+            },
+            "id": {
+              "type": "string",
+              "description": "实际后台任务 ID，不是 PID。"
+            },
+            "category": {
+              "type": "string",
+              "enum": [
+                "codex",
+                "claude-code",
+                "power"
+              ],
+              "description": "管理任务类别，仅 kind=management 时必填。"
+            }
+          },
+          "required": [
+            "owner_device",
+            "kind",
+            "id"
+          ],
+          "additionalProperties": false,
+          "description": "原创建或列表返回的 task 引用；跨接入节点时可在核对同一所有者账户后更新 connection。"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

@@ -95,6 +95,7 @@ fn operations() -> &'static [Operation] {
         let mut ops: Vec<Operation> =
             serde_json::from_str(include_str!("m0.json")).expect("M0 capability catalog");
         ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m1.json")).expect("M1 capability catalog"));
+        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m2.json")).expect("M2 capability catalog"));
         // The pre-existing Claude manifest remains the source of its exact
         // parameters and component routes. Canonical IDs are aliases, not new
         // implementations or a second manifest.
@@ -383,7 +384,7 @@ mod tests {
             assert!(names.insert(tool["name"].as_str().unwrap()));
         }
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(operations().len(),58);
+        assert_eq!(operations().len(),70);
         for op in operations() {
             assert!(ids.insert(op.id.as_str()));
             if let Some(name) = &op.direct_tool {
