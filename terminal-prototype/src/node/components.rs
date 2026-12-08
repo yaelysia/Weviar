@@ -184,6 +184,11 @@ pub fn terminal_ready() -> bool {
             .and_then(|dir| crate::terminal_client::client(&dir, "ping", ""))
             .is_ok()
 }
+pub fn terminal_agent_ready() -> bool {
+    crate::terminal_client::home()
+        .and_then(|dir| crate::terminal_client::client(&dir,"agent-features",""))
+        .is_ok_and(|(_,body)|body==b"1")
+}
 pub fn show_argv(command: &[String]) -> String {
     if cfg!(windows) {
         format!(

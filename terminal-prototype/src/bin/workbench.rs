@@ -191,6 +191,18 @@ fn run(args: &[String]) -> io::Result<i32> {
         println!("{USAGE}");
         return Ok(0);
     }
+    if let [op] = args {
+        if op == "terminal-rpc" {
+            workbench_terminal_prototype::terminal_agent::cli().map_err(io::Error::other)?;
+            return Ok(0);
+        }
+    }
+    if let [op, path] = args {
+        if op == "command-worker" {
+            workbench_terminal_prototype::terminal_agent::worker(Path::new(path)).map_err(io::Error::other)?;
+            return Ok(0);
+        }
+    }
     if let [op, operation] = args {
         if op == "codex-provider" {
             return codex_provider::run(operation);

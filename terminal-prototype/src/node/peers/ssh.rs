@@ -52,6 +52,45 @@ impl Peers {
         Ok(command)
     }
 
+    /// Execute the installed account-local helper over the selected pairing.
+    /// The fixed wrapper contains no user command or path; stdin/out are ASCII.
+    pub fn terminal_rpc(&self,id:&str,user:&str,token:&str,platform:&str,payload:&Value)->Result<Value> {
+        use base64::{engine::general_purpose::STANDARD,Engine};
+        let wrapper=match platform {
+            "windows"=>r#"powershell.exe -NoLogo -NoProfile -NonInteractive -Command "$data=[Console]::In.ReadToEnd(); $data | & (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ClaudeWorkbench\bin\workbench.exe') terminal-rpc""#,
+            "linux"|"darwin"=>r#"exec "$HOME/.local/share/claude-workbench/bin/workbench" terminal-rpc"#,
+            _=>bail!("尚未识别执行设备平台；请先探测，或短命令使用 ssh 模式"),
+        };
+        let argv=self.ssh(id,user,token)?;
+        let data=STANDARD.encode(serde_json::to_vec(payload)?);
+        let (status,bytes,_) = legacy(&argv,&["-T","-o","StrictHostKeyChecking=yes","peer",wrapper],Some(data.as_bytes()),65,
+            ||self.checked(&lock(&self.inner),id,user,token).is_err())
+            .context("未收到目标账户的完整执行结果；写操作可能已受理，请查询原任务，勿盲目重试")?;
+        self.checked(&lock(&self.inner),id,user,token)?;
+        ensure!(status.success(),"目标账户的 Workbench 结构化执行组件不可用或连接中断，请检查实际状态");
+        let decoded=STANDARD.decode(std::str::from_utf8(&bytes)?.trim()).context("目标账户未返回有效结构化结果")?;
+        let response:Value=serde_json::from_slice(&decoded)?;
+        if let Some(error)=response["error"].as_str(){bail!("{error}");}
+        response.get("value").cloned().context("目标账户未返回执行结果")
+    }
+    /// Raw SSH is deliberately a separate short-command mode for paired
+    /// accounts without the new helper. Transport timeout is not a confirmed
+    /// remote process exit.
+    pub fn terminal_raw(&self,id:&str,user:&str,token:&str,script:&str,timeout:u64,limit:u64)->Result<Value> {
+        let argv=self.ssh(id,user,token)?;
+        let mut cmd=Command::new(&argv[0]);
+        cmd.args(&argv[1..argv.len()-2]).args(["-T","-o","StrictHostKeyChecking=yes","peer",script]);
+        let mut result=crate::terminal_agent::capture_short(&mut cmd,timeout,limit)?;
+        self.checked(&lock(&self.inner),id,user,token)?;
+        if result["phase"]=="timed_out" || result["exit_code"]==255 || result["exit_code"].is_null() {
+            result["phase"]="unknown".into();
+            result["exit_code"]=Value::Null;
+            result["success"]=Value::Null;
+            result["remote_may_continue"]=true.into();
+        }
+        Ok(result)
+    }
+
     fn channel(&self, id: &str, user: &str, token: &str) -> Result<Arc<Channel>> {
         let reg = lock(&self.inner);
         self.checked(&reg, id, user, token)?;

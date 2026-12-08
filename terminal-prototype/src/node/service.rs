@@ -243,6 +243,7 @@ impl Node {
             let node = weak.upgrade().context("节点已退出。")?;
             let codex = provider.is_ok_and(|p| crate::agent::probe::ready(&p, force_agents));
             let term = components::terminal_ready();
+            let term_agent = term && components::terminal_agent_ready();
             let claude = node.claude.value()["ready"] == true
                 && node
                     .peers
@@ -255,7 +256,7 @@ impl Node {
                         &node.version,
                     )
                     .is_ok();
-            Ok(json!({"codex":codex,"terminal":term,"claude":claude}))
+            Ok(json!({"codex":codex,"terminal":term,"terminal_agent":term_agent,"claude":claude}))
         });
     }
     pub fn resources(&self, force: bool) -> Value {
@@ -281,8 +282,13 @@ impl Node {
             caps.push("storage.peer-transfer.v1");
         }
         let agents = self.agents.value();
+        caps.push("terminal.command.v1");
+        caps.push("storage.task-access.v1");
         if agents["terminal"] == true {
-            caps.push("terminal.sessions");
+            caps.extend(["terminal.sessions","terminal.background.v1"]);
+        }
+        if agents["terminal_agent"] == true {
+            caps.push("terminal.agent.v1");
         }
         let offered = super::json_file(&self.state.join("providers.json")).unwrap_or_default();
         if agents["codex"] == true

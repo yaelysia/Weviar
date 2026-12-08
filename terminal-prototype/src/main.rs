@@ -1,4 +1,5 @@
 mod console;
+mod terminal_rpc;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -27,6 +28,7 @@ struct Entry {
     session: Mutex<Session>,
     pid: u32,
     viewer: Mutex<Option<Arc<AtomicBool>>>,
+    agent_input: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
 }
 
 type Registry = Mutex<BTreeMap<String, Arc<Entry>>>;
@@ -217,6 +219,10 @@ fn handle(
     let response = match operation {
         "ping" if protocol.is_some() => PROTOCOL.to_owned(),
         "ping" => String::new(),
+        "agent-features" => "1".into(),
+        "agent-new" | "agent-read" | "agent-write" | "agent-resize" => {
+            terminal_rpc::handle(operation,id,stream,entries)?
+        }
         "process-start" | "process-status" | "process-stop" if valid_id(id) => {
             managed_process(operation, id, stream, processes)?
         }
@@ -246,6 +252,7 @@ fn handle(
                     session: Mutex::new(session),
                     pid,
                     viewer: Mutex::new(None),
+                    agent_input: Mutex::new(None),
                 }),
             );
             format!("{{\"id\":\"{id}\",\"pid\":{pid},\"attached\":false}}")
