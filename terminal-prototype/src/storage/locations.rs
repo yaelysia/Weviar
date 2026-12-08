@@ -138,23 +138,35 @@ pub(super) fn resolve(
     env: &mut Env,
     names: &[String],
 ) -> Result<Location> {
-    if v["native_path"] == true {
-        let mut display = v.clone();
-        display.as_object_mut().context("请选择存储位置。")?.remove("native_path");
-        let native = resolve(rt, host, &display, env, names)?;
-        display["path"] = json!(super::project_path::translate(&rt.program()?, &native, true)?);
-        return resolve(rt, host, &display, env, names);
+    let native_input = v["native_path"] == true;
+    let path = v["path"].as_str().context("存储路径无效。")?;
+    ensure!(!path.contains('\0'), "存储路径无效。");
+    if native_input {
+        // A POSIX filename can contain a tab or newline. Convert the native
+        // path before applying the text constraints on Rclone Standard paths.
+        let native = resolve_path(rt, host, v, path, env, names)?;
+        let display = super::project_path::translate(&rt.program()?, &native, true)?;
+        ensure!(!display.bytes().any(|b| b < 32), "存储显示路径无效。");
+        return resolve_path(rt, host, v, &display, env, names);
     }
+    ensure!(!path.bytes().any(|b| b < 32), "存储路径无效。");
+    resolve_path(rt, host, v, path, env, names)
+}
+
+fn resolve_path(
+    rt: &Runtime,
+    host: &impl Host,
+    v: &Value,
+    path: &str,
+    env: &mut Env,
+    names: &[String],
+) -> Result<Location> {
     ensure!(v.is_object(), "请选择存储位置。");
     ensure!(
         v["path_error"].is_null() || v["path_error"] == "" || v["path_error"] == false,
         "此位置有多个同名项目，请先在存储服务中重命名，再打开或复制。"
     );
     let source = v["source"].as_str().context("存储路径无效。")?;
-    let path = v["path"]
-        .as_str()
-        .filter(|s| !s.bytes().any(|b| b < 32))
-        .context("存储路径无效。")?;
     if source == "local" {
         let p = local_path(path);
         ensure!(p.is_absolute(), "请输入本机的绝对路径。");

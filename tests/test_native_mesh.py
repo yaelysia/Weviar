@@ -679,6 +679,12 @@ def check_project_storage_paths(test, node, source, base):
     test.assertTrue(child.is_dir(), 'mkdir must use the selected native parent')
     test.assertEqual(Path(lookup(made['location']['path'])['native_path']), child)
     test.assertTrue(marker.is_file())
+    if os.name == 'posix':
+        tabbed = base / 'tab\tname'
+        tabbed.mkdir()
+        mapped = lookup(tabbed, native_input=True)
+        test.assertNotIn('\t', mapped['path'])
+        test.assertEqual(Path(lookup(mapped['path'])['native_path']), tabbed)
 
 
 class ProjectStoragePathsTest(NodeFixture, unittest.TestCase):
