@@ -61,8 +61,9 @@ if sys.argv[1:2] == ['codex-relay']:
     sys.stdout.buffer.flush()
 else:
     assert sys.argv[1:] == ['app-server', '--stdio', '--enable', 'default_mode_request_user_input']
-for line in sys.stdin:
-    m = json.loads(line)
+# App Server stdio uses UTF-8 regardless of the Windows console code page.
+for line in sys.stdin.buffer:
+    m = json.loads(line.decode('utf-8'))
     method = m.get('method')
     with (root/'requests.jsonl').open('a', encoding='utf-8') as f:
         print(json.dumps(m), file=f)
@@ -216,7 +217,8 @@ class NativeCodexTest(unittest.TestCase):
                 if predicate(row):
                     return row
                 if row['phase'] in ('complete','error','cancelled','unknown'):
-                    self.fail(row)
+                    errors = home/'codex-tasks'/key/'stderr.log'
+                    self.fail((row, errors.read_text(encoding='utf-8', errors='replace') if errors.is_file() else ''))
                 time.sleep(.05)
             self.fail(row)
 
