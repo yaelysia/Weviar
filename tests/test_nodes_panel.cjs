@@ -54,6 +54,12 @@ async function check() {
     await run('load()');
     assert.equal(get('devices').children.flatMap(group => group.children.filter(row => row.className.startsWith('device-button'))).length, 2);
     assert.equal(get('device-title').textContent, '共享名称');
+    reply = {...reply, directory: [], peers: [{...reply.peers[0], directory_retired: true}]};
+    await run('load()');
+    assert.equal(run('peerState(snapshot.peers[0]).label'), '目录已退役');
+    assert.ok(run('Boolean(findPeer(endpoint))'));
+    reply = {...reply, directory: [{id: endpoint, name: '共享名称', platform: 'linux', capabilities: []}], peers: [{...reply.peers[0], directory_retired: false}]};
+    await run('load()');
     const sampled = {sampled_at: Date.now()/1000, cpu: {model: 'Fixture CPU', logical: 8, percent: 25}, memory: {used: 1024, total: 2048}, disks: [{path: '/data', used: 512, total: 1024, available: 512}], gpus: []};
     reply = {...reply, local_resources: sampled, peers: [{...reply.peers[0], last_resources: sampled}]};
     await run('load()');

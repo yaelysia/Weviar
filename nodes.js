@@ -162,9 +162,8 @@ function findPeer(endpoint) {
     return snapshot?.peers.find(peer => peer.endpoint === endpoint);
 }
 
-function retiredRecord(row){return row.revision===Number.MAX_SAFE_INTEGER && row.capabilities?.includes('directory.retired.v1');}
 function indexDevices(panel) {
-    const rows = new Map((panel.directory || []).filter(device => !retiredRecord(device)).map(device => [device.id, device]));
+    const rows = new Map((panel.directory || []).map(device => [device.id, device]));
     for (const peer of panel.peers) {
         if (!rows.has(peer.endpoint)) {
             const node = peer.result?.node;
@@ -201,7 +200,7 @@ function peerName(peer) {
 
 function peerState(peer) {
     if (peer.checking) return {label: '正在探测', tone: 'warn', hint: '正在核对 SSH 登录和对端节点服务。'};
-    if (snapshot?.directory?.some(row=>row.id===peer.endpoint && retiredRecord(row)))
+    if (peer.directory_retired)
         return {label:'目录已退役',tone:'warn',hint:'共享目录已标记退役。本机原有 SSH 配对保留，可在连接设置中取消。'};
     if (!peer.last_checked) return {label: '尚未探测', tone: 'none', hint: '可以探测连接，也可以直接尝试打开终端。'};
     if (!fresh(peer)) return {label: '状态待更新', tone: 'warn', hint: '上次探测结果已过期。重新探测可确认设备当前状态。'};
@@ -1160,9 +1159,9 @@ function render() {
     $('add-peer').disabled = Boolean(operation);
     $('refresh').disabled = Boolean(operation);
     $('edit-peer').disabled = !peer || peer.checking || Boolean(operation);
-    const canRetire = layout.selected !== LOCAL && (snapshot.directory || []).some(row=>row.id===layout.selected && !retiredRecord(row)) && !peer?.checking;
+    const canRetire = layout.selected !== LOCAL && (Boolean(peer) || (snapshot.directory || []).some(row=>row.id===layout.selected));
     $('retire-peer').disabled = !canRetire || Boolean(operation);
-    $('replace-peer').disabled = !canRetire || Boolean(operation) || !snapshot.peers.some(p=>p.endpoint!==layout.selected && fresh(p) && p.result?.node && !p.checking);
+    $('replace-peer').disabled = !canRetire || Boolean(operation) || !snapshot.peers.some(p=>p.endpoint!==layout.selected && !p.directory_retired && fresh(p) && p.result?.node && !p.checking);
     $('settings-view').hidden = layout.active !== SETTINGS;
     $('storage-view').hidden = layout.active !== STORAGE;
     $('device-view').hidden = layout.active !== DEVICE;
@@ -1411,19 +1410,19 @@ $('authorize-invitation').addEventListener('click',()=> {
 $('retire-peer').addEventListener('click', () => {
     const endpoint = layout.selected;
     if (confirm('退役此设备？本机配对将解除，退役记录会随共享目录传播；其他节点的 SSH 授权不自动撤销。')) {
-        perform({action:'retire', endpoint}, () => {selectDevice(LOCAL); show('operation-message','设备已退役。');});
+        perform({action:'retire', endpoint, connection:findPeer(endpoint)?.connection ?? null}, () => {selectDevice(LOCAL); show('operation-message','设备已退役。');});
     }
 });
 $('replace-peer').addEventListener('click', () => {
     const endpoint = layout.selected;
-    const candidates = snapshot.peers.filter(p=>p.endpoint!==endpoint && fresh(p) && p.result?.node && !p.checking);
+    const candidates = snapshot.peers.filter(p=>p.endpoint!==endpoint && !p.directory_retired && fresh(p) && p.result?.node && !p.checking);
     if (!candidates.length) return;
     const choice = prompt('选择已独立配对并探测成功的接替设备（输入编号）：\n' + candidates.map((p,i)=>(i+1)+'. '+peerName(p)+' · '+p.endpoint.slice(0,12)).join('\n'));
     if (choice === null) return;
     const selected = candidates[Number(choice)-1];
     if (!selected || !/^\d+$/.test(choice.trim())) {show('operation-message','无效的设备编号。');return;}
     if (confirm('将旧设备退役，由 '+peerName(selected)+' 接替？不继承旧 SSH 授权。')) {
-        perform({action:'replace', endpoint, replacement:selected.endpoint},()=>{selectDevice(selected.endpoint);show('operation-message','设备身份已接替。');});
+        perform({action:'replace', endpoint, connection:findPeer(endpoint)?.connection ?? null, replacement:selected.endpoint, replacement_connection:selected.connection},()=>{selectDevice(selected.endpoint);show('operation-message','设备身份已接替。');});
     }
 });
 $('copy-local-id').addEventListener('click', () => copyValue(snapshot.directory_self || snapshot.local.endpoint));

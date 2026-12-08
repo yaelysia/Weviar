@@ -328,6 +328,10 @@ impl Node {
             }
         }
         v["directory_version"] = 1.into();
+        v["directory_retirement_version"] = 1.into();
+        if let Ok((_,digest)) = self.peers.retirements(&v) {
+            v["directory_retired_digest"] = digest.into();
+        }
         v["control_version"] = 1.into();
         v["resources"] = self.resources(false);
         Ok(v)
@@ -346,8 +350,8 @@ impl Node {
     }
     pub fn panel(&self) -> Result<Value> {
         let local = self.local()?;
-        let peers = self.peers.panel();
         let directory = self.peers.directory(&local, None)?.0;
+        let peers = self.peers.panel();
         let device = self.device();
         let owner = if local["endpoint"] == "" {
             device["endpoint"].clone()
@@ -652,7 +656,12 @@ impl Node {
                 );
                 Ok(accepted())
             }
-            "save" | "forget" | "retire" | "replace" => self.change_pair(v, None),
+            "retire" | "replace" => {
+                let expected = v.get("connection").context("缺少目标设备配对标识，请刷新设备。")?;
+                self.change_pair(v, Some(expected))
+            }
+            "save" | "forget" => self.change_pair(v, None),
+            "directory-retirements" => self.peers.exchange_retirements(&self.local()?, &v["retired"]),
             _ => self.peers.operate(v, &self.local()?),
         }
     }
@@ -661,11 +670,11 @@ impl Node {
         let previous = self.peers.pairing(endpoint).ok().map(|(key, _)| key);
         let result = self
             .peers
-            .operate_bound(request, &self.local()?, expected)?;
+            .operate_bound(request, &self.local()?, expected);
         if previous.is_some() && previous != self.peers.pairing(endpoint).ok().map(|(key, _)| key) {
             self.storage.forget(endpoint);
         }
-        Ok(result)
+        result
     }
     fn component(&self, id: &str, cap: &str) -> Result<String> {
         self.peers.component_url(
@@ -922,7 +931,6 @@ impl capabilities::Host for &Node {
         let value = (|| -> Result<Value> {
             let local = self.local()?;
             let mut rows = self.peers.directory(&local, None)?.0;
-            rows.retain(|row| !crate::peer_directory::is_retired(row));
             if local["endpoint"] == ""
                 && self.device()["endpoint"].as_str().is_none_or(str::is_empty)
             {

@@ -79,6 +79,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "network-check" => &["peer"],
         "pair-save" => &["peer", "ssh_user", "name", "connection"],
         "pair-forget" => &["peer", "connection"],
+        "directory-retirements" => &["retired"],
         "receiver-port" => &["port"],
         "terminal-close" => &["session_id"],
         _ => bail!("未知节点管理操作。"),
@@ -394,6 +395,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             )
         }
         "pair-save" | "pair-forget" => h.manage_pair(action, p),
+        "directory-retirements" => h.operate(&json!({"action":action,"retired":p["retired"]})),
         "receiver-port" => h.manage_port(
             u16::try_from(p["port"].as_u64().context("SSH 端口无效。")?)
                 .ok()

@@ -7,7 +7,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ struct Registry {
     owner: String,
     device: Value,
     dir: Directory,
+    retired: BTreeSet<String>,
+    retired_digest: String,
     cached: Option<(Vec<Value>, String)>,
     dirty_dir: bool,
     dirty_pairs: bool,
@@ -150,7 +153,44 @@ fn validated_entry(mut entry: Value) -> Option<(String, Value)> {
     Some((id, entry))
 }
 
+// Retirement state is not a v1 directory record and never grants/revokes
+// SSH authorization. A same-account management request is required for
+// remote writes; the regular public discovery endpoint remains unchanged.
+const RETIRED_LIMIT: usize = 4096;
+const RETIRED_BATCH: usize = 96;
+fn retirement_digest(ids: &BTreeSet<String>) -> String {
+    let bytes = serde_json::to_vec(ids).expect("serializable retirement IDs");
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn retirement_ids(value: &Value, limit: usize) -> Result<BTreeSet<String>> {
+    let rows = value.as_array().context("退役目录无效。")?;
+    ensure!(rows.len() <= limit, "退役目录超出容量。");
+    rows.iter().map(|value| {
+        let id = value.as_str().filter(|id| endpoint(id)).context("退役设备 ID 无效。")?;
+        Ok(id.to_owned())
+    }).collect()
+}
+
 impl Registry {
+    fn replace_retirements(&mut self, mut next: BTreeSet<String>, state: &Path) -> Result<()> {
+        next.remove(&self.owner);
+        ensure!(next.len() <= RETIRED_LIMIT, "退役历史容量已满，未删除原记录。");
+        if next != self.retired {
+            write_json(&state.join("directory-retired.json"), &json!(&next))?;
+            self.retired_digest = retirement_digest(&next);
+            self.retired = next;
+        }
+        self.dirty_dir |= self.dir.remove_retired(&self.retired, &self.owner);
+        Ok(())
+    }
+
+    fn merge_retirements(&mut self, incoming: &Value, limit: usize, state: &Path) -> Result<()> {
+        let mut next = self.retired.clone();
+        next.extend(retirement_ids(incoming, limit)?);
+        self.replace_retirements(next, state)
+    }
+
     fn apply(
         &mut self,
         incoming: Option<&Value>,
@@ -166,6 +206,14 @@ impl Registry {
         } else {
             Vec::new()
         };
+        // Filter all three sources (gossip, direct probe, persisted last_node)
+        // against the separate retirement history; direct SSH still operates.
+        self.dirty_dir |= self.dir.remove_retired(&self.retired, &self.owner);
+        let filtered = incoming.and_then(Value::as_array)
+            .filter(|rows| rows.len() <= 512 && rows.iter().any(|row| row["id"].as_str().is_some_and(|id| self.retired.contains(id))))
+            .map(|rows| Value::Array(rows.iter().filter(|row| !row["id"].as_str().is_some_and(|id| self.retired.contains(id))).cloned().collect()));
+        let incoming = filtered.as_ref().or(incoming);
+        let direct = direct.filter(|(id, _)| !self.retired.contains(*id));
         if let Some(snap) = self
             .dir
             .apply(&self.local, &self.owner, &protected, incoming, direct)
@@ -198,6 +246,7 @@ impl Registry {
                 write_json(&path, &device)?;
                 self.owner = id.into();
                 self.device = device;
+                self.replace_retirements(self.retired.clone(), state)?;
             }
         }
         // Only directory metadata is needed between probes.
@@ -319,10 +368,25 @@ impl Peers {
                 );
             }
         }
+        let mut retired = retirement_ids(&load(&state.join("directory-retired.json"), json!([]))?, RETIRED_LIMIT)?;
+        // Convert records written by an earlier development version of this PR.
+        for row in disk.as_array().unwrap() {
+            if row["revision"].as_u64() == Some(9_007_199_254_740_991)
+                && row["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|c| c == "directory.retired.v1")) {
+                if let Some(id) = row["id"].as_str().filter(|id| endpoint(id)) { retired.insert(id.to_owned()); }
+            }
+        }
+        retired.remove(&owner);
+        ensure!(retired.len() <= RETIRED_LIMIT, "退役历史容量超出上限。");
+        if !retired.is_empty() || state.join("directory-retired.json").exists() {
+            write_json(&state.join("directory-retired.json"), &json!(&retired))?;
+        }
+        let retired_digest = retirement_digest(&retired);
         let mut dir = Directory::from_records(disk.as_array().unwrap());
+        let removed = dir.remove_retired(&retired, &owner);
         let mut known = Vec::new();
         for (id, p) in &pairs {
-            if p.entry["last_node"].is_object() {
+            if !retired.contains(id) && p.entry["last_node"].is_object() {
                 let mut r = p.entry["last_node"].clone();
                 r["id"] = id.as_str().into();
                 r["revision"] = 0.into();
@@ -332,7 +396,7 @@ impl Peers {
                 }
             }
         }
-        let dirty_dir = dir.restore_peers(&known, &owner);
+        let dirty_dir = dir.restore_peers(&known, &owner) || removed;
         Ok(Arc::new(Self {
             state,
             port,
@@ -342,6 +406,8 @@ impl Peers {
                 owner,
                 device,
                 dir,
+                retired,
+                retired_digest,
                 cached: None,
                 dirty_dir,
                 dirty_pairs: false,
@@ -383,6 +449,8 @@ impl Peers {
             .map(|(id, p)| {
                 let mut v = p.entry.clone();
                 v["checking"] = reg.active.contains(id).into();
+                v["connection"] = p.generation.clone().into();
+                v["directory_retired"] = reg.retired.contains(id).into();
                 v
             })
             .collect()
@@ -446,7 +514,7 @@ impl Peers {
             let name=result["node"]["name"].as_str().filter(|s|!s.is_empty()).or_else(||entry["name"].as_str().filter(|s|!s.is_empty())).unwrap_or(&id[..12]);
             json!({"endpoint":id,"name":name,"remark":entry["name"],"ssh_user":entry["ssh_user"],"connection":p.generation,
                 "checked":entry["last_checked"],"online":result["node"].is_object(),"route":result["route"],"elapsed_ms":result["elapsed_ms"],
-                "checking":r.active.contains(id),"error":entry["error"].as_str().unwrap_or("")})
+                "checking":r.active.contains(id),"directory_retired":r.retired.contains(id),"error":entry["error"].as_str().unwrap_or("")})
         }).collect()
     }
 
@@ -459,6 +527,20 @@ impl Peers {
         reg.local(local, &self.state)?;
         reg.apply(incoming, None, &self.state)?;
         Ok(reg.cached.as_ref().unwrap().clone())
+    }
+
+    pub fn retirements(&self, local: &Value) -> Result<(Vec<String>, String)> {
+        let mut r = lock(&self.inner);
+        r.local(local, &self.state)?;
+        Ok((r.retired.iter().cloned().collect(), r.retired_digest.clone()))
+    }
+
+    pub fn exchange_retirements(&self, local: &Value, incoming: &Value) -> Result<Value> {
+        let mut r = lock(&self.inner);
+        r.local(local, &self.state)?;
+        r.merge_retirements(incoming, RETIRED_BATCH, &self.state)?;
+        r.apply(None, None, &self.state)?;
+        Ok(json!({"retired":r.retired,"digest":r.retired_digest}))
     }
 
     /// The common node-info probe only needs the digest; keep the row vector
@@ -559,7 +641,11 @@ impl Peers {
                     .and_then(|v| v.remove("directory"))
                     .filter(|v| v.is_array())
                     .unwrap_or_else(|| json!([]));
+                let retired = probe.as_object_mut().and_then(|v| v.remove("retirements"));
                 if node.is_object() {
+                    if let Some(retired) = retired.as_ref().filter(|r| r.is_array()) {
+                        reg.merge_retirements(retired, RETIRED_LIMIT, &self.state)?;
+                    }
                     reg.pairs[id].entry["last_node"] = node.clone();
                     reg.apply(Some(&shared), Some((id, &node)), &self.state)?;
                 }
@@ -653,26 +739,28 @@ impl Peers {
             }
             Some(action @ ("retire" | "replace")) => {
                 ensure!(endpoint(id) && id != r.owner, "不能退役本机或无效设备。");
-                ensure!(!r.active.contains(id), "此节点正在探测。");
-                ensure!(r.dir.get(id).is_some(), "共享目录中没有此设备。");
+                ensure!(r.pairs.contains_key(id) || r.dir.get(id).is_some(), "共享目录和本机配对中均无此设备。");
                 let replacement = if action == "replace" {
                     let next = request["replacement"].as_str().unwrap_or("");
                     ensure!(endpoint(next) && next != id && next != r.owner, "接替设备 ID 无效。");
                     let pair = r.pairs.get(next).context("请先配对接替设备。")?;
-                    ensure!(!r.dir.get(next).is_some_and(|row|row.revision==9_007_199_254_740_991 && row.capabilities.iter().any(|c|c==crate::peer_directory::RETIRED)),
-                        "接替设备已在共享目录退役。");
+                    ensure!(request["replacement_connection"].as_str() == Some(pair.generation.as_str()),
+                        "接替设备配对已变化，请刷新设备。");
+                    ensure!(!r.retired.contains(next), "接替设备已在共享目录退役。");
                     ensure!(!r.active.contains(next) && !stale(&pair.entry, 120)
                         && pair.entry["result"]["node"].is_object(), "请先成功探测接替设备的 SSH 与节点身份。");
                     let remark = r.pairs.get(id).and_then(|p| p.entry["name"].as_str())
                         .filter(|s| !s.is_empty()).or_else(||r.dir.get(id).map(|r|r.name.as_str())).unwrap_or("").to_owned();
                     Some((next.to_owned(), remark))
                 } else { None };
+                let mut next = r.retired.clone();
+                next.insert(id.to_owned());
+                // Persist the retirement before removing the active row, so
+                // a restart cannot restore it from an old directory snapshot.
+                r.replace_retirements(next, &self.state)?;
                 if let Some(old) = r.pairs.get(id) {
                     self.revoke(id, old.entry["ssh_user"].as_str().unwrap())?;
                 }
-                r.dir.retire(id).map_err(|e| anyhow!(e))?;
-                r.dirty_dir = true;
-                r.apply(None, None, &self.state)?;
                 r.pending.retain(|s| s != id);
                 r.pairs.shift_remove(id);
                 if let Some((next, remark)) = replacement {
@@ -684,6 +772,7 @@ impl Peers {
                 }
                 r.dirty_pairs = true;
                 r.persist_pairs(&self.state)?;
+                r.apply(None, None, &self.state)?;
                 r.next = Instant::now();
             }
             Some("forget") => {
@@ -802,5 +891,44 @@ mod tests {
             .unwrap()
             .panel()
             .is_empty());
+    }
+    #[test]
+    fn retired_history_is_separate_and_keeps_other_pairings() {
+        let tmp=tempfile::tempdir().unwrap();
+        let old="b".repeat(64);
+        let new="c".repeat(64);
+        let owner="a".repeat(64);
+        let local=json!({"endpoint":owner,"name":"local","platform":"linux","capabilities":[]});
+        let node=json!({"name":"peer","platform":"linux","capabilities":["terminal.ssh"]});
+        write_json(&tmp.path().join("nodes.json"),&json!([
+            {"endpoint":old,"ssh_user":"fixture","name":"old remark","last_node":node},
+            {"endpoint":new,"ssh_user":"fixture","name":"","last_node":node,"last_checked":stamp(),"result":{"node":node}}
+        ])).unwrap();
+        let factory:SshFactory=Arc::new(|_,_|bail!("synthetic offline"));
+        let peers=Peers::open(tmp.path().into(),18769,factory.clone()).unwrap();
+        let (old_generation,_)=peers.pairing(&old).unwrap();
+        let (new_generation,_)=peers.pairing(&new).unwrap();
+        let (_,before)=peers.retirements(&local).unwrap();
+        assert!(peers.operate_bound(&json!({"action":"replace","endpoint":old,"replacement":new,"replacement_connection":"stale"}),&local,Some(&json!(old_generation))).is_err());
+        peers.operate_bound(&json!({"action":"replace","endpoint":old,"replacement":new,"replacement_connection":new_generation}),&local,Some(&json!(old_generation))).unwrap();
+        assert!(peers.pairing(&old).is_err());
+        let (_,entry)=peers.pairing(&new).unwrap();
+        assert_eq!(entry["name"],"old remark");
+        assert_eq!(entry["replaces"],old);
+        let (ids,after)=peers.retirements(&local).unwrap();
+        assert_eq!(ids,vec![old.clone()]);
+        assert_ne!(before,after);
+        let gossip=json!([{"id":old,"name":"stale","platform":"linux","capabilities":[],"revision":99999999}]);
+        assert!(!peers.directory(&local,Some(&gossip)).unwrap().0.iter().any(|row|row["id"]==old));
+        peers.close();
+        let restored=Peers::open(tmp.path().into(),18769,factory).unwrap();
+        assert!(!restored.directory(&local,Some(&gossip)).unwrap().0.iter().any(|row|row["id"]==old));
+        // An authenticated remote retirement is discovery metadata only.
+        restored.exchange_retirements(&local,&json!([new,owner])).unwrap();
+        assert!(restored.pairing(&new).is_ok());
+        assert_eq!(restored.panel()[0]["directory_retired"],true);
+        assert!(!restored.retirements(&local).unwrap().0.contains(&owner));
+        assert!(restored.exchange_retirements(&local,&json!(["invalid"])).is_err());
+        restored.close();
     }
 }
