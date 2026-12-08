@@ -86,11 +86,17 @@ fn launch() -> Result<()> {
         let port = args[1].to_str().context("管理端口无效。")?.parse()?;
         return node::relay_owner_pipe(port);
     }
+    if args.first().is_some_and(|v| v == "__legacy-proxy") {
+        ensure!(args.len() == 4, "旧连接代理参数无效。");
+        return node::mesh_gateway::legacy_proxy(Path::new(&args[1]), args[2].to_str().context("设备 ID 无效。")?,
+            args[3].to_str().context("设备 ID 无效。")?);
+    }
     if args.first().is_some_and(|v| v == "__mesh-proxy") {
-        ensure!(args.len() == 4, "织域 SSH 代理参数无效。");
+        ensure!(matches!(args.len(),4|5), "织域 SSH 代理参数无效。");
         return node::mesh_gateway::proxy(
             Path::new(&args[1]), args[2].to_str().context("设备 ID 无效。")?,
             args[3].to_str().context("入域标识无效。")?,
+            args.get(4).map(|id|id.to_str().context("本机入域标识无效。")).transpose()?,
         );
     }
     if args.first().is_some_and(|v| v == "__storage-helper") {

@@ -391,29 +391,38 @@ impl Transport {
             let path = path.replace('%',"%%");
             Ok(if cfg!(windows) { format!("\"{path}\"") } else { shell_words::quote(&path).into_owned() })
         };
-        let (command,identity,known,alias,policy) = if let Some(target) = target {
+        let (config,command,identity,known,alias,policy) = if let Some(target) = target {
             ensure!(target.ssh_user == user, "目标成员的 SSH 账户已变化。");
             let local = super::mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
             let helper = native(&std::env::current_exe()?);
             let state = native(&self.state);
-            let command = format!("{} __mesh-proxy {} {} {}",quote_arg(&helper)?,quote_arg(&state)?,
-                endpoint,target.incarnation);
+            let command = format!("{} __mesh-proxy {} {} {} {}",quote_arg(&helper)?,quote_arg(&state)?,
+                endpoint,target.incarnation,local.incarnation);
+            let config = self.state.join("mesh").join(format!("peer-{endpoint}-{}-{}.conf",target.incarnation,local.incarnation));
             let alias = format!("weviar-{endpoint}-{}",target.incarnation);
             let known = member_known_hosts(&self.state, endpoint, &target.incarnation);
             let mut hosts = String::new();
             for key in &target.host_keys { hosts.push_str(&format!("{alias} {key}\n")); }
             if fs::read(&known).ok().as_deref() != Some(hosts.as_bytes()) { atomic(&known,hosts.as_bytes(),false)?; }
-            (command, native(&super::mesh::identity_path(&self.state,&local.incarnation)?), native(&known),alias,
+            (config,command, native(&super::mesh::identity_path(&self.state,&local.incarnation)?), native(&known),alias,
                 "StrictHostKeyChecking yes\n    GlobalKnownHostsFile none\n    UpdateHostKeys no")
         } else {
-            (format!("{proxy} fly --stdio {endpoint}"),native(&self.state.join("ssh_ed25519")),
+            let route = self.state.join("mesh").join(format!("legacy-route-{endpoint}"));
+            let command = if route.try_exists()? {
+                let from = json_file(&route)?;
+                let from = from.as_str().filter(|id|id.len()==64 && id.bytes().all(|b|
+                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).context("原连接来源无效。")?;
+                format!("{} __legacy-proxy {} {from} {endpoint}", quote_arg(&native(&std::env::current_exe()?))?,
+                    quote_arg(&native(&self.state))?)
+            } else { format!("{proxy} fly --stdio {endpoint}") };
+            (self.state.join(format!("peer-{endpoint}-{user}.conf")),
+                command,native(&self.state.join("ssh_ed25519")),
                 native(&self.state.join("known_hosts")),format!("pigeons-{endpoint}"),"StrictHostKeyChecking accept-new")
         };
         ensure!(![&identity,&known,&cmd].iter().any(|s|s.contains(['\r','\n','"'])),
             "状态目录无法表示为 SSH 配置。");
         let identity=identity.replace('%',"%%");
         let known=known.replace('%',"%%");
-        let config = self.state.join(format!("peer-{endpoint}-{user}.conf"));
         let body=format!("Host peer\n    HostName {endpoint}\n    HostKeyAlias {alias}\n    User {user}\n    ProxyCommand {command}\n    IdentityFile \"{identity}\"\n    UserKnownHostsFile \"{known}\"\n    IdentitiesOnly yes\n    BatchMode yes\n    {policy}\n    ConnectTimeout 22\n    ServerAliveInterval 15\n    ServerAliveCountMax 2\n");
         if fs::read(&config).ok().as_deref() != Some(body.as_bytes()) {
             atomic(&config, body.as_bytes(), false)?;

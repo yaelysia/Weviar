@@ -53,6 +53,26 @@ elif sys.argv[1] == 'roost':
 elif sys.argv[1:3] == ['fly','--stdio']:
     with socket.create_connection(('127.0.0.1',int((routes / sys.argv[3]).read_text())), timeout=3) as s:
         s.settimeout(None)
+        # Drop an otherwise unmodified application exchange at a selected
+        # frame boundary to exercise interruption before/after durable adoption.
+        fault = routes / ('drop-once-' + sys.argv[3])
+        if fault.exists():
+            stage = fault.read_text()
+            fault.unlink()
+            incoming = s.makefile('rb')
+            outgoing = sys.stdin.buffer
+            def frame(stream):
+                length = stream.read(4)
+                if len(length) != 4: raise EOFError
+                return length + stream.read(int.from_bytes(length, 'big'))
+            s.sendall(outgoing.read(4) + frame(outgoing))
+            sys.stdout.buffer.write(frame(incoming))
+            sys.stdout.buffer.flush()
+            request = frame(outgoing)
+            if stage == 'receipt':
+                s.sendall(request)
+                frame(incoming)
+            sys.exit(0)
         sources = [s, 0]
         while sources:
             ready, _, _ = select.select(sources, [], [])
@@ -242,6 +262,10 @@ sys.exit(ssh.wait())
                               capture_output=True,env=env,timeout=35)
         self.test.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
         self.test.assertEqual(result.stdout,b'workbench-member')
+        status,body=self.request('POST','/api/nodes',json.dumps({'action':'terminal-list','endpoint':target.endpoint,
+            'connection':'previous-registration'}),{'Content-Type':'application/json','Origin':self.origin,'X-Workbench-Node':self.csrf})
+        self.test.assertNotEqual(status,200)
+        self.test.assertIn('设备连接已变化',json.loads(body)['error'])
         return visible
 
     def ssh_config(self, other):
@@ -255,12 +279,70 @@ sys.exit(ssh.wait())
         self.test.assertEqual(proc.returncode,0,
             (proc.stderr.decode(errors="replace"),proc.stdout.decode(errors="replace"),other.ssh_log.read_text()[-1600:]))
         self.test.assertIn(b'mesh-42',proc.stdout)
-        return self.state / f'peer-{other.endpoint}-{owner}.conf'
+        return self.state/'mesh'/f"peer-{other.endpoint}-{other.profile()['incarnation']}-{self.profile()['incarnation']}.conf"
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux OpenSSH integration fixture")
 class MeshTransportTest(unittest.TestCase):
+    def test_admission_interruption_and_local_stream_lifecycle(self):
+        with tempfile.TemporaryDirectory() as routes:
+            a,b=(MeshNode(self,routes,letter) for letter in 'f0')
+            a.op('mesh-create')
+            ticket=b.op('mesh-join-request')['code']
+            def interrupted(stage):
+                fault=Path(routes)/('drop-once-'+b.endpoint)
+                fault.write_text(stage)
+                status, _ = a.request('POST','/api/nodes',
+                    json.dumps({'action':'mesh-accept','code':ticket}),
+                    {'Content-Type':'application/json','Origin':a.origin,'X-Workbench-Node':a.csrf},timeout=45)
+                self.assertNotEqual(status,200)
+                self.assertFalse(fault.exists())
+
+            interrupted('admission')
+            view=json.loads(a.request('GET','/api/nodes')[1])['mesh']
+            self.assertEqual([m['endpoint'] for m in view['members']],[a.endpoint])
+            authorized=a.home/'.ssh/authorized_keys'
+            self.assertNotIn(b.profile()['public_key'], authorized.read_text() if authorized.exists() else '')
+            interrupted('receipt')
+            a.wait_for_mesh(lambda v:len(v['members'])==2 and b.profile()['public_key'] in authorized.read_text())
+            self.assertFalse((b.state/'mesh/join-request.json').exists())
+
+            def live_ssh(source, target):
+                cfg=source.ssh_config(target)
+                p=subprocess.Popen(['ssh','-F',cfg,'-T','peer','echo ready; cat'],
+                    env={**os.environ,**source.env},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                def cleanup():
+                    p.kill()
+                    p.communicate(timeout=8)
+                self.addCleanup(cleanup)
+                self.assertTrue(select.select([p.stdout],[],[],20)[0])
+                self.assertEqual(p.stdout.readline(),b'ready\n')
+                return p
+
+            incoming=live_ssh(b,a)
+            a.op('disable')
+            incoming.wait(timeout=10)
+            settings=a.state/'receiver.json'
+            self.assertFalse(json.loads(settings.read_text())['enabled'])
+            self.assertTrue(json.loads(a.request('GET','/api/node-health')[1])['mesh_ingress'])
+            a.op('enable',ssh_port=json.loads(settings.read_text())['port'])
+            a.await_get('/api/nodes',200,lambda _:json.loads(settings.read_text())['enabled'])
+            outgoing=live_ssh(b,a)
+            # Existing data streams keep their sockets. New connections cannot
+            # carry B's departure to A until the route is restored.
+            for n in (a,b):
+                (Path(routes)/n.endpoint).unlink()
+            b.op('mesh-leave')
+            outgoing.wait(timeout=10)
+            self.assertIn(b.profile()['public_key'],authorized.read_text())
+
     def test_one_way_legacy_owner_connection_migrates_without_panel_action(self):
+        self.check_one_way_migration(already_joined=False)
+
+    def test_late_one_way_migration_preserves_manually_managed_key(self):
+        self.check_one_way_migration(already_joined=True)
+
+    def check_one_way_migration(self, already_joined):
         import pwd
         with tempfile.TemporaryDirectory() as routes:
             a,b=(MeshNode(self,routes,letter,autostart=False) for letter in 'de')
@@ -269,6 +351,8 @@ class MeshTransportTest(unittest.TestCase):
             login=a.state/'ssh_ed25519'
             subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',str(login)],check=True)
             legacy=' '.join(Path(str(login)+'.pub').read_text().split()[:2])+f' wevia-{a.endpoint}'
+            if already_joined:
+                legacy=' '.join(legacy.split()[:2])+' my original login'
             manual='restrict '+(b.home/'sshd_ed25519.pub').read_text().strip()
             authorized=b.home/'.ssh/authorized_keys'
             authorized.parent.mkdir(mode=0o700)
@@ -277,6 +361,8 @@ class MeshTransportTest(unittest.TestCase):
             (a.state/'nodes.json').write_text(json.dumps([{'endpoint':b.endpoint,'ssh_user':user,'name':'old target'}]))
             b.restart()
             b.await_get('/api/node-info',200,lambda raw:json.loads(raw).get('endpoint')==b.endpoint)
+            if already_joined:
+                b.op('mesh-create')
             a.restart()
             deadline=time.monotonic()+130
             observations={}
@@ -293,7 +379,11 @@ class MeshTransportTest(unittest.TestCase):
             else:
                 self.fail(f'legacy migration did not converge: {observations}; sshd: {b.ssh_log.read_text()[-1400:]}')
             self.assertEqual(views[0]['domain'],views[1]['domain'])
-            self.assertNotIn(legacy,authorized.read_text())
+            if already_joined:
+                self.assertIn(legacy,authorized.read_text())
+                self.assertTrue((a.state/'mesh'/f'legacy-route-{b.endpoint}').is_file())
+            else:
+                self.assertNotIn(legacy,authorized.read_text())
             self.assertIn(manual,authorized.read_text())
             a.ssh_config(b)
             b.ssh_config(a)
@@ -356,8 +446,13 @@ class MeshTransportTest(unittest.TestCase):
             self.assertFalse(result.get('authorization_error'),result)
             self.assertIn(new['public_key'],authorized.read_text())
             self.assertNotIn(old['public_key'],authorized.read_text())
-            c.ssh_config(b)
+            current_config=c.ssh_config(b)
             b.ssh_config(c)
+            self.assertNotEqual(old_login().returncode,0)
+            # Even through the fresh membership proxy the saved, old SSH
+            # credential is rejected by the remote OpenSSH server.
+            lines=current_config.read_text().splitlines()
+            old_config.write_text('\n'.join(f'    IdentityFile "{saved_key}"' if line.lstrip().startswith('IdentityFile ') else line for line in lines)+'\n')
             probe=old_login()
             self.assertNotEqual(probe.returncode,0)
             self.assertIn(b'Permission denied',probe.stderr)

@@ -208,9 +208,16 @@ fn run(args: &[String]) -> io::Result<i32> {
             return Ok(0);
         }
     }
-    if let [op, state, endpoint, incarnation] = args {
-        if op == "__mesh-proxy" {
-            node::mesh_gateway::proxy(Path::new(state), endpoint, incarnation).map_err(io::Error::other)?;
+    if let [op, state, from, to] = args {
+        if op == "__legacy-proxy" {
+            node::mesh_gateway::legacy_proxy(Path::new(state), from, to).map_err(io::Error::other)?;
+            return Ok(0);
+        }
+    }
+    if let [op, state, endpoint, incarnation, tail @ ..] = args {
+        if op == "__mesh-proxy" && tail.len() <= 1 {
+            node::mesh_gateway::proxy(Path::new(state), endpoint, incarnation, tail.first().map(String::as_str))
+                .map_err(io::Error::other)?;
             return Ok(0);
         }
     }

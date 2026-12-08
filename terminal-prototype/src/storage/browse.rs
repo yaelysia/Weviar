@@ -481,3 +481,35 @@ fn render(
     }
     (entries, cursor)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::{mesh, transport, write_json};
+    use std::fs;
+
+    #[test]
+    fn mesh_pool_uses_the_selected_login_key_and_host_pin_without_v1_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        let dir = state.join("mesh");
+        fs::create_dir(&dir).unwrap();
+        let own = "c".repeat(32);
+        let incarnation = "d".repeat(32);
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4";
+        write_json(&dir.join("profile.json"), &json!({"endpoint":"a".repeat(64),"member":"1".repeat(64),
+            "incarnation":own,"ssh_user":"owner","public_key":key,"host_keys":[key],"name":"local"})).unwrap();
+        fs::write(mesh::identity_path(state,&own).unwrap(), b"login").unwrap();
+        let peer = Peer { endpoint:"b".repeat(64), name:"peer".into(), platform:"linux".into(),
+            status:"online".into(), connection:"bound".into(), can_transfer:true, mesh_incarnation:Some(incarnation.clone()) };
+        let hosts=transport::member_known_hosts(state,&peer.endpoint,&incarnation);
+        let rt=Runtime::new(state.into(),state.into());
+        assert!(rt.peer_cache_key(&peer,"config").is_none());
+        fs::write(&hosts,b"original").unwrap();
+        let first=rt.peer_cache_key(&peer,"config").unwrap();
+        fs::write(&hosts,b"replacement").unwrap();
+        assert_ne!(rt.peer_cache_key(&peer,"config").unwrap(),first);
+        fs::remove_file(mesh::identity_path(state,&own).unwrap()).unwrap();
+        assert!(rt.peer_cache_key(&peer,"config").is_none());
+    }
+}

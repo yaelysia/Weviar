@@ -97,6 +97,10 @@ impl View {
         self.members.contains_key(instance) && !self.removed.contains(instance) && !self.conflicts.contains(instance)
     }
 
+    pub fn conflicted(&self) -> Vec<Profile> {
+        self.conflicts.iter().filter_map(|key|self.members.get(key).cloned()).collect()
+    }
+
     pub fn active(&self) -> Vec<Profile> {
         self.members.iter().filter(|(i, _)| self.permits(i)).map(|(_, p)| p.clone()).collect()
     }
@@ -171,10 +175,6 @@ impl Proof {
     pub fn verify(&self) -> Result<View> {
         ensure!(self.version == 1 && !self.entries.is_empty() && self.entries.len() <= LIMIT
             && hex_id(&self.domain, 64), "织域名册格式无效。");
-        if self.entries.len() > CHANGE_LIMIT {
-            ensure!(self.entries.values().filter(|e| !matches!(e.checkpoint.change, Change::Remove(_))).count() <= CHANGE_LIMIT,
-                "织域普通变更历史已满，保留空间只用于撤权。");
-        }
         ensure!(self.canonical()? == self.domain, "织域标识与其创域记录不符。");
         let mut children = BTreeMap::<&str, Vec<&str>>::new();
         let mut counts = BTreeMap::<&str, usize>::new();
@@ -229,6 +229,12 @@ impl Proof {
                 let pos: usize = *positions.get(parent.as_str()).context("无效织域历史。")?;
                 for (a, b) in ancestors.iter_mut().zip(&closure[pos]) { *a |= b; }
                 ancestors[pos / 64] |= 1 << (pos % 64);
+            }
+            if self.entries.len()>CHANGE_LIMIT && !matches!(c.change,Change::Remove(_)) {
+                // Independently signed final slots on disconnected devices are
+                // both valid. Enforce the issuing frontier's ordinary budget.
+                ensure!(ancestors.iter().map(|word|word.count_ones() as usize).sum::<usize>()<CHANGE_LIMIT,
+                    "织域普通变更历史已满，保留空间只用于撤权。");
             }
             let index = ordered.len();
             ordered.push(c);
@@ -397,7 +403,12 @@ fn resolve(ordered: &[&Checkpoint], closure: &[Ancestors], subset: &Ancestors) -
     for (key,versions) in grants {
         if !accepted.contains(&key){continue;}
         let profile=versions[0].1;
-        ensure!(versions.iter().all(|(_,p)|*p==profile),"相同入域身份对应多个设备资料。");
+        // Concurrent approvals of incompatible descriptors for one identity
+        // cannot grant SSH. Keep the retirement target addressable so this
+        // one conflict does not prevent unrelated withdrawals from syncing.
+        if versions.iter().any(|(_,p)|*p!=profile) && !view.removed.contains(&key) {
+            view.conflicts.insert(key.clone());
+        }
         let valid=versions.iter().any(|(i,_)|retired_at.iter().all(|(other,rs)|
             other.member!=key.member || **other==key || rs.iter().all(|r|
                 contains(&closure[*i],*r) || contains(&closure[*r],*i))));
@@ -423,7 +434,7 @@ fn resolve(ordered: &[&Checkpoint], closure: &[Ancestors], subset: &Ancestors) -
         }
     }
     let mut seen = BTreeMap::new();
-    let mut conflict = BTreeSet::new();
+    let mut conflict = std::mem::take(&mut view.conflicts);
     for (key,p) in &view.members {
         if view.removed.contains(key) { continue; }
         for attr in [("member", &p.member), ("endpoint", &p.endpoint), ("login", &p.public_key)] {

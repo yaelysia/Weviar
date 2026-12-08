@@ -9,15 +9,15 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-struct Flight {
-    input: Option<ChildStdin>,
-    output: ChildStdout,
+pub(super) struct Flight {
+    pub(super) input: Option<ChildStdin>,
+    pub(super) output: ChildStdout,
     child: Arc<Mutex<Child>>,
     timer: Option<mpsc::Sender<()>>,
 }
 
 impl Flight {
-    fn connect(state: &Path, target: &str) -> Result<Self> {
+    pub(super) fn connect(state: &Path, target: &str) -> Result<Self> {
         ensure!(hex(target,64), "织域设备地址无效。");
         let binary = Transport::new(state).ensure()?;
         let mut child = quiet(Command::new(binary).args(["fly","--stdio",target]))
@@ -46,14 +46,22 @@ impl Flight {
         let child = self.child.clone();
         thread::spawn(move || {
             while stopped.recv_timeout(Duration::from_secs(1)) == Err(mpsc::RecvTimeoutError::Timeout) {
-                let live = mesh::active(&state)
-                    .is_ok_and(|members| members.iter().any(|p|p.same_enrollment(&local)) && members.iter().any(|p|p.same_enrollment(&target)));
+                let live = mesh::enrollments_active(&state, &local, &target).unwrap_or(false);
                 if !live {
                     let _ = child.lock().unwrap().kill();
                     break;
                 }
             }
         });
+        self.copy_stdio()
+    }
+
+    pub(super) fn copy_legacy(mut self) -> Result<()> {
+        self.timer.take();
+        self.copy_stdio()
+    }
+
+    fn copy_stdio(mut self) -> Result<()> {
         let mut input = self.input.take().context("SSH 管道已关闭。")?;
         thread::spawn(move || { let _ = io::copy(&mut io::stdin().lock(), &mut input); });
         // StdoutLock is line buffered. SSH key exchange and interactive input
@@ -142,10 +150,11 @@ pub(super) fn sync(state:&Path, local:&mesh::Profile, target:&mesh::Profile) -> 
     Ok(reply.applied)
 }
 
-pub fn proxy(state:&Path, endpoint:&str, incarnation:&str) -> Result<()> {
+pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, local_incarnation:Option<&str>) -> Result<()> {
     let profiles = mesh::active(state)?;
     let member = mesh::local_member(state)?;
     let local = profiles.iter().find(|p|p.member == member).context("本机已退出织域。")?;
+    ensure!(local_incarnation.is_none_or(|inc|inc==local.incarnation),"本机入域身份已变化。");
     let target = profiles.iter().find(|p|p.endpoint == endpoint && p.incarnation == incarnation)
         .context("目标成员身份已变化。")?;
     let (flight,reply) = exchange(state,local,target,Action::Ssh,None,None)?;

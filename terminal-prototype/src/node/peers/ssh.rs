@@ -21,11 +21,10 @@ impl Peers {
     ) -> Result<T> {
         let reg = lock(&self.inner);
         ensure!(!self.stopped.load(Ordering::Acquire), "节点正在退出。");
+        ensure!(expected.is_empty() || !reg.suspended, "织域访问已暂停。");
         for (id, token) in expected {
-            ensure!(
-                reg.pairs.get(id).is_some_and(|p| &p.generation == token),
-                "设备连接已变化。"
-            );
+            let pair = reg.pairs.get(id).filter(|p| &p.generation == token).context("设备连接已变化。")?;
+            self.verify_binding(id, &pair.entry)?;
         }
         action()
     }
@@ -38,6 +37,7 @@ impl Peers {
         token: &str,
     ) -> Result<&'a Pair> {
         ensure!(!self.stopped.load(Ordering::Acquire), "节点正在退出。");
+        ensure!(!reg.suspended, "织域访问已暂停。");
         reg.pairs
             .get(id)
             .filter(|p| p.generation == token && p.entry["ssh_user"] == user)
@@ -47,7 +47,7 @@ impl Peers {
     pub fn ssh(&self, id: &str, user: &str, pairing: &str) -> Result<Vec<String>> {
         self.checked(&lock(&self.inner), id, user, pairing)?;
         let command = (self.ssh)(id, user)?;
-        self.checked(&lock(&self.inner), id, user, pairing)?;
+        self.verify_binding(id, &self.checked(&lock(&self.inner), id, user, pairing)?.entry)?;
         ensure!(command.len() >= 3, "节点 SSH 命令无效。");
         Ok(command)
     }
@@ -104,7 +104,7 @@ impl Peers {
 
     fn channel(&self, id: &str, user: &str, token: &str) -> Result<Arc<Channel>> {
         let reg = lock(&self.inner);
-        self.checked(&reg, id, user, token)?;
+        self.verify_binding(id, &self.checked(&reg, id, user, token)?.entry)?;
         self.pool
             .channel((id.into(), user.into(), token.into()))
             .map_err(|_| anyhow!("设备连接已变化。"))
@@ -185,7 +185,7 @@ impl Peers {
             Ok(Reply(status, raw, route)) => (status, as_json(&raw)?, route.to_owned(), true),
             Err(_) => {
                 self.checked(&lock(&self.inner), id, user, token)?;
-                let (status,bytes,err)=legacy(&native,&["-n","-T","peer",&format!("curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:{fallback_port}/api/node-info")],None,30,|| self.stopped.load(Ordering::Acquire))?;
+                let (status,bytes,err)=legacy(&native,&["-n","-T","peer",&format!("curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:{fallback_port}/api/node-info")],None,30,|| self.checked(&lock(&self.inner),id,user,token).is_err())?;
                 ensure!(
                     status.code() != Some(255),
                     "SSH 握手或登录失败，请检查对端接入和公钥授权。"
@@ -252,7 +252,7 @@ impl Peers {
                     ensure!(code == 200, "对端未返回有效目录。");
                     as_json(&body)?
                 } else {
-                    let (code,raw,_)=legacy(&native,&["-T","peer",&format!("curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 8 -H Content-Type:application/json --data-binary @- http://127.0.0.1:{fallback_port}/api/directory")],Some(&outgoing),22,|| self.stopped.load(Ordering::Acquire))?;
+                    let (code,raw,_)=legacy(&native,&["-T","peer",&format!("curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 8 -H Content-Type:application/json --data-binary @- http://127.0.0.1:{fallback_port}/api/directory")],Some(&outgoing),22,|| self.checked(&lock(&self.inner),id,user,token).is_err())?;
                     ensure!(code.success(), "对端未返回有效目录。");
                     serde_json::from_slice(&raw)?
                 };
@@ -347,10 +347,12 @@ impl Peers {
                 );
                 return Ok(capabilities::Component { url: base, pairing: Some("local".into()) });
             }
+            ensure!(!reg.suspended, "织域访问已暂停。");
             let pair = reg
                 .pairs
                 .get(id)
                 .context("此设备尚未授权访问或未公布该能力，请重新探测。")?;
+            self.verify_binding(id, &pair.entry)?;
             if let Some((generation,account))=expected {
                 ensure!(pair.generation==generation && pair.entry["ssh_user"]==account,"设备连接或账户已变化。");
             }
@@ -391,8 +393,7 @@ impl Peers {
         let listen = socket.local_addr()?.port();
         drop(socket);
         let base = format!("http://127.0.0.1:{listen}");
-        let argv = (self.ssh)(id, &user)?;
-        ensure!(argv.len() >= 3, "节点 SSH 命令无效。");
+        let argv = self.ssh(id, &user, pairing.as_deref().context("设备连接已变化。")?)?;
         ensure!(
             !tunnel.closed.load(Ordering::Acquire),
             "设备连接已变化，请重新探测。"

@@ -25,7 +25,7 @@ pub fn busy(v: &Value) -> bool {
         Some("queued" | "running" | "checking" | "downloading" | "switching")
     )
 }
-pub(super) fn output(
+pub(crate) fn output(
     cmd: &mut Command,
     timeout: u64,
     input: Option<&[u8]>,

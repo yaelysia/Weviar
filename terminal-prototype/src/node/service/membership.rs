@@ -11,6 +11,10 @@ pub(super) struct Runtime {
     departures: Mutex<Option<BTreeMap<String,(PathBuf,String)>>>,
     legacy: Mutex<BTreeSet<String>>,
     inbound: Mutex<BTreeSet<String>>,
+    // Pre-upgrade SSH keys without a Wevia endpoint tag grant only access to
+    // the original sshd challenge. They never become managed grants.
+    unlabelled: Mutex<BTreeSet<String>>,
+    verified: Mutex<BTreeMap<String,(String,Instant)>>,
     view: Mutex<Value>,
     schedule: Mutex<Schedule>,
 }
@@ -24,7 +28,7 @@ struct Schedule {
 }
 impl Runtime {
     pub(super) fn new() -> Self {
-        Self { projection:Mutex::new(()),departures:Default::default(),legacy:Default::default(),inbound:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
+        Self { projection:Mutex::new(()),departures:Default::default(),legacy:Default::default(),inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
             schedule:Mutex::new(Schedule {busy:false,next:Instant::now(),due:BTreeMap::new(),
                 signature:vec![],confirmed:BTreeSet::new(),reconcile:Instant::now()}) }
     }
@@ -43,6 +47,10 @@ impl Node {
         self.legacy_candidates().iter().any(|id|id==endpoint) || self.fabric.inbound.lock().unwrap().contains(endpoint)
     }
     pub(crate) fn mesh_legacy_allowed(&self)->bool {
+        {
+            let view = self.fabric.view.lock().unwrap();
+            if view["left"] == true || view["unavailable"] == true || view["conflicted"] == true { return false; }
+        }
         !self.legacy_candidates().is_empty() || !self.fabric.inbound.lock().unwrap().is_empty()
     }
     fn mesh_ingress(&self)->Result<()> {
@@ -81,7 +89,17 @@ impl Node {
         };
         let device=self.device();
         let name=device["name"].as_str().filter(|s|!s.is_empty()).unwrap_or(&self.hostname);
-        mesh::profile(&self.state,&endpoint,&self.owner,name,port,self.port)
+        // Before issuing a new application, persist notice of an earlier exit.
+        // The new domain can replace the old ledger as soon as this returns.
+        let prior = mesh::current_profile(&self.state)?;
+        let profile = mesh::profile(&self.state,&endpoint,&self.owner,name,port,self.port)?;
+        if prior.as_ref().is_some_and(|old|old.incarnation != profile.incarnation) {
+            self.queue_previous_exits()?;
+        } else if mesh::domain(&self.state)?.is_some() && !mesh::active(&self.state)?.iter().any(|p|p.same_enrollment(&profile)) {
+            // Retry a prior failed queue write, including after process restart.
+            self.queue_previous_exits()?;
+        }
+        Ok(profile)
     }
     pub(super) fn mesh_panel(&self)->Value {
         let mut view=self.fabric.view.lock().unwrap().clone();
@@ -130,40 +148,87 @@ impl Node {
             }
         };
         *self.fabric.inbound.lock().unwrap()=keys.into_keys().collect();
-        if mesh::domain(&self.state)?.is_some() {
+        let snapshot = self.state.join("mesh/legacy-unlabelled.json");
+        let unlabelled = if snapshot.try_exists()? {
+            serde_json::from_value(json_file(&snapshot)?)?
+        } else if !mesh::has_history(&self.state)? {
+            match mesh_keys::unlabelled_grants() {
+                Ok(keys) => {
+                    crate::node::private_directory(snapshot.parent().unwrap())?;
+                    write_json(&snapshot, &json!(keys))?;
+                    keys
+                }
+                Err(e) => { eprintln!("无法读取旧 SSH 公钥：{e}"); BTreeSet::new() }
+            }
+        } else { BTreeSet::new() };
+        *self.fabric.unlabelled.lock().unwrap() = unlabelled;
+        if mesh::has_history(&self.state)? {
             // Ledger corruption blocks the managed path. Local projection failures
             // (e.g. Windows account ACL) stay visible and are retried by the node.
             let _=self.apply_mesh();
-            if mesh::update_control_port(&self.state,self.port)? { let _=self.apply_mesh(); }
+            match mesh::update_control_port(&self.state,self.port) {
+                Ok(true) => { let _ = self.apply_mesh(); }
+                Err(e) => eprintln!("无法更新成员控制端口：{e}"),
+                Ok(false) => {}
+            }
         }
         Ok(())
     }
     pub(crate) fn apply_mesh(&self)->Result<()> {
         let _apply=self.fabric.projection.lock().unwrap();
-        let Some((domain, active, history)) = mesh::roster(&self.state)? else { return Ok(()); };
-        let self_key = mesh::local_member(&self.state)?;
-        let enrolled = active.iter().any(|p| p.member == self_key);
+        let (domain, active, history, conflicts) = match mesh::roster(&self.state) {
+            Ok(Some(roster)) => roster,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                // A damaged ledger cannot authorize live streams. Leave private
+                // identities and migration data intact so a restored ledger can recover.
+                self.gateway.disconnect_ssh();
+                let cleanup = mesh_keys::apply(&self.state, "", &[], &BTreeMap::new());
+                for p in self.peers.panel() {
+                    if let Some(id) = p["endpoint"].as_str() { self.storage.forget(id); }
+                }
+                self.peers.suspend_members();
+                let detail = match cleanup {
+                    Err(cleanup) => format!("名册无法读取：{e}；本机 SSH 撤权：{cleanup}"),
+                    Ok(_) => format!("名册无法读取：{e}"),
+                };
+                *self.fabric.view.lock().unwrap() = json!({"domain":null,"members":[],"error":detail,"unavailable":true});
+                bail!("{detail}");
+            }
+        };
+        let mut errors = Vec::new();
+        let self_key = match mesh::local_member(&self.state) {
+            Ok(key) => key,
+            Err(e) => { errors.push(e.to_string()); String::new() }
+        };
+        let own_profile = mesh::current_profile(&self.state);
+        let own_instance = own_profile.as_ref().ok().and_then(Option::as_ref);
+        let is_ours = |p: &mesh::Profile| own_instance.is_some_and(|own| own.member == p.member && own.incarnation == p.incarnation);
+        let key_available = own_instance.is_some_and(|own| own.member == self_key);
+        if !key_available && errors.is_empty() {
+            errors.push("本机入域资料与签名身份不一致。".to_owned());
+        }
+        let conflicted = conflicts.iter().any(is_ours);
+        let enrolled = key_available && active.iter().any(is_ours);
         let wanted: Vec<_> = active.iter().filter(|p| enrolled && p.member != self_key).cloned().collect();
         let known: HashSet<_> = history.iter().map(|p| p.endpoint.clone()).collect();
         self.fabric.inbound.lock().unwrap().retain(|id| enrolled && !known.contains(id));
+        if !enrolled { self.gateway.disconnect_ssh(); }
         self.gateway.prune(&wanted.iter().map(|p|(p.endpoint.clone(),p.incarnation.clone())).collect::<Vec<_>>());
-        let mut errors = Vec::new();
+        let left = key_available && !enrolled && !conflicted && own_instance.is_some_and(|own|
+            history.iter().any(|p| p.incarnation==own.incarnation && p.member==own.member));
 
-        if !enrolled {
+        if left {
             // Delivery and local revocation are independent. Always continue
             // cleaning grants even if the outbox is temporarily unwritable.
             if let Err(e) = (|| -> Result<()> {
-                if let Some(local) = mesh::current_profile(&self.state)? {
-                    if history.iter().any(|p| p.member == local.member && p.incarnation == local.incarnation) {
-                        self.queue_leave(&local, &domain, &active)?;
-                    }
-                }
+                if let Some(local) = own_instance { self.queue_leave(local, &domain, &active)?; }
                 Ok(())
             })() { errors.push(format!("退出通知：{e}")); }
         }
 
         let migrated = match mesh_keys::load_legacy(&self.state.join("mesh/legacy-keys.json")) {
-            Ok(mut keys) => { keys.retain(|id, _| known.contains(id) || !enrolled); keys }
+            Ok(mut keys) => { keys.retain(|id, _| known.contains(id) || left); keys }
             Err(e) => { errors.push(format!("旧 SSH 授权：{e}")); BTreeMap::new() }
         };
         let blocked = match mesh_keys::apply(&self.state, &domain, &wanted, &migrated) {
@@ -180,7 +245,7 @@ impl Node {
             }
         };
         for p in history.iter().filter(|p| p.member == self_key &&
-            !active.iter().any(|a| a.member == p.member && a.incarnation == p.incarnation)) {
+            !active.iter().chain(&conflicts).any(|a| a.member == p.member && a.incarnation == p.incarnation)) {
             if let Err(e) = mesh::identity_path(&self.state, &p.incarnation).and_then(|key| match fs::remove_file(key) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 other => Ok(other?),
@@ -197,7 +262,9 @@ impl Node {
                 self.storage.forget(id);
             }
         }
-        if let Err(e) = self.peers.project_members(&wanted, &known, &legacy, !enrolled) {
+        if !enrolled && !left {
+            self.peers.suspend_members();
+        } else if let Err(e) = self.peers.project_members(&wanted, &known, &legacy, left) {
             errors.push(format!("本机设备连接：{e}"));
         }
         let error = (!errors.is_empty()).then(|| errors.join("；"));
@@ -216,7 +283,12 @@ impl Node {
         }
         schedule.reconcile = Instant::now() + Duration::from_secs(if error.is_some() {10} else {60});
         drop(schedule);
-        *self.fabric.view.lock().unwrap() = json!({"domain":enrolled.then_some(domain),"left":!enrolled,"members":rows,
+        let conflict_rows: Vec<_> = conflicts.iter().filter(|_|enrolled || conflicted).map(|p|json!({
+            "endpoint":p.endpoint,"incarnation":p.incarnation,"name":p.name,"member":p.member,
+            "ssh_user":p.ssh_user,"local":is_ours(p)
+        })).collect();
+        *self.fabric.view.lock().unwrap() = json!({"domain":(enrolled || conflicted).then_some(domain),"left":left,
+            "unavailable":!key_available,"conflicted":conflicted,"conflicts":conflict_rows,"members":rows,
             "error":error,"requires_shared_admin":error.as_deref().is_some_and(|e|e.contains("需要确认使用本机 Windows"))});
         if let Some(e) = error { bail!("{e}"); }
         Ok(())
@@ -247,12 +319,15 @@ impl Node {
             "mesh-migrate-status" | "mesh-migrate-offer" => return self.legacy_mesh_operation(op,v),
             "mesh-leave"=>{
                 let profile=mesh::current_profile(&self.state)?.context("尚未加入织域。")?;
-                mesh::retire(&self.state,&profile.endpoint,&profile.incarnation)?;
+                mesh::retire_with_member(&self.state,&profile.endpoint,&profile.incarnation,Some(&profile.member))?;
             }
             "mesh-retire"=>{
                 let target=str_field(v,"endpoint")?;
-                ensure!(self.membership_identity()!=target,"请使用退出织域。");
-                mesh::retire(&self.state,target,str_field(v,"incarnation")?)?;
+                let incarnation = str_field(v,"incarnation")?;
+                let member = v["member"].as_str();
+                ensure!(!mesh::current_profile(&self.state)?.is_some_and(|p|p.endpoint == target &&
+                    p.incarnation == incarnation && member.is_none_or(|m| m == p.member)), "请使用退出织域。");
+                mesh::retire_with_member(&self.state,target,incarnation,member)?;
             }
             "mesh-enable-shared-admin"=>{
                 ensure!(cfg!(windows),"仅 Windows 管理员账户使用此设置。");
@@ -267,13 +342,13 @@ impl Node {
         let now=Instant::now();
         if self.fabric.schedule.lock().unwrap().reconcile<=now {
             self.fabric.schedule.lock().unwrap().reconcile=now+Duration::from_secs(60);
-            if mesh::domain(&self.state)?.is_some() {let _=self.apply_mesh();}
+            if mesh::has_history(&self.state)? {let _=self.apply_mesh();}
         }
         let mut plan=self.fabric.schedule.lock().unwrap();
         if plan.busy || plan.next>now {return Ok(());}
         plan.next=now+Duration::from_secs(2);
         let mut tasks:BTreeSet<String>=self.legacy_candidates().into_iter().collect();
-        if mesh::domain(&self.state)?.is_some() {
+        if self.fabric.view.lock().unwrap()["domain"].is_string() {
             let local=self.membership_identity();
             let active:BTreeSet<_>=plan.signature.iter().map(|(id,_,_)|id.as_str()).collect();
             // Deliver a retirement to the old installation when it returns.
@@ -283,7 +358,10 @@ impl Node {
                 .map(|p|p.endpoint));
         }
         let outbox=self.departures()?;
-        if self.fabric.view.lock().unwrap()["left"]==true {tasks.clear();}
+        {
+            let view=self.fabric.view.lock().unwrap();
+            if view["left"]==true || view["unavailable"]==true {tasks.clear();}
+        }
         tasks.extend(outbox.keys().cloned());
         plan.due.retain(|id,_|tasks.contains(id));
         let candidate=tasks.iter().filter(|id|plan.due.get(*id).is_none_or(|(t,_)|*t<=now))

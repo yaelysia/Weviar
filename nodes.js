@@ -184,21 +184,26 @@ function sharedDevice(endpoint) {
 }
 
 function clearChangedConnections(previous, next) {
-    const accounts = new Map(next.peers.map(peer => [peer.endpoint, peer.ssh_user]));
+    const peers = new Map(next.peers.map(peer => [peer.endpoint, peer]));
     const connections = new Map((next.storage_devices || []).map(source => [source.id, source.connection]));
     const oldConnections = new Map((previous?.storage_devices || []).map(source => [source.id, source.connection]));
-    const generations = new Map((next.mesh?.members || []).map(member => [member.endpoint, member.incarnation]));
+    const generations = new Map((next.mesh?.members || []).map(member => [member.endpoint, member]));
     const stale = new Set((previous?.mesh?.members || []).filter(member =>
-        member.incarnation !== generations.get(member.endpoint)).map(member => member.endpoint));
+        member.incarnation !== generations.get(member.endpoint)?.incarnation
+        || member.member !== generations.get(member.endpoint)?.member).map(member => member.endpoint));
     for (const peer of previous?.peers || []) {
-        const oldConnection = oldConnections.get('peer/' + peer.endpoint);
-        const changed = oldConnection && oldConnection !== connections.get('peer/' + peer.endpoint);
-        if (!accounts.has(peer.endpoint) || accounts.get(peer.endpoint) !== peer.ssh_user || changed) stale.add(peer.endpoint);
+        const current = peers.get(peer.endpoint);
+        const oldConnection = peer.connection || oldConnections.get('peer/' + peer.endpoint);
+        const changed = oldConnection && oldConnection !== (current?.connection || connections.get('peer/' + peer.endpoint));
+        if (!current || current.ssh_user !== peer.ssh_user || changed) stale.add(peer.endpoint);
     }
     for (const endpoint of stale) {
         terminalResults.delete(keyFor({kind: 'terminal', endpoint}));
         sessionPanels.delete(keyFor({kind: 'sessions', endpoint}));
         selectedSessions.delete(keyFor({kind: 'sessions', endpoint}));
+    }
+    if (stale.size && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('wevia-connections-invalidated', {detail: stale}));
     }
 }
 
@@ -301,7 +306,7 @@ function claudeLink(peer, local = false) {
         const tab = window.open('about:blank', '_blank');
         if (tab) tab.opener = null;
         openTab('claude', target);
-        perform({action:'claude-open', endpoint:target.endpoint}, result => {
+        perform({action:'claude-open', endpoint:target.endpoint, connection:target.connection}, result => {
             if (tab && !tab.closed) tab.location.replace(result.url);
             else location.assign(result.url);
         }, error => {
@@ -767,7 +772,7 @@ function renderDevice() {
     const canOperate = isLocal || Boolean(peer);
     $('manage-device').disabled = !isLocal && !(peer?.result?.node || peer?.last_node)?.capabilities?.includes('node.management.v1');
     const ssh = source?.capabilities?.includes('terminal.ssh');
-    updateList('capabilities', [layout.selected, name, offers, nativeConsole, nativeHistory, boundConsole, sessions, codexDelegate, canOperate, ssh, Boolean(operation)], () => {
+    updateList('capabilities', [layout.selected, peer?.connection, name, offers, nativeConsole, nativeHistory, boundConsole, sessions, codexDelegate, canOperate, ssh, Boolean(operation)], () => {
         const rows = [];
         if (sessions) {
             const manage = canOperate ? button('管理会话', () => openTab('sessions', peer || {endpoint: LOCAL, name}),'primary') : null;
@@ -845,10 +850,11 @@ function renderSettings() {
     renderMembers();
 }
 
-function retireMember(member) {
+function retireMember(member, conflict = false) {
     if (!member?.incarnation || operation) return;
-    if (!confirm('从整个织域退役 ' + (member.name || member.endpoint) + '？其他成员将同步撤销本次入域的访问授权。')) return;
-    return perform({action: 'mesh-retire', endpoint: member.endpoint, incarnation: member.incarnation}, () => {
+    const name = (member.name || member.endpoint) + (conflict ? '（入域 ' + member.incarnation + '，签名身份 ' + member.member + '）' : '');
+    if (!confirm('从整个织域退役 ' + name + '？其他成员将同步撤销本次入域的访问授权。')) return;
+    return perform({action: 'mesh-retire', endpoint: member.endpoint, incarnation: member.incarnation, member: member.member}, () => {
         if (layout.selected === member.endpoint) {
             layout.selected = LOCAL;
             saveLayout();
@@ -860,14 +866,13 @@ function retireMember(member) {
 function renderMembers() {
     const mesh = snapshot.mesh || {};
     const joined = Boolean(mesh.domain);
-    const locked = !snapshot.mesh || Boolean(operation);
-    const self = snapshot.directory_self || snapshot.local.endpoint;
-    $('mesh-domain').textContent = joined ? '织域 ID · ' + mesh.domain : mesh.left ? '本机已退出织域' : '本机尚未加入织域';
+    const locked = !snapshot.mesh || Boolean(mesh.conflicted || mesh.unavailable) || Boolean(operation);
+    $('mesh-domain').textContent = mesh.unavailable ? '本机名册不可用，织域访问已暂停。' : mesh.conflicted ? '本机入域身份冲突，访问已暂停。请在有效成员上处理冲突。' : joined ? '织域 ID · ' + mesh.domain : mesh.left ? '本机已退出织域' : '本机尚未加入织域';
     show('mesh-error', mesh.error || '');
     $('mesh-admin').hidden = !mesh.requires_shared_admin;
     $('mesh-admin').disabled = locked;
-    $('mesh-enroll').hidden = joined;
-    $('mesh-accept-form').hidden = $('mesh-leave').hidden = !joined;
+    $('mesh-enroll').hidden = joined || Boolean(mesh.conflicted || mesh.unavailable);
+    $('mesh-accept-form').hidden = $('mesh-leave').hidden = !joined || Boolean(mesh.conflicted || mesh.unavailable);
     for (const id of ['mesh-create','mesh-request','mesh-leave']) $(id).disabled = locked;
     $('mesh-accept').disabled = locked || !previewApplication();
     if (joined) {
@@ -880,33 +885,39 @@ function renderMembers() {
     show('mesh-propagation', unsynced.length ? (mesh.left ? '退出通知等待送达' : '成员变更等待同步') + ' · '
         + unsynced.map(id => devices.get(id)?.name || id).join('、') : '');
     const members = (mesh.members || []).map(member => {
-        const local = member.local || member.endpoint === self;
+        const local = member.local === true;
         const peer = findPeer(member.endpoint);
         const reachable = local ? '本机' : peer ? peerState(peer).label : '尚无连接采样';
         return {member, local, reachable, name: devices.get(member.endpoint)?.name || member.name || member.endpoint};
     });
-    updateList('members', [members, locked], () => {
-        if (!members.length) return [create('p', '暂无成员', 'quiet empty')];
+    const conflicts = new Map((mesh.conflicts || []).map(member =>
+        [member.member + '/' + member.incarnation, {member, conflict:true, local:member.local === true,
+            name:member.name || member.endpoint}]));
+    updateList('members', [members, [...conflicts.values()], locked], () => {
+        if (!members.length && !conflicts.size) return [create('p', '暂无成员', 'quiet empty')];
         const table = create('div', '', 'member-table');
         const head = create('div', '', 'member-table-head');
         head.append(...['设备', 'SSH 账号', '本机授权 / 连接', '操作'].map(label => create('span', label)));
         table.append(head);
-        for (const {member, local, reachable, name} of members) {
+        for (const {member, local, reachable, name, conflict} of [...members, ...conflicts.values()]) {
             const row = create('div', '', 'member-row');
             const identity = create('div', '', 'member-name');
             const label = create('div', '', 'member-name-text');
             label.append(create('strong', name));
+            if (conflict) {
+                label.append(small('入域 ' + member.incarnation), small('签名身份 ' + member.member));
+            }
             identity.append(consoleIcon('computer'), label);
             identity.title = member.endpoint;
             const status = create('div', '', 'member-state');
-            status.append(create('span', local ? '本机' : member.applied === true ? '已就绪' : '待应用', 'badge'));
-            if (!local) status.append(create('p', reachable, 'quiet'));
+            status.append(create('span', conflict ? '身份冲突' : local ? '本机' : member.applied === true ? '已就绪' : '待应用', 'badge'));
+            if (conflict || !local) status.append(create('p', conflict ? '访问已暂停' : reachable, 'quiet'));
             const actions = create('div', '', 'actions member-actions');
             if (!local) {
-                const open = button('查看设备', () => selectDevice(member.endpoint));
-                const retire = button('退役', () => retireMember(member), 'danger');
-                retire.disabled = locked;
-                actions.append(open, retire);
+                if (!conflict) actions.append(button('查看设备', () => selectDevice(member.endpoint)));
+                const retire = button('退役', () => retireMember(member, conflict), 'danger');
+                retire.disabled = locked || !joined;
+                actions.append(retire);
             }
             row.append(identity, create('span', member.ssh_user || '—', 'mono member-account'), status, actions);
             table.append(row);
@@ -1038,7 +1049,7 @@ function renderWork(tab) {
     const executable = tab.kind === 'terminal' ? Boolean(peer) : canOpenClaude(peer,local);
     $('work-terminal-open').disabled = !executable || Boolean(operation);
     if (tab.kind === 'terminal') updateList('work-launch-icon', 'terminal', () => [consoleIcon('terminal')]);
-    updateList('work-actions', [key, executable, boundConsole, nativeConsole, Boolean(operation), Boolean(command)], () => {
+    updateList('work-actions', [key, peer?.connection, executable, boundConsole, nativeConsole, Boolean(operation), Boolean(command)], () => {
         if (tab.kind === 'claude') {
             if (!executable) return [];
             return nativeConsole ? [claudeLink(peer,local), syncConsoleLink()] : [claudeLink(peer,local)];
@@ -1148,7 +1159,7 @@ function changeTerminalSession(tab, action, id) {
     state.message = {list: '正在获取终端会话…', new: '正在新建终端…', attach: '正在打开终端…', close: '正在结束终端…'}[action];
     state.command = '';
     sessionPanels.set(key, state);
-    perform({action: `terminal-${action}`, endpoint: tab.endpoint, session_id: id}, result => {
+    perform({action: `terminal-${action}`, endpoint: tab.endpoint, session_id: id, connection: findPeer(tab.endpoint)?.connection}, result => {
         if (sessionPanels.get(key) !== state) return;
         state.message = '';
         if (action === 'list') {
@@ -1373,7 +1384,7 @@ function openTerminal(peer) {
     const key = openTab('terminal', peer);
     const pending = {phase: 'opening'};
     terminalResults.set(key, pending);
-    perform({action: 'terminal', endpoint: peer.endpoint}, result => {
+    perform({action: 'terminal', endpoint: peer.endpoint, connection: peer.connection}, result => {
         if (terminalResults.get(key) !== pending) return;
         terminalResults.set(key, {
             phase: result.launched ? 'launched' : 'manual', message: result.message, command: result.ssh_command

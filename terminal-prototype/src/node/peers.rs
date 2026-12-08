@@ -28,6 +28,7 @@ struct Pair {
     generation: String,
 }
 struct Registry {
+    suspended: bool,
     pairs: IndexMap<String, Pair>,
     owner: String,
     device: Value,
@@ -38,6 +39,8 @@ struct Registry {
     cached: Option<(Vec<Value>, String)>,
     dirty_dir: bool,
     dirty_pairs: bool,
+    stale_legacy_configs: BTreeSet<PathBuf>,
+    check_member_files: bool,
     last_pairs_write: Instant,
     local: Value,
     pending: VecDeque<String>,
@@ -294,6 +297,7 @@ impl Registry {
         Ok(())
     }
     fn write_devices(&self, state: &Path) -> Result<()> {
+        if self.suspended { return Self::write_device_rows(state, &IndexMap::new()); }
         Self::write_device_rows(state, &self.pairs)
     }
 
@@ -447,6 +451,7 @@ impl Peers {
             port,
             ssh,
             inner: Mutex::new(Registry {
+                suspended: false,
                 pairs,
                 owner,
                 device,
@@ -457,6 +462,8 @@ impl Peers {
                 cached: None,
                 dirty_dir,
                 dirty_pairs: false,
+                stale_legacy_configs: BTreeSet::new(),
+                check_member_files: true,
                 last_pairs_write: Instant::now(),
                 local: Value::Null,
                 pending: VecDeque::new(),
@@ -512,6 +519,7 @@ impl Peers {
 
     pub fn panel(&self) -> Vec<Value> {
         let reg = lock(&self.inner);
+        if reg.suspended { return vec![]; }
         reg.pairs
             .iter()
             .map(|(id, p)| {
@@ -527,45 +535,90 @@ impl Peers {
     /// connection generation while deriving managed access solely from membership.
     pub fn project_members(
         &self, members: &[super::mesh::Profile], known: &HashSet<String>, legacy: &BTreeSet<String>, left: bool
-    ) -> Result<Vec<String>> {
-        let mut r = lock(&self.inner);
-        let mut invalidated = Vec::new();
-        let wanted: HashSet<&str> = members.iter().map(|p| p.endpoint.as_str()).collect();
-        let remove: Vec<String> = r.pairs.iter().filter(|(id, pair)| !wanted.contains(id.as_str())
-            && (left || !legacy.contains(id.as_str()) || known.contains(id.as_str()) || !pair.entry["mesh_incarnation"].is_null()))
-            .map(|(id, _)| id.clone()).collect();
-        for id in remove {
-            if let Some(old) = r.pairs.shift_remove(&id) {
-                self.revoke(&id, old.entry["ssh_user"].as_str().unwrap_or(""))?;
-                invalidated.push(id);
-                r.dirty_pairs = true;
+    ) -> Result<()> {
+        let mut reg = lock(&self.inner);
+        if reg.suspended {
+            for p in reg.pairs.values_mut() {
+                p.generation = random_key()?;
             }
+            reg.suspended = false;
+            reg.dirty_pairs = true;
+        }
+        let wanted: HashSet<_> = members.iter().map(|p|p.endpoint.as_str()).collect();
+        let removed: Vec<_> = reg.pairs.iter().filter(|(id, p)| !wanted.contains(id.as_str())
+            && (left || !legacy.contains(id.as_str()) || known.contains(id.as_str()) || !p.entry["mesh_incarnation"].is_null()))
+            .map(|(id,_)| id.clone()).collect();
+        for id in removed {
+            self.remove_projected(&mut reg, &id);
+            reg.pending.retain(|p| p != &id);
         }
         for member in members {
             let id = &member.endpoint;
-            let old = r.pairs.get(id);
-            if old.is_some_and(|p| p.entry["mesh_incarnation"] == member.incarnation.as_str()
-                && p.entry["ssh_user"] == member.ssh_user.as_str() && p.entry["host_keys"] == json!(member.host_keys)
-                && p.entry["mesh_key"] == member.public_key.as_str() && p.entry["control_port"] == member.control_port) {
-                if let Some(p) = r.pairs.get_mut(id) { p.entry["name"] = json!(member.name); }
-                continue;
+            if let Some(old) = reg.pairs.get_mut(id) {
+                if old.entry["mesh_incarnation"] == member.incarnation.as_str() && old.entry["mesh_member"] == member.member.as_str()
+                    && old.entry["ssh_user"] == member.ssh_user.as_str() && old.entry["host_keys"] == json!(member.host_keys)
+                    && old.entry["mesh_key"] == member.public_key.as_str() && old.entry["control_port"] == member.control_port {
+                    if old.entry["name"] != member.name.as_str() {
+                        old.entry["name"] = json!(member.name);
+                        reg.dirty_pairs = true;
+                    }
+                    continue;
+                }
+                self.remove_projected(&mut reg, id);
             }
-            if let Some(pair) = old {
-                self.revoke(id,pair.entry["ssh_user"].as_str().unwrap_or(""))?;
-                invalidated.push(id.clone());
-            }
-            r.pairs.insert(id.clone(), Pair { generation: random_key()?, entry: json!({
-                "endpoint":id,"name":member.name,"ssh_user":member.ssh_user,"mesh_incarnation":member.incarnation,
+            reg.pairs.insert(id.clone(), Pair { generation: random_key()?, entry: json!({
+                "endpoint":id,"name":member.name,"ssh_user":member.ssh_user,"mesh_incarnation":member.incarnation,"mesh_member":member.member,
                 "host_keys":member.host_keys,"mesh_key":member.public_key,"control_port":member.control_port,"result":null,"last_checked":null,"error":""
             }) });
-            r.dirty_pairs = true;
-            // First probe populates capabilities; no recurring all-member sweep.
-            self.enqueue(&mut r,id,true);
+            reg.dirty_pairs = true;
+            self.enqueue(&mut reg,id,true);
         }
-        r.pending.retain(|id| !invalidated.contains(id) || wanted.contains(id.as_str()));
-        r.persist_pairs(&self.state)?;
-        Ok(invalidated)
+        // A locked SSH config or read-only cache must not leave other stale
+        // entries or open channels in the live authorization registry.
+        reg.persist_pairs(&self.state)?;
+        let mut pending = None;
+        reg.stale_legacy_configs.retain(|path| match fs::remove_file(path) {
+            Ok(()) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => { pending = Some(e); true }
+        });
+        if reg.check_member_files {
+            cleanup_member_files(&self.state, members)?;
+            reg.check_member_files = false;
+        }
+        if let Some(error) = pending { return Err(error.into()); }
+        Ok(())
     }
+
+    fn remove_projected(&self, reg: &mut Registry, id: &str) {
+        let Some(old) = reg.pairs.shift_remove(id) else { return; };
+        self.pool.forget(Some(id));
+        lock(&self.tunnels).forget(Some(id));
+        if old.entry["mesh_incarnation"].is_null() {
+            if let Some(user) = old.entry["ssh_user"].as_str() {
+                reg.stale_legacy_configs.insert(self.state.join(format!("peer-{id}-{user}.conf")));
+            }
+        }
+        reg.check_member_files = true;
+        reg.dirty_pairs = true;
+    }
+
+    /// Keep the original migration records on disk while the roster cannot
+    /// authorize this installation. A later valid projection can resume them.
+    pub fn suspend_members(&self) {
+        let mut reg = lock(&self.inner);
+        if reg.suspended { return; }
+        reg.suspended = true;
+        reg.pending.clear();
+        reg.pairs.retain(|_, p| p.entry["mesh_incarnation"].is_null());
+        reg.check_member_files = true;
+        self.pool.forget(None);
+        lock(&self.tunnels).forget(None);
+        if let Err(error) = reg.write_devices(&self.state) {
+            eprintln!("暂停成员访问后更新设备索引失败：{error}");
+        }
+    }
+
     pub fn refresh_member(&self,id:&str) {
         let mut reg=lock(&self.inner);
         if reg.pairs.get(id).is_some_and(|p|!p.entry["mesh_incarnation"].is_null() && stale(&p.entry,120)) {
@@ -573,16 +626,42 @@ impl Peers {
         }
     }
     pub fn legacy_ids(&self) -> Vec<String> {
-        lock(&self.inner).pairs.iter().filter(|(_,p)|p.entry["mesh_incarnation"].is_null())
+        let reg = lock(&self.inner);
+        if reg.suspended { return vec![]; }
+        reg.pairs.iter().filter(|(_,p)|p.entry["mesh_incarnation"].is_null())
             .map(|(id,_)| id.clone()).collect()
     }
     pub fn pairing(&self, id: &str) -> Result<(String, Value)> {
         let r = lock(&self.inner);
+        ensure!(!r.suspended, "织域访问已暂停。");
         let p = r.pairs.get(id).context("本机尚未配置此节点的访问授权。")?;
         Ok((p.generation.clone(), p.entry.clone()))
     }
+    fn verify_binding(&self, id: &str, entry: &Value) -> Result<()> {
+        // A roster commit precedes its in-memory projection. Do not start a
+        // business operation with yesterday's generation during that window.
+        if let Some(incarnation) = entry["mesh_incarnation"].as_str() {
+            let members = super::mesh::active(&self.state)?;
+            let local = super::mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
+            ensure!(members.contains(&local) && members.iter().any(|m|
+                m.endpoint == id && m.incarnation == incarnation && entry["mesh_member"] == m.member.as_str()
+                && entry["ssh_user"] == m.ssh_user.as_str() && entry["mesh_key"] == m.public_key.as_str()
+                && entry["control_port"] == m.control_port), "织域成员连接身份已变化。");
+        } else if let Some((_, pending)) = cli_members(&self.state)? {
+            ensure!(pending.contains(id), "织域成员连接身份已变化。");
+        }
+        Ok(())
+    }
+    pub fn selected_peer(&self, id: &str, expected: Option<&Value>) -> Result<(String, Value)> {
+        let (token, peer) = self.pairing(id)?;
+        if expected.is_some() || !peer["mesh_incarnation"].is_null() {
+            ensure!(expected.and_then(Value::as_str) == Some(token.as_str()), "设备连接已变化，请刷新后重新选择。");
+        }
+        Ok((token, peer))
+    }
     pub fn storage_peers(&self) -> Vec<crate::storage::runtime::Peer> {
         let reg = lock(&self.inner);
+        if reg.suspended { return vec![]; }
         let now = now();
         reg.pairs
             .iter()
@@ -630,6 +709,7 @@ impl Peers {
 
     pub fn peer_rows(&self) -> Vec<Value> {
         let r = lock(&self.inner);
+        if r.suspended { return vec![]; }
         r.pairs.iter().map(|(id,p)|{
             let entry=&p.entry;
             let result=&entry["result"];
@@ -680,6 +760,7 @@ impl Peers {
         self.pool.reap();
         let mut reg = lock(&self.inner);
         reg.local(local, &self.state)?;
+        if reg.suspended { return Ok(()); }
         reg.flush_probe_results(&self.state)?;
         if reg.dirty_dir {
             reg.refresh_directory(None, &self.state)?;
@@ -707,7 +788,7 @@ impl Peers {
     }
 
     fn enqueue(&self, reg: &mut Registry, id: &str, queue: bool) {
-        if !reg.active.contains(id)
+        if !reg.suspended && !reg.active.contains(id)
             && !reg.pending.iter().any(|s| s == id)
             && (queue || reg.active.len() + reg.pending.len() < 4)
         {
@@ -746,7 +827,7 @@ impl Peers {
         let mut reg = lock(&self.inner);
         reg.active.remove(id);
         self.probes_done.notify_all();
-        if self.stopped.load(Ordering::Acquire) {
+        if reg.suspended || self.stopped.load(Ordering::Acquire) {
             return;
         }
         let mut directory_changed = false;
@@ -790,6 +871,10 @@ impl Peers {
                 }
             }
             reg.dirty_pairs = true;
+        } else if reg.pairs.contains_key(id) {
+            // A new incarnation replaced the target while its old probe was
+            // running; enqueue was blocked by the old in-flight slot.
+            self.enqueue(&mut reg, id, true);
         }
         self.pump(&mut reg);
         // Directory and retirement changes keep their synchronous persistence.
@@ -814,6 +899,7 @@ impl Peers {
         expected: Option<&Value>,
     ) -> Result<Value> {
         let mut r = lock(&self.inner);
+        ensure!(!r.suspended, "织域访问已暂停。");
         r.local(local, &self.state)?;
         let id = request["endpoint"].as_str().unwrap_or("");
         if let Some(expected) = expected {
@@ -973,6 +1059,48 @@ fn stale(row: &Value, seconds: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_legacy_config_does_not_keep_other_retired_connections_live() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        let ids = ["a".repeat(64), "b".repeat(64)];
+        let accounts = ids.iter().map(|id| json!({"endpoint":id,"ssh_user":"owner","name":"old"})).collect::<Vec<_>>();
+        write_json(&state.join("nodes.json"), &json!(accounts)).unwrap();
+        let peers = Peers::open(state.into(), 18769, Arc::new(|_,_|unreachable!())).unwrap();
+        let blocked = state.join(format!("peer-{}-owner.conf",ids[0]));
+        let other = state.join(format!("peer-{}-owner.conf",ids[1]));
+        fs::create_dir(&blocked).unwrap();
+        fs::write(&other, b"temporary").unwrap();
+        assert!(peers.project_members(&[], &HashSet::new(), &BTreeSet::new(), true).is_err());
+        assert!(peers.panel().is_empty());
+        assert!(!other.exists());
+        assert_eq!(json_file(&state.join("nodes.json")).unwrap(),json!([]));
+        assert_eq!(fs::read(state.join("agent-devices.tsv")).unwrap(), b"");
+        fs::remove_dir(&blocked).unwrap();
+        peers.project_members(&[], &HashSet::new(), &BTreeSet::new(), true).unwrap();
+    }
+
+    #[test]
+    fn suspended_access_hides_but_preserves_pending_migration_until_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        let id = "b".repeat(64);
+        let old = json!([{"endpoint":id,"ssh_user":"owner","name":"old"}]);
+        write_json(&state.join("nodes.json"), &old).unwrap();
+        let peers = Peers::open(state.into(), 18769, Arc::new(|_,_|unreachable!())).unwrap();
+        let (original,_) = peers.pairing(&id).unwrap();
+        peers.suspend_members();
+        assert!(peers.panel().is_empty());
+        assert!(peers.storage_peers().is_empty());
+        assert!(peers.pairing(&id).is_err());
+        assert_eq!(json_file(&state.join("nodes.json")).unwrap(),old);
+        assert_eq!(fs::read(state.join("agent-devices.tsv")).unwrap(), b"");
+        peers.project_members(&[], &HashSet::new(), &BTreeSet::from([id.clone()]), false).unwrap();
+        assert_ne!(peers.pairing(&id).unwrap().0, original);
+        assert!(peers.selected_peer(&id, Some(&json!(original))).is_err());
+        assert!(fs::read_to_string(state.join("agent-devices.tsv")).unwrap().contains(&id));
+    }
 
     #[test]
     fn probe_batch_flushes_once_and_leaves_unchanged_device_index_in_place() {
@@ -1222,6 +1350,29 @@ mod tests {
     }
 }
 
+/// Only remove files whose names match our signed-member SSH file format.
+fn cleanup_member_files(state: &Path, members: &[super::mesh::Profile]) -> Result<()> {
+    let dir = state.join("mesh");
+    if !dir.try_exists()? { return Ok(()); }
+    let local = super::mesh::current_profile(state)?.map(|p|p.incarnation);
+    let allowed: HashSet<_> = members.iter().map(|p|(p.endpoint.as_str(),p.incarnation.as_str())).collect();
+    let valid = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some(name) = filename.to_str() else { continue; };
+        let parts: Vec<_> = name.strip_suffix(".conf").unwrap_or(name).split('-').collect();
+        let expired = match parts.as_slice() {
+            ["hosts", id, remote] if !name.ends_with(".conf") && endpoint(id) && valid(remote) => !allowed.contains(&(*id,*remote)),
+            ["peer", id, remote, owner] if name.ends_with(".conf") && endpoint(id) && valid(remote) && valid(owner) =>
+                !allowed.contains(&(*id,*remote)) || local.as_deref() != Some(*owner),
+            _ => false,
+        };
+        if expired && entry.file_type()?.is_file() { fs::remove_file(entry.path())?; }
+    }
+    Ok(())
+}
+
 /// The standalone CLI reads the same membership authority as the resident
 /// node. Remaining legacy endpoints must also match an actual saved account.
 pub fn cli_members(state: &Path) -> Result<Option<(Vec<super::mesh::Profile>, BTreeSet<String>)>> {
@@ -1230,6 +1381,7 @@ pub fn cli_members(state: &Path) -> Result<Option<(Vec<super::mesh::Profile>, BT
     }
     let mut members = super::mesh::active(state)?;
     let local = super::mesh::current_profile(state)?.context("本机缺少入域身份。")?;
+    ensure!(super::mesh::local_member(state)? == local.member, "本机签名身份与入域记录不匹配。");
     if !members.contains(&local) {
         return Ok(Some((vec![], BTreeSet::new())));
     }

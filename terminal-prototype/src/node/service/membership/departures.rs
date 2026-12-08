@@ -12,10 +12,19 @@ pub(super) struct Departure {
 }
 impl Node {
     fn departure_dir(&self)->PathBuf {self.state.join("mesh/departures")}
+    pub(super) fn queue_previous_exits(&self) -> Result<()> {
+        let _projection = self.fabric.projection.lock().unwrap();
+        let Some((domain, active, history, _)) = mesh::roster(&self.state)? else {return Ok(())};
+        let Some(current) = mesh::current_profile(&self.state)? else { return Ok(()); };
+        for local in history.iter().filter(|p|p.endpoint == current.endpoint && !active.iter().any(|a|a.same_enrollment(p))) {
+            self.queue_leave(local, &domain, &active)?;
+        }
+        Ok(())
+    }
     pub(super) fn queue_leave(&self,local:&mesh::Profile,domain:&str,active:&[mesh::Profile])->Result<()> {
         let path=self.departure_dir().join(format!("{}.json",local.incarnation));
         if path.try_exists()? {return Ok(());}
-        let Some(proof)=mesh::removal_proof(&self.state,local)? else {return Ok(())};
+        let Some(proof)=mesh::self_departure_proof(&self.state,local)? else {return Ok(())};
         let departure=Departure{domain:domain.to_owned(),local:local.clone(),proof,
             recipients:active.iter().filter(|p|p.member!=local.member).cloned().collect()};
         crate::node::private_directory(&self.departure_dir())?;

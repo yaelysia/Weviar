@@ -11,6 +11,9 @@ use std::{collections::HashMap, io::{self,Read,Write}, net::{Ipv4Addr,Shutdown,T
 use subtle::ConstantTimeEq;
 
 mod client;
+mod legacy;
+pub use legacy::legacy_proxy;
+pub(super) use legacy::prepare_legacy;
 mod wire;
 pub use client::proxy;
 use wire::*;
@@ -144,8 +147,11 @@ impl Gateway {
         // Keep local authorizations retryable even when the response was lost.
         let projection = node.apply_mesh();
         let remote_applied=result?;
-        let error=projection.err().map(|e|e.to_string()).or_else(||
-            (!remote_applied).then(||"对端已加入，SSH 授权尚待应用。".to_owned()));
+        let error=if !node.mesh_access_applied(&ticket.profile.endpoint,&ticket.profile.incarnation) {
+            Some(projection.err().map_or_else(||"本机 SSH 授权尚待应用。".to_owned(),|e|e.to_string()))
+        } else {
+            (!remote_applied).then(||"对端已加入，SSH 授权尚待应用。".to_owned())
+        };
         Ok(json!({"accepted":true,"profile":ticket.profile,"authorization_error":error}))
     }
 
@@ -175,7 +181,13 @@ impl Gateway {
         if let Some(domain)=&application.reserved_domain {
             ensure!(domain==&h.domain,"申请码已被其他织域使用。");
         }
-        Ok(application.ticket.profile.clone())
+        // A crash after writing the ledger may leave a ticket file behind.
+        // Its enrollment was already used, even if the device later left.
+        let applicant = &application.ticket.profile;
+        ensure!(!mesh::history(&self.state)?.iter().any(|p|p.same_enrollment(applicant)),
+            "本次入域申请已经使用。");
+        ensure!(mesh::current_profile(&self.state)?.as_ref()==Some(applicant), "本机入域资料已变化。");
+        Ok(applicant.clone())
     }
 
     fn serve(&self, node:&Node, mut socket:TcpStream) -> Result<()> {
@@ -183,6 +195,10 @@ impl Gateway {
         socket.set_write_timeout(Some(Duration::from_secs(15)))?;
         let mut prefix = [0;4];
         socket.read_exact(&mut prefix)?;
+        if prefix == legacy::MAGIC {
+            ensure!(!node.trial.load(Ordering::Acquire), "节点正在切换。");
+            return self.serve_legacy_candidate(node, socket);
+        }
         if prefix == *b"SSH-" {
             ensure!(!node.trial.load(Ordering::Acquire) && node.mesh_legacy_allowed(), "旧连接已停止。");
             let port = node.mesh_ssh_port().context("SSH 接入已暂停。")?;
@@ -262,7 +278,8 @@ impl Gateway {
             *stored=None;
             std::fs::remove_file(ticket_path(&self.state))?;
             drop(stored);
-            return respond(&mut socket,Reply { proof:None,applied:node.apply_mesh().is_ok() });
+            let _ = node.apply_mesh();
+            return respond(&mut socket,Reply { proof:None,applied:node.mesh_access_applied(&h.from,&h.incarnation) });
         }
         let matches = |p:&mesh::Profile| p.member == h.member && p.endpoint == h.from && p.incarnation == h.incarnation;
         let projected = if let Some(proof) = &req.proof { mesh::preview(&self.state,proof)? } else { before.clone() };
@@ -271,10 +288,11 @@ impl Gateway {
         // A remaining member admitted after this installation went offline
         // may be the only carrier of its signed retirement. The already
         // anchored, narrowly scoped proof is enough to apply that retirement.
-        if !present && h.action == Action::Sync &&
-            req.proof.as_ref().is_some_and(|p|mesh::verify_removal(p,&local).unwrap_or(false)) {
-            mesh::merge(&self.state,req.proof.as_ref().unwrap())?;
-            return respond(&mut socket,Reply {proof:None,applied:node.apply_mesh().is_ok()});
+        if !present && h.action == Action::Sync {
+            if let Some(proof) = req.proof.as_ref().filter(|p|mesh::verify_removal(p,&local).unwrap_or(false)) {
+                mesh::merge(&self.state,proof)?;
+                return respond(&mut socket,Reply {proof:None,applied:node.apply_mesh().is_ok()});
+            }
         }
         if !present && known.is_none() {
             if h.action == Action::Sync {

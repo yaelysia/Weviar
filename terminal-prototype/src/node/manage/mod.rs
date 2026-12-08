@@ -10,6 +10,7 @@ use std::process::Command;
 
 mod jobs;
 mod samples;
+pub(crate) use jobs::output as command_output;
 pub use jobs::{job_status, run_job, start_job};
 pub use samples::Snapshots;
 

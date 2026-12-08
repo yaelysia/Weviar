@@ -464,6 +464,14 @@
         if(dialog.open)return;
         generation++;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);
     });
+    document.addEventListener('wevia-connections-invalidated', event => {
+        if (!dialog.open || !event.detail.has(target?.id)) return;
+        generation++;
+        clearTimeout(monitorTimer);
+        clearTimeout(snapshotTimer);
+        dialog.close();
+        show('operation-message', '目标设备连接已变化，请重新选择设备。');
+    });
     document.addEventListener('wevia-management-jobs',()=>{
         if(dialog.open&&target?.id==='local'&&['agents','power'].includes(page)&&!pending)refresh();
     });

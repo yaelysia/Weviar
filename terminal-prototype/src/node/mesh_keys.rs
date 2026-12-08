@@ -55,6 +55,19 @@ pub(super) fn legacy_grants() -> Result<LegacyGrants> {
     Ok(result)
 }
 
+pub(super) fn unlabelled_grants() -> Result<BTreeSet<String>> {
+    let (path, _) = location()?;
+    if !path.try_exists()? { return Ok(BTreeSet::new()); }
+    let data = read_keys(&mut fs::File::open(path)?)?;
+    Ok(String::from_utf8_lossy(&data).lines().filter_map(|line| {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        if matches!(fields.as_slice(), ["ssh-ed25519", _, tag] if tag.starts_with("weviar-mesh-") || tag.strip_prefix("wevia-").is_some_and(hex64)) {
+            return None;
+        }
+        transport::authorized_key_blob(line).and_then(|blob| transport::invitation_key(&format!("ssh-ed25519 {blob}")).ok())
+    }).collect())
+}
+
 fn hex64(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

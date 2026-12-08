@@ -4,6 +4,25 @@
 use super::*;
 
 impl Node {
+    pub(crate) fn permits_legacy_key(&self, endpoint: &str, key: &str) -> Result<bool> {
+        let view = self.fabric.view.lock().unwrap();
+        let joined = view["domain"].is_string() && view["unavailable"] != true && view["conflicted"] != true;
+        drop(view);
+        if !joined || endpoint == self.membership_identity() || mesh::known(&self.state, endpoint)? ||
+            !self.fabric.unlabelled.lock().unwrap().contains(key) { return Ok(false); }
+        // Once a legacy key was associated with an endpoint, it cannot identify
+        // a different returning device after the first endpoint has retired.
+        let old = mesh_keys::load_legacy(&self.state.join("mesh/legacy-keys.json"))?;
+        Ok(!old.iter().any(|(id, keys)| id != endpoint && keys.contains(key)))
+    }
+
+    pub(crate) fn verified_legacy_stream(&self, endpoint: &str, key: &str) {
+        let now = Instant::now();
+        let mut verified = self.fabric.verified.lock().unwrap();
+        verified.retain(|_, (_, expiry)| *expiry > now);
+        verified.insert(endpoint.to_owned(), (key.to_owned(), now + Duration::from_secs(120)));
+    }
+
     fn legacy_key(&self,id:&str,key:&Value)->Result<()> {
         let Some(raw) = key.as_str().filter(|k| !k.trim().is_empty()) else { return Ok(()); };
         let key = crate::node::transport::invitation_key(raw)?;
@@ -40,11 +59,13 @@ impl Node {
             // row. Its owner-account SSH management call is the trust boundary
             // on an unmigrated receiver; record this single in-flight endpoint
             // before switching roost, in case that interrupts the reply.
-            ensure!(mesh::domain(&self.state)?.is_none() && !self.mesh_mode.load(Ordering::Acquire),
+            let key=crate::node::transport::invitation_key(str_field(v,"key")?)?;
+            let verified = self.fabric.verified.lock().unwrap().get(endpoint)
+                .is_some_and(|(old,expires)| *old == key && *expires > Instant::now());
+            ensure!(verified || (mesh::domain(&self.state)?.is_none() && !self.mesh_mode.load(Ordering::Acquire)),
                 "目标不在升级前的可信连接中。");
-            crate::node::transport::invitation_key(str_field(v,"key")?)?;
             self.legacy_key(endpoint,&v["key"])?;
-            self.fabric.inbound.lock().unwrap().insert(endpoint.into());
+            if !verified { self.fabric.inbound.lock().unwrap().insert(endpoint.into()); }
         }
         ensure!(!mesh::known(&self.state, endpoint)?
             || mesh::active(&self.state)?.iter().any(|p| p.endpoint == endpoint),
@@ -69,8 +90,15 @@ impl Node {
         ensure!(self.legacy_candidates().iter().any(|e|e==id), "设备不在升级前的连接中。");
         let (token, row) = self.peers.pairing(id)?;
         ensure!(row["mesh_incarnation"].is_null(), "设备已完成迁入。");
-        ensure!(row["result"]["node"]["mesh_migration_version"] == 1,
-            "目标离线或尚未升级到支持织域迁入的版本。");
+        if row["result"]["node"]["mesh_migration_version"] != 1 {
+            if !row["last_checked"].is_null() && row["result"]["ssh_connected"] != true {
+                let mut local = self.membership_identity();
+                if local.is_empty() { self.mesh_ingress()?; local = self.membership_identity(); }
+                crate::node::mesh_gateway::prepare_legacy(&self.state,&local,id)?;
+                self.peers.operate(&json!({"action":"check","endpoint":id}), &self.local()?)?;
+            }
+            bail!("等待原连接完成节点能力探测。");
+        }
         let user = str_field(&row,"ssh_user")?;
         let info = self.legacy_rpc(id,user,&token,"legacy-mesh-status",json!({}))?;
         ensure!(info["migration"] == 1, "目标不支持此版本的成员迁入。");

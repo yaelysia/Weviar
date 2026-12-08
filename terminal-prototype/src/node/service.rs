@@ -151,7 +151,7 @@ impl Node {
         recover_device(state)?;
         let gateway = Gateway::open(state)?;
         let mesh_mode = super::json_file(&state.join("receiver.json")).unwrap_or_default()["member_gateway"] == true
-            || mesh::domain(state)?.is_some();
+            || mesh::has_history(state)?;
         let mut receiver = Receiver::load(state);
         let (running, endpoint) = receiver.status(state);
         let life = Lifecycle {
@@ -477,8 +477,9 @@ impl Node {
         components::reap_terminal_launchers();
         self.storage.reap();
         self.probe(false, false);
-        self.tick_mesh()?;
-        self.peers.tick(&self.local()?)
+        let mesh_result = self.tick_mesh();
+        self.peers.tick(&self.local()?)?;
+        mesh_result
     }
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
@@ -661,7 +662,13 @@ impl Node {
                 Ok(accepted())
             }
             "claude-open" => {
-                let target = self.component_target(id, capabilities::CLAUDE)?;
+                let target = if id == "local" {
+                    self.component_target(id, capabilities::CLAUDE)?
+                } else {
+                    let (token, peer) = self.peers.selected_peer(id, v.get("connection"))?;
+                    self.peers.component_bound(id, capabilities::CLAUDE, &self.local()?, &self.owner, &self.app,
+                        &self.version, Some((&token, str_field(&peer, "ssh_user")?)))?
+                };
                 Ok(json!({"url":format!("{}/", target.url)}))
             }
             "detect-claude" => {
@@ -679,7 +686,7 @@ impl Node {
                 components::install_skill(&self.app, &self.state, str_field(v, "agent")?)
             }
             "terminal" | "terminal-list" | "terminal-new" | "terminal-attach"
-            | "terminal-close" => self.terminal(id, op, v["session_id"].as_str().unwrap_or("")),
+            | "terminal-close" => self.terminal(id, op, v["session_id"].as_str().unwrap_or(""), v.get("connection")),
             "enable" | "disable" => {
                 let mut l = self.lifecycle.lock().unwrap();
                 ensure!(
@@ -742,7 +749,7 @@ impl Node {
             &self.version,
         )
     }
-    fn terminal(&self, id: &str, action: &str, sid: &str) -> Result<Value> {
+    fn terminal(&self, id: &str, action: &str, sid: &str, expected: Option<&Value>) -> Result<Value> {
         let op = action.strip_prefix("terminal-").unwrap_or("");
         if matches!(op, "attach" | "close") {
             ensure!(
@@ -774,7 +781,7 @@ impl Node {
             }
             args
         } else {
-            let (token, peer) = self.peers.pairing(id)?;
+            let (token, peer) = self.peers.selected_peer(id, expected)?;
             let user = str_field(&peer, "ssh_user")?;
             if op.is_empty() {
                 return components::open_terminal(&self.peers.ssh(id, user, &token)?);
@@ -887,7 +894,7 @@ impl manage::Host for Node {
         Node::operate(self, r)
     }
     fn terminal(&self, id: &str, a: &str, sid: &str) -> Result<Value> {
-        Node::terminal(self, id, a, sid)
+        Node::terminal(self, id, a, sid, None)
     }
     fn snapshots(&self) -> &manage::Snapshots {
         &self.management
