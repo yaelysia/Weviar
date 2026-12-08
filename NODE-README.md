@@ -141,7 +141,7 @@ Wevia 节点包内带现有 Claude Code 协作页面和服务。节点会在自�
 
 Agent 可接入本机的 Wevia MCP，默认地址为 `http://127.0.0.1:18769/mcp`。节点配置 `WEVIA_LOOPBACK_PORT` 后，新启动的 Claude 会话使用相应端口。普通 MCP 入口要求连接属于节点运行账户；受管原生会话入口使用对应会话的实际凭证。共享设备目录不等于配对授权。Skill 安装不会替客户端配置 MCP 连接。
 
-M0—M3 在正式 Rust 节点提供以下核心直接工具。工具名称和能力 ID 指向同一操作定义；`local` 表示当前接入的 Wevia 节点，而不是 Agent 客户端所在机器。
+M0—M4 在正式 Rust 节点提供以下核心直接工具。工具名称和能力 ID 指向同一操作定义；`local` 表示当前接入的 Wevia 节点，而不是 Agent 客户端所在机器。
 
 | MCP 工具 | 能力 ID | 用途 |
 | --- | --- | --- |
@@ -175,6 +175,7 @@ M0—M3 在正式 Rust 节点提供以下核心直接工具。工具名称和能
 | `list_codex_models` | `agent.codex.models` | 查询实际执行账户的模型目录 |
 | `delegate_to_codex` | `agent.codex.submit` | 向实际执行账户提交独立 Codex 任务 |
 | `respond_to_task` | `task.record.respond` | 对真实待交互问题或审批作出响应 |
+| `wait_for_github_event` | `event.github.watch` | 在实际节点 Claude 会话登记 GitHub 事件监听 |
 
 通过 `list_capabilities` 按 query、domain、group、tag 检索，`detail: "schema"` 可直接取得参数定义。指定 device 时显示相应的已知可用性，`available_only` 仅筛选缓存显示的候选能力，不保证目标账户、路径、组件或实际执行条件。接入节点范围的操作仍由接入节点组织执行。可用 `describe_capability` 的 id、group 或 ids 获取具体操作或一组定义。
 
@@ -186,7 +187,7 @@ M0—M3 在正式 Rust 节点提供以下核心直接工具。工具名称和能
 
 上述参数传给 `call_capability`。目录浏览的 location.source 取自 `list_storage_sources` 返回的来源 ID；远端来源的 connection 原样保留，下一页使用返回的 next 作为 after。源路径及云盘名称以相应账户实际配置为准。
 
-现有 `describe_capability(capability="agent.claude-code.console")` 与 `call_capability(device=...,capability=...,operation=...,arguments=...)` 仍兼容全部十项 Claude 操作。Claude Code 项目、会话、消息和原生确认复用原协作接口；`agent.claude.state` 对应旧 session_state。原生会话专用 Codex 及 MCP Tasks 工具保留既有票据接口；正式节点的新派单采用执行账户所有权。旧 Python 源码兼容入口只公布其原有能力，不假装提供尚未接通的 Rust 操作。尚未实现的 M4—M5 功能不在目录中预注册。
+现有 `describe_capability(capability="agent.claude-code.console")` 与 `call_capability(device=...,capability=...,operation=...,arguments=...)` 仍兼容全部十项 Claude 操作。Claude Code 项目、会话、消息和原生确认复用原协作接口；`agent.claude.state` 对应旧 session_state。原生会话专用 Codex 及 MCP Tasks 工具保留既有票据接口；正式节点的新派单采用执行账户所有权。旧 Python 源码兼容入口只公布其原有能力，不假装提供尚未接通的 Rust 操作。尚未实现的 M5 功能不在目录中预注册。
 
 M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`device.update`、`device.component`、`device.logs`、`system.environment`、`system.process`、`system.power`、`storage.transfer`、`storage.cloud`、`agent.provider` 分组发现。
 
@@ -205,7 +206,7 @@ M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`devic
 - list_tasks 按 owner_device 及 kind（command/transfer/management/codex）查询。get_task 和 get_task_output 接受原 task 引用，控制节点重启后原账户和配对仍有效时可直接继续读取。
 - 命令输出支持 stdout/stderr 字节游标、limit 及 format=text/base64；base64 是无损字节，text 为尽力 UTF-8 解码。不要把 PTY 屏幕当作命令完整日志。
 - cancel_task 接受 task；远端取消另传 get_device_status 的当前 connection。本机省略。accepted 仅表示请求受理，后续查询实际结束状态。
-- 复制任务使用原有真实所有者、结果和日志；旧节点仍可查询列表和日志，新节点支持结果和取消。现有管理任务仅提供当前类别的实际记录和日志，不宣称能取消或读取已被替换的历史任务。节点更新没有稳定任务 ID，仍通过 device.lifecycle.status 查询。Codex 任务与原生交互在 M3 接入，GitHub 监听留给 M4。
+- 复制任务使用原有真实所有者、结果和日志；旧节点仍可查询列表和日志，新节点支持结果和取消。现有管理任务仅提供当前类别的实际记录和日志，不宣称能取消或读取已被替换的历史任务。节点更新没有稳定任务 ID，仍通过 device.lifecycle.status 查询。Codex 任务与原生交互在 M3 接入；GitHub 监听作为 kind=github 在 M4 接入。
 - 控制连接丢失并不等同执行失败；命令任务记录可能返回 unknown，须查询原 ID，勿盲目重新提交。远端执行账户与节点管理账户边界保持不变。
 
 ### M3 Codex 派单与 Claude 专项操作
@@ -218,11 +219,35 @@ M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`devic
 
 受管 Claude 会话中的旧专有派单工具保留票据式调用和问题交接；其新任务同样由执行账户持有。普通 MCP 与旧票据参数不同，按工具实际 Schema 调用。历史任务继续使用原有读取入口，已保存的原生会话可续接。
 
-通过 describe_capability(group="agent.claude") 可查询 41 项规范操作（含原十项）。新增原生会话管理、工具详情及图片、原生任务操作、附件上传/预览/分页读取/移除及带附件发送、文件建议、项目设置、规则、模型目录、运行设置、权限模式、用量和扩展管理。依赖特定 Claude SDK 或组件版本的操作以目标实际能力为准。GitHub 监听和 MCP 自动恢复不在本阶段。
+通过 describe_capability(group="agent.claude") 可查询 41 项规范操作（含原十项）。新增原生会话管理、工具详情及图片、原生任务操作、附件上传/预览/分页读取/移除及带附件发送、文件建议、项目设置、规则、模型目录、运行设置、权限模式、用量和扩展管理。依赖特定 Claude SDK 或组件版本的操作以目标实际能力为准。GitHub 监听和 MCP 自动恢复见 M4。
+
+### M4 GitHub 监听与 MCP 自愈
+
+监听由目标 Claude 节点的执行账户持有，发起节点可以不同。通过 describe_capability(group="event.github") 发现 receiver_status、receiver_start、watch；目标公布 event.github.watch.v1 表示支持接口，不等于已经配置接收器。
+
+先以 call_capability(id="event.github.receiver_status",arguments={device:"local"}) 查看实际回环接收器、配置位置、已配置仓库及事件。配置仍沿用该 Claude 账户状态目录的 github-webhooks.json，例如：
+
+```json
+{
+  "owner/repo": {
+    "repository_id": 123456,
+    "secret": "<在目标账户本地填写实际签名密钥>",
+    "events": ["issues", "issue_comment", "pull_request", "push"]
+  }
+}
+```
+
+仓库名使用小写，repository_id 为 GitHub 的实际数字仓库 ID；签名密钥与 GitHub Webhook 配置一致。配置文件仅在目标账户本地保存，勿提交仓库或粘贴给 Agent。配置完成后启动目标 Claude 节点，或调用 event.github.receiver_start（远端须带当前 connection）。已经运行的接收器读取当前配置，不重复绑定端口。接收器仍仅绑定 127.0.0.1:18768（路径 /github/webhooks/owner/repo）；用户已有的公网 HTTPS 转发可指向此节点，例如复用 cloudflare/github-webhook.mjs 的部署方式。不自动创建公网入口、修改 GitHub 仓库设置或读取签名密钥。没有真实 Webhook 到达不会产生匹配事件。
+
+普通 MCP 使用 wait_for_github_event(device,id,session,request_id,repo,event,...)。id 和 session 来自目标节点 list_claude_projects/list_claude_sessions，选择已管理且支持监听的 Claude 会话；远端登记附当前 connection。request_id 为调用方保存的 32 位小写十六进制，同一请求重试复用；返回 task.kind=github 和 github_ 前缀的任务 ID。once 等待下一条匹配事件；continuous 在指定时间窗口内逐条向原会话投递。actions、pr_number、issue_number、timeout_seconds、purpose 按实际 Schema 使用，PR 和普通 Issue 编号二选一。登记成功只是开始等待。
+
+list_tasks(owner_device,kind="github")、get_task(task)、get_task_output(task,stream="events",offset=0,limit=50) 和 cancel_task(task) 访问原记录。事件输出为结构化 events，offset/next_offset 是事件序号而非字节位置，每页 1—100 条，不传 format。远端取消须带当前 connection。监听记录、事件去重、队列及投递状态复用目标账户的 SQLite 数据库；取消不撤回已投递事件。目标会话停机时保留待投递记录，恢复原会话后继续按原规则交付，不擅自启动模型或改投其他会话。原独立协作台数据库不自动迁移；现有记录仍可由原入口访问。
+
+受管 Claude 会话的 MCP Tasks 客户端继续用会话专有 wait_for_github_event(repo,event,...) 和 tasks/get、tasks/cancel，无需自己填写 device/id/session；原会话凭证和票据隔离不变。普通入口则按统一工具实际 Schema 调用。节点 monitor 自动检查运行且空闲的原生会话：仅验证该会话已配置的本机 wevia MCP URL 和凭证；连接失败或工具定义修订号改变时，以原生 mcp_reconnect 恢复；同一会话和进程代次内成功后记住修订号，不重复重连。正在运行、等待交互或已停止的模型轮次不会为恢复而被启动或重启。旧 workbench 转发恢复路径仍保留。若用户主动改变节点端口，已有会话的静态 MCP URL 需在原生会话续接时重新配置。
 
 设计及后续施工边界见 [Agent 能力体系施工方向](docs/AGENT_CAPABILITIES_PLAN.md)。
 
-Rust 原生能力定义在 `terminal-prototype/src/capabilities/m0.json`、`m1.json`、`m2.json` 和 `m3.json`，由能力目录分发到现有业务模块；Claude 专项组件原定义仍在 `wevia-capabilities.json`，原有十项规范操作 ID 由其生成；新增 Claude 专项操作使用同一组件授权路由。终端和 Codex 的现有入口也随节点包提供。
+Rust 原生能力定义在 `terminal-prototype/src/capabilities/m0.json`、`m1.json`、`m2.json`、`m3.json` 和 `m4.json`，由能力目录分发到现有业务模块；Claude 专项组件原定义仍在 `wevia-capabilities.json`，原有十项规范操作 ID 由其生成；新增 Claude 专项操作使用同一组件授权路由。终端和 Codex 的现有入口也随节点包提供。
 
 ## 状态含义
 
