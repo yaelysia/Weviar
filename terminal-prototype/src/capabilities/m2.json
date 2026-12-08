@@ -476,9 +476,10 @@
             "command",
             "transfer",
             "management",
-            "codex"
+            "codex",
+            "github"
           ],
-          "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。"
+          "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
         },
         "limit": {
           "type": "integer",
@@ -539,9 +540,10 @@
                 "command",
                 "transfer",
                 "management",
-                "codex"
+                "codex",
+                "github"
               ],
-              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。"
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
             },
             "id": {
               "type": "string",
@@ -574,7 +576,7 @@
   },
   {
     "id": "task.record.output",
-    "description": "按任务类型读取结果。命令 stdout/stderr 支持字节游标与 base64 原始字节；复制 results 使用已有字节游标、log 为尾部；管理 log 仅为当前任务尾部。Read task output. Codex 提供 result/events/stderr。",
+    "description": "按任务类型读取结果。命令 stdout/stderr 支持字节游标与 base64 原始字节；复制 results 使用已有字节游标、log 为尾部；管理 log 仅为当前任务尾部。Read task output. Codex 提供 result/events/stderr。 GitHub 返回结构化 events，offset 是上次事件序号，limit 为1—100条。",
     "keywords": [
       "任务输出",
       "任务日志",
@@ -612,9 +614,10 @@
                 "command",
                 "transfer",
                 "management",
-                "codex"
+                "codex",
+                "github"
               ],
-              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。"
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
             },
             "id": {
               "type": "string",
@@ -648,19 +651,19 @@
             "result",
             "events"
           ],
-          "description": "命令默认 stdout，复制默认 results，管理默认 log。 Codex 默认 result。"
+          "description": "命令默认 stdout，复制默认 results，管理默认 log。 Codex 默认 result。 GitHub 默认 events。"
         },
         "offset": {
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991,
-          "description": "命令或复制结果的字节游标，默认0。"
+          "description": "命令或复制结果的字节游标，默认0。 GitHub 使用事件序号游标，不是字节位置。"
         },
         "limit": {
           "type": "integer",
           "minimum": 1,
           "maximum": 65536,
-          "description": "仅命令输出，每次最多65536字节。"
+          "description": "命令/Codex 最大65536字节；GitHub 为1—100条事件（默认50）。"
         },
         "format": {
           "type": "string",
@@ -668,7 +671,7 @@
             "text",
             "base64"
           ],
-          "description": "仅命令输出，text 为 UTF-8 尽力解码，base64 为精确字节。"
+          "description": "仅命令/Codex 字节流适用，GitHub 不传。"
         }
       },
       "required": [
@@ -679,7 +682,7 @@
   },
   {
     "id": "task.record.cancel",
-    "description": "向实际所有者请求取消后台命令或复制任务。accepted 是请求受理，不是已经停止；管理任务当前不支持取消。Cancel task.",
+    "description": "向实际所有者请求取消后台命令或复制任务。accepted 是请求受理，不是已经停止；管理任务当前不支持取消。Cancel task. GitHub 停止监听及尚未投递的排队事件，已投递事件不可撤回。",
     "keywords": [
       "取消任务",
       "取消后台命令",
@@ -716,9 +719,10 @@
                 "command",
                 "transfer",
                 "management",
-                "codex"
+                "codex",
+                "github"
               ],
-              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。"
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
             },
             "id": {
               "type": "string",

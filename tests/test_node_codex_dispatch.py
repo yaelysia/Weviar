@@ -61,6 +61,58 @@ class NodeDispatchTest(unittest.TestCase):
             self.assertEqual(error.exception.code, 401)
             error.exception.close()
 
+    def test_github_owner_and_session_ticket_use_same_signed_receiver_and_database(self):
+        import github_events as github
+        import hashlib
+        import hmac
+        from http.client import HTTPConnection
+        config={'repository_id':321,'secret':'fixture-signing-key','events':['issues']}
+        (wb.STATE/github.CONFIG).write_text(json.dumps({'owner/project':config}),encoding='utf-8')
+        session=wb.state(self.route)['session_id']
+        wb.update_state(self.route,native={'github_event_watch':True},phase='idle',cli_alive=True)
+        receiver=github.receiver(wb.STATE,0)
+        self.addCleanup(receiver.server_close)
+        thread=threading.Thread(target=receiver.serve_forever,daemon=True)
+        thread.start()
+        self.addCleanup(receiver.shutdown)
+        base=self.node.component_url.return_value
+        csrf=caps.component_json(base,'/api/projects')['csrf']
+        with patch.object(dashboard,'GITHUB_RECEIVER',receiver):
+            health=caps.component_json(base,'/api/github-receiver')
+            self.assertTrue(health['running'])
+            self.assertNotIn(config['secret'],json.dumps(health))
+            args={'id':self.fixture.project_id,'session':session,'request_id':'b'*32,
+                  'repo':'owner/project','event':'issues','issue_number':7,'actions':['closed']}
+            row=caps.component_json(base,'/api/github-watch',args,csrf)
+            self.assertEqual(row['id'],'github_'+'b'*32)
+            self.assertEqual(caps.component_json(base,'/api/github-watch',args,csrf)['id'],row['id'])
+            ticket=self.request('tasks/get',taskId=row['id'])['result']
+            self.assertEqual(ticket['status'],'working')
+            self.assertEqual(self.request('tasks/get',route=self.other,taskId=row['id'])['error']['code'],-32602)
+            payload=json.dumps({'repository':{'id':321,'full_name':'owner/project'},'action':'closed','issue':{'number':7}}).encode()
+            delivery=str(uuid.uuid4())
+            def deliver(secret):
+                client=HTTPConnection('127.0.0.1',receiver.server_port,timeout=3)
+                try:
+                    client.request('POST','/github/webhooks/owner/project',payload,{
+                        'Content-Type':'application/json','X-GitHub-Event':'issues','X-GitHub-Delivery':delivery,
+                        'X-Hub-Signature-256':'sha256='+hmac.new(secret.encode(),payload,hashlib.sha256).hexdigest()})
+                    result=client.getresponse()
+                    result.read()
+                    return result.status
+                finally:
+                    client.close()
+            self.assertEqual(deliver('bad-key'),401)
+            self.assertEqual(deliver(config['secret']),204)
+            self.assertEqual(deliver(config['secret']),204)
+            row=caps.component_json(base,'/api/github-watch?task_id='+row['id'])
+            self.assertEqual((row['phase'],row['outcome'],row['matched']),('complete','matched',1))
+            page=caps.component_json(base,'/api/github-watch-events?task_id='+row['id'])
+            self.assertEqual(page['events'][0]['delivery_id'],delivery)
+            ticket=self.request('tasks/get',taskId=row['id'])['result']
+            self.assertEqual(json.loads(ticket['result']['content'][0]['text'])['issue']['number'],7)
+            self.assertEqual(caps.component_json(base,'/api/github-watches')['total'],1)
+
     def test_managed_dispatch_from_http_to_native_stdio_and_back(self):
         # This fake App Server returns the actual thread policy selected by the worker.
         script = self.fixture.base / 'server.py'

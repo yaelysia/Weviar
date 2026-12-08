@@ -303,12 +303,20 @@ impl Peers {
         app: &Path,
         version: &str,
     ) -> Result<String> {
+        self.component_url_bound(id,cap,local,owner,app,version,None)
+    }
+
+    pub fn component_url_bound(
+        &self,id:&str,cap:&str,local:&Value,owner:&str,app:&Path,version:&str,
+        expected:Option<(&str,&str)>,
+    ) -> Result<String> {
         let def = capabilities::definition(cap).context("未知节点能力。")?;
         let port = def["port"].as_u64().context("组件端口无效。")? as u16;
         let application = def["application"].as_str().context("组件标识无效。")?;
         let (user, tunnel) = {
             let reg = lock(&self.inner);
             if id == "local" || (!id.is_empty() && (local["endpoint"] == id || reg.owner == id)) {
+                ensure!(expected.is_none(),"执行目标身份已变化");
                 drop(reg);
                 let base = format!("http://127.0.0.1:{port}");
                 let state = super::super::components::claude_state(&self.state)?;
@@ -322,6 +330,9 @@ impl Peers {
                 .pairs
                 .get(id)
                 .context("此设备尚未配对或未公布该能力，请重新探测")?;
+            if let Some((generation,account))=expected {
+                ensure!(pair.generation==generation && pair.entry["ssh_user"]==account,"设备配对或账户已变化");
+            }
             ensure!(
                 pair.entry["result"]["node"]["capabilities"]
                     .as_array()

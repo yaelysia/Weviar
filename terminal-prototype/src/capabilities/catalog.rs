@@ -99,6 +99,7 @@ fn operations() -> &'static [Operation] {
         ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m1.json")).expect("M1 capability catalog"));
         ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m2.json")).expect("M2 capability catalog"));
         ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m3.json")).expect("M3 capability catalog"));
+        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m4.json")).expect("M4 capability catalog"));
         // The pre-existing Claude manifest remains the source of its exact
         // parameters and component routes. Canonical IDs are aliases, not new
         // implementations or a second manifest.
@@ -396,7 +397,7 @@ mod tests {
             assert!(names.insert(tool["name"].as_str().unwrap()));
         }
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(operations().len(),105);
+        assert_eq!(operations().len(),108);
         for op in operations() {
             assert!(ids.insert(op.id.as_str()));
             if let Some(name) = &op.direct_tool {
@@ -449,6 +450,18 @@ mod tests {
         assert!(call("call_capability",json!({"id":"task.record.respond","arguments":{"task":task}})).is_err());
         let codex=json!({"kind":"codex","owner_device":"device","owner_account":"fixture","id":"codex_".to_owned()+&"a".repeat(24)});
         assert!(call("respond_to_task",json!({"task":codex,"connection":"gen","request_id":"question","answers":null})).is_ok());
+    }
+    #[test]
+    fn m4_watch_uses_shared_task_contract_and_typed_schema() {
+        let args=json!({"device":"local","id":"project","session":"session","request_id":"a".repeat(32),
+            "repo":"owner/project","event":"pull_request","actions":["opened"]});
+        assert_eq!(call("wait_for_github_event",args.clone()).unwrap(),
+            call("call_capability",json!({"id":"event.github.watch","arguments":args})).unwrap());
+        let task=json!({"kind":"github","owner_device":"device","owner_account":"fixture","id":format!("github_{}","a".repeat(32))});
+        assert!(call("get_task",json!({"task":task})).is_ok());
+        assert!(call("get_task_output",json!({"task":task,"stream":"events","offset":2,"limit":10})).is_ok());
+        assert!(call("cancel_task",json!({"task":task,"connection":"current"})).is_ok());
+        assert!(call("respond_to_task",json!({"task":task,"request_id":"q","answers":null})).is_err());
     }
     #[test]
     fn search_group_and_pagination_with_honest_availability() {

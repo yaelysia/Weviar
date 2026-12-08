@@ -24,6 +24,18 @@ impl Target {
         if let Some(c)=category {result["category"]=json!(c);}
         result
     }
+    pub(super) fn component(&self,node:&Node,method:&str,path:&str,params:&Value)->Result<Value> {
+        let base=node.peers.component_url_bound(&self.id,crate::capabilities::CLAUDE,&node.local()?,
+            &node.owner,&node.app,&node.version,self.connection.as_deref().map(|generation|(generation,self.account.as_str())))?;
+        let result=crate::capabilities::invoke_component_at(&base,&json!({"method":method,"path":path}),
+            params.as_object().context("组件参数无效")?).map_err(anyhow::Error::msg)?;
+        if let Some(generation)=&self.connection {
+            let (actual,peer)=node.peers.pairing(&self.id)?;
+            ensure!(&actual==generation && peer["ssh_user"]==self.account.as_str(),
+                "设备配对已变化，请查询原任务，不要重复执行写操作");
+        }
+        Ok(result)
+    }
     pub(super) fn terminal(&self,node:&Node,op:&str,args:&Value)->Result<Value> {
         let mut body=args.clone();
         let map=body.as_object_mut().context("终端参数无效")?;
@@ -68,7 +80,7 @@ pub(super) fn wrap(target:&Target,kind:&str,row:Value,category:Option<&str>)->Va
     let ops=if kind=="management" || (kind=="transfer" && !target.task_access) {json!(["get","output"])}
         else if kind=="codex" {json!(["get","output","cancel","respond"])}
         else{json!(["get","output","cancel"])};
-    let streams=match kind {"command"=>json!(["stdout","stderr"]),"codex"=>json!(["result","events","stderr"]),"transfer" if target.task_access=>json!(["results","log"]),_=>json!(["log"])};
+    let streams=match kind {"command"=>json!(["stdout","stderr"]),"codex"=>json!(["result","events","stderr"]),"github"=>json!(["events"]),"transfer" if target.task_access=>json!(["results","log"]),_=>json!(["log"])};
     json!({"task":target.reference(kind,&row["id"],category),"phase":row["phase"],"record":row,"operations":ops,"streams":streams})
 }
 fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
