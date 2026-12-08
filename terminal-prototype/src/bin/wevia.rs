@@ -34,6 +34,16 @@ struct Options {
     claude: bool,
 }
 
+#[cfg(windows)]
+#[derive(Parser)]
+#[command(about = "用当前 Windows 节点账户安装 SSH 公钥授权助手。需要已获管理员权限的终端。")]
+struct SshGrantsInstall {
+    #[arg(long)]
+    state: Option<PathBuf>,
+    #[arg(long)]
+    workbench: bool,
+}
+
 #[derive(Parser)]
 struct Update {
     #[arg(value_parser=["check","install","restart"])]
@@ -123,6 +133,14 @@ fn launch() -> Result<()> {
     #[cfg(windows)]
     {
         match args.first().and_then(|value| value.to_str()) {
+            Some("ssh-grants-install") => {
+                let options = SshGrantsInstall::parse_from(
+                    std::iter::once(OsString::from("Wevia.exe ssh-grants-install")).chain(args.into_iter().skip(1)));
+                let state = state_path(&app, options.state.as_deref(), options.workbench)?;
+                node::install_ssh_grants_from_terminal(&state)?;
+                println!("织域 SSH 公钥授权助手已安装。节点会自动应用成员公钥。");
+                return Ok(());
+            }
             Some("__ssh-grants-offer") => {
                 ensure!(args.len() == 1, "授权提示参数无效。");
                 return node::offer_upgraded_ssh_grants(&app);

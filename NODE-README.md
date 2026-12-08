@@ -12,6 +12,15 @@ Windows、Linux 和 macOS 设备可独立运行节点。节点面板在本机的
 
 命令行可用 `Wevia.exe start --ssh-port 22` 启动节点和 SSH 接入，或用 `Wevia.exe stop` 停止面板。节点列表、公钥、主机信任和连接设置保存在本机 `%LOCALAPPDATA%\ClaudeWorkbench\pigeons`。
 
+无头 Windows 节点可在目标机的远程 PowerShell 中使用运行织域的同一 Windows 管理员账户，执行以下命令一次。终端需要已经具有安装 Windows 服务的权限。命令使用当前账户的默认状态目录，已用自定义目录启动的节点应加上同一个 `--state`。
+
+```powershell
+.\Wevia.exe ssh-grants-install | Out-Host
+.\Wevia.exe ssh-grants-install --state 'D:\Wevia State' | Out-Host
+```
+
+执行其中一条即可，按终端输出和退出码确认安装。此流程直接使用管理员终端已有的权限。织域服务在运行期间会自动发现已安装的助手，后续开机也可使用。使用 OpenSSH 用户私有授权文件的普通 Windows 账户无需此步骤。
+
 ## Linux 和 macOS 节点包
 
 解压后运行 `./wevia`，普通节点直接使用包内 Rust 程序，跨设备连接需要 OpenSSH 客户端。使用可选的 Claude Code 控制台时需要 Python 3.10+。无桌面环境可运行 `./wevia start`，停止时运行 `./wevia stop`。可在「本机连接设置」启用接入，或启动时加 `--ssh-port 22`。

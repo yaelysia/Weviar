@@ -10,7 +10,7 @@ use std::time::Instant;
 #[path = "system/linux.rs"]
 mod platform;
 #[cfg(windows)]
-pub(crate) use platform::{current_user_sid, handle_owned_by_current_user, port_owners};
+pub(crate) use platform::{current_user_sid, handle_owned_by_current_user, port_owners, process_owned_by_current_user};
 #[cfg(target_os = "macos")]
 #[path = "system/macos.rs"]
 mod platform;

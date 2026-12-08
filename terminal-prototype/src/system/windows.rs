@@ -253,6 +253,27 @@ fn token_user(process: HANDLE) -> Option<Vec<usize>> {
     }
 }
 
+pub(crate) fn process_owned_by_current_user(pid: u32) -> io::Result<Option<bool>> {
+    use windows_sys::Win32::{
+        Foundation::ERROR_INVALID_PARAMETER,
+        Security::{EqualSid, TOKEN_USER},
+        System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    let Some(process) = Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }) else {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(None);
+        }
+        return Err(error);
+    };
+    let owner = token_user(process.0).ok_or_else(io::Error::last_os_error)?;
+    let caller = token_user(unsafe { GetCurrentProcess() }).ok_or_else(io::Error::last_os_error)?;
+    let same = unsafe {
+        EqualSid((*owner.as_ptr().cast::<TOKEN_USER>()).User.Sid, (*caller.as_ptr().cast::<TOKEN_USER>()).User.Sid) != 0
+    };
+    Ok(Some(same))
+}
+
 pub(crate) fn current_user_sid() -> io::Result<String> {
     use windows_sys::Win32::{Foundation::LocalFree, Security::{Authorization::ConvertSidToStringSidW, TOKEN_USER},
         System::Threading::GetCurrentProcess};

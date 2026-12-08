@@ -155,15 +155,18 @@ fn installed_service_matches(service: &ServiceHandle, command: &[u16]) -> Result
     Ok(())
 }
 
-fn loader(state: &Path, owner: &str) -> Result<ServiceHandle> {
+fn installation_manager() -> Result<ServiceHandle> {
+    ServiceHandle::checked(unsafe {
+        OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
+    }).context("当前终端没有安装 Windows 服务的权限。请以运行织域的同一账户使用已获管理员权限的终端。")
+}
+
+fn loader(manager: &ServiceHandle, state: &Path, owner: &str) -> Result<ServiceHandle> {
     let id = state_id(state)?;
     let directory = installation(&id)?;
     let name = wide(format!("{NAME}{id}"));
     let app = directory.join("ssh-grants.exe");
     let command = wide(format!("\"{}\" __ssh-grants-service", app.display()));
-    let manager = ServiceHandle::checked(unsafe {
-        OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
-    })?;
     let descriptor = protection(&format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRP;;;{owner})"))?;
     let handle = unsafe {
         CreateServiceW(manager.0, name.as_ptr(), wide("Weviar SSH 公钥授权助手").as_ptr(),
@@ -202,13 +205,23 @@ fn open_authorization() -> Result<(PathBuf, fs::File)> {
 
 pub fn install(state: &Path, owner: &str) -> Result<()> {
     ensure!(owner == system::current_user_sid()?, "请使用运行织域的同一 Windows 管理员账户批准授权。");
+    let manager = installation_manager()?;
+    node::private_directory(state)?;
     let state = dunce::canonicalize(state)?;
+    if let Some(pid) = node::read_pid(&state)? {
+        ensure!(system::process_owned_by_current_user(pid)? != Some(false),
+            "该状态目录正在由其他 Windows 账户的节点使用。");
+    }
     if binding(&state)?.is_some() { return Ok(()); }
     let (_, mut file) = open_authorization()?;
     let bytes = read_keys(&mut file)?;
     let id = state_id(&state)?;
     let dir = installation(&id)?;
     private_installation(&dir, owner)?;
+    let lock = fs::OpenOptions::new().write(true).create(true).truncate(false)
+        .open(dir.join("install.lock"))?;
+    lock.lock()?;
+    if binding(&state)?.is_some() { return Ok(()); }
     let target = dir.join("ssh-grants.exe");
     if target.try_exists()? { plain(&target, false)?; }
     let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
@@ -220,8 +233,13 @@ pub fn install(state: &Path, owner: &str) -> Result<()> {
     write_json(&dir.join("binding.json"), &serde_json::to_value(&record)?)?;
     // A retry after interruption verifies the existing service configuration
     // before restoring the account's start-only access and installation receipt.
-    let _service = loader(&state, owner)?;
+    let _service = loader(&manager, &state, owner)?;
     write_json(&dir.join("installed.json"), &serde_json::to_value(&record)?)
+}
+
+pub fn install_from_terminal(state: &Path) -> Result<()> {
+    let owner = system::current_user_sid()?;
+    install(state, &owner)
 }
 
 pub(in crate::node) fn request_install(state: &Path) -> Result<bool> {
@@ -591,6 +609,11 @@ pub fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_installer_checks_the_os_account_of_the_running_process() {
+        assert_eq!(system::process_owned_by_current_user(std::process::id()).unwrap(), Some(true));
+    }
 
     #[test]
     fn upgrade_offer_requires_the_committed_slot_and_respects_an_existing_decision() {
