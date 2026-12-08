@@ -1,6 +1,9 @@
 //! Account-local structured execution. Short commands use the existing
 //! process-group helper; durable commands are workers of the existing
 //! workbench-terminal service, not children of an MCP/SSH connection.
+mod capture;
+pub(crate) use capture::capture_short;
+
 use crate::{agent::transport::ChildGroup, node, terminal_client as terminal};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -8,14 +11,17 @@ use serde_json::{json, Value};
 use std::{
     env, fs,
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_OUTPUT: u64 = 65536;
-const MAX_REQUEST: u64 = 128 * 1024;
+// The public MCP endpoint accepts up to 4 MiB of JSON. SSH adds Base64
+// framing and Windows PowerShell may append a transport CRLF.
+pub(crate) const MAX_RPC_JSON: usize = 4 * 1024 * 1024;
+const MAX_REQUEST: u64 = (MAX_RPC_JSON.div_ceil(3) * 4 + 2) as u64;
 fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
 }
@@ -47,7 +53,7 @@ fn shell(v: &Value) -> Result<Command> {
     let mut cmd = match kind {
         "sh" if !cfg!(windows) => {
             let mut cmd=Command::new("/bin/sh");
-            cmd.args(["-c",script]);
+            cmd.args(["-c",script]).stdin(Stdio::null());
             cmd
         }
         "powershell" => {
@@ -62,9 +68,15 @@ fn shell(v: &Value) -> Result<Command> {
             // command stdout/stderr separate from the host progress UI.
             // Commands may explicitly opt back into progress reporting.
             // The script is user code, not part of the SSH transport wrapper.
-            let code=format!("$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $global:LASTEXITCODE=0; & {{\n{script}\n}}; if (-not $?) {{ if ($LASTEXITCODE -ne 0) {{exit $LASTEXITCODE}}; exit 1 }}; exit $LASTEXITCODE");
+            // Windows limits the entire command line to 32,767 UTF-16 units.
+            // Read the user's UTF-8 script from a bounded anonymous input file
+            // so Base64 expansion cannot reject a valid long command.
+            let mut input=tempfile::tempfile()?;
+            input.write_all(script.as_bytes())?;
+            input.rewind()?;
+            let code=r#"$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $global:LASTEXITCODE=0; & ([ScriptBlock]::Create(([IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::UTF8)).ReadToEnd())); if (-not $?) { if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}; exit 1 }; exit $LASTEXITCODE"#;
             let bytes:Vec<_>=code.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            cmd.args(["-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",&STANDARD.encode(bytes)]);
+            cmd.args(["-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",&STANDARD.encode(bytes)]).stdin(input);
             cmd
         }
         _ => bail!("目标系统不支持所选 Shell"),
@@ -88,7 +100,7 @@ fn held(path:&Path)->Result<bool> {
 }
 fn run(cmd:&mut Command, out:&File, err:&File, timeout:Option<Duration>, cancel:impl Fn()->bool) -> Result<Value> {
     if cancel() {return Ok(json!({"phase":"cancelled","exit_code":null}));}
-    let mut child=ChildGroup::spawn(cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(err.try_clone()?))?;
+    let mut child=ChildGroup::spawn(cmd.stdout(out.try_clone()?).stderr(err.try_clone()?))?;
     let start=Instant::now();
     loop {
         if let Some(code)=child.wait_for(Duration::from_millis(80))? {
@@ -110,6 +122,21 @@ pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str)->Result<V
     file.seek(SeekFrom::Start(offset))?;
     let mut bytes=Vec::new();
     file.take(limit.min(size-offset)).read_to_end(&mut bytes)?;
+    // Keep complete UTF-8 sequences together when a text page ends inside
+    // one. Binary output can always be paged at exact byte offsets in Base64.
+    if format=="text" && offset+(bytes.len() as u64)<size {
+        let mut rest=bytes.as_slice();
+        while let Err(error)=std::str::from_utf8(rest) {
+            if let Some(invalid)=error.error_len() {
+                rest=&rest[error.valid_up_to()+invalid..];
+            } else {
+                let end=bytes.len()-rest.len()+error.valid_up_to();
+                ensure!(end>0,"文本分页大小不足以容纳一个字符，请增大 limit 或选择 base64");
+                bytes.truncate(end);
+                break;
+            }
+        }
+    }
     let next=offset+bytes.len() as u64;
     let data=match format {
         "text"=>String::from_utf8_lossy(&bytes).into_owned(),
@@ -118,21 +145,6 @@ pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str)->Result<V
     };
     Ok(json!({"data":data,"encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},
         "offset":offset,"next_offset":next,"bytes":bytes.len(),"size":size,"more":next<size}))
-}
-pub(crate) fn capture_short(cmd:&mut Command, timeout:u64, limit:u64)->Result<Value> {
-    let mut stdout=tempfile::tempfile()?;
-    let mut stderr=tempfile::tempfile()?;
-    let mut status=run(cmd,&stdout,&stderr,Some(Duration::from_secs(timeout)),||false)?;
-    let out=page(&mut stdout,0,limit,"text")?;
-    let err=page(&mut stderr,0,limit,"text")?;
-    status["stdout"]=out["data"].clone();
-    status["stderr"]=err["data"].clone();
-    status["stdout_bytes"]=out["size"].clone();
-    status["stderr_bytes"]=err["size"].clone();
-    status["stdout_truncated"]=out["more"].clone();
-    status["stderr_truncated"]=err["more"].clone();
-    status["encoding"]="utf-8-lossy".into();
-    Ok(status)
 }
 fn root()->Result<PathBuf> {
     let home=terminal::home()?;
@@ -152,15 +164,21 @@ fn job_dir(id:&str)->Result<PathBuf> {
 fn active(v:&Value)->bool {
     matches!(v["phase"].as_str(),Some("queued"|"running"))
 }
+fn record(dir:&Path)->Result<Value> {
+    let row=node::json_file(&dir.join("status.json")).context("找不到后台命令任务")?;
+    let id=dir.file_name().and_then(|name|name.to_str()).context("后台任务目录无效")?;
+    ensure!(row["id"]==id && row["phase"].is_string(),"后台任务记录无效");
+    Ok(row)
+}
 fn status_at(dir:&Path)->Result<Value> {
-    let mut v=node::json_file(&dir.join("status.json")).context("找不到后台命令任务")?;
+    let mut v=record(dir)?;
     if active(&v) && !held(&dir.join("submission.lock"))? && !held(&dir.join("runner.lock"))? {
         // The detached service is also the authority during worker startup.
         // A lost service/worker is not evidence of a successful or failed command.
         let alive=terminal::client(&terminal::home()?,"process-status",string(&v,"worker_key")?)
             .ok().and_then(|(_,b)|serde_json::from_slice::<Value>(&b).ok())
             .is_some_and(|r|r["running"]==true);
-        v=node::json_file(&dir.join("status.json"))?;
+        v=record(dir)?;
         if active(&v) && !alive && !held(&dir.join("runner.lock"))? && !held(&dir.join("submission.lock"))? {
             v["last_known_phase"]=v["phase"].clone();
             v["phase"]="unknown".into();
@@ -252,18 +270,34 @@ pub fn worker(dir:&Path)->Result<()> {
     node::write_json(&path,&record)
 }
 fn list(v:&Value)->Result<Value> {
+    let offset=number(v,"cursor",0,0,9_007_199_254_740_991)?;
+    let limit=number(v,"limit",50,1,100)? as usize;
     let mut rows=Vec::new();
     for entry in fs::read_dir(root()?)? {
         let entry=entry?;
-        if !entry.file_type()?.is_dir() || !hex(&entry.file_name().to_string_lossy(),32) {continue;}
-        if !entry.path().join("status.json").is_file(){continue;}
-        rows.push(status_at(&entry.path())?);
+        let id=entry.file_name();
+        if !entry.file_type()?.is_dir() || !hex(&id.to_string_lossy(),32) {continue;}
+        let dir=entry.path();
+        if !dir.join("status.json").is_file(){continue;}
+        let row=record(&dir).unwrap_or_else(|e|json!({"id":id.to_string_lossy(),"phase":"unknown","message":e.to_string()}));
+        rows.push((dir,row));
     }
-    rows.sort_by(|a,b|b["created"].as_f64().partial_cmp(&a["created"].as_f64()).unwrap_or(std::cmp::Ordering::Equal).then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
+    rows.sort_by(|(_,a),(_,b)|b["created"].as_f64().unwrap_or(0.).total_cmp(&a["created"].as_f64().unwrap_or(0.))
+        .then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
     let total=rows.len();
-    let offset=number(v,"cursor",0,0,9_007_199_254_740_991)?.min(total as u64) as usize;
-    let limit=number(v,"limit",50,1,100)? as usize;
-    Ok(json!({"jobs":rows.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),"total":total,
+    let offset=offset.min(total as u64) as usize;
+    let mut page=Vec::new();
+    for (dir,mut row) in rows.into_iter().skip(offset).take(limit) {
+        if active(&row) {
+            // Resolve only the selected page against the persistent service.
+            row=status_at(&dir).unwrap_or_else(|e|json!({"id":row["id"],"phase":"unknown","message":e.to_string()}));
+        }else{
+            row.as_object_mut().unwrap().remove("worker_key");
+            row["cancel_requested"]=dir.join("cancel").exists().into();
+        }
+        page.push(row);
+    }
+    Ok(json!({"jobs":page,"total":total,
         "next_cursor":(offset+limit<total).then_some(offset+limit)}))
 }
 fn output(v:&Value)->Result<Value> {
@@ -274,6 +308,7 @@ fn output(v:&Value)->Result<Value> {
     let offset=number(v,"offset",0,0,9_007_199_254_740_991)?;
     let limit=number(v,"limit",MAX_OUTPUT,1,MAX_OUTPUT)?;
     let format=v.get("format").map(|v|v.as_str().context("输出格式无效")).transpose()?.unwrap_or("text");
+    ensure!(matches!(format,"text"|"base64"),"输出格式无效");
     let path=dir.join(format!("{stream}.log"));
     let mut result=match File::open(path) {
         Ok(mut file)=>page(&mut file,offset,limit,format)?,
@@ -286,7 +321,7 @@ fn output(v:&Value)->Result<Value> {
 fn terminal_op(v:&Value,op:&str)->Result<Value> {
     let directory=terminal::home()?;
     let id=if matches!(op,"list"|"agent-new") {""}else{string(v,"session_id")?};
-    ensure!(id.is_empty() || hex(id,16),"终端会话 ID 无效");
+    ensure!(matches!(op,"list"|"agent-new") || hex(id,16),"终端会话 ID 无效");
     let payload=match op {
         "agent-new"=>{
             cwd(v)?;
@@ -310,7 +345,7 @@ pub fn execute(v:&Value,worker_path:Option<&Path>)->Result<Value> {
     let op=string(v,"op")?;
     if op.starts_with("codex-") {return crate::agent::owned::execute(v,worker_path);}
     match op {
-        "run"=>capture_short(&mut shell(v)?,number(v,"timeout_seconds",15,1,30)?,number(v,"output_limit",32768,1,MAX_OUTPUT)?),
+        "run"=>capture_short(&mut shell(v)?,number(v,"timeout_seconds",15,1,30)?,number(v,"output_limit",32768,1,MAX_OUTPUT)?,||false),
         "session-list"=>terminal_op(v,"list"),
         "session-create"=>terminal_op(v,"agent-new"),
         "session-read"=>terminal_op(v,"agent-read"),
@@ -338,7 +373,9 @@ pub fn cli()->Result<()> {
     let mut data=Vec::new();
     io::stdin().take(MAX_REQUEST+1).read_to_end(&mut data)?;
     ensure!(data.len() as u64<=MAX_REQUEST,"终端请求过大");
-    let request:Value=serde_json::from_slice(&STANDARD.decode(std::str::from_utf8(&data)?.trim())?)?;
+    let decoded=STANDARD.decode(std::str::from_utf8(&data)?.trim())?;
+    ensure!(decoded.len()<=MAX_RPC_JSON,"终端请求过大");
+    let request:Value=serde_json::from_slice(&decoded)?;
     let exe=env::current_exe()?;
     let reply=match execute(&request,Some(&exe)) {
         Ok(value)=>json!({"value":value}),
@@ -346,4 +383,43 @@ pub fn cli()->Result<()> {
     };
     println!("{}",STANDARD.encode(serde_json::to_vec(&reply)?));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_pages_preserve_multibyte_boundaries_and_binary_offsets() {
+        let mut log=tempfile::tempfile().unwrap();
+        log.write_all("a中文".as_bytes()).unwrap();
+        let first=page(&mut log,0,3,"text").unwrap();
+        assert_eq!(first["data"],"a");
+        assert_eq!(first["next_offset"],1);
+        let second=page(&mut log,1,4,"text").unwrap();
+        assert_eq!(second["data"],"中");
+        assert_eq!(second["next_offset"],4);
+        assert_eq!(page(&mut log,4,3,"text").unwrap()["data"],"文");
+        assert!(page(&mut log,1,1,"text").is_err());
+        assert_eq!(page(&mut log,1,1,"base64").unwrap()["next_offset"],2);
+    }
+
+    #[test]
+    fn short_command_counts_full_streams_and_accepts_long_script() {
+        let body=if cfg!(windows) {
+            "[Console]::Out.Write(('a' * 100000)); [Console]::Error.Write(('b' * 100000)); exit 7"
+        }else{
+            "i=0; while [ $i -lt 1000 ]; do printf '%0100d' 0; printf '%0100d' 0 >&2; i=$((i+1)); done; exit 7"
+        };
+        // A long but valid script used to exceed the Windows command line
+        // limit when the whole script was passed as UTF-16 Base64.
+        let script=format!("{}{}", " ".repeat(24000), body);
+        let value=execute(&json!({"op":"run","command":script,"timeout_seconds":15,"output_limit":4}),None).unwrap();
+        assert_eq!(value["exit_code"],7);
+        for stream in ["stdout","stderr"] {
+            assert_eq!(value[stream].as_str().unwrap().len(),4);
+            assert_eq!(value[format!("{stream}_bytes").as_str()],100000);
+            assert_eq!(value[format!("{stream}_truncated").as_str()],true);
+        }
+    }
 }

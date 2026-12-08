@@ -50,17 +50,20 @@ fn running(key:&str)->Result<bool> {
     let (_,bytes)=terminal::client(&terminal::home()?,"process-status",key)?;
     Ok(serde_json::from_slice::<Value>(&bytes)?["running"]==true)
 }
-fn snapshot(base:&Path,key:&str)->Result<Value> {
-    let dir=folder(base,key)?;
-    let mut v=record(&dir)?;
-    let mut phase=match v["status"].as_str() {
+fn record_phase(v:&Value)->&'static str {
+    match v["status"].as_str() {
         Some("working")=>"running",
         Some("completed") if v["result"]["isError"]==true=>"error",
         Some("completed")=>"complete",
         Some("cancelled")=>"cancelled",
         Some("failed")=>"error",
         _=>"unknown",
-    };
+    }
+}
+fn snapshot(base:&Path,key:&str)->Result<Value> {
+    let dir=folder(base,key)?;
+    let mut v=record(&dir)?;
+    let mut phase=record_phase(&v);
     if v["status"]=="working" {
         // Acquire the original runner lock only to distinguish a quiet live
         // worker from a missing one. The submitter also holds it until the
@@ -80,7 +83,23 @@ fn snapshot(base:&Path,key:&str)->Result<Value> {
             Err(e)=>return Err(e.into()),
         }
     }
-    let pending=if v["status"]=="working" && phase!="unknown" {tasks::owner_pending(base,key)?}else{vec![]};
+    let mut pending=if v["status"]=="working" && phase!="unknown" {tasks::owner_pending(base,key)?}else{vec![]};
+    let mut detail_budget=256*1024;
+    for question in &mut pending {
+        if question.get("approval").is_some() {
+            // The worker retains the actual decision mapping. A file-change
+            // approval can include an entire diff, also present in events.jsonl.
+            question["approval"]=true.into();
+            let size=serde_json::to_vec(&question["details"])?.len();
+            if size>detail_budget {
+                question["details"]=json!({"truncated":true,"bytes":size,"stream":"events",
+                    "native_request_id":question["native_id"],
+                    "message":"审批详情过大，请分页读取 events 核对原始请求与改动后再回答"});
+            } else {
+                detail_budget-=size;
+            }
+        }
+    }
     if !pending.is_empty() {phase="waiting_input";}
     v["phase"]=phase.into();
     v["pending"]=json!(pending);
@@ -126,7 +145,8 @@ fn normalize(base:&Path,v:&Value)->Result<Value> {
             for k in ["workspace","cwd"] {
                 if let Some(s)=v[k].as_str() {
                     let expected=Path::new(original[k].as_str().context("原任务路径缺失")?);
-                    ensure!(provider::canonical(&expected.join(s))?==provider::canonical(expected)?,"续接必须使用原任务工作树和目录");
+                    let workspace=Path::new(text(&original,"workspace")?);
+                    ensure!(provider::canonical(&workspace.join(s))?==provider::canonical(expected)?,"续接必须使用原任务工作树和目录");
                 }
                 spec[k]=original[k].clone();
             }
@@ -187,8 +207,11 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>)->Result<Value> {
     ensure!(hex(key,24),"request_id 必须为 24 位小写十六进制；重试同一提交时复用");
     let task=format!("codex_{key}");
     let dir=base.join(&task);
+    // Avoid leaving a directory and two lock files for every invalid request.
+    // Existing receipts must remain readable even if their workspace moved.
+    let validated=if dir.try_exists()? {None}else{Some(normalize(base,v)?)};
     node::private_directory(&dir)?;
-    #[cfg(unix)] terminal::check_directory(&dir)?;
+    let dir=folder(base,&task)?;
     let _submission=store::lock(&dir.join("submission.lock"),false).context("原派单正在提交；请按 request_id 查询原任务")?;
     let receipt=dir.join("submission.json");
     if receipt.is_file() {
@@ -196,7 +219,7 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>)->Result<Value> {
         if dir.join("status.json").is_file(){return snapshot(base,&task);}
     }
     let _lock=store::lock(&dir.join("runner.lock"),false)?;
-    let spec=normalize(base,v)?;
+    let spec=match validated {Some(spec)=>spec,None=>normalize(base,v)?};
     let program=dunce::canonicalize(program.context("执行账户缺少 Workbench Worker")?)?;
     provider::codex()?;
     terminal::client(&terminal::home()?,"ping","").context("执行账户的持久进程服务不可用")?;
@@ -216,15 +239,19 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>)->Result<Value> {
     Ok(result)
 }
 fn list(base:&Path,v:&Value)->Result<Value> {
+    let cursor=integer(v,"cursor",0,0,9_007_199_254_740_991)?;
+    let limit=integer(v,"limit",50,1,100)? as usize;
     let mut rows=Vec::new();
     for e in fs::read_dir(base)? {
         let e=e?;
         if !e.file_type()?.is_dir(){continue;}
         let key=e.file_name();
         if let Some(key)=key.to_str().filter(|s|id(s)) {
-            if let Ok(mut row)=snapshot(base,key) {
+            if let Ok(mut row)=folder(base,key).and_then(|dir| record(&dir)) {
+                row["phase"]=record_phase(&row).into();
                 row.as_object_mut().unwrap().remove("result");
-                row.as_object_mut().unwrap().remove("pending");
+                row.as_object_mut().unwrap().remove("worker_key");
+                row["cancel_requested"]=e.path().join("cancel").is_file().into();
                 rows.push(row);
             }
         }
@@ -232,9 +259,17 @@ fn list(base:&Path,v:&Value)->Result<Value> {
     let active=|v:&Value| matches!(v["phase"].as_str(),Some("queued"|"running"|"waiting_input"|"unknown"));
     rows.sort_by(|a,b|active(b).cmp(&active(a)).then_with(||b["created_at"].as_str().cmp(&a["created_at"].as_str())).then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
     let total=rows.len();
-    let cursor=integer(v,"cursor",0,0,9_007_199_254_740_991)?.min(total as u64) as usize;
-    let limit=integer(v,"limit",50,1,100)? as usize;
-    Ok(json!({"jobs":rows.into_iter().skip(cursor).take(limit).collect::<Vec<_>>(),"total":total,"next_cursor":(cursor+limit<total).then_some(cursor+limit)}))
+    let cursor=cursor.min(total as u64) as usize;
+    let mut page:Vec<_>=rows.into_iter().skip(cursor).take(limit).collect();
+    for row in &mut page {
+        if row["status"]=="working" {
+            // Resolve live workers and questions only for the requested page.
+            *row=snapshot(base,text(row,"id")?)?;
+            row.as_object_mut().unwrap().remove("result");
+            row.as_object_mut().unwrap().remove("pending");
+        }
+    }
+    Ok(json!({"jobs":page,"total":total,"next_cursor":(cursor+limit<total).then_some(cursor+limit)}))
 }
 fn output(base:&Path,v:&Value)->Result<Value> {
     let key=text(v,"id")?;
@@ -243,15 +278,15 @@ fn output(base:&Path,v:&Value)->Result<Value> {
     let stream=v["stream"].as_str().unwrap_or("result");
     let path=dir.join(match stream {"result"=>"result.txt","events"=>"events.jsonl","stderr"=>"stderr.log",_=>bail!("Codex 输出类型无效")});
     let offset=integer(v,"offset",0,0,9_007_199_254_740_991)?;
-    let limit=integer(v,"limit",16000,4,65536)?;
+    let limit=integer(v,"limit",16000,1,65536)?;
     let format=v["format"].as_str().unwrap_or("text");
     ensure!(matches!(format,"text"|"base64"),"输出格式无效");
     let mut result=match File::open(path) {
-        Ok(mut f)=>{
-            let offset=offset.min(f.metadata()?.len());
-            terminal_agent::page(&mut f,offset,limit,format)?
+        Ok(mut f)=>terminal_agent::page(&mut f,offset,limit,format)?,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{
+            ensure!(offset==0,"输出位置超出已有内容");
+            json!({"data":"","encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},"offset":0,"next_offset":0,"bytes":0,"size":0,"more":false})
         },
-        Err(e) if e.kind()==io::ErrorKind::NotFound=>json!({"data":"","encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},"offset":0,"next_offset":0,"bytes":0,"size":0,"more":false}),
         Err(e)=>return Err(e.into()),
     };
     result["status"]=status["status"].clone();result["phase"]=status["phase"].clone();Ok(result)

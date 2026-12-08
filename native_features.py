@@ -188,6 +188,7 @@ def recover_workbench_mcp(control, session, generation):
 
 def node_mcp_revision(control, port):
     """Probe only the configured, authenticated node session endpoint."""
+    import wevia_loopback
     try:
         if type(port) is not int or not 1 <= port <= 65535:
             return None
@@ -198,6 +199,7 @@ def node_mcp_revision(control, port):
             return None
         connection = HTTPConnection('127.0.0.1',port,timeout=2)
         try:
+            wevia_loopback.connect_owned(connection)
             connection.request('POST',match[1],json.dumps({'jsonrpc':'2.0','id':1,'method':'server/discover'}),
                                {'Content-Type':'application/json','Authorization':auth})
             response = connection.getresponse()

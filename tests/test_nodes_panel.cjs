@@ -109,6 +109,50 @@ async function check() {
     reply = {...reply, can_exit: true, csrf: 'token'};
     await run('load()');
     assert.equal(get('exit-node').hidden, false);
+    const managementTabs = get('management-tabs'), dialog = get('management-dialog');
+    managementTabs.querySelectorAll = () => managementTabs.children;
+    managementTabs.after = b => { managementTabs.refresh = b; };
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; dialog.onclose(); };
+    context.document.createElement = () => Object.assign(element(), {isConnected: true});
+    let timer, phase = 'queued', delayed;
+    const operations = [];
+    context.setTimeout = fn => { timer = fn; return fn; };
+    context.clearTimeout = fn => { if (timer === fn) timer = null; };
+    const idle = () => new Promise(resolve => setImmediate(resolve));
+    fetchNodes = async (_url, options) => {
+        const {operation} = JSON.parse(options.body);
+        operations.push(operation);
+        if (operation === 'codex-task-list' && delayed) await delayed;
+        const jobs = [{id: 'sample', phase}];
+        const data = {status: {name: 'fixture'}, 'agent-info': {agents: [], codex_owner_tasks: true},
+            'codex-task-list': {jobs, total: 1}}[operation];
+        return {ok: true, json: async () => data};
+    };
+    run("layout.selected='local'");
+    vm.runInContext(fs.readFileSync('management.js', 'utf8'), context);
+    get('manage-device').onclick();
+    await idle();
+    managementTabs.children.find(b => b.textContent === 'Agent').onclick();
+    await idle();
+    const tick = () => { const fn = timer; timer = null; return fn(); };
+    assert.ok(flatten(get('management-body')).some(t => t?.includes('已排队')));
+    phase = 'complete';
+    await tick();
+    assert.ok(flatten(get('management-body')).some(t => t?.includes('已完成')));
+    assert.equal(timer, null);
+    assert.deepEqual(operations, ['status','agent-info','codex-task-list','codex-task-list']);
+    phase = 'running';
+    managementTabs.refresh.onclick();
+    await idle();
+    let resolveTask;
+    delayed = new Promise(resolve => { resolveTask = resolve; });
+    const late = tick();
+    dialog.close();
+    resolveTask();
+    await late;
+    assert.equal(timer, null);
+
     fetchNodes = async (_url, options) => {
         assert.equal(options.method, 'POST');
         assert.equal(options.headers['X-Workbench-Node'], 'token');

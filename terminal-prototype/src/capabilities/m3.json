@@ -37,7 +37,8 @@
     ],
     "scope": "device",
     "required_capabilities": [
-      "agent.codex.owned.v1"
+      "agent.codex.owned.v1",
+      "agent.codex"
     ],
     "read_only": true,
     "destructive": false,

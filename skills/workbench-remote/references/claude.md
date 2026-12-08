@@ -4,6 +4,8 @@
 
 list_claude_projects(device) 和 list_claude_sessions(device,id) 返回真实项目与会话，选择实际 ID；项目空间尚未作为独立业务对象接入。通过 list_capabilities(group="agent.claude",query=...,detail="schema") 按需寻找具体操作，避免加载全部专项定义。
 
+远端规范操作读取时可携带所选设备的 connection，写入时必须携带。用 get_device_status 取得当前代次，本机省略。
+
 常见场景：
 - 查询 agent.claude.state/history、tool_detail 或 task_output；需要原生会话历史时核对 agent.claude-code.history。
 - connect/stop/rename/fork 等沿现有原生会话能力；重命名、分叉等依赖目标实际 SDK 支持，不保证所有版本可用。

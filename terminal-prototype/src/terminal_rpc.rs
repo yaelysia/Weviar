@@ -17,10 +17,12 @@ pub(super) fn handle(op:&str,id:&str,stream:&mut TcpStream,entries:&Registry)->i
     if op=="agent-new" {
         let args=object(stream)?;
         let mut command=shell();
-        if !args["cwd"].is_null() {
-            let cwd=args["cwd"].as_str().map(Path::new).filter(|p|p.is_absolute()&&p.is_dir()).ok_or_else(||error("Invalid working directory"))?;
-            command.cwd(cwd);
-        }
+        let cwd = match args.get("cwd").filter(|value| !value.is_null()) {
+            Some(value) => value.as_str().map(Path::new).filter(|p| p.is_absolute() && p.is_dir())
+                .ok_or_else(|| error("Invalid working directory"))?.to_owned(),
+            None => std::env::home_dir().ok_or_else(|| error("Account home directory unavailable"))?,
+        };
+        command.cwd(cwd);
         let session=Session::start(command,size(&args)?).map_err(|e|error(&e.to_string()))?;
         let id=nonce::<8>()?;
         let pid=session.process_id().unwrap_or(0);

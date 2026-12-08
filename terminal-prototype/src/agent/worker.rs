@@ -113,15 +113,18 @@ fn turn(
             }) =>
         {
             let id = source.as_ref().unwrap();
-            archive.insert(id.clone());
             client.call("thread/unarchive", json!({"threadId":id}))?;
+            archive.insert(id.clone());
             client.call(method, settings)?
         }
         result => result?,
     };
     let thread = uuid(string(&thread["thread"], "id")?)?;
     client.bind(thread.clone(), action == "start");
-    if r["ephemeral"] != true {
+    // An explicitly selected native thread can already be active in the
+    // user's CLI. Only restore its archive flag if this turn changed it.
+    let external_resume = action == "resume" && r["session"]["thread_id"].is_string();
+    if r["ephemeral"] != true && !external_resume {
         archive.insert(thread.clone());
     }
     let started = if let Some(review) = r.get("review") {
@@ -358,6 +361,14 @@ fn excerpt(path: &Path, max: u64) -> io::Result<String> {
     Ok(prefix + &String::from_utf8_lossy(&data[p..]))
 }
 
+fn diagnostic(message: &str) -> String {
+    if message.len() <= 8192 {
+        return message.to_owned();
+    }
+    let end = message.floor_char_boundary(8192);
+    format!("{}… [诊断已截断，请读取原生事件和错误日志]", &message[..end])
+}
+
 pub fn run(
     target: &Path,
     inherited: bool,
@@ -544,7 +555,7 @@ pub fn run(
         let mut content = vec![json!({"type":"text","text":summary.to_string()})];
         let mut messages = vec![excerpt(&target.join("result.txt"), 65_536)?];
         if code != 0 {
-            messages.push(native["error"].as_str().unwrap_or("").into());
+            messages.push(diagnostic(native["error"].as_str().unwrap_or("")));
             messages.push(excerpt(&target.join("stderr.log"), 8192)?);
         }
         content.extend(
@@ -563,7 +574,7 @@ pub fn run(
             status["status"] = "cancelled".into();
         } else {
             status["status"] = "failed".into();
-            status["error"] = format!("Codex 执行失败：{e}").into();
+            status["error"] = diagnostic(&format!("Codex 执行失败：{e}")).into();
         }
     }
     status["stage"] = "结束".into();

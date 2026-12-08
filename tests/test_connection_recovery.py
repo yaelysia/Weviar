@@ -195,7 +195,8 @@ class ConnectionRecoveryCheck(unittest.TestCase):
         config = control/'mcp.json'
         config.write_text(json.dumps({'mcpServers':{'wevia':{
             'url':'http://127.0.0.1:29876/mcp/test','headers':{'Authorization':'Bearer fixture'}}}}))
-        with patch.object(native_features,'HTTPConnection') as connect:
+        with patch.object(native_features,'HTTPConnection') as connect, \
+                patch('wevia_loopback.connect_owned') as owner:
             response=connect.return_value.getresponse.return_value
             response.status=200
             response.read.return_value=json.dumps({'result':{'capabilities':{'tools':{}},'_meta':{
@@ -205,6 +206,11 @@ class ConnectionRecoveryCheck(unittest.TestCase):
             self.assertEqual(connect.return_value.request.call_args.args[3]['Authorization'],'Bearer fixture')
             self.assertIsNone(native_features.node_mcp_revision(control,18769))
             self.assertEqual(connect.call_count,1)
+            owner.assert_called_once_with(connect.return_value)
+            owner.side_effect = PermissionError
+            self.assertIsNone(native_features.node_mcp_revision(control,29876))
+            self.assertEqual(connect.return_value.request.call_count, 1)
+            owner.side_effect = None
             response.status=401
             self.assertIsNone(native_features.node_mcp_revision(control,29876))
 

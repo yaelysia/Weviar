@@ -29,7 +29,7 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
     let mut rows = vec![json!({"id":local_id,"name":local["name"],"platform":local["platform"],
         "version":local["version"],"local":true,"paired":false,"connection_state":"local","reachable":true,
         "capabilities":local["capabilities"],"capability_source":"local","ssh_account":local["ssh_account"],
-        "resources":node.resources(false),"rclone_present":storage::rclone::program(&node.app).is_some()})];
+        "resources":node.resources.value(),"rclone_present":storage::rclone::program(&node.app).is_some()})];
     let now: DateTime<Utc> = std::time::SystemTime::now().into();
     for peer in node.peers.panel() {
         let Some(id) = peer["endpoint"].as_str() else { continue };
@@ -41,7 +41,13 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
         let fresh = checked.is_some_and(|t| (0..120).contains(&now.signed_duration_since(t).num_seconds()));
         let state = if !fresh { "unknown" } else if current.is_object() { "online" }
             else if peer["result"]["ssh_connected"] == true { "ssh_only" } else { "offline" };
-        let caps = if reported["capabilities"].is_array() { &reported["capabilities"] } else { &shared["capabilities"] };
+        let (caps, source) = if current["capabilities"].is_array() {
+            (&current["capabilities"], if fresh {"verified_probe"} else {"last_probe"})
+        } else if peer["last_node"]["capabilities"].is_array() {
+            (&peer["last_node"]["capabilities"], "last_probe")
+        } else {
+            (&shared["capabilities"], "shared_directory")
+        };
         let name = reported["name"].as_str().filter(|s| !s.is_empty())
             .or_else(|| shared["name"].as_str()).or_else(|| peer["name"].as_str().filter(|s| !s.is_empty()))
             .unwrap_or(id);
@@ -55,7 +61,7 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
             "checked_at":peer["last_checked"],"last_seen":peer["last_seen"],"checking":peer["checking"],
             "route":peer["result"]["route"],"elapsed_ms":peer["result"]["elapsed_ms"],
             "capabilities":if caps.is_array(){caps.clone()}else{json!([])},
-            "capability_source":if current.is_object(){"verified_probe"}else if reported.is_object(){"last_probe"}else{"shared_directory"},
+            "capability_source":source,
             "resources":resources}));
     }
     for (id,shared) in directory {
@@ -88,7 +94,7 @@ fn manage_operation(node:&Node,args:&Value,op:&str,params:&Value,write:bool) -> 
     let local_id = identity(node,&local);
     let id = args["device"].as_str().context("缺少目标设备")?;
     let (target,connection) = if id == "local" || id == local_id {
-        if write && !args["connection"].is_null() {
+        if !args["connection"].is_null() {
             bail!("本机管理操作不应携带远端配对代次");
         }
         ("local",Value::Null)
@@ -111,6 +117,13 @@ fn manage_write(node:&Node,args:&Value,op:&str,params:&Value) -> Result<Value> {
     manage_operation(node,args,op,params,true)
 }
 pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
+    if let Some((action, write)) = crate::capabilities::component_action(id) {
+        let target = m2::select(node, args, "device", write)?;
+        let mut params = args.as_object().context("组件参数无效")?.clone();
+        params.remove("device");
+        params.remove("connection");
+        return target.component_action(node, action, &Value::Object(params));
+    }
     match id {
         "device.directory.list" => devices(node,args),
         "device.directory.get" => {

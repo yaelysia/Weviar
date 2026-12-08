@@ -41,6 +41,29 @@ class NodeDispatchTest(unittest.TestCase):
         bearer = 'Bearer ' + (key if key is not None else wb.token(route))
         return caps.session_rpc(self.node, route, bearer, message)
 
+    def test_python_session_revision_and_notification_authentication(self):
+        with patch.object(caps.wevia_native_system, 'library', return_value=None):
+            public = caps.rpc(self.node, {'id': 1, 'method': 'server/discover'})['result']['_meta']
+            first = self.request('server/discover')['result']['_meta']['wevia/toolsetRevision']
+            self.assertRegex(first, r'^[0-9a-f]{64}$')
+            self.assertNotEqual(public['wevia/toolsetRevision'], first)
+            with patch.object(dashboard, 'session_toolset_revision', return_value='f' * 64):
+                self.assertNotEqual(self.request('server/discover')['result']['_meta']['wevia/toolsetRevision'], first)
+            message = {'jsonrpc': '2.0', 'method': 'notifications/initialized'}
+            self.assertIsNone(caps.session_rpc(self.node, self.route, 'Bearer ' + wb.token(self.route), message))
+            with self.assertRaises(HTTPError) as invalid:
+                caps.session_rpc(self.node, self.route, 'Bearer ' + wb.token(self.other), message)
+            self.assertEqual(invalid.exception.code, 401)
+            invalid.exception.close()
+
+        for params in ([], {'_meta': None}, {'_meta': {'io.modelcontextprotocol/clientCapabilities': []}}):
+            reply = dashboard.rpc_response(self.route, {'id': 1, 'method': 'tools/list', 'params': params})
+            self.assertEqual(reply['error']['code'], -32602)
+        with patch.object(dashboard.codex_tasks, 'submit') as submit:
+            message = {'method': 'tools/call', 'params': {'name': 'delegate_to_codex', '_meta': fixtures.META}}
+            self.assertIsNone(dashboard.rpc_response(self.route, message))
+            submit.assert_not_called()
+
     def test_discover_and_validate_session_before_exposing_tasks(self):
         self.assertIn(dashboard.TASKS, self.request('server/discover')['result']['capabilities']['extensions'])
         tools = {tool['name'] for tool in self.request('tools/list')['result']['tools']}
@@ -76,16 +99,26 @@ class NodeDispatchTest(unittest.TestCase):
         thread.start()
         self.addCleanup(receiver.shutdown)
         base=self.node.component_url.return_value
-        csrf=caps.component_json(base,'/api/projects')['csrf']
+        from urllib.request import Request
+        def owner(operation, arguments=None, credential=dashboard.GITHUB_OWNER_TOKEN):
+            body = json.dumps({'operation':operation,'arguments':arguments or {}}).encode()
+            request = Request(base+'/api/github-owner', data=body,
+                              headers={'Content-Type':'application/json','X-Wevia-Github-Owner':credential})
+            with caps.NO_PROXY.open(request) as response:
+                return json.load(response)
+        with self.assertRaises(HTTPError) as rejected:
+            owner('list', credential=caps.component_json(base,'/api/projects')['csrf'])
+        self.assertEqual(rejected.exception.code, 403)
+        rejected.exception.close()
         with patch.object(dashboard,'GITHUB_RECEIVER',receiver):
-            health=caps.component_json(base,'/api/github-receiver')
+            health=owner('receiver_status')
             self.assertTrue(health['running'])
             self.assertNotIn(config['secret'],json.dumps(health))
             args={'id':self.fixture.project_id,'session':session,'request_id':'b'*32,
                   'repo':'owner/project','event':'issues','issue_number':7,'actions':['closed']}
-            row=caps.component_json(base,'/api/github-watch',args,csrf)
+            row=owner('watch',args)
             self.assertEqual(row['id'],'github_'+'b'*32)
-            self.assertEqual(caps.component_json(base,'/api/github-watch',args,csrf)['id'],row['id'])
+            self.assertEqual(owner('watch',args)['id'],row['id'])
             ticket=self.request('tasks/get',taskId=row['id'])['result']
             self.assertEqual(ticket['status'],'working')
             self.assertEqual(self.request('tasks/get',route=self.other,taskId=row['id'])['error']['code'],-32602)
@@ -105,13 +138,22 @@ class NodeDispatchTest(unittest.TestCase):
             self.assertEqual(deliver('bad-key'),401)
             self.assertEqual(deliver(config['secret']),204)
             self.assertEqual(deliver(config['secret']),204)
-            row=caps.component_json(base,'/api/github-watch?task_id='+row['id'])
+            row=owner('get',{'task_id':row['id']})
             self.assertEqual((row['phase'],row['outcome'],row['matched']),('complete','matched',1))
-            page=caps.component_json(base,'/api/github-watch-events?task_id='+row['id'])
+            page=owner('events',{'task_id':row['id']})
             self.assertEqual(page['events'][0]['delivery_id'],delivery)
             ticket=self.request('tasks/get',taskId=row['id'])['result']
             self.assertEqual(json.loads(ticket['result']['content'][0]['text'])['issue']['number'],7)
-            self.assertEqual(caps.component_json(base,'/api/github-watches')['total'],1)
+            self.assertEqual(owner('list')['total'],1)
+            with patch.object(dashboard, 'GITHUB_RECEIVER', None), patch.object(dashboard, 'ensure_github_receiver') as start:
+                self.assertEqual(owner('watch', args)['id'], row['id'])
+                start.assert_not_called()
+            with patch.object(wb, 'state', return_value={'session_id':'replacement','native':{'github_event_watch':True}}):
+                with self.assertRaisesRegex(ValueError, '会话已变化'):
+                    dashboard.submit_github_watch(self.route, {k: v for k, v in {**args, 'request_id':'c'*32}.items()
+                                                            if k not in ('id','session')}, expected_session=session)
+            self.assertEqual(owner('list')['total'], 1)
+
 
     def test_managed_dispatch_from_http_to_native_stdio_and_back(self):
         # This fake App Server returns the actual thread policy selected by the worker.
@@ -198,9 +240,17 @@ for line in sys.stdin:
         import codex_tasks
         import codex_owned
         request_id='1'*24
-        ref={'kind':'codex','owner_device':'a'*64,'owner_account':'fixture','id':'codex_'+request_id}
+        workspace=self.fixture.workspace
+        subprocess.run(['git','init','-q',str(workspace)],check=True)
+        subprocess.run(['git','-C',str(workspace),'-c','user.name=Fixture','-c','user.email=test@example.invalid',
+                        'commit','--allow-empty','-qm','fixture'],check=True)
+        checkout=self.fixture.base/'linked'
+        subprocess.run(['git','-C',str(workspace),'worktree','add','-q','--detach',str(checkout)],check=True)
+        params={'task':'fixture','worktree':os.path.relpath(checkout,workspace),'request_id':request_id}
+        ticket='codex_'+request_id
+        ref={'kind':'codex','owner_device':'a'*64,'owner_account':'fixture'}
         question={'id':'b'*32,'questions':[{'id':'q','question':'继续？'}],'blocking':True}
-        state={'id':ref['id'],'name':'Codex','status':'working','stage':'执行中','phase':'waiting_input',
+        state={'name':'Codex','status':'working','stage':'执行中','phase':'waiting_input',
                'created_at':wb.now(),'updated_at':wb.now(),'pending':[question]}
         calls=[]
         unavailable=[False]
@@ -212,8 +262,14 @@ for line in sys.stdin:
                         'capabilities':['agent.codex.owned.v1']}
             if name=='call_capability':
                 self.assertEqual(args['id'],'agent.codex.submit')
-                self.assertEqual(args['arguments']['request_id'],request_id)
-                return {'task':ref,'record':state.copy()}
+                self.assertEqual(args['arguments']['workspace'],str(checkout.resolve()))
+                self.assertNotIn('worktree',args['arguments'])
+                owner_key=args['arguments']['request_id']
+                self.assertRegex(owner_key,r'^[0-9a-f]{24}$')
+                self.assertNotEqual(owner_key,request_id)
+                ref['id']='codex_'+owner_key
+                state['id']=ref['id']
+                return {'task':ref.copy(),'record':state.copy()}
             if name=='get_task':
                 self.assertEqual(args['task'],ref)
                 if unavailable[0]:
@@ -222,10 +278,13 @@ for line in sys.stdin:
             if name=='respond_to_task':
                 self.assertEqual(args,{'task':ref,'request_id':question['id'],'answers':{'q':'继续'}})
                 state.update(status='completed',phase='complete',stage='结束',pending=[],
-                             result={'resultType':'complete','isError':False,'content':[{'type':'text','text':'done'}]})
+                             result={'resultType':'complete','isError':False,'content':[
+                                 {'type':'text','text':json.dumps({'task_id':ref['id']})}, {'type':'text','text':'done'}]})
                 return {'accepted':True}
             if name=='get_task_output':
                 self.assertEqual(args['task'],ref)
+                if args['offset']>4:
+                    raise ValueError('输出位置超出已有内容')
                 return {'data':'ZG9uZQ==','offset':0,'next_offset':4,'size':4,'more':False,'status':'completed'}
             if name=='cancel_task':
                 self.assertEqual(args['task'],ref)
@@ -235,28 +294,56 @@ for line in sys.stdin:
         with patch.dict(os.environ,{'WEVIA_CODEX_OWNER':'1'}), \
                 patch.object(codex_owned,'mcp',side_effect=node_call), \
                 patch.object(wevia_process,'start_command',side_effect=AssertionError('caller must not launch Worker')):
-            created=self.request('tools/call',name='delegate_to_codex',
-                                arguments={'task':'fixture','skip_git_repo_check':True,'request_id':request_id})['result']
-            self.assertEqual(created['taskId'],ref['id'])
-            target=codex_tasks.path(self.route,ref['id'])
+            created=self.request('tools/call',name='delegate_to_codex',arguments=params)['result']
+            self.assertEqual(created['taskId'],ticket)
+            target=codex_tasks.path(self.route,ticket)
             self.assertEqual(json.loads((target/'status.json').read_bytes())['owner_ref'],ref)
             self.assertFalse((target/'events.jsonl').exists())
-            self.assertEqual(self.request('tasks/get',route=self.other,taskId=ref['id'])['error']['code'],-32602)
+            self.assertEqual(self.request('tasks/get',route=self.other,taskId=ticket)['error']['code'],-32602)
             unavailable[0]=True
-            uncertain=self.request('tasks/get',taskId=ref['id'])['result']
+            uncertain=self.request('tasks/get',taskId=ticket)['result']
             self.assertEqual(uncertain['status'],'working')
             self.assertIn('待确认',uncertain['statusMessage'])
             unavailable[0]=False
-            handoff=self.request('tasks/get',taskId=ref['id'])['result']
+            handoff=self.request('tasks/get',taskId=ticket)['result']
             payload=json.loads(handoff['result']['content'][0]['text'])
             self.assertEqual(payload['request_id'],question['id'])
             answer=self.request('tools/call',name='answer_codex_question',arguments={
-                'task_id':ref['id'],'request_id':question['id'],'answers':{'q':'继续'}})['result']
-            self.assertEqual(answer['taskId'],ref['id']+'_'+question['id'])
+                'task_id':ticket,'request_id':question['id'],'answers':{'q':'继续'}})['result']
+            self.assertEqual(answer['taskId'],ticket+'_'+question['id'])
             result=self.request('tasks/get',taskId=answer['taskId'])['result']
-            self.assertEqual(result['result']['content'][0]['text'],'done')
-            out=self.request('tools/call',name='get_codex_output',arguments={'task_id':ref['id']})['result']
+            summary, reply = result['result']['content']
+            self.assertEqual(json.loads(summary['text'])['task_id'], ticket)
+            self.assertEqual(reply['text'], 'done')
+            out=self.request('tools/call',name='get_codex_output',arguments={'task_id':ticket})['result']
             self.assertEqual(json.loads(out['content'][0]['text'])['text'],'done')
+            eof=self.request('tools/call',name='get_codex_output',arguments={'task_id':ticket,'offset':99})['result']
+            self.assertEqual(json.loads(eof['content'][0]['text'])['next_offset'],4)
             self.assertEqual(json.loads((target/'status.json').read_bytes())['status'],'working')
             self.assertFalse((target/'result.txt').exists())
-            self.request('tasks/cancel',taskId=ref['id'])
+            self.request('tasks/cancel',taskId=ticket)
+
+            same=self.request('tools/call',name='delegate_to_codex',arguments=params)['result']
+            self.assertEqual(same['owner_ref'],created['owner_ref'])
+            other=self.request('tools/call',route=self.other,name='delegate_to_codex',arguments=params)['result']
+            self.assertEqual(other['taskId'],ticket)
+            self.assertNotEqual(other['owner_ref'],created['owner_ref'])
+
+    def test_owned_question_poll_rotates_when_more_than_four_tasks_need_refresh(self):
+        import codex_owned
+        base = wb.runtime_folder(self.route) / 'codex-tasks'
+        session = wb.state(self.route)['session_id']
+        for i in range(6):
+            target = base / ('codex_' + f'{i:024x}')
+            target.mkdir(parents=True)
+            (target/'status.json').write_text(json.dumps({'owner_ref':{}, 'caller_session_id':session}))
+        with patch.object(codex_owned, '_QUESTION_ACTIVE', set()), \
+                patch.object(codex_owned, '_QUESTION_CURSOR', codex_owned.OrderedDict()), \
+                patch.object(codex_owned.threading, 'Thread') as launch:
+            codex_owned.questions_for(self.route)
+            first = set(codex_owned._QUESTION_ACTIVE)
+            self.assertEqual(len(first), 4)
+            codex_owned._QUESTION_ACTIVE.clear()
+            codex_owned.questions_for(self.route)
+            self.assertEqual(len(first | codex_owned._QUESTION_ACTIVE), 6)
+            self.assertEqual(launch.call_count, 8)

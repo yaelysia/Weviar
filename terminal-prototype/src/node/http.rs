@@ -213,7 +213,8 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
             if !owned(c).await {
                 return reject(403, "无法确认管理连接属于目标节点运行账户。");
             }
-            SMALL
+            // Authenticated management carries the original MCP watch arguments.
+            LARGE
         }
         "/api/directory" => {
             if h.contains_key("origin") || !media(h) {
@@ -289,8 +290,10 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
     if !data.is_object() {
         return reject(400, "请求格式无效。");
     }
+    let github_read = data["operation"] == "github-owner"
+        && matches!(data["params"]["operation"].as_str(), Some("receiver_status" | "list" | "get" | "events"));
     let wake = if path == "/api/node-manage" {
-        !matches!(
+        !github_read && !matches!(
             data["operation"].as_str(),
             Some(
                 "status"

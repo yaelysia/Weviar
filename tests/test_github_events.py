@@ -120,6 +120,23 @@ class GithubEventCheck(unittest.TestCase):
             self.assertEqual(self.status(stream)['status'], 'cancelled')
             self.assertIsNone(self.store.claim('route', 'session'))
 
+    def test_cancel_prevents_resending_claimed_events_including_after_expiry(self):
+        for expired in (False, True):
+            with self.subTest(expired=expired), patch.object(github.time, 'time', return_value=1000):
+                task = self.watch(mode='continuous', timeout_seconds=10)
+                self.post()
+                claim = self.store.claim('route', 'session')
+                with patch.object(github.time, 'time', return_value=1010 if expired else 1005):
+                    self.assertTrue(self.store.owner_status(task)['can_cancel'])
+                    self.store.owner_cancel(task)
+                    restarted = github.Store(self.state)
+                    self.assertIsNone(restarted.claim('route', 'session'))
+                    restarted.release(claim['seq'])
+                    self.assertEqual(restarted.owner_events(task)['events'][0]['delivery_state'], 'cancelled')
+                    # A mailbox acknowledgement racing with cancellation records the actual delivery.
+                    restarted.sent(claim['seq'])
+                    self.assertEqual(restarted.owner_status(task)['delivered'], 1)
+
     def test_pr_comment_distinguishes_plain_issues_and_invalid_filters(self):
         task = self.watch(event='issue_comment', actions=['created'], pr_number=42)
         self.post('issue_comment', {'action': 'created', 'issue': {'number': 42}})

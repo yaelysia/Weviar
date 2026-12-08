@@ -6,7 +6,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 mod ffi;
+mod local_http;
 mod catalog;
+pub(crate) use catalog::component_action;
 pub const CLAUDE: &str = "agent.claude-code.console";
 const PROTOCOL: &str = "2025-11-25";
 const STATELESS: &str = "2026-07-28";
@@ -205,17 +207,14 @@ pub(crate) fn invoke_component_at(base:&str,action:&Value,params:&Map<String,Val
         let csrf = projects["csrf"].as_str().ok_or("组件缺少会话令牌")?;
         let mut merged = action["defaults"].as_object().cloned().unwrap_or_default();
         merged.extend(params.clone());
-        response(
-            backend()
-                .post(&format!("{base}{path}"))
-                .timeout(deadline)
-                .set("Origin", base)
-                .set("X-Workspace-Token", csrf)
-                .send_json(Value::Object(merged)),
-            true,
-        )
-        .map_err(display)
+        owner_component_post(base, path, "X-Workspace-Token", csrf, &Value::Object(merged), deadline)
     }
+}
+
+pub(crate) fn owner_component_post(
+    base: &str, path: &str, header: &str, credential: &str, payload: &Value, timeout: Duration,
+) -> Result<Value, String> {
+    local_http::post(base, path, header, credential, payload, timeout).map_err(display)
 }
 
 fn describe(id: &Value) -> Result<Value, String> {
@@ -245,7 +244,18 @@ fn toolset_revision(native: bool, version:&str, session_revision:&str) -> String
     let mut hash=Sha256::new();
     hash.update(version.as_bytes());
     hash.update([0]);
-    hash.update(serde_json::to_vec(if native {catalog::tools()}else{tools()}).expect("static MCP tools"));
+    static NATIVE: OnceLock<Vec<u8>> = OnceLock::new();
+    static LEGACY: OnceLock<Vec<u8>> = OnceLock::new();
+    let definitions = if native { &NATIVE } else { &LEGACY };
+    hash.update(definitions.get_or_init(|| {
+        let mut digest = Sha256::new();
+        digest.update(serde_json::to_vec(if native {catalog::tools()} else {tools()}).expect("static MCP tools"));
+        digest.update(serde_json::to_vec(self::definitions()).expect("legacy component definitions"));
+        if native {
+            digest.update(serde_json::to_vec(&catalog::definitions_for_revision()).expect("native capability definitions"));
+        }
+        digest.finalize().to_vec()
+    }));
     hash.update([0]);
     hash.update(session_revision.as_bytes());
     format!("{:x}",hash.finalize())
@@ -347,9 +357,6 @@ pub fn session_rpc(
     request: &Value,
     version: &str,
 ) -> Result<Option<Value>, Failure> {
-    if request.get("id").is_none() {
-        return Ok(None);
-    }
     let valid = (1..=64).contains(&route.len())
         && route.as_bytes()[0].is_ascii_alphanumeric()
         && route
@@ -376,29 +383,18 @@ pub fn session_rpc(
     let base = host
         .component_url(&Value::from("local"), CLAUDE)
         .map_err(Failure::Invalid)?;
-    if !(discover || listing || call || task) {
+    let path = format!("/mcp/{route}");
+    if request.get("id").is_none() || !(discover || listing || call || task) {
         // Even public/canonical operations invoked through a session URL
         // must validate the real route credential before any business call.
-        let proof = response(
-            backend().post(&format!("{base}/mcp/{route}"))
-                .timeout(Duration::from_secs(15))
-                .set("Authorization", bearer)
-                .send_json(json!({"jsonrpc":"2.0","id":0,"method":"server/discover"})),
-            false,
-        )?;
+        let proof = local_http::post(&base, &path, "Authorization", bearer,
+            &json!({"jsonrpc":"2.0","id":0,"method":"server/discover"}), Duration::from_secs(15))?;
         if !proof["result"].is_object() {
             return Err(Failure::Unauthorized);
         }
         return Ok(rpc(host, request, version));
     }
-    let delegated = response(
-        backend()
-            .post(&format!("{base}/mcp/{route}"))
-            .timeout(Duration::from_secs(90))
-            .set("Authorization", bearer)
-            .send_json(request),
-        false,
-    )?;
+    let delegated = local_http::post(&base, &path, "Authorization", bearer, request, Duration::from_secs(90))?;
     if delegated.get("result").is_none() || !(listing || discover) {
         return Ok(Some(delegated));
     }

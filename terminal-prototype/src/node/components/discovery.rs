@@ -208,6 +208,7 @@ pub fn claude(app: &Path, state: &Path, force: bool) -> Result<Value> {
             if health["version"] == release
                 && health["root"].as_str() == app.to_str()
                 && health["state"].as_str() == console_state.to_str()
+                && health["codex_owner_port"].as_u64() == Some(u64::from(super::super::LocalNode::configured_port()?))
             {
                 let mut result=if health["native_history"] == true {
                     json!({"label":"Claude Code 可用","message":version,"ready":true,"native_history":true})

@@ -108,6 +108,38 @@
         catch(e){if(ticket===generation)message(e.message);}
         finally{if(ticket===generation)setPending(false);}
     }
+    async function monitorCodexTasks(ticket, panel) {
+        clearTimeout(snapshotTimer);
+        const watched=target;
+        const current=()=>ticket===generation && dialog.open && panel.isConnected;
+        const active=t=>['running','queued','waiting_input','unknown'].includes(t.phase);
+        let previous;
+        async function poll(first=false) {
+            if(!current())return;
+            if(!first && pending){snapshotTimer=setTimeout(poll,2500);return;}
+            try {
+                const tasks=await callTarget(watched,'codex-task-list',{limit:100,cursor:0});
+                if(!current())return;
+                if(!first && pending){snapshotTimer=setTimeout(poll,2500);return;}
+                const version=JSON.stringify(tasks);
+                if(previous!==version){
+                    panel.replaceChildren(el('h3','','实际执行账户的 Codex 任务'),
+                        el('p','quiet','任务 '+tasks.jobs.length+' / '+tasks.total+' · 运行及等待交互的任务优先显示；完整列表可通过 MCP list_tasks 查询。'),
+                        ...tasks.jobs.map(t=>row(t.id,jobText(t)+' · '+(t.cwd||t.workspace||'')+
+                            (t.cancel_requested?' · 已请求取消':''),...(active(t)&&!t.cancel_requested?
+                                [control('取消任务',()=>action('codex-task-cancel',{id:t.id}),true)]:[]))));
+                    previous=version;
+                }
+                if(tasks.jobs.some(active))snapshotTimer=setTimeout(poll,3000);
+            } catch(e) {
+                if(!current())return;
+                previous=undefined;
+                panel.replaceChildren(el('p','quiet','未确认 Codex 任务：'+e.message));
+                if(!first)snapshotTimer=setTimeout(poll,8000);
+            }
+        }
+        await poll(true);
+    }
     async function draw(ticket) {
         const body=$m('body');
         if(page==='batch'){drawBatch();return;}
@@ -174,19 +206,10 @@
                 ' · Skill '+(a.skill?'已接入':'未接入')+' · '+jobText(a.job)+(a.job?.message?' · '+a.job.message:''),
                 control(a.installed?'更新 CLI':'安装 CLI',()=>action('agent-cli',{agent:a.id,mode:a.installed?'update':'install'}),true),
                 control('安装 Wevia Skill',()=>action('agent-install',{agent:a.id}))));
-            let taskPanel;
-            if(data.codex_owner_tasks){
-                try{
-                    const tasks=await call('codex-task-list',{limit:100,cursor:0});if(ticket!==generation)return;
-                    taskPanel=el('div','panel',el('h3','','实际执行账户的 Codex 任务'),
-                        el('p','quiet','任务 '+tasks.jobs.length+' / '+tasks.total+' · 运行及等待交互的任务优先显示；完整列表可通过 MCP list_tasks 查询。'),
-                        ...tasks.jobs.map(t=>row(t.id,jobText(t)+' · '+(t.cwd||t.workspace||'')+
-                            (t.cancel_requested?' · 已请求取消':''),...(['running','queued','waiting_input','unknown'].includes(t.phase)&&!t.cancel_requested?
-                                [control('取消任务',()=>action('codex-task-cancel',{id:t.id}),true)]:[]))));
-                }catch(e){if(ticket!==generation)return;taskPanel=el('p','quiet','未确认 Codex 任务：'+e.message);}
-            }
+            const taskPanel=data.codex_owner_tasks ? el('div','panel') : null;
             body.replaceChildren(el('p','quiet','CLI 在目标账户执行安装/更新，不自动登录或调用模型。Codex 使用 npm 发行版；Claude 已安装时使用原生 update。'),
                 el('div','panel',...rows),control('重新检测能力',()=>action('agent-refresh',{},false)),...(taskPanel?[taskPanel]:[]));
+            if(taskPanel)await monitorCodexTasks(ticket,taskPanel);
         } else if(page==='environment'||page==='processes') {
             await drawSnapshot(ticket);
         } else if(page==='power') {

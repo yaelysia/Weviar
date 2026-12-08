@@ -10,8 +10,7 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
         "event.github.receiver_status"|"event.github.receiver_start"=>{
             let write=id=="event.github.receiver_start";
             let target=select(node,a,"device",write)?;
-            target.component(node,if write{"POST"}else{"GET"},
-                if write{"/api/github-receiver-start"}else{"/api/github-receiver"},&json!({}))
+            target.owner_management(node,if write{"receiver_start"}else{"receiver_status"},&json!({}))
         }
         "event.github.watch"=>{
             let target=select(node,a,"device",true)?;
@@ -22,13 +21,13 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
             for field in ["device","connection","owner_account"] {
                 params.as_object_mut().unwrap().remove(field);
             }
-            let row=target.component(node,"POST","/api/github-watch",&params)?;
+            let row=target.owner_management(node,"watch",&params)?;
             ensure!(row["id"]==format!("github_{request}"),"执行节点返回的监听 ID 不匹配");
             Ok(wrap(&target,"github",row,None))
         }
         "task.record.list"=>{
             let target=select(node,a,"owner_device",false)?;
-            let mut result=target.component(node,"GET","/api/github-watches",&json!({
+            let mut result=target.owner_management(node,"list",&json!({
                 "cursor":a["cursor"].as_u64().unwrap_or(0),"limit":a["limit"].as_u64().unwrap_or(50)}))?;
             let rows=result.as_object_mut().context("监听任务列表无效")?.remove("jobs").context("缺少监听任务列表")?;
             result["tasks"]=json!(rows.as_array().context("监听任务列表无效")?.iter().cloned()
@@ -48,18 +47,18 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
             let target=select(node,&selected,"owner_device",cancel)?;
             let reference=target.reference("github",&json!(job),None);
             if cancel {
-                let row=target.component(node,"POST","/api/github-watch-owner-cancel",&json!({"task_id":job}))?;
+                let row=target.owner_management(node,"cancel",&json!({"task_id":job}))?;
                 return Ok(json!({"task":reference,"accepted":row["accepted"],"record":row["record"]}));
             }
             if id=="task.record.get" {
-                let row=target.component(node,"GET","/api/github-watch",&json!({"task_id":job}))?;
+                let row=target.owner_management(node,"get",&json!({"task_id":job}))?;
                 return Ok(wrap(&target,"github",row,None));
             }
             ensure!(a.get("format").is_none() && a["stream"].as_str().unwrap_or("events")=="events",
                 "GitHub 监听输出为结构化 events，不使用文本或 Base64");
             let limit=a["limit"].as_u64().unwrap_or(50);
             ensure!((1..=100).contains(&limit),"每页 GitHub 事件数量必须为 1—100");
-            let mut result=target.component(node,"GET","/api/github-watch-events",&json!({
+            let mut result=target.owner_management(node,"events",&json!({
                 "task_id":job,"offset":a["offset"].as_u64().unwrap_or(0),"limit":limit}))?;
             result["task"]=reference;
             result["stream"]="events".into();

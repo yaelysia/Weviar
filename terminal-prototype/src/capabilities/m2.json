@@ -103,7 +103,7 @@
         },
         "owner_account": {
           "type": "string",
-          "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+          "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
         }
       },
       "required": [
@@ -199,7 +199,7 @@
         },
         "owner_account": {
           "type": "string",
-          "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+          "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
         },
         "session_id": {
           "type": "string",
@@ -246,7 +246,7 @@
         },
         "owner_account": {
           "type": "string",
-          "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+          "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
         },
         "session_id": {
           "type": "string",
@@ -296,7 +296,7 @@
         },
         "owner_account": {
           "type": "string",
-          "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+          "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
         },
         "session_id": {
           "type": "string",
@@ -356,7 +356,7 @@
         },
         "owner_account": {
           "type": "string",
-          "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+          "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
         },
         "session_id": {
           "type": "string",
@@ -479,7 +479,7 @@
             "codex",
             "github"
           ],
-          "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
+          "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
         },
         "limit": {
           "type": "integer",
@@ -532,7 +532,7 @@
             },
             "owner_account": {
               "type": "string",
-              "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+              "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
             },
             "kind": {
               "type": "string",
@@ -543,7 +543,7 @@
                 "codex",
                 "github"
               ],
-              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
             },
             "id": {
               "type": "string",
@@ -562,7 +562,8 @@
           "required": [
             "owner_device",
             "kind",
-            "id"
+            "id",
+            "owner_account"
           ],
           "additionalProperties": false,
           "description": "创建或列表返回的稳定 task 引用。读取时按真实设备及原账户查找，不依赖连接代次；取消远端任务时另传当前 connection。"
@@ -606,7 +607,7 @@
             },
             "owner_account": {
               "type": "string",
-              "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+              "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
             },
             "kind": {
               "type": "string",
@@ -617,7 +618,7 @@
                 "codex",
                 "github"
               ],
-              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
             },
             "id": {
               "type": "string",
@@ -636,7 +637,8 @@
           "required": [
             "owner_device",
             "kind",
-            "id"
+            "id",
+            "owner_account"
           ],
           "additionalProperties": false,
           "description": "创建或列表返回的稳定 task 引用。读取时按真实设备及原账户查找，不依赖连接代次；取消远端任务时另传当前 connection。"
@@ -711,7 +713,7 @@
             },
             "owner_account": {
               "type": "string",
-              "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+              "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
             },
             "kind": {
               "type": "string",
@@ -722,7 +724,7 @@
                 "codex",
                 "github"
               ],
-              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
             },
             "id": {
               "type": "string",
@@ -741,7 +743,8 @@
           "required": [
             "owner_device",
             "kind",
-            "id"
+            "id",
+            "owner_account"
           ],
           "additionalProperties": false,
           "description": "创建或列表返回的稳定 task 引用。读取时按真实设备及原账户查找，不依赖连接代次；取消远端任务时另传当前 connection。"

@@ -18,6 +18,7 @@ pub trait Host {
     fn app(&self) -> &Path;
     fn local(&self) -> Result<Value>;
     fn manage_state(&self) -> Value;
+    fn github_owner(&self, params: &Value) -> Result<Value>;
     fn operate(&self, request: &Value) -> Result<Value>;
     fn terminal(&self, endpoint: &str, action: &str, id: &str) -> Result<Value>;
     fn snapshots(&self) -> &Snapshots;
@@ -73,6 +74,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "transfer-log" | "transfer-cancel" => &["job"],
         "transfer-results" => &["job","offset"],
         "task-management-get" | "task-management-log" => &["category","job"],
+        "github-owner" => &["operation", "arguments"],
         "codex-task-list" => &["limit","cursor"],
         "codex-task-cancel" => &["id"],
         "agent-install" => &["agent"],
@@ -143,6 +145,7 @@ fn response(endpoint: &str, v: Value) -> Result<Value> {
         v["endpoint"] == endpoint && v.get("result").is_some(),
         "管理响应的节点身份不匹配。"
     );
+    ensure!(v["result"].is_object(), "目标节点管理结果格式无效。");
     Ok(v["result"].clone())
 }
 pub fn invoke(
@@ -192,7 +195,7 @@ pub fn invoke(
     ensure!(ssh.len() >= 3, "无效的 SSH 连接。");
     // A 403 precedes execution. Legacy terminal RPCs use the standalone
     // terminal binary over the same verified account and host key.
-    if terminal && info["control_version"] == 1 {
+    if terminal {
         ensure!(
             matches!(
                 info["platform"].as_str(),
@@ -322,6 +325,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
                 "busy":state["busy"],"resources":h.manage_resources(false)?}),
             )
         }
+        "github-owner" => h.github_owner(p),
         "resources" => Ok(json!({"accepted":true,"resources":h.manage_resources(true)?})),
         "logs" => {
             let path = match text(p, "kind")? {
@@ -488,6 +492,7 @@ mod tests {
         fn local(&self) -> Result<Value> {
             Ok(json!({"endpoint":"synthetic","capabilities":["terminal.sessions"]}))
         }
+        fn github_owner(&self, _: &Value) -> Result<Value> { bail!("unused") }
         fn manage_state(&self) -> Value {
             json!({"custom_name":"node","port":2222,"running":false,"busy":false,"message":"ready"})
         }

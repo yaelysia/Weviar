@@ -136,8 +136,24 @@ fn install_skill_files(source:&Path,destination:&Path,command:&str)->Result<()> 
     }
     files.sort();
     ensure!(!files.is_empty(),"节点包缺少 Skill 参考文件");
+    let entry = fs::read_to_string(source.join("SKILL.md"))?;
+    for link in entry.split("](references/").skip(1) {
+        let (name, _) = link.split_once(')').context("无效的 Skill 参考链接")?;
+        ensure!(files.contains(&PathBuf::from("references").join(name)),
+            "节点包缺少 Skill 参考文件 references/{name}");
+    }
     // Publish the entry only after all referenced files are present.
     files.push(PathBuf::from("SKILL.md"));
+    // A personal references directory may itself point outside the skill.
+    for relative in std::iter::once(Path::new("references")).chain(files.iter().map(PathBuf::as_path)) {
+        let target = destination.join(relative);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => ensure!(crate::storage::batch::ordinary(&meta),
+                "已存在用户链接，请保留或重命名后再接入：{}", target.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     let mut pending=Vec::new();
     for relative in files {
         let path=destination.join(&relative);
@@ -361,6 +377,9 @@ mod skill_tests {
         let template=format!("{MARKER}\n__WORKBENCH_COMMAND__ devices\n[Reference](references/devices.md)\n");
         let reference=format!("{MARKER}\nGuide");
         fs::write(source.join("SKILL.md"),&template).unwrap();
+        fs::write(source.join("references/other.md"),&reference).unwrap();
+        assert!(install_skill_files(&source,&target,"new-command").is_err());
+        assert!(!target.join("SKILL.md").exists());
         fs::write(source.join("references/devices.md"),&reference).unwrap();
         fs::write(target.join("SKILL.md"),&old).unwrap();
         fs::write(target.join("references/custom.md"),"personal").unwrap();
@@ -374,5 +393,12 @@ mod skill_tests {
         assert_eq!(fs::read_to_string(target.join("references/devices.md")).unwrap(),reference);
         assert_eq!(fs::read_to_string(target.join("references/custom.md")).unwrap(),"personal");
         install_skill_files(&source,&target,"new-command").unwrap();
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("personal-guides");
+            fs::rename(target.join("references"), &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, target.join("references")).unwrap();
+            assert!(install_skill_files(&source,&target,"newer-command").is_err());
+        }
     }
 }

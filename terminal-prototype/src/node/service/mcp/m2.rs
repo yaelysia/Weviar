@@ -12,8 +12,15 @@ pub(super) struct Target {
     connection:Option<String>,
     platform:String,
     task_access:bool,
+    structured_terminal:bool,
 }
 impl Target {
+    pub(super) fn owner_management(&self, node: &Node, operation: &str, arguments: &Value) -> Result<Value> {
+        let device = if self.local() { "local" } else { &self.id };
+        super::manage::invoke(node, device, "github-owner", &json!({ "operation": operation, "arguments": arguments }),
+            &json!(self.connection))
+    }
+
     fn local(&self)->bool {self.connection.is_none()}
     fn args(&self)->Value {json!({"device":self.id,"connection":self.connection})}
     pub(super) fn reference(&self,kind:&str,id:&Value,category:Option<&str>)->Value {
@@ -24,10 +31,10 @@ impl Target {
         if let Some(c)=category {result["category"]=json!(c);}
         result
     }
-    pub(super) fn component(&self,node:&Node,method:&str,path:&str,params:&Value)->Result<Value> {
+    pub(super) fn component_action(&self,node:&Node,action:&Value,params:&Value)->Result<Value> {
         let base=node.peers.component_url_bound(&self.id,crate::capabilities::CLAUDE,&node.local()?,
             &node.owner,&node.app,&node.version,self.connection.as_deref().map(|generation|(generation,self.account.as_str())))?;
-        let result=crate::capabilities::invoke_component_at(&base,&json!({"method":method,"path":path}),
+        let result=crate::capabilities::invoke_component_at(&base,action,
             params.as_object().context("组件参数无效")?).map_err(anyhow::Error::msg)?;
         if let Some(generation)=&self.connection {
             let (actual,peer)=node.peers.pairing(&self.id)?;
@@ -60,7 +67,7 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
     let id=args[key].as_str().context("缺少目标设备")?;
     let target=if id=="local" || id==own {
         ensure!(args["connection"].is_null(),"本机目标不应携带远端配对代次");
-        Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into(),task_access:true}
+        Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into(),task_access:true,structured_terminal:true}
     } else {
         let (generation,peer)=node.peers.pairing(id)?;
         if write || !args["connection"].is_null() {
@@ -68,8 +75,9 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
         }
         let account=peer["ssh_user"].as_str().context("目标 SSH 账户无效")?.to_owned();
         let reported=peer["result"]["node"].as_object().map(|_|&peer["result"]["node"]).unwrap_or(&peer["last_node"]);
+        let advertises=|name:&str| reported["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v==name));
         Target{id:id.into(),account,connection:Some(generation),platform:reported["platform"].as_str().unwrap_or("").into(),
-            task_access:reported["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v=="node.task-access.v1"))}
+            task_access:advertises("node.task-access.v1"),structured_terminal:advertises("terminal.command.v1")}
     };
     if let Some(expected)=args["owner_account"].as_str() {
         ensure!(expected==target.account,"任务或终端所属账户与当前配对不一致");
@@ -96,7 +104,18 @@ fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
         _=>bail!("未知终端能力"),
     };
     let target=select(node,a,"device",write)?;
-    let mut result=target.terminal(node,op,a)?;
+    if !target.local() && a.get("session_id").is_some() {
+        ensure!(a["owner_account"].is_string(),"远端已存在的终端须携带原执行账户");
+    }
+    // A pre-M2 node can advertise sessions without installing terminal-rpc.
+    // Select its existing account-bound management path before issuing a write.
+    let mut result=match op {
+        "session-list" if !target.structured_terminal =>
+            manage_read(node,&target.args(),"terminal-list",&json!({}))?,
+        "session-close" if !target.structured_terminal =>
+            manage_write(node,&target.args(),"terminal-close",&json!({"session_id":a["session_id"]}))?,
+        _=>target.terminal(node,op,a)?,
+    };
     result["device"]=json!(target.id);
     result["owner_account"]=json!(target.account);
     if let Some(c)=&target.connection {result["connection"]=json!(c);}
@@ -116,7 +135,7 @@ fn task_list(node:&Node,a:&Value)->Result<Value> {
     if matches!(kind,"command"|"codex") {
         let mut r=target.terminal(node,if kind=="command"{"background-list"}else{"codex-list"},&json!({
             "limit":a["limit"].as_u64().unwrap_or(50),"cursor":a["cursor"].as_u64().unwrap_or(0)}))?;
-        let rows=r.as_object_mut().unwrap().remove("jobs").unwrap_or_default();
+        let rows=r.as_object_mut().context("任务列表响应无效")?.remove("jobs").context("任务列表缺少 jobs")?;
         r["tasks"]=json!(rows.as_array().context("后台命令列表无效")?.iter().cloned().map(|row|wrap(&target,kind,row,None)).collect::<Vec<_>>());
         return Ok(r);
     }
@@ -143,7 +162,7 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
     let mut selected=task.clone();
     if cancel {selected["connection"]=a["connection"].clone();}
     let target=select(node,&selected,"owner_device",cancel)?;
-    if matches!(kind,"command"|"codex") {ensure!(task["owner_account"].is_string(),"任务须保留原执行账户");}
+    ensure!(task["owner_account"].is_string(),"任务须保留原执行账户");
     let category=task["category"].as_str();
     if kind=="management" {ensure!(category.is_some(),"管理任务须携带类别");}
     else {ensure!(category.is_none(),"此任务不应携带管理类别");}

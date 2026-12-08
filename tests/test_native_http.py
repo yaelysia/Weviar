@@ -138,16 +138,18 @@ class NodeFixture:
         definition = json.loads(manifest.read_text(encoding='utf-8'))[capability]
         health = {'app': definition['application'], 'owner': pwd.getpwuid(os.getuid()).pw_name,
                   'state': str(self.state.parent / 'claude-console'), 'root': str(self.app),
-                  'version': '1.2.3', 'native_history': True, 'native_rename': True,
+                  'version': '1.2.3', 'codex_owner_port': self.port, 'native_history': True, 'native_rename': True,
                   'native_fork': True, 'extended_operations': True, 'github_watch_operations': True}
         import github_events
-        from urllib.parse import urlparse, parse_qs
         watch_state = self.state.parent / 'webhook-fixture'
         watch_state.mkdir()
         (watch_state/github_events.CONFIG).write_text(json.dumps({'owner/project':{
             'repository_id':123,'secret':'synthetic-signing-key','events':['pull_request']}}),encoding='utf-8')
         store = github_events.Store(watch_state)
         self.github_store=store
+        console_state = self.state.parent / 'claude-console'
+        console_state.mkdir(exist_ok=True)
+        (console_state / 'github-owner.json').write_text(json.dumps('synthetic-owner'),encoding='utf-8')
 
         class Component(BaseHTTPRequestHandler):
             # The next package test must bind this exact port without reuse.
@@ -171,17 +173,7 @@ class NodeFixture:
                     return
                 elif self.path.startswith('/api/models?'):
                     result = {'model_catalog': {'models': [{'value':'fixture'}]}}
-                elif urlparse(self.path).path in ('/api/github-receiver','/api/github-watches','/api/github-watch','/api/github-watch-events'):
-                    path=urlparse(self.path)
-                    q=parse_qs(path.query)
-                    if path.path=='/api/github-receiver':
-                        result={'running':True,**store.public_configuration()}
-                    elif path.path=='/api/github-watches':
-                        result=store.owner_list(int(q['cursor'][0]),int(q['limit'][0]))
-                    elif path.path=='/api/github-watch':
-                        result=store.owner_status(q['task_id'][0])
-                    else:
-                        result=store.owner_events(q['task_id'][0],int(q['offset'][0]),int(q['limit'][0]))
+
                 else:
                     self.send_error(404)
                     return
@@ -206,22 +198,29 @@ class NodeFixture:
                     self.end_headers()
                     self.wfile.write(payload)
                     return
-                if self.path in ('/api/github-watch','/api/github-watch-owner-cancel','/api/github-receiver-start'):
-                    valid=(self.headers.get('X-Workspace-Token')=='synthetic-token'
-                           and self.headers.get('Origin')=='http://'+self.headers.get('Host'))
+                if self.path == '/api/github-owner':
+                    valid = self.headers.get('X-Wevia-Github-Owner') == 'synthetic-owner'
+                    args = request['arguments']
+                    operation = request['operation']
                     if not valid:
-                        result={'error':'invalid csrf'}
-                    elif self.path=='/api/github-watch':
-                        valid=(request.pop('id')=='target-project' and request.pop('session')=='synthetic-session')
+                        result = {'error': 'invalid owner token'}
+                    elif operation == 'watch':
+                        valid = args.pop('id') == 'target-project' and args.pop('session') == 'synthetic-session'
                         if valid:
-                            receipt=store.submit('fixture-session','synthetic-session',request)
-                            result=store.owner_status(receipt['taskId'])
+                            receipt = store.submit('fixture-session', 'synthetic-session', args)
+                            result = store.owner_status(receipt['taskId'])
                         else:
-                            result={'error':'invalid session'}
-                    elif self.path=='/api/github-watch-owner-cancel':
-                        result={'accepted':True,'record':store.owner_cancel(request['task_id'])}
+                            result = {'error': 'invalid session'}
+                    elif operation == 'cancel':
+                        result = {'accepted': True, 'record': store.owner_cancel(args['task_id'])}
+                    elif operation == 'list':
+                        result = store.owner_list(args['cursor'], args['limit'])
+                    elif operation == 'get':
+                        result = store.owner_status(args['task_id'])
+                    elif operation == 'events':
+                        result = store.owner_events(args['task_id'], args['offset'], args['limit'])
                     else:
-                        result={'running':True,**store.public_configuration()}
+                        result = {'running': True, **store.public_configuration()}
                     payload=json.dumps(result).encode()
                     self.send_response(200 if valid else 400)
                     self.send_header('Content-Type','application/json')
@@ -719,6 +718,10 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(self.mcp('get_task', {'task': transfer['task']})['phase'], 'complete')
         self.assertEqual(self.mcp('get_task_output', {'task': transfer['task'], 'stream': 'log'})['text'], 'target result')
         self.assertNotIn('connection', transfer['task'])
+        unbound = dict(transfer['task'])
+        unbound.pop('owner_account')
+        self.assertIn('error', self.mcp('get_task', {'task': unbound}, error=True))
+        self.assertIn('error', self.mcp('get_task_output', {'task': {**unbound, 'owner_account': 'wrong'}}, error=True))
         management = target.state / 'management-jobs/codex'
         management.mkdir(parents=True, exist_ok=True)
         (management / 'status.json').write_text(json.dumps({'id': '2' * 32, 'phase': 'complete'}), encoding='utf-8')
@@ -749,11 +752,15 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         image = self.mcp('call_capability', {'id':'agent.claude.tool_image','arguments':{**values,'tool':'fixture'}})
         self.assertEqual(image['media_type'],'image/png')
         self.assertEqual(base64.b64decode(image['data']),b'\x89PNG\r\n\x1a\nfixture')
-        changed = self.mcp('call_capability', {'id':'agent.claude.runtime_apply','arguments':{
-            **values,'settings':{'model':'fixture','effort':'high'}}})
+        settings = {**values, 'settings': {'model':'fixture','effort':'high'}}
+        for invalid in ({}, {'connection':'stale'}):
+            self.assertIn('error', self.mcp('call_capability', {'id':'agent.claude.runtime_apply',
+                'arguments':{**settings, **invalid}}, error=True))
+        changed = self.mcp('call_capability', {'id':'agent.claude.runtime_apply',
+            'arguments':{**settings, 'connection':connection}})
         self.assertEqual(changed['runtime']['applied'],{'model':'fixture','effort':'high'})
         self.assertIn('error',self.mcp('call_capability', {'id':'agent.claude.permission_mode','arguments':{
-            **values,'request':{'subtype':'set_permission_mode','mode':'bypassPermissions'}}},error=True))
+            **values,'connection':connection,'request':{'subtype':'set_permission_mode','mode':'bypassPermissions'}}},error=True))
         # The paired component uses the real SQLite watch store. No watcher
         # is duplicated on the access node or bound to the temporary tunnel.
         receiver=self.mcp('call_capability',{'id':'event.github.receiver_status','arguments':{'device':target_id}})
@@ -854,6 +861,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         session = created['session']['id']
         terminal = {**binding, 'session_id': session, 'owner_account': created['owner_account']}
         try:
+            self.assertIn('error', self.mcp('read_terminal', {**binding, 'session_id': session}, error=True))
             self.assertTrue(self.mcp('write_terminal', {**terminal, 'input': "printf 'PTY-%s\\n' READY\r"})['accepted'])
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:

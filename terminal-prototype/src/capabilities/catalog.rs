@@ -1,6 +1,6 @@
 //! Agent-facing catalog. The declared schema is shared by discovery, direct
 //! tools and generic calls. Existing business modules retain their own checks.
-use super::{definition, fields, invoke, Host, CLAUDE};
+use super::{definition, fields, Host, CLAUDE};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap,sync::OnceLock};
@@ -23,8 +23,6 @@ struct Operation {
     #[serde(default)]
     destructive: bool,
     schema: Value,
-    #[serde(default)]
-    legacy_action: Option<String>,
     #[serde(default)]
     component: Option<Value>,
 }
@@ -147,8 +145,14 @@ fn operations() -> &'static [Operation] {
                 tags: vec!["development".into(), "agent".into()],
                 scope: "device".into(), required_capabilities: caps,
                 requires_rclone: false, direct_tool: direct.map(str::to_owned),
-                read_only: a["method"] == "GET", destructive: a["method"] != "GET", legacy_action: Some(action.into()), component: None,
+                read_only: a["method"] == "GET", destructive: a["method"] != "GET", component: Some(a.clone()),
                 schema: json!({"type":"object","properties":props,"required":req,"additionalProperties":false}),
+            });
+        }
+        for op in ops.iter_mut().filter(|op| op.component.is_some()) {
+            op.schema["properties"]["connection"] = json!({
+                "type":"string",
+                "description":"Current pairing from get_device_status. Required for remote writes, optional for remote reads. Omit on the local node."
             });
         }
         ops.sort_by(|a,b| a.id.cmp(&b.id));
@@ -180,6 +184,10 @@ fn schema_call() -> Value {
         "device":{"type":"string","description":"Legacy form only."},
         "capability":{"type":"string","description":"Legacy component ID."},"operation":text()}))
 }
+pub(super) fn definitions_for_revision() -> Value {
+    Value::Array(operations().iter().map(|op| op.entry(true)).collect())
+}
+
 pub(super) fn tools() -> &'static Value {
     TOOLS.get_or_init(|| {
         let mut result = vec![
@@ -347,18 +355,12 @@ fn describe(args: &Map<String,Value>) -> Result<Value,String> {
 }
 fn execute(host: &mut impl Host, op: &Operation, args: &Map<String,Value>) -> Result<Value,String> {
     validate(&json!(args),&op.schema,"arguments")?;
-    if let Some(action) = &op.legacy_action {
-        let mut body = args.clone();
-        let device = body.remove("device").ok_or("缺少目标设备")?;
-        let legacy = json!({"device":device,"capability":CLAUDE,"operation":action,"arguments":body});
-        invoke(host,legacy.as_object().unwrap())
-    } else if let Some(component)=&op.component {
-        let mut body=args.clone();
-        let device=body.remove("device").ok_or("缺少目标设备")?;
-        super::invoke_component(host,&device,CLAUDE,component,&body)
-    } else {
-        host.native_operation(&op.id,&Value::Object(args.clone()))
-    }
+    host.native_operation(&op.id,&Value::Object(args.clone()))
+}
+
+pub(crate) fn component_action(id: &str) -> Option<(&'static Value, bool)> {
+    let op = find(id).ok()?;
+    Some((op.component.as_ref()?, !op.read_only))
 }
 pub(super) fn mutates(request: &Value) -> bool {
     if request["method"] != "tools/call" { return false; }

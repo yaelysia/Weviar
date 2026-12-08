@@ -16,6 +16,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 from socketserver import TCPServer
 import subprocess
 import sys
@@ -172,8 +173,18 @@ def managed_agent_skills(invocation):
 def write_agent_skill(path, invocation, previous):
     source = SKILL_TEMPLATE.parent
     refs = sorted((source/'references').glob('*.md'))
-    if not refs:
+    entry = SKILL_TEMPLATE.read_text(encoding='utf-8')
+    names = {path.name for path in refs if path.is_file()}
+    if not names or any(name not in names for name in re.findall(r'\]\(references/([^)]*)\)', entry)):
         raise ValueError('节点包缺少 Skill 参考文件')
+    for relative in [Path('references'), *(p.relative_to(source) for p in refs), Path('SKILL.md')]:
+        target = path.parent / relative
+        try:
+            metadata = target.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(metadata.st_mode) or getattr(metadata, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f'已存在用户链接，请保留或重命名后再接入：{target}')
     pending = []
     for template in [*refs, SKILL_TEMPLATE]:
         relative = template.relative_to(source)

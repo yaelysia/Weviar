@@ -823,6 +823,14 @@ impl manage::Host for Node {
     fn local(&self) -> Result<Value> {
         Node::local(self)
     }
+    fn github_owner(&self, params: &Value) -> Result<Value> {
+        let base = self.component("local", capabilities::CLAUDE)?;
+        let state = components::claude_state(&self.state)?;
+        let token: String = serde_json::from_reader(fs::File::open(state.join("github-owner.json"))
+            .context("当前 Claude 组件不支持执行账户事件访问，请更新节点")?)?;
+        capabilities::owner_component_post(&base, "/api/github-owner", "X-Wevia-Github-Owner",
+            &token, params, Duration::from_secs(35)).map_err(anyhow::Error::msg)
+    }
     fn manage_state(&self) -> Value {
         let device = self.device();
         let life = self.lifecycle.lock().unwrap();

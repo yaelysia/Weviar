@@ -184,28 +184,52 @@ function Install-NodeCli {
     $program
 }
 
+function Write-AgentSkillFiles($templateRoot, $destination, $invocation) {
+    $entry = [IO.File]::ReadAllText((Join-Path $templateRoot 'SKILL.md'),$utf8)
+    $references = @(Get-ChildItem -LiteralPath (Join-Path $templateRoot 'references') -File -Filter '*.md')
+    if (!$references.Count) { throw '节点包缺少 Skill 参考文件' }
+    foreach ($link in [regex]::Matches($entry,'\]\(references/([^)]*)\)')) {
+        if ($link.Groups[1].Value -cnotin $references.Name) { throw "节点包缺少 Skill 参考文件：$link" }
+    }
+    $files = @($references | ForEach-Object { 'references/' + $_.Name }) + @('SKILL.md')
+    foreach ($relative in @('references') + $files) {
+        $item = Get-Item -LiteralPath (Join-Path $destination $relative) -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "已存在用户链接，请保留或重命名后再接入：$($item.FullName)"
+        }
+    }
+    $pending = [ordered]@{}
+    foreach ($relative in $files) {
+        $target = Join-Path $destination $relative
+        $content = [IO.File]::ReadAllText((Join-Path $templateRoot $relative),$utf8)
+        if (!$content.Contains($agentSkillMarker)) { throw "Skill 模板缺少托管标识：$relative" }
+        $content = $content.Replace('__WORKBENCH_COMMAND__',$invocation)
+        if (Test-Path -LiteralPath $target) {
+            $previous = [IO.File]::ReadAllText($target,$utf8)
+            if (!$previous.Contains($agentSkillMarker)) { throw "已存在用户文件，请保留或重命名后再接入：$target" }
+            if ($previous -ceq $content) { continue }
+        }
+        $pending[$target] = $content
+    }
+    foreach ($target in $pending.Keys) {
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $target)) | Out-Null
+        Write-AtomicText $target $pending[$target]
+    }
+}
+
 function Install-AgentSkill([string]$agent) {
     if ($agent -cnotin 'claude-code','codex') { throw '请选择 Claude Code 或 Codex。' }
     $skill = Get-AgentSkillFile $agent
-    if ((Test-Path -LiteralPath $skill) -and !([IO.File]::ReadAllText($skill,$utf8).Contains($agentSkillMarker))) {
-        throw "已存在同名 Skill，请保留或重命名后再接入：$skill"
-    }
     $program = Install-NodeCli
-    $template = Join-Path $PSScriptRoot "skills/$agentSkillName/SKILL.md"
-    $markdown = [IO.File]::ReadAllText($template,$utf8)
     Save-AgentDevices
     $invocation = "& '" + $program.Replace("'","''") + "'"
-    $content = $markdown.Replace('__WORKBENCH_COMMAND__',$invocation)
+    $templateRoot = Join-Path $PSScriptRoot "skills/$agentSkillName"
     try {
-        if (!(Test-Path -LiteralPath $skill) -or [IO.File]::ReadAllText($skill,$utf8) -cne $content) {
-            [IO.Directory]::CreateDirectory((Split-Path -Parent $skill)) | Out-Null
-            Write-AtomicText $skill $content
-        }
+        Write-AgentSkillFiles $templateRoot (Split-Path -Parent $skill) $invocation
         @{accepted=$true; installed=$true; skill=$skill}
     } catch [UnauthorizedAccessException] {
         $staged = Join-Path $state "agent-skills/$agentSkillName/SKILL.md"
-        [IO.Directory]::CreateDirectory((Split-Path -Parent $staged)) | Out-Null
-        Write-AtomicText $staged $content
+        Write-AgentSkillFiles $templateRoot (Split-Path -Parent $staged) $invocation
         $command = "& '" + $PSCommandPath.Replace("'","''") + "' -Action InstallAgent -Agent $agent -StateDirectory '" + $state.Replace("'","''") + "'"
         @{accepted=$true; installed=$false; skill=$skill; staged_skill=$staged; command=$command;
           message='当前进程无权写入 Agent 的用户级 Skill 目录。请从普通 PowerShell 执行下面的安装命令。'}
@@ -697,7 +721,20 @@ try {
         Set-Content -LiteralPath $pidFile -Value $PID -Encoding Ascii
         Read-Peers
         Read-WeviaDirectory
-        try { $null = Install-NodeCli } catch { Add-Content -LiteralPath (Join-Path $state 'nodes.log') -Value $_.Exception.Message -Encoding UTF8 }
+        try {
+            $program = Install-NodeCli
+            $invocation = "& '" + $program.Replace("'","''") + "'"
+            foreach ($agent in $agentSkillDirs.Keys) {
+                $entry = Get-AgentSkillFile $agent
+                if (!(Test-Path -LiteralPath $entry -PathType Leaf)) { continue }
+                $text = [IO.File]::ReadAllText($entry,$utf8)
+                if ($text.Contains($agentSkillMarker) -and
+                        [regex]::IsMatch($text, '(?m)^' + [regex]::Escape($invocation) + ' ')) {
+                    try { Write-AgentSkillFiles (Join-Path $PSScriptRoot "skills/$agentSkillName") (Split-Path -Parent $entry) $invocation }
+                    catch { Add-Content -LiteralPath (Join-Path $state 'nodes.log') -Value $_.Exception.Message -Encoding UTF8 }
+                }
+            }
+        } catch { Add-Content -LiteralPath (Join-Path $state 'nodes.log') -Value $_.Exception.Message -Encoding UTF8 }
         Save-AgentDevices
         $next = $listener.GetContextAsync()
         while ($listener.IsListening) {

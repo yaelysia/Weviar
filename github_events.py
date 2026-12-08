@@ -115,7 +115,7 @@ class Store:
         entry = config.get(repo)
         if entry is None:
             raise ValueError(f'仓库 {repo} 尚未配置 GitHub Webhook')
-        if (not isinstance(entry, dict) or type(entry.get('repository_id')) is not int or entry['repository_id'] < 1
+        if (not isinstance(entry, dict) or type(entry.get('repository_id')) is not int or not 0 < entry['repository_id'] < 2**63
                 or not isinstance(entry.get('secret'), str) or not entry['secret']
                 or not isinstance(entry.get('events'), list) or not entry['events']
                 or any(not isinstance(name, str) or not EVENT.fullmatch(name) for name in entry['events'])):
@@ -176,7 +176,7 @@ class Store:
             raise ValueError('当前会话中没有该 GitHub 监听任务')
         return row
 
-    def submit(self, route, session, arguments):
+    def submit(self, route, session, arguments, *, before_create=None):
         if not session:
             raise ValueError('请先连接 Claude Code 会话再登记监听')
         if not isinstance(arguments, dict) or arguments.keys() - TOOL['inputSchema']['properties'].keys():
@@ -219,6 +219,8 @@ class Store:
                 if actual + (round(prior['deadline']-prior['created_at']),) != expected:
                     raise ValueError('同一 request_id 已用于不同的监听请求')
             else:
+                if before_create is not None:
+                    before_create()
                 entry = self.config(repo)
                 if event not in entry['events']:
                     raise ValueError(f'{repo} 的 Webhook 未启用 {event}，已配置事件：{", ".join(entry["events"])}')
@@ -249,7 +251,7 @@ class Store:
                     purpose=row['purpose'], status=status,
                     deadline=timestamp(row['deadline']), matched=sum(counts.values()), delivered=counts.get('sent', 0),
                     pending=counts.get('queued', 0) + counts.get('sending', 0),
-                    can_cancel=status == 'working' or bool(counts.get('queued')))
+                    can_cancel=status == 'working' or bool(counts.get('queued') or counts.get('sending')))
 
     @staticmethod
     def _task(row, *, creation=False, summary=None, result=None):
@@ -298,7 +300,10 @@ class Store:
         now = time.time()
         if row['status']=='working' and now<row['deadline']:
             db.execute("UPDATE github_watches SET status='cancelled',finished_at=? WHERE id=?",(now,row['id']))
-        db.execute("UPDATE github_matches SET state='cancelled' WHERE watch_id=? AND state='queued'",(row['id'],))
+        # A claim survives receiver restarts. Stop retries of unacknowledged
+        # sends too, while allowing an already in-flight acknowledgement below.
+        db.execute("UPDATE github_matches SET state='cancelled' WHERE watch_id=? AND state IN ('queued','sending')",
+                   (row['id'],))
 
     def cancel(self,route,session,task):
         with self.connection(write=True) as db:
@@ -423,7 +428,7 @@ class Store:
 
     def sent(self, seq):
         with self.connection(write=True) as db:
-            db.execute("UPDATE github_matches SET state='sent' WHERE seq=? AND state='sending'", (seq,))
+            db.execute("UPDATE github_matches SET state='sent' WHERE seq=? AND state IN ('sending','cancelled')", (seq,))
 
     def release(self, seq):
         with self.connection(write=True) as db:

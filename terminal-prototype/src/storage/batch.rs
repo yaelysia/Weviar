@@ -76,7 +76,7 @@ pub fn portable_name(name: &str) -> bool {
     )
 }
 
-pub(super) fn ordinary(metadata: &fs::Metadata) -> bool {
+pub(crate) fn ordinary(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

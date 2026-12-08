@@ -292,9 +292,11 @@ pub fn start_job(app: &Path, state: &Path, kind: &str, action: &str) -> Result<V
     let old = read_status(&dir);
     ensure!(!fresh(&old), "该管理任务正在执行。");
     let mut row = json!({"id":id,"action":action,"phase":"queued","created":now()});
+    // A task reader can see the new ID as soon as status.json is published.
+    // Replace the previous task's log before exposing this receipt.
+    let log = File::create(dir.join("job.log"))?;
     write_json(&dir.join("status.json"), &row)?;
     let launched = (|| -> Result<std::process::Child> {
-        let log = File::create(dir.join("job.log"))?;
         let mut cmd = Command::new(bin(app, "workbench")?);
         cmd.arg("manage-job")
             .arg(app)

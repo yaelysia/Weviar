@@ -10,8 +10,9 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
         "agent.codex.devices"=>{
             let devices:Vec<_>=snapshot(node)?.into_iter().filter(|row|
                 (row["local"]==true||row["paired"]==true) &&
-                row["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v=="agent.codex.delegate")
-                    && caps.iter().any(|v|v=="agent.codex.owned.v1"))).collect();
+                row["capabilities"].as_array().is_some_and(|caps|
+                    ["agent.codex.delegate","agent.codex.owned.v1","terminal.background.v1"]
+                        .iter().all(|cap|caps.iter().any(|v|v==*cap)))).collect();
             Ok(json!({"devices":devices}))
         }
         "agent.codex.models"=>{

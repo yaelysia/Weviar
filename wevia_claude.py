@@ -104,7 +104,9 @@ def ensure_dashboard(state, program, cli, version_text, node_state=None):
         except (OSError, ValueError):
             current = None
         expected = {'app': capabilities.CAPABILITIES[capabilities.CLAUDE]['application'], 'owner': account,
-                    'root': str(ROOT), 'state': str(state), 'version': VERSION}
+                    'root': str(ROOT), 'state': str(state), 'version': VERSION,
+                    'codex_owner_port': (int(os.environ.get('WEVIA_LOOPBACK_PORT', '18769'))
+                                         if os.environ.get('WEVIA_CODEX_OWNER') == '1' else None)}
         def ready(health):
             return isinstance(health, dict) and all(health.get(k) == v for k, v in expected.items())
         if current is not None and (not isinstance(current, dict) or current.get('app') != capabilities.CAPABILITIES[capabilities.CLAUDE]['application'] or

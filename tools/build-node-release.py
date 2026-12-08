@@ -250,7 +250,8 @@ def build(path, arch, binaries, with_rclone=False):
                 archive_file(output, ROOT / 'vendor' / name, 'app/web/vendor/' + name)
             skill = ROOT / 'skills/workbench-remote'
             references = sorted((skill/'references').glob('*.md'))
-            if not references:
+            linked = re.findall(r'\]\(references/([^)]*)\)', (skill/'SKILL.md').read_text(encoding='utf-8'))
+            if not linked or not set(linked).issubset(p.name for p in references if p.is_file()):
                 raise ValueError('Wevia Skill references are missing.')
             for source in [skill/'SKILL.md', *references]:
                 archive_file(output, source, 'app/' + source.relative_to(ROOT).as_posix())

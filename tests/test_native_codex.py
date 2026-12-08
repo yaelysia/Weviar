@@ -79,7 +79,7 @@ for line in sys.stdin.buffer:
         send({'id':m['id'], 'result':{}})
     elif method in ('thread/resume','thread/fork'):
         assert m['params']['threadId'] == source and m['params']['excludeTurns']
-        if not unarchived:
+        if not unarchived and scenario != 'active-native':
             send({'id':m['id'], 'error':{'message':f'session {source} is archived.'}})
         else:
             if method == 'thread/resume':
@@ -97,7 +97,8 @@ for line in sys.stdin.buffer:
     elif method == 'turn/start':
         send({'id':m['id'], 'result':{'turn':{'id':turn}}})
         note('item/started', item={'id':'item', 'type':'fileChange'})
-        note('item/fileChange/patchUpdated', itemId='item', changes=[{'path':'sample'}])
+        note('item/fileChange/patchUpdated', itemId='item', changes=[{'path':'sample', **(
+            {'diff':'fixture change\\n'*30000} if scenario == 'owned' else {})}])
         if scenario == 'owned':
             send({'id':'question','method':'item/tool/requestUserInput','params':{'threadId':thread,
                 'questions':[{'id':'choice','question':'继续？','header':'继续','isOther':False,'isSecret':False,
@@ -222,7 +223,10 @@ class NativeCodexTest(unittest.TestCase):
                 time.sleep(.05)
             self.fail(row)
 
-        args={**self.request,'request_id':'1'*24,'write':True}
+        (self.root/'src').mkdir()
+        args={**self.request,'request_id':'1'*24,'write':True,'cwd':'src'}
+        call('codex-submit',error=True,request_id='0'*24,workspace=str(self.root))
+        self.assertFalse((home/'codex-tasks'/('codex_'+'0'*24)).exists())
         first=call('codex-submit',**args)
         key=first['id']
         question=wait(key,lambda row:bool(row['pending']))['pending'][0]
@@ -232,20 +236,23 @@ class NativeCodexTest(unittest.TestCase):
         self.assertTrue(call('codex-respond',id=key,request_id=question['id'],answers={'choice':'继续'})['accepted'])
         approval=wait(key,lambda row:bool(row['pending']) and row['pending'][0]['id']!=question['id'])['pending'][0]
         self.assertIn('approval',approval)
+        self.assertTrue(approval['details']['truncated'])
+        self.assertEqual(approval['details']['stream'],'events')
         self.assertTrue(call('codex-respond',id=key,request_id=approval['id'],answers={'decision':'拒绝'})['accepted'])
         completed=wait(key,lambda row:row['phase']=='complete')
         self.assertEqual(completed['result']['content'][1]['text'],'合成答复')
         # The answer receipt survives native consumption and rejects changes.
         self.assertTrue(call('codex-respond',id=key,request_id=approval['id'],answers={'decision':'拒绝'})['accepted'])
         call('codex-respond',error=True,id=key,request_id=approval['id'],answers={'decision':'允许本次'})
-        result=call('codex-output',id=key,stream='result',format='base64',limit=4)
-        self.assertEqual(base64.b64decode(result['data']),'合成答复'.encode()[:4])
+        result=call('codex-output',id=key,stream='result',format='base64',limit=1)
+        self.assertEqual(base64.b64decode(result['data']),'合成答复'.encode()[:1])
+        call('codex-output',error=True,id=key,stream='result',offset=result['size']+1)
         self.assertTrue(result['more'])
         self.assertTrue((home/'codex-tasks'/key/'events.jsonl').is_file())
         models=call('codex-models',workspace=str(self.root))
         self.assertEqual(models['models'][0]['slug'],'fixture')
         for digit,action in [('2','resume'),('3','fork')]:
-            next_task=call('codex-submit',request_id=digit*24,task='继续',
+            next_task=call('codex-submit',request_id=digit*24,task='继续',cwd='src',
                            session={'action':action,'task_id':key})['id']
             q=wait(next_task,lambda row:bool(row['pending']))['pending'][0]
             call('codex-respond',id=next_task,request_id=q['id'],answers={'choice':'继续'})
@@ -302,6 +309,15 @@ class NativeCodexTest(unittest.TestCase):
                 self.assertEqual(thread == source, action == 'resume')
                 self.assertCountEqual((self.root/'archived').read_text().splitlines(), {source, thread})
                 (self.root/'archived').unlink()
+
+    def test_explicit_resume_keeps_an_active_external_thread_unarchived(self):
+        source = '00000000-0000-4000-8000-000000000002'
+        (self.root/'scenario').write_text('active-native', encoding='utf-8')
+        self.request.update(session={'action':'resume','thread_id':source}, source_thread=source)
+        status = self.result(self.launch())
+        self.assertEqual(status['status'], 'completed', status.get('error'))
+        self.assertEqual(status['codex_session_id'], source)
+        self.assertFalse((self.root/'archived').exists())
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux WSL compatibility')
     def test_windows_cli_uses_translated_paths_but_preserves_local_task_directory(self):

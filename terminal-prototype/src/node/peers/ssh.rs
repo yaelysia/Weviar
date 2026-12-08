@@ -68,16 +68,19 @@ impl Peers {
             _=>bail!("尚未识别执行设备平台；请先探测，或短命令使用 ssh 模式"),
         };
         let argv=self.ssh(id,user,token)?;
-        let data=STANDARD.encode(serde_json::to_vec(payload)?);
+        let serialized=serde_json::to_vec(payload)?;
+        ensure!(serialized.len()<=crate::terminal_agent::MAX_RPC_JSON,"终端请求过大");
+        let data=STANDARD.encode(serialized);
         let (status,bytes,_) = legacy(&argv,&["-T","-o","StrictHostKeyChecking=yes","peer",&wrapper],Some(data.as_bytes()),65,
             ||self.checked(&lock(&self.inner),id,user,token).is_err())
             .context("未收到目标账户的完整执行结果；写操作可能已受理，请查询原任务，勿盲目重试")?;
-        self.checked(&lock(&self.inner),id,user,token)?;
+        self.checked(&lock(&self.inner),id,user,token)
+            .context("目标配对已变更；写操作可能已受理，请核对原任务")?;
         ensure!(status.success(),"目标账户的 Workbench 结构化执行组件不可用或连接中断，请检查实际状态");
         let decoded=STANDARD.decode(std::str::from_utf8(&bytes)?.trim()).context("目标账户未返回有效结构化结果")?;
         let response:Value=serde_json::from_slice(&decoded)?;
         if let Some(error)=response["error"].as_str(){bail!("{error}");}
-        response.get("value").cloned().context("目标账户未返回执行结果")
+        response.get("value").filter(|v|v.is_object()).cloned().context("目标账户未返回有效的结构化执行结果")
     }
     /// Raw SSH is deliberately a separate short-command mode for paired
     /// accounts without the new helper. Transport timeout is not a confirmed
@@ -85,9 +88,11 @@ impl Peers {
     pub fn terminal_raw(&self,id:&str,user:&str,token:&str,script:&str,timeout:u64,limit:u64)->Result<Value> {
         let argv=self.ssh(id,user,token)?;
         let mut cmd=Command::new(&argv[0]);
-        cmd.args(&argv[1..argv.len()-2]).args(["-T","-o","StrictHostKeyChecking=yes","peer",script]);
-        let mut result=crate::terminal_agent::capture_short(&mut cmd,timeout,limit)?;
-        self.checked(&lock(&self.inner),id,user,token)?;
+        cmd.args(&argv[1..argv.len()-2]).args(["-T","-o","StrictHostKeyChecking=yes","peer",script]).stdin(Stdio::null());
+        let mut result=crate::terminal_agent::capture_short(&mut cmd,timeout,limit,
+            ||self.checked(&lock(&self.inner),id,user,token).is_err())?;
+        self.checked(&lock(&self.inner),id,user,token)
+            .context("目标配对已变更；远端命令结果未知，请核对原执行账户")?;
         if result["phase"]=="timed_out" || result["exit_code"]==255 || result["exit_code"].is_null() {
             result["phase"]="unknown".into();
             result["exit_code"]=Value::Null;
