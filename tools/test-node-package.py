@@ -1,7 +1,6 @@
 """Start a distribution through its native entry point on an isolated loopback port."""
 import argparse
-import hashlib
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import json
 import os
 import platform
@@ -171,23 +170,17 @@ def verify_storage_helper(app, environment, root):
     binding = json.loads((home / 'storage-helper-v1.json').read_text(encoding='utf-8'))
     launcher = (app.parent / ('Wevia.exe' if windows else 'wevia')).resolve()
     assert Path(binding['native']).resolve() == launcher
-    assert Path(binding['helper']).resolve() == (app / 'wevia_storage_peer.py').resolve()
-    if windows and (app / 'runtime/python.exe').is_file():
-        assert Path(binding['python']).resolve() == (app / 'runtime/python.exe').resolve()
-    driver = 'import sys,wevia_storage_peer as p; print(p.helper_command(sys.argv[1]))'
-    system = 'windows' if windows else platform.system().lower()
-    command = subprocess.check_output([sys.executable, '-B', '-X', 'utf8', '-c', driver, system],
-                                      cwd=app, env=environment, text=True, timeout=10).strip()
+    assert set(binding) == {'native'}, binding
     folder = root.as_posix()
     if windows:
         folder = '/' + folder
     request = {'op': 'upload', 'directory': True, 'folder': folder, 'target': folder + '/helper-check'}
     payload = (json.dumps(request) + '\n{"start":false}\n').encode()
-    # Direct Rust entry needs only the packaged Rust and Rclone binaries.
-    # Also exercise the exact bootstrap that already-paired older nodes send.
-    for argv, shell, env in (([str(launcher), '__storage-helper'], False, {**environment, 'PATH': ''}),
-                             (command, True, environment)):
-        result = subprocess.run(argv, shell=shell, cwd=root, env=env, timeout=20,
+    commands = [([str(launcher), '__storage-helper'], {**environment, 'PATH': ''})]
+    if not windows:
+        commands.append(([str(home / 'storage-helper.sh')], {**environment, 'PATH': ''}))
+    for argv, env in commands:
+        result = subprocess.run(argv, cwd=root, env=env, timeout=20,
                                 capture_output=True, input=payload)
         assert result.returncode == 2, (result.stdout, result.stderr)
         hello = json.loads(result.stdout.splitlines()[0])
@@ -304,109 +297,6 @@ def report_package_logs(root):
         raise
 
 
-def verify_legacy_pid(package, installed, state, version, environment, origin, opener):
-    """An old updater verifies and rolls back precisely the process it launched."""
-    windows = os.name == 'nt'
-    slot = state / 'updates/versions' / (f'v{version}-' + 'b'*32)
-    app = slot / 'app'
-    app.mkdir(parents=True)
-    native = 'Wevia.exe' if windows else 'wevia'
-    for src, target in [(installed / native, slot / native),
-                        *((installed / 'app' / name, app / name) for name in ('workbench_node.py', 'wevia-release.json'))]:
-        shutil.copy2(src, target)
-    if windows:
-        library, = (installed / 'app/terminal-bin').glob('windows-*/workbench_terminal_prototype.dll')
-        dest = app / library.relative_to(installed / 'app')
-        dest.parent.mkdir(parents=True)
-        shutil.copy2(library, dest)
-    python = installed / 'app/runtime/python.exe' if windows else Path(sys.executable)
-    offers = ['agent.codex', 'agent.claude-code']
-    commands = [([str(python), '-B', str(app/'workbench_node.py'), 'serve', '--state', str(state),
-                  '--open', '--offer', offers[0], '--offer', offers[1]], False, state, None)]
-    archive = package.with_name(package.name.replace('wevia-', 'wevia-node-', 1))
-    if archive != package and archive.is_file():
-        bridge = 'workbench-node.ps1' if windows else 'workbench_node.py'
-        with zipfile.ZipFile(archive) as legacy:
-            legacy.extract(bridge, slot)
-        if windows:
-            powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
-            entry = [str(powershell), '-NoProfile', '-NonInteractive', '-File', str(slot / bridge), '-Action']
-            commands.append(([*entry, 'Serve', '-StateDirectory', str(state)], True, state, None))
-            workbench = ['-Workbench']
-        else:
-            entry = [str(python), '-B', str(slot / bridge)]
-            commands.append(([*entry, 'serve', '--state', str(state)], False, state, None))
-            workbench = ['--workbench']
-        # 0.7 keeps its project-mode identity beside the original entry.
-        commands.append(([*entry, 'serve', *workbench], windows, slot/'.state/pigeons', [*entry, 'stop', *workbench]))
-    endpoint = 'cd'*32 if windows else ''
-    if windows:
-        # Use the protocol reader from this package as an idle process. Its
-        # named executable and recorded PID represent a live 0.7/0.8 receiver.
-        fake = state / 'pigeons.exe'
-        packaged, = (installed / 'app/terminal-bin').glob('windows-*/workbench.exe')
-        shutil.copy2(packaged, fake)
-        service = subprocess.Popen([str(fake),'codex-provider','serve'], env=environment,
-                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        service = nullcontext(None)
-    with service as receiver:
-        if receiver is not None:
-            (state / 'roost.pid').write_text(str(receiver.pid), encoding='ascii')
-            (state / 'roost.out').write_bytes(b'legacy log \xff\nroost is running! id: ' + endpoint.encode('ascii'))
-            (state / 'receiver.json').write_text('{"enabled":true,"port":2222}', encoding='utf-8-sig')
-        for argv, powershell, active_state, stop in commands:
-            state_id = hashlib.sha256(os.fsencode(os.path.normcase(active_state.resolve()))).hexdigest()
-            expected_endpoint = endpoint if active_state == state else ''
-            # The historical 0.7 entry is a local .ps1. 0.8 and newer entry points
-            # must also work under the process's Restricted PowerShell policy.
-            env = {**environment, 'PSExecutionPolicyPreference':'RemoteSigned'} if powershell else environment
-            with tempfile.TemporaryFile() as log, subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
-                                                                   stdout=log, stderr=log) as child:
-                try:
-                    until = time.monotonic() + 20
-                    while time.monotonic() < until and child.poll() is None:
-                        try:
-                            with opener.open(origin + '/api/node-health', timeout=1) as response:
-                                health = json.load(response)
-                            if health.get('version') == version and health.get('state_id') == state_id and health.get('endpoint') == expected_endpoint:
-                                break
-                        except OSError:
-                            pass
-                        time.sleep(.1)
-                    else:
-                        log.seek(0)
-                        raise AssertionError(log.read(8192).decode(errors='replace') or 'Legacy update trial did not start')
-                    if active_state == state:
-                        with opener.open(origin + '/api/node-info', timeout=2) as response:
-                            assert json.load(response) == health  # Old updater's pre-commit endpoint.
-                    assert int((active_state / 'node.pid').read_text()) == child.pid
-                    if argv == commands[0][0]:
-                        assert json.loads((state / 'providers.json').read_text(encoding='utf-8')) == offers
-                    if powershell:
-                        assert int((active_state / 'nodes.pid').read_text()) == child.pid
-                    if stop:
-                        subprocess.run(stop, env=env, check=True, timeout=60)
-                    elif powershell:
-                        child.terminate()  # 0.7 rolls back by terminating the tracked PowerShell.
-                    else:
-                        (active_state / f'node-stop-{child.pid}').touch()
-                    child.wait(timeout=10)
-                    if receiver is not None:
-                        assert receiver.poll() is None, "Update stopped the independent receiver"
-                    try:
-                        opener.open(origin + '/api/node-health', timeout=1).close()
-                    except OSError:
-                        pass
-                    else:
-                        raise AssertionError('A candidate node survived its tracked updater process')
-                finally:
-                    if child.poll() is None:
-                        child.kill()
-                        child.wait()
-    print('Legacy updater verified the candidate PID and node identity.', flush=True)
-
-
 def verify_without_python(app, command, environment, root, opener, origin, bundled_rclone):
     """Run the extracted node using only its native entry points and assets."""
     hidden = root / 'optional-adapter'
@@ -483,6 +373,7 @@ def verify(package, require_rclone=False):
         terminal_home = root / 'terminal'
         with zipfile.ZipFile(package) as archive:
             assert {item.partition('/')[0] for item in archive.namelist()} == {launcher, 'README.md', 'app'}
+            assert {'app/workbench_node.py', 'app/wevia_storage_peer.py'}.isdisjoint(archive.namelist())
             source_skill = Path(__file__).resolve().parents[1] / 'skills' / SKILL
             assert archive.read(f'app/skills/{SKILL.as_posix()}') == source_skill.read_bytes()
             archive.extractall(app)
@@ -540,7 +431,6 @@ def verify(package, require_rclone=False):
         with socket.socket() as available:
             available.bind(('127.0.0.1', component['port']))
         try:
-            verify_legacy_pid(package, app, root / 'legacy [旧版]', release['version'], environment, origin, opener)
             verify_without_python(app / 'app', command, environment, root, opener, origin, bundled_rclone)
             state.mkdir(exist_ok=True)
             (state / 'node.pid').write_text('incomplete')

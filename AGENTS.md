@@ -2,13 +2,19 @@
 
 Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行时迁入 Rust。普通节点保留原节点协议、状态格式、SSH 授权和能力注册；Agent 专用 SDK 继续由 Python 适配。使用简体中文沟通和提交。
 
+## 开发与发行
+
+- 公开仓库 `yaelysia/Weviar` 的 `master` 是开发和发版主线。开发以该分支为基准，通过验证的改动合入该分支。
+- 正式版本从 `master` 上通过验收的提交构建。在 `yaelysia/Weviar` 创建版本标签和 GitHub Release，并核对正式资产的平台、版本和 SHA-256。
+- 旧私有仓库 `Wevia` 已归档，供查阅历史。
+
 ## 工程边界
 
 - 所有节点拥有同一控制面板。Pigeons/Iroh 负责连通，OpenSSH 负责账户授权与主机密钥校验。共享设备目录不能赋予访问权限。管理写请求绑定目标及配对生命周期，断线后不自动重放不确定结果。
 - Web 入口沿用 nodes.html/nodes.js/storage.js/management.js。正式节点从 terminal-prototype/src/bin/wevia.rs 进入 node/http.rs，业务编排在 node/service.rs，SSE 共享采样在 node/events.rs。系统接口见 system.rs 和 system/，Python 专项组件按需要使用 ABI 3 动态库。回环账户、进程启动身份与管理配对在执行端校验。
 - 配对和 SSH 控制通道见 node/peers.rs、peer_control.rs。存储见 storage/，Codex 通用工作进程见 agent/，安装与更新见 node/update.rs。独立工作进程通过原有状态文件交接，启动候选版本时保持旧安装槽可恢复。
 - Windows 的同账户跨会话管理走本机命名管道，管道 DACL 只允许节点账户 SID，远端仍经现有 SSH 配对。管道仅接受节点管理请求，保留目标节点和账户核验。普通回环 TCP 沿用进程账户核验。
-- 发行包使用 tools/node-compat.py 兼容旧更新器。仓库根的 workbench_node.py 是源码开发及兼容回归入口，打包时不会复制其 Python 节点主体。新增节点业务接到 Rust 主入口。
+- 发行包的节点启动、在线更新及配对存储接收由 Rust 处理。仓库根的 `workbench_node.py` 用于源码开发和回归验证。新增节点业务接到 Rust 主入口。
 - 终端沿用 portable-pty、vt100 与独立的 workbench-terminal；节点重启保留持久终端。Rclone 负责实际存储传输，节点负责缓存、预检、限速和任务状态。保留只读连接池、目录预读、分页与精确缓存失效。复制不能覆盖已有不同内容，安装更新和复制互斥。
 - 资源采集、进程管理、节点控制、SSE、存储、Agent 通用运行时分阶段迁移，不按 Rust 占比决定范围。系统原生接口优先复用现有 libc / windows-sys；不重复建设成熟组件。
 - Agent 适配沿原执行设备和原生会话，不主动调用真实模型。Git 与同步保持原授权、状态和冲突语义。
@@ -21,6 +27,5 @@ Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行�
 
 - Rust：cargo test --locked --manifest-path terminal-prototype/Cargo.toml；cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml。
 - 原生系统接入：python -B -m unittest -v tests.test_native_system；使用上一步生成的动态库及隔离子进程。
-- 节点：tests.test_wevia_capabilities、tests.test_wevia_manage、tests.test_node_performance。存储：tests.test_storage_browse、tests.test_storage_metadata、tests.test_wevia_storage、tests.test_storage_peer、tests.test_storage_batch。界面：tests/test_*.cjs 对应回归。
+- 节点：tests.test_wevia_capabilities、tests.test_wevia_manage、tests.test_node_performance。存储：tests.test_storage_browse、tests.test_storage_metadata、tests.test_wevia_storage、tests.test_storage_batch 和 tests.test_native_http。界面：tests/test_*.cjs 对应回归。
 - 发行包使用 `python -B tools/build-node-release.py --build-native --with-rclone` 构建，通过 `tools/test-node-package.py` 检查实际 ZIP 的启动、资源采样、存储、终端和更新。优先在自有设备验证，已有平台构建可提供本机缺失的目标产物。
-- 修复验证通过后，从公开 Weviar 的 `master` 发布对应版本。在 `yaelysia/Weviar` 创建版本标签和 GitHub Release，并核对正式资产的平台、版本以及 SHA-256。
