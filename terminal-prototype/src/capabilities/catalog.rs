@@ -382,7 +382,10 @@ mod tests {
         for tool in tools().as_array().unwrap() {
             assert!(names.insert(tool["name"].as_str().unwrap()));
         }
+        let mut ids = std::collections::HashSet::new();
+        assert_eq!(operations().len(),58);
         for op in operations() {
+            assert!(ids.insert(op.id.as_str()));
             if let Some(name) = &op.direct_tool {
                 let tool = tools().as_array().unwrap().iter().find(|v| v["name"] == name.as_str()).unwrap();
                 assert_eq!(tool["inputSchema"],op.schema);
@@ -404,15 +407,43 @@ mod tests {
         assert!(call("call_capability",json!({"id":"device.directory.list","device":"local"})).is_err());
     }
     #[test]
+    fn m1_direct_and_generic_use_the_same_validation_and_annotations() {
+        let args=json!({"source":{"source":"local","path":"/a"},"destination":{"source":"local","path":"/b"},"directory":false});
+        let direct=call("copy_files",args.clone()).unwrap();
+        assert_eq!(direct,call("call_capability",json!({"id":"storage.transfer.start","arguments":args})).unwrap());
+        let def=call("describe_capability",json!({"id":"storage.transfer.start"})).unwrap();
+        assert_eq!(def["operations"][0]["annotations"]["readOnlyHint"],false);
+        assert_eq!(def["operations"][0]["annotations"]["destructiveHint"],true);
+        assert!(mutates(&json!({"method":"tools/call","params":{"name":"copy_files","arguments":args}})));
+        assert!(mutates(&json!({"method":"tools/call","params":{"name":"call_capability","arguments":{"id":"device.lifecycle.rename"}}})));
+        assert!(!mutates(&json!({"method":"tools/call","params":{"name":"list_devices"}})));
+        assert!(call("copy_files",json!({"source":{"source":"local","path":"/a"},"destination":{"source":"local","path":"/b"},"directory":"false"})).is_err());
+        assert!(call("call_capability",json!({"id":"system.process.terminate","arguments":{"device":"local","pid":1,"identity":"invalid"}})).is_err());
+        assert!(call("call_capability",json!({"id":"device.connection.pair","arguments":{"device":"local","peer":"p","ssh_user":"u"}})).is_err());
+        assert!(call("call_capability",json!({"id":"device.connection.pair","arguments":{"device":"local","peer":"p","ssh_user":"u","peer_connection":null}})).is_ok());
+        let policy=crate::storage::cloud::default_policy();
+        assert!(call("call_capability",json!({"id":"storage.cloud.set_policy","arguments":{"device":"local","remote":"fixture","policy":policy}})).is_ok());
+        assert!(call("call_capability",json!({"id":"storage.cloud.set_policy","arguments":{"device":"local","remote":"fixture","policy":{"upload_limit":0}}})).is_err());
+    }
+    #[test]
     fn search_group_and_pagination_with_honest_availability() {
         let r=call("list_capabilities",json!({"query":"云盘容量","detail":"schema","limit":1})).unwrap();
         assert_eq!(r["matches"][0]["id"],"storage.cloud.capacity");
         assert!(r["matches"][0]["inputSchema"].is_object());
         let all=call("list_capabilities",json!({"domain":"storage","limit":2})).unwrap();
         assert_eq!(all["matches"].as_array().unwrap().len(),2);
-        let next=call("list_capabilities",json!({"domain":"storage","limit":2,"cursor":all["next_cursor"]})).unwrap();
-        assert_eq!(next["matches"].as_array().unwrap().len(),1);
-        assert!(next["next_cursor"].is_null());
+        assert_eq!(all["total"],10);
+        let mut cursor=all["next_cursor"].clone();
+        let mut ids=all["matches"].as_array().unwrap().iter()
+            .map(|row|row["id"].as_str().unwrap().to_owned()).collect::<std::collections::HashSet<_>>();
+        while !cursor.is_null() {
+            let next=call("list_capabilities",json!({"domain":"storage","limit":2,"cursor":cursor})).unwrap();
+            for row in next["matches"].as_array().unwrap() {
+                assert!(ids.insert(row["id"].as_str().unwrap().to_owned()));
+            }
+            cursor=next["next_cursor"].clone();
+        }
+        assert_eq!(ids.len(),10);
         let group=call("describe_capability",json!({"group":"agent.claude"})).unwrap();
         assert_eq!(group["operations"].as_array().unwrap().len(),10);
         let denied=call("list_capabilities",json!({"device":"shared","domain":"agent","available_only":true})).unwrap();

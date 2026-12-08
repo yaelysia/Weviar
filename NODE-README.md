@@ -141,7 +141,7 @@ Wevia 节点包内带现有 Claude Code 协作页面和服务。节点会在自�
 
 Agent 可接入本机的 Wevia MCP，默认地址为 `http://127.0.0.1:18769/mcp`。节点配置 `WEVIA_LOOPBACK_PORT` 后，新启动的 Claude 会话使用相应端口。普通 MCP 入口要求连接属于节点运行账户；受管原生会话入口使用对应会话的实际凭证。共享设备目录不等于配对授权。Skill 安装不会替客户端配置 MCP 连接。
 
-M0 在正式 Rust 节点提供以下核心直接工具。工具名称和能力 ID 指向同一操作定义；`local` 表示当前接入的 Wevia 节点，而不是 Agent 客户端所在机器。
+M0—M1 在正式 Rust 节点提供以下核心直接工具。工具名称和能力 ID 指向同一操作定义；`local` 表示当前接入的 Wevia 节点，而不是 Agent 客户端所在机器。
 
 | MCP 工具 | 能力 ID | 用途 |
 | --- | --- | --- |
@@ -152,6 +152,14 @@ M0 在正式 Rust 节点提供以下核心直接工具。工具名称和能力 I
 | `browse_files` | `storage.directory.browse` | 按现有位置、检索、排序及游标浏览目录 |
 | `list_claude_projects` | `agent.claude.projects` | 查询实际执行节点的 Claude 项目 |
 | `list_claude_sessions` | `agent.claude.sessions` | 查询实际项目的 Claude 会话 |
+| `get_environment` | `system.environment.get` | 查询所选节点开发环境与工具版本 |
+| `list_processes` | `system.process.list` | 查询进程快照及实际启动身份 |
+| `list_agent_providers` | `agent.provider.list` | 查询 Agent 运行环境、接单状态及管理任务 |
+| `copy_files` | `storage.transfer.start` | 发起本地、配对设备及云盘复制 |
+| `list_transfers` | `storage.transfer.list` | 查询所选任务所有者的复制任务及进度 |
+| `get_transfer_results` | `storage.transfer.results` | 分页查看当前接入节点持有任务的逐文件结果 |
+| `cancel_transfer` | `storage.transfer.cancel` | 取消当前接入节点持有的复制任务 |
+| `get_transfer_log` | `storage.transfer.log` | 查询所选任务所有者的复制日志 |
 
 通过 `list_capabilities` 按 query、domain、group、tag 检索，`detail: "schema"` 可直接取得参数定义。指定 device 时显示相应的已知可用性，`available_only` 仅筛选缓存显示的候选能力，不保证目标账户、路径、组件或实际执行条件。接入节点范围的操作仍由接入节点组织执行。可用 `describe_capability` 的 id、group 或 ids 获取具体操作或一组定义。
 
@@ -163,11 +171,17 @@ M0 在正式 Rust 节点提供以下核心直接工具。工具名称和能力 I
 
 上述参数传给 `call_capability`。目录浏览的 location.source 取自 `list_storage_sources` 返回的来源 ID；远端来源的 connection 原样保留，下一页使用返回的 next 作为 after。源路径及云盘名称以相应账户实际配置为准。
 
-现有 `describe_capability(capability="agent.claude-code.console")` 与 `call_capability(device=...,capability=...,operation=...,arguments=...)` 仍兼容全部十项 Claude 操作。Claude Code 项目、会话、消息和原生确认复用原协作接口；`agent.claude.state` 对应旧 session_state。原生会话专用 Codex 及 MCP Tasks 工具保持现状。旧 Python 源码兼容入口只公布其原有能力，不假装提供尚未接通的 Rust 操作。尚未实现的 M1—M5 功能不在目录中预注册。
+现有 `describe_capability(capability="agent.claude-code.console")` 与 `call_capability(device=...,capability=...,operation=...,arguments=...)` 仍兼容全部十项 Claude 操作。Claude Code 项目、会话、消息和原生确认复用原协作接口；`agent.claude.state` 对应旧 session_state。原生会话专用 Codex 及 MCP Tasks 工具保持现状。旧 Python 源码兼容入口只公布其原有能力，不假装提供尚未接通的 Rust 操作。尚未实现的 M2—M5 功能不在目录中预注册。
+
+M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`device.update`、`device.component`、`device.logs`、`system.environment`、`system.process`、`system.power`、`storage.transfer`、`storage.cloud`、`agent.provider` 分组发现。
+
+远端管理写操作必须携带 `get_device_status` 返回的实际 `connection`；本机操作不填。配对另一个设备时，`device`/connection 是管理执行节点，peer/peer_connection 是被修改的配对。新建配对或退役仅共享发现设备时 peer_connection 为 null。设备退役、身份接替、邀请、公钥授权及顶层启动器登记沿用本机既有业务。公钥授权必须核对实际邀请和用户授权；Windows 共享管理员公钥文件不得被隐式选中。
+
+复制参数 source、destination 使用真实存储位置对象，destination 为已有目标目录，跨配对设备复制须保留来源返回的 connection。返回 job 和 owner_device；列表及日志可按所有者节点查询，逐文件结果和取消目前仅支持当前接入节点持有的任务。云盘流量、容量和策略通过 storage.cloud.summary/capacity 查询；set_policy 接受完整 policy，额度以字节、速率以字节/秒表示，null 表示不限。管理安装、更新、电源操作返回原有受理/任务结果，通过相应状态查询跟进，不把受理当作完成。
 
 设计及后续施工边界见 [Agent 能力体系施工方向](docs/AGENT_CAPABILITIES_PLAN.md)。
 
-新能力在 `wevia-capabilities.json` 登记操作，由节点层按已有连接路由。终端和 Codex 的现有入口也随节点包提供。
+Rust 原生能力定义在 `terminal-prototype/src/capabilities/m0.json` 和 `m1.json`，由能力目录分发到现有业务模块；Claude 专项组件原定义仍在 `wevia-capabilities.json`，规范操作 ID 由其生成。终端和 Codex 的现有入口也随节点包提供。
 
 ## 状态含义
 

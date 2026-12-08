@@ -274,7 +274,10 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(set(tools), {'list_capabilities', 'describe_capability', 'call_capability',
                                     'list_devices', 'get_device_status', 'get_system_resources',
                                     'list_storage_sources', 'browse_files',
-                                    'list_claude_projects', 'list_claude_sessions'})
+                                    'list_claude_projects', 'list_claude_sessions',
+                                    'list_agent_providers', 'get_environment', 'list_processes',
+                                    'copy_files', 'list_transfers', 'get_transfer_results',
+                                    'cancel_transfer', 'get_transfer_log'})
         listing = self.mcp('list_devices', {'include': ['resources'], 'paired_only': True})
         self.assertEqual(listing['total'], 1)
         local = listing['devices'][0]
@@ -299,6 +302,38 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list',
         }), {'Content-Type': 'application/json', 'Origin': 'http://invalid.example'})
         self.assertEqual(code, 403)
+
+    def test_m1_existing_local_management_operations(self):
+        (self.state / 'updates/current.json').write_text(
+            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.start()
+        self.await_get('/api/nodes', 200)
+
+        def capability(id, **arguments):
+            return self.mcp('call_capability', {'id': id, 'arguments': arguments})
+
+        status = capability('device.lifecycle.status', device='local')
+        self.assertEqual(status['version'], '1.2.3')
+        self.assertIn('owner', status)
+        self.assertIn('resources', status)
+        self.assertIn('tools', self.mcp('get_environment', {'device': 'local'}))
+        self.assertIn('processes', self.mcp('list_processes', {'device': 'local', 'query': 'fixture'}))
+        self.assertIn('agents', self.mcp('list_agent_providers', {'device': 'local'}))
+        self.assertIn('supported', capability('system.power.get', device='local'))
+        self.assertEqual(self.mcp('list_transfers', {'device': 'local'})['jobs'], [])
+        self.assertTrue(capability('device.lifecycle.rename', device='local', name='M1 fixture')['accepted'])
+        self.assertEqual(self.mcp('get_device_status', {'device': 'local'})['name'], 'M1 fixture')
+        self.assertTrue(capability('device.connection.set_port', device='local', port=2222)['accepted'])
+        config = capability('device.connection.get', device='local')
+        self.assertEqual(config['port'], 2222)
+        self.assertFalse(config['running'])
+        self.assertIn('error', self.mcp('call_capability',
+                      {'id': 'system.process.terminate', 'arguments': {
+                          'device': 'local', 'pid': 1, 'identity': 'invalid'}}, error=True))
+        self.assertIn('error', self.mcp('call_capability',
+                      {'id': 'device.lifecycle.rename', 'arguments': {
+                          'device': 'local', 'connection': 'stale', 'name': 'wrong'}}, error=True))
+        self.assertEqual(self.mcp('get_device_status', {'device': 'local'})['name'], 'M1 fixture')
 
     @unittest.skipUnless(os.name == 'nt', 'Windows named-pipe management')
     def test_windows_pipe_relay_keeps_http_and_target_checks(self):
@@ -535,6 +570,22 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         remote = self.mcp('get_device_status', {'device': target_id})
         self.assertTrue(remote['paired'])
         self.assertEqual(remote['connection_state'], 'online')
+        self.assertEqual(remote['connection'], connection)
+        # Bind remote mutations to the connection actually selected by the caller.
+        for invalid in ({}, {'connection': 'stale'}):
+            self.assertIn('error', self.mcp('call_capability', {
+                'id': 'device.lifecycle.rename',
+                'arguments': {'device': target_id, 'name': 'wrong', **invalid}}, error=True))
+        self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'renamed target')
+        self.assertTrue(self.mcp('call_capability', {
+            'id': 'device.lifecycle.rename',
+            'arguments': {'device': target_id, 'connection': connection, 'name': 'M1 target'}})['accepted'])
+        self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'M1 target')
+        transfers = self.mcp('list_transfers', {'device': target_id})
+        self.assertEqual(transfers['owner_device'], target_id)
+        self.assertEqual([row['id'] for row in transfers['jobs']], [job])
+        self.assertEqual(self.mcp('get_transfer_log', {'device': target_id, 'job': job})['text'], 'target result')
+        self.assertIn('error', self.mcp('cancel_transfer', {'owner_device': target_id, 'job': job}, error=True))
         shared = target.mcp('get_device_status', {'device': source_id})
         self.assertEqual(shared['connection_state'], 'unpaired')
         self.assertFalse(shared['paired'])
@@ -559,6 +610,12 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(target.mcp('get_device_status', {'device': 'local'},
                                     path='/mcp/fixture-session', bearer='synthetic-session-token')['id'], target_id)
         self.assertEqual(connections.read_text().splitlines(), ['channel'])
+        # A shared-only device can be retired on the access node without inventing
+        # a pairing; the local retirement must remove it from MCP discovery.
+        self.assertTrue(target.mcp('call_capability', {
+            'id': 'device.lifecycle.retire',
+            'arguments': {'peer': source_id, 'peer_connection': None}})['accepted'])
+        self.assertIn('error', target.mcp('get_device_status', {'device': source_id}, error=True))
 
     @unittest.skipUnless(os.name == 'posix' and os.environ.get('WEVIA_TEST_PAIRED_RCLONE'),
                          'runs with the packaged Rclone and Unix OpenSSH SFTP subsystem')
@@ -604,11 +661,18 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
 
         destination = self.home / 'received'
         destination.mkdir()
-        job = action(action='storage-copy', source={**bound, 'path': str(remote_file)},
-                     destination={'source': 'local', 'path': str(destination)}, directory=False)['job']
+        args = {'source': {**bound, 'path': str(remote_file)},
+                'destination': {'source': 'local', 'path': str(destination)}, 'directory': False}
+        self.assertIn('error', self.mcp('copy_files', {**args, 'source': {
+            'source': bound['source'], 'path': str(remote_file)}}, error=True))
+        self.assertIn('error', self.mcp('copy_files', {**args, 'source': {
+            **args['source'], 'connection': 'stale'}}, error=True))
+        receipt = self.mcp('copy_files', args)
+        job = receipt['job']
+        self.assertEqual(receipt['owner_device'], 'a' * 64)
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            row = next(row for row in action(action='storage-status')['jobs'] if row['id'] == job)
+            row = next(row for row in self.mcp('list_transfers', {'device': 'local'})['jobs'] if row['id'] == job)
             if row['phase'] != 'running':
                 break
             time.sleep(.05)
@@ -616,3 +680,8 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertGreater(len(handshakes.read_text().splitlines()), 1)
         self.assertEqual((destination / 'source.bin').read_bytes(), payload)
         self.assertEqual(remote_file.read_bytes(), payload)
+        results = self.mcp('get_transfer_results', {'owner_device': receipt['owner_device'], 'job': job})
+        self.assertEqual(results['job'], job)
+        self.assertIsInstance(results['entries'], list)
+        self.assertTrue(self.mcp('cancel_transfer', {'owner_device': receipt['owner_device'], 'job': job})['accepted'])
+        self.assertEqual((destination / 'source.bin').read_bytes(), payload)

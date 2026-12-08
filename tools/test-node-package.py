@@ -209,12 +209,14 @@ def verify_storage_helper(app, environment, root):
                    cwd=root, env=environment, timeout=180, check=True)
 
 
-def verify_storage(operate, root):
+def verify_storage(operate, root, mcp):
     def copy(path, directory=False, target=None):
-        result = operate(action='storage-copy', source={'source': 'local', 'path': str(path)},
-                         destination=target or {'source': 'local', 'path': str(destination)}, directory=directory)
+        result = mcp('copy_files', {'source': {'source': 'local', 'path': str(path)},
+                                  'destination': target or {'source': 'local', 'path': str(destination)},
+                                  'directory': directory})
+        assert result['owner_device'] == result['access_device']
         for _ in range(50):
-            rows = operate(action='storage-status')['jobs']
+            rows = mcp('list_transfers', {'device': 'local'})['jobs']
             job = next(item for item in rows if item['id'] == result['job'])
             if job['phase'] != 'running':
                 return job
@@ -252,14 +254,14 @@ def verify_storage(operate, root):
 
     remote_target = {'source': 'remote/storagefixture', 'path': pages.name}
     def summary():
-        return next(r for r in operate(action='storage-cloud-summary')['remotes']
-                    if r['name'] == 'storagefixture')
+        value = mcp('call_capability', {'id': 'storage.cloud.summary', 'arguments': {'device': 'local'}})
+        return next(r for r in value['remotes'] if r['name'] == 'storagefixture')
 
     policy = summary()['policy']
 
     def set_policy(**changes):
-        assert operate(action='storage-cloud-policy', remote='storagefixture',
-                       policy={**policy, **changes})['accepted']
+        assert mcp('call_capability', {'id': 'storage.cloud.set_policy', 'arguments': {
+            'device': 'local', 'remote': 'storagefixture', 'policy': {**policy, **changes}}})['accepted']
 
     set_policy(upload_limit=source.stat().st_size - 1)
     try:
@@ -454,6 +456,9 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
         local = mcp_call(opener, origin, 'get_device_status', {'device': 'local'})
         assert local['local'] and local['version'] == manage['version']
         assert mcp_call(opener, origin, 'get_system_resources', {'device': 'local'})['accepted']
+        assert 'tools' in mcp_call(opener, origin, 'get_environment', {'device': 'local'})
+        assert 'processes' in mcp_call(opener, origin, 'list_processes', {'device': 'local', 'query': 'wevia'})
+        assert 'agents' in mcp_call(opener, origin, 'list_agent_providers', {'device': 'local'})
         if bundled_rclone:
             found = mcp_call(opener, origin, 'browse_files',
                              {'location': {'source': 'local', 'path': str(app)}, 'query': 'wevia-release'})
@@ -629,7 +634,7 @@ def verify(package, require_rclone=False):
                 verify_storage_helper(app / 'app', environment, root)
                 with opener.open(origin + '/storage.js', timeout=5) as response:
                     assert b'storage-copy' in response.read()
-                completed_copy = verify_storage(operate, root)
+                completed_copy = verify_storage(operate, root, lambda name, args: mcp_call(opener, origin, name, args))
                 sources = mcp_call(opener, origin, 'list_storage_sources')
                 assert 'remote/storagefixture' in {row['id'] for row in sources['sources']}
                 args = {'location': {'source': 'remote/storagefixture', 'path': 'paginated'},

@@ -24,6 +24,8 @@ __WORKBENCH_COMMAND__ attach DEVICE SESSION_ID
 - 新版 MCP 直接工具：`list_devices` 可用 requires 筛选公布能力、include=["resources"] 读取采样；`get_device_status` 读取单设备已知状态；`get_system_resources` 请求目标节点资源刷新并返回当前采样。共享目录、已配对和可达不是一回事，不把缓存采样当实时保证。
 - `list_storage_sources` 返回当前接入节点的来源 ID；`browse_files` 使用 location={source,path,connection}（connection 仅在来源返回时携带）、query、sort、order 和 after。使用返回的 next 原样翻页；路径歧义按原结果处理。查询云盘容量可用 list_capabilities(query="云盘容量",detail="schema") 后调用 storage.cloud.capacity，remote 名称属于所选节点账户。
 - 按域、组、关键词或用途检索：list_capabilities(query=...,detail="schema")；describe_capability(group="agent.claude") 可一次取得整组定义。call_capability(id="storage.cloud.capacity",arguments={device:"local",remote:"名称"}) 调用已知能力；参数按实际 Schema，不要求先检索。local 是 MCP 接入节点。list_claude_projects、list_claude_sessions 取得实际项目 ID 和会话 ID。
+- M1 直接工具包括 get_environment、list_processes、list_agent_providers，结合设备已有资源及接单状态选择执行设备。通过 device.lifecycle.status 查看节点实际管理状态；device.connection、device.update、device.component、device.logs、system.process、system.power 等能力组按需发现。远端管理写操作保留 get_device_status 返回的 connection；配对管理区分管理设备和被修改的 peer/peer_connection。按实际用户授权操作，不盲目重放结果不明确的写请求。
+- 复制优先使用 copy_files，source/destination 均是存储位置对象，目标是已有目录，peer 位置携带实际 connection；按返回的 owner_device 和 job 跟进。list_transfers/get_transfer_log 可查实际所有者，get_transfer_results/cancel_transfer 当前只能访问接入节点自己的任务。云盘流量和策略用 storage.cloud.summary，容量用 storage.cloud.capacity；set_policy 先读原 policy，完整提交需保留字段，额度字节、速率字节/秒、null 不限。不要误把不同节点账本当成共用额度。
 - 旧版 MCP 仅支持原有 list_capabilities、describe_capability(capability=...) 和 call_capability(device=...,capability=...,operation=...,arguments=...)；以实际工具列表为准。原有会话专用 Codex 派单保持不变。CLI 用于 SSH、持久终端及其他原生命令，尚未接入 MCP 的终端交互不要虚构工具。
 
 织域更新后，新开的 Agent 会话会加载同一节点刷新后的 Skill。
