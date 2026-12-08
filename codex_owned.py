@@ -12,7 +12,6 @@ from http.client import HTTPConnection, HTTPException
 import threading
 import json
 import os
-import re
 import time
 import uuid
 
@@ -224,9 +223,10 @@ def ticket(target, stage, identifier, creation=False):
             pending = record.get('pending', [])
             question = next((q for q in pending if not codex_questions.dashboard_only(q)), None)
             if question:
-                issued = target / ('issued-' + question['id'] + '.json')
+                question_id = codex_questions.question_id(question.get('id'))
+                issued = target / ('issued-' + question_id + '.json')
                 if not issued.is_file():
-                    bridge.save(issued, {'id': question['id']})
+                    bridge.save(issued, {'id': question_id})
                 bridge.save(handoff, question)
             elif pending:
                 result['statusMessage'] = 'Codex 有待审批或私密问题，请在协作台处理，或使用明确授权的 respond_to_task'
@@ -241,8 +241,7 @@ def ticket(target, stage, identifier, creation=False):
 
 
 def respond(target, identifier, answers, *, mcp_ticket=False):
-    if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{32}', identifier):
-        raise ValueError('无效的 Codex 问题 ID')
+    identifier = codex_questions.question_id(identifier)
     if mcp_ticket:
         with codex_questions.locked(target):
             issued = target / ('issued-' + identifier + '.json')

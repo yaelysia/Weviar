@@ -60,29 +60,29 @@ fn record_phase(v:&Value)->&'static str {
         _=>"unknown",
     }
 }
+fn runner_locked(dir:&Path)->io::Result<bool> {
+    // Readers can probe together. Only the submitter or actual worker takes
+    // the exclusive lock. Drop this probe before querying the process service.
+    let file=File::open(dir.join("runner.lock"))?;
+    match file.try_lock_shared() {
+        Ok(())=>Ok(false),
+        Err(std::fs::TryLockError::WouldBlock)=>Ok(true),
+        Err(std::fs::TryLockError::Error(e))=>Err(e),
+    }
+}
 fn snapshot(base:&Path,key:&str)->Result<Value> {
     let dir=folder(base,key)?;
     let mut v=record(&dir)?;
     let mut phase=record_phase(&v);
-    if v["status"]=="working" {
-        // Acquire the original runner lock only to distinguish a quiet live
-        // worker from a missing one. The submitter also holds it until the
-        // persistent service acknowledges the start. Never invent completion.
-        match store::lock(&dir.join("runner.lock"),false) {
-            Ok(_lock)=>{
-                v=record(&dir)?;
-                if v["status"]!="working" {drop(_lock);return snapshot(base,key);}
-                phase=match running(text(&v,"worker_key")?) {
-                    Ok(true)=>"queued",
-                    _=>"unknown",
-                };
-            }
-            Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
-                if v["stage"]=="已排队" {phase="queued";}
-            }
-            Err(e)=>return Err(e.into()),
+    if v["status"]=="working" && !runner_locked(&dir)? {
+        let alive=running(text(&v,"worker_key")?).unwrap_or(false);
+        v=record(&dir)?;
+        phase=record_phase(&v);
+        if phase=="running" && !runner_locked(&dir)? {
+            phase=if alive {"queued"}else{"unknown"};
         }
     }
+    if phase=="running" && v["stage"]=="已排队" {phase="queued";}
     let mut pending=if v["status"]=="working" && phase!="unknown" {tasks::owner_pending(base,key)?}else{vec![]};
     let mut detail_budget=256*1024;
     for question in &mut pending {

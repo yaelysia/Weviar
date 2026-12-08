@@ -305,6 +305,11 @@ for line in sys.stdin:
             self.assertEqual(uncertain['status'],'working')
             self.assertIn('待确认',uncertain['statusMessage'])
             unavailable[0]=False
+            state['pending']=[{**question,'id':'invalid'}]
+            bad=self.request('tasks/get',taskId=ticket)
+            self.assertIn('无效的 Codex 提问 ID',bad['error']['message'])
+            self.assertFalse((target/'handoff-initial.json').exists())
+            state['pending']=[question]
             handoff=self.request('tasks/get',taskId=ticket)['result']
             payload=json.loads(handoff['result']['content'][0]['text'])
             self.assertEqual(payload['request_id'],question['id'])
