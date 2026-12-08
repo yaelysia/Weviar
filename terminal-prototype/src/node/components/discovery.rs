@@ -209,11 +209,15 @@ pub fn claude(app: &Path, state: &Path, force: bool) -> Result<Value> {
                 && health["root"].as_str() == app.to_str()
                 && health["state"].as_str() == console_state.to_str()
             {
-                return Ok(if health["native_history"] == true {
+                let mut result=if health["native_history"] == true {
                     json!({"label":"Claude Code 可用","message":version,"ready":true,"native_history":true})
                 } else {
                     json!({"label":"Claude Code 可用 · 原生历史受限","message":format!("{version}。可新建和继续织域已管理的会话，读取外部历史需要在控制台 Python 中安装 claude-agent-sdk。"),"ready":true,"native_history":false})
-                });
+                };
+                for flag in ["native_rename","native_fork","extended_operations"] {
+                    result[flag]=json!(health[flag]==true);
+                }
+                return Ok(result);
             }
         }
     }

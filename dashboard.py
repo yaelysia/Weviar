@@ -345,7 +345,8 @@ class Handler(HTTPHandler):
             elif url.path == '/health':
                 self.send_value(200, {'app': 'wevia-claude' if wb.NODE_STATE else 'wevia-workbench',
                                       'root': str(ROOT), **({'owner': getpass.getuser(), 'state': str(STATE),
-                                         'version': __import__('wevia_update').VERSION, **native_features.session_capabilities()} if wb.NODE_STATE else {})})
+                                         'version': __import__('wevia_update').VERSION, 'extended_operations': True,
+                                         **native_features.session_capabilities()} if wb.NODE_STATE else {})})
             elif url.path == '/api/pigeons':
                 self.send_value(200, pigeons_devices.status())
             elif url.path == '/api/projects':
@@ -361,6 +362,8 @@ class Handler(HTTPHandler):
                 self.send_value(200, sessions.catalog(query.get('id',[''])[0],refresh=query.get('refresh',['0'])[0]=='1'))
             elif url.path == '/api/session-history':
                 self.send_value(200, sessions.history(query.get('id',[''])[0],query.get('session',[''])[0],int(query.get('offset',['0'])[0])))
+            elif url.path == '/api/models':
+                self.send_value(200, {'model_catalog': model_catalog.status(query.get('id',[''])[0])})
             elif url.path == '/api/tool-detail':
                 self.send_value(200, session_service.tool(query.get('id',[''])[0],query.get('session',[''])[0],query.get('tool',[''])[0],int(query.get('offset',['0'])[0])))
             elif url.path == '/api/tool-image':
@@ -371,6 +374,21 @@ class Handler(HTTPHandler):
                 project=query.get('id',[''])[0]
                 route=sessions.resolve(project,query.get('session',[''])[0]) or project
                 self.send_value(200, wb.rpc(route,'task_output',session_id=query.get('session',[''])[0],task_id=query.get('task',[''])[0],offset=int(query.get('offset',['0'])[0])))
+            elif url.path == '/api/attachment-chunk':
+                import base64
+                meta, file = attachments.find(query.get('id',[''])[0], query.get('session',[''])[0],
+                                              query.get('attachment',[''])[0])
+                size = file.stat().st_size
+                offset = int(query.get('offset',['0'])[0])
+                limit = int(query.get('limit',['65536'])[0])
+                if not 0 <= offset <= size or not 1 <= limit <= 65536:
+                    raise ValueError('附件读取位置或长度无效')
+                with file.open('rb') as stream:
+                    stream.seek(offset)
+                    raw = stream.read(limit)
+                next_offset = offset + len(raw)
+                self.send_value(200, {'attachment': meta, 'data': base64.b64encode(raw).decode('ascii'),
+                    'encoding': 'base64', 'offset': offset, 'next_offset': next_offset, 'size': size, 'more': next_offset < size})
             elif url.path in ('/api/attachment', '/api/attachment-preview'):
                 meta, file = attachments.find(query.get('id', [''])[0], query.get('session', [None])[0], query.get('attachment', [''])[0])
                 if url.path == '/api/attachment-preview':

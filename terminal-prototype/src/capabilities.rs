@@ -152,9 +152,15 @@ fn invoke(host: &mut impl Host, args: &Map<String, Value>) -> Result<Value, Stri
             return Err(format!("能力参数 {k} 无效"));
         }
     }
-    let base = host.component_url(&args["device"], id)?;
+    invoke_component(host,&args["device"],id,action,params)
+}
+
+// Only statically registered component operations enter this adapter.
+// Keep the original HTTP/CSRF and account-aware component transport.
+fn invoke_component(host:&mut impl Host,device:&Value,id:&str,action:&Value,params:&Map<String,Value>)->Result<Value,String> {
+    let base = host.component_url(device, id)?;
     let path = action["path"].as_str().ok_or("能力路径无效")?;
-    let deadline = Duration::from_secs(15);
+    let deadline = Duration::from_secs(35);
     if action["method"] == "GET" {
         let mut req = backend().get(&format!("{base}{path}")).timeout(deadline);
         for (k, v) in params {
@@ -163,6 +169,18 @@ fn invoke(host: &mut impl Host, args: &Map<String, Value>) -> Result<Value, Stri
                 .map(str::to_owned)
                 .unwrap_or_else(|| v.to_string());
             req = req.query(k, &text);
+        }
+        if action["binary"]==true {
+            use base64::{engine::general_purpose::STANDARD,Engine};
+            let res=match req.call() {
+                Ok(res) if (200..300).contains(&res.status())=>res,
+                other=>return response(other,true).map_err(display),
+            };
+            let mime=res.header("Content-Type").unwrap_or("application/octet-stream").to_owned();
+            let mut data=Vec::new();
+            res.into_reader().take((2<<20)+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
+            if data.len()>2<<20{return Err("工具图片超过 2 MiB，请通过原控制台查看".into());}
+            return Ok(json!({"data":STANDARD.encode(&data),"encoding":"base64","media_type":mime,"size":data.len()}));
         }
         let mut result = response(req.call(), true).map_err(display)?;
         if path == "/api/projects" {
@@ -349,7 +367,7 @@ pub fn session_rpc(
     let delegated = response(
         backend()
             .post(&format!("{base}/mcp/{route}"))
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(90))
             .set("Authorization", bearer)
             .send_json(request),
         false,

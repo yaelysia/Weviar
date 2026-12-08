@@ -157,7 +157,15 @@ fn normalize(base:&Path,v:&Value)->Result<Value> {
     ensure!(workspace.is_absolute()&&workspace.is_dir(),"workspace 必须是执行设备的实际绝对目录");
     let workspace=provider::canonical(workspace)?;
     let root=provider::resolve_worktree(&workspace,v["worktree"].as_str().unwrap_or(""))?;
-    let cwd=provider::inside(&root,spec["cwd"].as_str().unwrap_or("."),false)?;
+    let cwd_hint=spec["cwd"].as_str().unwrap_or(".");
+    #[cfg(target_os="linux")]
+    let translated=if cwd_hint.starts_with(r"\\") ||
+        (cwd_hint.as_bytes().get(1)==Some(&b':') && matches!(cwd_hint.as_bytes().get(2),Some(b'/'|b'\\'))) {
+        Some(worker::wsl_path("-u",cwd_hint)?)
+    }else{None};
+    #[cfg(target_os="linux")]
+    let cwd_hint=translated.as_deref().unwrap_or(cwd_hint);
+    let cwd=provider::inside(&root,cwd_hint,false)?;
     if spec["skip_git_repo_check"]!=true {
         ensure!(worker::git(&cwd,&["rev-parse","--is-inside-work-tree"])?=="true","当前目录不在 Git 工作树中");
     }
@@ -238,8 +246,11 @@ fn output(base:&Path,v:&Value)->Result<Value> {
     let format=v["format"].as_str().unwrap_or("text");
     ensure!(matches!(format,"text"|"base64"),"输出格式无效");
     let mut result=match File::open(path) {
-        Ok(mut f)=>terminal_agent::page(&mut f,offset,limit,format)?,
-        Err(e) if e.kind()==io::ErrorKind::NotFound && offset==0=>json!({"data":"","encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},"offset":0,"next_offset":0,"bytes":0,"size":0,"more":false}),
+        Ok(mut f)=>{
+            let offset=offset.min(f.metadata()?.len());
+            terminal_agent::page(&mut f,offset,limit,format)?
+        },
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>json!({"data":"","encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},"offset":0,"next_offset":0,"bytes":0,"size":0,"more":false}),
         Err(e)=>return Err(e.into()),
     };
     result["status"]=status["status"].clone();result["phase"]=status["phase"].clone();Ok(result)

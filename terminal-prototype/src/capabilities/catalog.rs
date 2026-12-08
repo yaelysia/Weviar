@@ -25,6 +25,8 @@ struct Operation {
     schema: Value,
     #[serde(default)]
     legacy_action: Option<String>,
+    #[serde(default)]
+    component: Option<Value>,
 }
 impl Operation {
     fn domain(&self) -> &str {
@@ -132,7 +134,7 @@ fn operations() -> &'static [Operation] {
                 tags: vec!["development".into(), "agent".into()],
                 scope: "device".into(), required_capabilities: caps,
                 requires_rclone: false, direct_tool: direct.map(str::to_owned),
-                read_only: a["method"] == "GET", destructive: a["method"] != "GET", legacy_action: Some(action.into()),
+                read_only: a["method"] == "GET", destructive: a["method"] != "GET", legacy_action: Some(action.into()), component: None,
                 schema: json!({"type":"object","properties":props,"required":req,"additionalProperties":false}),
             });
         }
@@ -325,6 +327,10 @@ fn execute(host: &mut impl Host, op: &Operation, args: &Map<String,Value>) -> Re
         let device = body.remove("device").ok_or("缺少目标设备")?;
         let legacy = json!({"device":device,"capability":CLAUDE,"operation":action,"arguments":body});
         invoke(host,legacy.as_object().unwrap())
+    } else if let Some(component)=&op.component {
+        let mut body=args.clone();
+        let device=body.remove("device").ok_or("缺少目标设备")?;
+        super::invoke_component(host,&device,CLAUDE,component,&body)
     } else {
         host.native_operation(&op.id,&Value::Object(args.clone()))
     }
@@ -390,7 +396,7 @@ mod tests {
             assert!(names.insert(tool["name"].as_str().unwrap()));
         }
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(operations().len(),74);
+        assert_eq!(operations().len(),105);
         for op in operations() {
             assert!(ids.insert(op.id.as_str()));
             if let Some(name) = &op.direct_tool {
@@ -464,8 +470,8 @@ mod tests {
         }
         assert_eq!(ids.len(),10);
         let group=call("describe_capability",json!({"group":"agent.claude"})).unwrap();
-        assert_eq!(group["operations"].as_array().unwrap().len(),10);
-        let denied=call("list_capabilities",json!({"device":"shared","domain":"agent","available_only":true})).unwrap();
+        assert_eq!(group["operations"].as_array().unwrap().len(),41);
+        let denied=call("list_capabilities",json!({"device":"shared","group":"agent.claude","available_only":true})).unwrap();
         assert_eq!(denied["total"],0);
         let old=call("list_capabilities",json!({})).unwrap();
         assert_eq!(old["mcp_capabilities"],json!([CLAUDE]));

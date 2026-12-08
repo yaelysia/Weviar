@@ -205,9 +205,13 @@ def respond(target, identifier, answers, *, mcp_ticket=False):
             key = codex_questions.answer_key(answers)
             if receipt.get('answer_key') not in (None, key):
                 raise ValueError('该提问已有其他回答')
-            bridge.save(issued, {'id': identifier, 'answer_key': key})
     ref = pointer(target)['owner_ref']
     mcp('respond_to_task', {'task': ref, 'request_id': identifier, 'answers': answers, **binding(ref)})
+    if mcp_ticket:
+        # Only a confirmed valid answer consumes the local handoff. The owner
+        # also persists its idempotent receipt when a response is lost.
+        with codex_questions.locked(target):
+            bridge.save(issued, {'id': identifier, 'answer_key': key})
     observed.cache_clear()
 
 
