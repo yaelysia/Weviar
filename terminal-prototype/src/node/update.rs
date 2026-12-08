@@ -870,8 +870,9 @@ mod launcher_tests {
     #[test]
     fn replaces_only_the_committed_installation_launcher() {
         let temp=tempfile::tempdir().unwrap();
-        let base=temp.path().join("original/app");
-        let state=temp.path().join("state");
+        let root=dunce::canonicalize(temp.path()).unwrap();
+        let base=root.join("original/app");
+        let state=root.join("state");
         let slot="v9.9.1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let candidate=state.join("updates/versions").join(slot).join("app");
         for (app,v,image) in [(&base,"9.9.0",&b"old launcher"[..]),(&candidate,"9.9.1",&b"new launcher"[..])] {

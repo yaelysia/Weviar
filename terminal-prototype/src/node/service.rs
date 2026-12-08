@@ -553,6 +553,10 @@ impl Node {
                     .operate(&json!({"action":"recheck"}), &self.local()?)
             }
             op if op.starts_with("storage-") => self.storage.operate(self, v),
+            "authorize-peer-key" => {
+                ensure!(id != self.local()?["endpoint"].as_str().unwrap_or(""),"这是本机设备。");
+                transport::authorize_invitation(&self.state,id,str_field(v,"public_key")?,v["shared_admin"]==true)
+            }
             "update-catalog" => update::catalog(&self.app),
             "launcher-register" | "launcher-refresh" => {
                 let mut life=self.lifecycle.lock().unwrap();
@@ -918,7 +922,7 @@ impl capabilities::Host for &Node {
         let value = (|| -> Result<Value> {
             let local = self.local()?;
             let mut rows = self.peers.directory(&local, None)?.0;
-            rows.retain(|row| !row["capabilities"].as_array().is_some_and(|a|a.iter().any(|c|c == crate::peer_directory::RETIRED)));
+            rows.retain(|row| !crate::peer_directory::is_retired(row));
             if local["endpoint"] == ""
                 && self.device()["endpoint"].as_str().is_none_or(str::is_empty)
             {

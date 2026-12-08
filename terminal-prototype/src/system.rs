@@ -128,7 +128,7 @@ pub(crate) fn known_discrete_gpu_name(name: &str) -> bool {
     let n=name.to_ascii_lowercase();
     if ["rx vega 3","rx vega 6","rx vega 7","rx vega 8","rx vega 10","rx vega 11",
         "radeon vega 3","radeon vega 6","radeon vega 7","radeon vega 8","radeon vega 10","radeon vega 11"]
-        .iter().any(|s|n.contains(s)) {return false;}
+        .iter().any(|s|n.match_indices(s).any(|(i,m)|!n.as_bytes().get(i+m.len()).is_some_and(u8::is_ascii_digit))) {return false;}
     ["geforce","quadro","tesla","titan","nvidia rtx","radeon rx","radeon pro","navi ","firepro",
      "arc a3","arc a5","arc a7","arc b5","arc pro a","arc pro b","nvidia a10","nvidia a40",
      "nvidia a100","nvidia h100","nvidia h200","nvidia l4","nvidia l40","nvidia b200"]

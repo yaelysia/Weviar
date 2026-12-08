@@ -5,6 +5,9 @@
 #include <initguid.h>
 #include <dxcore.h>
 #include <vector>
+#include <pdh.h>
+#include <pdhmsg.h>
+#pragma comment(lib, "pdh.lib")
 
 extern "C" int wevia_discrete_gpu(void (*emit)(const char*, size_t, void*), void* context) {
     HMODULE module = LoadLibraryExW(L"dxcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -41,4 +44,22 @@ extern "C" int wevia_discrete_gpu(void (*emit)(const char*, size_t, void*), void
     }
     FreeLibrary(module);
     return success;
+}
+
+// The Windows available counter already includes standby pages. Obtain the
+// free+zero page list separately without counting it a second time.
+extern "C" int wevia_free_memory(unsigned long long* bytes) {
+    PDH_HQUERY query = nullptr;
+    if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) return 0;
+    PDH_HCOUNTER counter = nullptr;
+    PDH_FMT_COUNTERVALUE value = {};
+    const bool ok =
+        PdhAddEnglishCounterW(query, L"\\Memory\\Free & Zero Page List Bytes", 0, &counter) == ERROR_SUCCESS &&
+        PdhCollectQueryData(query) == ERROR_SUCCESS &&
+        PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, nullptr, &value) == ERROR_SUCCESS &&
+        (value.CStatus == PDH_CSTATUS_VALID_DATA || value.CStatus == PDH_CSTATUS_NEW_DATA) &&
+        value.largeValue >= 0;
+    if (ok) *bytes = static_cast<unsigned long long>(value.largeValue);
+    PdhCloseQuery(query);
+    return ok ? 1 : 0;
 }

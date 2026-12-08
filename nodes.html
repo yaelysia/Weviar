@@ -162,6 +162,7 @@
               <textarea id="local-key" class="mono" rows="2" readonly></textarea>
               <p class="quiet">在对端 SSH 账户中授权此公钥后，本机即可登录该账户。</p>
               <button id="copy-invitation" type="button">复制接入邀请</button>
+              <textarea id="local-invitation" rows="2" readonly hidden class="mono" aria-label="本机接入邀请"></textarea>
               <p class="quiet">邀请包含设备 ID、SSH 账号和公钥，不包含私钥；双方确认身份并授权公钥后即可配对。</p>
             </div>
           </form>
@@ -283,6 +284,8 @@
     <textarea id="peer-invitation" rows="3" placeholder="粘贴对端复制的接入邀请"></textarea>
     <button id="read-invitation" type="button">填入邀请信息</button>
     <p id="invitation-key" class="quiet mono"></p>
+    <button id="authorize-invitation" type="button" disabled>授权此公钥到本机 SSH 账户</button>
+    <button id="copy-invitation-key" type="button" disabled>复制对端公钥（手动授权）</button>
     <label for="peer-name">本机配对备注（可留空）</label><input id="peer-name" maxlength="80" autocomplete="off">
     <label for="peer-endpoint">设备 ID</label><input class="mono" id="peer-endpoint" pattern="[A-Fa-f0-9]{64}" maxlength="64" required spellcheck="false" autocomplete="off">
     <label for="peer-user">对端 SSH 账号</label><input id="peer-user" pattern="[a-zA-Z0-9_][a-zA-Z0-9_.\-]{0,63}" required autocomplete="off">

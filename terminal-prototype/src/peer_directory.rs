@@ -12,6 +12,9 @@ const MAX_REV: u64 = (1 << 53) - 1;
 // A reserved directory-only capability preserves the v1 wire format and digest.
 // Retirement is discovery metadata, never an SSH authorization decision.
 pub const RETIRED: &str = "directory.retired.v1";
+pub fn is_retired(row: &Value) -> bool {
+    row["revision"].as_u64()==Some(MAX_REV) && row["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|c|c==RETIRED))
+}
 
 // Keep fields in canonical sort order used by deployed nodes' digest.
 #[derive(Clone, Deserialize, Serialize, Eq, PartialEq, Debug)]

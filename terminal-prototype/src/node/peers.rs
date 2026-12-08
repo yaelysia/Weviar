@@ -659,6 +659,8 @@ impl Peers {
                     let next = request["replacement"].as_str().unwrap_or("");
                     ensure!(endpoint(next) && next != id && next != r.owner, "接替设备 ID 无效。");
                     let pair = r.pairs.get(next).context("请先配对接替设备。")?;
+                    ensure!(!r.dir.get(next).is_some_and(|row|row.revision==9_007_199_254_740_991 && row.capabilities.iter().any(|c|c==crate::peer_directory::RETIRED)),
+                        "接替设备已在共享目录退役。");
                     ensure!(!r.active.contains(next) && !stale(&pair.entry, 120)
                         && pair.entry["result"]["node"].is_object(), "请先成功探测接替设备的 SSH 与节点身份。");
                     let remark = r.pairs.get(id).and_then(|p| p.entry["name"].as_str())

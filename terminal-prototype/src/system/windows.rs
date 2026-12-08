@@ -49,7 +49,16 @@ pub fn memory() -> Option<Memory> {
     unsafe {
         let mut value: MEMORYSTATUSEX = mem::zeroed();
         value.dwLength = mem::size_of_val(&value) as u32;
-        (GlobalMemoryStatusEx(&mut value) != 0).then_some(Memory { total:value.ullTotalPhys, available:value.ullAvailPhys, free:None })
+        if GlobalMemoryStatusEx(&mut value)==0 {return None;}
+        #[cfg(target_env="msvc")]
+        let free={
+            extern "C" {fn wevia_free_memory(bytes:*mut u64)->i32;}
+            let mut bytes=0;
+            (wevia_free_memory(&mut bytes)!=0).then_some(bytes)
+        };
+        #[cfg(not(target_env="msvc"))]
+        let free=None;
+        Some(Memory { total:value.ullTotalPhys, available:value.ullAvailPhys, free })
     }
 }
 

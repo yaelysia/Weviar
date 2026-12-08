@@ -22,6 +22,7 @@ let snapshot;
 let devices = new Map();
 let reading;
 let operation = '';
+let importedInvitation = null;
 let exitStatus = '';
 let nextRead = 0;
 let nextCheck = 0;
@@ -161,8 +162,9 @@ function findPeer(endpoint) {
     return snapshot?.peers.find(peer => peer.endpoint === endpoint);
 }
 
+function retiredRecord(row){return row.revision===Number.MAX_SAFE_INTEGER && row.capabilities?.includes('directory.retired.v1');}
 function indexDevices(panel) {
-    const rows = new Map((panel.directory || []).filter(device => !device.capabilities?.includes('directory.retired.v1')).map(device => [device.id, device]));
+    const rows = new Map((panel.directory || []).filter(device => !retiredRecord(device)).map(device => [device.id, device]));
     for (const peer of panel.peers) {
         if (!rows.has(peer.endpoint)) {
             const node = peer.result?.node;
@@ -199,6 +201,8 @@ function peerName(peer) {
 
 function peerState(peer) {
     if (peer.checking) return {label: '正在探测', tone: 'warn', hint: '正在核对 SSH 登录和对端节点服务。'};
+    if (snapshot?.directory?.some(row=>row.id===peer.endpoint && retiredRecord(row)))
+        return {label:'目录已退役',tone:'warn',hint:'共享目录已标记退役。本机原有 SSH 配对保留，可在连接设置中取消。'};
     if (!peer.last_checked) return {label: '尚未探测', tone: 'none', hint: '可以探测连接，也可以直接尝试打开终端。'};
     if (!fresh(peer)) return {label: '状态待更新', tone: 'warn', hint: '上次探测结果已过期。重新探测可确认设备当前状态。'};
     if (peer.result?.node) return {label: '在线', tone: 'good', hint: peer.result.message || ''};
@@ -631,7 +635,7 @@ function renderOverview(){
         summaryItem('可用节点',ready.length+' / '+rows.length,'含当前设备 · '+(rows.length-ready.length)+' 台待更新'),
         summaryItem('在线逻辑核心',String(sumReported(ready.map(r => r.sample.cpu?.logical)) ?? '未知'),'按已上报核心数汇总'),
         summaryItem('在线可用内存',resourceBytes(sumReported(ready.map(r => r.sample.memory?.available))),'含系统估计可回收内存'),
-        summaryItem('在线可用 NVIDIA 显存',resourceBytes(sumReported(ready.flatMap(r => (r.sample.gpus || []).map(g => g.memory?.available)))),'按已上报显存汇总')
+        summaryItem('在线可用独显显存',resourceBytes(sumReported(ready.flatMap(r => (r.sample.gpus || []).map(g => g.memory?.available)))),'按已上报显存汇总')
     ]);
     updateList('overview-devices',rows,()=>[makeTable(['设备 / 状态','CPU','可用内存 / 总量','GPU / 可用显存','磁盘可用 / 总量','操作'],rows.map(r=>{
         const s=r.sample;
@@ -1156,7 +1160,7 @@ function render() {
     $('add-peer').disabled = Boolean(operation);
     $('refresh').disabled = Boolean(operation);
     $('edit-peer').disabled = !peer || peer.checking || Boolean(operation);
-    const canRetire = layout.selected !== LOCAL && (snapshot.directory || []).some(row=>row.id===layout.selected && !row.capabilities?.includes('directory.retired.v1')) && !peer?.checking;
+    const canRetire = layout.selected !== LOCAL && (snapshot.directory || []).some(row=>row.id===layout.selected && !retiredRecord(row)) && !peer?.checking;
     $('retire-peer').disabled = !canRetire || Boolean(operation);
     $('replace-peer').disabled = !canRetire || Boolean(operation) || !snapshot.peers.some(p=>p.endpoint!==layout.selected && fresh(p) && p.result?.node && !p.checking);
     $('settings-view').hidden = layout.active !== SETTINGS;
@@ -1334,6 +1338,8 @@ function showPair(peer, endpoint = '') {
     $('peer-invitation').disabled = Boolean(peer || endpoint);
     $('read-invitation').disabled = Boolean(peer || endpoint);
     $('invitation-key').textContent = '';
+    importedInvitation = null;
+    $('authorize-invitation').disabled = $('copy-invitation-key').disabled = true;
     $('pair-dialog').showModal();
 }
 
@@ -1361,8 +1367,11 @@ $('edit-peer').addEventListener('click', () => { const peer = findPeer(layout.se
 $('copy-key').addEventListener('click', () => copyValue($('local-key').value, $('local-key')));
 $('copy-invitation').addEventListener('click', () => {
     const local = snapshot.local;
-    copyValue(JSON.stringify({type:'wevia-invitation-v1', endpoint:snapshot.directory_self || local.endpoint,
-        ssh_user:local.ssh_account, name:local.name, public_key:local.ssh_public_key}));
+    const input=$('local-invitation');
+    input.hidden=false;
+    input.value=JSON.stringify({type:'wevia-invitation-v1', endpoint:snapshot.directory_self || local.endpoint,
+        ssh_user:local.ssh_account, name:local.name, public_key:local.ssh_public_key});
+    copyValue(input.value,input);
 });
 $('read-invitation').addEventListener('click', () => {
     try {
@@ -1374,9 +1383,30 @@ $('read-invitation').addEventListener('click', () => {
         $('peer-endpoint').value = invite.endpoint.toLowerCase();
         $('peer-user').value = invite.ssh_user;
         $('peer-name').value = typeof invite.name === 'string' ? Array.from(invite.name).slice(0,80).join('') : '';
+        importedInvitation=invite;
+        $('authorize-invitation').disabled=$('copy-invitation-key').disabled=false;
         $('invitation-key').textContent = '对端登录公钥（请核对身份；如需反向访问，在本机 SSH 账户中授权）：' + invite.public_key;
         $('pair-error').textContent = '';
-    } catch (e) { $('pair-error').textContent = e.message; }
+    } catch (e) {
+        importedInvitation=null;
+        $('authorize-invitation').disabled=$('copy-invitation-key').disabled=true;
+        $('invitation-key').textContent='';
+        $('pair-error').textContent = e.message;
+    }
+});
+$('copy-invitation-key').addEventListener('click',()=>{if(importedInvitation)copyValue(importedInvitation.public_key);});
+$('authorize-invitation').addEventListener('click',()=> {
+    const invite=importedInvitation;
+    if (!invite || !confirm('允许此邀请中的公钥登录本机 SSH 账户？请先核对对端设备身份。')) return;
+    const authorize=shared_admin=>perform({action:'authorize-peer-key',endpoint:invite.endpoint.toLowerCase(),public_key:invite.public_key,shared_admin},
+        result=>{$('pair-error').textContent='';$('invitation-key').textContent=(result.added?'已授权：':'公钥已存在：')+result.path+'；对端现在可以探测本机。';},
+        message=>{
+            $('pair-error').textContent=message;
+            if (!shared_admin && message.includes('默认 SSH 配置使用共享管理员公钥文件')
+                && confirm('Windows 默认管理员公钥文件由管理员账户共享。确认将此公钥授权到共享管理员公钥文件？'))
+                queueMicrotask(()=>authorize(true));
+        });
+    authorize(false);
 });
 $('retire-peer').addEventListener('click', () => {
     const endpoint = layout.selected;
