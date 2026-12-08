@@ -30,6 +30,8 @@
           <button id="refresh" type="button" disabled>重新探测</button>
           <span class="sep"></span>
           <button id="edit-peer" type="button" disabled>编辑配对</button>
+          <button id="retire-peer" type="button" disabled>退役设备</button>
+          <button id="replace-peer" type="button" disabled>身份接替</button>
           <button id="device-settings" type="button">连接设置</button>
         </div>
         <div id="settings-tools" class="tool-group" hidden>
@@ -155,6 +157,8 @@
               <div class="heading"><label for="local-key"><strong>本机 SSH 登录公钥</strong></label><button id="copy-key" type="button">复制公钥</button></div>
               <textarea id="local-key" class="mono" rows="2" readonly></textarea>
               <p class="quiet">在对端 SSH 账户中授权此公钥后，本机即可登录该账户。</p>
+              <button id="copy-invitation" type="button">复制接入邀请</button>
+              <p class="quiet">邀请包含设备 ID、SSH 账号和公钥，不包含私钥；双方确认身份并授权公钥后即可配对。</p>
             </div>
           </form>
           <p class="notice">配对和凭证保留在本机。共享设备目录的传播不会自动授予其他设备访问权限。</p>
@@ -271,6 +275,10 @@
 <dialog id="pair-dialog">
   <form id="pair-form">
     <header class="heading"><h2 id="pair-title">添加设备</h2><button id="pair-close" type="button">关闭</button></header>
+    <label for="peer-invitation">快速接入（可选）</label>
+    <textarea id="peer-invitation" rows="3" placeholder="粘贴对端复制的接入邀请"></textarea>
+    <button id="read-invitation" type="button">填入邀请信息</button>
+    <p id="invitation-key" class="quiet mono"></p>
     <label for="peer-name">本机配对备注（可留空）</label><input id="peer-name" maxlength="80" autocomplete="off">
     <label for="peer-endpoint">设备 ID</label><input class="mono" id="peer-endpoint" pattern="[A-Fa-f0-9]{64}" maxlength="64" required spellcheck="false" autocomplete="off">
     <label for="peer-user">对端 SSH 账号</label><input id="peer-user" pattern="[a-zA-Z0-9_][a-zA-Z0-9_.\-]{0,63}" required autocomplete="off">

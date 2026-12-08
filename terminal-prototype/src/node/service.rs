@@ -310,7 +310,7 @@ impl Node {
         Ok(
             json!({"protocol":1,"endpoint":endpoint,"name":name,"platform":platform(),"version":self.version,"capabilities":caps,
             "mode":if self.workbench{"workbench"}else{"node"},"running":running,"ssh_port":port,
-            "ssh_public_key":fs::read_to_string(self.state.join("ssh_ed25519.pub")).unwrap_or_default().trim()}),
+            "ssh_account":self.owner,"ssh_public_key":fs::read_to_string(self.state.join("ssh_ed25519.pub")).unwrap_or_default().trim()}),
         )
     }
     pub fn health(&self) -> Value {
@@ -320,7 +320,7 @@ impl Node {
         let mut v = self.local()?;
         v.as_object_mut()
             .unwrap()
-            .retain(|k, _| !matches!(k.as_str(), "running" | "ssh_port" | "ssh_public_key"));
+            .retain(|k, _| !matches!(k.as_str(), "running" | "ssh_port" | "ssh_public_key" | "ssh_account"));
         if v["endpoint"].as_str().is_some_and(|s| !s.is_empty()) {
             if let Ok(d) = self.peers.directory_digest(&v) {
                 v["directory_digest"] = d.into();
@@ -638,7 +638,7 @@ impl Node {
                 );
                 Ok(accepted())
             }
-            "save" | "forget" => self.change_pair(v, None),
+            "save" | "forget" | "retire" | "replace" => self.change_pair(v, None),
             _ => self.peers.operate(v, &self.local()?),
         }
     }
@@ -908,6 +908,7 @@ impl capabilities::Host for &Node {
         let value = (|| -> Result<Value> {
             let local = self.local()?;
             let mut rows = self.peers.directory(&local, None)?.0;
+            rows.retain(|row| !row["capabilities"].as_array().is_some_and(|a|a.iter().any(|c|c == crate::peer_directory::RETIRED)));
             if local["endpoint"] == ""
                 && self.device()["endpoint"].as_str().is_none_or(str::is_empty)
             {

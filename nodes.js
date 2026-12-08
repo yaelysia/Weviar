@@ -162,7 +162,7 @@ function findPeer(endpoint) {
 }
 
 function indexDevices(panel) {
-    const rows = new Map((panel.directory || []).map(device => [device.id, device]));
+    const rows = new Map((panel.directory || []).filter(device => !device.capabilities?.includes('directory.retired.v1')).map(device => [device.id, device]));
     for (const peer of panel.peers) {
         if (!rows.has(peer.endpoint)) {
             const node = peer.result?.node;
@@ -801,6 +801,7 @@ function renderSettings() {
     $('local-key').value = local.ssh_public_key || '';
     $('local-key').placeholder = '启用接入或首次探测对端后显示';
     $('copy-key').disabled = !local.ssh_public_key;
+    $('copy-invitation').disabled = !localId || !local.ssh_account || !local.ssh_public_key;
     $('local-connection-status').textContent = snapshot.message || (local.running ? '接入已启用' : '接入未启用');
     $('enable').hidden = Boolean(local.running);
     $('disable').hidden = !local.running;
@@ -1143,6 +1144,9 @@ function render() {
     $('add-peer').disabled = Boolean(operation);
     $('refresh').disabled = Boolean(operation);
     $('edit-peer').disabled = !peer || peer.checking || Boolean(operation);
+    const canRetire = layout.selected !== LOCAL && (snapshot.directory || []).some(row=>row.id===layout.selected && !row.capabilities?.includes('directory.retired.v1')) && !peer?.checking;
+    $('retire-peer').disabled = !canRetire || Boolean(operation);
+    $('replace-peer').disabled = !canRetire || Boolean(operation) || !snapshot.peers.some(p=>p.endpoint!==layout.selected && fresh(p) && p.result?.node && !p.checking);
     $('settings-view').hidden = layout.active !== SETTINGS;
     $('storage-view').hidden = layout.active !== STORAGE;
     $('device-view').hidden = layout.active !== DEVICE;
@@ -1314,6 +1318,10 @@ function showPair(peer, endpoint = '') {
     $('peer-name').value = peer?.name || '';
     $('peer-user').value = peer?.ssh_user || '';
     $('pair-error').textContent = '';
+    $('peer-invitation').value = '';
+    $('peer-invitation').disabled = Boolean(peer || endpoint);
+    $('read-invitation').disabled = Boolean(peer || endpoint);
+    $('invitation-key').textContent = '';
     $('pair-dialog').showModal();
 }
 
@@ -1339,6 +1347,43 @@ $('device-settings').addEventListener('click', () => { settingCategory = 'ssh'; 
 $('back-device').addEventListener('click', () => activate(DEVICE));
 $('edit-peer').addEventListener('click', () => { const peer = findPeer(layout.selected); if (peer) showPair(peer); });
 $('copy-key').addEventListener('click', () => copyValue($('local-key').value, $('local-key')));
+$('copy-invitation').addEventListener('click', () => {
+    const local = snapshot.local;
+    copyValue(JSON.stringify({type:'wevia-invitation-v1', endpoint:snapshot.directory_self || local.endpoint,
+        ssh_user:local.ssh_account, name:local.name, public_key:local.ssh_public_key}));
+});
+$('read-invitation').addEventListener('click', () => {
+    try {
+        const invite = JSON.parse($('peer-invitation').value);
+        if (invite.type !== 'wevia-invitation-v1' || typeof invite.endpoint !== 'string' || !endpointPattern.test(invite.endpoint)
+            || typeof invite.ssh_user !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(invite.ssh_user)
+            || typeof invite.public_key !== 'string' || !/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(invite.public_key)) throw new Error('邀请格式无效。');
+        if (invite.endpoint.toLowerCase() === (snapshot.directory_self || snapshot.local.endpoint)) throw new Error('这是本机邀请。');
+        $('peer-endpoint').value = invite.endpoint.toLowerCase();
+        $('peer-user').value = invite.ssh_user;
+        $('peer-name').value = typeof invite.name === 'string' ? Array.from(invite.name).slice(0,80).join('') : '';
+        $('invitation-key').textContent = '对端登录公钥（请核对身份；如需反向访问，在本机 SSH 账户中授权）：' + invite.public_key;
+        $('pair-error').textContent = '';
+    } catch (e) { $('pair-error').textContent = e.message; }
+});
+$('retire-peer').addEventListener('click', () => {
+    const endpoint = layout.selected;
+    if (confirm('退役此设备？本机配对将解除，退役记录会随共享目录传播；其他节点的 SSH 授权不自动撤销。')) {
+        perform({action:'retire', endpoint}, () => {selectDevice(LOCAL); show('operation-message','设备已退役。');});
+    }
+});
+$('replace-peer').addEventListener('click', () => {
+    const endpoint = layout.selected;
+    const candidates = snapshot.peers.filter(p=>p.endpoint!==endpoint && fresh(p) && p.result?.node && !p.checking);
+    if (!candidates.length) return;
+    const choice = prompt('选择已独立配对并探测成功的接替设备（输入编号）：\n' + candidates.map((p,i)=>(i+1)+'. '+peerName(p)+' · '+p.endpoint.slice(0,12)).join('\n'));
+    if (choice === null) return;
+    const selected = candidates[Number(choice)-1];
+    if (!selected || !/^\d+$/.test(choice.trim())) {show('operation-message','无效的设备编号。');return;}
+    if (confirm('将旧设备退役，由 '+peerName(selected)+' 接替？不继承旧 SSH 授权。')) {
+        perform({action:'replace', endpoint, replacement:selected.endpoint},()=>{selectDevice(selected.endpoint);show('operation-message','设备身份已接替。');});
+    }
+});
 $('copy-local-id').addEventListener('click', () => copyValue(snapshot.directory_self || snapshot.local.endpoint));
 $('add-peer').addEventListener('click', () => showPair());
 $('wevia-update-check').addEventListener('click', () => perform({action:'update-check'}, () => { nextRead = 0; }));

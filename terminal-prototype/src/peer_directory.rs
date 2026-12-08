@@ -9,6 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod ffi;
 const LIMIT: usize = 512;
 const MAX_REV: u64 = (1 << 53) - 1;
+// A reserved directory-only capability preserves the v1 wire format and digest.
+// Retirement is discovery metadata, never an SSH authorization decision.
+pub const RETIRED: &str = "directory.retired.v1";
 
 // Keep fields in canonical sort order used by deployed nodes' digest.
 #[derive(Clone, Deserialize, Serialize, Eq, PartialEq, Debug)]
@@ -35,6 +38,10 @@ fn capability(id: &str) -> bool {
 }
 
 impl Record {
+    fn retired(&self) -> bool {
+        self.revision == MAX_REV && self.capabilities.iter().any(|c| c == RETIRED)
+    }
+
     pub fn parse(v: &Value, id: &str, revision: u64) -> Option<Self> {
         let name = v["name"].as_str()?;
         let platform = v["platform"].as_str()?;
@@ -91,11 +98,11 @@ fn merge(
 ) -> bool {
     let mut changed = false;
     for row in items {
-        if row.id == owner || protected.contains(row.id.as_str()) {
+        if row.id == owner || (protected.contains(row.id.as_str()) && !row.retired()) {
             continue;
         }
         if let Some(previous) = rows.get(&row.id) {
-            if previous.revision >= row.revision {
+            if previous.retired() || (!row.retired() && previous.revision >= row.revision) {
                 continue;
             }
         } else if rows.len() >= LIMIT {
@@ -131,6 +138,14 @@ pub struct Snapshot<'a> {
 impl Directory {
     pub fn get(&self, id: &str) -> Option<&Record> {
         self.rows.get(id)
+    }
+
+    pub fn retire(&mut self, id: &str) -> Result<(), &'static str> {
+        let row = self.rows.get_mut(id).ok_or("共享目录中没有此设备。")?;
+        row.capabilities = vec![RETIRED.into()];
+        row.revision = MAX_REV;
+        self.published = false;
+        Ok(())
     }
 
     pub fn from_records(records: &[Value]) -> Self {
@@ -199,7 +214,7 @@ impl Directory {
         if identifier(owner) {
             let mut own = Record::parse(local, owner, 0).ok_or("本机节点记录无效。")?;
             let previous = self.rows.get(owner);
-            own.revision = previous.map_or(0, |v| v.revision);
+            own.revision = previous.filter(|v| !v.retired()).map_or(0, |v| v.revision.min(MAX_REV - 1));
             if previous != Some(&own) {
                 if previous.is_none() && self.rows.len() >= LIMIT {
                     if let Some((old, _)) = oldest(&self.rows, |_| true) {
@@ -235,7 +250,7 @@ impl Directory {
                 .get(&trusted.id)
                 .or(previous)
                 .map_or(0, |r| r.revision);
-            if previous != Some(&trusted) {
+            if !previous.is_some_and(Record::retired) && previous != Some(&trusted) {
                 let present = previous.is_some();
                 if !present && self.rows.len() >= LIMIT {
                     if let Some((old, _)) =
@@ -263,5 +278,29 @@ impl Directory {
         } else {
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn retirement_survives_gossip_direct_probe_and_restart() {
+        let id = "b".repeat(64);
+        let owner = "a".repeat(64);
+        let local = json!({"name":"local","platform":"linux","capabilities":[]});
+        let peer = json!({"id":id,"name":"old","platform":"linux","capabilities":["terminal.ssh"],"revision":1});
+        let mut dir = Directory::from_records(&[peer.clone()]);
+        dir.retire(&id).unwrap();
+        let rows = serde_json::to_value(dir.snapshot(true).rows).unwrap();
+        let mut other = Directory::from_records(&[peer.clone()]);
+        other.apply(&local,&owner,&[id.clone()],Some(&rows),Some((&id,&peer))).unwrap();
+        assert!(other.get(&id).unwrap().retired());
+        let saved = serde_json::to_value(other.snapshot(true).rows).unwrap();
+        let mut restored = Directory::from_records(saved.as_array().unwrap());
+        restored.apply(&local,&owner,&[],Some(&json!([peer])),None).unwrap();
+        assert!(restored.get(&id).unwrap().retired());
     }
 }

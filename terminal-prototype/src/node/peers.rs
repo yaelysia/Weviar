@@ -651,6 +651,39 @@ impl Peers {
                 );
                 self.enqueue(&mut r, id, true);
             }
+            Some(action @ ("retire" | "replace")) => {
+                ensure!(endpoint(id) && id != r.owner, "不能退役本机或无效设备。");
+                ensure!(!r.active.contains(id), "此节点正在探测。");
+                ensure!(r.dir.get(id).is_some(), "共享目录中没有此设备。");
+                let replacement = if action == "replace" {
+                    let next = request["replacement"].as_str().unwrap_or("");
+                    ensure!(endpoint(next) && next != id && next != r.owner, "接替设备 ID 无效。");
+                    let pair = r.pairs.get(next).context("请先配对接替设备。")?;
+                    ensure!(!r.active.contains(next) && !stale(&pair.entry, 120)
+                        && pair.entry["result"]["node"].is_object(), "请先成功探测接替设备的 SSH 与节点身份。");
+                    let remark = r.pairs.get(id).and_then(|p| p.entry["name"].as_str())
+                        .filter(|s| !s.is_empty()).or_else(||r.dir.get(id).map(|r|r.name.as_str())).unwrap_or("").to_owned();
+                    Some((next.to_owned(), remark))
+                } else { None };
+                if let Some(old) = r.pairs.get(id) {
+                    self.revoke(id, old.entry["ssh_user"].as_str().unwrap())?;
+                }
+                r.dir.retire(id).map_err(|e| anyhow!(e))?;
+                r.dirty_dir = true;
+                r.apply(None, None, &self.state)?;
+                r.pending.retain(|s| s != id);
+                r.pairs.shift_remove(id);
+                if let Some((next, remark)) = replacement {
+                    let pair = r.pairs.get_mut(&next).unwrap();
+                    if pair.entry["name"].as_str().unwrap_or("").is_empty() {
+                        pair.entry["name"] = remark.into();
+                    }
+                    pair.entry["replaces"] = id.into();
+                }
+                r.dirty_pairs = true;
+                r.persist_pairs(&self.state)?;
+                r.next = Instant::now();
+            }
             Some("forget") => {
                 ensure!(!r.active.contains(id), "此节点正在探测。");
                 let old = r.pairs.get(id).context("节点不存在。")?;
