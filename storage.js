@@ -45,7 +45,8 @@ const storageView = (() => {
     const number = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
     const tabs = [];
     let primary, secondary, active;
-    let sources = [], jobs = [], clipboard = null, pendingJob = null;
+    let sources = [], jobs = [], clipboard = null;
+    const submittedJobs = new Map(); // job id → destination for copies started in this panel
     let started = false, available = false, loadingSources = false, copying = false, drawerOpen = false;
     const collapsedRoots = new Set();
     let pendingLocation = null, cloudMetadata = new Map();
@@ -129,7 +130,9 @@ const storageView = (() => {
     const visible = pane => pane === primary || pane === secondary;
     const other = () => active === secondary ? primary : secondary;
     const ready = pane => Boolean(available && pane?.result && !pane.loading && !pane.error && validLocation(pane.location));
-    const busy = () => copying || !!pendingJob || jobs.some(job => job.phase === 'running');
+    const runningCount = () => jobs.filter(job => job.phase === 'running').length;
+    const awaitingStatus = () => [...submittedJobs.keys()].some(id => !jobs.some(job => job.id === id));
+    const busy = () => copying || awaitingStatus() || runningCount() >= 2;
     const sourceIcon = source => source?.kind === 'remote' ? 'cloud' : 'computer';
     const title = pane => pane.result?.breadcrumbs?.at(-1)?.name || pane.location.path || findSource(pane)?.name || '目录';
 
@@ -989,7 +992,7 @@ const storageView = (() => {
         clip.hidden = !clipboard;
         if (clipboard) clip.replaceChildren(icon('copy'), create('span', '已复制：' + clipboard.name),
             iconButton('x', '清空复制选择', () => { clipboard = null; toolbar(); }));
-        const running = jobs.filter(job => job.phase === 'running').length;
+        const running = runningCount();
         setLabel(ui('transferFooter'), 'transfer', running ? '传输 · ' + running + ' 项进行中' : '传输');
         ui('service').replaceChildren(create('i', '', 'dot' + (!available ? ' off' : '')),
             document.createTextNode(loadingSources ? '正在读取存储位置…' : available ? '存储服务可用' : '存储服务不可用'));
@@ -1018,11 +1021,11 @@ const storageView = (() => {
         try {
             const result = await api({action: 'storage-copy', source: item.source, destination, directory: item.directory});
             invalidateDestination(destination, {});
-            pendingJob = {id: result.job, destination};
-            if (jobs.some(job => job.id === result.job && job.phase !== 'running')) receiveStatus({jobs});
+            submittedJobs.set(result.job, destination);
             drawerOpen = true;
             drawDrawer();
             notify('已开始复制 ' + item.name);
+            if (jobs.some(job => job.id === result.job && job.phase !== 'running')) receiveStatus({jobs});
         } catch (error) {
             notify(error.message);
         } finally {
@@ -1173,40 +1176,49 @@ const storageView = (() => {
         }
     }
 
-    function receiveStatus(data) {
+    function receiveStatus(data, readback = false) {
         if (!Array.isArray(data?.jobs)) return;
+        if (statusStream && !readback) ++statusRequest;
         const previous = jobs;
         const changed = statusError || JSON.stringify(jobs) !== JSON.stringify(data.jobs);
         jobs = data.jobs;
         statusError = '';
         const finished = jobs.filter(job => job.phase !== 'running' &&
-            (job.id === pendingJob?.id || previous.some(old => old.id === job.id && old.phase === 'running')));
+            (submittedJobs.has(job.id) || previous.some(old => old.id === job.id && old.phase === 'running')));
         for (const job of finished) {
-            invalidateDestination(job.destination || (job.id === pendingJob?.id ? pendingJob.destination : null), job);
+            invalidateDestination(job.destination || submittedJobs.get(job.id), job);
             if (detail?.id === job.id) loadDetails(job.id, detail.offset);
-            if (job.id === pendingJob?.id) {
+            if (submittedJobs.has(job.id)) {
                 notify(job.phase === 'complete' ? '复制已完成。' : job.phase === 'cancelled' ? '复制已取消。' :
                     (job.failure?.message || job.error || '复制失败。'));
+                submittedJobs.delete(job.id);
             }
         }
-        if (pendingJob && !jobs.some(job => job.id === pendingJob.id && job.phase === 'running')) pendingJob = null;
+        if (readback) {
+            // A fresh read after submission can also find that history was pruned
+            // while disconnected. A buffered SSE frame can predate the submission.
+            for (const id of submittedJobs.keys()) {
+                if (!jobs.some(job => job.id === id)) submittedJobs.delete(id);
+            }
+        }
         if (detail && !jobs.some(job => job.id === detail.id)) detail = null;
         if (drawerOpen && changed) drawDrawer();
         toolbar();
+        if (statusStream && awaitingStatus()) refreshStatus();
     }
 
     async function refreshStatus() {
-        if (copying || statusStream) return;
+        if (copying || (statusStream && !awaitingStatus())) return;
         const request = ++statusRequest;
         nextStatus = Infinity;
         try {
             const data = await api({action: 'storage-status'});
             if (request !== statusRequest) return;
-            receiveStatus(data);
+            receiveStatus(data, true);
         } catch (error) {
             if (request === statusRequest) { statusError = error.message; drawDrawer(); }
         } finally {
-            if (request === statusRequest) nextStatus = Date.now() + (busy() ? 1600 : 8000);
+            if (request === statusRequest) nextStatus = Date.now() + (awaitingStatus() || runningCount() ? 1600 : 8000);
         }
     }
 

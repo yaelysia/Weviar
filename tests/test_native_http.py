@@ -35,7 +35,7 @@ class NodeFixture:
             self.port = bound.getsockname()[1]
         self.origin = f'http://127.0.0.1:{self.port}'
 
-    def start(self):
+    def start(self, **env_overrides):
         env = {
             **{k: v for k, v in os.environ.items() if not k.startswith('RCLONE_')},
             'HOME': str(self.home), 'USERPROFILE': str(self.home),
@@ -44,6 +44,7 @@ class NodeFixture:
             'WEVIA_CLAUDE_STATE': str(self.state.parent / 'claude-console'),
             'CLAUDE_CONFIG_DIR': str(self.home / '.claude'), 'CODEX_HOME': str(self.home / '.codex'),
             'RCLONE_CONFIG': str(self.home / 'rclone.conf'), 'WEVIA_LOOPBACK_PORT': str(self.port),
+            **env_overrides,
         }
         self.child = subprocess.Popen(
             [self.exe, 'serve', '--state', str(self.state)], cwd=self.home, env=env,

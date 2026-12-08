@@ -1,0 +1,154 @@
+"""Exercise concurrent copy admission through the packaged Rust node and real Rclone workers."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import shutil
+import threading
+import time
+import unittest
+
+from tests.test_native_http import NodeFixture
+
+
+def copy_request(source, destination, *, source_device='local', target_device='local', directory=False):
+    return {'action': 'storage-copy', 'directory': directory,
+            'source': {'source': source_device, 'path': str(source)},
+            'destination': {'source': target_device, 'path': str(destination)}}
+
+
+class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
+    def setUp(self):
+        rclone = shutil.which('rclone')
+        if not rclone:
+            self.skipTest('requires the distribution Rclone')
+        self.prepare(self.addCleanup)
+        shutil.copy2(rclone, self.home / Path(rclone).name)
+        self.folder = self.state / 'storage-transfers'
+        self.root = self.state.parent / 'files'
+        for name in ('source', 'left', 'right', 'third', 'cloud'):
+            (self.root / name).mkdir(parents=True)
+        self.large = self.root / 'source' / 'sample.bin'
+        with self.large.open('wb') as output:
+            output.truncate(4 * 1024 * 1024)
+        (self.home / 'rclone.conf').write_text(
+            f"[fixture]\ntype = alias\nremote = {self.root / 'cloud'}\n", encoding='utf-8')
+        (self.state / 'updates/current.json').write_text(json.dumps({'slot': self.slot, 'version': '1.2.3'}))
+        # Keep real workers in flight while checking admission and cancellation.
+        self.start(RCLONE_BWLIMIT='32k', RCLONE_DISABLE='Copy')
+        self.token = json.loads(self.await_get('/api/nodes', 200))['csrf']
+        self.addCleanup(self.cancel_workers)
+
+    def call(self, request):
+        return self.action(request, self.token)
+
+    def accepted(self, request):
+        status, result = self.call(request)
+        self.assertEqual(status, 200, result)
+        return result
+
+    def rejected(self, request, message):
+        status, result = self.call(request)
+        self.assertEqual(status, 400, result)
+        self.assertIn(message, result['error'])
+
+    def jobs(self):
+        return {row['id']: row['phase'] for row in self.accepted({'action': 'storage-status'})['jobs']}
+
+    def cancel_workers(self):
+        jobs = self.jobs()
+        running = {job for job, phase in jobs.items() if phase == 'running'}
+        for job in running:
+            self.accepted({'action': 'storage-cancel', 'job': job})
+        until = time.monotonic() + 12
+        while running and time.monotonic() < until:
+            running.intersection_update(job for job, phase in self.jobs().items() if phase == 'running')
+            if running:
+                time.sleep(.05)
+        self.assertFalse(running, 'detached copy workers should have stopped')
+
+    def race(self, first, second, message):
+        start = threading.Barrier(2)
+
+        def submit(request):
+            start.wait(timeout=5)
+            return self.call(request)
+
+        with ThreadPoolExecutor(2) as pool:
+            replies = sorted(pool.map(submit, (first, second)), key=lambda item: item[0])
+        self.assertEqual([status for status, _ in replies], [200, 400], replies)
+        self.assertIn(message, replies[1][1]['error'])
+        return replies[0][1]['job']
+
+    def test_concurrent_requests_reserve_distinct_slots_and_keep_live_history(self):
+        left = copy_request(self.large, self.root / 'left')
+        first = self.race(left, left, '重叠')
+        # Populate newer completed receipts so the original, still active worker
+        # falls beyond the history limit before the following admissions.
+        latest = time.time() + 1
+        for i in range(12):
+            receipt = self.folder / f'{i:032x}'
+            receipt.mkdir()
+            (receipt / 'job.json').write_text(json.dumps({'phase': 'complete', 'created': latest + i}))
+        second = self.race(copy_request(self.large, self.root / 'right'),
+                           copy_request(self.large, self.root / 'third'), '最多同时进行 2 个')
+        jobs = self.jobs()
+        self.assertEqual({key for key, phase in jobs.items() if phase == 'running'}, {first, second})
+        self.assertFalse((self.folder / f'{0:032x}').exists())
+        for action in ('update-install', 'node-restart'):
+            self.rejected({'action': action}, '复制操作结束')
+        self.accepted({'action': 'storage-cancel', 'job': second})
+        deadline = time.monotonic() + 10
+        while self.jobs()[second] == 'running' and time.monotonic() < deadline:
+            time.sleep(.05)
+        jobs = self.jobs()
+        self.assertEqual((jobs[first], jobs[second]), ('running', 'cancelled'))
+        self.rejected({'action': 'update-install'}, '复制操作结束')
+
+    def test_source_and_target_conflicts_in_both_directions(self):
+        source = self.large.parent
+        (self.root / 'left' / source.name / 'child').mkdir(parents=True)
+        child = self.root / 'left' / source.name / 'child' / 'item'
+        child.touch()
+        self.accepted(copy_request(source, self.root / 'left', directory=True))
+        # The running target is left/source. Overlap is component-aware in
+        # both directions, including a new write into the running source.
+        parent_name = self.root / 'third' / 'left'
+        parent_name.mkdir()
+        for src, dst in [(source, self.root / 'left'),
+                         (parent_name, self.root),
+                         (self.large, child.parent),
+                         (child, self.root / 'third'),
+                         (child, source)]:
+            with self.subTest(source=src.name, target=dst.name):
+                self.rejected(copy_request(src, dst, directory=src.is_dir()), '正在进行的复制任务重叠')
+        unrelated = self.root / 'right' / 'item'
+        unrelated.touch()
+        self.rejected(copy_request(unrelated, source), '重叠')
+        if os.name == 'nt':
+            case_variant = self.root / 'third' / source.name.upper()
+            case_variant.mkdir()
+            self.rejected(copy_request(case_variant, self.root / 'LEFT', directory=True), '重叠')
+
+    def test_cloud_direction_and_old_receipts(self):
+        (self.root / 'cloud' / 'other').touch()
+        self.accepted(copy_request(self.large, '', target_device='remote/fixture'))
+        self.rejected(copy_request('other', self.root / 'right', source_device='remote/fixture'),
+                      '云盘 fixture')
+        # Rewrite only the receipt format of this running worker. It still owns
+        # its lock, exactly as an existing worker would after a node upgrade.
+        job, = self.jobs()
+        path = self.folder / job / 'job.json'
+        deadline = time.monotonic() + 8
+        while True:
+            row = json.loads(path.read_bytes())
+            if row.get('started'):
+                break
+            self.assertLess(time.monotonic(), deadline, 'copy worker did not start')
+            time.sleep(.05)
+        del row['source_identity'], row['target_identity']
+        temp = path.with_suffix('.tmp')
+        temp.write_text(json.dumps(row), encoding='utf-8')
+        temp.replace(path)
+        self.rejected(copy_request(self.large, self.root / 'right'), '无法确定运行中复制任务的路径')
+        self.assertEqual(self.jobs(), {job: 'running'})

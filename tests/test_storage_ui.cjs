@@ -26,6 +26,9 @@ async function exerciseExplorer() {
     const calls = [], polls = [];
     const cursor = {view: 'token', directory: false, name: 'needle1.txt', value: 1};
     let releaseOldBrowse, releaseSlowSearch, releaseCapacity, releaseReturn, holdReturn = false, available = true, peer = null, copyNumber = 0;
+    let rejectCopy = '';
+    let publishBeforeCopyReply;
+    const detailReplies = [];
     let cloudQuota = {used: 1024, free: 0};
     const capacitySnapshots = {
         drive: {value: {quota: {free: 2048}, sampled_at: Date.now()/1000}, ttl_ms: 0},
@@ -92,8 +95,13 @@ async function exerciseExplorer() {
             }
             else if (action === 'storage-cloud-policy') { cloudPolicy = payload.policy; data = {accepted: true}; }
             else if (action === 'storage-status') data = await new Promise(resolve => polls.push(resolve));
-            else if (action === 'storage-copy') data = {job: ++copyNumber === 1 ? 'new' : 'new2'};
+            else if (action === 'storage-copy') {
+                if (rejectCopy) return new Response(JSON.stringify({error: rejectCopy}), {status: 400});
+                publishBeforeCopyReply?.();
+                data = {job: ++copyNumber === 1 ? 'new' : 'new' + copyNumber};
+            }
             else if (action === 'storage-cancel') data = {accepted: true};
+            else if (action === 'storage-results') data = await new Promise(resolve => detailReplies.push(resolve));
             else if (action === 'storage-browse') {
                 if (location.path === '/home') await new Promise(resolve => { releaseOldBrowse = resolve; });
                 if (location.path === '/work' && holdReturn) await new Promise(resolve => { releaseReturn = resolve; });
@@ -200,9 +208,15 @@ async function exerciseExplorer() {
     polls[0]({jobs: []});
     await tick();
     check(byId('crossCopy').disabled && byId('toast').textContent.includes('已开始复制'), 'An old poll finished the new copy');
-    polls[1]({jobs: [{id: 'other', phase: 'complete', name: 'other', target: '/a'},
+    storageView.setStatusStream(true);
+    storageView.receiveStatus({jobs: []});
+    check(byId('crossCopy').disabled, 'A buffered stream frame unlocked an unconfirmed copy');
+    const missingRead = polls.at(-1);
+    storageView.receiveStatus({jobs: [{id: 'other', phase: 'complete', name: 'other', target: '/a'},
         {id: 'new', phase: 'cancelled', name: 'needle2.txt', target: '/b'}]});
+    missingRead({jobs: []});
     await waitFor(() => byId('toast').textContent.includes('已取消'), 'Missing terminal state for the selected job');
+    storageView.setStatusStream(false);
 
     // The existing node snapshot refresh updates the rail and revokes old
     // file references, without polling Rclone configuration on every probe.
@@ -242,16 +256,53 @@ async function exerciseExplorer() {
     byId('copyBtn').click();
     nav('工作目录').click();
     await waitFor(() => row(panes()[0], 'sample.txt') && !panes()[0].querySelector('.panel-status').textContent.includes('正在刷新'), 'Return to local folder failed');
+    const docsJob = {id: 'new2', phase: 'running', name: 'docs', target: '/work/docs', directory: true,
+        stage: 'materialize', bytes: 3, total: 8};
+    storageView.setStatusStream(true);
+    publishBeforeCopyReply = () => storageView.receiveStatus({jobs: [docsJob]});
     byId('pasteBtn').click();
     await waitFor(() => calls.filter(c => c.action === 'storage-copy').length === 2, 'Paste did not submit a bound copy');
     const boundCopy = calls.filter(c => c.action === 'storage-copy').at(-1);
     check(boundCopy.source.connection === 'bob' && boundCopy.source.source === peer.id
         && boundCopy.destination.source === 'local', 'Paste lost the pairing binding');
     await tick();
-    polls.at(-1)({jobs: [{id: 'new2', phase: 'running', name: 'docs', target: '/work/docs', directory: true,
-        stage: 'materialize', bytes: 3, total: 8}]});
+    publishBeforeCopyReply = null;
+    storageView.setStatusStream(false);
     await waitFor(() => byId('transferDrawer').textContent.includes('正在目标设备写入文件 · '),
         'Materializing an archive lost its stage when file byte counts arrived');
+    await waitFor(() => row(panes()[0], 'sample.txt') && !byId('pasteBtn').disabled,
+        'The accepted job kept the refreshed destination locked');
+    row(panes()[0], 'sample.txt').click();
+    check(!byId('pasteBtn').disabled && !byId('crossCopy').disabled,
+        'One running transfer blocked a second submission from the same panel');
+    rejectCopy = '云盘 drive 已有复制任务正在进行，请等待其完成。';
+    byId('crossCopy').click();
+    await waitFor(() => byId('toast').textContent === rejectCopy, 'The backend conflict message was lost');
+    rejectCopy = '';
+    const beforeSecond = polls.length;
+    byId('crossCopy').click();
+    await waitFor(() => polls.length > beforeSecond, 'The second concurrent copy was not accepted');
+    const fileJob = {id: 'new3', phase: 'running', name: 'sample.txt', target: '/sample.txt', bytes: 9, total: 10};
+    polls.at(-1)({jobs: [fileJob, docsJob]});
+    await waitFor(() => byId('transferFooter').textContent.includes('2 项进行中'), 'Two running jobs were not shown');
+    check(byId('pasteBtn').disabled && byId('crossCopy').disabled, 'Two running transfers left copy controls enabled');
+    const fullCount = calls.filter(c => c.action === 'storage-copy').length;
+    document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'v', ctrlKey: true, bubbles: true}));
+    check(calls.filter(c => c.action === 'storage-copy').length === fullCount, 'Keyboard paste submitted a third copy');
+    const jobRow = name => [...byId('transferDrawer').querySelectorAll('.job')]
+        .find(el => el.querySelector('.jobtop').textContent.includes(name));
+    check(jobRow('sample.txt').textContent.includes('90%') && jobRow('docs').textContent.includes('37%'),
+        'The two jobs did not display their own progress');
+    textButton(jobRow('sample.txt'), '文件明细').click();
+    textButton(jobRow('docs'), '文件明细').click();
+    await waitFor(() => detailReplies.length === 2, 'Missing job detail requests');
+    check(calls.filter(c => c.action === 'storage-results').map(c => c.job).join() === 'new3,new2',
+        'A detail request used the other running job');
+    detailReplies[1]({entries: [{name: 'docs/child', message: '已复制'}]});
+    detailReplies[0]({entries: [{name: 'sample.txt', message: '旧结果'}]});
+    await waitFor(() => jobRow('docs').textContent.includes('docs/child'), 'Missing result details for the selected job');
+    check(!byId('transferDrawer').textContent.includes('旧结果'), 'Late details replaced the current job');
+    textButton(jobRow('docs'), '收起').click();
     panes()[0].querySelector('[aria-label="编辑路径"]').click();
     const address = panes()[0].querySelector('[aria-label="输入目录路径"]');
     address.value = '/work/docs/current';
@@ -260,12 +311,23 @@ async function exerciseExplorer() {
         'Could not open a nested destination while copying');
     const beforeFinish = browseCalls().length;
     const beforeCancel = polls.length;
-    textButton(byId('transferDrawer'), '取消').click();
+    textButton(jobRow('docs'), '取消').click();
     await waitFor(() => polls.length > beforeCancel, 'Cancellation did not poll the worker');
-    polls.at(-1)({jobs: [{id: 'new2', phase: 'cancelled', name: 'docs', target: '/work/docs', directory: true}]});
+    check(calls.filter(c => c.action === 'storage-cancel').at(-1).job === 'new2'
+        && !textButton(jobRow('sample.txt'), '取消').disabled, 'Cancellation affected the other job');
+    polls.at(-1)({jobs: [fileJob, {...docsJob, phase: 'cancelled'}]});
     await waitFor(() => byId('toast').textContent.includes('已取消'), 'Second copy did not settle');
+    await waitFor(() => !byId('pasteBtn').disabled && byId('transferFooter').textContent.includes('1 项进行中'),
+        'Completing one transfer did not release its slot');
     check(browseCalls().length === beforeFinish + 1 && browseCalls().at(-1).location.path === '/work/docs/current',
         'A partially written destination subtree retained its stale listing');
+    const beforeReconnect = polls.length;
+    storageView.setStatusStream(true);
+    storageView.receiveStatus({jobs: []});
+    await waitFor(() => polls.length > beforeReconnect, 'Missing jobs after reconnection were not checked');
+    polls.at(-1)({jobs: []});
+    await waitFor(() => !byId('pasteBtn').disabled, 'Pruned transfer history blocked submissions after reconnection');
+    storageView.setStatusStream(false);
     peer = null;
     panelDevices = [source];
     await load();

@@ -384,6 +384,10 @@ impl Runtime {
         *finished = current;
         drop(finished);
         for row in &mut jobs {
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("source_identity");
+                fields.remove("target_identity");
+            }
             if row["phase"] != "running" {
                 continue;
             }
