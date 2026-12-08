@@ -73,7 +73,7 @@ def verify_panel_events(opener, origin, csrf):
         assert 'csrf' not in patch
 
 
-def verify_terminal(operate, home, while_detached):
+def verify_terminal(operate, home, while_detached, mcp):
     session = operate(action='terminal-new', endpoint='local')['session']
     session_id = session['id']
     port, token = (home / 'server.info').read_text().split()
@@ -104,6 +104,19 @@ def verify_terminal(operate, home, while_detached):
                     if time.monotonic() >= deadline:
                         raise AssertionError(f'Terminal did not produce {expected!r}')
                     display = (display + read())[-131072:]
+                # Agent screen reads do not take over the current human viewer.
+                screen = mcp('read_terminal', {'device': 'local', 'session_id': session_id})
+                assert screen['attached'], screen
+                if expected == b'WEVIA-READY':
+                    command = ("Write-Output ('AGENT-'+$env:WEVIA_PKG)" if windows
+                               else "printf 'AGENT-%s\\n' \"$WEVIA_PKG\"")
+                    assert mcp('write_terminal', {'device': 'local', 'session_id': session_id,
+                                                  'input': command + '\r'})['accepted']
+                    deadline = time.monotonic() + 12
+                    while b'AGENT-READY' not in display:
+                        if time.monotonic() >= deadline:
+                            raise AssertionError('Structured input did not reach the attached terminal')
+                        display = (display + read())[-131072:]
             if expected == b'WEVIA-READY':
                 while_detached()
                 entries = operate(action='terminal-list', endpoint='local')['sessions']
@@ -111,6 +124,78 @@ def verify_terminal(operate, home, while_detached):
     finally:
         operate(action='terminal-close', endpoint='local', session_id=session_id)
     assert not operate(action='terminal-list', endpoint='local')['sessions']
+    created = mcp('create_terminal', {'device': 'local', 'cwd': str(home.parent), 'rows': 24, 'cols': 80})
+    args = {'device': 'local', 'session_id': created['session']['id']}
+    try:
+        assert mcp('call_capability', {'id': 'terminal.session.resize',
+                                       'arguments': {**args, 'rows': 27, 'cols': 90}})['accepted']
+        frame = mcp('read_terminal', args)
+        assert (frame['rows'], frame['cols']) == (27, 90), frame
+        assert any(row['id'] == args['session_id'] for row in mcp('list_terminals', {'device': 'local'})['sessions'])
+    finally:
+        assert mcp('close_terminal', args)['accepted']
+
+
+def verify_m2_execution(mcp, root, upgrade):
+    import base64
+    import uuid
+    windows = os.name == 'nt'
+    short = ("[Console]::Out.Write('stdout'); [Console]::Error.Write('stderr'); exit 7" if windows
+             else "printf stdout; printf stderr >&2; exit 7")
+    result = mcp('run_command', {'device': 'local', 'cwd': str(root), 'command': short})
+    assert result['exit_code'] == 7 and result['stdout'] == 'stdout' and result['stderr'] == 'stderr', result
+    assert not result['success'] and result['phase'] == 'error', result
+    truncated = mcp('run_command', {'device': 'local', 'command': (
+        "[Console]::Out.Write('abcdef')" if windows else 'printf abcdef'), 'output_limit': 3})
+    assert truncated['stdout'] == 'abc' and truncated['stdout_truncated'], truncated
+    timed = mcp('run_command', {'device': 'local', 'command': (
+        'Start-Sleep -Seconds 30' if windows else '/bin/sleep 30'), 'timeout_seconds': 2})
+    assert timed['phase'] == 'timed_out' and timed['exit_code'] is None, timed
+    command = ("[Console]::Out.Write('started'); while (-not (Test-Path -LiteralPath 'm2-release')) { Start-Sleep -Milliseconds 100 }; "
+               "[Console]::Out.Write('finished'); [Console]::Error.Write('stderr')" if windows else
+               "printf started; while [ ! -f m2-release ]; do /bin/sleep .1; done; printf finished; printf stderr >&2")
+    args = {'device': 'local', 'cwd': str(root), 'command': command,
+            'request_id': uuid.uuid4().hex, 'timeout_seconds': 240}
+    receipt = mcp('start_background_command', args)
+    task = receipt['task']
+    gate = root / 'm2-release'
+
+    def wait(ref, phase):
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            row = mcp('get_task', {'task': ref})
+            if row['phase'] == phase:
+                return row
+            if row['phase'] in ('complete', 'error', 'cancelled', 'timed_out', 'unknown'):
+                raise AssertionError(row)
+            time.sleep(.1)
+        raise AssertionError(row)
+
+    try:
+        wait(task, 'running')
+        assert mcp('start_background_command', args)['task'] == task
+        upgrade()
+        assert mcp('get_task', {'task': task})['phase'] == 'running'
+        gate.touch()
+        completed = wait(task, 'complete')
+        assert completed['record']['exit_code'] == 0, completed
+        output = mcp('get_task_output', {'task': task, 'limit': 7, 'format': 'base64'})
+        assert base64.b64decode(output['data']) == b'started', output
+        assert mcp('get_task_output', {'task': task, 'offset': output['next_offset']})['data'] == 'finished'
+        assert mcp('get_task_output', {'task': task, 'stream': 'stderr'})['data'] == 'stderr'
+        assert any(row['task'] == task for row in mcp('list_tasks', {'owner_device': 'local', 'kind': 'command'})['tasks'])
+    finally:
+        gate.touch()
+        mcp('cancel_task', {'task': task})
+    other = mcp('start_background_command', {'device': 'local', 'cwd': str(root),
+        'command': 'Start-Sleep -Seconds 60' if windows else '/bin/sleep 60',
+        'request_id': uuid.uuid4().hex, 'timeout_seconds': 70})['task']
+    try:
+        wait(other, 'running')
+        assert mcp('cancel_task', {'task': other})['accepted']
+        wait(other, 'cancelled')
+    finally:
+        mcp('cancel_task', {'task': other})
 
 
 def switch_with_running_worker(state_path, version, slot, origin, dashboard):
@@ -686,11 +771,16 @@ def verify(package, require_rclone=False):
                 raise AssertionError('Packaged management restart did not restore the node.')
             assert panel['local']['version'] == release['version']
 
-            def upgrade():
-                nonlocal panel
-                panel = verify_component_switch(app, state, release, environment, origin, dashboard)
+            def mcp(name, args):
+                return mcp_call(opener, origin, name, args)
 
-            verify_terminal(operate, terminal_home, upgrade)
+            def upgrade():
+                def switch():
+                    nonlocal panel
+                    panel = verify_component_switch(app, state, release, environment, origin, dashboard)
+                verify_m2_execution(mcp, root, switch)
+
+            verify_terminal(operate, terminal_home, upgrade, mcp)
             active = json.loads((state / 'updates/current.json').read_text(encoding='utf-8'))['slot']
             candidate_launcher = state / 'updates/versions' / active / launcher
             deadline = time.monotonic() + 45
