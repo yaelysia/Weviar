@@ -588,68 +588,6 @@ if (!$response.closed) { throw 'Disconnected response was not closed' }
                 self.assertEqual(result.returncode, 0, result.stdout.decode(errors='replace'))
 
 
-@unittest.skipIf(os.name == 'nt', 'The synthetic gh executable uses a POSIX shebang')
-class NativeUpdaterTest(unittest.TestCase):
-    def test_rust_updater_installs_and_rolls_back(self):
-        binary = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release/wevia'
-        if not binary.is_file():
-            self.skipTest('Build the native launcher to run the update integration test')
-        # Use the same fixture protocol as older installations, including the
-        # per-PID stop marker understood by deployed nodes.
-        server = NODE.replace('service.serve_forever()', """service.timeout = .1
-        while not (state / f'node-stop-{os.getpid()}').exists():
-            service.handle_request()""")
-        for fail in (False, True):
-            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                app, state = root / 'app', root / 'state'
-                app.mkdir()
-                state.mkdir()
-                launcher = root / 'wevia'
-                shutil.copy2(binary, launcher)
-                (app / 'workbench_node.py').write_text(server)
-                (app / 'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'node_runtime': 'legacy'}))
-                with patch(__name__ + '.NODE', server):
-                    archive, release = release_fixture(root, update.ARCH, fail)
-                (root / 'release.json').write_text(json.dumps(release))
-                gh = root / 'gh'
-                gh.write_text('#!' + sys.executable + '\nimport pathlib, shutil, sys\n'
-                              'root = pathlib.Path(__file__).parent\n'
-                              'if sys.argv[1] == "api": print((root/"release.json").read_text())\n'
-                              'else: shutil.copyfile(root/"fixture.zip", sys.argv[-1])\n')
-                gh.chmod(0o700)
-                port = available_port()
-                env = {**os.environ, 'WEVIA_LOOPBACK_PORT': str(port), 'WEVIA_TEST_PORT': str(port),
-                       'PATH': str(root) + os.pathsep + os.environ['PATH']}
-                origin = f'http://127.0.0.1:{port}'
-                old = subprocess.Popen([sys.executable, str(app/'workbench_node.py'), 'serve', '--state', str(state)],
-                                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                try:
-                    self.assertTrue(update.wait_until(lambda: update.health(origin), 8))
-                    def perform(action, expected=''):
-                        return subprocess.run([str(launcher),'__update',action,str(state),str(old.pid),expected],
-                                              env=env, timeout=50, capture_output=True)
-                    self.assertEqual(perform('check').returncode, 0)
-                    self.assertEqual(update.status(state)['latest'], NEXT)
-                    result = perform('install', NEXT)
-                    status = update.status(state)
-                    self.assertEqual(status['phase'], 'error' if fail else 'complete', status.get('message'))
-                    self.assertEqual(result.returncode == 0, not fail)
-                    self.assertEqual(update.health(origin)['version'], update.VERSION if fail else NEXT)
-                    self.assertEqual((state/'updates/current.json').is_file(), not fail)
-                    if fail:
-                        self.assertIn('已恢复旧版', status['message'])
-                        self.assertEqual(list((state/'updates/versions').iterdir()), [])
-                finally:
-                    pid = update.read_pid(state/'node.pid')
-                    if pid.isdecimal():
-                        (state/f'node-stop-{pid}').touch()
-                        update.wait_until(lambda: not (state/'node.pid').exists(), 5)
-                    if old.poll() is None:
-                        old.terminate()
-                    old.wait(timeout=5)
-
-
 class NativeSlotTest(unittest.TestCase):
     def test_native_slots_install_preserve_live_worker_and_restore_prior_pointer(self):
         suffix = '.exe' if os.name == 'nt' else ''
@@ -704,13 +642,15 @@ class NativeSlotTest(unittest.TestCase):
                                env=env, timeout=35, capture_output=True)
                 active = initial
                 before = update.health(origin)
-                for version, fault in [(NEXT, ''), ('9.0.1', 'identity'), ('9.0.2', 'pid')]:
+                for version, fault in [(NEXT, ''), ('9.0.1', 'identity'), ('9.0.2', 'pid'), ('9.0.3', 'legacy')]:
                     broken = bool(fault)
                     env['WEVIA_TEST_TRIAL_FAILURE'] = fault
                     archive = root/'fixture.zip'
                     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as out:
                         out.write(gh if broken else native, name)
-                        out.writestr('app/wevia-release.json', json.dumps({**manifest, 'version': version}))
+                        runtime = 'legacy' if fault == 'legacy' else 'rust'
+                        out.writestr('app/wevia-release.json', json.dumps({**manifest, 'version': version,
+                                                                          'node_runtime': runtime}))
                         out.writestr('app/web/nodes.html', '<title>Node</title>')
                         for component in ('workbench', 'workbench-terminal'):
                             file = component + suffix
@@ -735,7 +675,11 @@ class NativeSlotTest(unittest.TestCase):
                     self.assertTrue(kept.is_dir())
                     record = json.loads(pointer.read_text())
                     self.assertEqual(record['version'], NEXT)
-                    if broken:
+                    if fault == 'legacy':
+                        self.assertIn('安装包缺少 Rust 节点组件', update.status(state)['message'])
+                        self.assertEqual((state/'node.pid').read_text().strip(), pid)
+                        self.assertFalse(any(versions.glob('v' + version + '-*')))
+                    elif broken:
                         self.assertIn('已恢复旧版', update.status(state)['message'])
                         self.assertTrue((root/('checked-' + fault)).is_file())
                         self.assertEqual(active.parent.name, record['slot'])

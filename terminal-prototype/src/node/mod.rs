@@ -205,14 +205,12 @@ impl LocalNode {
     }
 
     pub fn health(&self) -> Value {
-        for path in ["/api/node-health", "/api/node-info"] {
-            match self.http.get(&format!("{}{path}", self.origin)).call() {
-                Ok(reply) => return reply.into_json().unwrap_or(Value::Null),
-                Err(ureq::Error::Status(404, _)) => continue,
-                Err(_) => break,
-            }
-        }
-        Value::Null
+        self.http
+            .get(&format!("{}/api/node-health", self.origin))
+            .call()
+            .ok()
+            .and_then(|reply| reply.into_json().ok())
+            .unwrap_or(Value::Null)
     }
 }
 
@@ -290,13 +288,7 @@ pub fn start(app: &Path, state: &Path, workbench: bool, open: bool) -> Result<()
         if info["protocol"] != 1 {
             return Ok(false);
         }
-        let matches = match info["state_id"].as_str().filter(|s| !s.is_empty()) {
-            Some(other) => other == id,
-            None => ["node.pid", "nodes.pid"]
-                .iter()
-                .any(|p| state.join(p).is_file()),
-        };
-        ensure!(matches, "节点端口已被其他状态目录使用。");
+        ensure!(info["state_id"] == id, "节点端口已被其他状态目录使用。");
         Ok(true)
     };
     let already_running = ready()?;

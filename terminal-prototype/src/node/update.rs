@@ -267,9 +267,8 @@ fn unpack(archive: &Path, destination: &Path, new: &str, target: &str) -> Result
 }
 
 fn same_identity(before: &Value, now: &Value) -> bool {
-    ["endpoint", "state_id"]
-        .iter()
-        .all(|key| before[key].as_str().unwrap_or("").is_empty() || before[key] == now[key])
+    before["state_id"] == now["state_id"]
+        && (before["endpoint"] == "" || before["endpoint"] == now["endpoint"])
 }
 
 fn verify(
@@ -341,10 +340,11 @@ fn switch(
 ) -> Result<()> {
     let local = LocalNode::new()?;
     let old = version(app)?;
+    let id = super::state_id(state)?;
     let prepare = || -> Result<_> {
         let before = local.health();
         ensure!(
-            before["version"] == old && read_pid(state)? == Some(pid),
+            before["version"] == old && before["state_id"] == id && read_pid(state)? == Some(pid),
             "节点面板进程已经变化，请重新检查。"
         );
         let log = node_log(state)?;
