@@ -21,7 +21,7 @@ const MAX_HEAD: usize = 64 * 1024;
 pub const ROUTES: [&str; 3] = ["/api/node-info", "/api/directory", "/api/node-manage"];
 pub(crate) const WINDOWS_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v1";
 
-fn windows_pipe_command(port: u16) -> String {
+pub(crate) fn windows_pipe_command(port: u16) -> String {
     let script = include_str!("peer_control/owner-pipe.ps1").replace("__PORT__", &port.to_string());
     let bytes: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}", STANDARD.encode(bytes))
@@ -55,6 +55,10 @@ fn exchange(
 ) -> io::Result<(u16, Box<RawValue>, bool)> {
     input.write_all(request)?;
     input.flush()?;
+    read_reply(output)
+}
+
+fn read_reply(output: &mut impl BufRead) -> io::Result<(u16, Box<RawValue>, bool)> {
     let mut head = Vec::new();
     loop {
         head.clear();
@@ -139,9 +143,9 @@ fn read_body(
     Ok((status, data, close))
 }
 
-fn request_bytes(port: u16, route: &str, payload: Option<&[u8]>) -> Vec<u8> {
+fn request_bytes(port: u16, route: &str, payload: Option<&[u8]>, connection: &str) -> Vec<u8> {
     let method = if payload.is_some() { "POST" } else { "GET" };
-    let mut head = format!("{method} {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\nX-Wevia-Control: 1\r\n");
+    let mut head = format!("{method} {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: {connection}\r\nX-Wevia-Control: 1\r\n");
     if let Some(body) = payload {
         head.push_str(&format!(
             "Content-Type: application/json\r\nX-Wevia-Management: 1\r\nContent-Length: {}\r\n",
@@ -154,6 +158,18 @@ fn request_bytes(port: u16, route: &str, payload: Option<&[u8]>) -> Vec<u8> {
         out.extend_from_slice(body);
     }
     out
+}
+
+pub(crate) fn windows_management_request(port: u16, payload: &[u8]) -> Vec<u8> {
+    request_bytes(port, "/api/node-manage", Some(payload), "close")
+}
+
+pub(crate) fn windows_management_reply(mut output: &[u8]) -> io::Result<(u16, Box<RawValue>)> {
+    let (status, body, _) = read_reply(&mut output)?;
+    if !output.is_empty() {
+        return Err(invalid());
+    }
+    Ok((status, body))
 }
 
 pub(crate) fn selected_route(line: &[u8]) -> Option<&'static str> {
@@ -211,7 +227,7 @@ struct Transport {
 }
 
 impl Transport {
-    fn start(argv: &[String], port: u16, strict: bool, owner_pipe: bool) -> io::Result<Self> {
+    fn start(argv: &[String], port: u16, strict: bool) -> io::Result<Self> {
         if argv.len() < 3 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -223,12 +239,8 @@ impl Transport {
         if strict {
             cmd.args(["-o", "StrictHostKeyChecking=yes"]);
         }
-        if owner_pipe {
-            cmd.args(["-T", "peer", &windows_pipe_command(port)]);
-        } else {
-            cmd.args(["-T", "-W", &format!("127.0.0.1:{port}"), "peer"]);
-        }
-        cmd.env("RUST_LOG", "iroh=debug")
+        cmd.args(["-T", "-W", &format!("127.0.0.1:{port}"), "peer"])
+            .env("RUST_LOG", "iroh=debug")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -346,35 +358,6 @@ impl Channel {
     where
         F: Fn() -> io::Result<Vec<String>>,
     {
-        self.request_with(command, port, route, payload, timeout, false)
-    }
-
-    pub(crate) fn request_management<F>(
-        &self,
-        command: F,
-        port: u16,
-        payload: &[u8],
-        timeout: Duration,
-        owner_pipe: bool,
-    ) -> Result<Reply, Error>
-    where
-        F: Fn() -> io::Result<Vec<String>>,
-    {
-        self.request_with(command, port, "/api/node-manage", Some(payload), timeout, owner_pipe)
-    }
-
-    fn request_with<F>(
-        &self,
-        command: F,
-        port: u16,
-        route: &str,
-        payload: Option<&[u8]>,
-        timeout: Duration,
-        owner_pipe: bool,
-    ) -> Result<Reply, Error>
-    where
-        F: Fn() -> io::Result<Vec<String>>,
-    {
         if !ROUTES.contains(&route) {
             return Err(Error::Route);
         }
@@ -394,7 +377,7 @@ impl Channel {
         let retry_read = payload.is_none() && state.transport.is_some();
         drop(state);
         let _active = Active(self);
-        let bytes: Arc<[u8]> = Arc::from(request_bytes(port, route, payload));
+        let bytes: Arc<[u8]> = Arc::from(request_bytes(port, route, payload, "keep-alive"));
         for attempt in 0..=usize::from(retry_read) {
             if start.elapsed() >= timeout {
                 return Err(Error::Timeout);
@@ -420,7 +403,7 @@ impl Channel {
                     return Err(Error::Closed);
                 }
                 state.transport = Some(
-                    Transport::start(&argv, port, route == "/api/node-manage", owner_pipe)
+                    Transport::start(&argv, port, route == "/api/node-manage")
                         .map_err(Error::Start)?,
                 );
             }

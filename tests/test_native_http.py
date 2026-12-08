@@ -239,24 +239,15 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
 
         def relay(path, method='POST', body=b'', headers=()):
             first = [f'{method} {path} HTTP/1.1', f'Host: 127.0.0.1:{self.port}',
-                     'X-Wevia-Control: 1', f'Content-Length: {len(body)}', *headers]
+                     'Connection: close', 'X-Wevia-Control: 1', f'Content-Length: {len(body)}', *headers]
             request = ('\r\n'.join(first) + '\r\n\r\n').encode('ascii') + body
-            with subprocess.Popen([powershell, '-NoLogo', '-NoProfile', '-NonInteractive',
-                                   '-EncodedCommand', encoded],
-                                  env={**os.environ, 'LOCALAPPDATA': str(self.home)},
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE) as client:
-                try:
-                    client.stdin.write(request)
-                    client.stdin.flush()
-                    client.wait(timeout=12)
-                    response = client.stdout.read()
-                    self.assertTrue(response, client.stderr.read().decode('ascii', errors='replace'))
-                    status, _, payload = response.partition(b'\r\n\r\n')
-                    return int(status.split()[1]), json.loads(payload)
-                finally:
-                    if client.poll() is None:
-                        client.kill()
+            client = subprocess.run([powershell, '-NoLogo', '-NoProfile', '-NonInteractive',
+                                     '-EncodedCommand', encoded],
+                                    env={**os.environ, 'LOCALAPPDATA': str(self.home)},
+                                    input=request, capture_output=True, timeout=12)
+            self.assertEqual(client.returncode, 0, client.stderr.decode('ascii', errors='replace'))
+            status, _, payload = client.stdout.partition(b'\r\n\r\n')
+            return int(status.split()[1]), json.loads(payload)
 
         headers = ('Content-Type: application/json', 'X-Wevia-Management: 1')
         self.assertEqual(relay('/api/node-health', method='GET')[0], 403)

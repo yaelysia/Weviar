@@ -1,6 +1,6 @@
 use super::*;
 use crate::capabilities;
-use crate::peer_control::{Channel, Reply, WINDOWS_MANAGEMENT_PIPE};
+use crate::peer_control::{self, Channel, Reply, WINDOWS_MANAGEMENT_PIPE};
 use command_group::{CommandGroup, GroupChild};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -67,27 +67,44 @@ impl Peers {
         pairing: &str,
         payload: &Value,
     ) -> Result<(u16, Value)> {
-        let (channel, owner_pipe) = {
+        let owner_pipe = {
             let reg = lock(&self.inner);
             let pair = self.checked(&reg, id, user, pairing)?;
             let node = reported(&pair.entry);
-            let owner_pipe = node["platform"] == "windows"
+            node["platform"] == "windows"
                 && node["capabilities"].as_array().is_some_and(|caps| {
                     caps.iter().any(|cap| cap == WINDOWS_MANAGEMENT_PIPE)
-                });
-            let key = if owner_pipe { format!("{pairing}:windows-management-pipe") } else { pairing.into() };
-            let channel = self.pool.channel((id.into(), user.into(), key))
-                .map_err(|_| anyhow!("设备配对已变化。"))?;
-            (channel, owner_pipe)
+                })
         };
+        let body = serde_json::to_vec(payload)?;
+        if owner_pipe {
+            // Windows SSH exec may drop subsequent writes while stdin stays
+            // open. Deliver one complete request and EOF before reading back.
+            let ssh = self.ssh(id, user, pairing)?;
+            let command = peer_control::windows_pipe_command(self.port);
+            let request = peer_control::windows_management_request(self.port, &body);
+            let (status, response, _) = legacy(
+                &ssh,
+                &["-T", "-o", "StrictHostKeyChecking=yes", "peer", &command],
+                Some(&request),
+                70,
+                || self.checked(&lock(&self.inner), id, user, pairing).is_err(),
+            )?;
+            self.checked(&lock(&self.inner), id, user, pairing)?;
+            ensure!(status.success(), "未收到 Windows 管理结果，请先读取实际状态。");
+            let (code, result) = peer_control::windows_management_reply(&response)
+                .context("Windows 节点未返回完整管理结果，请先读取实际状态。")?;
+            return Ok((code, as_json(&result)?));
+        }
+        let channel = self.channel(id, user, pairing)?;
         let make = || self.ssh(id, user, pairing).map_err(std::io::Error::other);
         let Reply(status, value, _) = channel
-            .request_management(
+            .request(
                 make,
                 self.port,
-                &serde_json::to_vec(payload)?,
+                "/api/node-manage",
+                Some(&body),
                 Duration::from_secs(70),
-                owner_pipe,
             )
             .map_err(|_| anyhow!("未收到节点管理结果，请先读取实际状态。"))?;
         Ok((status, as_json(&value)?))
@@ -109,7 +126,7 @@ impl Peers {
             Ok(Reply(status, raw, route)) => (status, as_json(&raw)?, route.to_owned(), true),
             Err(_) => {
                 self.checked(&lock(&self.inner), id, user, token)?;
-                let (status,bytes,err)=legacy(&native,&["-n","-T","peer","curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:18769/api/node-info"],None,30,&self.stopped)?;
+                let (status,bytes,err)=legacy(&native,&["-n","-T","peer","curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:18769/api/node-info"],None,30,|| self.stopped.load(Ordering::Acquire))?;
                 ensure!(
                     status.code() != Some(255),
                     "SSH 握手或登录失败，请检查对端接入和公钥授权。"
@@ -175,7 +192,7 @@ impl Peers {
                     ensure!(code == 200, "对端未返回有效目录。");
                     as_json(&body)?
                 } else {
-                    let (code,raw,_)=legacy(&native,&["-T","peer","curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 8 -H Content-Type:application/json --data-binary @- http://127.0.0.1:18769/api/directory"],Some(&outgoing),22,&self.stopped)?;
+                    let (code,raw,_)=legacy(&native,&["-T","peer","curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 8 -H Content-Type:application/json --data-binary @- http://127.0.0.1:18769/api/directory"],Some(&outgoing),22,|| self.stopped.load(Ordering::Acquire))?;
                     ensure!(code.success(), "对端未返回有效目录。");
                     serde_json::from_slice(&raw)?
                 };
@@ -399,7 +416,7 @@ fn legacy(
     tail: &[&str],
     body: Option<&[u8]>,
     seconds: u64,
-    stop: &AtomicBool,
+    stopping: impl Fn() -> bool,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     // Anonymous files keep synchronous SSH I/O from bypassing the deadline.
     let mut stdout = tempfile::tempfile()?;
@@ -424,7 +441,7 @@ fn legacy(
             break status;
         }
         ensure!(
-            !stop.load(Ordering::Acquire) && Instant::now() < deadline,
+            !stopping() && Instant::now() < deadline,
             "等待目标节点响应超时。"
         );
         ensure!(

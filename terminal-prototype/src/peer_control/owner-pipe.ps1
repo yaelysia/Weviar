@@ -15,12 +15,9 @@ try {
     if (!$owner.Equals([Security.Principal.WindowsIdentity]::GetCurrent().User)) {
         throw 'Invalid node management pipe owner.'
     }
-    $upload = [Console]::OpenStandardInput().CopyToAsync($client)
+    [Console]::OpenStandardInput().CopyTo($client)
     $output = [Console]::OpenStandardOutput()
-    $download = $client.CopyToAsync($output)
-    $finished = [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]] @($upload, $download))
-    if ($finished -eq 0) { [void]$upload.GetAwaiter().GetResult() }
-    else { [void]$download.GetAwaiter().GetResult() }
+    $client.CopyTo($output)
     $output.Flush()
 } finally {
     $client.Dispose()
