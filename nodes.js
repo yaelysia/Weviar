@@ -459,7 +459,9 @@ function bar(used,total,label='占用率',tone=''){
 function statusText(label,tone='none'){const a=el('span','badge',label);a.dataset.tone=tone;return a;}
 function amountPair(value,total){return resourceBytes(value)+' / '+resourceBytes(total);}
 function memoryDetail(memory){
-    if (Number.isFinite(memory?.free) && Number.isFinite(memory?.reclaimable))
+    if (!Number.isFinite(memory?.available)) return '未上报';
+    if (Number.isFinite(memory?.free) && Number.isFinite(memory?.reclaimable) &&
+        memory.free>=0 && memory.reclaimable>=0 && memory.free+memory.reclaimable===memory.available)
         return '空闲 '+resourceBytes(memory.free)+' · 预计可回收 '+resourceBytes(memory.reclaimable);
     return '可用量含系统估计可回收内存';
 }

@@ -28,7 +28,10 @@ pub fn valid_resources(v: &Value) -> Option<Value> {
     if !(stamp > 0.0 && stamp < 1e11) {
         return None;
     }
-    let gpus:Vec<_>=v["gpus"].as_array().into_iter().flatten().take(32).filter(|r|r["name"].as_str().is_some_and(|s|!s.is_empty())).map(|r|
+    let classified = v["gpu_classification"] == "discrete-v1";
+    let gpus:Vec<_>=v["gpus"].as_array().into_iter().flatten().take(32).filter(|r|
+        r["name"].as_str().is_some_and(|s| !s.is_empty() && !crate::system::virtual_gpu_name(s) &&
+            (classified || crate::system::known_discrete_gpu_name(s)))).map(|r|
         json!({"name":label(&r["name"],256),"percent":percent(&r["percent"]),"memory":usage(&r["memory"])})).collect();
     let disks: Vec<_> = v["disks"]
         .as_array()
@@ -46,13 +49,43 @@ pub fn valid_resources(v: &Value) -> Option<Value> {
     let mut result = json!({"sampled_at":v["sampled_at"],"os":label(&v["os"],256),"arch":label(&v["arch"],256),
         "cpu":{"model":label(&v["cpu"]["model"],256),"logical":amount(&v["cpu"]["logical"],65536),"percent":percent(&v["cpu"]["percent"])},
         "memory":usage(&v["memory"]),"gpus":gpus,"disks":disks});
-    for key in ["free", "reclaimable"] {
-        if v["memory"].get(key).is_some() {
-            result["memory"][key] = amount(&v["memory"][key],(1<<53)-1);
+    let memory = &v["memory"];
+    if let (Some(free), Some(reclaimable), Some(available)) = (
+        amount(&memory["free"], (1<<53)-1).as_u64(),
+        amount(&memory["reclaimable"], (1<<53)-1).as_u64(),
+        result["memory"]["available"].as_u64(),
+    ) {
+        if free.checked_add(reclaimable) == Some(available) {
+            result["memory"]["free"] = free.into();
+            result["memory"]["reclaimable"] = reclaimable.into();
         }
+    }
+    if classified {
+        result["gpu_classification"] = "discrete-v1".into();
     }
     if v["sampler"] == "rust" {
         result["sampler"] = "rust".into();
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_gpu_rows_and_inconsistent_memory_are_not_republished() {
+        let mut sample = json!({"sampled_at":1,"memory":{"total":100,"available":40,"used":60,"free":30,"reclaimable":20},
+            "gpus":[{"name":"Intel UHD Graphics"},{"name":"NVIDIA GeForce RTX 3060"},{"name":"VMware SVGA"}]});
+        let value = valid_resources(&sample).unwrap();
+        assert_eq!(value["gpus"].as_array().unwrap().len(), 1);
+        assert!(value["memory"].get("free").is_none());
+        sample["memory"]["reclaimable"] = 10.into();
+        sample["gpu_classification"] = "discrete-v1".into();
+        sample["gpus"] = json!([{"name":"Discrete hardware from OS"}]);
+        let value = valid_resources(&sample).unwrap();
+        assert_eq!(value["memory"]["free"], 30);
+        assert_eq!(value["memory"]["reclaimable"], 10);
+        assert_eq!(value["gpus"].as_array().unwrap().len(), 1);
+        assert_eq!(valid_resources(&value), Some(value));
+    }
 }

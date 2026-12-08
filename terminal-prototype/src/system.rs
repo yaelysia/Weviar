@@ -117,7 +117,7 @@ pub(crate) fn logical_cpus()->Option<u32>{
 pub(crate) fn virtual_gpu_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["virtual","vmware","virtio","qxl","hyper-v","parallels","microsoft basic","remote display",
-     "displaylink","aspeed","matrox","llvmpipe","swiftshader","vgpu","tegra","jetson"]
+     "displaylink","aspeed","g200e","llvmpipe","swiftshader","vgpu","nvidia grid","tegra","jetson"]
         .iter().any(|v|name.contains(v))
 }
 
@@ -142,7 +142,7 @@ pub(crate) fn snapshot() -> String {
     };
     let memory = platform::memory().filter(|m| m.total > 0 && m.available <= m.total)
         .map(|m| {
-            let free = m.free.filter(|f| *f <= m.total);
+            let free = m.free.filter(|f| *f <= m.available);
             let reclaimable = free.and_then(|f| m.available.checked_sub(f));
             format!(r#"{{"total":{},"available":{},"used":{},"free":{},"reclaimable":{}}}"#,
                 m.total, m.available, m.total-m.available, number(free), number(reclaimable))
