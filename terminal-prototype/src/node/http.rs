@@ -46,11 +46,16 @@ struct Server {
     controls: Arc<Semaphore>,
 }
 struct Connection {
-    remote: SocketAddrV4,
-    local: SocketAddrV4,
+    source: Source,
     control: Mutex<Option<OwnedSemaphorePermit>>,
     #[cfg(windows)]
     framed: Arc<AtomicBool>,
+}
+#[derive(Clone, Copy)]
+enum Source {
+    Tcp { remote: SocketAddrV4, local: SocketAddrV4 },
+    #[cfg(windows)]
+    OwnerPipe,
 }
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -92,10 +97,13 @@ async fn blocking(f: impl FnOnce() -> Result<Value> + Send + 'static) -> Reply {
     }
 }
 async fn owned(c: &Connection) -> bool {
-    let (client, server) = (c.remote, c.local);
-    tokio::task::spawn_blocking(move || system::socket_owner(client, server))
-        .await
-        .unwrap_or(false)
+    match c.source {
+        Source::Tcp { remote, local } => tokio::task::spawn_blocking(move || system::socket_owner(remote, local))
+            .await
+            .unwrap_or(false),
+        #[cfg(windows)]
+        Source::OwnerPipe => true,
+    }
 }
 
 async fn json_body(parts: &Parts, body: Incoming, limit: usize) -> Result<Value> {
@@ -321,6 +329,14 @@ async fn handle(
     let (parts, body) = req.into_parts();
     let path = parts.uri.to_string();
     #[cfg(windows)]
+    if matches!(connection.source, Source::OwnerPipe)
+        && (parts.method != Method::POST || path != "/api/node-manage")
+    {
+        let mut res = reject(403, "此连接只接受节点管理请求。");
+        res.headers_mut().insert("connection", "close".parse().unwrap());
+        return Ok(res);
+    }
+    #[cfg(windows)]
     let http11 = parts.version == Version::HTTP_11;
     let control = parts.version == Version::HTTP_11
         && peer_control::ROUTES.contains(&path.as_str())
@@ -447,7 +463,7 @@ async fn connection(
     socket: TcpStream,
     server: Arc<Server>,
     _slot: OwnedSemaphorePermit,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) {
     let (Ok(SocketAddr::V4(remote)), Ok(SocketAddr::V4(local))) =
         (socket.peer_addr(), socket.local_addr())
@@ -457,30 +473,41 @@ async fn connection(
     #[cfg(windows)]
     let framed = Arc::new(AtomicBool::new(false));
     let cx = Arc::new(Connection {
-        remote,
-        local,
+        source: Source::Tcp { remote, local },
         control: Mutex::default(),
         #[cfg(windows)]
         framed: framed.clone(),
     });
-    let first = Arc::new(AtomicBool::new(false));
-    let seen = first.clone();
-    let service = service_fn(move |req| {
-        seen.store(true, Ordering::Release);
-        handle(server.clone(), cx.clone(), req)
-    });
-    let socket = TokioIo::new(Socket {
+    let socket = Socket {
         inner: socket,
         write_timer: None,
         #[cfg(windows)]
         framed,
         #[cfg(windows)]
         close_timer: None,
+    };
+    serve_connection(socket, server, cx, stop).await;
+}
+
+async fn serve_connection(
+    socket: impl AsyncRead + AsyncWrite + Unpin,
+    server: Arc<Server>,
+    cx: Arc<Connection>,
+    mut stop: watch::Receiver<bool>,
+) {
+    if *stop.borrow() {
+        return;
+    }
+    let first = Arc::new(AtomicBool::new(false));
+    let seen = first.clone();
+    let service = service_fn(move |req| {
+        seen.store(true, Ordering::Release);
+        handle(server.clone(), cx.clone(), req)
     });
     let future = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(50))
-        .serve_connection(socket, service);
+        .serve_connection(TokioIo::new(socket), service);
     tokio::pin!(future);
     tokio::select! {
         _=&mut future=>return,
@@ -491,6 +518,53 @@ async fn connection(
         _=&mut future=>{},
         _=stop.changed()=>{future.as_mut().graceful_shutdown();let _=future.await;},
     }
+}
+
+#[cfg(windows)]
+async fn pipe_connections(
+    mut pipe: super::owner_pipe::Listener,
+    server: Arc<Server>,
+    slots: Arc<Semaphore>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut tasks = JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            connected = pipe.connect() => {
+                if let Err(ref e) = connected {
+                    if e.raw_os_error() != Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32) {
+                        break connected;
+                    }
+                }
+                let socket = match pipe.accept() { Ok(socket) => socket, Err(e) => break Err(e) };
+                if connected.is_ok() {
+                    if let Ok(slot) = slots.clone().try_acquire_owned() {
+                        let cx = Arc::new(Connection {
+                            source: Source::OwnerPipe,
+                            control: Mutex::default(),
+                            framed: Arc::new(AtomicBool::new(false)),
+                        });
+                        let server = server.clone();
+                        let stop = stop.clone();
+                        tasks.spawn(async move {
+                            let _slot = slot;
+                            serve_connection(socket, server, cx, stop).await;
+                        });
+                    }
+                }
+            }
+            _ = stop.changed() => break Ok(()),
+            _ = tasks.join_next(), if !tasks.is_empty() => (),
+        }
+    };
+    server.node.owner_pipe_ready.store(false, Ordering::Release);
+    drop(pipe);
+    if let Err(error) = result {
+        eprintln!("Windows 节点管理管道已关闭：{error}");
+    }
+    let _ = timeout(Duration::from_secs(2), async {
+        while tasks.join_next().await.is_some() {}
+    }).await;
 }
 
 async fn exit_signal() {
@@ -524,6 +598,14 @@ async fn run(listener: &TcpListener, node: Arc<Node>, marker: &Path) -> Result<(
     let slots = Arc::new(Semaphore::new(32));
     let (stop, _) = watch::channel(false);
     let mut tasks = JoinSet::new();
+    #[cfg(windows)]
+    match super::owner_pipe::Listener::bind(node.port) {
+        Ok(pipe) => {
+            node.owner_pipe_ready.store(true, Ordering::Release);
+            tasks.spawn(pipe_connections(pipe, server.clone(), slots.clone(), stop.subscribe()));
+        }
+        Err(error) => eprintln!("Windows 节点管理管道不可用：{error}"),
+    }
     let background = node.clone();
     let mut end_tick = stop.subscribe();
     let tick = tokio::spawn(async move {

@@ -221,6 +221,54 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
     def setUp(self):
         self.prepare(self.addCleanup)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows named-pipe management')
+    def test_windows_pipe_relay_keeps_http_and_target_checks(self):
+        import base64
+
+        (self.state / 'updates/current.json').write_text(
+            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.start()
+        self.await_get('/api/node-info', 200, lambda body:
+                       'node.management.windows-pipe.v1' in json.loads(body)['capabilities'])
+        locator = self.home / 'ClaudeWorkbench' / f'node-management-{self.port}.json'
+
+        script = Path(__file__).resolve().parents[1] / 'terminal-prototype/src/peer_control/owner-pipe.ps1'
+        command = script.read_text(encoding='utf-8').replace('__PORT__', str(self.port))
+        encoded = base64.b64encode(command.encode('utf-16le')).decode('ascii')
+        powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+
+        def relay(path, method='POST', body=b'', headers=()):
+            first = [f'{method} {path} HTTP/1.1', f'Host: 127.0.0.1:{self.port}',
+                     'X-Wevia-Control: 1', f'Content-Length: {len(body)}', *headers]
+            request = ('\r\n'.join(first) + '\r\n\r\n').encode('ascii') + body
+            with subprocess.Popen([powershell, '-NoLogo', '-NoProfile', '-NonInteractive',
+                                   '-EncodedCommand', encoded],
+                                  env={**os.environ, 'LOCALAPPDATA': str(self.home)},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as client:
+                try:
+                    client.stdin.write(request)
+                    client.stdin.flush()
+                    client.wait(timeout=12)
+                    response = client.stdout.read()
+                    self.assertTrue(response, client.stderr.read().decode('ascii', errors='replace'))
+                    status, _, payload = response.partition(b'\r\n\r\n')
+                    return int(status.split()[1]), json.loads(payload)
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+
+        headers = ('Content-Type: application/json', 'X-Wevia-Management: 1')
+        self.assertEqual(relay('/api/node-health', method='GET')[0], 403)
+        self.assertEqual(relay('/api/node-manage', body=b'{}')[0], 403)
+        body = json.dumps({'recipient': 'f' * 64, 'account': 'fixture',
+                           'operation': 'status', 'params': {}}).encode('ascii')
+        status, received = relay('/api/node-manage', body=body, headers=headers)
+        self.assertEqual(status, 400, received)
+        self.assertIn('身份不匹配', received['error'])
+        self.reap()
+        self.assertFalse(locator.exists())
+
     @unittest.skipUnless(os.name == 'nt', 'Windows exclusive TCP binding')
     def test_exclusive_fixed_port_restarts_after_client_reads_the_complete_response(self):
         self.start()

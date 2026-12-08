@@ -2,6 +2,7 @@
 //! The caller supplies the pairing-scoped SSH configuration; this module owns
 //! connection reuse, request serialization, deadlines and process teardown.
 use command_group::{CommandGroup, GroupChild};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::collections::HashMap;
@@ -18,6 +19,13 @@ mod pipe;
 const MAX_REPLY: usize = 8 * 1024 * 1024;
 const MAX_HEAD: usize = 64 * 1024;
 pub const ROUTES: [&str; 3] = ["/api/node-info", "/api/directory", "/api/node-manage"];
+pub(crate) const WINDOWS_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v1";
+
+fn windows_pipe_command(port: u16) -> String {
+    let script = include_str!("peer_control/owner-pipe.ps1").replace("__PORT__", &port.to_string());
+    let bytes: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}", STANDARD.encode(bytes))
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -203,7 +211,7 @@ struct Transport {
 }
 
 impl Transport {
-    fn start(argv: &[String], port: u16, strict: bool) -> io::Result<Self> {
+    fn start(argv: &[String], port: u16, strict: bool, owner_pipe: bool) -> io::Result<Self> {
         if argv.len() < 3 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -215,8 +223,12 @@ impl Transport {
         if strict {
             cmd.args(["-o", "StrictHostKeyChecking=yes"]);
         }
-        cmd.args(["-T", "-W", &format!("127.0.0.1:{port}"), "peer"])
-            .env("RUST_LOG", "iroh=debug")
+        if owner_pipe {
+            cmd.args(["-T", "peer", &windows_pipe_command(port)]);
+        } else {
+            cmd.args(["-T", "-W", &format!("127.0.0.1:{port}"), "peer"]);
+        }
+        cmd.env("RUST_LOG", "iroh=debug")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -334,6 +346,35 @@ impl Channel {
     where
         F: Fn() -> io::Result<Vec<String>>,
     {
+        self.request_with(command, port, route, payload, timeout, false)
+    }
+
+    pub(crate) fn request_management<F>(
+        &self,
+        command: F,
+        port: u16,
+        payload: &[u8],
+        timeout: Duration,
+        owner_pipe: bool,
+    ) -> Result<Reply, Error>
+    where
+        F: Fn() -> io::Result<Vec<String>>,
+    {
+        self.request_with(command, port, "/api/node-manage", Some(payload), timeout, owner_pipe)
+    }
+
+    fn request_with<F>(
+        &self,
+        command: F,
+        port: u16,
+        route: &str,
+        payload: Option<&[u8]>,
+        timeout: Duration,
+        owner_pipe: bool,
+    ) -> Result<Reply, Error>
+    where
+        F: Fn() -> io::Result<Vec<String>>,
+    {
         if !ROUTES.contains(&route) {
             return Err(Error::Route);
         }
@@ -379,7 +420,7 @@ impl Channel {
                     return Err(Error::Closed);
                 }
                 state.transport = Some(
-                    Transport::start(&argv, port, route == "/api/node-manage")
+                    Transport::start(&argv, port, route == "/api/node-manage", owner_pipe)
                         .map_err(Error::Start)?,
                 );
             }

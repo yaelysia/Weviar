@@ -47,6 +47,8 @@ pub struct Node {
     pub csrf: String,
     pub trial: AtomicBool,
     pub exit: AtomicBool,
+    #[cfg(windows)]
+    pub(super) owner_pipe_ready: AtomicBool,
     stopping: AtomicBool,
     slot: Option<String>,
     state_id: String,
@@ -196,6 +198,8 @@ impl Node {
             agents: Cache::new(json!({})),
             claude: Cache::new(json!({"label":"正在检测 Claude Code","message":"","ready":false})),
             storage_ready: false.into(),
+            #[cfg(windows)]
+            owner_pipe_ready: false.into(),
         });
         if !trial {
             node.install();
@@ -265,6 +269,10 @@ impl Node {
             (l.running, l.endpoint.clone(), l.port)
         };
         let mut caps = vec!["node.management.v1"];
+        #[cfg(windows)]
+        if self.owner_pipe_ready.load(Ordering::Acquire) {
+            caps.push(crate::peer_control::WINDOWS_MANAGEMENT_PIPE);
+        }
         if !endpoint.is_empty() {
             caps.push("terminal.ssh");
         }

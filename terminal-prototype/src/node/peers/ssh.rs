@@ -1,6 +1,6 @@
 use super::*;
 use crate::capabilities;
-use crate::peer_control::{Channel, Reply};
+use crate::peer_control::{Channel, Reply, WINDOWS_MANAGEMENT_PIPE};
 use command_group::{CommandGroup, GroupChild};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -67,15 +67,27 @@ impl Peers {
         pairing: &str,
         payload: &Value,
     ) -> Result<(u16, Value)> {
-        let channel = self.channel(id, user, pairing)?;
+        let (channel, owner_pipe) = {
+            let reg = lock(&self.inner);
+            let pair = self.checked(&reg, id, user, pairing)?;
+            let node = reported(&pair.entry);
+            let owner_pipe = node["platform"] == "windows"
+                && node["capabilities"].as_array().is_some_and(|caps| {
+                    caps.iter().any(|cap| cap == WINDOWS_MANAGEMENT_PIPE)
+                });
+            let key = if owner_pipe { format!("{pairing}:windows-management-pipe") } else { pairing.into() };
+            let channel = self.pool.channel((id.into(), user.into(), key))
+                .map_err(|_| anyhow!("设备配对已变化。"))?;
+            (channel, owner_pipe)
+        };
         let make = || self.ssh(id, user, pairing).map_err(std::io::Error::other);
         let Reply(status, value, _) = channel
-            .request(
+            .request_management(
                 make,
                 self.port,
-                "/api/node-manage",
-                Some(&serde_json::to_vec(payload)?),
+                &serde_json::to_vec(payload)?,
                 Duration::from_secs(70),
+                owner_pipe,
             )
             .map_err(|_| anyhow!("未收到节点管理结果，请先读取实际状态。"))?;
         Ok((status, as_json(&value)?))

@@ -389,6 +389,8 @@ pub fn launcher(app: &Path) -> Result<PathBuf> {
 pub mod events;
 
 pub mod http;
+#[cfg(windows)]
+mod owner_pipe;
 
 #[cfg(windows)]
 mod compat;
