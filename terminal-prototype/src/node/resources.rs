@@ -104,6 +104,9 @@ fn gpu_labels<'a>(names: impl Iterator<Item = &'a str>) -> Vec<Value> {
 }
 
 fn gpu_names() -> Vec<Value> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Vec::new();
+    }
     if cfg!(target_os = "macos") {
         let v = serde_json::from_str::<Value>(&command(
             "system_profiler",
@@ -112,14 +115,31 @@ fn gpu_names() -> Vec<Value> {
         ))
         .unwrap_or_default();
         return gpu_labels(v["SPDisplaysDataType"].as_array().into_iter().flatten()
-            .filter_map(|r| r["sppci_model"].as_str()));
+            .filter(|r| r["spdisplays_vram"].is_string() && !r["spdisplays_vram_shared"].is_string())
+            .filter_map(|r| r["sppci_model"].as_str())
+            .filter(|name| !crate::system::virtual_gpu_name(name)));
     }
+    let vulkan = command("vulkaninfo", &["--summary"], 6);
+    let mut discrete = Vec::new();
+    let mut is_discrete = false;
+    let mut classified = false;
+    for line in vulkan.lines() {
+        let line = line.trim();
+        if line.starts_with("GPU") && line.ends_with(':') {is_discrete=false;}
+        if let Some((key,value))=line.split_once('=') {
+            if key.trim()=="deviceType" {classified=true;is_discrete=value.trim()=="PHYSICAL_DEVICE_TYPE_DISCRETE_GPU";}
+            if key.trim()=="deviceName" && is_discrete && !crate::system::virtual_gpu_name(value) {
+                discrete.push(value.trim());
+            }
+        }
+    }
+    if classified {return gpu_labels(discrete.into_iter());}
     let listing = command("lspci", &[], 6);
     gpu_labels(listing.lines().filter_map(|row| {
         let (_, description) = row.split_once(char::is_whitespace)?;
         let (kind, name) = description.trim_start().split_once(':')?;
         matches!(kind, "VGA compatible controller" | "3D controller" | "Display controller")
-            .then(|| name.trim())
+            .then(|| name.trim()).filter(|name|crate::system::known_discrete_gpu_name(name))
     }))
 }
 pub(super) fn os_release() -> &'static str {
@@ -184,6 +204,7 @@ pub fn collect() -> Result<Value> {
         let Some(name) = fields.next() else {
             continue;
         };
+        if crate::system::virtual_gpu_name(name) {continue;}
         let mut gpu = json!({"name":name,"percent":percent});
         if let (Some(u), Some(t)) = (used, total) {
             if u <= t && t > 0 && t <= u64::MAX / (1 << 20) {

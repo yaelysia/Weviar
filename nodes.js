@@ -454,6 +454,11 @@ function bar(used,total,label='占用率',tone=''){
 }
 function statusText(label,tone='none'){const a=el('span','badge',label);a.dataset.tone=tone;return a;}
 function amountPair(value,total){return resourceBytes(value)+' / '+resourceBytes(total);}
+function memoryDetail(memory){
+    if (Number.isFinite(memory?.free) && Number.isFinite(memory?.reclaimable))
+        return '空闲 '+resourceBytes(memory.free)+' · 预计可回收 '+resourceBytes(memory.reclaimable);
+    return '可用量含系统估计可回收内存';
+}
 function validPct(used,total){return Number.isFinite(used)&&Number.isFinite(total)&&total>0?resourcePercent(used/total*100):'未知';}
 function rowCell(value,cls=''){return el('td',cls,value);}
 function makeTable(headers,rows,cls='data-table'){
@@ -484,7 +489,7 @@ function renderResources(){
     updateList('resource-detail',[layout.selected,current],()=>{
         if(!s)return [el('div','panel missing-info',current?'等待节点资源采样。':'请先配对设备以获取资源数据。')];
         const items=[metricCard('CPU · '+(s.cpu?.logical??'未知')+' 逻辑核',resourcePercent(s.cpu?.percent),s.cpu?.model||'型号未知',s.cpu?.percent,100),
-            metricCard('内存 · 已用 / 总量',amountPair(s.memory?.used,s.memory?.total),'可用 '+resourceBytes(s.memory?.available),s.memory?.used,s.memory?.total)];
+            metricCard('内存 · 可用 / 总量',amountPair(s.memory?.available,s.memory?.total),memoryDetail(s.memory),s.memory?.used,s.memory?.total)];
         for(const g of s.gpus||[]){
             const box=metricCard('GPU · 利用率',resourcePercent(g.percent),g.name,g.percent,100);
             box.append(el('div','gpu-memory',small('显存'),el('strong','',amountPair(g.memory?.used,g.memory?.total)),bar(g.memory?.used,g.memory?.total,'显存占用')));
@@ -625,13 +630,13 @@ function renderOverview(){
     updateList('overview-summary',rows,()=>[
         summaryItem('可用节点',ready.length+' / '+rows.length,'含当前设备 · '+(rows.length-ready.length)+' 台待更新'),
         summaryItem('在线逻辑核心',String(sumReported(ready.map(r => r.sample.cpu?.logical)) ?? '未知'),'按已上报核心数汇总'),
-        summaryItem('在线可用内存',resourceBytes(sumReported(ready.map(r => r.sample.memory?.available))),'按已上报内存汇总'),
+        summaryItem('在线可用内存',resourceBytes(sumReported(ready.map(r => r.sample.memory?.available))),'含系统估计可回收内存'),
         summaryItem('在线可用 NVIDIA 显存',resourceBytes(sumReported(ready.flatMap(r => (r.sample.gpus || []).map(g => g.memory?.available)))),'按已上报显存汇总')
     ]);
     updateList('overview-devices',rows,()=>[makeTable(['设备 / 状态','CPU','可用内存 / 总量','GPU / 可用显存','磁盘可用 / 总量','操作'],rows.map(r=>{
         const s=r.sample;
         const cpu=el('div','overview-cpu',el('strong','',resourcePercent(s?.cpu?.percent)),bar(s?.cpu?.percent,100,'CPU 占用'),small(s?.cpu?.model||'型号未知'),small(s?.cpu?.logical?s.cpu.logical+' 逻辑核':''));
-        const ram=el('div','overview-ram',el('strong','',amountPair(s?.memory?.available,s?.memory?.total)),bar(s?.memory?.used,s?.memory?.total,'内存占用'),small('已用 '+resourceBytes(s?.memory?.used)));
+        const ram=el('div','overview-ram',el('strong','',amountPair(s?.memory?.available,s?.memory?.total)),bar(s?.memory?.used,s?.memory?.total,'内存占用'),small(memoryDetail(s?.memory)));
         const gpu=el('div','overview-gpu',...(s?.gpus?.length?s.gpus.map(g=>el('div','overview-gpu-row',small(g.name),el('strong','',g.memory?.total!=null?amountPair(g.memory.available,g.memory.total):'显存未知'),bar(g.memory?.used,g.memory?.total,'显存占用'),small('GPU '+resourcePercent(g.percent)))):[small('未上报')]));
         const disks=el('div','overview-volumes',...(s?.disks?.length?s.disks.map(d=>el('div','overview-volume',el('span','overview-volume-name',d.path),bar(d.used,d.total,'磁盘占用'),small(amountPair(d.available,d.total)))):[small('未上报')]));
         const tr=el('tr','',rowCell(el('div','overview-device',button(r.name,()=>selectDevice(r.id),'text-button node-name'),small(s?.os||'系统未知'),resourceState(r))),rowCell(cpu),rowCell(ram),rowCell(gpu),rowCell(disks),rowCell(button('详情',()=>selectDevice(r.id),'text-button')));if(r.stale)tr.className='stale-row';return tr;

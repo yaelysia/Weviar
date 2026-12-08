@@ -46,6 +46,11 @@ pub fn valid_resources(v: &Value) -> Option<Value> {
     let mut result = json!({"sampled_at":v["sampled_at"],"os":label(&v["os"],256),"arch":label(&v["arch"],256),
         "cpu":{"model":label(&v["cpu"]["model"],256),"logical":amount(&v["cpu"]["logical"],65536),"percent":percent(&v["cpu"]["percent"])},
         "memory":usage(&v["memory"]),"gpus":gpus,"disks":disks});
+    for key in ["free", "reclaimable"] {
+        if v["memory"].get(key).is_some() {
+            result["memory"][key] = amount(&v["memory"][key],(1<<53)-1);
+        }
+    }
     if v["sampler"] == "rust" {
         result["sampler"] = "rust".into();
     }

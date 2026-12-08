@@ -565,6 +565,8 @@ def verify(package, require_rclone=False):
                     panel = json.load(response)
             ram = panel['local_resources']['memory']
             assert ram['total'] > 0 and ram['used'] + ram['available'] == ram['total'], ram
+            if ram.get('free') is not None and ram.get('reclaimable') is not None:
+                assert ram['free'] + ram['reclaimable'] == ram['available'], ram
             verify_panel_events(opener, origin, panel['csrf'])
             assert panel['agent_skills'] == ['codex'], panel['agent_skills']
             expected = source_skill.read_text(encoding='utf-8').replace('__WORKBENCH_COMMAND__', invocation)
