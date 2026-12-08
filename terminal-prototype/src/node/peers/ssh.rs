@@ -57,13 +57,19 @@ impl Peers {
     pub fn terminal_rpc(&self,id:&str,user:&str,token:&str,platform:&str,payload:&Value)->Result<Value> {
         use base64::{engine::general_purpose::STANDARD,Engine};
         let wrapper=match platform {
-            "windows"=>r#"powershell.exe -NoLogo -NoProfile -NonInteractive -Command "$data=[Console]::In.ReadToEnd(); $data | & (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ClaudeWorkbench\bin\workbench.exe') terminal-rpc""#,
-            "linux"|"darwin"=>r#"exec "$HOME/.local/share/claude-workbench/bin/workbench" terminal-rpc"#,
+            "windows"=>{
+                // Protect the fixed script from expansion by a PowerShell
+                // default SSH shell. Only ASCII transport data reaches stdin.
+                let script=r#"$data=[Console]::In.ReadToEnd(); $OutputEncoding=[Text.Encoding]::ASCII; $data | & (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ClaudeWorkbench\bin\workbench.exe') terminal-rpc; exit $LASTEXITCODE"#;
+                let bytes:Vec<u8>=script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",STANDARD.encode(bytes))
+            }
+            "linux"|"darwin"=>r#"exec "$HOME/.local/share/claude-workbench/bin/workbench" terminal-rpc"#.into(),
             _=>bail!("尚未识别执行设备平台；请先探测，或短命令使用 ssh 模式"),
         };
         let argv=self.ssh(id,user,token)?;
         let data=STANDARD.encode(serde_json::to_vec(payload)?);
-        let (status,bytes,_) = legacy(&argv,&["-T","-o","StrictHostKeyChecking=yes","peer",wrapper],Some(data.as_bytes()),65,
+        let (status,bytes,_) = legacy(&argv,&["-T","-o","StrictHostKeyChecking=yes","peer",&wrapper],Some(data.as_bytes()),65,
             ||self.checked(&lock(&self.inner),id,user,token).is_err())
             .context("未收到目标账户的完整执行结果；写操作可能已受理，请查询原任务，勿盲目重试")?;
         self.checked(&lock(&self.inner),id,user,token)?;
