@@ -21,13 +21,7 @@ pub fn install(app: &Path) -> Result<()> {
     } else {
         std::env::current_exe()?
     };
-    let python = if cfg!(windows) && app.join("runtime/python.exe").is_file() {
-        app.join("runtime/python.exe")
-    } else {
-        crate::node::components::executable("python3").unwrap_or_else(|| launcher.clone())
-    };
-    let binding =
-        json!({"native":launcher,"python":python,"helper":app.join("wevia_storage_peer.py")});
+    let binding = json!({"native":launcher});
     let path = home.join("storage-helper-v1.json");
     if crate::node::json_file(&path).ok().as_ref() != Some(&binding) {
         crate::node::write_json(&path, &binding)?;
@@ -54,7 +48,7 @@ pub fn install(app: &Path) -> Result<()> {
 pub(super) fn helper_command(platform: &str) -> String {
     if platform == "windows" {
         use base64::Engine;
-        let script = r#"$ErrorActionPreference='Stop';$b=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $env:LOCALAPPDATA 'ClaudeWorkbench\storage-helper-v1.json')|ConvertFrom-Json;$p=New-Object Diagnostics.ProcessStartInfo;if($b.native){$p.FileName=$b.native;$p.Arguments='__storage-helper'}else{$p.FileName=$b.python;$p.Arguments='-B -X utf8 "'+$b.helper+'"'};$p.UseShellExecute=$false;$c=[Diagnostics.Process]::Start($p);$c.WaitForExit();exit $c.ExitCode"#;
+        let script = r#"$ErrorActionPreference='Stop';$b=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $env:LOCALAPPDATA 'ClaudeWorkbench\storage-helper-v1.json')|ConvertFrom-Json;if(!$b.native){exit 1};$p=New-Object Diagnostics.ProcessStartInfo;$p.FileName=$b.native;$p.Arguments='__storage-helper';$p.UseShellExecute=$false;$c=[Diagnostics.Process]::Start($p);$c.WaitForExit();exit $c.ExitCode"#;
         format!(
             "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
             base64::engine::general_purpose::STANDARD.encode(
@@ -65,8 +59,7 @@ pub(super) fn helper_command(platform: &str) -> String {
             )
         )
     } else {
-        let legacy="import json,os,pathlib;b=json.loads((pathlib.Path.home()/'.local/share/claude-workbench/storage-helper-v1.json').read_text(encoding='utf-8'));os.execv(b['python'],[b['python'],'-B','-X','utf8',b['helper']])";
-        format!("if test -x \"$HOME/.local/share/claude-workbench/storage-helper.sh\"; then exec \"$HOME/.local/share/claude-workbench/storage-helper.sh\"; fi; exec python3 -I -B -c {}",shell_words::quote(legacy))
+        r#"exec "$HOME/.local/share/claude-workbench/storage-helper.sh""#.into()
     }
 }
 

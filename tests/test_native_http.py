@@ -528,8 +528,9 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         cli.chmod(0o700)
         (self.state / 'providers.json').write_text('["agent.codex"]', encoding='utf-8')
         self.start()
-        health = json.loads(self.await_get('/api/node-info', 200))
+        health = json.loads(self.await_get('/api/node-health', 200))
         self.assertEqual(set(health), {'protocol', 'version', 'state_id', 'endpoint'})
+        self.assertEqual(self.request('GET', '/api/node-info')[0], 503)
         self.assertEqual(self.request('GET', '/')[0], 503)
 
         pointer = self.state / 'updates/current.json'

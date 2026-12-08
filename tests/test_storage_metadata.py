@@ -75,50 +75,6 @@ class StorageMetadataTest(unittest.TestCase):
             self.assertEqual((row['phase'], row['failure']['code']), ('error', 'conflict'))
             self.assertEqual(row['failure']['message'], row['error'])
 
-    def test_copy_selects_peer_routes_only_for_an_advertised_destination(self):
-        endpoint = 'd' * 64
-        source_id = 'peer/' + endpoint
-        info = {'platform': 'linux', 'capabilities': [storage.PEER_TRANSFER]}
-        with tempfile.TemporaryDirectory() as directory:
-            state = Path(directory)
-            node = SimpleNamespace(state=state, device={'endpoint': 'a' * 64}, lock=threading.Lock(),
-                                   peers={endpoint: {'ssh_user': 'paired', 'result': {'node': info}}},
-                                   directory={}, ssh_command=lambda *_: ['ssh', '-tt', 'node'],
-                                   update_in_progress=lambda _: False)
-            api = storage.Storage(node)
-            self.addCleanup(api.close)
-            size = storage.PEER_COPY_MIN_BYTES
-            def query(operation, paths, *args, **kwargs):
-                if operation == 'lsjson':
-                    return json.dumps({'IsDir': is_dir, 'Size': size}).encode()
-                self.assertEqual(operation, 'backend')
-                return json.dumps({'Name': 'sftp', 'Root': paths[1].split(':', 1)[1]}).encode()
-            target = {'source': source_id, 'path': '/target'}
-            remote = {'source': source_id, 'path': '/source/data'}
-            local = {'source': 'local', 'path': str(state / 'data')}
-            # The private SFTP environment is created after checking the user's options.
-            clean = {k: v for k, v in os.environ.items() if not k.startswith('RCLONE_')}
-            with patch.dict(os.environ, clean, clear=True), patch.object(api, 'query', side_effect=query), patch.object(
-                    storage, 'program', return_value='rclone'), patch.object(api, 'start_copy') as launch:
-                for src, is_dir, expected in [(remote, False, 'copy'), (local, True, 'upload'), (local, False, None)]:
-                    api.copy(src, target, is_dir)
-                    plan = launch.call_args.kwargs['plan']
-                    self.assertEqual(plan['op'] if plan else None, expected)
-                    if plan:
-                        self.assertEqual(plan['target'], '/target/data')
-                        self.assertIn('StrictHostKeyChecking=yes', plan['ssh'])
-                is_dir = False
-                size -= 1
-                api.copy(remote, target, False)
-                self.assertIsNone(launch.call_args.kwargs['plan'])
-                size += 1
-                with patch.dict(os.environ, RCLONE_FILTER='- *.tmp'):
-                    api.copy(remote, target, False)
-                    self.assertIsNone(launch.call_args.kwargs['plan'])
-                info['capabilities'].clear()
-                api.copy(remote, target, False)
-                self.assertIsNone(launch.call_args.kwargs['plan'])
-
     def test_archive_phase_survives_subsequent_native_stats_and_panel_restart(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -131,19 +87,6 @@ class StorageMetadataTest(unittest.TestCase):
             with patch.object(api, 'records', return_value=[{'id': job.name, 'phase': 'running'}]):
                 row = api.status()['jobs'][0]
             self.assertEqual((row['stage'], row['bytes'], row['total']), ('materialize', 3, 8))
-
-    def test_fallback_drops_probe_status_and_errors(self):
-        with tempfile.TemporaryDirectory() as temp:
-            job = Path(temp)
-            def decline(plan, folder, log):
-                log.write(b'{"level":"error","msg":"immutable file modified"}\n')
-                (folder / 'archive.sent').touch()
-            with (job / 'transfer.log').open('ab', buffering=0) as log, patch(
-                    'wevia_storage_peer.run_peer', side_effect=decline):
-                result = storage.run_transfer([[sys.executable, '-c', 'raise SystemExit(1)']], {'op': 'upload'}, job, log)
-            self.assertEqual(result, 'error')
-            self.assertFalse((job / 'archive.sent').exists())
-            self.assertEqual((job / 'transfer.log').read_bytes(), b'')
 
     def test_conflict_survives_after_per_file_errors_leave_the_log_tail(self):
         for event in ({'level': 'notice', 'stats': {'lastError': 'immutable file modified'}},

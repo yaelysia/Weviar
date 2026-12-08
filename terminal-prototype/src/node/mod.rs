@@ -98,13 +98,7 @@ pub fn active_app(app: &Path, state: &Path) -> PathBuf {
         {
             return None;
         }
-        let candidate = state.join("updates/versions").join(slot);
-        let nested = candidate.join("app");
-        let entry = if nested.join("wevia-release.json").is_file() {
-            nested
-        } else {
-            candidate
-        };
+        let entry = state.join("updates/versions").join(slot).join("app");
         (has_entry(&entry) && version(&entry).ok()?.as_str() == v).then_some(entry)
     })();
     selected.unwrap_or_else(|| app.to_owned())
@@ -114,28 +108,11 @@ fn native_manifest(app: &Path) -> bool {
     json_file(&app.join("wevia-release.json")).is_ok_and(|v| v["node_runtime"] == "rust")
 }
 fn has_entry(app: &Path) -> bool {
-    if native_manifest(app) {
-        launcher(app).is_ok_and(|p| p.is_file())
-    } else {
-        app.join("workbench_node.py").is_file()
-    }
+    native_manifest(app) && launcher(app).is_ok_and(|p| p.is_file())
 }
 pub fn node_command(app: &Path, action: &str) -> Command {
-    if native_manifest(app) {
-        let mut command = Command::new(runtime_launcher(app).expect("absolute installation path"));
-        command.arg(action);
-        return command;
-    }
-    let python = if cfg!(windows) {
-        app.join("runtime/python.exe")
-    } else {
-        "python3".into()
-    };
-    let mut command = Command::new(python);
-    command
-        .args(["-B", "-X", "utf8"])
-        .arg(app.join("workbench_node.py"))
-        .arg(action);
+    let mut command = Command::new(runtime_launcher(app).expect("absolute installation path"));
+    command.arg(action);
     command
 }
 
@@ -228,14 +205,12 @@ impl LocalNode {
     }
 
     pub fn health(&self) -> Value {
-        for path in ["/api/node-health", "/api/node-info"] {
-            match self.http.get(&format!("{}{path}", self.origin)).call() {
-                Ok(reply) => return reply.into_json().unwrap_or(Value::Null),
-                Err(ureq::Error::Status(404, _)) => continue,
-                Err(_) => break,
-            }
-        }
-        Value::Null
+        self.http
+            .get(&format!("{}/api/node-health", self.origin))
+            .call()
+            .ok()
+            .and_then(|reply| reply.into_json().ok())
+            .unwrap_or(Value::Null)
     }
 }
 
@@ -313,13 +288,7 @@ pub fn start(app: &Path, state: &Path, workbench: bool, open: bool) -> Result<()
         if info["protocol"] != 1 {
             return Ok(false);
         }
-        let matches = match info["state_id"].as_str().filter(|s| !s.is_empty()) {
-            Some(other) => other == id,
-            None => ["node.pid", "nodes.pid"]
-                .iter()
-                .any(|p| state.join(p).is_file()),
-        };
-        ensure!(matches, "节点端口已被其他状态目录使用。");
+        ensure!(info["state_id"] == id, "节点端口已被其他状态目录使用。");
         Ok(true)
     };
     let already_running = ready()?;
@@ -416,6 +385,3 @@ pub mod events;
 pub mod http;
 #[cfg(windows)]
 mod owner_pipe;
-
-#[cfg(windows)]
-mod compat;

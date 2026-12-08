@@ -248,7 +248,7 @@ fn unpack(archive: &Path, destination: &Path, new: &str, target: &str) -> Result
             to.set_permissions(fs::Permissions::from_mode(mode))?;
         }
     }
-    let app = app_dir(destination);
+    let app = destination.join("app");
     let bin = app.join("terminal-bin").join(target);
     for item in ["workbench", "workbench-terminal"] {
         ensure!(
@@ -259,30 +259,16 @@ fn unpack(archive: &Path, destination: &Path, new: &str, target: &str) -> Result
     }
     ensure!(
         super::has_entry(&app)
-            && (super::native_manifest(&app) || app.join("wevia_update.py").is_file())
             && (app.join("web/nodes.html").is_file() || app.join("nodes.html").is_file()),
-        "安装包缺少节点组件。"
-    );
-    ensure!(
-        !cfg!(windows) || super::native_manifest(&app) || app.join("runtime/python.exe").is_file(),
-        "安装包缺少 Windows 节点运行时。"
+        "安装包缺少 Rust 节点组件。"
     );
     ensure!(version(&app)? == new, "安装包版本与发布标签不一致。");
     Ok(())
 }
 
-fn app_dir(install: &Path) -> PathBuf {
-    if install.join("app/wevia-release.json").is_file() {
-        install.join("app")
-    } else {
-        install.to_owned()
-    }
-}
-
 fn same_identity(before: &Value, now: &Value) -> bool {
-    ["endpoint", "state_id"]
-        .iter()
-        .all(|key| before[key].as_str().unwrap_or("").is_empty() || before[key] == now[key])
+    before["state_id"] == now["state_id"]
+        && (before["endpoint"] == "" || before["endpoint"] == now["endpoint"])
 }
 
 fn verify(
@@ -354,10 +340,11 @@ fn switch(
 ) -> Result<()> {
     let local = LocalNode::new()?;
     let old = version(app)?;
+    let id = super::state_id(state)?;
     let prepare = || -> Result<_> {
         let before = local.health();
         ensure!(
-            before["version"] == old && read_pid(state)? == Some(pid),
+            before["version"] == old && before["state_id"] == id && read_pid(state)? == Some(pid),
             "节点面板进程已经变化，请重新检查。"
         );
         let log = node_log(state)?;
@@ -393,7 +380,7 @@ fn switch(
     };
     let mut candidate_process = None;
     let attempt = (|| -> Result<()> {
-        let mut child = launch_node(&app_dir(next), state, &log, workbench)?;
+        let mut child = launch_node(&next.join("app"), state, &log, workbench)?;
         let checked = verify(&local, &mut child, state, new, &before);
         candidate_process = Some(child);
         checked?;

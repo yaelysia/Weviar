@@ -30,10 +30,6 @@ def bind(lib):
     lib.wevia_storage_stream_page.argtypes = (
         ctypes.c_ssize_t, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t)
     lib.wevia_storage_stream_page.restype = ctypes.c_void_p
-    lib.wevia_storage_source_manifest.argtypes = (ctypes.c_char_p,)
-    lib.wevia_storage_source_manifest.restype = ctypes.c_void_p
-    lib.wevia_storage_archive_manifest.argtypes = (ctypes.c_ssize_t, ctypes.c_char_p)
-    lib.wevia_storage_archive_manifest.restype = ctypes.c_void_p
     return lib
 
 
@@ -108,24 +104,3 @@ class DirectoryStream:
     def page(self, boundary, consumed, limit):
         return native.read_json(self.lib, 'wevia_storage_stream_page', file_handle(self.stream),
                                 self.request, json.dumps(boundary).encode(), min(consumed, (1 << 63)-1), limit)
-
-
-def source_manifest(lib, source, cancel, limits):
-    try:
-        request = json.dumps(dict(source=os.fspath(source), cancel=os.fspath(cancel), limits=limits),
-                             ensure_ascii=False).encode()
-    except UnicodeEncodeError:
-        return None
-    result = native.read_json(bind(lib), 'wevia_storage_source_manifest', request)
-    if 'error' in result:
-        raise OSError(result['error'])
-    return result['entries']
-
-
-def archive_manifest(lib, path, limits):
-    with path.open('rb') as stream:
-        result = native.read_json(bind(lib), 'wevia_storage_archive_manifest', file_handle(stream),
-                                  json.dumps(limits).encode())
-    if 'error' in result:
-        raise ValueError(result['error'])
-    return result['entries']

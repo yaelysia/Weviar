@@ -142,7 +142,7 @@ async fn get(server: &Server, c: &Connection, req: &Parts, path: &str) -> Reply 
         return reject(403, "仅允许从回环地址访问");
     }
     let trial = server.node.trial.load(Ordering::Acquire);
-    if path == "/api/node-health" || (trial && path == "/api/node-info") {
+    if path == "/api/node-health" {
         let node = server.node.clone();
         return blocking(move || Ok(node.health())).await;
     }
@@ -764,16 +764,6 @@ mod windows_socket {
 }
 
 pub fn serve(app: &Path, state: &Path, port: u16, workbench: bool) -> Result<()> {
-    serve_in_process(app, state, port, workbench, false)
-}
-
-pub(super) fn serve_in_process(
-    app: &Path,
-    state: &Path,
-    port: u16,
-    workbench: bool,
-    legacy_windows: bool,
-) -> Result<()> {
     #[cfg(windows)]
     let listener = windows_socket::listen(port)?;
     #[cfg(not(windows))]
@@ -801,16 +791,10 @@ pub(super) fn serve_in_process(
             Err(e) => return Err(e.into()),
         }
         write_json(&pid_file, &json!(pid))?;
-        if legacy_windows {
-            write_json(&state.join("nodes.pid"), &json!(pid))?;
-        }
         rt.block_on(run(&listener, node.clone(), &marker))
     })();
     node.shutdown();
     let _ = fs::remove_file(marker);
-    if legacy_windows {
-        let _ = fs::remove_file(state.join("nodes.pid"));
-    }
     // Keep a single listener through publication and cleanup of this PID.
     // Deregister it from the reactor explicitly, with no duplicated Winsock
     // provider handle surviving in independent component processes.

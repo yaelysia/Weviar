@@ -37,8 +37,6 @@ RC_NAME = 'rclone' + SUFFIX
 REMOTE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9 ._@+-]*')
 # Use a private SFTP config name alongside the user's actual Rclone remotes.
 PEER_CONFIG = 'wevia_' + uuid.uuid4().hex + '_'
-PEER_TRANSFER = 'storage.peer-transfer.v1'
-PEER_COPY_MIN_BYTES = 1024 * 1024
 ENDPOINT = re.compile(r'[0-9a-f]{64}')
 WIN_DRIVE = re.compile(r'^/?([a-zA-Z]):(?:/|$)')
 BROWSE_PAGE = 200
@@ -997,36 +995,6 @@ class Storage:
         endpoint = self.node.device.get('endpoint')
         return not endpoint or 'peer/' + endpoint in (source, destination)
 
-    def peer_transfer_plan(self, source, destination, src_path, folder, target, directory, source_stat, env, executable):
-        # Called under node.lock after both pairing bindings have been rechecked.
-        peer_source = destination['source']
-        if not peer_source.startswith('peer/'):
-            return None
-        if source['source'] == peer_source:
-            # For tiny files two extra namespace checks cost more than forwarding the data.
-            size = source_stat.get('Size')
-            if not directory and (type(size) is not int or size < PEER_COPY_MIN_BYTES):
-                return None
-            operation = 'copy'
-        elif source['source'] == 'local' and directory:
-            operation = 'upload'
-        else:
-            return None
-        peer, _ = self.checked_peer(destination)
-        info = (peer.get('result') or {}).get('node') or peer.get('last_node') or {}
-        platform = info.get('platform')
-        if PEER_TRANSFER not in (info.get('capabilities') or []) or platform not in ('linux', 'darwin', 'windows'):
-            return None
-        # Rclone environment options can change selection, limits and the bytes
-        # written. Leave the whole transfer with the configured client in that case.
-        if any(key.startswith('RCLONE_') and key != 'RCLONE_CONFIG' for key in os.environ):
-            return None
-        remote = PEER_CONFIG + peer_source.partition('/')[2]
-        ssh = next(csv.reader([env['RCLONE_CONFIG_' + remote.upper() + '_SSH']], delimiter=' '))
-        return {'op': operation, 'ssh': ssh, 'platform': platform, 'rclone': executable,
-                'remote': remote, 'source': src_path, 'folder': folder, 'target': target, 'directory': directory,
-                'sourceStat': {k: source_stat.get(k) for k in ('IsDir', 'Size', 'ModTime')}}
-
     def copy(self, source, destination, directory):
         if type(directory) is not bool:
             raise ValueError('请选择要复制的文件或目录。')
@@ -1109,10 +1077,8 @@ class Storage:
             source_location = {'source': source['source'], 'path': src_path, 'name': self.source_name(source['source'])}
             destination_folder = {'source': destination['source'], 'path': folder,
                                   'name': self.source_name(destination['source'])}
-            plan = self.peer_transfer_plan(source, destination, src_path, folder, dst_path, directory,
-                                           actual, env, command[0])
             return self.start_copy(command, env, name, dst_path, mkdir, source=source_location,
-                                   destination=destination_folder, directory=directory, plan=plan,
+                                   destination=destination_folder, directory=directory,
                                    expected_bytes=None if directory else actual.get('Size'))
 
     def records(self):
@@ -1143,7 +1109,7 @@ class Storage:
                 jobs.append(row)
         return sorted(jobs, key=lambda row: row['created'], reverse=True)
 
-    def start_copy(self, command, env, name, target, mkdir, *, source=None, destination=None, directory=None, plan=None,
+    def start_copy(self, command, env, name, target, mkdir, *, source=None, destination=None, directory=None,
                    expected_bytes=None):
         with self.lock:
             if self.closed:
@@ -1185,7 +1151,7 @@ class Storage:
                 self.invalidate_transfer(row)
                 threading.Thread(target=self.wait_for_copy, args=(identifier, worker, row), daemon=True).start()
                 with worker.stdin:
-                    request = {'commands': [cmd for cmd in (command, mkdir) if cmd], 'peer': plan}
+                    request = {'commands': [cmd for cmd in (command, mkdir) if cmd]}
                     worker.stdin.write(json.dumps(request).encode())
             except OSError as error:
                 fail_transfer(row, {'code': 'transfer_failed', 'message': str(error)})
@@ -1282,20 +1248,9 @@ def log_tail(folder):
         return b''
 
 
-def run_transfer(commands, plan, folder, log):
+def run_transfer(commands, folder, log):
     if (folder / 'cancel').exists():
         return 'cancelled'
-    if plan:
-        from wevia_storage_peer import run_peer
-        previous = log.tell()
-        phase = run_peer(plan, folder, log)
-        if phase is not None:
-            return phase
-        # Probes may have logged a provisional stage or an unrelated error.
-        # The fallback reports only its own progress and terminal cause.
-        log.truncate(previous)
-        log.seek(previous)
-        (folder / 'archive.sent').unlink(missing_ok=True)
     for command in commands:
         if (folder / 'cancel').exists():
             return 'cancelled'
@@ -1326,12 +1281,11 @@ def transfer_worker(folder):
             return
         try:
             request = json.load(sys.stdin)
-            # Older launchers can still supply just the Rclone command list.
-            commands, plan = (request['commands'], request.get('peer')) if isinstance(request, dict) else (request, None)
+            commands = request['commands']
             row['started'] = True
             write_json(journal, row)
             with (folder / 'transfer.log').open('ab', buffering=0) as log:
-                row['phase'] = run_transfer(commands, plan, folder, log)
+                row['phase'] = run_transfer(commands, folder, log)
             if row['phase'] == 'error':
                 fail_transfer(row, transfer_failure(log_tail(folder)))
         except (OSError, ValueError, subprocess.SubprocessError) as error:

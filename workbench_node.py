@@ -356,7 +356,6 @@ class Node:
         self.executor = ThreadPoolExecutor(max_workers=5, thread_name_prefix='node')
         self.storage = wevia_storage.Storage(self)
         self.management_snapshot = wevia_manage.system.ManagementSnapshots(self)
-        self.storage_peer_ready = False
         if restore and WINDOWS:
             from wevia_windows_process import ExistingReceiver
             try:
@@ -638,8 +637,6 @@ class Node:
         key = self.identity.with_suffix('.pub')
         offers = load(self.state / 'providers.json', [])
         capabilities = [wevia_manage.CAPABILITY, TERMINAL] if endpoint else [wevia_manage.CAPABILITY]
-        if self.storage_peer_ready:
-            capabilities.append(wevia_storage.PEER_TRANSFER)
         self.probe_agents()
         if self.terminal_available:
             capabilities.append(TERMINAL_SESSIONS)
@@ -1392,13 +1389,6 @@ def install_node_components(node):
         print(f'Node CLI: {error}', file=sys.stderr)
     else:
         refresh_agent_skills(node.state)
-    if wevia_storage.program():
-        try:
-            from wevia_storage_peer import install_helper
-            install_helper()
-            node.storage_peer_ready = True
-        except (OSError, ValueError) as error:
-            print(f'Storage peer helper: {error}', file=sys.stderr)
     node.probe_agents()
 
 
