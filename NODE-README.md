@@ -125,7 +125,7 @@ CLI 随节点包提供，复用本机已有的 Pigeons 和 OpenSSH 配置。`dev
 
 节点启动的 Claude 原生会话会自动取得与当前会话绑定的 MCP 地址和凭证。支持 MCP Tasks 的客户端可在该连接使用 `delegate_to_codex`、选择设备与项目并跟进原任务，默认只读。
 
-远程派单经配对 SSH 转发原生 Codex App Server 的输入和输出。该连接中断时，正在执行的派单可能提前结束，协作台保留已收到的日志。远程项目文件和已保存的原生会话留在执行设备。
+新版节点的新派单经配对 SSH 向实际执行账户提交，原生 Codex App Server 和 Worker 由执行账户的持久进程服务管理。控制连接断开不停止已受理的任务。工作区、原生线程、问答和日志留在执行设备；发起会话保留任务引用。旧派单的历史与原有执行路径仍可读取，不自动迁移已运行的旧 Worker。
 
 中控台首次打开显示设备页。已有工作区时，浏览器恢复上次选中的标签。恢复只回到该工作区，需要重新连接时点击「打开系统终端」。连接详情显示 SSH 账号、传输路径和最近探测。
 
@@ -141,7 +141,7 @@ Wevia 节点包内带现有 Claude Code 协作页面和服务。节点会在自�
 
 Agent 可接入本机的 Wevia MCP，默认地址为 `http://127.0.0.1:18769/mcp`。节点配置 `WEVIA_LOOPBACK_PORT` 后，新启动的 Claude 会话使用相应端口。普通 MCP 入口要求连接属于节点运行账户；受管原生会话入口使用对应会话的实际凭证。共享设备目录不等于配对授权。Skill 安装不会替客户端配置 MCP 连接。
 
-M0—M2 在正式 Rust 节点提供以下核心直接工具。工具名称和能力 ID 指向同一操作定义；`local` 表示当前接入的 Wevia 节点，而不是 Agent 客户端所在机器。
+M0—M3 在正式 Rust 节点提供以下核心直接工具。工具名称和能力 ID 指向同一操作定义；`local` 表示当前接入的 Wevia 节点，而不是 Agent 客户端所在机器。
 
 | MCP 工具 | 能力 ID | 用途 |
 | --- | --- | --- |
@@ -171,6 +171,10 @@ M0—M2 在正式 Rust 节点提供以下核心直接工具。工具名称和能
 | `get_task` | `task.record.get` | 查询真实任务记录 |
 | `get_task_output` | `task.record.output` | 查询任务输出 |
 | `cancel_task` | `task.record.cancel` | 请求取消支持取消的任务 |
+| `list_codex_devices` | `agent.codex.devices` | 查询本机和已配对、公布 Codex 接单及所有者能力的设备 |
+| `list_codex_models` | `agent.codex.models` | 查询实际执行账户的模型目录 |
+| `delegate_to_codex` | `agent.codex.submit` | 向实际执行账户提交独立 Codex 任务 |
+| `respond_to_task` | `task.record.respond` | 对真实待交互问题或审批作出响应 |
 
 通过 `list_capabilities` 按 query、domain、group、tag 检索，`detail: "schema"` 可直接取得参数定义。指定 device 时显示相应的已知可用性，`available_only` 仅筛选缓存显示的候选能力，不保证目标账户、路径、组件或实际执行条件。接入节点范围的操作仍由接入节点组织执行。可用 `describe_capability` 的 id、group 或 ids 获取具体操作或一组定义。
 
@@ -182,7 +186,7 @@ M0—M2 在正式 Rust 节点提供以下核心直接工具。工具名称和能
 
 上述参数传给 `call_capability`。目录浏览的 location.source 取自 `list_storage_sources` 返回的来源 ID；远端来源的 connection 原样保留，下一页使用返回的 next 作为 after。源路径及云盘名称以相应账户实际配置为准。
 
-现有 `describe_capability(capability="agent.claude-code.console")` 与 `call_capability(device=...,capability=...,operation=...,arguments=...)` 仍兼容全部十项 Claude 操作。Claude Code 项目、会话、消息和原生确认复用原协作接口；`agent.claude.state` 对应旧 session_state。原生会话专用 Codex 及 MCP Tasks 工具保持现状。旧 Python 源码兼容入口只公布其原有能力，不假装提供尚未接通的 Rust 操作。尚未实现的 M3—M5 功能不在目录中预注册。
+现有 `describe_capability(capability="agent.claude-code.console")` 与 `call_capability(device=...,capability=...,operation=...,arguments=...)` 仍兼容全部十项 Claude 操作。Claude Code 项目、会话、消息和原生确认复用原协作接口；`agent.claude.state` 对应旧 session_state。原生会话专用 Codex 及 MCP Tasks 工具保留既有票据接口；正式节点的新派单采用执行账户所有权。旧 Python 源码兼容入口只公布其原有能力，不假装提供尚未接通的 Rust 操作。尚未实现的 M4—M5 功能不在目录中预注册。
 
 M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`device.update`、`device.component`、`device.logs`、`system.environment`、`system.process`、`system.power`、`storage.transfer`、`storage.cloud`、`agent.provider` 分组发现。
 
@@ -198,15 +202,27 @@ M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`devic
 
 长时间命令使用 start_background_command（同样指定 device、command、cwd、shell；请求 ID 为调用方生成的 32 位小写十六进制字符串）。timeout_seconds 默认 0（不限）。重试提交使用相同 request_id 和同一参数；不重新执行原请求。真实执行账户的持久进程服务启动独立 Worker；stdout/stderr 与状态保留在该账户的终端服务目录，接入节点退出或节点升级不终止已接收任务。任务引用包含 owner_device、owner_account、kind、id（管理任务还含 category），不包含易变的配对代次。
 
-- list_tasks 按 owner_device 及 kind（command/transfer/management）查询。get_task 和 get_task_output 接受原 task 引用，控制节点重启后原账户和配对仍有效时可直接继续读取。
+- list_tasks 按 owner_device 及 kind（command/transfer/management/codex）查询。get_task 和 get_task_output 接受原 task 引用，控制节点重启后原账户和配对仍有效时可直接继续读取。
 - 命令输出支持 stdout/stderr 字节游标、limit 及 format=text/base64；base64 是无损字节，text 为尽力 UTF-8 解码。不要把 PTY 屏幕当作命令完整日志。
 - cancel_task 接受 task；远端取消另传 get_device_status 的当前 connection。本机省略。accepted 仅表示请求受理，后续查询实际结束状态。
-- 复制任务使用原有真实所有者、结果和日志；旧节点仍可查询列表和日志，新节点支持结果和取消。现有管理任务仅提供当前类别的实际记录和日志，不宣称能取消或读取已被替换的历史任务。节点更新没有稳定任务 ID，仍通过 device.lifecycle.status 查询。Codex 与 GitHub 任务、审批交互在 M3/M4 接入。
+- 复制任务使用原有真实所有者、结果和日志；旧节点仍可查询列表和日志，新节点支持结果和取消。现有管理任务仅提供当前类别的实际记录和日志，不宣称能取消或读取已被替换的历史任务。节点更新没有稳定任务 ID，仍通过 device.lifecycle.status 查询。Codex 任务与原生交互在 M3 接入，GitHub 监听留给 M4。
 - 控制连接丢失并不等同执行失败；命令任务记录可能返回 unknown，须查询原 ID，勿盲目重新提交。远端执行账户与节点管理账户边界保持不变。
+
+### M3 Codex 派单与 Claude 专项操作
+
+普通 MCP 使用 list_codex_devices 选择目标，list_codex_models(device) 查询模型。delegate_to_codex 传 device、request_id、workspace（执行设备实际绝对目录）、task；固定目标 review 不传 task。request_id 是调用方保存的 24 位小写十六进制字符串，对应 codex_ 前缀任务 ID。同一提交重试必须使用相同 ID 和参数。默认只读，只有获授权才传 write=true。支持可选 worktree、cwd、model、reasoning_effort、images、output_schema、review、expect_head 等，按实际 Schema 填写。
+
+返回的 task 含 owner_device、owner_account、kind=codex、id。保存原引用，通过 list_tasks(owner_device,kind="codex") 查找，通过 get_task(task) 接回真实执行状态；get_task_output 可分别读取 result/events/stderr，用 next_offset 翻页。根据 pending 中的原问题 request_id 调用 respond_to_task(task,request_id,answers)，answers 按实际问题 ID 填写，null 跳过；取消调用 cancel_task(task)。远端提交、回答和取消另传当前 connection，不复用旧代次。审批须依据真实请求与用户授权，不自动批准。accepted 仅表示受理；离线或未知时查询原任务，不重新派单。节点退出或控制连接断开不等于执行账户的持久服务退出。
+
+接回运行中的任务只读原 task；续接已完成且有原生线程的任务，使用新 request_id、session={action:"resume" 或 "fork",task_id:"codex_..."}。已知原生线程时也可用 session.thread_id 并提供实际 workspace。新执行路径需要目标账户的新版 Workbench helper、Codex CLI 和持久进程服务；旧节点不自动降级启动另一任务。节点管理 → Agent 页显示所选节点实际账户的 Codex 任务及取消入口。
+
+受管 Claude 会话中的旧专有派单工具保留票据式调用和问题交接；其新任务同样由执行账户持有。普通 MCP 与旧票据参数不同，按工具实际 Schema 调用。历史任务继续使用原有读取入口，已保存的原生会话可续接。
+
+通过 describe_capability(group="agent.claude") 可查询 41 项规范操作（含原十项）。新增原生会话管理、工具详情及图片、原生任务操作、附件上传/预览/分页读取/移除及带附件发送、文件建议、项目设置、规则、模型目录、运行设置、权限模式、用量和扩展管理。依赖特定 Claude SDK 或组件版本的操作以目标实际能力为准。GitHub 监听和 MCP 自动恢复不在本阶段。
 
 设计及后续施工边界见 [Agent 能力体系施工方向](docs/AGENT_CAPABILITIES_PLAN.md)。
 
-Rust 原生能力定义在 `terminal-prototype/src/capabilities/m0.json`、`m1.json` 和 `m2.json`，由能力目录分发到现有业务模块；Claude 专项组件原定义仍在 `wevia-capabilities.json`，规范操作 ID 由其生成。终端和 Codex 的现有入口也随节点包提供。
+Rust 原生能力定义在 `terminal-prototype/src/capabilities/m0.json`、`m1.json`、`m2.json` 和 `m3.json`，由能力目录分发到现有业务模块；Claude 专项组件原定义仍在 `wevia-capabilities.json`，原有十项规范操作 ID 由其生成；新增 Claude 专项操作使用同一组件授权路由。终端和 Codex 的现有入口也随节点包提供。
 
 ## 状态含义
 

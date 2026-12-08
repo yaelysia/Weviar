@@ -72,3 +72,22 @@ PTY 新操作复用 portable-pty 和现有 vt100 屏幕，不替换已有查看�
 统一任务访问仅做轻量投影：command 为实际执行账户的 Worker 记录；transfer 为原复制任务；management 为原组件/电源任务的当前记录（只支持状态和日志，已被替换的 ID 不再访问）。更新过程没有稳定任务 ID，沿用节点状态；Codex、GitHub 及 respond 在 M3/M4 接入。不是统一调度器，不新增节点间同步协议。
 
 验收覆盖短命令非零退出/分离输出/截断/超时、实际远端 helper、配对代次拒绝、持久终端读写及尺寸修改、与 UI attach 共存、后台去重及取消、控制节点重启后同一引用读取、发行包升级期间后台任务保留、跨节点复制结果与取消、管理任务真实记录与日志。
+
+
+## M3 范围与接口约定
+
+M2 检查点 09e38cd 的四项 Actions 全部通过。M3 新增 35 项规范操作（总计 105），四项直接工具（普通 MCP 总计 33）。统一 PR #4。
+
+| 能力组 | 操作 |
+| --- | --- |
+| agent.codex | devices、models、submit |
+| task.record | respond；既有 list/get/output/cancel 支持 codex |
+| agent.claude | 在既有十项操作之外开放 31 项专项操作：会话重命名、分叉、接回、停止、工具详情与图片、原生任务、附件、文件建议、项目设置与规则、模型、运行设置、权限模式、上下文和 Token 用量、扩展管理及取消额度续接 |
+
+新 Codex 派单由实际执行账户持有原生任务记录、线程、问答、事件和结果。沿用现有 Workbench Worker、Codex App Server、持久进程服务及原生问答文件。普通 MCP 经既有配对 SSH helper 或本机入口提交；调用返回稳定 task 引用，request_id 为调用方生成的 24 位小写十六进制字符串，对应 codex_ 前缀任务 ID。同一 ID 和同一参数的重试不再启动第二个 Worker，提交不确定时查询原任务。控制连接断开或控制节点重启不停止已接收任务；执行服务状态无法确认时标记 unknown。读取绑定原设备与账户，远端提交、回答和取消使用当前 connection。执行节点 Agent 管理页读取本账户的任务记录，展示运行、待交互和最终状态并可取消。
+
+普通 MCP 使用 list_codex_devices、list_codex_models、delegate_to_codex、list_tasks(kind=codex)、get_task、get_task_output、respond_to_task 和 cancel_task。新任务 workspace 为执行账户的实际绝对路径，默认只读；明确授权后才设 write=true。接回运行任务使用原 task 引用，不启动新轮次；原生续接使用新 request_id 及 session.action=resume/fork、session.task_id（已结束且有原生线程的所有者任务）或 session.thread_id（原生线程 ID，需指定 workspace）。保留 worktree、cwd、模型、reasoning_effort、图片、输出格式、审查及 Git HEAD 检查。日志按字节游标分页，可读取 result/events/stderr。原生问答和审批使用 get_task 返回的 pending 记录和 request_id；answers 按实际问题 ID 填写，null 表示跳过，审批不自动批准。执行节点需要支持新所有者入口的 helper 和可用持久进程服务。
+
+受管 Claude 会话继续兼容旧专有工具名、任务票据、问题交接和 MCP Tasks。正式节点上的新派单只在发起会话保存引用与票据，不持有 Worker 或复制执行输出。旧历史及运行中的旧任务继续沿原路径读取，不强制迁移正在运行的 Worker；历史原生线程可以用新所有者入口续接。保留旧 Claude 专项十项操作定义；新增专项操作经现有授权组件路由调用，原生历史、重命名和分叉等依赖按实际支持情况公布。附件分页读取与模型目录读取沿已有组件状态。MCP 自动恢复与 GitHub 监听仍属 M4，完整 Skill 和实际 Agent 场景验收仍属 M5。
+
+验证重点：真实持久服务启动合成 Codex App Server，重复提交、原生问题、审批、输出、续接/分叉、审查和取消；跨节点调用、发起节点重启后接回相同任务、拒绝错误配对代次和账户；旧 Claude 会话票据隔离与兼容、专项组件真实路由、嵌套参数校验及二进制结果。CI 不调用真实模型。

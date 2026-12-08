@@ -1,6 +1,6 @@
 ---
 name: workbench-remote
-description: 使用织域 Wevia MCP 和 CLI 查询设备、资源、存储、Claude 会话，或在已配对设备上执行命令及接回持久终端。适用于跨设备协作、设备选择、文件浏览与远程执行。
+description: 使用织域 Wevia MCP 和 CLI 查询设备、资源、存储、Claude 会话和 Codex 任务，或在已配对设备上执行命令及接回持久终端。适用于跨设备协作、设备选择、文件浏览与远程执行。
 ---
 
 <!-- Managed by Claude Workbench -->
@@ -27,8 +27,10 @@ __WORKBENCH_COMMAND__ attach DEVICE SESSION_ID
 - M1 直接工具包括 get_environment、list_processes、list_agent_providers，结合设备已有资源及接单状态选择执行设备。通过 device.lifecycle.status 查看节点实际管理状态；device.connection、device.update、device.component、device.logs、system.process、system.power 等能力组按需发现。远端管理写操作保留 get_device_status 返回的 connection；配对管理区分管理设备和被修改的 peer/peer_connection。按实际用户授权操作，不盲目重放结果不明确的写请求。
 - 复制优先使用 copy_files，source/destination 均是存储位置对象，目标是已有目录，peer 位置携带实际 connection；按返回的 owner_device 和 job 跟进。list_transfers/get_transfer_log 可查实际所有者，M2 节点间 get_transfer_results/cancel_transfer 也可访问远端实际所有者，取消需要当前 connection。云盘流量和策略用 storage.cloud.summary，容量用 storage.cloud.capacity；set_policy 先读原 policy，完整提交需保留字段，额度字节、速率字节/秒、null 不限。不要误把不同节点账本当成共用额度。
 - 短命令优先 run_command(device,command,cwd,shell,timeout_seconds)，远端写入当前 connection。native 在 Unix 使用 /bin/sh、Windows 使用 PowerShell；无目标 helper 时可明确选择 shell=ssh，不另传 cwd，不因连接错误自动重放。非零 exit_code 是实际命令结果；SSH 255 或超时可能无法确认远端状态。
-- 长任务用 start_background_command（生成并保存 32 位小写十六进制 request_id；相同提交重用同一 ID），执行账户独立持有任务。原 task 引用交给 get_task/get_task_output，list_tasks 可按 owner_device 和 kind=command/transfer/management 查找。命令 stdout/stderr 用 next_offset 分页，精确字节 format=base64；远端 cancel_task 另传当前 connection。复制结果/取消在 M2 节点可跨节点调用；管理任务仅查询实际当前记录及日志。不要把 accepted 当作完成。
+- 长任务用 start_background_command（生成并保存 32 位小写十六进制 request_id；相同提交重用同一 ID），执行账户独立持有任务。原 task 引用交给 get_task/get_task_output，list_tasks 可按 owner_device 和 kind=command/transfer/management/codex 查找。命令 stdout/stderr 用 next_offset 分页，精确字节 format=base64；远端 cancel_task 另传当前 connection。复制结果/取消在 M2 节点可跨节点调用；管理任务仅查询实际当前记录及日志。不要把 accepted 当作完成。
 - 持久终端用 list_terminals/create_terminal/read_terminal/write_terminal/close_terminal，终端输入含实际回车；read_terminal 是可见屏幕而非完整输出日志，不抢占交互查看器。需要时发现 terminal.session.resize。旧持久服务未报告 terminal.agent.v1 时保留已有会话，不强制重启；CLI attach 仍可用。需要完整命令输出使用短命令或后台任务。
-- 旧版 MCP 仅支持原有 list_capabilities、describe_capability(capability=...) 和 call_capability(device=...,capability=...,operation=...,arguments=...)；以实际工具列表为准。原有会话专用 Codex 派单保持不变。CLI 用于 SSH、持久终端及其他原生命令，旧版未提供的工具不要虚构。
+- Codex 派单先用 list_codex_devices 和 list_codex_models 选择实际执行设备及模型。普通 MCP delegate_to_codex(device,request_id,workspace,task,...) 的 request_id 为 24 位小写十六进制；保存返回的 task 引用。同一提交重试用相同 ID 和参数；默认只读，获授权才 write=true。远端写入当前 connection。以 get_task、get_task_output(stream=result/events/stderr) 和 list_tasks(kind=codex) 接回原任务，按 pending 的 request_id 和实际问题 ID 调用 respond_to_task，null 跳过；审批不自动批准。远端回答/取消需要当前 connection。控制节点重启后继续查询原引用，未知状态不重新派单。已结束且有原生线程的任务可用新 request_id 和 session={action:"resume" 或 "fork",task_id:原任务ID} 续接；已有原生线程可用 thread_id 并指定实际 workspace。受管 Claude 的旧专有工具按其票据式 Schema 调用，不混用普通工具参数。
+- Claude 专项操作通过 agent.claude 组发现：会话管理、工具详情、原生任务、附件、项目设置、模型与运行设置、权限、用量和扩展。附件读取按字节分页，工具图片返回实际媒体类型与 Base64；以目标组件实际支持为准。
+- 旧版 MCP 仅支持原有 list_capabilities、describe_capability(capability=...) 和 call_capability(device=...,capability=...,operation=...,arguments=...)；以实际工具列表为准。原有会话专用 Codex 派单保留任务票据及问题交接，正式节点的新派单由实际执行账户持有。CLI 用于 SSH、持久终端及其他原生命令，旧版未提供的工具不要虚构。
 
 织域更新后，新开的 Agent 会话会加载同一节点刷新后的 Skill。
