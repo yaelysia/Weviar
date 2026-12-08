@@ -460,7 +460,7 @@ fn legacy(
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..argv.len() - 2])
         .args(tail)
-        .env("RUST_LOG", "iroh=debug");
+        .env("RUST_LOG", peer_control::PIGEONS_ROUTE_LOG);
     if let Some(body) = body {
         let mut input = tempfile::tempfile()?;
         input.write_all(body)?;

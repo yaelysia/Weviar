@@ -18,6 +18,7 @@ mod pipe;
 
 const MAX_REPLY: usize = 8 * 1024 * 1024;
 const MAX_HEAD: usize = 64 * 1024;
+pub(crate) const PIGEONS_ROUTE_LOG: &str = "iroh::_events::path::selected=debug";
 pub const ROUTES: [&str; 3] = ["/api/node-info", "/api/directory", "/api/node-manage"];
 pub(crate) const WINDOWS_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v1";
 
@@ -247,7 +248,7 @@ impl Transport {
             cmd.args(["-o", "StrictHostKeyChecking=yes"]);
         }
         cmd.args(["-T", "-W", &format!("127.0.0.1:{port}"), "peer"])
-            .env("RUST_LOG", "iroh=debug")
+            .env("RUST_LOG", PIGEONS_ROUTE_LOG)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
