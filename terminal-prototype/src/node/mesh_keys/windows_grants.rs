@@ -15,18 +15,25 @@ use std::{
     io::{self, Read},
     os::windows::{ffi::{OsStrExt, OsStringExt}, fs::{MetadataExt, OpenOptionsExt}},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     ptr,
     thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_EXISTS, LocalFree, WAIT_OBJECT_0},
+    Foundation::{CloseHandle, ERROR_SUCCESS, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_EXISTS, LocalFree, WAIT_OBJECT_0},
     Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES},
     Storage::FileSystem::{CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, WRITE_DAC, WRITE_OWNER},
-    System::{Com::CoTaskMemFree, Services::*, Threading::{GetExitCodeProcess, WaitForSingleObject}},
+    System::{
+        Com::CoTaskMemFree,
+        Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ},
+        Services::*,
+        StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, USEROBJECTFLAGS, UOI_FLAGS},
+        Threading::{GetExitCodeProcess, WaitForSingleObject},
+    },
     UI::{Shell::{SHGetKnownFolderPath, ShellExecuteExW, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
-        WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_OK, MB_YESNO, SW_HIDE}},
+        WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_SETFOREGROUND, MB_ICONQUESTION, MB_OK, MB_YESNO, SW_HIDE, WSF_VISIBLE}},
 };
 
 const NAME: &str = "WeviarSshGrants-";
@@ -248,25 +255,120 @@ pub(in crate::node) fn request_install(state: &Path) -> Result<bool> {
     Ok(true)
 }
 
-pub fn first_launch(state: &Path) -> Result<()> {
-    let (file, shared) = super::location()?;
-    if !shared || !file.is_file() || binding(state)?.is_some() { return Ok(()); }
-    let marker = state.join("mesh-ssh-install-offered");
-    match fs::OpenOptions::new().write(true).create_new(true).open(marker) {
-        Ok(_) => (),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) => return Err(error.into()),
+const OFFERED: &str = "mesh-ssh-install-offered";
+const OFFER_ACTION: &str = "__ssh-grants-offer";
+
+fn offer_needed(state: &Path) -> Result<bool> {
+    if state.join(OFFERED).try_exists()? || binding(state)?.is_some() {
+        return Ok(false);
     }
-    let title = wide("Wevia 织域安装");
+    let (file, shared) = super::location()?;
+    Ok(shared && file.is_file())
+}
+
+fn interactive_desktop() -> bool {
+    let mut flags: USEROBJECTFLAGS = unsafe { std::mem::zeroed() };
+    let read = unsafe {
+        GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS,
+            (&mut flags as *mut USEROBJECTFLAGS).cast(),
+            std::mem::size_of_val(&flags) as u32, ptr::null_mut())
+    };
+    read != 0 && flags.dwFlags & WSF_VISIBLE as u32 != 0
+}
+
+fn present_offer(state: &Path, upgrade: bool) -> Result<()> {
+    if !interactive_desktop() || state.join(OFFERED).is_file() {
+        return Ok(());
+    }
+    // The first double-click and the upgrade worker can reach the same desktop.
+    // Record the decision only after the dialog actually runs.
+    let lock = fs::OpenOptions::new().write(true).create(true).truncate(false)
+        .open(state.join("mesh-ssh-install-offer.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {},
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    if !offer_needed(state)? {
+        return Ok(());
+    }
+    let title = wide(if upgrade { "Wevia 织域更新" } else { "Wevia 织域安装" });
     let message = wide("要安装织域的 SSH 公钥授权助手吗？\n\n批准后，当前 Windows 账户可通过织域成员名册维护 Windows OpenSSH 的共享管理员公钥。被接纳的设备将获得本机 OpenSSH 管理员登录权限。Windows 将请求一次管理员批准。织域主程序和 Agent 继续使用普通权限。暂不安装时，现有 SSH 连接可继续使用。");
     let choice = unsafe { MessageBoxW(ptr::null_mut(), message.as_ptr(), title.as_ptr(),
-        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) };
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) };
+    ensure!(choice != 0, "无法在 Windows 桌面显示授权提示。");
     if choice == IDYES {
         if let Err(error) = request_install(state) {
-            unsafe { MessageBoxW(ptr::null_mut(), wide(error.to_string()).as_ptr(), title.as_ptr(), MB_OK) };
+            unsafe { MessageBoxW(ptr::null_mut(), wide(error.to_string()).as_ptr(), title.as_ptr(), MB_OK | MB_SETFOREGROUND) };
+            return Err(error);
         }
     }
+    fs::File::create(state.join(OFFERED))?;
     Ok(())
+}
+
+fn committed_state(app: &Path) -> Result<Option<&Path>> {
+    if !node::is_slot_app(app) { return Ok(None); }
+    let root = app.ancestors().nth(4).context("节点更新目录无效。")?;
+    let pointer_path = root.join("updates/current.json");
+    if !pointer_path.try_exists()? { return Ok(None); }
+    let pointer = json_file(&pointer_path)?;
+    let Some(slot) = app.parent().and_then(Path::file_name).and_then(OsStr::to_str) else {
+        return Ok(None);
+    };
+    Ok((pointer["slot"] == slot && pointer["version"] == node::version(app)?).then_some(root))
+}
+
+fn run_at_sign_in(state: &Path, exe: &Path) -> Result<()> {
+    // This entry is scoped to the updater's current Windows account. The
+    // command line contains only the committed executable and a fixed action.
+    let mut command = OsString::from("\"");
+    command.push(exe.as_os_str());
+    command.push(format!("\" {OFFER_ACTION}"));
+    let command = wide(command);
+    ensure!(command.len() <= 260, "启动器路径过长，无法安排登录时的授权提示。");
+    let name = wide(format!("WeviarSshConsent-{}", state_id(state)?));
+    let path = wide(r"Software\Microsoft\Windows\CurrentVersion\RunOnce");
+    let mut key = ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, ptr::null(), 0,
+            KEY_SET_VALUE, ptr::null(), &mut key, ptr::null_mut())
+    };
+    if status != ERROR_SUCCESS { return Err(io::Error::from_raw_os_error(status as i32).into()); }
+    let status = unsafe {
+        let result = RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, command.as_ptr().cast(),
+            std::mem::size_of_val(command.as_slice()) as u32);
+        RegCloseKey(key);
+        result
+    };
+    if status != ERROR_SUCCESS { return Err(io::Error::from_raw_os_error(status as i32).into()); }
+    Ok(())
+}
+
+pub fn first_launch(state: &Path) -> Result<()> {
+    present_offer(state, false)
+}
+
+pub fn upgraded_launch(app: &Path) -> Result<()> {
+    if let Some(state) = committed_state(app)? {
+        present_offer(state, true)?;
+    }
+    Ok(())
+}
+
+pub(in crate::node) fn offer_after_upgrade(app: &Path) -> Result<()> {
+    let Some(state) = committed_state(app)? else { return Ok(()); };
+    if !offer_needed(state)? { return Ok(()); }
+    let exe = node::runtime_launcher(app)?;
+    if interactive_desktop() {
+        let mut command = Command::new(&exe);
+        command.arg(OFFER_ACTION).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        node::detached(&mut command);
+        command.spawn()?;
+        Ok(())
+    } else {
+        run_at_sign_in(state, &exe)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -489,6 +591,24 @@ pub fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_offer_requires_the_committed_slot_and_respects_an_existing_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let slot = "v1.2.3-00000000000000000000000000000001";
+        let app = state.join("updates/versions").join(slot).join("app");
+        fs::create_dir_all(&app).unwrap();
+        write_json(&app.join("wevia-release.json"), &json!({"version":"1.2.3"})).unwrap();
+        assert_eq!(committed_state(&app).unwrap(), None);
+        let pointer = state.join("updates/current.json");
+        write_json(&pointer, &json!({"version":"1.2.2","slot":slot})).unwrap();
+        assert_eq!(committed_state(&app).unwrap(), None);
+        write_json(&pointer, &json!({"version":"1.2.3","slot":slot})).unwrap();
+        assert_eq!(committed_state(&app).unwrap(), Some(state));
+        fs::File::create(state.join(OFFERED)).unwrap();
+        assert!(!offer_needed(state).unwrap());
+    }
 
     #[test]
     fn preserves_other_legacy_grants_and_binds_receipts_to_the_desired_projection() {

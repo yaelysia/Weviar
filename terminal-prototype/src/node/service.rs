@@ -220,6 +220,10 @@ impl Node {
     }
     fn install(&self) {
         if let Err(e) = update::refresh_launcher(&self.app,&self.state) { eprintln!("Launcher update: {e}"); }
+        #[cfg(windows)]
+        if let Err(error) = crate::node::mesh_keys::windows_grants::offer_after_upgrade(&self.app) {
+            eprintln!("Windows SSH authorization: {error}");
+        }
         for (name, outcome) in [
             ("Terminal", components::ensure_terminal(&self.app)),
             ("Devices", self.peers.install_devices()),

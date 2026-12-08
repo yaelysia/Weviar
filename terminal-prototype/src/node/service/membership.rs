@@ -12,6 +12,8 @@ pub(super) struct Runtime {
     legacy: Mutex<BTreeSet<String>>,
     legacy_error: Mutex<Option<String>>,
     migration_authorization: Mutex<Option<String>>,
+    #[cfg(windows)]
+    ssh_grants_seen: AtomicBool,
     inbound: Mutex<BTreeSet<String>>,
     // Pre-upgrade SSH keys without a Wevia endpoint tag grant only access to
     // the original sshd challenge. They never become managed grants.
@@ -30,7 +32,10 @@ struct Schedule {
 }
 impl Runtime {
     pub(super) fn new() -> Self {
-        Self { projection:Mutex::new(()),departures:Default::default(),legacy:Default::default(),legacy_error:Default::default(),migration_authorization:Default::default(),inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
+        Self { projection:Mutex::new(()),departures:Default::default(),legacy:Default::default(),legacy_error:Default::default(),migration_authorization:Default::default(),
+            #[cfg(windows)]
+            ssh_grants_seen: AtomicBool::new(false),
+            inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
             schedule:Mutex::new(Schedule {busy:false,next:Instant::now(),due:BTreeMap::new(),
                 signature:vec![],confirmed:BTreeSet::new(),reconcile:Instant::now()}) }
     }
@@ -188,6 +193,10 @@ impl Node {
 
     pub(super) fn restore_mesh(&self)->Result<()> {
         self.refresh_legacy_state();
+        #[cfg(windows)]
+        if mesh_keys::windows_grants::binding(&self.state).is_ok_and(|binding| binding.is_some()) {
+            self.fabric.ssh_grants_seen.store(true, Ordering::Release);
+        }
         if mesh::has_history(&self.state)? {
             // Ledger corruption blocks the managed path. Local projection failures
             // (e.g. Windows account ACL) stay visible and are retried by the node.
@@ -375,11 +384,7 @@ impl Node {
                 {
                     ensure!(mesh_keys::windows_grants::request_install(&self.state)?,
                         "本次没有批准维护共享 SSH 公钥。");
-                    self.refresh_legacy_state();
-                    let _ = self.check_migration_authorization();
-                    let mut schedule = self.fabric.schedule.lock().unwrap();
-                    schedule.due.clear();
-                    schedule.next = Instant::now();
+                    self.refresh_after_ssh_grants();
                 }
             }
             _=>bail!("未知织域操作。"),
@@ -387,7 +392,24 @@ impl Node {
         let applied=self.apply_mesh();
         Ok(json!({"accepted":true,"authorization_error":applied.err().map(|e|e.to_string())}))
     }
+    #[cfg(windows)]
+    fn refresh_after_ssh_grants(&self) {
+        self.refresh_legacy_state();
+        *self.fabric.migration_authorization.lock().unwrap() = None;
+        let now = Instant::now();
+        let mut schedule = self.fabric.schedule.lock().unwrap();
+        schedule.due.clear();
+        schedule.reconcile = now;
+        schedule.next = now;
+        self.fabric.ssh_grants_seen.store(true, Ordering::Release);
+    }
+
     pub(super) fn tick_mesh(&self)->Result<()> {
+        #[cfg(windows)]
+        if !self.fabric.ssh_grants_seen.load(Ordering::Acquire)
+            && mesh_keys::windows_grants::binding(&self.state).is_ok_and(|binding| binding.is_some()) {
+            self.refresh_after_ssh_grants();
+        }
         let now=Instant::now();
         if self.fabric.schedule.lock().unwrap().reconcile<=now {
             self.fabric.schedule.lock().unwrap().reconcile=now+Duration::from_secs(60);

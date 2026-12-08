@@ -123,6 +123,10 @@ fn launch() -> Result<()> {
     #[cfg(windows)]
     {
         match args.first().and_then(|value| value.to_str()) {
+            Some("__ssh-grants-offer") => {
+                ensure!(args.len() == 1, "授权提示参数无效。");
+                return node::offer_upgraded_ssh_grants(&app);
+            }
             Some("__ssh-grants-install") => {
                 ensure!(args.len() == 3, "授权助手安装参数无效。");
                 return node::install_ssh_grants(Path::new(&args[1]), args[2].to_str().context("账户标识无效。")?);
