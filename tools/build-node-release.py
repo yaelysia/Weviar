@@ -1,6 +1,7 @@
 """Assemble the native Wevia distribution from already built components."""
 import argparse
 import ast
+from fnmatch import fnmatchcase
 import hashlib
 import io
 import json
@@ -144,13 +145,17 @@ def runtime(output, binaries):
     prefix = 'app/runtime/'
     for item in [home / 'python.exe', home / 'LICENSE.txt', *home.glob('python*.dll'), *home.glob('vcruntime*.dll')]:
         archive_file(output, item, prefix + item.name)
+    excluded = {'site-packages', 'test', 'tests', 'idlelib', 'tkinter', 'ensurepip', 'venv', '__pycache__'}
+    excluded_dlls = ('tcl*.dll', 'tk*.dll', '_tkinter.pyd', '_test*.pyd',
+                     '_ctypes_test*.pyd', 'xxlimited*.pyd', 'xxsubtype*.pyd')
     for item in (home / 'DLLs').iterdir():
+        if any(fnmatchcase(item.name.lower(), pattern) for pattern in excluded_dlls):
+            continue
         if item.is_file() and item.suffix.lower() in ('.dll', '.pyd'):
             archive_file(output, item, prefix + 'DLLs/' + item.name)
     library = io.BytesIO()
     with zipfile.ZipFile(library, 'w', zipfile.ZIP_DEFLATED) as archive:
         stdlib = home / 'Lib'
-        excluded = {'site-packages', 'test', 'tests', 'idlelib', 'tkinter', 'ensurepip', 'venv', '__pycache__'}
         for directory, subdirs, files in os.walk(stdlib):
             subdirs[:] = sorted(item for item in subdirs if item not in excluded)
             for name in sorted(files):

@@ -1,5 +1,6 @@
 """Check the release builder uses native binaries matching the asset platform."""
 import importlib.util
+import io
 import json
 from pathlib import Path
 import runpy
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 
 from wevia_platform import ARCH
 
@@ -42,6 +44,28 @@ class NativePackageTest(unittest.TestCase):
                 release.build(archive, wrong, folder)
             with zipfile.ZipFile(archive) as output:
                 self.assertIn(f'app/terminal-bin/{ARCH}/workbench-terminal', output.namelist())
+
+    def test_windows_runtime_omits_tk_and_cpython_test_extensions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            dlls = home / 'DLLs'
+            dlls.mkdir()
+            (home / 'Lib').mkdir()
+            for name in ('python.exe', 'LICENSE.txt', 'python312.dll'):
+                (home / name).touch()
+            for name in ('Tcl86t.dll', 'tk86t.dll', '_tkinter.pyd', '_testclinic_limited.pyd',
+                         '_ctypes_test.pyd', 'xxlimited_35.pyd', 'xxsubtype.pyd',
+                         '_ctypes.pyd', '_ssl.pyd', 'libssl-3.dll'):
+                (dlls / name).touch()
+            with zipfile.ZipFile(io.BytesIO(), 'w') as output, \
+                    patch.object(release, 'os', wraps=release.os) as host, \
+                    patch.object(sys, 'executable', str(home / 'python.exe')), \
+                    patch.object(release, 'native_binary_matches', return_value=True):
+                host.name = 'nt'
+                release.runtime(output, Path('windows-x86_64'))
+                prefix = 'app/runtime/DLLs/'
+                self.assertEqual({name[len(prefix):] for name in output.namelist() if name.startswith(prefix)},
+                                 {'_ctypes.pyd', '_ssl.pyd', 'libssl-3.dll'})
 
     def test_native_artifacts_must_match_revision_version_and_contents(self):
         with tempfile.TemporaryDirectory() as directory:
