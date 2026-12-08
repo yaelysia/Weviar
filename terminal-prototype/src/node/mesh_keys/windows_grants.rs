@@ -21,8 +21,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_EXISTS, LocalFree, WAIT_OBJECT_0},
-    Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES},
-    Storage::FileSystem::{CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, WRITE_DAC},
+    Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES},
+    Storage::FileSystem::{CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, WRITE_DAC, WRITE_OWNER},
     System::{Com::CoTaskMemFree, Services::*, Threading::{GetExitCodeProcess, WaitForSingleObject}},
     UI::{Shell::{SHGetKnownFolderPath, ShellExecuteExW, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
@@ -74,7 +74,8 @@ fn protection(sddl: &str) -> Result<PSECURITY_DESCRIPTOR> {
 }
 
 fn private_installation(path: &Path, user: &str) -> Result<()> {
-    let descriptor = protection(&format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;{user})"))?;
+    // Inherited OWNER RIGHTS keeps a creator from changing a child file ACL.
+    let descriptor = protection(&format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;{user})(A;OICI;GRGX;;;OW)"))?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor,
@@ -156,21 +157,21 @@ fn loader(state: &Path, owner: &str) -> Result<ServiceHandle> {
     let manager = ServiceHandle::checked(unsafe {
         OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
     })?;
-    let descriptor = protection(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRP;;;{owner})"))?;
+    let descriptor = protection(&format!("O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRP;;;{owner})"))?;
     let handle = unsafe {
         CreateServiceW(manager.0, name.as_ptr(), wide("Weviar SSH 公钥授权助手").as_ptr(),
-            WRITE_DAC | DELETE, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+            WRITE_DAC | WRITE_OWNER | DELETE, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
             command.as_ptr(), ptr::null(), ptr::null_mut(), ptr::null(), ptr::null(), ptr::null())
     };
     let service = if handle.is_null() && io::Error::last_os_error().raw_os_error() == Some(ERROR_SERVICE_EXISTS as i32) {
-        let result = ServiceHandle::checked(unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_CONFIG | WRITE_DAC) });
+        let result = ServiceHandle::checked(unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_CONFIG | WRITE_DAC | WRITE_OWNER) });
         result.and_then(|service| { installed_service_matches(&service, &command)?; Ok(service) })
     } else {
         ServiceHandle::checked(handle)
     };
     let result = service.and_then(|service| {
         if unsafe { SetServiceObjectSecurity(service.0,
-            windows_sys::Win32::Security::DACL_SECURITY_INFORMATION, descriptor) } == 0
+            OWNER_SECURITY_INFORMATION | windows_sys::Win32::Security::DACL_SECURITY_INFORMATION, descriptor) } == 0
         {
             let error = io::Error::last_os_error();
             if !handle.is_null() { unsafe { DeleteService(service.0) }; }
