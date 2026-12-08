@@ -36,14 +36,76 @@ def node_action(opener, origin, csrf, **payload):
         raise AssertionError(f'{operation} returned HTTP {error.code}: {detail}') from error
 
 
+def mcp_rpc(opener, origin, method, params=None):
+    payload = {'jsonrpc':'2.0','id':1,'method':method,'params':params or {}}
+    with opener.open(Request(origin+'/mcp',data=json.dumps(payload).encode(),
+                             headers={'Content-Type':'application/json'}),timeout=30) as response:
+        reply=json.load(response)
+    assert 'result' in reply and reply['id']==1,reply
+    return reply['result']
+
+
 def mcp_call(opener, origin, name, args=None):
-    payload = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
-               'params': {'name': name, 'arguments': args or {}}}
-    with opener.open(Request(origin + '/mcp', data=json.dumps(payload).encode(),
-                             headers={'Content-Type': 'application/json'}), timeout=30) as response:
-        result = json.load(response)['result']
+    result=mcp_rpc(opener,origin,'tools/call',{'name':name,'arguments':args or {}})
     assert not result['isError'], result
     return result['structuredContent']
+
+
+def verify_agent_discovery(opener,origin):
+    # The actual ZIP, not a mock catalog. Check the two public protocol
+    # forms and then discover/call existing business paths without a model.
+    for version in ('2025-06-18','2025-11-25'):
+        initialized=mcp_rpc(opener,origin,'initialize',{'protocolVersion':version})
+        assert initialized['protocolVersion']==version
+        assert initialized['serverInfo']['name']=='wevia'
+    standard=mcp_rpc(opener,origin,'tools/list')['tools']
+    stateless={'io.modelcontextprotocol/protocolVersion':'2026-07-28'}
+    discover=mcp_rpc(opener,origin,'server/discover')
+    assert '2026-07-28' in discover['supportedVersions']
+    revision=discover['_meta']['wevia/toolsetRevision']
+    assert len(revision)==64 and all(c in '0123456789abcdef' for c in revision),revision
+    listing=mcp_rpc(opener,origin,'tools/list',{'_meta':stateless})
+    assert listing['resultType']=='complete' and listing['tools']==standard
+    tools={t['name']:t for t in standard}
+    assert len(tools)==len(standard)==34
+    first=mcp_call(opener,origin,'list_capabilities',{'limit':50})
+    assert sum(group['total'] for group in first['groups'])==first['total']==108
+    assert sum(group['direct_tools'] for group in first['groups'])==len(tools)-3
+    domains={g['domain'] for g in first['groups']}
+    assert domains=={'device','system','terminal','storage','agent','event','task'}
+    matches=list(first['matches'])
+    cursor=first['next_cursor']
+    while cursor is not None:
+        page=mcp_call(opener,origin,'list_capabilities',{'limit':50,'cursor':cursor})
+        matches.extend(page['matches'])
+        cursor=page['next_cursor']
+    assert len({row['id'] for row in matches})==len(matches)==first['total']
+    assert {row['direct_tool'] for row in matches if 'direct_tool' in row}==set(tools)-{
+        'list_capabilities','describe_capability','call_capability'}
+    for query,identifier,name in [('copy_files','storage.transfer.start','copy_files'),
+                                  ('运行命令','terminal.command.run','run_command'),
+                                  ('wait_for_github_event','event.github.watch','wait_for_github_event')]:
+        found=mcp_call(opener,origin,'list_capabilities',{'query':query,'detail':'schema','limit':1})
+        assert found['matches'][0]['id']==identifier,found
+        assert found['matches'][0]['inputSchema']==tools[name]['inputSchema']
+    # Actual selection/read with known schemas, and a call through the
+    # compatibility manifest. Do not invent a successful live provider.
+    local=mcp_call(opener,origin,'get_device_status',{'device':'local'})
+    generic=mcp_call(opener,origin,'call_capability',{'id':'device.directory.get','arguments':{'device':'local'}})
+    assert all(local[key]==generic[key] for key in ('id','name','local','platform'))
+    reply=mcp_rpc(opener,origin,'tools/call',{'_meta':stateless,'name':'get_device_status','arguments':{'device':'local'}})
+    assert reply['resultType']=='complete' and not reply['isError']
+    assert reply['structuredContent']['id']==local['id']
+    legacy=mcp_call(opener,origin,'list_capabilities')
+    assert 'agent.claude-code.console' in legacy['mcp_capabilities'] and 'devices' in legacy
+    component='agent.claude-code.console'
+    described=mcp_call(opener,origin,'describe_capability',{'capability':component})
+    assert len(described['operations'])==10 and 'projects' in described['operations']
+    projects=mcp_call(opener,origin,'call_capability',{'device':'local','capability':component,
+                      'operation':'projects','arguments':{}})
+    assert projects==mcp_call(opener,origin,'list_claude_projects',{'device':'local'})
+    assert 'csrf' not in projects
+    return revision
 
 
 def verify_panel_events(opener, origin, csrf):
@@ -294,9 +356,12 @@ def verify_storage(operate, root, mcp):
                                   'destination': target or {'source': 'local', 'path': str(destination)},
                                   'directory': directory})
         assert result['owner_device'] == result['access_device']
+        task = result['task']
+        assert task['kind']=='transfer' and task['owner_device']==result['owner_device']
         for _ in range(50):
-            rows = mcp('list_transfers', {'device': 'local'})['jobs']
-            job = next(item for item in rows if item['id'] == result['job'])
+            status = mcp('get_task', {'task':task})
+            job = status['record']
+            assert job['id']==result['job'] and status['task']==task
             if job['phase'] != 'running':
                 return job
             time.sleep(.15)
@@ -306,12 +371,12 @@ def verify_storage(operate, root, mcp):
     destination.mkdir()
     source = root / '文件.txt'
     source.write_bytes(b'Wevia storage fixture')
-    sources = operate(action='storage-sources')
+    sources = mcp('list_storage_sources', {})
     assert sources['available']
     by_id = {item['id']: item for item in sources['sources']}
     assert by_id['local']['kind'] == 'local' and by_id['local']['roots']
     assert by_id['remote/storagefixture']['kind'] == 'remote'
-    listing = operate(action='storage-browse', location={'source': 'local', 'path': str(root)}, query=source.name)
+    listing = mcp('browse_files', {'location':{'source':'local','path':str(root)},'query':source.name})
     assert listing['matched'] == 1 and listing['total'] > 1
     assert [item['path'] for item in listing['entries']] == [str(source)]
     assert listing['breadcrumbs'][-1]['path'] == str(root)
@@ -486,6 +551,12 @@ def verify(package, require_rclone=False):
                     'app/wevia_storage_batch.py'}.isdisjoint(archive.namelist())
             source_skill = Path(__file__).resolve().parents[1] / 'skills' / SKILL
             assert archive.read(f'app/skills/{SKILL.as_posix()}') == source_skill.read_bytes()
+            references=sorted((source_skill.parent/'references').glob('*.md'))
+            assert {p.name for p in references}=={'devices.md','terminal.md','storage.md','codex.md','claude.md','events.md'}
+            for reference in references:
+                relative=reference.relative_to(source_skill.parent).as_posix()
+                assert archive.read('app/skills/workbench-remote/'+relative)==reference.read_bytes()
+                assert '('+relative+')' in source_skill.read_text(encoding='utf-8')
             archive.extractall(app)
             for info in archive.infolist():
                 if info.external_attr >> 16 & 0o100:
@@ -509,6 +580,10 @@ def verify(package, require_rclone=False):
         codex_skill.write_text(f'{MANAGED}\n{invocation} devices\n', encoding='utf-8-sig')
         personal = b'Personal skill with the same name.'
         claude_skill.write_bytes(personal)
+        codex_refs=codex_skill.parent/'references'
+        codex_refs.mkdir()
+        (codex_refs/'terminal.md').write_text(MANAGED+'\nobsolete guide',encoding='utf-8')
+        (codex_refs/'personal.md').write_bytes(personal)
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
@@ -572,6 +647,10 @@ def verify(package, require_rclone=False):
             expected = source_skill.read_text(encoding='utf-8').replace('__WORKBENCH_COMMAND__', invocation)
             assert codex_skill.read_text(encoding='utf-8') == expected
             assert claude_skill.read_bytes() == personal
+            assert not (claude_skill.parent/'references').exists()
+            for reference in references:
+                assert (codex_refs/reference.name).read_text(encoding='utf-8')==reference.read_text(encoding='utf-8')
+            assert (codex_refs/'personal.md').read_bytes()==personal
             devices = subprocess.run([str(cli), 'devices'], env=environment, capture_output=True, check=True, timeout=5)
             assert b'DEVICE ID' in devices.stdout
             with opener.open(origin + '/', timeout=5) as response:
@@ -604,6 +683,7 @@ def verify(package, require_rclone=False):
                 assert 'projects' in json.load(response)
             projects = mcp_call(opener, origin, 'list_claude_projects', {'device': 'local'})
             assert 'projects' in projects and 'csrf' not in projects
+            toolset_before=verify_agent_discovery(opener,origin)
             with opener.open(dashboard + '/assets/session-ui.js', timeout=5) as response:
                 assert response.read(1), 'Packaged dashboard is missing its session UI.'
             if bundled_rclone:
@@ -673,6 +753,11 @@ def verify(package, require_rclone=False):
                 verify_m2_execution(mcp, root, switch)
 
             verify_terminal(operate, terminal_home, upgrade, mcp)
+            toolset_after=mcp_rpc(opener,origin,'server/discover')['_meta']['wevia/toolsetRevision']
+            assert toolset_after!=toolset_before
+            for reference in references:
+                assert (codex_refs/reference.name).read_text(encoding='utf-8')==reference.read_text(encoding='utf-8')
+            assert (codex_refs/'personal.md').read_bytes()==personal and claude_skill.read_bytes()==personal
             active = json.loads((state / 'updates/current.json').read_text(encoding='utf-8'))['slot']
             candidate_launcher = state / 'updates/versions' / active / launcher
             deadline = time.monotonic() + 45

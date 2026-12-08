@@ -309,7 +309,7 @@ fn list(host: &mut impl Host, args: &Map<String,Value>) -> Result<Value,String> 
         if overview {
             let stats=groups.entry(op.group()).or_insert((op.domain(),0,0));
             stats.1+=1;
-            stats.2+=usize::from(op.direct_tool.is_some());
+            stats.2+=if op.direct_tool.is_some(){1}else{0};
         }
         items.push((score,row));
     }

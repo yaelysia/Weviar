@@ -12,7 +12,7 @@ description: 使用织域 Wevia MCP 和 CLI 选择设备、运行命令、持久
 ## 入口与选择
 
 - MCP 地址从当前节点「Agent 接入」取得（默认 http://127.0.0.1:18769/mcp）。安装 Skill 不代表客户端已接通 MCP。普通入口使用节点运行账户；受管 Claude 会话使用其实际配置的凭证。
-- 已知工具直接调用；不熟悉的操作用 `list_capabilities(query=...,detail="schema")`，按 domain/group 筛选；用 `describe_capability(id=...)` 或 ids 查询精确 Schema。通过 `call_capability(id=...,arguments=...)` 执行长尾能力，不强制先发现。
+- 已知工具直接调用；不熟悉的操作用 `list_capabilities(query=...,detail="schema")`，按工具名、关键词、domain/group 筛选。无 query 的首个 summary 页提供 groups 概览。用 `describe_capability(id=...)` 或 ids 查询精确 Schema。通过 `call_capability(id=...,arguments=...)` 执行长尾能力，不强制先发现。
 - `local` 指 MCP 接入节点，不一定是 Agent 客户端设备。先用 `list_devices(paired_only=true,include=["resources"])` 和 `get_device_status` 选择真实目标；共享发现不等于配对或授权。远端执行及写操作按 Schema 保留当前 connection，不把旧代次当作稳定任务 ID。
 - 长任务保存实际返回的 task 引用；通过 `list_tasks`、`get_task`、`get_task_output`、`cancel_task` 访问原所有者。accepted、queued、waiting_event 等不代表完成；状态未知不盲目重放。
 - 普通 MCP 与受管 Claude 的 Tasks 票据工具同名时，按本次实际 tools/list 的 Schema 调用。旧版节点可能只有三个通用工具和旧 Claude 组件能力；不假设新版接口可用。

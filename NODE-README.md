@@ -115,7 +115,7 @@ Claude Code 继续使用独立控制台，采用与中控台相同的灰蓝色�
 
 在「本机连接设置 → Agent 接入」可复制 Wevia MCP 地址并安装 `workbench-remote` Skill。Skill 安装到当前账户的用户级目录，新开的 Agent 会话可用它操作本机已配对设备。也可用 `wevia agent-install --agent claude-code` 或 `--agent codex` 安装，Windows 使用 `Wevia.exe`。
 
-节点启动后会用当前分发包刷新同一状态目录下已安装的托管 Skill。原先的 Agent 会话可能仍在使用启动时加载的内容，更新后请开新会话。自定义的同名 Skill 和绑定到另一节点状态的 Skill 会保留。
+节点启动后会用当前分发包刷新同一状态目录下已安装的托管 Skill（入口 SKILL.md 与 references 下六份指南一起安装/更新）。原先 Agent 会话可能仍在使用启动时加载的 Skill，更新后可开新会话，或在支持的受管 Claude 会话中重新加载 Skills。自定义同名 Skill、用户自己的参考文件和绑定到另一节点状态的 Skill 保留；托管参考文件与自定义文件同名时拒绝覆盖并保留原入口，避免影响节点启动。
 
 CLI 随节点包提供，复用本机已有的 Pigeons 和 OpenSSH 配置。`devices` 列出节点，`ssh <设备> -- <命令>` 直接返回远端输出和退出码，`attach <设备> <会话 ID>` 接回持久终端。Skill 内记录可直接执行的 CLI 路径。需要在 WSL 使用 Agent 时，SSH 链路也必须在该运行环境内可用。
 
@@ -141,7 +141,7 @@ Wevia 节点包内带现有 Claude Code 协作页面和服务。节点会在自�
 
 Agent 可接入本机的 Wevia MCP，默认地址为 `http://127.0.0.1:18769/mcp`。节点配置 `WEVIA_LOOPBACK_PORT` 后，新启动的 Claude 会话使用相应端口。普通 MCP 入口要求连接属于节点运行账户；受管原生会话入口使用对应会话的实际凭证。共享设备目录不等于配对授权。Skill 安装不会替客户端配置 MCP 连接。
 
-M0—M4 在正式 Rust 节点提供以下核心直接工具。工具名称和能力 ID 指向同一操作定义；`local` 表示当前接入的 Wevia 节点，而不是 Agent 客户端所在机器。
+M0—M5 在正式 Rust 节点提供以下核心直接工具。工具名称和能力 ID 指向同一操作定义；`local` 表示当前接入的 Wevia 节点，而不是 Agent 客户端所在机器。
 
 | MCP 工具 | 能力 ID | 用途 |
 | --- | --- | --- |
@@ -187,7 +187,7 @@ M0—M4 在正式 Rust 节点提供以下核心直接工具。工具名称和能
 
 上述参数传给 `call_capability`。目录浏览的 location.source 取自 `list_storage_sources` 返回的来源 ID；远端来源的 connection 原样保留，下一页使用返回的 next 作为 after。源路径及云盘名称以相应账户实际配置为准。
 
-现有 `describe_capability(capability="agent.claude-code.console")` 与 `call_capability(device=...,capability=...,operation=...,arguments=...)` 仍兼容全部十项 Claude 操作。Claude Code 项目、会话、消息和原生确认复用原协作接口；`agent.claude.state` 对应旧 session_state。原生会话专用 Codex 及 MCP Tasks 工具保留既有票据接口；正式节点的新派单采用执行账户所有权。旧 Python 源码兼容入口只公布其原有能力，不假装提供尚未接通的 Rust 操作。尚未实现的 M5 功能不在目录中预注册。
+现有 `describe_capability(capability="agent.claude-code.console")` 与 `call_capability(device=...,capability=...,operation=...,arguments=...)` 仍兼容全部十项 Claude 操作。Claude Code 项目、会话、消息和原生确认复用原协作接口；`agent.claude.state` 对应旧 session_state。原生会话专用 Codex 及 MCP Tasks 工具保留既有票据接口；正式节点的新派单采用执行账户所有权。旧 Python 源码兼容入口只公布其原有能力，不假装提供尚未接通的 Rust 操作。未实现的项目空间及其他后续功能不在目录中预注册。
 
 M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`device.update`、`device.component`、`device.logs`、`system.environment`、`system.process`、`system.power`、`storage.transfer`、`storage.cloud`、`agent.provider` 分组发现。
 
@@ -244,6 +244,22 @@ M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`devic
 list_tasks(owner_device,kind="github")、get_task(task)、get_task_output(task,stream="events",offset=0,limit=50) 和 cancel_task(task) 访问原记录。事件输出为结构化 events，offset/next_offset 是事件序号而非字节位置，每页 1—100 条，不传 format。远端取消须带当前 connection。监听记录、事件去重、队列及投递状态复用目标账户的 SQLite 数据库；取消不撤回已投递事件。目标会话停机时保留待投递记录，恢复原会话后继续按原规则交付，不擅自启动模型或改投其他会话。原独立协作台数据库不自动迁移；现有记录仍可由原入口访问。
 
 受管 Claude 会话的 MCP Tasks 客户端继续用会话专有 wait_for_github_event(repo,event,...) 和 tasks/get、tasks/cancel，无需自己填写 device/id/session；原会话凭证和票据隔离不变。普通入口则按统一工具实际 Schema 调用。节点 monitor 自动检查运行且空闲的原生会话：仅验证该会话已配置的本机 wevia MCP URL 和凭证；连接失败或工具定义修订号改变时，以原生 mcp_reconnect 恢复；同一会话和进程代次内成功后记住修订号，不重复重连。正在运行、等待交互或已停止的模型轮次不会为恢复而被启动或重启。旧 workbench 转发恢复路径仍保留。若用户主动改变节点端口，已有会话的静态 MCP URL 需在原生会话续接时重新配置。
+
+### M5 Agent 工作流与兼容
+
+Skill 入口保留原 workbench-remote 名称与安装位置，只按需加载六份参考指南：设备/系统、终端/任务、存储、Codex、Claude、GitHub 事件。各指南描述真实工作流与状态语义，参数以当前 MCP 的 Schema 为准。安装 Skill 不会替客户端改写 MCP 配置。
+
+list_capabilities 支持直接工具名精确查找（例如 copy_files）、中英文关键词、域/组及场景筛选；无查询条件的第一页 summary 还返回 groups 概览（总操作数及直接工具数），不用逐页猜能力分类。detail="schema" 一次返回命中操作的参数定义。已知工具或规范 ID 可直接调用。能力可用性来自现有配对/采样，不会为检索逐台启动组件或探测模型。
+
+普通 MCP 支持现有 initialize 协议与 stateless server/discover；受管会话中只有协商了 MCP Tasks 的客户端才收到同名票据版派单/监听工具。其他正式节点客户端继续使用普通工具及稳定任务引用。旧 Python 兼容入口继续公布原有工具，不虚构新节点能力。
+
+常用工作流：
+
+- 多设备编译或测试：选择真实设备及运行环境 → 短命令确认工作区 → 后台命令 → 按原 task 读取状态和 stdout/stderr；不因控制端断开重派。
+- 文件搬运：发现存储来源 → 分页浏览 → copy_files → 查询 transfer 任务及逐文件结果；不绕过已有冲突保护和额度策略。
+- 代码审查：发现 Codex 接单设备和模型 → 按目标工作树提交只读任务 → get_task/get_task_output → 按实际 pending 交互或取消。受管 Claude 票据按实际工具定义使用。
+- 事件协作：查询已配置 Webhook 接收器和真实会话 → 登记监听 → 跟进 github 任务和事件结果；只按用户原要求处理真实事件。
+- 会话恢复：受管 Claude 优先恢复 MCP 与工具清单，保留原会话和独立任务；外部客户端使用实际连接重新发现，不假设本软件可以控制所有外部 Agent 的重连。
 
 设计及后续施工边界见 [Agent 能力体系施工方向](docs/AGENT_CAPABILITIES_PLAN.md)。
 
