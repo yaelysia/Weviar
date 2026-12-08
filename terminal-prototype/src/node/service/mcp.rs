@@ -26,6 +26,7 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
         "version":local["version"],"local":true,"paired":false,"connection_state":"local","reachable":true,
         "capabilities":local["capabilities"],"capability_source":"local",
         "resources":node.resources(false),"rclone_present":storage::rclone::program(&node.app).is_some()})];
+    let now: DateTime<Utc> = std::time::SystemTime::now().into();
     for peer in node.peers.panel() {
         let Some(id) = peer["endpoint"].as_str() else { continue };
         if id == local_id { continue; }
@@ -33,7 +34,7 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
         let current = &peer["result"]["node"];
         let reported = if current.is_object() { current } else { &peer["last_node"] };
         let checked = peer["last_checked"].as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok());
-        let fresh = checked.is_some_and(|t| (0..120).contains(&Utc::now().signed_duration_since(t).num_seconds()));
+        let fresh = checked.is_some_and(|t| (0..120).contains(&now.signed_duration_since(t).num_seconds()));
         let state = if !fresh { "unknown" } else if current.is_object() { "online" }
             else if peer["result"]["ssh_connected"] == true { "ssh_only" } else { "offline" };
         let caps = if reported["capabilities"].is_array() { &reported["capabilities"] } else { &shared["capabilities"] };
