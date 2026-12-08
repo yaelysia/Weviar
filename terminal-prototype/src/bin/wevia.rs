@@ -95,6 +95,9 @@ fn launch() -> Result<()> {
     node::private_directory(&state)?;
     let state = dunce::canonicalize(state)?;
     node::configure(&state, opts.ssh_port, &opts.offer)?;
+    if matches!(opts.action.as_str(), "start" | "serve") {
+        node::update::remember_launcher(&app,&state);
+    }
     match opts.action.as_str() {
         "start" => node::start(&app, &state, opts.workbench, opts.open),
         "stop" => node::stop(&state),

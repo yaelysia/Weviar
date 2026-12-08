@@ -207,6 +207,7 @@ impl Node {
         Ok(node)
     }
     fn install(&self) {
+        update::refresh_launcher(&self.app,&self.state);
         for (name, outcome) in [
             ("Terminal", components::ensure_terminal(&self.app)),
             ("Devices", self.peers.install_devices()),
@@ -373,7 +374,7 @@ impl Node {
         Ok(
             json!({"local":local,"peers":peers,"directory":directory,"directory_self":owner,"csrf":self.csrf,
             "busy":busy,"storage_devices":devices,"message":message,"agent_skills":components::managed_skills(&self.state),
-            "custom_name":device["name"].as_str().unwrap_or(""),"claude_discovery":discovery,"update":update::status(&self.state),
+            "custom_name":device["name"].as_str().unwrap_or(""),"claude_discovery":discovery,"update":update::status(&self.state),"launcher_update":update::launcher_status(&self.state,&self.app),
             "can_exit":true,"workbench_endpoint":bound}),
         )
     }
@@ -553,6 +554,15 @@ impl Node {
             }
             op if op.starts_with("storage-") => self.storage.operate(self, v),
             "update-catalog" => update::catalog(&self.app),
+            "launcher-register" | "launcher-refresh" => {
+                let mut life=self.lifecycle.lock().unwrap();
+                ensure!(!self.transition(&mut life,false)?, "节点正在更新，请稍后重试。");
+                if op=="launcher-register" {
+                    update::register_launcher(&self.state,Path::new(str_field(v,"path")?))?;
+                }
+                update::refresh_launcher(&self.app,&self.state);
+                Ok(accepted())
+            }
             "update-check" | "update-install" | "node-restart" => {
                 let mut l = self.lifecycle.lock().unwrap();
                 ensure!(

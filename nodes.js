@@ -887,6 +887,13 @@ function renderUpdates() {
     $('wevia-update-check').disabled = !snapshot.update || active || !!operation;
     $('wevia-update-install').hidden = phase !== 'available';
     $('wevia-update-install').disabled = !!operation;
+    const launcher = snapshot.launcher_update || {};
+    const launcherMessage = {unregistered:'未登记原安装目录。旧版已迁入更新槽的设备可在此补充登记。',
+        registered:'已登记，后续在线升级会更新实际启动器。', pending:'节点已切换，正在替换顶层启动器…',
+        complete:'实际启动器已更新至当前版本。', error:'节点已切换，但启动器更新失败，可重试。'};
+    $('launcher-status').textContent = (launcher.message || launcherMessage[launcher.phase] || '旧版节点不支持此状态。') + (launcher.path ? ' · ' + launcher.path : '');
+    $('launcher-register').disabled = !!operation || active || launcher.phase === 'pending';
+    $('launcher-refresh').disabled = !!operation || active || launcher.phase !== 'error';
 }
 
 function showAgentDialog() {
@@ -1391,6 +1398,11 @@ $('replace-peer').addEventListener('click', () => {
 });
 $('copy-local-id').addEventListener('click', () => copyValue(snapshot.directory_self || snapshot.local.endpoint));
 $('add-peer').addEventListener('click', () => showPair());
+$('launcher-register').addEventListener('click', () => {
+    const path = prompt('填写原安装目录中用于双击的 Wevia.exe 或 wevia 的完整路径：',snapshot.launcher_update?.path || '');
+    if (path?.trim()) perform({action:'launcher-register',path:path.trim()});
+});
+$('launcher-refresh').addEventListener('click', () => perform({action:'launcher-refresh'}));
 $('wevia-update-check').addEventListener('click', () => perform({action:'update-check'}, () => { nextRead = 0; }));
 $('wevia-update-install').addEventListener('click', () => {
     const version = snapshot.update?.latest;
