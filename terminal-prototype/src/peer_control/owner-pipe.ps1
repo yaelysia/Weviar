@@ -19,8 +19,8 @@ try {
     $output = [Console]::OpenStandardOutput()
     $download = $client.CopyToAsync($output)
     $finished = [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]] @($upload, $download))
-    if ($finished -eq 0) { $upload.GetAwaiter().GetResult() }
-    else { $download.GetAwaiter().GetResult() }
+    if ($finished -eq 0) { [void]$upload.GetAwaiter().GetResult() }
+    else { [void]$download.GetAwaiter().GetResult() }
     $output.Flush()
 } finally {
     $client.Dispose()
