@@ -152,6 +152,9 @@ class NativeRegistryTest(unittest.TestCase):
         from unittest.mock import Mock
         import wevia_capabilities as caps
         received = []
+        calls = []
+        token = 'synthetic'
+        timeout_release = threading.Event()
         class Component(BaseHTTPRequestHandler):
             def log_message(self, *unused):
                 pass
@@ -163,12 +166,21 @@ class NativeRegistryTest(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(data)
             def do_GET(self):
-                self.reply(200, {'csrf':'synthetic', 'projects':[]})
+                calls.append('GET')
+                self.reply(200, {'csrf':token, 'projects':[]})
             def do_POST(self):
                 value = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 if self.path.startswith('/mcp/'):
                     self.reply(401, {'error':'expired'})
                 else:
+                    calls.append('POST')
+                    if value['workspace'] == 'timeout':
+                        timeout_release.wait(25)
+                        return
+                    if value['workspace'] == 'forbidden':
+                        return self.reply(403, {'error':'无权执行此操作'})
+                    if self.headers['X-Workspace-Token'] != token:
+                        return self.reply(403, {'error':'请求来源校验失败'})
                     received.append((self.path,self.headers['Origin'],self.headers['X-Workspace-Token'],value))
                     self.reply(200, {'ok':True})
         server = ThreadingHTTPServer(('127.0.0.1',0),Component)
@@ -185,6 +197,23 @@ class NativeRegistryTest(unittest.TestCase):
         self.assertEqual(invoke('projects',{})['structuredContent'], {'projects':[]})
         self.assertEqual(invoke('register_project',{'workspace':'合成目录'})['structuredContent'], {'ok':True})
         self.assertEqual(received,[('/api/projects',base,'synthetic',{'workspace':'合成目录'})])
+        self.assertEqual(calls, ['GET', 'GET', 'POST'])
+        def register(workspace):
+            calls.clear()
+            return invoke('register_project', {'workspace':workspace})
+        self.assertFalse(register('cached')['isError'])
+        self.assertEqual(calls, ['POST'])
+        token = 'rotated'
+        self.assertFalse(register('rotated')['isError'])
+        self.assertEqual(calls, ['POST', 'GET', 'POST'])
+        self.assertEqual(received[-1][2], token)
+        self.assertTrue(register('forbidden')['isError'])
+        self.assertEqual(calls, ['POST'])
+        try:
+            self.assertTrue(register('timeout')['isError'])
+            self.assertEqual(calls, ['POST'])
+        finally:
+            timeout_release.set()
         self.assertTrue(invoke('register_project',{'workspace':0})['isError'])
         with self.assertRaises(HTTPError) as denied:
             caps.session_rpc(node,'fixture','Bearer test',{'method':'server/discover','id':1})

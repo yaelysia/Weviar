@@ -1,9 +1,10 @@
 //! Generic MCP routing for deployed node capabilities. The host resolves the
 //! selected device through its existing pairing/forwarding policy.
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::io::Read;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 mod ffi;
 pub const CLAUDE: &str = "agent.claude-code.console";
@@ -63,6 +64,17 @@ fn backend() -> &'static ureq::Agent {
     })
 }
 
+fn business_message(res: ureq::Response) -> Option<String> {
+    let mut data = Vec::new();
+    res.into_reader().take(8192).read_to_end(&mut data).ok()?;
+    let value: Value = serde_json::from_slice(&data).ok()?;
+    value["error"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn response(
     value: Result<ureq::Response, ureq::Error>,
     business_error: bool,
@@ -75,12 +87,8 @@ fn response(
         let status = res.status();
         let message = res.status_text().to_owned();
         if business_error {
-            let mut data = Vec::new();
-            let _ = res.into_reader().take(8192).read_to_end(&mut data);
-            if let Ok(v) = serde_json::from_slice::<Value>(&data) {
-                if let Some(msg) = v["error"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    return Err(Failure::Invalid(msg.into()));
-                }
+            if let Some(msg) = business_message(res) {
+                return Err(Failure::Invalid(msg));
             }
         }
         return Err(Failure::Http(status, message));
@@ -103,6 +111,87 @@ fn fields<'a>(action: &'a Value, key: &str) -> Vec<&'a str> {
         .flatten()
         .filter_map(Value::as_str)
         .collect()
+}
+
+type TokenCache = Mutex<HashMap<String, (String, Instant)>>;
+static COMPONENT_TOKENS: OnceLock<TokenCache> = OnceLock::new();
+
+fn component_token(base: &str, deadline: Duration) -> Result<String, String> {
+    let cache = COMPONENT_TOKENS.get_or_init(Default::default);
+    {
+        let mut tokens = cache.lock().unwrap();
+        tokens.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(600));
+        if let Some((token, _)) = tokens.get(base) {
+            return Ok(token.clone());
+        }
+    }
+    let projects = response(
+        backend()
+            .get(&format!("{base}/api/projects"))
+            .timeout(deadline)
+            .call(),
+        true,
+    )
+    .map_err(display)?;
+    let token = projects["csrf"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("组件缺少会话令牌")?
+        .to_owned();
+    cache
+        .lock()
+        .unwrap()
+        .insert(base.into(), (token.clone(), Instant::now()));
+    Ok(token)
+}
+
+fn component_write(
+    base: &str,
+    path: &str,
+    body: Value,
+    deadline: Duration,
+) -> Result<Value, String> {
+    let mut token = component_token(base, deadline)?;
+    let mut retried = false;
+    loop {
+        let result = backend()
+            .post(&format!("{base}{path}"))
+            .timeout(deadline)
+            .set("Origin", base)
+            .set("X-Workspace-Token", &token)
+            .send_json(&body);
+        let Err(ureq::Error::Status(403, denied)) = result else {
+            return response(result, true).map_err(display);
+        };
+        let reason = denied.status_text().to_owned();
+        let message =
+            business_message(denied).ok_or_else(|| display(Failure::Http(403, reason)))?;
+        // The dashboard emits this reply before dispatch for a bad host, origin or token.
+        if message != "请求来源校验失败" {
+            return Err(message);
+        }
+        {
+            let mut cache = COMPONENT_TOKENS
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap();
+            if cache
+                .get(base)
+                .is_some_and(|(current, _)| current == &token)
+            {
+                cache.remove(base);
+            }
+        }
+        if retried {
+            return Err(message);
+        }
+        let fresh = component_token(base, deadline)?;
+        if fresh == token {
+            return Err(message);
+        }
+        token = fresh;
+        retried = true;
+    }
 }
 
 fn invoke(host: &mut impl Host, args: &Map<String, Value>) -> Result<Value, String> {
@@ -166,27 +255,9 @@ fn invoke(host: &mut impl Host, args: &Map<String, Value>) -> Result<Value, Stri
         }
         Ok(result)
     } else {
-        let projects = response(
-            backend()
-                .get(&format!("{base}/api/projects"))
-                .timeout(deadline)
-                .call(),
-            true,
-        )
-        .map_err(display)?;
-        let csrf = projects["csrf"].as_str().ok_or("组件缺少会话令牌")?;
         let mut merged = action["defaults"].as_object().cloned().unwrap_or_default();
         merged.extend(params.clone());
-        response(
-            backend()
-                .post(&format!("{base}{path}"))
-                .timeout(deadline)
-                .set("Origin", &base)
-                .set("X-Workspace-Token", csrf)
-                .send_json(Value::Object(merged)),
-            true,
-        )
-        .map_err(display)
+        component_write(&base, path, Value::Object(merged), deadline)
     }
 }
 
