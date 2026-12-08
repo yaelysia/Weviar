@@ -25,9 +25,9 @@
 | 范围 | 可重复验证的行为 | 验证入口 |
 | --- | --- | --- |
 | 资源与进程 | 保持内存口径、卷筛选和终止时的启动身份校验。覆盖长时间累计 CPU 计数与后备 GPU 名称去重。 | Rust 系统单元测试、`tests.test_native_system` |
-| 节点与管理 | 核对 33 项管理操作及其参数；在两个独立 Rust 节点间验证配对、控制连接复用、定向管理、存储任务查询与 MCP 能力调用，并检查后台探测和增量推送。状态与配置可以独立于存储目录读取。 | `tests.test_native_http`、`tests.test_native_peer`、`tests.test_wevia_manage` |
-| 存储 | 验证只读连接复用、跨页目录、配置异常时的复制预检、冲突保护、空目录与云盘配额计量。Linux/macOS 另用 OpenSSH SFTP 子系统对比配对复制的两端字节。 | Rust 存储测试、`tests.test_native_http`、发行包中的真实 Rclone |
-| Agent | 验证任务中断后保留已有输出、问题重试、恢复与分叉、只读配对派单、CLI 与 WSL 路径及独立工作进程生命周期。 | `tests.test_native_codex`、`tests.test_node_codex_dispatch` |
+| 节点与管理 | 核对 33 项管理操作及其参数；在多个独立 Rust 节点间验证成员入域、离线补齐、退役撤权、控制连接复用、定向管理、存储任务查询与 MCP 能力调用。状态与配置可以独立于存储目录读取。 | `tests.test_native_mesh`、`tests.test_native_http`、`tests.test_native_peer`、`tests.test_wevia_manage` |
+| 存储 | 验证只读连接复用、跨页目录、配置异常时的复制预检、冲突保护、空目录与云盘配额计量。Linux/macOS 另用 OpenSSH SFTP 子系统对比跨设备复制的两端字节。 | Rust 存储测试、`tests.test_native_http`、发行包中的真实 Rclone |
+| Agent | 验证任务中断后保留已有输出、问题重试、恢复与分叉、跨设备只读派单、CLI 与 WSL 路径及独立工作进程生命周期。 | `tests.test_native_codex`、`tests.test_node_codex_dispatch` |
 | 启动与更新 | 实际启动器处理异常残留 PID、旧工作台默认状态目录、含方括号的安装路径，以及活动槽的 CLI 委派。合成发布包验证下载、摘要、切换、保留在用槽，并在候选报告错误身份或留下损坏 PID 后恢复原指针和节点身份。 | `tests.test_wevia_update.NativeSlotTest`、`tools/test-node-package.py` |
 
 真实模型响应、真实异地网络和真实设备升级未纳入此次验收。双节点用例在回环上替代 SSH 传输与 Agent 服务，WSL 路径转换使用合成 CLI，GPU 名称与计数边界由夹具检查。

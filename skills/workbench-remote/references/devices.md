@@ -4,7 +4,7 @@
 
 ## 选择执行设备
 
-1. `list_devices`：默认列出本机、织域成员和待迁移连接，paired_only=true 筛选已配置连接的目标；include=["resources"] 获取已有采样；requires 筛选公布能力（例如 agent.codex.delegate）。cursor/limit 分页。
+1. `list_devices`：默认列出本机、织域成员和待迁移连接，可从 membership 和 connection 读取成员与连接状态；include=["resources"] 获取已有采样；requires 筛选公布能力（例如 agent.codex.delegate）。cursor/limit 分页。
 2. 用完整设备 ID 调用 `get_device_status`，核对 ssh_account、platform、connection_state、connection。缓存采样与当前运行条件不同；unknown 不表示离线，ssh_only 不表示已接通节点管理。
 3. `get_system_resources(device)` 请求实际节点更新采样；`get_environment(device)` 和 `list_agent_providers(device)` 选择工具环境及可接单账户。必要时用 `list_processes(device,query)` 核对进程。
 

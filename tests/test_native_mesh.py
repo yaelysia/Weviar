@@ -212,6 +212,18 @@ sys.exit(ssh.wait())
     def profile(self):
         return json.loads((self.state / 'mesh/profile.json').read_text())
 
+    def wait_for_mesh(self, matches):
+        deadline=time.monotonic()+90
+        view={}
+        while self.child.poll() is None and time.monotonic()<deadline:
+            code,raw=self.request('GET','/api/nodes')
+            self.test.assertEqual(code,200,raw)
+            view=json.loads(raw)['mesh']
+            if matches(view):
+                return view
+            time.sleep(.25)
+        self.test.fail(f'member state did not converge: {view}')
+
     def install_cli_index(self):
         root=Path(__file__).resolve().parents[1]
         binary=self.app/'terminal-bin/linux-x86_64/workbench'
@@ -287,6 +299,11 @@ class MeshTransportTest(unittest.TestCase):
             a.op('mesh-accept',code=c.op('mesh-join-request')['code'])
             a.reap()
             b.restart()
+            old=c.profile()
+            authorized=b.home/'.ssh/authorized_keys'
+            b.wait_for_mesh(lambda v:
+                any(m['endpoint']==c.endpoint and m['incarnation']==old['incarnation'] for m in v['members'])
+                and authorized.exists() and old['public_key'] in authorized.read_text())
             config=c.ssh_config(b)
             self.assertIn('__mesh-proxy',config.read_text())
             self.assertIn('StrictHostKeyChecking yes',config.read_text())
@@ -302,6 +319,8 @@ class MeshTransportTest(unittest.TestCase):
             self.assertEqual(c.install_cli_index(),{a.endpoint,b.endpoint})
             old_config=c.home/'previous.conf'
             shutil.copy2(config,old_config)
+            saved_key=c.home/'previous-login'
+            shutil.copy2(c.state/'mesh'/f"login-{old['incarnation']}",saved_key)
             stream=subprocess.Popen(['ssh','-F',old_config,'-T','peer','printf "ready\\n"; cat'],
                                     stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
             def close_stream():
@@ -310,11 +329,27 @@ class MeshTransportTest(unittest.TestCase):
             self.addCleanup(close_stream)
             self.assertTrue(select.select([stream.stdout],[],[],20)[0],'SSH stream did not become ready')
             self.assertEqual(stream.stdout.readline(),b'ready\n')
-            old=c.profile()
             result=b.op('mesh-retire',endpoint=c.endpoint,incarnation=old['incarnation'])
             self.assertFalse(result.get('authorization_error'),result)
             stream.wait(timeout=8)
-            self.assertNotIn(old['public_key'],(b.home/'.ssh/authorized_keys').read_text())
-            probe=subprocess.run(['ssh','-F',old_config,'-T','peer','true'],
-                                 capture_output=True,timeout=15,env=env)
+            self.assertNotIn(old['public_key'],authorized.read_text())
+            def old_login():
+                return subprocess.run(['ssh','-i',saved_key,'-F',old_config,'-T','peer','true'],
+                                      capture_output=True,timeout=15,env=env)
+            self.assertNotEqual(old_login().returncode,0)
+
+            c.wait_for_mesh(lambda v:v.get('left') is True)
+            ticket=c.op('mesh-join-request')
+            new=c.profile()
+            self.assertNotEqual(new['incarnation'],old['incarnation'])
+            self.assertNotEqual(new['public_key'],old['public_key'])
+            self.assertEqual(new['member'],old['member'])
+            result=b.op('mesh-accept',code=ticket['code'])
+            self.assertFalse(result.get('authorization_error'),result)
+            self.assertIn(new['public_key'],authorized.read_text())
+            self.assertNotIn(old['public_key'],authorized.read_text())
+            c.ssh_config(b)
+            b.ssh_config(c)
+            probe=old_login()
             self.assertNotEqual(probe.returncode,0)
+            self.assertIn(b'Permission denied',probe.stderr)

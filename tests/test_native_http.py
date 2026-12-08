@@ -697,8 +697,10 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             node.start()
             node.await_get('/api/node-health', 200, lambda data: json.loads(data)['endpoint'] == endpoint)
 
-        if capability:
-            target.await_get('/api/node-info', 200, lambda data: capability in json.loads(data)['capabilities'])
+            # The source starts probing records restored from disk immediately.
+            # Publish the target's component before that first sample is taken.
+            if node is target and capability:
+                target.await_get('/api/node-info', 200, lambda data: capability in json.loads(data)['capabilities'])
 
         panel = json.loads(self.await_get('/api/nodes', 200))
         token = panel['csrf']
@@ -713,8 +715,12 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
                           params=params or {}, connection=connection)
 
         def connected(data):
-            return any(((peer.get('result') or {}).get('node') or {}).get('control_version') == 1
-                       for peer in json.loads(data)['peers'])
+            for peer in json.loads(data)['peers']:
+                info = (peer.get('result') or {}).get('node') or {}
+                if (peer['endpoint'] == target_id and info.get('control_version') == 1
+                        and (not capability or capability in info.get('capabilities', []))):
+                    return True
+            return False
 
         paired = json.loads(self.await_get('/api/nodes', 200, connected))
         connection = next(s['connection'] for s in paired['storage_devices'] if s['id'] == 'peer/' + target_id)
