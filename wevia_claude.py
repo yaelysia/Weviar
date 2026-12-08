@@ -156,7 +156,7 @@ def ensure_dashboard(state, program, cli, version_text, node_state=None):
             current = capabilities.component_json(base, '/health', timeout=1)
             if not ready(current):
                 return report('Claude Code 控制台身份不匹配', '请检查控制台版本、安装位置、账户和状态目录。')
-        flags = {key: current.get(key) is True for key in ('native_history','native_rename','native_fork','extended_operations')}
+        flags = {key: current.get(key) is True for key in ('native_history','native_rename','native_fork','extended_operations','github_watch_operations')}
         if not flags['native_history']:
             return {**report('Claude Code 可用 · 原生历史受限', version_text +
                              '。可新建和继续织域已管理的会话，读取外部历史需要在控制台 Python 中安装 claude-agent-sdk。', True),

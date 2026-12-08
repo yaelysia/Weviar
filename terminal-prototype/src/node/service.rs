@@ -311,6 +311,7 @@ impl Node {
             if discovery["native_rename"]==true {caps.push("agent.claude-code.rename");}
             if discovery["native_fork"]==true {caps.push("agent.claude-code.fork");}
             if discovery["extended_operations"]==true {caps.push("agent.claude-code.extended.v1");}
+            if discovery["github_watch_operations"]==true {caps.push("event.github.watch.v1");}
         }
         let device = self.device();
         let name = device["name"]

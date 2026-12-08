@@ -39,6 +39,35 @@ class GithubEventCheck(unittest.TestCase):
     def result(self, task):
         return json.loads(self.status(task)['result']['content'][0]['text'])
 
+    def test_owner_access_and_idempotent_submission_reuse_original_records(self):
+        key='a'*32
+        task=self.watch(request_id=key,mode='continuous',purpose='fixture')
+        self.assertEqual(task,github.PREFIX+key)
+        self.assertEqual(self.watch(request_id=key,mode='continuous',purpose='fixture'),task)
+        with self.assertRaises(ValueError):
+            self.watch(request_id=key,mode='once',purpose='fixture')
+        with self.assertRaises(ValueError):
+            self.store.submit('other','session',{'repo':'owner/project','event':'pull_request',
+                'request_id':key,'mode':'continuous','purpose':'fixture'})
+        self.assertEqual(self.store.owner_list()['total'],1)
+        first,second=str(uuid4()),str(uuid4())
+        self.post(delivery=first)
+        self.post(delivery=second)
+        self.post(delivery=first)
+        record=self.store.owner_status(task)
+        self.assertEqual((record['phase'],record['matched'],record['session_id']),('waiting_event',2,'session'))
+        restarted=github.Store(self.state)
+        page=restarted.owner_events(task,limit=1)
+        self.assertEqual(page['events'][0]['delivery_id'],first)
+        self.assertTrue(page['more'])
+        last=restarted.owner_events(task,offset=page['next_offset'],limit=1)
+        self.assertEqual(last['events'][0]['delivery_id'],second)
+        self.assertFalse(last['more'])
+        self.assertEqual(restarted.owner_cancel(task)['phase'],'cancelled')
+        self.assertIsNone(restarted.claim('route','session'))
+        self.assertNotIn(self.config['secret'],json.dumps(restarted.public_configuration()))
+        self.assertEqual(restarted.public_configuration()['repositories'][0]['repo'],'owner/project')
+
     def test_only_first_matching_delivery_finishes_once_and_cannot_replay(self):
         delivery = str(uuid4())
         self.post(delivery=delivery)

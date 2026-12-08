@@ -214,7 +214,7 @@ pub fn claude(app: &Path, state: &Path, force: bool) -> Result<Value> {
                 } else {
                     json!({"label":"Claude Code 可用 · 原生历史受限","message":format!("{version}。可新建和继续织域已管理的会话，读取外部历史需要在控制台 Python 中安装 claude-agent-sdk。"),"ready":true,"native_history":false})
                 };
-                for flag in ["native_rename","native_fork","extended_operations"] {
+                for flag in ["native_rename","native_fork","extended_operations","github_watch_operations"] {
                     result[flag]=json!(health[flag]==true);
                 }
                 return Ok(result);

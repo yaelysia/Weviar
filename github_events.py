@@ -52,6 +52,7 @@ TOOL = {
                  'description': '下一条匹配事件用 once，在一个时间窗口内反复通知用 continuous'},
         'timeout_seconds': {'type': 'integer', 'minimum': 1, 'default': 3600, 'description': '从登记起等待多少秒'},
         'purpose': {'type': 'string', 'description': '一句话记下用户希望事件到来时做什么，同事件一并回传'},
+        'request_id': {'type': 'string', 'description': '可选32位小写十六进制提交ID。同一登记重试使用原ID及参数。'},
     }},
     'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': True},
 }
@@ -98,14 +99,20 @@ class Store:
         self.state = Path(state)
         self.path = self.state / DATABASE
 
-    def config(self, repo):
+    def configuration(self):
         try:
             config = json.loads((self.state / CONFIG).read_text(encoding='utf-8-sig'))
         except FileNotFoundError:
             raise ValueError('尚未配置 GitHub Webhook 接收器') from None
         except (OSError, ValueError):
             raise ValueError('无法读取 GitHub Webhook 配置') from None
-        entry = config.get(repo) if isinstance(config, dict) else None
+        if not isinstance(config, dict):
+            raise ValueError('GitHub Webhook 配置必须为仓库对象')
+        return config
+
+    def config(self, repo, config=None):
+        config = self.configuration() if config is None else config
+        entry = config.get(repo)
         if entry is None:
             raise ValueError(f'仓库 {repo} 尚未配置 GitHub Webhook')
         if (not isinstance(entry, dict) or type(entry.get('repository_id')) is not int or entry['repository_id'] < 1
@@ -114,6 +121,21 @@ class Store:
                 or any(not isinstance(name, str) or not EVENT.fullmatch(name) for name in entry['events'])):
             raise ValueError(f'仓库 {repo} 的 GitHub Webhook 配置无效')
         return entry
+
+    def public_configuration(self):
+        # The signing key stays in the execution account's configuration.
+        rows, invalid = [], 0
+        config = self.configuration()
+        for repo in sorted(config):
+            try:
+                if repository(repo) != repo:
+                    raise ValueError('仓库名称须为小写')
+                entry = self.config(repo, config)
+                rows.append({'repo':repo,'repository_id':entry['repository_id'],
+                             'events':sorted(set(entry['events']))})
+            except ValueError:
+                invalid += 1
+        return {'repositories':rows,'invalid_entries':invalid}
 
     @contextmanager
     def connection(self, *, write=False):
@@ -163,9 +185,6 @@ class Store:
         event = arguments.get('event')
         if not isinstance(event, str) or not EVENT.fullmatch(event) or event == 'ping':
             raise ValueError('请输入 GitHub 原生事件名，例如 pull_request')
-        entry = self.config(repo)
-        if event not in entry['events']:
-            raise ValueError(f'{repo} 的 Webhook 未启用 {event}，已配置事件：{", ".join(entry["events"])}')
         actions = arguments.get('actions')
         if 'actions' in arguments and (not isinstance(actions, list) or not actions or
                 any(not isinstance(action, str) or not EVENT.fullmatch(action) for action in actions)):
@@ -186,21 +205,37 @@ class Store:
         purpose = arguments.get('purpose', '')
         if mode not in ('once', 'continuous') or type(timeout) is not int or timeout < 1 or not isinstance(purpose, str):
             raise ValueError('请输入有效的监听模式、等待秒数和用途')
+        request_id = arguments.get('request_id')
+        if 'request_id' in arguments and (not isinstance(request_id,str) or not re.fullmatch(r'[a-f0-9]{32}',request_id)):
+            raise ValueError('request_id 必须为 32 位小写十六进制')
+        task = PREFIX + (request_id or uuid.uuid4().hex)
+        actions_json = json.dumps(sorted(set(actions or [])))
+        purpose = purpose.strip()
         with self.connection(write=True) as db:
-            now = time.time()
-            try:
-                deadline = now + timeout
-                timestamp(deadline)
-            except (OverflowError, ValueError, OSError):
-                raise ValueError('监听时长超出可表示的日期范围') from None
-            task = PREFIX + uuid.uuid4().hex
-            db.execute('''INSERT INTO github_watches
-                        (id, route, session, repo, repository_id, event, actions, pr_number, issue_number,
-                         mode, purpose, created_at, deadline, status)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                       (task, route, session, repo, entry['repository_id'], event, json.dumps(sorted(set(actions or []))),
-                        pr, issue, mode, purpose.strip(), now, deadline, 'working'))
-            return self._task(self._watch(db, route, session, task), creation=True)
+            prior = db.execute('SELECT * FROM github_watches WHERE id=?',(task,)).fetchone()
+            if prior:
+                expected = (route,session,repo,event,actions_json,pr,issue,mode,purpose,timeout)
+                actual = tuple(prior[k] for k in ('route','session','repo','event','actions','pr_number','issue_number','mode','purpose'))
+                if actual + (round(prior['deadline']-prior['created_at']),) != expected:
+                    raise ValueError('同一 request_id 已用于不同的监听请求')
+            else:
+                entry = self.config(repo)
+                if event not in entry['events']:
+                    raise ValueError(f'{repo} 的 Webhook 未启用 {event}，已配置事件：{", ".join(entry["events"])}')
+                now = time.time()
+                try:
+                    deadline = now + timeout
+                    timestamp(deadline)
+                except (OverflowError,ValueError,OSError):
+                    raise ValueError('监听时长超出可表示的日期范围') from None
+                db.execute('''INSERT INTO github_watches
+                            (id, route, session, repo, repository_id, event, actions, pr_number, issue_number,
+                             mode, purpose, created_at, deadline, status)
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                           (task,route,session,repo,entry['repository_id'],event,actions_json,
+                            pr,issue,mode,purpose,now,deadline,'working'))
+                return self._task(self._watch(db,route,session,task),creation=True)
+        return {**self.status(route,session,task),'resultType':'task'}
 
     @staticmethod
     def _counts(db, task):
@@ -258,13 +293,74 @@ class Store:
                 ORDER BY (status='working' AND deadline>?) DESC, created_at DESC''', (route, session, now))
             return [self._summary(db, row, now) for row in rows]
 
-    def cancel(self, route, session, task):
+    @staticmethod
+    def _cancel(db, row):
+        now = time.time()
+        if row['status']=='working' and now<row['deadline']:
+            db.execute("UPDATE github_watches SET status='cancelled',finished_at=? WHERE id=?",(now,row['id']))
+        db.execute("UPDATE github_matches SET state='cancelled' WHERE watch_id=? AND state='queued'",(row['id'],))
+
+    def cancel(self,route,session,task):
         with self.connection(write=True) as db:
-            row = self._watch(db, route, session, task)
-            now = time.time()
-            if row['status'] == 'working' and now < row['deadline']:
-                db.execute("UPDATE github_watches SET status='cancelled',finished_at=? WHERE id=?", (now, task))
-            db.execute("UPDATE github_matches SET state='cancelled' WHERE watch_id=? AND state='queued'", (task,))
+            self._cancel(db,self._watch(db,route,session,task))
+
+    # Owner-account access shares the same SQLite records. The original
+    # session bearer API continues to enforce route + session via _watch.
+    @staticmethod
+    def _owner_watch(db,task):
+        if not isinstance(task,str) or not re.fullmatch(PREFIX+r'[a-f0-9]{32}',task):
+            raise ValueError('无效的 GitHub 监听任务 ID')
+        row=db.execute('SELECT * FROM github_watches WHERE id=?',(task,)).fetchone()
+        if row is None:
+            raise ValueError('执行节点没有该 GitHub 监听任务')
+        return row
+
+    def _owner_record(self,db,row,now):
+        value=self._summary(db,row,now)
+        value.update(route_id=row['route'],session_id=row['session'],created_at=timestamp(row['created_at']),
+                     phase={'working':'waiting_event','completed':'complete','cancelled':'cancelled'}[value['status']])
+        if value['status']=='completed':
+            value['outcome']=('window_ended' if row['mode']=='continuous'
+                              else 'matched' if value['matched'] else 'timed_out')
+        return value
+
+    def owner_status(self,task):
+        with self.connection() as db:
+            db.execute('BEGIN')
+            return self._owner_record(db,self._owner_watch(db,task),time.time())
+
+    def owner_list(self,cursor=0,limit=50):
+        if type(cursor) is not int or not 0<=cursor<2**63 or type(limit) is not int or not 1<=limit<=100:
+            raise ValueError('无效的监听列表分页参数')
+        if not self.path.exists():
+            return {'jobs':[],'total':0,'next_cursor':None}
+        with self.connection() as db:
+            db.execute('BEGIN')
+            now=time.time()
+            total=db.execute('SELECT count(*) FROM github_watches').fetchone()[0]
+            rows=db.execute('''SELECT * FROM github_watches
+                ORDER BY (status='working' AND deadline>?) DESC, created_at DESC, id
+                LIMIT ? OFFSET ?''',(now,limit,cursor)).fetchall()
+            return {'jobs':[self._owner_record(db,row,now) for row in rows],'total':total,
+                    'next_cursor':cursor+len(rows) if cursor+len(rows)<total else None}
+
+    def owner_events(self,task,offset=0,limit=50):
+        if type(offset) is not int or not 0<=offset<2**63 or type(limit) is not int or not 1<=limit<=100:
+            raise ValueError('无效的监听事件分页参数')
+        with self.connection() as db:
+            db.execute('BEGIN')
+            row=self._owner_watch(db,task)
+            matches=db.execute('''SELECT seq,event_data,state FROM github_matches
+                WHERE watch_id=? AND seq>? ORDER BY seq LIMIT ?''',(task,offset,limit+1)).fetchall()
+            page=matches[:limit]
+            return {'events':[{'sequence':m['seq'],'delivery_state':m['state'],**json.loads(m['event_data'])} for m in page],
+                    'offset':offset,'next_offset':page[-1]['seq'] if page else offset,
+                    'more':len(matches)>limit,'record':self._owner_record(db,row,time.time())}
+
+    def owner_cancel(self,task):
+        with self.connection(write=True) as db:
+            self._cancel(db,self._owner_watch(db,task))
+            return self._owner_record(db,self._owner_watch(db,task),time.time())
 
     def accept(self, repo, entry, identifier, event, data):
         pr = data.get('pull_request') if event in PR_EVENTS else None

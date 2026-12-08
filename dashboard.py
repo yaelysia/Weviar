@@ -55,6 +55,8 @@ CSRF = secrets.token_urlsafe(32)
 PROTOCOL = '2026-07-28'
 TASKS = 'io.modelcontextprotocol/tasks'
 GITHUB_RECEIVER = None
+GITHUB_RECEIVER_LOCK = threading.RLock()
+GITHUB_RECEIVER_ERROR = None
 
 
 def tail(path, limit=180000):
@@ -85,6 +87,53 @@ def execution_device_name():
 
 def quota():
     return subscription.query(STATE)
+
+
+def github_receiver_status():
+    store=github_events.Store(wb.STATE)
+    info={'running':GITHUB_RECEIVER is not None,'host':'127.0.0.1','port':github_events.PORT,
+          'config_path':str(store.state/github_events.CONFIG),'repositories':[],'invalid_entries':0}
+    try:
+        info.update(store.public_configuration())
+    except ValueError as error:
+        info['configuration_error']=str(error)
+    if GITHUB_RECEIVER_ERROR:
+        info['receiver_error']=GITHUB_RECEIVER_ERROR
+    return info
+
+
+def ensure_github_receiver():
+    global GITHUB_RECEIVER,GITHUB_RECEIVER_ERROR
+    with GITHUB_RECEIVER_LOCK:
+        if GITHUB_RECEIVER is None:
+            status=github_receiver_status()
+            if not status['repositories']:
+                GITHUB_RECEIVER_ERROR='没有可用的 GitHub Webhook 仓库配置'
+            else:
+                try:
+                    server=github_events.receiver(wb.STATE)
+                    thread=threading.Thread(target=server.serve_forever,name='github-webhook-http',daemon=True)
+                    try:
+                        thread.start()
+                    except BaseException:
+                        server.server_close()
+                        raise
+                    GITHUB_RECEIVER=server
+                    GITHUB_RECEIVER_ERROR=None
+                except OSError as error:
+                    GITHUB_RECEIVER_ERROR='GitHub Webhook 接收器未启动：'+str(error)
+        return github_receiver_status()
+
+
+def submit_github_watch(route,arguments):
+    if GITHUB_RECEIVER is None and wb.NODE_STATE:
+        ensure_github_receiver()
+    if GITHUB_RECEIVER is None:
+        raise ValueError('GitHub Webhook 接收器未启动，请检查当前执行节点的 Webhook 配置')
+    state=wb.state(route)
+    if not state.get('native',{}).get('github_event_watch'):
+        raise ValueError('当前 Claude 会话尚未加载 GitHub 监听支持，请空闲后重新续接原会话')
+    return github_events.Store(wb.STATE).submit(route,state.get('session_id'),arguments)
 
 
 def session_tools():
@@ -141,12 +190,7 @@ def rpc_response(project_id, request):
             if params.get('name') == codex_tasks.ANSWER_TOOL['name']:
                 return answer(codex_tasks.answer_tool(project_id, arguments))
             if params.get('name') == github_events.TOOL['name']:
-                if GITHUB_RECEIVER is None:
-                    raise ValueError('GitHub Webhook 接收器未启动，请检查协作台的 GitHub Webhook 配置')
-                state = wb.state(project_id)
-                if not state.get('native', {}).get('github_event_watch'):
-                    raise ValueError('当前 Claude 会话尚未加载 GitHub 监听支持，请空闲后重新续接原会话')
-                return answer(github_events.Store(wb.STATE).submit(project_id, state.get('session_id'), arguments))
+                return answer(submit_github_watch(project_id,arguments))
             read = {codex_tasks.DEVICES_TOOL['name']: codex_tasks.list_devices,
                     codex_tasks.MODELS_TOOL['name']: codex_tasks.list_models,
                     codex_tasks.OUTPUT_TOOL['name']: codex_tasks.read_output}.get(params.get('name'))
@@ -354,10 +398,22 @@ class Handler(HTTPHandler):
             elif url.path == '/health':
                 self.send_value(200, {'app': 'wevia-claude' if wb.NODE_STATE else 'wevia-workbench',
                                       'root': str(ROOT), **({'owner': getpass.getuser(), 'state': str(STATE),
-                                         'version': __import__('wevia_update').VERSION, 'extended_operations': True,
+                                         'version': __import__('wevia_update').VERSION, 'extended_operations': True, 'github_watch_operations':True,
                                          **native_features.session_capabilities()} if wb.NODE_STATE else {})})
             elif url.path == '/api/pigeons':
                 self.send_value(200, pigeons_devices.status())
+            elif wb.NODE_STATE and url.path in ('/api/github-receiver','/api/github-watches','/api/github-watch','/api/github-watch-events'):
+                store=github_events.Store(wb.STATE)
+                task=query.get('task_id',[''])[0]
+                if url.path=='/api/github-receiver':
+                    result=github_receiver_status()
+                elif url.path=='/api/github-watches':
+                    result=store.owner_list(int(query.get('cursor',['0'])[0]),int(query.get('limit',['50'])[0]))
+                elif url.path=='/api/github-watch':
+                    result=store.owner_status(task)
+                else:
+                    result=store.owner_events(task,int(query.get('offset',['0'])[0]),int(query.get('limit',['50'])[0]))
+                self.send_value(200,result)
             elif url.path == '/api/projects':
                 rows = wb.projects()
                 self.send_value(200, {'projects': rows, 'selected': wb.read(STATE / 'projects.json', {}).get('selected'),
@@ -505,6 +561,19 @@ class Handler(HTTPHandler):
             elif url.path == '/api/message':
                 if type(value.get('sync_before',False)) is not bool:raise ValueError('同步后发送必须为开关值')
                 result = wb.send(identifier, value.get('text', ''), value.get('message_mode'), value.get('attachments'),value.get('sync_before',False))
+            elif wb.NODE_STATE and url.path=='/api/github-receiver-start':
+                result=ensure_github_receiver()
+            elif wb.NODE_STATE and url.path=='/api/github-watch':
+                if not isinstance(value.get('session'),str) or not value['session']:
+                    raise ValueError('请选择实际 Claude 原生会话')
+                route=sessions.resolve(project,value['session'],require=True)
+                if wb.state(route).get('session_id')!=value['session']:
+                    raise ValueError('原生会话已变化')
+                arguments={key:item for key,item in value.items() if key not in ('id','session')}
+                task=submit_github_watch(route,arguments)
+                result=github_events.Store(wb.STATE).owner_status(task['taskId'])
+            elif wb.NODE_STATE and url.path=='/api/github-watch-owner-cancel':
+                result={'accepted':True,'record':github_events.Store(wb.STATE).owner_cancel(value.get('task_id'))}
             elif url.path == '/api/github-watch-cancel':
                 store = github_events.Store(wb.STATE)
                 session = wb.state(identifier).get('session_id')
@@ -747,11 +816,9 @@ def main():
             mcp_server = LoopbackServer(('127.0.0.1', wb.MCP_PORT), MCPHandler)
             threading.Thread(target=mcp_server.serve_forever, name='mcp-http', daemon=True).start()
         if (wb.STATE / github_events.CONFIG).is_file():
-            try:
-                GITHUB_RECEIVER = github_events.receiver(wb.STATE)
-                threading.Thread(target=GITHUB_RECEIVER.serve_forever, name='github-webhook-http', daemon=True).start()
-            except OSError as error:
-                print(f'GitHub Webhook 接收器未启动：{error}', flush=True)
+            status=ensure_github_receiver()
+            if not status['running']:
+                print(status.get('receiver_error') or 'GitHub Webhook 接收器未启动',flush=True)
         wb.restore_watchers()
         wb.start_connection_monitor()
         if not wb.NODE_STATE:
