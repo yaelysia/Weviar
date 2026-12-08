@@ -242,8 +242,9 @@ pub fn invoke(
     } else {
         "curl"
     };
+    let port = super::peers::peer_control_port(&peer).unwrap_or(18769);
     let remote = format!(
-        r#"{curl} -q --silent --show-error --noproxy 127.0.0.1 --max-time 65 -H Content-Type:application/json -H X-Wevia-Management:1 --data-binary "@-" http://127.0.0.1:18769/api/node-manage"#
+        r#"{curl} -q --silent --show-error --noproxy 127.0.0.1 --max-time 65 -H Content-Type:application/json -H X-Wevia-Management:1 --data-binary "@-" http://127.0.0.1:{port}/api/node-manage"#
     );
     let mut command = Command::new(&ssh[0]);
     command.args(&ssh[1..ssh.len() - 2]).args([

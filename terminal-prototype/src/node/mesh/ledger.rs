@@ -28,6 +28,7 @@ pub(super) enum Change {
     Migrate(Profile),
     Unify { local_heads: BTreeSet<String>, remote: Consent },
     Include(Profile),
+    Confirm { members: BTreeSet<Instance> },
     Remove(Instance),
 }
 
@@ -81,11 +82,13 @@ pub(super) struct Proof {
 pub(super) struct View {
     pub members: BTreeMap<Instance, Profile>,
     pub removed: BTreeSet<Instance>,
+    pub latest: BTreeMap<String, Profile>,
+    conflicts: BTreeSet<Instance>,
 }
 
 impl View {
     fn permits(&self, instance: &Instance) -> bool {
-        self.members.contains_key(instance) && !self.removed.contains(instance)
+        self.members.contains_key(instance) && !self.removed.contains(instance) && !self.conflicts.contains(instance)
     }
 
     pub fn active(&self) -> Vec<Profile> {
@@ -160,6 +163,7 @@ impl Proof {
                         "织域变更缺少历史依据。");
                     match change {
                         Change::Include(p) => p.validate()?,
+                        Change::Confirm{members} => ensure!(members.len()<=LIMIT,"成员检查点过大。"),
                         Change::Remove(i) => ensure!(hex_id(&i.member, 64)
                             && hex_id(&i.incarnation, 32), "退役身份无效。"),
                         Change::Unify {local_heads, remote} => {
@@ -234,6 +238,7 @@ impl Proof {
             }
             Ok(out)
         };
+        let mut previous: Option<(&str,View)> = None;
         for (i, c) in ordered.iter().enumerate() {
             if matches!(c.change,Change::Create(_)|Change::Migrate(_)) {continue;}
             if let Change::Unify{local_heads,remote}=&c.change {
@@ -249,7 +254,10 @@ impl Proof {
             check_domain(&closure[i],&c.domain)?;
             // A linear continuation can share the view for its exact frontier,
             // but verification always checks the signed causal basis, not arrival order.
-            let v = resolve(&ordered, &closure, &closure[i])?;
+            let mut v = match previous.take() {
+                Some((head,view)) if c.parents.len()==1 && c.parents.contains(head) => view,
+                _=>resolve(&ordered,&closure,&closure[i])?,
+            };
             ensure!(v.permits(&c.actor), "成员身份无权签署此织域变更。");
             match &c.change {
                 Change::Include(p) => {
@@ -261,16 +269,35 @@ impl Proof {
                     if let Some(prev) = v.members.get(&key) {
                         ensure!(prev == p, "相同入域身份对应多个设备资料。");
                     }
+                    v.members.insert(key,p.clone());
+                }
+                Change::Confirm{members} => {
+                    let observed:BTreeSet<_> = v.active().iter().map(Instance::from).collect();
+                    ensure!(*members==observed, "成员检查点与核验时的织域名册不一致。");
                 }
                 Change::Remove(key) => {
                     ensure!(v.members.contains_key(key), "无法退役未知的入域身份。");
+                    v.removed.insert(key.clone());
                 }
                 _ => unreachable!(),
             }
+            if v.conflicts.is_empty(){previous=Some((ids[i],v));}
         }
         let all=vec![u64::MAX;width];
         check_domain(&all,&self.domain)?;
-        resolve(&ordered,&closure,&all)
+        let view=resolve(&ordered,&closure,&all)?;
+        for &(i,_,_) in &unions {
+            if let Change::Unify{remote,..} = &ordered[i].change {
+                for (r,c) in ordered.iter().enumerate() {
+                    if let Change::Remove(target)=&c.change {
+                        if (target==&ordered[i].actor || target==&remote.actor) && view.removed.contains(target) {
+                            ensure!(contains(&closure[r],i), "旧入域身份不能追加原网络迁入授权。");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(view)
     }
 }
 
@@ -280,55 +307,59 @@ fn resolve(ordered: &[&Checkpoint], closure: &[Ancestors], subset: &Ancestors) -
         if let Change::Remove(key) = &c.change { retired_at.entry(key).or_default().push(i); }
     }
     let observed_retirements = retired_at.clone();
-    for (target, indices) in &mut retired_at {
-        indices.retain(|&i| {
-            let actor=&ordered[i].actor;
-            observed_retirements.get(actor).is_none_or(|withdrawals|
-                withdrawals.iter().all(|&r| i==r || contains(&closure[r],i)
-                    || ordered[r].actor == **target))
-        });
+    for indices in retired_at.values_mut() {
+        indices.retain(|&i| within_fence(&ordered[i].actor,i,&observed_retirements,closure));
     }
     retired_at.retain(|_,indices|!indices.is_empty());
-    let mut view = View::default();
-    let mut claims: BTreeMap<Instance, Vec<(usize, &Profile)>> = BTreeMap::new();
-    for (i,c) in ordered.iter().enumerate().filter(|(i,_)| contains(subset, *i)) {
-        let p = match &c.change {
-            Change::Create(p) | Change::Migrate(p) => p,
-            Change::Unify {..} => continue,
-            Change::Include(p) => {
-                if !claims.contains_key(&c.actor) { continue; }
-                // Unknown grants made on a stale branch cannot acquire fresh
-                // authority from a key after its enrollment is withdrawn.
-                if retired_at.get(&c.actor).is_some_and(|rs| rs.iter().any(|r| !contains(&closure[*r], i))) {
-                    continue;
-                }
-                p
-            }
-            Change::Remove(key) => {
-                if claims.contains_key(&c.actor) && retired_at.get(key).is_some_and(|rs|rs.contains(&i)) {
-                    view.removed.insert(key.clone());
-                }
-                continue;
-            }
+
+    // Whole-roster confirmations outlive the device that first processed an
+    // admission. Start from independently verifiable enrollments, then apply
+    // confirmations signed by already recognized identities until no new
+    // identities qualify. Self-confirming an unknown enrollment cannot extend
+    // trust. All decisions use the causal proof, independent of delivery order.
+    let mut grants: BTreeMap<Instance, Vec<(usize,&Profile)>>=BTreeMap::new();
+    let mut accepted=BTreeSet::new();
+    for (i,c) in ordered.iter().enumerate().filter(|(i,_)|contains(subset,*i)) {
+        let p=match &c.change {
+            Change::Create(p) | Change::Migrate(p) => { accepted.insert(Instance::from(p)); p }
+            Change::Include(p)=>p,
+            _=>continue,
         };
-        let key = Instance::from(p);
-        claims.entry(key).or_default().push((i, p));
+        grants.entry(Instance::from(p)).or_default().push((i,p));
     }
-    for (key, versions) in claims {
-        let profile = versions[0].1;
-        ensure!(versions.iter().all(|(_,p)| *p == profile), "相同入域身份对应多个设备资料。");
-        // Re-enrollment must observe earlier removals of this stable member.
-        // A later removal of another generation must not cancel an older
-        // terminal tombstone or make a retired SSH key live again.
-        let valid = versions.iter().any(|(i,_)| {
-            retired_at.iter().all(|(withdrawn, rs)| withdrawn.member != key.member
-                || **withdrawn == key || rs.iter().all(|r|
-                    contains(&closure[*i], *r) || contains(&closure[*r], *i)))
-        });
-        if valid { view.members.insert(key, profile.clone()); }
+    loop {
+        let before=accepted.len();
+        for (i,c) in ordered.iter().enumerate().filter(|(i,_)|contains(subset,*i)) {
+            if !accepted.contains(&c.actor) || !within_fence(&c.actor,i,&retired_at,closure) {continue;}
+            match &c.change {
+                Change::Include(p)=>{accepted.insert(Instance::from(p));}
+                Change::Confirm{members}=>accepted.extend(members.iter().cloned()),
+                _=>(),
+            }
+        }
+        if accepted.len()==before {break;}
     }
-    // Conflicting first joins from disconnected views never produce two live
-    // accounts/endpoints for one device. Removal remains possible by generation.
+    let mut view=View::default();
+    for (target,indices) in &retired_at {
+        if indices.iter().any(|&i|accepted.contains(&ordered[i].actor)) { view.removed.insert((*target).clone()); }
+    }
+    let mut latest=BTreeMap::new();
+    for (key,versions) in grants {
+        if !accepted.contains(&key){continue;}
+        let profile=versions[0].1;
+        ensure!(versions.iter().all(|(_,p)|*p==profile),"相同入域身份对应多个设备资料。");
+        let valid=versions.iter().any(|(i,_)|retired_at.iter().all(|(other,rs)|
+            other.member!=key.member || **other==key || rs.iter().all(|r|
+                contains(&closure[*i],*r) || contains(&closure[*r],*i))));
+        if valid {
+            let last=versions.last().unwrap().0;
+            if latest.get(&profile.endpoint).is_none_or(|old|*old<last){
+                latest.insert(profile.endpoint.clone(),last);
+                view.latest.insert(profile.endpoint.clone(),profile.clone());
+            }
+            view.members.insert(key,profile.clone());
+        }
+    }
     let mut seen = BTreeMap::new();
     let mut conflict = BTreeSet::new();
     for (key,p) in &view.members {
@@ -340,6 +371,10 @@ fn resolve(ordered: &[&Checkpoint], closure: &[Ancestors], subset: &Ancestors) -
             }
         }
     }
-    for key in conflict { view.members.remove(&key); }
+    view.conflicts=conflict;
     Ok(view)
+}
+
+fn within_fence(actor:&Instance, index:usize, withdrawals:&BTreeMap<&Instance,Vec<usize>>, closure:&[Ancestors])->bool {
+    withdrawals.get(actor).is_none_or(|rows|rows.iter().all(|&r|index==r || contains(&closure[r],index)))
 }

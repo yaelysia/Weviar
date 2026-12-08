@@ -120,28 +120,15 @@ impl Gateway {
     }
 
     pub fn admit(&self, node:&Node, code:&str) -> Result<Value> {
-        self.admit_inner(node,code,None)
-    }
-
-    pub fn admit_expected(&self, node:&Node, code:&str, endpoint:&str) -> Result<Value> {
-        self.admit_inner(node,code,Some(endpoint))
-    }
-
-    fn admit_inner(&self, node:&Node, code:&str, expected:Option<&str>) -> Result<Value> {
         let encoded = code.trim().strip_prefix("wevia-join-v1.").context("申请码格式不正确。")?;
         ensure!(encoded.len() <= HEADER_LIMIT, "申请码过长。");
         let ticket:Ticket = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?;
         ticket.profile.validate()?;
-        if let Some(endpoint) = expected {
-            ensure!(endpoint == ticket.profile.endpoint,"迁入申请与原连接设备不匹配。");
-            ensure!(!mesh::known(&self.state,endpoint)? || mesh::active(&self.state)?.contains(&ticket.profile),
-                "旧配对不能恢复已退役的成员。");
-        }
         ensure!(hex(&ticket.challenge,64), "申请码无效。");
         let local = mesh::current_profile(&self.state)?.context("请先创建或加入织域。")?;
         ensure!(mesh::active(&self.state)?.contains(&local), "本机成员身份已失效。");
         ensure!(ticket.profile.endpoint != local.endpoint && ticket.profile.member != local.member,"不能接纳本机。");
-        let result = client::join(&self.state,&local,&ticket,expected.is_some());
+        let result = client::join(&self.state,&local,&ticket);
         // A lost response can follow a durably committed admission on either side.
         // Keep local authorizations retryable even when the response was lost.
         let projection = node.apply_mesh();
@@ -155,8 +142,10 @@ impl Gateway {
         let local = mesh::current_profile(&self.state)?.context("本机没有入域记录。")?;
         let target = mesh::last_profile(&self.state,endpoint)?.context("设备没有入域记录。")?;
         ensure!(target.member != local.member,"不能与本机同步。");
-        client::sync(&self.state,&local,&target)?;
-        node.apply_mesh()
+        let remote_applied=client::sync(&self.state,&local,&target)?;
+        node.apply_mesh()?;
+        ensure!(remote_applied,"名册已同步，目标本机授权仍待应用。");
+        Ok(())
     }
 
     pub fn deliver_leave(&self,local:&mesh::Profile,target:&mesh::Profile,domain:&str,proof:&Value)->Result<()> {
@@ -208,11 +197,23 @@ impl Gateway {
         let h:Hello = read(&mut socket,HEADER_LIMIT)?;
         ensure!(hex(&h.nonce,64) && hex(&h.from,64) && hex(&h.member,64)
             && hex(&h.incarnation,32) && h.from != h.to && hex(&h.digest,64),"成员握手无效。");
+        // Bound memory used by peers presenting full proofs independently of
+        // the long-lived SSH data streams.
+        struct Verification<'a>(&'a AtomicUsize);
+        impl Drop for Verification<'_> {
+            fn drop(&mut self) { self.0.fetch_sub(1,Ordering::AcqRel); }
+        }
+        let previous=self.verifying.fetch_add(1,Ordering::AcqRel);
+        let verification=Verification(&self.verifying);
+        ensure!(previous < 8,"织域正在核验其他请求。");
         let local = if h.action == Action::Admit {
             self.pending(&h)?
         } else {
-            let domain=mesh::domain(&self.state)?.context("本机尚未加入织域。")?;
-            ensure!(h.ticket.is_none() && (h.domain == domain || h.action == Action::Sync),
+            // A legacy-domain union can change the canonical ID while an
+            // enrolled node is offline. preview/merge below verifies the
+            // signed union with this installation's anchored roster before
+            // any business bytes are forwarded or member records returned.
+            ensure!(mesh::domain(&self.state)?.is_some() && h.ticket.is_none() && hex(&h.domain,64),
                 "织域身份不匹配。");
             mesh::current_profile(&self.state)?.context("本机没有成员身份。")?
         };
@@ -223,15 +224,6 @@ impl Gateway {
         let nonce = nonce()?;
         let signature = mesh::sign(&self.state,&transcript("server",&h,&nonce,&local_hash,"")?)?;
         write(&mut socket,&Challenge { nonce:nonce.clone(),digest:local_hash.clone(),signature },HEADER_LIMIT)?;
-        // Bound memory used by peers presenting full proofs independently of
-        // the long-lived SSH data streams.
-        struct Verification<'a>(&'a AtomicUsize);
-        impl Drop for Verification<'_> {
-            fn drop(&mut self) { self.0.fetch_sub(1,Ordering::AcqRel); }
-        }
-        let previous=self.verifying.fetch_add(1,Ordering::AcqRel);
-        let verification=Verification(&self.verifying);
-        ensure!(previous < 8,"织域正在核验其他请求。");
         let req:Request = read(&mut socket,PROOF_LIMIT)?;
         if let Some(proof)=&req.proof {
             ensure!(proof["domain"] == h.domain,"织域证明与握手不匹配。");

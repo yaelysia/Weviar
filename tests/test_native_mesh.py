@@ -19,16 +19,37 @@ from tests.test_native_http import NodeFixture
 
 
 PIGEONS = """
-import os, select, signal, socket, sys
+import os, select, socket, sys, threading
 from pathlib import Path
 routes = Path(os.environ['WEVIA_FIXTURE_ROUTES'])
 if sys.argv[1] == 'version':
     print('pigeons v0.2.4')
 elif sys.argv[1] == 'roost':
     target = os.environ['WEVIA_FIXTURE_ENDPOINT']
-    (routes / target).write_text(sys.argv[3])
-    print('roost is running! id: ' + target, flush=True)
-    signal.pause()
+    backend = int(sys.argv[3])
+    def relay(client):
+        try:
+            with client, socket.create_connection(('127.0.0.1',backend),timeout=3) as upstream:
+                upstream.settimeout(None)
+                while True:
+                    ready, _, _ = select.select([client,upstream],[],[])
+                    for source in ready:
+                        chunk = source.recv(32768)
+                        if not chunk:
+                            return
+                        (upstream if source is client else client).sendall(chunk)
+        except OSError:
+            pass
+    # Roost owns its live streams. Stopping/rebinding it also interrupts the
+    # legacy connection which first asked a peer to switch ingress modes.
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1',0))
+        listener.listen()
+        (routes / target).write_text(str(listener.getsockname()[1]))
+        print('roost is running! id: ' + target, flush=True)
+        while True:
+            connection, _ = listener.accept()
+            threading.Thread(target=relay,args=(connection,),daemon=True).start()
 elif sys.argv[1:3] == ['fly','--stdio']:
     with socket.create_connection(('127.0.0.1',int((routes / sys.argv[3]).read_text())), timeout=3) as s:
         s.settimeout(None)
@@ -54,7 +75,7 @@ else:
 
 
 class MeshNode(NodeFixture):
-    def __init__(self, test, routes, char):
+    def __init__(self, test, routes, char, *, autostart=True):
         self.prepare(test.addCleanup)
         self.test = test
         self.endpoint = char * 64
@@ -67,6 +88,12 @@ class MeshNode(NodeFixture):
         with socket.socket() as bound:
             bound.bind(('127.0.0.1',0))
             ssh_port = bound.getsockname()[1]
+        import pwd
+        owner = pwd.getpwuid(os.getuid()).pw_name
+        # A rootless sshd accepts command/SFTP channels but cannot write login
+        # records for an interactive PTY. The CI runner starts this disposable
+        # loopback-only daemon with a privileged monitor; sessions run as owner.
+        monitor = [] if os.geteuid() == 0 else ['sudo','-n']
         config = self.home / 'sshd.conf'
         config.write_text(f"""Port {ssh_port}
 ListenAddress 127.0.0.1
@@ -77,19 +104,28 @@ StrictModes no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 AuthenticationMethods publickey
-UsePAM no
-PermitRootLogin yes
+UsePAM yes
+AllowUsers {owner}
+PermitRootLogin prohibit-password
 Subsystem sftp internal-sftp
 """)
-        daemon = subprocess.Popen(['/usr/sbin/sshd','-D','-e','-f',str(config)],
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        self.ssh_log = self.home / 'sshd.log'
+        with self.ssh_log.open('wb') as log:
+            daemon = subprocess.Popen([*monitor,'/usr/sbin/sshd','-D','-e','-f',str(config)],
+                                      stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=log)
         def stop_sshd():
-            daemon.terminate()
-            daemon.communicate(timeout=5)
+            pidfile = self.home / 'sshd.pid'
+            if daemon.poll() is None:
+                if monitor and pidfile.exists():
+                    subprocess.run([*monitor, 'kill','-TERM', pidfile.read_text().strip()],
+                                   check=False,capture_output=True)
+                else:
+                    daemon.terminate()
+                daemon.wait(timeout=8)
         test.addCleanup(stop_sshd)
         for _ in range(60):
             if daemon.poll() is not None:
-                test.fail(daemon.stderr.read().decode())
+                test.fail(self.ssh_log.read_text())
             try:
                 with socket.create_connection(('127.0.0.1',ssh_port), timeout=.2):
                     break
@@ -100,11 +136,72 @@ Subsystem sftp internal-sftp
         adapter = self.state / 'pigeons'
         adapter.write_text('#!' + sys.executable + '\n' + PIGEONS)
         adapter.chmod(0o700)
-        self.restart()
+        if autostart:
+            self.restart()
+
+    def enable_legacy(self, remotes):
+        settings=self.state / 'receiver.json'
+        receiver=json.loads(settings.read_text())
+        receiver['enabled']=True
+        settings.write_text(json.dumps(receiver))
+        # Real separate machines use the same loopback panel port. These test
+        # processes share a network namespace, so only translate OpenSSH's -W
+        # destination port to the corresponding fixture. Then run real ssh.
+        wrapper=self.home/'ssh'
+        wrapper.unlink()
+        ssh=shutil.which('ssh')
+        control_ports={n.endpoint:n.port for n in remotes}
+        script = r"""
+import os, subprocess, sys, threading
+from pathlib import Path
+args=sys.argv[1:]
+exe=REAL_SSH
+ports=CONTROL_PORTS
+if '-W' not in args or '-F' not in args:
+    os.execv(exe,[exe,*args])
+config=Path(args[args.index('-F')+1]).read_text()
+endpoint=next(line.split()[1] for line in config.splitlines() if line.lstrip().startswith('HostName '))
+if endpoint not in ports:
+    os.execv(exe,[exe,*args])
+address=f'127.0.0.1:{ports[endpoint]}'
+args[args.index('-W')+1]=address
+# A production peer uses the same address in the SSH forward AND HTTP Host.
+# Translate only those two addresses; the target receives the original request
+# and independently checks the real SSH socket owner's OS account.
+ssh=subprocess.Popen([exe,*args],stdin=subprocess.PIPE)
+def input_to_ssh():
+    src=sys.stdin.buffer
+    try:
+        while line:=src.readline():
+            headers=[line]
+            size=0
+            while line:=src.readline():
+                if line.lower().startswith(b'host:'):
+                    line=b'Host: '+address.encode()+b'\r\n'
+                elif line.lower().startswith(b'content-length:'):
+                    size=int(line.partition(b':')[2].strip())
+                headers.append(line)
+                if line in (b'\r\n',b'\n'):
+                    break
+            ssh.stdin.write(b''.join(headers)+src.read(size))
+            ssh.stdin.flush()
+    except (OSError,ValueError):
+        pass
+    finally:
+        try: ssh.stdin.close()
+        except OSError: pass
+threading.Thread(target=input_to_ssh,daemon=True).start()
+sys.exit(ssh.wait())
+"""
+        script=script.replace('REAL_SSH',repr(ssh)).replace('CONTROL_PORTS',repr(control_ports))
+        wrapper.write_text('#!' + sys.executable + '\n' + script)
+        wrapper.chmod(0o700)
 
     def restart(self):
         self.start(**self.env)
         self.csrf=json.loads(self.await_get('/api/nodes',200))['csrf']
+        if (self.state / 'mesh/ledger.json').is_file():
+            self.await_get('/api/node-health',200,lambda raw: json.loads(raw).get('mesh_ingress') is True)
 
     def op(self, action, **params):
         status, body = self.request('POST','/api/nodes',json.dumps({'action':action,**params}),
@@ -121,14 +218,54 @@ Subsystem sftp internal-sftp
         import pwd
         owner = pwd.getpwuid(os.getuid()).pw_name
         proc = subprocess.run([self.exe,'terminal','--state',self.state,'--peer',other.endpoint,
-                               '--ssh-user',owner], input=b'exit\n',capture_output=True,
+                               '--ssh-user',owner], input=b'printf "mesh-%s\\n" "$((6*7))"; exit 0\n',capture_output=True,
                               timeout=40,env={**os.environ, **self.env})
-        self.test.assertEqual(proc.returncode,0,proc.stderr.decode(errors='replace'))
+        self.test.assertEqual(proc.returncode,0,
+            (proc.stderr.decode(errors="replace"),proc.stdout.decode(errors="replace"),other.ssh_log.read_text()[-1600:]))
+        self.test.assertIn(b'mesh-42',proc.stdout)
         return self.state / f'peer-{other.endpoint}-{owner}.conf'
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux OpenSSH integration fixture")
 class MeshTransportTest(unittest.TestCase):
+    def test_one_way_legacy_owner_connection_migrates_without_panel_action(self):
+        import pwd
+        with tempfile.TemporaryDirectory() as routes:
+            a,b=(MeshNode(self,routes,letter,autostart=False) for letter in 'de')
+            a.enable_legacy([b])
+            b.enable_legacy([a])
+            login=a.state/'ssh_ed25519'
+            subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',str(login)],check=True)
+            legacy=' '.join(Path(str(login)+'.pub').read_text().split()[:2])+f' wevia-{a.endpoint}'
+            manual='restrict '+(b.home/'sshd_ed25519.pub').read_text().strip()
+            authorized=b.home/'.ssh/authorized_keys'
+            authorized.parent.mkdir(mode=0o700)
+            authorized.write_text(legacy+'\n'+manual+'\n')
+            user=pwd.getpwuid(os.getuid()).pw_name
+            (a.state/'nodes.json').write_text(json.dumps([{'endpoint':b.endpoint,'ssh_user':user,'name':'old target'}]))
+            b.restart()
+            b.await_get('/api/node-info',200,lambda raw:json.loads(raw).get('endpoint')==b.endpoint)
+            a.restart()
+            deadline=time.monotonic()+130
+            observations={}
+            while time.monotonic()<deadline:
+                for node in [a,b]:
+                    code,raw=node.request('GET','/api/nodes')
+                    self.assertEqual(code,200,raw)
+                    panel=json.loads(raw)
+                    observations[node.endpoint]=panel['mesh']
+                views=list(observations.values())
+                if all(len(v['members'])==2 and v['domain'] for v in views):
+                    break
+                time.sleep(.3)
+            else:
+                self.fail(f'legacy migration did not converge: {observations}; sshd: {b.ssh_log.read_text()[-1400:]}')
+            self.assertEqual(views[0]['domain'],views[1]['domain'])
+            self.assertNotIn(legacy,authorized.read_text())
+            self.assertIn(manual,authorized.read_text())
+            a.ssh_config(b)
+            b.ssh_config(a)
+
     def test_offline_member_catches_up_without_introducer_and_revokes_live_ssh(self):
         with tempfile.TemporaryDirectory() as routes:
             a,b,c = (MeshNode(self, routes, letter) for letter in 'abc')

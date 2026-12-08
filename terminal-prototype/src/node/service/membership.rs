@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Runtime {
     projection: Mutex<()>,
+    departures: Mutex<Option<BTreeMap<String,(PathBuf,String)>>>,
     legacy: Mutex<BTreeSet<String>>,
     inbound: Mutex<BTreeSet<String>>,
     view: Mutex<Value>,
@@ -23,7 +24,7 @@ struct Schedule {
 }
 impl Runtime {
     pub(super) fn new() -> Self {
-        Self { projection:Mutex::new(()),legacy:Default::default(),inbound:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
+        Self { projection:Mutex::new(()),departures:Default::default(),legacy:Default::default(),inbound:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
             schedule:Mutex::new(Schedule {busy:false,next:Instant::now(),due:BTreeMap::new(),
                 signature:vec![],confirmed:BTreeSet::new(),reconcile:Instant::now()}) }
     }
@@ -81,10 +82,19 @@ impl Node {
         };
         let device=self.device();
         let name=device["name"].as_str().filter(|s|!s.is_empty()).unwrap_or(&self.hostname);
-        mesh::profile(&self.state,&endpoint,&self.owner,name,port)
+        mesh::profile(&self.state,&endpoint,&self.owner,name,port,self.port)
     }
     pub(super) fn mesh_panel(&self)->Value {
         let mut view=self.fabric.view.lock().unwrap().clone();
+        let peers=self.peers.panel();
+        let device=self.device();
+        for row in view["members"].as_array_mut().into_iter().flatten() {
+            let display=if row["local"]==true {device["name"].as_str()} else {
+                peers.iter().find(|p|p["endpoint"]==row["endpoint"])
+                    .and_then(|p|p["last_node"]["name"].as_str())
+            };
+            if let Some(name)=display.filter(|s|!s.is_empty()) {row["name"]=name.into();}
+        }
         view["migration_pending"]=json!(self.legacy_candidates());
         let plan=self.fabric.schedule.lock().unwrap();
         let local=self.membership_identity();
@@ -150,7 +160,16 @@ impl Node {
         signature.sort();
         self.gateway.prune(&wanted.iter().map(|p|(p.endpoint.clone(),p.incarnation.clone())).collect::<Vec<_>>());
         let projection=(||->Result<()> {
-            for id in self.peers.project_members(&wanted,&known,!enrolled)? {self.storage.forget(&id);}
+            let legacy=self.fabric.legacy.lock().unwrap().clone();
+            for peer in self.peers.panel() {
+                let id=peer["endpoint"].as_str().unwrap_or("");
+                let keep=wanted.iter().find(|p|p.endpoint==id);
+                if keep.is_some_and(|p|peer["mesh_incarnation"]!=p.incarnation.as_str())
+                    || (keep.is_none() && (!enrolled || known.contains(id) || !legacy.contains(id))) {
+                    self.storage.forget(id);
+                }
+            }
+            self.peers.project_members(&wanted,&known,&legacy,!enrolled)?;
             let path=self.state.join("mesh/legacy-keys.json");
             let legacy:BTreeMap<String,String>=if path.try_exists()? {
                 serde_json::from_value(json_file(&path)?)?
@@ -243,6 +262,7 @@ impl Node {
             } else if !was_sync {
                 node.migrate_peer(&id)
             } else {node.gateway.sync(&node,&id)};
+            if was_sync && result.is_ok() {node.peers.refresh_member(&id);}
             let now=Instant::now();
             let mut plan=node.fabric.schedule.lock().unwrap();
             if was_sync && result.is_ok() && before==plan.signature {plan.confirmed.insert(id.clone());}

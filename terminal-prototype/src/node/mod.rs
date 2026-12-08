@@ -336,10 +336,12 @@ pub fn configure(state: &Path, port: Option<u16>, offers: &[String]) -> Result<(
         if port == 0 {
             return Err(anyhow!("SSH 端口必须在 1 到 65535 之间。"));
         }
-        write_json(
-            &state.join("receiver.json"),
-            &json!({"enabled":true,"port":port}),
-        )?;
+        let path=state.join("receiver.json");
+        let mut settings=if path.try_exists()? {json_file(&path)?} else {json!({})};
+        anyhow::ensure!(settings.is_object(),"接入配置无效。");
+        settings["enabled"]=true.into();
+        settings["port"]=port.into();
+        write_json(&path,&settings)?;
     }
     if !offers.is_empty() {
         write_json(&state.join("providers.json"), &json!(offers))?;

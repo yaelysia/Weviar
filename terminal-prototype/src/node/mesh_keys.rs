@@ -140,4 +140,13 @@ mod tests {
             &BTreeMap::from([("device".into(),"ssh-ed25519 two".into())])).unwrap();
         assert_eq!(out,b"# local\r\nssh-ed25519 keep manual\nssh-ed25519 three weviar-mesh-X-new\n");
     }
+    #[test]
+    fn restricted_or_user_modified_key_is_never_widened_or_deleted() {
+        let owned=BTreeMap::from([("old".into(),"ssh-ed25519 prior".into())]);
+        let old=b"restrict ssh-ed25519 shared manual\r\nssh-ed25519 edited weviar-mesh-X-old\n";
+        assert_eq!(rewrite(old,"weviar-mesh-X-",&BTreeMap::new(),&owned,&BTreeMap::new()).unwrap(),old);
+        let want=BTreeMap::from([("new".into(),"ssh-ed25519 shared".into())]);
+        assert!(rewrite(old,"weviar-mesh-X-",&want,&owned,&BTreeMap::new()).is_err());
+    }
+
 }

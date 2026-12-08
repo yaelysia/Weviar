@@ -34,7 +34,22 @@ impl Node {
         }
         let endpoint = str_field(v, "endpoint")?;
         let target_domain = str_field(v, "domain")?;
-        ensure!(self.legacy_allowed_peer(endpoint), "目标不在升级前的可信连接中。");
+        ensure!(endpoint.len()==64 && endpoint.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && endpoint!=self.membership_identity(), "原连接设备身份无效。");
+        if !self.legacy_allowed_peer(endpoint) {
+            // With a one-way v1 connection only the initiator has an endpoint
+            // row. Its owner-account SSH management call is the trust boundary
+            // on an unmigrated receiver; record this single in-flight endpoint
+            // before switching roost, in case that interrupts the reply.
+            ensure!(mesh::domain(&self.state)?.is_none() && !self.mesh_mode.load(Ordering::Acquire),
+                "目标不在升级前的可信连接中。");
+            let key=str_field(v,"key")?;
+            let mut fields=key.split_ascii_whitespace();
+            ensure!(fields.next()==Some("ssh-ed25519") && fields.next().is_some_and(|x|x.len()==68),
+                "原连接的 SSH 身份无效。");
+            self.legacy_key(endpoint,&v["key"])?;
+            self.fabric.inbound.lock().unwrap().insert(endpoint.into());
+        }
         ensure!(!mesh::known(&self.state, endpoint)?
             || mesh::active(&self.state)?.iter().any(|p| p.endpoint == endpoint),
             "旧连接不能恢复已退役的成员。");

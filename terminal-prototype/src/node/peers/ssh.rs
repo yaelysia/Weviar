@@ -117,11 +117,11 @@ impl Peers {
         pairing: &str,
         payload: &Value,
     ) -> Result<(u16, Value)> {
-        let owner_pipe = {
+        let (owner_pipe, port) = {
             let reg = lock(&self.inner);
             let pair = self.checked(&reg, id, user, pairing)?;
             let node = reported(&pair.entry);
-            node["capabilities"].as_array().filter(|_| node["platform"] == "windows").and_then(|caps| {
+            let pipe = node["capabilities"].as_array().filter(|_| node["platform"] == "windows").and_then(|caps| {
                 if caps.iter().any(|cap| cap == WINDOWS_NATIVE_MANAGEMENT_PIPE) {
                     Some(true)
                 } else if caps.iter().any(|cap| cap == WINDOWS_MANAGEMENT_PIPE) {
@@ -129,15 +129,16 @@ impl Peers {
                 } else {
                     None
                 }
-            })
+            });
+            (pipe, peer_control_port(&pair.entry).unwrap_or(self.port))
         };
         let body = serde_json::to_vec(payload)?;
         if let Some(native) = owner_pipe {
             // Windows SSH exec may drop subsequent writes while stdin stays
             // open. Deliver one complete request and EOF before reading back.
             let ssh = self.ssh(id, user, pairing)?;
-            let command = peer_control::windows_pipe_command(self.port, native);
-            let request = peer_control::windows_management_request(self.port, &body);
+            let command = peer_control::windows_pipe_command(port, native);
+            let request = peer_control::windows_management_request(port, &body);
             let (status, response, _) = legacy(
                 &ssh,
                 &["-T", "-o", "StrictHostKeyChecking=yes", "peer", &command],
@@ -156,7 +157,7 @@ impl Peers {
         let Reply(status, value, _) = channel
             .request(
                 make,
-                self.port,
+                port,
                 "/api/node-manage",
                 Some(&body),
                 Duration::from_secs(70),
@@ -166,13 +167,16 @@ impl Peers {
     }
 
     pub(super) fn probe(&self, id: &str, user: &str, token: &str) -> Result<Value> {
+        let control_port = peer_control_port(&self.checked(&lock(&self.inner), id, user, token)?.entry);
+        let port = control_port.unwrap_or(self.port);
+        let fallback_port = control_port.unwrap_or(18769);
         let native = self.ssh(id, user, token)?;
         let started = Instant::now();
         let ch = self.channel(id, user, token)?;
         let make = || Ok(native.clone());
         let shared = ch.request(
             make,
-            self.port,
+            port,
             "/api/node-info",
             None,
             Duration::from_secs(30),
@@ -181,7 +185,7 @@ impl Peers {
             Ok(Reply(status, raw, route)) => (status, as_json(&raw)?, route.to_owned(), true),
             Err(_) => {
                 self.checked(&lock(&self.inner), id, user, token)?;
-                let (status,bytes,err)=legacy(&native,&["-n","-T","peer","curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:18769/api/node-info"],None,30,|| self.stopped.load(Ordering::Acquire))?;
+                let (status,bytes,err)=legacy(&native,&["-n","-T","peer",&format!("curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:{fallback_port}/api/node-info")],None,30,|| self.stopped.load(Ordering::Acquire))?;
                 ensure!(
                     status.code() != Some(255),
                     "SSH 握手或登录失败，请检查对端接入和公钥授权。"
@@ -239,7 +243,7 @@ impl Peers {
                     let Reply(code, body, _) = ch
                         .request(
                             make,
-                            self.port,
+                            port,
                             "/api/directory",
                             Some(&outgoing),
                             Duration::from_secs(30),
@@ -248,7 +252,7 @@ impl Peers {
                     ensure!(code == 200, "对端未返回有效目录。");
                     as_json(&body)?
                 } else {
-                    let (code,raw,_)=legacy(&native,&["-T","peer","curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 8 -H Content-Type:application/json --data-binary @- http://127.0.0.1:18769/api/directory"],Some(&outgoing),22,|| self.stopped.load(Ordering::Acquire))?;
+                    let (code,raw,_)=legacy(&native,&["-T","peer",&format!("curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 8 -H Content-Type:application/json --data-binary @- http://127.0.0.1:{fallback_port}/api/directory")],Some(&outgoing),22,|| self.stopped.load(Ordering::Acquire))?;
                     ensure!(code.success(), "对端未返回有效目录。");
                     serde_json::from_slice(&raw)?
                 };

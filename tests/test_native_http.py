@@ -681,7 +681,14 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             os.kill(pid, 0)
 
     def pair_nodes(self, target, capability=None, sftp_server=None):
+        import pwd
         source_id, target_id = 'a' * 64, 'b' * 64
+        connections = self.forward_to(target, sftp_server)
+        # Old trusted connections must exist on disk before the first upgraded
+        # launch. A later write is outside the migration snapshot.
+        (self.state / 'nodes.json').write_text(json.dumps([{
+            'endpoint': target_id, 'ssh_user': pwd.getpwuid(os.getuid()).pw_name, 'name': 'saved target'
+        }]), encoding='utf-8')
         for node, endpoint, name in [(target, target_id, 'target'), (self, source_id, 'source')]:
             node.transport(endpoint)
             (node.state / 'device.json').write_text(json.dumps({'name': name}), encoding='utf-8')
@@ -693,7 +700,6 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         if capability:
             target.await_get('/api/node-info', 200, lambda data: capability in json.loads(data)['capabilities'])
 
-        connections = self.forward_to(target, sftp_server)
         panel = json.loads(self.await_get('/api/nodes', 200))
         token = panel['csrf']
 
@@ -705,9 +711,6 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         def manage(endpoint, operation, params=None, connection=None):
             return action(action='node-manage', endpoint=endpoint, operation=operation,
                           params=params or {}, connection=connection)
-
-        owner = manage('local', 'status')['owner']
-        action(action='save', endpoint=target_id, ssh_user=owner, name='saved target')
 
         def connected(data):
             return any(((peer.get('result') or {}).get('node') or {}).get('control_version') == 1

@@ -19,12 +19,17 @@ impl Node {
         let departure=Departure{domain:domain.to_owned(),local:local.clone(),proof,
             recipients:active.iter().filter(|p|p.member!=local.member).cloned().collect()};
         crate::node::private_directory(&self.departure_dir())?;
-        write_json(&path,&serde_json::to_value(departure)?)
+        let value=if departure.recipients.is_empty(){json!({"complete":true})}else{serde_json::to_value(departure)?};
+        write_json(&path,&value)?;
+        *self.fabric.departures.lock().unwrap()=None;
+        Ok(())
     }
     pub(super) fn departures(&self)->Result<BTreeMap<String,(PathBuf,String)>> {
+        let mut cache=self.fabric.departures.lock().unwrap();
+        if let Some(cached)=cache.as_ref(){return Ok(cached.clone());}
         let mut result=BTreeMap::new();
         let dir=self.departure_dir();
-        if !dir.try_exists()? {return Ok(result);}
+        if !dir.try_exists()? {*cache=Some(result.clone()); return Ok(result);}
         for file in fs::read_dir(dir)? {
             let path=file?.path();
             if path.extension().is_none_or(|ext|ext!="json") {continue;}
@@ -35,6 +40,7 @@ impl Node {
                 result.insert(format!("exit/{}/{}",d.local.incarnation,target.endpoint),(path.clone(),target.endpoint));
             }
         }
+        *cache=Some(result.clone());
         Ok(result)
     }
     pub(super) fn deliver_departure(&self,path:&Path,endpoint:&str)->Result<()> {
@@ -43,6 +49,8 @@ impl Node {
         self.gateway.deliver_leave(&d.local,target,&d.domain,&d.proof)?;
         d.recipients.retain(|p|p.endpoint!=endpoint);
         let data=if d.recipients.is_empty(){json!({"complete":true})}else{serde_json::to_value(d)?};
-        write_json(path,&data)
+        write_json(path,&data)?;
+        *self.fabric.departures.lock().unwrap()=None;
+        Ok(())
     }
 }

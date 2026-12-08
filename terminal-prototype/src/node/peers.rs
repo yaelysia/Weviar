@@ -501,13 +501,13 @@ impl Peers {
     /// Keep existing consumers (storage, terminal, management) bound to a local
     /// connection generation while deriving managed access solely from membership.
     pub fn project_members(
-        &self, members: &[super::mesh::Profile], known: &HashSet<String>, left: bool
+        &self, members: &[super::mesh::Profile], known: &HashSet<String>, legacy: &BTreeSet<String>, left: bool
     ) -> Result<Vec<String>> {
         let mut r = lock(&self.inner);
         let mut invalidated = Vec::new();
         let wanted: HashSet<&str> = members.iter().map(|p| p.endpoint.as_str()).collect();
         let remove: Vec<String> = r.pairs.iter().filter(|(id, pair)| !wanted.contains(id.as_str())
-            && (left || known.contains(id.as_str()) || !pair.entry["mesh_incarnation"].is_null()))
+            && (left || !legacy.contains(id.as_str()) || known.contains(id.as_str()) || !pair.entry["mesh_incarnation"].is_null()))
             .map(|(id, _)| id.clone()).collect();
         for id in remove {
             if let Some(old) = r.pairs.shift_remove(&id) {
@@ -521,7 +521,7 @@ impl Peers {
             let old = r.pairs.get(id);
             if old.is_some_and(|p| p.entry["mesh_incarnation"] == member.incarnation.as_str()
                 && p.entry["ssh_user"] == member.ssh_user.as_str() && p.entry["host_keys"] == json!(member.host_keys)
-                && p.entry["mesh_key"] == member.public_key.as_str()) {
+                && p.entry["mesh_key"] == member.public_key.as_str() && p.entry["control_port"] == member.control_port) {
                 if let Some(p) = r.pairs.get_mut(id) { p.entry["name"] = json!(member.name); }
                 continue;
             }
@@ -531,7 +531,7 @@ impl Peers {
             }
             r.pairs.insert(id.clone(), Pair { generation: random_key()?, entry: json!({
                 "endpoint":id,"name":member.name,"ssh_user":member.ssh_user,"mesh_incarnation":member.incarnation,
-                "host_keys":member.host_keys,"mesh_key":member.public_key,"result":null,"last_checked":null,"error":""
+                "host_keys":member.host_keys,"mesh_key":member.public_key,"control_port":member.control_port,"result":null,"last_checked":null,"error":""
             }) });
             r.dirty_pairs = true;
             // First probe populates capabilities; no recurring all-member sweep.
@@ -540,6 +540,12 @@ impl Peers {
         r.pending.retain(|id| !invalidated.contains(id) || wanted.contains(id.as_str()));
         r.persist_pairs(&self.state)?;
         Ok(invalidated)
+    }
+    pub fn refresh_member(&self,id:&str) {
+        let mut reg=lock(&self.inner);
+        if reg.pairs.get(id).is_some_and(|p|!p.entry["mesh_incarnation"].is_null() && stale(&p.entry,120)) {
+            self.enqueue(&mut reg,id,true);
+        }
     }
     pub fn legacy_ids(&self) -> Vec<String> {
         lock(&self.inner).pairs.iter().filter(|(_,p)|p.entry["mesh_incarnation"].is_null())
@@ -1188,4 +1194,9 @@ mod tests {
         assert!(restored.exchange_retirements(&local,&json!(["invalid"])).is_err());
         restored.close();
     }
+}
+
+/// Signed remote setting for members. Legacy connections use their existing discovery defaults.
+pub(super) fn peer_control_port(entry: &Value) -> Option<u16> {
+    u16::try_from(entry["control_port"].as_u64()?).ok().filter(|port| *port != 0)
 }

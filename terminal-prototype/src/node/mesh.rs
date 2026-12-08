@@ -27,10 +27,15 @@ pub struct Profile {
     pub member: String,
     pub incarnation: String,
     pub ssh_user: String,
+    #[serde(default = "default_control_port", skip_serializing_if = "is_default_port")]
+    pub control_port: u16,
     pub public_key: String,
     pub host_keys: Vec<String>,
     pub name: String,
 }
+
+fn default_control_port() -> u16 { 18769 }
+fn is_default_port(port:&u16) -> bool { *port == default_control_port() }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -64,6 +69,7 @@ impl Profile {
     pub fn validate(&self) -> Result<()> {
         ensure!(hex_id(&self.endpoint, 64) && hex_id(&self.member, 64)
             && hex_id(&self.incarnation, 32), "成员身份无效。");
+        ensure!(self.control_port != 0, "成员控制端口无效。");
         ensure!(!self.ssh_user.is_empty() && self.ssh_user.len() <= 64
             && self.ssh_user.bytes().enumerate().all(|(i,b)| b.is_ascii_alphanumeric()
                 || b == b'_' || i > 0 && matches!(b,b'-'|b'.')), "成员 SSH 账户无效。");
@@ -90,6 +96,8 @@ fn keys(state: &Path) -> Result<Ed25519KeyPair> {
     let dir = directory(state);
     let path = dir.join("member.pk8");
     if !path.try_exists()? {
+        ensure!(!dir.join("ledger.json").try_exists()? && !dir.join("profile.json").try_exists()?,
+            "本机成员签名密钥缺失，无法使用原入域身份。");
         private_directory(&dir)?;
         let generated = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
             .map_err(|_| anyhow!("无法生成本机成员签名密钥。"))?;
@@ -156,7 +164,7 @@ pub fn current_profile(state: &Path) -> Result<Option<Profile>> {
     Ok(Some(p))
 }
 
-pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port: u16) -> Result<Profile> {
+pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port: u16, control_port:u16) -> Result<Profile> {
     ensure!(hex_id(endpoint,64), "请先启动本机接入以取得设备 ID。");
     let _lock = lock(state)?;
     let prior = current_profile(state)?;
@@ -182,7 +190,7 @@ pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port
         .args(["-q","-t","ed25519","-N","","-C","weviar-member","-f"]).arg(&key), 10, 65536)?;
     let text = fs::read_to_string(temp.path().join("login.pub"))?;
     let public_key = text.split_ascii_whitespace().take(2).collect::<Vec<_>>().join(" ");
-    let profile = Profile { endpoint:endpoint.into(), member, incarnation, ssh_user:account.into(),
+    let profile = Profile { endpoint:endpoint.into(), member, incarnation, ssh_user:account.into(),control_port,
         public_key, host_keys, name:name.into() };
     profile.validate()?;
     fs::rename(key, &dest)?;
@@ -262,7 +270,7 @@ pub fn known(state:&Path,endpoint:&str)->Result<bool>{
 }
 pub fn last_profile(state:&Path,endpoint:&str)->Result<Option<Profile>>{
     if let Some(p)=active(state)?.into_iter().find(|p|p.endpoint==endpoint){return Ok(Some(p));}
-    Ok(history(state)?.into_iter().find(|p|p.endpoint==endpoint))
+    Ok(load(state)?.and_then(|s|s.view.latest.get(endpoint).cloned()))
 }
 
 fn signed(state:&Path, c: Checkpoint) -> Result<Signed> {
@@ -301,18 +309,12 @@ fn append(state:&Path, s:&Snapshot, change:Change)->Result<()>{
     save(state,&proof)
 }
 
-pub fn admit(state:&Path,p:&Profile)->Result<()>{admit_inner(state,p,false)}
-pub fn admit_legacy(state:&Path,p:&Profile)->Result<()>{admit_inner(state,p,true)}
-fn admit_inner(state:&Path, p:&Profile, legacy:bool)->Result<()> {
-    p.validate()?;
+pub fn admit(state:&Path, profile:&Profile)->Result<()> {
+    profile.validate()?;
     let _lock=lock(state)?;
     let data=load(state)?.context("本机尚未加入织域。")?;
-    if data.view.active().iter().any(|row|row==p) {return Ok(());}
-    if legacy {
-        ensure!(!history(state)?.iter().any(|old|old.endpoint==p.endpoint || old.member==p.member),
-            "旧连接不能恢复已退役的成员。");
-    }
-    append(state,&data,Change::Include(p.clone()))
+    if data.view.active().iter().any(|row|row==profile) {return Ok(());}
+    append(state,&data,Change::Include(profile.clone()))
 }
 pub fn retire(state:&Path,endpoint:&str,incarnation:&str)->Result<()>{
     let _lock=lock(state)?;
@@ -332,6 +334,24 @@ fn combined(local:&Snapshot, remote:Proof)->Result<(Snapshot,bool)>{
     ensure!(local.view.removed.is_subset(&merged.view.removed),"名册更新试图恢复已退役身份。");
     Ok((merged,changed))
 }
+fn save_confirmed(state:&Path, snapshot:Snapshot)->Result<()> {
+    let local=local_member(state)?;
+    let Some(actor)=snapshot.view.active().iter().find(|p|p.member==local).map(Instance::from) else {
+        return save(state,&snapshot.proof);
+    };
+    let members:BTreeSet<_>=snapshot.view.active().iter().map(Instance::from).collect();
+    let mut proof=snapshot.proof;
+    let already=proof.entries.values().any(|e|e.checkpoint.actor==actor &&
+        matches!(&e.checkpoint.change,Change::Confirm{members:m} if *m==members));
+    if !already {
+        let event=signed(state,Checkpoint{domain:proof.domain.clone(),parents:proof.heads(),actor,
+            change:Change::Confirm{members}})?;
+        proof.entries.insert(event.id()?,event);
+        proof.verify()?;
+    }
+    save(state,&proof)
+}
+
 pub fn preview(state:&Path, remote:&Value)->Result<Vec<Profile>> {
     let local=load(state)?.context("本机尚未加入织域。")?;
     Ok(combined(&local,decode(remote)?)?.0.view.active())
@@ -341,7 +361,7 @@ pub fn merge(state:&Path, remote:&Value)->Result<bool> {
     let _lock=lock(state)?;
     let local=load(state)?.context("本机尚未加入织域。")?;
     let (next,changed)=combined(&local,remote)?;
-    if changed {save(state,&next.proof)?;}
+    if changed {save_confirmed(state,next)?;}
     Ok(changed)
 }
 /// Only call after authenticating an explicit local enrollment request, or an
@@ -360,12 +380,7 @@ pub fn adopt(state:&Path, remote:&Value, local:&Profile)->Result<()> {
         None=>checked(remote)?,
     };
     ensure!(next.view.active().iter().any(|p|p==local),"织域名册没有包含本次入域身份。");
-    save(state,&next.proof)
-}
-
-pub fn digest(state:&Path)->Result<Option<String>> {
-    let Some(s)=load(state)? else { return Ok(None); };
-    Ok(Some(hash(&serde_json::to_vec(&s.proof.heads())?)))
+    save_confirmed(state,next)
 }
 
 /// Supply only the causal history needed for this specific departure. Never
@@ -402,7 +417,7 @@ mod tests {
         let member=local_member(state).unwrap();
         let p=Profile{
             endpoint:hex(&[endpoint;32]),member,incarnation:hex(&[generation;16]),
-            ssh_user:"fixture".into(), public_key:key(endpoint.wrapping_add(generation)),
+            ssh_user:"fixture".into(),control_port:18769, public_key:key(endpoint.wrapping_add(generation)),
             host_keys:vec![key(endpoint)], name:format!("fixture-{endpoint}"),
         };
         super::super::write_json(&directory(state).join("profile.json"),&json!(p)).unwrap();
@@ -431,7 +446,7 @@ mod tests {
         let withdrawal=removal_proof(b.path(),&pc).unwrap().unwrap();
         merge(c.path(),&withdrawal).unwrap();
         assert!(!active(c.path()).unwrap().contains(&pc));
-        assert!(!merge(c.path(),&admission).unwrap());
+        merge(c.path(),&admission).unwrap();
         let new_pc=participant(c.path(),30,2);
         admit(b.path(),&new_pc).unwrap();
         adopt(c.path(),&export(b.path()).unwrap(),&new_pc).unwrap();
@@ -447,6 +462,18 @@ mod tests {
     }
 
     #[test]
+    fn missing_signing_key_does_not_silently_replace_an_enrolled_identity() {
+        let node=tempfile::tempdir().unwrap();
+        let local=participant(node.path(),1,1);
+        create(node.path(),&local).unwrap();
+        fs::remove_file(directory(node.path()).join("member.pk8")).unwrap();
+        assert!(local_member(node.path()).is_err());
+        assert!(sign(node.path(),b"member-session").is_err());
+        assert!(!directory(node.path()).join("member.pk8").exists());
+        assert!(active(node.path()).unwrap().contains(&local));
+    }
+
+    #[test]
     fn independent_additions_merge_and_unauthorized_state_is_rejected(){
         let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();
         let c=tempfile::tempdir().unwrap();let d=tempfile::tempdir().unwrap();
@@ -457,6 +484,10 @@ mod tests {
         admit(a.path(),&pc).unwrap();admit(b.path(),&pd).unwrap();
         let a_branch=export(a.path()).unwrap();let b_branch=export(b.path()).unwrap();
         merge(a.path(),&b_branch).unwrap();merge(b.path(),&a_branch).unwrap();
+        // Different nodes may attest the same roster independently. A final
+        // anti-entropy exchange carries those receipts without creating more.
+        merge(a.path(),&export(b.path()).unwrap()).unwrap();
+        merge(b.path(),&export(a.path()).unwrap()).unwrap();
         assert_eq!(export(a.path()).unwrap(),export(b.path()).unwrap());
         assert_eq!(active(b.path()).unwrap().len(),4);
         let mut bad=a_branch;
@@ -470,6 +501,39 @@ mod tests {
         assert!(verify(&pb.member,b"challenge",&sig).is_ok());
         assert!(verify(&pa.member,b"challenge",&sig).is_err());
         assert!(verify_prefixed(&pb.member,ledger::CONTEXT,b"challenge",&sig).is_err());
+    }
+
+    #[test]
+    fn independent_roster_confirmation_survives_retirement_of_the_original_terminal() {
+        let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
+        let c=tempfile::tempdir().unwrap(); let d=tempfile::tempdir().unwrap();
+        let e=tempfile::tempdir().unwrap();
+        let pa=participant(a.path(),10,1); let pb=participant(b.path(),20,1);
+        let pc=participant(c.path(),30,1); let pd=participant(d.path(),40,1);
+        let pe=participant(e.path(),50,1);
+        create(a.path(),&pa).unwrap();
+        admit(a.path(),&pb).unwrap(); admit(a.path(),&pd).unwrap();
+        let old_roster=export(a.path()).unwrap();
+        adopt(b.path(),&old_roster,&pb).unwrap(); adopt(d.path(),&old_roster,&pd).unwrap();
+
+        admit(a.path(),&pc).unwrap();
+        let c_joined=export(a.path()).unwrap();
+        adopt(c.path(),&c_joined,&pc).unwrap();
+        admit(c.path(),&pe).unwrap();
+        // D independently verified the complete roster with C and E. A can
+        // now disappear permanently. B has not yet seen either enrollment.
+        merge(d.path(),&export(c.path()).unwrap()).unwrap();
+        let seen_by_d=export(d.path()).unwrap();
+        retire(b.path(),&pa.endpoint,&pa.incarnation).unwrap();
+        let withdrawal=export(b.path()).unwrap();
+        merge(b.path(),&c_joined).unwrap();
+        merge(b.path(),&seen_by_d).unwrap();
+        merge(d.path(),&withdrawal).unwrap();
+        for node in [b.path(), d.path()] {
+            let roster=active(node).unwrap();
+            assert!(roster.contains(&pc) && roster.contains(&pe));
+            assert!(!roster.contains(&pa));
+        }
     }
 
     #[test]
@@ -499,7 +563,7 @@ mod tests {
         assert!(active(c.path()).unwrap().contains(&pd));
         assert!(!active(c.path()).unwrap().contains(&pb));
         assert!(verify_removal(&removal_proof(c.path(),&pb).unwrap().unwrap(),&pb).unwrap());
-        assert!(admit_legacy(c.path(),&pb).is_err());
+        assert!(admit(c.path(),&pb).is_err());
     }
 
     #[test]
@@ -572,10 +636,18 @@ pub fn unify_migration(state:&Path, remote:&Value, expected_endpoint:&str)->Resu
     let consent:Consent=serde_json::from_value(remote["consent"].clone())?;
     let peer=other.view.active().into_iter().find(|p|p.endpoint==expected_endpoint &&
         Instance::from(p)==consent.actor).context("迁入签名设备与原连接不一致。")?;
-    ensure!(!local.view.removed.contains(&Instance::from(&peer)),"旧连接不能恢复已退役的成员。");
+    let has_identity = |snapshot:&Snapshot, profile:&Profile| {
+        snapshot.proof.entries.values().any(|entry| match &entry.checkpoint.change {
+            Change::Create(p) | Change::Migrate(p) | Change::Include(p) =>
+                p.endpoint==profile.endpoint || p.member==profile.member,
+            _=>false,
+        })
+    };
+    ensure!(!has_identity(&local,&peer) || local.view.active().contains(&peer),
+        "旧连接不能替换或恢复已退役的成员。");
     let member=local_member(state)?;
     let own=local.view.active().into_iter().find(|p|p.member==member).context("本机已退役。")?;
-    ensure!(!other.view.removed.contains(&Instance::from(&own)),"本机已在对端织域退役。");
+    ensure!(!has_identity(&other,&own) || other.view.active().contains(&own), "本机已在对端织域退役或更换身份。");
     ensure!(consent.target==local.proof.domain && consent.domain==other.proof.domain
         && consent.heads==other.proof.heads(),"迁入签名与织域版本不匹配。");
     let lh=local.proof.heads();

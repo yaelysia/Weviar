@@ -2,7 +2,7 @@ use super::{mesh, wire::*};
 use super::super::transport::{quiet, Transport};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -39,8 +39,20 @@ impl Flight {
         self.timer.take();
         let mut input = self.input.take().context("SSH 管道已关闭。")?;
         thread::spawn(move || { let _ = io::copy(&mut io::stdin().lock(), &mut input); });
-        io::copy(&mut self.output, &mut io::stdout().lock())?;
-        Ok(())
+        // StdoutLock is line buffered. SSH key exchange and interactive input
+        // include short binary packets with no newline.
+        let mut stdout = io::stdout().lock();
+        let mut buffer = [0u8; 32 * 1024];
+        loop {
+            let count = match self.output.read(&mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
+            stdout.write_all(&buffer[..count])?;
+            stdout.flush()?;
+        }
     }
 }
 
@@ -58,8 +70,8 @@ fn exchange(
     state:&Path, local:&mesh::Profile, target:&mesh::Profile, action:Action, ticket:Option<&str>,
     departure:Option<(&str,&Value)>, admission:impl FnOnce() -> Result<()>,
 ) -> Result<(Flight,Reply)> {
-    let (domain,proof) = if let Some((domain,proof)) = departure {
-        (domain.to_owned(),proof.clone())
+    let proof = if let Some((_,proof)) = departure {
+        proof.clone()
     } else {
         let active = mesh::active(state)?;
         let restricted = if action == Action::Sync && !active.contains(local) {
@@ -67,9 +79,11 @@ fn exchange(
         } else if action == Action::Sync && !active.contains(target) {
             Some(mesh::removal_proof(state,target)?.context("目标不是当前成员。")?)
         } else { None };
-        let proof = match restricted { Some(proof) => proof, None => mesh::export(state)? };
-        (mesh::domain(state)?.context("本机尚未加入织域。")?,proof)
+        match restricted { Some(proof) => proof, None => mesh::export(state)? }
     };
+    // A signed departure can predate a legacy-domain merge. Use the domain
+    // of this portable proof, even if the current canonical ID has changed.
+    let domain=proof["domain"].as_str().context("织域名册缺少身份。")?.to_owned();
     let hello = Hello { action, domain,
         from:local.endpoint.clone(), member:local.member.clone(), incarnation:local.incarnation.clone(),
         to:target.endpoint.clone(), target_incarnation:target.incarnation.clone(), nonce:nonce()?,
@@ -92,21 +106,21 @@ fn exchange(
     let signed:SignedReply = read(&mut flight.output,PROOF_LIMIT)?;
     let reply=signed.reply;
     mesh::verify(&target.member,&receipt(&hello,&c.nonce,&reply)?,&signed.signature)?;
-    ensure!(action == Action::Admit || reply.applied,"目标尚未应用织域变更。");
+    ensure!(action != Action::Ssh || reply.applied,"目标尚未应用织域变更。");
     Ok((flight, reply))
 }
 
-pub(super) fn join(state:&Path, local:&mesh::Profile, t:&Ticket, migration:bool) -> Result<bool> {
+pub(super) fn join(state:&Path, local:&mesh::Profile, t:&Ticket) -> Result<bool> {
     let (_,reply)=exchange(state,local,&t.profile,Action::Admit,Some(&t.challenge),None, || {
-        if migration { mesh::admit_legacy(state,&t.profile) } else { mesh::admit(state,&t.profile) }
+        mesh::admit(state,&t.profile)
     })?;
     Ok(reply.applied)
 }
 
-pub(super) fn sync(state:&Path, local:&mesh::Profile, target:&mesh::Profile) -> Result<()> {
+pub(super) fn sync(state:&Path, local:&mesh::Profile, target:&mesh::Profile) -> Result<bool> {
     let (_,reply) = exchange(state,local,target,Action::Sync,None,None, || Ok(()))?;
     if let Some(proof) = reply.proof { mesh::merge(state,&proof)?; }
-    Ok(())
+    Ok(reply.applied)
 }
 
 pub fn proxy(state:&Path, endpoint:&str, incarnation:&str) -> Result<()> {
@@ -126,6 +140,7 @@ pub fn proxy(state:&Path, endpoint:&str, incarnation:&str) -> Result<()> {
 }
 
 pub(super) fn deliver_leave(state:&Path,local:&mesh::Profile,target:&mesh::Profile,domain:&str,proof:&Value)->Result<()> {
-    exchange(state,local,target,Action::Sync,None,Some((domain,proof)), || Ok(()))?;
+    let (_,reply) = exchange(state,local,target,Action::Sync,None,Some((domain,proof)), || Ok(()))?;
+    ensure!(reply.applied,"退出记录已送达，目标尚未完成本机撤权。");
     Ok(())
 }

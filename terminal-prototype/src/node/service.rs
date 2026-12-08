@@ -598,7 +598,7 @@ impl Node {
             }
             op if op.starts_with("storage-") => self.storage.operate(self, v),
             "authorize-peer-key" => {
-                ensure!(!mesh::known(&self.state,id)?, "此设备由织域管理。");
+                ensure!(mesh::domain(&self.state)?.is_none(), "织域授权由成员名册管理。");
                 ensure!(id != self.local()?["endpoint"].as_str().unwrap_or("")
                     && id != self.device()["endpoint"].as_str().unwrap_or(""),"这是本机设备。");
                 transport::authorize_invitation(&self.state,id,str_field(v,"public_key")?,v["shared_admin"]==true)
@@ -711,6 +711,9 @@ impl Node {
     fn change_pair(&self, request: &Value, expected: Option<&Value>) -> Result<Value> {
         let endpoint = str_field(request, "endpoint")?;
         ensure!(!mesh::known(&self.state,endpoint)?, "此设备的访问由织域成员名册管理。");
+        if mesh::domain(&self.state)?.is_some() && request["action"] == "save" {
+            anyhow::bail!("请从织域面板加入设备。");
+        }
         let previous = self.peers.pairing(endpoint).ok().map(|(key, _)| key);
         let result = self
             .peers
@@ -911,11 +914,11 @@ impl manage::Host for Node {
         let (running, old, generation) = {
             let mut l = self.lifecycle.lock().unwrap();
             self.idle(&mut l)?;
-            if !l.enabled && !l.running {
+            if !l.enabled && (!l.running || self.mesh_mode.load(Ordering::Acquire)) {
                 let mut receiver = self.receiver.lock().unwrap();
                 super::write_json(
                     &self.state.join("receiver.json"),
-                    &json!({"enabled":false,"port":port}),
+                    &json!({"enabled":false,"port":port,"member_gateway":self.mesh_mode.load(Ordering::Acquire)}),
                 )?;
                 receiver.port = port;
                 l.port = port;
