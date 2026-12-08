@@ -92,6 +92,12 @@ async function check() {
     await run('load()');
     assert.equal(run('terminalResults.size + sessionPanels.size'), 0);
     assert.equal(storageSnapshots.at(-1), reply);
+    run("sessionPanels.set('sessions:' + endpoint, {items: ['previous membership']})");
+    reply = {...reply, mesh:{...mesh, members:[{...mesh.members[0], incarnation:'rejoined'}]}};
+    await run('load()');
+    assert.equal(run('sessionPanels.size'), 0);
+    reply = {...reply, mesh};
+    await run('load()');
 
     run('document.hidden = false; startPanelEvents()');
     assert.equal(eventStream.url, '/api/nodes-events');

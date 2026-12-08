@@ -31,7 +31,7 @@ let updateInProgress = false;
 let settingCategory = 'ssh', railClosed = false, deviceDetails = true;
 const selectedSessions = new Map();
 const settingCategories = [
-    ['name','设备名称','computer','设置同步到共享设备目录的本机名称。'],
+    ['name','设备名称','computer','设置其他成员看到的本机名称。'],
     ['ssh','SSH 接入','shield','管理本机 SSH 业务接入及端口。'],
     ['members','织域成员','link','加入或退出织域，查看成员与本机授权状态。'],
     ['agent','Agent 接入','bot','管理本机 Agent 的接入地址及兼容 Skill。'],
@@ -162,10 +162,13 @@ function findPeer(endpoint) {
 
 function indexDevices(panel) {
     const directory = new Map((panel.directory || []).map(device => [device.id, device]));
+    const peers = new Map(panel.peers.map(peer => [peer.endpoint, peer]));
     const rows = new Map();
     for (const member of panel.mesh?.members || []) {
         const id = member.endpoint;
-        rows.set(id, {...directory.get(id), ...member, id, name: member.name || directory.get(id)?.name || id.slice(0, 12)});
+        const peer = peers.get(id);
+        const name = member.local ? panel.local.name : peer?.result?.node?.name || peer?.last_node?.name;
+        rows.set(id, {...directory.get(id), ...member, id, name: name || member.name || id.slice(0, 12)});
     }
     const pending = new Set(panel.mesh?.migration_pending || []);
     for (const peer of panel.peers) {
@@ -184,14 +187,18 @@ function clearChangedConnections(previous, next) {
     const accounts = new Map(next.peers.map(peer => [peer.endpoint, peer.ssh_user]));
     const connections = new Map((next.storage_devices || []).map(source => [source.id, source.connection]));
     const oldConnections = new Map((previous?.storage_devices || []).map(source => [source.id, source.connection]));
+    const generations = new Map((next.mesh?.members || []).map(member => [member.endpoint, member.incarnation]));
+    const stale = new Set((previous?.mesh?.members || []).filter(member =>
+        member.incarnation !== generations.get(member.endpoint)).map(member => member.endpoint));
     for (const peer of previous?.peers || []) {
         const oldConnection = oldConnections.get('peer/' + peer.endpoint);
         const changed = oldConnection && oldConnection !== connections.get('peer/' + peer.endpoint);
-        if (!accounts.has(peer.endpoint) || accounts.get(peer.endpoint) !== peer.ssh_user || changed) {
-            terminalResults.delete(keyFor({kind: 'terminal', endpoint: peer.endpoint}));
-            sessionPanels.delete(keyFor({kind: 'sessions', endpoint: peer.endpoint}));
-            selectedSessions.delete(keyFor({kind: 'sessions', endpoint: peer.endpoint}));
-        }
+        if (!accounts.has(peer.endpoint) || accounts.get(peer.endpoint) !== peer.ssh_user || changed) stale.add(peer.endpoint);
+    }
+    for (const endpoint of stale) {
+        terminalResults.delete(keyFor({kind: 'terminal', endpoint}));
+        sessionPanels.delete(keyFor({kind: 'sessions', endpoint}));
+        selectedSessions.delete(keyFor({kind: 'sessions', endpoint}));
     }
 }
 
@@ -873,10 +880,10 @@ function renderMembers() {
     show('mesh-propagation', unsynced.length ? (mesh.left ? '退出通知等待送达' : '成员变更等待同步') + ' · '
         + unsynced.map(id => devices.get(id)?.name || id).join('、') : '');
     const members = (mesh.members || []).map(member => {
-        const local = member.endpoint === self;
+        const local = member.local || member.endpoint === self;
         const peer = findPeer(member.endpoint);
         const reachable = local ? '本机' : peer ? peerState(peer).label : '尚无连接采样';
-        return {member, local, reachable};
+        return {member, local, reachable, name: devices.get(member.endpoint)?.name || member.name || member.endpoint};
     });
     updateList('members', [members, locked], () => {
         if (!members.length) return [create('p', '暂无成员', 'quiet empty')];
@@ -884,11 +891,11 @@ function renderMembers() {
         const head = create('div', '', 'member-table-head');
         head.append(...['设备', 'SSH 账号', '本机授权 / 连接', '操作'].map(label => create('span', label)));
         table.append(head);
-        for (const {member, local, reachable} of members) {
+        for (const {member, local, reachable, name} of members) {
             const row = create('div', '', 'member-row');
             const identity = create('div', '', 'member-name');
             const label = create('div', '', 'member-name-text');
-            label.append(create('strong', member.name || member.endpoint));
+            label.append(create('strong', name));
             identity.append(consoleIcon('computer'), label);
             identity.title = member.endpoint;
             const status = create('div', '', 'member-state');

@@ -9,9 +9,9 @@
 | 阶段 | 正常业务入口 | 状态与兼容性 |
 | --- | --- | --- |
 | R1 系统接口 | `terminal-prototype/src/system/`、`node/resources.rs` | 三平台原生采样、挂载卷、回环连接账户校验。进程终止核对启动身份。沿用原内存口径及现有 GPU 遥测工具。 |
-| R2 节点核心 | `node/http.rs`、`service.rs`、`events.rs`、`peers.rs`、`node/manage/` | HTTP、配对、设备目录、管理操作、MCP 和共享 SSE 采样由 Rust 运行。OpenSSH 控制连接复用已有配对与主机密钥。本地终端探测和会话操作直接使用 CLI 共用的客户端。 |
+| R2 节点核心 | `node/http.rs`、`service.rs`、`events.rs`、`peers.rs`、`node/manage/` | HTTP、织域名册、设备目录、管理操作、MCP 和共享 SSE 采样由 Rust 运行。OpenSSH 控制连接复用成员连接与已核验的主机密钥。本地终端探测和会话操作直接使用 CLI 共用的客户端。 |
 | R3 存储 | `storage/runtime.rs`、`browse.rs`、`copy.rs`、`transfer.rs` | 原生目录索引、分页和精确失效，常驻只读 Rclone 连接，SQLite 流量账本，预检、限额、限速与独立复制进程。 |
-| R4 Agent 运行时 | `agent/worker.rs`、`agent/journal.rs`、`codex_provider.rs` | Codex App Server 和配对中继使用独立 Rust 工作进程。Rust 维护任务状态、审批与问答票据、取消、恢复、归档和精简模型目录。可选 Claude 控制台继续使用原有会话授权。 |
+| R4 Agent 运行时 | `agent/worker.rs`、`agent/journal.rs`、`codex_provider.rs` | Codex App Server 和跨设备中继使用独立 Rust 工作进程。Rust 维护任务状态、审批与问答票据、取消、恢复、归档和精简模型目录。可选 Claude 控制台继续使用原有会话授权。 |
 | R5 启动与更新 | `src/bin/wevia.rs`、`node/update.rs` | Rust 选择启动槽并核验状态目录。独立更新进程校验发行包和试运行实例，成功后切换，失败后恢复。持久终端、复制与 Agent 任务分别管理自己的生命周期。 |
 
 迁移提交 `062672a` 接入原生更新器与回环账户校验，`c937213` 接入独立 Codex 任务和共享控制连接，`fbe1a45` 切换发行包默认节点。`a49576a` 接通配对归档传输、任务票据及终端客户端复用。自 `fd5e0af` 起，节点只持有一个监听套接字，Windows 停止命令在原进程释放固定端口后返回。

@@ -637,12 +637,35 @@ class NativeSlotTest(unittest.TestCase):
             pointer.unlink()
             holder = subprocess.Popen([str(gh), 'hold', kept.name + '/app/relative-worker'], env=env,
                                       cwd=versions, stdin=subprocess.PIPE)
+            # Each slot must bind the retained endpoint to its own loopback gateway,
+            # even when remote SSH is paused. Windows can inherit a live old roost.
+            pigeons = state / ('pigeons' + suffix)
+            shutil.copy2(gh, pigeons)
+            (state / 'ssh_ed25519').write_text('fixture')
+            (state / 'receiver.json').write_text(json.dumps({'port': 22, 'enabled': False,
+                                                              'member_gateway': True}))
+            inherited = None
             try:
+                if os.name == 'nt':
+                    with (state / 'roost.out').open('wb') as log:
+                        inherited = subprocess.Popen([str(pigeons), 'roost', '--ssh-port', '22'],
+                                                     env=env, stdout=log)
+                    (state / 'roost.pid').write_text(str(inherited.pid))
+                    self.assertTrue(update.wait_until(lambda: (state / 'roost.out').stat().st_size, 5))
                 subprocess.run([str(initial), 'start', '--state', str(state)], check=True,
                                env=env, timeout=35, capture_output=True)
                 active = initial
+                self.assertTrue(update.wait_until(lambda: update.health(origin).get('mesh_ingress'), 12))
                 before = update.health(origin)
-                for version, fault in [(NEXT, ''), ('9.0.1', 'identity'), ('9.0.2', 'pid'), ('9.0.3', 'legacy')]:
+                self.assertEqual(before['endpoint'], 'a' * 64)
+                if inherited is not None:
+                    inherited.wait(timeout=5)
+                # A candidate can report the same state and endpoint while still
+                # forwarding to a dead listener inherited from the previous slot.
+                (root / 'health-ingress.json').write_text(json.dumps({**before, 'version': '9.0.4',
+                                                                      'mesh_ingress': False}))
+                for version, fault in [(NEXT, ''), ('9.0.1', 'identity'), ('9.0.2', 'pid'),
+                                       ('9.0.3', 'legacy'), ('9.0.4', 'ingress')]:
                     broken = bool(fault)
                     env['WEVIA_TEST_TRIAL_FAILURE'] = fault
                     archive = root/'fixture.zip'
@@ -671,6 +694,9 @@ class NativeSlotTest(unittest.TestCase):
                     health = update.health(origin)
                     self.assertEqual(health['version'], NEXT)
                     self.assertEqual(health['state_id'], before['state_id'])
+                    self.assertEqual(health['endpoint'], before['endpoint'])
+                    self.assertTrue(health['mesh_ingress'])
+                    self.assertFalse(json.loads((state / 'receiver.json').read_text())['enabled'])
                     self.assertIsNone(holder.poll())
                     self.assertTrue(kept.is_dir())
                     record = json.loads(pointer.read_text())
@@ -686,6 +712,9 @@ class NativeSlotTest(unittest.TestCase):
                         self.assertFalse(any(versions.glob('v' + version + '-*')))
                     active = versions/record['slot']/name
             finally:
+                if inherited is not None and inherited.poll() is None:
+                    inherited.kill()
+                    inherited.wait(timeout=5)
                 holder.stdin.close()
                 holder.wait(timeout=5)
                 subprocess.run([str(initial), 'stop', '--state', str(state)], env=env, timeout=60,

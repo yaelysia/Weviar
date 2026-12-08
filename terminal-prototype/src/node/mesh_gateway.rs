@@ -3,10 +3,11 @@
 use super::{mesh, service::Node};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashMap, io::{self,Read,Write}, net::{Ipv4Addr,Shutdown,TcpListener,TcpStream},
     path::{Path,PathBuf}, sync::{Arc,Mutex,Weak,atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering}},
-    thread, time::{Duration, Instant}};
+    thread, time::{Duration, SystemTime, UNIX_EPOCH}};
 use subtle::ConstantTimeEq;
 
 mod client;
@@ -21,6 +22,17 @@ struct Stream {
     sshd: TcpStream,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct Application {
+    ticket: Ticket,
+    expires: u64,
+    reserved_domain: Option<String>,
+}
+
+fn now() -> Result<u64> { Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()) }
+
+fn ticket_path(state:&Path) -> PathBuf { state.join("mesh/join-request.json") }
+
 pub struct Gateway {
     state: PathBuf,
     listener: Mutex<Option<TcpListener>>,
@@ -29,15 +41,20 @@ pub struct Gateway {
     serving: AtomicUsize,
     closed: AtomicBool,
     streams: Mutex<HashMap<u64,Stream>>,
-    ticket: Mutex<Option<(Ticket,Instant)>>,
+    last_members: Mutex<Vec<(String,String)>>,
+    ticket: Mutex<Option<Application>>,
+    verifying: AtomicUsize,
 }
 
 impl Gateway {
     pub fn open(state:&Path) -> Result<Arc<Self>> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST,0))?;
+        let saved=super::json_file(&ticket_path(state)).ok()
+            .and_then(|v| serde_json::from_value::<Application>(v).ok())
+            .filter(|a| a.expires>now().unwrap_or(u64::MAX));
         Ok(Arc::new(Self { state:state.to_owned(), port:listener.local_addr()?.port(),
             listener:Mutex::new(Some(listener)), next:0.into(), serving:0.into(), closed:false.into(),
-            streams:Default::default(), ticket:Default::default() }))
+            streams:Default::default(),last_members:Default::default(), ticket:Mutex::new(saved), verifying:0.into() }))
     }
 
     pub fn port(&self) -> u16 { self.port }
@@ -72,14 +89,21 @@ impl Gateway {
     }
 
     pub fn prune(&self, active:&[(String,String)]) {
+        let mut previous=self.last_members.lock().unwrap();
+        let removal=previous.iter().any(|p| !active.contains(p));
         self.streams.lock().unwrap().retain(|_,stream| {
-            let keep = active.iter().any(|(e,i)| *e == stream.endpoint && *i == stream.incarnation);
+            // A legacy SSH stream has no authenticated member label until sshd
+            // authenticates it, so close it conservatively on any revocation.
+            let keep = if stream.endpoint.is_empty() { !removal && !self.closed.load(Ordering::Acquire) }
+                else {active.iter().any(|(e,i)| *e == stream.endpoint && *i == stream.incarnation)};
             if !keep {
                 let _ = stream.socket.shutdown(Shutdown::Both);
                 let _ = stream.sshd.shutdown(Shutdown::Both);
             }
             keep
         });
+        previous.clear();
+        previous.extend_from_slice(active);
     }
 
     pub fn request_code(&self, node:&Node) -> Result<Value> {
@@ -88,7 +112,10 @@ impl Gateway {
         let ticket = Ticket { profile:p, challenge:nonce()? };
         let data = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&ticket)?);
         let result = json!({"code":format!("wevia-join-v1.{data}"),"profile":ticket.profile,"expires_in":600});
-        *self.ticket.lock().unwrap() = Some((ticket,Instant::now()+Duration::from_secs(600)));
+        let application=Application {ticket,expires:now()?+600,reserved_domain:None};
+        let mut stored=self.ticket.lock().unwrap();
+        super::write_json(&ticket_path(&self.state),&serde_json::to_value(&application)?)?;
+        *stored=Some(application);
         Ok(result)
     }
 
@@ -138,11 +165,22 @@ impl Gateway {
 
     fn pending(&self,h:&Hello) -> Result<mesh::Profile> {
         let token = h.ticket.as_deref().context("缺少入域申请。")?;
-        let stored = self.ticket.lock().unwrap();
-        let (ticket,end) = stored.as_ref().context("申请码已失效。")?;
-        ensure!(*end >= Instant::now() && hex(token,64)
-            && ticket.challenge.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() == 1, "申请码已失效。");
-        Ok(ticket.profile.clone())
+        ensure!(hex(&h.domain,64),"织域标识无效。");
+        let mut stored = self.ticket.lock().unwrap();
+        let application=stored.as_mut().context("申请码已失效。")?;
+        ensure!(application.expires > now()? && hex(token,64)
+            && application.ticket.challenge.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() == 1, "申请码已失效。");
+        ensure!(application.ticket.profile.endpoint == h.to && application.ticket.profile.incarnation == h.target_incarnation,
+            "申请设备身份已变化。");
+        if let Some(domain)=&application.reserved_domain {
+            ensure!(domain==&h.domain,"申请码已被其他织域使用。");
+        } else {
+            let mut reserved=application.clone();
+            reserved.reserved_domain=Some(h.domain.clone());
+            super::write_json(&ticket_path(&self.state),&serde_json::to_value(&reserved)?)?;
+            *application=reserved;
+        }
+        Ok(application.ticket.profile.clone())
     }
 
     fn serve(&self, node:&Node, mut socket:TcpStream) -> Result<()> {
@@ -155,7 +193,16 @@ impl Gateway {
             let port = node.mesh_ssh_port().context("SSH 接入已暂停。")?;
             let mut service = connect_ssh(port)?;
             service.write_all(&prefix)?;
-            return bridge(socket,service);
+            let id=self.next.fetch_add(1,Ordering::Relaxed);
+            {
+                let mut streams=self.streams.lock().unwrap();
+                ensure!(!self.closed.load(Ordering::Acquire) && node.mesh_legacy_allowed(),"旧连接已停止。");
+                streams.insert(id,Stream{endpoint:String::new(),incarnation:String::new(),
+                    socket:socket.try_clone()?,sshd:service.try_clone()?});
+            }
+            let result=bridge(socket,service);
+            self.streams.lock().unwrap().remove(&id);
+            return result;
         }
         ensure!(&prefix == MAGIC && !node.trial.load(Ordering::Acquire), "织域接入尚未就绪。");
         let h:Hello = read(&mut socket,HEADER_LIMIT)?;
@@ -176,6 +223,15 @@ impl Gateway {
         let nonce = nonce()?;
         let signature = mesh::sign(&self.state,&transcript("server",&h,&nonce,&local_hash,"")?)?;
         write(&mut socket,&Challenge { nonce:nonce.clone(),digest:local_hash.clone(),signature },HEADER_LIMIT)?;
+        // Bound memory used by peers presenting full proofs independently of
+        // the long-lived SSH data streams.
+        struct Verification<'a>(&'a AtomicUsize);
+        impl Drop for Verification<'_> {
+            fn drop(&mut self) { self.0.fetch_sub(1,Ordering::AcqRel); }
+        }
+        let previous=self.verifying.fetch_add(1,Ordering::AcqRel);
+        let verification=Verification(&self.verifying);
+        ensure!(previous < 8,"织域正在核验其他请求。");
         let req:Request = read(&mut socket,PROOF_LIMIT)?;
         if let Some(proof)=&req.proof {
             ensure!(proof["domain"] == h.domain,"织域证明与握手不匹配。");
@@ -194,8 +250,10 @@ impl Gateway {
             // Serialize compare-and-adopt so a reissued application or a second
             // fabric cannot redeem this code after adoption.
             let stored = self.ticket.lock().unwrap();
-            let (ticket,deadline) = stored.as_ref().context("申请码已撤销。")?;
-            ensure!(Some(ticket.challenge.as_str()) == h.ticket.as_deref() && *deadline >= Instant::now(), "申请码已失效。");
+            let application=stored.as_ref().context("申请码已撤销。")?;
+            ensure!(Some(application.ticket.challenge.as_str()) == h.ticket.as_deref()
+                && application.reserved_domain.as_deref()==Some(h.domain.as_str()) && application.expires>now()?,
+                "申请码已失效。");
             ensure!(proof["domain"] == h.domain && mesh::standalone_active(proof)?.iter().any(|p|
                 p.endpoint==h.from && p.member==h.member && p.incarnation==h.incarnation),
                 "接纳操作的织域身份无效。");
@@ -246,7 +304,9 @@ impl Gateway {
                 "成员已退役。");
             live.insert(id,Stream { endpoint:h.from.clone(),incarnation:h.incarnation.clone(),socket:socket.try_clone()?,sshd:service.try_clone()? });
         }
-        let result = respond(&mut socket,reply).and_then(|_| bridge(socket,service));
+        let result = respond(&mut socket,reply);
+        drop(verification);
+        let result=result.and_then(|_| bridge(socket,service));
         self.streams.lock().unwrap().remove(&id);
         result
     }

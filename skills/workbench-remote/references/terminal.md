@@ -20,4 +20,4 @@ list_terminals 查询实际执行账户的会话；create_terminal 可指定 cwd
 
 list_tasks(owner_device,kind) 按实际所有者及类型筛选：command、transfer、management、codex、github。get_task 接收原 task 对象；get_task_output 按类型和返回的 streams 选择输出；cancel_task 在支持 cancel 时使用原引用，远端取消另传当前 connection。管理任务只保存当前记录，更新等没有稳定任务 ID 的流程仍查对应管理状态。
 
-任务引用记录 owner_device/owner_account/kind/id（管理另含 category），不包含临时配对代次。读取按实际原账户查询；失联后恢复同一配对账户再读原任务。queued、running、waiting_input、waiting_event、unknown 都不是完成。管理任务和其他种类的日志分页语义不同，按实际 Schema/返回值使用。
+任务引用记录 owner_device/owner_account/kind/id（管理另含 category），不包含临时连接代次。读取按实际原账户查询；失联后恢复同一 SSH 账户再读原任务。queued、running、waiting_input、waiting_event、unknown 都不是完成。管理任务和其他种类的日志分页语义不同，按实际 Schema/返回值使用。

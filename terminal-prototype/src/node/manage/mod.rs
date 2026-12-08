@@ -87,8 +87,8 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "pair-save" => &["peer", "ssh_user", "name", "connection"],
         "pair-forget" => &["peer", "connection"],
         "directory-retirements" => &["retired"],
-        "legacy-mesh-status" | "legacy-mesh-request" => &[],
-        "legacy-mesh-admit" => &["code","endpoint"],
+        "legacy-mesh-status" => &[],
+        "legacy-mesh-offer" => &["domain","endpoint","key"],
         "receiver-port" => &["port"],
         "terminal-close" => &["session_id"],
         _ => bail!("未知节点管理操作。"),
@@ -438,7 +438,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             )
         }
         "pair-save" | "pair-forget" => h.manage_pair(action, p),
-        "legacy-mesh-status" | "legacy-mesh-request" | "legacy-mesh-admit" => {
+        "legacy-mesh-status" | "legacy-mesh-offer" => {
             let mut req = p.clone(); req["action"] = action.replace("legacy-mesh-", "mesh-migrate-").into(); h.operate(&req)
         }
         "directory-retirements" => h.operate(&json!({"action":action,"retired":p["retired"]})),

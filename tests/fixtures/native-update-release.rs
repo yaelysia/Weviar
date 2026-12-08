@@ -13,7 +13,8 @@ fn failed_candidate(root: &Path, state: &Path) -> io::Result<()> {
     let listener = TcpListener::bind(format!("127.0.0.1:{port}"))?;
     listener.set_nonblocking(true)?;
     let pid_file = state.join("node.pid");
-    if env::var("WEVIA_TEST_TRIAL_FAILURE").as_deref() == Ok("pid") {
+    let fault = env::var("WEVIA_TEST_TRIAL_FAILURE").unwrap_or_default();
+    if fault == "pid" {
         fs::write(&pid_file, "truncated")?;
         fs::write(root.join("checked-pid"), b"started")?;
         std::thread::sleep(Duration::from_millis(750));
@@ -23,6 +24,11 @@ fn failed_candidate(root: &Path, state: &Path) -> io::Result<()> {
     let marker = state.join(format!("node-stop-{}", process::id()));
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut responses = 0;
+    let body = if fault == "ingress" {
+        fs::read_to_string(root.join("health-ingress.json"))?
+    } else {
+        r#"{"protocol":1,"version":"9.0.1","state_id":"other-fixture"}"#.to_owned()
+    };
     while !marker.exists() && Instant::now() < deadline {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -32,7 +38,6 @@ fn failed_candidate(root: &Path, state: &Path) -> io::Result<()> {
                         break;
                     }
                 }
-                let body = r#"{"protocol":1,"version":"9.0.1","state_id":"other-fixture"}"#;
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -42,7 +47,7 @@ fn failed_candidate(root: &Path, state: &Path) -> io::Result<()> {
                 // does when handing its exclusive Windows port to another slot.
                 let mut tail = [0; 1];
                 let _ = stream.read(&mut tail);
-                fs::write(root.join("checked-identity"), b"observed")?;
+                fs::write(root.join(format!("checked-{fault}")), b"observed")?;
                 responses += 1;
                 // A second health check proves the updater rejected the first
                 // reply. Exit so the failed trial can complete without a timeout.
@@ -64,6 +69,13 @@ fn main() {
     let root = env::var_os("WEVIA_TEST_FIXTURES").unwrap();
     let root = Path::new(&root);
     match args[0].as_str() {
+        "version" => println!("pigeons v0.2.4"),
+        "roost" => {
+            println!("roost is running! id: {}", "a".repeat(64));
+            println!("forwarding to {}", args[2]);
+            io::stdout().flush().unwrap();
+            std::thread::sleep(Duration::from_secs(300));
+        }
         "api" => print!("{}", fs::read_to_string(root.join("release.json")).unwrap()),
         "release" => {
             fs::copy(root.join("fixture.zip"), args.last().unwrap()).unwrap();

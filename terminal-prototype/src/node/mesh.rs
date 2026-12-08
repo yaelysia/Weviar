@@ -473,6 +473,53 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_migration_cohorts_converge_through_one_legacy_owner_channel() {
+        let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
+        let c=tempfile::tempdir().unwrap(); let d=tempfile::tempdir().unwrap();
+        let pa=participant(a.path(),10,1); let pb=participant(b.path(),20,1);
+        let pc=participant(c.path(),30,1); let pd=participant(d.path(),40,1);
+        seed(a.path(),&pa).unwrap(); seed(b.path(),&pb).unwrap();
+        admit(a.path(),&pc).unwrap(); adopt(c.path(),&export(a.path()).unwrap(),&pc).unwrap();
+        admit(b.path(),&pd).unwrap(); adopt(d.path(),&export(b.path()).unwrap(),&pd).unwrap();
+        // A alone can SSH to B. B returns consent; no SSH from B to A.
+        let offer=migration_consent(b.path(),&domain(a.path()).unwrap().unwrap()).unwrap();
+        assert!(unify_migration(a.path(),&offer,&pc.endpoint).is_err());
+        unify_migration(a.path(),&offer,&pb.endpoint).unwrap();
+        let merged=export(a.path()).unwrap();
+        // The bridge endpoints need not be online when C and D meet later.
+        merge(b.path(),&merged).unwrap();
+        merge(d.path(),&export(b.path()).unwrap()).unwrap();
+        merge(c.path(),&export(d.path()).unwrap()).unwrap();
+        assert_eq!(active(c.path()).unwrap().len(),4);
+        assert_eq!(domain(c.path()).unwrap(),domain(d.path()).unwrap());
+        retire(d.path(),&pb.endpoint,&pb.incarnation).unwrap();
+        let later=export(d.path()).unwrap();
+        merge(c.path(),&later).unwrap();
+        assert!(active(c.path()).unwrap().contains(&pa));
+        assert!(active(c.path()).unwrap().contains(&pd));
+        assert!(!active(c.path()).unwrap().contains(&pb));
+        assert!(verify_removal(&removal_proof(c.path(),&pb).unwrap().unwrap(),&pb).unwrap());
+        assert!(admit_legacy(c.path(),&pb).is_err());
+    }
+
+    #[test]
+    fn unrelated_roots_are_not_authority_and_explicit_domains_do_not_coalesce() {
+        let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
+        let pa=participant(a.path(),10,1); let pb=participant(b.path(),20,1);
+        create(a.path(),&pa).unwrap(); seed(b.path(),&pb).unwrap();
+        assert!(merge(a.path(),&export(b.path()).unwrap()).is_err());
+        assert!(merge(b.path(),&export(a.path()).unwrap()).is_err());
+        let original=domain(a.path()).unwrap().unwrap();
+        let offer=migration_consent(a.path(),&domain(b.path()).unwrap().unwrap()).unwrap();
+        unify_migration(b.path(),&offer,&pa.endpoint).unwrap();
+        assert_eq!(domain(b.path()).unwrap().unwrap(),original);
+        let c=tempfile::tempdir().unwrap(); let pc=participant(c.path(),30,1);
+        create(c.path(),&pc).unwrap();
+        let offer=migration_consent(c.path(),&original).unwrap();
+        assert!(unify_migration(b.path(),&offer,&pc.endpoint).is_err());
+    }
+
+    #[test]
     fn stale_signer_cannot_authorize_after_withdrawal_and_departure_proof_is_scoped(){
         let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
         let c=tempfile::tempdir().unwrap(); let d=tempfile::tempdir().unwrap();

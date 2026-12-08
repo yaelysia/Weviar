@@ -3,24 +3,43 @@ use super::{mesh::Profile, private_directory, state_id, transport};
 use anyhow::{ensure, Context, Result};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{Read, Write}, path::{Path, PathBuf}};
 
-pub(super) fn path(state: &Path) -> Result<(PathBuf, bool)> {
+fn location() -> Result<(PathBuf, bool)> {
     #[cfg(windows)]
     {
         use std::process::Command;
         let groups = super::update::output(Command::new("whoami.exe").args(["/groups","/fo","csv","/nh"]),5,1<<20)?;
         if String::from_utf8_lossy(&groups).contains("S-1-5-32-544") {
-            ensure!(state.join("mesh-shared-admin").is_file(), "需要确认使用本机 Windows 管理员共享 SSH 授权文件。");
             let p = PathBuf::from(std::env::var_os("ProgramData").context("找不到 ProgramData。")?)
                 .join("ssh/administrators_authorized_keys");
-            ensure!(p.is_file(), "管理员 SSH 授权文件尚未配置，请先创建并设置 OpenSSH 要求的 ACL。");
             return Ok((p, true));
         }
     }
-    let _ = state;
     Ok((std::env::home_dir().context("无法确定 SSH 主目录。")?.join(".ssh/authorized_keys"), false))
 }
 
-fn rewrite(old: &[u8], tag: &str, wanted: &BTreeMap<String,String>, migrated: &BTreeMap<String,String>) -> Result<Vec<u8>> {
+/// Read exact grants written by the v1 importer. A descriptor found here
+/// only enables authenticated legacy migration; it cannot authorize a member.
+pub(super) fn legacy_grants()->Result<BTreeMap<String,String>> {
+    let (file,_)=location()?;
+    let mut result=BTreeMap::new();
+    if !file.try_exists()? {return Ok(result);}
+    let mut input=fs::File::open(file)?;
+    ensure!(input.metadata()?.len()<=4<<20,"SSH 授权文件过大。");
+    let mut bytes=Vec::new();
+    input.read_to_end(&mut bytes)?;
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let fields:Vec<_>=line.split_ascii_whitespace().collect();
+        if let ["ssh-ed25519",key,comment]=fields.as_slice() {
+            if let Some(id)=comment.strip_prefix("wevia-").filter(|id|id.len()==64 &&
+                id.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+                result.insert(id.to_owned(),format!("ssh-ed25519 {key}"));
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn rewrite(old: &[u8], tag: &str, wanted: &BTreeMap<String,String>, owned: &BTreeMap<String,String>, migrated: &BTreeMap<String,String>) -> Result<Vec<u8>> {
     ensure!(!old.contains(&0) && !old.starts_with(&[0xef,0xbb,0xbf]), "SSH 授权文件编码不受支持。");
     let mut result = Vec::with_capacity(old.len());
     let mut present = BTreeSet::new();
@@ -32,10 +51,12 @@ fn rewrite(old: &[u8], tag: &str, wanted: &BTreeMap<String,String>, migrated: &B
         if let [kind, key, comment] = fields.as_slice() {
             if *kind == "ssh-ed25519" && comment.starts_with(tag) {
                 let suffix = &comment[tag.len()..];
-                if wanted.get(suffix).is_some_and(|expected| expected == &format!("{kind} {key}")) && present.insert(suffix.to_owned()) {
-                    result.extend_from_slice(bytes);
+                let actual=format!("{kind} {key}");
+                if wanted.get(suffix)==Some(&actual) {
+                    if present.insert(suffix.to_owned()) {result.extend_from_slice(bytes);}
+                    continue;
                 }
-                continue;
+                if owned.get(suffix)==Some(&actual) {continue;}
             }
             if *kind == "ssh-ed25519" && comment.strip_prefix("wevia-").and_then(|id| migrated.get(id))
                 .is_some_and(|expected| expected == &format!("{kind} {key}")) { continue; }
@@ -57,7 +78,11 @@ fn rewrite(old: &[u8], tag: &str, wanted: &BTreeMap<String,String>, migrated: &B
 pub(super) fn apply(state:&Path, domain:&str, members:&[Profile], migrated:&BTreeMap<String,String>) -> Result<()> {
     let marker=state.join("mesh/ssh-projected");
     if members.is_empty() && migrated.is_empty() && !marker.try_exists()? {return Ok(());}
-    let (file, shared) = path(state)?;
+    let (file, shared) = location()?;
+    if shared {
+        ensure!(state.join("mesh-shared-admin").is_file(), "需要确认使用本机 Windows 管理员共享 SSH 授权文件。");
+        ensure!(file.is_file(), "管理员 SSH 授权文件尚未配置，请先创建并设置 OpenSSH 要求的 ACL。");
+    }
     if !file.try_exists()? && members.is_empty() && migrated.is_empty() {return Ok(());}
     let parent = file.parent().context("授权文件缺少父目录。")?;
     if !shared { private_directory(parent)?; }
@@ -71,10 +96,20 @@ pub(super) fn apply(state:&Path, domain:&str, members:&[Profile], migrated:&BTre
     let mut old = Vec::new();
     original.read_to_end(&mut old)?;
     let tag = format!("weviar-mesh-{}-", state_id(state)?);
-    let wanted = members.iter().map(|p|(format!("{domain}-{}",p.incarnation),p.public_key.clone())).collect();
-    let new = rewrite(&old, &tag, &wanted, migrated)?;
-    if old == new { return Ok(()); }
-    if !marker.try_exists()? {super::write_json(&marker,&serde_json::json!(true))?;}
+    let owned:BTreeMap<String,String>=if marker.try_exists()? {
+        serde_json::from_value(super::json_file(&marker)?)?
+    } else {BTreeMap::new()};
+    let wanted:BTreeMap<String,String> = members.iter().map(|p|(format!("{domain}-{}",p.incarnation),p.public_key.clone())).collect();
+    let new = rewrite(&old, &tag, &wanted, &owned, migrated)?;
+    if old == new {
+        if owned!=wanted {super::write_json(&marker,&serde_json::json!(wanted))?;}
+        return Ok(());
+    }
+    // Journal old and new ownership before changing the system file. A restart
+    // can always distinguish our previous exact lines from user modifications.
+    let mut pending=owned;
+    pending.extend(wanted.clone());
+    super::write_json(&marker,&serde_json::json!(pending))?;
     let mut next = tempfile::NamedTempFile::new_in(parent)?;
     next.write_all(&new)?;
     next.as_file().set_permissions(original.metadata()?.permissions())?;
@@ -91,7 +126,7 @@ pub(super) fn apply(state:&Path, domain:&str, members:&[Profile], migrated:&BTre
         let ok=unsafe { ReplaceFileW(dst.as_ptr(),src.as_ptr(),std::ptr::null(),0,std::ptr::null(),std::ptr::null()) };
         if ok==0 { return Err(std::io::Error::last_os_error().into()); }
     }
-    Ok(())
+    super::write_json(&marker,&serde_json::json!(wanted))
 }
 
 #[cfg(test)]
@@ -101,6 +136,7 @@ mod tests {
     fn removes_only_owned_grants_and_does_not_resurrect_old_incarnation() {
         let old=b"# local\r\nssh-ed25519 one weviar-mesh-X-old\nssh-ed25519 two wevia-device\nssh-ed25519 keep manual\n";
         let out=rewrite(old,"weviar-mesh-X-",&BTreeMap::from([("new".into(),"ssh-ed25519 three".into())]),
+            &BTreeMap::from([("old".into(),"ssh-ed25519 one".into())]),
             &BTreeMap::from([("device".into(),"ssh-ed25519 two".into())])).unwrap();
         assert_eq!(out,b"# local\r\nssh-ed25519 keep manual\nssh-ed25519 three weviar-mesh-X-new\n");
     }

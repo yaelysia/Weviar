@@ -340,8 +340,11 @@ impl Node {
     }
     pub fn health(&self) -> Value {
         let endpoint = self.lifecycle.lock().unwrap().endpoint.clone();
-        let mesh_ingress = self.receiver.lock().unwrap().routes_gateway(self.gateway.port());
-        json!({"protocol":1,"version":self.version,"endpoint":endpoint,"state_id":self.state_id,"mesh_ingress":mesh_ingress})
+        let mut health=json!({"protocol":1,"version":self.version,"endpoint":endpoint,"state_id":self.state_id});
+        if self.mesh_mode.load(Ordering::Acquire) {
+            health["mesh_ingress"]=self.receiver.lock().unwrap().routes_gateway(self.gateway.port()).into();
+        }
+        health
     }
     pub fn info(&self) -> Result<Value> {
         let mut v = self.local()?;
@@ -466,6 +469,7 @@ impl Node {
             {
                 return Ok(());
             }
+            self.restore_mesh()?;
             self.install();
             self.trial.store(false, Ordering::Release);
         }

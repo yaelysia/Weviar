@@ -33,11 +33,9 @@
   },
   {
     "id": "device.connection.get",
-    "description": "查询所选节点自己的配对配置及连接代次、接入端口和状态。Query pairing configuration.",
+    "description": "查询所选节点的成员连接配置、连接代次、SSH 接入端口和状态。Query member connection settings.",
     "keywords": [
-      "配对配置",
       "连接配置",
-      "pairings",
       "connection config"
     ],
     "tags": [
@@ -101,7 +99,7 @@
   },
   {
     "id": "device.connection.probe",
-    "description": "请求所选节点探测它已配对的另一个节点，返回受理状态，不代表连接已成功。Probe a known connection.",
+    "description": "从所选节点发起一次成员连接探测，返回请求的受理状态。Probe a member connection.",
     "keywords": [
       "连接探测",
       "检测连接",

@@ -1,5 +1,6 @@
 //! The panel edits domain membership. SSH, storage and the terminal consume the
 //! resulting local grants through their existing connection-generation checks.
+mod migration;
 use super::*;
 mod departures;
 use crate::node::{json_file, mesh_keys, write_json};
@@ -7,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Runtime {
     projection: Mutex<()>,
+    legacy: Mutex<BTreeSet<String>>,
+    inbound: Mutex<BTreeSet<String>>,
     view: Mutex<Value>,
     schedule: Mutex<Schedule>,
 }
@@ -20,7 +23,7 @@ struct Schedule {
 }
 impl Runtime {
     pub(super) fn new() -> Self {
-        Self { projection:Mutex::new(()),view:Mutex::new(json!({"domain":null,"members":[]})),
+        Self { projection:Mutex::new(()),legacy:Default::default(),inbound:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
             schedule:Mutex::new(Schedule {busy:false,next:Instant::now(),due:BTreeMap::new(),
                 signature:vec![],confirmed:BTreeSet::new(),reconcile:Instant::now()}) }
     }
@@ -31,8 +34,15 @@ impl Node {
         let life=self.lifecycle.lock().unwrap();
         life.enabled.then_some(life.port)
     }
+    pub(super) fn legacy_candidates(&self)->Vec<String> {
+        let frozen=self.fabric.legacy.lock().unwrap();
+        self.peers.legacy_ids().into_iter().filter(|id|frozen.contains(id)).collect()
+    }
+    fn legacy_allowed_peer(&self,endpoint:&str)->bool {
+        self.legacy_candidates().iter().any(|id|id==endpoint) || self.fabric.inbound.lock().unwrap().contains(endpoint)
+    }
     pub(crate) fn mesh_legacy_allowed(&self)->bool {
-        !self.peers.legacy_ids().is_empty()
+        !self.legacy_candidates().is_empty() || !self.fabric.inbound.lock().unwrap().is_empty()
     }
     fn mesh_ingress(&self)->Result<()> {
         ensure!(!self.trial.load(Ordering::Acquire) && !self.stopping.load(Ordering::Acquire),
@@ -75,7 +85,7 @@ impl Node {
     }
     pub(super) fn mesh_panel(&self)->Value {
         let mut view=self.fabric.view.lock().unwrap().clone();
-        view["migration_pending"]=json!(self.peers.legacy_ids());
+        view["migration_pending"]=json!(self.legacy_candidates());
         let plan=self.fabric.schedule.lock().unwrap();
         let local=self.membership_identity();
         let mut pending:BTreeSet<_>=plan.signature.iter().map(|(id,_)|id.clone())
@@ -86,6 +96,31 @@ impl Node {
         view
     }
     pub(super) fn restore_mesh(&self)->Result<()> {
+        let migration_path=self.state.join("mesh-legacy-candidates.json");
+        let frozen: BTreeSet<String>=if migration_path.try_exists()? {
+            serde_json::from_value(json_file(&migration_path)?)?
+        } else {
+            let ids:BTreeSet<String>=self.peers.legacy_ids().into_iter().collect();
+            write_json(&migration_path,&json!(ids))?;
+            ids
+        };
+        *self.fabric.legacy.lock().unwrap()=frozen;
+        let key_path=self.state.join("mesh/legacy-keys.json");
+        let keys:BTreeMap<String,String>=if key_path.try_exists()? {
+            serde_json::from_value(json_file(&key_path)?)?
+        } else {
+            match mesh_keys::legacy_grants() {
+                Ok(keys)=>{
+                    crate::node::private_directory(key_path.parent().unwrap())?;
+                    write_json(&key_path,&json!(keys))?;
+                    keys
+                }
+                // Reading an OS authorization file is optional for a local-only node.
+                // Outgoing verified legacy edges can still migrate.
+                Err(error)=>{eprintln!("无法读取旧 SSH 授权：{error}"); BTreeMap::new()}
+            }
+        };
+        *self.fabric.inbound.lock().unwrap()=keys.into_keys().collect();
         if mesh::domain(&self.state)?.is_some() {
             // Ledger corruption blocks the managed path. Local projection failures
             // (e.g. Windows account ACL) stay visible and are retried by the node.
@@ -110,6 +145,7 @@ impl Node {
         }
         let wanted:Vec<_>=active.iter().filter(|p|enrolled && p.member!=self_key).cloned().collect();
         let known:HashSet<_>=history.iter().map(|p|p.endpoint.clone()).collect();
+        self.fabric.inbound.lock().unwrap().retain(|id|enrolled && !known.contains(id));
         let mut signature:Vec<_>=active.iter().map(|p|(p.endpoint.clone(),p.incarnation.clone())).collect();
         signature.sort();
         self.gateway.prune(&wanted.iter().map(|p|(p.endpoint.clone(),p.incarnation.clone())).collect::<Vec<_>>());
@@ -120,6 +156,10 @@ impl Node {
                 serde_json::from_value(json_file(&path)?)?
             } else {BTreeMap::new()};
             let migrated=legacy.into_iter().filter(|(id,_)|known.contains(id)).collect();
+            for profile in history.iter().filter(|p|p.member==self_key && !active.contains(p)) {
+                let key=mesh::identity_path(&self.state,&profile.incarnation)?;
+                if let Err(e)=fs::remove_file(key) {if e.kind()!=std::io::ErrorKind::NotFound {return Err(e.into());}}
+            }
             mesh_keys::apply(&self.state,&domain,&wanted,&migrated)
         })();
         let error=projection.as_ref().err().map(ToString::to_string);
@@ -135,47 +175,24 @@ impl Node {
             "error":error,"requires_shared_admin":error.as_deref().is_some_and(|e|e.contains("需要确认使用本机 Windows"))});
         projection
     }
-    fn legacy_key(&self,id:&str,key:&Value)->Result<()> {
-        let Some(raw)=key.as_str() else{return Ok(())};
-        let fields:Vec<_>=raw.split_whitespace().take(2).collect();
-        if fields.len()!=2 || fields[0]!="ssh-ed25519" || fields[1].len()>1024 {return Ok(())}
-        let _guard=self.fabric.projection.lock().unwrap();
-        let path=self.state.join("mesh/legacy-keys.json");
-        crate::node::private_directory(path.parent().unwrap())?;
-        let mut keys:BTreeMap<String,String>=if path.try_exists()? {serde_json::from_value(json_file(&path)?)?}else{BTreeMap::new()};
-        if keys.insert(id.into(),fields.join(" ")).as_deref()!=Some(&fields.join(" ")) {write_json(&path,&json!(keys))?;}
-        Ok(())
-    }
     fn membership_identity(&self)->String {
         let endpoint=self.lifecycle.lock().unwrap().endpoint.clone();
         if !endpoint.is_empty(){return endpoint;}
         self.device()["endpoint"].as_str().unwrap_or("").to_owned()
     }
-    fn migration_candidate(&self)->String {
-        self.peers.legacy_ids().into_iter().chain([self.membership_identity()])
-            .filter(|id|!id.is_empty()).min().unwrap_or_default()
-    }
-    fn mesh_operation(&self,op:&str,v:&Value)->Result<Value> {
+    pub(super) fn mesh_operation(&self,op:&str,v:&Value)->Result<Value> {
         ensure!(!self.trial.load(Ordering::Acquire) && !self.stopping.load(Ordering::Acquire),"节点正在切换。");
         match op {
             "mesh-create" => {
                 self.mesh_ingress()?;
                 mesh::create(&self.state,&self.mesh_profile()?)?;
             }
-            "mesh-join-request" | "mesh-migrate-request" =>{
-                if op=="mesh-migrate-request" {ensure!(mesh::domain(&self.state)?.is_none(),"已有织域历史，需要显式重新加入。");}
+            "mesh-join-request" => {
                 self.mesh_ingress()?;
-                return self.gateway.request_code(self)
+                return self.gateway.request_code(self);
             }
-            "mesh-accept"=>return self.gateway.admit(self,str_field(v,"code")?),
-            "mesh-migrate-admit"=>{
-                let id=str_field(v,"endpoint")?;
-                ensure!(self.peers.legacy_ids().iter().any(|x|x==id), "设备不在原连接中。");
-                return self.gateway.admit_expected(self,str_field(v,"code")?,id)
-            }
-            "mesh-migrate-status"=>return Ok(json!({"domain":mesh::domain(&self.state)?,
-                "active":!self.mesh_panel()["domain"].is_null(),"candidate":self.migration_candidate(),
-                "key":self.local()?["ssh_public_key"]})),
+            "mesh-accept" => return self.gateway.admit(self, str_field(v,"code")?),
+            "mesh-migrate-status" | "mesh-migrate-offer" => return self.legacy_mesh_operation(op,v),
             "mesh-leave"=>{
                 let profile=mesh::current_profile(&self.state)?.context("尚未加入织域。")?;
                 mesh::retire(&self.state,&profile.endpoint,&profile.incarnation)?;
@@ -194,39 +211,6 @@ impl Node {
         let applied=self.apply_mesh();
         Ok(json!({"accepted":true,"authorization_error":applied.err().map(|e|e.to_string())}))
     }
-    fn legacy_rpc(&self,id:&str,user:&str,token:&str,op:&str,params:Value)->Result<Value> {
-        let req=json!({"recipient":id,"account":user,"operation":op,"params":params});
-        let (status,result)=self.peers.control(id,user,token,&req)?;
-        ensure!(status==200 && result["endpoint"]==id,"目标账户尚未接受织域迁入。");
-        Ok(result["result"].clone())
-    }
-    fn migrate_peer(&self,id:&str)->Result<()> {
-        let (token,row)=self.peers.pairing(id)?;
-        if row["result"]["node"]["mesh_migration_version"]!=1 {return Ok(());}
-        let user=str_field(&row,"ssh_user")?;
-        let info=self.legacy_rpc(id,user,&token,"legacy-mesh-status",json!({}))?;
-        self.legacy_key(id,&info["key"])?;
-        let local_id=self.membership_identity();
-        ensure!(!local_id.is_empty(),"本机接入尚未就绪。");
-        if mesh::domain(&self.state)?.is_none() && info["domain"].is_null() {
-            // Only the lowest known existing device initializes the roster.
-            // Other upgraded nodes continue to serve authenticated migration requests.
-            let candidate=self.migration_candidate();
-            if candidate!=local_id || info["candidate"].as_str().is_some_and(|x|x<local_id.as_str()) {return Ok(());}
-            self.mesh_operation("mesh-create",&json!({}))?;
-        }
-        if !self.mesh_panel()["domain"].is_null() && info["domain"].is_null() {
-            let response=self.legacy_rpc(id,user,&token,"legacy-mesh-request",json!({}))?;
-            self.gateway.admit_expected(self,str_field(&response,"code")?,id)?;
-        } else if mesh::domain(&self.state)?.is_none() && info["active"]==true {
-            self.mesh_ingress()?;
-            let request=self.gateway.request_code(self)?;
-            self.legacy_rpc(id,user,&token,"legacy-mesh-admit",json!({"endpoint":local_id,"code":request["code"]}))?;
-        } else if info["domain"]!=self.mesh_panel()["domain"] {
-            bail!("旧连接的目标已属于另一个织域。");
-        }
-        Ok(())
-    }
     pub(super) fn tick_mesh(&self)->Result<()> {
         let now=Instant::now();
         if self.fabric.schedule.lock().unwrap().reconcile<=now {
@@ -236,7 +220,7 @@ impl Node {
         let mut plan=self.fabric.schedule.lock().unwrap();
         if plan.busy || plan.next>now {return Ok(());}
         plan.next=now+Duration::from_secs(2);
-        let mut tasks:BTreeSet<String>=self.peers.legacy_ids().into_iter().collect();
+        let mut tasks:BTreeSet<String>=self.legacy_candidates().into_iter().collect();
         if mesh::domain(&self.state)?.is_some() {
             let local=self.membership_identity();
             tasks.extend(mesh::history(&self.state)?.into_iter().filter(|p|p.endpoint!=local).map(|p|p.endpoint));
@@ -253,7 +237,7 @@ impl Node {
         let node=self.this.upgrade().context("节点已关闭。")?;
         drop(plan);
         thread::spawn(move || {
-            let was_sync=!outbox.contains_key(&id) && !node.peers.legacy_ids().contains(&id);
+            let was_sync=!outbox.contains_key(&id) && !node.legacy_candidates().contains(&id);
             let result=if let Some((path,recipient))=outbox.get(&id) {
                 node.deliver_departure(path,recipient)
             } else if !was_sync {

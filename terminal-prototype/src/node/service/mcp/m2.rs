@@ -48,7 +48,7 @@ impl Target {
         if let Some(generation)=&self.connection {
             let (actual,peer)=node.peers.pairing(&self.id)?;
             ensure!(&actual==generation && peer["ssh_user"]==self.account.as_str(),
-                "设备配对已变化，请查询原任务，不要重复执行写操作");
+                "设备连接已变化，请查询原任务，不要重复执行写操作");
         }
         Ok(result)
     }
@@ -75,12 +75,12 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
     let own=identity(node,&local);
     let id=args[key].as_str().context("缺少目标设备")?;
     let target=if id=="local" || id==own {
-        ensure!(args["connection"].is_null(),"本机目标不应携带远端配对代次");
+        ensure!(args["connection"].is_null(),"本机目标不应携带远端连接代次");
         Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into(),task_access:true,structured_terminal:true}
     } else {
         let (generation,peer)=node.peers.pairing(id)?;
         if write || !args["connection"].is_null() {
-            ensure!(args["connection"].as_str()==Some(generation.as_str()),"远端执行或写操作须携带当前配对代次");
+            ensure!(args["connection"].as_str()==Some(generation.as_str()),"远端执行或写操作须携带当前连接代次");
         }
         let account=peer["ssh_user"].as_str().context("目标 SSH 账户无效")?.to_owned();
         let reported=peer["result"]["node"].as_object().map(|_|&peer["result"]["node"]).unwrap_or(&peer["last_node"]);
@@ -89,7 +89,7 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
             task_access:advertises("node.task-access.v1"),structured_terminal:advertises("terminal.command.v1")}
     };
     if let Some(expected)=args["owner_account"].as_str() {
-        ensure!(expected==target.account,"任务或终端所属账户与当前配对不一致");
+        ensure!(expected==target.account,"任务或终端所属账户与当前连接账户不一致");
     }
     Ok(target)
 }

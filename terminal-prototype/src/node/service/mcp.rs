@@ -28,7 +28,7 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
         }).collect();
     let mesh = node.mesh_panel();
     let mut members: BTreeMap<&str, &Value> = mesh["members"].as_array().into_iter().flatten()
-        .filter_map(|m| Some((m["endpoint"].as_str()?, m))).collect();
+        .filter(|m| m["local"] != true).filter_map(|m| Some((m["endpoint"].as_str()?, m))).collect();
     members.remove(local_id.as_str());
     let pending = mesh["migration_pending"].as_array();
     let mut rows = vec![json!({"id":local_id,"name":local["name"],"platform":local["platform"],
@@ -56,11 +56,12 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
             (&shared["capabilities"], "shared_directory")
         };
         let name = reported["name"].as_str().filter(|s| !s.is_empty())
+            .or_else(|| member.and_then(|m| m["name"].as_str()))
             .or_else(|| shared["name"].as_str()).or_else(|| peer["name"].as_str().filter(|s| !s.is_empty()))
             .unwrap_or(id);
         let resources = if peer["result"]["resources"].is_object() { &peer["result"]["resources"] }
             else { &peer["last_resources"] };
-        rows.push(json!({"id":id,"name":member.and_then(|m| m["name"].as_str()).unwrap_or(name),
+        rows.push(json!({"id":id,"name":name,
             "membership":if member.is_some() {"active"}else{"migration_pending"},
             "access_applied":member.map(|m| &m["applied"]), "local":false,"paired":true,
             "ssh_account":peer["ssh_user"],"platform":reported["platform"].as_str().or_else(||shared["platform"].as_str()),
@@ -105,7 +106,7 @@ fn manage_operation(node:&Node,args:&Value,op:&str,params:&Value,write:bool) -> 
     let id = args["device"].as_str().context("缺少目标设备")?;
     let (target,connection) = if id == "local" || id == local_id {
         if !args["connection"].is_null() {
-            bail!("本机管理操作不应携带远端配对代次");
+            bail!("本机管理操作不应携带远端连接代次");
         }
         ("local",Value::Null)
     } else if write || !args["connection"].is_null() {
