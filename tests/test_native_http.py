@@ -244,6 +244,8 @@ class NodeFixture:
                     result={'tools':[github_events.TOOL]}
                 elif method=='tasks/get':
                     result=store.status('fixture-session','synthetic-session',request['params']['taskId'])
+                elif method=='tools/call' and request['params']['name']=='wait_for_github_event':
+                    result=store.submit('fixture-session','synthetic-session',request['params']['arguments'])
                 else:
                     self.send_response(400)
                     self.send_header('Content-Length','0')
@@ -788,13 +790,29 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             return json.loads(data)['result']
         discover=session_call('server/discover')
         self.assertRegex(discover['_meta']['wevia/toolsetRevision'],r'^[a-f0-9]{64}$')
-        listing=session_call('tools/list',{'_meta':{'io.modelcontextprotocol/protocolVersion':'2026-07-28'}})
+        plain_meta={'io.modelcontextprotocol/protocolVersion':'2026-07-28'}
+        ticket_meta={**plain_meta,'io.modelcontextprotocol/clientCapabilities':{
+            'extensions':{'io.modelcontextprotocol/tasks':{}}}}
+        # Same bound session, two different negotiated tool contracts.
+        listing=session_call('tools/list',{'_meta':plain_meta})
+        direct=[t for t in listing['tools'] if t['name']=='wait_for_github_event']
+        self.assertEqual(len(direct),1)
+        self.assertEqual(set(direct[0]['inputSchema']['required']),{'device','id','session','request_id','repo','event'})
+        local_args={k:v for k,v in watch_args.items() if k!='connection'}
+        local_args['device']='local'
+        direct_call=session_call('tools/call',{'_meta':plain_meta,'name':'wait_for_github_event','arguments':local_args})
+        self.assertFalse(direct_call['isError'],direct_call)
+        self.assertEqual(direct_call['structuredContent']['task'],task)
+        listing=session_call('tools/list',{'_meta':ticket_meta})
         bound=[t for t in listing['tools'] if t['name']=='wait_for_github_event']
         self.assertEqual(len(bound),1)
         self.assertEqual(bound[0]['inputSchema']['required'],['repo','event'])
-        self.assertEqual(session_call('tasks/get',{'taskId':task['id']})['status'],'working')
+        ticket_args={k:v for k,v in local_args.items() if k not in ('device','id','session')}
+        ticket=session_call('tools/call',{'_meta':ticket_meta,'name':'wait_for_github_event','arguments':ticket_args})
+        self.assertEqual(ticket['taskId'],task['id'])
+        self.assertEqual(session_call('tasks/get',{'_meta':ticket_meta,'taskId':task['id']})['status'],'working')
         self.assertTrue(self.mcp('cancel_task',{'task':task,'connection':connection})['accepted'])
-        self.assertEqual(session_call('tasks/get',{'taskId':task['id']})['status'],'cancelled')
+        self.assertEqual(session_call('tasks/get',{'_meta':ticket_meta,'taskId':task['id']})['status'],'cancelled')
         # Generic tools on a bound session URL require the real session proof,
         # not merely a header beginning with Bearer.
         message = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',

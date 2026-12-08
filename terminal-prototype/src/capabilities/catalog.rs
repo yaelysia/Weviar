@@ -3,7 +3,7 @@
 use super::{definition, fields, invoke, Host, CLAUDE};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::sync::OnceLock;
+use std::{collections::BTreeMap,sync::OnceLock};
 
 #[derive(Deserialize)]
 struct Operation {
@@ -61,11 +61,19 @@ impl Operation {
         if self.id == query {
             return Some(100);
         }
+        if self.direct_tool.as_deref()==Some(query) {
+            return Some(98);
+        }
         if self.group() == query || self.domain() == query {
             return Some(90);
         }
         let desc = self.description.to_lowercase();
         let keywords: Vec<_> = self.keywords.iter().map(|s| s.to_lowercase()).collect();
+        let normalized=search_words(query);
+        let direct=self.direct_tool.as_deref().map(search_words).unwrap_or_default();
+        if !normalized.is_empty() && direct==normalized {
+            return Some(95);
+        }
         if keywords.iter().any(|s| s == query) {
             return Some(80);
         }
@@ -80,14 +88,18 @@ impl Operation {
         if keywords.iter().any(|s| s.chars().count() >= 2 && query.contains(s.as_str())) {
             return Some(40);
         }
-        if query.split_whitespace().all(|word|
-            self.id.contains(word) || desc.contains(word) ||
+        if !normalized.is_empty() && normalized.split_whitespace().all(|word|
+            self.id.contains(word) || direct.contains(word) || desc.contains(word) ||
             keywords.iter().any(|s| s.contains(word)) ||
             self.tags.iter().any(|s| s.contains(word))) {
             return Some(30);
         }
         None
     }
+}
+fn search_words(value:&str)->String {
+    value.split(|c:char|c.is_whitespace()||matches!(c,'_'|'-'|'.'|'/'))
+        .filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase()
 }
 static OPERATIONS: OnceLock<Vec<Operation>> = OnceLock::new();
 static TOOLS: OnceLock<Value> = OnceLock::new();
@@ -171,7 +183,7 @@ fn schema_call() -> Value {
 pub(super) fn tools() -> &'static Value {
     TOOLS.get_or_init(|| {
         let mut result = vec![
-            json!({"name":"list_capabilities","description":"Discover all Wevia operations by domain, group, use case or keyword. Use detail=schema to obtain exact arguments in one call. No discovery is required for already known operations.","inputSchema":schema_list(),"annotations":{"readOnlyHint":true}}),
+            json!({"name":"list_capabilities","description":"Discover Wevia operations by exact tool name, domain, group, use case or keyword. A first summary page without a query includes group counts. Use detail=schema for exact arguments; no discovery is required for already known operations.","inputSchema":schema_list(),"annotations":{"readOnlyHint":true}}),
             json!({"name":"describe_capability","description":"Describe one operation (id), a group, multiple ids, or a legacy component (capability).","inputSchema":schema_describe(),"annotations":{"readOnlyHint":true}}),
             json!({"name":"call_capability","description":"Execute a known canonical capability by id and arguments. Target fields belong in arguments. Also accepts the legacy device/capability/operation form.","inputSchema":schema_call()}),
         ];
@@ -279,6 +291,9 @@ fn list(host: &mut impl Host, args: &Map<String,Value>) -> Result<Value,String> 
         Some(row_for(rows, filter("device").unwrap_or("local")).ok_or("未找到设备")?)
     } else { None };
     let mut items = Vec::new();
+    let overview=q.is_empty() && filter("group").is_none() && filter("detail")!=Some("schema")
+        && args.get("cursor").and_then(Value::as_u64).unwrap_or(0)==0;
+    let mut groups:BTreeMap<&str,(&str,usize,usize)>=BTreeMap::new();
     for op in operations() {
         if filter("domain").is_some_and(|v| v != op.domain()) ||
             filter("group").is_some_and(|v| v != op.group()) ||
@@ -291,6 +306,11 @@ fn list(host: &mut impl Host, args: &Map<String,Value>) -> Result<Value,String> 
             if only && avail["state"] != "candidate" { continue; }
             row["availability"] = avail;
         }
+        if overview {
+            let stats=groups.entry(op.group()).or_insert((op.domain(),0,0));
+            stats.1+=1;
+            stats.2+=usize::from(op.direct_tool.is_some());
+        }
         items.push((score,row));
     }
     items.sort_by(|a,b| b.0.cmp(&a.0).then_with(|| a.1["id"].as_str().cmp(&b.1["id"].as_str())));
@@ -300,6 +320,10 @@ fn list(host: &mut impl Host, args: &Map<String,Value>) -> Result<Value,String> 
     let next = cursor.saturating_add(limit);
     let matches: Vec<_> = items.into_iter().skip(cursor).take(limit).map(|(_,v)| v).collect();
     let mut result = json!({"matches":matches,"total":total,"next_cursor":(next < total).then_some(next)});
+    if overview {
+        result["groups"]=json!(groups.into_iter().map(|(group,(domain,total,direct_tools))|
+            json!({"domain":domain,"group":group,"total":total,"direct_tools":direct_tools})).collect::<Vec<_>>());
+    }
     if args.is_empty() {
         // Preserve the exact legacy directory field and component IDs.
         result["devices"] = host.devices()?;
@@ -462,6 +486,25 @@ mod tests {
         assert!(call("get_task_output",json!({"task":task,"stream":"events","offset":2,"limit":10})).is_ok());
         assert!(call("cancel_task",json!({"task":task,"connection":"current"})).is_ok());
         assert!(call("respond_to_task",json!({"task":task,"request_id":"q","answers":null})).is_err());
+    }
+    #[test]
+    fn m5_exact_tool_names_and_group_overview() {
+        for op in operations().iter().filter(|op|op.direct_tool.is_some()) {
+            let name=op.direct_tool.as_deref().unwrap();
+            let result=call("list_capabilities",json!({"query":name,"limit":1,"detail":"schema"})).unwrap();
+            assert_eq!(result["matches"][0]["id"],op.id,"{name}");
+            assert_eq!(result["matches"][0]["inputSchema"],op.schema);
+        }
+        let a=call("list_capabilities",json!({"query":"copy-files","limit":1})).unwrap();
+        assert_eq!(a["matches"][0]["id"],"storage.transfer.start");
+        let first=call("list_capabilities",json!({"limit":1})).unwrap();
+        let groups=first["groups"].as_array().unwrap();
+        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),108);
+        assert_eq!(groups.iter().map(|v|v["direct_tools"].as_u64().unwrap()).sum::<u64>(),31);
+        let storage=call("list_capabilities",json!({"domain":"storage","limit":1})).unwrap();
+        assert_eq!(storage["groups"].as_array().unwrap().iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),10);
+        let next=call("list_capabilities",json!({"limit":1,"cursor":first["next_cursor"]})).unwrap();
+        assert!(next.get("groups").is_none());
     }
     #[test]
     fn search_group_and_pagination_with_honest_availability() {

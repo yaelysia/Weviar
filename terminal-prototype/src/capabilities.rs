@@ -253,6 +253,10 @@ fn toolset_revision(native: bool, version:&str, session_revision:&str) -> String
 fn stateless(params: &Value) -> bool {
     params["_meta"]["io.modelcontextprotocol/protocolVersion"] == STATELESS
 }
+fn session_ticket_client(params:&Value)->bool {
+    stateless(params) && params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+        .as_object().is_some_and(|extensions|extensions.contains_key(TASKS))
+}
 
 pub fn mutates(request: &Value) -> bool {
     catalog::mutates(request)
@@ -357,10 +361,14 @@ pub fn session_rpc(
     let method = request["method"].as_str();
     let params = &request["params"];
     let discover = method == Some("server/discover");
-    let listing = method == Some("tools/list") && stateless(params);
+    // Only clients that negotiated Tasks receive the ticket variants of
+    // colliding tools. Other native clients keep the public typed schemas.
+    // The Python compatibility host has no native owner tools to fall back to.
+    let ticket_client=session_ticket_client(params);
+    let listing = method == Some("tools/list") && stateless(params) && (ticket_client || !host.native_catalog());
     let call = method == Some("tools/call")
         && params["name"].as_str().is_some_and(|n| SESSION_TOOLS.contains(&n))
-        && (stateless(params) || !host.native_catalog());
+        && (ticket_client || !host.native_catalog());
     let task = matches!(method, Some("tasks/get" | "tasks/update" | "tasks/cancel"))
         && params["taskId"]
             .as_str()
@@ -410,7 +418,7 @@ pub fn session_rpc(
     } else {
         public["result"]["capabilities"]["extensions"] = json!({TASKS:{}});
         let instructions = public["result"]["instructions"].as_str().unwrap_or("");
-        public["result"]["instructions"] = format!("{instructions} 本原生会话可使用 delegate_to_codex 派单、wait_for_github_event 监听，并经 tasks/get 跟进。").into();
+        public["result"]["instructions"] = format!("{instructions} 本原生会话的 Tasks 客户端可使用票据版 delegate_to_codex、wait_for_github_event 及 tasks/get；普通客户端使用实际 tools/list 的结构化工具和 get_task。").into();
         let revision=delegated["result"]["_meta"]["wevia/toolsetRevision"].as_str().unwrap_or("");
         public["result"]["_meta"]["wevia/toolsetRevision"]=json!(toolset_revision(host.native_catalog(),version,revision));
     }
