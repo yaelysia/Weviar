@@ -70,7 +70,7 @@ impl Operation {
         }
         // Chinese queries need not be separated by spaces. A meaningful
         // contained keyword is a lower-ranked match, not a promise of support.
-        if keywords.iter().any(|s| s.chars().count() >= 2 && query.contains(s)) {
+        if keywords.iter().any(|s| s.chars().count() >= 2 && query.contains(s.as_str())) {
             return Some(40);
         }
         if query.split_whitespace().all(|word|

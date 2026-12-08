@@ -33,7 +33,7 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
         let current = &peer["result"]["node"];
         let reported = if current.is_object() { current } else { &peer["last_node"] };
         let checked = peer["last_checked"].as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok());
-        let fresh = checked.is_some_and(|t| Utc::now().signed_duration_since(t).num_seconds() < 120);
+        let fresh = checked.is_some_and(|t| (0..120).contains(&Utc::now().signed_duration_since(t).num_seconds()));
         let state = if !fresh { "unknown" } else if current.is_object() { "online" }
             else if peer["result"]["ssh_connected"] == true { "ssh_only" } else { "offline" };
         let caps = if reported["capabilities"].is_array() { &reported["capabilities"] } else { &shared["capabilities"] };

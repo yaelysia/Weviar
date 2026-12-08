@@ -47,6 +47,12 @@ class NodeDispatchTest(unittest.TestCase):
         self.assertEqual(tools, {tool['name'] for tool in caps.TOOLS} | caps.CODEX_TOOLS)
         public = caps.rpc(self.node, {'method': 'tools/list', 'id': 1})
         self.assertNotIn('delegate_to_codex', {tool['name'] for tool in public['result']['tools']})
+        # The generic path of the legacy Python adapter must authenticate
+        # exactly like the existing session-private Codex path.
+        with self.assertRaises(HTTPError) as invalid:
+            self.request('tools/call', key=wb.token(self.other), name='list_capabilities', arguments={})
+        self.assertEqual(invalid.exception.code, 401)
+        invalid.exception.close()
         old_key = wb.token(self.route)
         for stale in (wb.token(self.other), old_key):
             wb.update_state(self.route, session_id=str(uuid.uuid4()))

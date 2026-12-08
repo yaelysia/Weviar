@@ -81,6 +81,21 @@ class NodeFixture:
             time.sleep(.04)
         raise AssertionError(f'{path} did not return the expected {status} response, exit={self.child.poll()}')
 
+    def mcp(self, name, args=None, *, path='/mcp', bearer=None, error=False):
+        headers = {'Content-Type': 'application/json'}
+        if bearer is not None:
+            headers['Authorization'] = 'Bearer ' + bearer
+        status, body = self.request('POST', path, json.dumps({
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+            'params': {'name': name, 'arguments': args or {}},
+        }), headers)
+        if status != 200:
+            raise AssertionError((status, body))
+        result = json.loads(body)['result']
+        if result['isError'] != error:
+            raise AssertionError(result)
+        return result['structuredContent']
+
     def action(self, op, token):
         status, body = self.request(
             'POST', '/api/nodes', json.dumps(op),
@@ -131,10 +146,28 @@ class NodeFixture:
                     result = health
                 elif self.path == '/api/projects':
                     result = {'projects': [{'id': 'target-project'}], 'csrf': 'synthetic-token'}
+                elif self.path == '/api/sessions?id=target-project':
+                    result = {'sessions': [{'session_id': 'synthetic-session'}]}
                 else:
                     self.send_error(404)
                     return
                 payload = json.dumps(result).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if self.path != '/mcp/fixture-session' or self.headers.get('Authorization') != 'Bearer synthetic-session-token':
+                    self.send_error(401)
+                    return
+                if request.get('method') != 'server/discover':
+                    self.send_error(400)
+                    return
+                payload = json.dumps({'jsonrpc': '2.0', 'id': request['id'],
+                                      'result': {'capabilities': {'tools': {}}}}).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(payload)))
@@ -220,6 +253,45 @@ while line := src.readline():
 class NativeHttpTest(NodeFixture, unittest.TestCase):
     def setUp(self):
         self.prepare(self.addCleanup)
+
+    def test_m0_catalog_and_local_device_without_optional_adapters(self):
+        (self.state / 'updates/current.json').write_text(
+            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.start()
+        self.await_get('/api/nodes', 200)
+        code, data = self.request('POST', '/mcp', json.dumps({
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list',
+        }), {'Content-Type': 'application/json'})
+        self.assertEqual(code, 200)
+        tools = {tool['name']: tool for tool in json.loads(data)['result']['tools']}
+        self.assertEqual(set(tools), {'list_capabilities', 'describe_capability', 'call_capability',
+                                    'list_devices', 'get_device_status', 'get_system_resources',
+                                    'list_storage_sources', 'browse_files',
+                                    'list_claude_projects', 'list_claude_sessions'})
+        listing = self.mcp('list_devices', {'include': ['resources'], 'paired_only': True})
+        self.assertEqual(listing['total'], 1)
+        local = listing['devices'][0]
+        self.assertTrue(local['local'])
+        self.assertEqual(local['connection_state'], 'local')
+        self.assertIn('resources', local)
+        self.assertEqual(self.mcp('get_device_status', {'device': 'local'})['id'], local['id'])
+        resources = self.mcp('get_system_resources', {'device': 'local'})
+        self.assertEqual(resources['device'], local['id'])
+        self.assertTrue(resources['accepted'])
+        self.assertIn('resources', resources)
+        sources = self.mcp('list_storage_sources')
+        self.assertIn('local', {row['id'] for row in sources['sources']})
+        query = self.mcp('list_capabilities', {'query': '云盘容量', 'detail': 'schema', 'limit': 1})
+        self.assertEqual(query['matches'][0]['id'], 'storage.cloud.capacity')
+        self.assertEqual(set(query['matches'][0]['inputSchema']['required']), {'device', 'remote'})
+        schema = self.mcp('describe_capability', {'id': 'storage.directory.browse'})['operations'][0]['inputSchema']
+        self.assertEqual(schema, tools['browse_files']['inputSchema'])
+        self.assertIn('error', self.mcp('browse_files', {'location': {'source': 'local'}}, error=True))
+        self.assertIn('error', self.mcp('call_capability', {'id': 'future.not.implemented'}, error=True))
+        code, _ = self.request('POST', '/mcp', json.dumps({
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list',
+        }), {'Content-Type': 'application/json', 'Origin': 'http://invalid.example'})
+        self.assertEqual(code, 403)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows named-pipe management')
     def test_windows_pipe_relay_keeps_http_and_target_checks(self):
@@ -450,6 +522,35 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         result = json.loads(raw)['result']
         self.assertFalse(result['isError'], result)
         self.assertEqual(result['structuredContent'], {'projects': [{'id': 'target-project'}]})
+        # Native MCP discovery distinguishes directly paired and gossip-only nodes.
+        rows = self.mcp('list_devices', {'paired_only': True, 'include': ['resources']})['devices']
+        self.assertEqual({row['id'] for row in rows}, {source_id, target_id})
+        remote = self.mcp('get_device_status', {'device': target_id})
+        self.assertTrue(remote['paired'])
+        self.assertEqual(remote['connection_state'], 'online')
+        shared = target.mcp('get_device_status', {'device': source_id})
+        self.assertEqual(shared['connection_state'], 'unpaired')
+        self.assertFalse(shared['paired'])
+        self.assertIn('error', target.mcp('get_system_resources', {'device': source_id}, error=True))
+        actual = self.mcp('call_capability', {'id': 'system.resources.get', 'arguments': {'device': target_id}})
+        self.assertEqual(actual['device'], target_id)
+        self.assertTrue(actual['accepted'])
+        self.assertIn('resources', actual)
+        self.assertEqual(self.mcp('list_claude_projects', {'device': target_id}), {'projects': [{'id': 'target-project'}]})
+        args = {'device': target_id, 'id': 'target-project'}
+        sessions = self.mcp('list_claude_sessions', args)
+        self.assertEqual(sessions, {'sessions': [{'session_id': 'synthetic-session'}]})
+        self.assertEqual(sessions, self.mcp('call_capability', {'id': 'agent.claude.sessions', 'arguments': args}))
+        # Generic tools on a bound session URL require the real session proof,
+        # not merely a header beginning with Bearer.
+        message = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                              'params': {'name': 'list_devices', 'arguments': {}}})
+        for bearer in ('', 'Bearer invalid'):
+            code, _ = target.request('POST', '/mcp/fixture-session', message,
+                                     {'Content-Type': 'application/json', 'Authorization': bearer})
+            self.assertEqual(code, 401)
+        self.assertEqual(target.mcp('get_device_status', {'device': 'local'},
+                                    path='/mcp/fixture-session', bearer='synthetic-session-token')['id'], target_id)
         self.assertEqual(connections.read_text().splitlines(), ['channel'])
 
     @unittest.skipUnless(os.name == 'posix' and os.environ.get('WEVIA_TEST_PAIRED_RCLONE'),
@@ -478,6 +579,16 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         bound = {'source': 'peer/' + 'b' * 64, 'connection': connection}
         listing = action(action='storage-browse', location={**bound, 'path': str(directory)})
         self.assertEqual({item['name'] for item in listing['entries']}, {'source.bin', 'nested'})
+        source = next(row for row in self.mcp('list_storage_sources')['sources']
+                      if row['id'] == bound['source'])
+        self.assertEqual(source['connection'], connection)
+        args = {'location': {**bound, 'path': str(directory)}}
+        mcp_listing = self.mcp('browse_files', args)
+        self.assertEqual(mcp_listing['entries'], listing['entries'])
+        self.assertEqual(mcp_listing, self.mcp('call_capability',
+                         {'id': 'storage.directory.browse', 'arguments': args}))
+        self.assertIn('error', self.mcp('browse_files',
+                      {'location': {**bound, 'connection': 'stale', 'path': str(directory)}}, error=True))
         handshakes = self.home / 'ssh.sftp'
         self.assertEqual(handshakes.read_text().splitlines(), ['sftp'])
         second = action(action='storage-browse', location={**bound, 'path': str(nested)})

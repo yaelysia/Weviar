@@ -37,6 +37,16 @@ def node_action(opener, origin, csrf, **payload):
         raise AssertionError(f'{operation} returned HTTP {error.code}: {detail}') from error
 
 
+def mcp_call(opener, origin, name, args=None):
+    payload = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+               'params': {'name': name, 'arguments': args or {}}}
+    with opener.open(Request(origin + '/mcp', data=json.dumps(payload).encode(),
+                             headers={'Content-Type': 'application/json'}), timeout=30) as response:
+        result = json.load(response)['result']
+    assert not result['isError'], result
+    return result['structuredContent']
+
+
 def verify_panel_events(opener, origin, csrf):
     with opener.open(origin + '/api/nodes-events', timeout=15) as stream:
         assert stream.headers.get_content_type() == 'text/event-stream'
@@ -441,6 +451,13 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
             return node_action(opener, origin, panel['csrf'], **value)
         manage = operate(action='node-manage', endpoint='local', operation='status', params={})
         assert manage['version'] == panel['local']['version']
+        local = mcp_call(opener, origin, 'get_device_status', {'device': 'local'})
+        assert local['local'] and local['version'] == manage['version']
+        assert mcp_call(opener, origin, 'get_system_resources', {'device': 'local'})['accepted']
+        if bundled_rclone:
+            found = mcp_call(opener, origin, 'browse_files',
+                             {'location': {'source': 'local', 'path': str(app)}, 'query': 'wevia-release'})
+            assert any(row['name'] == 'wevia-release.json' for row in found['entries'])
         created = operate(action='terminal-new', endpoint='local')['session']
         assert any(row['id'] == created['id'] for row in operate(action='terminal-list', endpoint='local')['sessions'])
         operate(action='terminal-close', endpoint='local', session_id=created['id'])
@@ -600,6 +617,8 @@ def verify(package, require_rclone=False):
             assert health['app'] == component['application'] and Path(health['root']).resolve() == (app / 'app').resolve()
             with opener.open(dashboard + '/api/projects', timeout=8) as response:
                 assert 'projects' in json.load(response)
+            projects = mcp_call(opener, origin, 'list_claude_projects', {'device': 'local'})
+            assert 'projects' in projects and 'csrf' not in projects
             with opener.open(dashboard + '/assets/session-ui.js', timeout=5) as response:
                 assert response.read(1), 'Packaged dashboard is missing its session UI.'
             if bundled_rclone:
@@ -609,6 +628,23 @@ def verify(package, require_rclone=False):
                 with opener.open(origin + '/storage.js', timeout=5) as response:
                     assert b'storage-copy' in response.read()
                 completed_copy = verify_storage(operate, root)
+                sources = mcp_call(opener, origin, 'list_storage_sources')
+                assert 'remote/storagefixture' in {row['id'] for row in sources['sources']}
+                args = {'location': {'source': 'remote/storagefixture', 'path': 'paginated'},
+                        'query': 'ROW-', 'sort': 'size', 'order': 'desc'}
+                first = mcp_call(opener, origin, 'browse_files', args)
+                last = mcp_call(opener, origin, 'call_capability',
+                                {'id': 'storage.directory.browse', 'arguments': {**args, 'after': first['next']}})
+                assert len(first['entries']) == 200 and len(last['entries']) == 3 and last['next'] is None
+                capacity = mcp_call(opener, origin, 'call_capability',
+                                    {'id': 'storage.cloud.capacity', 'arguments': {
+                                        'device': 'local', 'remote': 'storagefixture'}})
+                # Rclone providers may not support About; verify the same
+                # existing capacity path and its explicit warning semantics.
+                expected = operate(action='storage-cloud-capacity', remote='storagefixture')
+                assert capacity['quota'] == expected['quota']
+                assert capacity.get('warning') == expected.get('warning')
+                assert capacity.get('sampled_at') == expected.get('sampled_at')
 
             # Exercise the real packaged management entry and detached restart,
             # including the new CSRF and unchanged installed version.
