@@ -38,6 +38,78 @@ def node_action(opener, origin, csrf, **payload):
         raise AssertionError(f'{operation} returned HTTP {error.code}: {detail}') from error
 
 
+def mcp_rpc(opener, origin, method, params=None):
+    payload = {'jsonrpc':'2.0','id':1,'method':method,'params':params or {}}
+    with opener.open(Request(origin+'/mcp',data=json.dumps(payload).encode(),
+                             headers={'Content-Type':'application/json'}),timeout=30) as response:
+        reply=json.load(response)
+    assert 'result' in reply and reply['id']==1,reply
+    return reply['result']
+
+
+def mcp_call(opener, origin, name, args=None):
+    result=mcp_rpc(opener,origin,'tools/call',{'name':name,'arguments':args or {}})
+    assert not result['isError'], result
+    return result['structuredContent']
+
+
+def verify_agent_discovery(opener,origin):
+    # The actual ZIP, not a mock catalog. Check the two public protocol
+    # forms and then discover/call existing business paths without a model.
+    for version in ('2025-06-18','2025-11-25'):
+        initialized=mcp_rpc(opener,origin,'initialize',{'protocolVersion':version})
+        assert initialized['protocolVersion']==version
+        assert initialized['serverInfo']['name']=='wevia'
+    standard=mcp_rpc(opener,origin,'tools/list')['tools']
+    stateless={'io.modelcontextprotocol/protocolVersion':'2026-07-28'}
+    discover=mcp_rpc(opener,origin,'server/discover')
+    assert '2026-07-28' in discover['supportedVersions']
+    revision=discover['_meta']['wevia/toolsetRevision']
+    assert len(revision)==64 and all(c in '0123456789abcdef' for c in revision),revision
+    listing=mcp_rpc(opener,origin,'tools/list',{'_meta':stateless})
+    assert listing['resultType']=='complete' and listing['tools']==standard
+    tools={t['name']:t for t in standard}
+    assert len(tools)==len(standard)==34
+    first=mcp_call(opener,origin,'list_capabilities',{'limit':50})
+    assert sum(group['total'] for group in first['groups'])==first['total']==108
+    assert sum(group['direct_tools'] for group in first['groups'])==len(tools)-3
+    domains={g['domain'] for g in first['groups']}
+    assert domains=={'device','system','terminal','storage','agent','event','task'}
+    matches=list(first['matches'])
+    cursor=first['next_cursor']
+    while cursor is not None:
+        page=mcp_call(opener,origin,'list_capabilities',{'limit':50,'cursor':cursor})
+        matches.extend(page['matches'])
+        cursor=page['next_cursor']
+    assert len({row['id'] for row in matches})==len(matches)==first['total']
+    assert {row['direct_tool'] for row in matches if 'direct_tool' in row}==set(tools)-{
+        'list_capabilities','describe_capability','call_capability'}
+    for query,identifier,name in [('copy_files','storage.transfer.start','copy_files'),
+                                  ('运行命令','terminal.command.run','run_command'),
+                                  ('wait_for_github_event','event.github.watch','wait_for_github_event')]:
+        found=mcp_call(opener,origin,'list_capabilities',{'query':query,'detail':'schema','limit':1})
+        assert found['matches'][0]['id']==identifier,found
+        assert found['matches'][0]['inputSchema']==tools[name]['inputSchema']
+    # Actual selection/read with known schemas, and a call through the
+    # compatibility manifest. Do not invent a successful live provider.
+    local=mcp_call(opener,origin,'get_device_status',{'device':'local'})
+    generic=mcp_call(opener,origin,'call_capability',{'id':'device.directory.get','arguments':{'device':'local'}})
+    assert all(local[key]==generic[key] for key in ('id','name','local','platform'))
+    reply=mcp_rpc(opener,origin,'tools/call',{'_meta':stateless,'name':'get_device_status','arguments':{'device':'local'}})
+    assert reply['resultType']=='complete' and not reply['isError']
+    assert reply['structuredContent']['id']==local['id']
+    legacy=mcp_call(opener,origin,'list_capabilities')
+    assert 'agent.claude-code.console' in legacy['mcp_capabilities'] and 'devices' in legacy
+    component='agent.claude-code.console'
+    described=mcp_call(opener,origin,'describe_capability',{'capability':component})
+    assert len(described['operations'])==10 and 'projects' in described['operations']
+    projects=mcp_call(opener,origin,'call_capability',{'device':'local','capability':component,
+                      'operation':'projects','arguments':{}})
+    assert projects==mcp_call(opener,origin,'list_claude_projects',{'device':'local'})
+    assert 'csrf' not in projects
+    return revision
+
+
 def verify_panel_events(opener, origin, csrf):
     with opener.open(origin + '/api/nodes-events', timeout=15) as stream:
         assert stream.headers.get_content_type() == 'text/event-stream'
@@ -64,7 +136,7 @@ def verify_panel_events(opener, origin, csrf):
         assert 'csrf' not in patch
 
 
-def verify_terminal(operate, home, while_detached):
+def verify_terminal(operate, home, while_detached, mcp):
     session = operate(action='terminal-new', endpoint='local')['session']
     session_id = session['id']
     port, token = (home / 'server.info').read_text().split()
@@ -95,6 +167,19 @@ def verify_terminal(operate, home, while_detached):
                     if time.monotonic() >= deadline:
                         raise AssertionError(f'Terminal did not produce {expected!r}')
                     display = (display + read())[-131072:]
+                # Agent screen reads do not take over the current human viewer.
+                screen = mcp('read_terminal', {'device': 'local', 'session_id': session_id})
+                assert screen['attached'], screen
+                if expected == b'WEVIA-READY':
+                    command = ("Write-Output ('AGENT-'+$env:WEVIA_PKG)" if windows
+                               else "printf 'AGENT-%s\\n' \"$WEVIA_PKG\"")
+                    assert mcp('write_terminal', {'device': 'local', 'session_id': session_id,
+                                                  'input': command + '\r'})['accepted']
+                    deadline = time.monotonic() + 12
+                    while b'AGENT-READY' not in display:
+                        if time.monotonic() >= deadline:
+                            raise AssertionError('Structured input did not reach the attached terminal')
+                        display = (display + read())[-131072:]
             if expected == b'WEVIA-READY':
                 while_detached()
                 entries = operate(action='terminal-list', endpoint='local')['sessions']
@@ -102,6 +187,79 @@ def verify_terminal(operate, home, while_detached):
     finally:
         operate(action='terminal-close', endpoint='local', session_id=session_id)
     assert not operate(action='terminal-list', endpoint='local')['sessions']
+    created = mcp('create_terminal', {'device': 'local', 'cwd': str(home.parent), 'rows': 24, 'cols': 80})
+    args = {'device': 'local', 'session_id': created['session']['id']}
+    try:
+        assert mcp('call_capability', {'id': 'terminal.session.resize',
+                                       'arguments': {**args, 'rows': 27, 'cols': 90}})['accepted']
+        frame = mcp('read_terminal', args)
+        assert (frame['rows'], frame['cols']) == (27, 90), frame
+        assert any(row['id'] == args['session_id'] for row in mcp('list_terminals', {'device': 'local'})['sessions'])
+    finally:
+        assert mcp('close_terminal', args)['accepted']
+
+
+def verify_m2_execution(mcp, root, upgrade):
+    import base64
+    import uuid
+    windows = os.name == 'nt'
+    short = ("[Console]::Out.Write('stdout'); [Console]::Error.Write('stderr'); exit 7" if windows
+             else "printf stdout; printf stderr >&2; exit 7")
+    result = mcp('run_command', {'device': 'local', 'cwd': str(root), 'command': short})
+    assert result['exit_code'] == 7 and result['stdout'] == 'stdout' and result['stderr'] == 'stderr', result
+    assert not result['success'] and result['phase'] == 'error', result
+    truncated = mcp('run_command', {'device': 'local', 'command': (
+        "[Console]::Out.Write('abcdef')" if windows else 'printf abcdef'), 'output_limit': 3})
+    assert truncated['stdout'] == 'abc' and truncated['stdout_truncated'], truncated
+    timed = mcp('run_command', {'device': 'local', 'command': (
+        'Start-Sleep -Seconds 30' if windows else '/bin/sleep 30'), 'timeout_seconds': 2})
+    assert timed['phase'] == 'timed_out' and timed['exit_code'] is None, timed
+    command = ("[Console]::Out.Write('started'); while (-not (Test-Path -LiteralPath 'm2-release')) { Start-Sleep -Milliseconds 100 }; "
+               "[Console]::Out.Write('finished'); [Console]::Error.Write('stderr')" if windows else
+               "printf started; while [ ! -f m2-release ]; do /bin/sleep .1; done; printf finished; printf stderr >&2")
+    args = {'device': 'local', 'cwd': str(root), 'command': command,
+            'request_id': uuid.uuid4().hex, 'timeout_seconds': 240}
+    receipt = mcp('start_background_command', args)
+    task = receipt['task']
+    gate = root / 'm2-release'
+
+    def wait(ref, phase):
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            row = mcp('get_task', {'task': ref})
+            if row['phase'] == phase:
+                return row
+            if row['phase'] in ('complete', 'error', 'cancelled', 'timed_out', 'unknown'):
+                raise AssertionError(row)
+            time.sleep(.1)
+        raise AssertionError(row)
+
+    try:
+        wait(task, 'running')
+        assert mcp('start_background_command', args)['task'] == task
+        upgrade()
+        assert mcp('get_task', {'task': task})['phase'] == 'running'
+        gate.touch()
+        completed = wait(task, 'complete')
+        assert completed['record']['exit_code'] == 0, completed
+        output = mcp('get_task_output', {'task': task, 'limit': 7, 'format': 'base64'})
+        assert base64.b64decode(output['data']) == b'started', output
+        assert mcp('get_task_output', {'task': task, 'offset': output['next_offset']})['data'] == 'finished'
+        errors = mcp('get_task_output', {'task': task, 'stream': 'stderr'})
+        assert errors['data'] == 'stderr', errors
+        assert any(row['task'] == task for row in mcp('list_tasks', {'owner_device': 'local', 'kind': 'command'})['tasks'])
+    finally:
+        gate.touch()
+        mcp('cancel_task', {'task': task})
+    other = mcp('start_background_command', {'device': 'local', 'cwd': str(root),
+        'command': 'Start-Sleep -Seconds 60' if windows else '/bin/sleep 60',
+        'request_id': uuid.uuid4().hex, 'timeout_seconds': 70})['task']
+    try:
+        wait(other, 'running')
+        assert mcp('cancel_task', {'task': other})['accepted']
+        wait(other, 'cancelled')
+    finally:
+        mcp('cancel_task', {'task': other})
 
 
 def switch_with_running_worker(state_path, version, slot, origin, dashboard):
@@ -282,15 +440,20 @@ def verify_local_listing(operate, root, rclone):
     return encoded / 'pair␡item'
 
 
-def verify_storage(operate, root, rclone):
+def verify_storage(operate, root, rclone, mcp):
     encoded_source = verify_local_listing(operate, root, rclone)
 
     def copy(path, directory=False, target=None):
-        result = operate(action='storage-copy', source={'source': 'local', 'path': str(path)},
-                         destination=target or {'source': 'local', 'path': str(destination)}, directory=directory)
+        result = mcp('copy_files', {'source': {'source': 'local', 'path': str(path)},
+                                  'destination': target or {'source': 'local', 'path': str(destination)},
+                                  'directory': directory})
+        assert result['owner_device'] == result['access_device']
+        task = result['task']
+        assert task['kind']=='transfer' and task['owner_device']==result['owner_device']
         for _ in range(50):
-            rows = operate(action='storage-status')['jobs']
-            job = next(item for item in rows if item['id'] == result['job'])
+            status = mcp('get_task', {'task':task})
+            job = status['record']
+            assert job['id']==result['job'] and status['task']==task
             if job['phase'] != 'running':
                 return job
             time.sleep(.15)
@@ -300,12 +463,12 @@ def verify_storage(operate, root, rclone):
     destination.mkdir()
     source = root / '文件.txt'
     source.write_bytes(b'Wevia storage fixture')
-    sources = operate(action='storage-sources')
+    sources = mcp('list_storage_sources', {})
     assert sources['available']
     by_id = {item['id']: item for item in sources['sources']}
     assert by_id['local']['kind'] == 'local' and by_id['local']['roots']
     assert by_id['remote/storagefixture']['kind'] == 'remote'
-    listing = operate(action='storage-browse', location={'source': 'local', 'path': str(root)}, query=source.name)
+    listing = mcp('browse_files', {'location':{'source':'local','path':str(root)},'query':source.name})
     assert listing['matched'] == 1 and listing['total'] > 1
     assert [item['path'] for item in listing['entries']] == [str(source)]
     assert listing['breadcrumbs'][-1]['path'] == str(root)
@@ -327,14 +490,14 @@ def verify_storage(operate, root, rclone):
 
     remote_target = {'source': 'remote/storagefixture', 'path': pages.name}
     def summary():
-        return next(r for r in operate(action='storage-cloud-summary')['remotes']
-                    if r['name'] == 'storagefixture')
+        value = mcp('call_capability', {'id': 'storage.cloud.summary', 'arguments': {'device': 'local'}})
+        return next(r for r in value['remotes'] if r['name'] == 'storagefixture')
 
     policy = summary()['policy']
 
     def set_policy(**changes):
-        assert operate(action='storage-cloud-policy', remote='storagefixture',
-                       policy={**policy, **changes})['accepted']
+        assert mcp('call_capability', {'id': 'storage.cloud.set_policy', 'arguments': {
+            'device': 'local', 'remote': 'storagefixture', 'policy': {**policy, **changes}}})['accepted']
 
     set_policy(upload_limit=source.stat().st_size - 1)
     try:
@@ -385,7 +548,8 @@ def report_package_logs(root):
             print(error.stderr.decode(errors='replace') if isinstance(error.stderr, bytes) else error.stderr,
                   file=sys.stderr)
         for name in ('node state/nodes.log', 'terminal/server.log', 'claude-state/dashboard.log',
-                     'claude-state/managed-sessions/server.log'):
+                     'claude-state/managed-sessions/server.log',
+                     *(str(p.relative_to(root)) for p in (root / 'terminal/command-jobs').glob('*/stderr.log'))):
             path = root / name
             if path.is_file():
                 print(f'{name}:\n{path.read_text(encoding="utf-8", errors="replace")[-12000:]}', file=sys.stderr)
@@ -426,6 +590,16 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
             return node_action(opener, origin, panel['csrf'], **value)
         manage = operate(action='node-manage', endpoint='local', operation='status', params={})
         assert manage['version'] == panel['local']['version']
+        local = mcp_call(opener, origin, 'get_device_status', {'device': 'local'})
+        assert local['local'] and local['version'] == manage['version']
+        assert mcp_call(opener, origin, 'get_system_resources', {'device': 'local'})['accepted']
+        assert 'tools' in mcp_call(opener, origin, 'get_environment', {'device': 'local'})
+        assert 'processes' in mcp_call(opener, origin, 'list_processes', {'device': 'local', 'query': 'wevia'})
+        assert 'agents' in mcp_call(opener, origin, 'list_agent_providers', {'device': 'local'})
+        if bundled_rclone:
+            found = mcp_call(opener, origin, 'browse_files',
+                             {'location': {'source': 'local', 'path': str(app)}, 'query': 'wevia-release'})
+            assert any(row['name'] == 'wevia-release.json' for row in found['entries'])
         created = operate(action='terminal-new', endpoint='local')['session']
         assert any(row['id'] == created['id'] for row in operate(action='terminal-list', endpoint='local')['sessions'])
         operate(action='terminal-close', endpoint='local', session_id=created['id'])
@@ -479,6 +653,12 @@ def verify(package, require_rclone=False):
                 assert not excluded, f'Unexpected Tcl/Tk or CPython test extensions: {sorted(excluded)}'
             source_skill = Path(__file__).resolve().parents[1] / 'skills' / SKILL
             assert archive.read(f'app/skills/{SKILL.as_posix()}') == source_skill.read_bytes()
+            references=sorted((source_skill.parent/'references').glob('*.md'))
+            assert {p.name for p in references}=={'devices.md','terminal.md','storage.md','codex.md','claude.md','events.md'}
+            for reference in references:
+                relative=reference.relative_to(source_skill.parent).as_posix()
+                assert archive.read('app/skills/workbench-remote/'+relative)==reference.read_bytes()
+                assert '('+relative+')' in source_skill.read_text(encoding='utf-8')
             archive.extractall(app)
             for info in archive.infolist():
                 if info.external_attr >> 16 & 0o100:
@@ -502,6 +682,10 @@ def verify(package, require_rclone=False):
         codex_skill.write_text(f'{MANAGED}\n{invocation} devices\n', encoding='utf-8-sig')
         personal = b'Personal skill with the same name.'
         claude_skill.write_bytes(personal)
+        codex_refs=codex_skill.parent/'references'
+        codex_refs.mkdir()
+        (codex_refs/'terminal.md').write_text(MANAGED+'\nobsolete guide',encoding='utf-8')
+        (codex_refs/'personal.md').write_bytes(personal)
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             port = listener.getsockname()[1]
@@ -565,6 +749,10 @@ def verify(package, require_rclone=False):
             expected = source_skill.read_text(encoding='utf-8').replace('__WORKBENCH_COMMAND__', invocation)
             assert codex_skill.read_text(encoding='utf-8') == expected
             assert claude_skill.read_bytes() == personal
+            assert not (claude_skill.parent/'references').exists()
+            for reference in references:
+                assert (codex_refs/reference.name).read_text(encoding='utf-8')==reference.read_text(encoding='utf-8')
+            assert (codex_refs/'personal.md').read_bytes()==personal
             devices = subprocess.run([str(cli), 'devices'], env=environment, capture_output=True, check=True, timeout=5)
             assert b'DEVICE ID' in devices.stdout
             with opener.open(origin + '/', timeout=5) as response:
@@ -595,6 +783,9 @@ def verify(package, require_rclone=False):
             assert health['app'] == component['application'] and Path(health['root']).resolve() == (app / 'app').resolve()
             with opener.open(dashboard + '/api/projects', timeout=8) as response:
                 assert 'projects' in json.load(response)
+            projects = mcp_call(opener, origin, 'list_claude_projects', {'device': 'local'})
+            assert 'projects' in projects and 'csrf' not in projects
+            toolset_before=verify_agent_discovery(opener,origin)
             with opener.open(dashboard + '/assets/session-ui.js', timeout=5) as response:
                 assert response.read(1), 'Packaged dashboard is missing its session UI.'
             if bundled_rclone:
@@ -602,7 +793,25 @@ def verify(package, require_rclone=False):
                 verify_storage_helper(app / 'app', environment, root)
                 with opener.open(origin + '/storage.js', timeout=5) as response:
                     assert b'storage-copy' in response.read()
-                completed_copy = verify_storage(operate, root, rclone)
+                completed_copy = verify_storage(
+                    operate, root, rclone, lambda name, args: mcp_call(opener, origin, name, args))
+                sources = mcp_call(opener, origin, 'list_storage_sources')
+                assert 'remote/storagefixture' in {row['id'] for row in sources['sources']}
+                args = {'location': {'source': 'remote/storagefixture', 'path': 'paginated'},
+                        'query': 'ROW-', 'sort': 'size', 'order': 'desc'}
+                first = mcp_call(opener, origin, 'browse_files', args)
+                last = mcp_call(opener, origin, 'call_capability',
+                                {'id': 'storage.directory.browse', 'arguments': {**args, 'after': first['next']}})
+                assert len(first['entries']) == 200 and len(last['entries']) == 3 and last['next'] is None
+                capacity = mcp_call(opener, origin, 'call_capability',
+                                    {'id': 'storage.cloud.capacity', 'arguments': {
+                                        'device': 'local', 'remote': 'storagefixture'}})
+                # Rclone providers may not support About; verify the same
+                # existing capacity path and its explicit warning semantics.
+                expected = operate(action='storage-cloud-capacity', remote='storagefixture')
+                assert capacity['quota'] == expected['quota']
+                assert capacity.get('warning') == expected.get('warning')
+                assert capacity.get('sampled_at') == expected.get('sampled_at')
 
             # Exercise the real packaged management entry and detached restart,
             # including the new CSRF and unchanged installed version.
@@ -637,11 +846,21 @@ def verify(package, require_rclone=False):
                 raise AssertionError('Packaged management restart did not restore the node.')
             assert panel['local']['version'] == release['version']
 
-            def upgrade():
-                nonlocal panel
-                panel = verify_component_switch(app, state, release, environment, origin, dashboard)
+            def mcp(name, args):
+                return mcp_call(opener, origin, name, args)
 
-            verify_terminal(operate, terminal_home, upgrade)
+            def upgrade():
+                def switch():
+                    nonlocal panel
+                    panel = verify_component_switch(app, state, release, environment, origin, dashboard)
+                verify_m2_execution(mcp, root, switch)
+
+            verify_terminal(operate, terminal_home, upgrade, mcp)
+            toolset_after=mcp_rpc(opener,origin,'server/discover')['_meta']['wevia/toolsetRevision']
+            assert toolset_after!=toolset_before
+            for reference in references:
+                assert (codex_refs/reference.name).read_text(encoding='utf-8')==reference.read_text(encoding='utf-8')
+            assert (codex_refs/'personal.md').read_bytes()==personal and claude_skill.read_bytes()==personal
             active = json.loads((state / 'updates/current.json').read_text(encoding='utf-8'))['slot']
             candidate_launcher = state / 'updates/versions' / active / launcher
             deadline = time.monotonic() + 45

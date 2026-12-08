@@ -1,6 +1,9 @@
 """Wevia adapters for node-local components. Transports belong to the node service."""
+import hashlib
+import io
 import json
 import re
+from http.client import HTTPConnection
 from pathlib import Path
 import wevia_native_capabilities
 import wevia_native_system
@@ -31,9 +34,10 @@ def component_json(base, path, payload=None, csrf=None, timeout=15):
     if payload is not None:
         headers.update({'Origin': base, 'X-Workspace-Token': csrf,
                         'Content-Type': 'application/json'})
-    data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
     try:
-        with NO_PROXY.open(Request(base + path, data=data, headers=headers), timeout=timeout) as response:
+        if payload is not None:
+            return owner_post(base, path, headers, payload, timeout)
+        with NO_PROXY.open(Request(base + path), timeout=timeout) as response:
             return json.load(response)
     except HTTPError as error:
         with error:
@@ -91,7 +95,27 @@ def invoke(node, device, identifier, operation, arguments):
 
 CODEX_TOOLS = {'delegate_to_codex', 'list_codex_devices', 'list_codex_models', 'get_codex_output',
                'answer_codex_question'}
+SESSION_TOOLS = CODEX_TOOLS | {'wait_for_github_event'}
+PUBLIC_REVISION = hashlib.sha256(json.dumps(
+    [VERSION, TOOLS, CAPABILITIES], sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 TASKS_EXTENSION = 'io.modelcontextprotocol/tasks'
+
+
+def owner_post(base, path, headers, message, timeout):
+    import wevia_loopback
+    match = re.fullmatch(r'http://127\.0\.0\.1:([0-9]{1,5})', base)
+    if not match or not 0 < int(match[1]) <= 65535:
+        raise ValueError('本机组件地址无效')
+    conn = HTTPConnection('127.0.0.1', int(match[1]), timeout=timeout)
+    try:
+        wevia_loopback.connect_owned(conn)
+        conn.request('POST', path, json.dumps(message).encode(), headers)
+        response = conn.getresponse()
+        if not 200 <= response.status < 300:
+            raise HTTPError(base + path, response.status, response.reason, response.headers, io.BytesIO(response.read(8192)))
+        return json.load(response)
+    finally:
+        conn.close()
 
 
 def session_rpc(node, route, bearer, request):
@@ -99,8 +123,6 @@ def session_rpc(node, route, bearer, request):
     lib = wevia_native_system.library()
     if lib is not None:
         return wevia_native_capabilities.dispatch(lib, node, request, VERSION, route, bearer)
-    if 'id' not in request:
-        return None
     if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', route) or not bearer.startswith('Bearer '):
         raise PermissionError('原生会话凭证无效')
     method = request.get('method')
@@ -109,24 +131,29 @@ def session_rpc(node, route, bearer, request):
     version = meta.get('io.modelcontextprotocol/protocolVersion') if isinstance(meta, dict) else None
     discover = method == 'server/discover'
     listing = method == 'tools/list' and version == STATELESS_PROTOCOL
-    call = method == 'tools/call' and isinstance(params, dict) and params.get('name') in CODEX_TOOLS
-    task = method in ('tasks/get', 'tasks/update', 'tasks/cancel') and isinstance(params, dict) and str(params.get('taskId', '')).startswith('codex_')
-    if not (discover or listing or call or task):
-        return rpc(node, request)
+    call = method == 'tools/call' and isinstance(params, dict) and params.get('name') in SESSION_TOOLS
+    task = method in ('tasks/get', 'tasks/update', 'tasks/cancel') and isinstance(params, dict) and str(params.get('taskId', '')).startswith(('codex_','github_'))
     base = node.component_url('local', CLAUDE)
-    data = json.dumps(request, ensure_ascii=False).encode('utf-8')
-    headers = {'Authorization': bearer, 'Content-Type': 'application/json'}
-    with NO_PROXY.open(Request(base + '/mcp/' + route, data=data, headers=headers), timeout=30) as response:
-        delegated = json.load(response)
+    path = '/mcp/' + route
+    headers = {'Content-Type': 'application/json', 'Authorization': bearer}
+    if 'id' not in request or not (discover or listing or call or task):
+        proof = owner_post(base, path, headers, {'jsonrpc': '2.0', 'id': 0, 'method': 'server/discover'}, 15)
+        if not isinstance(proof.get('result'), dict):
+            raise PermissionError('原生会话凭证无效')
+        return rpc(node, request)
+    delegated = owner_post(base, path, headers, request, 90)
     if 'result' not in delegated or not (listing or discover):
         return delegated
     public = rpc(node, request)
     if listing:
         public['result']['tools'] = [*public['result']['tools'], *(tool for tool in delegated['result']['tools']
-                                     if tool['name'] in CODEX_TOOLS)]
+                                     if tool['name'] in SESSION_TOOLS)]
     elif discover:
+        component_revision = delegated['result'].get('_meta', {}).get('wevia/toolsetRevision', '')
+        public['result']['_meta']['wevia/toolsetRevision'] = hashlib.sha256(
+            (PUBLIC_REVISION + '\0' + component_revision).encode()).hexdigest()
         public['result']['capabilities']['extensions'] = {TASKS_EXTENSION: {}}
-        public['result']['instructions'] = '本原生会话可使用 delegate_to_codex 派单，并经 tasks/get 跟进。'
+        public['result']['instructions'] = '本原生会话可使用 delegate_to_codex 派单、wait_for_github_event 监听，并经 tasks/get 跟进。'
     return public
 
 
@@ -145,7 +172,8 @@ def rpc(node, request):
     shape = {'resultType': 'complete'} if stateless else {}
     if method == 'server/discover':
         return {**response, 'result': {'resultType': 'complete', 'supportedVersions': [STATELESS_PROTOCOL],
-            'capabilities': {'tools': {}}, '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'wevia', 'version': VERSION}},
+            'capabilities': {'tools': {}}, '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'wevia', 'version': VERSION},
+                                                 'wevia/toolsetRevision': PUBLIC_REVISION},
             'ttlMs': 60000, 'cacheScope': 'private'}}
     if method == 'initialize':
         requested = params.get('protocolVersion')

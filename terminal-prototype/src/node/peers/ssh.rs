@@ -52,6 +52,56 @@ impl Peers {
         Ok(command)
     }
 
+    /// Execute the installed account-local helper over the selected pairing.
+    /// The fixed wrapper contains no user command or path; stdin/out are ASCII.
+    pub fn terminal_rpc(&self,id:&str,user:&str,token:&str,platform:&str,payload:&Value)->Result<Value> {
+        use base64::{engine::general_purpose::STANDARD,Engine};
+        let wrapper=match platform {
+            "windows"=>{
+                // Protect the fixed script from expansion by a PowerShell
+                // default SSH shell. Only ASCII transport data reaches stdin.
+                let script=r#"$data=[Console]::In.ReadToEnd(); $OutputEncoding=[Text.Encoding]::ASCII; $data | & (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ClaudeWorkbench\bin\workbench.exe') terminal-rpc; exit $LASTEXITCODE"#;
+                let bytes:Vec<u8>=script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",STANDARD.encode(bytes))
+            }
+            "linux"|"darwin"=>r#"exec "$HOME/.local/share/claude-workbench/bin/workbench" terminal-rpc"#.into(),
+            _=>bail!("尚未识别执行设备平台；请先探测，或短命令使用 ssh 模式"),
+        };
+        let argv=self.ssh(id,user,token)?;
+        let serialized=serde_json::to_vec(payload)?;
+        ensure!(serialized.len()<=crate::terminal_agent::MAX_RPC_JSON,"终端请求过大");
+        let data=STANDARD.encode(serialized);
+        let (status,bytes,_) = legacy(&argv,&["-T","-o","StrictHostKeyChecking=yes","peer",&wrapper],Some(data.as_bytes()),65,
+            ||self.checked(&lock(&self.inner),id,user,token).is_err())
+            .context("未收到目标账户的完整执行结果；写操作可能已受理，请查询原任务，勿盲目重试")?;
+        self.checked(&lock(&self.inner),id,user,token)
+            .context("目标配对已变更；写操作可能已受理，请核对原任务")?;
+        ensure!(status.success(),"目标账户的 Workbench 结构化执行组件不可用或连接中断，请检查实际状态");
+        let decoded=STANDARD.decode(std::str::from_utf8(&bytes)?.trim()).context("目标账户未返回有效结构化结果")?;
+        let response:Value=serde_json::from_slice(&decoded)?;
+        if let Some(error)=response["error"].as_str(){bail!("{error}");}
+        response.get("value").filter(|v|v.is_object()).cloned().context("目标账户未返回有效的结构化执行结果")
+    }
+    /// Raw SSH is deliberately a separate short-command mode for paired
+    /// accounts without the new helper. Transport timeout is not a confirmed
+    /// remote process exit.
+    pub fn terminal_raw(&self,id:&str,user:&str,token:&str,script:&str,timeout:u64,limit:u64)->Result<Value> {
+        let argv=self.ssh(id,user,token)?;
+        let mut cmd=Command::new(&argv[0]);
+        cmd.args(&argv[1..argv.len()-2]).args(["-T","-o","StrictHostKeyChecking=yes","peer",script]).stdin(Stdio::null());
+        let mut result=crate::terminal_agent::capture_short(&mut cmd,timeout,limit,
+            ||self.checked(&lock(&self.inner),id,user,token).is_err())?;
+        self.checked(&lock(&self.inner),id,user,token)
+            .context("目标配对已变更；远端命令结果未知，请核对原执行账户")?;
+        if result["phase"]=="timed_out" || result["exit_code"]==255 || result["exit_code"].is_null() {
+            result["phase"]="unknown".into();
+            result["exit_code"]=Value::Null;
+            result["success"]=Value::Null;
+            result["remote_may_continue"]=true.into();
+        }
+        Ok(result)
+    }
+
     fn channel(&self, id: &str, user: &str, token: &str) -> Result<Arc<Channel>> {
         let reg = lock(&self.inner);
         self.checked(&reg, id, user, token)?;
@@ -263,12 +313,26 @@ impl Peers {
         app: &Path,
         version: &str,
     ) -> Result<capabilities::Component> {
+        self.component_bound(id, cap, local, owner, app, version, None)
+    }
+
+    pub fn component_bound(
+        &self,
+        id: &str,
+        cap: &str,
+        local: &Value,
+        owner: &str,
+        app: &Path,
+        version: &str,
+        expected: Option<(&str, &str)>,
+    ) -> Result<capabilities::Component> {
         let def = capabilities::definition(cap).context("未知节点能力。")?;
         let port = def["port"].as_u64().context("组件端口无效。")? as u16;
         let application = def["application"].as_str().context("组件标识无效。")?;
         let (user, pairing, tunnel) = {
             let reg = lock(&self.inner);
             if id == "local" || (!id.is_empty() && (local["endpoint"] == id || reg.owner == id)) {
+                ensure!(expected.is_none(),"执行目标身份已变化");
                 drop(reg);
                 let base = format!("http://127.0.0.1:{port}");
                 let state = super::super::components::claude_state(&self.state)?;
@@ -282,6 +346,9 @@ impl Peers {
                 .pairs
                 .get(id)
                 .context("此设备尚未配对或未公布该能力，请重新探测")?;
+            if let Some((generation,account))=expected {
+                ensure!(pair.generation==generation && pair.entry["ssh_user"]==account,"设备配对或账户已变化");
+            }
             ensure!(
                 pair.entry["result"]["node"]["capabilities"]
                     .as_array()

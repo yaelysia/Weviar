@@ -150,6 +150,10 @@ impl Task {
     }
 
     fn answer(&self, id: &str, answers: &Value, mcp: bool) -> Result<()> {
+        self.answer_inner(id, answers, mcp, false)
+    }
+
+    fn answer_inner(&self, id: &str, answers: &Value, mcp: bool, owned: bool) -> Result<()> {
         let _lock = store::lock(&self.dir.join("answers.lock"), true)?;
         let receipt = self.path("issued", id);
         let issued = optional(&receipt)?;
@@ -167,7 +171,7 @@ impl Task {
         let status = store::read(&self.dir.join("status.json"))?;
         let Some(q) = question.filter(|_| status["status"] == "working") else {
             ensure!(
-                mcp && issued.as_ref().is_some_and(|r| r["answer_key"] == key),
+                (mcp || owned) && issued.as_ref().is_some_and(|r| r["answer_key"] == key),
                 if mcp { ANSWER_CHANGED } else { QUESTION_GONE }
             );
             return Ok(());
@@ -176,7 +180,7 @@ impl Task {
         let payload = answer_payload(&q, answers)?;
         // The worker consumes the answer as soon as its file appears. Persist
         // the receipt first, so a retry can always recognize a consumed answer.
-        if issued.is_some() {
+        if issued.is_some() || owned {
             store::save(&receipt, &json!({"id":id,"answer_key":key}))?;
         }
         store::save(&self.path("answer", id), &payload)?;
@@ -366,4 +370,16 @@ pub fn invoke(req: &Value, running: impl Fn(&Path) -> Result<bool>) -> Result<Va
         }
         _ => bail!("Codex 任务操作无效"),
     }
+}
+
+
+// The owner uses the very same native question files and answer locks as
+// legacy tasks. A receipt is durable even after the App Server consumes it.
+pub(super) fn owner_pending(base: &Path, id: &str) -> Result<Vec<Value>> {
+    Task::open(base,id,&Value::Null)?.pending()
+}
+pub(super) fn owner_answer(base: &Path,id: &str,question: &Value,answers: &Value) -> Result<()> {
+    let task=Task::open(base,id,&Value::Null)?;
+    ensure!(task.record["owner_managed"]==true,MISSING);
+    task.answer_inner(question_id(question)?,answers,false,true)
 }

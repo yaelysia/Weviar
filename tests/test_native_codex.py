@@ -22,7 +22,7 @@ root = Path(__file__).parent
 thread = '00000000-0000-4000-8000-000000000001'
 turn = 'fixture-turn'
 scenario = (root/'scenario').read_text() if (root/'scenario').exists() else ''
-source = '00000000-0000-4000-8000-000000000002'
+source = thread if scenario == 'owned' else '00000000-0000-4000-8000-000000000002'
 unarchived = False
 def send(v):
     print(json.dumps(v), flush=True)
@@ -32,6 +32,13 @@ def finish():
     note('item/completed', item={'type':'agentMessage','text':'合成答复'})
     note('thread/tokenUsage/updated', tokenUsage={'total':{'inputTokens':12},'last':{'inputTokens':2}})
     note('turn/completed', turn={'id':turn, 'status':'interrupted' if scenario == 'interrupt' else 'completed'})
+if sys.argv[1:2] == ['--version']:
+    print('codex-cli 1.2.3')
+    sys.exit()
+if sys.argv[1:3] == ['debug', 'models']:
+    print(json.dumps({'models':[{'slug':'fixture','display_name':'Fixture','visibility':'list',
+        'default_reasoning_level':'medium','supported_reasoning_levels':[], 'input_modalities':['text']}] }))
+    sys.exit()
 if sys.argv[1:2] == ['archive']:
     with (root/'archived').open('a') as f:
         print(sys.argv[2], file=f)
@@ -54,8 +61,9 @@ if sys.argv[1:2] == ['codex-relay']:
     sys.stdout.buffer.flush()
 else:
     assert sys.argv[1:] == ['app-server', '--stdio', '--enable', 'default_mode_request_user_input']
-for line in sys.stdin:
-    m = json.loads(line)
+# App Server stdio uses UTF-8 regardless of the Windows console code page.
+for line in sys.stdin.buffer:
+    m = json.loads(line.decode('utf-8'))
     method = m.get('method')
     with (root/'requests.jsonl').open('a', encoding='utf-8') as f:
         print(json.dumps(m), file=f)
@@ -63,13 +71,15 @@ for line in sys.stdin:
         continue
     if method == 'initialize':
         send({'id':m['id'], 'result':{}})
+    elif method == 'account/read':
+        send({'id':m['id'],'result':{'account':None,'requiresOpenaiAuth':False}})
     elif method == 'thread/unarchive':
         assert m['params']['threadId'] == source
         unarchived = True
         send({'id':m['id'], 'result':{}})
     elif method in ('thread/resume','thread/fork'):
         assert m['params']['threadId'] == source and m['params']['excludeTurns']
-        if not unarchived:
+        if not unarchived and scenario != 'active-native':
             send({'id':m['id'], 'error':{'message':f'session {source} is archived.'}})
         else:
             if method == 'thread/resume':
@@ -87,7 +97,18 @@ for line in sys.stdin:
     elif method == 'turn/start':
         send({'id':m['id'], 'result':{'turn':{'id':turn}}})
         note('item/started', item={'id':'item', 'type':'fileChange'})
-        note('item/fileChange/patchUpdated', itemId='item', changes=[{'path':'sample'}])
+        note('item/fileChange/patchUpdated', itemId='item', changes=[{'path':'sample', **(
+            {'diff':'fixture change\\n'*30000} if scenario == 'owned' else {})}])
+        if scenario == 'owned':
+            send({'id':'question','method':'item/tool/requestUserInput','params':{'threadId':thread,
+                'questions':[{'id':'choice','question':'继续？','header':'继续','isOther':False,'isSecret':False,
+                              'options':[{'label':'继续','description':'继续执行'}]}]}})
+        else:
+            send({'id':'rq', 'method':'item/fileChange/requestApproval',
+                  'params':{'threadId':thread,'itemId':'item','availableDecisions':['accept','decline']}})
+    elif m.get('id') == 'question':
+        assert m['result']['answers'] == {'choice':{'answers':['继续']}}
+        note('serverRequest/resolved',requestId='question')
         send({'id':'rq', 'method':'item/fileChange/requestApproval',
               'params':{'threadId':thread,'itemId':'item','availableDecisions':['accept','decline']}})
     elif m.get('id') == 'rq':
@@ -153,6 +174,103 @@ class NativeCodexTest(unittest.TestCase):
         self.assertEqual(child.wait(12), 0)
         return json.loads((self.target/'status.json').read_bytes())
 
+    def test_owner_service_runs_native_questions_approval_resume_fork_and_review(self):
+        import base64
+        (self.root/'scenario').write_text('owned', encoding='utf-8')
+        binary = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release' / ('workbench' + SUFFIX)
+        terminal = binary.with_name('workbench-terminal' + SUFFIX)
+        home = self.root / 'owner-terminal'
+        env = {**os.environ, 'WORKBENCH_TERMINAL_HOME':str(home), 'WORKBENCH_CODEX':str(self.peer)}
+        server = subprocess.Popen([terminal,'serve'], env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def cleanup():
+            for path in (home/'codex-tasks').glob('codex_*'):
+                (path/'cancel').touch()
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+        self.addCleanup(cleanup)
+        deadline = time.monotonic()+10
+        while not (home/'server.info').is_file() and server.poll() is None and time.monotonic()<deadline:
+            time.sleep(.05)
+        self.assertTrue((home/'server.info').is_file())
+
+        def call(op, error=False, **params):
+            data = base64.b64encode(json.dumps({'op':op,**params}).encode())
+            result = subprocess.run([binary,'terminal-rpc'], input=data, capture_output=True, env=env, timeout=40)
+            self.assertEqual(result.returncode,0,result.stderr)
+            reply = json.loads(base64.b64decode(result.stdout))
+            if error:
+                self.assertIn('error',reply)
+                return reply['error']
+            self.assertIn('value',reply,reply)
+            return reply['value']
+
+        def wait(key, predicate):
+            end=time.monotonic()+15
+            while time.monotonic()<end:
+                row=call('codex-get',id=key)
+                if predicate(row):
+                    return row
+                if row['phase'] in ('complete','error','cancelled','unknown'):
+                    errors = home/'codex-tasks'/key/'stderr.log'
+                    self.fail((row, errors.read_text(encoding='utf-8', errors='replace') if errors.is_file() else ''))
+                time.sleep(.05)
+            self.fail(row)
+
+        (self.root/'src').mkdir()
+        args={**self.request,'request_id':'1'*24,'write':True,'cwd':'src'}
+        call('codex-submit',error=True,request_id='0'*24,workspace=str(self.root))
+        self.assertFalse((home/'codex-tasks'/('codex_'+'0'*24)).exists())
+        first=call('codex-submit',**args)
+        key=first['id']
+        question=wait(key,lambda row:bool(row['pending']))['pending'][0]
+        self.assertEqual(call('codex-submit',**args)['id'],key)
+        call('codex-submit',error=True,**{**args,'task':'different'})
+        call('codex-respond',error=True,id=key,request_id=question['id'],answers={'choice':'invalid'})
+        self.assertTrue(call('codex-respond',id=key,request_id=question['id'],answers={'choice':'继续'})['accepted'])
+        approval=wait(key,lambda row:bool(row['pending']) and row['pending'][0]['id']!=question['id'])['pending'][0]
+        self.assertIn('approval',approval)
+        self.assertTrue(approval['details']['truncated'])
+        self.assertEqual(approval['details']['stream'],'events')
+        self.assertTrue(call('codex-respond',id=key,request_id=approval['id'],answers={'decision':'拒绝'})['accepted'])
+        completed=wait(key,lambda row:row['phase']=='complete')
+        self.assertEqual(completed['result']['content'][1]['text'],'合成答复')
+        # The answer receipt survives native consumption and rejects changes.
+        self.assertTrue(call('codex-respond',id=key,request_id=approval['id'],answers={'decision':'拒绝'})['accepted'])
+        call('codex-respond',error=True,id=key,request_id=approval['id'],answers={'decision':'允许本次'})
+        result=call('codex-output',id=key,stream='result',format='base64',limit=1)
+        self.assertEqual(base64.b64decode(result['data']),'合成答复'.encode()[:1])
+        call('codex-output',error=True,id=key,stream='result',offset=result['size']+1)
+        self.assertTrue(result['more'])
+        self.assertTrue((home/'codex-tasks'/key/'events.jsonl').is_file())
+        models=call('codex-models',workspace=str(self.root))
+        self.assertEqual(models['models'][0]['slug'],'fixture')
+        for digit,action in [('2','resume'),('3','fork')]:
+            next_task=call('codex-submit',request_id=digit*24,task='继续',cwd='src',
+                           session={'action':action,'task_id':key})['id']
+            q=wait(next_task,lambda row:bool(row['pending']))['pending'][0]
+            call('codex-respond',id=next_task,request_id=q['id'],answers={'choice':'继续'})
+            wait(next_task,lambda row:row['phase']=='complete')
+        review=call('codex-submit',request_id='4'*24,workspace=str(self.root),
+                    skip_git_repo_check=True,review={'target':'base','ref':'main'})['id']
+        self.assertEqual(wait(review,lambda row:row['phase']=='complete')['result']['content'][1]['text'],'合成审查结果')
+        running=call('codex-submit',**{**args,'request_id':'5'*24})['id']
+        wait(running,lambda row:bool(row['pending']))
+        call('codex-cancel',id=running)
+        wait(running,lambda row:row['phase']=='cancelled')
+        listing=call('codex-list')
+        self.assertEqual(listing['total'],5)
+        requests=[json.loads(line) for line in (self.root/'requests.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(sum(m.get('method')=='turn/start' for m in requests),4)
+        self.assertTrue(any(m.get('method')=='thread/resume' for m in requests))
+        self.assertTrue(any(m.get('method')=='thread/fork' for m in requests))
+
     def test_local_approval_and_persisted_completion(self):
         self.request['write'] = True
         child = self.launch()
@@ -191,6 +309,15 @@ class NativeCodexTest(unittest.TestCase):
                 self.assertEqual(thread == source, action == 'resume')
                 self.assertCountEqual((self.root/'archived').read_text().splitlines(), {source, thread})
                 (self.root/'archived').unlink()
+
+    def test_explicit_resume_keeps_an_active_external_thread_unarchived(self):
+        source = '00000000-0000-4000-8000-000000000002'
+        (self.root/'scenario').write_text('active-native', encoding='utf-8')
+        self.request.update(session={'action':'resume','thread_id':source}, source_thread=source)
+        status = self.result(self.launch())
+        self.assertEqual(status['status'], 'completed', status.get('error'))
+        self.assertEqual(status['codex_session_id'], source)
+        self.assertFalse((self.root/'archived').exists())
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux WSL compatibility')
     def test_windows_cli_uses_translated_paths_but_preserves_local_task_directory(self):

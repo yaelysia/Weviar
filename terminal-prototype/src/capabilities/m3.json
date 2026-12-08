@@ -1,0 +1,1921 @@
+[
+  {
+    "id": "agent.codex.devices",
+    "description": "查询本机及已配对、公布接单能力的 Codex 设备。返回缓存状态与实际连接代次，不代表当前一定接单成功。List Codex execution devices.",
+    "keywords": [
+      "Codex接单",
+      "Codex设备",
+      "codex devices"
+    ],
+    "tags": [
+      "development",
+      "agent"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "read_only": true,
+    "destructive": false,
+    "direct_tool": "list_codex_devices",
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "agent.codex.models",
+    "description": "查询目标账户 Codex 模型目录、思考档位及输入类型，不启动模型轮次。List Codex models.",
+    "keywords": [
+      "Codex模型",
+      "思考强度",
+      "codex models"
+    ],
+    "tags": [
+      "development",
+      "agent"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.codex.owned.v1",
+      "agent.codex"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "direct_tool": "list_codex_models",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "workspace": {
+          "type": "string",
+          "description": "可选执行节点实际绝对目录，使用该项目配置读取模型目录。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "agent.codex.submit",
+    "description": "向选定执行账户提交持久 Codex 任务，执行节点持有原生轮次和日志。默认只读；获授权才 write=true。提交后使用 task 引用查询、读取输出和响应。Submit durable Codex delegation.",
+    "keywords": [
+      "Codex派单",
+      "代码审查",
+      "恢复Codex",
+      "分叉Codex",
+      "delegate",
+      "codex task"
+    ],
+    "tags": [
+      "development",
+      "agent"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.codex.owned.v1",
+      "agent.codex.delegate",
+      "terminal.background.v1"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "direct_tool": "delegate_to_codex",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "request_id": {
+          "type": "string",
+          "description": "调用方生成并保留的24位小写十六进制请求ID；同一提交重试复用，对应任务ID codex_<request_id>。"
+        },
+        "task": {
+          "type": "string",
+          "description": "给 Codex 的任务说明。固定目标 review 不填，其他必填。"
+        },
+        "workspace": {
+          "type": "string",
+          "description": "执行设备上实际已有绝对目录；通过此前 owner task_id 续接时可省略。"
+        },
+        "worktree": {
+          "type": "string",
+          "description": "属于 workspace 仓库的 Git 工作树根，可相对或绝对；续接已有任务不另选。"
+        },
+        "cwd": {
+          "type": "string",
+          "description": "所选工作树内的实际目录，默认根目录。"
+        },
+        "write": {
+          "type": "boolean",
+          "default": false,
+          "description": "授权时才使用 workspace-write；默认 read-only。"
+        },
+        "model": {
+          "type": "string",
+          "description": "实际模型 ID；省略沿用执行账户配置。"
+        },
+        "reasoning_effort": {
+          "type": "string",
+          "description": "模型实际支持的思考档位。"
+        },
+        "session": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "description": "恢复或分叉。",
+              "enum": [
+                "resume",
+                "fork"
+              ]
+            },
+            "task_id": {
+              "type": "string",
+              "description": "同一执行账户已完成的 codex_ 任务 ID。"
+            },
+            "thread_id": {
+              "type": "string",
+              "description": "同一执行账户已存在的原生线程 ID；用于旧任务或原生会话迁移，需指定 workspace。"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "additionalProperties": false,
+          "description": "task_id 或 thread_id 二选一。"
+        },
+        "review": {
+          "type": "object",
+          "properties": {
+            "target": {
+              "type": "string",
+              "description": "原生只读审查目标。",
+              "enum": [
+                "uncommitted",
+                "base",
+                "commit",
+                "custom"
+              ]
+            },
+            "ref": {
+              "type": "string",
+              "description": "base 分支或 commit 提交。"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        "images": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "执行账户所选工作树内的图片路径。"
+          },
+          "maxItems": 64
+        },
+        "output_schema": {
+          "type": "object",
+          "description": "原生最终输出 JSON Schema。"
+        },
+        "ephemeral": {
+          "type": "boolean",
+          "default": false
+        },
+        "web_search": {
+          "type": "string",
+          "description": "Codex 原生搜索模式。",
+          "enum": [
+            "disabled",
+            "cached",
+            "live"
+          ]
+        },
+        "skip_git_repo_check": {
+          "type": "boolean",
+          "default": false
+        },
+        "expect_head": {
+          "type": "string",
+          "description": "7—64 位十六进制 Git HEAD 前缀。"
+        },
+        "project": {
+          "type": "string",
+          "description": "可选项目关联标识，不作为目录或授权依据。"
+        }
+      },
+      "required": [
+        "device",
+        "request_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "task.record.respond",
+    "description": "回答执行节点上 Codex 的当前原生问题或审批；使用真实 pending ID 和原选项文本。审批必须按用户明确授权作答，null 表示跳过/拒绝；不自动批准。Respond to a pending Codex task.",
+    "keywords": [
+      "Codex问答",
+      "任务审批",
+      "回答问题",
+      "respond task"
+    ],
+    "tags": [
+      "development",
+      "agent"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.codex.owned.v1"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "direct_tool": "respond_to_task",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "object",
+          "properties": {
+            "owner_device": {
+              "type": "string",
+              "description": "真实任务所有者设备，优先使用返回的完整 ID。"
+            },
+            "owner_account": {
+              "type": "string",
+              "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "codex"
+              ],
+              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务。；codex=执行账户持有的 Codex 派单。"
+            },
+            "id": {
+              "type": "string",
+              "description": "实际后台任务 ID，不是 PID。"
+            },
+            "category": {
+              "type": "string",
+              "enum": [
+                "codex",
+                "claude-code",
+                "power"
+              ],
+              "description": "管理任务类别，仅 kind=management 时必填。"
+            }
+          },
+          "required": [
+            "owner_device",
+            "kind",
+            "id",
+            "owner_account"
+          ],
+          "additionalProperties": false,
+          "description": "Codex 所有者引用，原样保留 owner_device、owner_account、kind、id。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "request_id": {
+          "type": "string",
+          "description": "从 get_task.record.pending 返回的实际问题 ID。"
+        },
+        "answers": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "按问题 ID 填写答案；审批使用 decision 与原生选项；null 表示明确跳过/拒绝。"
+        }
+      },
+      "required": [
+        "task",
+        "request_id",
+        "answers"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "agent.claude.rename",
+    "description": "修改 Claude 原生会话标题；依赖目标节点 native_rename 支持。Rename Claude session.",
+    "keywords": [
+      "rename",
+      "修改 Claude 原生会话标题；依赖目标节点 native_rename 支持"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console",
+      "agent.claude-code.rename"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "title": {
+          "type": "string",
+          "description": "新会话标题。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/session-rename"
+    }
+  },
+  {
+    "id": "agent.claude.fork",
+    "description": "分叉 Claude 原生会话，可指定原生消息 ID 与新标题；不自动发送新消息。Fork Claude session.",
+    "keywords": [
+      "fork",
+      "分叉 Claude 原生会话，可指定原生消息 ID 与新标题；不自动发送新消息"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console",
+      "agent.claude-code.fork"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "message_id": {
+          "type": "string",
+          "description": "可选原生消息 ID。"
+        },
+        "title": {
+          "type": "string",
+          "description": "可选新标题。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/session-fork"
+    }
+  },
+  {
+    "id": "agent.claude.connect",
+    "description": "连接已有 Claude 会话，不发送新指令。Connect to managed session.",
+    "keywords": [
+      "connect",
+      "连接已有 Claude 会话，不发送新指令"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/connect"
+    }
+  },
+  {
+    "id": "agent.claude.stop",
+    "description": "请求停止原生会话进程，保留历史及会话标识。Stop managed Claude session.",
+    "keywords": [
+      "stop",
+      "请求停止原生会话进程，保留历史及会话标识"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/stop"
+    }
+  },
+  {
+    "id": "agent.claude.tool_detail",
+    "description": "读取指定会话原生工具调用和分页结果。Read Claude tool details.",
+    "keywords": [
+      "tool detail",
+      "读取指定会话原生工具调用和分页结果"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "tool": {
+          "type": "string",
+          "description": "原生工具调用 ID。"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "输出或历史分页位置，默认0。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "tool"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/tool-detail"
+    }
+  },
+  {
+    "id": "agent.claude.tool_image",
+    "description": "读取实际工具结果中指定图片的 Base64 字节及 MIME，单次最多2MiB。Read tool image.",
+    "keywords": [
+      "tool image",
+      "读取实际工具结果中指定图片的 Base64 字节及 MIME，单次最多2MiB"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "tool": {
+          "type": "string",
+          "description": "工具调用 ID。"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "图片序号，默认0。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "tool"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/tool-image",
+      "binary": true
+    }
+  },
+  {
+    "id": "agent.claude.task_output",
+    "description": "分页读取 Claude 原生后台任务输出。Read native task output.",
+    "keywords": [
+      "task output",
+      "分页读取 Claude 原生后台任务输出"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "task": {
+          "type": "string",
+          "description": "原生任务 ID。"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "输出或历史分页位置，默认0。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "task"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/native-task-output"
+    }
+  },
+  {
+    "id": "agent.claude.task_stop",
+    "description": "请求停止指定原生后台任务。Stop Claude native task.",
+    "keywords": [
+      "task stop",
+      "请求停止指定原生后台任务"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "task_id": {
+          "type": "string",
+          "description": "原生任务 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "task_id"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/native-task",
+      "defaults": {
+        "action": "stop"
+      }
+    }
+  },
+  {
+    "id": "agent.claude.task_background",
+    "description": "将当前原生工具操作转入后台；使用原生工具 ID。Background native task.",
+    "keywords": [
+      "task background",
+      "将当前原生工具操作转入后台；使用原生工具 ID"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "tool_id": {
+          "type": "string",
+          "description": "可选实际工具调用 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/native-task",
+      "defaults": {
+        "action": "background"
+      }
+    }
+  },
+  {
+    "id": "agent.claude.attachment_upload",
+    "description": "将 Base64 附件上传至指定 Claude 会话草稿；返回附件 ID，不发送消息。Upload session attachment.",
+    "keywords": [
+      "attachment upload",
+      "将 Base64 附件上传至指定 Claude 会话草稿；返回附件 ID，不发送消息"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "name": {
+          "type": "string",
+          "description": "不含路径的文件名。"
+        },
+        "data": {
+          "type": "string",
+          "description": "Base64 编码内容，受 MCP 请求大小限制。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "name",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/attachment"
+    }
+  },
+  {
+    "id": "agent.claude.attachment_preview",
+    "description": "读取会话附件的 UTF-8 文本预览及截断标记。Preview attachment.",
+    "keywords": [
+      "attachment preview",
+      "读取会话附件的 UTF-8 文本预览及截断标记"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "attachment": {
+          "type": "string",
+          "description": "附件 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "attachment"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/attachment-preview"
+    }
+  },
+  {
+    "id": "agent.claude.attachment_read",
+    "description": "分页读取会话附件的真实字节、文件元数据及下一字节游标。Read attachment bytes.",
+    "keywords": [
+      "attachment read",
+      "分页读取会话附件的真实字节、文件元数据及下一字节游标"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console",
+      "agent.claude-code.extended.v1"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "attachment": {
+          "type": "string",
+          "description": "附件 ID。"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "输出或历史分页位置，默认0。"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536,
+          "description": "每次读取字节数，默认65536。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "attachment"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/attachment-chunk"
+    }
+  },
+  {
+    "id": "agent.claude.attachment_discard",
+    "description": "移除尚未用于消息的会话草稿附件，沿用原有所有权检查。Discard draft attachment.",
+    "keywords": [
+      "attachment discard",
+      "移除尚未用于消息的会话草稿附件，沿用原有所有权检查"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "attachment": {
+          "type": "string",
+          "description": "附件 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "attachment"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/attachment-discard"
+    }
+  },
+  {
+    "id": "agent.claude.send_with_attachments",
+    "description": "向指定原生 Claude 会话发送消息及已上传附件 ID；后续读取 session_state。Send with attachments.",
+    "keywords": [
+      "send with attachments",
+      "向指定原生 Claude 会话发送消息及已上传附件 ID；后续读取 session_state"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "text": {
+          "type": "string",
+          "description": "消息文本；纯附件消息可省略。"
+        },
+        "message_mode": {
+          "type": "string",
+          "description": "原生消息模式。",
+          "enum": [
+            "steer",
+            "queue"
+          ]
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "当前会话附件 ID。"
+          },
+          "minItems": 1,
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "attachments"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/message"
+    }
+  },
+  {
+    "id": "agent.claude.file_suggestions",
+    "description": "查询指定 Claude 项目会话内的文件名建议。Search project file suggestions.",
+    "keywords": [
+      "file suggestions",
+      "查询指定 Claude 项目会话内的文件名建议"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "query": {
+          "type": "string",
+          "description": "搜索关键词。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "query"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/file-suggestions"
+    }
+  },
+  {
+    "id": "agent.claude.project_settings",
+    "description": "读取 Claude 控制台现有项目配置及 revision；项目空间迁移留给 P 系列。Read project settings.",
+    "keywords": [
+      "project settings",
+      "读取 Claude 控制台现有项目配置及 revision；项目空间迁移留给 P 系列"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/settings"
+    }
+  },
+  {
+    "id": "agent.claude.set_project_settings",
+    "description": "按读取的 revision 完整提交现有 Claude 项目配置；执行端保留原校验。Update existing project settings.",
+    "keywords": [
+      "set project settings",
+      "按读取的 revision 完整提交现有 Claude 项目配置；执行端保留原校验"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "revision": {
+          "type": "string",
+          "description": "project_settings 返回的原 revision。"
+        },
+        "config": {
+          "type": "object",
+          "description": "读取的完整配置，仅修改获授权的字段。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "revision",
+        "config"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/settings"
+    }
+  },
+  {
+    "id": "agent.claude.rules",
+    "description": "读取项目及当前会话生效的规则、系统提示。Read Claude project instructions.",
+    "keywords": [
+      "rules",
+      "读取项目及当前会话生效的规则、系统提示"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/rules"
+    }
+  },
+  {
+    "id": "agent.claude.models",
+    "description": "读取已有 Claude 原生模型目录、版本及采样状态；不启动模型轮次。Read Claude model catalog.",
+    "keywords": [
+      "models",
+      "读取已有 Claude 原生模型目录、版本及采样状态；不启动模型轮次"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console",
+      "agent.claude-code.extended.v1"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/models"
+    }
+  },
+  {
+    "id": "agent.claude.refresh_models",
+    "description": "请求刷新 Claude 原生模型目录；使用 models 查询实际结果。Refresh Claude model catalog.",
+    "keywords": [
+      "refresh models",
+      "请求刷新 Claude 原生模型目录；使用 models 查询实际结果"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "force": {
+          "type": "boolean",
+          "description": "强制刷新，默认 false。"
+        }
+      },
+      "required": [
+        "device",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/models-refresh"
+    }
+  },
+  {
+    "id": "agent.claude.runtime_settings",
+    "description": "查询指定会话实际模型及思考强度设置。Read native runtime settings.",
+    "keywords": [
+      "runtime settings",
+      "查询指定会话实际模型及思考强度设置"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/runtime-settings"
+    }
+  },
+  {
+    "id": "agent.claude.runtime_apply",
+    "description": "设置指定会话模型及思考档位，返回实际确认结果。Apply native runtime settings.",
+    "keywords": [
+      "runtime apply",
+      "设置指定会话模型及思考档位，返回实际确认结果"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "settings": {
+          "type": "object",
+          "properties": {
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "模型 ID 或恢复默认。"
+            },
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                null
+              ]
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "settings"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/runtime-apply"
+    }
+  },
+  {
+    "id": "agent.claude.permission_mode",
+    "description": "切换指定会话的原生权限模式，仅允许已有界面模式；按用户授权操作。Change native permission mode.",
+    "keywords": [
+      "permission mode",
+      "切换指定会话的原生权限模式，仅允许已有界面模式；按用户授权操作"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "request": {
+          "type": "object",
+          "properties": {
+            "subtype": {
+              "type": "string",
+              "description": "固定原生操作。",
+              "enum": [
+                "set_permission_mode"
+              ]
+            },
+            "mode": {
+              "type": "string",
+              "description": "原生权限模式。",
+              "enum": [
+                "auto",
+                "default",
+                "acceptEdits",
+                "plan"
+              ]
+            }
+          },
+          "required": [
+            "subtype",
+            "mode"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "request"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/native-control"
+    }
+  },
+  {
+    "id": "agent.claude.context_usage",
+    "description": "读取指定会话的实际原生上下文使用摘要。Read context usage.",
+    "keywords": [
+      "context usage",
+      "读取指定会话的实际原生上下文使用摘要"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/context-usage"
+    }
+  },
+  {
+    "id": "agent.claude.token_usage",
+    "description": "读取 Claude 控制台已有 Token 使用统计。Read usage ledger.",
+    "keywords": [
+      "token usage",
+      "读取 Claude 控制台已有 Token 使用统计"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/token-usage"
+    }
+  },
+  {
+    "id": "agent.claude.refresh_token_usage",
+    "description": "请求刷新已有 Token 使用统计，不启动模型。Refresh usage ledger.",
+    "keywords": [
+      "refresh token usage",
+      "请求刷新已有 Token 使用统计，不启动模型"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/token-usage"
+    }
+  },
+  {
+    "id": "agent.claude.extensions",
+    "description": "查询指定会话的 MCP 连接、工具和 Skills 状态，不返回授权 Header。Read extensions.",
+    "keywords": [
+      "extensions",
+      "查询指定会话的 MCP 连接、工具和 Skills 状态，不返回授权 Header"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/extensions"
+    }
+  },
+  {
+    "id": "agent.claude.mcp_reconnect",
+    "description": "手动重连指定 Claude 会话内的 MCP Server。Reconnect MCP server.",
+    "keywords": [
+      "mcp reconnect",
+      "手动重连指定 Claude 会话内的 MCP Server"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "server": {
+          "type": "string",
+          "description": "extensions 返回的原生服务名。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "server"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/extension-action",
+      "defaults": {
+        "action": "reconnect"
+      }
+    }
+  },
+  {
+    "id": "agent.claude.reload_skills",
+    "description": "重新加载指定原生会话的 Skills。Reload Skills.",
+    "keywords": [
+      "reload skills",
+      "重新加载指定原生会话的 Skills"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/extension-action",
+      "defaults": {
+        "action": "reload-skills"
+      }
+    }
+  },
+  {
+    "id": "agent.claude.reload_plugins",
+    "description": "重新加载指定原生会话的 Plugins。Reload Plugins.",
+    "keywords": [
+      "reload plugins",
+      "重新加载指定原生会话的 Plugins"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/extension-action",
+      "defaults": {
+        "action": "reload-plugins"
+      }
+    }
+  },
+  {
+    "id": "agent.claude.quota_cancel",
+    "description": "取消指定会话额度恢复后的本次自动续接，不删除现有任务。Cancel quota continuation.",
+    "keywords": [
+      "quota cancel",
+      "取消指定会话额度恢复后的本次自动续接，不删除现有任务"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/quota-cancel"
+    }
+  }
+]

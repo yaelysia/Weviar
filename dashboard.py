@@ -55,6 +55,9 @@ CSRF = secrets.token_urlsafe(32)
 PROTOCOL = '2026-07-28'
 TASKS = 'io.modelcontextprotocol/tasks'
 GITHUB_RECEIVER = None
+GITHUB_OWNER_TOKEN = secrets.token_hex(32)
+GITHUB_RECEIVER_LOCK = threading.RLock()
+GITHUB_RECEIVER_ERROR = None
 
 
 def tail(path, limit=180000):
@@ -87,12 +90,102 @@ def quota():
     return subscription.query(STATE)
 
 
+def github_receiver_status():
+    store=github_events.Store(wb.STATE)
+    info={'running':GITHUB_RECEIVER is not None,'host':'127.0.0.1','port':github_events.PORT,
+          'config_path':str(store.state/github_events.CONFIG),'repositories':[],'invalid_entries':0}
+    try:
+        info.update(store.public_configuration())
+    except ValueError as error:
+        info['configuration_error']=str(error)
+    if GITHUB_RECEIVER_ERROR:
+        info['receiver_error']=GITHUB_RECEIVER_ERROR
+    return info
+
+
+def ensure_github_receiver():
+    global GITHUB_RECEIVER,GITHUB_RECEIVER_ERROR
+    with GITHUB_RECEIVER_LOCK:
+        if GITHUB_RECEIVER is None:
+            status=github_receiver_status()
+            if not status['repositories']:
+                GITHUB_RECEIVER_ERROR='没有可用的 GitHub Webhook 仓库配置'
+            else:
+                try:
+                    server=github_events.receiver(wb.STATE)
+                    thread=threading.Thread(target=server.serve_forever,name='github-webhook-http',daemon=True)
+                    try:
+                        thread.start()
+                    except BaseException:
+                        server.server_close()
+                        raise
+                    GITHUB_RECEIVER=server
+                    GITHUB_RECEIVER_ERROR=None
+                except OSError as error:
+                    GITHUB_RECEIVER_ERROR='GitHub Webhook 接收器未启动：'+str(error)
+        return github_receiver_status()
+
+
+def submit_github_watch(route, arguments, *, expected_session=None):
+    session = expected_session if expected_session is not None else wb.state(route).get('session_id')
+
+    def check_new_watch():
+        state = wb.state(route)
+        if state.get('session_id') != session:
+            raise ValueError('原生会话已变化')
+        if not state.get('native', {}).get('github_event_watch'):
+            raise ValueError('当前 Claude 会话尚未加载 GitHub 监听支持，请空闲后重新续接原会话')
+        if GITHUB_RECEIVER is None and wb.NODE_STATE:
+            ensure_github_receiver()
+        if GITHUB_RECEIVER is None:
+            raise ValueError('GitHub Webhook 接收器未启动，请检查当前执行节点的 Webhook 配置')
+
+    return github_events.Store(wb.STATE).submit(route, session, arguments, before_create=check_new_watch)
+
+
+def github_owner_operation(operation, arguments):
+    store = github_events.Store(wb.STATE)
+    if not isinstance(arguments, dict):
+        raise ValueError('监听操作参数无效')
+    if operation == 'receiver_status':
+        return github_receiver_status()
+    if operation == 'receiver_start':
+        return ensure_github_receiver()
+    if operation == 'list':
+        return store.owner_list(arguments.get('cursor', 0), arguments.get('limit', 50))
+    if operation == 'get':
+        return store.owner_status(arguments.get('task_id'))
+    if operation == 'events':
+        return store.owner_events(arguments.get('task_id'), arguments.get('offset', 0), arguments.get('limit', 50))
+    if operation == 'cancel':
+        return {'accepted': True, 'record': store.owner_cancel(arguments.get('task_id'))}
+    if operation == 'watch':
+        session = arguments.get('session')
+        if not isinstance(session, str) or not session or not isinstance(arguments.get('request_id'), str):
+            raise ValueError('请选择原生会话并提供监听提交 ID')
+        route = sessions.resolve(arguments.get('id'), session, require=True)
+        params = {k: v for k, v in arguments.items() if k not in ('id', 'session')}
+        task = submit_github_watch(route, params, expected_session=session)
+        return store.owner_status(task['taskId'])
+    raise ValueError('未知监听操作')
+
+
+def session_tools():
+    return [codex_tasks.codex_owned.tool_schema(codex_tasks.TOOL), codex_tasks.DEVICES_TOOL,
+            codex_tasks.MODELS_TOOL, codex_tasks.OUTPUT_TOOL, codex_tasks.ANSWER_TOOL, github_events.TOOL]
+
+
+def session_toolset_revision():
+    return hashlib.sha256(json.dumps(session_tools(), sort_keys=True, separators=(',',':'),
+                                      ensure_ascii=True).encode('ascii')).hexdigest()
+
+
 def rpc_response(project_id, request):
-    identifier = request.get('id')
+    if 'id' not in request:
+        return None
+    identifier = request['id']
     method = request.get('method')
     params = request.get('params', {})
-    meta = params.get('_meta', {})
-    capabilities = meta.get('io.modelcontextprotocol/clientCapabilities', {}).get('extensions', {})
     def answer(value):
         return {'jsonrpc': '2.0', 'id': identifier, 'result': value}
     def error(code, message, data=None):
@@ -100,10 +193,22 @@ def rpc_response(project_id, request):
         if data is not None:
             value['data'] = data
         return {'jsonrpc': '2.0', 'id': identifier, 'error': value}
+    if not isinstance(method, str):
+        return error(-32600, 'Invalid request')
+    if not isinstance(params, dict):
+        return error(-32602, 'Invalid params')
+    meta = params.get('_meta', {})
+    if not isinstance(meta, dict):
+        return error(-32602, 'Invalid metadata')
+    client = meta.get('io.modelcontextprotocol/clientCapabilities', {})
+    capabilities = client.get('extensions', {}) if isinstance(client, dict) else None
+    if not isinstance(capabilities, dict):
+        return error(-32602, 'Invalid client capabilities')
     if method == 'server/discover':
         return answer({'resultType': 'complete', 'supportedVersions': [PROTOCOL],
             'capabilities': {'tools': {}, 'extensions': {TASKS: {}}},
-            '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'project-workbench', 'version': '1.2'}},
+            '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'project-workbench', 'version': '1.2'},
+                      'wevia/toolsetRevision':session_toolset_revision()},
             'instructions': 'delegate_to_codex 可派单给 Codex。传入 device 和目标项目的绝对路径 workspace 可选择已配对设备。'
                 '遇到 state=question 时，用 answer_codex_question 回答并继续；'
                 'list_codex_devices 查看接单设备，list_codex_models 查询模型和思考档位，get_codex_output 查看日志。'
@@ -112,9 +217,7 @@ def rpc_response(project_id, request):
     if meta.get('io.modelcontextprotocol/protocolVersion') != PROTOCOL:
         return error(-32022, 'Unsupported protocol version', {'supportedVersions': [PROTOCOL]})
     if method == 'tools/list':
-        return answer({'resultType': 'complete', 'tools': [
-            codex_tasks.TOOL, codex_tasks.DEVICES_TOOL, codex_tasks.MODELS_TOOL, codex_tasks.OUTPUT_TOOL,
-            codex_tasks.ANSWER_TOOL, github_events.TOOL]})
+        return answer({'resultType': 'complete', 'tools': session_tools()})
     if method == 'notifications/initialized':
         return None
     if (method == 'tools/call' and params.get('name') in (
@@ -132,12 +235,7 @@ def rpc_response(project_id, request):
             if params.get('name') == codex_tasks.ANSWER_TOOL['name']:
                 return answer(codex_tasks.answer_tool(project_id, arguments))
             if params.get('name') == github_events.TOOL['name']:
-                if GITHUB_RECEIVER is None:
-                    raise ValueError('GitHub Webhook 接收器未启动，请检查协作台的 GitHub Webhook 配置')
-                state = wb.state(project_id)
-                if not state.get('native', {}).get('github_event_watch'):
-                    raise ValueError('当前 Claude 会话尚未加载 GitHub 监听支持，请空闲后重新续接原会话')
-                return answer(github_events.Store(wb.STATE).submit(project_id, state.get('session_id'), arguments))
+                return answer(submit_github_watch(project_id,arguments))
             read = {codex_tasks.DEVICES_TOOL['name']: codex_tasks.list_devices,
                     codex_tasks.MODELS_TOOL['name']: codex_tasks.list_models,
                     codex_tasks.OUTPUT_TOOL['name']: codex_tasks.read_output}.get(params.get('name'))
@@ -345,7 +443,9 @@ class Handler(HTTPHandler):
             elif url.path == '/health':
                 self.send_value(200, {'app': 'wevia-claude' if wb.NODE_STATE else 'wevia-workbench',
                                       'root': str(ROOT), **({'owner': getpass.getuser(), 'state': str(STATE),
-                                         'version': __import__('wevia_update').VERSION, **native_features.session_capabilities()} if wb.NODE_STATE else {})})
+                                         'version': __import__('wevia_update').VERSION, 'extended_operations': True, 'github_watch_operations':True,
+                                         'codex_owner_port': codex_tasks.codex_owned.owner_port(),
+                                         **native_features.session_capabilities()} if wb.NODE_STATE else {})})
             elif url.path == '/api/pigeons':
                 self.send_value(200, pigeons_devices.status())
             elif url.path == '/api/projects':
@@ -361,6 +461,8 @@ class Handler(HTTPHandler):
                 self.send_value(200, sessions.catalog(query.get('id',[''])[0],refresh=query.get('refresh',['0'])[0]=='1'))
             elif url.path == '/api/session-history':
                 self.send_value(200, sessions.history(query.get('id',[''])[0],query.get('session',[''])[0],int(query.get('offset',['0'])[0])))
+            elif url.path == '/api/models':
+                self.send_value(200, {'model_catalog': model_catalog.status(query.get('id',[''])[0])})
             elif url.path == '/api/tool-detail':
                 self.send_value(200, session_service.tool(query.get('id',[''])[0],query.get('session',[''])[0],query.get('tool',[''])[0],int(query.get('offset',['0'])[0])))
             elif url.path == '/api/tool-image':
@@ -371,6 +473,21 @@ class Handler(HTTPHandler):
                 project=query.get('id',[''])[0]
                 route=sessions.resolve(project,query.get('session',[''])[0]) or project
                 self.send_value(200, wb.rpc(route,'task_output',session_id=query.get('session',[''])[0],task_id=query.get('task',[''])[0],offset=int(query.get('offset',['0'])[0])))
+            elif url.path == '/api/attachment-chunk':
+                import base64
+                meta, file = attachments.find(query.get('id',[''])[0], query.get('session',[''])[0],
+                                              query.get('attachment',[''])[0])
+                size = file.stat().st_size
+                offset = int(query.get('offset',['0'])[0])
+                limit = int(query.get('limit',['65536'])[0])
+                if not 0 <= offset <= size or not 1 <= limit <= 65536:
+                    raise ValueError('附件读取位置或长度无效')
+                with file.open('rb') as stream:
+                    stream.seek(offset)
+                    raw = stream.read(limit)
+                next_offset = offset + len(raw)
+                self.send_value(200, {'attachment': meta, 'data': base64.b64encode(raw).decode('ascii'),
+                    'encoding': 'base64', 'offset': offset, 'next_offset': next_offset, 'size': size, 'more': next_offset < size})
             elif url.path in ('/api/attachment', '/api/attachment-preview'):
                 meta, file = attachments.find(query.get('id', [''])[0], query.get('session', [None])[0], query.get('attachment', [''])[0])
                 if url.path == '/api/attachment-preview':
@@ -456,6 +573,23 @@ class Handler(HTTPHandler):
                 MCPHandler.mcp(self, url)
             else:
                 self.reject_post(404,'页面不存在')
+            return
+        if wb.NODE_STATE and url.path == '/api/github-owner':
+            import wevia_loopback
+            token = self.headers.get('X-Wevia-Github-Owner', '')
+            if (not self.local_host() or self.headers.get('Origin') is not None
+                    or not token.isascii() or not hmac.compare_digest(token, GITHUB_OWNER_TOKEN)
+                    or not wevia_loopback.owned_by_node_account(self.connection)):
+                self.reject_post(403, '需要执行账户凭证')
+                return
+            try:
+                request = self.body()
+                result = github_owner_operation(request.get('operation'), request.get('arguments'))
+                self.send_value(200, result)
+            except (ValueError, KeyError, TypeError) as error:
+                self.send_value(400, {'error': str(error)})
+            except Exception as error:
+                self.send_value(500, {'error': str(error)})
             return
         if (not self.local_host() or self.headers.get('X-Workspace-Token') != CSRF
                 or self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')):
@@ -607,7 +741,8 @@ def dashboard_health(timeout):
     expected = {'root': str(ROOT), 'app': 'wevia-workbench'}
     if wb.NODE_STATE:
         from wevia_update import VERSION
-        expected.update(app='wevia-claude', state=str(STATE), owner=getpass.getuser(), version=VERSION)
+        expected.update(app='wevia-claude', state=str(STATE), owner=getpass.getuser(), version=VERSION,
+                        codex_owner_port=codex_tasks.codex_owned.owner_port())
     if not isinstance(health, dict) or any(health.get(key) != value for key, value in expected.items()):
         raise RuntimeError('端口已被其他控制台或程序占用')
 
@@ -719,12 +854,14 @@ def main():
             wb.retire_legacy_tunnel()
             mcp_server = LoopbackServer(('127.0.0.1', wb.MCP_PORT), MCPHandler)
             threading.Thread(target=mcp_server.serve_forever, name='mcp-http', daemon=True).start()
+        if wb.NODE_STATE:
+            # The public dashboard and its browser CSRF can be SSH-forwarded.
+            # Only the target node reads this process-scoped account credential.
+            bridge.save(wb.STATE / 'github-owner.json', GITHUB_OWNER_TOKEN)
         if (wb.STATE / github_events.CONFIG).is_file():
-            try:
-                GITHUB_RECEIVER = github_events.receiver(wb.STATE)
-                threading.Thread(target=GITHUB_RECEIVER.serve_forever, name='github-webhook-http', daemon=True).start()
-            except OSError as error:
-                print(f'GitHub Webhook 接收器未启动：{error}', flush=True)
+            status=ensure_github_receiver()
+            if not status['running']:
+                print(status.get('receiver_error') or 'GitHub Webhook 接收器未启动',flush=True)
         wb.restore_watchers()
         wb.start_connection_monitor()
         if not wb.NODE_STATE:

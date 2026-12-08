@@ -1,11 +1,38 @@
 ---
 name: workbench-remote
-description: 通过织域 Wevia 已配对的设备连接执行 SSH 命令、打开远程终端或接回持久会话。适用于用户明确要在另一台织域设备上查看或操作时。
+description: 使用织域 Wevia MCP 和 CLI 选择设备、运行命令、持久任务、文件与云盘传输、Codex/Claude 协作及 GitHub 事件监听。涉及多设备操作、远端开发或接回任务时使用。
 ---
 
 <!-- Managed by Claude Workbench -->
 
-通过当前 Agent 的 Shell 运行下列 Wevia CLI。路径由当前织域安装填入，在安装此 Skill 的系统和用户账户下使用。
+# Wevia Agent 操作指南
+
+优先使用已经接通的 Wevia MCP；它提供真实结构化能力、目标身份和任务状态。CLI 是 SSH 与交互终端的原生补充。不要为了调用 MCP 而重新实现 Git、Shell 或 Rclone。
+
+## 入口与选择
+
+- MCP 地址从当前节点「Agent 接入」取得（默认 http://127.0.0.1:18769/mcp）。安装 Skill 不代表客户端已接通 MCP。普通入口使用节点运行账户；受管 Claude 会话使用其实际配置的凭证。
+- 已知工具直接调用；不熟悉的操作用 `list_capabilities(query=...,detail="schema")`，按工具名、关键词、domain/group 筛选。无 query 的首个 summary 页提供 groups 概览。用 `describe_capability(id=...)` 或 ids 查询精确 Schema。通过 `call_capability(id=...,arguments=...)` 执行长尾能力，不强制先发现。
+- `local` 指 MCP 接入节点，不一定是 Agent 客户端设备。先用 `list_devices(paired_only=true,include=["resources"])` 和 `get_device_status` 选择真实目标；共享发现不等于配对或授权。远端执行及写操作按 Schema 保留当前 connection，不把旧代次当作稳定任务 ID。
+- 长任务保存实际返回的 task 引用；通过 `list_tasks`、`get_task`、`get_task_output`、`cancel_task` 访问原所有者。accepted、queued、waiting_event 等不代表完成；状态未知不盲目重放。
+- 普通 MCP 与受管 Claude 的 Tasks 票据工具同名时，按本次实际 tools/list 的 Schema 调用。旧版节点可能只有三个通用工具和旧 Claude 组件能力；不假设新版接口可用。
+
+## 按需读取
+
+只读取当前任务相关的参考文件，不把整个能力清单全部加载进上下文：
+
+| 任务 | 参考 |
+| --- | --- |
+| 设备选择、硬件/环境、配对、维护与更新 | [devices.md](references/devices.md) |
+| 运行命令、持久终端、后台任务、断线接回 | [terminal.md](references/terminal.md) |
+| 目录、复制、传输、云盘容量及策略 | [storage.md](references/storage.md) |
+| Codex 派单、模型、审批、恢复与分叉 | [codex.md](references/codex.md) |
+| Claude 会话、附件、运行设置、MCP 自愈 | [claude.md](references/claude.md) |
+| GitHub 监听、事件结果与会话投递 | [events.md](references/events.md) |
+
+参数及可用性以当前 MCP 的 Schema、目标状态和实际执行结果为准，参考文件只是工作流指南。
+
+## CLI 原生入口
 
 ```text
 __WORKBENCH_COMMAND__ devices
@@ -14,12 +41,4 @@ __WORKBENCH_COMMAND__ ssh DEVICE
 __WORKBENCH_COMMAND__ attach DEVICE SESSION_ID
 ```
 
-- 先用 `devices` 确认本机已配对的目标、平台和 SSH 账户。名称有歧义时使用完整设备 ID。中控台共享目录里的设备需要完成本机配对和对端授权才可操作。连接配置缺失时在中控台探测目标。
-- 单次命令使用 `ssh DEVICE -- "命令"`，按目标 Shell 编写，并在本机将含空格或操作符的命令作为一个参数传入。项目路径和文件版本以目标账户实际看到的工作区为准。通过 Shell 工具读取原始输出和退出码。
-- `ssh DEVICE` 打开交互终端。已有持久终端时，用 `attach` 和目标的会话 ID 接回，需要交互式 TTY。离开查看后目标会话继续运行。
-- 设备在中控台点「退出织域」后会停止接入。需要重新连接时，在目标设备启动 Wevia，再探测设备并接回持久终端。
-- 中控台远程管理 Windows 节点时，配对使用的 SSH 账户需要与目标 Wevia 节点的运行账户一致。同一账户的 SSH 和桌面会话可以使用同一管理入口。若仍提示无法核验账户，确认发起方和目标节点都已更新，再重新探测目标。
-- 用户可从织域中控台的「存储」页浏览和复制本机、配对设备及配置好的 Rclone 远端，并查看、取消传输或核对文件明细。跨设备文件访问沿用同一配对和 SSH 账户。
-- 通过 Wevia MCP 操作已注册能力时，先调用 `list_capabilities`，在 `mcp_capabilities` 核对可调用的能力，再用 `describe_capability` 和 `call_capability`。操作 Claude Code 历史时，从执行节点的项目及会话列表取得实际项目 ID 和原生会话 ID。本 Skill 的 CLI 入口用于设备 SSH 和终端会话。
-
-织域更新后，新开的 Agent 会话会加载同一节点刷新后的 Skill。
+使用当前安装账户的实际命令路径；单次 SSH 按目标 Shell 编写；交互式 attach 需要 TTY。无 MCP 或目标仅支持 SSH 时仍可用 CLI。CLI 不能替代未实现的结构化任务接口。

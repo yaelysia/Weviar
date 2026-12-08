@@ -213,7 +213,8 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
             if !owned(c).await {
                 return reject(403, "无法确认管理连接属于目标节点运行账户。");
             }
-            SMALL
+            // Authenticated management carries the original MCP watch arguments.
+            LARGE
         }
         "/api/directory" => {
             if h.contains_key("origin") || !media(h) {
@@ -224,6 +225,11 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
         _ if mcp => {
             if h.contains_key("origin") && header(h, "origin") != Some(&server.origin) {
                 return reject(403, "请求来源无效。");
+            }
+            // Bare MCP is an account-local service. Bound session URLs
+            // instead validate the credential issued for the native session.
+            if path == "/mcp" && !owned(c).await {
+                return reject(403, "无法确认 MCP 连接属于节点运行账户。");
             }
             LARGE
         }
@@ -252,6 +258,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
             return reject(400, "仅接受 JSON-RPC 对象。");
         }
         let route = path.strip_prefix("/mcp/").map(str::to_owned);
+        let wake = capabilities::mutates(&data);
         return match tokio::task::spawn_blocking(move || {
             let mut host = node.as_ref();
             if let Some(route) = route {
@@ -262,7 +269,12 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
         })
         .await
         {
-            Ok(Ok(Some(v))) => reply(200, v),
+            Ok(Ok(Some(v))) => {
+                if wake && v.get("error").is_none() && v["result"]["isError"] != true {
+                    server.events.wake();
+                }
+                reply(200, v)
+            },
             Ok(Ok(None)) => blob(202, "application/json", Bytes::new()),
             Ok(Err(capabilities::Failure::Unauthorized)) => reject(401, "原生会话凭证无效"),
             Ok(Err(capabilities::Failure::Http(code, msg))) => {
@@ -278,8 +290,10 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
     if !data.is_object() {
         return reject(400, "请求格式无效。");
     }
+    let github_read = data["operation"] == "github-owner"
+        && matches!(data["params"]["operation"].as_str(), Some("receiver_status" | "list" | "get" | "events"));
     let wake = if path == "/api/node-manage" {
-        !matches!(
+        !github_read && !matches!(
             data["operation"].as_str(),
             Some(
                 "status"
@@ -288,6 +302,11 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
                     | "cloud-capacity"
                     | "agent-info"
                     | "transfer-list"
+                    | "transfer-results"
+                    | "task-management-list"
+                    | "codex-task-list"
+                    | "task-management-get"
+                    | "task-management-log"
                     | "logs"
                     | "transfer-log"
             )

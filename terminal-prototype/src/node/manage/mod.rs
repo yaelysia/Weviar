@@ -18,6 +18,7 @@ pub trait Host {
     fn app(&self) -> &Path;
     fn local(&self) -> Result<Value>;
     fn manage_state(&self) -> Value;
+    fn github_owner(&self, params: &Value) -> Result<Value>;
     fn operate(&self, request: &Value) -> Result<Value>;
     fn terminal(&self, endpoint: &str, action: &str, id: &str) -> Result<Value>;
     fn snapshots(&self) -> &Snapshots;
@@ -55,6 +56,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         | "resources"
         | "cloud-summary"
         | "transfer-list"
+        | "task-management-list"
         | "agent-info"
         | "agent-refresh"
         | "environment"
@@ -69,7 +71,12 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "cloud-capacity" => &["remote", "refresh"],
         "cloud-policy" => &["remote", "policy"],
         "logs" => &["kind"],
-        "transfer-log" => &["job"],
+        "transfer-log" | "transfer-cancel" => &["job"],
+        "transfer-results" => &["job","offset"],
+        "task-management-get" | "task-management-log" => &["category","job"],
+        "github-owner" => &["operation", "arguments"],
+        "codex-task-list" => &["limit","cursor"],
+        "codex-task-cancel" => &["id"],
         "agent-install" => &["agent"],
         "agent-cli" => &["agent", "mode"],
         "process-list" | "process-refresh" => &["query"],
@@ -138,6 +145,7 @@ fn response(endpoint: &str, v: Value) -> Result<Value> {
         v["endpoint"] == endpoint && v.get("result").is_some(),
         "管理响应的节点身份不匹配。"
     );
+    ensure!(v["result"].is_object(), "目标节点管理结果格式无效。");
     Ok(v["result"].clone())
 }
 pub fn invoke(
@@ -159,6 +167,10 @@ pub fn invoke(
         .filter(|v| v.is_object())
         .unwrap_or(&peer["last_node"]);
     let terminal = action.starts_with("terminal-");
+    if matches!(action,"transfer-results"|"transfer-cancel"|"task-management-list"|"task-management-get"|"task-management-log") {
+        ensure!(info["capabilities"].as_array().is_some_and(|items|items.iter().any(|v|v=="node.task-access.v1")),
+            "目标节点尚不支持 M2 任务访问，请更新并重新探测");
+    }
     ensure!(
         info["capabilities"].as_array().is_some_and(|items| items
             .iter()
@@ -183,7 +195,7 @@ pub fn invoke(
     ensure!(ssh.len() >= 3, "无效的 SSH 连接。");
     // A 403 precedes execution. Legacy terminal RPCs use the standalone
     // terminal binary over the same verified account and host key.
-    if terminal && info["control_version"] == 1 {
+    if terminal {
         ensure!(
             matches!(
                 info["platform"].as_str(),
@@ -313,6 +325,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
                 "busy":state["busy"],"resources":h.manage_resources(false)?}),
             )
         }
+        "github-owner" => h.github_owner(p),
         "resources" => Ok(json!({"accepted":true,"resources":h.manage_resources(true)?})),
         "logs" => {
             let path = match text(p, "kind")? {
@@ -330,6 +343,32 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
         "transfer-list" => {
             Ok(json!({"jobs":h.operate(&json!({"action":"storage-status"}))?["jobs"]}))
         }
+        "transfer-results" => h.operate(&json!({"action":"storage-results","job":p["job"],"offset":p["offset"]})),
+        "transfer-cancel" => h.operate(&json!({"action":"storage-cancel","job":p["job"]})),
+        "task-management-list" => {
+            let mut rows=Vec::new();
+            for category in ["codex","claude-code","power"] {
+                let mut row=job_status(h.state(),category)?;
+                if row["id"].as_str().is_some_and(|id|valid_id(id,32)) {
+                    row["category"]=json!(category);
+                    rows.push(row);
+                }
+            }
+            Ok(json!({"jobs":rows}))
+        }
+        "task-management-get" | "task-management-log" => {
+            let category=text(p,"category")?;
+            ensure!(matches!(category,"codex"|"claude-code"|"power"),"未知管理任务类别");
+            let job=text(p,"job")?;
+            ensure!(valid_id(job,32),"管理任务 ID 无效");
+            let mut row=job_status(h.state(),category)?;
+            ensure!(row["id"]==job,"该管理任务已被替换或不存在");
+            row["category"]=json!(category);
+            if action=="task-management-get" {return Ok(row);}
+            let result=tail(&h.state().join("management-jobs").join(category).join("job.log"))?;
+            ensure!(job_status(h.state(),category)?["id"]==job,"管理任务已变更，请重新查询");
+            Ok(result)
+        }
         "transfer-log" => {
             let id = text(p, "job")?;
             ensure!(valid_id(id, 32), "复制任务编号无效。");
@@ -337,6 +376,8 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             ensure!(dir.join("job.json").is_file(), "找不到复制任务。");
             tail(&dir.join("transfer.log"))
         }
+        "codex-task-list" => crate::agent::owned::execute(&json!({"op":"codex-list","limit":p["limit"],"cursor":p["cursor"]}),None),
+        "codex-task-cancel" => crate::agent::owned::execute(&json!({"op":"codex-cancel","id":p["id"]}),None),
         "agent-info" => h.snapshots().agents(h),
         "agent-cli" => {
             let kind = text(p, "agent")?;
@@ -451,6 +492,7 @@ mod tests {
         fn local(&self) -> Result<Value> {
             Ok(json!({"endpoint":"synthetic","capabilities":["terminal.sessions"]}))
         }
+        fn github_owner(&self, _: &Value) -> Result<Value> { bail!("unused") }
         fn manage_state(&self) -> Value {
             json!({"custom_name":"node","port":2222,"running":false,"busy":false,"message":"ready"})
         }

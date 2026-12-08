@@ -243,6 +243,7 @@ impl Node {
             let node = weak.upgrade().context("节点已退出。")?;
             let codex = provider.is_ok_and(|p| crate::agent::probe::ready(&p, force_agents));
             let term = components::terminal_ready();
+            let term_agent = term && components::terminal_agent_ready();
             let claude = node.claude.value()["ready"] == true
                 && node
                     .peers
@@ -255,7 +256,7 @@ impl Node {
                         &node.version,
                     )
                     .is_ok();
-            Ok(json!({"codex":codex,"terminal":term,"claude":claude}))
+            Ok(json!({"codex":codex,"terminal":term,"terminal_agent":term_agent,"claude":claude}))
         });
     }
     pub fn resources(&self, force: bool) -> Value {
@@ -283,8 +284,13 @@ impl Node {
             caps.push("storage.peer-transfer.v1");
         }
         let agents = self.agents.value();
+        caps.extend(["terminal.command.v1","agent.codex.owned.v1"]);
+        caps.push("node.task-access.v1");
         if agents["terminal"] == true {
-            caps.push("terminal.sessions");
+            caps.extend(["terminal.sessions","terminal.background.v1"]);
+        }
+        if agents["terminal_agent"] == true {
+            caps.push("terminal.agent.v1");
         }
         let offered = super::json_file(&self.state.join("providers.json")).unwrap_or_default();
         if agents["codex"] == true
@@ -304,6 +310,10 @@ impl Node {
             if discovery["native_history"] == true {
                 caps.push("agent.claude-code.history");
             }
+            if discovery["native_rename"]==true {caps.push("agent.claude-code.rename");}
+            if discovery["native_fork"]==true {caps.push("agent.claude-code.fork");}
+            if discovery["extended_operations"]==true {caps.push("agent.claude-code.extended.v1");}
+            if discovery["github_watch_operations"]==true {caps.push("event.github.watch.v1");}
         }
         let device = self.device();
         let name = device["name"]
@@ -816,6 +826,14 @@ impl manage::Host for Node {
     fn local(&self) -> Result<Value> {
         Node::local(self)
     }
+    fn github_owner(&self, params: &Value) -> Result<Value> {
+        let base = self.component_target("local", capabilities::CLAUDE)?.url;
+        let state = components::claude_state(&self.state)?;
+        let token: String = serde_json::from_reader(fs::File::open(state.join("github-owner.json"))
+            .context("当前 Claude 组件不支持执行账户事件访问，请更新节点")?)?;
+        capabilities::owner_component_post(&base, "/api/github-owner", "X-Wevia-Github-Owner",
+            &token, params, Duration::from_secs(35)).map_err(anyhow::Error::msg)
+    }
     fn manage_state(&self) -> Value {
         let device = self.device();
         let life = self.lifecycle.lock().unwrap();
@@ -930,7 +948,16 @@ impl manage::Host for Node {
         manage::start_job(&self.app, &self.state, "power", action)
     }
 }
+mod mcp;
+
 impl capabilities::Host for &Node {
+    fn native_catalog(&self) -> bool { true }
+    fn catalog_devices(&mut self) -> std::result::Result<Vec<Value>, String> {
+        mcp::snapshot(self).map_err(|e| e.to_string())
+    }
+    fn native_operation(&mut self, id: &str, args: &Value) -> std::result::Result<Value, String> {
+        mcp::invoke(self, id, args).map_err(|e| e.to_string())
+    }
     fn devices(&mut self) -> std::result::Result<Value, String> {
         let value = (|| -> Result<Value> {
             let local = self.local()?;

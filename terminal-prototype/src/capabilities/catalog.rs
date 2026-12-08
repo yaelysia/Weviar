@@ -1,0 +1,540 @@
+//! Agent-facing catalog. The declared schema is shared by discovery, direct
+//! tools and generic calls. Existing business modules retain their own checks.
+use super::{definition, fields, Host, CLAUDE};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::{collections::BTreeMap,sync::OnceLock};
+
+#[derive(Deserialize)]
+struct Operation {
+    id: String,
+    description: String,
+    #[serde(default)]
+    keywords: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    scope: String,
+    #[serde(default)]
+    required_capabilities: Vec<String>,
+    #[serde(default)]
+    requires_rclone: bool,
+    direct_tool: Option<String>,
+    read_only: bool,
+    #[serde(default)]
+    destructive: bool,
+    schema: Value,
+    #[serde(default)]
+    component: Option<Value>,
+}
+impl Operation {
+    fn domain(&self) -> &str {
+        self.id.split('.').next().unwrap()
+    }
+    fn group(&self) -> &str {
+        self.id.rsplit_once('.').unwrap().0
+    }
+    fn annotations(&self) -> Value {
+        json!({"readOnlyHint":self.read_only,"destructiveHint":self.destructive})
+    }
+    fn entry(&self, schema: bool) -> Value {
+        let mut row = json!({
+            "id": self.id, "domain": self.domain(), "group": self.group(),
+            "description": self.description, "tags": self.tags, "scope": self.scope,
+            "required_capabilities": self.required_capabilities,
+            "requires_rclone": self.requires_rclone,
+            "annotations": self.annotations()
+        });
+        if let Some(name) = &self.direct_tool {
+            row["direct_tool"] = json!(name);
+        }
+        if schema {
+            row["inputSchema"] = self.schema.clone();
+        }
+        row
+    }
+    fn score(&self, query: &str) -> Option<u32> {
+        if query.is_empty() {
+            return Some(0);
+        }
+        if self.id == query {
+            return Some(100);
+        }
+        if self.direct_tool.as_deref()==Some(query) {
+            return Some(98);
+        }
+        if self.group() == query || self.domain() == query {
+            return Some(90);
+        }
+        let desc = self.description.to_lowercase();
+        let keywords: Vec<_> = self.keywords.iter().map(|s| s.to_lowercase()).collect();
+        let normalized=search_words(query);
+        let direct=self.direct_tool.as_deref().map(search_words).unwrap_or_default();
+        if !normalized.is_empty() && direct==normalized {
+            return Some(95);
+        }
+        if keywords.iter().any(|s| s == query) {
+            return Some(80);
+        }
+        if self.id.contains(query) {
+            return Some(70);
+        }
+        if desc.contains(query) || keywords.iter().any(|s| s.contains(query)) {
+            return Some(60);
+        }
+        // Chinese queries need not be separated by spaces. A meaningful
+        // contained keyword is a lower-ranked match, not a promise of support.
+        if keywords.iter().any(|s| s.chars().count() >= 2 && query.contains(s.as_str())) {
+            return Some(40);
+        }
+        if !normalized.is_empty() && normalized.split_whitespace().all(|word|
+            self.id.contains(word) || direct.contains(word) || desc.contains(word) ||
+            keywords.iter().any(|s| s.contains(word)) ||
+            self.tags.iter().any(|s| s.contains(word))) {
+            return Some(30);
+        }
+        None
+    }
+}
+fn search_words(value:&str)->String {
+    value.split(|c:char|c.is_whitespace()||matches!(c,'_'|'-'|'.'|'/'))
+        .filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase()
+}
+static OPERATIONS: OnceLock<Vec<Operation>> = OnceLock::new();
+static TOOLS: OnceLock<Value> = OnceLock::new();
+
+fn operations() -> &'static [Operation] {
+    OPERATIONS.get_or_init(|| {
+        let mut ops: Vec<Operation> =
+            serde_json::from_str(include_str!("m0.json")).expect("M0 capability catalog");
+        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m1.json")).expect("M1 capability catalog"));
+        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m2.json")).expect("M2 capability catalog"));
+        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m3.json")).expect("M3 capability catalog"));
+        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m4.json")).expect("M4 capability catalog"));
+        // The pre-existing Claude manifest remains the source of its exact
+        // parameters and component routes. Canonical IDs are aliases, not new
+        // implementations or a second manifest.
+        let def = definition(CLAUDE).expect("Claude manifest");
+        for (action, name, direct, keywords) in [
+            ("projects", "projects", Some("list_claude_projects"), "Claude 项目,Claude projects"),
+            ("register_project", "register_project", None, "登记工作目录,register project"),
+            ("sessions", "sessions", Some("list_claude_sessions"), "Claude 会话,Claude sessions"),
+            ("new_session", "create", None, "创建会话,new session"),
+            ("resume_session", "resume", None, "恢复会话,resume session"),
+            ("send", "send", None, "发送消息,send message"),
+            ("session_state", "state", None, "会话状态,session state"),
+            ("history", "history", None, "历史消息,session history"),
+            ("respond", "respond", None, "回答审批,answer permission"),
+            ("interrupt", "interrupt", None, "中断回合,interrupt turn"),
+        ] {
+            let a = &def["actions"][action];
+            let required = fields(a, "required");
+            let optional = fields(a, "optional");
+            let mut props: Map<String, Value> = required.iter().chain(&optional)
+                .map(|&key| (key.to_owned(), def["parameters"][key].clone())).collect();
+            props.insert("device".into(), json!({"type":"string","description":"Full target node ID, or local for the connected Wevia node."}));
+            let mut req = vec!["device"];
+            req.extend(required);
+            let mut caps = vec![CLAUDE.to_owned()];
+            if action == "history" {
+                caps.push("agent.claude-code.history".into());
+            }
+            ops.push(Operation {
+                id: format!("agent.claude.{name}"),
+                description: a["description"].as_str().unwrap().into(),
+                keywords: keywords.split(',').map(str::to_owned).collect(),
+                tags: vec!["development".into(), "agent".into()],
+                scope: "device".into(), required_capabilities: caps,
+                requires_rclone: false, direct_tool: direct.map(str::to_owned),
+                read_only: a["method"] == "GET", destructive: a["method"] != "GET", component: Some(a.clone()),
+                schema: json!({"type":"object","properties":props,"required":req,"additionalProperties":false}),
+            });
+        }
+        for op in ops.iter_mut().filter(|op| op.component.is_some()) {
+            op.schema["properties"]["connection"] = json!({
+                "type":"string",
+                "description":"Current pairing from get_device_status. Required for remote writes, optional for remote reads. Omit on the local node."
+            });
+        }
+        ops.sort_by(|a,b| a.id.cmp(&b.id));
+        ops
+    })
+}
+fn object(properties: Value) -> Value {
+    json!({"type":"object","properties":properties,"additionalProperties":false})
+}
+fn text() -> Value { json!({"type":"string"}) }
+fn schema_list() -> Value {
+    object(json!({
+        "query": {"type":"string","description":"Chinese or English keyword, action ID, or use case."},
+        "domain":text(), "group":text(), "tag":text(),
+        "device":{"type":"string","description":"Target for device-scoped availability; access-node operations remain local."},
+        "available_only":{"type":"boolean","description":"Only candidates supported by current samples; does not guarantee authorization or successful execution. Defaults to false."},
+        "detail":{"type":"string","enum":["summary","schema"]},
+        "limit":{"type":"integer","minimum":1,"maximum":50},
+        "cursor":{"type":"integer","minimum":0}
+    }))
+}
+fn schema_describe() -> Value {
+    object(json!({"id":text(),"group":text(),"ids":{"type":"array","items":text(),"minItems":1,"maxItems":20},
+        "capability":{"type":"string","description":"Legacy component ID; use id or group for the canonical catalog."}}))
+}
+fn schema_call() -> Value {
+    object(json!({"id":{"type":"string","description":"Canonical domain.group.operation ID."},
+        "arguments":{"type":"object","description":"Parameters from the operation inputSchema, including its own target fields when needed."},
+        "device":{"type":"string","description":"Legacy form only."},
+        "capability":{"type":"string","description":"Legacy component ID."},"operation":text()}))
+}
+pub(super) fn definitions_for_revision() -> Value {
+    Value::Array(operations().iter().map(|op| op.entry(true)).collect())
+}
+
+pub(super) fn tools() -> &'static Value {
+    TOOLS.get_or_init(|| {
+        let mut result = vec![
+            json!({"name":"list_capabilities","description":"Discover Wevia operations by exact tool name, domain, group, use case or keyword. A first summary page without a query includes group counts. Use detail=schema for exact arguments; no discovery is required for already known operations.","inputSchema":schema_list(),"annotations":{"readOnlyHint":true}}),
+            json!({"name":"describe_capability","description":"Describe one operation (id), a group, multiple ids, or a legacy component (capability).","inputSchema":schema_describe(),"annotations":{"readOnlyHint":true}}),
+            json!({"name":"call_capability","description":"Execute a known canonical capability by id and arguments. Target fields belong in arguments. Also accepts the legacy device/capability/operation form.","inputSchema":schema_call()}),
+        ];
+        result.extend(operations().iter().filter_map(|op| op.direct_tool.as_ref().map(|name|
+            json!({"name":name,"description":op.description,"inputSchema":op.schema,"annotations":op.annotations()}))));
+        json!(result)
+    })
+}
+
+// Validate the small schema subset actually used by this catalog. Cursor
+// internals and business semantics (paths, permissions, IDs) remain with the
+// original service; this is not a general JSON Schema implementation.
+fn kind(v: &Value, k: &str) -> bool {
+    match k {
+        "object" => v.is_object(), "array" => v.is_array(),
+        "string" => v.is_string(), "boolean" => v.is_boolean(),
+        "integer" => v.is_i64() || v.is_u64(), "number" => v.is_number(),
+        "null" => v.is_null(), _ => false,
+    }
+}
+fn validate(v: &Value, s: &Value, path: &str) -> Result<(), String> {
+    let fail = || format!("参数 {path} 不符合能力定义");
+    if let Some(k) = s["type"].as_str() {
+        if !kind(v,k) { return Err(fail()); }
+    } else if let Some(ks) = s["type"].as_array() {
+        if !ks.iter().filter_map(Value::as_str).any(|k| kind(v,k)) { return Err(fail()); }
+    }
+    if s["enum"].as_array().is_some_and(|items| !items.contains(v)) {
+        return Err(fail());
+    }
+    if let Some(n) = v.as_f64() {
+        if s["minimum"].as_f64().is_some_and(|m| n < m) ||
+            s["maximum"].as_f64().is_some_and(|m| n > m) {
+            return Err(fail());
+        }
+    }
+    if let Some(values) = v.as_array() {
+        if s["minItems"].as_u64().is_some_and(|n| (values.len() as u64) < n) ||
+            s["maxItems"].as_u64().is_some_and(|n| (values.len() as u64) > n) {
+            return Err(fail());
+        }
+        if s["items"].is_object() {
+            for (i, value) in values.iter().enumerate() {
+                validate(value, &s["items"], &format!("{path}[{i}]"))?;
+            }
+        }
+    }
+    if let Some(values) = v.as_object() {
+        if fields(s, "required").iter().any(|key| !values.contains_key(*key)) {
+            return Err(format!("参数 {path} 缺少必填字段"));
+        }
+        for (key,value) in values {
+            if let Some(field) = s["properties"].get(key) {
+                validate(value, field, &format!("{path}.{key}"))?;
+            } else if s["additionalProperties"] == false {
+                return Err(format!("未知参数 {path}.{key}"));
+            } else if s["additionalProperties"].is_object() {
+                validate(value,&s["additionalProperties"],&format!("{path}.{key}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+fn find(id: &str) -> Result<&'static Operation,String> {
+    operations().iter().find(|op| op.id == id).ok_or_else(|| format!("未知能力操作：{id}"))
+}
+fn row_for<'a>(rows: &'a [Value], id: &str) -> Option<&'a Value> {
+    rows.iter().find(|row| row["id"] == id || (id == "local" && row["local"] == true))
+}
+fn availability(op: &Operation, row: &Value) -> Value {
+    let caps = &row["capabilities"];
+    let raw_ssh=op.id=="terminal.command.run" && row["paired"]==true && row["reachable"]==true;
+    let state = if row["connection_state"] == "unpaired" {
+        "unpaired"
+    } else if row["connection_state"] == "offline" {
+        "unreachable"
+    } else if raw_ssh {
+        // Older nodes and SSH-only accounts can execute raw SSH commands;
+        // the structured helper and its working-directory option are not implied.
+        "candidate"
+    } else if row["connection_state"] != "local" && row["connection_state"] != "online" {
+        "unknown"
+    } else if !op.required_capabilities.iter().all(|cap|
+        caps.as_array().is_some_and(|items| items.iter().any(|v| v == cap.as_str()))) {
+        "not_reported"
+    } else if op.requires_rclone && row["local"] == true && row["rclone_present"] != true {
+        "not_ready"
+    } else if op.requires_rclone && row["local"] != true &&
+        !caps.as_array().is_some_and(|items| items.iter().any(|v| v == "storage.peer-transfer.v1")) {
+        "unknown"
+    } else {
+        "candidate"
+    };
+    json!({"device":row["id"],"state":state,"checked_at":row["checked_at"],
+        "capability_source":row["capability_source"],
+        "note":if raw_ssh {"Raw SSH is a candidate; structured execution requires the target account's helper. Actual conditions are checked when called."}else{"Cached support/connection only; target account, paths and actual execution conditions are checked by the operation."}})
+}
+fn list(host: &mut impl Host, args: &Map<String,Value>) -> Result<Value,String> {
+    validate(&json!(args), &schema_list(), "arguments")?;
+    let q = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+    let filter = |key| args.get(key).and_then(Value::as_str);
+    let only = args.get("available_only") == Some(&Value::Bool(true));
+    let rows = if filter("device").is_some() || only { Some(host.catalog_devices()?) } else { None };
+    let selected = if let Some(rows) = rows.as_ref() {
+        Some(row_for(rows, filter("device").unwrap_or("local")).ok_or("未找到设备")?)
+    } else { None };
+    let mut items = Vec::new();
+    let overview=q.is_empty() && filter("group").is_none() && filter("detail")!=Some("schema")
+        && args.get("cursor").and_then(Value::as_u64).unwrap_or(0)==0;
+    let mut groups:BTreeMap<&str,(&str,usize,usize)>=BTreeMap::new();
+    for op in operations() {
+        if filter("domain").is_some_and(|v| v != op.domain()) ||
+            filter("group").is_some_and(|v| v != op.group()) ||
+            filter("tag").is_some_and(|v| !op.tags.iter().any(|t| t == v)) { continue; }
+        let Some(score) = op.score(&q) else { continue };
+        let mut row = op.entry(filter("detail") == Some("schema"));
+        if let (Some(rows),Some(target)) = (&rows, selected) {
+            let effective = if op.scope == "access_node" { row_for(rows,"local").ok_or("未找到本机节点")? } else { target };
+            let avail = availability(op,effective);
+            if only && avail["state"] != "candidate" { continue; }
+            row["availability"] = avail;
+        }
+        if overview {
+            let stats=groups.entry(op.group()).or_insert((op.domain(),0,0));
+            stats.1+=1;
+            stats.2+=if op.direct_tool.is_some(){1}else{0};
+        }
+        items.push((score,row));
+    }
+    items.sort_by(|a,b| b.0.cmp(&a.0).then_with(|| a.1["id"].as_str().cmp(&b.1["id"].as_str())));
+    let total = items.len();
+    let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0).min(total as u64) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+    let next = cursor.saturating_add(limit);
+    let matches: Vec<_> = items.into_iter().skip(cursor).take(limit).map(|(_,v)| v).collect();
+    let mut result = json!({"matches":matches,"total":total,"next_cursor":(next < total).then_some(next)});
+    if overview {
+        result["groups"]=json!(groups.into_iter().map(|(group,(domain,total,direct_tools))|
+            json!({"domain":domain,"group":group,"total":total,"direct_tools":direct_tools})).collect::<Vec<_>>());
+    }
+    if args.is_empty() {
+        // Preserve the exact legacy directory field and component IDs.
+        result["devices"] = host.devices()?;
+        result["mcp_capabilities"] = json!([CLAUDE]);
+    }
+    Ok(result)
+}
+fn describe(args: &Map<String,Value>) -> Result<Value,String> {
+    validate(&json!(args),&schema_describe(),"arguments")?;
+    if args.len() != 1 { return Err("请指定 id、group 或 ids 中的一项".into()); }
+    let ops: Vec<&Operation> = if let Some(id) = args.get("id").and_then(Value::as_str) {
+        vec![find(id)?]
+    } else if let Some(group) = args.get("group").and_then(Value::as_str) {
+        let ops: Vec<_> = operations().iter().filter(|op| op.group() == group).collect();
+        if ops.is_empty() { return Err("未知能力组".into()); }
+        ops
+    } else if let Some(ids) = args.get("ids").and_then(Value::as_array) {
+        ids.iter().map(|id| find(id.as_str().unwrap())).collect::<Result<_,_>>()?
+    } else { return Err("请指定 id、group 或 ids 中的一项".into()); };
+    Ok(json!({"operations":ops.iter().map(|op| op.entry(true)).collect::<Vec<_>>()}))
+}
+fn execute(host: &mut impl Host, op: &Operation, args: &Map<String,Value>) -> Result<Value,String> {
+    validate(&json!(args),&op.schema,"arguments")?;
+    host.native_operation(&op.id,&Value::Object(args.clone()))
+}
+
+pub(crate) fn component_action(id: &str) -> Option<(&'static Value, bool)> {
+    let op = find(id).ok()?;
+    Some((op.component.as_ref()?, !op.read_only))
+}
+pub(super) fn mutates(request: &Value) -> bool {
+    if request["method"] != "tools/call" { return false; }
+    let params = &request["params"];
+    let args = &params["arguments"];
+    if params["name"] == "call_capability" {
+        if let Some(id) = args["id"].as_str() {
+            return find(id).is_ok_and(|op| !op.read_only);
+        }
+        return args["capability"].as_str().and_then(definition)
+            .and_then(|def| args["operation"].as_str().and_then(|op| def["actions"].get(op)))
+            .is_some_and(|action| action["method"] == "POST");
+    }
+    operations().iter().any(|op| !op.read_only &&
+        op.direct_tool.as_deref().is_some_and(|name| params["name"] == name))
+}
+pub(super) fn dispatch(host: &mut impl Host, name: &str, args: &Map<String,Value>) -> Option<Result<Value,String>> {
+    match name {
+        "list_capabilities" => Some(list(host,args)),
+        "describe_capability" if !args.contains_key("capability") => Some(describe(args)),
+        "call_capability" if args.contains_key("id") => Some((|| {
+            validate(&json!(args),&schema_call(),"arguments")?;
+            if args.keys().any(|k| !matches!(k.as_str(),"id"|"arguments")) {
+                return Err("正式能力 ID 不能与旧式调用参数混用".into());
+            }
+            let op = find(args["id"].as_str().ok_or("能力 ID 无效")?)?;
+            let empty = Map::new();
+            let params = match args.get("arguments") {
+                None => &empty,
+                Some(v) => v.as_object().ok_or("能力参数应为对象")?,
+            };
+            execute(host,op,params)
+        })()),
+        _ => operations().iter().find(|op| op.direct_tool.as_deref() == Some(name))
+            .map(|op| execute(host,op,args)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Fake;
+    impl Host for Fake {
+        fn devices(&mut self) -> Result<Value,String> { Ok(json!([{"id":"local"}])) }
+        fn component(&mut self, _: &Value, _: &str) -> Result<super::super::Component, String> {
+            Err("no component".into())
+        }
+        fn catalog_devices(&mut self) -> Result<Vec<Value>,String> {
+            Ok(vec![json!({"id":"local","local":true,"connection_state":"local","rclone_present":true,
+                "capabilities":["node.management.v1"]}),
+                json!({"id":"shared","local":false,"connection_state":"unpaired","capabilities":[CLAUDE]})])
+        }
+        fn native_operation(&mut self,id:&str,args:&Value)->Result<Value,String> { Ok(json!({"id":id,"args":args})) }
+    }
+    fn call(name:&str,args:Value)->Result<Value,String> {
+        dispatch(&mut Fake,name,args.as_object().unwrap()).unwrap()
+    }
+    #[test]
+    fn direct_tools_and_catalog_share_one_schema_and_dispatch() {
+        let mut names = std::collections::HashSet::new();
+        for tool in tools().as_array().unwrap() {
+            assert!(names.insert(tool["name"].as_str().unwrap()));
+        }
+        let mut ids = std::collections::HashSet::new();
+        assert_eq!(operations().len(),108);
+        for op in operations() {
+            assert!(ids.insert(op.id.as_str()));
+            if let Some(name) = &op.direct_tool {
+                let tool = tools().as_array().unwrap().iter().find(|v| v["name"] == name.as_str()).unwrap();
+                assert_eq!(tool["inputSchema"],op.schema);
+            }
+        }
+        let args = json!({"location":{"source":"local","path":"/"},"refresh":false,"after":[true,"a"]});
+        assert_eq!(call("browse_files",args.clone()).unwrap(),
+            call("call_capability",json!({"id":"storage.directory.browse","arguments":args})).unwrap());
+        for invalid in [
+            json!({"location":{"source":"local"}}),
+            json!({"location":{"source":"local","path":"/","oops":1}}),
+            json!({"location":{"source":"local","path":"/"},"refresh":"yes"}),
+            json!({"location":{"source":"local","path":"/"},"order":"wrong"}),
+            json!({"location":{"source":"local","path":"/"},"after":4}),
+        ] {
+            assert!(call("browse_files",invalid).is_err());
+        }
+        assert!(call("call_capability",json!({"id":"future.operation.not_implemented"})).is_err());
+        assert!(call("call_capability",json!({"id":"device.directory.list","device":"local"})).is_err());
+    }
+    #[test]
+    fn m1_direct_and_generic_use_the_same_validation_and_annotations() {
+        let args=json!({"source":{"source":"local","path":"/a"},"destination":{"source":"local","path":"/b"},"directory":false});
+        let direct=call("copy_files",args.clone()).unwrap();
+        assert_eq!(direct,call("call_capability",json!({"id":"storage.transfer.start","arguments":args})).unwrap());
+        let def=call("describe_capability",json!({"id":"storage.transfer.start"})).unwrap();
+        assert_eq!(def["operations"][0]["annotations"]["readOnlyHint"],false);
+        assert_eq!(def["operations"][0]["annotations"]["destructiveHint"],true);
+        assert!(mutates(&json!({"method":"tools/call","params":{"name":"copy_files","arguments":args}})));
+        assert!(mutates(&json!({"method":"tools/call","params":{"name":"call_capability","arguments":{"id":"device.lifecycle.rename"}}})));
+        assert!(!mutates(&json!({"method":"tools/call","params":{"name":"list_devices"}})));
+        assert!(call("copy_files",json!({"source":{"source":"local","path":"/a"},"destination":{"source":"local","path":"/b"},"directory":"false"})).is_err());
+        assert!(call("call_capability",json!({"id":"system.process.terminate","arguments":{"device":"local","pid":1,"identity":"invalid"}})).is_err());
+        assert!(call("call_capability",json!({"id":"device.connection.pair","arguments":{"device":"local","peer":"p","ssh_user":"u"}})).is_err());
+        assert!(call("call_capability",json!({"id":"device.connection.pair","arguments":{"device":"local","peer":"p","ssh_user":"u","peer_connection":null}})).is_ok());
+        let policy=crate::storage::cloud::default_policy();
+        assert!(call("call_capability",json!({"id":"storage.cloud.set_policy","arguments":{"device":"local","remote":"fixture","policy":policy}})).is_ok());
+        assert!(call("call_capability",json!({"id":"storage.cloud.set_policy","arguments":{"device":"local","remote":"fixture","policy":{"upload_limit":0}}})).is_err());
+    }
+    #[test]
+    fn m2_task_reference_does_not_depend_on_pairing_generation() {
+        let task=json!({"kind":"command","owner_device":"device","owner_account":"fixture","id":"a".repeat(32)});
+        assert!(call("get_task",json!({"task":task})).is_ok());
+        assert!(call("cancel_task",json!({"task":task,"connection":"current-generation"})).is_ok());
+        assert!(call("get_task",json!({"task":{"kind":"command","owner_device":"device"}})).is_err());
+        assert!(call("run_command",json!({"device":"local","command":"exit 7","timeout_seconds":31})).is_err());
+        assert!(call("create_terminal",json!({"device":"local","rows":0})).is_err());
+        assert!(call("call_capability",json!({"id":"task.record.respond","arguments":{"task":task}})).is_err());
+        let codex=json!({"kind":"codex","owner_device":"device","owner_account":"fixture","id":"codex_".to_owned()+&"a".repeat(24)});
+        assert!(call("respond_to_task",json!({"task":codex,"connection":"gen","request_id":"question","answers":null})).is_ok());
+    }
+    #[test]
+    fn m4_watch_uses_shared_task_contract_and_typed_schema() {
+        let args=json!({"device":"local","id":"project","session":"session","request_id":"a".repeat(32),
+            "repo":"owner/project","event":"pull_request","actions":["opened"]});
+        assert_eq!(call("wait_for_github_event",args.clone()).unwrap(),
+            call("call_capability",json!({"id":"event.github.watch","arguments":args})).unwrap());
+        let task=json!({"kind":"github","owner_device":"device","owner_account":"fixture","id":format!("github_{}","a".repeat(32))});
+        assert!(call("get_task",json!({"task":task})).is_ok());
+        assert!(call("get_task_output",json!({"task":task,"stream":"events","offset":2,"limit":10})).is_ok());
+        assert!(call("cancel_task",json!({"task":task,"connection":"current"})).is_ok());
+        assert!(call("respond_to_task",json!({"task":task,"request_id":"q","answers":null})).is_err());
+    }
+    #[test]
+    fn m5_exact_tool_names_and_group_overview() {
+        for op in operations().iter().filter(|op|op.direct_tool.is_some()) {
+            let name=op.direct_tool.as_deref().unwrap();
+            let result=call("list_capabilities",json!({"query":name,"limit":1,"detail":"schema"})).unwrap();
+            assert_eq!(result["matches"][0]["id"],op.id,"{name}");
+            assert_eq!(result["matches"][0]["inputSchema"],op.schema);
+        }
+        let a=call("list_capabilities",json!({"query":"copy-files","limit":1})).unwrap();
+        assert_eq!(a["matches"][0]["id"],"storage.transfer.start");
+        let first=call("list_capabilities",json!({"limit":1})).unwrap();
+        let groups=first["groups"].as_array().unwrap();
+        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),108);
+        assert_eq!(groups.iter().map(|v|v["direct_tools"].as_u64().unwrap()).sum::<u64>(),31);
+        let storage=call("list_capabilities",json!({"domain":"storage","limit":1})).unwrap();
+        assert_eq!(storage["groups"].as_array().unwrap().iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),10);
+        let next=call("list_capabilities",json!({"limit":1,"cursor":first["next_cursor"]})).unwrap();
+        assert!(next.get("groups").is_none());
+    }
+    #[test]
+    fn search_group_and_pagination_with_honest_availability() {
+        let r=call("list_capabilities",json!({"query":"云盘容量","detail":"schema","limit":1})).unwrap();
+        assert_eq!(r["matches"][0]["id"],"storage.cloud.capacity");
+        assert!(r["matches"][0]["inputSchema"].is_object());
+        let all=call("list_capabilities",json!({"domain":"storage","limit":2})).unwrap();
+        assert_eq!(all["matches"].as_array().unwrap().len(),2);
+        assert_eq!(all["total"],10);
+        let mut cursor=all["next_cursor"].clone();
+        let mut ids=all["matches"].as_array().unwrap().iter()
+            .map(|row|row["id"].as_str().unwrap().to_owned()).collect::<std::collections::HashSet<_>>();
+        while !cursor.is_null() {
+            let next=call("list_capabilities",json!({"domain":"storage","limit":2,"cursor":cursor})).unwrap();
+            for row in next["matches"].as_array().unwrap() {
+                assert!(ids.insert(row["id"].as_str().unwrap().to_owned()));
+            }
+            cursor=next["next_cursor"].clone();
+        }
+        assert_eq!(ids.len(),10);
+        let group=call("describe_capability",json!({"group":"agent.claude"})).unwrap();
+        assert_eq!(group["operations"].as_array().unwrap().len(),41);
+        let denied=call("list_capabilities",json!({"device":"shared","group":"agent.claude","available_only":true})).unwrap();
+        assert_eq!(denied["total"],0);
+        let old=call("list_capabilities",json!({})).unwrap();
+        assert_eq!(old["mcp_capabilities"],json!([CLAUDE]));
+        assert!(old["devices"].is_array());
+    }
+}

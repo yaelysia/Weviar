@@ -4,8 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
-#[path = "../codex_provider.rs"]
-mod codex_provider;
+use workbench_terminal_prototype::codex_provider;
 
 const USAGE: &str = "workbench devices | workbench ssh DEVICE [-- REMOTE_COMMAND] | workbench attach DEVICE SESSION_ID";
 
@@ -190,6 +189,18 @@ fn run(args: &[String]) -> io::Result<i32> {
     if args.is_empty() || matches!(args, [op] if op == "--help" || op == "help") {
         println!("{USAGE}");
         return Ok(0);
+    }
+    if let [op] = args {
+        if op == "terminal-rpc" {
+            workbench_terminal_prototype::terminal_agent::cli().map_err(io::Error::other)?;
+            return Ok(0);
+        }
+    }
+    if let [op, path] = args {
+        if op == "command-worker" {
+            workbench_terminal_prototype::terminal_agent::worker(Path::new(path)).map_err(io::Error::other)?;
+            return Ok(0);
+        }
     }
     if let [op, operation] = args {
         if op == "codex-provider" {

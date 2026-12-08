@@ -188,10 +188,14 @@ pub struct LocalNode {
 }
 
 impl LocalNode {
-    pub fn new() -> Result<Self> {
-        let port = env::var("WEVIA_LOOPBACK_PORT")
+    pub(crate) fn configured_port() -> Result<u16> {
+        Ok(env::var("WEVIA_LOOPBACK_PORT")
             .unwrap_or_else(|_| "18769".into())
-            .parse()?;
+            .parse()?)
+    }
+
+    pub fn new() -> Result<Self> {
+        let port = Self::configured_port()?;
         let http = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
             .redirects(0)

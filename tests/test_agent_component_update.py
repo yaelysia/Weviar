@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import unittest
@@ -10,6 +11,21 @@ from wevia_update import VERSION
 
 
 class ComponentUpdateTest(unittest.TestCase):
+    def test_same_release_rebinds_dashboard_to_current_codex_owner_port(self):
+        with tempfile.TemporaryDirectory() as root:
+            state, program = Path(root).resolve() / 'state', Path(root).resolve() / 'worker'
+            program.touch()
+            current = {'app':'wevia-claude', 'owner':'node', 'root':str(cc.ROOT),
+                       'version':VERSION, 'state':str(state)}
+            bound = {**current, 'codex_owner_port':18771}
+            for old in (current, {**current, 'codex_owner_port':18770}, bound):
+                with self.subTest(old=old), patch.dict(os.environ, {'WEVIA_CODEX_OWNER':'1','WEVIA_LOOPBACK_PORT':'18771'}), \
+                        patch.object(cc.getpass, 'getuser', return_value='node'), \
+                        patch.object(caps, 'component_json', side_effect=[old,bound]), \
+                        patch.object(cc.subprocess, 'run', return_value=subprocess.CompletedProcess([],0)) as run:
+                    self.assertTrue(cc.ensure_dashboard(state,program,'fixture','fixture-cli')['ready'])
+                    self.assertEqual([c.args[0][-1] for c in run.call_args_list], [] if old==bound else ['stop','start'])
+
     def test_old_managed_dashboard_restarts_separately_from_sessions(self):
         with tempfile.TemporaryDirectory() as root:
             state, program = Path(root).resolve() / 'state', Path(root).resolve() / 'worker'

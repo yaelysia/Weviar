@@ -208,12 +208,17 @@ pub fn claude(app: &Path, state: &Path, force: bool) -> Result<Value> {
             if health["version"] == release
                 && health["root"].as_str() == app.to_str()
                 && health["state"].as_str() == console_state.to_str()
+                && health["codex_owner_port"].as_u64() == Some(u64::from(super::super::LocalNode::configured_port()?))
             {
-                return Ok(if health["native_history"] == true {
+                let mut result=if health["native_history"] == true {
                     json!({"label":"Claude Code 可用","message":version,"ready":true,"native_history":true})
                 } else {
                     json!({"label":"Claude Code 可用 · 原生历史受限","message":format!("{version}。可新建和继续织域已管理的会话，读取外部历史需要在控制台 Python 中安装 claude-agent-sdk。"),"ready":true,"native_history":false})
-                });
+                };
+                for flag in ["native_rename","native_fork","extended_operations","github_watch_operations"] {
+                    result[flag]=json!(health[flag]==true);
+                }
+                return Ok(result);
             }
         }
     }
@@ -247,7 +252,8 @@ pub fn claude(app: &Path, state: &Path, force: bool) -> Result<Value> {
         .arg("--node-state")
         .arg(state)
         .arg(format!("--verified-version={version}"))
-        .env("WEVIA_CLAUDE_CLI", cli);
+        .env("WEVIA_CLAUDE_CLI", cli)
+        .env("WEVIA_CODEX_OWNER", "1");
     let result = super::super::update::output(&mut cmd, 40, 1 << 20)
         .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?));
     Ok(result.unwrap_or_else(|e| report("Claude Code 控制台检测失败", &e.to_string())))

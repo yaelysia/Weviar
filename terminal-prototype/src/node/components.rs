@@ -122,27 +122,60 @@ pub fn managed_skills(state: &Path) -> Vec<String> {
 
 pub fn install_skill(app: &Path, state: &Path, agent: &str) -> Result<Value> {
     let path = skill(agent)?;
-    let template = fs::read_to_string(app.join("skills/workbench-remote/SKILL.md"))?;
-    let previous = match fs::read_to_string(&path) {
-        Ok(s) => Some(s),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    ensure!(
-        previous.as_ref().is_none_or(|s| s.contains(MARKER)),
-        "已存在同名 Skill，请保留或重命名后再接入：{}",
-        path.display()
-    );
-    let text = template.replace("__WORKBENCH_COMMAND__", &invocation(state));
-    if previous
-        .as_deref()
-        .map(|s| s.trim_start_matches('\u{feff}'))
-        != Some(&text)
-    {
-        private_directory(path.parent().unwrap())?;
-        atomic(&path, text.as_bytes(), false)?;
-    }
+    install_skill_files(&app.join("skills/workbench-remote"),path.parent().unwrap(),&invocation(state))?;
     Ok(json!({"accepted":true,"skill":path}))
+}
+
+fn install_skill_files(source:&Path,destination:&Path,command:&str)->Result<()> {
+    let mut files=Vec::new();
+    for entry in fs::read_dir(source.join("references"))? {
+        let entry=entry?;
+        if entry.file_type()?.is_file() && entry.path().extension().is_some_and(|ext|ext=="md") {
+            files.push(PathBuf::from("references").join(entry.file_name()));
+        }
+    }
+    files.sort();
+    ensure!(!files.is_empty(),"节点包缺少 Skill 参考文件");
+    let entry = fs::read_to_string(source.join("SKILL.md"))?;
+    for link in entry.split("](references/").skip(1) {
+        let (name, _) = link.split_once(')').context("无效的 Skill 参考链接")?;
+        ensure!(files.contains(&PathBuf::from("references").join(name)),
+            "节点包缺少 Skill 参考文件 references/{name}");
+    }
+    // Publish the entry only after all referenced files are present.
+    files.push(PathBuf::from("SKILL.md"));
+    // A personal references directory may itself point outside the skill.
+    for relative in std::iter::once(Path::new("references")).chain(files.iter().map(PathBuf::as_path)) {
+        let target = destination.join(relative);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => ensure!(crate::storage::batch::ordinary(&meta),
+                "已存在用户链接，请保留或重命名后再接入：{}", target.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut pending=Vec::new();
+    for relative in files {
+        let path=destination.join(&relative);
+        let template=fs::read_to_string(source.join(relative))?;
+        ensure!(template.contains(MARKER),"Skill 模板缺少托管标识");
+        let previous=match fs::read_to_string(&path) {
+            Ok(s)=>Some(s),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+            Err(e)=>return Err(e.into()),
+        };
+        ensure!(previous.as_ref().is_none_or(|s|s.contains(MARKER)),
+            "已存在用户文件，请保留或重命名后再接入：{}",path.display());
+        let text=template.replace("__WORKBENCH_COMMAND__",command);
+        if previous.as_deref().map(|s|s.trim_start_matches('\u{feff}'))!=Some(&text) {
+            pending.push((path,text));
+        }
+    }
+    for (path,text) in pending {
+        private_directory(path.parent().unwrap())?;
+        atomic(&path,text.as_bytes(),false)?;
+    }
+    Ok(())
 }
 
 pub fn install_cli(app: &Path, state: &Path, port: u16) -> Result<()> {
@@ -159,7 +192,10 @@ pub fn install_cli(app: &Path, state: &Path, port: u16) -> Result<()> {
         write_json(&binding, &value)?;
     }
     for agent in managed_skills(state) {
-        install_skill(app, state, &agent)?;
+        if let Err(error)=install_skill(app,state,&agent) {
+            // A custom reference must not prevent the node CLI from updating.
+            eprintln!("Agent Skill ({agent}): {error}");
+        }
     }
     Ok(())
 }
@@ -183,6 +219,11 @@ pub fn terminal_ready() -> bool {
         && crate::terminal_client::home()
             .and_then(|dir| crate::terminal_client::client(&dir, "ping", ""))
             .is_ok()
+}
+pub fn terminal_agent_ready() -> bool {
+    crate::terminal_client::home()
+        .and_then(|dir| crate::terminal_client::client(&dir,"agent-features",""))
+        .is_ok_and(|(_,body)|body==b"1")
 }
 pub fn show_argv(command: &[String]) -> String {
     if cfg!(windows) {
@@ -316,6 +357,48 @@ mod launcher_tests {
             reap_terminal_launchers();
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+
+    #[test]
+    fn reference_install_preserves_personal_files_and_preflights_conflicts() {
+        let temp=tempfile::tempdir().unwrap();
+        let source=temp.path().join("template");
+        let target=temp.path().join("installed");
+        fs::create_dir_all(source.join("references")).unwrap();
+        fs::create_dir_all(target.join("references")).unwrap();
+        let old=format!("{MARKER}\nold-command devices\n");
+        let template=format!("{MARKER}\n__WORKBENCH_COMMAND__ devices\n[Reference](references/devices.md)\n");
+        let reference=format!("{MARKER}\nGuide");
+        fs::write(source.join("SKILL.md"),&template).unwrap();
+        fs::write(source.join("references/other.md"),&reference).unwrap();
+        assert!(install_skill_files(&source,&target,"new-command").is_err());
+        assert!(!target.join("SKILL.md").exists());
+        fs::write(source.join("references/devices.md"),&reference).unwrap();
+        fs::write(target.join("SKILL.md"),&old).unwrap();
+        fs::write(target.join("references/custom.md"),"personal").unwrap();
+        fs::write(target.join("references/devices.md"),"personal conflict").unwrap();
+        assert!(install_skill_files(&source,&target,"new-command").is_err());
+        assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(),old);
+        assert_eq!(fs::read_to_string(target.join("references/devices.md")).unwrap(),"personal conflict");
+        fs::remove_file(target.join("references/devices.md")).unwrap();
+        install_skill_files(&source,&target,"new-command").unwrap();
+        assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(),template.replace("__WORKBENCH_COMMAND__","new-command"));
+        assert_eq!(fs::read_to_string(target.join("references/devices.md")).unwrap(),reference);
+        assert_eq!(fs::read_to_string(target.join("references/custom.md")).unwrap(),"personal");
+        install_skill_files(&source,&target,"new-command").unwrap();
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("personal-guides");
+            fs::rename(target.join("references"), &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, target.join("references")).unwrap();
+            assert!(install_skill_files(&source,&target,"newer-command").is_err());
         }
     }
 }

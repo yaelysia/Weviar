@@ -48,7 +48,7 @@
         if (bindTarget(device.id).connection === device.connection)
             return perform({action:'check', endpoint:device.id});
     }
-    function jobText(job) { return ({idle:'空闲',queued:'已排队',running:'正在执行',complete:'已完成',error:'失败',checking:'检查中',downloading:'下载中',switching:'切换中',available:'有可用更新',up_to_date:'已是最新',no_release:'尚无正式发行'})[job?.phase] || job?.phase || '未知'; }
+    function jobText(job) { return ({idle:'空闲',queued:'已排队',running:'正在执行',waiting_input:'等待交互',unknown:'状态待确认',cancelled:'已取消',complete:'已完成',error:'失败',checking:'检查中',downloading:'下载中',switching:'切换中',available:'有可用更新',up_to_date:'已是最新',no_release:'尚无正式发行'})[job?.phase] || job?.phase || '未知'; }
     function watch(op) {
         clearTimeout(monitorTimer);
         const ticket=generation, watched=target, deadline=Date.now()+180000;
@@ -107,6 +107,38 @@
         try { await draw(ticket); if(ticket===generation)message(''); }
         catch(e){if(ticket===generation)message(e.message);}
         finally{if(ticket===generation)setPending(false);}
+    }
+    async function monitorCodexTasks(ticket, panel) {
+        clearTimeout(snapshotTimer);
+        const watched=target;
+        const current=()=>ticket===generation && dialog.open && panel.isConnected;
+        const active=t=>['running','queued','waiting_input','unknown'].includes(t.phase);
+        let previous;
+        async function poll(first=false) {
+            if(!current())return;
+            if(!first && pending){snapshotTimer=setTimeout(poll,2500);return;}
+            try {
+                const tasks=await callTarget(watched,'codex-task-list',{limit:100,cursor:0});
+                if(!current())return;
+                if(!first && pending){snapshotTimer=setTimeout(poll,2500);return;}
+                const version=JSON.stringify(tasks);
+                if(previous!==version){
+                    panel.replaceChildren(el('h3','','实际执行账户的 Codex 任务'),
+                        el('p','quiet','任务 '+tasks.jobs.length+' / '+tasks.total+' · 运行及等待交互的任务优先显示；完整列表可通过 MCP list_tasks 查询。'),
+                        ...tasks.jobs.map(t=>row(t.id,jobText(t)+' · '+(t.cwd||t.workspace||'')+
+                            (t.cancel_requested?' · 已请求取消':''),...(active(t)&&!t.cancel_requested?
+                                [control('取消任务',()=>action('codex-task-cancel',{id:t.id}),true)]:[]))));
+                    previous=version;
+                }
+                if(tasks.jobs.some(active))snapshotTimer=setTimeout(poll,3000);
+            } catch(e) {
+                if(!current())return;
+                previous=undefined;
+                panel.replaceChildren(el('p','quiet','未确认 Codex 任务：'+e.message));
+                if(!first)snapshotTimer=setTimeout(poll,8000);
+            }
+        }
+        await poll(true);
     }
     async function draw(ticket) {
         const body=$m('body');
@@ -174,8 +206,10 @@
                 ' · Skill '+(a.skill?'已接入':'未接入')+' · '+jobText(a.job)+(a.job?.message?' · '+a.job.message:''),
                 control(a.installed?'更新 CLI':'安装 CLI',()=>action('agent-cli',{agent:a.id,mode:a.installed?'update':'install'}),true),
                 control('安装 Wevia Skill',()=>action('agent-install',{agent:a.id}))));
+            const taskPanel=data.codex_owner_tasks ? el('div','panel') : null;
             body.replaceChildren(el('p','quiet','CLI 在目标账户执行安装/更新，不自动登录或调用模型。Codex 使用 npm 发行版；Claude 已安装时使用原生 update。'),
-                el('div','panel',...rows),control('重新检测能力',()=>action('agent-refresh',{},false)));
+                el('div','panel',...rows),control('重新检测能力',()=>action('agent-refresh',{},false)),...(taskPanel?[taskPanel]:[]));
+            if(taskPanel)await monitorCodexTasks(ticket,taskPanel);
         } else if(page==='environment'||page==='processes') {
             await drawSnapshot(ticket);
         } else if(page==='power') {

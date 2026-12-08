@@ -66,7 +66,7 @@ fn exchange(
     read_reply(output)
 }
 
-fn read_reply(output: &mut impl BufRead) -> io::Result<(u16, Box<RawValue>, bool)> {
+pub(crate) fn read_reply(output: &mut impl BufRead) -> io::Result<(u16, Box<RawValue>, bool)> {
     let mut head = Vec::new();
     loop {
         head.clear();

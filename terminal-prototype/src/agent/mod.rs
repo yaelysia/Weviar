@@ -9,6 +9,7 @@ pub mod probe;
 mod questions;
 mod store;
 pub mod tasks;
+pub mod owned;
 mod tasks_ffi;
 pub(crate) mod transport;
 pub mod worker;

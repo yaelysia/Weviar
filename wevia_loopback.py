@@ -4,6 +4,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 import wevia_native_system
 
@@ -149,3 +150,14 @@ def owned_by_node_account(connection):
     except (OSError, ValueError, subprocess.SubprocessError, struct.error):
         pass
     return False
+
+
+def connect_owned(connection):
+    """Connect to an account-local HTTP server and verify the accepted socket before writing."""
+    connection.connect()
+    deadline = time.monotonic() + 1
+    while not owned_by_node_account(connection.sock):
+        if time.monotonic() >= deadline:
+            connection.close()
+            raise PermissionError('无法确认回环服务属于当前账户')
+        time.sleep(.01)

@@ -1,0 +1,251 @@
+//! M2 keeps terminal execution under the selected OS/SSH account. Task
+//! references point to existing command workers, storage jobs and management
+//! receipts. There is no second scheduler or copy of their state.
+use super::{identity,manage_read,manage_write,Node};
+use crate::terminal_agent;
+use anyhow::{bail,ensure,Context,Result};
+use serde_json::{json,Value};
+
+pub(super) struct Target {
+    id:String,
+    account:String,
+    connection:Option<String>,
+    platform:String,
+    task_access:bool,
+    structured_terminal:bool,
+}
+impl Target {
+    pub(super) fn owner_management(&self, node: &Node, operation: &str, arguments: &Value) -> Result<Value> {
+        let device = if self.local() { "local" } else { &self.id };
+        super::manage::invoke(node, device, "github-owner", &json!({ "operation": operation, "arguments": arguments }),
+            &json!(self.connection))
+    }
+
+    fn local(&self)->bool {self.connection.is_none()}
+    fn args(&self)->Value {json!({"device":self.id,"connection":self.connection})}
+    pub(super) fn reference(&self,kind:&str,id:&Value,category:Option<&str>)->Value {
+        let mut result=json!({"kind":kind,"id":id,"owner_device":self.id,"owner_account":self.account});
+        // The pairing generation changes on node restart. A durable task
+        // reference must not embed that transient credential. Writes take a
+        // separate current connection; reads verify the original account.
+        if let Some(c)=category {result["category"]=json!(c);}
+        result
+    }
+    pub(super) fn component_action(&self,node:&Node,action:&Value,params:&Value)->Result<Value> {
+        let resolve = || {
+            let local = node.local()?;
+            let expected = self.connection.as_deref().map(|generation| (generation, self.account.as_str()));
+            node.peers.component_bound(
+                &self.id, crate::capabilities::CLAUDE, &local,
+                &node.owner, &node.app, &node.version, expected,
+            )
+        };
+        let target = resolve()?;
+        let result = crate::capabilities::invoke_component_at(
+            &target, action, params.as_object().context("组件参数无效")?,
+            || resolve().map_err(|error| error.to_string()),
+        ).map_err(anyhow::Error::msg)?;
+        if let Some(generation)=&self.connection {
+            let (actual,peer)=node.peers.pairing(&self.id)?;
+            ensure!(&actual==generation && peer["ssh_user"]==self.account.as_str(),
+                "设备配对已变化，请查询原任务，不要重复执行写操作");
+        }
+        Ok(result)
+    }
+    pub(super) fn terminal(&self,node:&Node,op:&str,args:&Value)->Result<Value> {
+        let mut body=args.clone();
+        let map=body.as_object_mut().context("终端参数无效")?;
+        for field in ["device","connection","owner_account"] {map.remove(field);}
+        body["op"]=json!(op);
+        if self.local() {
+            let worker=super::super::super::components::bin(&node.app,"workbench").ok();
+            terminal_agent::execute(&body,worker.as_deref())
+        } else if op=="run" && body["shell"]=="ssh" {
+            ensure!(body.get("cwd").is_none(),"原生 SSH 模式不接受独立 cwd，请在远端命令中显式指定目录");
+            let script=body["command"].as_str().filter(|s|!s.trim().is_empty() && !s.contains('\0') && s.len()<=32768).context("命令无效")?;
+            node.peers.terminal_raw(&self.id,&self.account,self.connection.as_deref().unwrap(),script,
+                body["timeout_seconds"].as_u64().unwrap_or(15),body["output_limit"].as_u64().unwrap_or(32768))
+        } else {
+            node.peers.terminal_rpc(&self.id,&self.account,self.connection.as_deref().unwrap(),&self.platform,&body)
+        }
+    }
+}
+pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target> {
+    let local=node.local()?;
+    let own=identity(node,&local);
+    let id=args[key].as_str().context("缺少目标设备")?;
+    let target=if id=="local" || id==own {
+        ensure!(args["connection"].is_null(),"本机目标不应携带远端配对代次");
+        Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into(),task_access:true,structured_terminal:true}
+    } else {
+        let (generation,peer)=node.peers.pairing(id)?;
+        if write || !args["connection"].is_null() {
+            ensure!(args["connection"].as_str()==Some(generation.as_str()),"远端执行或写操作须携带当前配对代次");
+        }
+        let account=peer["ssh_user"].as_str().context("目标 SSH 账户无效")?.to_owned();
+        let reported=peer["result"]["node"].as_object().map(|_|&peer["result"]["node"]).unwrap_or(&peer["last_node"]);
+        let advertises=|name:&str| reported["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v==name));
+        Target{id:id.into(),account,connection:Some(generation),platform:reported["platform"].as_str().unwrap_or("").into(),
+            task_access:advertises("node.task-access.v1"),structured_terminal:advertises("terminal.command.v1")}
+    };
+    if let Some(expected)=args["owner_account"].as_str() {
+        ensure!(expected==target.account,"任务或终端所属账户与当前配对不一致");
+    }
+    Ok(target)
+}
+pub(super) fn wrap(target:&Target,kind:&str,row:Value,category:Option<&str>)->Value {
+    let ops=if kind=="management" || (kind=="transfer" && !target.task_access) {json!(["get","output"])}
+        else if kind=="codex" {json!(["get","output","cancel","respond"])}
+        else{json!(["get","output","cancel"])};
+    let streams=match kind {"command"=>json!(["stdout","stderr"]),"codex"=>json!(["result","events","stderr"]),"github"=>json!(["events"]),"transfer" if target.task_access=>json!(["results","log"]),_=>json!(["log"])};
+    json!({"task":target.reference(kind,&row["id"],category),"phase":row["phase"],"record":row,"operations":ops,"streams":streams})
+}
+fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
+    let (op,write)=match id {
+        "terminal.command.run"=>("run",true),
+        "terminal.session.list"=>("session-list",false),
+        "terminal.session.create"=>("session-create",true),
+        "terminal.session.read"=>("session-read",false),
+        "terminal.session.write"=>("session-write",true),
+        "terminal.session.resize"=>("session-resize",true),
+        "terminal.session.close"=>("session-close",true),
+        "terminal.background.start"=>("background-start",true),
+        _=>bail!("未知终端能力"),
+    };
+    let target=select(node,a,"device",write)?;
+    if !target.local() && a.get("session_id").is_some() {
+        ensure!(a["owner_account"].is_string(),"远端已存在的终端须携带原执行账户");
+    }
+    // A pre-M2 node can advertise sessions without installing terminal-rpc.
+    // Select its existing account-bound management path before issuing a write.
+    let mut result=match op {
+        "session-list" if !target.structured_terminal =>
+            manage_read(node,&target.args(),"terminal-list",&json!({}))?,
+        "session-close" if !target.structured_terminal =>
+            manage_write(node,&target.args(),"terminal-close",&json!({"session_id":a["session_id"]}))?,
+        _=>target.terminal(node,op,a)?,
+    };
+    result["device"]=json!(target.id);
+    result["owner_account"]=json!(target.account);
+    if let Some(c)=&target.connection {result["connection"]=json!(c);}
+    if op=="background-start" {
+        result["task"]=target.reference("command",&result["id"],None);
+        result["operations"]=json!(["get","output","cancel"]);
+    }
+    Ok(result)
+}
+fn management_row(node:&Node,target:&Target,id:&Value,category:&str)->Result<Value> {
+    ensure!(matches!(category,"codex"|"claude-code"|"power"),"未知管理任务类别");
+    manage_read(node,&target.args(),"task-management-get",&json!({"category":category,"job":id}))
+}
+fn task_list(node:&Node,a:&Value)->Result<Value> {
+    let target=select(node,a,"owner_device",false)?;
+    let kind=a["kind"].as_str().context("缺少任务类型")?;
+    if matches!(kind,"command"|"codex") {
+        let mut r=target.terminal(node,if kind=="command"{"background-list"}else{"codex-list"},&json!({
+            "limit":a["limit"].as_u64().unwrap_or(50),"cursor":a["cursor"].as_u64().unwrap_or(0)}))?;
+        let rows=r.as_object_mut().context("任务列表响应无效")?.remove("jobs").context("任务列表缺少 jobs")?;
+        r["tasks"]=json!(rows.as_array().context("后台命令列表无效")?.iter().cloned().map(|row|wrap(&target,kind,row,None)).collect::<Vec<_>>());
+        return Ok(r);
+    }
+    let r=match kind {
+        "transfer"=>manage_read(node,&target.args(),"transfer-list",&json!({}))?,
+        "management"=>manage_read(node,&target.args(),"task-management-list",&json!({}))?,
+        _=>bail!("未知任务类型"),
+    };
+    let rows=r["jobs"].as_array().context("任务列表无效")?;
+    let total=rows.len();
+    let cursor=a["cursor"].as_u64().unwrap_or(0).min(total as u64) as usize;
+    let limit=a["limit"].as_u64().unwrap_or(50) as usize;
+    let tasks:Vec<_>=rows.iter().skip(cursor).take(limit).map(|row|
+        wrap(&target,kind,row.clone(),row["category"].as_str())).collect();
+    Ok(json!({"tasks":tasks,"total":total,"next_cursor":(cursor+limit<total).then_some(cursor+limit)}))
+}
+fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
+    let task=&a["task"];
+    let kind=task["kind"].as_str().context("缺少任务类型")?;
+    let job=task["id"].as_str().context("缺少任务 ID")?;
+    let raw=if kind=="codex"{job.strip_prefix("codex_").context("Codex 任务 ID 无效")?}else{job};
+    ensure!(raw.len()==if kind=="codex"{24}else{32} && raw.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"任务 ID 无效");
+    let cancel=id=="task.record.cancel";
+    let mut selected=task.clone();
+    if cancel {selected["connection"]=a["connection"].clone();}
+    let target=select(node,&selected,"owner_device",cancel)?;
+    ensure!(task["owner_account"].is_string(),"任务须保留原执行账户");
+    let category=task["category"].as_str();
+    if kind=="management" {ensure!(category.is_some(),"管理任务须携带类别");}
+    else {ensure!(category.is_none(),"此任务不应携带管理类别");}
+    let reference=target.reference(kind,&json!(job),category);
+    if cancel {
+        let result=match kind {
+            "command"=>target.terminal(node,"background-cancel",&json!({"id":job}))?,
+            "codex"=>target.terminal(node,"codex-cancel",&json!({"id":job}))?,
+            "transfer"=>manage_write(node,&target.args(),"transfer-cancel",&json!({"job":job}))?,
+            _=>bail!("此类型任务没有取消接口"),
+        };
+        return Ok(json!({"task":reference,"accepted":result["accepted"],"record":result}));
+    }
+    if id=="task.record.get" {
+        let row=match kind {
+            "command"=>target.terminal(node,"background-get",&json!({"id":job}))?,
+            "codex"=>target.terminal(node,"codex-get",&json!({"id":job}))?,
+            "transfer"=>{
+                let r=manage_read(node,&target.args(),"transfer-list",&json!({}))?;
+                r["jobs"].as_array().context("复制任务列表无效")?.iter().find(|v|v["id"]==job).cloned().context("找不到复制任务")?
+            }
+            "management"=>management_row(node,&target,&json!(job),category.unwrap())?,
+            _=>bail!("未知任务类型"),
+        };
+        return Ok(wrap(&target,kind,row,category));
+    }
+    if id!="task.record.output" {bail!("未知任务操作");}
+    let stream=a["stream"].as_str().unwrap_or(match kind {"command"=>"stdout","codex"=>"result","transfer" if target.task_access=>"results",_=>"log"});
+    let offset=a["offset"].as_u64().unwrap_or(0);
+    let mut result=match kind {
+        "command"|"codex"=>target.terminal(node,if kind=="command"{"background-output"}else{"codex-output"},&json!({"id":job,"stream":stream,"offset":offset,
+            "limit":a["limit"].as_u64().unwrap_or(if kind=="codex"{16000}else{65536}),"format":a["format"].as_str().unwrap_or("text")}))?,
+        "transfer"=>{
+            ensure!(a.get("format").is_none()&&a.get("limit").is_none(),"复制结果沿用原有分页大小和格式");
+            match stream {
+                "results"=>manage_read(node,&target.args(),"transfer-results",&json!({"job":job,"offset":offset}))?,
+                "log" if offset==0=>manage_read(node,&target.args(),"transfer-log",&json!({"job":job}))?,
+                _=>bail!("复制输出只支持 results 游标或 log 尾部"),
+            }
+        }
+        "management"=>{
+            ensure!(stream=="log" && offset==0 && a.get("format").is_none() && a.get("limit").is_none(),"管理任务仅支持当前日志尾部");
+            manage_read(node,&target.args(),"task-management-log",&json!({"category":category.unwrap(),"job":job}))?
+        }
+        _=>bail!("未知任务类型"),
+    };
+    result["task"]=reference;
+    result["stream"]=json!(stream);
+    Ok(result)
+}
+pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
+    if id.starts_with("terminal.") {return terminal(node,id,a);}
+    if id=="task.record.list" {return task_list(node,a);}
+    task_access(node,id,a)
+}
+pub(super) fn transfer(node:&Node,a:&Value,cancel:bool)->Result<Value> {
+    let target=select(node,a,"owner_device",cancel)?;
+    let mut result=if cancel {
+        manage_write(node,&target.args(),"transfer-cancel",&json!({"job":a["job"]}))?
+    }else{
+        manage_read(node,&target.args(),"transfer-results",&json!({"job":a["job"],"offset":a["offset"].as_u64().unwrap_or(0)}))?
+    };
+    result["owner_device"]=json!(target.id);
+    result["job"]=a["job"].clone();
+    result["task"]=target.reference("transfer",&a["job"],None);
+    if target.local(){result["access_device"]=json!(target.id);}
+    Ok(result)
+}
+
+pub(super) fn managed_job(node:&Node,a:&Value,op:&str,params:&Value,category:&str)->Result<Value> {
+    let target=select(node,a,"device",true)?;
+    let mut result=manage_write(node,&target.args(),op,params)?;
+    if result["job"].is_string() {
+        result["task"]=target.reference("management",&result["job"],Some(category));
+    }
+    Ok(result)
+}

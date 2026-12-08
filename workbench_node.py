@@ -16,6 +16,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 from socketserver import TCPServer
 import subprocess
 import sys
@@ -170,11 +171,36 @@ def managed_agent_skills(invocation):
 
 
 def write_agent_skill(path, invocation, previous):
-    template = SKILL_TEMPLATE.read_text(encoding='utf-8')
-    content = template.replace('__WORKBENCH_COMMAND__', invocation)
-    if content != previous:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic(path, content.encode('utf-8'))
+    source = SKILL_TEMPLATE.parent
+    refs = sorted((source/'references').glob('*.md'))
+    entry = SKILL_TEMPLATE.read_text(encoding='utf-8')
+    names = {path.name for path in refs if path.is_file()}
+    if not names or any(name not in names for name in re.findall(r'\]\(references/([^)]*)\)', entry)):
+        raise ValueError('节点包缺少 Skill 参考文件')
+    for relative in [Path('references'), *(p.relative_to(source) for p in refs), Path('SKILL.md')]:
+        target = path.parent / relative
+        try:
+            metadata = target.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(metadata.st_mode) or getattr(metadata, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f'已存在用户链接，请保留或重命名后再接入：{target}')
+    pending = []
+    for template in [*refs, SKILL_TEMPLATE]:
+        relative = template.relative_to(source)
+        target = path.parent/relative
+        old = previous if target == path else read_agent_skill(target)
+        if old is not None and SKILL_MARKER not in old:
+            raise ValueError(f'已存在用户文件，请保留或重命名后再接入：{target}')
+        content = template.read_text(encoding='utf-8')
+        if SKILL_MARKER not in content:
+            raise ValueError('Skill 模板缺少托管标识')
+        content = content.replace('__WORKBENCH_COMMAND__', invocation)
+        if content != old:
+            pending.append((target,content))
+    for target,content in pending:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic(target,content.encode('utf-8'))
 
 
 def refresh_agent_skills(state):
@@ -182,7 +208,7 @@ def refresh_agent_skills(state):
     for agent, path, previous in managed_agent_skills(invocation):
         try:
             write_agent_skill(path, invocation, previous)
-        except (OSError, UnicodeError) as error:
+        except (OSError, ValueError) as error:
             print(f'Agent Skill ({agent}): {error}', file=sys.stderr)
 
 
@@ -1275,6 +1301,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/mcp' or self.path.startswith('/mcp/'):
             if self.headers.get('Host') != f'127.0.0.1:{PORT}' or self.headers.get('Origin') not in (None, ORIGIN):
                 return self.reply({'error': '请求来源无效。'}, 403)
+            if self.path == '/mcp' and not wevia_loopback.owned_by_node_account(self.connection):
+                return self.reply({'error': '无法确认 MCP 连接属于节点运行账户。'}, 403)
             try:
                 length = int(self.headers.get('Content-Length', '0'))
                 if not 1 <= length <= 4 * 1024 * 1024 or self.headers.get_content_type() != 'application/json':

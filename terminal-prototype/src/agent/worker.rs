@@ -113,15 +113,18 @@ fn turn(
             }) =>
         {
             let id = source.as_ref().unwrap();
-            archive.insert(id.clone());
             client.call("thread/unarchive", json!({"threadId":id}))?;
+            archive.insert(id.clone());
             client.call(method, settings)?
         }
         result => result?,
     };
     let thread = uuid(string(&thread["thread"], "id")?)?;
     client.bind(thread.clone(), action == "start");
-    if r["ephemeral"] != true {
+    // An explicitly selected native thread can already be active in the
+    // user's CLI. Only restore its archive flag if this turn changed it.
+    let external_resume = action == "resume" && r["session"]["thread_id"].is_string();
+    if r["ephemeral"] != true && !external_resume {
         archive.insert(thread.clone());
     }
     let started = if let Some(review) = r.get("review") {
@@ -315,7 +318,7 @@ fn path(path: &Path) -> io::Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| error("Codex 需要 UTF-8 路径"))
 }
-fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
+pub(super) fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("--no-optional-locks").arg("-C").arg(cwd).args(args);
     Ok(String::from_utf8(capture(cmd, 8, None)?)
@@ -356,6 +359,14 @@ fn excerpt(path: &Path, max: u64) -> io::Result<String> {
         String::new()
     };
     Ok(prefix + &String::from_utf8_lossy(&data[p..]))
+}
+
+fn diagnostic(message: &str) -> String {
+    if message.len() <= 8192 {
+        return message.to_owned();
+    }
+    let end = message.floor_char_boundary(8192);
+    format!("{}… [诊断已截断，请读取原生事件和错误日志]", &message[..end])
 }
 
 pub fn run(
@@ -474,7 +485,7 @@ pub fn run(
                 .iter()
                 .map(|s| cli_path(&cmd, s))
                 .collect::<io::Result<_>>()?;
-            cmd.args([
+            cmd.current_dir(&cwd).args([
                 "app-server",
                 "--stdio",
                 "--enable",
@@ -521,7 +532,9 @@ pub fn run(
         if req["ephemeral"] != true {
             status["codex_session_id"] = native["codex_session_id"].clone();
         }
-        if remote {
+        // Owned execution has resolved the workspace on this account.
+        // Preserve the paths for subsequent native resume/fork.
+        if remote || status["owner_managed"] == true {
             status["worktree"] = workspace.clone().into();
             status["cwd"] = cwd.clone().into();
         }
@@ -542,7 +555,7 @@ pub fn run(
         let mut content = vec![json!({"type":"text","text":summary.to_string()})];
         let mut messages = vec![excerpt(&target.join("result.txt"), 65_536)?];
         if code != 0 {
-            messages.push(native["error"].as_str().unwrap_or("").into());
+            messages.push(diagnostic(native["error"].as_str().unwrap_or("")));
             messages.push(excerpt(&target.join("stderr.log"), 8192)?);
         }
         content.extend(
@@ -561,7 +574,7 @@ pub fn run(
             status["status"] = "cancelled".into();
         } else {
             status["status"] = "failed".into();
-            status["error"] = format!("Codex 执行失败：{e}").into();
+            status["error"] = diagnostic(&format!("Codex 执行失败：{e}")).into();
         }
     }
     status["stage"] = "结束".into();

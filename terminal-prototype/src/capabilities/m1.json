@@ -1,0 +1,1741 @@
+[
+  {
+    "id": "device.lifecycle.status",
+    "description": "查询目标节点实际管理状态、运行账户、版本、更新/复制状态及资源采样。Query managed node status.",
+    "keywords": [
+      "节点状态",
+      "管理状态",
+      "node status"
+    ],
+    "tags": [
+      "diagnostics",
+      "management"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.connection.get",
+    "description": "查询所选节点自己的配对配置及配对代次、接入端口和状态。Query pairing configuration.",
+    "keywords": [
+      "配对配置",
+      "连接配置",
+      "pairings",
+      "connection config"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.connection.network",
+    "description": "查询所选节点的网络接口、连接路径及现有传输状态。Query network diagnostics.",
+    "keywords": [
+      "网络",
+      "网络接口",
+      "直连",
+      "中继",
+      "network",
+      "interfaces"
+    ],
+    "tags": [
+      "diagnostics",
+      "management"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.connection.probe",
+    "description": "请求所选节点探测它已配对的另一个节点，返回受理状态，不代表连接已成功。Probe a paired peer.",
+    "keywords": [
+      "连接探测",
+      "检测连接",
+      "probe peer"
+    ],
+    "tags": [
+      "diagnostics",
+      "management"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "peer": {
+          "type": "string",
+          "description": "目标节点的完整设备 ID，不使用显示名称。"
+        }
+      },
+      "required": [
+        "device",
+        "peer"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.connection.refresh",
+    "description": "请求当前接入节点刷新配对设备的探测；force=true 时重新检查全部设备。Refresh peer probes.",
+    "keywords": [
+      "刷新设备",
+      "批量探测",
+      "refresh peers"
+    ],
+    "tags": [
+      "diagnostics",
+      "management"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "force": {
+          "type": "boolean",
+          "description": "是否重新探测全部配对设备，默认 false。"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.connection.pair",
+    "description": "在所选节点创建或修改一个配对记录，必须保留原 SSH 账户授权边界。配对不会自动授权目标 SSH 账户。Save pairing.",
+    "keywords": [
+      "添加设备",
+      "修改配对",
+      "pair device"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        },
+        "peer": {
+          "type": "string",
+          "description": "目标节点的完整设备 ID，不使用显示名称。"
+        },
+        "ssh_user": {
+          "type": "string",
+          "description": "对端实际 SSH 账户。"
+        },
+        "name": {
+          "type": "string",
+          "description": "可选备注，默认空。"
+        },
+        "peer_connection": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "从设备连接配置或状态查询取得的配对代次；仅新建或仅共享发现的未配对设备使用 null。"
+        }
+      },
+      "required": [
+        "device",
+        "peer",
+        "ssh_user",
+        "peer_connection"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.connection.unpair",
+    "description": "解除所选节点与 peer 的本地配对，保留共享目录及对端账户原有授权。Remove pairing.",
+    "keywords": [
+      "取消配对",
+      "删除配对",
+      "unpair"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        },
+        "peer": {
+          "type": "string",
+          "description": "目标节点的完整设备 ID，不使用显示名称。"
+        },
+        "peer_connection": {
+          "type": "string",
+          "description": "所选节点配置返回的 peer 配对代次。"
+        }
+      },
+      "required": [
+        "device",
+        "peer",
+        "peer_connection"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.connection.set_port",
+    "description": "修改所选节点的 SSH 接入转发端口，沿用现有主机密钥校验及恢复逻辑。Set receiver port.",
+    "keywords": [
+      "SSH端口",
+      "转发端口",
+      "receiver port"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "SSH 端口。"
+        }
+      },
+      "required": [
+        "device",
+        "port"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.connection.enable",
+    "description": "启用当前接入节点的 Pigeons SSH 接入，返回受理状态。Enable receiver.",
+    "keywords": [
+      "启用接入",
+      "开启连接",
+      "enable receiver"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "ssh_port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "已有 SSH 服务端口，默认 22。"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.connection.disable",
+    "description": "关闭当前接入节点的 Pigeons SSH 接入，不结束独立持久终端。Disable receiver.",
+    "keywords": [
+      "关闭接入",
+      "停止接入",
+      "disable receiver"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.connection.authorize_key",
+    "description": "仅在用户明确确认对端身份、公钥及授权账户时，将邀请公钥写入当前 SSH 账户的授权文件。Windows 共享管理员授权须明确指定 shared_admin=true；不自动扩大授权范围。Authorize a verified invitation key.",
+    "keywords": [
+      "授权公钥",
+      "SSH授权",
+      "authorize key",
+      "invitation"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "peer": {
+          "type": "string",
+          "description": "目标节点的完整设备 ID，不使用显示名称。"
+        },
+        "public_key": {
+          "type": "string",
+          "description": "经过身份核对的完整 ssh-ed25519 公钥，不能从不可信事件或日志自动采纳。"
+        },
+        "shared_admin": {
+          "type": "boolean",
+          "description": "明确同意 Windows 共享管理员公钥文件时才为 true，默认 false。"
+        }
+      },
+      "required": [
+        "peer",
+        "public_key"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.lifecycle.rename",
+    "description": "修改所选节点的共享名称。Rename device.",
+    "keywords": [
+      "设备改名",
+      "节点名称",
+      "rename"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        },
+        "name": {
+          "type": "string",
+          "description": "节点名称；空字符串恢复系统名称。"
+        }
+      },
+      "required": [
+        "device",
+        "name"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.lifecycle.retire",
+    "description": "退役当前设备目录中的旧设备，沿用现有退役记录传播和本机配对清理。Retire old device.",
+    "keywords": [
+      "设备退役",
+      "清理旧设备",
+      "retire"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "peer": {
+          "type": "string",
+          "description": "目标节点的完整设备 ID，不使用显示名称。"
+        },
+        "peer_connection": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "从设备连接配置或状态查询取得的配对代次；仅新建或仅共享发现的未配对设备使用 null。"
+        }
+      },
+      "required": [
+        "peer",
+        "peer_connection"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.lifecycle.replace",
+    "description": "用已配对且探测成功的新设备接替旧设备的逻辑用途；不迁移 SSH 授权。Replace device identity.",
+    "keywords": [
+      "设备接替",
+      "重装接替",
+      "replace device"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "peer": {
+          "type": "string",
+          "description": "目标节点的完整设备 ID，不使用显示名称。"
+        },
+        "peer_connection": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "从设备连接配置或状态查询取得的配对代次；仅新建或仅共享发现的未配对设备使用 null。"
+        },
+        "replacement": {
+          "type": "string",
+          "description": "新设备完整 ID。"
+        },
+        "replacement_connection": {
+          "type": "string",
+          "description": "新设备当前配对代次。"
+        }
+      },
+      "required": [
+        "peer",
+        "peer_connection",
+        "replacement",
+        "replacement_connection"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.lifecycle.invite",
+    "description": "读取当前接入节点的公开设备接入邀请（不包含私钥），用于核对身份后配对。Get local pairing invitation.",
+    "keywords": [
+      "设备邀请",
+      "快速接入",
+      "pairing invitation"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.lifecycle.exit",
+    "description": "停止当前接入节点服务及 Pigeons 接入；独立终端继续由其服务持有。本 MCP 连接随后可能断开。Stop node.",
+    "keywords": [
+      "退出织域",
+      "停止节点",
+      "stop node"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.update.catalog",
+    "description": "查询 Weviar 正式发行信息及有资产的平台列表。Query release catalog.",
+    "keywords": [
+      "发行列表",
+      "版本查询",
+      "release catalog"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.update.check",
+    "description": "请求所选节点检查正式发行更新；随后查询实际管理状态。Check update.",
+    "keywords": [
+      "检查更新",
+      "update check"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.update.install",
+    "description": "请求所选节点安装明确选择的正式版本；沿用更新锁、校验、试运行及回滚。Install selected release.",
+    "keywords": [
+      "安装更新",
+      "升级节点",
+      "install update"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        },
+        "version": {
+          "type": "string",
+          "description": "发行查询或更新状态返回的精确版本号。"
+        }
+      },
+      "required": [
+        "device",
+        "version"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.update.restart",
+    "description": "请求所选节点重启当前安装版本，已有独立任务及终端沿用原生命周期。Restart node.",
+    "keywords": [
+      "重启节点",
+      "restart node"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.update.launcher_register",
+    "description": "登记当前接入节点实际使用的顶层启动器路径并请求刷新。沿用既有路径与启动器检查。Register top-level launcher.",
+    "keywords": [
+      "登记启动器",
+      "launcher registration"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "用户实际双击的启动器绝对路径。"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.update.launcher_refresh",
+    "description": "请求刷新当前接入节点已登记的顶层启动器。Refresh registered launcher.",
+    "keywords": [
+      "刷新启动器",
+      "launcher refresh"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.component.install_skill",
+    "description": "在所选节点运行账户安装或更新 Wevia 托管 Skill；保留原有自定义同名保护。Install Wevia skill.",
+    "keywords": [
+      "安装Skill",
+      "Agent接入",
+      "install skill"
+    ],
+    "tags": [
+      "development",
+      "scheduling"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        },
+        "agent": {
+          "type": "string",
+          "enum": [
+            "codex",
+            "claude-code"
+          ],
+          "description": "Agent 类型。"
+        }
+      },
+      "required": [
+        "device",
+        "agent"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.component.agent_cli",
+    "description": "在所选节点按现有安装渠道安装或更新 Claude Code/Codex，返回管理任务 ID。Install/update Agent CLI.",
+    "keywords": [
+      "安装Agent",
+      "更新Codex",
+      "更新Claude",
+      "agent cli update"
+    ],
+    "tags": [
+      "development",
+      "scheduling"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        },
+        "agent": {
+          "type": "string",
+          "enum": [
+            "codex",
+            "claude-code"
+          ],
+          "description": "Agent 类型。"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "install",
+            "update"
+          ],
+          "description": "安装或更新。"
+        }
+      },
+      "required": [
+        "device",
+        "agent",
+        "mode"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.logs.read",
+    "description": "读取所选节点已有的固定类型日志尾部（最多 32 KiB）；不接受任意路径。Read node logs.",
+    "keywords": [
+      "节点日志",
+      "安装日志",
+      "更新日志",
+      "logs"
+    ],
+    "tags": [
+      "diagnostics",
+      "management"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "node",
+            "update",
+            "receiver",
+            "connections",
+            "agent-claude",
+            "agent-codex",
+            "power"
+          ],
+          "description": "日志类别。"
+        }
+      },
+      "required": [
+        "device",
+        "kind"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "agent.provider.list",
+    "description": "查询所选节点现有 Claude/Codex CLI、接单状态、Skill 和安装任务。List Agent providers.",
+    "keywords": [
+      "Agent状态",
+      "接单能力",
+      "Codex登录",
+      "Claude登录",
+      "agent providers"
+    ],
+    "tags": [
+      "development",
+      "scheduling"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "list_agent_providers",
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "agent.provider.refresh",
+    "description": "请求所选节点刷新 Agent CLI/接单能力采样，不启动模型轮次。Refresh Agent providers.",
+    "keywords": [
+      "刷新Agent",
+      "重新探测Agent",
+      "refresh providers"
+    ],
+    "tags": [
+      "development",
+      "scheduling"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "system.environment.get",
+    "description": "查询所选节点开发环境和常用工具版本；可请求异步刷新。Get development environment.",
+    "keywords": [
+      "运行环境",
+      "工具版本",
+      "开发环境",
+      "environment"
+    ],
+    "tags": [
+      "development",
+      "scheduling"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "get_environment",
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "refresh": {
+          "type": "boolean",
+          "description": "是否请求刷新已有采样，默认 false。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "system.process.list",
+    "description": "查询所选节点的进程快照，按名称或 PID 检索；返回进程启动身份及采样状态。List processes.",
+    "keywords": [
+      "进程",
+      "进程搜索",
+      "PID",
+      "processes"
+    ],
+    "tags": [
+      "diagnostics",
+      "management"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "list_processes",
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "query": {
+          "type": "string",
+          "description": "名称或 PID，省略表示全部；底层最多返回 300 条。"
+        },
+        "refresh": {
+          "type": "boolean",
+          "description": "是否请求刷新已有采样，默认 false。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "system.process.terminate",
+    "description": "终止所选节点的指定进程；必须使用进程列表返回的实际 PID 和启动身份。Terminate process.",
+    "keywords": [
+      "结束进程",
+      "终止进程",
+      "terminate process"
+    ],
+    "tags": [
+      "diagnostics",
+      "management"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 2147483647,
+          "description": "进程 PID。"
+        },
+        "identity": {
+          "type": "string",
+          "description": "list_processes 返回的进程启动身份，防止 PID 复用。"
+        }
+      },
+      "required": [
+        "device",
+        "pid",
+        "identity"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "system.power.get",
+    "description": "查询所选节点实际支持的电源操作及现有电源任务状态。Get power capabilities.",
+    "keywords": [
+      "电源状态",
+      "power info"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "system.power.shutdown",
+    "description": "请求所选节点执行关机，使用目标账户已有系统权限；节点可能失联。shutdown.",
+    "keywords": [
+      "关机",
+      "shutdown"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "system.power.reboot",
+    "description": "请求所选节点执行系统重启，使用目标账户已有系统权限；节点可能失联。reboot.",
+    "keywords": [
+      "系统重启",
+      "reboot"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "system.power.suspend",
+    "description": "请求所选节点执行挂起，使用目标账户已有系统权限；节点可能失联。sleep.",
+    "keywords": [
+      "挂起",
+      "sleep"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "system.power.wake",
+    "description": "从所选在线节点发送网络唤醒包。device 是发送设备，不是被唤醒的设备；实际唤醒取决于目标网卡和网络。Send Wake-on-LAN packet.",
+    "keywords": [
+      "网络唤醒",
+      "Wake-on-LAN",
+      "WOL"
+    ],
+    "tags": [
+      "management",
+      "device"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        },
+        "mac": {
+          "type": "string",
+          "description": "被唤醒设备的 MAC 地址。"
+        },
+        "broadcast": {
+          "type": "string",
+          "description": "发送网络的 IPv4 广播地址。"
+        }
+      },
+      "required": [
+        "device",
+        "mac",
+        "broadcast"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "storage.transfer.start",
+    "description": "使用当前接入节点的现有存储复制业务，从 source 复制到 destination 目录，保留冲突保护、配额、限速及优化路径。返回实际任务所有者与 ID。Copy files.",
+    "keywords": [
+      "复制文件",
+      "传输文件",
+      "跨设备复制",
+      "copy files",
+      "transfer"
+    ],
+    "tags": [
+      "storage",
+      "file-transfer"
+    ],
+    "scope": "access_node",
+    "required_capabilities": [],
+    "requires_rclone": true,
+    "direct_tool": "copy_files",
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "description": "list_storage_sources 返回的 id：local、peer/<节点 ID> 或 remote/<Rclone 名称>。这些位置相对于当前接入节点。"
+            },
+            "path": {
+              "type": "string",
+              "description": "原样使用该来源的路径。本地必须为绝对路径，云盘根目录可为空。"
+            },
+            "connection": {
+              "type": "string",
+              "description": "远端存储返回的配对连接代次，翻页时原样保留。"
+            },
+            "path_error": {
+              "type": [
+                "string",
+                "boolean",
+                "null"
+              ],
+              "description": "来源条目标注的路径歧义，若存在原样保留。"
+            },
+            "object_id": {
+              "type": "string",
+              "description": "来源返回的对象标识，若存在原样保留。"
+            }
+          },
+          "required": [
+            "source",
+            "path"
+          ],
+          "additionalProperties": false,
+          "description": "选中的文件或目录位置；peer 来源必须保留连接代次及已有对象 ID。"
+        },
+        "destination": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "description": "list_storage_sources 返回的 id：local、peer/<节点 ID> 或 remote/<Rclone 名称>。这些位置相对于当前接入节点。"
+            },
+            "path": {
+              "type": "string",
+              "description": "原样使用该来源的路径。本地必须为绝对路径，云盘根目录可为空。"
+            },
+            "connection": {
+              "type": "string",
+              "description": "远端存储返回的配对连接代次，翻页时原样保留。"
+            },
+            "path_error": {
+              "type": [
+                "string",
+                "boolean",
+                "null"
+              ],
+              "description": "来源条目标注的路径歧义，若存在原样保留。"
+            },
+            "object_id": {
+              "type": "string",
+              "description": "来源返回的对象标识，若存在原样保留。"
+            }
+          },
+          "required": [
+            "source",
+            "path"
+          ],
+          "additionalProperties": false,
+          "description": "已有目标目录位置，不是目标文件全名；peer 位置必须保留连接代次。"
+        },
+        "directory": {
+          "type": "boolean",
+          "description": "源项目是否为目录。"
+        }
+      },
+      "required": [
+        "source",
+        "destination",
+        "directory"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "storage.transfer.list",
+    "description": "查询所选任务所有者节点最近的复制任务及真实进度。List transfers.",
+    "keywords": [
+      "传输进度",
+      "复制任务",
+      "list transfers"
+    ],
+    "tags": [
+      "storage",
+      "file-transfer"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "list_transfers",
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "storage.transfer.results",
+    "description": "分页读取实际所有者节点复制任务的逐文件结果；使用返回的 next 继续读取。Read transfer entries.",
+    "keywords": [
+      "传输明细",
+      "逐文件结果",
+      "transfer results"
+    ],
+    "tags": [
+      "storage",
+      "file-transfer"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1",
+      "node.task-access.v1"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "get_transfer_results",
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "owner_device": {
+          "type": "string",
+          "description": "持有复制任务的实际节点 ID 或 local，不是文件来源或目的地。"
+        },
+        "job": {
+          "type": "string",
+          "description": "已返回的复制任务 ID。"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "上次返回的 next 字节位置，默认 0。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        }
+      },
+      "required": [
+        "owner_device",
+        "job"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "storage.transfer.cancel",
+    "description": "请求取消实际所有者节点持有的复制任务；保留已经复制的文件。Cancel transfer.",
+    "keywords": [
+      "取消传输",
+      "取消复制",
+      "cancel transfer"
+    ],
+    "tags": [
+      "storage",
+      "file-transfer"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1",
+      "node.task-access.v1"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "cancel_transfer",
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "owner_device": {
+          "type": "string",
+          "description": "持有复制任务的实际节点 ID 或 local，不是文件来源或目的地。"
+        },
+        "job": {
+          "type": "string",
+          "description": "已返回的复制任务 ID。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        }
+      },
+      "required": [
+        "owner_device",
+        "job"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "storage.transfer.log",
+    "description": "查询所选任务所有者节点的复制任务日志尾部（最多 32 KiB）。Read transfer log.",
+    "keywords": [
+      "传输日志",
+      "复制日志",
+      "transfer log"
+    ],
+    "tags": [
+      "storage",
+      "file-transfer"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": false,
+    "direct_tool": "get_transfer_log",
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "job": {
+          "type": "string",
+          "description": "已返回的复制任务 ID。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        }
+      },
+      "required": [
+        "device",
+        "job"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "storage.cloud.summary",
+    "description": "查询所选节点账户配置的 Rclone 云盘、容量采样、日/月及历史流量、额度和限速策略。不是跨节点共用账本。Query cloud traffic and policies.",
+    "keywords": [
+      "云盘流量",
+      "网盘额度",
+      "云盘策略",
+      "cloud traffic",
+      "cloud policy"
+    ],
+    "tags": [
+      "storage",
+      "file-transfer"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": true,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "storage.cloud.set_policy",
+    "description": "保存所选节点某个已配置 Rclone 云盘的完整额度和限速策略；只影响后续任务，按当前节点账户及远端名称计量。Set cloud policy.",
+    "keywords": [
+      "设置额度",
+      "设置限速",
+      "云盘限额",
+      "set cloud policy"
+    ],
+    "tags": [
+      "storage",
+      "file-transfer"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": true,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端管理目标的配对代次，取自 get_device_status；远端写操作必填，本机不填。"
+        },
+        "remote": {
+          "type": "string",
+          "description": "所选节点账户的 Rclone 远端名称，不带 remote/ 或冒号。"
+        },
+        "policy": {
+          "type": "object",
+          "properties": {
+            "upload_limit": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "月上传额度，字节；null 表示不限，0 表示禁止新增该方向传输。"
+            },
+            "download_limit": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "月下载额度，字节；null 表示不限，0 表示禁止新增该方向传输。"
+            },
+            "upload_day_limit": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "日上传额度，字节；null 表示不限，0 表示禁止新增该方向传输。"
+            },
+            "download_day_limit": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "日下载额度，字节；null 表示不限，0 表示禁止新增该方向传输。"
+            },
+            "upload_rate": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 9007199254740991,
+              "description": "上传限速，单位字节/秒，null 表示不限。"
+            },
+            "download_rate": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 9007199254740991,
+              "description": "下载限速，单位字节/秒，null 表示不限。"
+            },
+            "zone": {
+              "type": "string",
+              "description": "固定 UTC 偏移，例如 UTC+08:00。"
+            },
+            "reset": {
+              "type": "string",
+              "description": "每日重置时刻 HH:MM。"
+            }
+          },
+          "required": [
+            "upload_limit",
+            "download_limit",
+            "upload_day_limit",
+            "download_day_limit",
+            "upload_rate",
+            "download_rate",
+            "zone",
+            "reset"
+          ],
+          "additionalProperties": false,
+          "description": "完整替换策略。先查询 summary 的现有 policy，保留未修改字段，避免隐式重置。"
+        }
+      },
+      "required": [
+        "device",
+        "remote",
+        "policy"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

@@ -186,6 +186,71 @@ def recover_workbench_mcp(control, session, generation):
     return control_roundtrip(control, {'subtype': 'mcp_status'}, timeout=4, **identity)
 
 
+def node_mcp_revision(control, port):
+    """Probe only the configured, authenticated node session endpoint."""
+    import wevia_loopback
+    try:
+        if type(port) is not int or not 1 <= port <= 65535:
+            return None
+        server = json.loads((control / 'mcp.json').read_text())['mcpServers']['wevia']
+        match = re.fullmatch(r'http://127\.0\.0\.1:' + str(port) + r'(/mcp/[a-z0-9][a-z0-9_-]{0,63})', server['url'])
+        auth = server['headers']['Authorization']
+        if not match or not isinstance(auth,str) or not auth.startswith('Bearer ') or len(auth)<=7:
+            return None
+        connection = HTTPConnection('127.0.0.1',port,timeout=2)
+        try:
+            wevia_loopback.connect_owned(connection)
+            connection.request('POST',match[1],json.dumps({'jsonrpc':'2.0','id':1,'method':'server/discover'}),
+                               {'Content-Type':'application/json','Authorization':auth})
+            response = connection.getresponse()
+            if response.status != 200:
+                return None
+            result = json.loads(response.read(65536))['result']
+            meta = result['_meta']
+            revision = meta.get('wevia/toolsetRevision')
+            if (meta['io.modelcontextprotocol/serverInfo']['name'] == 'wevia'
+                    and isinstance(result['capabilities']['tools'],dict)
+                    and isinstance(revision,str) and re.fullmatch(r'[0-9a-f]{64}',revision)):
+                return revision
+            return None
+        finally:
+            connection.close()
+    except (OSError,ValueError,TypeError,KeyError,HTTPException):
+        return None
+
+
+def recover_node_mcp(control, session, generation, port, known_revision=None):
+    """Reconnect only the node-owned wevia MCP in the original idle worker."""
+    def idle_session():
+        state = json.loads((control/'session.json').read_text())
+        return (state.get('session_id'),state.get('generation'),state.get('phase')) == (session,generation,'idle')
+
+    if not session or not generation or not idle_session():
+        return {}
+    revision = node_mcp_revision(control,port)
+    if not revision or not idle_session():
+        return {}
+    identity = {'session_id':session,'expected_generation':generation}
+    status = control_roundtrip(control,{'subtype':'mcp_status'},timeout=4,**identity)
+    server = next((row for row in status.get('mcpServers',[]) if row.get('name')=='wevia'),None)
+    connected = server is not None and server.get('status')=='connected'
+    needs_reconnect = (server is None or server.get('status') in ('failed','disconnected')
+                       or (connected and known_revision!=revision))
+    if not idle_session():
+        return {}
+    if not needs_reconnect:
+        return {**status,'wevia_toolset_revision':revision if connected else None}
+    control_roundtrip(control,{'subtype':'mcp_reconnect','serverName':'wevia'},timeout=8,**identity)
+    status = control_roundtrip(control,{'subtype':'mcp_status'},timeout=4,**identity)
+    if not idle_session():
+        return {}
+    connected = any(row.get('name')=='wevia' and row.get('status')=='connected' for row in status.get('mcpServers',[]))
+    # Do not acknowledge a revision that changed again while reconnecting.
+    if connected and node_mcp_revision(control,port)==revision:
+        return {**status,'wevia_toolset_revision':revision,'wevia_reconnected':True}
+    return {**status,'wevia_toolset_revision':None}
+
+
 def task_output(project, session_id, task_id, offset=0, max_bytes=16000):
     str(uuid.UUID(session_id))
     if not isinstance(task_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', task_id):

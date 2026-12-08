@@ -44,8 +44,12 @@ class NodeFixture:
             'WEVIA_CLAUDE_STATE': str(self.state.parent / 'claude-console'),
             'CLAUDE_CONFIG_DIR': str(self.home / '.claude'), 'CODEX_HOME': str(self.home / '.codex'),
             'RCLONE_CONFIG': str(self.home / 'rclone.conf'), 'WEVIA_LOOPBACK_PORT': str(self.port),
+            'WORKBENCH_TERMINAL_HOME': str(self.home / 'terminal-fixture'),
             **env_overrides,
         }
+        fixture_codex = self.home / 'codex'
+        if fixture_codex.is_file():
+            env['WORKBENCH_CODEX'] = str(fixture_codex)
         self.child = subprocess.Popen(
             [self.exe, 'serve', '--state', str(self.state)], cwd=self.home, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -61,8 +65,8 @@ class NodeFixture:
                 self.child.kill()
         self.child.wait(timeout=8)
 
-    def request(self, method, path, body=None, headers=None):
-        conn = HTTPConnection('127.0.0.1', self.port, timeout=3)
+    def request(self, method, path, body=None, headers=None, timeout=3):
+        conn = HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         try:
             conn.request(method, path, body, headers or {})
             res = conn.getresponse()
@@ -81,6 +85,21 @@ class NodeFixture:
                 pass
             time.sleep(.04)
         raise AssertionError(f'{path} did not return the expected {status} response, exit={self.child.poll()}')
+
+    def mcp(self, name, args=None, *, path='/mcp', bearer=None, error=False):
+        headers = {'Content-Type': 'application/json'}
+        if bearer is not None:
+            headers['Authorization'] = 'Bearer ' + bearer
+        status, body = self.request('POST', path, json.dumps({
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+            'params': {'name': name, 'arguments': args or {}},
+        }), headers, timeout=75)
+        if status != 200:
+            raise AssertionError((status, body))
+        result = json.loads(body)['result']
+        if result['isError'] != error:
+            raise AssertionError(result)
+        return result['structuredContent']
 
     def action(self, op, token):
         status, body = self.request(
@@ -120,7 +139,18 @@ class NodeFixture:
         definition = json.loads(manifest.read_text(encoding='utf-8'))[capability]
         health = {'app': definition['application'], 'owner': pwd.getpwuid(os.getuid()).pw_name,
                   'state': str(self.state.parent / 'claude-console'), 'root': str(self.app),
-                  'version': '1.2.3', 'native_history': True}
+                  'version': '1.2.3', 'codex_owner_port': self.port, 'native_history': True, 'native_rename': True,
+                  'native_fork': True, 'extended_operations': True, 'github_watch_operations': True}
+        import github_events
+        watch_state = self.state.parent / 'webhook-fixture'
+        watch_state.mkdir()
+        (watch_state/github_events.CONFIG).write_text(json.dumps({'owner/project':{
+            'repository_id':123,'secret':'synthetic-signing-key','events':['pull_request']}}),encoding='utf-8')
+        store = github_events.Store(watch_state)
+        self.github_store=store
+        console_state = self.state.parent / 'claude-console'
+        console_state.mkdir(exist_ok=True)
+        (console_state / 'github-owner.json').write_text(json.dumps('synthetic-owner'),encoding='utf-8')
 
         class Component(BaseHTTPRequestHandler):
             # The next package test must bind this exact port without reuse.
@@ -132,10 +162,96 @@ class NodeFixture:
                     result = health
                 elif self.path == '/api/projects':
                     result = {'projects': [{'id': 'target-project'}], 'csrf': 'synthetic-token'}
+                elif self.path == '/api/sessions?id=target-project':
+                    result = {'sessions': [{'session_id': 'synthetic-session'}]}
+                elif self.path.startswith('/api/tool-image?'):
+                    payload = b'\x89PNG\r\n\x1a\nfixture'
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'image/png')
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                elif self.path.startswith('/api/models?'):
+                    result = {'model_catalog': {'models': [{'value':'fixture'}]}}
+
                 else:
                     self.send_error(404)
                     return
                 payload = json.dumps(result).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if self.path == '/api/runtime-apply':
+                    valid = (self.headers.get('X-Workspace-Token') == 'synthetic-token' and
+                             self.headers.get('Origin') == 'http://' + self.headers.get('Host') and
+                             request == {'id':'target-project','session':'synthetic-session',
+                                         'settings':{'model':'fixture','effort':'high'}})
+                    payload = json.dumps({'runtime':{'applied':request['settings']}} if valid else {'error':'invalid settings'}).encode()
+                    self.send_response(200 if valid else 400)
+                    self.send_header('Content-Type','application/json')
+                    self.send_header('Content-Length',str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if self.path == '/api/github-owner':
+                    valid = self.headers.get('X-Wevia-Github-Owner') == 'synthetic-owner'
+                    args = request['arguments']
+                    operation = request['operation']
+                    if not valid:
+                        result = {'error': 'invalid owner token'}
+                    elif operation == 'watch':
+                        valid = args.pop('id') == 'target-project' and args.pop('session') == 'synthetic-session'
+                        if valid:
+                            receipt = store.submit('fixture-session', 'synthetic-session', args)
+                            result = store.owner_status(receipt['taskId'])
+                        else:
+                            result = {'error': 'invalid session'}
+                    elif operation == 'cancel':
+                        result = {'accepted': True, 'record': store.owner_cancel(args['task_id'])}
+                    elif operation == 'list':
+                        result = store.owner_list(args['cursor'], args['limit'])
+                    elif operation == 'get':
+                        result = store.owner_status(args['task_id'])
+                    elif operation == 'events':
+                        result = store.owner_events(args['task_id'], args['offset'], args['limit'])
+                    else:
+                        result = {'running': True, **store.public_configuration()}
+                    payload=json.dumps(result).encode()
+                    self.send_response(200 if valid else 400)
+                    self.send_header('Content-Type','application/json')
+                    self.send_header('Content-Length',str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if self.path != '/mcp/fixture-session' or self.headers.get('Authorization') != 'Bearer synthetic-session-token':
+                    # Frame rejected responses without actively closing the server
+                    # socket: on macOS server-side TIME_WAIT blocks the subsequent
+                    # package fixture's fixed-port bind even after server_close.
+                    self.send_response(401)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                method=request.get('method')
+                if method=='server/discover':
+                    result={'capabilities':{'tools':{}},'_meta':{'wevia/toolsetRevision':'a'*64}}
+                elif method=='tools/list':
+                    result={'tools':[github_events.TOOL]}
+                elif method=='tasks/get':
+                    result=store.status('fixture-session','synthetic-session',request['params']['taskId'])
+                elif method=='tools/call' and request['params']['name']=='wait_for_github_event':
+                    result=store.submit('fixture-session','synthetic-session',request['params']['arguments'])
+                else:
+                    self.send_response(400)
+                    self.send_header('Content-Length','0')
+                    self.end_headers()
+                    return
+                payload=json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(payload)))
@@ -172,6 +288,39 @@ class NodeFixture:
         cli.chmod(0o700)
         return capability
 
+    def start_terminal_fixture(self):
+        # Real account-local persistent service, isolated from other fixtures.
+        data = self.home / '.local/share/claude-workbench'
+        installed = data / 'terminal/workbench-terminal'
+        installed.parent.mkdir(parents=True, mode=0o700)
+        helper = data / 'bin/workbench'
+        helper.parent.mkdir(parents=True)
+        release = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release'
+        shutil.copy2(release / 'workbench-terminal', installed)
+        shutil.copy2(release / 'workbench', helper)
+        env = {**os.environ, 'HOME': str(self.home), 'SHELL': '/bin/sh',
+               'WORKBENCH_TERMINAL_HOME': str(self.home / 'terminal-fixture')}
+        server = subprocess.Popen([installed, 'serve'], env=env, cwd=self.home,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def stop():
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(5)
+        self.cleanup(stop)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if (self.home / 'terminal-fixture/server.info').is_file():
+                return
+            if server.poll() is not None:
+                raise AssertionError(f'terminal fixture exited: {server.returncode}')
+            time.sleep(.05)
+        raise AssertionError('terminal fixture did not start')
+
     def forward_to(self, target, sftp_server=None):
         from tests.test_wevia_capabilities import SSH_FIXTURE
 
@@ -188,6 +337,15 @@ if '    HostName ' + 'b' * 64 not in config or '    User ' + owner not in config
     sys.exit(2)
 """
         forward += f"if '-L' in sys.argv:\n    exec({SSH_FIXTURE!r})\n    sys.exit(0)\n"
+        target_env = {'HOME': str(target.home), 'SHELL': '/bin/sh',
+                      'WORKBENCH_TERMINAL_HOME': str(target.home / 'terminal-fixture')}
+        if (target.home / 'codex').is_file():
+            target_env['WORKBENCH_CODEX'] = str(target.home / 'codex')
+        helper = str(target.home / '.local/share/claude-workbench/bin/workbench')
+        forward += (f"target_env = {{**os.environ, **{target_env!r}}}\n"
+                    f"if sys.argv[-1].endswith(' terminal-rpc'):\n    os.execve({helper!r}, [{helper!r}, 'terminal-rpc'], target_env)\n"
+                    "if sys.argv[-1] == \"printf raw-fixture; exit 6\":\n"
+                    "    os.execve('/bin/sh', ['/bin/sh', '-c', sys.argv[-1]], target_env)\n")
         if sftp_server:
             forward += ("if 'storage-helper' in sys.argv[-1]:\n"
                         "    Path(__file__).with_suffix('.helper').touch()\n"
@@ -223,6 +381,85 @@ while line := src.readline():
 class NativeHttpTest(NodeFixture, unittest.TestCase):
     def setUp(self):
         self.prepare(self.addCleanup)
+
+    def test_m0_catalog_and_local_device_without_optional_adapters(self):
+        (self.state / 'updates/current.json').write_text(
+            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.start()
+        self.await_get('/api/nodes', 200)
+        code, data = self.request('POST', '/mcp', json.dumps({
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list',
+        }), {'Content-Type': 'application/json'})
+        self.assertEqual(code, 200)
+        tools = {tool['name']: tool for tool in json.loads(data)['result']['tools']}
+        self.assertEqual(set(tools), {'list_capabilities', 'describe_capability', 'call_capability',
+                                    'list_devices', 'get_device_status', 'get_system_resources',
+                                    'list_storage_sources', 'browse_files',
+                                    'list_claude_projects', 'list_claude_sessions',
+                                    'list_agent_providers', 'get_environment', 'list_processes',
+                                    'copy_files', 'list_transfers', 'get_transfer_results',
+                                    'cancel_transfer', 'get_transfer_log',
+                                    'run_command', 'list_terminals', 'create_terminal', 'read_terminal',
+                                    'write_terminal', 'close_terminal', 'start_background_command',
+                                    'list_tasks', 'get_task', 'get_task_output', 'cancel_task',
+                                    'delegate_to_codex', 'list_codex_models', 'list_codex_devices', 'respond_to_task',
+                                    'wait_for_github_event'})
+        listing = self.mcp('list_devices', {'include': ['resources'], 'paired_only': True})
+        self.assertEqual(listing['total'], 1)
+        local = listing['devices'][0]
+        self.assertTrue(local['local'])
+        self.assertEqual(local['connection_state'], 'local')
+        self.assertIn('resources', local)
+        self.assertEqual(self.mcp('get_device_status', {'device': 'local'})['id'], local['id'])
+        resources = self.mcp('get_system_resources', {'device': 'local'})
+        self.assertEqual(resources['device'], local['id'])
+        self.assertTrue(resources['accepted'])
+        self.assertIn('resources', resources)
+        sources = self.mcp('list_storage_sources')
+        self.assertIn('local', {row['id'] for row in sources['sources']})
+        query = self.mcp('list_capabilities', {'query': '云盘容量', 'detail': 'schema', 'limit': 1})
+        self.assertEqual(query['matches'][0]['id'], 'storage.cloud.capacity')
+        self.assertEqual(set(query['matches'][0]['inputSchema']['required']), {'device', 'remote'})
+        schema = self.mcp('describe_capability', {'id': 'storage.directory.browse'})['operations'][0]['inputSchema']
+        self.assertEqual(schema, tools['browse_files']['inputSchema'])
+        self.assertIn('error', self.mcp('browse_files', {'location': {'source': 'local'}}, error=True))
+        self.assertIn('error', self.mcp('call_capability', {'id': 'future.not.implemented'}, error=True))
+        code, _ = self.request('POST', '/mcp', json.dumps({
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list',
+        }), {'Content-Type': 'application/json', 'Origin': 'http://invalid.example'})
+        self.assertEqual(code, 403)
+
+    def test_m1_existing_local_management_operations(self):
+        (self.state / 'updates/current.json').write_text(
+            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.start()
+        self.await_get('/api/nodes', 200)
+
+        def capability(id, **arguments):
+            return self.mcp('call_capability', {'id': id, 'arguments': arguments})
+
+        status = capability('device.lifecycle.status', device='local')
+        self.assertEqual(status['version'], '1.2.3')
+        self.assertIn('owner', status)
+        self.assertIn('resources', status)
+        self.assertIn('tools', self.mcp('get_environment', {'device': 'local'}))
+        self.assertIn('processes', self.mcp('list_processes', {'device': 'local', 'query': 'fixture'}))
+        self.assertIn('agents', self.mcp('list_agent_providers', {'device': 'local'}))
+        self.assertIn('supported', capability('system.power.get', device='local'))
+        self.assertEqual(self.mcp('list_transfers', {'device': 'local'})['jobs'], [])
+        self.assertTrue(capability('device.lifecycle.rename', device='local', name='M1 fixture')['accepted'])
+        self.assertEqual(self.mcp('get_device_status', {'device': 'local'})['name'], 'M1 fixture')
+        self.assertTrue(capability('device.connection.set_port', device='local', port=2222)['accepted'])
+        config = capability('device.connection.get', device='local')
+        self.assertEqual(config['port'], 2222)
+        self.assertFalse(config['running'])
+        self.assertIn('error', self.mcp('call_capability',
+                      {'id': 'system.process.terminate', 'arguments': {
+                          'device': 'local', 'pid': 1, 'identity': 'invalid'}}, error=True))
+        self.assertIn('error', self.mcp('call_capability',
+                      {'id': 'device.lifecycle.rename', 'arguments': {
+                          'device': 'local', 'connection': 'stale', 'name': 'wrong'}}, error=True))
+        self.assertEqual(self.mcp('get_device_status', {'device': 'local'})['name'], 'M1 fixture')
 
     @unittest.skipUnless(os.name == 'nt', 'Windows named-pipe management')
     def test_windows_pipe_relay_keeps_http_and_target_checks(self):
@@ -520,7 +757,313 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         result = json.loads(raw)['result']
         self.assertFalse(result['isError'], result)
         self.assertEqual(result['structuredContent'], {'projects': [{'id': 'target-project'}]})
+        # Native MCP discovery distinguishes directly paired and gossip-only nodes.
+        rows = self.mcp('list_devices', {'paired_only': True, 'include': ['resources']})['devices']
+        self.assertEqual({row['id'] for row in rows}, {source_id, target_id})
+        remote = self.mcp('get_device_status', {'device': target_id})
+        self.assertTrue(remote['paired'])
+        self.assertEqual(remote['connection_state'], 'online')
+        self.assertEqual(remote['connection'], connection)
+        # Bind remote mutations to the connection actually selected by the caller.
+        for invalid in ({}, {'connection': 'stale'}):
+            self.assertIn('error', self.mcp('call_capability', {
+                'id': 'device.lifecycle.rename',
+                'arguments': {'device': target_id, 'name': 'wrong', **invalid}}, error=True))
+        self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'renamed target')
+        self.assertTrue(self.mcp('call_capability', {
+            'id': 'device.lifecycle.rename',
+            'arguments': {'device': target_id, 'connection': connection, 'name': 'M1 target'}})['accepted'])
+        self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'M1 target')
+        transfers = self.mcp('list_transfers', {'device': target_id})
+        self.assertEqual(transfers['owner_device'], target_id)
+        self.assertEqual([row['id'] for row in transfers['jobs']], [job])
+        self.assertEqual(self.mcp('get_transfer_log', {'device': target_id, 'job': job})['text'], 'target result')
+        self.assertIn('error', self.mcp('cancel_transfer', {'owner_device': target_id, 'job': job}, error=True))
+        self.assertTrue(self.mcp('cancel_transfer', {'owner_device': target_id, 'job': job,
+                                                     'connection': connection})['accepted'])
+        self.assertEqual(self.mcp('get_transfer_results', {'owner_device': target_id, 'job': job})['entries'], [])
+        transfer = self.mcp('list_tasks', {'owner_device': target_id, 'kind': 'transfer'})['tasks'][0]
+        self.assertEqual(transfer['task']['id'], job)
+        self.assertEqual(self.mcp('get_task', {'task': transfer['task']})['phase'], 'complete')
+        self.assertEqual(self.mcp('get_task_output', {'task': transfer['task'], 'stream': 'log'})['text'], 'target result')
+        self.assertNotIn('connection', transfer['task'])
+        unbound = dict(transfer['task'])
+        unbound.pop('owner_account')
+        self.assertIn('error', self.mcp('get_task', {'task': unbound}, error=True))
+        self.assertIn('error', self.mcp('get_task_output', {'task': {**unbound, 'owner_account': 'wrong'}}, error=True))
+        management = target.state / 'management-jobs/codex'
+        management.mkdir(parents=True, exist_ok=True)
+        (management / 'status.json').write_text(json.dumps({'id': '2' * 32, 'phase': 'complete'}), encoding='utf-8')
+        (management / 'job.log').write_text('synthetic install result', encoding='utf-8')
+        jobs = self.mcp('list_tasks', {'owner_device': target_id, 'kind': 'management'})['tasks']
+        managed = next(row for row in jobs if row['task']['category'] == 'codex')
+        self.assertEqual(managed['operations'], ['get', 'output'])
+        self.assertEqual(self.mcp('get_task_output', {'task': managed['task']})['text'], 'synthetic install result')
+        (management / 'status.json').write_text(json.dumps({'id': '3' * 32, 'phase': 'complete'}), encoding='utf-8')
+        self.assertIn('error', self.mcp('get_task', {'task': managed['task']}, error=True))
+        shared = target.mcp('get_device_status', {'device': source_id})
+        self.assertEqual(shared['connection_state'], 'unpaired')
+        self.assertFalse(shared['paired'])
+        self.assertIn('error', target.mcp('get_system_resources', {'device': source_id}, error=True))
+        actual = self.mcp('call_capability', {'id': 'system.resources.get', 'arguments': {'device': target_id}})
+        self.assertEqual(actual['device'], target_id)
+        self.assertTrue(actual['accepted'])
+        self.assertIn('resources', actual)
+        self.assertEqual(self.mcp('list_claude_projects', {'device': target_id}), {'projects': [{'id': 'target-project'}]})
+        args = {'device': target_id, 'id': 'target-project'}
+        sessions = self.mcp('list_claude_sessions', args)
+        self.assertEqual(sessions, {'sessions': [{'session_id': 'synthetic-session'}]})
+        self.assertEqual(sessions, self.mcp('call_capability', {'id': 'agent.claude.sessions', 'arguments': args}))
+        import base64
+        models = self.mcp('call_capability', {'id':'agent.claude.models','arguments':args})
+        self.assertEqual(models['model_catalog']['models'][0]['value'],'fixture')
+        values = {**args,'session':'synthetic-session'}
+        image = self.mcp('call_capability', {'id':'agent.claude.tool_image','arguments':{**values,'tool':'fixture'}})
+        self.assertEqual(image['media_type'],'image/png')
+        self.assertEqual(base64.b64decode(image['data']),b'\x89PNG\r\n\x1a\nfixture')
+        settings = {**values, 'settings': {'model':'fixture','effort':'high'}}
+        for invalid in ({}, {'connection':'stale'}):
+            self.assertIn('error', self.mcp('call_capability', {'id':'agent.claude.runtime_apply',
+                'arguments':{**settings, **invalid}}, error=True))
+        changed = self.mcp('call_capability', {'id':'agent.claude.runtime_apply',
+            'arguments':{**settings, 'connection':connection}})
+        self.assertEqual(changed['runtime']['applied'],{'model':'fixture','effort':'high'})
+        self.assertIn('error',self.mcp('call_capability', {'id':'agent.claude.permission_mode','arguments':{
+            **values,'connection':connection,'request':{'subtype':'set_permission_mode','mode':'bypassPermissions'}}},error=True))
+        # The paired component uses the real SQLite watch store. No watcher
+        # is duplicated on the access node or bound to the temporary tunnel.
+        receiver=self.mcp('call_capability',{'id':'event.github.receiver_status','arguments':{'device':target_id}})
+        self.assertTrue(receiver['running'])
+        self.assertNotIn('synthetic-signing-key',json.dumps(receiver))
+        watch_args={**values,'connection':connection,'request_id':'a'*32,
+                    'repo':'owner/project','event':'pull_request','mode':'continuous'}
+        self.assertIn('error',self.mcp('wait_for_github_event',{**watch_args,'connection':'stale'},error=True))
+        created=self.mcp('wait_for_github_event',watch_args)
+        task=created['task']
+        self.assertEqual(task['id'],'github_'+'a'*32)
+        self.assertEqual(task['owner_device'],target_id)
+        self.assertEqual(created['phase'],'waiting_event')
+        self.assertEqual(self.mcp('wait_for_github_event',watch_args)['task'],task)
+        self.assertEqual(self.mcp('list_tasks',{'owner_device':target_id,'kind':'github'})['total'],1)
+        self.assertEqual(self.mcp('get_task',{'task':task})['record']['matched'],0)
+        import uuid
+        delivery=str(uuid.uuid4())
+        entry=target.github_store.config('owner/project')
+        for _ in range(2):
+            target.github_store.accept('owner/project',entry,delivery,'pull_request',{'action':'opened','pull_request':{'number':7}})
+        page=self.mcp('get_task_output',{'task':task,'limit':1})
+        self.assertEqual(page['events'][0]['delivery_id'],delivery)
+        self.assertEqual(page['record']['matched'],1)
+        self.assertEqual(self.mcp('get_task_output',{'task':task,'offset':page['next_offset']})['events'],[])
+        self.assertIn('error',self.mcp('get_task',{'task':{**task,'owner_account':'wrong'}},error=True))
+        self.assertIn('error',self.mcp('cancel_task',{'task':task,'connection':'stale'},error=True))
+        # The native session Tasks route can still address the same record.
+        def session_call(method,params=None):
+            message={'jsonrpc':'2.0','id':1,'method':method,'params':params or {}}
+            code,data=target.request('POST','/mcp/fixture-session',json.dumps(message),
+                {'Content-Type':'application/json','Authorization':'Bearer synthetic-session-token'})
+            self.assertEqual(code,200,data)
+            return json.loads(data)['result']
+        discover=session_call('server/discover')
+        self.assertRegex(discover['_meta']['wevia/toolsetRevision'],r'^[a-f0-9]{64}$')
+        plain_meta={'io.modelcontextprotocol/protocolVersion':'2026-07-28'}
+        ticket_meta={**plain_meta,'io.modelcontextprotocol/clientCapabilities':{
+            'extensions':{'io.modelcontextprotocol/tasks':{}}}}
+        # Same bound session, two different negotiated tool contracts.
+        listing=session_call('tools/list',{'_meta':plain_meta})
+        direct=[t for t in listing['tools'] if t['name']=='wait_for_github_event']
+        self.assertEqual(len(direct),1)
+        self.assertEqual(set(direct[0]['inputSchema']['required']),{'device','id','session','request_id','repo','event'})
+        local_args={k:v for k,v in watch_args.items() if k!='connection'}
+        local_args['device']='local'
+        direct_call=session_call('tools/call',{'_meta':plain_meta,'name':'wait_for_github_event','arguments':local_args})
+        self.assertFalse(direct_call['isError'],direct_call)
+        self.assertEqual(direct_call['structuredContent']['task'],task)
+        listing=session_call('tools/list',{'_meta':ticket_meta})
+        bound=[t for t in listing['tools'] if t['name']=='wait_for_github_event']
+        self.assertEqual(len(bound),1)
+        self.assertEqual(bound[0]['inputSchema']['required'],['repo','event'])
+        ticket_args={k:v for k,v in local_args.items() if k not in ('device','id','session')}
+        ticket=session_call('tools/call',{'_meta':ticket_meta,'name':'wait_for_github_event','arguments':ticket_args})
+        self.assertEqual(ticket['taskId'],task['id'])
+        self.assertEqual(session_call('tasks/get',{'_meta':ticket_meta,'taskId':task['id']})['status'],'working')
+        self.assertTrue(self.mcp('cancel_task',{'task':task,'connection':connection})['accepted'])
+        self.assertEqual(session_call('tasks/get',{'_meta':ticket_meta,'taskId':task['id']})['status'],'cancelled')
+        # Generic tools on a bound session URL require the real session proof,
+        # not merely a header beginning with Bearer.
+        message = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                              'params': {'name': 'list_devices', 'arguments': {}}})
+        for bearer in ('', 'Bearer invalid'):
+            code, _ = target.request('POST', '/mcp/fixture-session', message,
+                                     {'Content-Type': 'application/json', 'Authorization': bearer})
+            self.assertEqual(code, 401)
+        self.assertEqual(target.mcp('get_device_status', {'device': 'local'},
+                                    path='/mcp/fixture-session', bearer='synthetic-session-token')['id'], target_id)
         self.assertEqual(connections.read_text().splitlines(), ['channel'])
+        # A shared-only device can be retired on the access node without inventing
+        # a pairing; the local retirement must remove it from MCP discovery.
+        self.assertTrue(target.mcp('call_capability', {
+            'id': 'device.lifecycle.retire',
+            'arguments': {'peer': source_id, 'peer_connection': None}})['accepted'])
+        self.assertIn('error', target.mcp('get_device_status', {'device': source_id}, error=True))
+
+    @unittest.skipUnless(os.name == 'posix', 'Unix account-local test transport')
+    def test_m2_remote_terminal_and_background_survive_control_restart(self):
+        import base64
+        import uuid
+        target = NodeFixture()
+        target.prepare(self.addCleanup)
+        target.start_terminal_fixture()
+        _, _, connection, _ = self.pair_nodes(target)
+        device = 'b' * 64
+        binding = {'device': device, 'connection': connection}
+        short = self.mcp('run_command', {**binding, 'cwd': str(target.home),
+                         'command': "printf 'out'; printf 'err' >&2; exit 7"})
+        self.assertEqual((short['exit_code'], short['stdout'], short['stderr']), (7, 'out', 'err'))
+        self.assertEqual(short['device'], device)
+        raw = self.mcp('run_command', {**binding, 'shell': 'ssh', 'command': 'printf raw-fixture; exit 6'})
+        self.assertEqual((raw['exit_code'], raw['stdout']), (6, 'raw-fixture'))
+        self.assertIn('error', self.mcp('run_command', {'device': device, 'connection': 'stale',
+                                                       'command': 'exit 0'}, error=True))
+
+        created = self.mcp('create_terminal', {**binding, 'cwd': str(target.home), 'rows': 24, 'cols': 80})
+        session = created['session']['id']
+        terminal = {**binding, 'session_id': session, 'owner_account': created['owner_account']}
+        try:
+            self.assertIn('error', self.mcp('read_terminal', {**binding, 'session_id': session}, error=True))
+            self.assertTrue(self.mcp('write_terminal', {**terminal, 'input': "printf 'PTY-%s\\n' READY\r"})['accepted'])
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                screen = self.mcp('read_terminal', terminal)
+                if 'PTY-READY' in screen['text']:
+                    break
+                time.sleep(.1)
+            else:
+                self.fail(screen)
+            resized = self.mcp('call_capability', {'id': 'terminal.session.resize',
+                               'arguments': {**terminal, 'rows': 28, 'cols': 90}})
+            self.assertTrue(resized['accepted'])
+            screen = self.mcp('read_terminal', terminal)
+            self.assertEqual((screen['rows'], screen['cols']), (28, 90))
+            self.assertTrue(any(row['id'] == session for row in self.mcp('list_terminals', binding)['sessions']))
+        finally:
+            self.mcp('close_terminal', terminal)
+
+        def wait(task, condition):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                result = self.mcp('get_task', {'task': task})
+                if condition(result):
+                    return result
+                time.sleep(.1)
+            self.fail(result)
+
+        gate = target.home / 'm2-release'
+        args = {**binding, 'cwd': str(target.home), 'request_id': uuid.uuid4().hex,
+                'command': "printf started; while [ ! -f m2-release ]; do /bin/sleep .1; done; printf finished; printf stderr >&2",
+                'timeout_seconds': 90}
+        receipt = self.mcp('start_background_command', args)
+        task = receipt['task']
+        try:
+            self.assertEqual(task['owner_device'], device)
+            self.assertEqual(task['id'], args['request_id'])
+            self.assertNotIn('connection', task)
+            wait(task, lambda row: row['phase'] == 'running')
+            self.assertEqual(self.mcp('start_background_command', args)['task'], task)
+            self.assertIn('error', self.mcp('start_background_command', {**args, 'command': 'exit 0'}, error=True))
+            self.reap()
+            self.start()
+            self.await_get('/api/nodes', 200)
+            self.assertEqual(self.mcp('get_task', {'task': task})['phase'], 'running')
+            new_connection = self.mcp('get_device_status', {'device': device})['connection']
+            self.assertNotEqual(new_connection, connection)
+            self.assertIn('error', self.mcp('cancel_task', {'task': task, 'connection': connection}, error=True))
+            gate.touch()
+            result = wait(task, lambda row: row['phase'] == 'complete')
+            self.assertEqual(result['record']['exit_code'], 0)
+            page = self.mcp('get_task_output', {'task': task, 'limit': 7, 'format': 'base64'})
+            self.assertEqual(base64.b64decode(page['data']), b'started')
+            tail = self.mcp('get_task_output', {'task': task, 'offset': page['next_offset']})
+            self.assertEqual(tail['data'], 'finished')
+            self.assertEqual(self.mcp('get_task_output', {'task': task, 'stream': 'stderr'})['data'], 'stderr')
+            target_tasks = target.mcp('list_tasks', {'owner_device': 'local', 'kind': 'command'})['tasks']
+            self.assertEqual(next(row['phase'] for row in target_tasks if row['task']['id'] == task['id']), 'complete')
+            # Cancellation is bound to the new current pairing, not the old generation.
+            other = self.mcp('start_background_command', {
+                'device': device, 'connection': new_connection, 'cwd': str(target.home),
+                'request_id': uuid.uuid4().hex, 'command': '/bin/sleep 60', 'timeout_seconds': 70})['task']
+            try:
+                wait(other, lambda row: row['phase'] == 'running')
+                self.assertTrue(self.mcp('cancel_task', {'task': other, 'connection': new_connection})['accepted'])
+                self.assertEqual(wait(other, lambda row: row['phase'] == 'cancelled')['phase'], 'cancelled')
+            finally:
+                target.mcp('cancel_task', {'task': other})
+        finally:
+            gate.touch()
+            target.mcp('cancel_task', {'task': task})
+
+    @unittest.skipUnless(os.name == 'posix', 'Unix account-local test transport')
+    def test_m3_owned_codex_survives_caller_restart_with_native_questions(self):
+        from tests.test_native_codex import PEER
+        import uuid
+        target=NodeFixture()
+        target.prepare(self.addCleanup)
+        fixture=target.home/'codex'
+        fixture.write_text(f'#!{sys.executable}\n'+PEER,encoding='utf-8')
+        fixture.chmod(0o700)
+        (target.home/'scenario').write_text('owned',encoding='utf-8')
+        target.start_terminal_fixture()
+        _,manage,connection,_=self.pair_nodes(target)
+        device='b'*64
+        args={'device':device,'connection':connection,'request_id':uuid.uuid4().hex[:24],
+              'workspace':str(target.home),'task':'fixture','write':True,'skip_git_repo_check':True}
+        model=self.mcp('list_codex_models',{'device':device,'workspace':str(target.home)})
+        self.assertEqual(model['models'][0]['slug'],'fixture')
+        receipt=self.mcp('delegate_to_codex',args)
+        task=receipt['task']
+        self.assertEqual(task['owner_device'],device)
+        self.assertEqual(task['id'],'codex_'+args['request_id'])
+        self.assertNotIn('connection',task)
+        actual=target.home/'terminal-fixture/codex-tasks'/task['id']
+        self.assertTrue(actual.joinpath('status.json').is_file())
+        self.assertFalse((self.home/'terminal-fixture/codex-tasks'/task['id']).exists())
+
+        def wait(predicate):
+            end=time.monotonic()+20
+            while time.monotonic()<end:
+                result=self.mcp('get_task',{'task':task})
+                if predicate(result):
+                    return result
+                if result['phase'] in ('complete','cancelled','error','unknown'):
+                    self.fail(result)
+                time.sleep(.1)
+            self.fail(result)
+        try:
+            question=wait(lambda r:r['phase']=='waiting_input')['record']['pending'][0]
+            self.assertEqual(self.mcp('delegate_to_codex',args)['task'],task)
+            local=target.mcp('list_tasks',{'owner_device':'local','kind':'codex'})
+            self.assertEqual(local['tasks'][0]['task'],task)
+            self.assertEqual(manage(device,'codex-task-list',{'limit':20,'cursor':0},connection)['jobs'][0]['id'],task['id'])
+            self.reap()
+            self.start()
+            self.await_get('/api/nodes',200)
+            self.assertEqual(self.mcp('get_task',{'task':task})['phase'],'waiting_input')
+            current=self.mcp('get_device_status',{'device':device})['connection']
+            self.assertNotEqual(current,connection)
+            params={'task':task,'request_id':question['id'],'answers':{'choice':'继续'}}
+            self.assertIn('error',self.mcp('respond_to_task',{**params,'connection':connection},error=True))
+            self.assertTrue(self.mcp('respond_to_task',{**params,'connection':current})['accepted'])
+            approval=wait(lambda r:bool(r['record']['pending']) and r['record']['pending'][0]['id']!=question['id'])['record']['pending'][0]
+            self.assertTrue(self.mcp('respond_to_task',{'task':task,'connection':current,
+                'request_id':approval['id'],'answers':{'decision':'拒绝'}})['accepted'])
+            result=wait(lambda r:r['phase']=='complete')
+            self.assertEqual(result['record']['result']['content'][1]['text'],'合成答复')
+            self.assertEqual(self.mcp('get_task_output',{'task':task})['data'],'合成答复')
+            rows=[json.loads(line) for line in (target.home/'requests.jsonl').read_text(encoding='utf-8').splitlines()]
+            self.assertEqual(sum(m.get('method')=='turn/start' for m in rows),1)
+            self.assertIn('error',self.mcp('get_task',{'task':{**task,'owner_account':'wrong'}},error=True))
+        finally:
+            target.mcp('cancel_task',{'task':task})
 
     @unittest.skipUnless(os.name == 'posix' and os.environ.get('WEVIA_TEST_PAIRED_RCLONE'),
                          'runs with the packaged Rclone and Unix OpenSSH SFTP subsystem')
@@ -548,6 +1091,16 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         bound = {'source': 'peer/' + 'b' * 64, 'connection': connection}
         listing = action(action='storage-browse', location={**bound, 'path': str(directory)})
         self.assertEqual({item['name'] for item in listing['entries']}, {'source.bin', 'nested'})
+        source = next(row for row in self.mcp('list_storage_sources')['sources']
+                      if row['id'] == bound['source'])
+        self.assertEqual(source['connection'], connection)
+        args = {'location': {**bound, 'path': str(directory)}}
+        mcp_listing = self.mcp('browse_files', args)
+        self.assertEqual(mcp_listing['entries'], listing['entries'])
+        self.assertEqual(mcp_listing, self.mcp('call_capability',
+                         {'id': 'storage.directory.browse', 'arguments': args}))
+        self.assertIn('error', self.mcp('browse_files',
+                      {'location': {**bound, 'connection': 'stale', 'path': str(directory)}}, error=True))
         handshakes = self.home / 'ssh.sftp'
         self.assertEqual(handshakes.read_text().splitlines(), ['sftp'])
         second = action(action='storage-browse', location={**bound, 'path': str(nested)})
@@ -556,20 +1109,27 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
 
         destination = self.home / 'received'
         destination.mkdir()
-        # Resolve the *server's* account-relative directory link for reservations.
-        # The Rclone display path and the sender's working directory both differ.
+        # Check the canonical identity of the server's account-relative directory link.
         (target.home / 'shortcut').symlink_to(directory, target_is_directory=True)
-        job = action(action='storage-copy', source={**bound, 'path': 'shortcut/source.bin'},
-                     destination={'source': 'local', 'path': str(destination)}, directory=False)['job']
-        receipt = json.loads((self.state / 'storage-transfers' / job / 'job.json').read_bytes())
+        path = 'shortcut/source.bin'
+        args = {'source': {**bound, 'path': path},
+                'destination': {'source': 'local', 'path': str(destination)}, 'directory': False}
+        self.assertIn('error', self.mcp('copy_files', {**args, 'source': {
+            'source': bound['source'], 'path': path}}, error=True))
+        self.assertIn('error', self.mcp('copy_files', {**args, 'source': {
+            **args['source'], 'connection': 'stale'}}, error=True))
+        receipt = self.mcp('copy_files', args)
+        job = receipt['job']
+        self.assertEqual(receipt['owner_device'], 'a' * 64)
+        record = json.loads((self.state / 'storage-transfers' / job / 'job.json').read_bytes())
         expected = str(remote_file.resolve())
         if sys.platform == 'darwin':
             import unicodedata
             expected = unicodedata.normalize('NFD', expected).casefold()
-        self.assertEqual(receipt['source_identity'], ['sftp:' + bound['source'], expected])
+        self.assertEqual(record['source_identity'], ['sftp:' + bound['source'], expected])
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            row = next(row for row in action(action='storage-status')['jobs'] if row['id'] == job)
+            row = next(row for row in self.mcp('list_transfers', {'device': 'local'})['jobs'] if row['id'] == job)
             if row['phase'] != 'running':
                 break
             time.sleep(.05)
@@ -577,6 +1137,10 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertGreater(len(handshakes.read_text().splitlines()), 1)
         self.assertEqual((destination / 'source.bin').read_bytes(), payload)
         self.assertEqual(remote_file.read_bytes(), payload)
+        results = self.mcp('get_transfer_results', {'owner_device': receipt['owner_device'], 'job': job})
+        self.assertEqual(results['job'], job)
+        self.assertIsInstance(results['entries'], list)
+        self.assertTrue(self.mcp('cancel_transfer', {'owner_device': receipt['owner_device'], 'job': job})['accepted'])
 
         # A package-sized directory is otherwise eligible for the archive helper.
         # File-based local backend options must keep uploads on Rclone as well.

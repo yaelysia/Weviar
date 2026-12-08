@@ -21,10 +21,14 @@ def dashboard_only(item):
     return 'approval' in item or any(q.get('isSecret') for q in item['questions'])
 
 
-def response_path(target, identifier):
+def question_id(identifier):
     if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{32}', identifier):
         raise ValueError('无效的 Codex 提问 ID')
-    return target / ('answer-' + identifier + '.json')
+    return identifier
+
+
+def response_path(target, identifier):
+    return target / ('answer-' + question_id(identifier) + '.json')
 
 
 @contextmanager
