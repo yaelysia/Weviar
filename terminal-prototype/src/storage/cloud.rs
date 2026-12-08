@@ -1,7 +1,7 @@
 //! Cloud policy and traffic ledger, retaining the original SQLite schema.
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Datelike, Days, NaiveDate, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{ffi, params, Connection, ErrorCode, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -163,6 +163,7 @@ impl Scan {
 
 pub struct Ledger {
     path: PathBuf,
+    db: Option<Connection>,
     scans: HashMap<String, Scan>,
 }
 
@@ -170,6 +171,7 @@ impl Ledger {
     pub fn new(state: &Path) -> Self {
         Self {
             path: state.join("cloud-traffic.sqlite"),
+            db: None,
             scans: HashMap::new(),
         }
     }
@@ -197,13 +199,44 @@ impl Ledger {
         Ok(db)
     }
 
-    pub fn save(&self, remote: &str, value: &Value) -> Result<()> {
+    fn with_db<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self, &mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        let mut db = match self.db.take().filter(|db| !database_moved(db)) {
+            Some(db) => db,
+            None => self.open()?,
+        };
+        let result = run(self, &mut db);
+        let sqlite_error = result
+            .as_ref()
+            .err()
+            .and_then(|err| err.downcast_ref::<rusqlite::Error>())
+            .and_then(rusqlite::Error::sqlite_error);
+        if !sqlite_error.is_some_and(|err| {
+            err.extended_code == ffi::SQLITE_READONLY_DBMOVED
+                || matches!(
+                    err.code,
+                    ErrorCode::SystemIoFailure
+                        | ErrorCode::CannotOpen
+                        | ErrorCode::DatabaseCorrupt
+                        | ErrorCode::NotADatabase
+                )
+        }) {
+            self.db = Some(db);
+        }
+        result
+    }
+
+    pub fn save(&mut self, remote: &str, value: &Value) -> Result<()> {
         let p = normalize(value)?;
-        self.open()?.execute(
-            "INSERT OR REPLACE INTO policy VALUES(?,?)",
-            params![remote, p.to_string()],
-        )?;
-        Ok(())
+        self.with_db(|_, db| {
+            db.execute(
+                "INSERT OR REPLACE INTO policy VALUES(?,?)",
+                params![remote, p.to_string()],
+            )?;
+            Ok(())
+        })
     }
 
     fn policy(db: &Connection, remote: &str) -> Result<Value> {
@@ -307,10 +340,12 @@ impl Ledger {
             .iter()
             .any(|j| j["phase"] != "running" && j["cloud_month"].is_string())
         {
-            let mut db = self.open()?;
-            let tx = db.transaction()?;
-            self.settle(&tx, jobs, folder, now)?;
-            tx.commit()?;
+            self.with_db(|ledger, db| {
+                let tx = db.transaction()?;
+                ledger.settle(&tx, jobs, folder, now)?;
+                tx.commit()?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -322,38 +357,39 @@ impl Ledger {
         folder: &Path,
         now: f64,
     ) -> Result<Value> {
-        let mut db = self.open()?;
-        let tx = db.transaction()?;
-        self.settle(&tx, jobs, folder, now)?;
-        let mut active = HashMap::new();
-        let mut running = HashSet::new();
-        for job in jobs
-            .iter()
-            .filter(|j| j["phase"] == "running" && j["cloud_month"].is_string())
-        {
-            let id = job["id"].as_str().context("复制任务编号无效。")?;
-            running.insert(id);
-            if self.scan(job, folder, now).is_some() {
-                for key in scope(&job["source"], &job["destination"]) {
-                    active.insert(key, id);
+        self.with_db(|ledger, db| {
+            let tx = db.transaction()?;
+            ledger.settle(&tx, jobs, folder, now)?;
+            let mut active = HashMap::new();
+            let mut running = HashSet::new();
+            for job in jobs
+                .iter()
+                .filter(|j| j["phase"] == "running" && j["cloud_month"].is_string())
+            {
+                let id = job["id"].as_str().context("复制任务编号无效。")?;
+                running.insert(id);
+                if ledger.scan(job, folder, now).is_some() {
+                    for key in scope(&job["source"], &job["destination"]) {
+                        active.insert(key, id);
+                    }
                 }
             }
-        }
-        self.scans.retain(|key, _| running.contains(key.as_str()));
-        let mut rows = Vec::new();
-        for remote in names {
-            let policy = Self::policy(&tx, remote)?;
-            let mut result = usage(&tx, remote, &policy, now, |direction| {
-                active
-                    .get(&(remote, direction))
-                    .and_then(|id| self.scans.get(*id))
-            })?;
-            result["name"] = json!(remote);
-            result["policy"] = policy;
-            rows.push(result);
-        }
-        tx.commit()?;
-        Ok(json!({"remotes":rows}))
+            ledger.scans.retain(|key, _| running.contains(key.as_str()));
+            let mut rows = Vec::new();
+            for remote in names {
+                let policy = Self::policy(&tx, remote)?;
+                let mut result = usage(&tx, remote, &policy, now, |direction| {
+                    active
+                        .get(&(remote, direction))
+                        .and_then(|id| ledger.scans.get(*id))
+                })?;
+                result["name"] = json!(remote);
+                result["policy"] = policy;
+                rows.push(result);
+            }
+            tx.commit()?;
+            Ok(json!({"remotes":rows}))
+        })
     }
 
     pub fn flags(
@@ -369,29 +405,31 @@ impl Ledger {
         if remotes.is_empty() {
             return Ok(flags);
         }
-        let mut db = self.open()?;
-        let tx = db.transaction()?;
-        self.settle(&tx, jobs, folder, now)?;
-        let (mut limits, mut rates) = (Vec::new(), Vec::new());
-        for &(remote, dir) in remotes {
-            let p = Self::policy(&tx, remote)?;
-            if let Some(rate) = p[format!("{dir}_rate")].as_u64() {
-                rates.push(rate);
-            }
-            let u = usage(&tx, remote, &p, now, |_| None)?;
-            for (label, key) in [("今日", "day_remaining"), ("本月", "remaining")] {
-                if let Some(r) = u["usage"][dir][key].as_u64() {
-                    if r == 0 {
-                        bail!(
-                            "{remote} 的{label}{}流量额度已用完。",
-                            if dir == "upload" { "上传" } else { "下载" }
-                        );
+        let (limits, rates) = self.with_db(|ledger, db| {
+            let tx = db.transaction()?;
+            ledger.settle(&tx, jobs, folder, now)?;
+            let (mut limits, mut rates) = (Vec::new(), Vec::new());
+            for &(remote, dir) in remotes {
+                let p = Self::policy(&tx, remote)?;
+                if let Some(rate) = p[format!("{dir}_rate")].as_u64() {
+                    rates.push(rate);
+                }
+                let u = usage(&tx, remote, &p, now, |_| None)?;
+                for (label, key) in [("今日", "day_remaining"), ("本月", "remaining")] {
+                    if let Some(r) = u["usage"][dir][key].as_u64() {
+                        if r == 0 {
+                            bail!(
+                                "{remote} 的{label}{}流量额度已用完。",
+                                if dir == "upload" { "上传" } else { "下载" }
+                            );
+                        }
+                        limits.push(r);
                     }
-                    limits.push(r);
                 }
             }
-        }
-        tx.commit()?;
+            tx.commit()?;
+            Ok((limits, rates))
+        })?;
         if let Some(r) = limits.into_iter().min() {
             ensure!(
                 !expected.is_some_and(|n| n > r),
@@ -422,6 +460,23 @@ impl Ledger {
         }
         Ok(flags)
     }
+}
+
+// SQLite's Unix VFS compares the open inode with the path. This also catches a
+// replacement before a read-only summary could return data from the old file.
+// Windows normally prevents deleting an open database and returns NOTFOUND.
+fn database_moved(db: &Connection) -> bool {
+    let mut moved = 0i32;
+    // SQLite writes one C int to the supplied pointer during this call.
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            db.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_HAS_MOVED,
+            (&mut moved as *mut i32).cast(),
+        )
+    };
+    moved != 0 || !matches!(rc, ffi::SQLITE_OK | ffi::SQLITE_NOTFOUND)
 }
 
 fn usage<'a>(
@@ -508,6 +563,66 @@ fn usage<'a>(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn save_and_summary_reuse_the_initialized_database() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ledger = Ledger::new(tmp.path());
+        assert!(!ledger.path.exists());
+        ledger.save("fixture", &default_policy())?;
+        ledger
+            .db
+            .as_ref()
+            .unwrap()
+            .execute_batch("CREATE TEMP TABLE connection_marker(n); DROP INDEX traffic_period;")?;
+        let mut policy = default_policy();
+        policy["upload_limit"] = json!(100);
+        ledger.save("fixture", &policy)?;
+        let result = ledger.summary(&["fixture".into()], &[], tmp.path(), 0.0)?;
+        assert_eq!(result["remotes"][0]["policy"], policy);
+        let db = ledger.db.as_ref().unwrap();
+        // The temp table identifies this connection; schema initialization would recreate the index.
+        db.query_row("SELECT COUNT(*) FROM connection_marker", [], |_| Ok(()))?;
+        assert!(!db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='traffic_period')",
+            [],
+            |row| row.get::<_, bool>(0)
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn initialization_failure_is_retried() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("new");
+        let mut ledger = Ledger::new(&state);
+        assert!(ledger.save("fixture", &default_policy()).is_err());
+        std::fs::create_dir(&state)?;
+        ledger.save("fixture", &default_policy())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reading_after_unlink_or_replacement_reopens_the_database() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ledger = Ledger::new(tmp.path());
+        let mut policy = default_policy();
+        policy["upload_limit"] = json!(80);
+        ledger.save("fixture", &policy)?;
+        std::fs::remove_file(&ledger.path)?;
+        let names = ["fixture".into()];
+        let summary = ledger.summary(&names, &[], tmp.path(), 0.0)?;
+        assert_eq!(summary["remotes"][0]["policy"], default_policy());
+        assert!(ledger.path.is_file());
+
+        let replacement = tmp.path().join("replacement");
+        std::fs::create_dir(&replacement)?;
+        Ledger::new(&replacement).save("fixture", &policy)?;
+        std::fs::rename(replacement.join("cloud-traffic.sqlite"), &ledger.path)?;
+        let summary = ledger.summary(&names, &[], tmp.path(), 0.0)?;
+        assert_eq!(summary["remotes"][0]["policy"], policy);
+        Ok(())
+    }
 
     #[test]
     fn old_records_and_new_logs_survive_restart_and_policy_reset() -> Result<()> {
