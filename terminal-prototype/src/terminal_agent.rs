@@ -57,9 +57,12 @@ fn shell(v: &Value) -> Result<Command> {
                     .unwrap_or_else(||PathBuf::from("powershell.exe"))
             }else{PathBuf::from("pwsh")};
             let mut cmd=Command::new(program);
-            // Set UTF-8 and preserve the last native exit code. The script is
-            // explicit user code, not interpolated into a transport command.
-            let code=format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $global:LASTEXITCODE=0; & {{\n{script}\n}}; if (-not $?) {{ if ($LASTEXITCODE -ne 0) {{exit $LASTEXITCODE}}; exit 1 }}; exit $LASTEXITCODE");
+            // Noninteractive PowerShell progress records (including module
+            // autoload progress) are serialized onto stderr as CLIXML. Keep
+            // command stdout/stderr separate from the host progress UI.
+            // Commands may explicitly opt back into progress reporting.
+            // The script is user code, not part of the SSH transport wrapper.
+            let code=format!("$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $global:LASTEXITCODE=0; & {{\n{script}\n}}; if (-not $?) {{ if ($LASTEXITCODE -ne 0) {{exit $LASTEXITCODE}}; exit 1 }}; exit $LASTEXITCODE");
             let bytes:Vec<_>=code.encode_utf16().flat_map(u16::to_le_bytes).collect();
             cmd.args(["-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",&STANDARD.encode(bytes)]);
             cmd

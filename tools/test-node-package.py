@@ -182,7 +182,8 @@ def verify_m2_execution(mcp, root, upgrade):
         output = mcp('get_task_output', {'task': task, 'limit': 7, 'format': 'base64'})
         assert base64.b64decode(output['data']) == b'started', output
         assert mcp('get_task_output', {'task': task, 'offset': output['next_offset']})['data'] == 'finished'
-        assert mcp('get_task_output', {'task': task, 'stream': 'stderr'})['data'] == 'stderr'
+        errors = mcp('get_task_output', {'task': task, 'stream': 'stderr'})
+        assert errors['data'] == 'stderr', errors
         assert any(row['task'] == task for row in mcp('list_tasks', {'owner_device': 'local', 'kind': 'command'})['tasks'])
     finally:
         gate.touch()
@@ -394,7 +395,8 @@ def report_package_logs(root):
             print(error.stderr.decode(errors='replace') if isinstance(error.stderr, bytes) else error.stderr,
                   file=sys.stderr)
         for name in ('node state/nodes.log', 'terminal/server.log', 'claude-state/dashboard.log',
-                     'claude-state/managed-sessions/server.log'):
+                     'claude-state/managed-sessions/server.log',
+                     *(str(p.relative_to(root)) for p in (root / 'terminal/command-jobs').glob('*/stderr.log'))):
             path = root / name
             if path.is_file():
                 print(f'{name}:\n{path.read_text(encoding="utf-8", errors="replace")[-12000:]}', file=sys.stderr)
