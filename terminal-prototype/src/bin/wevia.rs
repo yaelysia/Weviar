@@ -86,9 +86,7 @@ fn launch() -> Result<()> {
         let port = args[1].to_str().context("管理端口无效。")?.parse()?;
         return node::relay_owner_pipe(port);
     }
-    if args.first().is_some_and(|v| v == "__storage-helper") ||
-        (args.len()==4 && args[0]=="-B" && args[1]=="-X" && args[2]=="utf8" &&
-         Path::new(&args[3]).file_name().is_some_and(|name|name=="wevia_storage_peer.py")) {
+    if args.first().is_some_and(|v| v == "__storage-helper") {
         std::process::exit(workbench_terminal_prototype::storage::helper::receive(&app)?);
     }
     if args.first().is_some_and(|v| v == "__storage-transfer") {

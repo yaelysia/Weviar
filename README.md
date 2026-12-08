@@ -14,7 +14,7 @@
 | R4 Agent 运行时 | `agent/worker.rs`、`agent/journal.rs`、`codex_provider.rs` | Codex App Server 和配对中继使用独立 Rust 工作进程。Rust 维护任务状态、审批与问答票据、取消、恢复、归档和精简模型目录。可选 Claude 控制台继续使用原有会话授权。 |
 | R5 启动与更新 | `src/bin/wevia.rs`、`node/update.rs` | Rust 选择启动槽并核验状态目录。独立更新进程校验发行包和试运行实例，成功后切换，失败后恢复。持久终端、复制与 Agent 任务分别管理自己的生命周期。 |
 
-迁移提交 `062672a` 接入原生更新器与回环账户校验，`c937213` 接入独立 Codex 任务和共享控制连接，`fbe1a45` 切换发行包默认节点。`a49576a` 接通配对归档传输、任务票据及终端客户端复用。Windows 的旧更新器从原进程进入同一 Rust 服务，沿用其启动 PID 验证和回滚。自 `fd5e0af` 起，节点只持有一个监听套接字，Windows 停止命令在原进程释放固定端口后返回。
+迁移提交 `062672a` 接入原生更新器与回环账户校验，`c937213` 接入独立 Codex 任务和共享控制连接，`fbe1a45` 切换发行包默认节点。`a49576a` 接通配对归档传输、任务票据及终端客户端复用。自 `fd5e0af` 起，节点只持有一个监听套接字，Windows 停止命令在原进程释放固定端口后返回。
 
 **验收入口**　`tools/test-node-package.py` 通过解压后的入口验证管理、存储、SSE 及持久终端，并在旧终端和任务仍运行时切换安装槽。无 Python 用例移出包内适配器和运行时，使用不含 Python 的 PATH 启动同一节点。真实模型、设备升级与正式发布均独立于这组测试。
 
@@ -26,7 +26,7 @@
 | --- | --- | --- |
 | 资源与进程 | 保持内存口径、卷筛选和终止时的启动身份校验。覆盖长时间累计 CPU 计数与后备 GPU 名称去重。 | Rust 系统单元测试、`tests.test_native_system` |
 | 节点与管理 | 核对 33 项管理操作及其参数；在两个独立 Rust 节点间验证配对、控制连接复用、定向管理、存储任务查询与 MCP 能力调用，并检查后台探测和增量推送。状态与配置可以独立于存储目录读取。 | `tests.test_native_http`、`tests.test_native_peer`、`tests.test_wevia_manage` |
-| 存储 | 验证只读连接复用、跨页目录、配置异常时的复制预检、冲突保护、空目录与云盘配额计量。Linux/macOS 另用 OpenSSH SFTP 子系统对比配对复制的两端字节。 | Rust 存储测试、`tests.test_storage_peer`、发行包中的真实 Rclone |
+| 存储 | 验证只读连接复用、跨页目录、配置异常时的复制预检、冲突保护、空目录与云盘配额计量。Linux/macOS 另用 OpenSSH SFTP 子系统对比配对复制的两端字节。 | Rust 存储测试、`tests.test_native_http`、发行包中的真实 Rclone |
 | Agent | 验证任务中断后保留已有输出、问题重试、恢复与分叉、只读配对派单、CLI 与 WSL 路径及独立工作进程生命周期。 | `tests.test_native_codex`、`tests.test_node_codex_dispatch` |
 | 启动与更新 | 实际启动器处理异常残留 PID、旧工作台默认状态目录、含方括号的安装路径，以及活动槽的 CLI 委派。合成发布包验证下载、摘要、切换、保留在用槽，并在候选报告错误身份或留下损坏 PID 后恢复原指针和节点身份。 | `tests.test_wevia_update.NativeSlotTest`、`tools/test-node-package.py` |
 

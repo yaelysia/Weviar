@@ -2,13 +2,13 @@
 
 Windows、Linux 和 macOS 设备可独立运行节点。节点面板在本机的 `http://127.0.0.1:18769/` 监听，节点之间使用 Pigeons 连接现有 OpenSSH。Iroh 会选择 IP 路径或公共中继。
 
-从 [GitHub Releases](https://github.com/yaelysia/Weviar/releases/latest) 下载对应架构的安装包。新安装按发布页实际提供的平台选择 `wevia-windows-*`、`wevia-linux-*` 或 `wevia-macos-*`。带 `wevia-node-*` 名称的资产供 0.7 内置更新器迁移使用。
+从 [GitHub Releases](https://github.com/yaelysia/Weviar/releases/latest) 下载对应架构的安装包。按发布页实际提供的平台选择 `wevia-windows-*`、`wevia-linux-*` 或 `wevia-macos-*`。
 
 各节点更新后，设备探测、共享目录和远程管理复用已配对的 SSH 控制连接。面板通过实时推送更新设备、资源和传输状态。运行环境页可主动刷新版本，进程搜索使用后台快照，结束进程时实时核对身份。Rclone 在配置不变时复用云盘浏览、容量和复制预检所用的连接，复制前仍核对来源与目标。
 
 ## Windows 节点包
 
-解压到本机目录，双击 `Wevia.exe`。节点服务使用包内 Rust 程序。包内 Python 供可选 Claude 适配和旧版升级兼容入口使用。首次启用或探测时会核对本机 Pigeons 版本，按需下载并校验 v0.2.4。Windows ARM64 使用系统的 x64 仿真运行上游 Windows x64 传输程序。使用 SSH 连接时需要已有的 Windows OpenSSH。
+解压到本机目录，双击 `Wevia.exe`。节点服务使用包内 Rust 程序。包内 Python 供可选 Claude 控制台使用。首次启用或探测时会核对本机 Pigeons 版本，按需下载并校验 v0.2.4。Windows ARM64 使用系统的 x64 仿真运行上游 Windows x64 传输程序。使用 SSH 连接时需要已有的 Windows OpenSSH。
 
 在各设备的「本机」卡片复制设备 ID。需要从 A 登录 B 时，将 A 面板列出的 SSH 登录公钥授权给 B 的 SSH 账户，在 A 的节点面板添加 B 的设备 ID 和该 SSH 用户名。反向登录按相同方式配置。各节点各自保留连接记录。
 
@@ -66,7 +66,7 @@ Claude Code 继续使用独立控制台，采用与中控台相同的灰蓝色�
 
 两端升级后，在同一台已配对设备的目录之间复制时，至少 1 MiB 的普通文件，以及最多含 2,048 个普通文件和子目录的目录，可以由该设备就地复制。控制端传送命令、进度和少量 SFTP 校验数据。目标设备使用当前配对的 SSH 账户执行。节点通过 SFTP 核对源位置和目标写权限。Linux 和 macOS 还会比较两种写入方式生成的文件权限，复制目录时也比较目录权限。权限不同就使用常规 SFTP 复制。核对期间会在相关父目录创建并清理临时文件，父目录时间可能随之变化。
 
-从本机向配对设备的新目录上传大量小文件时，节点可把文件打成临时 ZIP，一次发送，再由目标设备写入。此路径用于至少 128 个普通文件、最多 16,384 个文件和子目录、单文件不超过 1 MiB 且总内容不超过 64 MiB 的目录。已有目标目录、含特殊文件的目录、旧节点和仅开放 SFTP 的账户继续使用常规复制。
+从本机向配对设备的新目录上传大量小文件时，节点可把文件打成临时 ZIP，一次发送，再由目标设备的 Rust 接收器写入。此路径用于至少 128 个普通文件、最多 16,384 个文件和子目录、单文件不超过 1 MiB 且总内容不超过 64 MiB 的目录。已有目标目录、含特殊文件的目录和仅开放 SFTP 的账户使用常规复制。
 
 当前节点账户已有的 Rclone 远端会出现在位置列表。可以使用系统的 `rclone config`，或包内 `app/tool-bin/<平台>-<架构>/rclone`（Windows 为 `rclone.exe`）配置云盘。凭证由该账户的 Rclone 配置保管。带存储组件的发行包用 `python -B tools/build-node-release.py --build-native --with-rclone` 构建，节点也支持 PATH 上的 Rclone。
 
@@ -97,7 +97,7 @@ Claude Code 继续使用独立控制台，采用与中控台相同的灰蓝色�
 
 保留旧版本使用的状态目录。Windows 默认是 `%LOCALAPPDATA%\ClaudeWorkbench\pigeons`，Linux 和 macOS 默认是 `~/.local/share/claude-workbench/pigeons`。曾指定自定义状态目录时，新版本继续使用同一目录，用 `--state` 指定。
 
-0.7.0 起，在「本机连接设置 → 织域更新」点击「检查更新」，再点「更新织域」。私有 GitHub 仓库可使用节点运行账户已有的 GitHub CLI 登录。若尚未登录，在该设备的对应账户下运行 `gh auth login`。公开发行版也可直接检查和下载。
+在「本机连接设置 → 织域更新」点击「检查更新」，再点「更新织域」。Rust 节点直接从 Weviar 的正式发行检查和下载安装包。
 
 批量节点更新共用一次 Weviar 正式发行查询，并按各节点版本和平台显示可用安装包。安装时核验所选版本及资产摘要。中控台确认远端安装结果后再更新当前设备。
 

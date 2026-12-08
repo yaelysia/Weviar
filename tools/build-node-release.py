@@ -43,47 +43,6 @@ RCLONE_ASSETS = {
     'darwin-arm64': ('osx-arm64', 'e72dc90b70f4947a7b72b61bde4a4fbba5777b2874fb448951ffdde67ebd0ab7'),
 }
 RCLONE_LICENSE = '8cd2e9e750b90a04b7d82dbbca3930c696ae0309d7c10464f90a44f45754cd04'
-WINDOWS_COMPAT = r'''param([string]$Action='Start',[string]$StateDirectory,[int]$SshPort,[switch]$Workbench,[string]$Agent)
-$ErrorActionPreference='Stop'
-if (!$StateDirectory -and $Workbench) { $StateDirectory = Join-Path $PSScriptRoot '.state/pigeons' }
-$arguments=@($Action.ToLowerInvariant())
-if ($StateDirectory) { $arguments+=@('--state',$StateDirectory) }
-if ($Action -eq 'InstallAgent') { $arguments[0]='agent-install'; $arguments+=@('--agent',$Agent) }
-if ($SshPort) { $arguments+=@('--ssh-port',$SshPort) }
-if ($Workbench) { $arguments+='--workbench' }
-if ($Action -eq 'Serve') {
-    # The 0.7 updater owns and may terminate this PowerShell PID.
-    $app = (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'app')).FullName
-    if (!$StateDirectory) {
-        $StateDirectory = Join-Path $env:LOCALAPPDATA 'ClaudeWorkbench/pigeons'
-    }
-    $state = [IO.Path]::GetFullPath($StateDirectory)
-    $dll = @(Get-ChildItem -LiteralPath (Join-Path $app 'terminal-bin') -Directory -Filter 'windows-*' |
-        ForEach-Object { Get-Item -LiteralPath (Join-Path $_.FullName 'workbench_terminal_prototype.dll') -ErrorAction SilentlyContinue })
-    if ($dll.Count -ne 1) { throw 'The update package must contain its Windows node library.' }
-    $location = $dll[0].FullName.Replace('"','""')
-    Add-Type -Namespace Wevia -Name Compatibility -MemberDefinition @"
-[System.Runtime.InteropServices.DllImport(@"$location", CallingConvention=System.Runtime.InteropServices.CallingConvention.Cdecl,
-    CharSet=System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling=true)]
-public static extern int wevia_node_serve_windows(string app, uint appLength, string state, uint stateLength,
-    uint workbench, uint legacy, ushort sshPort);
-"@
-    $status = [Wevia.Compatibility]::wevia_node_serve_windows($app,$app.Length,$state,$state.Length,[uint32]$Workbench.IsPresent,1,$SshPort)
-    exit $status
-}
-& (Join-Path $PSScriptRoot 'Wevia.exe') @arguments
-exit $LASTEXITCODE
-'''
-POSIX_COMPAT = '''import os
-from pathlib import Path
-import sys
-root = Path(__file__).resolve().parent
-entry = root / 'wevia'
-args = sys.argv[1:]
-if '--workbench' in args and not any(arg == '--state' or arg.startswith('--state=') for arg in args):
-    args += ['--state', str(root / '.state/pigeons')]
-os.execv(str(entry), [str(entry), *args])
-'''
 
 
 def native_binary_matches(path, arch):
@@ -219,8 +178,7 @@ def application_files():
         html = (ROOT / page).read_text(encoding='utf-8')
         selected.update(re.findall(r'(?:src|href)="/(?:assets/)?([\w.-]+\.(?:js|css))"', html))
     selected.discard('markdown-it.min.js')  # The dashboard serves this from vendor/.
-    # The legacy SSH helper is independently installed by older peers.
-    pending = ['wevia_update.py', 'dashboard.py', 'wevia_claude.py', 'remote_session.py', 'wevia_storage_peer.py']
+    pending = ['wevia_update.py', 'dashboard.py', 'wevia_claude.py', 'remote_session.py']
     while pending:
         name = pending.pop()
         if name in selected:
@@ -236,7 +194,7 @@ def application_files():
                 # Some RPC workers are passed to another process by filename.
                 references.add(node.value)
         pending.extend((references & modules) - selected)
-    return {**{name: ROOT / name for name in selected}, 'workbench_node.py': ROOT / 'tools/node-compat.py'}
+    return {name: ROOT / name for name in selected}
 
 
 def native_manifest(binaries, arch, revision):
@@ -306,32 +264,6 @@ def build(path, arch, binaries, with_rclone=False):
         stage.unlink(missing_ok=True)
 
 
-def legacy_bridge(package, destination, arch, binaries):
-    """Keep the 0.7 updater able to start the new app and verify its PID."""
-    old_name = package.name.replace('wevia-', 'wevia-node-', 1)
-    target = destination / old_name
-    stage = target.with_suffix('.tmp')
-    windows = arch.startswith('windows-')
-    suffix = '.exe' if windows else ''
-    try:
-        shutil.copyfile(package, stage)
-        with zipfile.ZipFile(stage, 'a', zipfile.ZIP_DEFLATED) as output:
-            for name in ('nodes.html', 'wevia-release.json'):
-                archive_file(output, ROOT / name, name)
-            if windows:
-                output.writestr('workbench-node.ps1', WINDOWS_COMPAT)
-                archive_file(output, ROOT / 'wevia-update.ps1', 'wevia-update.ps1')
-            else:
-                output.writestr('workbench_node.py', POSIX_COMPAT)
-                output.writestr('wevia_update.py', '# Compatibility marker for the 0.7 installer.\n')
-            for name in ('workbench', 'workbench-terminal'):
-                file = name + suffix
-                archive_file(output, binaries / file, f'terminal-bin/{arch}/{file}', executable=True)
-        stage.replace(target)
-    finally:
-        stage.unlink(missing_ok=True)
-
-
 def release_revision():
     if subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--', '.'], cwd=ROOT).returncode:
         raise ValueError('Commit tracked release changes before building a versioned distribution.')
@@ -365,7 +297,6 @@ def main():
         binaries = BINS / arch
         package = args.destination / name.format(version=VERSION)
         build(package, arch, binaries, with_rclone=args.with_rclone)
-        legacy_bridge(package, args.destination, arch, binaries)
         print(package)
 
 

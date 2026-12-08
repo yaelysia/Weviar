@@ -98,13 +98,7 @@ pub fn active_app(app: &Path, state: &Path) -> PathBuf {
         {
             return None;
         }
-        let candidate = state.join("updates/versions").join(slot);
-        let nested = candidate.join("app");
-        let entry = if nested.join("wevia-release.json").is_file() {
-            nested
-        } else {
-            candidate
-        };
+        let entry = state.join("updates/versions").join(slot).join("app");
         (has_entry(&entry) && version(&entry).ok()?.as_str() == v).then_some(entry)
     })();
     selected.unwrap_or_else(|| app.to_owned())
@@ -114,28 +108,11 @@ fn native_manifest(app: &Path) -> bool {
     json_file(&app.join("wevia-release.json")).is_ok_and(|v| v["node_runtime"] == "rust")
 }
 fn has_entry(app: &Path) -> bool {
-    if native_manifest(app) {
-        launcher(app).is_ok_and(|p| p.is_file())
-    } else {
-        app.join("workbench_node.py").is_file()
-    }
+    native_manifest(app) && launcher(app).is_ok_and(|p| p.is_file())
 }
 pub fn node_command(app: &Path, action: &str) -> Command {
-    if native_manifest(app) {
-        let mut command = Command::new(runtime_launcher(app).expect("absolute installation path"));
-        command.arg(action);
-        return command;
-    }
-    let python = if cfg!(windows) {
-        app.join("runtime/python.exe")
-    } else {
-        "python3".into()
-    };
-    let mut command = Command::new(python);
-    command
-        .args(["-B", "-X", "utf8"])
-        .arg(app.join("workbench_node.py"))
-        .arg(action);
+    let mut command = Command::new(runtime_launcher(app).expect("absolute installation path"));
+    command.arg(action);
     command
 }
 
@@ -418,6 +395,3 @@ pub mod http;
 mod owner_pipe;
 #[cfg(windows)]
 pub use owner_pipe::relay as relay_owner_pipe;
-
-#[cfg(windows)]
-mod compat;
