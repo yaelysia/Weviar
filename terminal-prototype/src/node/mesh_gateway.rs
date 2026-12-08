@@ -173,7 +173,7 @@ impl Gateway {
         let remote_applied=client::sync(&self.state,&local,&target)?;
         let _=node.apply_mesh();
         let active=mesh::enrollments_active(&self.state,&local,&target)?;
-        let applied=if active {node.mesh_access_applied(&target.endpoint,&target.incarnation)}
+        let applied=if active {node.mesh_access_applied(&target.endpoint,&target.member,&target.incarnation)}
             else {node.mesh_revocations_applied()};
         ensure!(applied && remote_applied,"名册已同步，本次连接的授权仍待应用。");
         Ok(())
@@ -293,9 +293,13 @@ impl Gateway {
         if h.action == Action::Depart {
             let old = req.departing.as_ref().context("缺少退出身份。")?;
             let proof = req.proof.as_ref().context("缺少退出记录。")?;
-            ensure!(req.signature.is_empty() && old.endpoint==h.from && old.member==h.member &&
-                old.incarnation==h.incarnation && mesh::verify_self_departure(proof,old)?,
-                "本次请求只能送达该身份已签署的退出记录。");
+            ensure!(req.signature.is_empty(),"无效的退域通知。");
+            if old.same_enrollment(&local) {
+                ensure!(mesh::verify_removal(proof,&local)?, "缺少本机原入域身份的退役记录。");
+            } else {
+                ensure!(old.endpoint==h.from && old.member==h.member && old.incarnation==h.incarnation &&
+                    mesh::verify_self_departure(proof,old)?, "本次请求只能送达该身份已签署的退出记录。");
+            }
             mesh::merge(&self.state,proof)?;
             return respond(&mut socket, Reply { proof:None, applied:apply_revocations(node) });
         }

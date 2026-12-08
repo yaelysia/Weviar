@@ -398,6 +398,54 @@ class MeshTransportTest(unittest.TestCase):
             a.wait_for_mesh(lambda v: len(v['members'])==2 and key in authorized.read_text())
             b.ssh_config(a)
 
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
+    def test_member_storage_pool_copy_and_retirement(self):
+        rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as routes:
+            a, b = (MeshNode(self, routes, ch, autostart=False) for ch in 'ab')
+            for node in (a, b):
+                (node.home / 'rclone').symlink_to(rclone)
+                (node.home / 'rclone.conf').touch()
+                node.restart()
+            a.op('mesh-create')
+            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+
+            def probed(data):
+                return any(p['endpoint'] == b.endpoint and
+                           ((p.get('result') or {}).get('node') or {}).get('platform') == 'linux'
+                           for p in json.loads(data)['peers'])
+
+            panel = json.loads(a.await_get('/api/nodes', 200, probed))
+            peer = next(p for p in panel['storage_devices'] if p['id'] == 'peer/' + b.endpoint)
+            bound = {'source': peer['id'], 'connection': peer['connection']}
+            folder = b.home / 'member-storage'
+            folder.mkdir()
+            payload = bytes(range(256)) * 13
+            (folder / 'member.bin').write_bytes(payload)
+            dest = a.home / 'received'
+            dest.mkdir()
+            job = a.op('storage-copy', source={**bound,'path':str(folder / 'member.bin')},
+                       destination={'source':'local','path':str(dest)}, directory=False)['job']
+            deadline = time.monotonic() + 60
+            while True:
+                row = next(j for j in a.op('storage-status')['jobs'] if j['id'] == job)
+                if row['phase'] != 'running' or time.monotonic() >= deadline:
+                    break
+                time.sleep(.1)
+            self.assertEqual(row['phase'], 'complete', row)
+            self.assertEqual((dest / 'member.bin').read_bytes(), payload)
+
+            location = {**bound,'path':str(folder)}
+            page = a.op('storage-browse', location=location, refresh=True)
+            self.assertEqual([item['name'] for item in page['entries']], ['member.bin'])
+            (folder / 'added-after-listing').touch()
+            self.assertEqual(a.op('storage-browse', location=location)['entries'], page['entries'])
+            a.op('mesh-retire', endpoint=b.endpoint, incarnation=b.profile()['incarnation'], member=b.profile()['member'])
+            code, body = a.action({'action':'storage-browse','location':location}, a.csrf)
+            self.assertNotEqual(code, 200, body)
+            self.assertIn('授权', body['error'])
+            self.assertNotIn('entries', body)
+
     def test_one_way_legacy_owner_connection_migrates_without_panel_action(self):
         self.check_one_way_migration(already_joined=False)
 

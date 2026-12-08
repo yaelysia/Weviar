@@ -94,7 +94,7 @@ jobs:
           release = json.loads(Path('wevia-release.json').read_text(encoding='utf-8'))
           package = Path('output/distribution') / release['version'] / release['archives'][arch].format(**release)
           subprocess.run([sys.executable, '-B', 'tools/test-node-package.py', str(package), '--require-rclone'], check=True)
-      - name: 使用发行版 Rclone 验证存储和配对传输
+      - name: 使用发行版 Rclone 验证存储、成员传输和旧连接兼容
         shell: python
         env:
           WEVIA_TARGET: ${{ matrix.arch }}
@@ -110,6 +110,9 @@ jobs:
               os.environ['WEVIA_TEST_PAIRED_RCLONE'] = str(binary_dir / 'rclone')
               subprocess.run([sys.executable, '-B', '-m', 'unittest',
                               'tests.test_native_http.NativeHttpTest.test_native_node_browses_and_copies_paired_sftp_bytes'], check=True)
+              if sys.platform.startswith('linux'):
+                  subprocess.run([sys.executable, '-B', '-m', 'unittest', '-v',
+                                  'tests.test_native_mesh.MeshTransportTest.test_member_storage_pool_copy_and_retirement'], check=True)
       - name: 保存本次验收包（非正式发布）
         if: success()
         uses: actions/upload-artifact@v7
