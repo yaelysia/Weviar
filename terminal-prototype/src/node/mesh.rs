@@ -389,6 +389,21 @@ fn checked(proof: Proof) -> Result<Snapshot> {
     Ok(Snapshot {proof,view})
 }
 
+// The privileged Windows helper must never persist anything through the
+// user-owned mesh directory. Verify its inputs without the node's state cache.
+#[cfg(windows)]
+pub(super) fn readonly_grant_roster(
+    proof: impl std::io::Read,
+    profile: impl std::io::Read,
+) -> Result<(String, Profile, Vec<Profile>, BTreeSet<String>, bool)> {
+    let saved = checked(serde_json::from_reader(proof.take(PROOF_LIMIT as u64 + 1))?)?;
+    let local: Profile = serde_json::from_reader(profile.take(65536))?;
+    local.validate()?;
+    let retired = saved.view.removed.contains(&Instance::from(&local)) &&
+        saved.view.members.get(&Instance::from(&local)).is_some_and(|p| p.same_enrollment(&local));
+    Ok((saved.proof.domain, local, saved.view.active(), saved.proof.entries.into_keys().collect(), retired))
+}
+
 fn load(state:&Path) -> Result<Option<Arc<Snapshot>>> {
     let path = directory(state).join("ledger.json");
     let file = match File::open(&path) {

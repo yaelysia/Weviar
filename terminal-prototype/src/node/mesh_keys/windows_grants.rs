@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    ffi::{OsStr, OsString},
+    ffi::{OsStr, OsString, c_void},
     fs,
     io::{self, Read},
     os::windows::{ffi::{OsStrExt, OsStringExt}, fs::{MetadataExt, OpenOptionsExt}},
@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_SERVICE_ALREADY_RUNNING, LocalFree, WAIT_OBJECT_0},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_EXISTS, LocalFree, WAIT_OBJECT_0},
     Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES},
     Storage::FileSystem::{CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, WRITE_DAC},
     System::{Com::CoTaskMemFree, Services::*, Threading::{GetExitCodeProcess, WaitForSingleObject}},
@@ -120,28 +120,66 @@ impl Drop for ServiceHandle {
     fn drop(&mut self) { unsafe { CloseServiceHandle(self.0) }; }
 }
 
+fn installed_service_matches(service: &ServiceHandle, command: &[u16]) -> Result<()> {
+    let mut needed = 0;
+    unsafe { QueryServiceConfigW(service.0, ptr::null_mut(), 0, &mut needed); }
+    ensure!(io::Error::last_os_error().raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32)
+        && needed as usize >= std::mem::size_of::<QUERY_SERVICE_CONFIGW>() && needed <= 8192,
+        "无法读取已有授权助手的安装设置。");
+    let mut buffer = vec![0_usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+    let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+    if unsafe { QueryServiceConfigW(service.0, config, needed, &mut needed) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let config = unsafe { &*config };
+    let system = wide("LocalSystem");
+    let matches = |value: *mut u16, expected: &[u16]| {
+        let start = buffer.as_ptr() as usize;
+        let end = start + std::mem::size_of_val(buffer.as_slice());
+        let ptr = value as usize;
+        ptr >= start && ptr.is_multiple_of(std::mem::align_of::<u16>()) &&
+        ptr.checked_add(std::mem::size_of_val(expected)).is_some_and(|after| after <= end) &&
+        unsafe { std::slice::from_raw_parts(value, expected.len()) == expected }
+    };
+    ensure!(config.dwServiceType == SERVICE_WIN32_OWN_PROCESS && config.dwStartType == SERVICE_DEMAND_START
+        && matches(config.lpBinaryPathName, command) && matches(config.lpServiceStartName, &system),
+        "已有同名 Windows 服务与本次安装不一致。");
+    Ok(())
+}
+
 fn loader(state: &Path, owner: &str) -> Result<ServiceHandle> {
     let id = state_id(state)?;
     let directory = installation(&id)?;
     let name = wide(format!("{NAME}{id}"));
     let app = directory.join("ssh-grants.exe");
     let command = wide(format!("\"{}\" __ssh-grants-service", app.display()));
-    let manager = ServiceHandle::checked(unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CREATE_SERVICE) })?;
+    let manager = ServiceHandle::checked(unsafe {
+        OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)
+    })?;
+    let descriptor = protection(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRP;;;{owner})"))?;
     let handle = unsafe {
         CreateServiceW(manager.0, name.as_ptr(), wide("Weviar SSH 公钥授权助手").as_ptr(),
             WRITE_DAC | DELETE, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
             command.as_ptr(), ptr::null(), ptr::null_mut(), ptr::null(), ptr::null(), ptr::null())
     };
-    let service = ServiceHandle::checked(handle).context("无法注册织域 SSH 授权助手。")?;
-    let descriptor = protection(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRP;;;{owner})"))?;
-    let ok = unsafe { SetServiceObjectSecurity(service.0, windows_sys::Win32::Security::DACL_SECURITY_INFORMATION, descriptor) };
-    let error = io::Error::last_os_error();
-    unsafe { LocalFree(descriptor) };
-    if ok == 0 {
-        unsafe { DeleteService(service.0) };
-        return Err(error).context("无法限制授权助手的调用账户。");
-    }
-    Ok(service)
+    let service = if handle.is_null() && io::Error::last_os_error().raw_os_error() == Some(ERROR_SERVICE_EXISTS as i32) {
+        let result = ServiceHandle::checked(unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_CONFIG | WRITE_DAC) });
+        result.and_then(|service| { installed_service_matches(&service, &command)?; Ok(service) })
+    } else {
+        ServiceHandle::checked(handle)
+    };
+    let result = service.and_then(|service| {
+        if unsafe { SetServiceObjectSecurity(service.0,
+            windows_sys::Win32::Security::DACL_SECURITY_INFORMATION, descriptor) } == 0
+        {
+            let error = io::Error::last_os_error();
+            if !handle.is_null() { unsafe { DeleteService(service.0) }; }
+            return Err(error).context("无法限制授权助手的调用账户。");
+        }
+        Ok(service)
+    });
+    unsafe { LocalFree(descriptor.cast::<c_void>()) };
+    result.context("无法注册织域 SSH 授权助手。")
 }
 
 fn open_authorization() -> Result<(PathBuf, fs::File)> {
@@ -172,14 +210,10 @@ pub fn install(state: &Path, owner: &str) -> Result<()> {
     let record = Binding { state: state.clone(), owner: owner.into(), account: node::manage::account_name()?,
         legacy: legacy_entries(&bytes), unlabelled: unlabelled_entries(&bytes) };
     write_json(&dir.join("binding.json"), &serde_json::to_value(&record)?)?;
-    // Write the receipt after the service and the account's start-only access
-    // are registered. An existing or foreign named service is never reused.
-    let service = loader(&state, owner)?;
-    if let Err(error) = write_json(&dir.join("installed.json"), &serde_json::to_value(&record)?) {
-        unsafe { DeleteService(service.0) };
-        return Err(error);
-    }
-    Ok(())
+    // A retry after interruption verifies the existing service configuration
+    // before restoring the account's start-only access and installation receipt.
+    let _service = loader(&state, owner)?;
+    write_json(&dir.join("installed.json"), &serde_json::to_value(&record)?)
 }
 
 pub(in crate::node) fn request_install(state: &Path) -> Result<bool> {
@@ -223,7 +257,7 @@ pub fn first_launch(state: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     let title = wide("Wevia 织域安装");
-    let message = wide("要安装织域的 SSH 公钥授权助手吗？\n\n这个助手会按织域成员名册维护 Windows OpenSSH 的共享管理员公钥。Windows 将请求一次管理员批准。其他织域功能和 Agent 继续以当前普通权限运行。暂不安装时，现有 SSH 连接可继续使用。");
+    let message = wide("要安装织域的 SSH 公钥授权助手吗？\n\n批准后，当前 Windows 账户可通过织域成员名册维护 Windows OpenSSH 的共享管理员公钥。被接纳的设备将获得本机 OpenSSH 管理员登录权限。Windows 将请求一次管理员批准。织域主程序和 Agent 继续使用普通权限。暂不安装时，现有 SSH 连接可继续使用。");
     let choice = unsafe { MessageBoxW(ptr::null_mut(), message.as_ptr(), title.as_ptr(),
         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) };
     if choice == IDYES {
@@ -309,20 +343,77 @@ pub(in crate::node) fn project(state: &Path, wanted: &Grants, migrated: &LegacyG
     run(state, Some(wanted.clone()), migrated.clone())
 }
 
-fn job_plan(record: &Binding, dir: &Path, job: &Job) -> Result<BTreeSet<String>> {
-    let (file, access) = open_authorization()?;
-    drop(access);
-    let Some(wanted) = &job.wanted else { return Ok(BTreeSet::new()); };
+#[derive(Deserialize, Serialize)]
+struct RosterAnchor {
+    checkpoints: BTreeSet<String>,
+    member: String,
+    incarnation: String,
+    retired: bool,
+}
+
+fn bounded_file(path: &Path, limit: u64) -> Result<impl Read> {
+    let file = fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 && meta.len() <= limit,
+        "授权请求文件无效。");
+    Ok(file.take(limit + 1))
+}
+
+fn checked_roster(record: &Binding, dir: &Path, wanted: &Grants) -> Result<Option<RosterAnchor>> {
+    let work = record.state.join("mesh");
+    plain(&work, true)?;
+    let result = (|| mesh::readonly_grant_roster(
+        bounded_file(&work.join("ledger.json"), LIMIT)?,
+        bounded_file(&work.join("profile.json"), 65535)?,
+    ))();
+    // A corrupted or missing roster never grants access, but the service can
+    // still remove its own recorded keys without consulting user state.
+    let (domain, local, active, checkpoints, retired) = match result {
+        Ok(roster) => roster,
+        Err(_) if wanted.is_empty() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    ensure!(record.account.eq_ignore_ascii_case(&local.ssh_user), "本机成员身份无效。");
+    let local_active = active.iter().any(|p| p.same_enrollment(&local));
+    let effective: Grants = if local_active {
+        active.iter().filter(|p| !p.same_enrollment(&local))
+            .map(|p| (grant_id(&domain, p), p.public_key.clone())).collect()
+    } else {
+        Grants::new()
+    };
     if !wanted.is_empty() {
-        let (domain, active, _, _) = mesh::roster(&record.state)?.context("缺少成员名册。")?;
-        let local = mesh::current_profile(&record.state)?.context("缺少本机成员身份。")?;
-        ensure!(record.account.eq_ignore_ascii_case(&local.ssh_user) && active.iter().any(|p| p.same_enrollment(&local)),
-            "本机成员身份无效。");
-        let effective: Grants = active.iter().filter(|p| !p.same_enrollment(&local))
-            .map(|p| (grant_id(&domain, p), p.public_key.clone())).collect();
-        ensure!(wanted == &effective, "请求与已签名的成员名册不一致。");
+        ensure!(local_active && wanted == &effective, "请求与已签名的成员名册不一致。");
     }
+    if !local_active && !retired { return Ok(None); }
+    let previous = dir.join("roster.json");
+    if previous.try_exists()? {
+        let previous: RosterAnchor = serde_json::from_value(json_file(&previous)?)?;
+        let same = previous.member == local.member && previous.incarnation == local.incarnation;
+        ensure!((same && previous.checkpoints.is_subset(&checkpoints)) || (!same && previous.retired),
+            "不会应用已回退的名册或未经已登记身份退出的新名册。");
+    }
+    Ok(Some(RosterAnchor { checkpoints, member: local.member, incarnation: local.incarnation, retired }))
+}
+
+fn job_plan(record: &Binding, dir: &Path, job: &Job) -> Result<BTreeSet<String>> {
+    let (file, mut access) = open_authorization()?;
+    let Some(wanted) = &job.wanted else {
+        let content = read_keys(&mut access)?;
+        ensure!(!content.contains(&0) && !content.starts_with(&[0xef, 0xbb, 0xbf]), "SSH 授权文件编码不受支持。");
+        return Ok(BTreeSet::new());
+    };
+    drop(access);
+    let roster = match checked_roster(record, dir, wanted) {
+        Ok(roster) => roster,
+        Err(_) if wanted.is_empty() => None,
+        Err(error) => return Err(error),
+    };
     let migrated = permitted_legacy(&record.legacy, &job.migrated);
+    // Persist revocations before updating SSH, so a failed projection cannot
+    // let an older roster reintroduce a removed key on the following run.
+    if let Some(roster) = roster {
+        write_json(&dir.join("roster.json"), &serde_json::to_value(roster)?)?;
+    }
     apply_file(&record.state, &dir.join("ssh-projected"), &file, true, wanted, &migrated)
 }
 
@@ -350,11 +441,7 @@ fn worker(dir: &Path) -> Result<()> {
     ensure!(dunce::canonicalize(installation(&id)?)? == dunce::canonicalize(dir)?, "授权助手绑定已变化。");
     let path = record.state.join("mesh/ssh-grants-request.json");
     plain(path.parent().context("请求目录无效。")?, true)?;
-    let file = fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
-    let meta = file.metadata()?;
-    ensure!(meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 && meta.len() <= LIMIT,
-        "授权请求文件无效。");
-    let job: Job = serde_json::from_reader(file.take(LIMIT))?;
+    let job: Job = serde_json::from_reader(bounded_file(&path, LIMIT)?)?;
     ensure!(hex64(&job.id), "授权请求标识无效。");
     let result = job_plan(&record, dir, &job);
     // Never expose raw JSON, errors from untrusted input or privileged paths

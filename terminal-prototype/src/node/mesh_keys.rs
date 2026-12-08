@@ -218,7 +218,18 @@ fn apply_file(state: &Path, marker: &Path, file: &Path, shared: bool, wanted: &G
     let mut opt = fs::OpenOptions::new();
     opt.read(true).write(true).create(!shared);
     #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt; opt.mode(0o600);}
+    #[cfg(windows)] {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opt.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let mut original = opt.open(file)?;
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        ensure!(original.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "SSH 授权路径不是普通文件。");
+    }
     original.try_lock().context("SSH 授权文件正在使用。")?;
     let old = read_keys(&mut original)?;
     let mut journal = Journal::open(state, marker, &old)?;
@@ -299,16 +310,16 @@ mod tests {
         let grant = |id: &str| (id.to_owned(), format!("ssh-ed25519 {id}"));
         let wanted = Grants::from([grant("old"), grant("blocked")]);
         let empty = LegacyGrants::new();
-        assert_eq!(apply_file(&state, &file, false, &wanted, &empty).unwrap(), BTreeSet::from(["blocked".into()]));
+        assert_eq!(apply_file(&state, &state.join("mesh/ssh-projected"), &file, false, &wanted, &empty).unwrap(), BTreeSet::from(["blocked".into()]));
         let moved = tmp.path().join("moved");
         fs::rename(state, &moved).unwrap();
         let wanted = Grants::from([grant("new"), grant("blocked")]);
-        assert_eq!(apply_file(&moved, &file, false, &wanted, &empty).unwrap(), BTreeSet::from(["blocked".into()]));
+        assert_eq!(apply_file(&moved, &moved.join("mesh/ssh-projected"), &file, false, &wanted, &empty).unwrap(), BTreeSet::from(["blocked".into()]));
         let bytes = fs::read(&file).unwrap();
         assert!(bytes.starts_with(prefix));
         assert!(!String::from_utf8_lossy(&bytes).contains("ssh-ed25519 old"));
         assert!(String::from_utf8_lossy(&bytes).contains("ssh-ed25519 new"));
-        apply_file(&moved, &file, false, &Grants::new(), &empty).unwrap();
+        apply_file(&moved, &moved.join("mesh/ssh-projected"), &file, false, &Grants::new(), &empty).unwrap();
         assert_eq!(fs::read(file).unwrap(), prefix);
     }
 
