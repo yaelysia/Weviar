@@ -895,8 +895,8 @@ function renderUpdates() {
         registered:'已登记，后续在线升级会更新实际启动器。', pending:'节点已切换，正在替换顶层启动器…',
         complete:'实际启动器已更新至当前版本。', error:'节点已切换，但启动器更新失败，可重试。'};
     $('launcher-status').textContent = (launcher.message || launcherMessage[launcher.phase] || '旧版节点不支持此状态。') + (launcher.path ? ' · ' + launcher.path : '');
-    $('launcher-register').disabled = !!operation || active || launcher.phase === 'pending';
-    $('launcher-refresh').disabled = !!operation || active || launcher.phase !== 'error';
+    $('launcher-register').disabled = !snapshot.launcher_update || !!operation || active || launcher.phase === 'pending';
+    $('launcher-refresh').disabled = !!operation || active || !['registered','error'].includes(launcher.phase);
 }
 
 function showAgentDialog() {

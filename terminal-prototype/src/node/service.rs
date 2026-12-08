@@ -207,7 +207,7 @@ impl Node {
         Ok(node)
     }
     fn install(&self) {
-        update::refresh_launcher(&self.app,&self.state);
+        if let Err(e) = update::refresh_launcher(&self.app,&self.state) { eprintln!("Launcher update: {e}"); }
         for (name, outcome) in [
             ("Terminal", components::ensure_terminal(&self.app)),
             ("Devices", self.peers.install_devices()),
@@ -566,9 +566,9 @@ impl Node {
                 let mut life=self.lifecycle.lock().unwrap();
                 ensure!(!self.transition(&mut life,false)?, "节点正在更新，请稍后重试。");
                 if op=="launcher-register" {
-                    update::register_launcher(&self.state,Path::new(str_field(v,"path")?))?;
+                    update::register_launcher(&self.state,Path::new(str_field(v,"path")?),Some(&self.app))?;
                 }
-                update::refresh_launcher(&self.app,&self.state);
+                update::refresh_launcher(&self.app,&self.state)?;
                 Ok(accepted())
             }
             "update-check" | "update-install" | "node-restart" => {

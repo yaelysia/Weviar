@@ -665,6 +665,9 @@ def verify(package, require_rclone=False):
                 time.sleep(.2)
             assert Path(launcher_update['path']).resolve() == (app / launcher).resolve(), launcher_update
             assert (app / launcher).read_bytes() == candidate_launcher.read_bytes()
+            reported = subprocess.run(command + ['--version', '--state', str(state)], env=environment,
+                                      capture_output=True, check=True, timeout=15)
+            assert reported.stdout.decode().strip() == panel['local']['version'], reported.stdout
             if bundled_rclone:
                 active = json.loads((state / 'updates/current.json').read_text(encoding='utf-8'))['slot']
                 verify_storage_helper(state / 'updates/versions' / active / 'app', environment, root)

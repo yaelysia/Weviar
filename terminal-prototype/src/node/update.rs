@@ -670,8 +670,13 @@ fn root_app(program: &Path, state: &Path) -> Result<PathBuf> {
     Ok(app)
 }
 
-pub fn register_launcher(state: &Path, program: &Path) -> Result<()> {
+pub fn register_launcher(state: &Path, program: &Path, current: Option<&Path>) -> Result<()> {
+    ensure!(!LAUNCHER_RUNNING.load(std::sync::atomic::Ordering::Acquire), "启动器更新正在进行。");
     let app = root_app(program, state)?;
+    if let Some(current) = current {
+        ensure!(dunce::canonicalize(super::active_app(&app,state))? == dunce::canonicalize(current)?,
+            "该启动器不属于当前安装版本，请选择原安装目录。");
+    }
     let folder = state.join("updates");
     private_directory(&folder)?;
     write_json(&folder.join("launcher.json"), &json!({"app":app}))?;
@@ -730,15 +735,14 @@ fn parent_executable() -> Option<PathBuf> {
 pub fn remember_launcher(app: &Path, state: &Path) {
     if !app.starts_with(state.join("updates/versions")) {
         if let Ok(program)=super::launcher(app) {
-            let existing=registered_app(state);
-            if existing.as_deref()!=Some(app) {
-                if let Err(e)=register_launcher(state,&program){eprintln!("Launcher registration: {e}");}
+            if registered_app(state).is_none() {
+                if let Err(e)=register_launcher(state,&program,None){eprintln!("Launcher registration: {e}");}
             }
         }
     } else if registered_app(state).is_none() {
         if let Some(program)=parent_executable() {
             if root_app(&program,state).is_ok() {
-                let _=register_launcher(state,&program);
+                let _=register_launcher(state,&program,None);
             }
         }
     }
@@ -759,52 +763,95 @@ fn sync_launcher(app: &Path, state: &Path) -> Result<()> {
     if source==target {return Ok(());}
     let bytes=fs::read(&source)?;
     ensure!(!bytes.is_empty(), "新版启动器为空。");
-    if fs::read(&target)? != bytes {
-        // Replace only after the candidate has committed its current.json.
-        // An atomic same-directory rename leaves the old entry intact on error.
-        super::transport::atomic(&target,&bytes,true)?;
+    let previous = fs::read(&target)?;
+    if previous != bytes {
+        let backup = super::base_launcher(&root)?;
+        if !backup.exists() {
+            super::transport::atomic(&backup, &previous, true)?;
+        }
+        ensure!(backup.is_file(), "原始安装版本的启动器不可用。");
+        super::transport::atomic(&target, &bytes, true)?;
     }
     Ok(())
+}
+
+static LAUNCHER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn launcher_file_stamp(path: &Path) -> Option<Value> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(json!({"size":meta.len(),"modified":modified.as_secs(),"nanos":modified.subsec_nanos()}))
 }
 
 pub fn launcher_status(state: &Path, app: &Path) -> Value {
     let Some(root)=registered_app(state) else {return json!({"phase":"unregistered"});};
     let mut result=json_file(&state.join("updates/launcher-status.json")).unwrap_or_else(|_|json!({"phase":"registered"}));
-    if result["version"].as_str()!=version(app).ok().as_deref() {
-        result=json!({"phase":"registered"});
+    let path = super::launcher(&root).expect("registered installation");
+    if result["version"].as_str() != version(app).ok().as_deref() || result["path"] != json!(&path)
+        || result["app"] != json!(app) {
+        result = json!({"phase":"registered"});
+    } else if result["phase"] == "complete" && launcher_file_stamp(&path).as_ref() != result.get("file") {
+        result = json!({"phase":"error","message":"实际启动器文件已变化，请重试更新。"});
+    } else if result["phase"] == "pending" && !LAUNCHER_RUNNING.load(std::sync::atomic::Ordering::Acquire) {
+        result = json!({"phase":"error","message":"上次启动器更新已中断，请重试。"});
     }
-    result["path"]=json!(super::launcher(&root).ok());
+    result["path"] = json!(path);
     result
 }
 
 /// The new node owns the replacement, not the old updater whose image may
 /// still be locked on Windows. Retry once the update operation lock is free.
-pub fn refresh_launcher(app: &Path, state: &Path) {
-    if registered_app(state).is_none() {return;}
-    if !app.starts_with(state.join("updates/versions")) {return;}
-    let (app,state)=(app.to_owned(),state.to_owned());
-    let report=state.join("updates/launcher-status.json");
-    let v=version(&app).unwrap_or_default();
-    if write_json(&report,&json!({"phase":"pending","version":v})).is_err(){return;}
-    thread::spawn(move || {
-        let deadline=Instant::now()+Duration::from_secs(35);
-        let outcome=loop {
-            let attempt=operation_lock(&state.join("updates")).map_err(anyhow::Error::from).and_then(|lock|{
-                lock.try_lock().map_err(|e|anyhow::anyhow!("{e}"))?;
-                sync_launcher(&app,&state)
-            });
+pub fn refresh_launcher(app: &Path, state: &Path) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let Some(root) = registered_app(state) else { return Ok(()); };
+    if !app.starts_with(state.join("updates/versions")) { return Ok(()); }
+    let path = super::launcher(&root)?;
+    let (app,state) = (app.to_owned(),state.to_owned());
+    let report = state.join("updates/launcher-status.json");
+    let v = version(&app)?;
+    ensure!(LAUNCHER_RUNNING.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(),
+        "启动器更新正在进行。");
+    let record = json!({"phase":"pending","version":v,"app":app,"path":path});
+    if let Err(e) = write_json(&report,&record) {
+        LAUNCHER_RUNNING.store(false,Ordering::Release);
+        return Err(e);
+    }
+    let retry_report = report.clone();
+    let retry_record = record.clone();
+    let spawned = thread::Builder::new().name("wevia-launcher-update".into()).spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        let mut result = record;
+        loop {
+            let attempt = (|| -> Result<()> {
+                let lock = operation_lock(&state.join("updates"))?;
+                lock.try_lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+                sync_launcher(&app,&state)?;
+                result["phase"] = "complete".into();
+                result["file"] = launcher_file_stamp(&path).context("无法确认已更新启动器。")?;
+                write_json(&report,&result)
+            })();
             match attempt {
-                Ok(())=>break Ok(()),
-                Err(e) if Instant::now()>=deadline=>break Err(e),
-                Err(_)=>thread::sleep(Duration::from_millis(500)),
+                Ok(()) => break,
+                Err(e) if Instant::now() >= deadline => {
+                    result["phase"] = "error".into();
+                    result["message"] = e.to_string().into();
+                    let _ = write_json(&report,&result);
+                    break;
+                }
+                Err(_) => thread::sleep(Duration::from_millis(500)),
             }
-        };
-        let result=match outcome {
-            Ok(())=>json!({"phase":"complete","version":v}),
-            Err(e)=>json!({"phase":"error","version":v,"message":e.to_string()}),
-        };
-        let _=write_json(&report,&result);
+        }
+        LAUNCHER_RUNNING.store(false,Ordering::Release);
     });
+    if let Err(e) = spawned {
+        LAUNCHER_RUNNING.store(false,Ordering::Release);
+        let mut result = retry_record;
+        result["phase"] = "error".into();
+        result["message"] = e.to_string().into();
+        let _ = write_json(&retry_report,&result);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 pub fn status(state: &Path) -> Value {
@@ -848,7 +895,7 @@ pub fn spawn(
         .create(true)
         .append(true)
         .open(folder.join("update.log"))?;
-    let mut cmd = Command::new(super::launcher(app)?);
+    let mut cmd = Command::new(super::runtime_launcher(app)?);
     cmd.arg("__update")
         .arg(action)
         .arg(state)
@@ -881,12 +928,18 @@ mod launcher_tests {
             fs::write(super::super::launcher(app).unwrap(),image).unwrap();
         }
         let original=super::super::launcher(&base).unwrap();
-        register_launcher(&state,&original).unwrap();
-        assert!(register_launcher(&state,&super::super::launcher(&candidate).unwrap()).is_err());
+        register_launcher(&state,&original,None).unwrap();
+        assert!(register_launcher(&state,&super::super::launcher(&candidate).unwrap(),None).is_err());
         assert!(sync_launcher(&candidate,&state).is_err());
         assert_eq!(fs::read(&original).unwrap(),b"old launcher");
         write_json(&state.join("updates/current.json"),&json!({"version":"9.9.1","slot":slot})).unwrap();
         sync_launcher(&candidate,&state).unwrap();
         assert_eq!(fs::read(&original).unwrap(),b"new launcher");
+        let fallback = super::super::runtime_launcher(&base).unwrap();
+        assert_ne!(fallback,original);
+        assert_eq!(fs::read(&fallback).unwrap(),b"old launcher");
+        fs::remove_file(state.join("updates/current.json")).unwrap();
+        assert_eq!(super::super::active_app(&base,&state),base);
+        assert_eq!(super::super::runtime_launcher(&base).unwrap(),fallback);
     }
 }
