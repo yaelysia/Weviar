@@ -189,7 +189,9 @@ if '    HostName ' + 'b' * 64 not in config or '    User ' + owner not in config
 """
         forward += f"if '-L' in sys.argv:\n    exec({SSH_FIXTURE!r})\n    sys.exit(0)\n"
         if sftp_server:
-            forward += ("if '-s' in sys.argv and sys.argv[-1] == 'sftp':\n"
+            forward += ("if 'storage-helper' in sys.argv[-1]:\n"
+                        "    Path(__file__).with_suffix('.helper').touch()\n"
+                        "if '-s' in sys.argv and sys.argv[-1] == 'sftp':\n"
                         "    with Path(__file__).with_suffix('.sftp').open('a') as log: log.write('sftp\\n')\n"
                         f"    os.execv({str(sftp_server)!r}, ['sftp-server', '-d', {str(target.home)!r}])\n")
         relay.write_text(f'#!{sys.executable}\nTARGET_PORT = {target.port}\n' + forward + r'''
@@ -533,7 +535,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         for node in (self, target):
             (node.home / 'rclone').symlink_to(rclone)
             (node.home / 'rclone.conf').touch()
-        action, _, connection, _ = self.pair_nodes(target, sftp_server=sftp_server)
+        action, _, connection, _ = self.pair_nodes(target, capability='storage.peer-transfer.v1', sftp_server=sftp_server)
 
         directory = target.home / 'shared'
         directory.mkdir()
@@ -575,3 +577,22 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertGreater(len(handshakes.read_text().splitlines()), 1)
         self.assertEqual((destination / 'source.bin').read_bytes(), payload)
         self.assertEqual(remote_file.read_bytes(), payload)
+
+        # A package-sized directory is otherwise eligible for the archive helper.
+        # File-based local backend options must keep uploads on Rclone as well.
+        upload = self.home / 'upload'
+        upload.mkdir()
+        for i in range(128):
+            (upload / f'{i}.txt').write_bytes(b'fixture')
+        (self.home / 'rclone.conf').write_text('[local]\ntype = local\ncopy_links = true\n')
+        job = action(action='storage-copy', source={'source': 'local', 'path': str(upload)},
+                     destination={**bound, 'path': str(directory)}, directory=True)['job']
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            row = next(row for row in action(action='storage-status')['jobs'] if row['id'] == job)
+            if row['phase'] != 'running':
+                break
+            time.sleep(.05)
+        self.assertEqual(row['phase'], 'complete', row.get('error'))
+        self.assertEqual(len(list((directory / upload.name).glob('*.txt'))), 128)
+        self.assertFalse((self.home / 'ssh.helper').exists(), 'custom local options require the Rclone path')

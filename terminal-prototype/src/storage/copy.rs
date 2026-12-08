@@ -685,6 +685,7 @@ impl Runtime {
             } else if source.source == "local"
                 && directory
                 && source_identity.0 == "physical:local"
+                && native::standard_local(&exe, &env)
                 && native::plain_local_path(Path::new(&source.path))
                 && canonical(Path::new(&source.path))
                     .is_ok_and(|p| p == Path::new(&source_identity.1))
