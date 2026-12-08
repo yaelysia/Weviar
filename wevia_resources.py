@@ -308,6 +308,13 @@ def valid_snapshot(value):
               'cpu': {'model': label(cpu.get('model')), 'logical': amount(cpu.get('logical'), 65536),
                       'percent': percent(cpu.get('percent'))},
               'memory': usage(value.get('memory')), 'gpus': [], 'disks': []}
+    memory = value.get('memory')
+    if isinstance(memory, dict):
+        free, reclaimable = amount(memory.get('free')), amount(memory.get('reclaimable'))
+        if free is not None and reclaimable is not None and free + reclaimable == result['memory'].get('available'):
+            result['memory'].update(free=free, reclaimable=reclaimable)
+    if value.get('gpu_classification') == 'discrete-v1':
+        result['gpu_classification'] = 'discrete-v1'
     if value.get('sampler') == 'rust':
         result['sampler'] = 'rust'
     if isinstance(value.get('gpus'), list):

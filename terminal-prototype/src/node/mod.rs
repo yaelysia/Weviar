@@ -122,7 +122,7 @@ fn has_entry(app: &Path) -> bool {
 }
 pub fn node_command(app: &Path, action: &str) -> Command {
     if native_manifest(app) {
-        let mut command = Command::new(launcher(app).expect("absolute installation path"));
+        let mut command = Command::new(runtime_launcher(app).expect("absolute installation path"));
         command.arg(action);
         return command;
     }
@@ -322,7 +322,9 @@ pub fn start(app: &Path, state: &Path, workbench: bool, open: bool) -> Result<()
         ensure!(matches, "节点端口已被其他状态目录使用。");
         Ok(true)
     };
-    if !ready()? {
+    let already_running = ready()?;
+    update::remember_launcher(app, state);
+    if !already_running {
         let mut child = launch_node(&active_app(app, state), state, &node_log(state)?, workbench)?;
         let end = Instant::now() + Duration::from_secs(25);
         while !ready()? {
@@ -384,6 +386,29 @@ pub fn launcher(app: &Path) -> Result<PathBuf> {
         .parent()
         .context("节点包缺少入口目录。")?
         .join(if cfg!(windows) { "Wevia.exe" } else { "wevia" }))
+}
+
+// Keep the original executable that matches the base app after updating the
+// public entry. A version-specific name prevents mixing unpacked packages.
+fn base_launcher(app: &Path) -> Result<PathBuf> {
+    let v = version(app)?;
+    update::version_key(&v)?;
+    Ok(app.parent().context("节点包缺少入口目录。")?
+        .join(format!("wevia-base-{v}{}", std::env::consts::EXE_SUFFIX)))
+}
+
+pub fn runtime_launcher(app: &Path) -> Result<PathBuf> {
+    if let Ok(base) = base_launcher(app) {
+        if base.is_file() { return Ok(base); }
+    }
+    launcher(app)
+}
+
+pub fn is_slot_app(app: &Path) -> bool {
+    app.parent().and_then(|p| p.file_name()).and_then(|p| p.to_str())
+        .is_some_and(|slot| version(app).is_ok_and(|v| update::valid_slot(slot, &v)))
+        && app.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "versions")
+        && app.parent().and_then(Path::parent).and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "updates")
 }
 
 pub mod events;

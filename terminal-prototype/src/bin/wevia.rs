@@ -45,12 +45,39 @@ struct Update {
     workbench: bool,
 }
 
+fn state_path(app: &Path, state: Option<&Path>, workbench: bool) -> Result<PathBuf> {
+    Ok(match state {
+        Some(path) => match path.strip_prefix("~") {
+            Ok(rest) => env::home_dir().context("无法确定节点账户的主目录。")?.join(rest),
+            Err(_) => path.to_owned(),
+        },
+        None if workbench => app.join(".state/pigeons"),
+        None => node::data_home()?.join("pigeons"),
+    })
+}
+
 fn launch() -> Result<()> {
     let program = dunce::canonicalize(env::current_exe()?)?;
     let app = program.parent().context("安装目录不存在。")?.join("app");
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
     if args.iter().any(|v| v == "--version") {
-        println!("{}", node::version(&app)?);
+        // A direct slot invocation (including trials) reports its own version.
+        let mut explicit = None;
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--state" {
+                i += 1;
+                explicit = Some(PathBuf::from(args.get(i).context("--state 缺少目录。")?));
+            } else if let Some(path) = args[i].to_str().and_then(|v| v.strip_prefix("--state=")) {
+                explicit = Some(PathBuf::from(path));
+            }
+            i += 1;
+        }
+        let selected = if node::is_slot_app(&app) { app.clone() } else {
+            let state = state_path(&app, explicit.as_deref(), args.iter().any(|v| v == "--workbench"))?;
+            node::active_app(&app, &state)
+        };
+        println!("{}", node::version(&selected)?);
         return Ok(());
     }
     if args.first().is_some_and(|v| v == "__storage-helper") ||
@@ -79,19 +106,12 @@ fn launch() -> Result<()> {
     if args.is_empty() {
         args.extend(["start".into(), "--open".into()]);
     }
-    let opts = Options::parse_from(std::iter::once(program.into_os_string()).chain(args));
+    let opts = Options::parse_from(std::iter::once(program.clone().into_os_string()).chain(args));
     ensure!(
         !opts.claude || matches!(opts.action.as_str(), "start" | "serve"),
         "--claude 仅用于启动节点。"
     );
-    let state = match opts.state.as_ref() {
-        Some(path) => match path.strip_prefix("~") {
-            Ok(rest) => env::home_dir().context("无法确定节点账户的主目录。")?.join(rest),
-            Err(_) => path.to_owned(),
-        },
-        None if opts.workbench => app.join(".state/pigeons"),
-        None => node::data_home()?.join("pigeons"),
-    };
+    let state = state_path(&app, opts.state.as_deref(), opts.workbench)?;
     node::private_directory(&state)?;
     let state = dunce::canonicalize(state)?;
     node::configure(&state, opts.ssh_port, &opts.offer)?;
@@ -104,7 +124,7 @@ fn launch() -> Result<()> {
                 .as_deref()
                 .context("agent-install requires --agent")?;
             let selected = node::active_app(&app, &state);
-            if dunce::canonicalize(&selected)? != dunce::canonicalize(&app)? {
+            if dunce::canonicalize(node::runtime_launcher(&selected)?)? != program {
                 let mut command = node::node_command(&selected, "agent-install");
                 command.arg("--state").arg(&state).args(["--agent", agent]);
                 if opts.workbench {
@@ -144,7 +164,25 @@ fn launch() -> Result<()> {
                 std::process::exit(code.code().unwrap_or(1))
             }
         }
-        "serve" => node::http::serve(&app, &state, node::LocalNode::new()?.port, opts.workbench),
+        "serve" => {
+            if !node::is_slot_app(&app) {
+                let selected = node::active_app(&app, &state);
+                if dunce::canonicalize(node::runtime_launcher(&selected)?)? != program {
+                    let mut command = node::node_command(&selected, "serve");
+                    command.arg("--state").arg(&state);
+                    if opts.workbench { command.arg("--workbench"); }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt;
+                        return Err(command.exec().into());
+                    }
+                    #[cfg(windows)]
+                    std::process::exit(command.status()?.code().unwrap_or(1));
+                }
+            }
+            node::update::remember_launcher(&app, &state);
+            node::http::serve(&app, &state, node::LocalNode::new()?.port, opts.workbench)
+        },
         _ => bail!("未知节点操作。"),
     }
 }

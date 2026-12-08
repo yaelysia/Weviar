@@ -133,6 +133,16 @@ impl Directory {
         self.rows.get(id)
     }
 
+    /// Retirement history lives outside the bounded v1 discovery directory.
+    /// The owning node always retains its own live metadata.
+    pub fn remove_retired(&mut self, retired: &std::collections::BTreeSet<String>, owner: &str) -> bool {
+        let before = self.rows.len();
+        self.rows.retain(|id, _| id == owner || !retired.contains(id));
+        let changed = self.rows.len() != before;
+        if changed { self.published = false; }
+        changed
+    }
+
     pub fn from_records(records: &[Value]) -> Self {
         let mut dir = Self::default();
         merge(

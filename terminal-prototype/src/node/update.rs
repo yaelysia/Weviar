@@ -654,6 +654,207 @@ fn operation_lock(folder: &Path) -> io::Result<File> {
         .open(folder.join("operation.lock"))
 }
 
+// Keep the actual double-click entry separate from the currently executing slot.
+// Existing installs can learn the original root from their launcher parent,
+// or register it explicitly if they were already upgraded before this feature.
+fn root_app(program: &Path, state: &Path) -> Result<PathBuf> {
+    let program = dunce::canonicalize(program)?;
+    let app = program.parent().context("启动器缺少安装目录。")?.join("app");
+    let app = dunce::canonicalize(app)?;
+    ensure!(!app.starts_with(state.join("updates/versions")), "请选择原安装目录的启动器，而不是更新槽。");
+    ensure!(super::launcher(&app)? == program && program.is_file(), "不是织域顶层启动器。");
+    let manifest = json_file(&app.join("wevia-release.json"))?;
+    ensure!(manifest["repository"] == REPOSITORY && manifest["node_runtime"] == "rust",
+        "启动器不属于 Weviar 原生安装包。");
+    version_key(&version(&app)?)?;
+    Ok(app)
+}
+
+pub fn register_launcher(state: &Path, program: &Path, current: Option<&Path>) -> Result<()> {
+    ensure!(!LAUNCHER_RUNNING.load(std::sync::atomic::Ordering::Acquire), "启动器更新正在进行。");
+    let app = root_app(program, state)?;
+    if let Some(current) = current {
+        ensure!(dunce::canonicalize(super::active_app(&app,state))? == dunce::canonicalize(current)?,
+            "该启动器不属于当前安装版本，请选择原安装目录。");
+    }
+    let folder = state.join("updates");
+    private_directory(&folder)?;
+    write_json(&folder.join("launcher.json"), &json!({"app":app}))?;
+    // An explicit re-registration may choose a different install directory.
+    write_json(&folder.join("launcher-status.json"), &json!({"phase":"registered"}))
+}
+
+#[cfg(target_os="linux")]
+fn parent_executable() -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{}/exe",unsafe {libc::getppid()})).ok()
+}
+#[cfg(target_os="macos")]
+fn parent_executable() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    extern "C" {
+        fn proc_pidpath(pid:i32, buffer:*mut std::ffi::c_void, size:u32) -> i32;
+    }
+    let mut buffer=[0u8;4096];
+    let count=unsafe {proc_pidpath(libc::getppid(),buffer.as_mut_ptr().cast(),buffer.len() as u32)};
+    if count <= 0 {return None;}
+    let n=buffer.iter().position(|b|*b==0).unwrap_or(buffer.len());
+    Some(std::ffi::OsString::from_vec(buffer[..n].to_vec()).into())
+}
+#[cfg(windows)]
+fn parent_executable() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{Diagnostics::ToolHelp::{CreateToolhelp32Snapshot,Process32FirstW,Process32NextW,PROCESSENTRY32W,TH32CS_SNAPPROCESS},
+            Threading::{GetCurrentProcessId,OpenProcess,QueryFullProcessImageNameW,PROCESS_QUERY_LIMITED_INFORMATION}},
+    };
+    unsafe {
+        let snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+        if snapshot==INVALID_HANDLE_VALUE || snapshot.is_null(){return None;}
+        let mut entry:PROCESSENTRY32W=std::mem::zeroed();
+        entry.dwSize=std::mem::size_of_val(&entry) as u32;
+        let mut found=Process32FirstW(snapshot,&mut entry)!=0;
+        let mut parent=0;
+        while found {
+            if entry.th32ProcessID==GetCurrentProcessId(){parent=entry.th32ParentProcessID;break;}
+            found=Process32NextW(snapshot,&mut entry)!=0;
+        }
+        CloseHandle(snapshot);
+        if parent==0{return None;}
+        let handle=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,0,parent);
+        if handle.is_null(){return None;}
+        let mut buffer=vec![0u16;32768];
+        let mut size=buffer.len() as u32;
+        let ok=QueryFullProcessImageNameW(handle,0,buffer.as_mut_ptr(),&mut size)!=0;
+        CloseHandle(handle);
+        ok.then(||std::ffi::OsString::from_wide(&buffer[..size as usize]).into())
+    }
+}
+
+/// Called from start/serve; an internal slot must not replace a recorded root.
+pub fn remember_launcher(app: &Path, state: &Path) {
+    if !app.starts_with(state.join("updates/versions")) {
+        if let Ok(program)=super::launcher(app) {
+            if registered_app(state).is_none() {
+                if let Err(e)=register_launcher(state,&program,None){eprintln!("Launcher registration: {e}");}
+            }
+        }
+    } else if registered_app(state).is_none() {
+        if let Some(program)=parent_executable() {
+            if root_app(&program,state).is_ok() {
+                let _=register_launcher(state,&program,None);
+            }
+        }
+    }
+}
+
+fn registered_app(state: &Path) -> Option<PathBuf> {
+    let record=json_file(&state.join("updates/launcher.json")).ok()?;
+    let app=PathBuf::from(record["app"].as_str()?);
+    root_app(&super::launcher(&app).ok()?,state).ok()
+}
+
+fn sync_launcher(app: &Path, state: &Path) -> Result<()> {
+    let root=registered_app(state).context("请在织域更新设置中登记原安装目录的启动器。")?;
+    ensure!(dunce::canonicalize(super::active_app(&root,state))? == dunce::canonicalize(app)?,
+        "当前安装槽不是此启动器所选的正式版本。");
+    let source=super::launcher(app)?;
+    let target=super::launcher(&root)?;
+    if source==target {return Ok(());}
+    let bytes=fs::read(&source)?;
+    ensure!(!bytes.is_empty(), "新版启动器为空。");
+    let previous = fs::read(&target)?;
+    if previous != bytes {
+        let backup = super::base_launcher(&root)?;
+        if !backup.exists() {
+            super::transport::atomic(&backup, &previous, true)?;
+        }
+        ensure!(backup.is_file(), "原始安装版本的启动器不可用。");
+        super::transport::atomic(&target, &bytes, true)?;
+    }
+    Ok(())
+}
+
+static LAUNCHER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn launcher_file_stamp(path: &Path) -> Option<Value> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(json!({"size":meta.len(),"modified":modified.as_secs(),"nanos":modified.subsec_nanos()}))
+}
+
+pub fn launcher_status(state: &Path, app: &Path) -> Value {
+    let Some(root)=registered_app(state) else {return json!({"phase":"unregistered"});};
+    let mut result=json_file(&state.join("updates/launcher-status.json")).unwrap_or_else(|_|json!({"phase":"registered"}));
+    let path = super::launcher(&root).expect("registered installation");
+    if result["version"].as_str() != version(app).ok().as_deref() || result["path"] != json!(&path)
+        || result["app"] != json!(app) {
+        result = json!({"phase":"registered"});
+    } else if result["phase"] == "complete" && launcher_file_stamp(&path).as_ref() != result.get("file") {
+        result = json!({"phase":"error","message":"实际启动器文件已变化，请重试更新。"});
+    } else if result["phase"] == "pending" && !LAUNCHER_RUNNING.load(std::sync::atomic::Ordering::Acquire) {
+        result = json!({"phase":"error","message":"上次启动器更新已中断，请重试。"});
+    }
+    result["path"] = json!(path);
+    result
+}
+
+/// The new node owns the replacement, not the old updater whose image may
+/// still be locked on Windows. Retry the file replacement independently.
+pub fn refresh_launcher(app: &Path, state: &Path) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let Some(root) = registered_app(state) else { return Ok(()); };
+    if !app.starts_with(state.join("updates/versions")) { return Ok(()); }
+    let path = super::launcher(&root)?;
+    let (app,state) = (app.to_owned(),state.to_owned());
+    let report = state.join("updates/launcher-status.json");
+    let v = version(&app)?;
+    ensure!(LAUNCHER_RUNNING.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok(),
+        "启动器更新正在进行。");
+    let record = json!({"phase":"pending","version":v,"app":app,"path":path});
+    if let Err(e) = write_json(&report,&record) {
+        LAUNCHER_RUNNING.store(false,Ordering::Release);
+        return Err(e);
+    }
+    let retry_report = report.clone();
+    let retry_record = record.clone();
+    let spawned = thread::Builder::new().name("wevia-launcher-update".into()).spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        let mut result = record;
+        loop {
+            let attempt = (|| -> Result<()> {
+                // The candidate is already committed. A locked old image on
+                // Windows is handled by atomic replacement's retry, not by
+                // taking the update lock and blocking subsequent checks.
+                sync_launcher(&app,&state)?;
+                result["phase"] = "complete".into();
+                result["file"] = launcher_file_stamp(&path).context("无法确认已更新启动器。")?;
+                write_json(&report,&result)
+            })();
+            match attempt {
+                Ok(()) => break,
+                Err(e) if Instant::now() >= deadline => {
+                    result["phase"] = "error".into();
+                    result["message"] = e.to_string().into();
+                    let _ = write_json(&report,&result);
+                    break;
+                }
+                Err(_) => thread::sleep(Duration::from_millis(500)),
+            }
+        }
+        LAUNCHER_RUNNING.store(false,Ordering::Release);
+    });
+    if let Err(e) = spawned {
+        LAUNCHER_RUNNING.store(false,Ordering::Release);
+        let mut result = retry_record;
+        result["phase"] = "error".into();
+        result["message"] = e.to_string().into();
+        let _ = write_json(&retry_report,&result);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 pub fn status(state: &Path) -> Value {
     let path = state.join("updates/status.json");
     let read = || json_file(&path).unwrap_or_else(|_| json!({"phase":"idle"}));
@@ -695,7 +896,7 @@ pub fn spawn(
         .create(true)
         .append(true)
         .open(folder.join("update.log"))?;
-    let mut cmd = Command::new(super::launcher(app)?);
+    let mut cmd = Command::new(super::runtime_launcher(app)?);
     cmd.arg("__update")
         .arg(action)
         .arg(state)
@@ -709,4 +910,37 @@ pub fn spawn(
     }
     super::detached(&mut cmd);
     Ok(cmd.spawn()?)
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+    #[test]
+    fn replaces_only_the_committed_installation_launcher() {
+        let temp=tempfile::tempdir().unwrap();
+        let root=dunce::canonicalize(temp.path()).unwrap();
+        let base=root.join("original/app");
+        let state=root.join("state");
+        let slot="v9.9.1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let candidate=state.join("updates/versions").join(slot).join("app");
+        for (app,v,image) in [(&base,"9.9.0",&b"old launcher"[..]),(&candidate,"9.9.1",&b"new launcher"[..])] {
+            fs::create_dir_all(app).unwrap();
+            write_json(&app.join("wevia-release.json"),&json!({"repository":REPOSITORY,"node_runtime":"rust","version":v})).unwrap();
+            fs::write(super::super::launcher(app).unwrap(),image).unwrap();
+        }
+        let original=super::super::launcher(&base).unwrap();
+        register_launcher(&state,&original,None).unwrap();
+        assert!(register_launcher(&state,&super::super::launcher(&candidate).unwrap(),None).is_err());
+        assert!(sync_launcher(&candidate,&state).is_err());
+        assert_eq!(fs::read(&original).unwrap(),b"old launcher");
+        write_json(&state.join("updates/current.json"),&json!({"version":"9.9.1","slot":slot})).unwrap();
+        sync_launcher(&candidate,&state).unwrap();
+        assert_eq!(fs::read(&original).unwrap(),b"new launcher");
+        let fallback = super::super::runtime_launcher(&base).unwrap();
+        assert_ne!(fallback,original);
+        assert_eq!(fs::read(&fallback).unwrap(),b"old launcher");
+        fs::remove_file(state.join("updates/current.json")).unwrap();
+        assert_eq!(super::super::active_app(&base,&state),base);
+        assert_eq!(super::super::runtime_launcher(&base).unwrap(),fallback);
+    }
 }

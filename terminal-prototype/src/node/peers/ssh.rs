@@ -208,7 +208,38 @@ impl Peers {
                 Err(e) => message = format!("SSH 已连接，共享目录未同步：{e}"),
             }
         }
-        let mut result = json!({"ssh_connected":true,"node":node,"message":message,"route":route,
+        let mut retirements = Value::Null;
+        if node.is_object() && value["directory_retirement_version"] == 1 {
+            let exchange = (|| -> Result<Value> {
+                let (ids,digest) = {
+                    let reg = lock(&self.inner);
+                    self.checked(&reg,id,user,token)?;
+                    (reg.retired.iter().cloned().collect::<Vec<_>>(),reg.retired_digest.clone())
+                };
+                if value["directory_retired_digest"].as_str() == Some(digest.as_str()) {
+                    return Ok(Value::Null);
+                }
+                // Requests stay within the existing 8 KiB management limit.
+                // Every response includes the complete, bounded remote history.
+                let mut result = Value::Null;
+                for chunk in ids.chunks(RETIRED_BATCH).chain(std::iter::once(&[][..])).take(ids.len().div_ceil(RETIRED_BATCH).max(1)) {
+                    let request = json!({"recipient":id,"account":user,"operation":"directory-retirements","params":{"retired":chunk}});
+                    let (status,reply) = self.control(id,user,token,&request)?;
+                    ensure!(status == 200 && reply["endpoint"] == id, "目标节点未接受退役目录。");
+                    retirement_ids(&reply["result"]["retired"],RETIRED_LIMIT)?;
+                    result=reply["result"]["retired"].clone();
+                }
+                Ok(result)
+            })();
+            match exchange {
+                Ok(value) => retirements=value,
+                Err(e) => {
+                    if !message.is_empty() {message.push('；');}
+                    message.push_str(&format!("退役目录未同步：{e}"));
+                }
+            }
+        }
+        let mut result = json!({"ssh_connected":true,"node":node,"message":message,"route":route,"retirements":retirements,
             "elapsed_ms":started.elapsed().as_millis() as u64,"ssh_command":super::super::components::show_argv(&native),"directory":directory});
         if result["node"].is_object() {
             if let Some(sample) = valid_resources(&value["resources"]) {
