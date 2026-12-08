@@ -800,7 +800,7 @@ pub fn launcher_status(state: &Path, app: &Path) -> Value {
 }
 
 /// The new node owns the replacement, not the old updater whose image may
-/// still be locked on Windows. Retry once the update operation lock is free.
+/// still be locked on Windows. Retry the file replacement independently.
 pub fn refresh_launcher(app: &Path, state: &Path) -> Result<()> {
     use std::sync::atomic::Ordering;
     let Some(root) = registered_app(state) else { return Ok(()); };
@@ -823,8 +823,9 @@ pub fn refresh_launcher(app: &Path, state: &Path) -> Result<()> {
         let mut result = record;
         loop {
             let attempt = (|| -> Result<()> {
-                let lock = operation_lock(&state.join("updates"))?;
-                lock.try_lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+                // The candidate is already committed. A locked old image on
+                // Windows is handled by atomic replacement's retry, not by
+                // taking the update lock and blocking subsequent checks.
                 sync_launcher(&app,&state)?;
                 result["phase"] = "complete".into();
                 result["file"] = launcher_file_stamp(&path).context("无法确认已更新启动器。")?;

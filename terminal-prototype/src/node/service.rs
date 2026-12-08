@@ -558,7 +558,8 @@ impl Node {
             }
             op if op.starts_with("storage-") => self.storage.operate(self, v),
             "authorize-peer-key" => {
-                ensure!(id != self.local()?["endpoint"].as_str().unwrap_or(""),"这是本机设备。");
+                ensure!(id != self.local()?["endpoint"].as_str().unwrap_or("")
+                    && id != self.device()["endpoint"].as_str().unwrap_or(""),"这是本机设备。");
                 transport::authorize_invitation(&self.state,id,str_field(v,"public_key")?,v["shared_admin"]==true)
             }
             "update-catalog" => update::catalog(&self.app),

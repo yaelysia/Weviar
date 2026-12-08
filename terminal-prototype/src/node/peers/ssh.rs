@@ -216,7 +216,7 @@ impl Peers {
                     self.checked(&reg,id,user,token)?;
                     (reg.retired.iter().cloned().collect::<Vec<_>>(),reg.retired_digest.clone())
                 };
-                if value["directory_retired_digest"].as_str() == Some(&digest) {
+                if value["directory_retired_digest"].as_str() == Some(digest.as_str()) {
                     return Ok(Value::Null);
                 }
                 // Requests stay within the existing 8 KiB management limit.

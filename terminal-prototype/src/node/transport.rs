@@ -77,6 +77,37 @@ fn invitation_key(text:&str) -> Result<String> {
     Ok(format!("ssh-ed25519 {}",base64::engine::general_purpose::STANDARD.encode(raw)))
 }
 
+fn key_field(input: &str) -> Option<(&str, &str)> {
+    let input = input.trim_start_matches(char::is_whitespace);
+    if input.is_empty() { return None; }
+    let mut quoted = false;
+    let mut escape = false;
+    for (i,c) in input.char_indices() {
+        if escape { escape = false; continue; }
+        match c {
+            '\\' if quoted => escape = true,
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => return Some((&input[..i],&input[i..])),
+            _ => {}
+        }
+    }
+    (!quoted && !escape).then_some((input,""))
+}
+
+fn contains_authorized_key(line: &str, expected: &str) -> bool {
+    let line = line.trim_start();
+    if line.starts_with('#') { return false; }
+    let Some((first,rest)) = key_field(line) else { return false; };
+    let data = if first == "ssh-ed25519" {
+        rest
+    } else {
+        let Some((kind,rest)) = key_field(rest) else { return false; };
+        if kind != "ssh-ed25519" { return false; }
+        rest
+    };
+    key_field(data).is_some_and(|(key,_)| key == expected)
+}
+
 fn append_key(path:&Path, key:&str, endpoint:&str, allow_create:bool) -> Result<bool> {
     // Preserve existing restrictions and comments; do not add an unrestricted
     // duplicate when the key is already present with authorized_keys options.
@@ -90,20 +121,19 @@ fn append_key(path:&Path, key:&str, endpoint:&str, allow_create:bool) -> Result<
         options.mode(0o600);
     }
     let mut file=options.open(path)?;
-    ensure!(file.metadata()?.len()<=4*1024*1024,"authorized_keys 文件过大，请手动授权。");
+    ensure!(file.metadata()?.is_file(), "authorized_keys 不是普通文件。");
+    file.try_lock().map_err(|e| anyhow::anyhow!("授权文件正在使用，请重试：{e}"))?;
     let mut data=Vec::new();
-    file.read_to_end(&mut data)?;
+    (&mut file).take(4*1024*1024+1).read_to_end(&mut data)?;
+    ensure!(data.len()<=4*1024*1024,"authorized_keys 文件过大，请手动授权。");
+    ensure!(!data.contains(&0) && !data.starts_with(&[0xef,0xbb,0xbf]),
+        "授权文件编码不兼容，请手动处理后重试。");
     let expected=key.split_ascii_whitespace().nth(1).unwrap();
-    if String::from_utf8_lossy(&data).lines().any(|line| {
-        let mut fields=line.split_ascii_whitespace();
-        if line.trim_start().starts_with('#') {return false;}
-        while let Some(field)=fields.next() {
-            if field=="ssh-ed25519" && fields.next()==Some(expected) {return true;}
-        }
-        false
-    }) {return Ok(false);}
-    if !data.is_empty() && !data.ends_with(b"\n") {file.write_all(b"\n")?;}
-    writeln!(file,"{key} wevia-{endpoint}")?;
+    if String::from_utf8_lossy(&data).lines().any(|line|contains_authorized_key(line,expected)) {
+        return Ok(false);
+    }
+    let prefix=if !data.is_empty() && !data.ends_with(b"\n") {"\n"} else {""};
+    file.write_all(format!("{prefix}{key} wevia-{endpoint}\n").as_bytes())?;
     file.flush()?;
     Ok(true)
 }
@@ -122,9 +152,11 @@ pub fn authorize_invitation(state:&Path, endpoint:&str, text:&str, shared_admin:
         // file. Never silently widen a per-account request to that file.
         let groups=super::update::output(Command::new("whoami.exe").args(["/groups","/fo","csv","/nh"]),5,1<<20)?;
         if String::from_utf8_lossy(&groups).contains("S-1-5-32-544") {
-            ensure!(shared_admin,"当前为 Windows 管理员账户；默认 SSH 配置使用共享管理员公钥文件，请确认共享授权或手动配置。");
             let path=PathBuf::from(std::env::var_os("ProgramData").context("找不到 ProgramData。")?)
                 .join("ssh/administrators_authorized_keys");
+            if !shared_admin {
+                return Ok(json!({"accepted":false,"requires_shared_admin":true,"path":path}));
+            }
             // Do not create a shared administrator file with inherited ACLs.
             // Existing custom ACLs are left untouched.
             ensure!(path.is_file(),"管理员公钥文件尚不存在；请按 OpenSSH 要求创建并设置 ACL 后重试，或手动授权。");
@@ -163,6 +195,13 @@ mod invitation_tests {
         assert!(append_key(&path,&key,&"a".repeat(64),true).unwrap());
         assert!(!append_key(&path,&key,&"a".repeat(64),true).unwrap());
         assert!(fs::read_to_string(&path).unwrap().starts_with("# existing\nssh-ed25519 "));
+        let expected=key.split_ascii_whitespace().nth(1).unwrap();
+        assert!(!contains_authorized_key(&format!("ssh-rsa AAAA comment {key}"),expected));
+        assert!(!contains_authorized_key(&format!("command=\"echo {key}\" ssh-ed25519 AAAA"),expected));
+        assert!(contains_authorized_key(&format!("command=\"echo hi\",restrict {key} comment"),expected));
+        fs::write(&path,[0xff,0xfe,0x41,0]).unwrap();
+        assert!(append_key(&path,&key,&"a".repeat(64),true).is_err());
+        assert_eq!(fs::read(&path).unwrap(),[0xff,0xfe,0x41,0]);
     }
 }
 

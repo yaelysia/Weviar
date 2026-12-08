@@ -124,7 +124,7 @@ fn launch() -> Result<()> {
                 .as_deref()
                 .context("agent-install requires --agent")?;
             let selected = node::active_app(&app, &state);
-            if dunce::canonicalize(&selected)? != dunce::canonicalize(&app)? {
+            if dunce::canonicalize(node::runtime_launcher(&selected)?)? != program {
                 let mut command = node::node_command(&selected, "agent-install");
                 command.arg("--state").arg(&state).args(["--agent", agent]);
                 if opts.workbench {

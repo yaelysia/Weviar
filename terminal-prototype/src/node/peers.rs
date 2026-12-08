@@ -173,8 +173,7 @@ fn retirement_ids(value: &Value, limit: usize) -> Result<BTreeSet<String>> {
 }
 
 impl Registry {
-    fn replace_retirements(&mut self, mut next: BTreeSet<String>, state: &Path) -> Result<()> {
-        next.remove(&self.owner);
+    fn replace_retirements(&mut self, next: BTreeSet<String>, state: &Path) -> Result<()> {
         ensure!(next.len() <= RETIRED_LIMIT, "退役历史容量已满，未删除原记录。");
         if next != self.retired {
             write_json(&state.join("directory-retired.json"), &json!(&next))?;
@@ -246,7 +245,6 @@ impl Registry {
                 write_json(&path, &device)?;
                 self.owner = id.into();
                 self.device = device;
-                self.replace_retirements(self.retired.clone(), state)?;
             }
         }
         // Only directory metadata is needed between probes.
@@ -368,19 +366,7 @@ impl Peers {
                 );
             }
         }
-        let mut retired = retirement_ids(&load(&state.join("directory-retired.json"), json!([]))?, RETIRED_LIMIT)?;
-        // Convert records written by an earlier development version of this PR.
-        for row in disk.as_array().unwrap() {
-            if row["revision"].as_u64() == Some(9_007_199_254_740_991)
-                && row["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|c| c == "directory.retired.v1")) {
-                if let Some(id) = row["id"].as_str().filter(|id| endpoint(id)) { retired.insert(id.to_owned()); }
-            }
-        }
-        retired.remove(&owner);
-        ensure!(retired.len() <= RETIRED_LIMIT, "退役历史容量超出上限。");
-        if !retired.is_empty() || state.join("directory-retired.json").exists() {
-            write_json(&state.join("directory-retired.json"), &json!(&retired))?;
-        }
+        let retired = retirement_ids(&load(&state.join("directory-retired.json"), json!([]))?, RETIRED_LIMIT)?;
         let retired_digest = retirement_digest(&retired);
         let mut dir = Directory::from_records(disk.as_array().unwrap());
         let removed = dir.remove_retired(&retired, &owner);
@@ -927,7 +913,8 @@ mod tests {
         restored.exchange_retirements(&local,&json!([new,owner])).unwrap();
         assert!(restored.pairing(&new).is_ok());
         assert_eq!(restored.panel()[0]["directory_retired"],true);
-        assert!(!restored.retirements(&local).unwrap().0.contains(&owner));
+        assert!(restored.retirements(&local).unwrap().0.contains(&owner));
+        assert!(restored.directory(&local,None).unwrap().0.iter().any(|row|row["id"]==owner));
         assert!(restored.exchange_retirements(&local,&json!(["invalid"])).is_err());
         restored.close();
     }

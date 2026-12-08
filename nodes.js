@@ -23,6 +23,7 @@ let devices = new Map();
 let reading;
 let operation = '';
 let importedInvitation = null;
+const sshAccountPattern = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/;
 let exitStatus = '';
 let nextRead = 0;
 let nextCheck = 0;
@@ -809,7 +810,7 @@ function renderSettings() {
     $('local-key').value = local.ssh_public_key || '';
     $('local-key').placeholder = '启用接入或首次探测对端后显示';
     $('copy-key').disabled = !local.ssh_public_key;
-    $('copy-invitation').disabled = !localId || !local.ssh_account || !local.ssh_public_key;
+    $('copy-invitation').disabled = !endpointPattern.test(localId) || !sshAccountPattern.test(local.ssh_account || '') || !local.ssh_public_key;
     $('local-connection-status').textContent = snapshot.message || (local.running ? '接入已启用' : '接入未启用');
     $('enable').hidden = Boolean(local.running);
     $('disable').hidden = !local.running;
@@ -1334,11 +1335,9 @@ function showPair(peer, endpoint = '') {
     $('peer-user').value = peer?.ssh_user || '';
     $('pair-error').textContent = '';
     $('peer-invitation').value = '';
-    $('peer-invitation').disabled = Boolean(peer || endpoint);
-    $('read-invitation').disabled = Boolean(peer || endpoint);
-    $('invitation-key').textContent = '';
-    importedInvitation = null;
-    $('authorize-invitation').disabled = $('copy-invitation-key').disabled = true;
+    $('peer-invitation').disabled = false;
+    $('read-invitation').disabled = false;
+    clearInvitation();
     $('pair-dialog').showModal();
 }
 
@@ -1372,39 +1371,66 @@ $('copy-invitation').addEventListener('click', () => {
         ssh_user:local.ssh_account, name:local.name, public_key:local.ssh_public_key});
     copyValue(input.value,input);
 });
+function parseInvitation(text) {
+    if (typeof text !== 'string' || text.length > 4096) throw new Error('邀请格式无效。');
+    const invite = JSON.parse(text);
+    if (!invite || invite.type !== 'wevia-invitation-v1' || typeof invite.endpoint !== 'string' || !endpointPattern.test(invite.endpoint)
+        || typeof invite.ssh_user !== 'string' || !sshAccountPattern.test(invite.ssh_user)
+        || typeof invite.public_key !== 'string' || !/^ssh-ed25519 [A-Za-z0-9+/]{68}(?: [^\r\n]*)?$/.test(invite.public_key))
+        throw new Error('邀请格式无效。');
+    const key = invite.public_key.split(' ')[1];
+    const raw = atob(key);
+    if (raw.length !== 51 || !raw.startsWith('\0\0\0\x0bssh-ed25519\0\0\0\x20'))
+        throw new Error('邀请公钥无效。');
+    return {endpoint:invite.endpoint.toLowerCase(),ssh_user:invite.ssh_user,
+        name:typeof invite.name==='string' && !/[\x00-\x1f\x7f]/.test(invite.name)?Array.from(invite.name.trim()).slice(0,80).join(''):'',
+        public_key:'ssh-ed25519 '+key};
+}
+function clearInvitation() {
+    importedInvitation = null;
+    $('authorize-invitation').disabled = $('copy-invitation-key').disabled = true;
+    $('invitation-key').textContent = '';
+}
+$('peer-invitation').addEventListener('input',clearInvitation);
+for (const id of ['peer-endpoint','peer-user']) $(id).addEventListener('input',()=>{
+    if (importedInvitation && ($('peer-endpoint').value.trim().toLowerCase()!==importedInvitation.endpoint
+        || $('peer-user').value.trim()!==importedInvitation.ssh_user)) clearInvitation();
+});
 $('read-invitation').addEventListener('click', () => {
     try {
-        const invite = JSON.parse($('peer-invitation').value);
-        if (invite.type !== 'wevia-invitation-v1' || typeof invite.endpoint !== 'string' || !endpointPattern.test(invite.endpoint)
-            || typeof invite.ssh_user !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(invite.ssh_user)
-            || typeof invite.public_key !== 'string' || !/^ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?$/.test(invite.public_key)) throw new Error('邀请格式无效。');
-        if (invite.endpoint.toLowerCase() === (snapshot.directory_self || snapshot.local.endpoint)) throw new Error('这是本机邀请。');
-        $('peer-endpoint').value = invite.endpoint.toLowerCase();
+        const invite = parseInvitation($('peer-invitation').value);
+        if (invite.endpoint === (snapshot.directory_self || snapshot.local.endpoint)) throw new Error('这是本机邀请。');
+        if ($('peer-endpoint').readOnly && invite.endpoint!==$('peer-endpoint').value.toLowerCase())
+            throw new Error('邀请与当前选中的设备 ID 不一致。');
+        $('peer-endpoint').value = invite.endpoint;
         $('peer-user').value = invite.ssh_user;
-        $('peer-name').value = typeof invite.name === 'string' ? Array.from(invite.name).slice(0,80).join('') : '';
+        if (!$('peer-name').value.trim()) $('peer-name').value = invite.name;
         importedInvitation=invite;
         $('authorize-invitation').disabled=$('copy-invitation-key').disabled=false;
-        $('invitation-key').textContent = '对端登录公钥（请核对身份；如需反向访问，在本机 SSH 账户中授权）：' + invite.public_key;
+        $('invitation-key').textContent = '对端登录公钥（请核对身份）：' + invite.public_key;
         $('pair-error').textContent = '';
-    } catch (e) {
-        importedInvitation=null;
-        $('authorize-invitation').disabled=$('copy-invitation-key').disabled=true;
-        $('invitation-key').textContent='';
-        $('pair-error').textContent = e.message;
+    } catch (error) {
+        clearInvitation();
+        $('pair-error').textContent = error.message;
     }
 });
 $('copy-invitation-key').addEventListener('click',()=>{if(importedInvitation)copyValue(importedInvitation.public_key);});
 $('authorize-invitation').addEventListener('click',()=> {
     const invite=importedInvitation;
-    if (!invite || !confirm('允许此邀请中的公钥登录本机 SSH 账户？请先核对对端设备身份。')) return;
-    const authorize=shared_admin=>perform({action:'authorize-peer-key',endpoint:invite.endpoint.toLowerCase(),public_key:invite.public_key,shared_admin},
-        result=>{$('pair-error').textContent='';$('invitation-key').textContent=(result.added?'已授权：':'公钥已存在：')+result.path+'；对端现在可以探测本机。';},
-        message=>{
-            $('pair-error').textContent=message;
-            if (!shared_admin && message.includes('默认 SSH 配置使用共享管理员公钥文件')
-                && confirm('Windows 默认管理员公钥文件由管理员账户共享。确认将此公钥授权到共享管理员公钥文件？'))
-                queueMicrotask(()=>authorize(true));
-        });
+    if (!invite || operation || !confirm('允许此邀请中的公钥登录本机 SSH 账户？请先核对对端设备身份。')) return;
+    const stillSelected=()=>importedInvitation===invite && $('pair-dialog').open;
+    const authorize=shared_admin=>perform({action:'authorize-peer-key',endpoint:invite.endpoint,public_key:invite.public_key,shared_admin},
+        result=>{
+            if (!stillSelected()) return;
+            if (result.requires_shared_admin) {
+                if (confirm('Windows 默认管理员公钥文件由管理员账户共享。确认将此公钥授权到共享管理员公钥文件？'))
+                    queueMicrotask(()=>{if(stillSelected())authorize(true);});
+                return;
+            }
+            $('pair-error').textContent='';
+            $('invitation-key').textContent=(result.added?'已写入公钥：':'公钥已存在：')+result.path+'；请以对端实际 SSH 探测结果为准。';
+        },
+        message=>{if(stillSelected())$('pair-error').textContent=message;});
     authorize(false);
 });
 $('retire-peer').addEventListener('click', () => {
@@ -1459,6 +1485,7 @@ $('copy-mcp').addEventListener('click', async () => {
     catch { input.focus(); input.select(); }
 });
 $('pair-close').addEventListener('click', () => $('pair-dialog').close());
+$('pair-dialog').addEventListener('close',clearInvitation);
 $('pair-form').addEventListener('submit', async event => {
     event.preventDefault();
     if (operation) return;

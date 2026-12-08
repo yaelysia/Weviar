@@ -38,10 +38,14 @@ async function check() {
         storageView: {sync: value => storageSnapshots.push(value), show() {}, setCloudRows() {}, openLocation() {}, setStatusStream() {}, receiveStatus: data => statuses.push(data)},
         document: {hidden: true, getElementById: get, createElement: element, addEventListener() {}},
         location: {origin: 'http://localhost'}, setInterval() {}, endpoint, EventSource: EventStream,
-        fetch: (...args) => fetchNodes(...args), TypeError
+        fetch: (...args) => fetchNodes(...args), TypeError, atob: globalThis.atob
     });
     vm.runInContext(fs.readFileSync('nodes.js', 'utf8'), context);
     const run = script => vm.runInContext(script, context);
+    const raw = Buffer.concat([Buffer.from([0,0,0,11]),Buffer.from('ssh-ed25519'),Buffer.from([0,0,0,32]),Buffer.alloc(32,42)]);
+    context.inviteText = JSON.stringify({type:'wevia-invitation-v1',endpoint,ssh_user:'fixture',public_key:'ssh-ed25519 '+raw.toString('base64')+' comment'});
+    assert.equal(run('parseInvitation(inviteText).endpoint'),endpoint);
+    assert.throws(()=>run('parseInvitation(inviteText.replace(/ssh-ed25519 [A-Za-z0-9+/]+/, "ssh-ed25519 AAAA"))'),/邀请格式无效/);
     await run('load()');
     run('selectDevice(endpoint)');
     assert.equal(get('device-title').textContent, '已配对设备');
