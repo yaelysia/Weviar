@@ -903,7 +903,16 @@ impl manage::Host for Node {
         manage::start_job(&self.app, &self.state, "power", action)
     }
 }
+mod mcp;
+
 impl capabilities::Host for &Node {
+    fn native_catalog(&self) -> bool { true }
+    fn catalog_devices(&mut self) -> std::result::Result<Vec<Value>, String> {
+        mcp::snapshot(self).map_err(|e| e.to_string())
+    }
+    fn native_operation(&mut self, id: &str, args: &Value) -> std::result::Result<Value, String> {
+        mcp::invoke(self, id, args).map_err(|e| e.to_string())
+    }
     fn devices(&mut self) -> std::result::Result<Value, String> {
         let value = (|| -> Result<Value> {
             let local = self.local()?;

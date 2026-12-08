@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 mod ffi;
+mod catalog;
 pub const CLAUDE: &str = "agent.claude-code.console";
 const PROTOCOL: &str = "2025-11-25";
 const STATELESS: &str = "2026-07-28";
@@ -42,6 +43,11 @@ fn tools() -> &'static Value {
 
 pub trait Host {
     fn devices(&mut self) -> Result<Value, String>;
+    // The source-development Python bridge keeps its legacy tool set until
+    // it has actual native operation routing; never advertise unusable tools.
+    fn native_catalog(&self) -> bool { false }
+    fn catalog_devices(&mut self) -> Result<Vec<Value>, String> { Err("未接入原生能力目录".into()) }
+    fn native_operation(&mut self, _id: &str, _args: &Value) -> Result<Value, String> { Err("未接入原生能力".into()) }
     /// Must enforce the same component/account and pairing checks as a local
     /// action. The resulting URL belongs to a local or SSH-forwarded listener.
     fn component_url(&mut self, device: &Value, capability: &str) -> Result<String, String>;
@@ -224,6 +230,7 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
     if !params.is_object() {
         return failure(-32602, "Invalid params");
     }
+    let native = host.native_catalog();
     let mut result = match request["method"].as_str() {
         Some("server/discover") => {
             json!({"resultType":"complete","supportedVersions":[STATELESS],"capabilities":{"tools":{}},
@@ -233,12 +240,17 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
             json!({"protocolVersion":if params["protocolVersion"]=="2025-06-18" {"2025-06-18"} else {PROTOCOL},
             "capabilities":{"tools":{}},"serverInfo":{"name":"wevia","version":version}})
         }
-        Some("tools/list") => json!({"tools":tools()}),
+        Some("tools/list") => json!({"tools":if native { catalog::tools() } else { tools() }}),
         Some("ping") => json!({}),
         Some("tools/call") => {
             let args = params.get("arguments").unwrap_or(&empty);
             let value: Result<Value, String> = (|| {
                 let args = args.as_object().ok_or("工具参数应为对象")?;
+                if native {
+                    if let Some(result) = catalog::dispatch(host, params["name"].as_str().unwrap_or(""), args) {
+                        return result;
+                    }
+                }
                 match params["name"].as_str() {
                     Some("list_capabilities") if args.is_empty() => Ok(
                         json!({"devices":host.devices()?,"mcp_capabilities":definitions().keys().collect::<Vec<_>>()}),
@@ -270,6 +282,9 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
         }
         _ => return failure(-32601, "Method not found"),
     };
+    if native && matches!(request["method"].as_str(), Some("initialize" | "server/discover")) {
+        result["instructions"] = "Wevia exposes device, resource, storage and Agent operations. Use direct tools for core operations; list_capabilities with query or group and detail=schema discovers other operations. local means the connected Wevia node. Shared discovery does not grant access.".into();
+    }
     if matches!(
         request["method"].as_str(),
         Some("tools/list" | "tools/call")
@@ -310,12 +325,24 @@ pub fn session_rpc(
         && params["taskId"]
             .as_str()
             .is_some_and(|t| t.starts_with("codex_"));
-    if !(discover || listing || call || task) {
-        return Ok(rpc(host, request, version));
-    }
     let base = host
         .component_url(&Value::from("local"), CLAUDE)
         .map_err(Failure::Invalid)?;
+    if !(discover || listing || call || task) {
+        // Even public/canonical operations invoked through a session URL
+        // must validate the real route credential before any business call.
+        let proof = response(
+            backend().post(&format!("{base}/mcp/{route}"))
+                .timeout(Duration::from_secs(15))
+                .set("Authorization", bearer)
+                .send_json(json!({"jsonrpc":"2.0","id":0,"method":"server/discover"})),
+            false,
+        )?;
+        if !proof["result"].is_object() {
+            return Err(Failure::Unauthorized);
+        }
+        return Ok(rpc(host, request, version));
+    }
     let delegated = response(
         backend()
             .post(&format!("{base}/mcp/{route}"))
@@ -344,8 +371,8 @@ pub fn session_rpc(
             );
     } else {
         public["result"]["capabilities"]["extensions"] = json!({TASKS:{}});
-        public["result"]["instructions"] =
-            "本原生会话可使用 delegate_to_codex 派单，并经 tasks/get 跟进。".into();
+        let instructions = public["result"]["instructions"].as_str().unwrap_or("");
+        public["result"]["instructions"] = format!("{instructions} 本原生会话可使用 delegate_to_codex 派单，并经 tasks/get 跟进。").into();
     }
     Ok(Some(public))
 }

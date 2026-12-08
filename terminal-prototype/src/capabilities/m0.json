@@ -1,0 +1,319 @@
+[
+  {
+    "id": "device.directory.list",
+    "description": "发现当前 Wevia 网络的设备，区分本机、已配对和仅共享发现的设备；按已公布能力筛选，可附带资源采样。List devices and cached resources.",
+    "keywords": [
+      "设备",
+      "节点",
+      "在线",
+      "选择设备",
+      "设备列表",
+      "devices",
+      "select device",
+      "hardware"
+    ],
+    "tags": [
+      "development",
+      "scheduling",
+      "diagnostics"
+    ],
+    "scope": "access_node",
+    "direct_tool": "list_devices",
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "requires": {
+          "type": "array",
+          "description": "所有要求的已公布能力标识，例如 agent.codex.delegate。公布状态不保证本次执行成功。",
+          "items": {
+            "type": "string",
+            "description": "公布的能力标识"
+          },
+          "maxItems": 16
+        },
+        "include": {
+          "type": "array",
+          "description": "额外字段。resources 返回已有 CPU、内存、GPU、磁盘采样。",
+          "items": {
+            "type": "string",
+            "description": "返回字段",
+            "enum": [
+              "resources"
+            ]
+          },
+          "maxItems": 1
+        },
+        "paired_only": {
+          "type": "boolean",
+          "description": "仅本机和已配对设备。默认 false。"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "每页设备数，默认 50。",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "cursor": {
+          "type": "integer",
+          "description": "上一页 next_cursor，默认 0。",
+          "minimum": 0
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.directory.get",
+    "description": "查询单个设备的身份、配对、连接及已有资源采样，不主动探测远端。Get cached device status.",
+    "keywords": [
+      "设备状态",
+      "连接状态",
+      "设备资源",
+      "device status",
+      "online"
+    ],
+    "tags": [
+      "development",
+      "scheduling",
+      "diagnostics"
+    ],
+    "scope": "access_node",
+    "direct_tool": "get_device_status",
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "system.resources.get",
+    "description": "向选定节点的既有管理入口请求资源刷新并返回当前可用的采样（刷新异步进行）。Query CPU, memory, GPUs and disks.",
+    "keywords": [
+      "硬件",
+      "显卡",
+      "显存",
+      "内存",
+      "磁盘",
+      "CPU",
+      "GPU",
+      "memory",
+      "resources",
+      "RAM",
+      "disk"
+    ],
+    "tags": [
+      "development",
+      "scheduling",
+      "diagnostics"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "direct_tool": "get_system_resources",
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "storage.source.list",
+    "description": "列出当前接入节点可浏览的本地、配对设备及 Rclone 存储位置。List storage sources.",
+    "keywords": [
+      "存储来源",
+      "磁盘",
+      "网盘列表",
+      "云盘列表",
+      "storage sources",
+      "remotes"
+    ],
+    "tags": [
+      "storage",
+      "file-transfer",
+      "development"
+    ],
+    "scope": "access_node",
+    "direct_tool": "list_storage_sources",
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "refresh": {
+          "type": "boolean",
+          "description": "是否请求刷新；默认 false。"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "storage.directory.browse",
+    "description": "浏览本地、已配对设备或云盘目录，支持当前目录名称检索、排序及分页；复用现有缓存和 Rclone/SFTP。Browse or search a directory.",
+    "keywords": [
+      "文件",
+      "目录",
+      "浏览",
+      "搜索文件",
+      "文件列表",
+      "browse",
+      "list files",
+      "directory",
+      "search files"
+    ],
+    "tags": [
+      "storage",
+      "file-transfer",
+      "development"
+    ],
+    "scope": "access_node",
+    "requires_rclone": true,
+    "direct_tool": "browse_files",
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "location": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "description": "list_storage_sources 返回的 id：local、peer/<节点 ID> 或 remote/<Rclone 名称>。这些位置相对于当前接入节点。"
+            },
+            "path": {
+              "type": "string",
+              "description": "原样使用该来源的路径。本地必须为绝对路径，云盘根目录可为空。"
+            },
+            "connection": {
+              "type": "string",
+              "description": "远端存储返回的配对连接代次，翻页时原样保留。"
+            },
+            "path_error": {
+              "type": [
+                "string",
+                "boolean",
+                "null"
+              ],
+              "description": "来源条目标注的路径歧义，若存在原样保留。"
+            },
+            "object_id": {
+              "type": "string",
+              "description": "来源返回的对象标识，若存在原样保留。"
+            }
+          },
+          "required": [
+            "source",
+            "path"
+          ],
+          "additionalProperties": false,
+          "description": "实际存储位置，不能将另一节点的本地路径误当作本机路径。"
+        },
+        "query": {
+          "type": "string",
+          "description": "当前目录名称检索，不递归。"
+        },
+        "sort": {
+          "type": "string",
+          "description": "排序字段，默认 name。",
+          "enum": [
+            "name",
+            "type",
+            "size",
+            "modified"
+          ]
+        },
+        "order": {
+          "type": "string",
+          "description": "排序方向，默认 asc。",
+          "enum": [
+            "asc",
+            "desc"
+          ]
+        },
+        "refresh": {
+          "type": "boolean",
+          "description": "是否请求刷新；默认 false。"
+        },
+        "after": {
+          "type": [
+            "object",
+            "array",
+            "null"
+          ],
+          "description": "不透明的分页游标：将上次返回的 next 原样传回，保持来源、路径、搜索及排序不变。"
+        }
+      },
+      "required": [
+        "location"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "storage.cloud.capacity",
+    "description": "查询选定节点账户已配置 Rclone 云盘的容量。返回已有采样、采样时间及可能的警告；不查询服务商账单。Query cloud quota/capacity.",
+    "keywords": [
+      "云盘容量",
+      "网盘容量",
+      "剩余空间",
+      "容量",
+      "cloud capacity",
+      "quota",
+      "free space"
+    ],
+    "tags": [
+      "storage",
+      "file-transfer",
+      "scheduling"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1"
+    ],
+    "requires_rclone": true,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "remote": {
+          "type": "string",
+          "description": "目标节点账户的 Rclone 远端名称（不带冒号或 remote/ 前缀）。"
+        },
+        "refresh": {
+          "type": "boolean",
+          "description": "是否请求刷新；默认 false。"
+        }
+      },
+      "required": [
+        "device",
+        "remote"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

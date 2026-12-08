@@ -111,11 +111,15 @@ def session_rpc(node, route, bearer, request):
     listing = method == 'tools/list' and version == STATELESS_PROTOCOL
     call = method == 'tools/call' and isinstance(params, dict) and params.get('name') in CODEX_TOOLS
     task = method in ('tasks/get', 'tasks/update', 'tasks/cancel') and isinstance(params, dict) and str(params.get('taskId', '')).startswith('codex_')
-    if not (discover or listing or call or task):
-        return rpc(node, request)
     base = node.component_url('local', CLAUDE)
-    data = json.dumps(request, ensure_ascii=False).encode('utf-8')
     headers = {'Authorization': bearer, 'Content-Type': 'application/json'}
+    if not (discover or listing or call or task):
+        proof = json.dumps({'jsonrpc': '2.0', 'id': 0, 'method': 'server/discover'}).encode('utf-8')
+        with NO_PROXY.open(Request(base + '/mcp/' + route, data=proof, headers=headers), timeout=15) as response:
+            if not isinstance(json.load(response).get('result'), dict):
+                raise PermissionError('原生会话凭证无效')
+        return rpc(node, request)
+    data = json.dumps(request, ensure_ascii=False).encode('utf-8')
     with NO_PROXY.open(Request(base + '/mcp/' + route, data=data, headers=headers), timeout=30) as response:
         delegated = json.load(response)
     if 'result' not in delegated or not (listing or discover):

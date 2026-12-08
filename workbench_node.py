@@ -1277,6 +1277,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/mcp' or self.path.startswith('/mcp/'):
             if self.headers.get('Host') != f'127.0.0.1:{PORT}' or self.headers.get('Origin') not in (None, ORIGIN):
                 return self.reply({'error': '请求来源无效。'}, 403)
+            if self.path == '/mcp' and not wevia_loopback.owned_by_node_account(self.connection):
+                return self.reply({'error': '无法确认 MCP 连接属于节点运行账户。'}, 403)
             try:
                 length = int(self.headers.get('Content-Length', '0'))
                 if not 1 <= length <= 4 * 1024 * 1024 or self.headers.get_content_type() != 'application/json':

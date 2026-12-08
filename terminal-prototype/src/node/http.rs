@@ -225,6 +225,11 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
             if h.contains_key("origin") && header(h, "origin") != Some(&server.origin) {
                 return reject(403, "请求来源无效。");
             }
+            // Bare MCP is an account-local service. Bound session URLs
+            // instead validate the credential issued for the native session.
+            if path == "/mcp" && !owned(c).await {
+                return reject(403, "无法确认 MCP 连接属于节点运行账户。");
+            }
             LARGE
         }
         _ => {
