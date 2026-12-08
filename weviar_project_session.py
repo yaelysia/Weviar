@@ -98,10 +98,15 @@ def snapshot(binding, previous=None):
 
 
 def native_dirs(context):
-    main = Path(context['working_directory'])
-    return list(dict.fromkeys(row['path'] for row in context['directories']
-                              if row.get('access') == 'local' and row.get('native_available')
-                              and Path(row['path']) != main))
+    seen = {Path(context['working_directory']).resolve()}
+    extra = []
+    for row in context['directories']:
+        if row.get('access') == 'local' and row.get('native_available'):
+            directory = Path(row['path']).resolve()
+            if directory not in seen:
+                seen.add(directory)
+                extra.append(row['path'])
+    return extra
 
 
 def render(context):

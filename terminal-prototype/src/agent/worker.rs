@@ -494,11 +494,16 @@ pub fn run(
             let mut cmd = resolve()?;
             cli_cwd = cli_path(&cmd, &cwd)?;
             roots.push(cli_cwd.clone());
+            // Compare on the execution filesystem before translating paths for
+            // a Windows App Server in WSL. cwd already came through inside().
+            let mut seen = std::collections::HashSet::from([Path::new(&cwd).to_owned()]);
             for dir in req["project_context"]["directories"].as_array().into_iter().flatten() {
                 if dir["access"] == "local" && dir["native_available"] == true {
-                    let native = cli_path(&cmd, string(dir, "path")?)?;
-                    if !roots.contains(&native) {
-                        roots.push(native);
+                    let registered = string(dir, "path")?;
+                    let resolved = dunce::canonicalize(registered)
+                        .unwrap_or_else(|_| Path::new(registered).to_owned());
+                    if seen.insert(resolved) {
+                        roots.push(cli_path(&cmd, registered)?);
                     }
                 }
             }

@@ -366,6 +366,11 @@ class NativeCodexTest(unittest.TestCase):
                        {'id': 'second', 'device_id': 'a', 'path': str(extra), 'access': 'local', 'native_available': True},
                        {'id': 'away', 'device_id': 'b', 'path': '/elsewhere', 'access': 'weviar_mcp'},
                        {'id': 'missing', 'device_id': 'a', 'path': str(self.root/'gone'), 'access': 'local', 'native_available': False}]
+        directories.append({**directories[0], 'id':'main_alias', 'path':str(extra/'..')})
+        if os.name != 'nt':
+            link = self.root / 'linked folder'
+            link.symlink_to(extra, target_is_directory=True)
+            directories.append({**directories[1], 'id':'second_alias', 'path':str(link)})
         context = {'project': {'id': 'project_fixture', 'name': '首次'}, 'execution_device': 'a',
                    'working_directory': str(self.root), 'directories': directories}
         self.request.update(project_context=context, project_mcp_url='http://127.0.0.1:18769/mcp')
@@ -377,7 +382,10 @@ class NativeCodexTest(unittest.TestCase):
             self.assertEqual(status['status'], 'completed', status)
             requests = [json.loads(line) for line in (self.root/'requests.jsonl').read_text(encoding='utf-8').splitlines()]
             thread = next(r for r in reversed(requests) if r.get('method') == 'thread/' + action)
-            self.assertEqual(thread['params']['runtimeWorkspaceRoots'], [str(self.root), str(extra)])
+            main_root, extra_root = thread['params']['runtimeWorkspaceRoots']
+            self.assertEqual(main_root, thread['params']['cwd'])
+            self.assertTrue(os.path.samefile(main_root, self.root))
+            self.assertTrue(os.path.samefile(extra_root, extra))
             turn = next(r for r in reversed(requests) if r.get('method') == 'turn/start')
             metadata, prompt = turn['params']['input']
             self.assertEqual(json.loads(metadata['text'].split('\n', 1)[1]), context)

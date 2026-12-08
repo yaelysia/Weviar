@@ -86,7 +86,7 @@ def verify_agent_discovery(opener,origin):
     assert sum(group['total'] for group in first['groups'])==first['total']
     assert sum(group['direct_tools'] for group in first['groups'])==len(tools)-3
     domains={g['domain'] for g in first['groups']}
-    assert domains=={'device','system','terminal','storage','agent','event','task'}
+    assert domains=={'device','system','terminal','storage','agent','event','task','project'}
     matches=list(first['matches'])
     cursor=first['next_cursor']
     while cursor is not None:
@@ -804,6 +804,8 @@ def verify(package, require_rclone=False):
             projects = mcp_call(opener, origin, 'list_claude_projects', {'device': 'local'})
             assert 'projects' in projects and 'csrf' not in projects
             toolset_before=verify_agent_discovery(opener,origin)
+            with opener.open(origin + '/projects.js', timeout=5) as response:
+                assert b'project-list' in response.read(), 'Packaged panel is missing the project workspace UI.'
             with opener.open(dashboard + '/assets/session-ui.js', timeout=5) as response:
                 assert response.read(1), 'Packaged dashboard is missing its session UI.'
             if bundled_rclone:

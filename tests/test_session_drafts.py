@@ -275,6 +275,7 @@ for line in sys.stdin:
                         'execution_device':'a','working_directory':str(main),
                         'directories':[{'path':str(main),'access':'local','native_available':True},
                                        {'path':str(dirs[int(changed)]),'access':'local','native_available':True},
+                                       {'path':str(main/'..'/main.name),'access':'local','native_available':True},
                                        {'path':'/remote','device_id':'b','access':'weviar_mcp'},
                                        {'path':'/gone','device_id':'a','access':'local','native_available':False}]}
             timeout = threading.Timer(12, (ctrl/'stop').touch)
@@ -292,9 +293,10 @@ for line in sys.stdin:
             for i, (start, mode) in enumerate(zip(launches, ('--session-id','--resume'))):
                 args = start['args']
                 self.assertEqual(args[args.index(mode)+1], native_id)
+                self.assertEqual(args.count('--add-dir'), 1)
                 self.assertEqual(args[args.index('--add-dir')+1], str(dirs[i]))
                 self.assertNotIn('/remote', args)
                 self.assertIn('/remote', start['system'])
             contexts = [json.loads(row['context'].split('\n',1)[1]) for row in records if 'context' in row]
             self.assertEqual([c['project']['name'] for c in contexts], ['original','updated'])
-            self.assertTrue(all(len(c['directories']) == 4 for c in contexts))
+            self.assertTrue(all(len(c['directories']) == 5 for c in contexts))
