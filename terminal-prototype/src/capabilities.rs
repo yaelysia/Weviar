@@ -220,6 +220,10 @@ fn stateless(params: &Value) -> bool {
     params["_meta"]["io.modelcontextprotocol/protocolVersion"] == STATELESS
 }
 
+pub fn mutates(request: &Value) -> bool {
+    catalog::mutates(request)
+}
+
 pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value> {
     let id = request.get("id")?;
     let empty = json!({});

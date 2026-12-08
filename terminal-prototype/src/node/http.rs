@@ -257,6 +257,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
             return reject(400, "仅接受 JSON-RPC 对象。");
         }
         let route = path.strip_prefix("/mcp/").map(str::to_owned);
+        let wake = capabilities::mutates(&data);
         return match tokio::task::spawn_blocking(move || {
             let mut host = node.as_ref();
             if let Some(route) = route {
@@ -267,7 +268,12 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
         })
         .await
         {
-            Ok(Ok(Some(v))) => reply(200, v),
+            Ok(Ok(Some(v))) => {
+                if wake && v.get("error").is_none() && v["result"]["isError"] != true {
+                    server.events.wake();
+                }
+                reply(200, v)
+            },
             Ok(Ok(None)) => blob(202, "application/json", Bytes::new()),
             Ok(Err(capabilities::Failure::Unauthorized)) => reject(401, "原生会话凭证无效"),
             Ok(Err(capabilities::Failure::Http(code, msg))) => {

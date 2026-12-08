@@ -20,6 +20,8 @@ struct Operation {
     requires_rclone: bool,
     direct_tool: Option<String>,
     read_only: bool,
+    #[serde(default)]
+    destructive: bool,
     schema: Value,
     #[serde(default)]
     legacy_action: Option<String>,
@@ -31,13 +33,16 @@ impl Operation {
     fn group(&self) -> &str {
         self.id.rsplit_once('.').unwrap().0
     }
+    fn annotations(&self) -> Value {
+        json!({"readOnlyHint":self.read_only,"destructiveHint":self.destructive})
+    }
     fn entry(&self, schema: bool) -> Value {
         let mut row = json!({
             "id": self.id, "domain": self.domain(), "group": self.group(),
             "description": self.description, "tags": self.tags, "scope": self.scope,
             "required_capabilities": self.required_capabilities,
             "requires_rclone": self.requires_rclone,
-            "annotations": {"readOnlyHint":self.read_only}
+            "annotations": self.annotations()
         });
         if let Some(name) = &self.direct_tool {
             row["direct_tool"] = json!(name);
@@ -89,6 +94,7 @@ fn operations() -> &'static [Operation] {
     OPERATIONS.get_or_init(|| {
         let mut ops: Vec<Operation> =
             serde_json::from_str(include_str!("m0.json")).expect("M0 capability catalog");
+        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m1.json")).expect("M1 capability catalog"));
         // The pre-existing Claude manifest remains the source of its exact
         // parameters and component routes. Canonical IDs are aliases, not new
         // implementations or a second manifest.
@@ -124,7 +130,7 @@ fn operations() -> &'static [Operation] {
                 tags: vec!["development".into(), "agent".into()],
                 scope: "device".into(), required_capabilities: caps,
                 requires_rclone: false, direct_tool: direct.map(str::to_owned),
-                read_only: a["method"] == "GET", legacy_action: Some(action.into()),
+                read_only: a["method"] == "GET", destructive: a["method"] != "GET", legacy_action: Some(action.into()),
                 schema: json!({"type":"object","properties":props,"required":req,"additionalProperties":false}),
             });
         }
@@ -165,7 +171,7 @@ pub(super) fn tools() -> &'static Value {
             json!({"name":"call_capability","description":"Execute a known canonical capability by id and arguments. Target fields belong in arguments. Also accepts the legacy device/capability/operation form.","inputSchema":schema_call()}),
         ];
         result.extend(operations().iter().filter_map(|op| op.direct_tool.as_ref().map(|name|
-            json!({"name":name,"description":op.description,"inputSchema":op.schema,"annotations":{"readOnlyHint":op.read_only}}))));
+            json!({"name":name,"description":op.description,"inputSchema":op.schema,"annotations":op.annotations()}))));
         json!(result)
     })
 }
@@ -315,6 +321,21 @@ fn execute(host: &mut impl Host, op: &Operation, args: &Map<String,Value>) -> Re
     } else {
         host.native_operation(&op.id,&Value::Object(args.clone()))
     }
+}
+pub(super) fn mutates(request: &Value) -> bool {
+    if request["method"] != "tools/call" { return false; }
+    let params = &request["params"];
+    let args = &params["arguments"];
+    if params["name"] == "call_capability" {
+        if let Some(id) = args["id"].as_str() {
+            return find(id).is_ok_and(|op| !op.read_only);
+        }
+        return args["capability"].as_str().and_then(definition)
+            .and_then(|def| args["operation"].as_str().and_then(|op| def["actions"].get(op)))
+            .is_some_and(|action| action["method"] == "POST");
+    }
+    operations().iter().any(|op| !op.read_only &&
+        op.direct_tool.as_deref().is_some_and(|name| params["name"] == name))
 }
 pub(super) fn dispatch(host: &mut impl Host, name: &str, args: &Map<String,Value>) -> Option<Result<Value,String>> {
     match name {

@@ -6,6 +6,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+mod m1;
 
 fn identity(node: &Node, local: &Value) -> String {
     let device = node.device();
@@ -46,7 +47,7 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
         rows.push(json!({"id":id,"name":name,"remark":peer["name"],"local":false,"paired":true,
             "ssh_account":peer["ssh_user"],"platform":reported["platform"].as_str().or_else(||shared["platform"].as_str()),
             "version":reported["version"],"connection_state":state,
-            "directory_retired":peer["directory_retired"],"replaces":peer["replaces"],
+            "directory_retired":peer["directory_retired"],"replaces":peer["replaces"],"connection":peer["connection"],
             "reachable":match state { "online"|"ssh_only"=>json!(true),"offline"=>json!(false),_=>Value::Null },
             "checked_at":peer["last_checked"],"last_seen":peer["last_seen"],"checking":peer["checking"],
             "route":peer["result"]["route"],"elapsed_ms":peer["result"]["elapsed_ms"],
@@ -56,7 +57,7 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
     }
     for (id,shared) in directory {
         rows.push(json!({"id":id,"name":shared["name"],"platform":shared["platform"],
-            "local":false,"paired":false,"connection_state":"unpaired","reachable":null,
+            "local":false,"paired":false,"connection_state":"unpaired","reachable":null,"connection":null,
             "capabilities":shared["capabilities"],"capability_source":"shared_directory","resources":null}));
     }
     rows[1..].sort_by(|a,b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -79,12 +80,19 @@ fn devices(node:&Node,args:&Value) -> Result<Value> {
     Ok(json!({"devices":rows.into_iter().skip(cursor).take(limit).collect::<Vec<_>>(),
         "total":total,"next_cursor":(next < total).then_some(next)}))
 }
-fn manage_read(node:&Node,args:&Value,op:&str,params:&Value) -> Result<Value> {
+fn manage_operation(node:&Node,args:&Value,op:&str,params:&Value,write:bool) -> Result<Value> {
     let local = node.local()?;
     let local_id = identity(node,&local);
     let id = args["device"].as_str().context("缺少目标设备")?;
     let (target,connection) = if id == "local" || id == local_id {
+        if write && !args["connection"].is_null() {
+            bail!("本机管理操作不应携带远端配对代次");
+        }
         ("local",Value::Null)
+    } else if write {
+        let generation = args["connection"].as_str().filter(|s|!s.is_empty())
+            .context("远端管理写操作须携带 get_device_status 返回的 connection")?;
+        (id,json!(generation))
     } else {
         let (generation,_) = node.peers.pairing(id)?;
         (id,json!(generation))
@@ -92,6 +100,12 @@ fn manage_read(node:&Node,args:&Value,op:&str,params:&Value) -> Result<Value> {
     let mut result = manage::invoke(node,target,op,params,&connection)?;
     result["device"] = json!(if target=="local" {local_id.as_str()}else{id});
     Ok(result)
+}
+fn manage_read(node:&Node,args:&Value,op:&str,params:&Value) -> Result<Value> {
+    manage_operation(node,args,op,params,false)
+}
+fn manage_write(node:&Node,args:&Value,op:&str,params:&Value) -> Result<Value> {
+    manage_operation(node,args,op,params,true)
 }
 pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
     match id {
@@ -112,6 +126,6 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
             if id == "storage.directory.browse" { result["source"] = args["location"]["source"].clone(); }
             Ok(result)
         }
-        _ => bail!("未知原生能力操作"),
+        _ => m1::invoke(node,id,args),
     }
 }
