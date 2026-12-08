@@ -136,6 +136,20 @@ def recover_workbench_mcp(route):
     if not session or not generation or not current.get('cli_alive') or current.get('phase') != 'idle':
         return
     identity_args = {'session_id': session, 'expected_generation': generation}
+    if w.NODE_STATE:
+        previous = w.read(w.folder(route)/'runtime.json',{})
+        if (previous.get('session_id'),previous.get('generation')) != (session,generation):
+            previous = {}
+        result = w.rpc(route,'recover_workbench_mcp',known_revision=previous.get('wevia_toolset_revision'),**identity_args)
+        if 'mcpServers' in result:
+            servers = clean_servers(result['mcpServers'])
+            revision = result.get('wevia_toolset_revision')
+            if previous.get('mcp_servers') != servers or previous.get('wevia_toolset_revision') != revision or result.get('wevia_reconnected'):
+                save(route,expected=(session,generation),mcp_servers=servers,
+                     wevia_toolset_revision=revision,extensions_at=w.now())
+            if result.get('wevia_reconnected'):
+                print(f'Wevia MCP 已恢复或刷新工具（{route}）',flush=True)
+        return
     status = w.rpc(route, 'control_roundtrip', request={'subtype': 'mcp_status'}, **identity_args)
     if failed_workbench(status.get('mcpServers', [])):
         result = w.rpc(route, 'recover_workbench_mcp', **identity_args)

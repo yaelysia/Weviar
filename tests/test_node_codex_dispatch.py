@@ -44,7 +44,7 @@ class NodeDispatchTest(unittest.TestCase):
     def test_discover_and_validate_session_before_exposing_tasks(self):
         self.assertIn(dashboard.TASKS, self.request('server/discover')['result']['capabilities']['extensions'])
         tools = {tool['name'] for tool in self.request('tools/list')['result']['tools']}
-        self.assertEqual(tools, {tool['name'] for tool in caps.TOOLS} | caps.CODEX_TOOLS)
+        self.assertEqual(tools, {tool['name'] for tool in caps.TOOLS} | caps.SESSION_TOOLS)
         public = caps.rpc(self.node, {'method': 'tools/list', 'id': 1})
         self.assertNotIn('delegate_to_codex', {tool['name'] for tool in public['result']['tools']})
         # The generic path of the legacy Python adapter must authenticate

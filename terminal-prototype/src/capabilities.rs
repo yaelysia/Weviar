@@ -11,12 +11,13 @@ pub const CLAUDE: &str = "agent.claude-code.console";
 const PROTOCOL: &str = "2025-11-25";
 const STATELESS: &str = "2026-07-28";
 const TASKS: &str = "io.modelcontextprotocol/tasks";
-const CODEX_TOOLS: [&str; 5] = [
+const SESSION_TOOLS: [&str; 6] = [
     "delegate_to_codex",
     "list_codex_devices",
     "list_codex_models",
     "get_codex_output",
     "answer_codex_question",
+    "wait_for_github_event",
 ];
 
 static DEFINITIONS: OnceLock<Value> = OnceLock::new();
@@ -159,6 +160,9 @@ fn invoke(host: &mut impl Host, args: &Map<String, Value>) -> Result<Value, Stri
 // Keep the original HTTP/CSRF and account-aware component transport.
 fn invoke_component(host:&mut impl Host,device:&Value,id:&str,action:&Value,params:&Map<String,Value>)->Result<Value,String> {
     let base = host.component_url(device, id)?;
+    invoke_component_at(&base,action,params)
+}
+pub(crate) fn invoke_component_at(base:&str,action:&Value,params:&Map<String,Value>)->Result<Value,String> {
     let path = action["path"].as_str().ok_or("能力路径无效")?;
     let deadline = Duration::from_secs(35);
     if action["method"] == "GET" {
@@ -205,7 +209,7 @@ fn invoke_component(host:&mut impl Host,device:&Value,id:&str,action:&Value,para
             backend()
                 .post(&format!("{base}{path}"))
                 .timeout(deadline)
-                .set("Origin", &base)
+                .set("Origin", base)
                 .set("X-Workspace-Token", csrf)
                 .send_json(Value::Object(merged)),
             true,
@@ -234,6 +238,18 @@ fn describe(id: &Value) -> Result<Value, String> {
     Ok(json!({"title":def["title"],"operations":operations}))
 }
 
+// A definition hash also changes on rebuilds of the same release.
+// Bound sessions include the actual component's private tool revision.
+fn toolset_revision(native: bool, version:&str, session_revision:&str) -> String {
+    use sha2::{Digest,Sha256};
+    let mut hash=Sha256::new();
+    hash.update(version.as_bytes());
+    hash.update([0]);
+    hash.update(serde_json::to_vec(if native {catalog::tools()}else{tools()}).expect("static MCP tools"));
+    hash.update([0]);
+    hash.update(session_revision.as_bytes());
+    format!("{:x}",hash.finalize())
+}
 fn stateless(params: &Value) -> bool {
     params["_meta"]["io.modelcontextprotocol/protocolVersion"] == STATELESS
 }
@@ -304,6 +320,9 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
         }
         _ => return failure(-32601, "Method not found"),
     };
+    if request["method"]=="server/discover" {
+        result["_meta"]["wevia/toolsetRevision"]=json!(toolset_revision(native,version,""));
+    }
     if native && matches!(request["method"].as_str(), Some("initialize" | "server/discover")) {
         result["instructions"] = "Wevia exposes device, resource, storage and Agent operations. Use direct tools for core operations; list_capabilities with query or group and detail=schema discovers other operations. local means the connected Wevia node. Shared discovery does not grant access.".into();
     }
@@ -340,12 +359,12 @@ pub fn session_rpc(
     let discover = method == Some("server/discover");
     let listing = method == Some("tools/list") && stateless(params);
     let call = method == Some("tools/call")
-        && params["name"].as_str().is_some_and(|n| CODEX_TOOLS.contains(&n))
+        && params["name"].as_str().is_some_and(|n| SESSION_TOOLS.contains(&n))
         && (stateless(params) || !host.native_catalog());
     let task = matches!(method, Some("tasks/get" | "tasks/update" | "tasks/cancel"))
         && params["taskId"]
             .as_str()
-            .is_some_and(|t| t.starts_with("codex_"));
+            .is_some_and(|t| t.starts_with("codex_") || t.starts_with("github_"));
     let base = host
         .component_url(&Value::from("local"), CLAUDE)
         .map_err(Failure::Invalid)?;
@@ -386,12 +405,14 @@ pub fn session_rpc(
         // The original Claude-bound names keep their ticket/Tasks contract.
         // Ordinary MCP and canonical calls use owner references instead.
         public_tools.retain(|t| !t["name"].as_str().is_some_and(|n|
-            CODEX_TOOLS.contains(&n) && tools.iter().any(|other|other["name"]==n)));
-        public_tools.extend(tools.iter().filter(|t|t["name"].as_str().is_some_and(|n|CODEX_TOOLS.contains(&n))).cloned());
+            SESSION_TOOLS.contains(&n) && tools.iter().any(|other|other["name"]==n)));
+        public_tools.extend(tools.iter().filter(|t|t["name"].as_str().is_some_and(|n|SESSION_TOOLS.contains(&n))).cloned());
     } else {
         public["result"]["capabilities"]["extensions"] = json!({TASKS:{}});
         let instructions = public["result"]["instructions"].as_str().unwrap_or("");
-        public["result"]["instructions"] = format!("{instructions} 本原生会话可使用 delegate_to_codex 派单，并经 tasks/get 跟进。").into();
+        public["result"]["instructions"] = format!("{instructions} 本原生会话可使用 delegate_to_codex 派单、wait_for_github_event 监听，并经 tasks/get 跟进。").into();
+        let revision=delegated["result"]["_meta"]["wevia/toolsetRevision"].as_str().unwrap_or("");
+        public["result"]["_meta"]["wevia/toolsetRevision"]=json!(toolset_revision(host.native_catalog(),version,revision));
     }
     Ok(Some(public))
 }

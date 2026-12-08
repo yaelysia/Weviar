@@ -190,6 +190,67 @@ class ConnectionRecoveryCheck(unittest.TestCase):
             self.assertFalse(native_features.workbench_forward_ready(control))
             self.assertEqual(connection.close.call_count, 2)
 
+    def test_node_mcp_revision_requires_authenticated_configured_endpoint(self):
+        control = wb.folder(self.project)
+        config = control/'mcp.json'
+        config.write_text(json.dumps({'mcpServers':{'wevia':{
+            'url':'http://127.0.0.1:29876/mcp/test','headers':{'Authorization':'Bearer fixture'}}}}))
+        with patch.object(native_features,'HTTPConnection') as connect:
+            response=connect.return_value.getresponse.return_value
+            response.status=200
+            response.read.return_value=json.dumps({'result':{'capabilities':{'tools':{}},'_meta':{
+                'io.modelcontextprotocol/serverInfo':{'name':'wevia'},'wevia/toolsetRevision':'a'*64}}}).encode()
+            self.assertEqual(native_features.node_mcp_revision(control,29876),'a'*64)
+            connect.assert_called_once_with('127.0.0.1',29876,timeout=2)
+            self.assertEqual(connect.return_value.request.call_args.args[3]['Authorization'],'Bearer fixture')
+            self.assertIsNone(native_features.node_mcp_revision(control,18769))
+            self.assertEqual(connect.call_count,1)
+            response.status=401
+            self.assertIsNone(native_features.node_mcp_revision(control,29876))
+
+    def test_node_mcp_reconnects_failed_or_stale_tools_only_in_original_idle_session(self):
+        control=wb.folder(self.project)
+        state={'phase':'idle','session_id':'original','generation':'worker'}
+        (control/'session.json').write_text(json.dumps(state))
+        good={'mcpServers':[{'name':'other','status':'failed'},{'name':'wevia','status':'connected'}]}
+        bad={'mcpServers':[{'name':'other','status':'failed'},{'name':'wevia','status':'disconnected'}]}
+        rev='a'*64
+        with patch.object(native_features,'node_mcp_revision',return_value=rev), \
+                patch.object(native_features,'control_roundtrip',side_effect=[good,good,{},good,bad,{},good]) as rpc:
+            self.assertEqual(native_features.recover_node_mcp(control,'original','worker',29876,rev)['wevia_toolset_revision'],rev)
+            self.assertEqual(rpc.call_count,1)
+            self.assertTrue(native_features.recover_node_mcp(control,'original','worker',29876,'b'*64)['wevia_reconnected'])
+            self.assertTrue(native_features.recover_node_mcp(control,'original','worker',29876,rev)['wevia_reconnected'])
+            self.assertEqual([c.args[1] for c in rpc.call_args_list if c.args[1]['subtype']=='mcp_reconnect'],
+                             [{'subtype':'mcp_reconnect','serverName':'wevia'}]*2)
+            (control/'session.json').write_text(json.dumps({**state,'phase':'working'}))
+            self.assertEqual(native_features.recover_node_mcp(control,'original','worker',29876,rev),{})
+            self.assertEqual(native_features.recover_node_mcp(control,'original','replaced',29876,rev),{})
+            self.assertEqual(rpc.call_count,7)
+
+    def test_node_monitor_does_not_require_legacy_tunnel_or_control_channel(self):
+        wb.update_state(self.project,phase='idle',cli_alive=True,session_id='original',
+                        native={'initialized':True,'generation':'worker'})
+        thread=Mock()
+        thread.is_alive.return_value=True
+        with patch.object(wb,'NODE_STATE',str(wb.STATE)),patch.object(wb,'WATCHERS',{self.project:thread}), \
+                patch.object(wb,'MCP_RECOVERY',None),patch.object(wb,'NODE_MCP_RECOVERY_AT',0), \
+                patch.object(wb,'ensure_tunnel') as tunnel,patch.object(wb.threading,'Thread') as worker:
+            wb.reconcile_connections()
+            wb.reconcile_connections()
+            tunnel.assert_not_called()
+            worker.assert_called_once()
+        result={'mcpServers':[{'name':'wevia','status':'connected','headers':{'Authorization':'hidden'}}],
+                'wevia_toolset_revision':'a'*64,'wevia_reconnected':True}
+        with patch.object(wb,'NODE_STATE',str(wb.STATE)),patch.object(wb,'rpc',return_value=result) as rpc, \
+                patch.object(live,'control_channel',return_value=None):
+            wb.recover_workbench_connections([self.project])
+            rpc.assert_called_once_with(self.project,'recover_workbench_mcp',known_revision=None,
+                                        session_id='original',expected_generation='worker')
+        saved=wb.read(wb.folder(self.project)/'runtime.json')
+        self.assertEqual(saved['wevia_toolset_revision'],'a'*64)
+        self.assertNotIn('headers',saved['mcp_servers'][0])
+
     def test_automatic_reconnect_keeps_offset_and_reports_recovery_without_starting_model(self):
         import base64,zlib,json
         raw=(json.dumps({'type':'result','session_id':'original','usage':{}})+'\n').encode()

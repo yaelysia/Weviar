@@ -91,6 +91,7 @@ def invoke(node, device, identifier, operation, arguments):
 
 CODEX_TOOLS = {'delegate_to_codex', 'list_codex_devices', 'list_codex_models', 'get_codex_output',
                'answer_codex_question'}
+SESSION_TOOLS = CODEX_TOOLS | {'wait_for_github_event'}
 TASKS_EXTENSION = 'io.modelcontextprotocol/tasks'
 
 
@@ -109,8 +110,8 @@ def session_rpc(node, route, bearer, request):
     version = meta.get('io.modelcontextprotocol/protocolVersion') if isinstance(meta, dict) else None
     discover = method == 'server/discover'
     listing = method == 'tools/list' and version == STATELESS_PROTOCOL
-    call = method == 'tools/call' and isinstance(params, dict) and params.get('name') in CODEX_TOOLS
-    task = method in ('tasks/get', 'tasks/update', 'tasks/cancel') and isinstance(params, dict) and str(params.get('taskId', '')).startswith('codex_')
+    call = method == 'tools/call' and isinstance(params, dict) and params.get('name') in SESSION_TOOLS
+    task = method in ('tasks/get', 'tasks/update', 'tasks/cancel') and isinstance(params, dict) and str(params.get('taskId', '')).startswith(('codex_','github_'))
     base = node.component_url('local', CLAUDE)
     headers = {'Authorization': bearer, 'Content-Type': 'application/json'}
     if not (discover or listing or call or task):
@@ -127,10 +128,10 @@ def session_rpc(node, route, bearer, request):
     public = rpc(node, request)
     if listing:
         public['result']['tools'] = [*public['result']['tools'], *(tool for tool in delegated['result']['tools']
-                                     if tool['name'] in CODEX_TOOLS)]
+                                     if tool['name'] in SESSION_TOOLS)]
     elif discover:
         public['result']['capabilities']['extensions'] = {TASKS_EXTENSION: {}}
-        public['result']['instructions'] = '本原生会话可使用 delegate_to_codex 派单，并经 tasks/get 跟进。'
+        public['result']['instructions'] = '本原生会话可使用 delegate_to_codex 派单、wait_for_github_event 监听，并经 tasks/get 跟进。'
     return public
 
 

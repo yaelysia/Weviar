@@ -56,6 +56,7 @@ TUNNEL = None
 TUNNEL_LOCK = threading.Lock()
 TUNNEL_CHECK_AT = 0.0
 MCP_RECOVERY = None
+NODE_MCP_RECOVERY_AT = 0
 PROJECT_ID = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 JOB_ID = re.compile(r'j_[a-f0-9]{24}')
 DEFAULT_PROMPT = ''
@@ -894,7 +895,7 @@ def ensure_watch(project_id):
 
 def reconcile_connections():
     """Repair local subscriptions only; never restart a CLI or create a prompt."""
-    global MCP_RECOVERY
+    global MCP_RECOVERY, NODE_MCP_RECOVERY_AT
     active=False
     mcp_routes = []
     for project in projects():
@@ -912,7 +913,11 @@ def reconcile_connections():
                 update_state(route,connected=False,connection_recovery={'status':'connecting','attempt':recovery.get('attempt',0)+1,
                     'since':recovery.get('since') or now(),'reason':'输出订阅进程已退出，正在恢复'})
                 ensure_watch(route)
-    if active and ensure_tunnel() and mcp_routes and not (MCP_RECOVERY and MCP_RECOVERY.is_alive()):
+    if active and (NODE_STATE or ensure_tunnel()) and mcp_routes and not (MCP_RECOVERY and MCP_RECOVERY.is_alive()):
+        if NODE_STATE:
+            if time.monotonic() < NODE_MCP_RECOVERY_AT:
+                return
+            NODE_MCP_RECOVERY_AT = time.monotonic()+15
         MCP_RECOVERY = threading.Thread(target=recover_workbench_connections, args=(mcp_routes,),
                                         name='workbench-mcp-recovery', daemon=True)
         MCP_RECOVERY.start()
@@ -923,7 +928,7 @@ def recover_workbench_connections(routes):
     for route in routes:
         if live.STOPPING.is_set():
             return
-        if live.control_channel(route) is None:
+        if not NODE_STATE and live.control_channel(route) is None:
             continue
         try:
             native_runtime.recover_workbench_mcp(route)

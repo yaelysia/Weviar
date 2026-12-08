@@ -255,7 +255,9 @@ def workspace_background_event(event, tools, active):
         task=event.get('task_id')
         if event.get('subtype')=='task_started' and task and tools.get(event.get('tool_use_id')) not in (
                 'mcp__workbench__delegate_to_codex', 'mcp__workbench__answer_codex_question',
-                'mcp__workbench__wait_for_github_event'):
+                'mcp__workbench__wait_for_github_event',
+                'mcp__wevia__delegate_to_codex', 'mcp__wevia__answer_codex_question',
+                'mcp__wevia__wait_for_github_event'):
             active.add(task)
         if event.get('subtype')=='task_notification' and task:active.discard(task)
 
@@ -727,8 +729,12 @@ def dispatch(x):
         return native_features.task_output(project, x['session_id'], x['task_id'], x.get('offset',0), x.get('max_bytes',16000))
     if op == 'recover_workbench_mcp':
         import native_features
-        if os.environ.get('WEVIA_CLAUDE_STATE') or not alive(control):
+        if not alive(control):
             return {}
+        if os.environ.get('WEVIA_CLAUDE_STATE'):
+            from wevia_update import PORT
+            return native_features.recover_node_mcp(control,x['session_id'],x['expected_generation'],
+                                                    PORT,x.get('known_revision'))
         return native_features.recover_workbench_mcp(control, x['session_id'], x['expected_generation'])
     if op == 'runtime_settings':
         import native_features

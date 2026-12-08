@@ -87,6 +87,16 @@ def quota():
     return subscription.query(STATE)
 
 
+def session_tools():
+    return [codex_tasks.codex_owned.tool_schema(codex_tasks.TOOL), codex_tasks.DEVICES_TOOL,
+            codex_tasks.MODELS_TOOL, codex_tasks.OUTPUT_TOOL, codex_tasks.ANSWER_TOOL, github_events.TOOL]
+
+
+def session_toolset_revision():
+    return hashlib.sha256(json.dumps(session_tools(), sort_keys=True, separators=(',',':'),
+                                      ensure_ascii=True).encode('ascii')).hexdigest()
+
+
 def rpc_response(project_id, request):
     identifier = request.get('id')
     method = request.get('method')
@@ -103,7 +113,8 @@ def rpc_response(project_id, request):
     if method == 'server/discover':
         return answer({'resultType': 'complete', 'supportedVersions': [PROTOCOL],
             'capabilities': {'tools': {}, 'extensions': {TASKS: {}}},
-            '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'project-workbench', 'version': '1.2'}},
+            '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'project-workbench', 'version': '1.2'},
+                      'wevia/toolsetRevision':session_toolset_revision()},
             'instructions': 'delegate_to_codex 可派单给 Codex。传入 device 和目标项目的绝对路径 workspace 可选择已配对设备。'
                 '遇到 state=question 时，用 answer_codex_question 回答并继续；'
                 'list_codex_devices 查看接单设备，list_codex_models 查询模型和思考档位，get_codex_output 查看日志。'
@@ -112,9 +123,7 @@ def rpc_response(project_id, request):
     if meta.get('io.modelcontextprotocol/protocolVersion') != PROTOCOL:
         return error(-32022, 'Unsupported protocol version', {'supportedVersions': [PROTOCOL]})
     if method == 'tools/list':
-        return answer({'resultType': 'complete', 'tools': [
-            codex_tasks.codex_owned.tool_schema(codex_tasks.TOOL), codex_tasks.DEVICES_TOOL, codex_tasks.MODELS_TOOL, codex_tasks.OUTPUT_TOOL,
-            codex_tasks.ANSWER_TOOL, github_events.TOOL]})
+        return answer({'resultType': 'complete', 'tools': session_tools()})
     if method == 'notifications/initialized':
         return None
     if (method == 'tools/call' and params.get('name') in (
