@@ -294,7 +294,7 @@ async function exerciseManagement() {
         storage_devices:[{id:'peer/'+endpoint,kind:'peer',connection:'pair-1'}],
         peers:[{endpoint,ssh_user:'alice',result:{node:remote,route:'direct'},last_checked:new Date().toISOString()}]};
     const calls=[];
-    let failNetwork=false, releaseLookups=0;
+    let failNetwork=false, releaseLookups=0, serverConnection='pair-1';
     window.confirm=()=>true;
     const usage={upload:{today:1024,bytes:4096,day_remaining:null,remaining:null,speed:0},
                  download:{today:2048,bytes:8192,day_remaining:null,remaining:null,speed:0}};
@@ -317,7 +317,7 @@ async function exerciseManagement() {
             else if(p.action==='node-manage'){
                 calls.push(p);
                 check([endpoint,'local'].includes(p.endpoint),'Unpaired target used');
-                if(p.endpoint!== 'local' && p.connection!==panel.storage_devices[0].connection)
+                if(p.endpoint!== 'local' && p.connection!==serverConnection)
                     return new Response(JSON.stringify({error:'设备配对已变化'}),{status:409});
                 const target=p.endpoint===endpoint?remote:local;
                 value={accepted:true};
@@ -397,12 +397,18 @@ async function exerciseManagement() {
     check(calls.every(p=>p.endpoint===endpoint),'Management escaped its selected node');
     const stop=calls.find(p=>p.operation==='process-terminate');
     check(stop.params.pid===42&&stop.params.identity==='fixture-process','Lost process identity');
-    panel.storage_devices[0].connection='pair-2';
-    await load();
+    // The peer can reject the old generation before a panel refresh reports it.
+    serverConnection='pair-2';
+    const priorCalls=calls.length;
     click(dialog,'刷新当前页');
-    await until(()=>!body.inert&&$id('management-message').textContent.includes('设备配对已变化'),'Dialog silently rebound to a changed pairing');
-    check(calls.at(-1).connection==='pair-1','Dialog lost original pairing identity');
-    dialog.close();
+    await until(()=>!body.inert&&$id('management-message').textContent.includes('设备配对已变化'),'Stale management request was not rejected');
+    check(calls.length===priorCalls+1&&calls.at(-1).connection==='pair-1','Dialog lost original pairing identity');
+    // A new snapshot must close the old dialog before it can issue more requests.
+    panel.storage_devices[0].connection=serverConnection;
+    await load();
+    await load();
+    await until(()=>!dialog.open&&$id('operation-message').textContent.includes('目标设备连接已变化'),'Changed pairing left its old management dialog open');
+    check(calls.length===priorCalls+1,'Pairing refresh sent another management request');
     click($id('workspace-tabs'),'总览');$id('manage-batch').click();
     check(body.querySelectorAll('input[type=checkbox]').length===2,'Batch must contain local and paired target only');
     await until(()=>!body.inert,'Batch did not read current node status');
