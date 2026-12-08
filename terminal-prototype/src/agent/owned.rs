@@ -40,6 +40,20 @@ fn record(dir:&Path)->Result<Value> {
     let v=store::read(&dir.join("status.json"))?;
     ensure!(v["owner_managed"]==true && v["id"].as_str()==dir.file_name().and_then(|x|x.to_str()),
         "找不到执行账户持有的 Codex 任务");
+    if v["status"] == "working" && v["project_binding"].is_object() && v["codex_session_id"].is_string() {
+        // A crash after thread/start must still leave a resumable native
+        // session. Only a definitely stopped owner is recorded as failed.
+        if let Ok(_lock) = store::lock(&dir.join("runner.lock"), false) {
+            let mut current = store::read(&dir.join("status.json"))?;
+            if current["status"] == "working" && matches!(running(text(&current, "worker_key")?), Ok(false)) {
+                current["status"] = "failed".into();
+                current["stage"] = "结束".into();
+                current["error"] = "Codex 工作进程已退出，可从原项目继续此原生会话".into();
+                worker::store_status(dir, &mut current)?;
+            }
+            return Ok(current);
+        }
+    }
     Ok(v)
 }
 fn now()->String {
@@ -206,7 +220,7 @@ fn normalize(base:&Path,v:&Value)->Result<Value> {
     spec.as_object_mut().unwrap().remove("request_id");
     Ok(spec)
 }
-fn thread_project(base:&Path, thread:&str)->Result<Option<Value>> {
+pub(super) fn thread_project(base:&Path, thread:&str)->Result<Option<Value>> {
     let path = base.join("threads").join(worker::uuid(thread)?).join("project.json");
     match store::read(&path) {
         Ok(binding) => Ok(Some(binding)),
@@ -215,7 +229,7 @@ fn thread_project(base:&Path, thread:&str)->Result<Option<Value>> {
     }
 }
 
-fn refreshed_project(binding:&Value)->Result<Value> {
+pub(super) fn refreshed_project(binding:&Value)->Result<Value> {
     let url = text(binding, "mcp_url")?;
     let base = url.strip_suffix("/mcp").context("原执行节点 MCP 地址无效")?;
     let reply = crate::capabilities::owner_component_post(base, "/mcp", "Accept", "application/json",
@@ -229,6 +243,13 @@ fn refreshed_project(binding:&Value)->Result<Value> {
     ensure!(context["project"]["id"] == binding["id"] && context["execution_device"] == binding["execution_device"]
         && context["execution_device"] == context["mcp_access_device"]
         && context["working_directory"] == binding["path"], "原执行节点或项目主目录已变化");
+    for key in ["member", "incarnation"] {
+        if let Some(expected) = binding.get(key) {
+            ensure!(context["directories"].as_array().is_some_and(|ds| ds.iter().any(|d|
+                d["id"] == binding["main_directory"] && &d[key] == expected)),
+                "项目主目录所属的成员身份已变化");
+        }
+    }
     Ok(context.clone())
 }
 
@@ -238,6 +259,14 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
         "execution_device":context["execution_device"], "path":context["working_directory"],
         "mcp_url":format!("http://127.0.0.1:{port}/mcp")
     }));
+    if let (Some(b), Some((context,_))) = (binding.as_mut(), project) {
+        let main = context["directories"].as_array().and_then(|ds| ds.iter().find(|d| d["id"] == context["main_directory_id"]));
+        if let Some(main) = main {
+            for key in ["member", "incarnation"] {
+                if let Some(identity) = main[key].as_str() { b[key] = json!(identity); }
+            }
+        }
+    }
     let receipt_value = match &binding {
         Some(binding) => json!({"arguments":v,"project_binding":binding}),
         None => v.clone(),
@@ -264,9 +293,17 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
     } else if let Some(thread) = spec["source_thread"].as_str() {
         thread_project(base, thread)?
     } else { None };
+    if let Some(previous) = &previous {
+        if let Some(cwd) = previous["native_cwd"].as_str() {
+            ensure!(provider::canonical(Path::new(cwd))? == Path::new(text(&spec,"cwd")?),
+                "原主目录的实际路径已变化，请从项目新建会话");
+        }
+    }
     if let Some((context,_)) = project {
         ensure!(spec["source_thread"].is_null() || previous.as_ref().is_some_and(|p|
-            ["id","execution_device","main_directory","path"].iter().all(|k| p[*k] == binding.as_ref().unwrap()[*k])),
+            binding.as_ref().is_some_and(|current|
+                ["id","execution_device","main_directory","path"].iter().all(|k| p[*k] == current[*k])
+                && ["member","incarnation"].iter().all(|k| p.get(*k).is_none_or(|id| id == &current[*k])))),
             "请从原织域项目、执行节点和主目录继续此会话");
         spec["project_context"] = context.clone();
     } else if let Some(previous) = previous {
@@ -274,10 +311,10 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
         // exactly the same execution account's association as the project UI.
         ensure!(provider::canonical(Path::new(text(&spec,"cwd")?))? == provider::canonical(Path::new(text(&previous,"path")?))?,
             "续接必须使用项目原主目录");
-        spec["project_context"] = refreshed_project(&previous)?;
         binding = Some(previous);
     }
-    if let Some(binding) = &binding {
+    if let Some(binding) = &mut binding {
+        binding["native_cwd"] = spec["cwd"].clone();
         spec["project_binding"] = binding.clone();
         spec["project_mcp_url"] = binding["mcp_url"].clone();
     }
@@ -299,6 +336,30 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
     if let Err(e)=sent {result["submission_warning"]=format!("未确认启动：{e}；查询原任务，勿重新派单").into();}
     Ok(result)
 }
+/// An already-published operation stays queryable by its original request even
+/// when the node restarts, its port changes, or the registration disappears.
+pub(crate) fn project_receipt(params:&Value)->Result<Option<Value>> {
+    project_receipt_at(&root()?, params)
+}
+
+fn project_receipt_at(base:&Path, params:&Value)->Result<Option<Value>> {
+    let key = text(params,"request_id")?;
+    ensure!(hex(key,24), "项目启动编号无效");
+    let task = format!("codex_{key}");
+    let dir = base.join(&task);
+    if !dir.join("status.json").try_exists()? { return Ok(None); }
+    let receipt = store::read(&folder(base,&task)?.join("submission.json"))?;
+    let binding = &receipt["project_binding"];
+    let args = &receipt["arguments"];
+    ensure!(binding.is_object() && binding["id"] == params["project_id"]
+        && binding["main_directory"] == params["main_directory"]
+        && params.get("working_directory").is_none_or(|path| path == &binding["path"])
+        && args["task"] == params["task"]
+        && args["session"]["task_id"].as_str().unwrap_or("") == params["session"].as_str().unwrap_or(""),
+        "同一 request_id 已用于不同派单");
+    Ok(Some(snapshot(base, &task)?))
+}
+
 pub(crate) fn project_submit(params:&Value, context:&Value, port:u16, worker:&Path)->Result<Value> {
     let mut args = json!({"request_id":text(params,"request_id")?, "task":text(params,"task")?,
         "workspace":text(context,"working_directory")?, "write":true, "skip_git_repo_check":true});
@@ -427,5 +488,27 @@ pub fn execute(v:&Value,program:Option<&Path>)->Result<Value> {
             Ok(json!({"accepted":true,"id":status["id"],"cancel_requested":dir.join("cancel").is_file()}))
         }
         _=>bail!("未知 Codex 所有者操作"),
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+
+    #[test]
+    fn replay_completed_launch_after_project_or_workspace_disappears() {
+        let base = tempfile::tempdir().unwrap();
+        let key = "a".repeat(24);
+        let task = format!("codex_{key}");
+        let dir = base.path().join(&task);
+        node::private_directory(&dir).unwrap();
+        let binding = json!({"id":"p","main_directory":"d","path":"/registered"});
+        store::save(&dir.join("submission.json"), &json!({"project_binding":binding,"arguments":{"task":"inspect"}})).unwrap();
+        store::save(&dir.join("status.json"), &json!({"id":task,"status":"completed","owner_managed":true})).unwrap();
+        let mut params = json!({"request_id":key,"task":"inspect","session":"","project_id":"p",
+                                "main_directory":"d","working_directory":"/registered"});
+        assert_eq!(project_receipt_at(base.path(),&params).unwrap().unwrap()["id"],task);
+        params["project_id"] = json!("another");
+        assert!(project_receipt_at(base.path(),&params).is_err());
     }
 }

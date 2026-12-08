@@ -4,6 +4,12 @@ from pathlib import Path
 import uuid
 
 
+def cache_path(wb, route):
+    if wb.NODE_STATE:
+        return Path(wb.state(route)['remote_root']) / 'control' / 'sessions' / route / 'project-snapshot.json'
+    return wb.folder(route) / 'project-snapshot.json'
+
+
 def owner_operation(operation, arguments):
     import sessions
     import workbench as wb
@@ -25,25 +31,31 @@ def owner_operation(operation, arguments):
     context = arguments['context']
     binding = {'project_id': project_id, 'directory_id': arguments['main_directory'],
                'execution_device': context['execution_device'], 'working_directory': context['working_directory']}
-    identifier = arguments.get('session')
-    if identifier:
-        identifier = sessions.validate_id(identifier)
+    main = next((d for d in context.get('directories', []) if d['id'] == binding['directory_id']), {})
+    binding.update({key: main[key] for key in ('member', 'incarnation') if key in main})
+    identifier = (sessions.validate_id(arguments['session']) if arguments.get('session') else
+                  str(uuid.uuid5(uuid.NAMESPACE_URL, 'weviar/claude/' + project_id + '/' + arguments['request_id'])))
+    # A request receipt is account-wide, including retries after moving the
+    # main directory into a different native Claude workspace.
+    with wb.LOCK:
         pair = next(((key, info) for key, info in sessions.routes().items()
-                     if info['session_id'] == identifier and info.get('weviar_project') == binding), None)
-        if not pair:
-            raise ValueError('此会话不属于所选项目和主目录，或其原主目录已变化')
-        route, info = pair
-        project = info['project_id']
-    else:
-        wb.initialize()
-        project = wb.register(binding['working_directory'], select=False)['id']
-        # Delivery can become uncertain after a remote submit. Reuse the same
-        # native session when the caller resubmits the same creation.
-        identifier = str(uuid.uuid5(uuid.NAMESPACE_URL, 'weviar/claude/' + project_id + '/' + arguments['request_id']))
-        route = sessions.create(project, identifier, weviar_project=binding)
-        if sessions.route_info(route).get('weviar_project') != binding:
-            raise ValueError('同一启动编号已用于其他项目')
-    wb.bridge.save(wb.folder(route) / 'project-snapshot.json', context)
+                     if info['session_id'] == identifier), None)
+        if pair:
+            route, info = pair
+            project = info['project_id']
+            stored = info.get('weviar_project') or {}
+            if (not stored or any(binding.get(k) != v for k, v in stored.items()) or
+                    Path(wb.config(project)['workspace']) != Path(binding['working_directory']).resolve()):
+                raise ValueError('此会话的项目或原主目录已变化')
+        elif arguments.get('session'):
+            raise ValueError('找不到所选项目会话')
+        else:
+            wb.initialize()
+            project = wb.register(binding['working_directory'], select=False)['id']
+            route = sessions.create(project, identifier, weviar_project=binding)
+            if sessions.route_info(route).get('weviar_project') != binding:
+                raise ValueError('同一启动编号已用于其他项目')
+        wb.bridge.save(cache_path(wb, route), context)
     if arguments.get('session'):
         sessions.activate(project, identifier)
     return {'route': project, 'session': identifier}
@@ -60,37 +72,38 @@ def _read(arguments):
     body = response.get('result', {})
     value = body.get('structuredContent', {})
     if 'error' in response or body.get('isError') or not isinstance(value.get('directories'), list):
-        raise ValueError(value.get('error') or '当前项目定义不可用')
+        raise OSError(value.get('error') or '节点未返回有效项目定义')
+    if value.get('definition_status') == 'unavailable':
+        raise DefinitionRemoved(value.get('reason') or '当前项目定义已移除')
     return value
 
 
+class DefinitionRemoved(ValueError):
+    pass
+
+
 def current(binding):
-    query = {k: binding[k] for k in ('project_id', 'execution_device', 'directory_id')}
-    try:
-        context = _read(query)
-        if Path(context['working_directory']).resolve() != Path(binding['working_directory']).resolve():
-            raise ValueError('原主目录登记已移动')
-        return context
-    except ValueError as error:
-        # A running native conversation keeps its cwd when its registration
-        # moves or disappears. Still include every remaining directory.
-        query.pop('directory_id')
-        context = _read(query)
-        return {**context, 'working_directory': binding['working_directory'],
-                'main_directory_id': binding['directory_id'], 'main_directory_status': str(error)}
+    context = _read({'project_id': binding['project_id'], 'execution_device': binding['execution_device'], 'allow_missing': True})
+    if context.get('execution_device') != context.get('mcp_access_device') or context.get('execution_device') != binding['execution_device']:
+        raise DefinitionRemoved('原执行节点身份已变化')
+    main = next((d for d in context['directories'] if d['id'] == binding['directory_id']), None)
+    if main and any(main.get(key) != binding[key] for key in ('member', 'incarnation') if key in binding):
+        raise DefinitionRemoved('原主目录所属的成员身份已变化')
+    context.update(working_directory=binding['working_directory'], main_directory_id=binding['directory_id'])
+    if not main or main.get('access') != 'local' or Path(main['path']).resolve() != Path(binding['working_directory']).resolve():
+        context['main_directory_status'] = '原主目录登记已移除或变化'
+    return context
 
 
 def snapshot(binding, previous=None):
     from http.client import HTTPException
     try:
         return current(binding)
-    except (OSError, HTTPException) as error:
+    except DefinitionRemoved as error:
+        unavailable = str(error)
+    except (OSError, HTTPException, ValueError) as error:
         if previous:
             return {**previous, 'snapshot_status':'last_known', 'context_error':str(error)}
-        unavailable = str(error)
-    except ValueError as error:
-        # The authoritative node answered (e.g. deleted project). Its reply
-        # supersedes cached directories. Keep the native conversation running.
         unavailable = str(error)
     return {'project': {'id': binding['project_id']}, 'execution_device': binding['execution_device'],
                 'working_directory': binding['working_directory'], 'main_directory_id': binding['directory_id'],

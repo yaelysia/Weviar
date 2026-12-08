@@ -10,7 +10,10 @@ const projectView = (() => {
     const device = id => catalog?.devices.find(d => d.device_id === id);
     const source = id => snapshot.storage_devices?.find(s => s.id === (id === catalog.local_device_id ? 'local' : 'peer/' + id));
     const sameMember = (a,b) => !!a && !!b && a.member === b.member && a.incarnation === b.incarnation;
-    const currentScope = () => snapshot?.mesh?.domain && snapshot.mesh.domain + '/' + (snapshot.directory_self || snapshot.local.endpoint);
+    function currentScope() {
+        const local = snapshot?.mesh?.members?.find(member => member.local);
+        return snapshot?.mesh?.domain && local ? [snapshot.mesh.domain,local.member,local.incarnation].join('/') : null;
+    }
     const prefsKey = () => 'wevia.projects.' + scope;
 
     function save() {
@@ -27,8 +30,10 @@ const projectView = (() => {
     function bind(owner) {
         const entry = source(owner?.device_id);
         const actual = snapshot.mesh?.members?.find(m => m.endpoint === owner?.device_id);
-        if (!entry || !actual || !sameMember(actual, owner) || !sameMember(device(owner.device_id), owner) ||
-                owner.active === false || !owner.available || (entry.kind === 'peer' && !entry.connection)) return null;
+        const current = device(owner?.device_id);
+        if (!entry || !actual || !sameMember(actual, owner) || !sameMember(current, owner) ||
+                !current.available || owner.active === false || !owner.available ||
+                (entry.kind === 'peer' && !entry.connection)) return null;
         return {owner, id:entry.id === 'local' ? LOCAL : owner.device_id, source:entry.id,
             connection:entry.connection, platform:entry.platform, start:entry.path};
     }
@@ -60,6 +65,35 @@ const projectView = (() => {
         renderPage();
     }
 
+    function closeChanged(dialog, message) {
+        dialog.close();
+        show('project-error',message);
+    }
+
+    function reconcileDialogs() {
+        const changed = '项目、目录或设备已变更，请重新选择。';
+        if (editing) {
+            const e = editing;
+            const p = catalog.projects.find(item=>item.id===e.p?.id);
+            const d = p?.directories.find(item=>item.id===e.dir?.id);
+            if ((e.p && !p) || (e.dir && !e.saving && (!sameMember(d,e.dir) || d.path!==e.dir.path)) ||
+                    (e.target && !bind(e.target.owner))) {
+                editing=null;
+                closeChanged(picker(),changed);
+            }
+        }
+        if (launching) {
+            const a=launching, selected=field('agent-project-main').selectedOptions[0];
+            if (!catalog.projects.some(p=>p.id===a.projectId) || (a.target && !bind(a.target.owner)) ||
+                    (selected && !mainDirectories(a).some(d=>d.id===selected.value && d.path===selected.textContent))) {
+                launching=null;
+                closeChanged(agentDialog(),changed);
+            } else if (!a.saving) {
+                sessionSettings();
+            }
+        }
+    }
+
     async function reload(force = false) {
         if (!scope || (!force && (pending || Date.now() < nextRead))) return;
         const ticket = ++readVersion;
@@ -69,8 +103,12 @@ const projectView = (() => {
             const value = await api({action:'project-list'});
             if (ticket !== readVersion || currentScope() !== scope) return;
             catalog = value;
-            if (!project()) preferences.selected = value.projects[0]?.id || '';
+            if (!project()) {
+                preferences.selected = value.projects[0]?.id || '';
+                save();
+            }
             show('project-error', '');
+            reconcileDialogs();
             renderPage();
         } catch (e) {
             if (ticket === readVersion) {
@@ -83,17 +121,18 @@ const projectView = (() => {
     function openDirectory(dir, terminal) {
         try {
             const target = checked(bind(dir));
-            if (!terminal) return openDeviceStorage(target.id, dir.path, target.connection);
+            if (!terminal) return openDeviceStorage(target.id, dir.path, target.connection, true);
             const peer = target.id === LOCAL ? {endpoint:LOCAL, name:snapshot.local.name} : findPeer(target.id);
             if (!peer) throw Error('终端连接不可用。');
             openTab('sessions', peer);
-            changeTerminalSession({kind:'sessions',endpoint:target.id}, 'new', undefined, dir.path);
+            changeTerminalSession({kind:'sessions',endpoint:target.id}, 'new', undefined, dir.path, target.connection);
         } catch (e) { show('project-error', e.message); }
     }
 
     async function mutate(payload) {
         const domain = scope;
-        const value = await api(payload);
+        if (!domain || domain !== currentScope()) throw Error('本机织域身份已变化，请重新打开项目。');
+        const value = await api({...payload,local_incarnation:snapshot.mesh.members.find(m=>m.local).incarnation});
         if (domain === currentScope()) {
             if (payload.action === 'project-create') preferences.selected = value.project_id;
             save();
@@ -136,8 +175,10 @@ const projectView = (() => {
                 terminal.disabled ||= !peer?.capabilities?.includes('terminal.sessions') || !!operation;
                 const path = el('div','grow',el('span','mono',d.path));
                 if (online && !d.available) path.append(create('p','路径不可用','quiet'));
-                return el('div','setting-row',path,el('div','actions',open,terminal,
-                    button('修改',()=>openPicker(p,d)),button('移除',()=>removeRecord(p,d),'danger')));
+                const remove=button('移除',()=>removeRecord(p,d),'danger');
+                remove.disabled=p.directories.length===1;
+                if (remove.disabled) remove.title='项目需要保留一个目录；要移除此项目可以删除项目。';
+                return el('div','setting-row',path,el('div','actions',open,terminal,button('修改',()=>openPicker(p,d)),remove));
             });
             return el('section','project-group',heading,el('div','panel',...rows));
         });
@@ -159,8 +200,10 @@ const projectView = (() => {
         field('project-detail').hidden = field('project-actions').hidden = !p;
         field('project-title').textContent = p?.name || '项目空间';
         field('project-crumb').textContent = p?.name || '项目列表';
-        field('project-summary').textContent = p
-            ? p.directories.length+' 个目录 · '+new Set(p.directories.map(d=>d.device_id)).size+' 台设备'
+        const needsDirectory = p && (p.needs_directory || !p.directories.length);
+        field('project-agent').disabled = !p || needsDirectory;
+        field('project-summary').textContent = needsDirectory ? '目录已全部移除，请添加目录以继续。'
+            : p ? p.directories.length+' 个目录 · '+new Set(p.directories.map(d=>d.device_id)).size+' 台设备'
             : !scope ? '先加入或创建织域，即可登记项目目录。'
             : !catalog ? '正在读取项目…' : '从左侧创建项目，选择第一个文件夹。';
         field('project-directories').replaceChildren(...(p ? renderDirectories(p) : []));
@@ -179,26 +222,19 @@ const projectView = (() => {
             + (available(d)?'':' · 不可用'),!available(d)]),selected);
     }
 
-    // Windows SFTP listings express drive roots as /C:/; Agent and terminal arguments need a native absolute path.
-    function nativePath(target, path) {
-        if (target.platform !== 'windows' || target.id === LOCAL) return path;
-        if (/^\/?[a-z]:\//i.test(path)) return path.replace(/^\//,'').replaceAll('/','\\');
-        return path.startsWith('//') && path.slice(2).split('/').filter(Boolean).length >= 2 ? path.replaceAll('/','\\') : '';
-    }
-
     function pickerState() {
         const e = editing;
-        const ready = e && !e.reading && !e.saving && !!e.page && e.page.path === field('picker-path').value;
-        field('picker-confirm').disabled = !ready || !nativePath(e.target,e.page.path) ||
+        const ready = e && !e.reading && !e.saving && !!e.page && (e.page.native_path || e.page.path) === field('picker-path').value;
+        field('picker-confirm').disabled = !ready || !e.page.native_path ||
             (!e.p && !field('picker-name').value.trim());
         field('picker-up').disabled = !ready || e.page.parent === e.page.path;
-        field('picker-mkdir').disabled = !ready || !nativePath(e.target,e.page.path);
+        field('picker-mkdir').disabled = !ready || !e.page.native_path;
         field('picker-more').hidden = !ready || !e.page.next;
         field('picker-device').disabled = field('picker-close').disabled = !!e?.saving;
         field('picker-jump').inert = field('picker-folders').inert = !!e?.saving;
     }
 
-    async function browse(path, append = false) {
+    async function browse(path, append = false, nativeInput = false) {
         const e = editing;
         if (!e || e.saving) return;
         const ticket = ++e.version, target=e.target;
@@ -212,7 +248,8 @@ const projectView = (() => {
         pickerState();
         try {
             checked(target);
-            const page=await api({action:'storage-browse',location:{source:target.source,connection:target.connection,path},
+            const page=await api({action:'storage-browse',project_directory:true,
+                location:{source:target.source,connection:target.connection,path,...(nativeInput?{native_path:true}:{})},
                 after:append?e.page.next:null});
             if (editing!==e || e.version!==ticket) return;
             checked(target);
@@ -225,10 +262,11 @@ const projectView = (() => {
                 b.title=row.name;
                 field('picker-folders').append(b);
             }
-            if (!field('picker-folders').children.length)
+            if (!field('picker-folders').children.length && !page.next)
                 field('picker-folders').append(create('p','没有可浏览的子目录。','quiet'));
             e.page=page;
-            field('picker-path').value=page.path;
+            field('picker-path').value=page.native_path || page.path;
+            if (!page.native_path) field('picker-error').textContent='请选择可映射到设备实际路径的文件夹。';
         } catch (error) {
             if (editing===e && e.version===ticket) {
                 field('picker-error').textContent=error.message;
@@ -242,7 +280,7 @@ const projectView = (() => {
     function pickDevice(path) {
         const e=editing;
         e.target=bind(device(field('picker-device').value));
-        browse(path ?? e.target?.start ?? '');
+        browse(path ?? e.target?.start ?? '',false,!!path || e.target?.id===LOCAL);
     }
 
     function openPicker(p, dir, preferredDevice, afterSave) {
@@ -293,9 +331,11 @@ const projectView = (() => {
         e.saving=true; pickerState();
         try {
             const t=checked(e.target), owner=t.owner;
-            await mutate({action:!e.p?'project-create':e.dir?'project-directory-update':'project-directory-add',
+            const payload={action:!e.p?'project-create':e.dir?'project-directory-update':'project-directory-add',
                 project_id:e.p?.id,directory_id:e.dir?.id,device_id:owner.device_id,member:owner.member,
-                incarnation:owner.incarnation,path:nativePath(t,e.page.path),name:e.p?undefined:field('picker-name').value.trim()});
+                incarnation:owner.incarnation,path:e.page.native_path,name:e.p?undefined:field('picker-name').value.trim()};
+            if (!e.dir) payload.request_id = requestId(e, JSON.stringify(payload), 16);
+            await mutate(payload);
             if (e!==editing) return;
             editing=null;
             picker().close();
@@ -374,31 +414,34 @@ const projectView = (() => {
         readSessions();
     }
 
+    function requestId(operation, signature, bytes) {
+        if (operation.signature !== signature) {
+            operation.signature = signature;
+            operation.requestId = Array.from(crypto.getRandomValues(new Uint8Array(bytes)), b=>b.toString(16).padStart(2,'0')).join('');
+        }
+        return operation.requestId;
+    }
+
     async function startAgent(event) {
         event.preventDefault();
         const a=launching;
         if (!a || field('agent-project-submit').disabled) return;
         const id=field('agent-project-main').value, session=field('agent-project-session').value;
-        const task=field('agent-project-task').value;
-        const codex=a.kind==='codex';
+        const path=field('agent-project-main').selectedOptions[0]?.textContent;
+        const codex=a.kind==='codex', task=codex?field('agent-project-task').value:'';
         if (codex && !task.trim()) {
             field('agent-project-error').textContent='请输入本轮指令。'; return;
         }
         // Keep the request ID on an uncertain reply until the submitted operation changes.
-        const signature=JSON.stringify([a.target.id,a.target.connection,a.kind,id,session,task]);
-        if (a.signature!==signature) {
-            a.signature=signature;
-            a.requestId=Array.from(crypto.getRandomValues(new Uint8Array(12)),b=>b.toString(16).padStart(2,'0')).join('');
-        }
+        const request_id=requestId(a,JSON.stringify([a.target.id,a.target.connection,a.kind,id,path,session,task]),12);
         const tab=codex?null:window.open('about:blank','_blank');
         if (tab) tab.opener=null;
         a.saving=true; sessionSettings();
         field('agent-project-error').textContent='';
         try {
             const main=mainDirectories(a).find(d=>d.id===id);
-            if (!main) throw Error('主工作目录已变更，请重新选择。');
-            const value=await agentParams(a,'project-agent-open',{main_directory:id,session,task:codex?task:'',
-                request_id:a.requestId});
+            if (!main || main.path!==path) throw Error('主工作目录已变更，请重新选择。');
+            const value=await agentParams(a,'project-agent-open',{main_directory:id,working_directory:path,session,task,request_id});
             checked(a.target);
             if (a!==launching) throw Error('执行设备已变更。');
             preferences.agent[a.projectId]={kind:a.kind,device:a.target.owner.device_id,main:id};
@@ -433,8 +476,16 @@ const projectView = (() => {
         on('project-agent','click',()=>openAgent(project()));
         on('picker-device','change',()=>pickDevice());
         on('picker-name','input',pickerState);
-        on('picker-path','input',pickerState);
-        on('picker-jump','submit',e=>{e.preventDefault();browse(field('picker-path').value);});
+        on('picker-path','input',()=>{
+            if (editing) { editing.version++; editing.reading=false; }
+            pickerState();
+        });
+        on('picker-jump','submit',e=>{
+            e.preventDefault();
+            const path=field('picker-path').value;
+            const virtualRoot=editing?.target?.platform==='windows' && editing.target.id!==LOCAL && path==='/';
+            browse(path,false,!virtualRoot);
+        });
         on('picker-more','click',()=>browse(editing.page.path,true));
         on('picker-up','click',()=>browse(editing.page.parent));
         on('picker-mkdir','click',mkdir);
@@ -450,14 +501,17 @@ const projectView = (() => {
         on('agent-project-session','change',sessionSettings);
         on('agent-project-form','submit',startAgent);
         on('agent-project-add','click',()=>{
-            const owner=launching.target.owner.device_id, p=project();
-            const draft={kind:launching.kind,task:field('agent-project-task').value};
+            const a=launching, p=catalog.projects.find(item=>item.id===a?.projectId);
+            if (!p || !a.target) return;
+            const owner=a.target.owner.device_id;
+            const draft={kind:a.kind,task:field('agent-project-task').value};
             agentDialog().close();
             openPicker(p,null,owner,()=>{const saved=project(); if(saved?.id===p.id) openAgent(saved,owner,draft);});
         });
         document.addEventListener('wevia-connections-invalidated',event=>{
-            if (editing?.target && event.detail.has(editing.target.id)) picker().close();
-            if (launching?.target && event.detail.has(launching.target.id)) agentDialog().close();
+            const message='目标设备连接已变化，请重新选择。';
+            if (editing?.target && event.detail.has(editing.target.id)) { editing=null; closeChanged(picker(),message); }
+            if (launching?.target && event.detail.has(launching.target.id)) { launching=null; closeChanged(agentDialog(),message); }
         });
         initialized=true;
     }

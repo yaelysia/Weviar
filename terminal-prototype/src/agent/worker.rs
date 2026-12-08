@@ -73,6 +73,7 @@ fn turn(
     images: &[String],
     output: &Path,
     archive: &mut std::collections::BTreeSet<String>,
+    mut bind_project: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<(i32, Value)> {
     client.call("initialize",json!({"clientInfo":{"name":"claude-workbench","version":"1"},"capabilities":{"experimentalApi":true}}))?;
     client.send(&json!({"method":"initialized"}))?;
@@ -120,14 +121,25 @@ fn turn(
         }
         result => result?,
     };
-    let thread = uuid(string(&thread["thread"], "id")?)?;
-    client.bind(thread.clone(), action == "start");
-    if let Some(binding) = r.get("project_binding") {
-        let jobs = output.parent().and_then(Path::parent).ok_or_else(|| error("任务目录无效"))?;
-        let dir = jobs.join("threads").join(&thread);
-        fs::create_dir_all(&dir)?;
-        store::save(&dir.join("project.json"), binding)?;
+    if r.get("project_context").is_some() && roots.len() > 1 {
+        let attached: std::collections::HashSet<&str> = thread["runtimeWorkspaceRoots"]
+            .as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if !roots.iter().all(|root| attached.contains(root.as_str()) ||
+            attached.iter().any(|path| same_file::is_same_file(path, root).unwrap_or(false))) {
+            return Err(error("Codex App Server 未确认项目全部本地工作目录，请检查或更新执行设备上的 Codex"));
+        }
     }
+    let thread = uuid(string(&thread["thread"], "id")?)?;
+    if action == "fork" && source.as_deref() == Some(&thread) && r["project_binding"].is_object() {
+        return Err(error("Codex 未创建独立的分叉会话"));
+    }
+    if action == "resume" && source.as_deref() != Some(&thread) {
+        return Err(error("Codex 恢复了其他原生会话"));
+    }
+    if r["project_binding"].is_object() && r["ephemeral"] != true {
+        bind_project(&thread)?;
+    }
+    client.bind(thread.clone(), action == "start");
     // An explicitly selected native thread can already be active in the
     // user's CLI. Only restore its archive flag if this turn changed it.
     let external_resume = action == "resume" && r["session"]["thread_id"].is_string();
@@ -401,19 +413,16 @@ pub fn run(
             }
         }
     }
-    let req = store::read(&target.join("request.json"))?;
+    let mut req = store::read(&target.join("request.json"))?;
     let mut status = store::read(&target.join("status.json"))?;
     // A duplicate launch must not replay an already completed mutation.
     if status["status"] != "working" {
         return Ok(());
     }
     let result = (|| {
+        let jobs = target.parent().ok_or_else(|| error("任务目录无效"))?;
         let _source = if let Some(s) = req["source_thread"].as_str() {
-            let dir = target
-                .parent()
-                .ok_or_else(|| error("无效的任务目录"))?
-                .join("threads")
-                .join(uuid(s)?);
+            let dir = jobs.join("threads").join(uuid(s)?);
             fs::create_dir_all(&dir)?;
             Some(store::lock(&dir.join("runner.lock"), false).map_err(|e| {
                 if e.kind() == io::ErrorKind::WouldBlock {
@@ -425,6 +434,27 @@ pub fn run(
         } else {
             None
         };
+        // Resolve after acquiring the native thread, at the boundary where
+        // this worker will actually start a new turn.
+        if status["owner_managed"] == true && req["project_binding"].is_null() {
+            if let Some(source) = req["source_thread"].as_str() {
+                if let Some(binding) = super::owned::thread_project(jobs,source).map_err(io::Error::other)? {
+                    let expected = binding["native_cwd"].as_str().unwrap_or(string(&binding,"path")?);
+                    if dunce::canonicalize(expected)? != dunce::canonicalize(string(&req,"cwd")?)? {
+                        return Err(error("原主目录的实际路径已变化，请从项目新建会话"));
+                    }
+                    req["project_mcp_url"] = binding["mcp_url"].clone();
+                    status["project_binding"] = binding.clone();
+                    req["project_binding"] = binding;
+                }
+            }
+        }
+        if req["project_binding"].is_object() {
+            let binding = &req["project_binding"];
+            let fresh = super::owned::refreshed_project(binding).map_err(|e| error(e.to_string()))?;
+            req["project_context"] = fresh;
+            store::save(&target.join("request.json"), &req)?;
+        }
         status["stage"] = "执行中".into();
         store_status(target, &mut status)?;
         cancelled(target)?;
@@ -528,6 +558,7 @@ pub fn run(
         }
         let mut client = Transport::new(group, pipes, target, req["write"] == true)?;
         let mut archive = std::collections::BTreeSet::new();
+        let mut new_thread_lock = None;
         let result = turn(
             &mut client,
             &req,
@@ -536,12 +567,20 @@ pub fn run(
             &images,
             &target.join("result.txt"),
             &mut archive,
-        );
-        if req["project_binding"].is_object() && req["ephemeral"] != true {
-            if let Some(thread) = &client.thread {
+            |thread| {
+                let dir = jobs.join("threads").join(thread);
+                fs::create_dir_all(&dir)?;
+                // Resume already holds this thread's lock. A newly created
+                // or forked thread needs its own lease for the first turn.
+                if req["source_thread"].as_str().map(uuid).transpose()?.as_deref() != Some(thread) {
+                    new_thread_lock = Some(store::lock(&dir.join("runner.lock"), false)
+                        .map_err(|e| error(format!("原生会话繁忙：{e}")))?);
+                }
+                store::save(&dir.join("project.json"), &req["project_binding"])?;
                 status["codex_session_id"] = json!(thread);
-            }
-        }
+                store_status(target, &mut status)
+            },
+        );
         let closed = client.close();
         let mut warnings = vec![];
         for id in archive {

@@ -2,7 +2,7 @@
 
 # Claude 原生会话与扩展
 
-list_claude_projects(device) 和 list_claude_sessions(device,id) 返回真实项目与会话，选择实际 ID；项目空间尚未作为独立业务对象接入。通过 list_capabilities(group="agent.claude",query=...,detail="schema") 按需寻找具体操作，避免加载全部专项定义。
+list_claude_projects(device) 和 list_claude_sessions(device,id) 返回执行设备上的 Claude 原生项目和会话。查询关联的织域项目时，使用启动上下文中的 织域项目 ID 调用 project.workspace.get。通过 list_capabilities(group="agent.claude",query=...,detail="schema") 按需寻找具体操作，避免加载全部专项定义。
 
 远端规范操作读取时可携带所选设备的 connection，写入时必须携带。用 get_device_status 取得当前代次，本机省略。
 

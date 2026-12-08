@@ -306,6 +306,8 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
                     | "transfer-results"
                     | "task-management-list"
                     | "codex-task-list"
+                    | "codex-task-get"
+                    | "project-agent-sessions"
                     | "task-management-get"
                     | "task-management-log"
                     | "logs"

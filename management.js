@@ -145,8 +145,14 @@ const nodeManagement = (() => {
         const watched=target;
         const current=()=>ticket===generation && dialog.open && panel.isConnected;
         const active=t=>['running','queued','waiting_input','unknown'].includes(t.phase);
-        let previous, detailRead=0, displayedPhase;
+        let previous, detailRead=0, displayedPhase, displayedContent;
+        const answered=new Set(), forms=new Map();
         async function readTask(id) {
+            if (projectTask!==id) {
+                displayedContent=displayedPhase=undefined;
+                forms.clear(); answered.clear();
+                detail.replaceChildren(el('p','quiet','正在读取任务…'));
+            }
             projectTask=id;
             const version=++detailRead;
             const isCurrent=()=>current() && detailRead===version;
@@ -154,11 +160,29 @@ const nodeManagement = (() => {
                 const task=await callTarget(watched,'codex-task-get',{id});
                 if (!isCurrent()) return;
                 displayedPhase=task.phase;
-                const output=task.result?.content?.map(entry=>entry.text).filter(Boolean).join('\n\n');
+                const output=task.result?.content?.map(entry=>entry.text).filter(Boolean).join('\n\n') ||
+                    task.error || task.message || '';
+                const requests=(task.pending || []).filter(q=>!answered.has(q.id));
+                const content=JSON.stringify([task.id,task.phase,output,requests.map(q=>q.id)]);
+                if (displayedContent===content) return;
+                displayedContent=content;
+                const liveIds=new Set(requests.map(q=>q.id));
+                for (const key of forms.keys()) if (!liveIds.has(key)) forms.delete(key);
+                for (const q of requests) if (!forms.has(q.id)) {
+                    forms.set(q.id,ticketForm(id,q,async()=>{
+                        answered.add(q.id);
+                        await readTask(id);
+                    }));
+                }
                 detail.replaceChildren(el('div','setting-row',el('strong','grow',task.id),jobText(task),
                     control('刷新任务',()=>readTask(id))),...(output?[el('pre','project-task-output',output)]:[]),
-                    ...(task.pending || []).map(request=>ticketForm(id,request,()=>readTask(id))));
-            } catch(error) { if(isCurrent())detail.replaceChildren(el('p','notice error',error.message)); }
+                    ...requests.map(q=>forms.get(q.id)));
+            } catch(error) {
+                if (isCurrent()) {
+                    displayedContent=undefined;
+                    detail.replaceChildren(el('p','notice error',error.message),control('重试读取任务',()=>readTask(id)));
+                }
+            }
         }
         async function poll(first=false) {
             if(!current())return;
@@ -177,9 +201,11 @@ const nodeManagement = (() => {
                                 [control('取消任务',()=>action('codex-task-cancel',{id:t.id}),true)]:[]))));
                     previous=version;
                 }
-                const selected=tasks.jobs.find(t=>t.id===projectTask && t.project_binding);
-                if(selected && displayedPhase!==selected.phase) await readTask(selected.id);
-                if(current() && tasks.jobs.some(active))snapshotTimer=setTimeout(poll,3000);
+                const selected=tasks.jobs.find(t=>t.id===projectTask);
+                if(projectTask && (first || displayedPhase==='waiting_input' || !displayedContent ||
+                        (selected && displayedPhase!==selected.phase) || (!selected && active({phase:displayedPhase}))))
+                    await readTask(projectTask);
+                if(current() && (tasks.jobs.some(active) || active({phase:displayedPhase})))snapshotTimer=setTimeout(poll,3000);
             } catch(e) {
                 if(!current())return;
                 previous=undefined;
@@ -524,7 +550,8 @@ const nodeManagement = (() => {
         show('operation-message', '目标设备连接已变化，请重新选择设备。');
     });
     document.addEventListener('wevia-management-jobs',()=>{
-        if(dialog.open&&target?.id==='local'&&['agents','power'].includes(page)&&!pending)refresh();
+        if(dialog.open&&target?.id==='local'&&['agents','power'].includes(page)&&!pending&&
+            !(page==='agents'&&$m('body').querySelector('.project-ticket')))refresh();
     });
     $m('tabs').after(control('刷新当前页',()=>{
         if(['environment','processes'].includes(page)){

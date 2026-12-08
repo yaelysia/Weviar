@@ -63,7 +63,7 @@ else:
     assert sys.argv[1:5] == ['app-server', '--stdio', '--enable', 'default_mode_request_user_input']
     if scenario == 'project-live':
         assert sys.argv[5:] == ['-c', (root/'mcp-argument').read_text()]
-    elif scenario == 'project':
+    elif scenario in ('project','unconfirmed-roots'):
         assert sys.argv[5:] == ['-c', 'mcp_servers.wevia={url="http://127.0.0.1:18769/mcp"}']
     else:
         assert not sys.argv[5:]
@@ -90,10 +90,10 @@ for line in sys.stdin.buffer:
         else:
             if method == 'thread/resume':
                 thread = source
-            send({'id':m['id'], 'result':{'thread':{'id':thread}}})
+            send({'id':m['id'], 'result':{'thread':{'id':thread},'runtimeWorkspaceRoots':[] if scenario=='unconfirmed-roots' else m['params']['runtimeWorkspaceRoots']}})
     elif method == 'thread/start':
         assert m['params']['sandbox'] in ('read-only', 'workspace-write')
-        send({'id':m['id'], 'result':{'thread':{'id':thread}}})
+        send({'id':m['id'], 'result':{'thread':{'id':thread},'runtimeWorkspaceRoots':[] if scenario=='unconfirmed-roots' else m['params']['runtimeWorkspaceRoots']}})
     elif method == 'review/start':
         assert m['params']['target'] == {'type':'baseBranch', 'branch':'main'}
         assert m['params']['delivery'] == 'inline'
@@ -312,12 +312,32 @@ class NativeCodexTest(unittest.TestCase):
         (self.root/'scenario').write_text('project-live')
         (self.root/'mcp-argument').write_text('mcp_servers.wevia={url=' + json.dumps(binding['mcp_url']) + '}')
         projected = call('codex-submit', request_id='7'*24, task='原生续接', **extra)
+        self.assertEqual(wait(projected['id'], lambda row:row['phase']=='complete')['codex_session_id'], source)
         request = json.loads((home/'codex-tasks'/projected['id']/'request.json').read_bytes())
-        self.assertEqual(request['project_binding'], binding)
+        stored_binding = request['project_binding'].copy()
+        self.assertTrue(os.path.samefile(stored_binding.pop('native_cwd'), self.root))
+        self.assertEqual(stored_binding, binding)
         self.assertEqual(request['project_context']['project']['id'], 'fixture_project')
         self.assertEqual(observed, [('/mcp', {'id':'project.workspace.get','arguments':{
             'project_id':'fixture_project','execution_device':'node_a','directory_id':'dir'}})])
-        self.assertEqual(wait(projected['id'], lambda row:row['phase']=='complete')['codex_session_id'], source)
+
+        # The fork's native ID must be durable and exclusively owned while
+        # it is still waiting for its very first native approval.
+        fork = call('codex-submit', request_id='8'*24, task='分叉', write=True,
+                    session={'action':'fork','task_id':projected['id']})
+        active = wait(fork['id'], lambda row:bool(row['pending']))
+        fork_thread = active['codex_session_id']
+        self.assertNotEqual(fork_thread, source)
+        concurrent = call('codex-submit', request_id='9'*24, task='不可并行续接',
+                          session={'action':'resume','thread_id':fork_thread})
+        stopped = wait(concurrent['id'], lambda row:row['phase']=='error')
+        self.assertIn('已有派单', stopped['error'])
+        durable = json.loads((home/'codex-tasks'/fork['id']/'status.json').read_bytes())
+        subprocess.run([terminal,'process-stop',durable['worker_key']], env=env, capture_output=True,
+                       check=True, timeout=10)
+        interrupted = wait(fork['id'], lambda row:row['phase']=='error')
+        self.assertEqual(interrupted['codex_session_id'], fork_thread)
+        self.assertEqual(interrupted['status'], 'failed')
 
     def test_local_approval_and_persisted_completion(self):
         self.request['write'] = True
@@ -390,6 +410,12 @@ class NativeCodexTest(unittest.TestCase):
             metadata, prompt = turn['params']['input']
             self.assertEqual(json.loads(metadata['text'].split('\n', 1)[1]), context)
             self.assertEqual(prompt['text'], self.request['task'])
+
+        (self.root/'scenario').write_text('unconfirmed-roots')
+        previous = len(requests)
+        self.assertIn('未确认', self.result(self.launch())['error'])
+        after = [json.loads(line) for line in (self.root/'requests.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertFalse(any(row.get('method') == 'turn/start' for row in after[previous:]))
 
     def test_explicit_resume_keeps_an_active_external_thread_unarchived(self):
         source = '00000000-0000-4000-8000-000000000002'

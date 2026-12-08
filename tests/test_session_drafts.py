@@ -59,6 +59,12 @@ class SessionDraftCheck(unittest.TestCase):
         self.assertEqual([row['id'] for row in rows], [first['session']])
         self.rpc.return_value = {'session_id': str(uuid.uuid4())}
         fork = sessions.fork(self.project, first['session'])
+        self.assertEqual(wb.read(projects.cache_path(wb, fork['route_id']), None), args('project_a')['context'])
+        moved = self.fixture.workspace / 'different'
+        moved.mkdir()
+        other_main = {**args('project_a'), 'context': {**args('project_a')['context'], 'working_directory': str(moved)}}
+        with self.assertRaises(ValueError):
+            projects.owner_operation('open', other_main)
         self.assertEqual(sessions.route_info(fork['route_id'])['weviar_project']['project_id'], 'project_a')
         with self.assertRaises(ValueError):
             projects.owner_operation('open', {**args('project_b'), 'session': first['session']})
@@ -208,7 +214,19 @@ class WeviarClaudeProtocolCheck(unittest.TestCase):
             value = projects.snapshot(binding, previous)
             self.assertEqual(value['directories'], previous['directories'])
             self.assertEqual(value['snapshot_status'], 'last_known')
-        with patch.object(projects, 'current', side_effect=ValueError('项目已删除或不存在')):
+        with patch.object(projects, 'current', side_effect=projects.DefinitionRemoved('项目已删除或不存在')):
+            self.assertEqual(projects.snapshot(binding, previous)['directories'], [])
+
+    def test_mcp_read_distinguishes_definitive_removal_from_node_failure(self):
+        import weviar_project_session as projects
+        binding = {'project_id':'p', 'execution_device':'local', 'directory_id':'d', 'working_directory':'/work'}
+        previous = {'directories':[{'id':'original'}]}
+        def read_error(reason):
+            return {'result': {'isError': True, 'structuredContent': {'error':reason}}}
+        with patch('wevia_capabilities.owner_post', return_value=read_error('读取目录登记失败')):
+            self.assertEqual(projects.snapshot(binding, previous)['directories'], previous['directories'])
+        removed = {'result': {'structuredContent': {'definition_status':'unavailable', 'reason':'项目已删除', 'directories':[]}}}
+        with patch('wevia_capabilities.owner_post', return_value=removed):
             self.assertEqual(projects.snapshot(binding, previous)['directories'], [])
 
     def test_worker_reopens_same_native_session_and_updates_prompt_hook(self):
@@ -260,6 +278,12 @@ for line in sys.stdin:
             (ctrl/'inbox/second.json').write_text(json.dumps({'id':'second','text':'second'}))
             time.sleep(.8)  # The next message arrives during the first turn.
             emit({'type':'result'})
+        elif reply['request_id'] == 'second':
+            (ctrl/'removed').touch()
+            # Older workers may have left a native-format input queued.
+            (ctrl/'native-inbox/third.json').write_text(json.dumps({'generation':'old','wire':{
+                'type':'user','message':{'role':'user','content':'third'}}}))
+            emit({'type':'result'})
         else:
             (ctrl/'stop').touch()
 """, encoding='utf-8')
@@ -270,6 +294,9 @@ for line in sys.stdin:
                 cli.write_text('#!/bin/sh\nexec ' + shlex.join([sys.executable, str(script)]) + ' "$@"\n')
                 cli.chmod(0o700)
             def context(_, previous):
+                if (ctrl/'removed').exists():
+                    return {'project':{'id':'project_a'}, 'working_directory':str(main), 'execution_device':'a',
+                            'directories':[], 'context_error':'项目已删除或不存在。'}
                 changed = (ctrl/'changed').exists()
                 return {'project':{'id':'project_a','name':'updated' if changed else 'original'},
                         'execution_device':'a','working_directory':str(main),
@@ -289,7 +316,7 @@ for line in sys.stdin:
                 timeout.cancel()
             records = [json.loads(line) for line in (ctrl/'observed.jsonl').read_text(encoding='utf-8').splitlines()]
             launches = [row for row in records if 'args' in row]
-            self.assertEqual(len(launches), 2, records)
+            self.assertEqual(len(launches), 3, records)
             for i, (start, mode) in enumerate(zip(launches, ('--session-id','--resume'))):
                 args = start['args']
                 self.assertEqual(args[args.index(mode)+1], native_id)
@@ -297,6 +324,9 @@ for line in sys.stdin:
                 self.assertEqual(args[args.index('--add-dir')+1], str(dirs[i]))
                 self.assertNotIn('/remote', args)
                 self.assertIn('/remote', start['system'])
+            self.assertNotIn('--add-dir', launches[2]['args'])
+            self.assertEqual(launches[2]['args'][launches[2]['args'].index('--resume')+1], native_id)
+            self.assertEqual(json.loads((ctrl/'project-snapshot.json').read_text(encoding='utf-8'))['directories'], [])
             contexts = [json.loads(row['context'].split('\n',1)[1]) for row in records if 'context' in row]
-            self.assertEqual([c['project']['name'] for c in contexts], ['original','updated'])
-            self.assertTrue(all(len(c['directories']) == 5 for c in contexts))
+            self.assertEqual([c['project'].get('name') for c in contexts], ['original','updated',None])
+            self.assertEqual([len(c['directories']) for c in contexts], [5,5,0])

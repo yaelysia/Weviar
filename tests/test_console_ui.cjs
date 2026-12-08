@@ -468,7 +468,7 @@ async function exerciseProjects() {
         local:{name:'工作站',platform:'linux',capabilities:['terminal.sessions']},storage_devices:sources,
         peers:[{endpoint:b,connection:'connection-b',result:{node:{name:'Windows 节点',capabilities:['terminal.sessions']}}}]};
     const calls = [], projects = [];
-    let prompt = 'new-folder', opened, answered=false;
+    let prompt = 'new-folder', opened, answered=false, deferPath, delayedPath, lostCreation=true;
     const task={id:'codex_fixture',project_binding:{id:'p'},phase:'waiting_input'};
     window.prompt = ()=>prompt;
     window.confirm = ()=>true;
@@ -480,16 +480,29 @@ async function exerciseProjects() {
             calls.push(p);
             if (p.action==='project-list') value={projects,devices,local_device_id:a};
             else if (p.action==='storage-browse') {
-                const path=p.location.path;
+                let path=p.location.path;
+                if (deferPath && path===deferPath) await new Promise(resolve=>{delayedPath=resolve;});
+                if (p.location.native_path && path==='W:\\') path='/W:/';
                 const entries=path==='/'?[{name:'W:',path:'/W:/',directory:true}]:[];
-                value={path,parent:path,connection:p.location.connection,entries,next:null};
-            } else if (p.action==='storage-mkdir') value={location:{...p.location,path:p.location.path+'/'+p.name}};
+                const native=path==='/W:/'?'W:\\':path==='/'?null:path;
+                const next=!p.project_directory && path==='/W:/' && !p.after ? [false,'first'] : null;
+                value={path,parent:path,breadcrumbs:[],connection:p.location.connection,entries,next,
+                    native_path:p.project_directory?native:undefined,total:entries.length,matched:entries.length};
+            } else if (p.action==='storage-sources') value={sources,available:true};
+            else if (p.action==='storage-status') value={jobs:[]};
+            else if (p.action==='storage-cloud-summary') value={remotes:[]};
+            else if (p.action==='storage-mkdir') value={location:{...p.location,path:p.location.path+'/'+p.name}};
             else if (p.action==='project-create' || p.action==='project-directory-add') {
                 const owner=devices.find(d=>d.device_id===p.device_id);
                 check(p.member===owner.member && p.incarnation===owner.incarnation,'目录未绑定选择的成员身份');
                 const d={...owner,id:'d'+projects.length,active:true,path:p.path};
-                if (p.action==='project-create') projects.push({id:'p',name:p.name,directories:[d]});
-                else projects[0].directories.push(d);
+                check(p.local_incarnation===members[0].incarnation,'未核验操作面板的入域代次');
+                check(/^[a-f0-9]{32}$/.test(p.request_id),'登记请求缺少重试身份');
+                if (p.action==='project-create') {
+                    if (!projects.length) projects.push({id:'p',name:p.name,directories:[d]});
+                    if (lostCreation) {lostCreation=false;throw Error('模拟返回丢失');}
+                    check(calls.find(c=>c.action==='project-create').request_id===p.request_id,'重复创建更换了请求编号');
+                } else projects[0].directories.push(d);
                 value={project_id:'p',directory_id:d.id};
             } else if (p.operation==='project-agent-sessions') {
                 value={sessions:p.endpoint===b?[{id:'linked-session',label:'原生会话',path:'W:\\',main_directory:'d1'}]:[]};
@@ -520,20 +533,41 @@ async function exerciseProjects() {
     id('picker-name').value='测试项目';
     id('picker-name').dispatchEvent(new Event('input'));
     await until(()=>!id('picker-mkdir').disabled,'不可新建文件夹');
+    deferPath='/slow';
+    id('picker-path').value=deferPath;id('picker-jump').requestSubmit();
+    await until(()=>delayedPath,'没有发出目录定位');
+    id('picker-path').value='/new-draft';id('picker-path').dispatchEvent(new Event('input'));
+    delayedPath();await new Promise(r=>setTimeout(r,0));
+    check(id('picker-path').value==='/new-draft' && id('picker-confirm').disabled,'慢响应覆盖了正在输入的路径');
+    id('picker-path').value='/work';id('picker-jump').requestSubmit();
+    await until(()=>!id('picker-mkdir').disabled,'返回目录失败');
     id('picker-mkdir').click();
     await until(()=>id('picker-path').value==='/work/new-folder' && !id('picker-confirm').disabled,'未选中新建目录');
     check(!projects.length,'尚未确认就登记了目录');
     id('picker-confirm').click();
+    await until(()=>id('picker-error').textContent.includes('模拟返回丢失'),'创建结果不确定时丢失原选择');
+    id('picker-confirm').click();
     await until(()=>!id('project-picker').open && id('project-title').textContent==='测试项目','创建项目失败');
+    check([...id('project-directories').querySelectorAll('button')].find(b=>b.textContent==='移除').disabled,
+        '允许直接移除项目的最后一个目录');
     id('project-add').click();
     id('picker-device').value=b;
     id('picker-device').dispatchEvent(new Event('change'));
     await until(()=>id('picker-folders').textContent.includes('W:'),'未浏览远端盘符');
+    check(id('picker-mkdir').disabled && id('picker-confirm').disabled,'虚拟根目录被当成了实际可写路径');
     click(id('picker-folders'),'W:');
     await until(()=>!id('picker-confirm').disabled,'未选中远端目录');
     id('picker-confirm').click();
     await until(()=>!id('project-picker').open && id('project-directories').children.length===2,'目录没有按设备分组');
     check(projects[0].directories[1].path==='W:\\','SFTP 路径未转为设备原生路径');
+    click(id('project-directories').children[1],'打开文件夹');
+    await until(()=>[...id('storage-panes').querySelectorAll('button')].some(c=>c.textContent==='下一页'),'浏览器未进入选定目录');
+    click(id('storage-panes'),'下一页');
+    await until(()=>calls.some(p=>p.action==='storage-browse' && p.after),'未取得文件浏览分页');
+    const page=calls.find(p=>p.action==='storage-browse' && p.after);
+    check(calls.some(p=>!p.project_directory && p.location?.native_path && p.location.path==='W:\\') &&
+        page.location.path==='/W:/' && !page.location.native_path,'浏览器未在首屏转换原生路径或在分页时重复转换');
+    click(tabs,'项目');
     click(id('project-directories').children[1],'打开终端');
     await until(()=>calls.some(p=>p.action==='terminal-attach'),'未连接到新终端');
     check(calls.some(p=>p.action==='terminal-new' && p.cwd==='W:\\' && p.endpoint===b && p.connection==='connection-b'),
@@ -554,7 +588,7 @@ async function exerciseProjects() {
     check(url.searchParams.get('project')==='native-route' && url.searchParams.get('session')==='linked-session','恢复了错误会话');
     const command=calls.find(p=>p.operation==='project-agent-open');
     check(command?.endpoint===b && command.connection==='connection-b' && command.params.project_id==='p' &&
-        command.params.main_directory==='d1' && /^[a-f0-9]{24}$/.test(command.params.request_id),'Agent 目标身份或任务编号错误');
+        command.params.main_directory==='d1' && command.params.working_directory==='W:\\' && /^[a-f0-9]{24}$/.test(command.params.request_id),'Agent 目标身份或任务编号错误');
     id('project-agent').click();
     check(id('agent-project-device').value===b,'丢失本机默认执行设备');
     id('agent-project-kind').value='codex';
@@ -567,9 +601,19 @@ async function exerciseProjects() {
     check(body.textContent.includes('合成输出'),'无法阅读 Codex 的回复');
     const form=body.querySelector('.project-ticket');
     form.querySelector('select').value='本目录';
+    const reads=calls.filter(p=>p.operation==='codex-task-get').length;
+    click(body,'刷新任务');
+    await until(()=>calls.filter(p=>p.operation==='codex-task-get').length>reads,'没有刷新当前任务');
+    await new Promise(r=>setTimeout(r,0));
+    check(form.isConnected && form.querySelector('select').value==='本目录','刷新同一票据时清除了准备提交的回答');
     form.requestSubmit();
     await until(()=>answered && !body.querySelector('.project-ticket'),'无法回答执行节点的待办问题');
     id('management-close').click();
+    id('project-agent').click();
+    await until(()=>!id('agent-project-submit').disabled,'未打开原主目录');
+    projects[0].directories[1].path='W:\\moved';
+    id('project-refresh').click();
+    await until(()=>!id('project-agent-dialog').open,'原主目录移动后仍可提交到旧路径');
     devices[1]={...devices[1],incarnation:'replacement'};
     panel.mesh.members[1]={...members[1],incarnation:'replacement'};
     projects[0].directories[1].active=false;
@@ -578,5 +622,13 @@ async function exerciseProjects() {
     const oldDirectory=id('project-directories').children[1];
     check([...oldDirectory.querySelectorAll('button')].filter(c=>['打开文件夹','打开终端'].includes(c.textContent)).every(c=>c.disabled),
         '旧目录错误指向替代设备');
+    id('project-agent').click();
+    projects.splice(0,1,{id:'second',name:'同一时间新增的项目',needs_directory:true,directories:[]});
+    id('project-refresh').click();
+    await until(()=>!id('project-agent-dialog').open && id('project-title').textContent==='同一时间新增的项目',
+        '已删除的项目对话框被重定向到了新选中的项目');
+    check(id('project-summary').textContent.includes('目录已全部移除') && id('project-agent').disabled &&
+        !id('project-detail').hidden && !id('project-add').disabled && !id('project-actions').hidden &&
+        !id('project-remove').disabled, '空项目应允许补目录或删除，并暂停 Agent 启动');
 }
 test('项目选择器登记真实目录并在选定执行设备上恢复原生会话', t=>browserCheck(t,'nodes.html',exerciseProjects));

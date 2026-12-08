@@ -443,51 +443,145 @@ fn offline_project_edits_merge_per_registration_and_deletions_survive_replay() {
     })).unwrap();
     let pid = first["project_id"].as_str().unwrap();
     let did = &first["directory_id"];
-    let start = projects::exchange(a.path(), &pa, &pb, None).unwrap();
-    projects::exchange(b.path(), &pb, &pa, Some(start.clone())).unwrap();
+    let start = projects::snapshot(a.path(), &pa, &pb).unwrap();
+    projects::incorporate(b.path(), &pb, &pa, start.clone()).unwrap();
     let edit = |dir: &Path, action: &str, devices: &Profile, path: &str| {
         projects::edit(dir, action, &json!({
             "project_id":pid,"directory_id":did,"device_id":devices.endpoint,"path":path,
             "member":devices.member,"incarnation":devices.incarnation,"name":"已改名"
         })).unwrap()
     };
-    edit(a.path(), "project-directory-add", &pa, "/opt/assets");
+    edit(a.path(), "project-directory-add", &pa, a.path().join("assets").to_str().unwrap());
     edit(a.path(), "project-directory-remove", &pa, "");
-    edit(b.path(), "project-directory-update", &pb, r"D:\modified");
-    edit(b.path(), "project-directory-add", &pb, r"D:\scripts");
+    edit(b.path(), "project-directory-update", &pb, b.path().join("modified").to_str().unwrap());
+    let scripts = b.path().join("scripts");
+    edit(b.path(), "project-directory-add", &pb, scripts.to_str().unwrap());
     edit(b.path(), "project-rename", &pb, "");
-    let left = projects::exchange(a.path(), &pa, &pb, None).unwrap();
-    let right = projects::exchange(b.path(), &pb, &pa, None).unwrap();
-    let merged = projects::exchange(a.path(), &pa, &pb, Some(right)).unwrap();
-    let other = projects::exchange(b.path(), &pb, &pa, Some(left)).unwrap();
+    let left = projects::snapshot(a.path(), &pa, &pb).unwrap();
+    let right = projects::snapshot(b.path(), &pb, &pa).unwrap();
+    projects::incorporate(a.path(), &pa, &pb, right).unwrap();
+    let merged = projects::snapshot(a.path(), &pa, &pb).unwrap();
+    projects::incorporate(b.path(), &pb, &pa, left).unwrap();
+    let other = projects::snapshot(b.path(), &pb, &pa).unwrap();
     let mut wire = Vec::new();
     merged.send(&mut wire).unwrap();
+    assert!(projects::Catalog::receive(&mut &wire[..wire.len()-1]).is_err());
     let decoded = projects::Catalog::receive(&mut wire.as_slice()).unwrap();
     assert!(merged == decoded && decoded == other);
-    projects::exchange(a.path(), &pa, &pb, Some(start.clone())).unwrap();
-    let project = &projects::list(a.path(), &[], "本机").unwrap()["projects"][0];
+    assert!(!projects::incorporate(a.path(), &pa, &pb, start.clone()).unwrap());
+    let project = &projects::list(a.path(), &[], "本机", None).unwrap()["projects"][0];
     assert_eq!(project["name"], "已改名");
     let dirs = project["directories"].as_array().unwrap();
     assert_eq!(dirs.len(), 2);
     assert!(dirs.iter().all(|d| d["id"] != *did));
     let remote = dirs.iter().find(|d| d["device_id"] == pb.endpoint.as_str()).unwrap();
-    assert_eq!(remote["path"], r"D:\scripts");
+    assert_eq!(remote["path"], scripts.to_str().unwrap());
     assert_eq!(remote["active"], true);
     assert_eq!(remote["available"], false);
 
     retire(a.path(), &pb.endpoint, &pb.incarnation).unwrap();
-    assert!(projects::exchange(a.path(), &pa, &pb, Some(start.clone())).is_err());
+    assert!(projects::incorporate(a.path(), &pa, &pb, start.clone()).is_err());
     merge(b.path(), &export(a.path()).unwrap()).unwrap();
     let replacement = participant(b.path(), 2, 2);
     admit(a.path(), &replacement).unwrap();
     adopt(b.path(), &export(a.path()).unwrap(), &replacement).unwrap();
-    let registered = projects::list(a.path(), &[], "本机").unwrap();
+    let registered = projects::list(a.path(), &[], "本机", None).unwrap();
     let old = registered["projects"][0]["directories"].as_array().unwrap().iter()
         .find(|d| d["device_id"] == replacement.endpoint.as_str()).unwrap();
     assert_eq!(old["member"], pb.member);
     assert_eq!(old["active"], false);
-    assert_eq!(projects::list(b.path(), &[], "新身份").unwrap()["projects"], json!([]));
+    assert_eq!(projects::list(b.path(), &[], "新身份", None).unwrap()["projects"], json!([]));
     projects::edit(a.path(), "project-remove", &json!({"project_id":pid})).unwrap();
-    projects::exchange(a.path(), &pa, &replacement, Some(start)).unwrap();
-    assert_eq!(projects::list(a.path(), &[], "本机").unwrap()["projects"], json!([]));
+    projects::incorporate(a.path(), &pa, &replacement, start).unwrap();
+    assert_eq!(projects::list(a.path(), &[], "本机", None).unwrap()["projects"], json!([]));
+}
+
+#[test]
+fn project_retries_preserve_identity_and_the_accepted_enrollment() {
+    use super::super::projects;
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let (local, remote) = (participant(a.path(), 1, 1), participant(b.path(), 2, 1));
+    create(a.path(), &local).unwrap();
+    admit(a.path(), &remote).unwrap();
+
+    let create = json!({"request_id":"a".repeat(32),"local_incarnation":local.incarnation,
+        "device_id":local.endpoint,"path":a.path(),"name":"项目"});
+    let first = projects::edit(a.path(), "project-create", &create).unwrap();
+    assert_eq!(projects::edit(a.path(), "project-create", &create).unwrap(), first);
+    let mut stale = create.clone();
+    stale["local_incarnation"] = "0".repeat(32).into();
+    assert!(projects::edit(a.path(), "project-create", &stale).is_err());
+    stale = create.clone();
+    stale["name"] = "其他项目".into();
+    assert!(projects::edit(a.path(), "project-create", &stale).is_err());
+    let mut add = json!({"request_id":"b".repeat(32),"project_id":first["project_id"],
+        "device_id":remote.endpoint,"path":r"D:\source"});
+    let extra = projects::edit(a.path(), "project-directory-add", &add).unwrap();
+    assert_eq!(projects::edit(a.path(), "project-directory-add", &add).unwrap(), extra);
+    let peer = json!({"endpoint":remote.endpoint,"mesh_member":remote.member,"mesh_incarnation":remote.incarnation,
+        "result":{"node":{"endpoint":remote.endpoint}}, "last_checked":"2000-01-01T00:00:00Z"});
+    let mut peers = [peer];
+    let selected = first["project_id"].as_str();
+    let project = |peers: &[Value]| projects::list(a.path(), peers, "本机", selected).unwrap()["projects"][0].clone();
+    assert_eq!(project(&peers)["directories"].as_array().unwrap().len(), 2);
+    let online = |peers: &[Value]| project(peers)["directories"].as_array().unwrap().iter()
+        .find(|d| d["id"] == extra["directory_id"]).unwrap()["device_online"].clone();
+    assert_eq!(online(&peers), false);
+    peers[0]["last_checked"] = chrono::Utc::now().to_rfc3339().into();
+    assert_eq!(online(&peers), true);
+    assert_eq!(projects::list(a.path(), &peers, "本机", Some("missing")).unwrap()["projects"], json!([]));
+
+    projects::edit(a.path(), "project-directory-remove", &extra).unwrap();
+    projects::edit(a.path(), "project-directory-remove", &extra).unwrap();
+    assert!(projects::edit(a.path(), "project-directory-add", &add).is_err());
+    add["device_id"] = local.endpoint.clone().into();
+    add["path"] = "relative/directory".into();
+    add["request_id"] = "d".repeat(32).into();
+    assert!(projects::edit(a.path(), "project-directory-add", &add).is_err());
+    projects::edit(a.path(), "project-remove", &first).unwrap();
+    projects::edit(a.path(), "project-remove", &first).unwrap();
+    assert!(projects::edit(a.path(), "project-create", &create).is_err());
+}
+
+#[test]
+fn a_project_with_all_concurrently_removed_directories_can_be_repaired_without_revival() {
+    use super::super::projects;
+    let (a, b, c) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (pa, pb, pc) = (participant(a.path(), 1, 1), participant(b.path(), 2, 1), participant(c.path(), 3, 1));
+    create(a.path(), &pa).unwrap();
+    admit(a.path(), &pb).unwrap();
+    admit(a.path(), &pc).unwrap();
+    let roster = export(a.path()).unwrap();
+    adopt(b.path(), &roster, &pb).unwrap();
+    adopt(c.path(), &roster, &pc).unwrap();
+
+    let first = projects::edit(a.path(), "project-create", &json!({"device_id":pa.endpoint,"path":a.path(),"name":"保留项目"})).unwrap();
+    let pid = &first["project_id"];
+    let second = projects::edit(a.path(), "project-directory-add", &json!({"project_id":pid,"device_id":pb.endpoint,"path":b.path()})).unwrap();
+    let original = projects::snapshot(a.path(), &pa, &pb).unwrap();
+    projects::incorporate(b.path(), &pb, &pa, original.clone()).unwrap();
+    projects::incorporate(c.path(), &pc, &pa, original.clone()).unwrap();
+
+    projects::edit(a.path(), "project-directory-remove", &first).unwrap();
+    projects::edit(b.path(), "project-directory-remove", &second).unwrap();
+    let third = projects::edit(c.path(), "project-directory-add", &json!({"project_id":pid,"device_id":pc.endpoint,"path":c.path()})).unwrap();
+    let x = projects::snapshot(a.path(), &pa, &pb).unwrap();
+    let y = projects::snapshot(b.path(), &pb, &pa).unwrap();
+    let z = projects::snapshot(c.path(), &pc, &pa).unwrap();
+    projects::incorporate(a.path(), &pa, &pb, y.clone()).unwrap();
+    assert!(!projects::incorporate(a.path(), &pa, &pb, original).unwrap());
+    let view = |state: &Path| projects::list(state, &[], "本机", pid.as_str()).unwrap()["projects"][0].clone();
+    assert_eq!(view(a.path())["id"], *pid);
+    assert_eq!(view(a.path())["needs_directory"], true);
+    assert_eq!(view(a.path())["directories"], json!([]));
+
+    projects::incorporate(a.path(), &pa, &pc, z).unwrap();
+    projects::incorporate(c.path(), &pc, &pb, y).unwrap();
+    projects::incorporate(c.path(), &pc, &pa, x).unwrap();
+    assert!(projects::snapshot(a.path(), &pa, &pc).unwrap() == projects::snapshot(c.path(), &pc, &pa).unwrap());
+    let restored = view(a.path());
+    assert_eq!(restored["needs_directory"], false);
+    assert_eq!(restored["directories"].as_array().unwrap().len(), 1);
+    assert_eq!(restored["directories"][0]["id"], third["directory_id"]);
 }

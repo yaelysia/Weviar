@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
-fn stable_name(name: &OsStr) -> bool {
+pub(super) fn stable_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|s| {
         !s.starts_with(['.', ' '])
             && !s.ends_with(['.', ' '])
@@ -74,7 +74,7 @@ pub(super) fn default_local_config(exe: &Path) -> bool {
     profile(exe, "local").is_some_and(|p| !p.customized)
 }
 
-fn encoding(exe: &Path, backend: &str) -> Option<Option<String>> {
+pub(super) fn encoding(exe: &Path, backend: &str) -> Option<Option<String>> {
     for key in [
         "RCLONE_LOCAL_ENCODING".to_owned(),
         format!("RCLONE_CONFIG_{}_ENCODING", backend.to_uppercase()),
@@ -101,7 +101,10 @@ pub(super) fn local(exe: &Path, path: &Path, backend: &str) -> Option<PathBuf> {
     if stable_path(path) {
         return Some(path.into());
     }
-    let encoding = encoding(exe, backend)?;
+    local_with_encoding(exe, path, encoding(exe, backend)?)
+}
+
+pub(super) fn local_with_encoding(exe: &Path, path: &Path, encoding: Option<String>) -> Option<PathBuf> {
     let plain = |name: &OsStr| {
         if encoding.is_none() {
             native::plain_local_path(Path::new(name))

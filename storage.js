@@ -119,7 +119,7 @@ const storageView = (() => {
         toastTimer = setTimeout(() => ui('toast').classList.remove('show'), 3500);
     }
 
-    const samePath = (a, b) => a && b && a.source === b.source && a.path === b.path;
+    const samePath = (a, b) => a && b && a.source === b.source && a.path === b.path && !!a.native_path === !!b.native_path;
     const same = (a, b) => samePath(a, b) && a.connection === b.connection;
     const findSource = pane => sources.find(item => item.id === pane?.location.source);
     const defaultLocation = source => ({source: source.id, path: source.path,
@@ -143,7 +143,7 @@ const storageView = (() => {
 
     function listingKey(payload) {
         const {location, after, query, sort, order} = payload;
-        return JSON.stringify([location.source, location.path, location.connection || '', query, sort, order, after]);
+        return JSON.stringify([location.source, location.path, !!location.native_path, location.connection || '', query, sort, order, after]);
     }
 
     function forgetPage(key) {
@@ -193,9 +193,14 @@ const storageView = (() => {
             if (typeof result.path !== 'string' || !Array.isArray(result.entries))
                 throw new Error('目录响应无效。');
             if (generation === cacheGeneration) {
-                rememberPage(payload, result);
-                if (location.path !== result.path)
-                    rememberPage({...payload, location: {...location, path: result.path}}, result);
+                // Native input is resolved by the owning filesystem on each open.
+                // Only cache canonical storage locations for later pages and navigation.
+                if (!location.native_path) rememberPage(payload, result);
+                if (location.native_path || location.path !== result.path) {
+                    const canonical = {...location, path:result.path};
+                    delete canonical.native_path;
+                    rememberPage({...payload, location:canonical}, result);
+                }
             }
             return result;
         }).finally(() => {
@@ -324,6 +329,7 @@ const storageView = (() => {
                 pane.result = result;
             }
             pane.location = {...location, path: result.path};
+            delete pane.location.native_path;
             pane.history[pane.index] = pane.location;
         } catch (error) {
             if (request !== pane.request || pane.disposed) return;
@@ -545,7 +551,7 @@ const storageView = (() => {
         // Remaining roots / subdirectories are fetched only on hover.
         if (usable) for (const source of sources.filter(s => s.kind === 'peer' && s.status === 'online').slice(0, 3))
             queueWarm(defaultLocation(source));
-        if(pendingLocation){const target=pendingLocation;pendingLocation=null;openStorageLocation(target.source,target.path,target.connection);}
+        if(pendingLocation){const target=pendingLocation;pendingLocation=null;openStorageLocation(target.source,target.path,target.connection,target.nativePath);}
     }
 
     function renderTabs() {
@@ -1299,16 +1305,16 @@ const storageView = (() => {
         loadSources();
     }
 
-    function openStorageLocation(id,path,connection){
-        if(!loadedSources||!active){pendingLocation={source:id,path,connection};return;}
+    function openStorageLocation(id,path,connection,nativePath=false){
+        if(!loadedSources||!active){pendingLocation={source:id,path,connection,nativePath};return;}
         const source=sources.find(s=>s.id===id);if(!source){notify('该存储位置当前不可用。');return;}
         if(connection && source.connection!==connection){notify('此设备连接已变更，请重新选择目录。');return;}
         let target=path;
-        if(target!=null && source.kind==='peer' && source.platform==='windows'){
+        if(!nativePath && target!=null && source.kind==='peer' && source.platform==='windows'){
             target=String(target).replace(/\\/g,'/');if(/^[a-z]:/i.test(target))target='/'+target;
         }
         if(source.kind!=='remote')collapsedRoots.delete(source.id);
-        navigate(active,{...defaultLocation(source),path:target==null?source.path:target});
+        navigate(active,{...defaultLocation(source),path:target==null?source.path:target,...(nativePath?{native_path:true}:{})});
     }
     return {
         sync: syncDevices,

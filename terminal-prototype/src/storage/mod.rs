@@ -10,6 +10,7 @@ mod locations;
 mod mkdir;
 mod native;
 mod path_names;
+mod project_path;
 pub mod rclone;
 pub mod runtime;
 mod sftp_path;

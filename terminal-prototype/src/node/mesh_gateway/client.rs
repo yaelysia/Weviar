@@ -1,4 +1,4 @@
-use super::{mesh, projects, wire::*};
+use super::{mesh, projects, wire::*, Node};
 use super::super::transport::{quiet, Transport};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
@@ -14,6 +14,7 @@ pub(super) struct Flight {
     pub(super) output: ChildStdout,
     child: Arc<Mutex<Child>>,
     timer: Option<mpsc::Sender<()>>,
+    member_watch: Option<mpsc::Sender<()>>,
 }
 
 impl Flight {
@@ -32,16 +33,14 @@ impl Flight {
                 let _ = watched.lock().unwrap().kill();
             }
         });
-        Ok(Self { input, output, child, timer: Some(tx) })
+        Ok(Self { input, output, child, timer: Some(tx), member_watch: None })
     }
 
-    fn bridge(mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile) -> Result<()> {
-        self.timer.take();
-        // External ssh, sftp and terminal clients own this proxy themselves.
-        // Stop the underlying stream when either admission is revoked locally,
-        // including while the peer still has an older roster.
+    fn watch_members(&mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile) {
+        // Revocation also stops outgoing project bytes if the other node has
+        // not yet received the new roster.
         let (done, stopped) = mpsc::channel();
-        self.timer = Some(done);
+        self.member_watch = Some(done);
         let (state, local, target) = (state.to_path_buf(), local.clone(), target.clone());
         let child = self.child.clone();
         thread::spawn(move || {
@@ -53,6 +52,11 @@ impl Flight {
                 }
             }
         });
+    }
+
+    fn bridge(mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile) -> Result<()> {
+        self.timer.take();
+        self.watch_members(state, local, target);
         self.copy_stdio()
     }
 
@@ -84,6 +88,7 @@ impl Flight {
 impl Drop for Flight {
     fn drop(&mut self) {
         self.timer.take();
+        self.member_watch.take();
         self.input.take();
         let mut child = self.child.lock().unwrap();
         if !matches!(child.try_wait(),Ok(Some(_))) { let _ = child.kill(); }
@@ -93,7 +98,7 @@ impl Drop for Flight {
 
 enum Traffic<'a> {
     Join(&'a Ticket, &'a Value),
-    Sync,
+    Sync(&'a Node),
     Ssh,
     Notice(&'a mesh::Profile, &'a Value),
 }
@@ -104,7 +109,7 @@ fn exchange(
     let (action, ticket, departing, proof) = match traffic {
         Traffic::Join(ticket, proof) => (Action::Admit,Some(ticket.challenge.clone()),None,proof.clone()),
         Traffic::Notice(subject, proof) => (Action::Depart,None,Some(subject.clone()),proof.clone()),
-        Traffic::Sync | Traffic::Ssh => {
+        Traffic::Sync(_) | Traffic::Ssh => {
             let action=if matches!(traffic,Traffic::Ssh) {Action::Ssh} else {Action::Sync};
             let proof=mesh::export_for(state,local,&target.endpoint,&target.member,&target.incarnation)?;
             (action,None,None,proof)
@@ -138,7 +143,7 @@ fn exchange(
     // Old peers ignore the optional offer and retain their original signed receipt.
     // Project bytes only follow a receipt from two still-active enrollments.
     let catalog = if action == Action::Sync {
-        match projects::exchange(state, local, target, None) {
+        match projects::snapshot(state, local, target) {
             Ok(catalog) => Some(catalog),
             Err(error) => {
                 eprintln!("无法同步项目总表：{error}");
@@ -156,7 +161,7 @@ fn exchange(
     let signed:SignedReply = read(&mut flight.output,PROOF_LIMIT)?;
     let reply=signed.reply;
     mesh::verify(&target.member,&receipt(&hello,&c.nonce,&reply)?,&signed.signature)?;
-    if action == Action::Sync {
+    if let Traffic::Sync(node) = traffic {
         if let Some(proof) = &reply.proof {
             if mesh::verify_removal(proof,target)? || mesh::verify_removal(proof,local)? {
                 mesh::merge(state,proof)?;
@@ -164,20 +169,33 @@ fn exchange(
                 mesh::merge_from_active(state,proof,&target.endpoint,&target.member,&target.incarnation)?;
             }
         }
+        // Membership authorization is independent of the bulk exchange. Apply
+        // third-party removals before a slow peer can delay closing old streams.
+        let _ = node.apply_mesh();
         if let Some(remote_hash) = &reply.projects {
-            ensure!(hex(remote_hash, 64) && mesh::enrollments_active(state, local, target)?,
-                "项目同步成员身份已失效。");
-            let local_hash = &request.projects.as_ref().context("缺少本机项目摘要。")?.digest;
-            if remote_hash != local_hash {
-                catalog.as_ref().context("缺少本机项目总表。")?.send(input)?;
-                let remote = projects::Catalog::receive(&mut flight.output)?;
-                ensure!(&digest(&remote)? == remote_hash, "项目总表与成员签名不匹配。");
-                projects::exchange(state, local, target, Some(remote))?;
+            if let Err(error) = sync_projects(node, local, target, &mut flight, &request, remote_hash, catalog.as_ref()) {
+                eprintln!("名册已同步，项目总表等待下次重试：{error}");
             }
         }
     }
     ensure!(action != Action::Ssh || reply.applied,"目标尚未应用织域变更。");
     Ok((flight, reply))
+}
+
+fn sync_projects(node: &Node, local: &mesh::Profile, target: &mesh::Profile,
+    flight: &mut Flight, request: &Request, remote_hash: &str, catalog: Option<&projects::Catalog>) -> Result<()> {
+    let state = node.state.as_path();
+    ensure!(hex(remote_hash, 64) && mesh::enrollments_active(state, local, target)?, "项目同步成员身份已失效。");
+    let local_hash = &request.projects.as_ref().context("缺少本机项目摘要。")?.digest;
+    if local_hash != remote_hash {
+        flight.watch_members(state, local, target);
+        let output = flight.input.as_mut().context("设备连接缺少输入。")?;
+        catalog.context("缺少本机项目总表。")?.send(output)?;
+        let remote = projects::Catalog::receive(&mut flight.output)?;
+        ensure!(digest(&remote)? == remote_hash, "项目总表与成员签名不匹配。");
+        if projects::incorporate(state, local, target, remote)? { node.schedule_project_sync(); }
+    }
+    Ok(())
 }
 
 pub(super) fn join(state:&Path, local:&mesh::Profile, t:&Ticket) -> Result<bool> {
@@ -190,14 +208,16 @@ pub(super) fn join(state:&Path, local:&mesh::Profile, t:&Ticket) -> Result<bool>
     Ok(reply.applied)
 }
 
-pub(super) fn sync(state:&Path, local:&mesh::Profile, target:&mesh::Profile) -> Result<bool> {
+pub(super) fn sync(node:&Node, local:&mesh::Profile, target:&mesh::Profile) -> Result<bool> {
+    let state = node.state.as_path();
     let active=mesh::active(state)?;
     if !active.iter().any(|p|p.same_enrollment(target)) {
         let proof=mesh::removal_proof(state,target)?.context("目标没有有效的退役记录。")?;
         let (_,reply)=exchange(state,local,target,Traffic::Notice(target,&proof))?;
+        let _ = node.apply_mesh();
         return Ok(reply.applied);
     }
-    let (_,reply) = exchange(state,local,target,Traffic::Sync)?;
+    let (_,reply) = exchange(state,local,target,Traffic::Sync(node))?;
     Ok(reply.applied)
 }
 

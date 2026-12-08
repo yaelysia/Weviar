@@ -138,7 +138,8 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
     match id {
         "project.workspace.get" => {
             node.project_context(args["project_id"].as_str().context("缺少项目 ID")?,
-                args["execution_device"].as_str().unwrap_or("local"), args["directory_id"].as_str().unwrap_or(""))
+                args["execution_device"].as_str().unwrap_or("local"), args["directory_id"].as_str().unwrap_or(""),
+                args["allow_missing"].as_bool().unwrap_or(false))
         }
         "device.directory.list" => devices(node,args),
         "device.directory.get" => {

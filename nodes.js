@@ -492,10 +492,10 @@ function resourceState(row){
     return statusText(row.id===LOCAL?'本机':'在线','good');
 }
 function volumeName(d){return d.name&&d.name!==d.path?d.path+' · '+d.name:d.path;}
-function openDeviceStorage(id,path,connection){
+function openDeviceStorage(id,path,connection,nativePath=false){
     const source=id===LOCAL?'local':'peer/'+id;
     activate(STORAGE);
-    storageView.openLocation(source,path,connection);
+    storageView.openLocation(source,path,connection,nativePath);
 }
 function metricCard(label,main,detail,used,total){
     return el('div','metric-card panel',small(label),el('strong','metric-main',main),bar(used,total,label),el('p','metric-sub quiet',detail));
@@ -1149,7 +1149,7 @@ function renderTerminalSessions(tab) {
     });
 }
 
-function changeTerminalSession(tab, action, id, cwd) {
+function changeTerminalSession(tab, action, id, cwd, connection = findPeer(tab.endpoint)?.connection) {
     if (operation || exitStatus || !snapshot) return;
     const key = keyFor(tab);
     const state = sessionPanels.get(key) || {};
@@ -1160,7 +1160,7 @@ function changeTerminalSession(tab, action, id, cwd) {
     state.message = {list: '正在获取终端会话…', new: '正在新建终端…', attach: '正在打开终端…', close: '正在结束终端…'}[action];
     state.command = '';
     sessionPanels.set(key, state);
-    perform({action: `terminal-${action}`, endpoint: tab.endpoint, session_id: id, cwd, connection: findPeer(tab.endpoint)?.connection}, result => {
+    perform({action: `terminal-${action}`, endpoint: tab.endpoint, session_id: id, cwd, connection}, result => {
         if (sessionPanels.get(key) !== state) return;
         state.message = '';
         if (action === 'list') {
@@ -1169,7 +1169,15 @@ function changeTerminalSession(tab, action, id, cwd) {
         }
         if (action === 'new') {
             state.items = [result.session, ...(state.items || [])];
-            queueMicrotask(() => changeTerminalSession(tab, 'attach', result.session.id));
+            queueMicrotask(() => {
+                if (sessionPanels.get(key) !== state) return;
+                if (connection !== findPeer(tab.endpoint)?.connection) {
+                    state.message = '设备连接已变更，请重新选择要接回的会话。';
+                    render();
+                    return;
+                }
+                changeTerminalSession(tab, 'attach', result.session.id, undefined, connection);
+            });
         }
         if (action === 'close') state.items = state.items.filter(session => session.id !== id);
         if (action === 'attach') {

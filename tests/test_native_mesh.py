@@ -440,6 +440,7 @@ class MeshTransportTest(unittest.TestCase):
             self.assertEqual([item['name'] for item in page['entries']], ['member.bin'])
             (folder / 'added-after-listing').touch()
             self.assertEqual(a.op('storage-browse', location=location)['entries'], page['entries'])
+            check_project_storage_paths(self, a, bound, folder / 'picker-fixture')
             self.check_project_mcp(a, b, folder, bound)
             a.op('mesh-retire', endpoint=b.endpoint, incarnation=b.profile()['incarnation'], member=b.profile()['member'])
             code, body = a.action({'action':'storage-browse','location':location}, a.csrf)
@@ -628,6 +629,68 @@ class MeshTransportTest(unittest.TestCase):
             probe=old_login()
             self.assertNotEqual(probe.returncode,0)
             self.assertIn(b'Permission denied',probe.stderr)
+
+
+def check_project_storage_paths(test, node, source, base):
+    """Round-trip a real native name through the chooser, mkdir and explorer."""
+    base.mkdir()
+    # This literal symbol is legal on NTFS and POSIX, but Rclone Standard
+    # uses it to display the ASCII control character 0x01.
+    native = base / '␁项目'
+    native.mkdir()
+    marker = native / 'marker.txt'
+    marker.write_text('fixture', encoding='utf-8')
+    csrf = json.loads(node.await_get('/api/nodes', 200))['csrf']
+
+    def request(action, **payload):
+        status, raw = node.request('POST', '/api/nodes', json.dumps({'action':action, **payload}),
+                                   {'Content-Type':'application/json', 'Origin':node.origin,
+                                    'X-Workbench-Node':csrf}, timeout=45)
+        return status, json.loads(raw)
+
+    def lookup(path, *, native_input=False, directory=True):
+        location = {**source, 'path':str(path)}
+        if native_input:
+            location['native_path'] = True
+        code, page = request('storage-browse', location=location, project_directory=directory)
+        test.assertEqual(code, 200, page)
+        return page
+
+    listed = lookup(base, native_input=True)
+    test.assertEqual(Path(listed['native_path']), base)
+    entry, = listed['entries']
+    test.assertTrue(entry['directory'])
+    if source['source'] == 'local' and os.name == 'posix':
+        test.assertNotEqual(entry['name'], native.name, 'fixture must exercise Rclone name translation')
+    picked = lookup(entry['path'])
+    test.assertEqual(Path(picked['native_path']), native)
+    test.assertEqual([r['name'] for r in picked['entries']], [marker.name])
+
+    explorer = lookup(native, native_input=True, directory=False)
+    test.assertEqual(explorer['path'], picked['path'])
+    test.assertEqual(explorer['entries'], picked['entries'])
+    code, file_view = request('storage-browse', project_directory=True,
+                              location={**source, 'path':str(marker), 'native_path':True})
+    test.assertTrue(code != 200 or file_view.get('native_path') is None, file_view)
+
+    code, made = request('storage-mkdir', location={**source, 'path':picked['path']}, name='新建目录')
+    test.assertEqual(code, 200, made)
+    child = native / '新建目录'
+    test.assertTrue(child.is_dir(), 'mkdir must use the selected native parent')
+    test.assertEqual(Path(lookup(made['location']['path'])['native_path']), child)
+    test.assertTrue(marker.is_file())
+
+
+class ProjectStoragePathsTest(NodeFixture, unittest.TestCase):
+    def test_picker_uses_the_native_directory_including_windows_drive_paths(self):
+        program = os.environ.get('WEVIA_TEST_PAIRED_RCLONE') or shutil.which('rclone')
+        if not program:
+            self.skipTest('requires the packaged Rclone')
+        self.prepare(self.addCleanup)
+        (self.state / 'updates/current.json').write_text(json.dumps({'slot':self.slot, 'version':'1.2.3'}))
+        (self.home / 'rclone.conf').touch()
+        self.start(PATH=os.pathsep.join([str(self.home), str(Path(program).resolve(strict=True).parent)]))
+        check_project_storage_paths(self, self, {'source':'local'}, self.home / 'picker-fixture')
 
 
 class CatalogNode(MeshNode):

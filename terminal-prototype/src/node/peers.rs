@@ -698,6 +698,7 @@ impl Peers {
                         .unwrap_or("")
                         .into(),
                     connection: pair.generation.clone(),
+                    mesh_member: entry["mesh_member"].as_str().map(str::to_owned),
                     mesh_incarnation: entry["mesh_incarnation"].as_str().map(str::to_owned),
                     can_transfer: info["capabilities"]
                         .as_array()
@@ -1049,7 +1050,7 @@ impl Peers {
     }
 }
 
-fn stale(row: &Value, seconds: i64) -> bool {
+pub(super) fn stale(row: &Value, seconds: i64) -> bool {
     row["last_checked"]
         .as_str()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())

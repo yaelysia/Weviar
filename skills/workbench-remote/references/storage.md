@@ -21,4 +21,4 @@ storage.cloud.set_policy 先读取 summary 返回的完整 policy，仅修改用
 
 从项目入口启动或恢复的会话会收到当前项目 ID、执行设备、主目录以及全部目录登记。通过 `call_capability(id="project.workspace.get", arguments={project_id,execution_device,directory_id})` 读取最新定义。主目录登记已移除时省略 directory_id 仍可读取整张项目目录表。
 
-`access=local` 的目录属于执行设备。对于 `weviar_mcp` 目录，将此次返回的 storage_location 原样作为 browse_files 的 location；读写文件内容时可用目标设备的已授权命令工具。位置中的 connection 绑定到本次连接，失效后重新查询项目。设备离线时仍保留登记，已退出或被替换的身份标记 unavailable。
+`access=local` 的目录属于执行设备。对于 `weviar_mcp` 目录，将此次返回的 storage_location 原样作为 browse_files 的 location；如位置包含 native_path，首个请求原样保留。随后浏览子目录和翻页使用浏览响应中的路径，省略 native_path。读写文件内容时可用目标设备的已授权命令工具。位置中的 connection 绑定到本次连接，失效后重新查询项目。设备离线时仍保留登记，已退出或被替换的身份标记 unavailable。

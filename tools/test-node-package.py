@@ -154,6 +154,36 @@ def verify_panel_events(opener, origin, csrf):
         assert 'csrf' not in patch
 
 
+def verify_project_claude(opener, dashboard, claude_state, root):
+    # Exercise the packaged execution-account adapter without requiring a mesh
+    # transport, a Claude subscription or a model turn in the release fixture.
+    token = json.loads((claude_state / 'github-owner.json').read_text(encoding='utf-8'))
+    def owner(operation, arguments):
+        data = json.dumps({'operation': operation, 'arguments': arguments}).encode()
+        request = Request(dashboard + '/api/project-owner', data=data, headers={
+            'Content-Type': 'application/json', 'X-Wevia-Github-Owner': token})
+        with opener.open(request, timeout=15) as response:
+            return json.load(response)
+
+    workspace = root / 'project with spaces'
+    workspace.mkdir()
+    project = {'project_id': 'release-project', 'agent': 'claude'}
+    context = {'project': {'id': project['project_id'], 'name': 'Release project'},
+               'execution_device': 'fixture-owner', 'working_directory': str(workspace),
+               'main_directory_id': 'fixture-directory', 'directories': [{'id': 'fixture-directory',
+                   'device_id': 'fixture-owner', 'path': str(workspace), 'access': 'local', 'native_available': True}]}
+    launch = {**project, 'main_directory': context['main_directory_id'], 'session': '', 'task': '',
+              'working_directory': str(workspace), 'request_id': '1' * 24, 'context': context}
+    created = owner('open', launch)
+    assert created['route'] and created['session'], created
+    session, = owner('list', project)['sessions']
+    assert (session['id'], session['main_directory'], session['path']) == (
+        created['session'], launch['main_directory'], str(workspace)), session
+    resumed = owner('open', {**launch, 'session': session['id'], 'request_id': '2' * 24})
+    assert resumed == created, resumed
+    assert len(owner('list', project)['sessions']) == 1
+
+
 def verify_terminal(operate, home, while_detached, mcp):
     session = operate(action='terminal-new', endpoint='local')['session']
     session_id = session['id']
@@ -803,6 +833,7 @@ def verify(package, require_rclone=False):
                 assert 'projects' in json.load(response)
             projects = mcp_call(opener, origin, 'list_claude_projects', {'device': 'local'})
             assert 'projects' in projects and 'csrf' not in projects
+            verify_project_claude(opener, dashboard, claude_state, root)
             toolset_before=verify_agent_discovery(opener,origin)
             with opener.open(origin + '/projects.js', timeout=5) as response:
                 assert b'project-list' in response.read(), 'Packaged panel is missing the project workspace UI.'

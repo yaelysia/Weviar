@@ -209,6 +209,10 @@
               "type": "string",
               "description": "远端存储返回的连接代次，翻页时原样保留。"
             },
+            "native_path": {
+              "type": "boolean",
+              "description": "项目上下文中的系统原生路径带此标记。翻页与打开子目录时使用浏览响应中的存储路径。"
+            },
             "path_error": {
               "type": [
                 "string",
@@ -328,6 +332,7 @@
       "properties": {
         "project_id": {"type": "string", "minLength": 1, "description": "Weviar 项目 ID，来自启动或恢复时的项目上下文。"},
         "execution_device": {"type": "string", "minLength": 1, "description": "实际执行设备完整 ID，默认 local（MCP 接入节点）。"},
+        "allow_missing": {"type": "boolean", "description": "项目或成员已移除时返回 definition_status=unavailable。"},
         "directory_id": {"type": "string", "minLength": 1, "description": "该执行设备上选中的主目录登记 ID，省略时读取完整目录集合。"}
       },
       "required": ["project_id"],

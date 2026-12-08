@@ -18,11 +18,20 @@ pub(super) fn dispatch(node: &Node, action: &str, params: &Value) -> Result<Valu
     }
 
     let directory = str_field(params, "main_directory")?;
+    str_field(params, "session")?;
     let request = str_field(params, "request_id")?;
     ensure!(request.len() == 24 && request.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "项目启动编号无效");
-    let context = node.project_context(project_id, "local", directory)?;
+    if agent == "codex" {
+        if let Some(record) = crate::agent::owned::project_receipt(params)? {
+            return Ok(json!({"record":record}));
+        }
+    }
+    let context = node.project_context(project_id, "local", directory, false)?;
     let main = str_field(&context, "working_directory")?;
+    if params.get("working_directory").is_some() {
+        ensure!(str_field(params, "working_directory")? == main, "主目录登记已变化，请重新选择后启动");
+    }
     ensure!(std::path::Path::new(main).is_dir(), "执行节点上的主目录不可用");
     if agent == "codex" {
         let worker = components::bin(&node.app, "workbench")?;

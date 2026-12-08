@@ -1,6 +1,7 @@
 //! Project definitions belong to the fabric. Key snapshots by this installation's
 //! enrollment, which survives legacy domain unions and rotates on a fresh join.
-use super::{mesh, private_directory, write_json};
+use super::{mesh, peers, private_directory};
+use sha2::{Digest, Sha256};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -41,20 +42,23 @@ impl<T: Ord> Record<T> {
         }
     }
 
-    fn set(&mut self, writer: &str, value: Option<T>) -> Result<()> {
+    fn set(&mut self, writer: &str, value: Option<T>) -> Result<bool> {
+        if self.value == value { return Ok(false); }
         ensure!(self.value.is_some(), "登记已经删除。");
         self.revision = self.revision.checked_add(1).context("登记版本溢出。")?;
         self.writer = writer.to_owned();
         self.value = value;
-        Ok(())
+        Ok(true)
     }
 
-    fn merge(&mut self, other: Self) {
+    fn merge(&mut self, other: Self) -> bool {
         // IDs are never reused. A deletion wins even over an offline edit
         // with a later revision. Concurrent live edits use the writer as a tie-break.
         if (other.value.is_none(), &other) > (self.value.is_none(), &*self) {
             *self = other;
+            return true;
         }
+        false
     }
 
     fn validate(&self) -> Result<()> {
@@ -82,7 +86,12 @@ fn hex_id(value: &str, len: usize) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-fn id() -> Result<String> {
+fn registration_id(v: &Value, kind: &str, project: &str, writer: &str) -> Result<String> {
+    if let Some(key) = v.get("request_id") {
+        let key = key.as_str().filter(|s| hex_id(s, 32)).context("登记请求编号无效。")?;
+        let hash = Sha256::digest(serde_json::to_vec(&("weviar-registration-v1", writer, kind, project, key))?);
+        return Ok(hash[..16].iter().map(|b| format!("{b:02x}")).collect());
+    }
     let mut bytes = [0; 16];
     getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -109,7 +118,7 @@ fn valid_path(path: &str) -> bool {
 }
 
 impl Directory {
-    fn from_request(v: &Value, members: &[mesh::Profile]) -> Result<Self> {
+    fn from_request(v: &Value, local: &mesh::Profile, members: &[mesh::Profile]) -> Result<Self> {
         let endpoint = field(v, "device_id")?;
         let p = members
             .iter()
@@ -122,7 +131,8 @@ impl Directory {
             "目录设备身份已变化。"
         );
         let path = field(v, "path")?;
-        ensure!(valid_path(path), "请输入目录所属设备上的绝对路径。");
+        ensure!(valid_path(path) && (!local.same_enrollment(p) || Path::new(path).is_absolute()),
+            "请输入目录所属设备上的绝对路径。");
         Ok(Self {
             device_id: endpoint.to_owned(),
             member: p.member.clone(),
@@ -192,7 +202,7 @@ impl Catalog {
             .join(format!("{}.json", local.member));
         match File::open(file) {
             Ok(file) => {
-                let table: Self = serde_json::from_reader(file)?;
+                let table: Self = serde_json::from_reader(BufReader::new(file))?;
                 table.validate()?;
                 Ok(table)
             }
@@ -204,10 +214,7 @@ impl Catalog {
     fn save(&self, state: &Path, local: &mesh::Profile) -> Result<()> {
         let directory = state.join("projects");
         private_directory(&directory)?;
-        write_json(
-            &directory.join(format!("{}.json", local.member)),
-            &serde_json::to_value(self)?,
-        )
+        mesh::durable_replace(&directory.join(format!("{}.json", local.member)), &serde_json::to_vec(self)?)
     }
 
     fn validate(&self) -> Result<()> {
@@ -236,16 +243,18 @@ impl Catalog {
         Ok(())
     }
 
-    fn merge(&mut self, incoming: Self) {
+    fn merge(&mut self, incoming: Self) -> bool {
+        let mut changed = false;
         for (id, remote) in incoming.projects {
             use std::collections::btree_map::Entry;
             match self.projects.entry(id) {
                 Entry::Vacant(entry) => {
                     entry.insert(remote);
+                    changed = true;
                 }
                 Entry::Occupied(mut entry) => {
                     let project = entry.get_mut();
-                    project.name.merge(remote.name);
+                    changed |= project.name.merge(remote.name);
                     if project.name.value.is_none() {
                         project.directories.clear();
                     } else {
@@ -253,14 +262,16 @@ impl Catalog {
                             match project.directories.entry(did) {
                                 Entry::Vacant(entry) => {
                                     entry.insert(dir);
+                                    changed = true;
                                 }
-                                Entry::Occupied(mut entry) => entry.get_mut().merge(dir),
+                                Entry::Occupied(mut entry) => { changed |= entry.get_mut().merge(dir); }
                             }
                         }
                     }
                 }
             }
         }
+        changed
     }
 
     fn edit(
@@ -269,60 +280,66 @@ impl Catalog {
         v: &Value,
         local: &mesh::Profile,
         members: &[mesh::Profile],
-    ) -> Result<Value> {
+    ) -> Result<(Value, bool)> {
         let writer = &local.member;
+        let mut changed = true;
         let name = || -> Result<String> {
             let name = field(v, "name")?.trim();
             ensure!(valid_name(name), "项目名称无效。");
             Ok(name.to_owned())
         };
         if action == "project-create" {
-            let (pid, did) = (id()?, id()?);
-            self.projects.insert(
-                pid.clone(),
-                Project {
-                    name: Record::new(writer, name()?),
-                    directories: BTreeMap::from([(
-                        did.clone(),
-                        Record::new(writer, Directory::from_request(v, members)?),
-                    )]),
-                },
-            );
-            return Ok(json!({"project_id":pid, "directory_id":did}));
+            let pid = registration_id(v, "project", "", writer)?;
+            let did = registration_id(v, "directory", &pid, writer)?;
+            let name = name()?;
+            let source = Directory::from_request(v, local, members)?;
+            if let Some(previous) = self.projects.get(&pid) {
+                changed = false;
+                ensure!(previous.name.value.as_ref() == Some(&name)
+                    && previous.directories.get(&did).and_then(|d| d.value.as_ref()) == Some(&source),
+                    "此创建请求的登记已变化或删除，请刷新项目。");
+            } else {
+                self.projects.insert(pid.clone(), Project {
+                    name: Record::new(writer, name),
+                    directories: BTreeMap::from([(did.clone(), Record::new(writer, source))]),
+                });
+            }
+            return Ok((json!({"project_id":pid, "directory_id":did}), changed));
         }
         let pid = field(v, "project_id")?;
-        let p = self
-            .projects
-            .get_mut(pid)
-            .filter(|p| p.name.value.is_some())
-            .context("项目已删除或不存在。")?;
+        let p = self.projects.get_mut(pid).context("项目已删除或不存在。")?;
         let mut result = json!({"project_id":pid});
+        ensure!(action == "project-remove" || p.name.value.is_some(), "项目已删除。");
         match action {
-            "project-rename" => p.name.set(writer, Some(name()?))?,
+            "project-rename" => changed = p.name.set(writer, Some(name()?))?,
             "project-remove" => {
-                p.name.set(writer, None)?;
+                changed = p.name.set(writer, None)?;
                 p.directories.clear();
             }
             "project-directory-add" => {
-                let did = id()?;
-                p.directories.insert(
-                    did.clone(),
-                    Record::new(writer, Directory::from_request(v, members)?),
-                );
+                let did = registration_id(v, "directory", pid, writer)?;
+                let source = Directory::from_request(v, local, members)?;
+                if let Some(previous) = p.directories.get(&did) {
+                    changed = false;
+                    ensure!(previous.value.as_ref() == Some(&source), "此目录登记已变化或删除，请刷新项目。");
+                } else {
+                    p.directories.insert(did.clone(), Record::new(writer, source));
+                }
                 result["directory_id"] = did.into();
             }
             "project-directory-update" | "project-directory-remove" => {
                 let did = field(v, "directory_id")?;
                 let source = if action == "project-directory-update" {
-                    Some(Directory::from_request(v, members)?)
+                    Some(Directory::from_request(v, local, members)?)
                 } else {
                     ensure!(
-                        p.directories.values().filter(|d| d.value.is_some()).count() > 1,
+                        p.directories.get(did).is_some_and(|d| d.value.is_none())
+                            || p.directories.values().filter(|d| d.value.is_some()).take(2).count() > 1,
                         "项目至少需要一个目录，如要移除最后的目录请删除项目。"
                     );
                     None
                 };
-                p.directories
+                changed = p.directories
                     .get_mut(did)
                     .context("找不到项目目录。")?
                     .set(writer, source)?;
@@ -330,7 +347,7 @@ impl Catalog {
             }
             _ => bail!("未知项目操作。"),
         }
-        Ok(result)
+        Ok((result, changed))
     }
 }
 
@@ -347,13 +364,15 @@ fn enrolled(state: &Path) -> Result<(mesh::Profile, Vec<mesh::Profile>)> {
 pub(super) fn edit(state: &Path, action: &str, v: &Value) -> Result<Value> {
     let _guard = mesh::lock(state)?;
     let (local, active) = enrolled(state)?;
+    ensure!(v.get("local_incarnation").is_none_or(|id| id == local.incarnation.as_str()),
+        "本机入域身份已变化，请刷新项目。");
     let mut table = Catalog::load(state, &local)?;
-    let result = table.edit(action, v, &local, &active)?;
-    table.save(state, &local)?;
+    let (result, changed) = table.edit(action, v, &local, &active)?;
+    if changed { table.save(state, &local)?; }
     Ok(result)
 }
 
-pub(super) fn list(state: &Path, peers: &[Value], local_name: &str) -> Result<Value> {
+pub(super) fn list(state: &Path, peers: &[Value], local_name: &str, selected: Option<&str>) -> Result<Value> {
     let guard = mesh::lock(state)?;
     let Some((_, active, history, _)) = mesh::roster(state)? else {
         return Ok(json!({"projects":[],"devices":[],"local_device_id":null}));
@@ -386,10 +405,11 @@ pub(super) fn list(state: &Path, peers: &[Value], local_name: &str) -> Result<Va
             peer.and_then(|r| r["last_node"]["platform"].as_str())
         };
         json!({"platform":platform,"device_id":p.endpoint, "device_name":name, "member":p.member, "incarnation":p.incarnation,
-            "available":own || peer.is_some_and(|r| r["result"]["node"]["endpoint"] == p.endpoint.as_str())})
+            "available":own || peer.is_some_and(|r| !peers::stale(r, 120) && r["result"]["node"]["endpoint"] == p.endpoint.as_str())})
     };
     let devices: Vec<_> = active.iter().map(device).collect();
     let projects: Vec<_> = table.projects.into_iter().filter_map(|(id,p)| {
+        if selected.is_some_and(|pid| pid != id) { return None; }
         let name = p.name.value?;
         let directories: Vec<_> = p.directories.into_iter().filter_map(|(did,record)| {
             let d = record.value?;
@@ -399,32 +419,34 @@ pub(super) fn list(state: &Path, peers: &[Value], local_name: &str) -> Result<Va
                 .or_else(|| history.iter().find(|p| d.matches(p)).map(|p|p.name.as_str()))
                 .unwrap_or(&d.device_id);
             let online = current.is_some_and(|v| v["available"] == true);
-            let accessible = d.matches(&local).then(|| Path::new(&d.path).is_dir());
+            let accessible = d.matches(&local).then(|| Path::new(&d.path).is_absolute() && Path::new(&d.path).is_dir());
             Some(json!({"id":did,"device_id":d.device_id,"member":d.member,"incarnation":d.incarnation,
                 "device_name":label,"path":d.path,"active":current.is_some(),"device_online":online,
                 "path_available":accessible,"available":online && accessible.unwrap_or(true)}))
         }).collect();
-        Some(json!({"id":id,"name":name,"directories":directories}))
+        // Disconnected members can each remove a different penultimate
+        // directory. Preserve the project and both removals; a concurrent
+        // addition or a later explicit registration restores normal use.
+        Some(json!({"id":id,"name":name,"needs_directory":directories.is_empty(),"directories":directories}))
     }).collect();
     Ok(json!({"projects":projects,"devices":devices,"local_device_id":local.endpoint}))
 }
 
-pub(super) fn exchange(
-    state: &Path,
-    local: &mesh::Profile,
-    peer: &mesh::Profile,
-    incoming: Option<Catalog>,
-) -> Result<Catalog> {
-    let _guard = mesh::lock(state)?;
-    ensure!(
-        mesh::enrollments_active(state, local, peer)?,
-        "项目同步的成员身份已失效。"
-    );
+fn authorized(state: &Path, local: &mesh::Profile, peer: &mesh::Profile) -> Result<File> {
+    let guard = mesh::lock(state)?;
+    ensure!(mesh::enrollments_active(state, local, peer)?, "项目同步的成员身份已失效。");
+    Ok(guard)
+}
+
+pub(super) fn snapshot(state: &Path, local: &mesh::Profile, peer: &mesh::Profile) -> Result<Catalog> {
+    let _guard = authorized(state, local, peer)?;
+    Catalog::load(state, local)
+}
+
+pub(super) fn incorporate(state: &Path, local: &mesh::Profile, peer: &mesh::Profile, incoming: Catalog) -> Result<bool> {
+    let _guard = authorized(state, local, peer)?;
     let mut table = Catalog::load(state, local)?;
-    if let Some(other) = incoming {
-        other.validate()?;
-        table.merge(other);
-        table.save(state, local)?;
-    }
-    Ok(table)
+    let changed = table.merge(incoming);
+    if changed { table.save(state, local)?; }
+    Ok(changed)
 }

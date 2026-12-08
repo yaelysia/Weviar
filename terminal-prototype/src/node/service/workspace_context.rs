@@ -10,30 +10,40 @@ impl Node {
         project_id: &str,
         execution: &str,
         directory_id: &str,
+        allow_missing: bool,
     ) -> Result<Value> {
-        let catalog = self.project_list()?;
-        let access_node = catalog["local_device_id"]
-            .as_str()
-            .context("本机尚未加入织域")?;
+        let catalog = self.project_list(Some(project_id))?;
+        let unavailable = |reason: &str| -> Result<Value> {
+            if allow_missing {
+                Ok(json!({"definition_status":"unavailable","reason":reason,"directories":[]}))
+            } else {
+                anyhow::bail!("{reason}")
+            }
+        };
+        let Some(access_node) = catalog["local_device_id"].as_str() else {
+            return unavailable("本机尚未加入织域");
+        };
         let execution = if execution == "local" {
             access_node
         } else {
             execution
         };
-        ensure!(
-            catalog["devices"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|d| d["device_id"] == execution),
-            "执行设备已退出织域"
-        );
-        let project = catalog["projects"]
+        if !catalog["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|d| d["device_id"] == execution)
+        {
+            return unavailable("执行设备已退出织域");
+        }
+        let Some(project) = catalog["projects"]
             .as_array()
             .into_iter()
             .flatten()
             .find(|p| p["id"] == project_id)
-            .context("项目已删除或不存在")?;
+        else {
+            return unavailable("项目已删除或不存在");
+        };
         let peers = self.peers.storage_peers();
         let mut directories = project["directories"]
             .as_array()
@@ -58,10 +68,11 @@ impl Node {
             let location = if !active {
                 Value::Null
             } else if owner == access_node {
-                json!({"source":"local","path":d["path"]})
+                json!({"source":"local","path":d["path"],"native_path":true})
             } else {
-                peers.iter().find(|p| p.endpoint == owner && p.mesh_incarnation.as_deref() == d["incarnation"].as_str())
-                    .map(|p| json!({"source":format!("peer/{owner}"),"path":d["path"],"connection":p.connection}))
+                peers.iter().find(|p| p.endpoint == owner && p.mesh_member.as_deref() == d["member"].as_str()
+                    && p.mesh_incarnation.as_deref() == d["incarnation"].as_str())
+                    .map(|p| json!({"source":format!("peer/{owner}"),"path":d["path"],"native_path":true,"connection":p.connection}))
                     .unwrap_or(Value::Null)
             };
             d["access"] = json!(access);

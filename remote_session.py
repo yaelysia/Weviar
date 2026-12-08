@@ -364,7 +364,7 @@ def follow(x, stopping=lambda:False, on_frame=None, request_stream=None):
 
 
 def worker(config_path):
-    config = json.loads(Path(config_path).read_text())
+    config = json.loads(Path(config_path).read_text(encoding='utf-8'))
     while config is not None:
         config = _worker(config)
 
@@ -383,11 +383,14 @@ def _worker(config):
     prompt = config['system_prompt']
     if binding:
         import weviar_project_session as projects
-        last_known = config.get('project_snapshot')
+        binding = {**binding, 'working_directory': str(project)}
+        cache = control / 'project-snapshot.json'
+        last_known = json.loads(cache.read_text(encoding='utf-8')) if cache.exists() else config.get('project_snapshot')
         def current_project():
             nonlocal last_known
             value = projects.snapshot(binding, last_known)
-            if not value.get('context_error') or value.get('snapshot_status') != 'last_known':
+            if value.get('snapshot_status') != 'last_known' and value != last_known:
+                save(cache, value)
                 last_known = value
             return value
         context = current_project()
@@ -501,26 +504,29 @@ def _worker(config):
                 pending=list(native_inbox.glob('*.json'))
                 if state['initialized']:pending.extend((control/'inbox').glob('*.json'))
                 for message in sorted(pending,key=lambda p:p.stat().st_mtime_ns):
-                    data=json.loads(message.read_text())
-                    if message.parent!=native_inbox:
-                        if binding:
-                            busy = turn_active or bool(active_tasks) or bool(hooks)
-                            if waiting_for_roots and busy:
+                    data=json.loads(message.read_text(encoding='utf-8'))
+                    native_user = message.parent == native_inbox and data['wire'].get('type') == 'user'
+                    if native_user and not state['initialized']:
+                        continue
+                    if binding and (message.parent != native_inbox or native_user):
+                        busy = turn_active or bool(active_tasks) or bool(hooks)
+                        if waiting_for_roots and busy:
+                            continue
+                        latest = current_project()
+                        waiting_for_roots = set(projects.native_dirs(latest)) != set(extra_dirs)
+                        if waiting_for_roots:
+                            if busy:
                                 continue
-                            latest = current_project()
-                            waiting_for_roots = (not latest.get('context_error')
-                                                 and projects.native_dirs(latest) != extra_dirs)
-                            if waiting_for_roots:
-                                if busy:
-                                    continue  # Keep this queued input until the current turn finishes.
-                                # --add-dir is a launch argument. Leave the input
-                                # in the inbox and retain the native session identity.
-                                finish_child(child, gentle=True)
-                                restarting = True
-                                renewed = {**config, 'project_snapshot':last_known}
-                                if has_history:
-                                    renewed.update(session_id=state['session_id'], new_session_id=None)
-                                return renewed
+                            # --add-dir changes at launch. Leave the message queued
+                            # and resume the same transcript at the idle boundary.
+                            finish_child(child, gentle=True)
+                            restarting = True
+                            renewed = {**config, 'project_snapshot':last_known}
+                            if has_history:
+                                renewed.update(session_id=state['session_id'], new_session_id=None,
+                                               model=None, effort=None, permission_mode=state.get('permission_mode'))
+                            return renewed
+                    if message.parent != native_inbox:
                         if not lease.acquire():continue
                         turn_active=True;state['phase']='working';save(control/'session.json',state)
                         write(user_input(data,state))
@@ -539,6 +545,7 @@ def _worker(config):
                         if not lease.acquire():continue
                         turn_active=True;state['phase']='working';save(control/'session.json',state)
                         write({**wire,'session_id':state.get('session_id') or ''})
+                        has_history = True
                     elif data['generation']==state['generation']:
                         if wire.get('type')=='control_response':
                             path=native_request_path(control,wire['response']['request_id'])

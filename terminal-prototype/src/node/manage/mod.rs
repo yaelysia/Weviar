@@ -78,6 +78,8 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "transfer-results" => &["job","offset"],
         "task-management-get" | "task-management-log" => &["category","job"],
         "project-agent-sessions" => &["project_id", "agent"],
+        "project-agent-open" if params.get("working_directory").is_some() =>
+            &["project_id", "agent", "main_directory", "session", "task", "request_id", "working_directory"],
         "project-agent-open" => &["project_id", "agent", "main_directory", "session", "task", "request_id"],
         "github-owner" => &["operation", "arguments"],
         "codex-task-list" => &["limit","cursor"],
@@ -324,7 +326,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             h.terminal("local", action, p["session_id"].as_str().unwrap_or(""))
         }
         "storage-mkdir" => h.operate(&json!({"action":"storage-mkdir",
-            "location":{"source":"local","path":p["parent"]}, "name":p["name"]})),
+            "location":{"source":"local","path":p["parent"],"native_path":true}, "name":p["name"]})),
         "status" => {
             let state = h.manage_state();
             let local = h.local()?;

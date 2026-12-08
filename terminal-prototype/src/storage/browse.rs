@@ -404,6 +404,9 @@ impl Runtime {
             json!(loc.path)
         };
         let mut result = json!({"path":loc.path,"parent":parent,"breadcrumbs":crumbs,"entries":page.0,"next":page.1,"total":total,"matched":matched});
+        if req["project_directory"] == true {
+            result["native_path"] = json!(super::project_path::selected_directory(&exe, &env, &loc).ok());
+        }
         if connection.is_some() {
             result["connection"] = json!(connection);
         }
@@ -501,7 +504,7 @@ mod tests {
             "incarnation":own,"ssh_user":"owner","public_key":key,"host_keys":[key],"name":"local"})).unwrap();
         fs::write(mesh::identity_path(state,&own).unwrap(), b"login").unwrap();
         let peer = Peer { endpoint:"b".repeat(64), name:"peer".into(), platform:"linux".into(),
-            status:"online".into(), connection:"bound".into(), can_transfer:true, mesh_incarnation:Some(incarnation.clone()) };
+            status:"online".into(), connection:"bound".into(), can_transfer:true, mesh_member:Some("2".repeat(64)), mesh_incarnation:Some(incarnation.clone()) };
         let hosts=transport::member_known_hosts(state,&peer.endpoint,&incarnation);
         let rt=Runtime::new(state.into(),state.into());
         assert!(rt.peer_cache_key(&peer,"config").is_none());

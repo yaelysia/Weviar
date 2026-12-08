@@ -21,6 +21,7 @@ pub struct Peer {
     pub status: String,
     pub connection: String,
     pub can_transfer: bool,
+    pub mesh_member: Option<String>,
     pub mesh_incarnation: Option<String>,
 }
 

@@ -593,13 +593,13 @@ impl Node {
             }
         });
     }
-    pub fn project_list(&self) -> Result<Value> {
+    fn project_list(&self, selected: Option<&str>) -> Result<Value> {
         let device = self.device();
-        super::projects::list(&self.state, &self.peers.panel(), device["name"].as_str().unwrap_or(&self.hostname))
+        super::projects::list(&self.state, &self.peers.panel(), device["name"].as_str().unwrap_or(&self.hostname), selected)
     }
 
     pub fn project(&self, id: &str) -> Result<Value> {
-        self.project_list()?["projects"].as_array().and_then(|projects|
+        self.project_list(Some(id))?["projects"].as_array().and_then(|projects|
             projects.iter().find(|p| p["id"] == id)).cloned().context("项目已删除或不存在。")
     }
 
@@ -608,7 +608,7 @@ impl Node {
         let id = v["endpoint"].as_str().unwrap_or("");
         if op.starts_with("mesh-") { return self.mesh_operation(op,v); }
         match op {
-            "project-list" => self.project_list(),
+            "project-list" => self.project_list(None),
             "project-create" | "project-rename" | "project-remove" | "project-directory-add"
             | "project-directory-update" | "project-directory-remove" => {
                 let result = super::projects::edit(&self.state, op, v)?;

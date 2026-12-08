@@ -23,7 +23,23 @@ struct Stream {
     member: String,
     incarnation: String,
     socket: TcpStream,
-    sshd: TcpStream,
+    sshd: Option<TcpStream>,
+}
+
+impl Stream {
+    fn shutdown(&self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+        if let Some(sshd) = &self.sshd { let _ = sshd.shutdown(Shutdown::Both); }
+    }
+}
+
+struct ProjectStream<'a> {
+    gateway: &'a Gateway,
+    id: u64,
+}
+
+impl Drop for ProjectStream<'_> {
+    fn drop(&mut self) { self.gateway.streams.lock().unwrap().remove(&self.id); }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -93,11 +109,11 @@ impl Gateway {
     }
 
     pub fn disconnect_ssh(&self) {
-        let mut streams = self.streams.lock().unwrap();
-        for (_, stream) in streams.drain() {
-            let _ = stream.socket.shutdown(Shutdown::Both);
-            let _ = stream.sshd.shutdown(Shutdown::Both);
-        }
+        self.streams.lock().unwrap().retain(|_, stream| {
+            if stream.sshd.is_none() { return true; }
+            stream.shutdown();
+            false
+        });
     }
 
     pub fn prune(&self, active:&[(String,String,String)]) {
@@ -112,13 +128,27 @@ impl Gateway {
             let keep = if stream.endpoint.is_empty() { !removal && !self.closed.load(Ordering::Acquire) }
                 else {active.iter().any(|(e,m,i)| *e == stream.endpoint && *m == stream.member && *i == stream.incarnation)};
             if !keep {
-                let _ = stream.socket.shutdown(Shutdown::Both);
-                let _ = stream.sshd.shutdown(Shutdown::Both);
+                stream.shutdown();
             }
             keep
         });
         previous.clear();
         previous.extend_from_slice(active);
+    }
+
+    fn project_stream(&self, socket: &TcpStream, local: &mesh::Profile, peer: &mesh::Profile)
+        -> Result<Option<ProjectStream<'_>>> {
+        let mut streams = self.streams.lock().unwrap();
+        let mut transfers = streams.values().filter(|s| s.sshd.is_none());
+        if transfers.clone().any(|s| s.member == peer.member) || transfers.by_ref().take(2).count() == 2 {
+            return Ok(None);
+        }
+        ensure!(!self.closed.load(Ordering::Acquire) && mesh::enrollments_active(&self.state, local, peer)?,
+            "项目同步成员已退役。");
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        streams.insert(id, Stream { endpoint:peer.endpoint.clone(), member:peer.member.clone(),
+            incarnation:peer.incarnation.clone(), socket:socket.try_clone()?, sshd:None });
+        Ok(Some(ProjectStream { gateway:self, id }))
     }
 
     pub fn request_code(&self, node:&Node) -> Result<Value> {
@@ -170,9 +200,15 @@ impl Gateway {
         let local = mesh::current_profile(&self.state)?.context("本机没有入域记录。")?;
         let target = mesh::last_profile(&self.state,endpoint)?.context("设备没有入域记录。")?;
         ensure!(target.member != local.member,"不能与本机同步。");
-        let sync=client::sync(&self.state,&local,&target);
-        let _=node.apply_mesh();
-        let remote_applied=sync?;
+        let remote_applied=match client::sync(node,&local,&target) {
+            Ok(applied) => applied,
+            Err(error) => {
+                // A local roster file may already have been replaced even
+                // when its marker or the authenticated receipt could not be read.
+                let _ = node.apply_mesh();
+                return Err(error);
+            }
+        };
         let active=mesh::enrollments_active(&self.state,&local,&target)?;
         let applied=if active {node.mesh_access_applied(&target.endpoint,&target.member,&target.incarnation)}
             else {node.mesh_revocations_applied()};
@@ -224,7 +260,7 @@ impl Gateway {
                 let mut streams=self.streams.lock().unwrap();
                 ensure!(!self.closed.load(Ordering::Acquire) && node.mesh_ssh_port()==Some(port) && node.mesh_legacy_allowed(),"旧连接已停止。");
                 streams.insert(id,Stream{endpoint:String::new(),member:String::new(),incarnation:String::new(),
-                    socket:socket.try_clone()?,sshd:service.try_clone()?});
+                    socket:socket.try_clone()?,sshd:Some(service.try_clone()?)});
             }
             let result=bridge(socket,service);
             self.streams.lock().unwrap().remove(&id);
@@ -380,7 +416,14 @@ impl Gateway {
                 ensure!(hex(&offer.digest, 64), "项目总表摘要无效。");
                 mesh::verify(&h.member, &project_offer(&h, &nonce, &offer.digest)?, &offer.signature)?;
                 let target = effective.iter().find(|p| matches(p)).context("项目同步成员已退役。")?;
-                let catalog = match projects::exchange(&self.state, &local, target, None) {
+                // Complete authentication before occupying a separate project
+                // transfer slot. Pause SSH independently, but revoke both kinds
+                // of live stream on membership changes.
+                let Some(_stream) = self.project_stream(&socket, &local, target)? else {
+                    return respond(&mut socket, reply);
+                };
+                drop(verification);
+                let catalog = match projects::snapshot(&self.state, &local, target) {
                     Ok(catalog) => catalog,
                     Err(error) => {
                         eprintln!("无法同步项目总表：{error}");
@@ -394,7 +437,7 @@ impl Gateway {
                 if changed {
                     let incoming = projects::Catalog::receive(&mut socket)?;
                     ensure!(digest(&incoming)? == offer.digest, "项目总表与成员签名不匹配。");
-                    projects::exchange(&self.state, &local, target, Some(incoming))?;
+                    if projects::incorporate(&self.state, &local, target, incoming)? { node.schedule_project_sync(); }
                     catalog.send(&mut socket)?;
                 }
                 return Ok(());
@@ -411,7 +454,7 @@ impl Gateway {
             let now = mesh::active(&self.state)?;
             ensure!(!self.closed.load(Ordering::Acquire) && node.mesh_ssh_port()==Some(port) && now.iter().any(|p|p.same_enrollment(&local)) && now.iter().any(matches),
                 "成员已退役。");
-            live.insert(id,Stream { endpoint:h.from.clone(),member:h.member.clone(),incarnation:h.incarnation.clone(),socket:socket.try_clone()?,sshd:service.try_clone()? });
+            live.insert(id,Stream { endpoint:h.from.clone(),member:h.member.clone(),incarnation:h.incarnation.clone(),socket:socket.try_clone()?,sshd:Some(service.try_clone()?) });
         }
         let result = respond(&mut socket,reply);
         drop(verification);
@@ -448,4 +491,31 @@ fn bridge(mut remote:TcpStream, mut service:TcpStream) -> Result<()> {
     let _ = copy_in.join();
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod project_stream_tests {
+    use super::*;
+    #[test]
+    fn project_stream_survives_pausing_ssh_but_closes_on_retirement() {
+        let temp = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(temp.path()).unwrap();
+        let identity = ("endpoint".to_owned(),"member".to_owned(),"generation".to_owned());
+        gateway.prune(std::slice::from_ref(&identity));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        gateway.streams.lock().unwrap().insert(1, Stream {
+            endpoint:identity.0, member:identity.1, incarnation:identity.2,
+            socket:accepted.try_clone().unwrap(), sshd:None,
+        });
+        gateway.disconnect_ssh();
+        accepted.write_all(b"p").unwrap();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"p");
+        gateway.prune(&[]);
+        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+    }
 }

@@ -432,7 +432,7 @@ fn load(state:&Path) -> Result<Option<Arc<Snapshot>>> {
 /// An acknowledged membership change must survive a power loss. Ordinary
 /// caches can use transport::atomic; roster writes also flush the file and
 /// directory entry before the network layer sends its acknowledgement.
-fn durable_replace(path:&Path, bytes:&[u8])->Result<()> {
+pub(super) fn durable_replace(path:&Path, bytes:&[u8])->Result<()> {
     let parent=path.parent().context("名册路径缺少目录。")?;
     let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(bytes)?;

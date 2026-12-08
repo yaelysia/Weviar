@@ -138,6 +138,13 @@ pub(super) fn resolve(
     env: &mut Env,
     names: &[String],
 ) -> Result<Location> {
+    if v["native_path"] == true {
+        let mut display = v.clone();
+        display.as_object_mut().context("请选择存储位置。")?.remove("native_path");
+        let native = resolve(rt, host, &display, env, names)?;
+        display["path"] = json!(super::project_path::translate(&rt.program()?, &native, true)?);
+        return resolve(rt, host, &display, env, names);
+    }
     ensure!(v.is_object(), "请选择存储位置。");
     ensure!(
         v["path_error"].is_null() || v["path_error"] == "" || v["path_error"] == false,

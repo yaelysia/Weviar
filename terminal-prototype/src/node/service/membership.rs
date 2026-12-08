@@ -31,6 +31,19 @@ struct Schedule {
     confirmed: BTreeSet<String>,
     reconcile: Instant,
 }
+impl Schedule {
+    fn project_changed(&mut self, now: Instant) {
+        self.projects_revision = self.projects_revision.wrapping_add(1);
+        // Bring healthy members forward, retaining the ordering of work that
+        // was already due. An edit cannot cancel a failed member's backoff.
+        for (endpoint, _, _, _) in &self.signature {
+            if let Some((due, 0)) = self.due.get_mut(endpoint) {
+                *due = (*due).min(now);
+            }
+        }
+        self.next = now;
+    }
+}
 impl Runtime {
     pub(super) fn new() -> Self {
         Self { projection:Mutex::new(()),departures:Default::default(),legacy:Default::default(),legacy_error:Default::default(),migration_authorization:Default::default(),
@@ -220,6 +233,7 @@ impl Node {
                 // A damaged ledger cannot authorize live streams. Leave private
                 // identities and migration data intact so a restored ledger can recover.
                 self.gateway.disconnect_ssh();
+                self.gateway.prune(&[]);
                 let cleanup = mesh_keys::apply(&self.state, "", &[], &BTreeMap::new());
                 for p in self.peers.panel() {
                     if let Some(id) = p["endpoint"].as_str() { self.storage.forget(id); }
@@ -405,11 +419,8 @@ impl Node {
         self.fabric.ssh_grants_seen.store(true, Ordering::Release);
     }
 
-    pub(super) fn schedule_project_sync(&self) {
-        let mut schedule = self.fabric.schedule.lock().unwrap();
-        schedule.projects_revision = schedule.projects_revision.wrapping_add(1);
-        schedule.due.clear();
-        schedule.next = Instant::now();
+    pub(in crate::node) fn schedule_project_sync(&self) {
+        self.fabric.schedule.lock().unwrap().project_changed(Instant::now());
     }
 
     pub(super) fn tick_mesh(&self)->Result<()> {
@@ -464,12 +475,38 @@ impl Node {
             let now=Instant::now();
             let mut plan=node.fabric.schedule.lock().unwrap();
             plan.busy=false;
-            if before != plan.signature || revision != plan.projects_revision { return; }
+            if before != plan.signature { return; }
             if was_sync && result.is_ok() {plan.confirmed.insert(id.clone());}
             let attempts=if result.is_ok(){0}else{plan.due.get(&id).map_or(1,|(_,n)|n.saturating_add(1))};
-            let delay=if attempts==0 {180} else {(4u64<<attempts.min(6)).min(240)};
+            let dirty = revision != plan.projects_revision && was_sync &&
+                plan.signature.iter().any(|(endpoint,_,_,_)| endpoint == &id);
+            let delay=if attempts!=0 {(4u64<<attempts.min(6)).min(240)} else if dirty {0} else {180};
             plan.due.insert(id,(now+Duration::from_secs(delay),attempts));
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod project_schedule_tests {
+    use super::*;
+    #[test]
+    fn project_edits_do_not_restart_failed_members_or_retirement_delivery() {
+        let runtime = Runtime::new();
+        let mut schedule = runtime.schedule.lock().unwrap();
+        let now = Instant::now();
+        let retry = now + Duration::from_secs(120);
+        for member in ["ready", "offline", "overdue"] {
+            schedule.signature.push((member.into(), String::new(), String::new(), 1));
+        }
+        let earlier = now - Duration::from_secs(1);
+        for (member, due, attempts) in [("ready",retry,0),("offline",retry,2),("old",retry,1),("overdue",earlier,0)] {
+            schedule.due.insert(member.into(), (due, attempts));
+        }
+        schedule.project_changed(now);
+        assert_eq!(schedule.due["ready"], (now, 0));
+        assert_eq!(schedule.due["offline"], (retry, 2));
+        assert_eq!(schedule.due["old"], (retry, 1));
+        assert_eq!(schedule.due["overdue"], (earlier, 0));
     }
 }

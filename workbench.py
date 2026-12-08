@@ -291,7 +291,8 @@ def messages(project_id, limit=200):
 def resolve_workspace(value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError('请输入项目文件夹路径')
-    value = value.strip()
+    if not Path(value).is_absolute() or not Path(value).is_dir():
+        value = value.strip()
     prefix = '\\\\wsl.localhost\\Ubuntu-22.04\\'
     old_prefix = '\\\\wsl$\\Ubuntu-22.04\\'
     if os.name != 'nt' and value.lower().startswith(prefix.lower()):

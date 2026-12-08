@@ -254,6 +254,11 @@ def fork(project, identifier, message_id=None, title=None):
     source = runtime(project, identifier)
     binding = (route_info(source) or {}).get('weviar_project') if source else None
     route = create(project, value['session_id'], title=title, fresh=False, weviar_project=binding)
+    if binding:
+        from weviar_project_session import cache_path
+        snapshot = wb().read(cache_path(wb(), source), None)
+        if snapshot is not None:
+            wb().bridge.save(cache_path(wb(), route), snapshot)
     return {'session_id': value['session_id'], 'route_id': route, 'message': '已分叉对话；项目文件仍共享'}
 
 
