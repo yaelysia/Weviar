@@ -135,7 +135,33 @@ Wevia 节点包内带现有 Claude Code 协作页面和服务。节点会在自�
 
 ## Agent 调用
 
-Agent 可接入本机的 Wevia MCP，默认地址为 `http://127.0.0.1:18769/mcp`。节点配置 `WEVIA_LOOPBACK_PORT` 后，新启动的 Claude 会话使用相应端口。一次连接可用 `list_capabilities` 发现节点和能力，使用 `describe_capability` 查询参数，再用 `call_capability` 选择执行节点和操作。Claude Code 的项目、会话、消息和原生确认调用复用界面的协作接口。通过 `session_state` 获取同一会话的进度、输出与待处理的原生请求。
+Agent 可接入本机的 Wevia MCP，默认地址为 `http://127.0.0.1:18769/mcp`。节点配置 `WEVIA_LOOPBACK_PORT` 后，新启动的 Claude 会话使用相应端口。普通 MCP 入口要求连接属于节点运行账户；受管原生会话入口使用对应会话的实际凭证。共享设备目录不等于配对授权。Skill 安装不会替客户端配置 MCP 连接。
+
+M0 在正式 Rust 节点提供以下核心直接工具。工具名称和能力 ID 指向同一操作定义；`local` 表示当前接入的 Wevia 节点，而不是 Agent 客户端所在机器。
+
+| MCP 工具 | 能力 ID | 用途 |
+| --- | --- | --- |
+| `list_devices` | `device.directory.list` | 区分本机、配对与共享设备，可按公布能力筛选、附带已有资源采样 |
+| `get_device_status` | `device.directory.get` | 查询单个设备的已知状态、连接、能力和资源 |
+| `get_system_resources` | `system.resources.get` | 经本地或远端既有管理入口请求资源刷新，返回当前采样 |
+| `list_storage_sources` | `storage.source.list` | 发现本机、已配对设备和本机 Rclone 云盘的存储来源 |
+| `browse_files` | `storage.directory.browse` | 按现有位置、检索、排序及游标浏览目录 |
+| `list_claude_projects` | `agent.claude.projects` | 查询实际执行节点的 Claude 项目 |
+| `list_claude_sessions` | `agent.claude.sessions` | 查询实际项目的 Claude 会话 |
+
+通过 `list_capabilities` 按 query、domain、group、tag 检索，`detail: "schema"` 可直接取得参数定义。指定 device 时显示相应的已知可用性，`available_only` 仅筛选缓存显示的候选能力，不保证目标账户、路径、组件或实际执行条件。接入节点范围的操作仍由接入节点组织执行。可用 `describe_capability` 的 id、group 或 ids 获取具体操作或一组定义。
+
+已知操作可直接调用，无需先发现。例如查询当前节点已配置云盘容量：
+
+```json
+{"id":"storage.cloud.capacity","arguments":{"device":"local","remote":"my-drive"}}
+```
+
+上述参数传给 `call_capability`。目录浏览的 location.source 取自 `list_storage_sources` 返回的来源 ID；远端来源的 connection 原样保留，下一页使用返回的 next 作为 after。源路径及云盘名称以相应账户实际配置为准。
+
+现有 `describe_capability(capability="agent.claude-code.console")` 与 `call_capability(device=...,capability=...,operation=...,arguments=...)` 仍兼容全部十项 Claude 操作。Claude Code 项目、会话、消息和原生确认复用原协作接口；`agent.claude.state` 对应旧 session_state。原生会话专用 Codex 及 MCP Tasks 工具保持现状。旧 Python 源码兼容入口只公布其原有能力，不假装提供尚未接通的 Rust 操作。尚未实现的 M1—M5 功能不在目录中预注册。
+
+设计及后续施工边界见 [Agent 能力体系施工方向](docs/AGENT_CAPABILITIES_PLAN.md)。
 
 新能力在 `wevia-capabilities.json` 登记操作，由节点层按已有连接路由。终端和 Codex 的现有入口也随节点包提供。
 
