@@ -1,4 +1,4 @@
-use super::{Process, Termination, Volume};
+use super::{Memory, Process, Termination, Volume};
 use std::{io, mem, ptr};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Threading::{GetProcessTimes, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
@@ -45,11 +45,20 @@ pub fn cpu_ticks() -> Option<(u64,u64)> {
             .then(|| (time(kernel) + time(user), time(idle)))
     }
 }
-pub fn memory() -> Option<(u64,u64)> {
+pub fn memory() -> Option<Memory> {
     unsafe {
         let mut value: MEMORYSTATUSEX = mem::zeroed();
         value.dwLength = mem::size_of_val(&value) as u32;
-        (GlobalMemoryStatusEx(&mut value) != 0).then_some((value.ullTotalPhys, value.ullAvailPhys))
+        if GlobalMemoryStatusEx(&mut value)==0 {return None;}
+        #[cfg(target_env="msvc")]
+        let free={
+            extern "C" {fn wevia_free_memory(bytes:*mut u64)->i32;}
+            let mut bytes=0;
+            (wevia_free_memory(&mut bytes)!=0).then_some(bytes)
+        };
+        #[cfg(not(target_env="msvc"))]
+        let free=None;
+        Some(Memory { total:value.ullTotalPhys, available:value.ullAvailPhys, free })
     }
 }
 
@@ -84,6 +93,21 @@ pub fn volumes() -> Vec<Volume> {
 }
 
 pub fn gpus() -> Vec<String> {
+    #[cfg(target_env = "msvc")]
+    {
+        extern "C" {
+            fn wevia_discrete_gpu(emit: extern "C" fn(*const u8, usize, *mut std::ffi::c_void), context: *mut std::ffi::c_void) -> i32;
+        }
+        extern "C" fn emit(name:*const u8, size:usize, context:*mut std::ffi::c_void) {
+            let rows = unsafe { &mut *context.cast::<Vec<String>>() };
+            let name = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(name,size) }).trim().to_owned();
+            if !name.is_empty() && !super::virtual_gpu_name(&name) && !rows.contains(&name) {rows.push(name);}
+        }
+        let mut rows = Vec::<String>::new();
+        if unsafe { wevia_discrete_gpu(emit, (&mut rows as *mut Vec<String>).cast()) } != 0 {
+            return rows;
+        }
+    }
     unsafe {
         let mut rows = Vec::new();
         for i in 0..128 {
@@ -92,7 +116,7 @@ pub fn gpus() -> Vec<String> {
             if EnumDisplayDevicesW(ptr::null(), i, &mut device, 0) == 0 { break; }
             if device.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0 { continue; }
             let name = string(&device.DeviceString);
-            if !name.is_empty() && !rows.contains(&name) { rows.push(name); }
+            if super::known_discrete_gpu_name(&name) && !rows.contains(&name) { rows.push(name); }
         }
         rows
     }

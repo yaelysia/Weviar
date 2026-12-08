@@ -207,6 +207,7 @@ impl Node {
         Ok(node)
     }
     fn install(&self) {
+        if let Err(e) = update::refresh_launcher(&self.app,&self.state) { eprintln!("Launcher update: {e}"); }
         for (name, outcome) in [
             ("Terminal", components::ensure_terminal(&self.app)),
             ("Devices", self.peers.install_devices()),
@@ -310,7 +311,7 @@ impl Node {
         Ok(
             json!({"protocol":1,"endpoint":endpoint,"name":name,"platform":platform(),"version":self.version,"capabilities":caps,
             "mode":if self.workbench{"workbench"}else{"node"},"running":running,"ssh_port":port,
-            "ssh_public_key":fs::read_to_string(self.state.join("ssh_ed25519.pub")).unwrap_or_default().trim()}),
+            "ssh_account":self.owner,"ssh_public_key":fs::read_to_string(self.state.join("ssh_ed25519.pub")).unwrap_or_default().trim()}),
         )
     }
     pub fn health(&self) -> Value {
@@ -320,13 +321,17 @@ impl Node {
         let mut v = self.local()?;
         v.as_object_mut()
             .unwrap()
-            .retain(|k, _| !matches!(k.as_str(), "running" | "ssh_port" | "ssh_public_key"));
+            .retain(|k, _| !matches!(k.as_str(), "running" | "ssh_port" | "ssh_public_key" | "ssh_account"));
         if v["endpoint"].as_str().is_some_and(|s| !s.is_empty()) {
             if let Ok(d) = self.peers.directory_digest(&v) {
                 v["directory_digest"] = d.into();
             }
         }
         v["directory_version"] = 1.into();
+        v["directory_retirement_version"] = 1.into();
+        if let Ok((_,digest)) = self.peers.retirements(&v) {
+            v["directory_retired_digest"] = digest.into();
+        }
         v["control_version"] = 1.into();
         v["resources"] = self.resources(false);
         Ok(v)
@@ -345,8 +350,8 @@ impl Node {
     }
     pub fn panel(&self) -> Result<Value> {
         let local = self.local()?;
-        let peers = self.peers.panel();
         let directory = self.peers.directory(&local, None)?.0;
+        let peers = self.peers.panel();
         let device = self.device();
         let owner = if local["endpoint"] == "" {
             device["endpoint"].clone()
@@ -373,7 +378,7 @@ impl Node {
         Ok(
             json!({"local":local,"peers":peers,"directory":directory,"directory_self":owner,"csrf":self.csrf,
             "busy":busy,"storage_devices":devices,"message":message,"agent_skills":components::managed_skills(&self.state),
-            "custom_name":device["name"].as_str().unwrap_or(""),"claude_discovery":discovery,"update":update::status(&self.state),
+            "custom_name":device["name"].as_str().unwrap_or(""),"claude_discovery":discovery,"update":update::status(&self.state),"launcher_update":update::launcher_status(&self.state,&self.app),
             "can_exit":true,"workbench_endpoint":bound}),
         )
     }
@@ -552,7 +557,21 @@ impl Node {
                     .operate(&json!({"action":"recheck"}), &self.local()?)
             }
             op if op.starts_with("storage-") => self.storage.operate(self, v),
+            "authorize-peer-key" => {
+                ensure!(id != self.local()?["endpoint"].as_str().unwrap_or("")
+                    && id != self.device()["endpoint"].as_str().unwrap_or(""),"这是本机设备。");
+                transport::authorize_invitation(&self.state,id,str_field(v,"public_key")?,v["shared_admin"]==true)
+            }
             "update-catalog" => update::catalog(&self.app),
+            "launcher-register" | "launcher-refresh" => {
+                let mut life=self.lifecycle.lock().unwrap();
+                ensure!(!self.transition(&mut life,false)?, "节点正在更新，请稍后重试。");
+                if op=="launcher-register" {
+                    update::register_launcher(&self.state,Path::new(str_field(v,"path")?),Some(&self.app))?;
+                }
+                update::refresh_launcher(&self.app,&self.state)?;
+                Ok(accepted())
+            }
             "update-check" | "update-install" | "node-restart" => {
                 let mut l = self.lifecycle.lock().unwrap();
                 ensure!(
@@ -638,7 +657,12 @@ impl Node {
                 );
                 Ok(accepted())
             }
+            "retire" | "replace" => {
+                let expected = v.get("connection").context("缺少目标设备配对标识，请刷新设备。")?;
+                self.change_pair(v, Some(expected))
+            }
             "save" | "forget" => self.change_pair(v, None),
+            "directory-retirements" => self.peers.exchange_retirements(&self.local()?, &v["retired"]),
             _ => self.peers.operate(v, &self.local()?),
         }
     }
@@ -647,11 +671,11 @@ impl Node {
         let previous = self.peers.pairing(endpoint).ok().map(|(key, _)| key);
         let result = self
             .peers
-            .operate_bound(request, &self.local()?, expected)?;
+            .operate_bound(request, &self.local()?, expected);
         if previous.is_some() && previous != self.peers.pairing(endpoint).ok().map(|(key, _)| key) {
             self.storage.forget(endpoint);
         }
-        Ok(result)
+        result
     }
     fn component(&self, id: &str, cap: &str) -> Result<String> {
         self.peers.component_url(

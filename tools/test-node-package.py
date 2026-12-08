@@ -582,6 +582,8 @@ def verify(package, require_rclone=False):
                     panel = json.load(response)
             ram = panel['local_resources']['memory']
             assert ram['total'] > 0 and ram['used'] + ram['available'] == ram['total'], ram
+            if ram.get('free') is not None and ram.get('reclaimable') is not None:
+                assert ram['free'] + ram['reclaimable'] == ram['available'], ram
             verify_panel_events(opener, origin, panel['csrf'])
             assert panel['agent_skills'] == ['codex'], panel['agent_skills']
             expected = source_skill.read_text(encoding='utf-8').replace('__WORKBENCH_COMMAND__', invocation)
@@ -684,6 +686,24 @@ def verify(package, require_rclone=False):
                 panel = verify_component_switch(app, state, release, environment, origin, dashboard)
 
             verify_terminal(operate, terminal_home, upgrade)
+            active = json.loads((state / 'updates/current.json').read_text(encoding='utf-8'))['slot']
+            candidate_launcher = state / 'updates/versions' / active / launcher
+            deadline = time.monotonic() + 45
+            while True:
+                with opener.open(origin + '/api/nodes', timeout=5) as response:
+                    panel = json.load(response)
+                launcher_update = panel['launcher_update']
+                if launcher_update['phase'] == 'complete':
+                    break
+                assert launcher_update['phase'] != 'error', launcher_update
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"Top-level launcher was not synchronized: {launcher_update}")
+                time.sleep(.2)
+            assert Path(launcher_update['path']).resolve() == (app / launcher).resolve(), launcher_update
+            assert (app / launcher).read_bytes() == candidate_launcher.read_bytes()
+            reported = subprocess.run(command + ['--version', '--state', str(state)], env=environment,
+                                      capture_output=True, check=True, timeout=15)
+            assert reported.stdout.decode().strip() == panel['local']['version'], reported.stdout
             if bundled_rclone:
                 active = json.loads((state / 'updates/current.json').read_text(encoding='utf-8'))['slot']
                 verify_storage_helper(state / 'updates/versions' / active / 'app', environment, root)

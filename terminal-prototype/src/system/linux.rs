@@ -1,4 +1,4 @@
-use super::{unix_volume, Process, Termination, Volume};
+use super::{unix_volume, Memory, Process, Termination, Volume};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
@@ -22,13 +22,13 @@ pub fn cpu_ticks() -> Option<(u64, u64)> {
     Some((values.iter().sum(), values[3] + values[4]))
 }
 
-pub fn memory() -> Option<(u64, u64)> {
+pub fn memory() -> Option<Memory> {
     let data = fs::read_to_string("/proc/meminfo").ok()?;
     let get = |key: &str| data.lines().find_map(|line| {
         let rest = line.strip_prefix(key)?;
         rest.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)
     });
-    Some((get("MemTotal:")?, get("MemAvailable:")?))
+    Some(Memory { total:get("MemTotal:")?, available:get("MemAvailable:")?, free:get("MemFree:") })
 }
 
 fn mount_path(mut field: &[u8]) -> OsString {

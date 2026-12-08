@@ -46,6 +46,7 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
         rows.push(json!({"id":id,"name":name,"remark":peer["name"],"local":false,"paired":true,
             "ssh_account":peer["ssh_user"],"platform":reported["platform"].as_str().or_else(||shared["platform"].as_str()),
             "version":reported["version"],"connection_state":state,
+            "directory_retired":peer["directory_retired"],"replaces":peer["replaces"],
             "reachable":match state { "online"|"ssh_only"=>json!(true),"offline"=>json!(false),_=>Value::Null },
             "checked_at":peer["last_checked"],"last_seen":peer["last_seen"],"checking":peer["checking"],
             "route":peer["result"]["route"],"elapsed_ms":peer["result"]["elapsed_ms"],

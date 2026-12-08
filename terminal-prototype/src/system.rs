@@ -18,6 +18,13 @@ mod platform;
 #[path = "system/windows.rs"]
 mod platform;
 
+pub(super) struct Memory {
+    pub total: u64,
+    pub available: u64,
+    // Some platforms do not expose a compatible free-page counter.
+    pub free: Option<u64>,
+}
+
 pub(super) struct Volume {
     path: String,
     name: String,
@@ -107,13 +114,39 @@ pub(crate) fn logical_cpus()->Option<u32>{
     (count!=0).then_some(count)
 }
 
+pub(crate) fn virtual_gpu_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["virtual","vmware","virtio","qxl","hyper-v","parallels","microsoft basic","remote display",
+     "displaylink","aspeed","g200e","llvmpipe","swiftshader","vgpu","nvidia grid","tegra","jetson"]
+        .iter().any(|v|name.contains(v))
+}
+
+/// Fallback when the OS cannot classify the hardware. Unknown models
+/// are not claimed to be discrete.
+pub(crate) fn known_discrete_gpu_name(name: &str) -> bool {
+    if virtual_gpu_name(name) {return false;}
+    let n=name.to_ascii_lowercase();
+    if ["rx vega 3","rx vega 6","rx vega 7","rx vega 8","rx vega 10","rx vega 11",
+        "radeon vega 3","radeon vega 6","radeon vega 7","radeon vega 8","radeon vega 10","radeon vega 11"]
+        .iter().any(|s|n.match_indices(s).any(|(i,m)|!n.as_bytes().get(i+m.len()).is_some_and(u8::is_ascii_digit))) {return false;}
+    ["geforce","quadro","tesla","titan","nvidia rtx","radeon rx","radeon pro","navi ","firepro",
+     "arc a3","arc a5","arc a7","arc b5","arc pro a","arc pro b","nvidia a10","nvidia a40",
+     "nvidia a100","nvidia h100","nvidia h200","nvidia l4","nvidia l40","nvidia b200"]
+        .iter().any(|s|n.contains(s))
+}
+
 pub(crate) fn snapshot() -> String {
     let load = {
         let mut last = CPU.lock().unwrap_or_else(|e| e.into_inner());
         platform::cpu_ticks().and_then(|now| last.replace(now).and_then(|before| utilization(before, now)))
     };
-    let memory = platform::memory().filter(|(total, available)| *total > 0 && available <= total)
-        .map(|(total, available)| format!(r#"{{"total":{total},"available":{available},"used":{}}}"#, total-available))
+    let memory = platform::memory().filter(|m| m.total > 0 && m.available <= m.total)
+        .map(|m| {
+            let free = m.free.filter(|f| *f <= m.available);
+            let reclaimable = free.and_then(|f| m.available.checked_sub(f));
+            format!(r#"{{"total":{},"available":{},"used":{},"free":{},"reclaimable":{}}}"#,
+                m.total, m.available, m.total-m.available, number(free), number(reclaimable))
+        })
         .unwrap_or_else(|| "{}".into());
     let volumes: Vec<_> = platform::volumes().iter().map(|v| format!(
         r#"{{"path":{},"name":{},"total":{},"used":{},"available":{}}}"#,
@@ -229,5 +262,19 @@ mod tests {
         assert!(platform::cpu_ticks().is_some());
         assert!(platform::processes().unwrap().iter().any(|p| p.pid == std::process::id()));
         assert_eq!(wevia_system_terminate(std::process::id(), 0), Termination::Denied as i32);
+    }
+}
+
+#[cfg(test)]
+mod discrete_gpu_tests {
+    use super::*;
+    #[test]
+    fn conservative_fallback_keeps_dedicated_models_only() {
+        for n in ["NVIDIA GeForce RTX 3060","AMD Radeon RX 7800 XT","Intel Arc A770","AMD Navi 23"] {
+            assert!(known_discrete_gpu_name(n), "{n}");
+        }
+        for n in ["Intel UHD Graphics","AMD Radeon 780M","AMD Radeon RX Vega 8","Microsoft Remote Display Adapter","VMware SVGA","Virtual NVIDIA RTX"] {
+            assert!(!known_discrete_gpu_name(n), "{n}");
+        }
     }
 }

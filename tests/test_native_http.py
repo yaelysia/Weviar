@@ -161,10 +161,17 @@ class NodeFixture:
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 if self.path != '/mcp/fixture-session' or self.headers.get('Authorization') != 'Bearer synthetic-session-token':
-                    self.send_error(401)
+                    # Frame rejected responses without actively closing the server
+                    # socket: on macOS server-side TIME_WAIT blocks the subsequent
+                    # package fixture's fixed-port bind even after server_close.
+                    self.send_response(401)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
                     return
                 if request.get('method') != 'server/discover':
-                    self.send_error(400)
+                    self.send_response(400)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
                     return
                 payload = json.dumps({'jsonrpc': '2.0', 'id': request['id'],
                                       'result': {'capabilities': {'tools': {}}}}).encode()

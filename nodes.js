@@ -22,6 +22,8 @@ let snapshot;
 let devices = new Map();
 let reading;
 let operation = '';
+let importedInvitation = null;
+const sshAccountPattern = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/;
 let exitStatus = '';
 let nextRead = 0;
 let nextCheck = 0;
@@ -199,6 +201,8 @@ function peerName(peer) {
 
 function peerState(peer) {
     if (peer.checking) return {label: '正在探测', tone: 'warn', hint: '正在核对 SSH 登录和对端节点服务。'};
+    if (peer.directory_retired)
+        return {label:'目录已退役',tone:'warn',hint:'共享目录已标记退役。本机原有 SSH 配对保留，可在连接设置中取消。'};
     if (!peer.last_checked) return {label: '尚未探测', tone: 'none', hint: '可以探测连接，也可以直接尝试打开终端。'};
     if (!fresh(peer)) return {label: '状态待更新', tone: 'warn', hint: '上次探测结果已过期。重新探测可确认设备当前状态。'};
     if (peer.result?.node) return {label: '在线', tone: 'good', hint: peer.result.message || ''};
@@ -454,6 +458,13 @@ function bar(used,total,label='占用率',tone=''){
 }
 function statusText(label,tone='none'){const a=el('span','badge',label);a.dataset.tone=tone;return a;}
 function amountPair(value,total){return resourceBytes(value)+' / '+resourceBytes(total);}
+function memoryDetail(memory){
+    if (!Number.isFinite(memory?.available)) return '未上报';
+    if (Number.isFinite(memory?.free) && Number.isFinite(memory?.reclaimable) &&
+        memory.free>=0 && memory.reclaimable>=0 && memory.free+memory.reclaimable===memory.available)
+        return '空闲 '+resourceBytes(memory.free)+' · 预计可回收 '+resourceBytes(memory.reclaimable);
+    return '可用量含系统估计可回收内存';
+}
 function validPct(used,total){return Number.isFinite(used)&&Number.isFinite(total)&&total>0?resourcePercent(used/total*100):'未知';}
 function rowCell(value,cls=''){return el('td',cls,value);}
 function makeTable(headers,rows,cls='data-table'){
@@ -484,7 +495,7 @@ function renderResources(){
     updateList('resource-detail',[layout.selected,current],()=>{
         if(!s)return [el('div','panel missing-info',current?'等待节点资源采样。':'请先配对设备以获取资源数据。')];
         const items=[metricCard('CPU · '+(s.cpu?.logical??'未知')+' 逻辑核',resourcePercent(s.cpu?.percent),s.cpu?.model||'型号未知',s.cpu?.percent,100),
-            metricCard('内存 · 已用 / 总量',amountPair(s.memory?.used,s.memory?.total),'可用 '+resourceBytes(s.memory?.available),s.memory?.used,s.memory?.total)];
+            metricCard('内存 · 可用 / 总量',amountPair(s.memory?.available,s.memory?.total),memoryDetail(s.memory),s.memory?.used,s.memory?.total)];
         for(const g of s.gpus||[]){
             const box=metricCard('GPU · 利用率',resourcePercent(g.percent),g.name,g.percent,100);
             box.append(el('div','gpu-memory',small('显存'),el('strong','',amountPair(g.memory?.used,g.memory?.total)),bar(g.memory?.used,g.memory?.total,'显存占用')));
@@ -625,13 +636,13 @@ function renderOverview(){
     updateList('overview-summary',rows,()=>[
         summaryItem('可用节点',ready.length+' / '+rows.length,'含当前设备 · '+(rows.length-ready.length)+' 台待更新'),
         summaryItem('在线逻辑核心',String(sumReported(ready.map(r => r.sample.cpu?.logical)) ?? '未知'),'按已上报核心数汇总'),
-        summaryItem('在线可用内存',resourceBytes(sumReported(ready.map(r => r.sample.memory?.available))),'按已上报内存汇总'),
-        summaryItem('在线可用 NVIDIA 显存',resourceBytes(sumReported(ready.flatMap(r => (r.sample.gpus || []).map(g => g.memory?.available)))),'按已上报显存汇总')
+        summaryItem('在线可用内存',resourceBytes(sumReported(ready.map(r => r.sample.memory?.available))),'含系统估计可回收内存'),
+        summaryItem('在线可用独显显存',resourceBytes(sumReported(ready.flatMap(r => (r.sample.gpus || []).map(g => g.memory?.available)))),'按已上报显存汇总')
     ]);
     updateList('overview-devices',rows,()=>[makeTable(['设备 / 状态','CPU','可用内存 / 总量','GPU / 可用显存','磁盘可用 / 总量','操作'],rows.map(r=>{
         const s=r.sample;
         const cpu=el('div','overview-cpu',el('strong','',resourcePercent(s?.cpu?.percent)),bar(s?.cpu?.percent,100,'CPU 占用'),small(s?.cpu?.model||'型号未知'),small(s?.cpu?.logical?s.cpu.logical+' 逻辑核':''));
-        const ram=el('div','overview-ram',el('strong','',amountPair(s?.memory?.available,s?.memory?.total)),bar(s?.memory?.used,s?.memory?.total,'内存占用'),small('已用 '+resourceBytes(s?.memory?.used)));
+        const ram=el('div','overview-ram',el('strong','',amountPair(s?.memory?.available,s?.memory?.total)),bar(s?.memory?.used,s?.memory?.total,'内存占用'),small(memoryDetail(s?.memory)));
         const gpu=el('div','overview-gpu',...(s?.gpus?.length?s.gpus.map(g=>el('div','overview-gpu-row',small(g.name),el('strong','',g.memory?.total!=null?amountPair(g.memory.available,g.memory.total):'显存未知'),bar(g.memory?.used,g.memory?.total,'显存占用'),small('GPU '+resourcePercent(g.percent)))):[small('未上报')]));
         const disks=el('div','overview-volumes',...(s?.disks?.length?s.disks.map(d=>el('div','overview-volume',el('span','overview-volume-name',d.path),bar(d.used,d.total,'磁盘占用'),small(amountPair(d.available,d.total)))):[small('未上报')]));
         const tr=el('tr','',rowCell(el('div','overview-device',button(r.name,()=>selectDevice(r.id),'text-button node-name'),small(s?.os||'系统未知'),resourceState(r))),rowCell(cpu),rowCell(ram),rowCell(gpu),rowCell(disks),rowCell(button('详情',()=>selectDevice(r.id),'text-button')));if(r.stale)tr.className='stale-row';return tr;
@@ -801,6 +812,7 @@ function renderSettings() {
     $('local-key').value = local.ssh_public_key || '';
     $('local-key').placeholder = '启用接入或首次探测对端后显示';
     $('copy-key').disabled = !local.ssh_public_key;
+    $('copy-invitation').disabled = !endpointPattern.test(localId) || !sshAccountPattern.test(local.ssh_account || '') || !local.ssh_public_key;
     $('local-connection-status').textContent = snapshot.message || (local.running ? '接入已启用' : '接入未启用');
     $('enable').hidden = Boolean(local.running);
     $('disable').hidden = !local.running;
@@ -881,6 +893,13 @@ function renderUpdates() {
     $('wevia-update-check').disabled = !snapshot.update || active || !!operation;
     $('wevia-update-install').hidden = phase !== 'available';
     $('wevia-update-install').disabled = !!operation;
+    const launcher = snapshot.launcher_update || {};
+    const launcherMessage = {unregistered:'未登记原安装目录。旧版已迁入更新槽的设备可在此补充登记。',
+        registered:'已登记，后续在线升级会更新实际启动器。', pending:'节点已切换，正在替换顶层启动器…',
+        complete:'实际启动器已更新至当前版本。', error:'节点已切换，但启动器更新失败，可重试。'};
+    $('launcher-status').textContent = (launcher.message || launcherMessage[launcher.phase] || '旧版节点不支持此状态。') + (launcher.path ? ' · ' + launcher.path : '');
+    $('launcher-register').disabled = !snapshot.launcher_update || !!operation || active || launcher.phase === 'pending';
+    $('launcher-refresh').disabled = !!operation || active || !['registered','error'].includes(launcher.phase);
 }
 
 function showAgentDialog() {
@@ -1143,6 +1162,9 @@ function render() {
     $('add-peer').disabled = Boolean(operation);
     $('refresh').disabled = Boolean(operation);
     $('edit-peer').disabled = !peer || peer.checking || Boolean(operation);
+    const canRetire = layout.selected !== LOCAL && (Boolean(peer) || (snapshot.directory || []).some(row=>row.id===layout.selected));
+    $('retire-peer').disabled = !canRetire || Boolean(operation);
+    $('replace-peer').disabled = !canRetire || Boolean(operation) || !snapshot.peers.some(p=>p.endpoint!==layout.selected && !p.directory_retired && fresh(p) && p.result?.node && !p.checking);
     $('settings-view').hidden = layout.active !== SETTINGS;
     $('storage-view').hidden = layout.active !== STORAGE;
     $('device-view').hidden = layout.active !== DEVICE;
@@ -1314,6 +1336,10 @@ function showPair(peer, endpoint = '') {
     $('peer-name').value = peer?.name || '';
     $('peer-user').value = peer?.ssh_user || '';
     $('pair-error').textContent = '';
+    $('peer-invitation').value = '';
+    $('peer-invitation').disabled = false;
+    $('read-invitation').disabled = false;
+    clearInvitation();
     $('pair-dialog').showModal();
 }
 
@@ -1339,8 +1365,101 @@ $('device-settings').addEventListener('click', () => { settingCategory = 'ssh'; 
 $('back-device').addEventListener('click', () => activate(DEVICE));
 $('edit-peer').addEventListener('click', () => { const peer = findPeer(layout.selected); if (peer) showPair(peer); });
 $('copy-key').addEventListener('click', () => copyValue($('local-key').value, $('local-key')));
+$('copy-invitation').addEventListener('click', () => {
+    const local = snapshot.local;
+    const input=$('local-invitation');
+    input.hidden=false;
+    input.value=JSON.stringify({type:'wevia-invitation-v1', endpoint:snapshot.directory_self || local.endpoint,
+        ssh_user:local.ssh_account, name:local.name, public_key:local.ssh_public_key});
+    copyValue(input.value,input);
+});
+function parseInvitation(text) {
+    if (typeof text !== 'string' || text.length > 4096) throw new Error('邀请格式无效。');
+    const invite = JSON.parse(text);
+    if (!invite || invite.type !== 'wevia-invitation-v1' || typeof invite.endpoint !== 'string' || !endpointPattern.test(invite.endpoint)
+        || typeof invite.ssh_user !== 'string' || !sshAccountPattern.test(invite.ssh_user)
+        || typeof invite.public_key !== 'string' || !/^ssh-ed25519 [A-Za-z0-9+/]{68}(?: [^\r\n]*)?$/.test(invite.public_key))
+        throw new Error('邀请格式无效。');
+    const key = invite.public_key.split(' ')[1];
+    const raw = atob(key);
+    if (raw.length !== 51 || !raw.startsWith('\0\0\0\x0bssh-ed25519\0\0\0\x20'))
+        throw new Error('邀请公钥无效。');
+    return {endpoint:invite.endpoint.toLowerCase(),ssh_user:invite.ssh_user,
+        name:typeof invite.name==='string' && !/[\x00-\x1f\x7f]/.test(invite.name)?Array.from(invite.name.trim()).slice(0,80).join(''):'',
+        public_key:'ssh-ed25519 '+key};
+}
+function clearInvitation() {
+    importedInvitation = null;
+    $('authorize-invitation').disabled = $('copy-invitation-key').disabled = true;
+    $('invitation-key').textContent = '';
+}
+$('peer-invitation').addEventListener('input',clearInvitation);
+for (const id of ['peer-endpoint','peer-user']) $(id).addEventListener('input',()=>{
+    if (importedInvitation && ($('peer-endpoint').value.trim().toLowerCase()!==importedInvitation.endpoint
+        || $('peer-user').value.trim()!==importedInvitation.ssh_user)) clearInvitation();
+});
+$('read-invitation').addEventListener('click', () => {
+    try {
+        const invite = parseInvitation($('peer-invitation').value);
+        if (invite.endpoint === (snapshot.directory_self || snapshot.local.endpoint)) throw new Error('这是本机邀请。');
+        if ($('peer-endpoint').readOnly && invite.endpoint!==$('peer-endpoint').value.toLowerCase())
+            throw new Error('邀请与当前选中的设备 ID 不一致。');
+        $('peer-endpoint').value = invite.endpoint;
+        $('peer-user').value = invite.ssh_user;
+        if (!$('peer-name').value.trim()) $('peer-name').value = invite.name;
+        importedInvitation=invite;
+        $('authorize-invitation').disabled=$('copy-invitation-key').disabled=false;
+        $('invitation-key').textContent = '对端登录公钥（请核对身份）：' + invite.public_key;
+        $('pair-error').textContent = '';
+    } catch (error) {
+        clearInvitation();
+        $('pair-error').textContent = error.message;
+    }
+});
+$('copy-invitation-key').addEventListener('click',()=>{if(importedInvitation)copyValue(importedInvitation.public_key);});
+$('authorize-invitation').addEventListener('click',()=> {
+    const invite=importedInvitation;
+    if (!invite || operation || !confirm('允许此邀请中的公钥登录本机 SSH 账户？请先核对对端设备身份。')) return;
+    const stillSelected=()=>importedInvitation===invite && $('pair-dialog').open;
+    const authorize=shared_admin=>perform({action:'authorize-peer-key',endpoint:invite.endpoint,public_key:invite.public_key,shared_admin},
+        result=>{
+            if (!stillSelected()) return;
+            if (result.requires_shared_admin) {
+                if (confirm('Windows 默认管理员公钥文件由管理员账户共享。确认将此公钥授权到共享管理员公钥文件？'))
+                    queueMicrotask(()=>{if(stillSelected())authorize(true);});
+                return;
+            }
+            $('pair-error').textContent='';
+            $('invitation-key').textContent=(result.added?'已写入公钥：':'公钥已存在：')+result.path+'；请以对端实际 SSH 探测结果为准。';
+        },
+        message=>{if(stillSelected())$('pair-error').textContent=message;});
+    authorize(false);
+});
+$('retire-peer').addEventListener('click', () => {
+    const endpoint = layout.selected;
+    if (confirm('退役此设备？本机配对将解除，退役记录会随共享目录传播；其他节点的 SSH 授权不自动撤销。')) {
+        perform({action:'retire', endpoint, connection:findPeer(endpoint)?.connection ?? null}, () => {selectDevice(LOCAL); show('operation-message','设备已退役。');});
+    }
+});
+$('replace-peer').addEventListener('click', () => {
+    const endpoint = layout.selected;
+    const candidates = snapshot.peers.filter(p=>p.endpoint!==endpoint && !p.directory_retired && fresh(p) && p.result?.node && !p.checking);
+    if (!candidates.length) return;
+    const choice = prompt('选择已独立配对并探测成功的接替设备（输入编号）：\n' + candidates.map((p,i)=>(i+1)+'. '+peerName(p)+' · '+p.endpoint.slice(0,12)).join('\n'));
+    if (choice === null) return;
+    const selected = candidates[Number(choice)-1];
+    if (!selected || !/^\d+$/.test(choice.trim())) {show('operation-message','无效的设备编号。');return;}
+    if (confirm('将旧设备退役，由 '+peerName(selected)+' 接替？不继承旧 SSH 授权。')) {
+        perform({action:'replace', endpoint, connection:findPeer(endpoint)?.connection ?? null, replacement:selected.endpoint, replacement_connection:selected.connection},()=>{selectDevice(selected.endpoint);show('operation-message','设备身份已接替。');});
+    }
+});
 $('copy-local-id').addEventListener('click', () => copyValue(snapshot.directory_self || snapshot.local.endpoint));
 $('add-peer').addEventListener('click', () => showPair());
+$('launcher-register').addEventListener('click', () => {
+    const path = prompt('填写原安装目录中用于双击的 Wevia.exe 或 wevia 的完整路径：',snapshot.launcher_update?.path || '');
+    if (path?.trim()) perform({action:'launcher-register',path:path.trim()});
+});
+$('launcher-refresh').addEventListener('click', () => perform({action:'launcher-refresh'}));
 $('wevia-update-check').addEventListener('click', () => perform({action:'update-check'}, () => { nextRead = 0; }));
 $('wevia-update-install').addEventListener('click', () => {
     const version = snapshot.update?.latest;
@@ -1368,6 +1487,7 @@ $('copy-mcp').addEventListener('click', async () => {
     catch { input.focus(); input.select(); }
 });
 $('pair-close').addEventListener('click', () => $('pair-dialog').close());
+$('pair-dialog').addEventListener('close',clearInvitation);
 $('pair-form').addEventListener('submit', async event => {
     event.preventDefault();
     if (operation) return;

@@ -1,4 +1,4 @@
-use super::{unix_volume, Process, Termination, Volume};
+use super::{unix_volume, Memory, Process, Termination, Volume};
 use std::{ffi::CStr, io, mem, ptr};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -50,7 +50,7 @@ pub fn cpu_ticks() -> Option<(u64, u64)> {
 }
 
 #[allow(deprecated)]
-pub fn memory() -> Option<(u64, u64)> {
+pub fn memory() -> Option<Memory> {
     let total = u64::from_ne_bytes(sysctl(b"hw.memsize\0")?.as_slice().try_into().ok()?);
     unsafe {
         let host = mach_host_self();
@@ -62,7 +62,8 @@ pub fn memory() -> Option<(u64, u64)> {
         if code != 0 || count < 4 || page <= 0 { return None; }
         // vm_stat displays free_count minus speculative_count; the old
         // free + inactive + speculative formula equals these two counters.
-        Some((total, (vm.free_count as u64 + vm.inactive_count as u64) * page as u64))
+        Some(Memory { total, available:(vm.free_count as u64 + vm.inactive_count as u64) * page as u64,
+            free:Some(u64::from(vm.free_count.saturating_sub(vm.speculative_count)) * page as u64) })
     }
 }
 
