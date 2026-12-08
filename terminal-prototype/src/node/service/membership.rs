@@ -152,7 +152,7 @@ impl Node {
         let keys=if key_path.try_exists()? {
             mesh_keys::load_legacy(&key_path)?
         } else {
-            match mesh_keys::legacy_grants() {
+            match mesh_keys::legacy_grants(&self.state) {
                 Ok(keys)=>{
                     crate::node::private_directory(key_path.parent().unwrap())?;
                     write_json(&key_path,&json!(keys))?;
@@ -168,7 +168,7 @@ impl Node {
         let unlabelled = if snapshot.try_exists()? {
             serde_json::from_value(json_file(&snapshot)?)?
         } else if !mesh::has_history(&self.state)? {
-            match mesh_keys::unlabelled_grants() {
+            match mesh_keys::unlabelled_grants(&self.state) {
                 Ok(keys) => {
                     crate::node::private_directory(snapshot.parent().unwrap())?;
                     write_json(&snapshot, &json!(keys))?;
@@ -369,10 +369,13 @@ impl Node {
                 mesh::retire_with_member(&self.state,target,incarnation,member)?;
             }
             "mesh-enable-shared-admin"=>{
-                ensure!(cfg!(windows),"仅 Windows 管理员账户使用此设置。");
-                write_json(&self.state.join("mesh-shared-admin"),&json!(true))?;
-                let waiting = self.fabric.migration_authorization.lock().unwrap().is_some();
-                if waiting {
+                #[cfg(not(windows))]
+                bail!("仅 Windows 管理员账户使用此设置。");
+                #[cfg(windows)]
+                {
+                    ensure!(mesh_keys::windows_grants::request_install(&self.state)?,
+                        "本次没有批准维护共享 SSH 公钥。");
+                    self.refresh_legacy_state();
                     let _ = self.check_migration_authorization();
                     let mut schedule = self.fabric.schedule.lock().unwrap();
                     schedule.due.clear();

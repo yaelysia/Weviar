@@ -120,6 +120,22 @@ fn launch() -> Result<()> {
             opts.workbench,
         );
     }
+    #[cfg(windows)]
+    {
+        match args.first().and_then(|value| value.to_str()) {
+            Some("__ssh-grants-install") => {
+                ensure!(args.len() == 3, "授权助手安装参数无效。");
+                return node::install_ssh_grants(Path::new(&args[1]), args[2].to_str().context("账户标识无效。")?);
+            }
+            Some("__ssh-grants-service") => {
+                ensure!(args.len() == 1, "授权助手服务参数无效。");
+                return node::serve_ssh_grants();
+            }
+            _ => {}
+        }
+    }
+    #[cfg(windows)]
+    let first_launch = args.is_empty();
     if args.is_empty() {
         args.extend(["start".into(), "--open".into()]);
     }
@@ -132,6 +148,12 @@ fn launch() -> Result<()> {
     node::private_directory(&state)?;
     let state = dunce::canonicalize(state)?;
     node::configure(&state, opts.ssh_port, &opts.offer)?;
+    #[cfg(windows)]
+    if first_launch {
+        if let Err(error) = node::offer_ssh_grants(&state) {
+            show_error(&format!("SSH 授权助手尚未安装。{error}"));
+        }
+    }
     match opts.action.as_str() {
         "start" => node::start(&app, &state, opts.workbench, opts.open),
         "stop" => node::stop(&state),

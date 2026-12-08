@@ -1,0 +1,422 @@
+
+/* The installed service has one fixed operation: project this node's signed
+ * roster into the OpenSSH administrators file. Its binary, enrollment binding,
+ * receipt and write journal are protected by an administrator-only DACL. */
+use super::{apply_file, grant_id, hex64, legacy_entries, read_keys, unlabelled_entries, Grants, LegacyGrants};
+use crate::{node::{self, json_file, mesh, state_id, write_json}, system};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, Read},
+    os::windows::{ffi::{OsStrExt, OsStringExt}, fs::{MetadataExt, OpenOptionsExt}},
+    path::{Path, PathBuf},
+    ptr,
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_SERVICE_ALREADY_RUNNING, LocalFree, WAIT_OBJECT_0},
+    Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES},
+    Storage::FileSystem::{CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, WRITE_DAC},
+    System::{Com::CoTaskMemFree, Services::*, Threading::{GetExitCodeProcess, WaitForSingleObject}},
+    UI::{Shell::{SHGetKnownFolderPath, ShellExecuteExW, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
+        WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_OK, MB_YESNO, SW_HIDE}},
+};
+
+const NAME: &str = "WeviarSshGrants-";
+const LIMIT: u64 = 8 * 1024 * 1024;
+
+fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
+    value.as_ref().encode_wide().chain([0]).collect()
+}
+
+fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
+    let mut path = ptr::null_mut();
+    let result = unsafe { SHGetKnownFolderPath(id, 0, ptr::null_mut(), &mut path) };
+    ensure!(result >= 0 && !path.is_null(), "无法取得 Windows 系统目录。");
+    let mut end = 0;
+    unsafe {
+        while *path.add(end) != 0 { end += 1; }
+        let value = OsString::from_wide(std::slice::from_raw_parts(path, end));
+        CoTaskMemFree(path.cast());
+        Ok(PathBuf::from(value))
+    }
+}
+
+pub(in crate::node) fn shared_file() -> Result<PathBuf> {
+    Ok(known_folder(&FOLDERID_ProgramData)?.join("ssh/administrators_authorized_keys"))
+}
+
+fn installation(id: &str) -> Result<PathBuf> {
+    ensure!(hex64(id), "节点授权助手标识无效。");
+    Ok(known_folder(&FOLDERID_ProgramFiles)?.join(format!("{NAME}{id}")))
+}
+
+fn plain(path: &Path, directory: bool) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(metadata.is_dir() == directory && (directory || metadata.is_file())
+        && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0, "授权助手路径无效。");
+    Ok(())
+}
+
+fn protection(sddl: &str) -> Result<PSECURITY_DESCRIPTOR> {
+    let mut raw = ptr::null_mut();
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(sddl).as_ptr(), 1, &mut raw, ptr::null_mut()) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(raw)
+}
+
+fn private_installation(path: &Path, user: &str) -> Result<()> {
+    let descriptor = protection(&format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;{user})"))?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let ok = unsafe { CreateDirectoryW(wide(path).as_ptr(), &attributes) };
+    let error = io::Error::last_os_error();
+    unsafe { LocalFree(descriptor) };
+    if ok == 0 && error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+        return Err(error.into());
+    }
+    plain(path, true)
+}
+
+#[derive(Deserialize, Serialize)]
+pub(in crate::node) struct Binding {
+    state: PathBuf,
+    owner: String,
+    account: String,
+    pub(in crate::node) legacy: LegacyGrants,
+    pub(in crate::node) unlabelled: BTreeSet<String>,
+}
+
+pub(in crate::node) fn binding(state: &Path) -> Result<Option<Binding>> {
+    let id = state_id(state)?;
+    let directory = installation(&id)?;
+    if !directory.join("installed.json").try_exists()? { return Ok(None); }
+    plain(&directory, true)?;
+    let record: Binding = serde_json::from_value(json_file(&directory.join("installed.json"))?)?;
+    ensure!(record.owner == system::current_user_sid()? && state_id(&record.state)? == id,
+        "授权助手属于其他节点或账户。");
+    Ok(Some(record))
+}
+
+struct ServiceHandle(SC_HANDLE);
+impl ServiceHandle {
+    fn checked(handle: SC_HANDLE) -> Result<Self> {
+        if handle.is_null() { return Err(io::Error::last_os_error().into()); }
+        Ok(Self(handle))
+    }
+}
+impl Drop for ServiceHandle {
+    fn drop(&mut self) { unsafe { CloseServiceHandle(self.0) }; }
+}
+
+fn loader(state: &Path, owner: &str) -> Result<ServiceHandle> {
+    let id = state_id(state)?;
+    let directory = installation(&id)?;
+    let name = wide(format!("{NAME}{id}"));
+    let app = directory.join("ssh-grants.exe");
+    let command = wide(format!("\"{}\" __ssh-grants-service", app.display()));
+    let manager = ServiceHandle::checked(unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CREATE_SERVICE) })?;
+    let handle = unsafe {
+        CreateServiceW(manager.0, name.as_ptr(), wide("Weviar SSH 公钥授权助手").as_ptr(),
+            WRITE_DAC | DELETE, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+            command.as_ptr(), ptr::null(), ptr::null_mut(), ptr::null(), ptr::null(), ptr::null())
+    };
+    let service = ServiceHandle::checked(handle).context("无法注册织域 SSH 授权助手。")?;
+    let descriptor = protection(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRP;;;{owner})"))?;
+    let ok = unsafe { SetServiceObjectSecurity(service.0, windows_sys::Win32::Security::DACL_SECURITY_INFORMATION, descriptor) };
+    let error = io::Error::last_os_error();
+    unsafe { LocalFree(descriptor) };
+    if ok == 0 {
+        unsafe { DeleteService(service.0) };
+        return Err(error).context("无法限制授权助手的调用账户。");
+    }
+    Ok(service)
+}
+
+fn open_authorization() -> Result<(PathBuf, fs::File)> {
+    let file = shared_file()?;
+    plain(file.parent().context("OpenSSH 授权目录不存在。")?, true)?;
+    plain(&file, false)?;
+    let handle = fs::OpenOptions::new().read(true).write(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&file).context("无法写入 OpenSSH 共享管理员授权文件，请检查 OpenSSH 安装及文件权限。")?;
+    ensure!(handle.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0, "OpenSSH 授权文件路径无效。");
+    Ok((file, handle))
+}
+
+pub fn install(state: &Path, owner: &str) -> Result<()> {
+    ensure!(owner == system::current_user_sid()?, "请使用运行织域的同一 Windows 管理员账户批准授权。");
+    let state = dunce::canonicalize(state)?;
+    if binding(&state)?.is_some() { return Ok(()); }
+    let (_, mut file) = open_authorization()?;
+    let bytes = read_keys(&mut file)?;
+    let id = state_id(&state)?;
+    let dir = installation(&id)?;
+    private_installation(&dir, owner)?;
+    let target = dir.join("ssh-grants.exe");
+    if target.try_exists()? { plain(&target, false)?; }
+    let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
+    io::copy(&mut fs::File::open(std::env::current_exe()?)?, &mut staged)?;
+    staged.as_file().sync_all()?;
+    staged.persist(&target)?;
+    let record = Binding { state: state.clone(), owner: owner.into(), account: node::manage::account_name()?,
+        legacy: legacy_entries(&bytes), unlabelled: unlabelled_entries(&bytes) };
+    write_json(&dir.join("binding.json"), &serde_json::to_value(&record)?)?;
+    // Write the receipt after the service and the account's start-only access
+    // are registered. An existing or foreign named service is never reused.
+    let service = loader(&state, owner)?;
+    if let Err(error) = write_json(&dir.join("installed.json"), &serde_json::to_value(&record)?) {
+        unsafe { DeleteService(service.0) };
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(in crate::node) fn request_install(state: &Path) -> Result<bool> {
+    if binding(state)?.is_some() { return Ok(true); }
+    let owner = system::current_user_sid()?;
+    let state_text = dunce::canonicalize(state)?;
+    let path = state_text.to_str().context("节点状态目录不是有效的 Unicode 路径。")?;
+    ensure!(!path.contains(['"', '\r', '\n']) && !path.ends_with('\\'), "节点状态目录无法安全传给安装程序。");
+    let args = wide(format!("__ssh-grants-install \"{path}\" {owner}"));
+    let launcher = wide(std::env::current_exe()?);
+    let verb = wide("runas");
+    let mut execution: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    execution.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    execution.fMask = SEE_MASK_NOCLOSEPROCESS;
+    execution.lpVerb = verb.as_ptr();
+    execution.lpFile = launcher.as_ptr();
+    execution.lpParameters = args.as_ptr();
+    execution.nShow = SW_HIDE as i32;
+    if unsafe { ShellExecuteExW(&mut execution) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) { return Ok(false); }
+        return Err(error).context("无法启动 Windows 授权助手安装。");
+    }
+    ensure!(!execution.hProcess.is_null(), "未取得授权助手安装结果。");
+    let wait = unsafe { WaitForSingleObject(execution.hProcess, 120_000) };
+    let mut code = 1;
+    let read = unsafe { GetExitCodeProcess(execution.hProcess, &mut code) };
+    unsafe { CloseHandle(execution.hProcess) };
+    ensure!(wait == WAIT_OBJECT_0 && read != 0 && code == 0 && binding(state)?.is_some(),
+        "授权助手未安装。请确认使用同一 Windows 管理员账户，且 OpenSSH 授权文件可写。");
+    Ok(true)
+}
+
+pub fn first_launch(state: &Path) -> Result<()> {
+    let (file, shared) = super::location()?;
+    if !shared || !file.is_file() || binding(state)?.is_some() { return Ok(()); }
+    let marker = state.join("mesh-ssh-install-offered");
+    match fs::OpenOptions::new().write(true).create_new(true).open(marker) {
+        Ok(_) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let title = wide("Wevia 织域安装");
+    let message = wide("要安装织域的 SSH 公钥授权助手吗？\n\n这个助手会按织域成员名册维护 Windows OpenSSH 的共享管理员公钥。Windows 将请求一次管理员批准。其他织域功能和 Agent 继续以当前普通权限运行。暂不安装时，现有 SSH 连接可继续使用。");
+    let choice = unsafe { MessageBoxW(ptr::null_mut(), message.as_ptr(), title.as_ptr(),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) };
+    if choice == IDYES {
+        if let Err(error) = request_install(state) {
+            unsafe { MessageBoxW(ptr::null_mut(), wide(error.to_string()).as_ptr(), title.as_ptr(), MB_OK) };
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Job {
+    id: String,
+    wanted: Option<Grants>,
+    migrated: LegacyGrants,
+}
+
+impl Job {
+    fn digest(&self) -> Result<String> {
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(&self.wanted, &self.migrated))?)))
+    }
+    fn status_file(&self) -> &'static str {
+        if self.wanted.is_some() { "status.json" } else { "check.json" }
+    }
+}
+
+fn validate_result(value: &Value) -> Result<BTreeSet<String>> {
+    ensure!(value["applied"] == true, "授权助手未应用公钥，请检查 SSH 授权文件及织域成员名册。");
+    Ok(serde_json::from_value(value["blocked"].clone())?)
+}
+
+fn run(state: &Path, wanted: Option<Grants>, migrated: LegacyGrants) -> Result<BTreeSet<String>> {
+    binding(state)?.context("织域 SSH 授权助手尚未安装。")?;
+    let work = state.join("mesh");
+    node::private_directory(&work)?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(work.join("ssh-grants.lock"))?;
+    lock.lock()?;
+    let mut nonce = [0u8; 32];
+    getrandom::getrandom(&mut nonce).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let id: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let request = work.join("ssh-grants-request.json");
+    let name = state_id(state)?;
+    let job = Job { id: id.clone(), wanted, migrated };
+    let expected = job.digest()?;
+    let status = installation(&name)?.join(job.status_file());
+    if job.wanted.is_some()
+        && status.metadata().and_then(|m| m.modified()).ok()
+            .and_then(|t| t.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(5))
+    {
+        if let Ok(previous) = json_file(&status) {
+            if previous["digest"] == expected && previous["applied"] == true {
+                return validate_result(&previous);
+            }
+        }
+    }
+    let manager = ServiceHandle::checked(unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) })?;
+    let service = ServiceHandle::checked(unsafe { OpenServiceW(manager.0, wide(format!("{NAME}{name}")).as_ptr(), SERVICE_START) })
+        .context("当前节点账户无法启动 SSH 授权助手。")?;
+    write_json(&request, &serde_json::to_value(&job)?)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let answer = loop {
+        if let Ok(current) = json_file(&status) {
+            if current["id"] == id && current["digest"] == expected { break Ok(current); }
+        }
+        if Instant::now() >= deadline { break Err(anyhow::anyhow!("未收到 SSH 授权助手的结果。")); }
+        if unsafe { StartServiceW(service.0, 0, ptr::null()) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32) { break Err(error.into()); }
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
+    let _ = fs::remove_file(request);
+    validate_result(&answer?)
+}
+
+pub(in crate::node) fn check(state: &Path) -> Result<()> {
+    run(state, None, LegacyGrants::new()).map(|_| ())
+}
+
+pub(in crate::node) fn project(state: &Path, wanted: &Grants, migrated: &LegacyGrants) -> Result<BTreeSet<String>> {
+    run(state, Some(wanted.clone()), migrated.clone())
+}
+
+fn job_plan(record: &Binding, dir: &Path, job: &Job) -> Result<BTreeSet<String>> {
+    let (file, access) = open_authorization()?;
+    drop(access);
+    let Some(wanted) = &job.wanted else { return Ok(BTreeSet::new()); };
+    if !wanted.is_empty() {
+        let (domain, active, _, _) = mesh::roster(&record.state)?.context("缺少成员名册。")?;
+        let local = mesh::current_profile(&record.state)?.context("缺少本机成员身份。")?;
+        ensure!(record.account.eq_ignore_ascii_case(&local.ssh_user) && active.iter().any(|p| p.same_enrollment(&local)),
+            "本机成员身份无效。");
+        let effective: Grants = active.iter().filter(|p| !p.same_enrollment(&local))
+            .map(|p| (grant_id(&domain, p), p.public_key.clone())).collect();
+        ensure!(wanted == &effective, "请求与已签名的成员名册不一致。");
+    }
+    let migrated = permitted_legacy(&record.legacy, &job.migrated);
+    apply_file(&record.state, &dir.join("ssh-projected"), &file, true, wanted, &migrated)
+}
+
+fn permitted_legacy(installed: &LegacyGrants, requested: &LegacyGrants) -> LegacyGrants {
+    requested.iter().filter_map(|(endpoint, keys)| {
+        let existing = installed.get(endpoint)?;
+        Some((endpoint.clone(), keys.intersection(existing).cloned().collect()))
+    }).collect()
+}
+
+fn protected_service_dir() -> Result<PathBuf> {
+    ensure!(system::current_user_sid()? == "S-1-5-18", "授权助手只由 Windows 服务管理器运行。");
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().context("授权助手安装目录无效。")?;
+    let id = dir.file_name().and_then(OsStr::to_str).and_then(|name| name.strip_prefix(NAME))
+        .context("授权助手安装目录无效。")?;
+    ensure!(dunce::canonicalize(dir)? == dunce::canonicalize(installation(id)?)?, "授权助手安装目录无效。");
+    plain(dir, true)?;
+    Ok(dir.to_owned())
+}
+
+fn worker(dir: &Path) -> Result<()> {
+    let record: Binding = serde_json::from_value(json_file(&dir.join("binding.json"))?)?;
+    let id = state_id(&record.state)?;
+    ensure!(dunce::canonicalize(installation(&id)?)? == dunce::canonicalize(dir)?, "授权助手绑定已变化。");
+    let path = record.state.join("mesh/ssh-grants-request.json");
+    plain(path.parent().context("请求目录无效。")?, true)?;
+    let file = fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 && meta.len() <= LIMIT,
+        "授权请求文件无效。");
+    let job: Job = serde_json::from_reader(file.take(LIMIT))?;
+    ensure!(hex64(&job.id), "授权请求标识无效。");
+    let result = job_plan(&record, dir, &job);
+    // Never expose raw JSON, errors from untrusted input or privileged paths
+    // through the normal user's receipt.
+    let digest = job.digest()?;
+    let response = match result {
+        Ok(blocked) => json!({"id":job.id,"digest":digest,"applied":true,"blocked":blocked}),
+        Err(_) => json!({"id":job.id,"digest":digest,"applied":false}),
+    };
+    write_json(&dir.join(job.status_file()), &response)
+}
+
+unsafe extern "system" fn ignore_control(_: u32) {}
+
+unsafe extern "system" fn main_service(_: u32, _: *mut *mut u16) {
+    let Ok(directory) = protected_service_dir() else { return; };
+    let Some(name) = directory.file_name() else { return; };
+    let handle = RegisterServiceCtrlHandlerW(wide(name).as_ptr(), Some(ignore_control));
+    if handle.is_null() { return; }
+    let mut status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS, dwCurrentState: SERVICE_RUNNING, dwControlsAccepted: 0,
+        dwWin32ExitCode: 0, dwServiceSpecificExitCode: 0, dwCheckPoint: 0, dwWaitHint: 0,
+    };
+    SetServiceStatus(handle, &status);
+    let _ = std::panic::catch_unwind(|| worker(&directory));
+    status.dwCurrentState = SERVICE_STOPPED;
+    SetServiceStatus(handle, &status);
+}
+
+pub fn serve() -> Result<()> {
+    let directory = protected_service_dir()?;
+    let mut name = wide(directory.file_name().context("授权助手服务名无效。")?);
+    let table = [
+        SERVICE_TABLE_ENTRYW { lpServiceName: name.as_mut_ptr(), lpServiceProc: Some(main_service) },
+        SERVICE_TABLE_ENTRYW { lpServiceName: ptr::null_mut(), lpServiceProc: None },
+    ];
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_other_legacy_grants_and_binds_receipts_to_the_desired_projection() {
+        let keys = |values: &[&str]| values.iter().map(|key| (*key).to_string()).collect();
+        let installed = LegacyGrants::from([("registered".into(), keys(&["old"]))]);
+        let requested = LegacyGrants::from([
+            ("registered".into(), keys(&["old", "new"])),
+            ("other".into(), keys(&["other key"])),
+        ]);
+        assert_eq!(permitted_legacy(&installed, &requested), installed);
+        let mut job = Job { id: "a".repeat(64), wanted: Some(Grants::new()), migrated: installed };
+        let previous = job.digest().unwrap();
+        job.id = "b".repeat(64);
+        assert_eq!(job.digest().unwrap(), previous);
+        job.wanted = None;
+        assert_ne!(job.digest().unwrap(), previous);
+        assert_eq!(job.status_file(), "check.json");
+    }
+}

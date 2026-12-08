@@ -1438,7 +1438,7 @@ $('mesh-leave').addEventListener('click', () => {
     if (confirm('本机退出织域并撤销本次入域的访问授权？')) perform({action:'mesh-leave'});
 });
 $('mesh-admin').addEventListener('click', () => {
-    if (confirm('允许织域在 Windows 共享管理员 SSH 授权文件中维护成员公钥？此文件对本机管理员账户共享。'))
+    if (confirm('安装专用助手，让织域按成员名册维护 Windows 共享管理员 SSH 公钥？Windows 将请求一次管理员批准。'))
         perform({action:'mesh-enable-shared-admin'});
 });
 $('retire-member').addEventListener('click', () => retireMember(devices.get(layout.selected)));

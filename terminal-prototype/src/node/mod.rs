@@ -396,3 +396,5 @@ pub mod http;
 mod owner_pipe;
 #[cfg(windows)]
 pub use owner_pipe::relay as relay_owner_pipe;
+#[cfg(windows)]
+pub use mesh_keys::windows_grants::{first_launch as offer_ssh_grants, install as install_ssh_grants, serve as serve_ssh_grants};

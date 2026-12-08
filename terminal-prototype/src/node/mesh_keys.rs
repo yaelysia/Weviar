@@ -1,5 +1,7 @@
 //! Project this installation's SSH grants without rewriting user-owned entries.
 use super::{mesh::Profile, private_directory, state_id, transport};
+#[cfg(windows)]
+pub(super) mod windows_grants;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{Read, Seek, Write}, path::{Path, PathBuf}};
@@ -10,8 +12,7 @@ fn location() -> Result<(PathBuf, bool)> {
         use std::process::Command;
         let groups = super::update::output(Command::new("whoami.exe").args(["/groups","/fo","csv","/nh"]),5,1<<20)?;
         if String::from_utf8_lossy(&groups).contains("S-1-5-32-544") {
-            let p = PathBuf::from(std::env::var_os("ProgramData").context("找不到 ProgramData。")?)
-                .join("ssh/administrators_authorized_keys");
+            let p = windows_grants::shared_file()?;
             return Ok((p, true));
         }
     }
@@ -40,11 +41,20 @@ fn read_keys(file: &mut fs::File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn legacy_grants() -> Result<LegacyGrants> {
-    let (file, _) = location()?;
+pub(super) fn legacy_grants(_state: &Path) -> Result<LegacyGrants> {
+    let (path, shared) = location()?;
+    #[cfg(windows)]
+    if shared {
+        if let Some(binding) = windows_grants::binding(_state)? { return Ok(binding.legacy); }
+    }
+    let _ = shared;
+    if !path.try_exists()? { return Ok(LegacyGrants::new()); }
+    Ok(legacy_entries(&read_keys(&mut fs::File::open(path)?)?))
+}
+
+fn legacy_entries(data: &[u8]) -> LegacyGrants {
     let mut result = LegacyGrants::new();
-    if !file.try_exists()? { return Ok(result); }
-    for line in String::from_utf8_lossy(&read_keys(&mut fs::File::open(file)?)?).lines() {
+    for line in String::from_utf8_lossy(data).lines() {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
         if let ["ssh-ed25519", key, comment] = fields.as_slice() {
             if let Some(id) = comment.strip_prefix("wevia-").filter(|id| hex64(id)) {
@@ -52,20 +62,28 @@ pub(super) fn legacy_grants() -> Result<LegacyGrants> {
             }
         }
     }
-    Ok(result)
+    result
 }
 
-pub(super) fn unlabelled_grants() -> Result<BTreeSet<String>> {
-    let (path, _) = location()?;
+pub(super) fn unlabelled_grants(_state: &Path) -> Result<BTreeSet<String>> {
+    let (path, shared) = location()?;
+    #[cfg(windows)]
+    if shared {
+        if let Some(binding) = windows_grants::binding(_state)? { return Ok(binding.unlabelled); }
+    }
+    let _ = shared;
     if !path.try_exists()? { return Ok(BTreeSet::new()); }
-    let data = read_keys(&mut fs::File::open(path)?)?;
-    Ok(String::from_utf8_lossy(&data).lines().filter_map(|line| {
+    Ok(unlabelled_entries(&read_keys(&mut fs::File::open(path)?)?))
+}
+
+fn unlabelled_entries(data: &[u8]) -> BTreeSet<String> {
+    String::from_utf8_lossy(data).lines().filter_map(|line| {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
         if matches!(fields.as_slice(), ["ssh-ed25519", _, tag] if tag.starts_with("weviar-mesh-") || tag.strip_prefix("wevia-").is_some_and(hex64)) {
             return None;
         }
         transport::authorized_key_blob(line).and_then(|blob| transport::invitation_key(&format!("ssh-ed25519 {blob}")).ok())
-    }).collect())
+    }).collect()
 }
 
 fn hex64(id: &str) -> bool {
@@ -88,6 +106,11 @@ fn check_shared_admin(state: &Path, file: &Path) -> Result<()> {
 /// connection. Opening an existing file read/write here does not change it.
 pub(super) fn migration_ready(state: &Path) -> Result<()> {
     let (file, shared) = location()?;
+    #[cfg(windows)]
+    if shared && windows_grants::binding(state)?.is_some() {
+        windows_grants::check(state)?;
+        return Ok(());
+    }
     if shared { check_shared_admin(state, &file)?; }
     if file.try_exists()? {
         ensure!(fs::symlink_metadata(&file)?.is_file(), "SSH 授权路径不是普通文件。");
@@ -187,8 +210,7 @@ fn rewrite(old: &[u8], tag: &str, wanted: &Grants, owned: &Grants, migrated: &Le
     Ok(Projection { bytes, granted, blocked })
 }
 
-fn apply_file(state: &Path, file: &Path, shared: bool, wanted: &Grants, migrated: &LegacyGrants) -> Result<BTreeSet<String>> {
-    let marker = state.join("mesh/ssh-projected");
+fn apply_file(state: &Path, marker: &Path, file: &Path, shared: bool, wanted: &Grants, migrated: &LegacyGrants) -> Result<BTreeSet<String>> {
     if !file.try_exists()? && wanted.is_empty() { return Ok(BTreeSet::new()); }
     let parent = file.parent().context("授权文件缺少父目录。")?;
     if !shared { private_directory(parent)?; }
@@ -199,12 +221,12 @@ fn apply_file(state: &Path, file: &Path, shared: bool, wanted: &Grants, migrated
     let mut original = opt.open(file)?;
     original.try_lock().context("SSH 授权文件正在使用。")?;
     let old = read_keys(&mut original)?;
-    let mut journal = Journal::open(state, &marker, &old)?;
+    let mut journal = Journal::open(state, marker, &old)?;
     let tag = format!("weviar-mesh-{}-", journal.owner);
     let plan = rewrite(&old, &tag, wanted, &journal.keys, migrated)?;
     if old != plan.bytes {
         journal.keys.extend(plan.granted.clone());
-        journal.save(&marker)?;
+        journal.save(marker)?;
         let mut next = tempfile::NamedTempFile::new_in(parent)?;
         next.write_all(&plan.bytes)?;
         next.as_file().set_permissions(original.metadata()?.permissions())?;
@@ -229,23 +251,36 @@ fn apply_file(state: &Path, file: &Path, shared: bool, wanted: &Grants, migrated
     }
     if journal.keys != plan.granted {
         journal.keys = plan.granted;
-        journal.save(&marker)?;
+        journal.save(marker)?;
     }
     Ok(plan.blocked)
+}
+
+fn grant_id(domain: &str, profile: &Profile) -> String {
+    format!("{domain}-{}-{}", profile.member, profile.incarnation)
 }
 
 /// Returns only the endpoints whose unmanaged key would be widened by granting
 /// access. Other grants and retirements are committed in the same replacement.
 pub(super) fn apply(state: &Path, domain: &str, members: &[Profile], migrated: &LegacyGrants) -> Result<BTreeSet<String>> {
-    if members.is_empty() && migrated.is_empty() && !state.join("mesh/ssh-projected").try_exists()? {
+    #[cfg(windows)]
+    let broker = windows_grants::binding(state)?.is_some();
+    #[cfg(not(windows))]
+    let broker = false;
+    if !broker && members.is_empty() && migrated.is_empty() && !state.join("mesh/ssh-projected").try_exists()? {
         return Ok(BTreeSet::new());
     }
     let (file, shared) = location()?;
     if members.is_empty() && !file.try_exists()? { return Ok(BTreeSet::new()); }
-    if shared { check_shared_admin(state, &file)?; }
-    let id = |p: &Profile| format!("{domain}-{}-{}", p.member, p.incarnation);
+    let id = |p: &Profile| grant_id(domain, p);
     let wanted = members.iter().map(|p| (id(p), p.public_key.clone())).collect();
-    let blocked = apply_file(state, &file, shared, &wanted, migrated)?;
+    #[cfg(windows)]
+    if shared && broker {
+        let blocked = windows_grants::project(state, &wanted, migrated)?;
+        return Ok(members.iter().filter(|p| blocked.contains(&id(p))).map(|p| p.endpoint.clone()).collect());
+    }
+    if shared { check_shared_admin(state, &file)?; }
+    let blocked = apply_file(state, &state.join("mesh/ssh-projected"), &file, shared, &wanted, migrated)?;
     Ok(members.iter().filter(|p| blocked.contains(&id(p))).map(|p| p.endpoint.clone()).collect())
 }
 
