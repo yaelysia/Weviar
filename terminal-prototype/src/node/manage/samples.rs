@@ -212,7 +212,7 @@ impl Snapshots {
             v["skill"] = skills.iter().any(|s| s == kind).into();
             v["job"] = job;
         }
-        Ok(json!({"agents":values,"npm":super::super::components::user_executable("npm").is_some()}))
+        Ok(json!({"agents":values,"npm":super::super::components::user_executable("npm").is_some(),"codex_owner_tasks":true}))
     }
 }
 pub(super) fn terminate(params: &Value) -> Result<Value> {

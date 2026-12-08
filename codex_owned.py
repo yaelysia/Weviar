@@ -7,7 +7,8 @@ task directories remain readable by codex_tasks' original implementation.
 import base64
 import codecs
 import copy
-from functools import lru_cache
+from collections import OrderedDict
+import threading
 import json
 import os
 import re
@@ -34,14 +35,14 @@ def tool_schema(tool):
     return tool
 
 
-def mcp(name, arguments):
+def mcp(name, arguments, *, timeout=75):
     from wevia_capabilities import NO_PROXY
     port = int(os.environ.get('WEVIA_LOOPBACK_PORT', '18769'))
     request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
                'params': {'name': name, 'arguments': arguments}}
     with NO_PROXY.open(Request(f'http://127.0.0.1:{port}/mcp',
                       data=json.dumps(request, ensure_ascii=False).encode('utf-8'),
-                      headers={'Content-Type': 'application/json'}), timeout=75) as response:
+                      headers={'Content-Type': 'application/json'}), timeout=timeout) as response:
         result = json.load(response)
     if 'error' in result:
         raise ValueError(result['error'].get('message', '节点请求失败'))
@@ -131,17 +132,16 @@ def submit(route, options, task_id):
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         # A request may already have reached the owning account. Keep the
         # reference and make the uncertainty explicit; do not replay it here.
-        return {**wb.task_response(wb.read(target / 'status.json'), creation=True),
-                'statusMessage': f'派单结果待确认：{error}；查询原任务 {task_id}，不要重新派单'}
+        raise ValueError(f'派单结果未确认：{error}；保留原任务 {task_id}，使用原 ID 查询，不要重新派单') from error
     return response(target, result['record'], creation=True)
 
 
-def read_record(target):
+def read_record(target, *, timeout=75):
     local = pointer(target)
     if local is None:
         raise ValueError('当前会话中没有此执行节点任务')
     try:
-        result = mcp('get_task', {'task': local['owner_ref']})
+        result = mcp('get_task', {'task': local['owner_ref']}, timeout=timeout)
         if result['task'] != local['owner_ref']:
             raise ValueError('执行节点返回的任务身份不匹配')
         record = {**result['record'], 'execution_device': local.get('execution_device'),
@@ -212,13 +212,15 @@ def respond(target, identifier, answers, *, mcp_ticket=False):
         # also persists its idempotent receipt when a response is lost.
         with codex_questions.locked(target):
             bridge.save(issued, {'id': identifier, 'answer_key': key})
-    observed.cache_clear()
+    with _QUESTION_LOCK:
+        _QUESTION_CACHE.pop(target, None)
 
 
 def cancel(target):
     ref = pointer(target)['owner_ref']
     mcp('cancel_task', {'task': ref, **binding(ref)})
-    observed.cache_clear()
+    with _QUESTION_LOCK:
+        _QUESTION_CACHE.pop(target, None)
 
 
 def output(target, arguments):
@@ -242,9 +244,29 @@ def output(target, arguments):
             'total_bytes':value['size'],'eof':next_offset>=value['size']}
 
 
-@lru_cache(maxsize=128)
-def observed(target, bucket):
-    return read_record(target)
+# Session views are frequent. An offline execution device must not stall the
+# entire Claude conversation snapshot. At most four short polls run in parallel,
+# and only active references are refreshed on demand by an existing view.
+_QUESTION_LOCK = threading.Lock()
+_QUESTION_CACHE = OrderedDict()
+_QUESTION_ACTIVE = set()
+
+
+def poll_questions(route, target):
+    try:
+        row = read_record(target, timeout=8)
+        pending = row.get('pending', [])
+        with _QUESTION_LOCK:
+            old = _QUESTION_CACHE.get(target, (0, []))[1]
+            _QUESTION_CACHE[target] = (time.monotonic(), pending)
+            _QUESTION_CACHE.move_to_end(target)
+            while len(_QUESTION_CACHE) > 128:
+                _QUESTION_CACHE.popitem(last=False)
+        if pending != old:
+            wb.live.notify(route)
+    finally:
+        with _QUESTION_LOCK:
+            _QUESTION_ACTIVE.discard(target)
 
 
 def questions_for(route):
@@ -257,8 +279,13 @@ def questions_for(route):
         local = pointer(target)
         if not local or local.get('caller_session_id') != session:
             continue
-        row = observed(target, int(time.monotonic() // 3))
-        for q in row.get('pending', []):
+        with _QUESTION_LOCK:
+            at, pending = _QUESTION_CACHE.get(target, (0, []))
+            if time.monotonic()-at >= 3 and target not in _QUESTION_ACTIVE and len(_QUESTION_ACTIVE) < 4:
+                _QUESTION_ACTIVE.add(target)
+                threading.Thread(target=poll_questions, args=(route,target), daemon=True,
+                                 name='codex-owner-questions').start()
+        for q in pending:
             result.append({'id':q['id'],'task_id':target.name,'questions':q['questions'],
                            'blocking':q['blocking'],'device':(local.get('execution_device') or {}).get('name'),
                            **({'approval_details':q['details']} if 'approval' in q else {})})

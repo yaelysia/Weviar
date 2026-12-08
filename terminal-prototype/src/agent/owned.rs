@@ -229,7 +229,8 @@ fn list(base:&Path,v:&Value)->Result<Value> {
             }
         }
     }
-    rows.sort_by(|a,b|b["created_at"].as_str().cmp(&a["created_at"].as_str()).then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
+    let active=|v:&Value| matches!(v["phase"].as_str(),Some("queued"|"running"|"waiting_input"|"unknown"));
+    rows.sort_by(|a,b|active(b).cmp(&active(a)).then_with(||b["created_at"].as_str().cmp(&a["created_at"].as_str())).then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
     let total=rows.len();
     let cursor=integer(v,"cursor",0,0,9_007_199_254_740_991)?.min(total as u64) as usize;
     let limit=integer(v,"limit",50,1,100)? as usize;

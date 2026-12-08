@@ -46,6 +46,9 @@ class NodeFixture:
             'RCLONE_CONFIG': str(self.home / 'rclone.conf'), 'WEVIA_LOOPBACK_PORT': str(self.port),
             'WORKBENCH_TERMINAL_HOME': str(self.home / 'terminal-fixture'),
         }
+        fixture_codex = self.home / 'codex'
+        if fixture_codex.is_file():
+            env['WORKBENCH_CODEX'] = str(fixture_codex)
         self.child = subprocess.Popen(
             [self.exe, 'serve', '--state', str(self.state)], cwd=self.home, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -135,7 +138,8 @@ class NodeFixture:
         definition = json.loads(manifest.read_text(encoding='utf-8'))[capability]
         health = {'app': definition['application'], 'owner': pwd.getpwuid(os.getuid()).pw_name,
                   'state': str(self.state.parent / 'claude-console'), 'root': str(self.app),
-                  'version': '1.2.3', 'native_history': True}
+                  'version': '1.2.3', 'native_history': True, 'native_rename': True,
+                  'native_fork': True, 'extended_operations': True}
 
         class Component(BaseHTTPRequestHandler):
             # The next package test must bind this exact port without reuse.
@@ -149,6 +153,16 @@ class NodeFixture:
                     result = {'projects': [{'id': 'target-project'}], 'csrf': 'synthetic-token'}
                 elif self.path == '/api/sessions?id=target-project':
                     result = {'sessions': [{'session_id': 'synthetic-session'}]}
+                elif self.path.startswith('/api/tool-image?'):
+                    payload = b'\x89PNG\r\n\x1a\nfixture'
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'image/png')
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                elif self.path.startswith('/api/models?'):
+                    result = {'model_catalog': {'models': [{'value':'fixture'}]}}
                 else:
                     self.send_error(404)
                     return
@@ -161,6 +175,18 @@ class NodeFixture:
 
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if self.path == '/api/runtime-apply':
+                    valid = (self.headers.get('X-Workspace-Token') == 'synthetic-token' and
+                             self.headers.get('Origin') == 'http://' + self.headers.get('Host') and
+                             request == {'id':'target-project','session':'synthetic-session',
+                                         'settings':{'model':'fixture','effort':'high'}})
+                    payload = json.dumps({'runtime':{'applied':request['settings']}} if valid else {'error':'invalid settings'}).encode()
+                    self.send_response(200 if valid else 400)
+                    self.send_header('Content-Type','application/json')
+                    self.send_header('Content-Length',str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
                 if self.path != '/mcp/fixture-session' or self.headers.get('Authorization') != 'Bearer synthetic-session-token':
                     # Frame rejected responses without actively closing the server
                     # socket: on macOS server-side TIME_WAIT blocks the subsequent
@@ -263,6 +289,8 @@ if '    HostName ' + 'b' * 64 not in config or '    User ' + owner not in config
         forward += f"if '-L' in sys.argv:\n    exec({SSH_FIXTURE!r})\n    sys.exit(0)\n"
         target_env = {'HOME': str(target.home), 'SHELL': '/bin/sh',
                       'WORKBENCH_TERMINAL_HOME': str(target.home / 'terminal-fixture')}
+        if (target.home / 'codex').is_file():
+            target_env['WORKBENCH_CODEX'] = str(target.home / 'codex')
         helper = str(target.home / '.local/share/claude-workbench/bin/workbench')
         forward += (f"target_env = {{**os.environ, **{target_env!r}}}\n"
                     f"if sys.argv[-1].endswith(' terminal-rpc'):\n    os.execve({helper!r}, [{helper!r}, 'terminal-rpc'], target_env)\n"
@@ -321,7 +349,8 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
                                     'cancel_transfer', 'get_transfer_log',
                                     'run_command', 'list_terminals', 'create_terminal', 'read_terminal',
                                     'write_terminal', 'close_terminal', 'start_background_command',
-                                    'list_tasks', 'get_task', 'get_task_output', 'cancel_task'})
+                                    'list_tasks', 'get_task', 'get_task_output', 'cancel_task',
+                                    'delegate_to_codex', 'list_codex_models', 'list_codex_devices', 'respond_to_task'})
         listing = self.mcp('list_devices', {'include': ['resources'], 'paired_only': True})
         self.assertEqual(listing['total'], 1)
         local = listing['devices'][0]
@@ -661,6 +690,18 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         sessions = self.mcp('list_claude_sessions', args)
         self.assertEqual(sessions, {'sessions': [{'session_id': 'synthetic-session'}]})
         self.assertEqual(sessions, self.mcp('call_capability', {'id': 'agent.claude.sessions', 'arguments': args}))
+        import base64
+        models = self.mcp('call_capability', {'id':'agent.claude.models','arguments':args})
+        self.assertEqual(models['model_catalog']['models'][0]['value'],'fixture')
+        values = {**args,'session':'synthetic-session'}
+        image = self.mcp('call_capability', {'id':'agent.claude.tool_image','arguments':{**values,'tool':'fixture'}})
+        self.assertEqual(image['media_type'],'image/png')
+        self.assertEqual(base64.b64decode(image['data']),b'\x89PNG\r\n\x1a\nfixture')
+        changed = self.mcp('call_capability', {'id':'agent.claude.runtime_apply','arguments':{
+            **values,'settings':{'model':'fixture','effort':'high'}}})
+        self.assertEqual(changed['runtime']['applied'],{'model':'fixture','effort':'high'})
+        self.assertIn('error',self.mcp('call_capability', {'id':'agent.claude.permission_mode','arguments':{
+            **values,'request':{'subtype':'set_permission_mode','mode':'bypassPermissions'}}},error=True))
         # Generic tools on a bound session URL require the real session proof,
         # not merely a header beginning with Bearer.
         message = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
@@ -772,6 +813,69 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         finally:
             gate.touch()
             target.mcp('cancel_task', {'task': task})
+
+    @unittest.skipUnless(os.name == 'posix', 'Unix account-local test transport')
+    def test_m3_owned_codex_survives_caller_restart_with_native_questions(self):
+        from tests.test_native_codex import PEER
+        import uuid
+        target=NodeFixture()
+        target.prepare(self.addCleanup)
+        fixture=target.home/'codex'
+        fixture.write_text(f'#!{sys.executable}\n'+PEER,encoding='utf-8')
+        fixture.chmod(0o700)
+        (target.home/'scenario').write_text('owned',encoding='utf-8')
+        target.start_terminal_fixture()
+        _,manage,connection,_=self.pair_nodes(target)
+        device='b'*64
+        args={'device':device,'connection':connection,'request_id':uuid.uuid4().hex[:24],
+              'workspace':str(target.home),'task':'fixture','write':True,'skip_git_repo_check':True}
+        model=self.mcp('list_codex_models',{'device':device,'workspace':str(target.home)})
+        self.assertEqual(model['models'][0]['slug'],'fixture')
+        receipt=self.mcp('delegate_to_codex',args)
+        task=receipt['task']
+        self.assertEqual(task['owner_device'],device)
+        self.assertEqual(task['id'],'codex_'+args['request_id'])
+        self.assertNotIn('connection',task)
+        actual=target.home/'terminal-fixture/codex-tasks'/task['id']
+        self.assertTrue(actual.joinpath('status.json').is_file())
+        self.assertFalse((self.home/'terminal-fixture/codex-tasks'/task['id']).exists())
+
+        def wait(predicate):
+            end=time.monotonic()+20
+            while time.monotonic()<end:
+                result=self.mcp('get_task',{'task':task})
+                if predicate(result):
+                    return result
+                if result['phase'] in ('complete','cancelled','error','unknown'):
+                    self.fail(result)
+                time.sleep(.1)
+            self.fail(result)
+        try:
+            question=wait(lambda r:r['phase']=='waiting_input')['record']['pending'][0]
+            self.assertEqual(self.mcp('delegate_to_codex',args)['task'],task)
+            local=target.mcp('list_tasks',{'owner_device':'local','kind':'codex'})
+            self.assertEqual(local['tasks'][0]['task'],task)
+            self.assertEqual(manage(device,'codex-task-list',{'limit':20,'cursor':0},connection)['jobs'][0]['id'],task['id'])
+            self.reap()
+            self.start()
+            self.await_get('/api/nodes',200)
+            self.assertEqual(self.mcp('get_task',{'task':task})['phase'],'waiting_input')
+            current=self.mcp('get_device_status',{'device':device})['connection']
+            self.assertNotEqual(current,connection)
+            params={'task':task,'request_id':question['id'],'answers':{'choice':'继续'}}
+            self.assertIn('error',self.mcp('respond_to_task',{**params,'connection':connection},error=True))
+            self.assertTrue(self.mcp('respond_to_task',{**params,'connection':current})['accepted'])
+            approval=wait(lambda r:bool(r['record']['pending']) and r['record']['pending'][0]['id']!=question['id'])['record']['pending'][0]
+            self.assertTrue(self.mcp('respond_to_task',{'task':task,'connection':current,
+                'request_id':approval['id'],'answers':{'decision':'拒绝'}})['accepted'])
+            result=wait(lambda r:r['phase']=='complete')
+            self.assertEqual(result['record']['result']['content'][1]['text'],'合成答复')
+            self.assertEqual(self.mcp('get_task_output',{'task':task})['data'],'合成答复')
+            rows=[json.loads(line) for line in (target.home/'requests.jsonl').read_text(encoding='utf-8').splitlines()]
+            self.assertEqual(sum(m.get('method')=='turn/start' for m in rows),1)
+            self.assertIn('error',self.mcp('get_task',{'task':{**task,'owner_account':'wrong'}},error=True))
+        finally:
+            target.mcp('cancel_task',{'task':task})
 
     @unittest.skipUnless(os.name == 'posix' and os.environ.get('WEVIA_TEST_PAIRED_RCLONE'),
                          'runs with the packaged Rclone and Unix OpenSSH SFTP subsystem')

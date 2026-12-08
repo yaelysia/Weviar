@@ -111,3 +111,71 @@ for line in sys.stdin:
             policy = json.loads(result['result']['content'][1]['text'])
             self.assertEqual(policy['cwd'], str(self.fixture.workspace.resolve()))
             self.assertEqual((policy['sandbox'], policy['approvalPolicy']), ('read-only', 'never'))
+
+
+    def test_owned_session_ticket_keeps_only_reference_and_uses_owner_api(self):
+        import codex_tasks
+        import codex_owned
+        request_id='1'*24
+        ref={'kind':'codex','owner_device':'a'*64,'owner_account':'fixture','id':'codex_'+request_id}
+        question={'id':'b'*32,'questions':[{'id':'q','question':'继续？'}],'blocking':True}
+        state={'id':ref['id'],'name':'Codex','status':'working','stage':'执行中','phase':'waiting_input',
+               'created_at':wb.now(),'updated_at':wb.now(),'pending':[question]}
+        calls=[]
+        unavailable=[False]
+
+        def node_call(name,args,**kwargs):
+            calls.append((name,args))
+            if name=='get_device_status':
+                return {'id':ref['owner_device'],'ssh_account':'fixture','name':'fixture','local':True,
+                        'capabilities':['agent.codex.owned.v1']}
+            if name=='call_capability':
+                self.assertEqual(args['id'],'agent.codex.submit')
+                self.assertEqual(args['arguments']['request_id'],request_id)
+                return {'task':ref,'record':state.copy()}
+            if name=='get_task':
+                self.assertEqual(args['task'],ref)
+                if unavailable[0]:
+                    raise OSError('fixture disconnected')
+                return {'task':ref,'record':state.copy()}
+            if name=='respond_to_task':
+                self.assertEqual(args,{'task':ref,'request_id':question['id'],'answers':{'q':'继续'}})
+                state.update(status='completed',phase='complete',stage='结束',pending=[],
+                             result={'resultType':'complete','isError':False,'content':[{'type':'text','text':'done'}]})
+                return {'accepted':True}
+            if name=='get_task_output':
+                self.assertEqual(args['task'],ref)
+                return {'data':'ZG9uZQ==','offset':0,'next_offset':4,'size':4,'more':False,'status':'completed'}
+            if name=='cancel_task':
+                self.assertEqual(args['task'],ref)
+                return {'accepted':True}
+            self.fail((name,args))
+
+        with patch.dict(os.environ,{'WEVIA_CODEX_OWNER':'1'}), \
+                patch.object(codex_owned,'mcp',side_effect=node_call), \
+                patch.object(wevia_process,'start_command',side_effect=AssertionError('caller must not launch Worker')):
+            created=self.request('tools/call',name='delegate_to_codex',
+                                arguments={'task':'fixture','skip_git_repo_check':True,'request_id':request_id})['result']
+            self.assertEqual(created['taskId'],ref['id'])
+            target=codex_tasks.path(self.route,ref['id'])
+            self.assertEqual(json.loads((target/'status.json').read_bytes())['owner_ref'],ref)
+            self.assertFalse((target/'events.jsonl').exists())
+            self.assertEqual(self.request('tasks/get',route=self.other,taskId=ref['id'])['error']['code'],-32602)
+            unavailable[0]=True
+            uncertain=self.request('tasks/get',taskId=ref['id'])['result']
+            self.assertEqual(uncertain['status'],'working')
+            self.assertIn('待确认',uncertain['statusMessage'])
+            unavailable[0]=False
+            handoff=self.request('tasks/get',taskId=ref['id'])['result']
+            payload=json.loads(handoff['result']['content'][0]['text'])
+            self.assertEqual(payload['request_id'],question['id'])
+            answer=self.request('tools/call',name='answer_codex_question',arguments={
+                'task_id':ref['id'],'request_id':question['id'],'answers':{'q':'继续'}})['result']
+            self.assertEqual(answer['taskId'],ref['id']+'_'+question['id'])
+            result=self.request('tasks/get',taskId=answer['taskId'])['result']
+            self.assertEqual(result['result']['content'][0]['text'],'done')
+            out=self.request('tools/call',name='get_codex_output',arguments={'task_id':ref['id']})['result']
+            self.assertEqual(json.loads(out['content'][0]['text'])['text'],'done')
+            self.assertEqual(json.loads((target/'status.json').read_bytes())['status'],'working')
+            self.assertFalse((target/'result.txt').exists())
+            self.request('tasks/cancel',taskId=ref['id'])

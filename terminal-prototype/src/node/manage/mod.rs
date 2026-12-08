@@ -73,6 +73,8 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "transfer-log" | "transfer-cancel" => &["job"],
         "transfer-results" => &["job","offset"],
         "task-management-get" | "task-management-log" => &["category","job"],
+        "codex-task-list" => &["limit","cursor"],
+        "codex-task-cancel" => &["id"],
         "agent-install" => &["agent"],
         "agent-cli" => &["agent", "mode"],
         "process-list" | "process-refresh" => &["query"],
@@ -370,6 +372,8 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             ensure!(dir.join("job.json").is_file(), "找不到复制任务。");
             tail(&dir.join("transfer.log"))
         }
+        "codex-task-list" => crate::agent::owned::execute(&json!({"op":"codex-list","limit":p["limit"],"cursor":p["cursor"]}),None),
+        "codex-task-cancel" => crate::agent::owned::execute(&json!({"op":"codex-cancel","id":p["id"]}),None),
         "agent-info" => h.snapshots().agents(h),
         "agent-cli" => {
             let kind = text(p, "agent")?;
