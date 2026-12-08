@@ -72,6 +72,34 @@ fn hex64(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+const SHARED_ADMIN_CONFIRMATION: &str = "需要确认使用本机 Windows 管理员共享 SSH 授权文件。";
+
+pub(super) fn needs_shared_admin(error: &str) -> bool {
+    error.contains(SHARED_ADMIN_CONFIRMATION)
+}
+
+fn check_shared_admin(state: &Path, file: &Path) -> Result<()> {
+    ensure!(state.join("mesh-shared-admin").is_file(), "{SHARED_ADMIN_CONFIRMATION}");
+    ensure!(file.is_file(), "管理员 SSH 授权文件尚未配置，请先创建并设置 OpenSSH 要求的 ACL。");
+    Ok(())
+}
+
+/// Check existing authorization before changing the transport for an old
+/// connection. Opening an existing file read/write here does not change it.
+pub(super) fn migration_ready(state: &Path) -> Result<()> {
+    let (file, shared) = location()?;
+    if shared { check_shared_admin(state, &file)?; }
+    if file.try_exists()? {
+        ensure!(fs::symlink_metadata(&file)?.is_file(), "SSH 授权路径不是普通文件。");
+        let mut file = fs::OpenOptions::new().read(true).write(true).open(file)
+            .context("现有 SSH 授权文件不可写，请检查运行账户与权限。")?;
+        let existing = read_keys(&mut file)?;
+        ensure!(!existing.contains(&0) && !existing.starts_with(&[0xef, 0xbb, 0xbf]),
+            "SSH 授权文件编码不受支持。");
+    }
+    Ok(())
+}
+
 type Grants = BTreeMap<String, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -214,10 +242,7 @@ pub(super) fn apply(state: &Path, domain: &str, members: &[Profile], migrated: &
     }
     let (file, shared) = location()?;
     if members.is_empty() && !file.try_exists()? { return Ok(BTreeSet::new()); }
-    if shared {
-        ensure!(state.join("mesh-shared-admin").is_file(), "需要确认使用本机 Windows 管理员共享 SSH 授权文件。");
-        ensure!(file.is_file(), "管理员 SSH 授权文件尚未配置，请先创建并设置 OpenSSH 要求的 ACL。");
-    }
+    if shared { check_shared_admin(state, &file)?; }
     let id = |p: &Profile| format!("{domain}-{}-{}", p.member, p.incarnation);
     let wanted = members.iter().map(|p| (id(p), p.public_key.clone())).collect();
     let blocked = apply_file(state, &file, shared, &wanted, migrated)?;

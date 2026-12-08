@@ -46,7 +46,15 @@ impl Node {
         mesh::domain(&self.state)?.context("无法建立迁入织域。")
     }
 
+    pub(super) fn check_migration_authorization(&self) -> Result<()> {
+        let result = mesh_keys::migration_ready(&self.state);
+        *self.fabric.migration_authorization.lock().unwrap() = result.as_ref().err().map(|e|
+            format!("原连接暂保留，无法迁入织域：{e}"));
+        result
+    }
+
     pub(super) fn legacy_mesh_operation(&self, op: &str, v: &Value) -> Result<Value> {
+        self.check_migration_authorization()?;
         if op == "mesh-migrate-status" {
             return Ok(json!({"migration":1,"key":self.local()?["ssh_public_key"]}));
         }
@@ -88,6 +96,7 @@ impl Node {
 
     pub(super) fn migrate_peer(&self, id: &str) -> Result<()> {
         ensure!(self.legacy_candidates().iter().any(|e|e==id), "设备不在升级前的连接中。");
+        self.check_migration_authorization()?;
         let (token, row) = self.peers.pairing(id)?;
         ensure!(row["mesh_incarnation"].is_null(), "设备已完成迁入。");
         if row["result"]["node"]["mesh_migration_version"] != 1 {

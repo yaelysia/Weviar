@@ -452,7 +452,10 @@ class MeshTransportTest(unittest.TestCase):
     def test_late_one_way_migration_preserves_manually_managed_key(self):
         self.check_one_way_migration(already_joined=True)
 
-    def check_one_way_migration(self, already_joined):
+    def test_legacy_migration_waits_for_writable_authorization_without_replacing_pair(self):
+        self.check_one_way_migration(already_joined=False, unavailable_authorization=True)
+
+    def check_one_way_migration(self, already_joined, unavailable_authorization=False):
         import pwd
         with tempfile.TemporaryDirectory() as routes:
             a,b=(MeshNode(self,routes,letter,autostart=False) for letter in 'de')
@@ -467,6 +470,10 @@ class MeshTransportTest(unittest.TestCase):
             authorized=b.home/'.ssh/authorized_keys'
             authorized.parent.mkdir(mode=0o700)
             authorized.write_text(legacy+'\n'+manual+'\n')
+            backing = authorized.with_name('user-managed-keys')
+            if unavailable_authorization:
+                authorized.rename(backing)
+                authorized.symlink_to(backing.name)
             user=pwd.getpwuid(os.getuid()).pw_name
             (a.state/'nodes.json').write_text(json.dumps([{'endpoint':b.endpoint,'ssh_user':user,'name':'old target'}]))
             b.restart()
@@ -474,6 +481,22 @@ class MeshTransportTest(unittest.TestCase):
             if already_joined:
                 b.op('mesh-create')
             a.restart()
+            if unavailable_authorization:
+                blocked = b.wait_for_mesh(lambda mesh: 'SSH 授权路径不是普通文件' in (mesh.get('error') or ''))
+                self.assertIsNone(blocked['domain'])
+                self.assertEqual(blocked['members'], [])
+                self.assertTrue(authorized.is_symlink())
+                self.assertIn(legacy, authorized.read_text())
+                code, raw = a.request('GET', '/api/nodes')
+                self.assertEqual(code, 200)
+                panel = json.loads(raw)
+                self.assertIn(b.endpoint, panel['mesh']['migration_pending'])
+                peer = next(d for d in panel['peers'] if d['endpoint'] == b.endpoint)
+                self.assertEqual(a.op('node-manage', endpoint=b.endpoint,
+                                      connection=peer['connection'], operation='status', params={})['version'],
+                                 '1.2.3')
+                authorized.unlink()
+                backing.rename(authorized)
             deadline=time.monotonic()+130
             observations={}
             while time.monotonic()<deadline:

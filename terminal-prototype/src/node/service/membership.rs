@@ -11,6 +11,7 @@ pub(super) struct Runtime {
     departures: Mutex<Option<departures::Queue>>,
     legacy: Mutex<BTreeSet<String>>,
     legacy_error: Mutex<Option<String>>,
+    migration_authorization: Mutex<Option<String>>,
     inbound: Mutex<BTreeSet<String>>,
     // Pre-upgrade SSH keys without a Wevia endpoint tag grant only access to
     // the original sshd challenge. They never become managed grants.
@@ -29,7 +30,7 @@ struct Schedule {
 }
 impl Runtime {
     pub(super) fn new() -> Self {
-        Self { projection:Mutex::new(()),departures:Default::default(),legacy:Default::default(),legacy_error:Default::default(),inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
+        Self { projection:Mutex::new(()),departures:Default::default(),legacy:Default::default(),legacy_error:Default::default(),migration_authorization:Default::default(),inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
             schedule:Mutex::new(Schedule {busy:false,next:Instant::now(),due:BTreeMap::new(),
                 signature:vec![],confirmed:BTreeSet::new(),reconcile:Instant::now()}) }
     }
@@ -122,7 +123,16 @@ impl Node {
         drop(plan);
         let queue=self.departures();
         pending.extend(queue.pending.into_values().map(|(_,id)|id));
-        let errors = [view["error"].as_str().map(str::to_owned), self.fabric.legacy_error.lock().unwrap().clone(), queue.error];
+        let migration = self.fabric.migration_authorization.lock().unwrap().clone();
+        if migration.as_deref().is_some_and(mesh_keys::needs_shared_admin) {
+            view["requires_shared_admin"] = true.into();
+        }
+        let errors = [
+            view["error"].as_str().map(str::to_owned),
+            self.fabric.legacy_error.lock().unwrap().clone(),
+            migration,
+            queue.error,
+        ];
         let errors: Vec<_> = errors.into_iter().flatten().collect();
         if !errors.is_empty() { view["error"]=errors.join("；").into(); }
         view["pending_sync"]=json!(pending);
@@ -314,7 +324,7 @@ impl Node {
         })).collect();
         *self.fabric.view.lock().unwrap() = json!({"domain":(enrolled || conflicted).then_some(domain),"left":left,
             "revocations_applied":revocations_applied,"unavailable":!key_available,"conflicted":conflicted,"conflicts":conflict_rows,"members":rows,
-            "error":error,"requires_shared_admin":error.as_deref().is_some_and(|e|e.contains("需要确认使用本机 Windows"))});
+            "error":error,"requires_shared_admin":error.as_deref().is_some_and(mesh_keys::needs_shared_admin)});
         if let Some(e) = error { bail!("{e}"); }
         Ok(())
     }
@@ -361,6 +371,13 @@ impl Node {
             "mesh-enable-shared-admin"=>{
                 ensure!(cfg!(windows),"仅 Windows 管理员账户使用此设置。");
                 write_json(&self.state.join("mesh-shared-admin"),&json!(true))?;
+                let waiting = self.fabric.migration_authorization.lock().unwrap().is_some();
+                if waiting {
+                    let _ = self.check_migration_authorization();
+                    let mut schedule = self.fabric.schedule.lock().unwrap();
+                    schedule.due.clear();
+                    schedule.next = Instant::now();
+                }
             }
             _=>bail!("未知织域操作。"),
         }
