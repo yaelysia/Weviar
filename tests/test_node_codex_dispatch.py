@@ -113,6 +113,35 @@ for line in sys.stdin:
             self.assertEqual((policy['sandbox'], policy['approvalPolicy']), ('read-only', 'never'))
 
 
+    def test_attachment_chunk_reads_existing_session_attachment(self):
+        import attachments
+        import base64
+        from urllib.parse import urlencode
+
+        data = b'\x00\xffWevia\x01'
+        uploaded = attachments.upload(self.route, 'fixture.bin', base64.b64encode(data).decode('ascii'))
+        base = self.node.component_url.return_value
+        params = {'id': self.fixture.project_id, 'session': wb.state(self.route)['session_id'],
+                  'attachment': uploaded['id'], 'offset': 0, 'limit': 3}
+
+        def read(**changes):
+            return caps.component_json(base, '/api/attachment-chunk?' + urlencode({**params, **changes}))
+
+        first = read()
+        self.assertEqual(first['attachment']['id'], uploaded['id'])
+        self.assertEqual((first['next_offset'], first['more'], first['size']), (3, True, len(data)))
+        last = read(offset=first['next_offset'], limit=65536)
+        self.assertEqual(base64.b64decode(first['data']) + base64.b64decode(last['data']), data)
+        self.assertFalse(last['more'])
+        with self.assertRaises(ValueError):
+            read(session=wb.state(self.other)['session_id'])
+        with self.assertRaises(ValueError):
+            read(offset=len(data) + 1)
+        with self.assertRaises(ValueError):
+            read(limit=65537)
+        models = caps.component_json(base, '/api/models?' + urlencode({'id': self.fixture.project_id}))
+        self.assertIn('model_catalog', models)
+
     def test_owned_session_ticket_keeps_only_reference_and_uses_owner_api(self):
         import codex_tasks
         import codex_owned
