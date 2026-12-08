@@ -21,7 +21,13 @@ fn usage(v: &Value) -> Value {
     if !v.is_object() {
         return json!({});
     }
-    json!({"total":amount(&v["total"],(1<<53)-1),"used":amount(&v["used"],(1<<53)-1),"available":amount(&v["available"],(1<<53)-1)})
+    let total = amount(&v["total"], (1<<53)-1);
+    let used = amount(&v["used"], (1<<53)-1);
+    let available = amount(&v["available"], (1<<53)-1);
+    if total.is_null() && used.is_null() && available.is_null() {
+        return json!({});
+    }
+    json!({"total":total,"used":used,"available":available})
 }
 pub fn valid_resources(v: &Value) -> Option<Value> {
     let stamp = v["sampled_at"].as_f64()?;
