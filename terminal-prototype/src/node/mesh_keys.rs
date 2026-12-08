@@ -282,7 +282,6 @@ pub(super) fn apply(state: &Path, domain: &str, members: &[Profile], migrated: &
         return Ok(BTreeSet::new());
     }
     let (file, shared) = location()?;
-    if members.is_empty() && !file.try_exists()? { return Ok(BTreeSet::new()); }
     let id = |p: &Profile| grant_id(domain, p);
     let wanted = members.iter().map(|p| (id(p), p.public_key.clone())).collect();
     #[cfg(windows)]
@@ -290,6 +289,7 @@ pub(super) fn apply(state: &Path, domain: &str, members: &[Profile], migrated: &
         let blocked = windows_grants::project(state, &wanted, migrated)?;
         return Ok(members.iter().filter(|p| blocked.contains(&id(p))).map(|p| p.endpoint.clone()).collect());
     }
+    if members.is_empty() && !file.try_exists()? { return Ok(BTreeSet::new()); }
     if shared { check_shared_admin(state, &file)?; }
     let blocked = apply_file(state, &state.join("mesh/ssh-projected"), &file, shared, &wanted, migrated)?;
     Ok(members.iter().filter(|p| blocked.contains(&id(p))).map(|p| p.endpoint.clone()).collect())
