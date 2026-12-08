@@ -11,13 +11,16 @@ struct Target {
     account:String,
     connection:Option<String>,
     platform:String,
+    task_access:bool,
 }
 impl Target {
     fn local(&self)->bool {self.connection.is_none()}
     fn args(&self)->Value {json!({"device":self.id,"connection":self.connection})}
     fn reference(&self,kind:&str,id:&Value,category:Option<&str>)->Value {
         let mut result=json!({"kind":kind,"id":id,"owner_device":self.id,"owner_account":self.account});
-        if let Some(c)=&self.connection {result["connection"]=json!(c);}
+        // The pairing generation changes on node restart. A durable task
+        // reference must not embed that transient credential. Writes take a
+        // separate current connection; reads verify the original account.
         if let Some(c)=category {result["category"]=json!(c);}
         result
     }
@@ -45,7 +48,7 @@ fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target> {
     let id=args[key].as_str().context("缺少目标设备")?;
     let target=if id=="local" || id==own {
         ensure!(args["connection"].is_null(),"本机目标不应携带远端配对代次");
-        Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into()}
+        Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into(),task_access:true}
     } else {
         let (generation,peer)=node.peers.pairing(id)?;
         if write || !args["connection"].is_null() {
@@ -53,7 +56,8 @@ fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target> {
         }
         let account=peer["ssh_user"].as_str().context("目标 SSH 账户无效")?.to_owned();
         let reported=peer["result"]["node"].as_object().map(|_|&peer["result"]["node"]).unwrap_or(&peer["last_node"]);
-        Target{id:id.into(),account,connection:Some(generation),platform:reported["platform"].as_str().unwrap_or("").into()}
+        Target{id:id.into(),account,connection:Some(generation),platform:reported["platform"].as_str().unwrap_or("").into(),
+            task_access:reported["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v=="node.task-access.v1"))}
     };
     if let Some(expected)=args["owner_account"].as_str() {
         ensure!(expected==target.account,"任务或终端所属账户与当前配对不一致");
@@ -61,8 +65,9 @@ fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target> {
     Ok(target)
 }
 fn wrap(target:&Target,kind:&str,row:Value,category:Option<&str>)->Value {
-    let ops=if kind=="management" {json!(["get","output"])}else{json!(["get","output","cancel"])};
-    json!({"task":target.reference(kind,&row["id"],category),"phase":row["phase"],"record":row,"operations":ops})
+    let ops=if kind=="management" || (kind=="transfer" && !target.task_access) {json!(["get","output"])}else{json!(["get","output","cancel"])};
+    let streams=match kind {"command"=>json!(["stdout","stderr"]),"transfer" if target.task_access=>json!(["results","log"]),_=>json!(["log"])};
+    json!({"task":target.reference(kind,&row["id"],category),"phase":row["phase"],"record":row,"operations":ops,"streams":streams})
 }
 fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
     let (op,write)=match id {
@@ -120,7 +125,9 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
     let job=task["id"].as_str().context("缺少任务 ID")?;
     ensure!(job.len()==32 && job.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"任务 ID 无效");
     let cancel=id=="task.record.cancel";
-    let target=select(node,task,"owner_device",cancel)?;
+    let mut selected=task.clone();
+    if cancel {selected["connection"]=a["connection"].clone();}
+    let target=select(node,&selected,"owner_device",cancel)?;
     if kind=="command" {ensure!(task["owner_account"].is_string(),"后台命令须保留原执行账户");}
     let category=task["category"].as_str();
     if kind=="management" {ensure!(category.is_some(),"管理任务须携带类别");}
@@ -147,7 +154,7 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
         return Ok(wrap(&target,kind,row,category));
     }
     if id!="task.record.output" {bail!("未知任务操作");}
-    let stream=a["stream"].as_str().unwrap_or(match kind {"command"=>"stdout","transfer"=>"results",_=>"log"});
+    let stream=a["stream"].as_str().unwrap_or(match kind {"command"=>"stdout","transfer" if target.task_access=>"results",_=>"log"});
     let offset=a["offset"].as_u64().unwrap_or(0);
     let mut result=match kind {
         "command"=>target.terminal(node,"background-output",&json!({"id":job,"stream":stream,"offset":offset,
@@ -186,5 +193,14 @@ pub(super) fn transfer(node:&Node,a:&Value,cancel:bool)->Result<Value> {
     result["job"]=a["job"].clone();
     result["task"]=target.reference("transfer",&a["job"],None);
     if target.local(){result["access_device"]=json!(target.id);}
+    Ok(result)
+}
+
+pub(super) fn managed_job(node:&Node,a:&Value,op:&str,params:&Value,category:&str)->Result<Value> {
+    let target=select(node,a,"device",true)?;
+    let mut result=manage_write(node,&target.args(),op,params)?;
+    if result["job"].is_string() {
+        result["task"]=target.reference("management",&result["job"],Some(category));
+    }
     Ok(result)
 }

@@ -532,10 +532,6 @@
               "type": "string",
               "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
             },
-            "connection": {
-              "type": "string",
-              "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
-            },
             "kind": {
               "type": "string",
               "enum": [
@@ -565,7 +561,7 @@
             "id"
           ],
           "additionalProperties": false,
-          "description": "原创建或列表返回的 task 引用；跨接入节点时可在核对同一所有者账户后更新 connection。"
+          "description": "创建或列表返回的稳定 task 引用。读取时按真实设备及原账户查找，不依赖连接代次；取消远端任务时另传当前 connection。"
         }
       },
       "required": [
@@ -608,10 +604,6 @@
               "type": "string",
               "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
             },
-            "connection": {
-              "type": "string",
-              "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
-            },
             "kind": {
               "type": "string",
               "enum": [
@@ -641,7 +633,7 @@
             "id"
           ],
           "additionalProperties": false,
-          "description": "原创建或列表返回的 task 引用；跨接入节点时可在核对同一所有者账户后更新 connection。"
+          "description": "创建或列表返回的稳定 task 引用。读取时按真实设备及原账户查找，不依赖连接代次；取消远端任务时另传当前 connection。"
         },
         "stream": {
           "type": "string",
@@ -713,10 +705,6 @@
               "type": "string",
               "description": "返回的实际执行/所有者账户。访问已存在对象时保留此值；不得通过变更配对账户访问原账户对象。"
             },
-            "connection": {
-              "type": "string",
-              "description": "目标当前配对代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
-            },
             "kind": {
               "type": "string",
               "enum": [
@@ -746,7 +734,11 @@
             "id"
           ],
           "additionalProperties": false,
-          "description": "原创建或列表返回的 task 引用；跨接入节点时可在核对同一所有者账户后更新 connection。"
+          "description": "创建或列表返回的稳定 task 引用。读取时按真实设备及原账户查找，不依赖连接代次；取消远端任务时另传当前 connection。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端取消必须携带当前配对代次，取自 get_device_status；本机省略。任务引用自身不携带连接代次。"
         }
       },
       "required": [

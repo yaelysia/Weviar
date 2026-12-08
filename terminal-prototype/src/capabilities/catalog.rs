@@ -239,10 +239,15 @@ fn row_for<'a>(rows: &'a [Value], id: &str) -> Option<&'a Value> {
 }
 fn availability(op: &Operation, row: &Value) -> Value {
     let caps = &row["capabilities"];
+    let raw_ssh=op.id=="terminal.command.run" && row["paired"]==true && row["reachable"]==true;
     let state = if row["connection_state"] == "unpaired" {
         "unpaired"
     } else if row["connection_state"] == "offline" {
         "unreachable"
+    } else if raw_ssh {
+        // Older nodes and SSH-only accounts can execute raw SSH commands;
+        // the structured helper and its working-directory option are not implied.
+        "candidate"
     } else if row["connection_state"] != "local" && row["connection_state"] != "online" {
         "unknown"
     } else if !op.required_capabilities.iter().all(|cap|
@@ -258,7 +263,7 @@ fn availability(op: &Operation, row: &Value) -> Value {
     };
     json!({"device":row["id"],"state":state,"checked_at":row["checked_at"],
         "capability_source":row["capability_source"],
-        "note":"Cached support/connection only; target account, paths and actual execution conditions are checked by the operation."})
+        "note":if raw_ssh {"Raw SSH is a candidate; structured execution requires the target account's helper. Actual conditions are checked when called."}else{"Cached support/connection only; target account, paths and actual execution conditions are checked by the operation."}})
 }
 fn list(host: &mut impl Host, args: &Map<String,Value>) -> Result<Value,String> {
     validate(&json!(args), &schema_list(), "arguments")?;
@@ -425,6 +430,16 @@ mod tests {
         let policy=crate::storage::cloud::default_policy();
         assert!(call("call_capability",json!({"id":"storage.cloud.set_policy","arguments":{"device":"local","remote":"fixture","policy":policy}})).is_ok());
         assert!(call("call_capability",json!({"id":"storage.cloud.set_policy","arguments":{"device":"local","remote":"fixture","policy":{"upload_limit":0}}})).is_err());
+    }
+    #[test]
+    fn m2_task_reference_does_not_depend_on_pairing_generation() {
+        let task=json!({"kind":"command","owner_device":"device","owner_account":"fixture","id":"a".repeat(32)});
+        assert!(call("get_task",json!({"task":task})).is_ok());
+        assert!(call("cancel_task",json!({"task":task,"connection":"current-generation"})).is_ok());
+        assert!(call("get_task",json!({"task":{"kind":"command","owner_device":"device"}})).is_err());
+        assert!(call("run_command",json!({"device":"local","command":"exit 7","timeout_seconds":31})).is_err());
+        assert!(call("create_terminal",json!({"device":"local","rows":0})).is_err());
+        assert!(call("call_capability",json!({"id":"task.record.respond","arguments":{"task":task}})).is_err());
     }
     #[test]
     fn search_group_and_pagination_with_honest_availability() {

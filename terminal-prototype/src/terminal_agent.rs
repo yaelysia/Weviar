@@ -51,7 +51,12 @@ fn shell(v: &Value) -> Result<Command> {
             cmd
         }
         "powershell" => {
-            let mut cmd=Command::new(if cfg!(windows) {"powershell.exe"}else{"pwsh"});
+            let program=if cfg!(windows) {
+                env::var_os("SystemRoot").or_else(||env::var_os("WINDIR"))
+                    .map(|p|PathBuf::from(p).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+                    .unwrap_or_else(||PathBuf::from("powershell.exe"))
+            }else{PathBuf::from("pwsh")};
+            let mut cmd=Command::new(program);
             // Set UTF-8 and preserve the last native exit code. The script is
             // explicit user code, not interpolated into a transport command.
             let code=format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $global:LASTEXITCODE=0; & {{\n{script}\n}}; if (-not $?) {{ if ($LASTEXITCODE -ne 0) {{exit $LASTEXITCODE}}; exit 1 }}; exit $LASTEXITCODE");
@@ -186,6 +191,7 @@ fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
     let _=shell(v)?;
     number(v,"timeout_seconds",0,0,604800)?;
     let worker=dunce::canonicalize(worker.context("当前执行账户缺少 Workbench 工作进程组件")?)?;
+    terminal::client(&terminal::home()?,"ping","").context("当前执行账户的持久进程服务不可用")?;
     // The durable receipt precedes submission; retry with the same ID never
     // launches a second process even when the transport result is unknown.
     let mut bytes=[0u8;8];

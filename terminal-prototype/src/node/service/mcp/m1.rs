@@ -53,7 +53,7 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
         "device.update.launcher_register" => access(node,"launcher-register",json!({"path":a["path"]})),
         "device.update.launcher_refresh" => access(node,"launcher-refresh",json!({})),
         "device.component.install_skill" => write("agent-install",json!({"agent":a["agent"]})),
-        "device.component.agent_cli" => write("agent-cli",json!({"agent":a["agent"],"mode":a["mode"]})),
+        "device.component.agent_cli" => super::m2::managed_job(node,a,"agent-cli", &json!({"agent":a["agent"],"mode":a["mode"]}),a["agent"].as_str().unwrap_or("")),
         "device.logs.read" => read("logs",json!({"kind":a["kind"]})),
         "agent.provider.list" => read("agent-info",json!({})),
         "agent.provider.refresh" => read("agent-refresh",json!({})),
@@ -64,7 +64,7 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
         "system.power.get" => read("power-info",json!({})),
         "system.power.shutdown" | "system.power.reboot" | "system.power.suspend" => {
             let action=match id {"system.power.shutdown"=>"shutdown","system.power.reboot"=>"reboot",_=>"sleep"};
-            write("power-action",json!({"action":action}))
+            super::m2::managed_job(node,a,"power-action",&json!({"action":action}),"power")
         }
         "system.power.wake" => write("power-wake",json!({"mac":a["mac"],"broadcast":a["broadcast"]})),
         "storage.transfer.start" => {
