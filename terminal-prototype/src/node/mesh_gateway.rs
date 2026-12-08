@@ -20,6 +20,7 @@ use wire::*;
 
 struct Stream {
     endpoint: String,
+    member: String,
     incarnation: String,
     socket: TcpStream,
     sshd: TcpStream,
@@ -44,7 +45,7 @@ pub struct Gateway {
     serving: AtomicUsize,
     closed: AtomicBool,
     streams: Mutex<HashMap<u64,Stream>>,
-    last_members: Mutex<Vec<(String,String)>>,
+    last_members: Mutex<Vec<(String,String,String)>>,
     ticket: Mutex<Option<Application>>,
     verifying: AtomicUsize,
 }
@@ -99,7 +100,7 @@ impl Gateway {
         }
     }
 
-    pub fn prune(&self, active:&[(String,String)]) {
+    pub fn prune(&self, active:&[(String,String,String)]) {
         let mut previous=self.last_members.lock().unwrap();
         if previous.as_slice() == active && !self.closed.load(Ordering::Acquire) {
             return;
@@ -109,7 +110,7 @@ impl Gateway {
             // A legacy SSH stream has no authenticated member label until sshd
             // authenticates it, so close it conservatively on any revocation.
             let keep = if stream.endpoint.is_empty() { !removal && !self.closed.load(Ordering::Acquire) }
-                else {active.iter().any(|(e,i)| *e == stream.endpoint && *i == stream.incarnation)};
+                else {active.iter().any(|(e,m,i)| *e == stream.endpoint && *m == stream.member && *i == stream.incarnation)};
             if !keep {
                 let _ = stream.socket.shutdown(Shutdown::Both);
                 let _ = stream.sshd.shutdown(Shutdown::Both);
@@ -208,7 +209,7 @@ impl Gateway {
             {
                 let mut streams=self.streams.lock().unwrap();
                 ensure!(!self.closed.load(Ordering::Acquire) && node.mesh_ssh_port()==Some(port) && node.mesh_legacy_allowed(),"旧连接已停止。");
-                streams.insert(id,Stream{endpoint:String::new(),incarnation:String::new(),
+                streams.insert(id,Stream{endpoint:String::new(),member:String::new(),incarnation:String::new(),
                     socket:socket.try_clone()?,sshd:service.try_clone()?});
             }
             let result=bridge(socket,service);
@@ -228,6 +229,17 @@ impl Gateway {
         let previous=self.verifying.fetch_add(1,Ordering::AcqRel);
         let verification=Verification(&self.verifying);
         ensure!(previous < 8,"织域正在核验其他请求。");
+        if h.action == Action::Depart {
+            let target = h.target_member.as_deref().filter(|m|hex(m,64)).context("缺少退出通知接收身份。")?;
+            ensure!(hex(&h.to,64) && hex(&h.target_incarnation,32) && hex(&h.domain,64) && h.ticket.is_none(),
+                "退出通知无效。");
+            if let Some(ended)=mesh::ended_receipt(&self.state,&h.to,target,&h.target_incarnation)? {
+                // A retired recipient no longer needs this notice. Its old
+                // key signed this before rotation. No old roster crosses domains.
+                return write(&mut socket,&Challenge { nonce: String::new(), digest:String::new(),
+                    signature:String::new(), ended:Some(ended) },HEADER_LIMIT);
+            }
+        }
         let local = if h.action == Action::Admit {
             self.pending(&h)?
         } else {
@@ -239,13 +251,14 @@ impl Gateway {
                 "织域身份不匹配。");
             mesh::current_profile(&self.state)?.context("本机没有成员身份。")?
         };
-        ensure!(h.to == local.endpoint && h.target_incarnation == local.incarnation,"目标成员身份已变化。");
+        ensure!(h.to == local.endpoint && h.target_incarnation == local.incarnation &&
+            h.target_member.as_ref().is_none_or(|m|m==&local.member), "目标成员身份已变化。");
         let before = mesh::active(&self.state)?;
         if h.action == Action::Ssh { ensure!(before.iter().any(|p|p.same_enrollment(&local)),"本机已退出织域。"); }
-        let local_hash = if h.action == Action::Admit { String::new() } else { digest(&mesh::export(&self.state)?)? };
+        let local_hash = if matches!(h.action, Action::Admit|Action::Depart) { String::new() } else { digest(&mesh::export(&self.state)?)? };
         let nonce = nonce()?;
         let signature = mesh::sign(&self.state,&transcript("server",&h,&nonce,&local_hash,"")?)?;
-        write(&mut socket,&Challenge { nonce:nonce.clone(),digest:local_hash.clone(),signature },HEADER_LIMIT)?;
+        write(&mut socket,&Challenge { nonce:nonce.clone(),digest:local_hash.clone(),signature,ended:None },HEADER_LIMIT)?;
         let req:Request = read(&mut socket,PROOF_LIMIT)?;
         if let Some(proof)=&req.proof {
             ensure!(proof["domain"] == h.domain,"织域证明与握手不匹配。");
@@ -254,12 +267,24 @@ impl Gateway {
         }
         let supplied = req.proof.as_ref().map(digest).transpose()?.unwrap_or_else(||local_hash.clone());
         ensure!(h.action == Action::Admit || h.digest == supplied,"织域名册摘要不匹配。");
-        mesh::verify(&h.member,&transcript("client",&h,&nonce,&local_hash,&supplied)?,&req.signature)?;
+        if h.action != Action::Depart {
+            ensure!(req.departing.is_none(), "无效的织域请求。");
+            mesh::verify(&h.member,&transcript("client",&h,&nonce,&local_hash,&supplied)?,&req.signature)?;
+        }
         let respond = |socket:&mut TcpStream,reply:Reply| -> Result<()> {
             let signature=mesh::sign(&self.state,&receipt(&h,&nonce,&reply)?)?;
             write(socket,&SignedReply {reply,signature},PROOF_LIMIT)
         };
         ensure!(!self.closed.load(Ordering::Acquire), "节点已停止接入。");
+        if h.action == Action::Depart {
+            let old = req.departing.as_ref().context("缺少退出身份。")?;
+            let proof = req.proof.as_ref().context("缺少退出记录。")?;
+            ensure!(req.signature.is_empty() && old.endpoint==h.from && old.member==h.member &&
+                old.incarnation==h.incarnation && mesh::verify_self_departure(proof,old)?,
+                "本次请求只能送达该身份已签署的退出记录。");
+            mesh::merge(&self.state,proof)?;
+            return respond(&mut socket, Reply { proof:None, applied:node.apply_mesh().is_ok() });
+        }
         if h.action == Action::Admit {
             let proof = req.proof.as_ref().context("缺少织域名册。")?;
             // Serialize compare-and-adopt so a reissued application or a second
@@ -334,7 +359,7 @@ impl Gateway {
             let now = mesh::active(&self.state)?;
             ensure!(!self.closed.load(Ordering::Acquire) && node.mesh_ssh_port()==Some(port) && now.iter().any(|p|p.same_enrollment(&local)) && now.iter().any(matches),
                 "成员已退役。");
-            live.insert(id,Stream { endpoint:h.from.clone(),incarnation:h.incarnation.clone(),socket:socket.try_clone()?,sshd:service.try_clone()? });
+            live.insert(id,Stream { endpoint:h.from.clone(),member:h.member.clone(),incarnation:h.incarnation.clone(),socket:socket.try_clone()?,sshd:service.try_clone()? });
         }
         let result = respond(&mut socket,reply);
         drop(verification);

@@ -11,7 +11,7 @@ pub(super) const HEADER_LIMIT: usize = 16 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Action { Admit, Sync, Ssh }
+pub(super) enum Action { Admit, Sync, Ssh, Depart }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +23,8 @@ pub(super) struct Hello {
     pub incarnation: String,
     pub to: String,
     pub target_incarnation: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub target_member: Option<String>,
     pub nonce: String,
     pub digest: String,
     pub ticket: Option<String>,
@@ -33,12 +35,16 @@ pub(super) struct Challenge {
     pub nonce: String,
     pub digest: String,
     pub signature: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub ended: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Request {
     pub proof: Option<Value>,
     pub signature: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub departing: Option<mesh::Profile>,
 }
 
 #[derive(Serialize, Deserialize)]

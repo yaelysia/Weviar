@@ -81,7 +81,7 @@ impl Gateway {
             let mut streams = self.streams.lock().unwrap();
             ensure!(!self.closed.load(Ordering::Acquire) && node.mesh_ssh_port()==Some(port) &&
                 node.permits_legacy_key(&request.from,&request.key)?, "旧 SSH 连接已失效。");
-            streams.insert(id,Stream{endpoint:String::new(),incarnation:String::new(),
+            streams.insert(id,Stream{endpoint:String::new(),member:String::new(),incarnation:String::new(),
                 socket:socket.try_clone()?,sshd:sshd.try_clone()?});
         }
         node.verified_legacy_stream(&request.from,&request.key);

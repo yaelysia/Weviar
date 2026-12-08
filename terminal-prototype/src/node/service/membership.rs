@@ -22,7 +22,7 @@ struct Schedule {
     busy: bool,
     next: Instant,
     due: BTreeMap<String,(Instant,u32)>,
-    signature: Vec<(String,String,u16)>,
+    signature: Vec<(String,String,String,u16)>,
     confirmed: BTreeSet<String>,
     reconcile: Instant,
 }
@@ -115,7 +115,7 @@ impl Node {
         view["migration_pending"]=json!(self.legacy_candidates());
         let plan=self.fabric.schedule.lock().unwrap();
         let local=self.membership_identity();
-        let mut pending:BTreeSet<_>=plan.signature.iter().filter(|_|view["domain"].is_string()).map(|(id,_,_)|id.clone())
+        let mut pending:BTreeSet<_>=plan.signature.iter().filter(|_|view["domain"].is_string()).map(|(id,_,_,_)|id.clone())
             .filter(|id| id!=&local && !plan.confirmed.contains(id)).collect();
         drop(plan);
         if let Ok(departures)=self.departures() { pending.extend(departures.into_values().map(|(_,id)|id)); }
@@ -214,7 +214,7 @@ impl Node {
         let known: HashSet<_> = history.iter().map(|p| p.endpoint.clone()).collect();
         self.fabric.inbound.lock().unwrap().retain(|id| enrolled && !known.contains(id));
         if !enrolled { self.gateway.disconnect_ssh(); }
-        self.gateway.prune(&wanted.iter().map(|p|(p.endpoint.clone(),p.incarnation.clone())).collect::<Vec<_>>());
+        self.gateway.prune(&wanted.iter().map(|p|(p.endpoint.clone(),p.member.clone(),p.incarnation.clone())).collect::<Vec<_>>());
         let left = key_available && !enrolled && !conflicted && own_instance.is_some_and(|own|
             history.iter().any(|p| p.incarnation==own.incarnation && p.member==own.member));
 
@@ -227,9 +227,10 @@ impl Node {
             })() { errors.push(format!("退出通知：{e}")); }
         }
 
+        let mut revocations_applied = true;
         let migrated = match mesh_keys::load_legacy(&self.state.join("mesh/legacy-keys.json")) {
             Ok(mut keys) => { keys.retain(|id, _| known.contains(id) || left); keys }
-            Err(e) => { errors.push(format!("旧 SSH 授权：{e}")); BTreeMap::new() }
+            Err(e) => { revocations_applied = false; errors.push(format!("旧 SSH 授权：{e}")); BTreeMap::new() }
         };
         let blocked = match mesh_keys::apply(&self.state, &domain, &wanted, &migrated) {
             Ok(blocked) => {
@@ -240,6 +241,7 @@ impl Node {
                 blocked
             }
             Err(e) => {
+                revocations_applied = false;
                 errors.push(format!("本机 SSH 授权：{e}"));
                 wanted.iter().map(|p| p.endpoint.clone()).collect()
             }
@@ -265,6 +267,7 @@ impl Node {
         if !enrolled && !left {
             self.peers.suspend_members();
         } else if let Err(e) = self.peers.project_members(&wanted, &known, &legacy, left) {
+            revocations_applied = false;
             errors.push(format!("本机设备连接：{e}"));
         }
         let error = (!errors.is_empty()).then(|| errors.join("；"));
@@ -272,7 +275,7 @@ impl Node {
             "endpoint":p.endpoint, "incarnation":p.incarnation, "name":p.name,"member":p.member,
             "ssh_user":p.ssh_user,"status":"active","local":p.member==self_key,"applied":!blocked.contains(&p.endpoint)
         })).collect();
-        let mut signature: Vec<_> = active.iter().map(|p|(p.endpoint.clone(),p.incarnation.clone(),p.control_port)).collect();
+        let mut signature: Vec<_> = active.iter().map(|p|(p.endpoint.clone(),p.member.clone(),p.incarnation.clone(),p.control_port)).collect();
         signature.sort();
         let mut schedule = self.fabric.schedule.lock().unwrap();
         if schedule.signature != signature {
@@ -288,10 +291,14 @@ impl Node {
             "ssh_user":p.ssh_user,"local":is_ours(p)
         })).collect();
         *self.fabric.view.lock().unwrap() = json!({"domain":(enrolled || conflicted).then_some(domain),"left":left,
-            "unavailable":!key_available,"conflicted":conflicted,"conflicts":conflict_rows,"members":rows,
+            "revocations_applied":revocations_applied,"unavailable":!key_available,"conflicted":conflicted,"conflicts":conflict_rows,"members":rows,
             "error":error,"requires_shared_admin":error.as_deref().is_some_and(|e|e.contains("需要确认使用本机 Windows"))});
         if let Some(e) = error { bail!("{e}"); }
         Ok(())
+    }
+
+    pub(crate) fn mesh_revocations_applied(&self) -> bool {
+        self.fabric.view.lock().unwrap()["revocations_applied"] == true
     }
 
     pub(crate) fn mesh_access_applied(&self, endpoint: &str, incarnation: &str) -> bool {
@@ -350,7 +357,7 @@ impl Node {
         let mut tasks:BTreeSet<String>=self.legacy_candidates().into_iter().collect();
         if self.fabric.view.lock().unwrap()["domain"].is_string() {
             let local=self.membership_identity();
-            let active:BTreeSet<_>=plan.signature.iter().map(|(id,_,_)|id.as_str()).collect();
+            let active:BTreeSet<_>=plan.signature.iter().map(|(id,_,_,_)|id.as_str()).collect();
             // Deliver a retirement to the old installation when it returns.
             // After acknowledgement it no longer participates in regular sync.
             tasks.extend(mesh::history(&self.state)?.into_iter()

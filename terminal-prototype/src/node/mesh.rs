@@ -22,6 +22,7 @@ const NORMAL_PROOF_BYTES: usize = 4 << 20;
 const PROOF_LIMIT: usize = 7 << 20;
 const MIGRATION_CONTEXT: &[u8] = b"Weviar/legacy-domain-union/v1\0";
 const AUTH_CONTEXT: &[u8] = b"Weviar/member-session/v1\0";
+const ENDED_CONTEXT: &[u8] = b"Weviar/admission-ended/v1\0";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -211,6 +212,61 @@ pub fn verify(member: &str, data: &[u8], signature: &str) -> Result<()> {
     verify_prefixed(member, AUTH_CONTEXT, data, signature)
 }
 
+fn end_path(state:&Path,endpoint:&str,member:&str,incarnation:&str)->Result<PathBuf> {
+    ensure!(hex_id(endpoint,64) && hex_id(member,64) && hex_id(incarnation,32), "退域回执身份无效。");
+    Ok(directory(state).join("ended").join(format!("{member}-{incarnation}.sig")))
+}
+
+fn verify_ended(endpoint:&str,member:&str,incarnation:&str,sig:&str)->Result<()> {
+    verify_prefixed(member,ENDED_CONTEXT,&serde_json::to_vec(&(endpoint,member,incarnation))?,sig)
+}
+
+pub fn verify_ended_receipt(profile:&Profile,sig:&str)->Result<()> {
+    verify_ended(&profile.endpoint,&profile.member,&profile.incarnation,sig)
+}
+
+fn saved_end(path:&Path,endpoint:&str,member:&str,incarnation:&str)->Result<Option<String>> {
+    let signature=match fs::read_to_string(path) {
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+        result=>result?,
+    };
+    verify_ended(endpoint,member,incarnation,&signature)?;
+    Ok(Some(signature))
+}
+
+// The caller has verified a retirement for this exact locally installed
+// profile and holds the writer lock. The receipt authorizes no other action.
+fn record_end(state:&Path,p:&Profile)->Result<Option<String>> {
+    let path=end_path(state,&p.endpoint,&p.member,&p.incarnation)?;
+    if let Some(sig)=saved_end(&path,&p.endpoint,&p.member,&p.incarnation)? {return Ok(Some(sig));}
+    let named=signing_path(state,&p.member)?;
+    let bootstrap=directory(state).join("member.pk8");
+    let source=if named.try_exists()? {named} else {bootstrap};
+    // Losing a previous private key cannot prevent a fresh, explicit entry.
+    if !source.try_exists()? {return Ok(None);}
+    let bytes=fs::read(source)?;
+    let Ok(key)=Ed25519KeyPair::from_pkcs8(&bytes) else {return Ok(None);};
+    if hex(key.public_key().as_ref())!=p.member {return Ok(None);}
+    let message=serde_json::to_vec(&(&p.endpoint,&p.member,&p.incarnation))?;
+    let signature=STANDARD.encode(key.sign(&payload(ENDED_CONTEXT,&message)).as_ref());
+    private_directory(path.parent().unwrap())?;
+    durable_replace(&path,signature.as_bytes())?;
+    Ok(Some(signature))
+}
+
+pub fn ended_receipt(state:&Path,endpoint:&str,member:&str,incarnation:&str)->Result<Option<String>> {
+    let path=end_path(state,endpoint,member,incarnation)?;
+    if let Some(sig)=saved_end(&path,endpoint,member,incarnation)? {return Ok(Some(sig));}
+    let _guard=lock(state)?;
+    // The descriptor may have already rotated while this request waited.
+    if let Some(sig)=saved_end(&path,endpoint,member,incarnation)? {return Ok(Some(sig));}
+    let Some(local)=current_profile(state)? else {return Ok(None);};
+    if local.endpoint!=endpoint || local.member!=member || local.incarnation!=incarnation {return Ok(None);}
+    let Some(data)=load(state)? else {return Ok(None);};
+    if !data.view.removed.contains(&Instance::from(&local)) {return Ok(None);}
+    record_end(state,&local)
+}
+
 pub fn identity_path(state: &Path, incarnation: &str) -> Result<PathBuf> {
     ensure!(hex_id(incarnation,32), "入域代次无效。");
     Ok(directory(state).join(format!("login-{incarnation}")))
@@ -259,6 +315,7 @@ pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port
     }
     // A stored copy of a retired control credential cannot sign for the
     // next enrollment, even when the Pigeons endpoint is unchanged.
+    if let Some(retired)=&prior {record_end(state,retired)?;}
     let fresh=prior.as_ref().map(|_|Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
         .map_err(|_|anyhow!("无法生成新代次的成员签名私钥。"))).transpose()?;
     let member=if let Some(pk8)=&fresh {
@@ -685,398 +742,7 @@ fn departure_proof(state:&Path, profile:&Profile, self_only:bool)->Result<Option
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn key(seed:u8)->String {
-        let mut bytes=b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
-        bytes.extend([seed;32]);
-        format!("ssh-ed25519 {}",STANDARD.encode(bytes))
-    }
-    fn participant(state:&Path, endpoint:u8, generation:u8)->Profile {
-        let member=local_member(state).unwrap();
-        let p=Profile{
-            endpoint:hex(&[endpoint;32]),member,incarnation:hex(&[generation;16]),
-            ssh_user:"fixture".into(),control_port:18769, public_key:key(endpoint.wrapping_add(generation)),
-            host_keys:vec![key(endpoint)], name:format!("fixture-{endpoint}"),
-        };
-        super::super::write_json(&directory(state).join("profile.json"),&json!(p)).unwrap();
-        p
-    }
-
-    #[test]
-    fn offline_roster_is_portable_and_old_retirement_does_not_revoke_rejoin() {
-        let a=tempfile::tempdir().unwrap();
-        let b=tempfile::tempdir().unwrap();
-        let c=tempfile::tempdir().unwrap();
-        let pa=participant(a.path(),10,1);
-        let pb=participant(b.path(),20,1);
-        let pc=participant(c.path(),30,1);
-        create(a.path(),&pa).unwrap();
-        admit(a.path(),&pb).unwrap();
-        adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
-        admit(a.path(),&pc).unwrap();
-        let admission=export(a.path()).unwrap();
-        adopt(c.path(),&admission,&pc).unwrap();
-        // Only B and C are available. No direct SSH trust or original issuer
-        // is needed to validate the transferable state.
-        assert_eq!(preview(b.path(),&export(c.path()).unwrap()).unwrap().len(),3);
-        merge(b.path(),&export(c.path()).unwrap()).unwrap();
-        retire(b.path(),&pc.endpoint,&pc.incarnation).unwrap();
-        let withdrawal=removal_proof(b.path(),&pc).unwrap().unwrap();
-        assert!(self_departure_proof(b.path(),&pc).unwrap().is_none());
-        merge(c.path(),&withdrawal).unwrap();
-        assert!(!active(c.path()).unwrap().contains(&pc));
-        merge(c.path(),&admission).unwrap();
-        let new_pc=participant(c.path(),30,2);
-        admit(b.path(),&new_pc).unwrap();
-        adopt(c.path(),&export(b.path()).unwrap(),&new_pc).unwrap();
-        merge(c.path(),&withdrawal).unwrap();
-        assert!(active(c.path()).unwrap().contains(&new_pc));
-        assert!(!active(c.path()).unwrap().contains(&pc));
-        assert!(retire(b.path(),&new_pc.endpoint,&pc.incarnation).is_ok());
-        assert!(active(b.path()).unwrap().contains(&new_pc));
-        retire(b.path(),&pa.endpoint,&pa.incarnation).unwrap();
-        merge(c.path(),&export(b.path()).unwrap()).unwrap();
-        assert!(active(c.path()).unwrap().contains(&new_pc));
-        assert!(!active(c.path()).unwrap().contains(&pa));
-    }
-
-    #[test]
-    fn provisional_admission_does_not_grant_access_until_committed() {
-        let a=tempfile::tempdir().unwrap();
-        let b=tempfile::tempdir().unwrap();
-        let pa=participant(a.path(),1,1);
-        let pb=participant(b.path(),2,1);
-        create(a.path(),&pa).unwrap();
-        let before=export(a.path()).unwrap();
-        let offer=admission_offer(a.path(),&pa,&pb).unwrap();
-        assert_eq!(export(a.path()).unwrap(),before);
-        assert!(!active(a.path()).unwrap().contains(&pb));
-        adopt(b.path(),&offer,&pb).unwrap();
-        merge(a.path(),&export(b.path()).unwrap()).unwrap();
-        assert!(active(a.path()).unwrap().contains(&pb));
-        retire(b.path(),&pa.endpoint,&pa.incarnation).unwrap();
-        merge(a.path(),&export(b.path()).unwrap()).unwrap();
-        assert!(admission_offer(a.path(),&pa,&pb).is_err());
-    }
-
-    #[test]
-    fn changed_control_port_reaches_offline_member_and_keeps_key_identity() {
-        let a=tempfile::tempdir().unwrap();
-        let b=tempfile::tempdir().unwrap();
-        let pa=participant(a.path(),1,1);
-        let pb=participant(b.path(),2,1);
-        create(a.path(),&pa).unwrap();
-        admit(a.path(),&pb).unwrap();
-        adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
-        let previous=export(b.path()).unwrap();
-        assert!(update_control_port(a.path(),19876).unwrap());
-        assert!(!update_control_port(a.path(),19876).unwrap());
-        let local=current_profile(a.path()).unwrap().unwrap();
-        assert!(local.same_enrollment(&pa));
-        assert_eq!(local.control_port,19876);
-        merge(b.path(),&export(a.path()).unwrap()).unwrap();
-        merge(a.path(),&previous).unwrap();
-        for state in [a.path(),b.path()] {
-            let changed=last_profile(state,&pa.endpoint).unwrap().unwrap();
-            assert_eq!(changed.control_port,19876);
-            assert_eq!(changed.public_key,pa.public_key);
-            assert_eq!(changed.host_keys,pa.host_keys);
-        }
-    }
-
-    #[test]
-    fn independent_withdrawals_survive_offline_merge_and_remain_portable() {
-        let a=tempfile::tempdir().unwrap();
-        let b=tempfile::tempdir().unwrap();
-        let c=tempfile::tempdir().unwrap();
-        let pa=participant(a.path(),1,1);
-        let pb=participant(b.path(),2,1);
-        let pc=participant(c.path(),3,1);
-        create(a.path(),&pa).unwrap();
-        admit(a.path(),&pb).unwrap();
-        admit(a.path(),&pc).unwrap();
-        adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
-        adopt(c.path(),&export(a.path()).unwrap(),&pc).unwrap();
-        retire(b.path(),&pc.endpoint,&pc.incarnation).unwrap();
-        retire(a.path(),&pb.endpoint,&pb.incarnation).unwrap();
-        let left=export(b.path()).unwrap();
-        let right=export(a.path()).unwrap();
-        merge(b.path(),&right).unwrap();
-        merge(a.path(),&left).unwrap();
-        for state in [a.path(),b.path()] {
-            assert_eq!(active(state).unwrap(),vec![pa.clone()]);
-            let removal=removal_proof(state,&pc).unwrap().unwrap();
-            assert!(verify_removal(&removal,&pc).unwrap());
-            merge(c.path(),&removal).unwrap();
-            assert!(!active(c.path()).unwrap().contains(&pc));
-        }
-    }
-
-    #[test]
-    fn ordinary_capacity_preserves_retirement_and_offline_delivery() {
-        let a=tempfile::tempdir().unwrap();
-        let b=tempfile::tempdir().unwrap();
-        let c=tempfile::tempdir().unwrap();
-        let pa=participant(a.path(),1,1);
-        let pb=participant(b.path(),2,1);
-        let pc=participant(c.path(),3,1);
-        create(a.path(),&pa).unwrap();
-        admit(a.path(),&pb).unwrap();
-        let mut full=decode(&export(a.path()).unwrap()).unwrap();
-        let mut parents=full.heads();
-        let members=BTreeSet::from([Instance::from(&pa),Instance::from(&pb)]);
-        while full.entries.len()<ledger::CHANGE_LIMIT {
-            let receipt=signed(a.path(),Checkpoint {domain:full.domain.clone(),
-                parents,actor:Instance::from(&pa),change:Change::Confirm {members:members.clone()}}).unwrap();
-            let id=receipt.id().unwrap();
-            full.entries.insert(id.clone(),receipt);
-            parents=BTreeSet::from([id]);
-        }
-        save(a.path(),&full).unwrap();
-        let published=export(a.path()).unwrap();
-        adopt(b.path(),&published,&pb).unwrap();
-        assert_eq!(export(b.path()).unwrap(),published);
-        // A change independently signed against the penultimate slot must
-        // still merge, even though the union now exceeds the issuance limit.
-        let mut other=full.clone();
-        let tip=other.heads().into_iter().next().unwrap();
-        other.entries.remove(&tip);
-        let event=signed(b.path(),Checkpoint{domain:other.domain.clone(),parents:other.heads(),
-            actor:Instance::from(&pb),change:Change::ControlPort(20817)}).unwrap();
-        other.entries.insert(event.id().unwrap(),event);
-        merge(a.path(),&serde_json::to_value(other).unwrap()).unwrap();
-        assert_eq!(active(a.path()).unwrap().iter().find(|p|p.member==pb.member).unwrap().control_port,20817);
-        assert!(admission_offer(a.path(),&pa,&pc).is_err());
-        retire(a.path(),&pb.endpoint,&pb.incarnation).unwrap();
-        let proof=removal_proof(a.path(),&pb).unwrap().unwrap();
-        assert!(verify_removal(&proof,&pb).unwrap());
-        merge(b.path(),&proof).unwrap();
-        assert_eq!(active(b.path()).unwrap(),vec![pa]);
-    }
-
-    #[test]
-    fn conflicting_enrollments_are_visible_for_recovery_without_granting_access() {
-        let a=tempfile::tempdir().unwrap();
-        let b=tempfile::tempdir().unwrap();
-        let c=tempfile::tempdir().unwrap();
-        let d=tempfile::tempdir().unwrap();
-        let pa=participant(a.path(),1,1);
-        let pb=participant(b.path(),2,1);
-        let pc=participant(c.path(),3,1);
-        let mut pd=participant(d.path(),4,2);
-        pd.endpoint=pc.endpoint.clone();
-        pd.incarnation=pc.incarnation.clone();
-        create(a.path(),&pa).unwrap();
-        admit(a.path(),&pb).unwrap();
-        adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
-        admit(a.path(),&pc).unwrap();
-        admit(b.path(),&pd).unwrap();
-        merge(a.path(),&export(b.path()).unwrap()).unwrap();
-        let (_,live,_,conflicts)=roster(a.path()).unwrap().unwrap();
-        assert!(conflicts.contains(&pc) && conflicts.contains(&pd));
-        assert!(!live.contains(&pc) && !live.contains(&pd));
-        assert!(retire(a.path(),&pd.endpoint,&pd.incarnation).is_err());
-        retire_with_member(a.path(),&pd.endpoint,&pd.incarnation,Some(&pd.member)).unwrap();
-        let (_,live,_,conflicts)=roster(a.path()).unwrap().unwrap();
-        assert!(conflicts.is_empty());
-        assert!(live.contains(&pc) && !live.contains(&pd));
-    }
-
-    #[test]
-    fn full_host_key_wire_structure_is_checked_before_pinning() {
-        let short=b"\0\0\0\x07ssh-rsaX";
-        assert!(!key_line(&format!("ssh-rsa {}",STANDARD.encode(short)),false));
-        let rsa=b"\0\0\0\x07ssh-rsa\0\0\0\x03\x01\x00\x01\0\0\0\x02\0\x90";
-        assert!(key_line(&format!("ssh-rsa {}",STANDARD.encode(rsa)),false));
-        assert!(!key_line(&format!("ssh-rsa {}",STANDARD.encode(rsa)),true));
-        let mut trailing=rsa.to_vec();
-        trailing.push(0);
-        assert!(!key_line(&format!("ssh-rsa {}",STANDARD.encode(trailing)),false));
-    }
-
-    #[test]
-    fn a_missing_committed_ledger_cannot_reenable_legacy_connections() {
-        let state=tempfile::tempdir().unwrap();
-        let p=participant(state.path(),1,1);
-        assert_eq!(domain(state.path()).unwrap(),None);
-        create(state.path(),&p).unwrap();
-        fs::remove_file(directory(state.path()).join("ledger.json")).unwrap();
-        assert!(domain(state.path()).is_err());
-        assert!(active(state.path()).is_err());
-        assert!(create(state.path(),&p).is_err());
-    }
-
-    #[test]
-    fn missing_signing_key_does_not_silently_replace_an_enrolled_identity() {
-        let node=tempfile::tempdir().unwrap();
-        let local=participant(node.path(),1,1);
-        create(node.path(),&local).unwrap();
-        fs::remove_file(directory(node.path()).join("member.pk8")).unwrap();
-        assert!(local_member(node.path()).is_err());
-        assert!(sign(node.path(),b"member-session").is_err());
-        assert!(!directory(node.path()).join("member.pk8").exists());
-        assert!(active(node.path()).unwrap().contains(&local));
-    }
-
-    #[test]
-    fn independent_additions_merge_and_unauthorized_state_is_rejected(){
-        let a=tempfile::tempdir().unwrap();let b=tempfile::tempdir().unwrap();
-        let c=tempfile::tempdir().unwrap();let d=tempfile::tempdir().unwrap();
-        let pa=participant(a.path(),1,1);let pb=participant(b.path(),2,1);
-        let pc=participant(c.path(),3,1);let pd=participant(d.path(),4,1);
-        create(a.path(),&pa).unwrap();admit(a.path(),&pb).unwrap();
-        adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
-        admit(a.path(),&pc).unwrap();admit(b.path(),&pd).unwrap();
-        let a_branch=export(a.path()).unwrap();let b_branch=export(b.path()).unwrap();
-        merge(a.path(),&b_branch).unwrap();merge(b.path(),&a_branch).unwrap();
-        // Different nodes may attest the same roster independently. A final
-        // anti-entropy exchange carries those receipts without creating more.
-        merge(a.path(),&export(b.path()).unwrap()).unwrap();
-        merge(b.path(),&export(a.path()).unwrap()).unwrap();
-        assert_eq!(export(a.path()).unwrap(),export(b.path()).unwrap());
-        assert_eq!(active(b.path()).unwrap().len(),4);
-        let mut bad=a_branch;
-        let changes=bad["entries"].as_object_mut().unwrap();
-        changes.values_mut().next().unwrap()["signature"]="invalid".into();
-        assert!(adopt(c.path(),&bad,&pc).is_err());
-        assert!(adopt(c.path(),&b_branch,&pc).is_err());
-        create(c.path(),&pc).unwrap();
-        assert!(merge(b.path(),&export(c.path()).unwrap()).is_err());
-        let sig=sign(b.path(),b"challenge").unwrap();
-        assert!(verify(&pb.member,b"challenge",&sig).is_ok());
-        assert!(verify(&pa.member,b"challenge",&sig).is_err());
-        assert!(verify_prefixed(&pb.member,ledger::CONTEXT,b"challenge",&sig).is_err());
-    }
-
-    #[test]
-    fn independent_roster_confirmation_survives_retirement_of_the_original_terminal() {
-        let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
-        let c=tempfile::tempdir().unwrap(); let d=tempfile::tempdir().unwrap();
-        let e=tempfile::tempdir().unwrap();
-        let pa=participant(a.path(),10,1); let pb=participant(b.path(),20,1);
-        let pc=participant(c.path(),30,1); let pd=participant(d.path(),40,1);
-        let pe=participant(e.path(),50,1);
-        create(a.path(),&pa).unwrap();
-        admit(a.path(),&pb).unwrap(); admit(a.path(),&pd).unwrap();
-        let old_roster=export(a.path()).unwrap();
-        adopt(b.path(),&old_roster,&pb).unwrap(); adopt(d.path(),&old_roster,&pd).unwrap();
-
-        admit(a.path(),&pc).unwrap();
-        let c_joined=export(a.path()).unwrap();
-        adopt(c.path(),&c_joined,&pc).unwrap();
-        admit(c.path(),&pe).unwrap();
-        // D independently verified the complete roster with C and E. A can
-        // now disappear permanently. B has not yet seen either enrollment.
-        merge(d.path(),&export(c.path()).unwrap()).unwrap();
-        let seen_by_d=export(d.path()).unwrap();
-        retire(b.path(),&pa.endpoint,&pa.incarnation).unwrap();
-        let withdrawal=export(b.path()).unwrap();
-        merge(b.path(),&c_joined).unwrap();
-        merge(b.path(),&seen_by_d).unwrap();
-        merge(d.path(),&withdrawal).unwrap();
-        for node in [b.path(), d.path()] {
-            let roster=active(node).unwrap();
-            assert!(roster.contains(&pc) && roster.contains(&pe));
-            assert!(!roster.contains(&pa));
-        }
-    }
-
-    #[test]
-    fn disconnected_migration_cohorts_converge_through_one_legacy_owner_channel() {
-        let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
-        let c=tempfile::tempdir().unwrap(); let d=tempfile::tempdir().unwrap();
-        let pa=participant(a.path(),10,1); let pb=participant(b.path(),20,1);
-        let pc=participant(c.path(),30,1); let pd=participant(d.path(),40,1);
-        seed(a.path(),&pa).unwrap(); seed(b.path(),&pb).unwrap();
-        admit(a.path(),&pc).unwrap(); adopt(c.path(),&export(a.path()).unwrap(),&pc).unwrap();
-        admit(b.path(),&pd).unwrap(); adopt(d.path(),&export(b.path()).unwrap(),&pd).unwrap();
-        // A alone can SSH to B. B returns consent; no SSH from B to A.
-        let offer=migration_consent(b.path(),&domain(a.path()).unwrap().unwrap()).unwrap();
-        assert!(unify_migration(a.path(),&offer,&pc.endpoint).is_err());
-        unify_migration(a.path(),&offer,&pb.endpoint).unwrap();
-        let merged=export(a.path()).unwrap();
-        // The bridge endpoints need not be online when C and D meet later.
-        merge(b.path(),&merged).unwrap();
-        merge(d.path(),&export(b.path()).unwrap()).unwrap();
-        merge(c.path(),&export(d.path()).unwrap()).unwrap();
-        assert_eq!(active(c.path()).unwrap().len(),4);
-        assert_eq!(domain(c.path()).unwrap(),domain(d.path()).unwrap());
-        retire(d.path(),&pb.endpoint,&pb.incarnation).unwrap();
-        let later=export(d.path()).unwrap();
-        merge(c.path(),&later).unwrap();
-        assert!(active(c.path()).unwrap().contains(&pa));
-        assert!(active(c.path()).unwrap().contains(&pd));
-        assert!(!active(c.path()).unwrap().contains(&pb));
-        assert!(verify_removal(&removal_proof(c.path(),&pb).unwrap().unwrap(),&pb).unwrap());
-        assert!(admit(c.path(),&pb).is_err());
-    }
-
-    #[test]
-    fn late_legacy_union_does_not_block_receiving_a_concurrent_withdrawal() {
-        let a=tempfile::tempdir().unwrap();
-        let b=tempfile::tempdir().unwrap();
-        let c=tempfile::tempdir().unwrap();
-        let pa=participant(a.path(),1,1);
-        let pb=participant(b.path(),2,1);
-        let pc=participant(c.path(),3,1);
-        seed(a.path(),&pa).unwrap();
-        admit(a.path(),&pb).unwrap();
-        adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
-        seed(c.path(),&pc).unwrap();
-        let offer=migration_consent(c.path(),&domain(a.path()).unwrap().unwrap()).unwrap();
-        unify_migration(a.path(),&offer,&pc.endpoint).unwrap();
-        let union=export(a.path()).unwrap();
-        retire(b.path(),&pa.endpoint,&pa.incarnation).unwrap();
-        let withdrawal=export(b.path()).unwrap();
-        // The connection established in the isolated cohort cannot attach
-        // its unknown root through an unwitnessed withdrawn installation.
-        merge(b.path(),&union).unwrap();
-        assert_eq!(active(b.path()).unwrap(),vec![pb.clone()]);
-        // The installation that accepted the union still learns it has been
-        // retired. It cannot reject the withdrawal to keep the old SSH grant.
-        merge(a.path(),&withdrawal).unwrap();
-        assert!(!active(a.path()).unwrap().contains(&pa));
-        assert!(active(a.path()).unwrap().contains(&pc));
-    }
-
-    #[test]
-    fn unrelated_roots_are_not_authority_and_explicit_domains_do_not_coalesce() {
-        let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
-        let pa=participant(a.path(),10,1); let pb=participant(b.path(),20,1);
-        create(a.path(),&pa).unwrap(); seed(b.path(),&pb).unwrap();
-        assert!(merge(a.path(),&export(b.path()).unwrap()).is_err());
-        assert!(merge(b.path(),&export(a.path()).unwrap()).is_err());
-        let original=domain(a.path()).unwrap().unwrap();
-        let offer=migration_consent(a.path(),&domain(b.path()).unwrap().unwrap()).unwrap();
-        unify_migration(b.path(),&offer,&pa.endpoint).unwrap();
-        assert_eq!(domain(b.path()).unwrap().unwrap(),original);
-        let c=tempfile::tempdir().unwrap(); let pc=participant(c.path(),30,1);
-        create(c.path(),&pc).unwrap();
-        let offer=migration_consent(c.path(),&original).unwrap();
-        assert!(unify_migration(b.path(),&offer,&pc.endpoint).is_err());
-    }
-
-    #[test]
-    fn stale_signer_cannot_authorize_after_withdrawal_and_departure_proof_is_scoped(){
-        let a=tempfile::tempdir().unwrap(); let b=tempfile::tempdir().unwrap();
-        let c=tempfile::tempdir().unwrap(); let d=tempfile::tempdir().unwrap();
-        let pa=participant(a.path(),10,1); let pb=participant(b.path(),20,1);
-        let pc=participant(c.path(),30,1); let pd=participant(d.path(),40,1);
-        create(a.path(),&pa).unwrap();admit(a.path(),&pb).unwrap();
-        adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
-        retire(a.path(),&pb.endpoint,&pb.incarnation).unwrap();
-        admit(b.path(),&pd).unwrap();
-        merge(a.path(),&export(b.path()).unwrap()).unwrap();
-        assert!(!active(a.path()).unwrap().contains(&pd));
-        admit(a.path(),&pc).unwrap();
-        let proof=removal_proof(a.path(),&pb).unwrap().unwrap();
-        assert!(!serde_json::to_string(&proof).unwrap().contains(&pc.member));
-        assert_eq!(checked(decode(&proof).unwrap()).unwrap().view.active(), vec![pa]);
-    }
-}
+mod tests;
 
 pub fn standalone_active(remote:&Value)->Result<Vec<Profile>> {
     Ok(checked(decode(remote)?)?.view.active())

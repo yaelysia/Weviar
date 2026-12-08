@@ -111,21 +111,30 @@ fn exchange(
     let domain=proof["domain"].as_str().context("织域名册缺少身份。")?.to_owned();
     let hello = Hello { action, domain,
         from:local.endpoint.clone(), member:local.member.clone(), incarnation:local.incarnation.clone(),
-        to:target.endpoint.clone(), target_incarnation:target.incarnation.clone(), nonce:nonce()?,
+        to:target.endpoint.clone(), target_incarnation:target.incarnation.clone(),
+        target_member:(action==Action::Depart).then(||target.member.clone()), nonce:nonce()?,
         digest:digest(&proof)?, ticket: ticket.map(str::to_owned) };
     let mut flight = Flight::connect(state,&target.endpoint)?;
     let input = flight.input.as_mut().context("设备连接缺少输入。")?;
     input.write_all(MAGIC)?;
     write(input,&hello,HEADER_LIMIT)?;
     let c:Challenge = read(&mut flight.output,HEADER_LIMIT)?;
+    if let Some(signature) = &c.ended {
+        ensure!(action == Action::Depart, "目标成员已退出。");
+        mesh::verify_ended_receipt(target,signature)?;
+        return Ok((flight,Reply { proof:None, applied:true }));
+    }
     ensure!(hex(&c.nonce,64) && (c.digest.is_empty() || hex(&c.digest,64)), "对端挑战无效。");
     mesh::verify(&target.member,&transcript("server",&hello,&c.nonce,&c.digest,"")?,&c.signature)?;
     // The displayed application code alone cannot grant access: the addressed
     // applicant must first prove possession of its member signing key.
 
     let hash = digest(&proof)?;
-    let signature = mesh::sign(state,&transcript("client",&hello,&c.nonce,&c.digest,&hash)?)?;
-    let request = Request { proof:(hash != c.digest).then_some(proof), signature };
+    let signature = if action==Action::Depart { String::new() } else {
+        mesh::sign(state,&transcript("client",&hello,&c.nonce,&c.digest,&hash)?)?
+    };
+    let request = Request { proof:(hash != c.digest).then_some(proof), signature,
+        departing:(action==Action::Depart).then(||local.clone()) };
     write(input,&request,PROOF_LIMIT)?;
     let signed:SignedReply = read(&mut flight.output,PROOF_LIMIT)?;
     let reply=signed.reply;
@@ -150,13 +159,15 @@ pub(super) fn sync(state:&Path, local:&mesh::Profile, target:&mesh::Profile) -> 
     Ok(reply.applied)
 }
 
-pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, local_incarnation:Option<&str>) -> Result<()> {
+pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, binding:Option<&str>) -> Result<()> {
     let profiles = mesh::active(state)?;
     let member = mesh::local_member(state)?;
     let local = profiles.iter().find(|p|p.member == member).context("本机已退出织域。")?;
-    ensure!(local_incarnation.is_none_or(|inc|inc==local.incarnation),"本机入域身份已变化。");
     let target = profiles.iter().find(|p|p.endpoint == endpoint && p.incarnation == incarnation)
         .context("目标成员身份已变化。")?;
+    if let Some(binding) = binding {
+        ensure!(binding == super::super::transport::ssh_binding(local,target), "织域连接身份已变化。");
+    }
     let (flight,reply) = exchange(state,local,target,Action::Ssh,None,None)?;
     if let Some(proof) = reply.proof {
         // The resident service alone writes and projects roster changes. This
@@ -168,7 +179,7 @@ pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, local_incarnation:Opt
 }
 
 pub(super) fn deliver_leave(state:&Path,local:&mesh::Profile,target:&mesh::Profile,_domain:&str,proof:&Value)->Result<()> {
-    let (_,reply) = exchange(state,local,target,Action::Sync,None,Some(proof))?;
+    let (_,reply) = exchange(state,local,target,Action::Depart,None,Some(proof))?;
     ensure!(reply.applied,"退出记录已送达，目标尚未完成本机撤权。");
     Ok(())
 }

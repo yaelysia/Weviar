@@ -209,6 +209,17 @@ mod invitation_tests {
     }
 }
 
+pub(crate) fn ssh_binding(local:&super::mesh::Profile,target:&super::mesh::Profile)->String {
+    // All six components are validated fixed-width hex strings.
+    let mut digest=Sha256::new();
+    for profile in [local,target] {
+        digest.update(&profile.endpoint);
+        digest.update(&profile.member);
+        digest.update(&profile.incarnation);
+    }
+    format!("{:x}",digest.finalize())
+}
+
 pub(crate) fn member_known_hosts(state: &Path, endpoint: &str, incarnation: &str) -> PathBuf {
     state.join("mesh").join(format!("hosts-{endpoint}-{incarnation}"))
 }
@@ -396,9 +407,10 @@ impl Transport {
             let local = super::mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
             let helper = native(&std::env::current_exe()?);
             let state = native(&self.state);
+            let binding = ssh_binding(&local,target);
             let command = format!("{} __mesh-proxy {} {} {} {}",quote_arg(&helper)?,quote_arg(&state)?,
-                endpoint,target.incarnation,local.incarnation);
-            let config = self.state.join("mesh").join(format!("peer-{endpoint}-{}-{}.conf",target.incarnation,local.incarnation));
+                endpoint,target.incarnation,binding);
+            let config = self.state.join("mesh").join(format!("peer-{endpoint}-{}-{binding}.conf",target.incarnation));
             let alias = format!("weviar-{endpoint}-{}",target.incarnation);
             let known = member_known_hosts(&self.state, endpoint, &target.incarnation);
             let mut hosts = String::new();

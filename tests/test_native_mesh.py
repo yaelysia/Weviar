@@ -279,7 +279,11 @@ sys.exit(ssh.wait())
         self.test.assertEqual(proc.returncode,0,
             (proc.stderr.decode(errors="replace"),proc.stdout.decode(errors="replace"),other.ssh_log.read_text()[-1600:]))
         self.test.assertIn(b'mesh-42',proc.stdout)
-        return self.state/'mesh'/f"peer-{other.endpoint}-{other.profile()['incarnation']}-{self.profile()['incarnation']}.conf"
+        import hashlib
+        local,remote=self.profile(),other.profile()
+        binding=hashlib.sha256(''.join(p[key] for p in (local,remote)
+            for key in ('endpoint','member','incarnation')).encode('ascii')).hexdigest()
+        return self.state/'mesh'/f"peer-{other.endpoint}-{remote['incarnation']}-{binding}.conf"
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux OpenSSH integration fixture")
@@ -335,6 +339,45 @@ class MeshTransportTest(unittest.TestCase):
             b.op('mesh-leave')
             outgoing.wait(timeout=10)
             self.assertIn(b.profile()['public_key'],authorized.read_text())
+
+    def test_persisted_exit_is_delivered_after_creating_another_domain(self):
+        with tempfile.TemporaryDirectory() as routes:
+            a,b=(MeshNode(self,routes,ch) for ch in 'ab')
+            a.op('mesh-create')
+            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            former=b.profile()
+            old_domain=json.loads(a.request('GET','/api/nodes')[1])['mesh']['domain']
+            a.reap()
+            b.op('mesh-leave')
+            b.op('mesh-create')
+            b.reap()
+            b.restart()
+            a.restart()
+            a.wait_for_mesh(lambda v: len(v['members'])==1 and
+                former['public_key'] not in (a.home/'.ssh/authorized_keys').read_text())
+            fresh=b.wait_for_mesh(lambda v: len(v['members'])==1 and not v['pending_sync'])
+            self.assertNotEqual(fresh['domain'], old_domain)
+
+    def test_missing_committed_roster_suspends_and_restores_managed_ssh(self):
+        with tempfile.TemporaryDirectory() as routes:
+            a,b=(MeshNode(self,routes,ch) for ch in 'ab')
+            a.op('mesh-create')
+            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            key=b.profile()['public_key']
+            a.reap()
+            ledger=a.state/'mesh/ledger.json'
+            saved=ledger.read_bytes()
+            ledger.unlink()
+            a.start(**a.env)
+            a.await_get('/api/nodes',200)
+            a.wait_for_mesh(lambda v: v.get('unavailable') and v.get('error'))
+            authorized=a.home/'.ssh/authorized_keys'
+            self.assertNotIn(key,authorized.read_text())
+            a.reap()
+            ledger.write_bytes(saved)
+            a.restart()
+            a.wait_for_mesh(lambda v: len(v['members'])==2 and key in authorized.read_text())
+            b.ssh_config(a)
 
     def test_one_way_legacy_owner_connection_migrates_without_panel_action(self):
         self.check_one_way_migration(already_joined=False)
@@ -441,7 +484,7 @@ class MeshTransportTest(unittest.TestCase):
             new=c.profile()
             self.assertNotEqual(new['incarnation'],old['incarnation'])
             self.assertNotEqual(new['public_key'],old['public_key'])
-            self.assertEqual(new['member'],old['member'])
+            self.assertNotEqual(new['member'],old['member'])
             result=b.op('mesh-accept',code=ticket['code'])
             self.assertFalse(result.get('authorization_error'),result)
             self.assertIn(new['public_key'],authorized.read_text())
