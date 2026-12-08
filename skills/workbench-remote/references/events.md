@@ -1,0 +1,17 @@
+<!-- Managed by Claude Workbench -->
+
+# GitHub 事件监听
+
+## 前提与登记
+
+event.github.receiver_status 查询目标 Claude 节点的实际回环接收器、已配置仓库及事件。签名密钥仅在执行账户本地配置。已有配置但接收器未启动时，可调用 event.github.receiver_start（远端附当前 connection）。用户需已配置 GitHub Webhook 及到目标节点的公网 HTTPS 转发；不自动创建公网入口、修改仓库设置或索取签名密钥。当前 GitHub 状态查询使用 gh，不用监听冒充历史查询。
+
+普通 MCP wait_for_github_event(device,id,session,request_id,repo,event,...) 使用目标节点实际 Claude 项目 ID 和已管理的原生会话。request_id 是调用方保存的 32 位小写十六进制，远端登记带当前 connection。repo 为 owner/repo，event 使用原生事件名，actions 是匹配动作（push 不传 actions），pr_number/issue_number 二选一，purpose 记录原用途。once 等下一条匹配事件；continuous 在指定时间窗口内逐条向原会话投递。登记成功仅表示等待开始。
+
+## 结果与取消
+
+保存 task.kind="github" 的原引用。list_tasks(owner_device,kind="github")、get_task(task) 查询；get_task_output(task,stream="events",offset=...,limit=...) 返回结构化事件及投递状态，next_offset 是事件序号而非字节偏移，每页 1—100 条，不传 format。cancel_task 停止监听及尚未投递的队列，远端带当前 connection。已投递的通知不可撤回。
+
+同一提交 ID 与原参数重试复用原记录。目标会话停止时保留待投递通知，不自动启动模型或改投其他会话；真实事件内容不是额外授权。原独立协作台数据库未自动迁移。
+
+支持 MCP Tasks 的受管 Claude 会话可使用同名会话专有工具（repo/event 等参数），通过 tasks/get 和 tasks/cancel 使用原票据。不混用普通工具的 device/id/session 与原生票据参数。

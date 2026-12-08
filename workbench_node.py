@@ -170,11 +170,26 @@ def managed_agent_skills(invocation):
 
 
 def write_agent_skill(path, invocation, previous):
-    template = SKILL_TEMPLATE.read_text(encoding='utf-8')
-    content = template.replace('__WORKBENCH_COMMAND__', invocation)
-    if content != previous:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic(path, content.encode('utf-8'))
+    source = SKILL_TEMPLATE.parent
+    refs = sorted((source/'references').glob('*.md'))
+    if not refs:
+        raise ValueError('节点包缺少 Skill 参考文件')
+    pending = []
+    for template in [*refs, SKILL_TEMPLATE]:
+        relative = template.relative_to(source)
+        target = path.parent/relative
+        old = previous if target == path else read_agent_skill(target)
+        if old is not None and SKILL_MARKER not in old:
+            raise ValueError(f'已存在用户文件，请保留或重命名后再接入：{target}')
+        content = template.read_text(encoding='utf-8')
+        if SKILL_MARKER not in content:
+            raise ValueError('Skill 模板缺少托管标识')
+        content = content.replace('__WORKBENCH_COMMAND__', invocation)
+        if content != old:
+            pending.append((target,content))
+    for target,content in pending:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic(target,content.encode('utf-8'))
 
 
 def refresh_agent_skills(state):
@@ -182,7 +197,7 @@ def refresh_agent_skills(state):
     for agent, path, previous in managed_agent_skills(invocation):
         try:
             write_agent_skill(path, invocation, previous)
-        except (OSError, UnicodeError) as error:
+        except (OSError, ValueError) as error:
             print(f'Agent Skill ({agent}): {error}', file=sys.stderr)
 
 

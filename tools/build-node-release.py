@@ -248,8 +248,12 @@ def build(path, arch, binaries, with_rclone=False):
             archive_file(output, binaries / library, f'app/terminal-bin/{arch}/{library}', executable=True)
             for name in ('markdown-it.min.js', 'markdown-it.LICENSE', 'markdown-it.json'):
                 archive_file(output, ROOT / 'vendor' / name, 'app/web/vendor/' + name)
-            skill = 'skills/workbench-remote/SKILL.md'
-            archive_file(output, ROOT / skill, 'app/' + skill)
+            skill = ROOT / 'skills/workbench-remote'
+            references = sorted((skill/'references').glob('*.md'))
+            if not references:
+                raise ValueError('Wevia Skill references are missing.')
+            for source in [skill/'SKILL.md', *references]:
+                archive_file(output, source, 'app/' + source.relative_to(ROOT).as_posix())
             if with_rclone:
                 bundle_rclone(output, arch)
             if windows:
