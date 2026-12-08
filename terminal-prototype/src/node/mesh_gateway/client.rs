@@ -35,8 +35,25 @@ impl Flight {
         Ok(Self { input, output, child, timer: Some(tx) })
     }
 
-    fn bridge(mut self) -> Result<()> {
+    fn bridge(mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile) -> Result<()> {
         self.timer.take();
+        // External ssh, sftp and terminal clients own this proxy themselves.
+        // Stop the underlying stream when either admission is revoked locally,
+        // including while the peer still has an older roster.
+        let (done, stopped) = mpsc::channel();
+        self.timer = Some(done);
+        let (state, local, target) = (state.to_path_buf(), local.clone(), target.clone());
+        let child = self.child.clone();
+        thread::spawn(move || {
+            while stopped.recv_timeout(Duration::from_secs(1)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let live = mesh::active(&state)
+                    .is_ok_and(|members| members.iter().any(|p|p.same_enrollment(&local)) && members.iter().any(|p|p.same_enrollment(&target)));
+                if !live {
+                    let _ = child.lock().unwrap().kill();
+                    break;
+                }
+            }
+        });
         let mut input = self.input.take().context("SSH 管道已关闭。")?;
         thread::spawn(move || { let _ = io::copy(&mut io::stdin().lock(), &mut input); });
         // StdoutLock is line buffered. SSH key exchange and interactive input
@@ -68,15 +85,15 @@ impl Drop for Flight {
 
 fn exchange(
     state:&Path, local:&mesh::Profile, target:&mesh::Profile, action:Action, ticket:Option<&str>,
-    departure:Option<(&str,&Value)>, admission:impl FnOnce() -> Result<()>,
+    provided:Option<&Value>,
 ) -> Result<(Flight,Reply)> {
-    let proof = if let Some((_,proof)) = departure {
+    let proof = if let Some(proof) = provided {
         proof.clone()
     } else {
         let active = mesh::active(state)?;
-        let restricted = if action == Action::Sync && !active.contains(local) {
+        let restricted = if action == Action::Sync && !active.iter().any(|p|p.same_enrollment(local)) {
             Some(mesh::removal_proof(state,local)?.context("缺少本机退出记录。")?)
-        } else if action == Action::Sync && !active.contains(target) {
+        } else if action == Action::Sync && !active.iter().any(|p|p.same_enrollment(target)) {
             Some(mesh::removal_proof(state,target)?.context("目标不是当前成员。")?)
         } else { None };
         match restricted { Some(proof) => proof, None => mesh::export(state)? }
@@ -97,8 +114,7 @@ fn exchange(
     mesh::verify(&target.member,&transcript("server",&hello,&c.nonce,&c.digest,"")?,&c.signature)?;
     // The displayed application code alone cannot grant access: the addressed
     // applicant must first prove possession of its member signing key.
-    admission()?;
-    let proof = if action == Action::Admit { mesh::export(state)? } else { proof };
+
     let hash = digest(&proof)?;
     let signature = mesh::sign(state,&transcript("client",&hello,&c.nonce,&c.digest,&hash)?)?;
     let request = Request { proof:(hash != c.digest).then_some(proof), signature };
@@ -111,14 +127,17 @@ fn exchange(
 }
 
 pub(super) fn join(state:&Path, local:&mesh::Profile, t:&Ticket) -> Result<bool> {
-    let (_,reply)=exchange(state,local,&t.profile,Action::Admit,Some(&t.challenge),None, || {
-        mesh::admit(state,&t.profile)
-    })?;
+    let proof = mesh::admission_offer(state,local,&t.profile)?;
+    let (_,reply) = exchange(state,local,&t.profile,Action::Admit,Some(&t.challenge),Some(&proof))?;
+    // The applicant has durably adopted this proof and signed the receipt.
+    // On a lost receipt it can still converge by ordinary authenticated sync.
+    mesh::merge(state,&proof)?;
+    ensure!(mesh::active(state)?.iter().any(|p|p.same_enrollment(&t.profile)), "本次入域身份已变化。");
     Ok(reply.applied)
 }
 
 pub(super) fn sync(state:&Path, local:&mesh::Profile, target:&mesh::Profile) -> Result<bool> {
-    let (_,reply) = exchange(state,local,target,Action::Sync,None,None, || Ok(()))?;
+    let (_,reply) = exchange(state,local,target,Action::Sync,None,None)?;
     if let Some(proof) = reply.proof { mesh::merge(state,&proof)?; }
     Ok(reply.applied)
 }
@@ -129,18 +148,18 @@ pub fn proxy(state:&Path, endpoint:&str, incarnation:&str) -> Result<()> {
     let local = profiles.iter().find(|p|p.member == member).context("本机已退出织域。")?;
     let target = profiles.iter().find(|p|p.endpoint == endpoint && p.incarnation == incarnation)
         .context("目标成员身份已变化。")?;
-    let (flight,reply) = exchange(state,local,target,Action::Ssh,None,None, || Ok(()))?;
+    let (flight,reply) = exchange(state,local,target,Action::Ssh,None,None)?;
     if let Some(proof) = reply.proof {
         // The resident service alone writes and projects roster changes. This
         // helper can still reject an SSH session using newer retirement data.
         let effective = mesh::preview(state,&proof)?;
-        ensure!(effective.contains(local) && effective.contains(target),"本次织域访问授权已失效。");
+        ensure!(effective.iter().any(|p|p.same_enrollment(local)) && effective.iter().any(|p|p.same_enrollment(target)),"本次织域访问授权已失效。");
     }
-    flight.bridge()
+    flight.bridge(state,local,target)
 }
 
-pub(super) fn deliver_leave(state:&Path,local:&mesh::Profile,target:&mesh::Profile,domain:&str,proof:&Value)->Result<()> {
-    let (_,reply) = exchange(state,local,target,Action::Sync,None,Some((domain,proof)), || Ok(()))?;
+pub(super) fn deliver_leave(state:&Path,local:&mesh::Profile,target:&mesh::Profile,_domain:&str,proof:&Value)->Result<()> {
+    let (_,reply) = exchange(state,local,target,Action::Sync,None,Some(proof))?;
     ensure!(reply.applied,"退出记录已送达，目标尚未完成本机撤权。");
     Ok(())
 }

@@ -5,7 +5,11 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const LIMIT: usize = 2048;
+// A normal history can always append a withdrawal for every enrollment it
+// contains. Reads and transport use the larger envelope, including on a newly
+// reconnected node with a full pre-upgrade history.
+pub(super) const CHANGE_LIMIT: usize = 2048;
+pub(super) const LIMIT: usize = CHANGE_LIMIT * 2;
 pub(super) const CONTEXT: &[u8] = b"Weviar/domain-checkpoint/v1\0";
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -30,6 +34,7 @@ pub(super) enum Change {
     Include(Profile),
     Confirm { members: BTreeSet<Instance> },
     Remove(Instance),
+    ControlPort(u16),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -84,10 +89,11 @@ pub(super) struct View {
     pub removed: BTreeSet<Instance>,
     pub latest: BTreeMap<String, Profile>,
     conflicts: BTreeSet<Instance>,
+    pub witnessed_unions: BTreeSet<(String, String)>,
 }
 
 impl View {
-    fn permits(&self, instance: &Instance) -> bool {
+    pub(super) fn permits(&self, instance: &Instance) -> bool {
         self.members.contains_key(instance) && !self.removed.contains(instance) && !self.conflicts.contains(instance)
     }
 
@@ -139,9 +145,36 @@ impl Proof {
         heads
     }
 
+    pub fn roots(&self) -> BTreeSet<String> {
+        self.entries.iter().filter(|(_, e)|matches!(e.checkpoint.change,Change::Create(_)|Change::Migrate(_)))
+            .map(|(id, _)|id.clone()).collect()
+    }
+
+    /// Keep complete causal events derived exclusively from accepted genesis
+    /// records. An offline legacy cohort may supply a valid local withdrawal
+    /// in the same packet as a foreign union that still lacks a witness.
+    pub fn retain_roots(&mut self, allowed:&BTreeSet<String>) -> Result<()> {
+        let mut children = BTreeMap::<String,Vec<String>>::new();
+        for (id,e) in &self.entries {
+            for p in &e.checkpoint.parents { children.entry(p.clone()).or_default().push(id.clone()); }
+        }
+        let mut drop:Vec<_> = self.roots().difference(allowed).cloned().collect();
+        while let Some(id)=drop.pop() {
+            if self.entries.remove(&id).is_some() {
+                drop.extend(children.remove(&id).unwrap_or_default());
+            }
+        }
+        self.domain=self.canonical()?;
+        Ok(())
+    }
+
     pub fn verify(&self) -> Result<View> {
         ensure!(self.version == 1 && !self.entries.is_empty() && self.entries.len() <= LIMIT
             && hex_id(&self.domain, 64), "织域名册格式无效。");
+        if self.entries.len() > CHANGE_LIMIT {
+            ensure!(self.entries.values().filter(|e| !matches!(e.checkpoint.change, Change::Remove(_))).count() <= CHANGE_LIMIT,
+                "织域普通变更历史已满，保留空间只用于撤权。");
+        }
         ensure!(self.canonical()? == self.domain, "织域标识与其创域记录不符。");
         let mut children = BTreeMap::<&str, Vec<&str>>::new();
         let mut counts = BTreeMap::<&str, usize>::new();
@@ -163,6 +196,7 @@ impl Proof {
                         "织域变更缺少历史依据。");
                     match change {
                         Change::Include(p) => p.validate()?,
+                        Change::ControlPort(port) => ensure!(*port != 0, "成员控制端口无效。"),
                         Change::Confirm{members} => ensure!(members.len()<=LIMIT,"成员检查点过大。"),
                         Change::Remove(i) => ensure!(hex_id(&i.member, 64)
                             && hex_id(&i.incarnation, 32), "退役身份无效。"),
@@ -275,6 +309,9 @@ impl Proof {
                     let observed:BTreeSet<_> = v.active().iter().map(Instance::from).collect();
                     ensure!(*members==observed, "成员检查点与核验时的织域名册不一致。");
                 }
+                Change::ControlPort(port) => {
+                    v.members.get_mut(&c.actor).context("缺少成员自身的连接资料。")?.control_port = *port;
+                }
                 Change::Remove(key) => {
                     ensure!(v.members.contains_key(key), "无法退役未知的入域身份。");
                     v.removed.insert(key.clone());
@@ -285,10 +322,11 @@ impl Proof {
         }
         let all=vec![u64::MAX;width];
         check_domain(&all,&self.domain)?;
-        let view=resolve(&ordered,&closure,&all)?;
+        let mut view=resolve(&ordered,&closure,&all)?;
         for &(i,_,_) in &unions {
             let c=ordered[i];
             if let Change::Unify{local_heads,remote}=&c.change {
+                let mut trusted=true;
                 for (signer,frontier) in [(&c.actor,local_heads),(&remote.actor,&remote.heads)] {
                     let unseen=ordered.iter().enumerate().any(|(r,change)|
                         matches!(&change.change,Change::Remove(target) if target==signer && view.removed.contains(target))
@@ -304,8 +342,12 @@ impl Proof {
                             && ordered.iter().enumerate().all(|(r,change)|
                                 !matches!(&change.change,Change::Remove(target) if *target==entry.actor &&
                                     view.removed.contains(target)) || contains(&closure[r],j)));
-                    ensure!(witnessed, "旧入域身份不能追加未经确认的原网络迁入授权。");
+                    if !witnessed {
+                        trusted=false;
+                        break;
+                    }
                 }
+                if trusted { view.witnessed_unions.insert((c.domain.clone(),remote.domain.clone())); }
             }
         }
         Ok(view)
@@ -317,11 +359,10 @@ fn resolve(ordered: &[&Checkpoint], closure: &[Ancestors], subset: &Ancestors) -
     for (i,c) in ordered.iter().enumerate().filter(|(i,_)| contains(subset, *i)) {
         if let Change::Remove(key) = &c.change { retired_at.entry(key).or_default().push(i); }
     }
-    let observed_retirements = retired_at.clone();
-    for indices in retired_at.values_mut() {
-        indices.retain(|&i| within_fence(&ordered[i].actor,i,&observed_retirements,closure));
-    }
-    retired_at.retain(|_,indices|!indices.is_empty());
+    // Every Remove has already been checked against the signer's authorized
+    // causal history. A later offline withdrawal cannot undo a committed
+    // removal. Otherwise replicas that applied it first reject every merge,
+    // leaving old SSH grants active on the other partition.
 
     // Whole-roster confirmations outlive the device that first processed an
     // admission. Start from independently verifiable enrollments, then apply
@@ -351,9 +392,7 @@ fn resolve(ordered: &[&Checkpoint], closure: &[Ancestors], subset: &Ancestors) -
         if accepted.len()==before {break;}
     }
     let mut view=View::default();
-    for (target,indices) in &retired_at {
-        if indices.iter().any(|&i|accepted.contains(&ordered[i].actor)) { view.removed.insert((*target).clone()); }
-    }
+    view.removed.extend(retired_at.keys().map(|target| (**target).clone()));
     let mut latest=BTreeMap::new();
     for (key,versions) in grants {
         if !accepted.contains(&key){continue;}
@@ -369,6 +408,18 @@ fn resolve(ordered: &[&Checkpoint], closure: &[Ancestors], subset: &Ancestors) -
                 view.latest.insert(profile.endpoint.clone(),profile.clone());
             }
             view.members.insert(key,profile.clone());
+        }
+    }
+    for (i,c) in ordered.iter().enumerate().filter(|(i,_)| contains(subset,*i)) {
+        if let Change::ControlPort(port) = &c.change {
+            if within_fence(&c.actor,i,&retired_at,closure) {
+                if let Some(p)=view.members.get_mut(&c.actor) {
+                    p.control_port=*port;
+                    if let Some(latest)=view.latest.get_mut(&p.endpoint) {
+                        if p.same_enrollment(latest) { latest.control_port=*port; }
+                    }
+                }
+            }
         }
     }
     let mut seen = BTreeMap::new();

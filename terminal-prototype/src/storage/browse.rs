@@ -3,7 +3,7 @@ use super::{
     locations::{self, Location},
     native,
     rclone::{self, Env},
-    runtime::{Host, Runtime, Slot},
+    runtime::{Host, Peer, Runtime, Slot},
 };
 use anyhow::{ensure, Context, Result};
 use blake2::{
@@ -137,6 +137,18 @@ fn digest(values: &[Value]) -> Result<String> {
 }
 
 impl Runtime {
+    fn peer_cache_key(&self, peer: &Peer, config: &str) -> Option<String> {
+        let (identity, hosts) = if let Some(incarnation) = &peer.mesh_incarnation {
+            let local = crate::node::mesh::current_profile(&self.state).ok()??;
+            (crate::node::mesh::identity_path(&self.state, &local.incarnation).ok()?,
+             crate::node::transport::member_known_hosts(&self.state, &peer.endpoint, incarnation))
+        } else {
+            (self.state.join("ssh_ed25519"), self.state.join("known_hosts"))
+        };
+        Some(format!("{config}:{}:{}:{}", peer.connection,
+            rclone::stamp(&identity).ok()?, rclone::stamp(&hosts).ok()?))
+    }
+
     pub(super) fn pooled_id(
         &self,
         loc: &Location,
@@ -153,13 +165,7 @@ impl Runtime {
             if !matches!(p.platform.as_str(), "windows" | "linux" | "darwin") {
                 return Ok(None);
             }
-            let (Ok(key), Ok(trust)) = (
-                rclone::stamp(&self.state.join("ssh_ed25519")),
-                rclone::stamp(&self.state.join("known_hosts")),
-            ) else {
-                return Ok(None);
-            };
-            return Ok(Some(format!("{config}:{}:{key}:{trust}", p.connection)));
+            return Ok(self.peer_cache_key(p, &config));
         }
         Ok(Some(config))
     }
@@ -269,12 +275,9 @@ impl Runtime {
             // An encoded display path can name a different OS directory.
             (standard_local && native::plain_local_path(path)).then(|| rclone::stamp(path).ok()).flatten()
         } else if let Some(peer) = &loc.peer {
-            let trust = rclone::stamp(&self.state.join("known_hosts")).ok();
-            let key = rclone::stamp(&self.state.join("ssh_ed25519")).ok();
-            trust
-                .zip(key)
-                .zip(rclone::config_key(&exe, &env))
-                .map(|((t, k), config)| format!("{}:{k}:{t}:{config}", peer.connection))
+            pool_id.clone().or_else(|| {
+                self.peer_cache_key(peer, &rclone::config_key(&exe, &env)?)
+            })
         } else {
             config.clone()
         };

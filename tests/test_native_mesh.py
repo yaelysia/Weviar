@@ -224,7 +224,7 @@ sys.exit(ssh.wait())
             time.sleep(.25)
         self.test.fail(f'member state did not converge: {view}')
 
-    def install_cli_index(self):
+    def install_cli_index(self, target):
         root=Path(__file__).resolve().parents[1]
         binary=self.app/'terminal-bin/linux-x86_64/workbench'
         binary.parent.mkdir(parents=True)
@@ -234,7 +234,15 @@ sys.exit(ssh.wait())
         result=subprocess.run([self.exe,'agent-install','--state',self.state,'--agent','codex'],
                               capture_output=True,env=env,timeout=20)
         self.test.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
-        return {row.split('\t')[0] for row in (self.state/'agent-devices.tsv').read_text().splitlines()}
+        installed=self.state/'agent-bin/workbench'
+        result=subprocess.run([installed,'devices'],capture_output=True,env=env,timeout=10)
+        self.test.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
+        visible={row.split('\t')[-1] for row in result.stdout.decode().splitlines()[1:]}
+        result=subprocess.run([installed,'ssh',target.endpoint,'--','printf workbench-member'],
+                              capture_output=True,env=env,timeout=35)
+        self.test.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
+        self.test.assertEqual(result.stdout,b'workbench-member')
+        return visible
 
     def ssh_config(self, other):
         # Invoke the actual terminal CLI to generate its pinned config. Its input
@@ -316,7 +324,7 @@ class MeshTransportTest(unittest.TestCase):
             self.assertEqual(sftp.returncode,0,sftp.stderr.decode(errors='replace'))
             self.assertEqual(source.read_bytes(),dest.read_bytes())
             b.ssh_config(c)
-            self.assertEqual(c.install_cli_index(),{a.endpoint,b.endpoint})
+            self.assertEqual(c.install_cli_index(b),{a.endpoint,b.endpoint})
             old_config=c.home/'previous.conf'
             shutil.copy2(config,old_config)
             saved_key=c.home/'previous-login'

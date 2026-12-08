@@ -546,7 +546,7 @@ impl Node {
                             let _ = r.close();
                             r.port = previous;
                             r.enabled = enabled;
-                            if enabled {
+                            if enabled || mesh_mode {
                                 if let Err(f) = start(&mut r,previous) {
                                     return anyhow::anyhow!(
                                         "接入切换失败：{e}，原端口恢复失败：{f}"
@@ -565,12 +565,21 @@ impl Node {
             life.endpoint = id;
             life.port = port;
             life.enabled = enabled;
+            if mesh_mode && !enabled {
+                // Publish the paused port before draining. A registration
+                // racing this point rechecks it under the live-stream lock.
+                drop(life);
+                node.gateway.disconnect_ssh();
+                life = node.lifecycle.lock().unwrap();
+            }
             life.busy = false;
             if let Err(e) = result {
                 life.message = e.to_string();
             } else {
                 life.backoff = 2;
-                life.message = if running {
+                life.message = if mesh_mode && running && !enabled {
+                    "SSH 接入已暂停，成员同步继续运行。"
+                } else if running {
                     "本机接入已启动。"
                 } else {
                     "本机接入已关闭。"

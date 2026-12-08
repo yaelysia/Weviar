@@ -5,14 +5,13 @@ use super::*;
 
 impl Node {
     fn legacy_key(&self,id:&str,key:&Value)->Result<()> {
-        let Some(raw)=key.as_str() else{return Ok(())};
-        let fields:Vec<_>=raw.split_whitespace().take(2).collect();
-        if fields.len()!=2 || fields[0]!="ssh-ed25519" || fields[1].len()>1024 {return Ok(())}
-        let _guard=self.fabric.projection.lock().unwrap();
-        let path=self.state.join("mesh/legacy-keys.json");
+        let Some(raw) = key.as_str().filter(|k| !k.trim().is_empty()) else { return Ok(()); };
+        let key = crate::node::transport::invitation_key(raw)?;
+        let _guard = self.fabric.projection.lock().unwrap();
+        let path = self.state.join("mesh/legacy-keys.json");
         crate::node::private_directory(path.parent().unwrap())?;
-        let mut keys:BTreeMap<String,String>=if path.try_exists()? {serde_json::from_value(json_file(&path)?)?}else{BTreeMap::new()};
-        if keys.insert(id.into(),fields.join(" ")).as_deref()!=Some(&fields.join(" ")) {write_json(&path,&json!(keys))?;}
+        let mut keys = mesh_keys::load_legacy(&path)?;
+        if keys.entry(id.to_owned()).or_default().insert(key) { write_json(&path, &json!(keys))?; }
         Ok(())
     }
     fn migration_domain(&self) -> Result<String> {
@@ -43,10 +42,7 @@ impl Node {
             // before switching roost, in case that interrupts the reply.
             ensure!(mesh::domain(&self.state)?.is_none() && !self.mesh_mode.load(Ordering::Acquire),
                 "目标不在升级前的可信连接中。");
-            let key=str_field(v,"key")?;
-            let mut fields=key.split_ascii_whitespace();
-            ensure!(fields.next()==Some("ssh-ed25519") && fields.next().is_some_and(|x|x.len()==68),
-                "原连接的 SSH 身份无效。");
+            crate::node::transport::invitation_key(str_field(v,"key")?)?;
             self.legacy_key(endpoint,&v["key"])?;
             self.fabric.inbound.lock().unwrap().insert(endpoint.into());
         }

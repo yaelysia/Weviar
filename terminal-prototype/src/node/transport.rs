@@ -66,7 +66,7 @@ pub fn atomic(path: &Path, data: &[u8], executable: bool) -> Result<()> {
 
 // Invitation import never authorizes a key by itself. This operation is only
 // called after the local panel explicitly confirms the peer's public key.
-fn invitation_key(text:&str) -> Result<String> {
+pub(super) fn invitation_key(text:&str) -> Result<String> {
     use base64::Engine;
     ensure!(text.len()<=1024 && !text.contains(['\r','\n','\0']),"邀请公钥无效。");
     let mut fields=text.split_ascii_whitespace();
@@ -94,18 +94,22 @@ fn key_field(input: &str) -> Option<(&str, &str)> {
     (!quoted && !escape).then_some((input,""))
 }
 
-pub(super) fn contains_authorized_key(line: &str, expected: &str) -> bool {
+pub(super) fn authorized_key_blob(line: &str) -> Option<&str> {
     let line = line.trim_start();
-    if line.starts_with('#') { return false; }
-    let Some((first,rest)) = key_field(line) else { return false; };
+    if line.starts_with('#') { return None; }
+    let (first, rest) = key_field(line)?;
     let data = if first == "ssh-ed25519" {
         rest
     } else {
-        let Some((kind,rest)) = key_field(rest) else { return false; };
-        if kind != "ssh-ed25519" { return false; }
+        let (kind, rest) = key_field(rest)?;
+        if kind != "ssh-ed25519" { return None; }
         rest
     };
-    key_field(data).is_some_and(|(key,_)| key == expected)
+    key_field(data).map(|(key, _)| key)
+}
+
+pub(super) fn contains_authorized_key(line: &str, expected: &str) -> bool {
+    authorized_key_blob(line) == Some(expected)
 }
 
 fn append_key(path:&Path, key:&str, endpoint:&str, allow_create:bool) -> Result<bool> {
@@ -203,6 +207,10 @@ mod invitation_tests {
         assert!(append_key(&path,&key,&"a".repeat(64),true).is_err());
         assert_eq!(fs::read(&path).unwrap(),[0xff,0xfe,0x41,0]);
     }
+}
+
+pub(crate) fn member_known_hosts(state: &Path, endpoint: &str, incarnation: &str) -> PathBuf {
+    state.join("mesh").join(format!("hosts-{endpoint}-{incarnation}"))
 }
 
 pub struct Transport {
@@ -391,7 +399,7 @@ impl Transport {
             let command = format!("{} __mesh-proxy {} {} {}",quote_arg(&helper)?,quote_arg(&state)?,
                 endpoint,target.incarnation);
             let alias = format!("weviar-{endpoint}-{}",target.incarnation);
-            let known = self.state.join("mesh").join(format!("hosts-{endpoint}-{}",target.incarnation));
+            let known = member_known_hosts(&self.state, endpoint, &target.incarnation);
             let mut hosts = String::new();
             for key in &target.host_keys { hosts.push_str(&format!("{alias} {key}\n")); }
             if fs::read(&known).ok().as_deref() != Some(hosts.as_bytes()) { atomic(&known,hosts.as_bytes(),false)?; }
@@ -539,19 +547,26 @@ impl Receiver {
         .stdout(log)
         .spawn()?;
         #[cfg(windows)]
-        atomic(
-            &t.state.join("roost.pid"),
-            child.id().to_string().as_bytes(),
-            false,
-        )?;
+        let pid = child.id();
         self.process = Some(Process::Child(child));
+        #[cfg(windows)]
+        if let Err(error) = atomic(&t.state.join("roost.pid"), pid.to_string().as_bytes(), false) {
+            self.close()?;
+            return Err(error);
+        }
+        let previous = self.port;
         self.gateway_port = gateway;
         self.port = port;
         self.endpoint.clear();
         for _ in 0..60 {
             let (live, id) = self.status(&t.state);
             if !id.is_empty() {
-                return self.set_ssh_enabled(&t.state,enabled);
+                if let Err(error) = self.set_ssh_enabled(&t.state,enabled) {
+                    self.close()?;
+                    self.port = previous;
+                    return Err(error);
+                }
+                return Ok(());
             }
             if !live {
                 break;
@@ -559,6 +574,7 @@ impl Receiver {
             thread::sleep(Duration::from_millis(100));
         }
         self.close()?;
+        self.port = previous;
         bail!("Pigeons 尚未报告节点 ID，请查看 roost.out。")
     }
     pub fn close(&mut self) -> Result<()> {
@@ -571,14 +587,15 @@ impl Receiver {
         Ok(())
     }
     pub fn disable(&mut self, state: &Path) -> Result<()> {
-        self.enabled = false;
         self.close()?;
         #[cfg(windows)]
         let _ = fs::remove_file(state.join("roost.pid"));
         write_json(
             &state.join("receiver.json"),
             &json!({"enabled":false,"port":self.port}),
-        )
+        )?;
+        self.enabled = false;
+        Ok(())
     }
 }
 
@@ -611,7 +628,10 @@ mod windows_receiver {
     pub(super) struct Existing(OwnedHandle);
     impl Existing {
         pub fn open(state: &Path) -> Option<Self> {
-            let pid = fs::read_to_string(state.join("roost.pid"))
+            use std::os::windows::fs::MetadataExt;
+            let path = state.join("roost.pid");
+            let written = fs::metadata(&path).ok()?.last_write_time();
+            let pid = fs::read_to_string(path)
                 .ok()?
                 .trim()
                 .parse()
@@ -626,6 +646,14 @@ mod windows_receiver {
                     return None;
                 }
                 let handle = OwnedHandle::from_raw_handle(h.cast());
+                // Stale PID files from earlier versions only contain a PID.
+                // A different fly/roost instance of the same executable may
+                // have reused it after the file was written.
+                let (mut created, mut exited, mut kernel, mut user) = std::mem::zeroed();
+                if GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) == 0 ||
+                    ((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)) > written {
+                    return None;
+                }
                 let mut buf = vec![0u16; 32768];
                 let mut len = buf.len() as u32;
                 if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) == 0 {

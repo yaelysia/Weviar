@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
-use workbench_terminal_prototype::codex_provider;
+use workbench_terminal_prototype::{codex_provider, node};
 
 const USAGE: &str = "workbench devices | workbench ssh DEVICE [-- REMOTE_COMMAND] | workbench attach DEVICE SESSION_ID";
 
@@ -59,16 +59,27 @@ fn devices(index: &str) -> io::Result<Vec<Device<'_>>> {
 
 fn current_devices<'a>(directory: &Path, index: &'a str) -> io::Result<Vec<Device<'a>>> {
     let mut rows = devices(index)?;
-    let registry = match workbench_terminal_prototype::node::json_file(&directory.join("nodes.json")) {
+    let mesh = node::peers::cli_members(directory).map_err(io::Error::other)?;
+    let registry = match node::json_file(&directory.join("nodes.json")) {
         Ok(registry) => registry,
-        Err(error) if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => return Ok(rows),
+        Err(error) if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {
+            if mesh.is_none() { return Ok(rows); }
+            serde_json::json!([])
+        }
         Err(error) => return Err(io::Error::other(error)),
     };
-    let pairs = registry.as_array().ok_or_else(|| fail("Invalid Workbench pairing registry"))?;
-    let active: std::collections::HashSet<_> = pairs.iter().filter_map(|row| {
+    let pairs = registry.as_array().ok_or_else(|| fail("Invalid Workbench device registry"))?;
+    let saved: std::collections::HashSet<_> = pairs.iter().filter_map(|row| {
         Some((row["endpoint"].as_str()?, row["ssh_user"].as_str()?))
     }).collect();
-    rows.retain(|row| active.contains(&(row.id, row.account)));
+    if let Some((members, pending)) = mesh {
+        let active: std::collections::HashSet<_> = members.iter()
+            .map(|m| (m.endpoint.as_str(), m.ssh_user.as_str())).collect();
+        rows.retain(|row| active.contains(&(row.id, row.account))
+            || (pending.contains(row.id) && saved.contains(&(row.id, row.account))));
+    } else {
+        rows.retain(|row| saved.contains(&(row.id, row.account)));
+    }
     Ok(rows)
 }
 
@@ -82,7 +93,7 @@ fn device<'a>(devices: &'a [Device<'a>], name: &str) -> io::Result<&'a Device<'a
     });
     let first = matches.next().ok_or_else(|| {
         fail(format!(
-            "Device {name:?} is not paired. Run workbench devices."
+            "Device {name:?} is unavailable. Run workbench devices."
         ))
     })?;
     if matches.next().is_some() {
@@ -123,21 +134,22 @@ fn ssh(
     interactive: bool,
     remote: &[String],
 ) -> io::Result<ExitStatus> {
-    let config = directory.join(format!("peer-{}-{}.conf", peer.id, peer.account));
-    if !config.is_file() {
-        return Err(fail(
-            "No SSH configuration for this device. Probe it in Workbench first.",
-        ));
-    }
-    #[cfg(windows)]
-    let program = PathBuf::from(env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into()))
-        .join(r"System32\OpenSSH\ssh.exe");
-    #[cfg(unix)]
-    let program = PathBuf::from("ssh");
-    let mut command = Command::new(program);
+    let mut command = if node::mesh::domain(directory).map_err(io::Error::other)?.is_some() {
+        // Generate fresh, pinned configuration even before a background probe.
+        let argv = node::transport::Transport::new(directory).ssh(peer.id, peer.account).map_err(io::Error::other)?;
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..argv.len()-2]);
+        cmd
+    } else {
+        let config = directory.join(format!("peer-{}-{}.conf", peer.id, peer.account));
+        if !config.is_file() {
+            return Err(fail("No SSH configuration for this device. Probe it in Workbench first."));
+        }
+        let mut cmd = Command::new(node::transport::ssh_program("ssh"));
+        cmd.arg("-F").arg(config);
+        cmd
+    };
     command
-        .arg("-F")
-        .arg(config)
         .arg(if interactive { "-tt" } else { "-T" })
         .arg("peer");
     command.args(remote);
@@ -165,7 +177,7 @@ fn codex_command(peer: &Device<'_>, operation: &str) -> io::Result<String> {
     }
     if !offers_codex(peer) {
         return Err(fail(
-            "This device has not advertised Codex delegation. Refresh the paired device.",
+            "This device has not advertised Codex delegation. Refresh the device.",
         ));
     }
     provider_command(peer, &format!("codex-provider {operation}"))
@@ -193,6 +205,12 @@ fn run(args: &[String]) -> io::Result<i32> {
     if let [op] = args {
         if op == "terminal-rpc" {
             workbench_terminal_prototype::terminal_agent::cli().map_err(io::Error::other)?;
+            return Ok(0);
+        }
+    }
+    if let [op, state, endpoint, incarnation] = args {
+        if op == "__mesh-proxy" {
+            node::mesh_gateway::proxy(Path::new(state), endpoint, incarnation).map_err(io::Error::other)?;
             return Ok(0);
         }
     }
@@ -256,7 +274,7 @@ fn run(args: &[String]) -> io::Result<i32> {
             let peer = device(&devices, name)?;
             if peer.account != account {
                 return Err(fail(
-                    "The paired SSH account changed. Use the original account for this task.",
+                    "The device SSH account changed. Use the original account for this task.",
                 ));
             }
             Ok(

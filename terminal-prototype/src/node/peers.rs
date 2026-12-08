@@ -492,27 +492,20 @@ impl Peers {
     /// A standalone launcher has no live probe registry. Rebuild its TSV from
     /// the authenticated roster without changing the running service's pairs.
     pub fn install_cli_devices(&self) -> Result<()> {
-        if super::mesh::domain(&self.state)?.is_none() {
+        let Some((members, pending)) = cli_members(&self.state)? else {
             return self.install_devices();
-        }
-        let active = super::mesh::active(&self.state)?;
-        let local = super::mesh::local_member(&self.state)?;
-        let enrolled = active.iter().any(|p| p.member == local);
-        let managed: HashSet<_> = super::mesh::history(&self.state)?
-            .into_iter().map(|p| p.endpoint).collect();
+        };
         let registry = lock(&self.inner);
         let mut rows = registry.pairs.clone();
-        rows.retain(|id, _| enrolled && !managed.contains(id));
-        if enrolled {
-            for member in active.into_iter().filter(|p| p.member != local) {
-                let record = registry.dir.get(&member.endpoint);
-                let entry = json!({
-                    "name": record.map(|r|r.name.as_str()).unwrap_or(&member.name),
-                    "ssh_user": member.ssh_user,
-                    "last_node": record
-                });
-                rows.insert(member.endpoint, Pair {entry, generation:String::new()});
-            }
+        rows.retain(|id, _| pending.contains(id));
+        for member in members {
+            let record = registry.dir.get(&member.endpoint);
+            let entry = json!({
+                "name": record.map(|r|r.name.as_str()).unwrap_or(&member.name),
+                "ssh_user": member.ssh_user,
+                "last_node": record
+            });
+            rows.insert(member.endpoint, Pair { entry, generation:String::new() });
         }
         Registry::write_device_rows(&self.state, &rows)
     }
@@ -626,6 +619,7 @@ impl Peers {
                         .unwrap_or("")
                         .into(),
                     connection: pair.generation.clone(),
+                    mesh_incarnation: entry["mesh_incarnation"].as_str().map(str::to_owned),
                     can_transfer: info["capabilities"]
                         .as_array()
                         .is_some_and(|caps| caps.iter().any(|s| s == "storage.peer-transfer.v1")),
@@ -1226,6 +1220,32 @@ mod tests {
         assert!(restored.exchange_retirements(&local,&json!(["invalid"])).is_err());
         restored.close();
     }
+}
+
+/// The standalone CLI reads the same membership authority as the resident
+/// node. Remaining legacy endpoints must also match an actual saved account.
+pub fn cli_members(state: &Path) -> Result<Option<(Vec<super::mesh::Profile>, BTreeSet<String>)>> {
+    if super::mesh::domain(state)?.is_none() {
+        return Ok(None);
+    }
+    let mut members = super::mesh::active(state)?;
+    let local = super::mesh::current_profile(state)?.context("本机缺少入域身份。")?;
+    if !members.contains(&local) {
+        return Ok(Some((vec![], BTreeSet::new())));
+    }
+    members.retain(|p| p.member != local.member);
+    let frozen = state.join("mesh-legacy-candidates.json");
+    let mut pending: BTreeSet<String> = if frozen.try_exists()? {
+        serde_json::from_value(json_file(&frozen)?)?
+    } else {
+        BTreeSet::new()
+    };
+    if !pending.is_empty() {
+        for record in super::mesh::history(state)? {
+            pending.remove(&record.endpoint);
+        }
+    }
+    Ok(Some((members, pending)))
 }
 
 /// Signed remote setting for members. Legacy connections use their existing discovery defaults.

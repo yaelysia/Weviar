@@ -16,7 +16,10 @@ use std::{
     time::SystemTime,
 };
 
-const PROOF_LIMIT: u64 = 4 << 20;
+const NORMAL_PROOF_BYTES: usize = 4 << 20;
+// The gateway frame is 8 MiB. Reserve room for removals, including their
+// causal parents, without exhausting the frame used by existing peers.
+const PROOF_LIMIT: usize = 7 << 20;
 const MIGRATION_CONTEXT: &[u8] = b"Weviar/legacy-domain-union/v1\0";
 const AUTH_CONTEXT: &[u8] = b"Weviar/member-session/v1\0";
 
@@ -66,6 +69,10 @@ fn key_line(s: &str, login: bool) -> bool {
 }
 
 impl Profile {
+    pub fn same_enrollment(&self, other: &Self) -> bool {
+        self.member == other.member && self.incarnation == other.incarnation && self.endpoint == other.endpoint
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(hex_id(&self.endpoint, 64) && hex_id(&self.member, 64)
             && hex_id(&self.incarnation, 32), "成员身份无效。");
@@ -161,7 +168,9 @@ pub fn current_profile(state: &Path) -> Result<Option<Profile>> {
     if !path.try_exists()? { return Ok(None); }
     let p: Profile = serde_json::from_reader(File::open(path)?)?;
     p.validate()?;
-    Ok(Some(p))
+    let saved = load(state)?;
+    let effective = saved.as_ref().and_then(|s| s.view.members.get(&Instance::from(&p)));
+    Ok(Some(effective.filter(|current| current.same_enrollment(&p)).cloned().unwrap_or(p)))
 }
 
 pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port: u16, control_port:u16) -> Result<Profile> {
@@ -219,7 +228,7 @@ fn load(state:&Path) -> Result<Option<Arc<Snapshot>>> {
         Err(e) => return Err(e.into()),
     };
     let meta = file.metadata()?;
-    ensure!(meta.len() <= PROOF_LIMIT, "织域名册过大。");
+    ensure!(meta.len() <= PROOF_LIMIT as u64, "织域名册过大。");
     let stamp = meta.modified()?;
     let handle = same_file::Handle::from_file(file.try_clone()?)?;
     let cached = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -234,7 +243,7 @@ fn load(state:&Path) -> Result<Option<Arc<Snapshot>>> {
 
 fn save(state:&Path, proof: &Proof) -> Result<()> {
     let bytes = serde_json::to_vec(proof)?;
-    ensure!(bytes.len() as u64 <= PROOF_LIMIT, "织域名册过大。");
+    ensure!(bytes.len() <= PROOF_LIMIT, "织域名册过大。");
     transport::atomic(&directory(state).join("ledger.json"),&bytes,false)?;
     *CACHE.lock().unwrap_or_else(|e|e.into_inner()) = None;
     Ok(())
@@ -243,7 +252,7 @@ fn decode(value:&Value) -> Result<Proof> {
     ensure!(value.get("entries").and_then(Value::as_object).is_some_and(|e| !e.is_empty() && e.len() <= ledger::LIMIT),
         "织域名册格式无效。");
     let bytes=serde_json::to_vec(value)?;
-    ensure!(bytes.len() as u64 <= PROOF_LIMIT,"织域名册过大。");
+    ensure!(bytes.len() <= PROOF_LIMIT,"织域名册过大。");
     Ok(serde_json::from_slice(&bytes)?)
 }
 pub fn domain(state:&Path) -> Result<Option<String>> {
@@ -252,18 +261,35 @@ pub fn domain(state:&Path) -> Result<Option<String>> {
 pub fn active(state:&Path) -> Result<Vec<Profile>> {
     Ok(load(state)?.map_or_else(Vec::new,|s|s.view.active()))
 }
+pub fn enrollments_active(state:&Path, local:&Profile, remote:&Profile)->Result<bool> {
+    let Some(s)=load(state)? else {return Ok(false);};
+    Ok([local, remote].iter().all(|p| {
+        let id=Instance::from(*p);
+        s.view.permits(&id) && s.view.members.get(&id).is_some_and(|m|m.same_enrollment(p))
+    }))
+}
 pub fn export(state:&Path) -> Result<Value> {
     Ok(serde_json::to_value(&load(state)?.context("本机尚未加入织域。")?.proof)?)
 }
 pub fn history(state:&Path) -> Result<Vec<Profile>> {
-    let Some(s)=load(state)? else { return Ok(vec![]); };
+    Ok(load(state)?.map_or_else(Vec::new, |s| history_of(&s)))
+}
+
+pub fn roster(state:&Path)->Result<Option<(String, Vec<Profile>, Vec<Profile>)>> {
+    Ok(load(state)?.map(|s| (s.proof.domain.clone(),s.view.active(),history_of(&s))))
+}
+
+fn history_of(s:&Snapshot)->Vec<Profile> {
     let mut known=BTreeMap::new();
     for entry in s.proof.entries.values() {
         if let Change::Create(p)|Change::Migrate(p)|Change::Include(p)=&entry.checkpoint.change {
             known.insert(Instance::from(p),p.clone());
         }
     }
-    Ok(known.into_values().collect())
+    for (id, profile) in &s.view.members {
+        known.insert(id.clone(),profile.clone());
+    }
+    known.into_values().collect()
 }
 pub fn known(state:&Path,endpoint:&str)->Result<bool>{
     Ok(history(state)?.iter().any(|p|p.endpoint==endpoint))
@@ -299,23 +325,66 @@ fn create_inner(state:&Path, local:&Profile, automatic:bool)->Result<()> {
     save(state,&proof)
 }
 
-fn append(state:&Path, s:&Snapshot, change:Change)->Result<()>{
+fn with_change(state:&Path, s:&Snapshot, change:Change)->Result<Proof> {
+    let normal = !matches!(change,Change::Remove(_));
     let actor=local_member(state)?;
     let p=s.view.active().into_iter().find(|p|p.member==actor).context("本机已退出或不属于该织域。")?;
     let event=signed(state,Checkpoint{domain:s.proof.domain.clone(),parents:s.proof.heads(),actor:Instance::from(&p),change})?;
     let mut proof=s.proof.clone();
     proof.entries.insert(event.id()?,event);
+    if normal {
+        ensure!(ordinary_write_fits(&proof)?, "织域普通变更历史已满，保留空间只用于撤权。");
+    }
     proof.verify()?;
+    Ok(proof)
+}
+
+fn ordinary_write_fits(proof:&Proof)->Result<bool> {
+    Ok(proof.entries.len() <= ledger::CHANGE_LIMIT && serde_json::to_vec(proof)?.len() <= NORMAL_PROOF_BYTES)
+}
+
+fn append(state:&Path, s:&Snapshot, change:Change)->Result<()> {
+    let proof=with_change(state,s,change)?;
     save(state,&proof)
 }
 
-pub fn admit(state:&Path, profile:&Profile)->Result<()> {
-    profile.validate()?;
+/// The applicant must durably accept the prospective roster before the
+/// admitting device installs its grants. A failed handshake leaves no entry.
+pub fn admission_offer(state:&Path, local:&Profile, applicant:&Profile)->Result<Value> {
+    applicant.validate()?;
     let _lock=lock(state)?;
     let data=load(state)?.context("本机尚未加入织域。")?;
-    if data.view.active().iter().any(|row|row==profile) {return Ok(());}
-    append(state,&data,Change::Include(profile.clone()))
+    let active=data.view.active();
+    ensure!(local.member==local_member(state)? && active.iter().any(|p|p.same_enrollment(local)),
+        "接纳期间本机入域身份已变化。");
+    if active.iter().any(|p|p.same_enrollment(applicant)) {
+        ensure!(active.iter().any(|p|p==applicant),"入域资料与已有成员不一致。");
+        return Ok(serde_json::to_value(&data.proof)?);
+    }
+    Ok(serde_json::to_value(with_change(state,&data,Change::Include(applicant.clone()))?)?)
 }
+
+#[cfg(test)]
+pub fn admit(state:&Path, applicant:&Profile)->Result<()> {
+    let _lock=lock(state)?;
+    let data=load(state)?.context("本机尚未加入织域。")?;
+    append(state,&data,Change::Include(applicant.clone()))
+}
+
+/// Port changes are signed by the affected installation. Existing SSH login
+/// and host-key pins keep their enrollment identity.
+pub fn update_control_port(state:&Path, port:u16)->Result<bool> {
+    ensure!(port!=0, "成员控制端口无效。");
+    if load(state)?.is_none() { return Ok(false); }
+    let _guard=lock(state)?;
+    let data=load(state)?.context("织域名册已变化。")?;
+    let local=local_member(state)?;
+    let Some(p)=data.view.active().into_iter().find(|p|p.member==local) else {return Ok(false);};
+    if p.control_port==port {return Ok(false);}
+    append(state,&data,Change::ControlPort(port))?;
+    Ok(true)
+}
+
 pub fn retire(state:&Path,endpoint:&str,incarnation:&str)->Result<()>{
     let _lock=lock(state)?;
     let data=load(state)?.context("本机尚未加入织域。")?;
@@ -330,7 +399,28 @@ fn combined(local:&Snapshot, remote:Proof)->Result<(Snapshot,bool)>{
     ensure!(remote.canonical()? == remote.domain, "远端织域标识无效。");
     let mut proof=local.proof.clone();
     let changed=proof.union(&remote)?;
-    let merged=checked(proof)?;
+    let mut merged=checked(proof)?;
+    let mut allowed=local.proof.roots();
+    let roots=merged.proof.roots();
+    while allowed.len()<roots.len() {
+        let before=allowed.len();
+        for (a,b) in &merged.view.witnessed_unions {
+            if allowed.contains(a) || allowed.contains(b) {
+                allowed.insert(a.clone());
+                allowed.insert(b.clone());
+            }
+        }
+        if allowed.len()==before {break;}
+    }
+    let mut changed=changed;
+    if allowed.len()!=roots.len() {
+        // Already committed domain unions are permanent. A late proposal from
+        // a retired migration signer cannot bring in an unfamiliar root until
+        // a prior member confirms it. Independent withdrawals still converge.
+        merged.proof.retain_roots(&allowed)?;
+        changed=merged.proof.entries.len()!=local.proof.entries.len();
+        merged=checked(merged.proof)?;
+    }
     ensure!(local.view.removed.is_subset(&merged.view.removed),"名册更新试图恢复已退役身份。");
     Ok((merged,changed))
 }
@@ -346,8 +436,15 @@ fn save_confirmed(state:&Path, snapshot:Snapshot)->Result<()> {
     if !already {
         let event=signed(state,Checkpoint{domain:proof.domain.clone(),parents:proof.heads(),actor,
             change:Change::Confirm{members}})?;
-        proof.entries.insert(event.id()?,event);
-        proof.verify()?;
+        let id=event.id()?;
+        proof.entries.insert(id.clone(),event);
+        if ordinary_write_fits(&proof)? {
+            proof.verify()?;
+        } else {
+            // This receipt is optional. A nearly full roster still accepts
+            // the mandatory signed changes, particularly withdrawals.
+            proof.entries.remove(&id);
+        }
     }
     save(state,&proof)
 }
@@ -459,6 +556,110 @@ mod tests {
         merge(c.path(),&export(b.path()).unwrap()).unwrap();
         assert!(active(c.path()).unwrap().contains(&new_pc));
         assert!(!active(c.path()).unwrap().contains(&pa));
+    }
+
+    #[test]
+    fn provisional_admission_does_not_grant_access_until_committed() {
+        let a=tempfile::tempdir().unwrap();
+        let b=tempfile::tempdir().unwrap();
+        let pa=participant(a.path(),1,1);
+        let pb=participant(b.path(),2,1);
+        create(a.path(),&pa).unwrap();
+        let before=export(a.path()).unwrap();
+        let offer=admission_offer(a.path(),&pa,&pb).unwrap();
+        assert_eq!(export(a.path()).unwrap(),before);
+        assert!(!active(a.path()).unwrap().contains(&pb));
+        adopt(b.path(),&offer,&pb).unwrap();
+        merge(a.path(),&export(b.path()).unwrap()).unwrap();
+        assert!(active(a.path()).unwrap().contains(&pb));
+        retire(b.path(),&pa.endpoint,&pa.incarnation).unwrap();
+        merge(a.path(),&export(b.path()).unwrap()).unwrap();
+        assert!(admission_offer(a.path(),&pa,&pb).is_err());
+    }
+
+    #[test]
+    fn changed_control_port_reaches_offline_member_and_keeps_key_identity() {
+        let a=tempfile::tempdir().unwrap();
+        let b=tempfile::tempdir().unwrap();
+        let pa=participant(a.path(),1,1);
+        let pb=participant(b.path(),2,1);
+        create(a.path(),&pa).unwrap();
+        admit(a.path(),&pb).unwrap();
+        adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
+        let previous=export(b.path()).unwrap();
+        assert!(update_control_port(a.path(),19876).unwrap());
+        assert!(!update_control_port(a.path(),19876).unwrap());
+        let local=current_profile(a.path()).unwrap().unwrap();
+        assert!(local.same_enrollment(&pa));
+        assert_eq!(local.control_port,19876);
+        merge(b.path(),&export(a.path()).unwrap()).unwrap();
+        merge(a.path(),&previous).unwrap();
+        for state in [a.path(),b.path()] {
+            let changed=last_profile(state,&pa.endpoint).unwrap().unwrap();
+            assert_eq!(changed.control_port,19876);
+            assert_eq!(changed.public_key,pa.public_key);
+            assert_eq!(changed.host_keys,pa.host_keys);
+        }
+    }
+
+    #[test]
+    fn independent_withdrawals_survive_offline_merge_and_remain_portable() {
+        let a=tempfile::tempdir().unwrap();
+        let b=tempfile::tempdir().unwrap();
+        let c=tempfile::tempdir().unwrap();
+        let pa=participant(a.path(),1,1);
+        let pb=participant(b.path(),2,1);
+        let pc=participant(c.path(),3,1);
+        create(a.path(),&pa).unwrap();
+        admit(a.path(),&pb).unwrap();
+        admit(a.path(),&pc).unwrap();
+        adopt(b.path(),&export(a.path()).unwrap(),&pb).unwrap();
+        adopt(c.path(),&export(a.path()).unwrap(),&pc).unwrap();
+        retire(b.path(),&pc.endpoint,&pc.incarnation).unwrap();
+        retire(a.path(),&pb.endpoint,&pb.incarnation).unwrap();
+        let left=export(b.path()).unwrap();
+        let right=export(a.path()).unwrap();
+        merge(b.path(),&right).unwrap();
+        merge(a.path(),&left).unwrap();
+        for state in [a.path(),b.path()] {
+            assert_eq!(active(state).unwrap(),vec![pa.clone()]);
+            let removal=removal_proof(state,&pc).unwrap().unwrap();
+            assert!(verify_removal(&removal,&pc).unwrap());
+            merge(c.path(),&removal).unwrap();
+            assert!(!active(c.path()).unwrap().contains(&pc));
+        }
+    }
+
+    #[test]
+    fn ordinary_capacity_preserves_retirement_and_offline_delivery() {
+        let a=tempfile::tempdir().unwrap();
+        let b=tempfile::tempdir().unwrap();
+        let c=tempfile::tempdir().unwrap();
+        let pa=participant(a.path(),1,1);
+        let pb=participant(b.path(),2,1);
+        let pc=participant(c.path(),3,1);
+        create(a.path(),&pa).unwrap();
+        admit(a.path(),&pb).unwrap();
+        let mut full=decode(&export(a.path()).unwrap()).unwrap();
+        let mut parents=full.heads();
+        let members=BTreeSet::from([Instance::from(&pa),Instance::from(&pb)]);
+        while full.entries.len()<ledger::CHANGE_LIMIT {
+            let receipt=signed(a.path(),Checkpoint {domain:full.domain.clone(),
+                parents,actor:Instance::from(&pa),change:Change::Confirm {members:members.clone()}}).unwrap();
+            let id=receipt.id().unwrap();
+            full.entries.insert(id.clone(),receipt);
+            parents=BTreeSet::from([id]);
+        }
+        save(a.path(),&full).unwrap();
+        let published=export(a.path()).unwrap();
+        adopt(b.path(),&published,&pb).unwrap();
+        assert_eq!(export(b.path()).unwrap(),published);
+        assert!(admission_offer(a.path(),&pa,&pc).is_err());
+        retire(a.path(),&pb.endpoint,&pb.incarnation).unwrap();
+        let proof=removal_proof(a.path(),&pb).unwrap().unwrap();
+        assert!(verify_removal(&proof,&pb).unwrap());
+        merge(b.path(),&proof).unwrap();
+        assert_eq!(active(b.path()).unwrap(),vec![pa]);
     }
 
     #[test]
@@ -657,6 +858,7 @@ pub fn unify_migration(state:&Path, remote:&Value, expected_endpoint:&str)->Resu
     let mut proof=local.proof.clone();
     proof.union(&other.proof)?;
     proof.entries.insert(event.id()?,event);
+    ensure!(ordinary_write_fits(&proof)?, "织域普通变更历史已满，保留空间只用于撤权。");
     proof.verify()?;
     save(state,&proof)
 }
