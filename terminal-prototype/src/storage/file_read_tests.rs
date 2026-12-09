@@ -1,6 +1,10 @@
 use super::*;
 use super::super::{cloud, runtime::Peer};
 
+fn text_page(bytes: &[u8], request: &Value) -> Result<Value> {
+    Snapshot::capture(bytes.to_vec(), Value::Null, 0.0)?.page(request)
+}
+
 #[derive(Default)]
 struct TestHost {
     peer: Mutex<Option<Peer>>,
@@ -33,6 +37,50 @@ fn text_pages_preserve_unicode_and_require_matching_revision() {
     assert!(text_page(b"changed", &request).is_err());
     assert!(text_page(b"abc\0", &json!({})).is_err());
     assert_eq!(text_page(&[0xff, 0xfe, 0x2d, 0x4e], &json!({})).unwrap()["text"], "中");
+}
+
+#[test]
+fn decoded_snapshots_keep_source_revision_and_unicode_offsets() {
+    for little in [true, false] {
+        let mut bytes = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+        for unit in "中🙂\nabc".encode_utf16() {
+            bytes.extend(if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
+        }
+        let size = bytes.len();
+        let revision = format!("{:x}", Sha256::digest(&bytes));
+        let snapshot = Snapshot::capture(bytes, Value::Null, 0.0).unwrap();
+        let first = snapshot.page(&json!({"limit":2})).unwrap();
+        assert_eq!(first["text"], "中🙂");
+        assert_eq!(first["size"], size);
+        assert_eq!(first["revision"], revision);
+        let rest = snapshot.page(&json!({"offset":first["next_offset"],"revision":revision})).unwrap();
+        assert_eq!(rest["text"], "\nabc");
+        assert!(rest["next_offset"].is_null());
+        assert!(snapshot.page(&json!({"offset":7})).is_err());
+    }
+    let bytes = b"\xef\xbb\xbftext";
+    let page = text_page(bytes, &json!({})).unwrap();
+    assert_eq!(page["text"], "text");
+    assert_eq!(page["size"], bytes.len());
+    assert_eq!(page["revision"], format!("{:x}", Sha256::digest(bytes)));
+    assert!(text_page(&[0xff,0xfe,0x00,0xd8], &json!({})).is_err());
+}
+
+#[test]
+fn snapshot_budget_counts_utf16_expansion() {
+    let bytes: Vec<_> = [0xff,0xfe].into_iter()
+        .chain(std::iter::repeat_n([0x2d,0x4e], MAX_BYTES as usize / 2 - 1).flatten()).collect();
+    let snapshot = Arc::new(Snapshot::capture(bytes, Value::Null, 0.0).unwrap());
+    assert_eq!(snapshot.size, MAX_BYTES as usize);
+    assert!(snapshot.text.len() > snapshot.size);
+    let cache = Cache::default();
+    for i in 0..16 {
+        cache.insert(Key { source:"local".into(), path:i.to_string(), authority:"native".into() },
+            Arc::clone(&snapshot), 0).unwrap();
+    }
+    let entries = cache.entries.lock().unwrap();
+    assert_eq!(entries.len(), CACHE_BYTES / snapshot.text.len());
+    assert!(entries.iter().map(|(_, snapshot, _)| snapshot.text.len()).sum::<usize>() <= CACHE_BYTES);
 }
 
 #[test]
@@ -97,7 +145,8 @@ fn local_read_and_info_work_without_rclone() {
 fn snapshots_are_bounded_expire_and_are_revoked_without_content_fallback() {
     let cache = Cache::default();
     let key = |i| Key { source:"peer/fixture".into(), path:format!("file{i}"), authority:"account-a".into() };
-    let value = || Arc::new(Snapshot { bytes:vec![b'x'; MAX_BYTES as usize], revision:"same-content".into(),
+    let value = || Arc::new(Snapshot { text:"x".repeat(MAX_BYTES as usize).into_boxed_str(),
+        encoding:"utf-8", characters:MAX_BYTES as usize, size:MAX_BYTES as usize, revision:"same-content".into(),
         metadata:json!({}), sampled_at:1.0 });
     for i in 0..17 { cache.insert(key(i), value(), 0).unwrap(); }
     assert_eq!(cache.entries.lock().unwrap().len(), 16);

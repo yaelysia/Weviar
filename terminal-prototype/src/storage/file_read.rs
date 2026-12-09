@@ -30,10 +30,57 @@ struct Key {
 }
 
 struct Snapshot {
-    bytes: Vec<u8>,
+    text: Box<str>,
+    encoding: &'static str,
+    characters: usize,
+    size: usize,
     revision: String,
     metadata: Value,
     sampled_at: f64,
+}
+
+impl Snapshot {
+    fn capture(mut bytes: Vec<u8>, metadata: Value, sampled_at: f64) -> Result<Self> {
+        let size = bytes.len();
+        let revision = format!("{:x}", Sha256::digest(&bytes));
+        let (text, encoding) = match bytes.as_slice() {
+            [0xff, 0xfe, rest @ ..] | [0xfe, 0xff, rest @ ..] => {
+                ensure!(rest.len() % 2 == 0, "UTF-16 文件在字符中途结束。");
+                let little = bytes[0] == 0xff;
+                let units = rest.chunks_exact(2).map(|pair| {
+                    if little { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) }
+                });
+                let text = char::decode_utf16(units).collect::<Result<String, _>>()
+                    .context("文件包含无效的 UTF-16 字符。")?;
+                (text, if little { "utf-16le" } else { "utf-16be" })
+            }
+            _ => {
+                if bytes.starts_with(&[0xef, 0xbb, 0xbf]) { bytes.drain(..3); }
+                (String::from_utf8(bytes)
+                    .context("此文件无法解码为 UTF-8 或带 BOM 的 UTF-16 文本。")?, "utf-8")
+            }
+        };
+        let mut characters = 0;
+        for c in text.chars() {
+            ensure!(c > '\u{1f}' || matches!(c, '\t' | '\n' | '\r' | '\u{c}'),
+                "此文件含有二进制控制字符，无法作为正文读取。");
+            characters += 1;
+        }
+        Ok(Self { text:text.into_boxed_str(), encoding, characters, size, revision, metadata, sampled_at })
+    }
+
+    fn page(&self, request: &Value) -> Result<Value> {
+        if let Some(expected) = request["revision"].as_str() {
+            ensure!(expected == self.revision, "文件内容已变化，请从头读取。");
+        }
+        let offset = request["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = request["limit"].as_u64().unwrap_or(8_000) as usize;
+        ensure!(offset <= self.characters, "读取位置超出文件末尾。");
+        let end = offset.saturating_add(limit).min(self.characters);
+        Ok(json!({ "size":self.size, "encoding":self.encoding, "revision":self.revision, "offset":offset,
+            "next_offset":(end < self.characters).then_some(end),
+            "text":self.text.chars().skip(offset).take(end - offset).collect::<String>() }))
+    }
 }
 
 #[derive(Default)]
@@ -75,10 +122,12 @@ impl Cache {
         ensure!(self.generation.load(Ordering::Acquire) == generation, "来源授权已变化，请从头读取。");
         entries.retain(|(k, value, touched)| touched.elapsed() < CACHE_TTL
             && !(k == &key && value.revision == snapshot.revision));
-        let mut used: usize = entries.iter().map(|(_, value, _)| value.bytes.len()).sum();
-        while entries.len() >= CACHE_ENTRIES || used + snapshot.bytes.len() > CACHE_BYTES {
+        // UTF-16 can expand during decoding; account the retained text, not the
+        // source byte count. No raw-byte copy or per-character index is kept.
+        let mut used: usize = entries.iter().map(|(_, value, _)| value.text.len()).sum();
+        while entries.len() >= CACHE_ENTRIES || used + snapshot.text.len() > CACHE_BYTES {
             let Some((_, old, _)) = entries.pop_front() else { break };
-            used -= old.bytes.len();
+            used -= old.text.len();
         }
         entries.push_back((key, snapshot, Instant::now()));
         Ok(())
@@ -229,14 +278,12 @@ impl Runtime {
             let current = self.read_source(host, location, true)?;
             ensure!(current.key == source.key && current.metadata == source.metadata,
                 "文件对象或来源授权已变化，请从头读取。");
-            let snapshot = Arc::new(Snapshot { revision:format!("{:x}", Sha256::digest(&bytes)),
-                bytes, metadata:source.metadata, sampled_at });
-            // Reject invalid encodings before retaining a snapshot.
-            text_page(&snapshot.bytes, request)?;
+            // Decode and validate once per capture, before retaining a snapshot.
+            let snapshot = Arc::new(Snapshot::capture(bytes, source.metadata, sampled_at)?);
             self.read_cache.insert(source.key, Arc::clone(&snapshot), generation)?;
             snapshot
         };
-        let mut result = text_page(&snapshot.bytes, request)?;
+        let mut result = snapshot.page(request)?;
         ensure!(!self.closed.load(Ordering::Acquire)
             && self.read_cache.generation.load(Ordering::Acquire) == generation,
             "来源授权已变化，请从头读取。");
@@ -337,35 +384,6 @@ impl Runtime {
             }
         }
     }
-}
-
-fn text_page(bytes: &[u8], request: &Value) -> Result<Value> {
-    let revision = format!("{:x}", Sha256::digest(bytes));
-    if let Some(expected) = request["revision"].as_str() {
-        ensure!(expected == revision, "文件内容已变化，请从头读取。");
-    }
-    let (text, encoding) = match bytes {
-        [0xff, 0xfe, rest @ ..] | [0xfe, 0xff, rest @ ..] => {
-            ensure!(rest.len() % 2 == 0, "UTF-16 文件在字符中途结束。");
-            let little = bytes[0] == 0xff;
-            let units = rest.chunks_exact(2).map(|pair| {
-                if little { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) }
-            });
-            let text = char::decode_utf16(units).collect::<Result<String, _>>().context("文件包含无效的 UTF-16 字符。")?;
-            (text, if little { "utf-16le" } else { "utf-16be" })
-        }
-        _ => (std::str::from_utf8(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes))
-            .context("此文件无法解码为 UTF-8 或带 BOM 的 UTF-16 文本。")?.to_owned(), "utf-8"),
-    };
-    ensure!(!text.chars().any(|c| c <= '\u{1f}' && !matches!(c, '\t' | '\n' | '\r' | '\u{c}')),
-        "此文件含有二进制控制字符，无法作为正文读取。");
-    let offset = request["offset"].as_u64().unwrap_or(0) as usize;
-    let limit = request["limit"].as_u64().unwrap_or(8_000) as usize;
-    let total = text.chars().count();
-    ensure!(offset <= total, "读取位置超出文件末尾。");
-    let end = offset.saturating_add(limit).min(total);
-    Ok(json!({ "size": bytes.len(), "encoding": encoding, "revision": revision, "offset": offset,
-        "next_offset": (end < total).then_some(end), "text": text.chars().skip(offset).take(end - offset).collect::<String>() }))
 }
 
 #[cfg(test)]
