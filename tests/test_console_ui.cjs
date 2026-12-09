@@ -492,7 +492,8 @@ async function exerciseProjects() {
                 if (deferPath && path===deferPath) await new Promise(resolve=>{delayedPath=resolve;});
                 if (path.startsWith('/queued/')) await new Promise(resolve=>heldReads.set(path,resolve));
                 if (p.location.native_path && path==='W:\\') path='/W:/';
-                const entries=path==='/'?[{name:'W:',path:'/W:/',directory:true}]:[];
+                const entries=path==='/'?[{name:'W:',path:'/W:/',directory:true}]:
+                    path==='/W:/'?[{name:'子目录',path:'/W:/child',directory:true}]:[];
                 const native=path==='/W:/'?'W:\\':path==='/'?null:path;
                 const next=path==='/W:/' && !p.after ? [false,'first'] : null;
                 value={path,parent:path,breadcrumbs:[],connection:p.location.connection,entries,next,
@@ -642,6 +643,18 @@ async function exerciseProjects() {
     check(id('picker-confirm').disabled,'预读尚未返回时允许登记目录');
     deferPath=null; delayedPath();
     await until(()=>!id('picker-confirm').disabled,'未选中远端目录');
+    const previewChild=()=>[...id('picker-folders').querySelectorAll('button')]
+        .find(button=>button.textContent.trim()==='子目录');
+    deferPath='W:\\'; delayedPath=null;
+    id('picker-jump').requestSubmit();
+    await until(()=>delayedPath && previewChild(),'原生路径未显示已缓存的子目录预览');
+    const browses=calls.filter(p=>p.action==='storage-browse').length;
+    previewChild().click();
+    check(previewChild()?.disabled && calls.filter(p=>p.action==='storage-browse').length===browses,
+        '核验原生路径前可以从旧预览进入子目录');
+    deferPath=null; delayedPath();
+    await until(()=>previewChild() && !previewChild().disabled,'核验后未恢复子目录导航');
+
     deferPath='W:\\';delayedPath=null;
     storageView.folderCreated({source:'peer/'+b,connection:'connection-b',path:'/W:/'});
     check(id('picker-confirm').disabled,'远端目录失效后仍可登记');

@@ -249,15 +249,16 @@ const projectView = (() => {
         field('picker-jump').inert = field('picker-folders').inert = !!e?.saving;
     }
 
-    function renderPickerFolders(page, append) {
+    function renderPickerFolders(page, append, previewOnly = false) {
         const folders = field('picker-folders');
         if (!append) folders.replaceChildren();
         for (const row of page.entries.filter(row => row.directory && !row.path_error)) {
             const b = button('', () => browse(row.path), 'device-button');
             b.append(consoleIcon('folder'), create('span', row.name, 'device-label'));
             b.title = row.name;
+            b.disabled = previewOnly;
             const target = editing?.target;
-            if (target) storageView.hintProjectDirectory(b, {
+            if (target && !previewOnly) storageView.hintProjectDirectory(b, {
                 source:target.source, connection:target.connection, path:row.path
             });
             folders.append(b);
@@ -284,7 +285,9 @@ const projectView = (() => {
             e.location=location;
             const {preview, response} = storageView.projectDirectory(location, append ? e.page.next : null,
                 () => editing===e && e.version===ticket && picker().open);
-            if (!append && preview) renderPickerFolders(preview, false);
+            // A native-path preview may describe an older canonical parent.
+            // Enable its child paths only after the current resolution returns.
+            if (!append && preview) renderPickerFolders(preview, false, nativeInput);
             const page = await response;
             if (editing!==e || e.version!==ticket) return;
             checked(target);
