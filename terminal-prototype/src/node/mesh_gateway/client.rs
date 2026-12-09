@@ -106,13 +106,13 @@ enum Traffic<'a> {
 fn exchange(
     state:&Path, local:&mesh::Profile, target:&mesh::Profile, traffic:Traffic<'_>,
 ) -> Result<(Flight,Reply)> {
-    let (action, ticket, departing, proof) = match traffic {
-        Traffic::Join(ticket, proof) => (Action::Admit,Some(ticket.challenge.clone()),None,proof.clone()),
-        Traffic::Notice(subject, proof) => (Action::Depart,None,Some(subject.clone()),proof.clone()),
+    let (action, ticket, departing, proof, hash) = match traffic {
+        Traffic::Join(ticket, proof) => (Action::Admit,Some(ticket.challenge.clone()),None,Arc::new(proof.clone()),digest(proof)?),
+        Traffic::Notice(subject, proof) => (Action::Depart,None,Some(subject.clone()),Arc::new(proof.clone()),digest(proof)?),
         Traffic::Sync(_) | Traffic::Ssh => {
             let action=if matches!(traffic,Traffic::Ssh) {Action::Ssh} else {Action::Sync};
-            let proof=mesh::export_for(state,local,&target.endpoint,&target.member,&target.incarnation)?;
-            (action,None,None,proof)
+            let proof=mesh::export_for_snapshot(state,local,&target.endpoint,&target.member,&target.incarnation)?;
+            (action,None,None,proof.value,proof.digest)
         }
     };
     // A signed departure can predate a legacy-domain merge. Use the domain
@@ -122,7 +122,7 @@ fn exchange(
         from:local.endpoint.clone(), member:local.member.clone(), incarnation:local.incarnation.clone(),
         to:target.endpoint.clone(), target_incarnation:target.incarnation.clone(),
         target_member:(action==Action::Depart).then(||target.member.clone()), nonce:nonce()?,
-        digest:digest(&proof)?, ticket };
+        digest:hash.clone(), ticket };
     let mut flight = Flight::connect(state,&target.endpoint)?;
     let input = flight.input.as_mut().context("设备连接缺少输入。")?;
     input.write_all(MAGIC)?;
@@ -136,7 +136,6 @@ fn exchange(
     ensure!(hex(&c.nonce,64) && (c.digest.is_empty() || hex(&c.digest,64)), "对端挑战无效。");
     mesh::verify(&target.member,&transcript("server",&hello,&c.nonce,&c.digest,"")?,&c.signature)?;
     // Send the roster only after authenticating this recipient's actual key.
-    let hash = digest(&proof)?;
     let signature = if action==Action::Depart { String::new() } else {
         sign_for(state,local,&transcript("client",&hello,&c.nonce,&c.digest,&hash)?)?
     };
@@ -152,11 +151,11 @@ fn exchange(
         }
     } else { None };
     let offer = catalog.as_ref().map(|table| -> Result<ProjectOffer> {
-        let digest = digest(table)?;
+        let digest = table.digest.clone();
         let signature = sign_for(state, local, &project_offer(&hello, &c.nonce, &digest)?)?;
         Ok(ProjectOffer {digest, signature})
     }).transpose()?;
-    let request = Request { proof:(hash != c.digest).then_some(proof), signature, departing, projects:offer };
+    let request = Request { proof:(hash != c.digest).then(|| (*proof).clone()), signature, departing, projects:offer };
     write(input,&request,PROOF_LIMIT)?;
     let signed:SignedReply = read(&mut flight.output,PROOF_LIMIT)?;
     let reply=signed.reply;
@@ -171,7 +170,7 @@ fn exchange(
         }
         // Membership authorization is independent of the bulk exchange. Apply
         // third-party removals before a slow peer can delay closing old streams.
-        let _ = node.apply_mesh();
+        let _ = node.apply_mesh_cached();
         if let Some(remote_hash) = &reply.projects {
             if let Err(error) = sync_projects(node, local, target, &mut flight, &request, remote_hash, catalog.as_ref()) {
                 eprintln!("名册已同步，项目总表等待下次重试：{error}");
@@ -183,14 +182,14 @@ fn exchange(
 }
 
 fn sync_projects(node: &Node, local: &mesh::Profile, target: &mesh::Profile,
-    flight: &mut Flight, request: &Request, remote_hash: &str, catalog: Option<&projects::Catalog>) -> Result<()> {
+    flight: &mut Flight, request: &Request, remote_hash: &str, catalog: Option<&Arc<projects::CatalogSnapshot>>) -> Result<()> {
     let state = node.state.as_path();
     ensure!(hex(remote_hash, 64) && mesh::enrollments_active(state, local, target)?, "项目同步成员身份已失效。");
     let local_hash = &request.projects.as_ref().context("缺少本机项目摘要。")?.digest;
     if local_hash != remote_hash {
         flight.watch_members(state, local, target);
         let output = flight.input.as_mut().context("设备连接缺少输入。")?;
-        catalog.context("缺少本机项目总表。")?.send(output)?;
+        catalog.context("缺少本机项目总表。")?.table.send(output)?;
         let remote = projects::Catalog::receive(&mut flight.output)?;
         ensure!(digest(&remote)? == remote_hash, "项目总表与成员签名不匹配。");
         if projects::incorporate(state, local, target, remote)? { node.schedule_project_sync(); }

@@ -25,6 +25,27 @@ fn participant(state:&Path, endpoint:u8, generation:u8)->Profile {
 }
 
 #[test]
+fn wire_snapshot_preserves_v1_digest_and_shares_the_encoded_value() {
+    let a = tempfile::tempdir().unwrap();
+    let p = participant(a.path(), 9, 1);
+    create(a.path(), &p).unwrap();
+    let proof = decode(&export(a.path()).unwrap()).unwrap();
+    let old_value = serde_json::to_value(&proof).unwrap();
+    let snapshot = checked(proof).unwrap();
+    let copies = std::thread::scope(|scope| {
+        let threads = (0..8).map(|_| scope.spawn(|| snapshot.wire().unwrap())).collect::<Vec<_>>();
+        threads.into_iter().map(|thread| thread.join().unwrap()).collect::<Vec<_>>()
+    });
+    let first = &copies[0];
+    assert!(copies.iter().all(|next| Arc::ptr_eq(&first.value, &next.value)));
+    assert_eq!(*first.value, old_value);
+    assert_eq!(first.digest, hash(&serde_json::to_vec(&old_value).unwrap()));
+    let history = history_of(&snapshot);
+    assert_eq!(history, &[p]);
+    assert!(std::ptr::eq(history, history_of(&snapshot)));
+}
+
+#[test]
 fn cached_roster_allows_atomic_replacement_and_reads_the_new_proof() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
@@ -460,7 +481,7 @@ fn offline_project_edits_merge_per_registration_and_deletions_survive_replay() {
     })).unwrap();
     let pid = first["project_id"].as_str().unwrap();
     let did = &first["directory_id"];
-    let start = projects::snapshot(a.path(), &pa, &pb).unwrap();
+    let start = projects::snapshot(a.path(), &pa, &pb).unwrap().table.clone();
     projects::incorporate(b.path(), &pb, &pa, start.clone()).unwrap();
     let edit = |dir: &Path, action: &str, devices: &Profile, path: &str| {
         projects::edit(dir, action, &json!({
@@ -474,12 +495,12 @@ fn offline_project_edits_merge_per_registration_and_deletions_survive_replay() {
     let scripts = b.path().join("scripts");
     edit(b.path(), "project-directory-add", &pb, scripts.to_str().unwrap());
     edit(b.path(), "project-rename", &pb, "");
-    let left = projects::snapshot(a.path(), &pa, &pb).unwrap();
-    let right = projects::snapshot(b.path(), &pb, &pa).unwrap();
+    let left = projects::snapshot(a.path(), &pa, &pb).unwrap().table.clone();
+    let right = projects::snapshot(b.path(), &pb, &pa).unwrap().table.clone();
     projects::incorporate(a.path(), &pa, &pb, right).unwrap();
-    let merged = projects::snapshot(a.path(), &pa, &pb).unwrap();
+    let merged = projects::snapshot(a.path(), &pa, &pb).unwrap().table.clone();
     projects::incorporate(b.path(), &pb, &pa, left).unwrap();
-    let other = projects::snapshot(b.path(), &pb, &pa).unwrap();
+    let other = projects::snapshot(b.path(), &pb, &pa).unwrap().table.clone();
     let mut wire = Vec::new();
     merged.send(&mut wire).unwrap();
     assert!(projects::Catalog::receive(&mut &wire[..wire.len()-1]).is_err());
@@ -579,16 +600,16 @@ fn a_project_with_all_concurrently_removed_directories_can_be_repaired_without_r
     let first = projects::edit(a.path(), "project-create", &json!({"device_id":pa.endpoint,"path":a.path(),"name":"保留项目"})).unwrap();
     let pid = &first["project_id"];
     let second = projects::edit(a.path(), "project-directory-add", &json!({"project_id":pid,"device_id":pb.endpoint,"path":b.path()})).unwrap();
-    let original = projects::snapshot(a.path(), &pa, &pb).unwrap();
+    let original = projects::snapshot(a.path(), &pa, &pb).unwrap().table.clone();
     projects::incorporate(b.path(), &pb, &pa, original.clone()).unwrap();
     projects::incorporate(c.path(), &pc, &pa, original.clone()).unwrap();
 
     projects::edit(a.path(), "project-directory-remove", &first).unwrap();
     projects::edit(b.path(), "project-directory-remove", &second).unwrap();
     let third = projects::edit(c.path(), "project-directory-add", &json!({"project_id":pid,"device_id":pc.endpoint,"path":c.path()})).unwrap();
-    let x = projects::snapshot(a.path(), &pa, &pb).unwrap();
-    let y = projects::snapshot(b.path(), &pb, &pa).unwrap();
-    let z = projects::snapshot(c.path(), &pc, &pa).unwrap();
+    let x = projects::snapshot(a.path(), &pa, &pb).unwrap().table.clone();
+    let y = projects::snapshot(b.path(), &pb, &pa).unwrap().table.clone();
+    let z = projects::snapshot(c.path(), &pc, &pa).unwrap().table.clone();
     projects::incorporate(a.path(), &pa, &pb, y.clone()).unwrap();
     assert!(!projects::incorporate(a.path(), &pa, &pb, original).unwrap());
     let view = |state: &Path| projects::list(state, &[], "本机", pid.as_str()).unwrap()["projects"][0].clone();
@@ -599,7 +620,7 @@ fn a_project_with_all_concurrently_removed_directories_can_be_repaired_without_r
     projects::incorporate(a.path(), &pa, &pc, z).unwrap();
     projects::incorporate(c.path(), &pc, &pb, y).unwrap();
     projects::incorporate(c.path(), &pc, &pa, x).unwrap();
-    assert!(projects::snapshot(a.path(), &pa, &pc).unwrap() == projects::snapshot(c.path(), &pc, &pa).unwrap());
+    assert!(projects::snapshot(a.path(), &pa, &pc).unwrap().table.clone() == projects::snapshot(c.path(), &pc, &pa).unwrap().table.clone());
     let restored = view(a.path());
     assert_eq!(restored["needs_directory"], false);
     assert_eq!(restored["directories"].as_array().unwrap().len(), 1);

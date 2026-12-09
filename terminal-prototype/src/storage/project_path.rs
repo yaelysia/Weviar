@@ -51,6 +51,14 @@ fn translate_name(exe: &Path, loc: &Location, name: &str, to_display: bool) -> R
             .context("此目录的系统名称无法用文本表示。")?;
         return Ok(text.into());
     }
+    let mapped = path_names::cached_mapping(exe, path, &encoding, true, || {
+        encode_name(exe, name, encoding.as_deref())
+    })?;
+    mapped.into_os_string().into_string()
+        .map_err(|_| anyhow::anyhow!("此目录的系统名称无法用文本表示。"))
+}
+
+fn encode_name(exe: &Path, name: &str, encoding: Option<&str>) -> Result<PathBuf> {
     // A private empty directory lets the same Rclone encoder list an actual
     // OS name without scanning or writing to any part of the user's project.
     let temp = tempfile::tempdir()?;
@@ -75,7 +83,7 @@ fn translate_name(exe: &Path, loc: &Location, name: &str, to_display: bool) -> R
             if cfg!(windows) { "NUL" } else { "/dev/null" },
         ]);
     if let Some(enc) = encoding {
-        cmd.args(["--local-encoding", &enc]);
+        cmd.args(["--local-encoding", enc]);
     }
     let output = crate::node::update::output(cmd.args(["--", "probe"]), 5, 65536)?;
     let rows: Vec<Value> = serde_json::from_slice(&output)?;
@@ -90,7 +98,7 @@ fn translate_name(exe: &Path, loc: &Location, name: &str, to_display: bool) -> R
             && !matches!(mapped, "." | ".."),
         "无法唯一确定存储显示名称。"
     );
-    Ok(mapped.into())
+    Ok(PathBuf::from(mapped))
 }
 
 pub(super) fn translate(exe: &Path, loc: &Location, to_display: bool) -> Result<String> {

@@ -4,7 +4,7 @@ const projectView = (() => {
     const field = id => document.getElementById(id);
     const picker = () => field('project-picker');
     const agentDialog = () => field('project-agent-dialog');
-    let scope, preferences, catalog, pending, nextRead = 0, readVersion = 0;
+    let scope, preferences, catalog, pending, nextRead = 0, readVersion = 0, readStamp;
     let editing, launching, initialized = false, catalogStamp = '';
     const project = () => catalog?.projects.find(p => p.id === preferences?.selected);
     const device = id => catalog?.devices.find(d => d.device_id === id);
@@ -54,7 +54,7 @@ const projectView = (() => {
         scope = currentScope();
         readVersion++;
         catalog = pending = null;
-        catalogStamp = ''; nextRead = 0;
+        catalogStamp = ''; nextRead = 0; readStamp = undefined;
         if (picker().open) picker().close();
         if (agentDialog().open) agentDialog().close();
         editing = launching = null;
@@ -94,10 +94,24 @@ const projectView = (() => {
         }
     }
 
+    function listStamp() {
+        return JSON.stringify([snapshot.mesh?.projects_revision,
+            snapshot.mesh?.members?.map(m=>[m.endpoint,m.member,m.incarnation,m.name]),
+            snapshot.storage_devices?.map(s=>[s.id,s.connection,s.status,s.platform,s.name]),
+            snapshot.peers?.map(p=>[p.endpoint,p.mesh_member,p.mesh_incarnation,
+                p.result?.node?.endpoint,p.last_node?.name,p.last_node?.platform]),
+            snapshot.local?.name]);
+    }
+
     async function reload(force = false) {
-        if (!scope || (!force && (pending || Date.now() < nextRead))) return;
+        const stamp = listStamp();
+        if (!scope || (!force && (pending || (stamp === readStamp && Date.now() < nextRead)))) return;
         const ticket = ++readVersion;
-        nextRead = Date.now() + 6000;
+        readStamp = stamp;
+        // The shared panel stream publishes the project revision and device
+        // changes. Keep a slower fallback for local filesystem availability,
+        // a node restart, or older nodes without the revision field.
+        nextRead = Date.now() + (Number.isSafeInteger(snapshot.mesh?.projects_revision) ? 30000 : 6000);
         pending = ticket;
         try {
             const value = await api({action:'project-list'});
@@ -112,6 +126,7 @@ const projectView = (() => {
             renderPage();
         } catch (e) {
             if (ticket === readVersion) {
+                nextRead = Date.now() + 6000;
                 show('project-error', e.message);
                 if (!catalog) field('project-summary').textContent = '项目列表暂不可用。';
             }
@@ -234,13 +249,18 @@ const projectView = (() => {
         field('picker-jump').inert = field('picker-folders').inert = !!e?.saving;
     }
 
-    function renderPickerFolders(page, append) {
+    function renderPickerFolders(page, append, previewOnly = false) {
         const folders = field('picker-folders');
         if (!append) folders.replaceChildren();
         for (const row of page.entries.filter(row => row.directory && !row.path_error)) {
             const b = button('', () => browse(row.path), 'device-button');
             b.append(consoleIcon('folder'), create('span', row.name, 'device-label'));
             b.title = row.name;
+            b.disabled = previewOnly;
+            const target = editing?.target;
+            if (target && !previewOnly) storageView.hintProjectDirectory(b, {
+                source:target.source, connection:target.connection, path:row.path
+            });
             folders.append(b);
         }
         if (!folders.children.length && !page.next)
@@ -262,14 +282,19 @@ const projectView = (() => {
         try {
             checked(target);
             const location={source:target.source,connection:target.connection,path,...(nativeInput?{native_path:true}:{})};
-            const {preview, response} = storageView.projectDirectory(location, append ? e.page.next : null);
-            if (!append && preview) renderPickerFolders(preview, false);
+            e.location=location;
+            const {preview, response} = storageView.projectDirectory(location, append ? e.page.next : null,
+                () => editing===e && e.version===ticket && picker().open);
+            // A native-path preview may describe an older canonical parent.
+            // Enable its child paths only after the current resolution returns.
+            if (!append && preview) renderPickerFolders(preview, false, nativeInput);
             const page = await response;
             if (editing!==e || e.version!==ticket) return;
             checked(target);
             if (target.connection && page.connection!==target.connection) throw Error('存储连接已变更，请重新浏览。');
             renderPickerFolders(page, append);
             e.page=page;
+            e.location={source:target.source,connection:target.connection,path:page.path};
             field('picker-path').value=page.native_path || page.path;
             if (!page.native_path) field('picker-error').textContent='请选择可映射到设备实际路径的文件夹。';
         } catch (error) {
@@ -482,7 +507,10 @@ const projectView = (() => {
         on('picker-device','change',()=>pickDevice());
         on('picker-name','input',pickerState);
         on('picker-path','input',()=>{
-            if (editing) { editing.version++; editing.reading=false; }
+            if (editing) {
+                editing.version++; editing.reading=false;
+                editing.page=null; editing.location=null;
+            }
             pickerState();
         });
         on('picker-jump','submit',e=>{
@@ -512,6 +540,26 @@ const projectView = (() => {
             const draft={kind:a.kind,task:field('agent-project-task').value};
             agentDialog().close();
             openPicker(p,null,owner,()=>{const saved=project(); if(saved?.id===p.id) openAgent(saved,owner,draft);});
+        });
+        document.addEventListener('wevia-directory-invalidated',event=>{
+            const e=editing, location=e?.location;
+            if (!picker().open || !location || !event.detail(location)) return;
+            // Revalidate the selected OS directory, not an old Rclone
+            // display spelling that may map elsewhere after a config change.
+            const retry=e.page?.native_path ?
+                {...location,path:e.page.native_path,native_path:true} : location;
+            const ticket=++e.version;
+            e.page=null; e.location=null; e.reading=false;
+            field('picker-folders').replaceChildren();
+            field('picker-error').textContent='目录内容已变更，正在重新核验。';
+            pickerState();
+            // Mutations in this picker already navigate to the newly created
+            // folder. Other mutations must refresh the current selection,
+            // not let an older response re-enable registration.
+            if (!e.saving) queueMicrotask(()=>{
+                if (editing===e && e.version===ticket && picker().open)
+                    browse(retry.path,false,!!retry.native_path);
+            });
         });
         document.addEventListener('wevia-connections-invalidated',event=>{
             const message='目标设备连接已变化，请重新选择。';

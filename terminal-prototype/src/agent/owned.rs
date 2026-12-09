@@ -6,7 +6,7 @@ use crate::{codex_provider as provider,node,terminal_agent,terminal_client as te
 use anyhow::{bail,ensure,Context,Result};
 use serde_json::{json,Value};
 use std::{fs,fs::{File,OpenOptions},io::{self,Read,Seek,SeekFrom},path::{Path,PathBuf},
-    process::Stdio,time::{Duration,SystemTime}};
+    collections::{BTreeSet, HashMap, HashSet}, process::Stdio, sync::{Mutex, OnceLock}, time::{Duration,SystemTime}};
 
 fn hex(s:&str,n:usize)->bool {
     s.len()==n && s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
@@ -37,7 +37,9 @@ fn folder(base:&Path,key:&str)->Result<PathBuf> {
     Ok(dir)
 }
 fn record(dir:&Path)->Result<Value> {
-    let v=store::read(&dir.join("status.json"))?;
+    record_value(dir, store::read(&dir.join("status.json"))?)
+}
+fn record_value(dir:&Path, v:Value)->Result<Value> {
     ensure!(v["owner_managed"]==true && v["id"].as_str()==dir.file_name().and_then(|x|x.to_str()),
         "找不到执行账户持有的 Codex 任务");
     if v["status"] == "working" && v["project_binding"].is_object() && v["codex_session_id"].is_string() {
@@ -369,25 +371,155 @@ pub(crate) fn project_submit(params:&Value, context:&Value, port:u16, worker:&Pa
     submit(&root()?, &args, Some(worker), Some((context,port)))
 }
 
-pub(crate) fn project_sessions(project:&str)->Result<Value> {
-    let base = root()?;
-    let mut rows = Vec::new();
-    for entry in fs::read_dir(&base)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() { continue; }
-        let name = entry.file_name();
-        let Some(key) = name.to_str().filter(|s| id(s)) else { continue };
-        let Ok(record) = record(&folder(&base, key)?) else { continue };
-        let binding = &record["project_binding"];
-        if binding["id"] == project && matches!(record["status"].as_str(),Some("completed"|"cancelled"|"failed")) && record["codex_session_id"].is_string() {
-            rows.push(json!({"id":key,"native_session_id":record["codex_session_id"],"main_directory":binding["main_directory"],
-                "path":binding["path"],"label":record["codex_session_id"],"phase":record_phase(&record),"updated_at":record["updated_at"]}));
+// The authoritative status files are atomically replaced by independent
+// workers. Enumerate task names for immediate discovery, then reuse compact
+// terminal project records without parsing unchanged status files.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct TaskStamp {
+    directory: node::MetadataStamp,
+    status: node::MetadataStamp,
+    #[cfg(windows)]
+    identity: node::FileStamp,
+}
+fn task_stamp(dir: &Path) -> Option<TaskStamp> {
+    let directory = fs::symlink_metadata(dir).ok()?;
+    let status = fs::symlink_metadata(dir.join("status.json")).ok()?;
+    if !directory.is_dir() || !status.is_file() { return None; }
+    #[cfg(windows)]
+    let identity = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+        if directory.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || status.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return None; }
+        // Windows path metadata alone does not reliably distinguish an
+        // atomic replacement with the same size and timestamps.
+        let file = OpenOptions::new().read(true).access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(dir.join("status.json")).ok()?;
+        let stamp = node::snapshot_stamp(&file)?;
+        if stamp.1 != node::metadata_stamp(&status)? { return None; }
+        stamp
+    };
+    Some(TaskStamp {directory:node::metadata_stamp(&directory)?, status:node::metadata_stamp(&status)?,
+        #[cfg(windows)] identity})
+}
+
+struct IndexedSession {
+    stamp: TaskStamp,
+    row: Option<(String, Value)>,
+}
+struct SessionIndex {
+    base: PathBuf,
+    entries: HashMap<String, IndexedSession>,
+    by_project: HashMap<String, BTreeSet<String>>,
+    age: BTreeSet<(SystemTime, String)>,
+    limit: usize,
+    #[cfg(test)]
+    reads: usize,
+}
+impl Default for SessionIndex {
+    fn default() -> Self {
+        Self {base:PathBuf::new(),entries:HashMap::new(),
+            by_project:HashMap::new(),age:BTreeSet::new(),limit:4096,
+            #[cfg(test)] reads:0}
+    }
+}
+impl SessionIndex {
+    fn remove(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.age.remove(&(entry.stamp.status.modified, key.to_owned()));
+            if let Some((project, _)) = entry.row {
+                if let Some(keys) = self.by_project.get_mut(&project) {
+                    keys.remove(key);
+                    if keys.is_empty() { self.by_project.remove(&project); }
+                }
+            }
         }
     }
-    rows.sort_by(|a,b| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()).then_with(|| a["id"].as_str().cmp(&b["id"].as_str())));
-    let mut seen = std::collections::HashSet::new();
-    rows.retain(|row| seen.insert(row["native_session_id"].as_str().unwrap_or_default().to_owned()));
-    Ok(json!({"sessions":rows}))
+
+    fn insert(&mut self, key: &str, entry: IndexedSession) {
+        self.remove(key);
+        if self.limit == 0 { return; }
+        let age = (entry.stamp.status.modified, key.to_owned());
+        if self.entries.len() >= self.limit {
+            let Some(oldest) = self.age.first().cloned() else { return; };
+            if age <= oldest { return; }
+            self.remove(&oldest.1);
+        }
+        if let Some((project, _)) = &entry.row {
+            self.by_project.entry(project.clone()).or_default().insert(key.to_owned());
+        }
+        self.age.insert(age);
+        self.entries.insert(key.to_owned(), entry);
+    }
+
+    fn enumerate(&mut self, base: &Path) -> Result<Vec<String>> {
+        // Directory timestamps may have coarse resolution even on local
+        // filesystems. A cheap name-only enumeration is necessary to discover
+        // new tasks and deletions immediately, including older workers.
+        let mut keys = Vec::new();
+        for entry in fs::read_dir(base)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() { continue; }
+            let name = entry.file_name();
+            if let Some(key) = name.to_str().filter(|s| id(s)) { keys.push(key.to_owned()); }
+        }
+        keys.sort_unstable();
+        let present: HashSet<_> = keys.iter().map(String::as_str).collect();
+        let removed: Vec<_> = self.entries.keys().filter(|k| !present.contains(k.as_str())).cloned().collect();
+        for key in removed { self.remove(&key); }
+        Ok(keys)
+    }
+
+    fn sessions(&mut self, base: &Path, project: &str) -> Result<Value> {
+        if self.base != base {
+            let limit = self.limit;
+            *self = Self {base:base.to_owned(),limit,..Self::default()};
+        }
+        let keys = self.enumerate(base)?;
+        // Seed only the requested project's rows. The current result remains
+        // complete even if a newer record evicts an older cache entry.
+        let mut rows: HashMap<String, Value> = self.by_project.get(project).into_iter().flatten()
+            .filter_map(|key| self.entries.get(key).and_then(|entry| entry.row.as_ref())
+                .map(|(_, row)| (key.clone(),row.clone()))).collect();
+        for key in keys {
+            let dir = base.join(&key);
+            let stamp = task_stamp(&dir);
+            if self.entries.get(&key).is_some_and(|entry| Some(entry.stamp) == stamp) { continue; }
+            self.remove(&key);
+            rows.remove(&key);
+            #[cfg(test)] { self.reads += 1; }
+            // Do not let one deleted or invalid task hide other sessions.
+            let Ok(record) = folder(base, &key).and_then(|dir| record(&dir)) else { continue; };
+            let terminal = matches!(record["status"].as_str(),Some("completed"|"cancelled"|"failed"));
+            let binding = &record["project_binding"];
+            let row = if terminal && record["codex_session_id"].is_string() {
+                binding["id"].as_str().map(|owner| (owner.to_owned(),json!({
+                    "id":key,"native_session_id":record["codex_session_id"],"main_directory":binding["main_directory"],
+                    "path":binding["path"],"label":record["codex_session_id"],"phase":record_phase(&record),"updated_at":record["updated_at"]
+                })))
+            } else { None };
+            if let Some((owner, row)) = &row {
+                if owner == project { rows.insert(key.clone(),row.clone()); }
+            }
+            // A live worker or a replacement during the read must be checked
+            // again. Never cache the recovery result under an older stamp.
+            if terminal && stamp.is_some() && stamp == task_stamp(&dir) {
+                self.insert(&key, IndexedSession {stamp:stamp.unwrap(),row});
+            }
+        }
+        let mut rows: Vec<_> = rows.into_values().collect();
+        rows.sort_by(|a,b| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()).then_with(|| a["id"].as_str().cmp(&b["id"].as_str())));
+        let mut seen = HashSet::new();
+        rows.retain(|row| seen.insert(row["native_session_id"].as_str().unwrap_or_default().to_owned()));
+        Ok(json!({"sessions":rows}))
+    }
+}
+
+pub(crate) fn project_sessions(project:&str)->Result<Value> {
+    static INDEX: OnceLock<Mutex<SessionIndex>> = OnceLock::new();
+    let base = root()?;
+    INDEX.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+        .sessions(&base, project)
 }
 
 fn list(base:&Path,v:&Value)->Result<Value> {
@@ -494,6 +626,62 @@ pub fn execute(v:&Value,program:Option<&Path>)->Result<Value> {
 #[cfg(test)]
 mod project_tests {
     use super::*;
+
+    #[test]
+    fn project_session_index_observes_atomic_updates_deletion_and_other_projects() {
+        let base = tempfile::tempdir().unwrap();
+        let key = format!("codex_{}", "b".repeat(24));
+        let dir = base.path().join(&key);
+        node::private_directory(&dir).unwrap();
+        let mut status = json!({"id":key,"status":"completed","owner_managed":true,
+            "codex_session_id":"native","updated_at":"2026-01-01","project_binding":{"id":"p","main_directory":"d","path":"/one"}});
+        let path = dir.join("status.json");
+        store::save(&path, &status).unwrap();
+        let mut index = SessionIndex::default();
+        assert_eq!(index.sessions(base.path(),"p").unwrap()["sessions"][0]["path"], "/one");
+        assert!(index.entries.contains_key(&key));
+        assert_eq!(index.reads, 1);
+        assert_eq!(index.sessions(base.path(),"q").unwrap()["sessions"], json!([]));
+        assert_eq!(index.reads, 1, "unchanged history must not be parsed again");
+        status["project_binding"]["id"] = json!("q");
+        status["project_binding"]["path"] = json!("/two");
+        store::save(&path, &status).unwrap();
+        assert_eq!(index.sessions(base.path(),"p").unwrap()["sessions"], json!([]));
+        assert_eq!(index.sessions(base.path(),"q").unwrap()["sessions"][0]["path"], "/two");
+        status["status"] = json!("working");
+        status["codex_session_id"] = Value::Null;
+        store::save(&path, &status).unwrap();
+        assert_eq!(index.sessions(base.path(),"q").unwrap()["sessions"], json!([]));
+        assert!(!index.entries.contains_key(&key));
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(index.sessions(base.path(),"q").unwrap()["sessions"], json!([]));
+    }
+
+    #[test]
+    fn project_session_index_keeps_new_records_and_lists_evicted_history() {
+        let base = tempfile::tempdir().unwrap();
+        let mut index = SessionIndex {limit:2,..SessionIndex::default()};
+        let keys: Vec<_> = (1..=3).map(|n| format!("codex_{n:024x}")).collect();
+        for (i,key) in keys.iter().enumerate() {
+            let dir = base.path().join(key);
+            node::private_directory(&dir).unwrap();
+            let path = dir.join("status.json");
+            store::save(&path,&json!({"id":key,"status":"completed","owner_managed":true,
+                "codex_session_id":key,"updated_at":format!("2026-01-0{}",i+1),
+                "project_binding":{"id":"p","main_directory":"d","path":"/one"}})).unwrap();
+            OpenOptions::new().write(true).open(&path).unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(100+i as u64)).unwrap();
+            let rows = index.sessions(base.path(),"p").unwrap();
+            assert_eq!(rows["sessions"].as_array().unwrap().len(), i+1);
+        }
+        assert_eq!(index.entries.len(), 2);
+        assert!(!index.entries.contains_key(&keys[0]));
+        assert!(index.entries.contains_key(&keys[2]));
+        assert_eq!(index.sessions(base.path(),"p").unwrap()["sessions"].as_array().unwrap().len(), 3);
+        let reads = index.reads;
+        index.sessions(base.path(),"p").unwrap();
+        assert_eq!(index.reads - reads, 1, "only evicted history needs parsing");
+    }
 
     #[test]
     fn replay_completed_launch_after_project_or_workspace_disappears() {

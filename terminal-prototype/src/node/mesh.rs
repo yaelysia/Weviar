@@ -12,8 +12,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet}, fs::{self, File}, io::{BufReader, Write},
-    path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex},
-    time::SystemTime,
+    path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex, OnceLock},
 };
 
 const NORMAL_PROOF_BYTES: usize = 4 << 20;
@@ -363,28 +362,32 @@ pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port
     Ok(profile)
 }
 
-struct Snapshot { proof: Proof, view: View }
-struct Cached { path: PathBuf, identity:(u64,u128), stamp: SystemTime, len:u64, data:Arc<Snapshot> }
+struct Snapshot {
+    proof: Proof,
+    view: View,
+    wire: OnceLock<Result<WireSnapshot, String>>,
+    history: OnceLock<Vec<Profile>>,
+}
+#[derive(Clone)]
+pub(super) struct WireSnapshot {
+    pub value: Arc<Value>,
+    pub digest: String,
+}
+impl Snapshot {
+    fn wire(&self) -> Result<WireSnapshot> {
+        self.wire.get_or_init(|| {
+            // Serialize and hash exactly once, including simultaneous first
+            // handshakes. Preserve the original v1 JSON Value wire format.
+            let value = serde_json::to_value(&self.proof).map_err(|e| e.to_string())?;
+            let mut hasher = Sha256::new();
+            serde_json::to_writer(&mut hasher, &value).map_err(|e| e.to_string())?;
+            Ok(WireSnapshot {value: Arc::new(value), digest:hex(&hasher.finalize())})
+        }).as_ref().cloned().map_err(|error| anyhow!("{error}"))
+    }
+}
+struct Cached { path: PathBuf, stamp: super::FileStamp, data:Arc<Snapshot> }
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 
-#[cfg(unix)]
-fn ledger_identity(_: &File, metadata: &fs::Metadata) -> Option<(u64, u128)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((metadata.dev(), metadata.ino().into()))
-}
-
-#[cfg(windows)]
-fn ledger_identity(file: &File, _: &fs::Metadata) -> Option<(u64, u128)> {
-    use std::{mem::size_of, os::windows::io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO};
-    let mut info = FILE_ID_INFO::default();
-    let result = unsafe {
-        GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo,
-            (&mut info as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32)
-    };
-    let id = u128::from_le_bytes(info.FileId.Identifier);
-    (result != 0 && id != 0).then_some((info.VolumeSerialNumber, id))
-}
 
 fn verified_view(proof:&Proof)->Result<View> {
     let view=proof.verify()?;
@@ -404,7 +407,7 @@ fn verified_view(proof:&Proof)->Result<View> {
 
 fn checked(proof: Proof) -> Result<Snapshot> {
     let view=verified_view(&proof)?;
-    Ok(Snapshot {proof,view})
+    Ok(Snapshot {proof,view,wire:OnceLock::new(),history:OnceLock::new()})
 }
 
 // The privileged Windows helper must never persist anything through the
@@ -424,30 +427,31 @@ pub(super) fn readonly_grant_roster(
 
 fn load(state:&Path) -> Result<Option<Arc<Snapshot>>> {
     let path = directory(state).join("ledger.json");
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let file = match File::open(&path) {
         Ok(f) => f,
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound => {
-            ensure!(!has_history(state)?, "本机已登记的织域名册缺失，请恢复原状态目录。");
-            return Ok(None);
+        Err(e) => {
+            if cache.as_ref().is_some_and(|c| c.path == path) { *cache = None; }
+            if e.kind()==std::io::ErrorKind::NotFound {
+                ensure!(!has_history(state)?, "本机已登记的织域名册缺失，请恢复原状态目录。");
+                return Ok(None);
+            }
+            return Err(e.into());
         }
-        Err(e) => return Err(e.into()),
     };
-    let meta = file.metadata()?;
-    ensure!(meta.len() <= PROOF_LIMIT as u64, "织域名册过大。");
-    let stamp = meta.modified()?;
-    // Store only the identity. A retained read handle prevents Windows from
-    // atomically replacing the roster even when that handle shares deletion.
-    let identity = ledger_identity(&file, &meta);
-    let cached = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(c) = cached.as_ref().filter(|c| c.path==path && Some(c.identity)==identity && c.len==meta.len() && c.stamp==stamp) {
+    ensure!(file.metadata()?.len() <= PROOF_LIMIT as u64, "织域名册过大。");
+    // Share cold verification as well as the derived wire snapshot. Never
+    // retain a read handle after this load (Windows atomic replacement).
+    let stamp = super::snapshot_stamp(&file);
+    if let Some(c) = cache.as_ref().filter(|c| c.path == path && Some(c.stamp) == stamp) {
         return Ok(Some(Arc::clone(&c.data)));
     }
-    drop(cached);
+    if cache.as_ref().is_some_and(|c| c.path == path) { *cache = None; }
     let proof = serde_json::from_reader(BufReader::new(file))?;
     let data = Arc::new(checked(proof)?);
     mark_enrolled(state)?;
-    if let Some(identity) = identity {
-        *CACHE.lock().unwrap_or_else(|e|e.into_inner()) = Some(Cached {path,identity,stamp,len:meta.len(),data:Arc::clone(&data)});
+    if let Some(stamp) = stamp {
+        *cache = Some(Cached {path,stamp,data:Arc::clone(&data)});
     }
     Ok(Some(data))
 }
@@ -519,37 +523,51 @@ pub fn enrollments_active(state:&Path, local:&Profile, remote:&Profile)->Result<
     let Some(s)=load(state)? else {return Ok(false);};
     Ok([local,remote].iter().all(|p|permits(&s.view,&p.endpoint,&p.member,&p.incarnation)))
 }
-pub fn export_for(state:&Path,local:&Profile,endpoint:&str,member:&str,incarnation:&str)->Result<Value> {
+pub(super) fn export_for_snapshot(state:&Path,local:&Profile,endpoint:&str,member:&str,incarnation:&str)->Result<WireSnapshot> {
     let s=load(state)?.context("本机尚未加入织域。")?;
     ensure!(permits(&s.view,&local.endpoint,&local.member,&local.incarnation) &&
         permits(&s.view,endpoint,member,incarnation),"成员身份已变化，无法提供现役名册。");
-    Ok(serde_json::to_value(&s.proof)?)
+    s.wire()
+}
+pub fn export_for(state:&Path,local:&Profile,endpoint:&str,member:&str,incarnation:&str)->Result<Value> {
+    Ok((*export_for_snapshot(state,local,endpoint,member,incarnation)?.value).clone())
+}
+pub(super) fn export_snapshot(state:&Path) -> Result<WireSnapshot> {
+    load(state)?.context("本机尚未加入织域。")?.wire()
 }
 pub fn export(state:&Path) -> Result<Value> {
-    Ok(serde_json::to_value(&load(state)?.context("本机尚未加入织域。")?.proof)?)
+    Ok((*export_snapshot(state)?.value).clone())
+}
+pub(super) fn roster_revision(state:&Path) -> Result<Option<(String, Vec<Profile>, Vec<Profile>, Vec<Profile>, String)>> {
+    let Some(s) = load(state)? else { return Ok(None); };
+    Ok(Some((s.proof.domain.clone(),s.view.active(),history_of(&s).to_vec(),s.view.conflicted(),s.wire()?.digest)))
 }
 pub fn history(state:&Path) -> Result<Vec<Profile>> {
-    Ok(load(state)?.map_or_else(Vec::new, |s| history_of(&s)))
+    Ok(load(state)?.map_or_else(Vec::new, |s| history_of(&s).to_vec()))
 }
 
 pub fn roster(state:&Path)->Result<Option<(String, Vec<Profile>, Vec<Profile>, Vec<Profile>)>> {
-    Ok(load(state)?.map(|s| (s.proof.domain.clone(),s.view.active(),history_of(&s),s.view.conflicted())))
+    Ok(load(state)?.map(|s| (s.proof.domain.clone(),s.view.active(),history_of(&s).to_vec(),s.view.conflicted())))
 }
 
-fn history_of(s:&Snapshot)->Vec<Profile> {
-    let mut known=BTreeMap::new();
-    for entry in s.proof.entries.values() {
-        if let Change::Create(p)|Change::Migrate(p)|Change::Include(p)=&entry.checkpoint.change {
-            known.insert(Instance::from(p),p.clone());
+fn history_of(s:&Snapshot)->&[Profile] {
+    s.history.get_or_init(|| {
+        // Historical enrollments are an immutable derivative of this proof.
+        // Repeated handshakes and project list requests need not rebuild it.
+        let mut known=BTreeMap::new();
+        for entry in s.proof.entries.values() {
+            if let Change::Create(p)|Change::Migrate(p)|Change::Include(p)=&entry.checkpoint.change {
+                known.insert(Instance::from(p),p.clone());
+            }
         }
-    }
-    for (id, profile) in &s.view.members {
-        known.insert(id.clone(),profile.clone());
-    }
-    known.into_values().collect()
+        for (id, profile) in &s.view.members {
+            known.insert(id.clone(),profile.clone());
+        }
+        known.into_values().collect()
+    })
 }
 pub fn known(state:&Path,endpoint:&str)->Result<bool>{
-    Ok(history(state)?.iter().any(|p|p.endpoint==endpoint))
+    Ok(load(state)?.is_some_and(|s|history_of(&s).iter().any(|p|p.endpoint==endpoint)))
 }
 pub fn last_profile(state:&Path,endpoint:&str)->Result<Option<Profile>>{
     if let Some(p)=active(state)?.into_iter().find(|p|p.endpoint==endpoint){return Ok(Some(p));}

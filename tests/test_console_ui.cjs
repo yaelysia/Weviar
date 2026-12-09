@@ -470,12 +470,13 @@ async function exerciseProjects() {
     const devices = members.map(m=>({...m,device_id:m.endpoint,device_name:m.name,available:true}));
     const sources = [{id:'local',kind:'local',platform:'linux',path:'/work'},
         {id:'peer/'+b,kind:'peer',platform:'windows',path:'/',connection:'connection-b'}];
-    const panel = {directory_self:a,csrf:'fixture',mesh:{domain:'fixture-domain',members},directory:[],
+    const panel = {directory_self:a,csrf:'fixture',mesh:{domain:'fixture-domain',members,projects_revision:0},directory:[],
         local:{name:'工作站',platform:'linux',capabilities:['terminal.sessions']},storage_devices:sources,
         peers:[{endpoint:b,connection:'connection-b',last_checked:'2000-01-01T00:00:00Z',
             result:{node:{name:'Windows 节点',capabilities:['terminal.sessions']},resources:{sampled_at:1}}}]};
     const calls = [], projects = [];
     let prompt = 'new-folder', opened, answered=false, deferPath, delayedPath, lostCreation=true;
+    const heldReads = new Map();
     const task={id:'codex_fixture',project_binding:{id:'p'},phase:'waiting_input'};
     window.prompt = ()=>prompt;
     window.confirm = ()=>true;
@@ -489,10 +490,12 @@ async function exerciseProjects() {
             else if (p.action==='storage-browse') {
                 let path=p.location.path;
                 if (deferPath && path===deferPath) await new Promise(resolve=>{delayedPath=resolve;});
+                if (path.startsWith('/queued/')) await new Promise(resolve=>heldReads.set(path,resolve));
                 if (p.location.native_path && path==='W:\\') path='/W:/';
-                const entries=path==='/'?[{name:'W:',path:'/W:/',directory:true}]:[];
+                const entries=path==='/'?[{name:'W:',path:'/W:/',directory:true}]:
+                    path==='/W:/'?[{name:'子目录',path:'/W:/child',directory:true}]:[];
                 const native=path==='/W:/'?'W:\\':path==='/'?null:path;
-                const next=!p.project_directory && path==='/W:/' && !p.after ? [false,'first'] : null;
+                const next=path==='/W:/' && !p.after ? [false,'first'] : null;
                 value={path,parent:path,breadcrumbs:[],connection:p.location.connection,entries,next,
                     native_path:p.project_directory?native:undefined,total:entries.length,matched:entries.length};
             } else if (p.action==='storage-sources') value={sources,available:true};
@@ -535,11 +538,64 @@ async function exerciseProjects() {
     const tabs=id('workspace-tabs');
     click(tabs,'项目');
     await until(()=>!id('project-create').disabled,'项目未加载');
+    const beforeRevision=calls.filter(p=>p.action==='project-list').length;
+    panel.mesh={...panel.mesh,projects_revision:1};
+    applySnapshot(panel,{mesh:panel.mesh});
+    await until(()=>calls.filter(p=>p.action==='project-list').length>beforeRevision,'SSE 项目版本变化未触发读取');
+    await new Promise(r=>setTimeout(r,0));
     id('project-create').click();
     check(id('picker-mkdir').closest('dialog')===id('project-picker'),'新建文件夹未包含在选择器');
     id('picker-name').value='测试项目';
     id('picker-name').dispatchEvent(new Event('input'));
     await until(()=>!id('picker-mkdir').disabled,'不可新建文件夹');
+    // Slow remote reads must not accumulate an unbounded queue while the
+    // picker changes paths. Only the newest queued navigation should start.
+    for(let i=0;i<7;i++) {
+        id('picker-path').value='/queued/'+i;
+        id('picker-jump').requestSubmit();
+    }
+    await until(()=>heldReads.size===2,'项目目录没有遵循每个视图的并发上限');
+    check(heldReads.has('/queued/0') && heldReads.has('/queued/1'),'预期两个正在执行的目录请求');
+    heldReads.get('/queued/0')(); heldReads.delete('/queued/0');
+    await until(()=>heldReads.has('/queued/6'),'未派发最新目录选择');
+    check(!calls.some(p=>p.action==='storage-browse' && /^\/queued\/[2-5]$/.test(p.location.path)),
+        '已经被替换的目录请求仍占用查询槽位');
+    heldReads.get('/queued/1')(); heldReads.delete('/queued/1');
+    heldReads.get('/queued/6')(); heldReads.delete('/queued/6');
+    await until(()=>id('picker-path').value==='/queued/6' && !id('picker-mkdir').disabled,'最新目录结果未生效');
+
+    // A directory mutation during an in-flight verification must supersede
+    // that verification; an unrelated source mutation must not duplicate it.
+    deferPath='/changed'; delayedPath=null;
+    id('picker-path').value=deferPath;id('picker-jump').requestSubmit();
+    await until(()=>delayedPath,'未发起待失效的路径核验');
+    const outdated=delayedPath; delayedPath=null;
+    storageView.folderCreated({source:'local',path:'/changed'});
+    check(id('picker-confirm').disabled,'目录变更后仍可登记旧路径');
+    await until(()=>delayedPath,'目录变更后未重新核验');
+    const replacement=delayedPath;
+    outdated();await new Promise(r=>setTimeout(r,0));
+    check(id('picker-confirm').disabled && id('picker-mkdir').disabled,'失效响应恢复了写操作');
+    deferPath=null;replacement();
+    await until(()=>!id('picker-confirm').disabled,'最新核验未恢复登记');
+    deferPath='/unchanged';delayedPath=null;
+    id('picker-path').value=deferPath;id('picker-jump').requestSubmit();
+    await until(()=>delayedPath,'未发起无关目录读取');
+    const unrelated=delayedPath;
+    storageView.folderCreated({source:'peer/'+b,connection:'connection-b',path:'/'});
+    id('picker-jump').requestSubmit();
+    await new Promise(r=>setTimeout(r,0));
+    check(calls.filter(p=>p.action==='storage-browse' && p.location.path==='/unchanged').length===1,
+        '无关设备的目录失效破坏请求复用');
+    deferPath=null;unrelated();
+    await until(()=>!id('picker-mkdir').disabled,'无关设备变更中断了当前核验');
+    deferPath='/unchanged';delayedPath=null;
+    storageView.folderCreated({source:'local',path:'/unchanged'});
+    check(id('picker-confirm').disabled,'已核验页面未随目录失效');
+    await until(()=>delayedPath,'已核验页面变更后未自动刷新');
+    deferPath=null;delayedPath();
+    await until(()=>!id('picker-confirm').disabled,'变更后重新核验失败');
+
     deferPath='/slow';
     id('picker-path').value=deferPath;id('picker-jump').requestSubmit();
     await until(()=>delayedPath,'没有发出目录定位');
@@ -573,13 +629,53 @@ async function exerciseProjects() {
     await until(()=>delayedPath,'缓存预览后未向设备核验当前目录');
     deferPath=null; delayedPath();
     await new Promise(r=>setTimeout(r,0));
+    const drive=[...id('picker-folders').querySelectorAll('button')].find(b=>b.textContent.trim()==='W:');
+    deferPath='/W:/'; delayedPath=null;
+    drive.dispatchEvent(new Event('pointerenter'));
+    await until(()=>delayedPath && calls.some(p=>p.action==='storage-browse' && p.project_directory && p.location.path==='/W:/'),
+        '项目选择器没有复用目录悬停预读');
+    drive.dispatchEvent(new Event('pointerleave'));
+    const warmingReads=calls.filter(p=>p.action==='storage-browse' && p.location.path==='/W:/').length;
     click(id('picker-folders'),'W:');
+    await new Promise(r=>setTimeout(r,0));
+    check(calls.filter(p=>p.action==='storage-browse' && p.location.path==='/W:/').length===warmingReads,
+        '点击正在预读的项目目录重复发起请求');
+    check(id('picker-confirm').disabled,'预读尚未返回时允许登记目录');
+    deferPath=null; delayedPath();
     await until(()=>!id('picker-confirm').disabled,'未选中远端目录');
+    const previewChild=()=>[...id('picker-folders').querySelectorAll('button')]
+        .find(button=>button.textContent.trim()==='子目录');
+    deferPath='W:\\'; delayedPath=null;
+    id('picker-jump').requestSubmit();
+    await until(()=>delayedPath && previewChild(),'原生路径未显示已缓存的子目录预览');
+    const browses=calls.filter(p=>p.action==='storage-browse').length;
+    previewChild().click();
+    check(previewChild()?.disabled && calls.filter(p=>p.action==='storage-browse').length===browses,
+        '核验原生路径前可以从旧预览进入子目录');
+    deferPath=null; delayedPath();
+    await until(()=>previewChild() && !previewChild().disabled,'核验后未恢复子目录导航');
+
+    deferPath='W:\\';delayedPath=null;
+    storageView.folderCreated({source:'peer/'+b,connection:'connection-b',path:'/W:/'});
+    check(id('picker-confirm').disabled,'远端目录失效后仍可登记');
+    await until(()=>delayedPath,'已确认目录未以原生路径重新核验');
+    const recheck=calls.filter(p=>p.action==='storage-browse' && p.project_directory).at(-1);
+    check(recheck.location.native_path && recheck.location.path==='W:\\','自动刷新丢失用户选择的原生路径');
+    deferPath=null;delayedPath();
+    await until(()=>!id('picker-confirm').disabled,'远端目录重新核验失败');
     id('picker-confirm').click();
     await until(()=>!id('project-picker').open && id('project-directories').children.length===2,'目录没有按设备分组');
     check(projects[0].directories[1].path==='W:\\','SFTP 路径未转为设备原生路径');
+    deferPath='W:\\'; delayedPath=null;
     click(id('project-directories').children[1],'打开文件夹');
-    await until(()=>[...id('storage-panes').querySelectorAll('button')].some(c=>c.textContent==='下一页'),'浏览器未进入选定目录');
+    const nextPage=()=>[...id('storage-panes').querySelectorAll('button')].find(c=>c.textContent==='下一页');
+    await until(()=>delayedPath && nextPage(),'原生路径缓存未即时显示分页预览');
+    check(nextPage().disabled,'尚未核验原生路径时允许使用缓存分页');
+    check(id('storage-panes').querySelector('[aria-label="上一级"]').disabled,'尚未核验原生路径时允许返回父目录');
+    nextPage().click();
+    check(!calls.some(p=>p.action==='storage-browse' && p.after),'预览产生了未经核验的分页请求');
+    deferPath=null; delayedPath();
+    await until(()=>nextPage() && !nextPage().disabled,'核验完成后未恢复分页');
     click(id('storage-panes'),'下一页');
     await until(()=>calls.some(p=>p.action==='storage-browse' && p.after),'未取得文件浏览分页');
     const page=calls.find(p=>p.action==='storage-browse' && p.after);

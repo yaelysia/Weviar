@@ -7,7 +7,7 @@ use crate::node::{json_file, mesh_keys, write_json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Runtime {
-    projection: Mutex<()>,
+    projection: Mutex<Option<((String,String,String), mesh_keys::ProjectionStamp)>>,
     departures: Mutex<Option<departures::Queue>>,
     legacy: Mutex<BTreeSet<String>>,
     legacy_error: Mutex<Option<String>>,
@@ -47,7 +47,7 @@ impl Schedule {
 }
 impl Runtime {
     pub(super) fn new() -> Self {
-        Self { projection:Mutex::new(()),departures:Default::default(),legacy:Default::default(),legacy_error:Default::default(),migration_authorization:Default::default(),
+        Self { projection:Mutex::new(None),departures:Default::default(),legacy:Default::default(),legacy_error:Default::default(),migration_authorization:Default::default(),
             #[cfg(windows)]
             ssh_grants_seen: AtomicBool::new(false),
             inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
@@ -159,6 +159,7 @@ impl Node {
         let errors: Vec<_> = errors.into_iter().flatten().collect();
         if !errors.is_empty() { view["error"]=errors.join("；").into(); }
         view["pending_sync"]=json!(pending);
+        view["projects_revision"]=json!(self.fabric.schedule.lock().unwrap().projects_revision);
         view
     }
     fn load_legacy_state(&self)->Result<()> {
@@ -205,6 +206,8 @@ impl Node {
     }
 
     fn refresh_legacy_state(&self) {
+        let mut projection = self.fabric.projection.lock().unwrap();
+        *projection = None;
         *self.fabric.legacy_error.lock().unwrap() = self.load_legacy_state().err()
             .map(|e|format!("旧连接迁移记录无法读取：{e}"));
     }
@@ -228,12 +231,23 @@ impl Node {
         Ok(())
     }
     pub(crate) fn apply_mesh(&self)->Result<()> {
-        let _apply=self.fabric.projection.lock().unwrap();
-        self.fabric.view.lock().unwrap()["revocations_applied"] = false.into();
-        let (domain, active, history, conflicts) = match mesh::roster(&self.state) {
+        self.apply_mesh_inner(false)
+    }
+    pub(crate) fn apply_mesh_cached(&self)->Result<()> {
+        self.apply_mesh_inner(true)
+    }
+    fn apply_mesh_inner(&self, reuse: bool)->Result<()> {
+        let mut applied=self.fabric.projection.lock().unwrap();
+        let (domain, active, history, conflicts, revision) = match mesh::roster_revision(&self.state) {
             Ok(Some(roster)) => roster,
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                *applied = None;
+                self.fabric.view.lock().unwrap()["revocations_applied"] = false.into();
+                return Ok(());
+            }
             Err(e) => {
+                *applied = None;
+                self.fabric.view.lock().unwrap()["revocations_applied"] = false.into();
                 // A damaged ledger cannot authorize live streams. Leave private
                 // identities and migration data intact so a restored ledger can recover.
                 self.gateway.disconnect_ssh();
@@ -265,6 +279,18 @@ impl Node {
         }
         let conflicted = conflicts.iter().any(is_ours);
         let enrolled = key_available && active.iter().any(is_ours);
+        let projection_key = own_instance.map(|p| (revision, p.member.clone(), p.incarnation.clone()));
+        // Only successful projections of this exact roster and local identity
+        // may be reused on routine handshakes. Explicit reconciliation, changes,
+        // failures and retirements still run the full application.
+        if reuse && enrolled && applied.as_ref().is_some_and(|(key, stamp)|
+            projection_key.as_ref() == Some(key) && stamp.current())
+            && self.fabric.schedule.lock().unwrap().reconcile > Instant::now()
+            && self.mesh_revocations_applied() {
+            return Ok(());
+        }
+        *applied = None;
+        self.fabric.view.lock().unwrap()["revocations_applied"] = false.into();
         let wanted: Vec<_> = active.iter().filter(|p| enrolled && p.member != self_key).cloned().collect();
         let known: HashSet<_> = history.iter().map(|p| p.endpoint.clone()).collect();
         self.fabric.inbound.lock().unwrap().retain(|id| enrolled && !known.contains(id));
@@ -283,12 +309,16 @@ impl Node {
         }
 
         let mut revocations_applied = true;
-        let migrated = match mesh_keys::load_legacy(&self.state.join("mesh/legacy-keys.json")) {
+        let legacy_path = self.state.join("mesh/legacy-keys.json");
+        let legacy_stamp = mesh_keys::grant_file_stamp(&legacy_path);
+        let migrated = match mesh_keys::load_legacy(&legacy_path) {
             Ok(mut keys) => { keys.retain(|id, _| known.contains(id) || left); keys }
             Err(e) => { revocations_applied = false; errors.push(format!("旧 SSH 授权：{e}")); BTreeMap::new() }
         };
+        let mut grant_stamp = None;
         let blocked = match mesh_keys::apply(&self.state, &domain, &wanted, &migrated) {
-            Ok(blocked) => {
+            Ok((blocked, stamp)) => {
+                grant_stamp = stamp;
                 if !blocked.is_empty() {
                     errors.push(format!("以下成员的 SSH 公钥已由其他配置管理：{}",
                         blocked.iter().map(String::as_str).collect::<Vec<_>>().join("、")));
@@ -354,6 +384,10 @@ impl Node {
             "revocations_applied":revocations_applied,"unavailable":!key_available,"conflicted":conflicted,"conflicts":conflict_rows,"members":rows,
             "error":error,"requires_shared_admin":error.as_deref().is_some_and(mesh_keys::needs_shared_admin)});
         if let Some(e) = error { bail!("{e}"); }
+        if enrolled && revocations_applied && legacy_stamp.is_some()
+            && legacy_stamp == mesh_keys::grant_file_stamp(&legacy_path) {
+            *applied = projection_key.zip(grant_stamp);
+        }
         Ok(())
     }
 

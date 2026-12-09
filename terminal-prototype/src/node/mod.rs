@@ -15,6 +15,71 @@ pub mod update;
 
 pub const POLL: Duration = Duration::from_millis(200);
 
+// Reuse the roster's handle-based identity for immutable file snapshots.
+// Retain only metadata, never an open handle that blocks Windows replacement.
+#[cfg(unix)]
+fn file_identity(_: &File, metadata: &fs::Metadata) -> Option<(u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino().into()))
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File, _: &fs::Metadata) -> Option<(u64, u128)> {
+    use std::{mem::size_of, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO};
+    let mut info = FILE_ID_INFO::default();
+    let result = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32)
+    };
+    let id = u128::from_le_bytes(info.FileId.Identifier);
+    (result != 0 && id != 0).then_some((info.VolumeSerialNumber, id))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct MetadataStamp {
+    pub modified: std::time::SystemTime,
+    size: u64,
+    #[cfg(unix)]
+    change: (u64, u64, i64, i64, u32),
+    #[cfg(windows)]
+    change: (u64, u64, u32),
+}
+
+pub(crate) fn metadata_stamp(meta: &fs::Metadata) -> Option<MetadataStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt;
+    Some(MetadataStamp {
+        modified: meta.modified().ok()?, size: meta.len(),
+        #[cfg(unix)]
+        change: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec(), meta.mode()),
+        #[cfg(windows)]
+        change: (meta.creation_time(), meta.last_write_time(), meta.file_attributes()),
+    })
+}
+
+pub(crate) type FileStamp = ((u64, u128), MetadataStamp, i64);
+pub(crate) fn snapshot_stamp(file: &File) -> Option<FileStamp> {
+    let meta = file.metadata().ok()?;
+    #[cfg(unix)]
+    let change = 0;
+    #[cfg(windows)]
+    let change = {
+        use std::{mem::size_of, os::windows::io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO};
+        let mut basic = FILE_BASIC_INFO::default();
+        let result = unsafe {
+            GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(), size_of::<FILE_BASIC_INFO>() as u32)
+        };
+        if result == 0 { return None; }
+        basic.ChangeTime
+    };
+    Some((file_identity(file, &meta)?, metadata_stamp(&meta)?, change))
+}
+
 pub fn private_directory(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]

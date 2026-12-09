@@ -62,8 +62,10 @@ const storageView = (() => {
     // lifetime and cursor. Keep only a small, session-memory LRU, never disk.
     const PAGE_CACHE_LIMIT = 48, PAGE_CACHE_BYTES = 4 * 1024 * 1024;
     const PAGE_CACHE_AGE = 300000;
-    const pageCache = new Map(), pendingReads = new Map(), warmQueue = new Map();
-    let pageBytes = 0, cacheGeneration = 0, warming = false;
+    const pageCache = new Map(), pendingReads = new Map(), warmQueue = new Map(), nativeAliases = new Map();
+    const activeReads = new Set();
+    let pageBytes = 0, warming = false;
+    let queuedProject = null, projectInflight = 0;
 
 
     function icon(name, className = '') {
@@ -151,8 +153,31 @@ const storageView = (() => {
         if (item) { pageBytes -= item.weight; pageCache.delete(key); }
     }
 
-    function cachedPage(payload) {
-        if (!validLocation(payload.location, payload.project_directory)) return null;
+    const aliasKey = location => JSON.stringify([location.source, location.connection || '', location.path]);
+
+    function rememberAlias(location, canonical) {
+        const key = aliasKey(location);
+        nativeAliases.delete(key);
+        nativeAliases.set(key, {location:canonical, at:Date.now()});
+        while (nativeAliases.size > PAGE_CACHE_LIMIT * 2)
+            nativeAliases.delete(nativeAliases.keys().next().value);
+    }
+
+    function aliasFor(location) {
+        if (!location?.native_path) return location;
+        const key = aliasKey(location), alias = nativeAliases.get(key);
+        if (!alias || Date.now() - alias.at >= PAGE_CACHE_AGE) {
+            nativeAliases.delete(key);
+            return null;
+        }
+        return alias.location;
+    }
+
+    function cachedPage(payload, project = !!payload.project_directory) {
+        if (!validLocation(payload.location, project)) return null;
+        const canonical = aliasFor(payload.location);
+        if (!canonical) return null;
+        payload = {...payload, location:canonical};
         // Either view can preview the listing. Only the project response
         // from the current request verifies the native path for registration.
         const keys = [listingKey(payload), listingKey({...payload, project_directory: !payload.project_directory})];
@@ -182,82 +207,145 @@ const storageView = (() => {
         }
     }
 
-    function invalidatePages(predicate = () => true) {
-        ++cacheGeneration;
+    function invalidatePages(predicate = () => true, pendingPredicate = predicate) {
+        // Keep unrelated in-flight reads and warm requests reusable. A native
+        // request can resolve to a different display path, so the caller may
+        // also invalidate unresolved reads in the affected source.
+        const affects = location => predicate(location) || pendingPredicate(location) ||
+            (location.native_path && !!aliasFor(location) && predicate(aliasFor(location)));
+        for (const entry of activeReads) {
+            if (entry.invalidated) continue;
+            if (!affects(entry.location)) {
+                // Check the server's eventual canonical path too. This covers
+                // paths whose normalization was not known at dispatch time.
+                entry.invalidations.push(predicate);
+                if (entry.invalidations.length <= 32) continue;
+            }
+            entry.invalidated = true;
+            if (pendingReads.get(entry.key) === entry) pendingReads.delete(entry.key);
+        }
         for (const [key, item] of pageCache) if (predicate(item.location)) forgetPage(key);
-        // Late responses may finish their own requests, but cannot repopulate
-        // an invalidated cache or satisfy a newer request through coalescing.
-        pendingReads.clear();
-        warmQueue.clear();
+        for (const [key, alias] of nativeAliases) if (predicate(alias.location)) nativeAliases.delete(key);
+        for (const [key, item] of warmQueue) if (affects(item.payload.location)) warmQueue.delete(key);
+        document.dispatchEvent(new CustomEvent('wevia-directory-invalidated', {detail: affects}));
     }
 
-    function readListing(payload, refresh = false) {
+    function readListing(payload, refresh = false, project = !!payload.project_directory) {
         const key = listingKey(payload);
-        if (!refresh && pendingReads.has(key)) return pendingReads.get(key);
-        const generation = cacheGeneration, location = payload.location;
-        const request = api({...payload, ...(refresh ? {refresh: true} : {})}).then(result => {
-            if (!validLocation(location, payload.project_directory) || (location.connection && result.connection !== location.connection))
+        if (!refresh && pendingReads.has(key)) return pendingReads.get(key).request;
+        const location = payload.location;
+        const entry = {key, location, invalidated:false, invalidations:[]};
+        activeReads.add(entry);
+        entry.request = api({...payload, ...(refresh ? {refresh: true} : {})}).then(result => {
+            if (!validLocation(location, project) || (location.connection && result.connection !== location.connection))
                 throw new Error('存储连接已变更，请重新浏览并选择文件。');
             if (typeof result.path !== 'string' || !Array.isArray(result.entries))
                 throw new Error('目录响应无效。');
-            if (generation === cacheGeneration) {
-                // Native input is resolved by the owning filesystem on each open.
-                // Only cache canonical storage locations for later pages and navigation.
-                if (!location.native_path) rememberPage(payload, result);
-                if (location.native_path || location.path !== result.path) {
-                    const canonical = {...location, path:result.path};
-                    delete canonical.native_path;
-                    rememberPage({...payload, location:canonical}, result);
-                }
-            }
+            const canonical = {...location, path:result.path};
+            delete canonical.native_path;
+            // Invalidated replies must not become a fresh verification in
+            // either view, even when their connection token is still valid.
+            if (entry.invalidated || entry.invalidations.some(matches => matches(canonical)))
+                throw new Error('目录内容已变更，请重新读取。');
+            // Native aliases are only preview hints. Every foreground
+            // request still resolves the real path and checks its connection.
+            if (!location.native_path) rememberPage(payload, result);
+            if (location.native_path || location.path !== result.path)
+                rememberPage({...payload, location:canonical}, result);
+            if (location.native_path) rememberAlias(location, canonical);
+            if (typeof result.native_path === 'string' && result.native_path)
+                rememberAlias({...location, path:result.native_path}, canonical);
             return result;
         }).finally(() => {
-            if (pendingReads.get(key) === request) pendingReads.delete(key);
+            activeReads.delete(entry);
+            if (pendingReads.get(key) === entry) pendingReads.delete(key);
         });
-        pendingReads.set(key, request);
-        return request;
+        pendingReads.set(key, entry);
+        return entry.request;
     }
 
-    function projectDirectory(location, after) {
+    function projectDirectory(location, after, current) {
         const payload = {...listingPayload(location, '', 'name', 'asc', after), project_directory: true};
-        return {preview: cachedPage(payload)?.result, response: readListing(payload)};
+        const preview = cachedPage(payload)?.result;
+        const response = new Promise((resolve, reject) => {
+            // Like a pane, retain at most two active reads and only the latest
+            // queued navigation; obsolete requests never take a new slot.
+            if (queuedProject) queuedProject.reject(new Error('目录选择已变更。'));
+            queuedProject = {payload, current, resolve, reject};
+            pumpBrowses();
+        });
+        return {preview, response};
     }
 
-    function queueWarm(location, priority = false) {
-        if (!available || !validLocation(location) ||
-            sources.find(s => s.id === location.source)?.status === 'offline') return;
-        const payload = listingPayload(location), key = listingKey(payload);
-        const cached = cachedPage(payload);
+    function pumpProject() {
+        const job = queuedProject;
+        if (!job) return;
+        if (!job.current() || !validLocation(job.payload.location, true)) {
+            queuedProject = null;
+            job.reject(new Error('目录选择或设备连接已变更。'));
+            return;
+        }
+        const shared = pendingReads.has(listingKey(job.payload));
+        if (projectInflight >= 2 || (!shared && inflightBrowses >= MAX_BROWSES)) return;
+        queuedProject = null;
+        projectInflight++;
+        if (!shared) inflightBrowses++;
+        readListing(job.payload).then(job.resolve, job.reject).finally(() => {
+            projectInflight--;
+            if (!shared) inflightBrowses--;
+            pumpBrowses();
+        });
+    }
+
+    function warmAvailable(location, project) {
+        const source = (project ? deviceSnapshot : sources)?.find(s => s.id === location.source);
+        return (project ? $('project-picker')?.open : available) &&
+            validLocation(location, project) && source?.status !== 'offline';
+    }
+
+    function queueWarm(location, priority = false, project = false) {
+        if (!warmAvailable(location, project)) return;
+        // A project hover and a click share the exact in-flight request,
+        // including the current native-path verification. Completed previews
+        // never authorize registration without a fresh foreground response.
+        const payload = {...listingPayload(location), ...(project ? {project_directory:true} : {})};
+        const key = listingKey(payload);
+        const cached = cachedPage(payload, project);
         if ((cached && Date.now() - cached.at < 10000) || pendingReads.has(key)) return;
+        const item = {payload, project};
         warmQueue.delete(key);
         if (priority) {
             const rest = [...warmQueue];
-            warmQueue.clear(); warmQueue.set(key, payload);
+            warmQueue.clear(); warmQueue.set(key, item);
             for (const [k, v] of rest) warmQueue.set(k, v);
-        } else warmQueue.set(key, payload);
+        } else warmQueue.set(key, item);
         while (warmQueue.size > 8) warmQueue.delete([...warmQueue.keys()].at(-1));
         pumpWarm();
     }
 
-    function hintWarm(element, location) {
+    function hintWarm(element, location, project = false) {
         let timer;
         element.addEventListener('pointerenter', () => {
-            timer = setTimeout(() => queueWarm(location, true), 120);
+            timer = setTimeout(() => {
+                if (element.isConnected) queueWarm(location, true, project);
+            }, 120);
         });
         element.addEventListener('pointerleave', () => clearTimeout(timer));
     }
 
     function pumpWarm() {
-        // At most one speculative read, leaving slots for real navigation.
-        if (warming || document.hidden || ui('view').hidden || inflightBrowses >= MAX_BROWSES - 1) return;
+        // At most one speculative read, shared by the explorer and project
+        // picker. An unopened explorer need not initialize its entire UI.
+        if (warming || queuedProject || document.hidden || inflightBrowses >= MAX_BROWSES - 1) return;
         while (warmQueue.size) {
-            const [key, payload] = warmQueue.entries().next().value;
+            const [key, {payload, project}] = warmQueue.entries().next().value;
             warmQueue.delete(key);
-            if (!available || !validLocation(payload.location) || pendingReads.has(key)) continue;
-            const cached = cachedPage(payload);
+            if ((!project && ui('view').hidden) ||
+                !warmAvailable(payload.location, project) || pendingReads.has(key)) continue;
+            const cached = cachedPage(payload, project);
             if (cached && Date.now() - cached.at < 10000) continue;
             warming = true; inflightBrowses++;
-            readListing(payload).catch(() => {}).finally(() => {
+            readListing(payload, false, project).catch(() => {}).finally(() => {
                 warming = false; inflightBrowses--; pumpBrowses();
             });
             break;
@@ -297,7 +385,12 @@ const storageView = (() => {
         // Show exactly this page immediately; never display another directory
         // as the new one. Copy/paste stays disabled until the server confirms.
         pane.result = cachedPage(payload)?.result || null;
-        if (refresh) invalidatePages(location => same(location, payload.location));
+        if (refresh) {
+            const canonical = aliasFor(payload.location);
+            const matches = location => same(location, payload.location) || same(location, canonical);
+            invalidatePages(matches, location => matches(location) || (location.native_path &&
+                location.source === payload.location.source && location.connection === payload.location.connection));
+        }
         if (visible(pane)) updatePane(pane);
         pumpBrowses();
     }
@@ -306,6 +399,7 @@ const storageView = (() => {
         // A newer navigation may overtake one slow obsolete read. Retain
         // the global bound and at most two requests per pane, even if a
         // tab is closed before its old request actually finishes.
+        pumpProject();
         for (const pane of new Set([active, primary, secondary, ...tabs])) {
             if (inflightBrowses >= MAX_BROWSES) break;
             if (pane && !pane.disposed && pane.loading && pane.requested !== pane.request &&
@@ -331,7 +425,7 @@ const storageView = (() => {
             if (!validLocation(location) || (location.connection && result.connection !== location.connection)) {
                 throw new Error('存储连接已变更，请重新浏览并选择文件。');
             }
-            unchanged = Boolean(pane.result && location.path === result.path &&
+            unchanged = Boolean(pane.result && !location.native_path && location.path === result.path &&
                 JSON.stringify(pane.result) === JSON.stringify(result));
             if (!unchanged) {
                 const selected = pane.selected;
@@ -536,6 +630,11 @@ const storageView = (() => {
         if (!Array.isArray(panel.storage_devices)) return;
         const next = annotateDevices(panel.storage_devices, panel);
         if (JSON.stringify(deviceSnapshot) === JSON.stringify(next)) return;
+        const changed = new Set((deviceSnapshot || []).filter(old => {
+            const current = next.find(s => s.id === old.id);
+            return !current || old.connection !== current.connection;
+        }).map(old => old.id));
+        if (changed.size) invalidatePages(location => changed.has(location.source));
         deviceSnapshot = next;
         deviceEpoch++;
         if (started && loadedSources) reconcileSources(withDeviceSnapshot(sources, deviceSnapshot), available);
@@ -713,8 +812,14 @@ const storageView = (() => {
         if (entry.path_error) notify(entry.path_error);
     }
 
+    // Cached native-path previews contain canonical display paths, not native
+    // paths. Do not navigate using them before the server resolves the input.
+    const derivedNavigation = pane => !pane.location.native_path && validLocation(pane.location);
+
     function openEntry(pane, entry) {
-        if (entry.directory && !entry.path_error) navigate(pane, {...pane.location, path: entry.path});
+        if (entry.directory && !entry.path_error) {
+            if (derivedNavigation(pane)) navigate(pane, {...pane.location, path: entry.path});
+        }
         else select(pane, entry);
     }
 
@@ -747,7 +852,11 @@ const storageView = (() => {
         if (source) crumbs.append(button(source.name, () => navigate(pane, defaultLocation(source)), 'crumb'));
         for (const crumb of pane.result?.breadcrumbs || []) {
             if (crumb.name === source?.name && crumb.path === source.path) continue;
-            crumbs.append(icon('chev'), button(crumb.name, () => navigate(pane, {...pane.location, path: crumb.path}), 'crumb'));
+            const control = button(crumb.name, () => {
+                if (derivedNavigation(pane)) navigate(pane, {...pane.location, path: crumb.path});
+            }, 'crumb');
+            control.disabled = !derivedNavigation(pane);
+            crumbs.append(icon('chev'), control);
         }
         if (!pane.result && pane.location.path) crumbs.append(create('span', pane.location.path, 'crumb'));
         address.replaceChildren(glyph(sourceIcon(source)), crumbs, iconButton('edit', '编辑路径', () => editAddress(pane), 'edit'));
@@ -772,7 +881,7 @@ const storageView = (() => {
         const back = iconButton('back', '后退', () => step(pane, -1));
         const forward = iconButton('forward', '前进', () => step(pane, 1));
         const up = iconButton('up', '上一级', () => {
-            if (pane.result && validLocation(pane.location)) navigate(pane, {...pane.location, path: pane.result.parent});
+            if (pane.result && derivedNavigation(pane)) navigate(pane, {...pane.location, path: pane.result.parent});
         });
         back.disabled = pane.index === 0;
         forward.disabled = pane.index === pane.history.length - 1;
@@ -838,11 +947,19 @@ const storageView = (() => {
     function pageControl(pane) {
         const controls = create('div', '', 'storage-pagination');
         if (pane.cursors.length > 1) {
-            controls.append(button('上一页', () => { pane.cursors.pop(); browse(pane); }));
+            const previous = button('上一页', () => {
+                if (derivedNavigation(pane)) { pane.cursors.pop(); browse(pane); }
+            });
+            previous.disabled = !derivedNavigation(pane);
+            controls.append(previous);
         }
         controls.append(create('span', '第 ' + pane.cursors.length + ' 页'));
         if (pane.result?.next != null) {
-            controls.append(button('下一页', () => { pane.cursors.push(pane.result.next); browse(pane); }));
+            const next = button('下一页', () => {
+                if (derivedNavigation(pane)) { pane.cursors.push(pane.result.next); browse(pane); }
+            });
+            next.disabled = !derivedNavigation(pane);
+            controls.append(next);
         }
         return controls;
     }
@@ -888,7 +1005,8 @@ const storageView = (() => {
                 } else row.append(glyph(image), name, create('small', entry.directory ? kind : bytes(entry.size)));
                 row.addEventListener('click', () => select(pane, entry));
                 row.addEventListener('dblclick', () => openEntry(pane, entry));
-                if (entry.directory && !entry.path_error) hintWarm(row, {...pane.location, path: entry.path});
+                if (entry.directory && !entry.path_error && derivedNavigation(pane))
+                    hintWarm(row, {...pane.location, path: entry.path});
                 row.addEventListener('keydown', event => {
                     if (event.key === 'Enter' || event.key === ' ') {
                         event.preventDefault();
@@ -900,7 +1018,7 @@ const storageView = (() => {
                     event.preventDefault();
                     select(pane, entry);
                     menu(row, [
-                        {icon: 'folder', text: '打开', disabled: !entry.directory || !!entry.path_error, run: () => openEntry(pane, entry)},
+                        {icon: 'folder', text: '打开', disabled: !entry.directory || !!entry.path_error || !derivedNavigation(pane), run: () => openEntry(pane, entry)},
                         {icon: 'copy', text: '复制', disabled: !!entry.path_error || !ready(pane), run: copySelection},
                         {icon: 'arrow', text: '复制到另一栏', disabled: !!entry.path_error || !ready(pane) || !ready(other()) || busy(), run: directCopy}
                     ], {left: event.clientX, top: event.clientY});
@@ -938,7 +1056,7 @@ const storageView = (() => {
     function drawPane(pane) {
         const dom = pane.dom;
         if (!dom) return;
-        dom.up.disabled = !pane.result || !validLocation(pane.location) || pane.result.parent === pane.location.path;
+        dom.up.disabled = !pane.result || !derivedNavigation(pane) || pane.result.parent === pane.location.path;
         dom.input.placeholder = '搜索 ' + title(pane);
         if (!dom.address.querySelector('input')) drawAddress(pane);
         const source = findSource(pane);
@@ -1181,9 +1299,12 @@ const storageView = (() => {
             return current === folder || (target !== null &&
                 (target === '/' || current === target || current.startsWith(target + '/')));
         };
-        invalidatePages(affected);
-        for (const pane of [...tabs, secondary].filter(Boolean)) {
-            if (!affected(pane.location)) continue;
+        const affectedPanes = [...tabs, secondary].filter(pane => pane &&
+            (affected(pane.location) || (aliasFor(pane.location) && affected(aliasFor(pane.location)))));
+        invalidatePages(affected, location => affected(location) || (location.native_path &&
+            location.source === destination.source &&
+            (!destination.connection || location.connection === destination.connection)));
+        for (const pane of affectedPanes) {
             resetPage(pane);
             if (visible(pane)) browse(pane);
             else {
@@ -1342,6 +1463,7 @@ const storageView = (() => {
         },
         openLocation: openStorageLocation,
         projectDirectory,
+        hintProjectDirectory(element, location) { hintWarm(element, location, true); },
         folderCreated(parent) { invalidateDestination(parent, {}); },
         setCloudRows(rows) {
             const next = new Map(rows.map(row => [row.name, row]));

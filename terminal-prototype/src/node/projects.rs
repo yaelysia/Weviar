@@ -9,7 +9,8 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader, BufWriter, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 #[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -17,6 +18,25 @@ use std::{
 pub(super) struct Catalog {
     projects: BTreeMap<String, Project>,
 }
+
+pub(super) struct CatalogSnapshot {
+    pub table: Catalog,
+    pub digest: String,
+}
+impl CatalogSnapshot {
+    fn new(table: Catalog) -> Result<Arc<Self>> {
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &table)?;
+        let digest = format!("{:x}", hash.finalize());
+        Ok(Arc::new(Self { table, digest }))
+    }
+}
+struct CachedCatalog {
+    path: PathBuf,
+    stamp: super::FileStamp,
+    data: Arc<CatalogSnapshot>,
+}
+static CACHE: Mutex<Option<CachedCatalog>> = Mutex::new(None);
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -196,25 +216,45 @@ impl Catalog {
         Ok(table)
     }
 
-    fn load(state: &Path, local: &mesh::Profile) -> Result<Self> {
-        let file = state
-            .join("projects")
-            .join(format!("{}.json", local.member));
-        match File::open(file) {
-            Ok(file) => {
-                let table: Self = serde_json::from_reader(BufReader::new(file))?;
-                table.validate()?;
-                Ok(table)
+    fn load(state: &Path, local: &mesh::Profile) -> Result<Arc<CatalogSnapshot>> {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        Self::load_cached(state, local, &mut cache)
+    }
+
+    fn load_cached(state: &Path, local: &mesh::Profile, cache: &mut Option<CachedCatalog>) -> Result<Arc<CatalogSnapshot>> {
+        let path = state.join("projects").join(format!("{}.json", local.member));
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) => {
+                if cache.as_ref().is_some_and(|c| c.path == path) { *cache = None; }
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return CatalogSnapshot::new(Self::default());
+                }
+                return Err(e.into());
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
+        };
+        let stamp = super::snapshot_stamp(&file);
+        if let Some(c) = cache.as_ref().filter(|c| c.path == path && Some(c.stamp) == stamp) {
+            return Ok(Arc::clone(&c.data));
         }
+        if cache.as_ref().is_some_and(|c| c.path == path) { *cache = None; }
+        let table: Self = serde_json::from_reader(BufReader::new(file))?;
+        table.validate()?;
+        let data = CatalogSnapshot::new(table)?;
+        if let Some(stamp) = stamp {
+            *cache = Some(CachedCatalog {path, stamp, data: Arc::clone(&data)});
+        }
+        Ok(data)
     }
 
     fn save(&self, state: &Path, local: &mesh::Profile) -> Result<()> {
         let directory = state.join("projects");
         private_directory(&directory)?;
-        mesh::durable_replace(&directory.join(format!("{}.json", local.member)), &serde_json::to_vec(self)?)
+        let path = directory.join(format!("{}.json", local.member));
+        mesh::durable_replace(&path, &serde_json::to_vec(self)?)?;
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.as_ref().is_some_and(|c| c.path == path) { *cache = None; }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -366,7 +406,7 @@ pub(super) fn edit(state: &Path, action: &str, v: &Value) -> Result<Value> {
     let (local, active) = enrolled(state)?;
     ensure!(v.get("local_incarnation").is_none_or(|id| id == local.incarnation.as_str()),
         "本机入域身份已变化，请刷新项目。");
-    let mut table = Catalog::load(state, &local)?;
+    let mut table = Catalog::load(state, &local)?.table.clone();
     let (result, changed) = table.edit(action, v, &local, &active)?;
     if changed { table.save(state, &local)?; }
     Ok(result)
@@ -414,11 +454,11 @@ pub(super) fn list(state: &Path, peers: &[Value], local_name: &str, selected: Op
             "available":own || peer.is_some_and(|r| r["result"]["node"]["endpoint"] == p.endpoint.as_str())})
     };
     let devices: Vec<_> = active.iter().map(device).collect();
-    let projects: Vec<_> = table.projects.into_iter().filter_map(|(id,p)| {
+    let projects: Vec<_> = table.table.projects.iter().filter_map(|(id,p)| {
         if selected.is_some_and(|pid| pid != id) { return None; }
-        let name = p.name.value?;
-        let directories: Vec<_> = p.directories.into_iter().filter_map(|(did,record)| {
-            let d = record.value?;
+        let name = p.name.value.as_ref()?;
+        let directories: Vec<_> = p.directories.iter().filter_map(|(did,record)| {
+            let d = record.value.as_ref()?;
             let current = devices.iter().find(|v| v["device_id"] == d.device_id.as_str()
                 && v["member"] == d.member.as_str() && v["incarnation"] == d.incarnation.as_str());
             let label = current.and_then(|v| v["device_name"].as_str())
@@ -444,15 +484,54 @@ fn authorized(state: &Path, local: &mesh::Profile, peer: &mesh::Profile) -> Resu
     Ok(guard)
 }
 
-pub(super) fn snapshot(state: &Path, local: &mesh::Profile, peer: &mesh::Profile) -> Result<Catalog> {
+pub(super) fn snapshot(state: &Path, local: &mesh::Profile, peer: &mesh::Profile) -> Result<Arc<CatalogSnapshot>> {
     let _guard = authorized(state, local, peer)?;
     Catalog::load(state, local)
 }
 
 pub(super) fn incorporate(state: &Path, local: &mesh::Profile, peer: &mesh::Profile, incoming: Catalog) -> Result<bool> {
     let _guard = authorized(state, local, peer)?;
-    let mut table = Catalog::load(state, local)?;
+    let mut table = Catalog::load(state, local)?.table.clone();
     let changed = table.merge(incoming);
     if changed { table.save(state, local)?; }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    #[test]
+    fn catalog_snapshot_reuses_digest_and_observes_external_replacement() {
+        let state = tempfile::tempdir().unwrap();
+        let local = mesh::Profile {
+            endpoint:"a".repeat(64), member:"b".repeat(64), incarnation:"c".repeat(32),
+            ssh_user:"fixture".into(), control_port:18769, public_key:String::new(),
+            host_keys:vec![], name:"fixture".into(),
+        };
+        let id = "d".repeat(32);
+        let mut catalog = Catalog::default();
+        catalog.projects.insert(id.clone(), Project {
+            name: Record::new(&local.member, "first".into()), directories:BTreeMap::new(),
+        });
+        catalog.save(state.path(), &local).unwrap();
+        // Other mesh tests exercise distinct state directories in parallel.
+        // Test the actual cache implementation with its own single-entry slot.
+        let mut cache = None;
+        let first = Catalog::load_cached(state.path(), &local, &mut cache).unwrap();
+        let next = Catalog::load_cached(state.path(), &local, &mut cache).unwrap();
+        assert!(Arc::ptr_eq(&first, &next));
+        assert_eq!(first.digest, format!("{:x}", Sha256::digest(serde_json::to_vec(&catalog).unwrap())));
+        catalog.projects.get_mut(&id).unwrap().name.set(&local.member, Some("other".into())).unwrap();
+        let path = state.path().join("projects").join(format!("{}.json", local.member));
+        mesh::durable_replace(&path, &serde_json::to_vec(&catalog).unwrap()).unwrap();
+        let changed = Catalog::load_cached(state.path(), &local, &mut cache).unwrap();
+        assert_ne!(first.digest, changed.digest);
+        assert_eq!(changed.table.projects[&id].name.value.as_deref(), Some("other"));
+        assert_eq!(first.table.projects[&id].name.value.as_deref(), Some("first"));
+        mesh::durable_replace(&path, b"invalid json").unwrap();
+        assert!(Catalog::load_cached(state.path(), &local, &mut cache).is_err());
+        assert!(cache.is_none());
+        std::fs::remove_file(path).unwrap();
+        assert!(Catalog::load_cached(state.path(), &local, &mut cache).unwrap().table.projects.is_empty());
+    }
 }

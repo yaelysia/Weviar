@@ -377,6 +377,29 @@ class MeshTransportTest(unittest.TestCase):
                 view=node.wait_for_mesh(lambda v:len(v['members'])==1 and not v['pending_sync'])
                 self.assertEqual(view['members'][0]['endpoint'],node.endpoint)
 
+    def test_unchanged_roster_rechecks_an_externally_edited_authorization(self):
+        with tempfile.TemporaryDirectory() as routes:
+            a,b=(MeshNode(self,routes,ch) for ch in 'ab')
+            a.op('mesh-create')
+            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            authorized=a.home/'.ssh/authorized_keys'
+            key=b.profile()['public_key']
+            a.wait_for_mesh(lambda v:len(v['members'])==2 and key in authorized.read_text())
+            config=b.ssh_config(a)
+            env={**os.environ,**b.env}
+            def login():
+                result=subprocess.run(['ssh','-F',config,'-T','peer','printf repaired'],
+                                      capture_output=True,env=env,timeout=40)
+                self.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
+                self.assertEqual(result.stdout,b'repaired')
+            login()  # Populate an unchanged projection before editing the file.
+            authorized.write_text('# external edit\n'+''.join(
+                line for line in authorized.read_text().splitlines(keepends=True) if key not in line))
+            self.assertNotIn(key,authorized.read_text())
+            login()
+            self.assertIn(key,authorized.read_text())
+            self.assertIn('# external edit',authorized.read_text())
+
     def test_missing_committed_roster_suspends_and_restores_managed_ssh(self):
         with tempfile.TemporaryDirectory() as routes:
             a,b=(MeshNode(self,routes,ch) for ch in 'ab')
