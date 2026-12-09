@@ -634,6 +634,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(status['custom_name'], panel['custom_name'])
         self.assertEqual(manage('config'), {
             'peers': [], 'port': panel['local']['ssh_port'], 'running': panel['local']['running'],
+            'ssh_enabled': panel['local']['ssh_enabled'],
             'message': panel['message'], 'busy': panel['busy'],
         })
 
