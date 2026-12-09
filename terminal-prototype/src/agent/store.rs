@@ -5,8 +5,12 @@ use std::path::Path;
 use std::{fs, io};
 
 pub fn read(path: &Path) -> io::Result<Value> {
+    read_file(File::open(path)?)
+}
+
+pub(super) fn read_file(file: File) -> io::Result<Value> {
     use io::BufRead;
-    let mut input = io::BufReader::new(File::open(path)?);
+    let mut input = io::BufReader::new(file);
     if input.fill_buf()?.starts_with(&[0xef, 0xbb, 0xbf]) {
         input.consume(3);
     }

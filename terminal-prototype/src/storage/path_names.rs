@@ -1,6 +1,6 @@
 //! Map ambiguous Rclone Standard names with the installed local backend itself.
 use super::{batch, native, rclone};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -104,7 +104,61 @@ pub(super) fn local(exe: &Path, path: &Path, backend: &str) -> Option<PathBuf> {
     local_with_encoding(exe, path, encoding(exe, backend)?)
 }
 
+#[derive(PartialEq, Eq)]
+struct MappingKey {
+    program: String,
+    config: String,
+    encoding: Option<String>,
+    to_display: bool,
+    path: PathBuf,
+}
+static MAPPINGS: Mutex<VecDeque<(MappingKey, PathBuf)>> = Mutex::new(VecDeque::new());
+
+/// Cache only successful name conversions, not a filesystem's existence or
+/// access checks. The executable identity and effective config select the
+/// same mapping for the project picker, copy preflight and local explorer.
+pub(super) fn cached_mapping<E>(
+    exe: &Path, path: &Path, encoding: &Option<String>, to_display: bool,
+    compute: impl FnOnce() -> Result<PathBuf, E>,
+) -> Result<PathBuf, E> {
+    let key = (|| Some(MappingKey {
+        program: rclone::stamp(exe).ok()?,
+        config: rclone::config_key(exe, &rclone::Env::new())?,
+        encoding: encoding.clone(), to_display, path:path.to_owned(),
+    }))();
+    if let Some(key) = &key {
+        let mut cache = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = cache.iter().position(|(k, _)| k == key) {
+            let item = cache.remove(i).unwrap();
+            let result = item.1.clone();
+            cache.push_back(item);
+            return Ok(result);
+        }
+    }
+    let result = compute()?;
+    if let Some(key) = key {
+        let mut cache = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(k, _)| k != &key);
+        cache.push_back((key, result.clone()));
+        while cache.len() > 512 { cache.pop_front(); }
+    }
+    Ok(result)
+}
+
 pub(super) fn local_with_encoding(exe: &Path, path: &Path, encoding: Option<String>) -> Option<PathBuf> {
+    let plain = |name: &OsStr| {
+        if encoding.is_none() { native::plain_local_path(Path::new(name)) }
+        else { stable_name(name) }
+    };
+    if path.components().all(|p| !matches!(p, Component::Normal(n) if !plain(n))) {
+        return Some(path.into());
+    }
+    cached_mapping(exe, path, &encoding, false, || {
+        decode_with_encoding(exe, path, encoding.clone()).ok_or(())
+    }).ok()
+}
+
+fn decode_with_encoding(exe: &Path, path: &Path, encoding: Option<String>) -> Option<PathBuf> {
     let plain = |name: &OsStr| {
         if encoding.is_none() {
             native::plain_local_path(Path::new(name))
@@ -201,4 +255,26 @@ pub(super) fn local_with_encoding(exe: &Path, path: &Path, encoding: Option<Stri
         physical.push(entry.file_name());
     }
     Some(physical)
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+
+    #[test]
+    fn mapping_cache_uses_direction_encoding_and_executable_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("rclone");
+        fs::write(&exe, b"fixture").unwrap();
+        let path = Path::new("special‛name");
+        let encoding = Some("Slash,Dot".into());
+        let result = || Ok::<_, ()>(PathBuf::from("decoded"));
+        assert_eq!(cached_mapping(&exe,path,&encoding,false,result).unwrap(), PathBuf::from("decoded"));
+        assert_eq!(cached_mapping(&exe,path,&encoding,false,|| Err::<PathBuf,_>(())).unwrap(), PathBuf::from("decoded"));
+        assert!(cached_mapping(&exe,path,&encoding,true,|| Err::<PathBuf,_>(())).is_err());
+        assert!(cached_mapping(&exe,path,&None,false,|| Err::<PathBuf,_>(())).is_err());
+        fs::write(&exe, b"new fixture version").unwrap();
+        assert!(cached_mapping(&exe,path,&encoding,false,|| Err::<PathBuf,_>(())).is_err());
+        assert_eq!(cached_mapping(&exe,path,&encoding,false,result).unwrap(), PathBuf::from("decoded"));
+    }
 }

@@ -6,7 +6,7 @@ use crate::{codex_provider as provider,node,terminal_agent,terminal_client as te
 use anyhow::{bail,ensure,Context,Result};
 use serde_json::{json,Value};
 use std::{fs,fs::{File,OpenOptions},io::{self,Read,Seek,SeekFrom},path::{Path,PathBuf},
-    process::Stdio,time::{Duration,SystemTime}};
+    collections::{HashMap, HashSet}, process::Stdio, sync::{Mutex, OnceLock}, time::{Duration,SystemTime}};
 
 fn hex(s:&str,n:usize)->bool {
     s.len()==n && s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
@@ -37,7 +37,9 @@ fn folder(base:&Path,key:&str)->Result<PathBuf> {
     Ok(dir)
 }
 fn record(dir:&Path)->Result<Value> {
-    let v=store::read(&dir.join("status.json"))?;
+    record_value(dir, store::read(&dir.join("status.json"))?)
+}
+fn record_value(dir:&Path, v:Value)->Result<Value> {
     ensure!(v["owner_managed"]==true && v["id"].as_str()==dir.file_name().and_then(|x|x.to_str()),
         "找不到执行账户持有的 Codex 任务");
     if v["status"] == "working" && v["project_binding"].is_object() && v["codex_session_id"].is_string() {
@@ -369,25 +371,81 @@ pub(crate) fn project_submit(params:&Value, context:&Value, port:u16, worker:&Pa
     submit(&root()?, &args, Some(worker), Some((context,port)))
 }
 
-pub(crate) fn project_sessions(project:&str)->Result<Value> {
-    let base = root()?;
-    let mut rows = Vec::new();
-    for entry in fs::read_dir(&base)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() { continue; }
-        let name = entry.file_name();
-        let Some(key) = name.to_str().filter(|s| id(s)) else { continue };
-        let Ok(record) = record(&folder(&base, key)?) else { continue };
-        let binding = &record["project_binding"];
-        if binding["id"] == project && matches!(record["status"].as_str(),Some("completed"|"cancelled"|"failed")) && record["codex_session_id"].is_string() {
-            rows.push(json!({"id":key,"native_session_id":record["codex_session_id"],"main_directory":binding["main_directory"],
-                "path":binding["path"],"label":record["codex_session_id"],"phase":record_phase(&record),"updated_at":record["updated_at"]}));
+// Workers update their own status files in other processes. Revalidate each
+// file's identity on enumeration, retaining only compact terminal summaries.
+// Active tasks still use record_value and its existing crash recovery.
+struct IndexedSession {
+    stamp: node::FileStamp,
+    row: Option<(String, Value)>,
+}
+#[derive(Default)]
+struct SessionIndex {
+    base: PathBuf,
+    entries: HashMap<String, IndexedSession>,
+}
+impl SessionIndex {
+    fn read(&mut self, dir: &Path, key: &str) -> Result<Option<(String, Value)>> {
+        let file = match File::open(dir.join("status.json")) {
+            Ok(file) => file,
+            Err(error) => {
+                self.entries.remove(key);
+                return Err(error.into());
+            }
+        };
+        let stamp = node::snapshot_stamp(&file);
+        if let Some(entry) = self.entries.get(key).filter(|e| Some(e.stamp) == stamp) {
+            return Ok(entry.row.clone());
         }
+        self.entries.remove(key);
+        let value = store::read_file(file)?;
+        let terminal = |v: &Value| matches!(v["status"].as_str(),Some("completed"|"cancelled"|"failed"));
+        let cacheable = terminal(&value);
+        let record = record_value(dir, value)?;
+        let binding = &record["project_binding"];
+        let row = if terminal(&record) && record["codex_session_id"].is_string() {
+            binding["id"].as_str().map(|project| (project.to_owned(), json!({
+                "id":key,"native_session_id":record["codex_session_id"],"main_directory":binding["main_directory"],
+                "path":binding["path"],"label":record["codex_session_id"],"phase":record_phase(&record),"updated_at":record["updated_at"]
+            })))
+        } else { None };
+        if cacheable && self.entries.len() < 4096 {
+            if let Some(stamp) = stamp {
+                self.entries.insert(key.to_owned(), IndexedSession {stamp, row:row.clone()});
+            }
+        }
+        Ok(row)
     }
-    rows.sort_by(|a,b| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()).then_with(|| a["id"].as_str().cmp(&b["id"].as_str())));
-    let mut seen = std::collections::HashSet::new();
-    rows.retain(|row| seen.insert(row["native_session_id"].as_str().unwrap_or_default().to_owned()));
-    Ok(json!({"sessions":rows}))
+
+    fn sessions(&mut self, base: &Path, project: &str) -> Result<Value> {
+        if self.base != base {
+            self.base = base.to_owned();
+            self.entries.clear();
+        }
+        let mut rows = Vec::new();
+        let mut present = HashSet::new();
+        for entry in fs::read_dir(base)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() { continue; }
+            let name = entry.file_name();
+            let Some(key) = name.to_str().filter(|s| id(s)) else { continue };
+            present.insert(key.to_owned());
+            if let Ok(Some((owner, row))) = self.read(&folder(base, key)?, key) {
+                if owner == project { rows.push(row); }
+            }
+        }
+        self.entries.retain(|key, _| present.contains(key));
+        rows.sort_by(|a,b| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()).then_with(|| a["id"].as_str().cmp(&b["id"].as_str())));
+        let mut seen = HashSet::new();
+        rows.retain(|row| seen.insert(row["native_session_id"].as_str().unwrap_or_default().to_owned()));
+        Ok(json!({"sessions":rows}))
+    }
+}
+
+pub(crate) fn project_sessions(project:&str)->Result<Value> {
+    static INDEX: OnceLock<Mutex<SessionIndex>> = OnceLock::new();
+    let base = root()?;
+    INDEX.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+        .sessions(&base, project)
 }
 
 fn list(base:&Path,v:&Value)->Result<Value> {
@@ -494,6 +552,34 @@ pub fn execute(v:&Value,program:Option<&Path>)->Result<Value> {
 #[cfg(test)]
 mod project_tests {
     use super::*;
+
+    #[test]
+    fn project_session_index_observes_atomic_updates_deletion_and_other_projects() {
+        let base = tempfile::tempdir().unwrap();
+        let key = format!("codex_{}", "b".repeat(24));
+        let dir = base.path().join(&key);
+        node::private_directory(&dir).unwrap();
+        let mut status = json!({"id":key,"status":"completed","owner_managed":true,
+            "codex_session_id":"native","updated_at":"2026-01-01","project_binding":{"id":"p","main_directory":"d","path":"/one"}});
+        let path = dir.join("status.json");
+        store::save(&path, &status).unwrap();
+        let mut index = SessionIndex::default();
+        assert_eq!(index.sessions(base.path(),"p").unwrap()["sessions"][0]["path"], "/one");
+        assert!(index.entries.contains_key(&key));
+        assert_eq!(index.sessions(base.path(),"q").unwrap()["sessions"], json!([]));
+        status["project_binding"]["id"] = json!("q");
+        status["project_binding"]["path"] = json!("/two");
+        store::save(&path, &status).unwrap();
+        assert_eq!(index.sessions(base.path(),"p").unwrap()["sessions"], json!([]));
+        assert_eq!(index.sessions(base.path(),"q").unwrap()["sessions"][0]["path"], "/two");
+        status["status"] = json!("working");
+        status["codex_session_id"] = Value::Null;
+        store::save(&path, &status).unwrap();
+        assert_eq!(index.sessions(base.path(),"q").unwrap()["sessions"], json!([]));
+        assert!(!index.entries.contains_key(&key));
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(index.sessions(base.path(),"q").unwrap()["sessions"], json!([]));
+    }
 
     #[test]
     fn replay_completed_launch_after_project_or_workspace_disappears() {

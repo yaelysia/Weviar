@@ -25,6 +25,21 @@ fn participant(state:&Path, endpoint:u8, generation:u8)->Profile {
 }
 
 #[test]
+fn wire_snapshot_preserves_v1_digest_and_shares_the_encoded_value() {
+    let a = tempfile::tempdir().unwrap();
+    let p = participant(a.path(), 9, 1);
+    create(a.path(), &p).unwrap();
+    let proof = decode(&export(a.path()).unwrap()).unwrap();
+    let old_value = serde_json::to_value(&proof).unwrap();
+    let snapshot = checked(proof).unwrap();
+    let first = snapshot.wire().unwrap();
+    let next = snapshot.wire().unwrap();
+    assert!(Arc::ptr_eq(&first.value, &next.value));
+    assert_eq!(*first.value, old_value);
+    assert_eq!(first.digest, hash(&serde_json::to_vec(&old_value).unwrap()));
+}
+
+#[test]
 fn cached_roster_allows_atomic_replacement_and_reads_the_new_proof() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();

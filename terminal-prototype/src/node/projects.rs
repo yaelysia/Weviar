@@ -484,3 +484,38 @@ pub(super) fn incorporate(state: &Path, local: &mesh::Profile, peer: &mesh::Prof
     if changed { table.save(state, local)?; }
     Ok(changed)
 }
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    #[test]
+    fn catalog_snapshot_reuses_digest_and_observes_external_replacement() {
+        let state = tempfile::tempdir().unwrap();
+        let local = mesh::Profile {
+            endpoint:"a".repeat(64), member:"b".repeat(64), incarnation:"c".repeat(32),
+            ssh_user:"fixture".into(), control_port:18769, public_key:String::new(),
+            host_keys:vec![], name:"fixture".into(),
+        };
+        let id = "d".repeat(32);
+        let mut catalog = Catalog::default();
+        catalog.projects.insert(id.clone(), Project {
+            name: Record::new(&local.member, "first".into()), directories:BTreeMap::new(),
+        });
+        catalog.save(state.path(), &local).unwrap();
+        let first = Catalog::load(state.path(), &local).unwrap();
+        let next = Catalog::load(state.path(), &local).unwrap();
+        assert!(Arc::ptr_eq(&first, &next));
+        assert_eq!(first.digest, format!("{:x}", Sha256::digest(serde_json::to_vec(&catalog).unwrap())));
+        catalog.projects.get_mut(&id).unwrap().name.set(&local.member, Some("other".into())).unwrap();
+        let path = state.path().join("projects").join(format!("{}.json", local.member));
+        mesh::durable_replace(&path, &serde_json::to_vec(&catalog).unwrap()).unwrap();
+        let changed = Catalog::load(state.path(), &local).unwrap();
+        assert_ne!(first.digest, changed.digest);
+        assert_eq!(changed.table.projects[&id].name.value.as_deref(), Some("other"));
+        assert_eq!(first.table.projects[&id].name.value.as_deref(), Some("first"));
+        mesh::durable_replace(&path, b"invalid json").unwrap();
+        assert!(Catalog::load(state.path(), &local).is_err());
+        std::fs::remove_file(path).unwrap();
+        assert!(Catalog::load(state.path(), &local).unwrap().table.projects.is_empty());
+    }
+}
