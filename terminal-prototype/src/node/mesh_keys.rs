@@ -93,6 +93,8 @@ fn hex64(id: &str) -> bool {
 const SHARED_ADMIN_CONFIRMATION: &str = "需要确认使用本机 Windows 管理员共享 SSH 授权文件。";
 
 pub(super) fn needs_shared_admin(error: &str) -> bool {
+    #[cfg(windows)]
+    if error.contains(windows_grants::UPDATE_REQUIRED) { return true; }
     error.contains(SHARED_ADMIN_CONFIRMATION)
 }
 
@@ -253,8 +255,11 @@ fn apply_file(state: &Path, marker: &Path, file: &Path, shared: bool, wanted: &G
         {
             use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+            // ReplaceFileW opens the replacement with exclusive access. Keep
+            // the original locked while releasing our handle to the new file.
+            let next = next.into_temp_path();
             let dst: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
-            let src: Vec<u16> = next.path().as_os_str().encode_wide().chain([0]).collect();
+            let src: Vec<u16> = next.as_os_str().encode_wide().chain([0]).collect();
             // Preserve the destination DACL, including the shared administrators file.
             let ok = unsafe { ReplaceFileW(dst.as_ptr(), src.as_ptr(), std::ptr::null(), 0, std::ptr::null(), std::ptr::null()) };
             if ok == 0 { return Err(std::io::Error::last_os_error().into()); }

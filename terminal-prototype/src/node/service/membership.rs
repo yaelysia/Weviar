@@ -212,7 +212,7 @@ impl Node {
     pub(super) fn restore_mesh(&self)->Result<()> {
         self.refresh_legacy_state();
         #[cfg(windows)]
-        if mesh_keys::windows_grants::binding(&self.state).is_ok_and(|binding| binding.is_some()) {
+        if mesh_keys::windows_grants::current_binding(&self.state).unwrap_or(false) {
             self.fabric.ssh_grants_seen.store(true, Ordering::Release);
         }
         if mesh::has_history(&self.state)? {
@@ -430,7 +430,7 @@ impl Node {
     pub(super) fn tick_mesh(&self)->Result<()> {
         #[cfg(windows)]
         if !self.fabric.ssh_grants_seen.load(Ordering::Acquire)
-            && mesh_keys::windows_grants::binding(&self.state).is_ok_and(|binding| binding.is_some()) {
+            && mesh_keys::windows_grants::current_binding(&self.state).unwrap_or(false) {
             self.refresh_after_ssh_grants();
         }
         let now=Instant::now();

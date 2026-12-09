@@ -38,6 +38,8 @@ use windows_sys::Win32::{
 
 const NAME: &str = "WeviarSshGrants-";
 const LIMIT: u64 = 8 * 1024 * 1024;
+const PROJECTION_REVISION: u32 = 1;
+pub(super) const UPDATE_REQUIRED: &str = "需要更新织域 SSH 公钥授权助手。可从管理员终端运行 Wevia.exe ssh-grants-install。";
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
@@ -99,11 +101,17 @@ fn private_installation(path: &Path, user: &str) -> Result<()> {
 
 #[derive(Deserialize, Serialize)]
 pub(in crate::node) struct Binding {
+    #[serde(default)]
+    revision: u32,
     state: PathBuf,
     owner: String,
     account: String,
     pub(in crate::node) legacy: LegacyGrants,
     pub(in crate::node) unlabelled: BTreeSet<String>,
+}
+
+pub(in crate::node) fn current_binding(state: &Path) -> Result<bool> {
+    Ok(binding(state)?.is_some_and(|record| record.revision >= PROJECTION_REVISION))
 }
 
 pub(in crate::node) fn binding(state: &Path) -> Result<Option<Binding>> {
@@ -212,28 +220,46 @@ pub fn install(state: &Path, owner: &str) -> Result<()> {
         ensure!(system::process_owned_by_current_user(pid)? != Some(false),
             "该状态目录正在由其他 Windows 账户的节点使用。");
     }
-    if binding(&state)?.is_some() { return Ok(()); }
-    let (_, mut file) = open_authorization()?;
-    let bytes = read_keys(&mut file)?;
+    if current_binding(&state)? { return Ok(()); }
     let id = state_id(&state)?;
     let dir = installation(&id)?;
     private_installation(&dir, owner)?;
     let lock = fs::OpenOptions::new().write(true).create(true).truncate(false)
         .open(dir.join("install.lock"))?;
     lock.lock()?;
-    if binding(&state)?.is_some() { return Ok(()); }
+    let existing = binding(&state)?;
+    if existing.as_ref().is_some_and(|record| record.revision >= PROJECTION_REVISION) { return Ok(()); }
+    let service = existing.as_ref().map(|_| loader(&manager, &state, owner)).transpose()?;
+    let mut record = if let Some(record) = existing {
+        // Preserve the enrollment and the legacy grants captured at first consent.
+        record
+    } else {
+        let (_, mut file) = open_authorization()?;
+        let bytes = read_keys(&mut file)?;
+        Binding { revision: 0, state: state.clone(), owner: owner.into(), account: node::manage::account_name()?,
+            legacy: legacy_entries(&bytes), unlabelled: unlabelled_entries(&bytes) }
+    };
     let target = dir.join("ssh-grants.exe");
     if target.try_exists()? { plain(&target, false)?; }
     let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
     io::copy(&mut fs::File::open(std::env::current_exe()?)?, &mut staged)?;
     staged.as_file().sync_all()?;
-    staged.persist(&target)?;
-    let record = Binding { state: state.clone(), owner: owner.into(), account: node::manage::account_name()?,
-        legacy: legacy_entries(&bytes), unlabelled: unlabelled_entries(&bytes) };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match staged.persist(&target) {
+            Ok(_) => break,
+            Err(error) if matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) && Instant::now() < deadline => {
+                staged = error.file;
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => return Err(error.error).context("无法替换受保护的 SSH 授权助手。"),
+        }
+    }
+    record.revision = PROJECTION_REVISION;
     write_json(&dir.join("binding.json"), &serde_json::to_value(&record)?)?;
     // A retry after interruption verifies the existing service configuration
     // before restoring the account's start-only access and installation receipt.
-    let _service = loader(&manager, &state, owner)?;
+    if service.is_none() { loader(&manager, &state, owner)?; }
     write_json(&dir.join("installed.json"), &serde_json::to_value(&record)?)
 }
 
@@ -243,7 +269,7 @@ pub fn install_from_terminal(state: &Path) -> Result<()> {
 }
 
 pub(in crate::node) fn request_install(state: &Path) -> Result<bool> {
-    if binding(state)?.is_some() { return Ok(true); }
+    if current_binding(state)? { return Ok(true); }
     let owner = system::current_user_sid()?;
     let state_text = dunce::canonicalize(state)?;
     let path = state_text.to_str().context("节点状态目录不是有效的 Unicode 路径。")?;
@@ -268,7 +294,7 @@ pub(in crate::node) fn request_install(state: &Path) -> Result<bool> {
     let mut code = 1;
     let read = unsafe { GetExitCodeProcess(execution.hProcess, &mut code) };
     unsafe { CloseHandle(execution.hProcess) };
-    ensure!(wait == WAIT_OBJECT_0 && read != 0 && code == 0 && binding(state)?.is_some(),
+    ensure!(wait == WAIT_OBJECT_0 && read != 0 && code == 0 && current_binding(state)?,
         "授权助手未安装。请确认使用同一 Windows 管理员账户，且 OpenSSH 授权文件可写。");
     Ok(true)
 }
@@ -277,11 +303,16 @@ const OFFERED: &str = "mesh-ssh-install-offered";
 const OFFER_ACTION: &str = "__ssh-grants-offer";
 
 fn offer_needed(state: &Path) -> Result<bool> {
-    if state.join(OFFERED).try_exists()? || binding(state)?.is_some() {
-        return Ok(false);
+    if let Some(record) = binding(state)? {
+        return Ok(record.revision < PROJECTION_REVISION && !update_offer_marker(state).try_exists()?);
     }
+    if state.join(OFFERED).try_exists()? { return Ok(false); }
     let (file, shared) = super::location()?;
     Ok(shared && file.is_file())
+}
+
+fn update_offer_marker(state: &Path) -> PathBuf {
+    state.join(format!("mesh-ssh-grants-update-{PROJECTION_REVISION}-offered"))
 }
 
 fn interactive_desktop() -> bool {
@@ -295,7 +326,7 @@ fn interactive_desktop() -> bool {
 }
 
 fn present_offer(state: &Path, upgrade: bool) -> Result<()> {
-    if !interactive_desktop() || state.join(OFFERED).is_file() {
+    if !interactive_desktop() {
         return Ok(());
     }
     // The first double-click and the upgrade worker can reach the same desktop.
@@ -311,7 +342,12 @@ fn present_offer(state: &Path, upgrade: bool) -> Result<()> {
         return Ok(());
     }
     let title = wide(if upgrade { "Wevia 织域更新" } else { "Wevia 织域安装" });
-    let message = wide("要安装织域的 SSH 公钥授权助手吗？\n\n批准后，当前 Windows 账户可通过织域成员名册维护 Windows OpenSSH 的共享管理员公钥。被接纳的设备将获得本机 OpenSSH 管理员登录权限。Windows 将请求一次管理员批准。织域主程序和 Agent 继续使用普通权限。暂不安装时，现有 SSH 连接可继续使用。");
+    let updating_helper = binding(state)?.is_some();
+    let message = wide(if updating_helper {
+        "要更新织域的 SSH 公钥授权助手吗？\n\n新版修复了共享管理员公钥写入失败的问题。Windows 会请求一次管理员批准。暂缓时，尚未迁入的设备仍可通过旧配对访问。"
+    } else {
+        "要安装织域的 SSH 公钥授权助手吗？\n\n批准后，当前 Windows 账户可通过织域成员名册维护 Windows OpenSSH 的共享管理员公钥。被接纳的设备将获得本机 OpenSSH 管理员登录权限。Windows 将请求一次管理员批准。织域主程序和 Agent 继续使用普通权限。暂不安装时，现有 SSH 连接可继续使用。"
+    });
     let choice = unsafe { MessageBoxW(ptr::null_mut(), message.as_ptr(), title.as_ptr(),
         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) };
     ensure!(choice != 0, "无法在 Windows 桌面显示授权提示。");
@@ -321,7 +357,7 @@ fn present_offer(state: &Path, upgrade: bool) -> Result<()> {
             return Err(error);
         }
     }
-    fs::File::create(state.join(OFFERED))?;
+    fs::File::create(if updating_helper { update_offer_marker(state) } else { state.join(OFFERED) })?;
     Ok(())
 }
 
@@ -412,7 +448,8 @@ fn validate_result(value: &Value) -> Result<BTreeSet<String>> {
 }
 
 fn run(state: &Path, wanted: Option<Grants>, migrated: LegacyGrants) -> Result<BTreeSet<String>> {
-    binding(state)?.context("织域 SSH 授权助手尚未安装。")?;
+    let record = binding(state)?.context("织域 SSH 授权助手尚未安装。")?;
+    ensure!(record.revision >= PROJECTION_REVISION, "{UPDATE_REQUIRED}");
     let work = state.join("mesh");
     node::private_directory(&work)?;
     let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
@@ -609,6 +646,18 @@ pub fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn earlier_helper_receipt_requires_update_and_keeps_its_original_grants() {
+        let legacy = json!({"state":"fixture", "owner":"fixture", "account":"fixture",
+            "legacy":{"registered":["old key"]}, "unlabelled":["manual key"]});
+        let mut record: Binding = serde_json::from_value(legacy).unwrap();
+        assert!(record.revision < PROJECTION_REVISION);
+        record.revision = PROJECTION_REVISION;
+        let serialized = serde_json::to_value(record).unwrap();
+        assert_eq!(serialized["legacy"]["registered"], json!(["old key"]));
+        assert_eq!(serialized["unlabelled"], json!(["manual key"]));
+    }
 
     #[test]
     fn terminal_installer_checks_the_os_account_of_the_running_process() {

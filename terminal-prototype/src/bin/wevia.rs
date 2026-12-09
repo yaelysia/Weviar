@@ -36,7 +36,7 @@ struct Options {
 
 #[cfg(windows)]
 #[derive(Parser)]
-#[command(about = "用当前 Windows 节点账户安装 SSH 公钥授权助手。需要已获管理员权限的终端。")]
+#[command(about = "用当前 Windows 节点账户安装或更新 SSH 公钥授权助手。需要已获管理员权限的终端。")]
 struct SshGrantsInstall {
     #[arg(long)]
     state: Option<PathBuf>,
@@ -138,7 +138,7 @@ fn launch() -> Result<()> {
                     std::iter::once(OsString::from("Wevia.exe ssh-grants-install")).chain(args.into_iter().skip(1)));
                 let state = state_path(&app, options.state.as_deref(), options.workbench)?;
                 node::install_ssh_grants_from_terminal(&state)?;
-                println!("织域 SSH 公钥授权助手已安装。节点会自动应用成员公钥。");
+                println!("织域 SSH 公钥授权助手已就绪。节点会自动应用成员公钥。");
                 return Ok(());
             }
             Some("__ssh-grants-offer") => {
