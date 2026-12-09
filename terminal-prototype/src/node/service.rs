@@ -410,7 +410,7 @@ impl Node {
             (life.busy, life.message.clone())
         };
         Ok(
-            json!({"local":local,"peers":peers,"directory":directory,"directory_self":owner,"csrf":self.csrf,
+            json!({"local":local,"peers":peers,"directory":directory,"directory_self":owner,"csrf":self.csrf,"state_id":self.state_id,
             "busy":busy,"storage_devices":devices,"message":message,"agent_skills":components::managed_skills(&self.state),
             "custom_name":device["name"].as_str().unwrap_or(""),"claude_discovery":discovery,"update":update::status(&self.state),"launcher_update":update::launcher_status(&self.state,&self.app),
             "mesh":self.mesh_panel(),"can_exit":true,"workbench_endpoint":bound}),

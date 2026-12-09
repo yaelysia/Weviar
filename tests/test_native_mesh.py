@@ -288,6 +288,26 @@ sys.exit(ssh.wait())
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux OpenSSH integration fixture")
 class MeshTransportTest(unittest.TestCase):
+    def test_cli_generates_request_for_the_selected_node(self):
+        with tempfile.TemporaryDirectory() as routes:
+            member, applicant = (MeshNode(self, routes, letter) for letter in 'fa')
+            member.op('mesh-create')
+            env = {**os.environ, **applicant.env, 'WEVIA_LOOPBACK_PORT': str(applicant.port)}
+            command = [applicant.exe, 'join-request', '--state']
+
+            wrong_node = subprocess.run([*command, member.state], env=env, capture_output=True, timeout=20)
+            self.assertNotEqual(wrong_node.returncode, 0)
+            self.assertEqual(wrong_node.stdout, b'')
+            self.assertIn('节点状态目录', wrong_node.stderr.decode())
+            self.assertFalse((applicant.state / 'mesh/join-request.json').exists())
+
+            request = subprocess.run([*command, applicant.state], env=env, capture_output=True, timeout=35)
+            self.assertEqual(request.returncode, 0, request.stderr.decode())
+            self.assertRegex(request.stdout.decode('ascii'), r'\Awevia-join-v1\.[A-Za-z0-9_-]+\n\Z')
+            self.assertEqual(json.loads(applicant.await_get('/api/nodes', 200))['mesh']['members'], [])
+            member.op('mesh-accept', code=request.stdout.decode('ascii').strip())
+            applicant.wait_for_mesh(lambda view: len(view['members']) == 2)
+
     def test_admission_interruption_and_local_stream_lifecycle(self):
         with tempfile.TemporaryDirectory() as routes:
             a,b=(MeshNode(self,routes,letter) for letter in 'f0')

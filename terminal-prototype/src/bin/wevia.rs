@@ -12,7 +12,7 @@ use workbench_terminal_prototype::node;
 #[derive(Parser)]
 #[command(name = "Wevia", disable_version_flag = true)]
 struct Options {
-    #[arg(value_parser=["start","stop","serve","terminal","agent-install"])]
+    #[arg(value_parser=["start","stop","serve","terminal","agent-install","join-request"])]
     action: String,
     #[arg(long)]
     state: Option<PathBuf>,
@@ -167,6 +167,12 @@ fn launch() -> Result<()> {
         "--claude 仅用于启动节点。"
     );
     let state = state_path(&app, opts.state.as_deref(), opts.workbench)?;
+    if opts.action == "join-request" {
+        ensure!(opts.ssh_port.is_none(), "请用 start --ssh-port 配置节点的 SSH 端口。");
+        let code = node::LocalNode::new()?.join_request(&state)?;
+        println!("{code}");
+        return Ok(());
+    }
     node::private_directory(&state)?;
     let state = dunce::canonicalize(state)?;
     node::configure(&state, opts.ssh_port, &opts.offer)?;

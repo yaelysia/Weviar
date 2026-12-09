@@ -35,6 +35,15 @@ Windows、Linux 和 macOS 设备可独立运行节点。节点面板在本机的
 
 首次使用可在「设备 → 织域成员」创建织域。在新设备上点「生成申请码」，把申请码粘贴到任一现有成员面板，核对设备名称和 ID 后点「接纳设备」。各成员分别持有自己的私钥，连接资料和公钥随名册同步。
 
+无头 Linux 可以用节点运行账户在命令行生成申请码，再到现有成员的面板接纳。
+
+```bash
+./wevia start --ssh-port 22
+./wevia join-request
+```
+
+将 `22` 换成 `sshd` 的实际端口。命令只输出可复制的申请码，有效期为 10 分钟。若启动时指定了 `--state` 或 `WEVIA_LOOPBACK_PORT`，生成申请码时沿用相同设置。
+
 节点默认使用当前账户的 `~/.ssh/authorized_keys`。Windows 管理员账户使用[共享管理员 SSH 授权](#windows-共享管理员-ssh-授权)。使用自定义 `AuthorizedKeysFile` 的部署需将相应标准文件列入 sshd 接受的路径。
 
 ### 旧配对自动迁入

@@ -281,6 +281,35 @@ impl LocalNode {
             .and_then(|reply| reply.into_json().ok())
             .unwrap_or(Value::Null)
     }
+
+    pub fn join_request(&self, state: &Path) -> Result<String> {
+        let expected = state_id(state).context("无法读取节点状态目录，请先启动织域节点。")?;
+        let url = format!("{}/api/nodes", self.origin);
+        let panel: Value = self.http.get(&url).call()
+            .context("无法读取本机织域面板，请确认节点已启动，并使用节点的运行账户和面板端口。")?
+            .into_json()?;
+        let running_state = panel["state_id"].as_str()
+            .context("运行中的织域节点不支持 join-request，请更新并重启节点。")?;
+        ensure!(running_state == expected, "面板端口对应的节点状态目录与命令参数不符。");
+        let csrf = panel["csrf"].as_str().context("本机织域面板缺少操作令牌。")?;
+
+        let response = match self.http.post(&url)
+            .set("Origin", &self.origin)
+            .set("X-Workbench-Node", csrf)
+            .timeout(Duration::from_secs(90))
+            .send_json(serde_json::json!({"action":"mesh-join-request"}))
+        {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, response)) => {
+                let error = response.into_json::<Value>().unwrap_or(Value::Null);
+                let reason = error["error"].as_str().unwrap_or("节点未提供错误详情。");
+                bail!("生成入域申请码失败（HTTP {status}）。{reason}");
+            }
+            Err(error) => return Err(error).context("未收到节点响应，请重新运行命令获取申请码。"),
+        };
+        let result: Value = response.into_json()?;
+        result["code"].as_str().map(str::to_owned).context("节点未返回入域申请码。")
+    }
 }
 
 pub fn state_id(path: &Path) -> Result<String> {
