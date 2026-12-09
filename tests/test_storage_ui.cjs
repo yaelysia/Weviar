@@ -338,7 +338,9 @@ async function exerciseExplorer() {
         'The two jobs did not display their own progress');
     const stableJob = jobRow('sample.txt'), stableCancel = textButton(stableJob, '取消');
     const stableClipboard = byId('clipboard').querySelector('button');
+    await waitFor(() => getComputedStyle(stableCancel).visibility === 'visible', 'Transfer action is still hidden');
     stableCancel.focus();
+    check(document.activeElement === stableCancel, 'Transfer action could not receive focus before progress updates');
     let progressElements = 0;
     const createElement = document.createElement, createElementNS = document.createElementNS;
     document.createElement = function(...args) { progressElements++; return createElement.apply(this, args); };
@@ -521,7 +523,7 @@ function browserCheckExplorer(t, narrow = false) {
         fs.writeFileSync(page, '<!doctype html><body><iframe id="viewport" width="360" height="860" style="border:0" src="' + child + '"></iframe>' +
             '<script>addEventListener("message", e => { if (e.source === document.getElementById("viewport").contentWindow) document.body.textContent = e.data; });</script></body>');
     }
-    const {stdout, stderr, status, error} = spawnSync(chrome, ['--headless', '--no-sandbox', '--disable-gpu',
+    const {stdout, stderr, status, error} = spawnSync(chrome, ['--headless', '--no-sandbox', '--disable-gpu', '--force-prefers-reduced-motion',
         '--disable-dev-shm-usage', '--window-size=1440,960', `--user-data-dir=${path.join(dir, 'profile')}`, '--virtual-time-budget=8000',
         '--dump-dom', pathToFileURL(page).href], {encoding: 'utf8', timeout: 30000});
     assert.ifError(error);

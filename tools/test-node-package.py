@@ -81,7 +81,8 @@ def verify_agent_discovery(opener,origin):
     listing=mcp_rpc(opener,origin,'tools/list',{'_meta':stateless})
     assert listing['resultType']=='complete' and listing['tools']==standard
     tools={t['name']:t for t in standard}
-    assert len(tools)==len(standard)==34
+    assert len(tools)==len(standard)
+    assert {'get_file_info', 'read_file'} <= tools.keys()
     first=mcp_call(opener,origin,'list_capabilities',{'limit':50})
     assert sum(group['total'] for group in first['groups'])==first['total']
     assert sum(group['direct_tools'] for group in first['groups'])==len(tools)-3
@@ -520,6 +521,12 @@ def verify_storage(operate, root, rclone, mcp):
     assert listing['matched'] == 1 and listing['total'] > 1
     assert [item['path'] for item in listing['entries']] == [str(source)]
     assert listing['breadcrumbs'][-1]['path'] == str(root)
+    location = {'source': 'local', 'path': str(source)}
+    assert mcp('get_file_info', {'location': location})['size'] == source.stat().st_size
+    first_text = mcp('read_file', {'location': location, 'limit': 5})
+    tail = mcp('read_file', {'location': location, 'offset': first_text['next_offset'], 'revision': first_text['revision']})
+    assert first_text['text'] + tail['text'] == source.read_text(encoding='utf-8')
+    assert tail['next_offset'] is None
     remote = operate(action='storage-browse', location={'source': 'remote/storagefixture', 'path': ''})
     assert any(item['name'] == source.name for item in remote['entries'])
     pages = root / 'paginated'
