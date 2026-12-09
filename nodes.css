@@ -302,6 +302,7 @@ dialog button[type=submit] { margin-top: 7px }
   border-radius:999px; background:var(--surface); border:1px solid var(--line); color:var(--ink-secondary); font-size:12px }
 .host-pill::before { content:""; width:7px; height:7px; flex:none; border-radius:50%; background:var(--ink-muted) }
 .host-pill[data-tone=good]::before { background:var(--good) }
+.host-pill[data-tone=warn]::before { background:var(--warn) }
 .host-pill[data-tone=error]::before { background:var(--danger) }
 .kbd-search-btn { height:30px; min-height:0; color:var(--ink-secondary); font-size:12px }
 .kbd,kbd { font:12px var(--font-mono); border:1px solid var(--line-strong); border-radius:4px; background:var(--surface-subtle); padding:1px 4px; color:var(--ink-secondary) }

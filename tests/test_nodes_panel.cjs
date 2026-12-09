@@ -249,6 +249,8 @@ async function check() {
     await get('exit-node').onclick();
     assert.equal(get('node-workspace').hidden, true);
     assert.equal(get('exit-view').hidden, false);
+    assert.equal(get('workspace-tabs').hidden, true);
+    assert.equal(get('btn-open-cmd').hidden, true);
     assert.equal(get('exit-status').textContent, '正在停止本机服务…');
     fetchNodes = async () => ({ok: false, status: 503, json: async () => ({error: '暂不可用'})});
     await run('load()');
@@ -256,6 +258,7 @@ async function check() {
     fetchNodes = async () => { throw new TypeError('Network error'); };
     await run('load()');
     assert.match(get('exit-status').textContent, /本机服务已停止/);
+    assert.equal(get('current-device').textContent, '本机已停止');
     context.document.hidden = false;
     let polled = false;
     fetchNodes = async () => {

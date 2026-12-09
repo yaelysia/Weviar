@@ -1409,6 +1409,9 @@ function changeTerminalSession(tab, action, id, cwd, connection = findPeer(tab.e
 
 function render() {
     if (exitStatus) {
+        $('workspace-tabs').hidden = $('btn-open-cmd').hidden = true;
+        $('current-device').dataset.tone = exitStatus === 'stopped' ? 'error' : 'warn';
+        $('current-device').textContent = exitStatus === 'stopped' ? '本机已停止' : '本机正在停止';
         $('node-workspace').hidden = true;
         $('exit-view').hidden = false;
         show('exit-status', exitStatus === 'stopped' ? '本机服务已停止。重新打开 Weviar 即可启动。' : '正在停止本机服务…');

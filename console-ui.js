@@ -131,7 +131,7 @@
             highlight(0);
         }
         function openCommands() {
-            if (document.querySelector('dialog[open]')) return;
+            if (byId('btn-open-cmd').hidden || document.querySelector('dialog[open]')) return;
             commands = [...commandProvider(), ...Object.entries(labels).map(([mode, label]) => ({
                 label, hint: '主题', run: () => setTheme(mode)
             }))];
