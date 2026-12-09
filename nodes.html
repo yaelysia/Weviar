@@ -1,13 +1,15 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="node-console" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Wevia 织域</title>
+<title>Weviar 织域</title>
+<script src="/console-ui.js"></script>
 <link rel="stylesheet" href="/wevia-ui.css">
 <link rel="stylesheet" href="/nodes.css">
 <link rel="stylesheet" href="/storage.css">
 <link rel="stylesheet" href="/resources.css">
+<link rel="stylesheet" href="/projects.css">
 <script src="/storage.js" defer></script>
 <script src="/projects.js" defer></script>
 <script src="/nodes.js" defer></script>
@@ -15,18 +17,37 @@
 </head>
 <body>
 <header class="top">
-  <h1><svg class="storage-brand" aria-hidden="true" viewBox="0 0 24 24"><path d="m3 5 5 14 4-10 4 10 5-14M3 5l5 2m8 0 5-2"/></svg>Wevia 织域</h1>
-  <span id="current-device" class="quiet">正在读取本机信息…</span>
+  <h1><svg class="storage-brand" aria-hidden="true" viewBox="0 0 24 24"><path d="m3 5 5 14 4-10 4 10 5-14M3 5l5 2m8 0 5-2"/></svg>Weviar 织域</h1>
+    <nav id="workspace-tabs" class="work-tabs" aria-label="工作区"></nav>
+    <div class="header-right">
+      <button type="button" class="kbd-search-btn" id="btn-open-cmd" title="快速搜索与命令 (Ctrl+K)">
+        <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <span>搜索设备或操作</span>
+        <span class="kbd">Ctrl K</span>
+      </button>
+      <span id="current-device" class="host-pill" title="当前控制面板所在本机">正在连接…</span>
+      <div class="theme-seg" id="theme-mode-seg" role="group" aria-label="深浅主题模式">
+        <button type="button" data-mode="system" title="跟随系统" aria-label="跟随系统" aria-pressed="false">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+        </button>
+        <button type="button" data-mode="light" title="浅色主题" aria-label="浅色主题" aria-pressed="true">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+        </button>
+        <button type="button" data-mode="dark" title="深色主题" aria-label="深色主题" aria-pressed="false">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a6.5 6.5 0 0 0 9.8 9.8Z"/></svg>
+        </button>
+      </div>
+    </div>
 </header>
 <div id="node-workspace" class="layout">
   <main class="main">
-    <nav id="workspace-tabs" class="work-tabs" aria-label="工作区"></nav>
     <div class="body">
       <p id="api-error" class="notice error" role="alert" hidden></p>
-      <p id="operation-message" class="notice" role="status" hidden></p>
+      <div id="console-loading" class="console-loading" role="status" aria-label="正在连接本机节点"><span></span><span></span><span></span><span></span></div>
       <div id="node-toolbar" class="console-toolbar" hidden role="group" aria-label="工作区操作">
+        <button id="node-rail-toggle" type="button" aria-pressed="true">导航栏</button>
+        <span class="sep"></span>
         <div id="device-tools" class="tool-group">
-          <button id="manage-device" type="button" disabled>节点管理</button>
           <button id="mesh-settings" type="button" disabled>织域成员</button>
           <button id="refresh" type="button" disabled>重新探测</button>
           <span class="sep"></span>
@@ -44,7 +65,6 @@
           <div id="overview-tools" class="tool-group" hidden><button id="overview-refresh" type="button">刷新资源</button><button id="overview-devices-link" type="button">设备列表</button><button id="manage-batch" type="button">批量更新</button></div>
           <div id="cloud-tools" class="tool-group" hidden><button id="cloud-refresh" type="button">刷新数据</button><button id="cloud-back-storage" type="button">返回存储</button></div>
         <span class="grow"></span>
-        <button id="node-rail-toggle" type="button" aria-pressed="true">导航栏</button>
         <button id="node-details-toggle" type="button" aria-pressed="true">连接详情</button>
       </div>
       <div id="workspace-content" class="workspace-content" hidden>
@@ -52,7 +72,11 @@
           <nav id="devices" class="devices" aria-label="设备"></nav>
           <nav id="settings-nav" class="devices" aria-label="设置分类" hidden></nav>
           <nav id="project-nav" aria-label="项目列表" hidden>
-            <div class="rail-heading">项目<button id="project-create" type="button">创建项目</button></div>
+            <div class="project-rail-head">
+              <button id="project-create" type="button" class="primary" disabled>＋ 新建项目</button>
+              <input type="search" id="project-filter" aria-label="筛选项目" placeholder="筛选项目…" autocomplete="off">
+            </div>
+            <div class="rail-heading">织域项目 <span id="project-count"></span></div>
             <div id="project-list" class="devices"></div>
           </nav>
           <p id="rail-note" class="rail-note"></p>
@@ -60,56 +84,101 @@
         <div class="workspace-pages">
 
       <section id="project-view" aria-labelledby="project-title" hidden>
-        <div class="crumbline">项目 <span aria-hidden="true">›</span> <strong id="project-crumb">项目目录</strong></div>
-        <div class="page-scroll"><div class="page-content wide">
-          <header class="pagehead"><div class="grow"><h2 id="project-title">项目空间</h2><p id="project-summary" class="kicker"></p></div>
+        <div class="page-scroll"><div class="page-content wide project-content">
+          <header class="pagehead">
+            <div class="grow">
+              <div class="page-crumb">项目空间 <span aria-hidden="true">/</span> <span id="project-crumb">项目列表</span></div>
+              <h2 id="project-title">项目空间</h2><p id="project-summary" class="kicker"></p>
+            </div>
             <div id="project-actions" class="actions" hidden>
-              <button id="project-rename" type="button">重命名</button><button id="project-remove" class="danger" type="button">删除项目</button>
+              <button id="project-add" type="button">添加目录</button>
+              <button id="project-rename" type="button">重命名</button>
+              <button id="project-remove" type="button" class="danger">删除项目</button>
             </div>
           </header>
           <p id="project-error" class="notice error" role="alert" hidden></p>
           <div id="project-detail" hidden>
-            <div class="section-head"><h3>项目目录</h3><div class="actions">
-              <button id="project-add" type="button">添加目录</button><button id="project-agent" type="button" class="primary">进入 Agent</button>
-            </div></div>
-            <div id="project-directories"></div>
+            <div class="project-kpis panel">
+              <span>在线设备 <strong id="project-devices-online"></strong></span>
+              <span>已登记目录 <strong id="project-directory-count"></strong></span>
+              <span>成员名册 <strong id="project-roster"></strong></span>
+            </div>
+            <div class="project-layout">
+              <div>
+                <div class="section-head"><h3>登记目录 <small id="project-directory-badge"></small></h3></div>
+                <div id="project-directories"></div>
+              </div>
+              <aside id="project-agent-dialog" class="panel project-launch" aria-labelledby="project-agent-title">
+                <header><h3 id="project-agent-title"><span id="project-agent-icon"></span>进入 Agent</h3><span id="project-agent-state"></span></header>
+                <form id="agent-project-form">
+                  <fieldset id="agent-project-kind"><legend>选择 Agent</legend>
+                    <div class="project-provider">
+                      <button type="button" data-kind="codex" aria-pressed="true">Codex</button>
+                      <button type="button" data-kind="claude" aria-pressed="false">Claude Code</button>
+                    </div>
+                  </fieldset>
+                  <label>执行设备 <small id="agent-project-route"></small><select id="agent-project-device" required></select></label>
+                  <label>主工作目录<select id="agent-project-main" class="mono" required></select></label>
+                  <button id="agent-project-add" type="button" hidden>为此设备添加目录</button>
+                  <label>会话<select id="agent-project-session"></select></label>
+                  <label id="agent-project-task-label">本轮指令<textarea id="agent-project-task" rows="3" placeholder="描述本轮要执行的目标…" required></textarea></label>
+                  <p id="agent-project-hint" class="quiet"></p>
+                  <p id="agent-project-error" class="form-message error" role="alert"></p>
+                  <button id="agent-project-submit" type="submit" class="primary" disabled>提交 Codex 任务</button>
+                </form>
+              </aside>
+            </div>
+          </div>
+          <div id="project-empty" class="panel project-empty" hidden>
+            <span id="project-empty-icon"></span><h3 id="project-empty-title">还没有登记项目</h3>
+            <p id="project-empty-hint" class="quiet">创建项目并选择第一个工作目录，之后可添加其他设备上的目录。</p>
+            <button id="project-empty-mesh" type="button" class="primary" hidden>前往织域成员</button>
+            <button id="project-empty-create" type="button" class="primary">创建第一个项目</button>
           </div>
         </div></div>
       </section>
       <section id="overview-view" aria-labelledby="overview-title" hidden>
-        <div class="crumbline">总览 <span aria-hidden="true">›</span> <strong>工作区资源</strong></div>
         <div class="page-scroll"><div class="page-content wide overview-content">
-          <header class="pagehead compact-head"><div class="grow"><h2 id="overview-title">资源总览</h2><p class="kicker">比较节点的空闲算力、内存、显存及磁盘空间，快速选择执行设备。</p></div><span class="preview-status"><span class="indicator" data-tone="good"></span> 资源自动刷新</span></header>
-          <div id="overview-summary" class="summary-strip panel"></div>
+          <header class="pagehead compact-head"><div class="grow"><h2 id="overview-title">资源总览</h2><p class="kicker">比较节点的空闲算力、内存、显存及磁盘空间，快速选择执行设备。</p></div><div class="actions"><span class="preview-status" id="overview-sampling"><span class="indicator"></span><span id="overview-sample-time">等待采样</span></span><button id="overview-manage" class="primary" type="button">节点管理</button></div></header>
+          <aside id="overview-warning" class="resource-warning" aria-label="设备连接提示" hidden>
+            <div id="overview-issues" class="grow"></div>
+            <div class="actions"><button id="overview-reprobe" type="button">重试探测</button><button id="overview-members" class="ghost" type="button">查看成员授权</button></div>
+          </aside>
+          <div id="overview-summary" class="summary-strip panel">
+            <div id="overview-metric-0" class="summary-item"></div><div id="overview-metric-1" class="summary-item"></div>
+            <div id="overview-metric-2" class="summary-item"></div><div id="overview-transfers" class="summary-item"></div>
+          </div>
           <section class="resource-section"><div class="section-head"><h3>设备资源 <small id="overview-count"></small></h3><span class="quiet">可用容量 / 总量 · 点击设备查看详情</span></div>
             <div class="panel table-scroll" id="overview-devices"></div></section>
-          <section class="resource-section"><div class="section-head"><h3>云盘状态 <small>当前节点</small></h3><button id="overview-cloud" type="button">云盘管理</button></div><div class="panel table-scroll" id="overview-clouds"></div></section>
+          <section class="resource-section"><div class="section-head"><h3>云盘状态 <small id="overview-cloud-count"></small>
+              <span class="resource-help"><button type="button" aria-label="云盘统计说明" aria-describedby="cloud-statistics-note">?</button><span role="tooltip" id="cloud-statistics-note">容量取自云盘接口。日/月流量只统计当前节点经织域传输的有效载荷。</span></span></h3><button id="overview-cloud" type="button">云盘管理</button></div><div class="panel table-scroll" id="overview-clouds"></div></section>
         </div></div>
       </section>
       <section id="cloud-view" aria-labelledby="cloud-title" hidden>
-        <div class="crumbline">云盘管理 <span aria-hidden="true">›</span> <strong>当前节点 · Rclone</strong></div>
         <div class="page-scroll"><div class="page-content wide cloud-content">
-          <header class="pagehead compact-head"><div class="grow"><h2 id="cloud-title">云盘管理</h2><p class="kicker">容量、传输流量与额度统一查看 · 各云盘独立设置</p></div><span class="preview-status">当前节点 · Rclone</span></header>
+          <header class="pagehead compact-head"><div class="grow"><h2 id="cloud-title">云盘管理</h2><p class="kicker">本机 Rclone 云盘容量、日/月流量与限额策略</p></div></header>
           <div id="cloud-summary" class="summary-strip panel"></div>
-          <div class="section-head cloud-list-head"><h3>已配置云盘 <small id="cloud-count"></small></h3><span class="quiet">用量 / 限额 · 日/月周期按各盘设置</span></div>
+          <div class="section-head cloud-list-head"><h3>已配置云盘 <small id="cloud-count"></small>
+            <span class="resource-help"><button type="button" aria-label="流量统计说明" aria-describedby="cloud-stat-note">?</button><span role="tooltip" id="cloud-stat-note">容量取自云盘服务。流量仅统计本机通过织域传输的有效载荷，服务商按其账单计量。</span></span>
+          </h3></div>
           <p id="cloud-page-error" class="notice error" hidden></p>
           <div id="cloud-table" class="panel table-scroll"></div>
           <div id="cloud-details"></div>
-          <p class="quiet footnote">容量以云盘服务返回为准；日/月流量为当前节点通过织域传输的有效载荷估计，不是服务商账单。其他节点或客户端产生的流量不在此统计范围内。</p>
         </div></div>
       </section>
       <section id="device-view" aria-labelledby="device-title" hidden>
-        <div class="crumbline">设备 <span aria-hidden="true">›</span> <strong id="device-crumb"></strong></div>
         <div class="page-scroll"><div class="page-content wide">
           <header class="pagehead">
             <span class="hero-icon" id="device-icon" aria-hidden="true"></span>
-            <div class="grow"><h2 id="device-title"></h2><p class="kicker" id="device-platform"></p></div>
-            <span class="badge" id="device-status"></span>
+            <div class="grow"><div class="device-crumb">设备 <span aria-hidden="true">/</span> <span id="device-crumb"></span></div><h2 id="device-title"></h2><p class="kicker" id="device-platform"></p></div>
+            <div class="actions"><span class="badge" id="device-status"></span>
+              <button id="device-terminal" class="primary" type="button" disabled>打开终端</button>
+              <button id="manage-device" type="button" disabled>节点管理</button></div>
           </header>
           <p id="device-message" class="notice device-message" hidden></p>
           <div class="device-detail-layout" id="device-detail-layout">
             <div class="device-main">
-              <div class="section-head"><h3>硬件与资源</h3><span id="device-sample-time" class="quiet"></span></div>
+              <div class="section-head"><h3>硬件与实时负载</h3><span id="device-sample-time" class="quiet"></span></div>
               <div id="resource-detail" class="device-metrics"></div>
               <div class="section-head"><h3>磁盘与挂载卷 <small id="device-volume-count"></small></h3><button id="device-open-storage" type="button">打开存储</button></div>
               <div id="device-disks" class="panel table-scroll"></div>
@@ -121,17 +190,15 @@
             <details id="connection-details" open>
               <summary>连接详情</summary>
               <dl id="device-facts" class="facts"></dl>
-              <p class="quiet connection-note">项目文件与 Agent 会话保留在实际执行设备。</p>
             </details>
           </div>
         </div></div>
       </section>
       <section id="settings-view" aria-labelledby="settings-title" hidden>
-        <div class="crumbline">本机连接设置 <span aria-hidden="true">›</span> <strong id="settings-crumb"></strong></div>
         <div class="page-scroll"><div class="page-content">
         <header class="pagehead">
           <span class="hero-icon" id="settings-icon" aria-hidden="true"></span>
-          <div class="grow"><h2 id="settings-title">本机连接设置</h2><p id="settings-description" class="kicker"></p></div>
+          <div class="grow"><div class="page-crumb">本机设置 · <span id="settings-crumb"></span></div><h2 id="settings-title">本机设置</h2><p id="settings-description" class="kicker"></p></div>
           <span id="settings-status" class="badge" hidden></span>
         </header>
         <section class="capability-section settings-panel" id="setting-updates" hidden aria-labelledby="updates-title">
@@ -210,7 +277,7 @@
         <section class="capability-section settings-panel" id="setting-agent" hidden>
           <h3>Agent 接入</h3>
           <div class="capability">
-            <div><strong>Wevia MCP</strong><p>本机 Agent 通过此地址发现设备并调用可访问的能力。是否已连接以 Agent 的 MCP 状态为准。</p>
+            <div><strong>Weviar MCP</strong><p>本机 Agent 通过此地址发现设备并调用可访问的能力。是否已连接以 Agent 的 MCP 状态为准。</p>
               <input id="mcp-address" class="mono" aria-label="本机 MCP 地址" readonly>
             </div>
             <button id="copy-mcp" type="button">复制地址</button>
@@ -266,52 +333,50 @@
       </section>
         </div>
       </div>
-      <footer id="node-footer" class="console-footer" hidden><span id="summary" role="status">正在读取节点…</span><span class="grow"></span><span id="footer-context"></span><span class="sep"></span><span id="footer-version"></span></footer>
       <section id="storage-view" aria-label="存储资源管理器" hidden>
+        <aside class="rail" id="storage-rail" aria-label="存储位置"></aside>
         <div class="tabbar">
           <div class="tabs" id="storage-tabs" aria-label="目录标签页"></div>
           <button class="iconbtn plus" id="storage-newTab" title="新建标签页" aria-label="新建标签页" type="button"></button>
-          <div class="tabend">
-            <button class="iconbtn" id="storage-collapseRail" title="显示或隐藏导航栏" aria-label="显示或隐藏导航栏" type="button"></button>
-          </div>
         </div>
         <div class="toolbar" id="storage-toolbar" role="group" aria-label="文件操作">
+          <button class="tool" id="storage-collapseRail" aria-controls="storage-rail" aria-expanded="true" type="button"></button>
+          <span class="sep" aria-hidden="true"></span>
           <button class="tool" id="storage-copyBtn" type="button" title="复制 (Ctrl+C)" disabled></button>
           <button class="tool" id="storage-pasteBtn" type="button" title="粘贴到当前目录 (Ctrl+V)" disabled></button>
-          <button class="tool" id="storage-crossCopy" type="button" title="复制选中项目到另一栏" hidden></button>
-          <div class="sep"></div>
-          <button class="tool" id="storage-sortBtn" type="button" aria-haspopup="menu"></button>
-          <button class="tool" id="storage-viewBtn" type="button" aria-haspopup="menu"></button>
+          <button class="tool primary" id="storage-crossCopy" type="button" hidden></button>
           <div id="storage-clipboard" class="clipboard" hidden></div>
+          <span class="sep" aria-hidden="true"></span>
+          <button class="tool" id="storage-sortBtn" type="button" aria-haspopup="menu"></button>
+          <button class="tool" id="storage-viewBtn" type="button"></button>
           <div class="toolright">
-            <button class="tool" id="storage-cloudBtn" type="button">云盘管理</button>
             <button class="tool" id="storage-splitBtn" type="button"></button>
-            <button class="tool" id="storage-transferBtn" type="button" aria-controls="storage-transferDrawer"></button>
+            <button class="tool" id="storage-cloudBtn" type="button">云盘管理</button>
+            <button class="tool" id="storage-transferBtn" type="button" aria-expanded="false" aria-controls="storage-transferDrawer"></button>
           </div>
         </div>
         <p id="storage-error" class="notice error" role="alert" hidden></p>
-        <div class="work">
-          <aside class="rail" id="storage-rail" aria-label="存储位置"></aside>
-          <div class="panes" id="storage-panes" role="group" aria-label="文件浏览器"></div>
-        </div>
-        <footer class="footer">
-          <span class="status" id="storage-service" role="status">正在读取存储位置…</span>
-          <span class="grow"></span>
-          <button id="storage-transferFooter" type="button" aria-controls="storage-transferDrawer"></button>
-          <div class="sep"></div>
-          <button id="storage-detailsFooter" title="详细信息视图" aria-label="详细信息视图" type="button"></button>
-          <button id="storage-iconsFooter" title="图标视图" aria-label="图标视图" type="button"></button>
-        </footer>
-        <div class="dropdown" id="storage-menu" role="menu"></div>
-        <aside class="transfer" id="storage-transferDrawer" aria-label="传输记录"></aside>
-        <div class="toast" id="storage-toast" role="status"></div>
+        <div class="panes" id="storage-panes" role="group" aria-label="文件浏览器"></div>
+        <div id="storage-menu" class="dropdown" role="menu"></div>
+        <aside class="transfer" id="storage-transferDrawer" aria-label="传输记录" inert></aside>
+        <div id="storage-service" hidden></div>
+        <button id="storage-transferFooter" type="button" hidden></button>
+        <div id="storage-toast" hidden></div>
       </section>
+      <footer id="node-footer" class="console-footer" hidden><span id="summary" role="status">正在读取节点…</span><span class="grow"></span><span id="footer-context"></span><span class="sep"></span><span id="footer-theme"></span><span class="sep"></span><span id="footer-version"></span></footer>
     </div>
   </main>
 </div>
 <main id="exit-view" class="body" hidden>
   <p id="exit-status" class="notice" role="status"></p>
 </main>
+<dialog id="project-name-dialog" aria-labelledby="project-name-title">
+  <form method="dialog">
+    <h2 id="project-name-title">重命名项目</h2>
+    <label><span id="project-name-label">项目名称</span><input id="project-name-value" required autocomplete="off"></label>
+    <div class="actions"><button id="project-name-cancel" type="button">取消</button><button value="save" type="submit" class="primary">确定</button></div>
+  </form>
+</dialog>
 <dialog id="project-picker" aria-labelledby="picker-title">
   <header class="heading"><h2 id="picker-title">添加目录</h2><button id="picker-close" type="button">取消</button></header>
   <label id="picker-name-label" for="picker-name" hidden>项目名称<input id="picker-name" autocomplete="off"></label>
@@ -325,25 +390,16 @@
   <p id="picker-error" class="form-message error" role="alert"></p>
   <button id="picker-confirm" type="button" class="primary" disabled>确认添加</button>
 </dialog>
-<dialog id="project-agent-dialog" aria-labelledby="project-agent-title">
-  <header class="heading"><h2 id="project-agent-title">进入 Agent</h2><button id="agent-project-close" type="button">取消</button></header>
-  <form id="agent-project-form">
-    <label for="agent-project-kind">Agent<select id="agent-project-kind"><option value="codex">Codex</option><option value="claude">Claude Code</option></select></label>
-    <label for="agent-project-device">执行设备<select id="agent-project-device" required></select></label>
-    <label for="agent-project-session">会话<select id="agent-project-session"></select></label>
-    <label for="agent-project-main">主工作目录<select id="agent-project-main" required></select></label>
-    <button id="agent-project-add" type="button" hidden>为此设备添加目录</button>
-    <label id="agent-project-task-label" for="agent-project-task">本轮指令 <span class="quiet">执行节点上的项目目录可写，审批沿用 Codex 原生策略。</span><textarea id="agent-project-task" rows="3" required></textarea></label>
-    <p id="agent-project-error" class="form-message error" role="alert"></p>
-    <button id="agent-project-submit" type="submit" class="primary">开始</button>
-  </form>
-</dialog>
 <dialog id="management-dialog" aria-labelledby="management-title">
-  <header class="heading"><h2 id="management-title">节点管理</h2><button id="management-close" type="button">关闭</button></header>
-  <p id="management-context" class="quiet"></p>
-  <div id="management-tabs" class="actions"></div>
-  <p id="management-message" class="notice" role="status" hidden></p>
-  <div id="management-body"></div>
+  <header class="management-head"><div><h2 id="management-title">节点管理</h2><p id="management-context" class="quiet"></p></div><button id="management-close" type="button">关闭</button></header>
+  <div class="management-layout">
+    <nav id="management-tabs" aria-label="节点管理分类"></nav>
+    <div class="management-content">
+      <p id="management-message" class="notice" role="status" hidden></p>
+      <div id="management-body"></div>
+    </div>
+  </div>
+  <footer class="management-foot"><button id="management-refresh" type="button">刷新当前页</button></footer>
 </dialog>
 <dialog id="cloud-policy-dialog" aria-labelledby="cloud-policy-title">
   <form id="cloud-policy-form">
@@ -374,6 +430,19 @@
     <textarea id="agent-manual-command" class="mono" rows="3" readonly hidden></textarea>
     <button id="agent-install" type="submit" class="primary">安装 Skill</button>
   </form>
+</dialog>
+<div id="operation-message" aria-live="polite" aria-relevant="additions"><div class="toast-stack" id="toast-stack"></div></div>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-description confirm-impact">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-description"></p>
+    <p id="confirm-impact" class="confirm-impact"></p>
+    <div class="dialog-actions"><button value="cancel" autofocus>取消</button><button id="confirm-accept" value="confirm" class="solid-danger">确认</button></div>
+  </form>
+</dialog>
+<dialog id="command-dialog" aria-label="快捷命令">
+  <div class="command-search"><label for="command-query">快捷命令</label><input id="command-query" type="search" role="combobox" aria-expanded="true" aria-controls="command-list" autocomplete="off" placeholder="搜索页面、设备或操作…" autofocus><kbd>Esc</kbd></div>
+  <div id="command-list" role="listbox" aria-label="匹配的命令"></div>
 </dialog>
 </body>
 </html>

@@ -22,3 +22,129 @@
   --wevia-header-height: 48px;
   --wevia-toolbar-height: 49px;
 }
+
+/* 主控台独立使用织蓝主题；协作台仍读取上方的桌面配色。 */
+:root.node-console {
+  --font-sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+  --lh-tight: 1.35;
+  --lh-base: 1.56;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-full: 999px;
+
+  --header-h: 50px;
+  --toolbar-h: 46px;
+  --footer-h: 34px;
+  --rail-w: 256px;
+  --details-w: 272px;
+
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  --dur-fast: 130ms;
+  --dur-mid: 180ms;
+}
+
+:root.node-console[data-theme="light"] {
+  color-scheme: light;
+  --chrome: #eef2f6;
+  --tabs-bg: #e6ebf2;
+  --canvas: #f5f7fb;
+  --rail: #f8fafc;
+  --surface: #ffffff;
+  --surface-subtle: #f3f6fa;
+  --ink: #131b26;
+  --ink-secondary: #475569;
+  --ink-muted: #64748b;
+  --line: #e2e8f0;
+  --line-strong: #cbd5e1;
+  --hover: #eef3f9;
+  --selected: #e6f0fd;
+  --selected-ink: #1849a9;
+  --accent: #1d5fd6;
+  --accent-hover: #174eb4;
+  --accent-soft: #e8f1fe;
+  --accent-border: #bfdbfe;
+  --accent-ink: #ffffff;
+  --focus-ring: rgba(29, 95, 214, 0.34);
+  --brand-bg: #dbeafe;
+  --brand-stroke: #1d5fd6;
+  --bar-track: #e2e8f0;
+  --bar-secondary: #94a3b8;
+  --scroll-thumb: #cbd5e1;
+  --scroll-thumb-hover: #94a3b8;
+  --good: #15803d; --good-bg: #ecfdf3; --good-border: #bbf7d0;
+  --warn: #b45309; --warn-bg: #fffbeb; --warn-border: #fde68a;
+  --danger: #dc2626; --danger-hover: #b91c1c; --danger-bg: #fef2f2; --danger-border: #fecaca; --danger-ink: #ffffff;
+  --folder-fill: #f59e0b;
+  --shadow-popover: 0 8px 24px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.05);
+  --shadow-dialog: 0 20px 50px rgba(15, 23, 42, 0.18), 0 4px 12px rgba(15, 23, 42, 0.08);
+  --backdrop: rgba(15, 23, 42, 0.42);
+}
+
+:root.node-console[data-theme="dark"] {
+  color-scheme: dark;
+  --chrome: #0d1219;
+  --tabs-bg: #101620;
+  --canvas: #111720;
+  --rail: #131a24;
+  --surface: #18202c;
+  --surface-subtle: #1e2736;
+  --ink: #e8eef7;
+  --ink-secondary: #a8b5c8;
+  --ink-muted: #7c8ca3;
+  --line: #273244;
+  --line-strong: #37465e;
+  --hover: #212c3c;
+  --selected: rgba(77, 148, 255, 0.16);
+  --selected-ink: #8ab8ff;
+  --accent: #4d94ff;
+  --accent-hover: #6aa6ff;
+  --accent-soft: rgba(77, 148, 255, 0.15);
+  --accent-border: rgba(77, 148, 255, 0.34);
+  --accent-ink: #0a1424;
+  --focus-ring: rgba(77, 148, 255, 0.45);
+  --brand-bg: rgba(77, 148, 255, 0.18);
+  --brand-stroke: #7cb0ff;
+  --bar-track: #263245;
+  --bar-secondary: #64748b;
+  --scroll-thumb: #334155;
+  --scroll-thumb-hover: #475569;
+  --good: #4ade80; --good-bg: rgba(34, 197, 94, 0.14); --good-border: rgba(74, 222, 128, 0.28);
+  --warn: #fbbf24; --warn-bg: rgba(245, 158, 11, 0.14); --warn-border: rgba(251, 191, 36, 0.28);
+  --danger: #f87171; --danger-hover: #ef4444; --danger-bg: rgba(239, 68, 68, 0.15); --danger-border: rgba(248, 113, 113, 0.30); --danger-ink: #1a0909;
+  --folder-fill: #fbbf24;
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.44);
+  --shadow-dialog: 0 24px 64px rgba(0, 0, 0, 0.58);
+  --backdrop: rgba(4, 8, 15, 0.68);
+}
+:root.node-console {
+  --wevia-font: var(--font-sans);
+  --wevia-header-height: var(--header-h);
+  --wevia-toolbar-height: var(--toolbar-h);
+  --wevia-rail-width: var(--rail-w);
+  --wevia-rail: var(--rail);
+  --wevia-chrome: var(--chrome);
+  --wevia-footer: var(--chrome);
+  --wevia-tabs: var(--tabs-bg);
+  --wevia-ink: var(--ink);
+  --wevia-surface: var(--surface);
+  --wevia-dim: var(--ink-secondary);
+  --wevia-quiet: var(--ink-muted);
+  --wevia-line: var(--line);
+  --wevia-hover: var(--hover);
+  --wevia-selected: var(--selected);
+  --wevia-blue: var(--accent);
+  --wevia-focus: var(--accent);
+  --wevia-green: var(--good);
+  --wevia-warn: var(--warn);
+  --wevia-red: var(--danger);
+}

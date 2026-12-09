@@ -51,10 +51,12 @@ const storageView = (() => {
     const collapsedRoots = new Set();
     let pendingLocation = null, cloudMetadata = new Map();
     let initializedRoots = false;
-    let nextStatus = 0, statusRequest = 0, detail = null, toastTimer, statusStream = false;
-    let statusError = '', needsStatusRead = false;
+    let nextStatus = 0, statusRequest = 0, detail = null, statusStream = false;
+    let statusError = '', receivedStatus = false, needsStatusRead = false;
     let readbackIds = [];
     const cancelling = new Set();
+    let drawerDom = null, renderedClipboard = null, renderedService = '';
+    const drawerRows = new Map();
     let deviceSnapshot = null, deviceEpoch = 0, loadedSources = false;
     let inflightBrowses = 0;
     const MAX_BROWSES = 4;
@@ -92,8 +94,15 @@ const storageView = (() => {
     }
 
     function setLabel(control, name, text, caret = false) {
+        if (control.dataset.label === text) return;
+        control.dataset.label = text;
         control.replaceChildren(icon(name), create('span', text));
         if (caret) control.append(icon('down', 'tiny'));
+    }
+
+    function setText(element, value) {
+        const text = String(value);
+        if (element.textContent !== text) element.textContent = text;
     }
 
     function bytes(size) {
@@ -114,11 +123,9 @@ const storageView = (() => {
         return ['file', ext ? ext.toUpperCase() + ' 文件' : '文件'];
     }
 
-    function notify(text) {
-        ui('toast').textContent = text;
-        ui('toast').classList.add('show');
-        clearTimeout(toastTimer);
-        toastTimer = setTimeout(() => ui('toast').classList.remove('show'), 3500);
+    function notify(message, tone = 'good') {
+        ui('toast').textContent = message;
+        window.WeviarUI.toast(message, tone);
     }
 
     const samePath = (a, b) => a && b && a.source === b.source && a.path === b.path && !!a.native_path === !!b.native_path;
@@ -536,7 +543,7 @@ const storageView = (() => {
         if (pane === active) return;
         active = pane;
         for (const item of [primary, secondary].filter(Boolean)) drawSelection(item);
-        renderRail();
+        highlightRail();
         toolbar();
     }
 
@@ -597,9 +604,6 @@ const storageView = (() => {
             // cancel a search or reset scroll/selection just to update a label.
             for (const pane of [primary, secondary].filter(Boolean)) {
                 if (!pane.dom) continue;
-                const source = findSource(pane);
-                const label = pane.dom.section.querySelector('.endpoint');
-                if (label) label.textContent = source?.name || pane.location.source;
                 if (!pane.dom.address.querySelector('input')) drawAddress(pane);
                 drawCapacity(pane);
             }
@@ -706,7 +710,12 @@ const storageView = (() => {
         const volume=exact?exactVolume(source,path):findVolume(source,path);
         return volume?{...volume,stale:source.resource_stale || source.status==='offline'}:null;
     }
-    function railCapacity(info,label,image){
+    function volumeLabel(volume) {
+        const path = volume.display || volume.path;
+        return volume.name && volume.name !== path ? path + ' · ' + volume.name : path;
+    }
+
+    function railCapacity(info,label){
         const body=create('div','','nav-capacity-body');
         body.append(create('span',label,'nlabel'));
         if(Number.isFinite(info.total)&&info.total>0)body.append(bar(info.used,info.total,'容量占用'));
@@ -717,24 +726,52 @@ const storageView = (() => {
         if(info.cloud&&quotaPressure(info.cloud))body.append(create('span','日/月额度接近上限','capacity-hint limit-text'));
         return body;
     }
-    function drawCapacity(pane){
-        if(!pane?.dom?.capacity)return;
-        const source=findSource(pane),info=capacityInfo(source,pane.location.path);
-        const root=pane.dom.capacity;root.hidden=!info;
-        if(!info)return;
-        const label=create('div','','current-volume-label');label.append(glyph(source.kind==='remote'?'cloud':'drive'),create('strong',source.kind==='remote'?source.name:volumeName(info)));
-        if(info.stale)label.append(create('small','上次采样'));
-        const meter=create('div','','current-volume-meter');
-        meter.append(bar(info.used,info.total,'当前存储容量'),create('small',Number.isFinite(info.total)?validPct(info.used,info.total)+' 已用':'容量未知'));
-        const stats=create('div','','current-volume-stats');
-        stats.append(create('strong', availableSpaceText(info.available, info.freeEstimated)),
-            create('small', '已用 ' + resourceBytes(info.used) + ' / 总量 ' + resourceBytes(info.total)));
-        root.replaceChildren(label,meter,stats);
-        if(info.cloud){
-            const c=info.cloud;
-            const daily=create('div','','current-volume-traffic');daily.append(create('span','今日 ↑ '+resourceBytes(c.usage.upload.today)+' · ↓ '+resourceBytes(c.usage.download.today)),create('small',c.policy.upload_day_limit==null?'上传日额度不限':'上传日额度剩 '+resourceBytes(c.usage.upload.day_remaining)));
-            root.append(daily,button('管理',()=>{cloudSelected=c.name;activate(CLOUD);},'text-button'));
+    function drawCapacity(pane) {
+        if (!pane.dom) return;
+        const source = findSource(pane);
+        const info = capacityInfo(source, pane.location.path);
+        const root = pane.dom.capacity;
+        const cloud = info?.cloud;
+        const stamp = JSON.stringify([source?.id, source?.name, source?.status, info && [
+            info.name, info.display, info.path, info.total, info.used, info.available, info.freeEstimated, info.stale,
+            cloud && [cloud.name, cloud.usage.upload.today, cloud.usage.download.today, cloud.policy.upload_day_limit,
+                cloud.policy.download_day_limit, cloud.usage.upload.day_remaining, cloud.usage.download.day_remaining, quotaPressure(cloud)]
+        ]]);
+        if (pane.dom.capacityStamp === stamp) return;
+        pane.dom.capacityStamp = stamp;
+        const focusedQuota = document.activeElement?.matches('.quota-shortcut') && root.contains(document.activeElement);
+        if (!info) {
+            root.replaceChildren(create('strong', source?.name || pane.location.source),
+                create('span', source?.status === 'offline' ? '设备离线' : '容量未知'));
+            return;
         }
+        const isCloud = source.kind === 'remote';
+        const label = create('strong', isCloud ? source.name : volumeLabel(info), 'volume-name');
+        label.title = label.textContent;
+        const free = create('span', availableSpaceText(info.available, info.freeEstimated));
+        free.title = '已用 ' + resourceBytes(info.used) + ' / 总量 ' + resourceBytes(info.total);
+        root.replaceChildren(label);
+        if (info.total > 0 && Number.isFinite(info.used)) {
+            const meter = bar(info.used, info.total, '当前存储容量');
+            meter.title = free.title;
+            root.append(meter);
+        }
+        root.append(free);
+        if (info.stale) root.append(create('span', '上次采样', 'stale'));
+        if (cloud) {
+            const usage = create('span', '今日 ↑ ' + resourceBytes(cloud.usage.upload.today) + ' · ↓ ' +
+                resourceBytes(cloud.usage.download.today), quotaPressure(cloud) ? 'limit-text' : '');
+            usage.title = ['upload', 'download'].map(dir => (dir === 'upload' ? '上传' : '下载') +
+                (cloud.policy[dir + '_day_limit'] == null ? '日额度不限' : '日额度剩 ' + resourceBytes(cloud.usage[dir].day_remaining))).join(' · ');
+            root.append(usage, button('限额设置', () => editCloudPolicy(cloud.name), 'quota-shortcut'));
+            if (focusedQuota) root.querySelector('.quota-shortcut').focus({preventScroll: true});
+        }
+    }
+
+    function setRailOpen(open) {
+        ui('view').classList.toggle('rail-closed', !open);
+        ui('rail').inert = !open;
+        ui('collapseRail').setAttribute('aria-expanded', String(open));
     }
 
     function renderRail() {
@@ -752,9 +789,13 @@ const storageView = (() => {
         }
         function nav(source, path, label, image, child = false, hint = '', expand = false) {
             const location = {...defaultLocation(source), path};
-            const row = button('', () => navigate(active, location), 'navrow');
+            const row = button('', () => {
+                if (window.matchMedia('(max-width: 700px)').matches) setRailOpen(false);
+                navigate(active, location);
+            }, 'navrow');
             row.classList.toggle('child', child);
-            row.classList.toggle('selected', !!same(active?.location, location));
+            row.dataset.source = location.source;
+            row.dataset.path = location.path;
             row.classList.toggle('offline', source.status === 'offline');
             row.title = label + (path ? ' · ' + path : '');
             hintWarm(row, location);
@@ -772,7 +813,7 @@ const storageView = (() => {
                 rail.append(group);
             } else rail.append(row);
             const info=(child||source.kind==='remote')?capacityInfo(source,path,true):null;
-            if(info){row.classList.add('capacity-row');row.append(glyph(image),railCapacity(info,label,image));return;}
+            if(info){row.classList.add('capacity-row');row.append(glyph(image),railCapacity(info,label));return;}
             row.append(glyph(image), create('span', label, 'nlabel'));
             if (hint) {
                 if (['online', 'offline'].includes(source.status)) row.append(create('i', '', 'dot' + (source.status === 'offline' ? ' off' : '')));
@@ -787,21 +828,33 @@ const storageView = (() => {
             }
         }
         rail.append(create('div', '', 'navdivider'));
-        heading('设备', true);
+        heading('设备与磁盘卷', true);
         for (const source of sources.filter(item => item.kind !== 'remote')) {
             const roots = source.roots || [];
             if(!initializedRoots && source.kind==='peer' && active?.location.source!==source.id)collapsedRoots.add(source.id);
             nav(source, source.path, source.name, 'computer', false,
                 source.kind === 'local' ? '当前设备' : statusLabels[source.status], roots.length > 0);
-            if (!collapsedRoots.has(source.id)) for (const path of roots) {const v=exactVolume(source,path);nav(source,path,v?(v.display||v.path)+(v.name&&v.name!==v.display?' · '+v.name:''):path,'drive',true);}
+            if (!collapsedRoots.has(source.id)) for (const path of roots) {const v=exactVolume(source,path);nav(source,path,v?volumeLabel(v):path,'drive',true);}
         }
         rail.append(create('div', '', 'navdivider'));
         if(sources.some(s=>s.kind!=='remote'))initializedRoots=true;
-        heading('云存储');
+        heading('云存储 (Rclone)');
         for (const source of sources.filter(item => item.kind === 'remote')) {
             nav(source, source.path, source.name, 'cloud', false, statusLabels[source.status]);
         }
+        highlightRail();
         rail.scrollTop = scroll;
+    }
+
+    // Metadata and disclosure changes rebuild the rail. Browsing only moves the selection.
+    function highlightRail() {
+        const location = active?.location;
+        for (const row of ui('rail').querySelectorAll('.navrow')) {
+            const selected = !!location && !location.native_path && row.dataset.source === location.source && row.dataset.path === location.path;
+            row.classList.toggle('selected', selected);
+            if (selected) row.setAttribute('aria-current', 'location');
+            else row.removeAttribute('aria-current');
+        }
     }
 
     function select(pane, entry) {
@@ -809,7 +862,7 @@ const storageView = (() => {
         pane.selected = entry;
         drawSelection(pane);
         toolbar();
-        if (entry.path_error) notify(entry.path_error);
+        if (entry.path_error) notify(entry.path_error, 'warn');
     }
 
     // Cached native-path previews contain canonical display paths, not native
@@ -868,15 +921,11 @@ const storageView = (() => {
         section.setAttribute('aria-label', !secondary ? '文件列表' : side === 0 ? '左侧文件栏' : '右侧文件栏');
         section.addEventListener('pointerdown', () => focusPane(pane));
         section.addEventListener('focusin', () => focusPane(pane));
-        const source = findSource(pane);
-        const state = create('span', '', 'state');
-        if (secondary) {
-            const head = create('div', '', 'pane-head');
-            head.append(create('span', side === 0 ? '左栏' : '右栏', 'label'), glyph(sourceIcon(source)),
-                create('span', source?.name || pane.location.source, 'endpoint'), state);
-            section.append(head);
-        }
         const nav = create('div', '', 'navline');
+        if (secondary) {
+            const sideBadge = create('span', side === 0 ? '左栏' : '右栏', 'pane-side');
+            nav.append(sideBadge);
+        }
         const controls = create('div', '', 'navcontrols');
         const back = iconButton('back', '后退', () => step(pane, -1));
         const forward = iconButton('forward', '前进', () => step(pane, 1));
@@ -884,7 +933,7 @@ const storageView = (() => {
             if (pane.result && derivedNavigation(pane)) navigate(pane, {...pane.location, path: pane.result.parent});
         });
         back.disabled = pane.index === 0;
-        forward.disabled = pane.index === pane.history.length - 1;
+        forward.hidden = forward.disabled = pane.index === pane.history.length - 1;
         controls.append(back, forward, up, iconButton('refresh', '刷新目录', () => { resetPage(pane); browse(pane, true); }));
         const address = create('div', '', 'address');
         address.addEventListener('dblclick', event => { if (!event.target.closest('button,input')) editAddress(pane); });
@@ -905,15 +954,14 @@ const storageView = (() => {
         });
         search.append(icon('search'), input);
         nav.append(controls, address, search);
-        const location = create('div', '', 'locationline');
-        const capacity = create('div','','current-volume');capacity.hidden=true;
+        const capacity = create('div', '', 'current-volume');
         const area = create('div', '', 'filearea');
         area.addEventListener('click', event => {
             if (!event.target.closest('.filerow,.filecard,button')) clearSelection(pane);
         });
         const status = create('div', '', 'panel-status');
-        section.append(nav, capacity, location, area, status);
-        pane.dom = {section, address, input, area, status, state, location, up, capacity};
+        section.append(nav, capacity, area, status);
+        pane.dom = {section, address, input, area, status, up, capacity};
         return section;
     }
 
@@ -978,8 +1026,9 @@ const storageView = (() => {
             const list = create('div', '', detailed ? 'filetable' : 'filegrid');
             if (detailed) {
                 const head = create('div', '', 'table-head');
-                for (const field of ['name', 'type', 'size']) {
+                for (const field of Object.keys(columns)) {
                     const control = button(columns[field], () => setSort(pane, field));
+                    control.className = 'col-' + field;
                     if (pane.sort === field) control.append(icon(pane.order === 'asc' ? 'up' : 'down'));
                     head.append(control);
                 }
@@ -989,7 +1038,7 @@ const storageView = (() => {
             rows.setAttribute('role', 'listbox');
             rows.setAttribute('aria-label', '文件和文件夹');
             // Let the file cards participate in their parent's grid.
-            if (!detailed) rows.style.display = 'contents';
+            if (!detailed) rows.className = 'grid-rows';
             for (const entry of pane.result.entries) {
                 const [image, kind] = fileKind(entry);
                 const row = create('div', '', detailed ? 'filerow' : 'filecard');
@@ -1001,7 +1050,8 @@ const storageView = (() => {
                 if (detailed) {
                     const file = create('span', '', 'filename');
                     file.append(glyph(image), name);
-                    row.append(file, create('span', kind, 'type'), create('span', entry.directory ? '' : bytes(entry.size), 'size'));
+                    row.append(file, create('span', kind, 'type'), create('span', entry.directory ? '—' : bytes(entry.size), 'size'),
+                        create('span', entry.modified || '—', 'modified'));
                 } else row.append(glyph(image), name, create('small', entry.directory ? kind : bytes(entry.size)));
                 row.addEventListener('click', () => select(pane, entry));
                 row.addEventListener('dblclick', () => openEntry(pane, entry));
@@ -1036,8 +1086,6 @@ const storageView = (() => {
         const dom = pane.dom;
         if (!dom) return;
         dom.section.classList.toggle('active', pane === active);
-        dom.state.textContent = pane === active ? '当前操作栏' : '';
-        dom.state.classList.toggle('active-label', pane === active);
         for (const [index, row] of dom.area.querySelectorAll('[data-path]').entries()) {
             const selected = pane.selected === pane.result?.entries[index];
             row.classList.toggle('selected', selected);
@@ -1057,12 +1105,9 @@ const storageView = (() => {
         const dom = pane.dom;
         if (!dom) return;
         dom.up.disabled = !pane.result || !derivedNavigation(pane) || pane.result.parent === pane.location.path;
-        dom.input.placeholder = '搜索 ' + title(pane);
+        dom.input.placeholder = '筛选…';
+        dom.input.title = '筛选 ' + title(pane);
         if (!dom.address.querySelector('input')) drawAddress(pane);
-        const source = findSource(pane);
-        const type = {local: '本机磁盘', peer: '远程设备 · SFTP', remote: 'Rclone 远端'}[source?.kind] || '';
-        dom.location.replaceChildren(create('span', title(pane), 'where'), create('span', '·'), create('span', type));
-        if (!secondary) dom.location.append(create('span', pane.location.path, 'pathnote'));
         drawCapacity(pane);
         drawFiles(pane);
         drawSelection(pane);
@@ -1071,7 +1116,7 @@ const storageView = (() => {
     function updatePane(pane) {
         drawPane(pane);
         renderTabs();
-        renderRail();
+        highlightRail();
         toolbar();
     }
 
@@ -1114,26 +1159,43 @@ const storageView = (() => {
         const canCopy = ready(active) && active.selected && !active.selected.path_error;
         ui('copyBtn').disabled = !canCopy;
         ui('pasteBtn').disabled = !clipboard || !validLocation(clipboard.source) || !ready(active) || busy();
-        ui('crossCopy').hidden = !secondary;
+        ui('crossCopy').hidden = !secondary || !active?.selected;
+        const toLeft = active === secondary;
+        ui('crossCopy').classList.toggle('to-left', toLeft);
+        setLabel(ui('crossCopy'), 'arrow', toLeft ? '复制到左栏' : '复制到右栏');
         ui('crossCopy').disabled = !canCopy || !ready(other()) || busy();
         ui('sortBtn').disabled = !active;
         ui('viewBtn').disabled = !active;
         ui('splitBtn').disabled = !primary;
-        setLabel(ui('viewBtn'), active?.view === 'grid' ? 'grid' : 'list', '查看', true);
-        setLabel(ui('splitBtn'), 'split', secondary ? '退出双栏' : '双栏');
+        setLabel(ui('viewBtn'), active?.view === 'grid' ? 'list' : 'grid', active?.view === 'grid' ? '详细信息' : '图标视图');
+        setLabel(ui('splitBtn'), 'split', '双栏分屏');
         for (const [id, toggled] of [['splitBtn', !!secondary], ['transferBtn', drawerOpen],
-            ['transferFooter', drawerOpen], ['detailsFooter', active?.view === 'list'], ['iconsFooter', active?.view === 'grid']]) {
+            ['transferFooter', drawerOpen]]) {
             ui(id).classList.toggle('active', toggled);
             ui(id).setAttribute('aria-pressed', String(!!toggled));
         }
         const clip = ui('clipboard');
         clip.hidden = !clipboard;
-        if (clipboard) clip.replaceChildren(icon('copy'), create('span', '已复制：' + clipboard.name),
-            iconButton('x', '清空复制选择', () => { clipboard = null; toolbar(); }));
+        if (clipboard !== renderedClipboard) {
+            renderedClipboard = clipboard;
+            clip.replaceChildren(...(clipboard ? [icon('copy'), create('span', '已复制：' + clipboard.name),
+                iconButton('x', '清空复制选择', () => { clipboard = null; toolbar(); })] : []));
+        }
         const running = runningCount();
+        const transfer = ui('transferBtn');
+        transfer.setAttribute('aria-expanded', String(drawerOpen));
+        const count = ui('runningCount');
+        if (count) {
+            count.hidden = running === 0;
+            setText(count, running);
+        }
         setLabel(ui('transferFooter'), 'transfer', running ? '传输 · ' + running + ' 项进行中' : '传输');
-        ui('service').replaceChildren(create('i', '', 'dot' + (!available ? ' off' : '')),
-            document.createTextNode(loadingSources ? '正在读取存储位置…' : available ? '存储服务可用' : '存储服务不可用'));
+        const service = loadingSources ? '正在读取存储位置…' : available ? '存储服务可用' : '存储服务不可用';
+        const serviceStamp = available + ':' + service;
+        if (renderedService !== serviceStamp) {
+            renderedService = serviceStamp;
+            ui('service').replaceChildren(create('i', '', 'dot' + (!available ? ' off' : '')), document.createTextNode(service));
+        }
     }
 
     function selectedPayload() {
@@ -1165,7 +1227,7 @@ const storageView = (() => {
             notify('已开始复制 ' + item.name);
             if (jobs.some(job => job.id === result.job && job.phase !== 'running')) receiveStatus({jobs});
         } catch (error) {
-            notify(error.message);
+            notify(error.message, 'danger');
         } finally {
             copying = false;
             toolbar();
@@ -1177,6 +1239,7 @@ const storageView = (() => {
 
     function toggleDrawer() {
         drawerOpen = !drawerOpen;
+        if (!drawerOpen && ui('transferDrawer').contains(document.activeElement)) ui('transferBtn').focus();
         drawDrawer();
         toolbar();
         if (drawerOpen && Date.now() >= nextStatus) refreshStatus();
@@ -1190,7 +1253,7 @@ const storageView = (() => {
             await api({action: 'storage-cancel', job: job.id});
             notify('已请求取消复制。');
             await refreshStatus();
-        } catch (error) { notify(error.message); }
+        } catch (error) { notify(error.message, 'danger'); }
         finally { cancelling.delete(job.id); drawDrawer(); }
     }
 
@@ -1230,59 +1293,101 @@ const storageView = (() => {
         return name + ' · ' + (location.path || '/');
     }
 
+    function makeJobRow(job) {
+        const root = create('div', '', 'job');
+        const name = create('span'), phase = create('span');
+        const head = create('div', '', 'jobtop');
+        head.append(glyph(job.directory ? 'folder' : 'file'), name, phase);
+        const path = create('div', '', 'jobpath');
+        const source = create('div'), destination = create('div');
+        path.append(source, destination);
+        const track = create('div', '', 'progress'), fill = create('div');
+        track.append(fill);
+        const actions = create('div', '', 'jobactions'), controls = create('div'), message = create('span');
+        const cancel = button('取消', () => cancelJob(job));
+        const expand = button('文件明细', () => {
+            if (detail?.id === job.id) { detail = null; drawDrawer(); }
+            else loadDetails(job.id);
+        });
+        controls.append(cancel, expand);
+        actions.append(message, controls);
+        const details = create('div');
+        root.append(head, path, track, actions, details);
+        return {root, name, phase, source, destination, track, fill, message, cancel, expand, details};
+    }
+
     function drawDrawer() {
         const drawer = ui('transferDrawer');
         drawer.classList.toggle('open', drawerOpen);
+        drawer.inert = !drawerOpen;
         if (!drawerOpen) return;
-        const header = create('div', '', 'drawerhead');
-        header.append(icon('transfer'), create('span', '传输记录'), iconButton('x', '关闭传输记录', toggleDrawer));
-        const list = create('div', '', 'transferlist');
-        if (statusError) list.append(create('p', statusError, 'error'), button('重试', refreshStatus));
-        if (!statusError && !jobs.length) list.append(create('p', '暂无传输记录。', 'quiet'));
+        if (!drawerDom) {
+            const header = create('div', '', 'drawerhead'), slots = create('span', '', 'slot-badge');
+            const close = iconButton('x', '关闭传输记录', toggleDrawer);
+            header.append(icon('transfer'), create('strong', '传输记录'), slots, close);
+            const list = create('div', '', 'transferlist'), notices = create('div');
+            const error = create('p', '', 'error'), retry = button('重试', refreshStatus);
+            const empty = create('p', '暂无传输记录。', 'quiet');
+            notices.append(error, retry, empty);
+            list.append(notices);
+            drawer.replaceChildren(header, list);
+            drawerDom = {list, slots, close, error, retry, empty};
+        }
+        const {list, slots, close, error, retry, empty} = drawerDom;
+        const scroll = list.scrollTop, focused = drawer.contains(document.activeElement) ? document.activeElement : null;
+        setText(slots, '并行槽位 ' + runningCount() + ' / 2');
+        setText(error, statusError);
+        error.hidden = retry.hidden = !statusError;
+        empty.hidden = Boolean(statusError || jobs.length);
+        const ids = new Set(jobs.map(job => job.id));
+        for (const [id, row] of drawerRows) if (!ids.has(id)) { row.root.remove(); drawerRows.delete(id); }
+        let index = 1;
         for (const job of jobs) {
-            const row = create('div', '', 'job');
-            const head = create('div', '', 'jobtop');
+            let row = drawerRows.get(job.id);
+            if (!row) { row = makeJobRow(job); drawerRows.set(job.id, row); }
+            // Progress frames update existing nodes; action focus and expanded
+            // file results must survive while bytes and speed change.
+            if (list.children[index] !== row.root) list.insertBefore(row.root, list.children[index] || null);
+            index++;
             const phase = job.phase;
             const label = job.failure?.code === 'conflict' ? '同名冲突' : phaseLabels[phase] || phase;
-            head.append(glyph(job.directory ? 'folder' : 'file'), create('span', job.name),
-                create('span', label, 'jobphase ' + phase));
-            const path = create('div', '', 'jobpath');
-            if (job.source) path.append(create('div', locationLabel(job.source)));
+            setText(row.name, job.name);
+            setText(row.phase, label);
+            row.phase.className = 'jobphase ' + phase;
+            row.source.hidden = !job.source;
+            setText(row.source, locationLabel(job.source));
             // Older journals only recorded the final target path.
-            path.append(create('div', '→ ' + (locationLabel(job.destination) || job.target || '—')));
-            row.append(head, path);
+            setText(row.destination, '→ ' + (locationLabel(job.destination) || job.target || '—'));
             const message = job.failure?.message || job.error || '';
             let progress = '';
+            row.track.hidden = phase !== 'running' || !(job.total > 0);
             if (phase === 'running' && job.total > 0) {
                 const percent = Math.max(0, Math.min(100, Math.floor(100 * (job.bytes || 0) / job.total)));
-                const track = create('div', '', 'progress');
-                const fill = create('div');
-                fill.style.width = percent + '%';
-                track.append(fill);
-                row.append(track);
+                row.fill.style.width = percent + '%';
                 progress = bytes(job.bytes || 0) + ' / ' + bytes(job.total) + ' · ' + percent + '%';
                 if (job.stage === 'upload') progress = '发送归档 · ' + progress;
                 if (job.stage === 'materialize') progress = '正在目标设备写入文件 · ' + progress;
             } else if (phase === 'running' && job.stage === 'materialize') {
                 progress = '正在目标设备写入文件…';
             }
-            const actions = create('div', '', 'jobactions');
-            const controls = create('div');
-            if (phase === 'running') {
-                const cancel = button('取消', () => cancelJob(job));
-                cancel.disabled = cancelling.has(job.id);
-                controls.append(cancel);
+            if (phase === 'running' && Number.isFinite(job.speed)) {
+                progress = [progress, bytes(job.speed) + '/s'].filter(Boolean).join(' · ');
             }
-            controls.append(button(detail?.id === job.id ? '收起' : '文件明细', () => {
-                if (detail?.id === job.id) { detail = null; drawDrawer(); }
-                else loadDetails(job.id);
-            }));
-            actions.append(create('span', progress || message || (phase === 'running' ? '正在传输…' : '')), controls);
-            row.append(actions);
-            if (detail?.id === job.id) row.append(drawDetails());
-            list.append(row);
+            setText(row.message, progress || message || (phase === 'running' ? '正在传输…' : ''));
+            row.cancel.hidden = phase !== 'running';
+            row.cancel.disabled = cancelling.has(job.id);
+            const expanded = detail?.id === job.id ? detail : null;
+            setText(row.expand, expanded ? '收起' : '文件明细');
+            if (row.detail !== expanded || row.detailLoading !== expanded?.loading) {
+                row.detail = expanded;
+                row.detailLoading = expanded?.loading;
+                row.details.replaceChildren(...(expanded ? [drawDetails()] : []));
+            }
+            row.details.hidden = !expanded;
+            if (focused === row.cancel && row.cancel.hidden) row.expand.focus({preventScroll: true});
         }
-        drawer.replaceChildren(header, list);
+        list.scrollTop = scroll;
+        if (focused && !focused.isConnected) close.focus({preventScroll: true});
     }
 
     function invalidateDestination(destination, job) {
@@ -1334,6 +1439,7 @@ const storageView = (() => {
             ++statusRequest;
         }
         readbackIds = readback ? data.jobs.map(job => job.id) : [];
+        receivedStatus = true;
         const previous = jobs;
         // An SSE frame sampled before the last HTTP read may still show a finished job as running.
         jobs = data.jobs.map(job => job.phase === 'running'
@@ -1348,7 +1454,7 @@ const storageView = (() => {
             if (detail?.id === job.id) loadDetails(job.id, detail.offset);
             if (submittedJobs.has(job.id)) {
                 notify(job.phase === 'complete' ? '复制已完成。' : job.phase === 'cancelled' ? '复制已取消。' :
-                    (job.failure?.message || job.error || '复制失败。'));
+                    (job.failure?.message || job.error || '复制失败。'), job.phase === 'error' ? 'danger' : job.phase === 'cancelled' ? 'warn' : 'good');
                 submittedJobs.delete(job.id);
             }
         }
@@ -1387,7 +1493,7 @@ const storageView = (() => {
     }
 
     function keyboard(event) {
-        if (ui('view').closest('[hidden]') || event.defaultPrevented) return;
+        if (ui('view').closest('[hidden]') || event.defaultPrevented || document.querySelector('dialog[open]')) return;
         if (event.key === 'Escape') {
             if (ui('menu').classList.contains('open')) closeMenu();
             else if (drawerOpen) toggleDrawer();
@@ -1410,25 +1516,24 @@ const storageView = (() => {
 
     function initialize() {
         ui('newTab').append(icon('plus'));
-        ui('collapseRail').append(icon('sidebar'));
+        setLabel(ui('collapseRail'), 'sidebar', '位置');
+        setRailOpen(!window.matchMedia('(max-width: 700px)').matches);
         setLabel(ui('copyBtn'), 'copy', '复制');
         setLabel(ui('pasteBtn'), 'paste', '粘贴');
         setLabel(ui('crossCopy'), 'arrow', '复制到另一栏');
         setLabel(ui('sortBtn'), 'sort', '排序', true);
-        setLabel(ui('transferBtn'), 'transfer', '传输');
+        setLabel(ui('transferBtn'), 'transfer', '传输记录');
+        const count = create('span', '', 'transfer-count');
+        count.id = 'storage-runningCount';
+        ui('transferBtn').append(count);
         setLabel(ui('cloudBtn'), 'cloud', '云盘管理');
         ui('cloudBtn').addEventListener('click', openCloud);
-        ui('detailsFooter').append(icon('list'));
-        ui('iconsFooter').append(icon('grid'));
         const actions = {
-            newTab: addTab, collapseRail: () => ui('view').classList.toggle('rail-closed'),
+            newTab: addTab, collapseRail: () => setRailOpen(ui('rail').inert),
             copyBtn: copySelection, pasteBtn: () => startCopy(clipboard, active),
             crossCopy: directCopy, sortBtn: sortMenu, splitBtn: toggleSplit, transferBtn: toggleDrawer,
-            transferFooter: toggleDrawer, detailsFooter: () => setView('list'), iconsFooter: () => setView('grid'),
-            viewBtn: () => menu(ui('viewBtn'), [
-                {icon: 'list', text: '详细信息', checked: active?.view === 'list', run: () => setView('list')},
-                {icon: 'grid', text: '大图标', checked: active?.view === 'grid', run: () => setView('grid')}
-            ])
+            transferFooter: toggleDrawer,
+            viewBtn: () => setView(active?.view === 'grid' ? 'list' : 'grid')
         };
         for (const [id, action] of Object.entries(actions)) ui(id).addEventListener('click', action);
         document.addEventListener('pointerdown', event => {
@@ -1442,18 +1547,22 @@ const storageView = (() => {
 
     function openStorageLocation(id,path,connection,nativePath=false){
         if(!loadedSources||!active){pendingLocation={source:id,path,connection,nativePath};return;}
-        const source=sources.find(s=>s.id===id);if(!source){notify('该存储位置当前不可用。');return;}
-        if(connection && source.connection!==connection){notify('此设备连接已变更，请重新选择目录。');return;}
+        const source=sources.find(s=>s.id===id);if(!source){notify('该存储位置当前不可用。','warn');return;}
+        if(connection && source.connection!==connection){notify('此设备连接已变更，请重新选择目录。','warn');return;}
         let target=path;
         if(!nativePath && target!=null && source.kind==='peer' && source.platform==='windows'){
             target=String(target).replace(/\\/g,'/');if(/^[a-z]:/i.test(target))target='/'+target;
         }
-        if(source.kind!=='remote')collapsedRoots.delete(source.id);
+        if (source.kind !== 'remote' && collapsedRoots.delete(source.id)) renderRail();
         navigate(active,{...defaultLocation(source),path:target==null?source.path:target,...(nativePath?{native_path:true}:{})});
     }
     return {
         sync: syncDevices,
         receiveStatus,
+        async refreshTransferSummary() {
+            if (Date.now() >= nextStatus) await refreshStatus();
+            return receivedStatus && !statusError ? jobs : null;
+        },
         setStatusStream(active) {
             if (statusStream === active) return;
             statusStream = active;
@@ -1467,9 +1576,16 @@ const storageView = (() => {
         folderCreated(parent) { invalidateDestination(parent, {}); },
         setCloudRows(rows) {
             const next = new Map(rows.map(row => [row.name, row]));
-            const changed = JSON.stringify([...cloudMetadata]) !== JSON.stringify([...next]);
+            // The rail displays capacity and quota pressure, not transfer speed
+            // or seven-day history. Those updates must not disturb its controls.
+            const railState = map => [...map].map(([name, cloud]) =>
+                [name, cloud.quota, cloud.capacity_stale, quotaPressure(cloud)]);
+            const changed = JSON.stringify(railState(cloudMetadata)) !== JSON.stringify(railState(next));
             cloudMetadata = next;
-            if (changed && started) { renderRail(); for (const pane of [primary, secondary].filter(Boolean)) drawCapacity(pane); }
+            if (started) {
+                if (changed) renderRail();
+                for (const pane of [primary, secondary].filter(Boolean)) drawCapacity(pane);
+            }
         },
         show() {
             if (!started) { started = true; initialize(); }

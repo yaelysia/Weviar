@@ -1,0 +1,97 @@
+/* Project rail, registered directories and the inline Agent launcher. */
+.project-rail-head {
+  position: sticky; top: 0; z-index: 1; background: var(--rail);
+  display: grid; gap: 8px; padding-bottom: 12px; margin-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.project-rail-head :is(input, button) { width: 100%; min-width: 0 }
+#project-filter { height: 32px; font-size: 13px }
+#project-list { gap: 3px }
+.project-rail-item {
+  position: relative; display: grid; justify-content: stretch; justify-items: stretch; gap: 3px;
+  width: 100%; padding: 8px 11px; text-align: left; background: transparent; border: 0;
+}
+.project-rail-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0 }
+.project-rail-label>span:first-child,.project-device-head strong {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600;
+}
+.project-rail-item[aria-current=true],.project-rail-item[aria-current=true]:hover {
+  background: var(--selected); color: var(--selected-ink);
+}
+.project-rail-item[aria-current=true]::before {
+  position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px; border-radius: 2px; background: var(--accent); content: "";
+}
+.project-rail-item[aria-current=true] small { color: inherit }
+#project-view .project-content { max-width: 1460px; container-type: inline-size }
+.project-kpis {
+  display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 12px 16px; margin-bottom: 16px;
+  color: var(--ink-secondary); font-size: 12px;
+}
+.project-kpis>span { display: inline-flex; align-items: center; gap: 7px }
+.project-kpis strong { font-size: 13px; color: var(--ink) }
+.project-layout { display: grid; grid-template-columns: minmax(0,1fr) 336px; gap: 20px; align-items: start }
+#project-view .section-head { margin: 0 0 12px }
+#project-directory-badge,#project-agent-state {
+  display: inline-block; border-radius: 999px; padding: 2px 7px; font-size: 12px;
+  color: var(--ink-secondary); background: var(--surface-subtle);
+}
+#project-directory-badge { margin-left: 4px }
+#project-agent-state[data-ready=true] { color: var(--good) }
+.project-device-card+.project-device-card { margin-top: 14px }
+.project-device-head,.project-directory-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 11px 16px }
+.project-device-head { background: var(--surface-subtle); border-bottom: 1px solid var(--line) }
+.project-device-head>.ui-icon,#project-empty-icon {
+  display: inline-grid; place-items: center; width: 30px; height: 30px; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--surface); color: var(--selected-ink); flex: none;
+}
+.project-device-head>button { margin-left: auto }
+.project-directory-row { justify-content: space-between; gap: 8px 14px; padding-block: 13px }
+.project-directory-row+.project-directory-row { border-top: 1px solid var(--line) }
+.project-directory-row:hover { background: var(--hover) }
+.project-directory-path { min-width: 0; max-width: 100%; flex: 1 1 200px }
+.project-directory-line { display: flex; gap: 4px; align-items: center; min-width: 0 }
+.project-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px }
+.project-copy { flex: none; padding: 4px; min-height: 26px }
+.project-directory-row .actions { gap: 6px }
+.project-directory-row .actions button { padding: 3px 9px; font-size: 12px; min-height: 28px }
+.project-remove-directory { color: var(--error) }
+#project-agent-dialog.project-launch {
+  position: sticky; top: 0; max-height: none; overflow: visible;
+}
+.project-launch>header {
+  display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid var(--line);
+}
+.project-launch h3 { display: inline-flex; align-items: center; gap: 8px; font-size: 16px }
+#project-agent-icon { display: inline-flex }
+#project-agent-icon .ui-icon { color: var(--accent) }
+#agent-project-form { display: grid; gap: 13px; padding: 16px }
+#agent-project-form label { display: block; margin: 0; font-size: 13px; font-weight: 600 }
+#agent-project-form :is(select,textarea) { display: block; width: 100%; margin-top: 5px; min-width: 0; font-weight: 400 }
+#agent-project-route { margin-left: 5px }
+#agent-project-hint { line-height: 1.55 }
+#agent-project-error:empty { display: none }
+#agent-project-kind { min-width: 0; padding: 0; margin: 0; border: 0 }
+#agent-project-kind legend { padding: 0; margin-bottom: 5px; font-size: 13px; font-weight: 600 }
+.project-provider {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 3px;
+  border-radius: 6px; border: 1px solid var(--line); background: var(--surface-subtle);
+}
+.project-provider button { height: 32px; background: transparent; color: var(--ink-secondary); border-color: transparent; padding-inline: 4px }
+.project-provider button[aria-pressed=true] { background: var(--surface); color: var(--selected-ink); border-color: var(--line); font-weight: 600 }
+#agent-project-submit { width: 100% }
+.project-empty { display: grid; justify-items: center; gap: 12px; text-align: center; padding: 46px 18px }
+#project-empty-icon { width: 46px; height: 46px; border-radius: 8px; background: var(--selected) }
+#project-empty-icon svg { width: 24px; height: 24px }
+.project-empty p { max-width: 400px }
+#project-name-dialog form { display: grid; gap: 14px }
+#project-name-dialog input { display: block; width: 100%; margin-top: 5px }
+#project-name-dialog .actions { justify-content: flex-end }
+@container (max-width: 790px) {
+  .project-layout { grid-template-columns: minmax(0, 1fr); gap: 16px }
+  #project-agent-dialog.project-launch { position: static }
+}
+@container (max-width: 380px) {
+  .project-directory-row,.project-device-head { padding: 9px }
+  .project-device-head>button { margin-left: 0 }
+  .project-kpis { padding: 9px 12px }
+}

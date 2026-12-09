@@ -26,7 +26,7 @@ async function exerciseExplorer() {
     const calls = [], polls = [];
     const cursor = {view: 'token', directory: false, name: 'needle1.txt', value: 1};
     let releaseOldBrowse, releaseSlowSearch, releaseCapacity, releaseReturn, holdReturn = false, available = true, peer = null, copyNumber = 0;
-    let rejectCopy = '';
+    let rejectCopy = '', rejectCapacity = '', holdPolicy = false, releasePolicy;
     let publishBeforeCopyReply;
     const detailReplies = [];
     let cloudQuota = {used: 1024, free: 0};
@@ -89,11 +89,15 @@ async function exerciseExplorer() {
             }
             else if (action === 'storage-cloud-capacity') {
                 const name = payload.remote;
+                if (rejectCapacity && name === 'drive') return new Response(JSON.stringify({error: rejectCapacity}), {status: 500});
                 if (name === 'drive' && !releaseCapacity) await new Promise(resolve => { releaseCapacity = resolve; });
                 data = {quota: name === 'drive' ? cloudQuota : {free: 8192}, sampled_at: Date.now()/1000};
                 capacitySnapshots[name] = {value: data, ttl_ms: 120000};
             }
-            else if (action === 'storage-cloud-policy') { cloudPolicy = payload.policy; data = {accepted: true}; }
+            else if (action === 'storage-cloud-policy') {
+                if (holdPolicy) await new Promise(resolve => { releasePolicy = resolve; });
+                cloudPolicy = payload.policy; data = {accepted: true};
+            }
             else if (action === 'storage-status') data = await new Promise(resolve => polls.push(resolve));
             else if (action === 'storage-copy') {
                 if (rejectCopy) return new Response(JSON.stringify({error: rejectCopy}), {status: 400});
@@ -134,6 +138,12 @@ async function exerciseExplorer() {
     await tick();
     check(byId('rail').textContent.includes('3 KiB 可用') && panes()[0].querySelector('.current-volume').textContent.includes('3 KiB 可用'), 'Volume capacity missing from storage navigation or current directory');
     check(row(panes()[0], 'sample.txt').dataset.path === '/work/sample.txt', 'A stale browse replaced the current directory');
+    const initialReads = calls.filter(c => c.action === 'storage-browse').length;
+    byId('viewBtn').click();
+    check(row(panes()[0], 'sample.txt').classList.contains('filecard'), 'Grid switch did not render cards');
+    byId('viewBtn').click();
+    check(panes()[0].querySelector('.table-head .col-modified') && calls.filter(c => c.action === 'storage-browse').length === initialReads,
+        'Switching presentation refetched the directory or lost the modified column');
     holdReturn = true;
     byId('newTab').click();
     check(byId('tabs').children.length === 2 && row(panes()[0], 'sample.txt'),
@@ -155,10 +165,27 @@ async function exerciseExplorer() {
         right.querySelector('.current-volume').textContent.includes('2 KiB 可用'), 'Expired capacity was cleared before its probe completed');
     check(!calls.some(c => c.action === 'storage-cloud-capacity' && c.remote === 'warm'), 'Fresh capacity triggered an individual probe');
     const browsesBeforeCapacity = calls.filter(c => c.action === 'storage-browse').length;
+    await refreshCloud(true);
+    check(calls.filter(c => c.action === 'storage-cloud-capacity' && c.remote === 'drive').length === 1,
+        'An explicit refresh started a duplicate capacity probe');
     releaseCapacity();
+    await waitFor(() => calls.filter(c => c.action === 'storage-cloud-capacity' && c.remote === 'drive').length === 2,
+        'An explicit refresh during a pending capacity probe was discarded');
     await waitFor(() => byId('rail').textContent.includes('0 B 可用') &&
         right.querySelector('.current-volume').textContent.includes('0 B 可用'), 'Late capacity response did not update the cloud rail and open directory');
     check(calls.filter(c => c.action === 'storage-browse').length === browsesBeforeCapacity, 'Cloud capacity update rescanned the directory');
+    check(byId('crossCopy').hidden, 'Cross-pane copy was offered before a selection');
+    const metadataAction = textButton(right.querySelector('.current-volume'), '限额设置');
+    const cloudLocation = byId('rail').querySelector('[data-source="remote/drive"]');
+    metadataAction.focus();
+    storageView.setCloudRows(cloudData.remotes.map(cloud => ({...cloud, usage: {...cloud.usage,
+        upload: {...cloud.usage.upload, speed: 2048}}})));
+    check(metadataAction.isConnected && cloudLocation.isConnected && document.activeElement === metadataAction,
+        'An unrelated transfer speed update rebuilt the storage rail or quota shortcut');
+    storageView.setCloudRows(cloudData.remotes);
+    metadataAction.click();
+    check(document.getElementById('cloud-policy-dialog').open, 'Pane quota shortcut did not target its cloud');
+    document.getElementById('cloud-policy-cancel').click();
     const duplicates = right.querySelectorAll('[role="option"]');
     duplicates[1].click();
     check(right.querySelectorAll('[aria-selected="true"]').length === 1 && duplicates[1].classList.contains('selected'),
@@ -166,8 +193,13 @@ async function exerciseExplorer() {
     check(byId('copyBtn').disabled && byId('crossCopy').disabled && byId('toast').textContent.includes('同名'),
         'A duplicate object was offered for a path-based copy');
     const leftRect = left.getBoundingClientRect(), rightRect = right.getBoundingClientRect();
-    check(leftRect.width > 0 && rightRect.width > 0 && rightRect.left >= leftRect.right - 1
-        && Math.abs(rightRect.top - leftRect.top) <= 1, 'Desktop split panes are not side by side');
+    const narrow = matchMedia('(max-width: 700px)').matches;
+    check(leftRect.width > 0 && rightRect.width > 0 && (narrow
+        ? rightRect.top >= leftRect.bottom - 1 && Math.abs(rightRect.left - leftRect.left) <= 1
+        : rightRect.left >= leftRect.right - 1 && Math.abs(rightRect.top - leftRect.top) <= 1),
+        'Split panes do not fit the current viewport');
+    check(document.documentElement.scrollWidth <= innerWidth + 1 && left.querySelector('.filearea').clientHeight > 0,
+        'Storage controls overflow the viewport or hide the file area');
     const search = left.querySelector('input[type="search"]');
     const browseCalls = () => calls.filter(c => c.action === 'storage-browse');
     left.querySelector('[aria-label="刷新目录"]').click();
@@ -195,11 +227,16 @@ async function exerciseExplorer() {
     check(row(right, 'sample.txt'), 'Left navigation changed the destination pane');
 
     row(left, 'needle2.txt').click();
+    check(!byId('crossCopy').hidden && byId('crossCopy').textContent === '复制到右栏',
+        'Source selection did not expose the directional action');
     byId('copyBtn').click();
     check(!byId('clipboard').hidden && !calls.some(c => c.action === 'storage-copy'), 'Selecting Copy should only fill the clipboard');
     byId('crossCopy').click();
     await waitFor(() => polls.length >= 2, 'New transfer was not polled');
     check(byId('transferDrawer').classList.contains('open'), 'The accepted copy did not open the transfer drawer');
+    const drawerRect = byId('transferDrawer').getBoundingClientRect(), viewRect = byId('view').getBoundingClientRect();
+    check(drawerRect.left >= viewRect.left && drawerRect.right <= viewRect.right && drawerRect.top >= viewRect.top,
+        'Transfer controls extend outside the storage viewport');
     const copies = calls.filter(c => c.action === 'storage-copy');
     check(copies.length === 1 && copies[0].source.source === 'local' && copies[0].source.path === '/work/needle2.txt'
         && copies[0].source.object_id === 'object-2'
@@ -286,10 +323,12 @@ async function exerciseExplorer() {
     const beforeSecond = polls.length;
     byId('crossCopy').click();
     await waitFor(() => polls.length > beforeSecond, 'The second concurrent copy was not accepted');
-    const fileJob = {id: 'new3', phase: 'running', name: 'sample.txt', target: '/sample.txt', bytes: 9, total: 10};
+    const fileJob = {id: 'new3', phase: 'running', name: 'sample.txt', target: '/sample.txt', bytes: 9, total: 10, speed: 2048};
     polls.at(-1)({jobs: [fileJob, docsJob]});
     await waitFor(() => byId('transferFooter').textContent.includes('2 项进行中'), 'Two running jobs were not shown');
     check(byId('pasteBtn').disabled && byId('crossCopy').disabled, 'Two running transfers left copy controls enabled');
+    check(byId('transferDrawer').textContent.includes('并行槽位 2 / 2') && byId('runningCount').textContent === '2'
+        && byId('transferDrawer').textContent.includes('2 KB/s'), 'Transfer count, slot use or speed missing');
     const fullCount = calls.filter(c => c.action === 'storage-copy').length;
     document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'v', ctrlKey: true, bubbles: true}));
     check(calls.filter(c => c.action === 'storage-copy').length === fullCount, 'Keyboard paste submitted a third copy');
@@ -297,6 +336,20 @@ async function exerciseExplorer() {
         .find(el => el.querySelector('.jobtop').textContent.includes(name));
     check(jobRow('sample.txt').textContent.includes('90%') && jobRow('docs').textContent.includes('37%'),
         'The two jobs did not display their own progress');
+    const stableJob = jobRow('sample.txt'), stableCancel = textButton(stableJob, '取消');
+    const stableClipboard = byId('clipboard').querySelector('button');
+    stableCancel.focus();
+    let progressElements = 0;
+    const createElement = document.createElement, createElementNS = document.createElementNS;
+    document.createElement = function(...args) { progressElements++; return createElement.apply(this, args); };
+    document.createElementNS = function(...args) { progressElements++; return createElementNS.apply(this, args); };
+    try {
+        for (let i = 0; i < 30; i++) storageView.receiveStatus({jobs: [{...fileJob, bytes: i % 10}, docsJob]});
+    } finally { document.createElement = createElement; document.createElementNS = createElementNS; }
+    check(progressElements === 0 && jobRow('sample.txt') === stableJob && document.activeElement === stableCancel &&
+        byId('clipboard').querySelector('button') === stableClipboard,
+        'Thirty progress frames replaced interactive controls or allocated ' + progressElements + ' DOM elements');
+    storageView.receiveStatus({jobs: [fileJob, docsJob]});
     textButton(jobRow('sample.txt'), '文件明细').click();
     textButton(jobRow('docs'), '文件明细').click();
     await waitFor(() => detailReplies.length === 2, 'Missing job detail requests');
@@ -357,7 +410,14 @@ async function exerciseExplorer() {
     await waitFor(() => !cloudPage.hidden && cloudTable.textContent.includes('0 B 可用'), 'Cloud workspace did not preserve zero and unknown capacity');
     check(cloudTable.textContent.includes('今日上传') && cloudTable.textContent.includes('本月下载') &&
         document.getElementById('cloud-details').textContent.includes('近 7 日流量'), 'Cloud periods and history were not presented separately');
-    textButton(cloudTable, '编辑限制').click();
+    const history = document.querySelector('#cloud-details .history-disclosure');
+    history.open = true;
+    history.querySelector('summary').focus();
+    cloudData.remotes[0].usage.upload.speed = 1024;
+    drawCloud();
+    check(document.querySelector('#cloud-details .history-disclosure').open &&
+        document.activeElement.matches('.history-disclosure summary'), 'A live quota update closed or unfocused the daily history');
+    textButton(cloudTable, '设置限额').click();
     check(dialog.open, 'Selected cloud did not open policy editor');
     check(document.getElementById('cloud-reset-zone').value === 'UTC+05:45', 'Editor lost the existing fractional UTC offset');
     dialog.querySelector('[name="upload_day_limit"]').value = '2';
@@ -370,11 +430,34 @@ async function exerciseExplorer() {
     check(cloudPolicy.upload_limit === 5 * 2 ** 30 && cloudPolicy.download_rate === 1.5 * 2 ** 20 &&
         cloudPolicy.upload_rate === null && cloudPolicy.zone === 'UTC-03:30' && cloudPolicy.reset === '08:30',
         'Cloud policy periods, units or unlimited values are wrong');
+    await waitFor(() => !textButton(dialog, '保存限制').disabled, 'First policy save did not finish');
+    textButton(cloudTable, '设置限额').click();
+    holdPolicy = true;
+    textButton(dialog, '保存限制').click();
+    await waitFor(() => releasePolicy, 'Policy save did not start');
+    document.getElementById('cloud-policy-cancel').click();
+    const warmRow = [...cloudTable.querySelectorAll('tr[data-remote]')].find(row => row.dataset.remote === 'warm');
+    textButton(warmRow, '设置限额').click();
+    check(!textButton(dialog, '保存限制').disabled, 'An older policy request disabled a newly opened editor');
+    holdPolicy = false;
+    releasePolicy();
+    await tick();
+    check(dialog.open && document.getElementById('cloud-policy-title').textContent.startsWith('warm'),
+        'A previous cloud policy response closed a different editor');
+    document.getElementById('cloud-policy-cancel').click();
     cloudQuota = {total: 5 * 2 ** 30, used: 2 ** 30, free: 4 * 2 ** 30, free_estimated: true};
     const cloudRefresh = document.getElementById('cloud-refresh');
     await waitFor(() => !cloudRefresh.disabled, 'Cloud refresh did not finish');
     cloudRefresh.click();
     await waitFor(() => cloudTable.textContent.includes('约 4 GiB 可用'), 'Cloud workspace did not label estimated free space');
+    rejectCapacity = '云盘容量探测超时';
+    await refreshCloud(true);
+    await waitFor(() => cloudTable.textContent.includes(rejectCapacity), 'A failed capacity refresh hid its error behind old quota data');
+    check(cloudTable.textContent.includes('约 4 GiB 可用') && cloudTable.textContent.includes('上次采样'),
+        'A failed capacity refresh discarded or presented the old quota as fresh');
+    rejectCapacity = '';
+    await refreshCloud(true);
+    await waitFor(() => !cloudTable.textContent.includes('云盘容量探测超时'), 'A successful capacity retry retained its old error');
     document.getElementById('cloud-back-storage').click();
     check(cloudPage.hidden && !byId('view').hidden, 'Cloud management did not return to the storage workspace');
     check(byId('rail').textContent.includes('约 4 GiB 可用'), 'Storage rail did not label estimated free space');
@@ -407,17 +490,19 @@ async function exerciseExplorer() {
     check(calls.filter(c => c.action === 'update-catalog').length === 1, 'Batch check fetched release metadata more than once');
     const current = [...batch.querySelectorAll('tr')].find(row => row.textContent.includes('current-peer'));
     check(current.children[3].textContent === '已是最新' && current.children[4].textContent === '—', 'Current node displayed an update');
-    window.confirm = () => true;
     const schedule = window.setTimeout;
     window.setTimeout = (fn, ms, ...args) => schedule(fn, ms === 2000 ? 10 : ms, ...args);
     textButton(batch, installLabel).click();
+    check(document.getElementById('confirm-dialog').open && updateTrace.length === 0,
+        'Install did not wait for the confirmation dialog');
+    document.getElementById('confirm-accept').click();
     await waitFor(() => updateTrace.length === 4, 'Batch did not observe the installation results');
     check(updateTrace.join(',') === 'install update-peer,complete update-peer,install local,complete local',
         'The dashboard restarted its controller before confirming remote installation');
     window.setTimeout = schedule;
 }
 
-test('the storage explorer uses the node API and ignores stale browse and transfer responses', t => {
+function browserCheckExplorer(t, narrow = false) {
     const browsers = process.env.CHROME_BIN ? [process.env.CHROME_BIN] : ['google-chrome', 'chromium', 'chromium-browser'];
     const chrome = browsers.find(bin => spawnSync(bin, ['--version'], {encoding: 'utf8'}).status === 0);
     assert.ok(chrome, 'Set CHROME_BIN to a Chrome or Chromium executable to run the storage UI regression.');
@@ -426,14 +511,22 @@ test('the storage explorer uses the node API and ignores stale browse and transf
     const root = path.resolve(__dirname, '..');
     const html = fs.readFileSync(path.join(root, 'nodes.html'), 'utf8').replace(/(href|src)="\/([^"/]+)"/g,
         (_, attr, file) => `${attr}="${pathToFileURL(path.join(root, file)).href}"`);
-    const harness = `<script>(${exerciseExplorer.toString()})().then(() => { document.body.textContent = 'EXPLORER_PASS'; },
-        error => { document.body.textContent = 'EXPLORER_FAIL ' + error.stack; });</script>`;
-    const page = path.join(dir, 'index.html');
+    const harness = `<script>function report(message) { document.body.textContent = message; if (parent !== window) parent.postMessage(message, '*'); }
+        (${exerciseExplorer.toString()})().then(() => report('EXPLORER_PASS'), error => report('EXPLORER_FAIL ' + error.stack));</script>`;
+    let page = path.join(dir, 'index.html');
     fs.writeFileSync(page, html.replace('<head>', '<head>' + harness));
+    if (narrow) {
+        const child = pathToFileURL(page).href;
+        page = path.join(dir, 'viewport.html');
+        fs.writeFileSync(page, '<!doctype html><body><iframe id="viewport" width="360" height="860" style="border:0" src="' + child + '"></iframe>' +
+            '<script>addEventListener("message", e => { if (e.source === document.getElementById("viewport").contentWindow) document.body.textContent = e.data; });</script></body>');
+    }
     const {stdout, stderr, status, error} = spawnSync(chrome, ['--headless', '--no-sandbox', '--disable-gpu',
         '--disable-dev-shm-usage', '--window-size=1440,960', `--user-data-dir=${path.join(dir, 'profile')}`, '--virtual-time-budget=8000',
         '--dump-dom', pathToFileURL(page).href], {encoding: 'utf8', timeout: 30000});
     assert.ifError(error);
     assert.equal(status, 0, stderr);
     assert.match(stdout.slice(stdout.lastIndexOf('<body>')), /<body>EXPLORER_PASS<\/body>/);
-});
+}
+test('the storage explorer uses the node API and ignores stale browse and transfer responses', t => browserCheckExplorer(t));
+test('the storage panes, cloud policies and transfer controls fit a 360px viewport', t => browserCheckExplorer(t, true));

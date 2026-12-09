@@ -422,6 +422,21 @@ class WeviaDispatchTest(unittest.TestCase):
 
 
 class ResourceSnapshotTest(unittest.TestCase):
+    def test_disk_filesystem_survives_resource_validation(self):
+        import wevia_resources as resources
+        sample = {'sampled_at': 1, 'disks': [
+            {'path': '/data', 'filesystem': 'ext4'},
+            {'path': '/old'},
+            {'path': '/unknown', 'filesystem': ''},
+            {'path': '/invalid', 'filesystem': {'name': 'ext4'}},
+            {'path': '/bounded', 'filesystem': 'x' * 100},
+        ]}
+        disks = resources.valid_snapshot(sample)['disks']
+        self.assertEqual(disks[0]['filesystem'], 'ext4')
+        for disk in disks[1:4]:
+            self.assertNotIn('filesystem', disk)
+        self.assertEqual(disks[4]['filesystem'], 'x' * 64)
+
     def test_native_counters_and_mounted_volume_deduplication(self):
         import wevia_resources as resources
         self.assertEqual(resources.cpu_percent(resources.cpu_ticks('cpu 100 0 20 80 0 0 0 0'),

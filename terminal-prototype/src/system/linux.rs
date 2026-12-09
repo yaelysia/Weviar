@@ -45,7 +45,7 @@ fn mount_path(mut field: &[u8]) -> OsString {
     OsString::from_vec(bytes)
 }
 
-fn mount_paths(table: &[u8], is_dir: impl Fn(&OsStr) -> bool) -> Vec<OsString> {
+fn mount_paths(table: &[u8], is_dir: impl Fn(&OsStr) -> bool) -> Vec<(OsString, String)> {
     let mut selected = HashMap::new();
     for line in table.split(|&byte| byte == b'\n') {
         let mut fields = line.split(|&byte| byte == b' ').filter(|f| !f.is_empty());
@@ -61,15 +61,18 @@ fn mount_paths(table: &[u8], is_dir: impl Fn(&OsStr) -> bool) -> Vec<OsString> {
         let depth = root.strip_suffix(b"/").unwrap_or(root).iter().filter(|&&b| b == b'/').count();
         let rank = (depth, path.to_string_lossy().chars().count(), path);
         // Prefer a mount of the whole volume, then its shortest directory alias.
-        if selected.get(key).is_some_and(|previous| previous <= &rank) { continue; }
+        if selected.get(key).is_some_and(|(previous, _)| previous <= &rank) { continue; }
         if root == b"/" || is_dir(&rank.2) {
-            selected.insert(key, rank);
+            selected.insert(key, (rank, kind));
         }
     }
-    let mut paths: Vec<_> = selected.into_values().map(|(_, _, path)| path).collect();
-    paths.push(OsString::from("/"));
+    let mut paths: Vec<_> = selected.into_values()
+        .map(|((_, _, path), kind)| (path, String::from_utf8_lossy(kind).into_owned())).collect();
+    if !paths.iter().any(|(path, _)| path == OsStr::new("/")) {
+        paths.push((OsString::from("/"), String::new()));
+    }
     paths.sort();
-    paths.dedup();
+    paths.dedup_by(|left, right| left.0 == right.0);
     paths.truncate(128);
     paths
 }
@@ -77,7 +80,7 @@ fn mount_paths(table: &[u8], is_dir: impl Fn(&OsStr) -> bool) -> Vec<OsString> {
 pub fn volumes() -> Vec<Volume> {
     let table = fs::read("/proc/self/mountinfo").unwrap_or_default();
     mount_paths(&table, |path| Path::new(path).is_dir())
-        .iter().filter_map(|path| unix_volume(path)).collect()
+        .into_iter().filter_map(|(path, kind)| unix_volume(&path, kind)).collect()
 }
 pub fn gpus() -> Vec<String> { Vec::new() }
 
@@ -212,18 +215,20 @@ malformed";
             OsString::from_vec(b"/nonutf\xff".to_vec()), OsString::from("/zfs/one"),
             OsString::from("/zfs/two"),
         ];
-        assert_eq!(paths, expected);
+        assert_eq!(paths.iter().map(|(path, _)| path).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+        assert_eq!(paths.iter().map(|(_, kind)| kind.as_str()).collect::<Vec<_>>(),
+            ["overlay", "bcachefs", "ext4", "ext4", "zfs", "zfs"]);
     }
 
     #[test]
     fn root_survives_missing_mountinfo_and_path_limit() {
-        assert_eq!(mount_paths(b"", |_| false), [OsString::from("/")]);
+        assert_eq!(mount_paths(b"", |_| false), [(OsString::from("/"), String::new())]);
         let table: String = (0..140).map(|id|
             format!("1 0 8:{id} / /v{id:03} rw - ext4 /dev/example rw\n")).collect();
         let paths = mount_paths(table.as_bytes(), |_| false);
         assert_eq!(paths.len(), 128);
-        assert_eq!(paths[0], OsStr::new("/"));
-        assert_eq!(paths[127], OsStr::new("/v126"));
+        assert_eq!(paths[0].0, OsStr::new("/"));
+        assert_eq!(paths[127].0, OsStr::new("/v126"));
     }
 
     #[test]

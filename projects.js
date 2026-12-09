@@ -3,9 +3,8 @@
 const projectView = (() => {
     const field = id => document.getElementById(id);
     const picker = () => field('project-picker');
-    const agentDialog = () => field('project-agent-dialog');
     let scope, preferences, catalog, pending, nextRead = 0, readVersion = 0, readStamp;
-    let editing, launching, initialized = false, catalogStamp = '';
+    let editing, launching, initialized = false, catalogStamp = '', pageStamp = '';
     const project = () => catalog?.projects.find(p => p.id === preferences?.selected);
     const device = id => catalog?.devices.find(d => d.device_id === id);
     const source = id => snapshot.storage_devices?.find(s => s.id === (id === catalog.local_device_id ? 'local' : 'peer/' + id));
@@ -20,6 +19,11 @@ const projectView = (() => {
         try { localStorage.setItem(prefsKey(), JSON.stringify(preferences)); } catch {}
     }
 
+    function context() {
+        const selected = project();
+        return selected ? '项目 · '+selected.name : '项目空间';
+    }
+
     function select(id) {
         preferences.selected = id;
         save();
@@ -28,7 +32,8 @@ const projectView = (() => {
 
     // Each action captures both the mesh enrollment and the paired connection it showed.
     function bind(owner) {
-        const entry = source(owner?.device_id);
+        if (!owner || !catalog) return null;
+        const entry = source(owner.device_id);
         const actual = snapshot.mesh?.members?.find(m => m.endpoint === owner?.device_id);
         const current = device(owner?.device_id);
         if (!entry || !actual || !sameMember(actual, owner) || !sameMember(current, owner) ||
@@ -54,9 +59,11 @@ const projectView = (() => {
         scope = currentScope();
         readVersion++;
         catalog = pending = null;
-        catalogStamp = ''; nextRead = 0; readStamp = undefined;
+        field('project-refresh').disabled = false;
+        catalogStamp = pageStamp = ''; nextRead = 0; readStamp = undefined;
         if (picker().open) picker().close();
-        if (agentDialog().open) agentDialog().close();
+        if (field('project-name-dialog').open) field('project-name-dialog').close();
+        field('project-filter').value = '';
         editing = launching = null;
         try { preferences = JSON.parse(localStorage.getItem(prefsKey())); } catch { preferences = null; }
         if (!preferences || typeof preferences !== 'object') preferences = {};
@@ -82,16 +89,6 @@ const projectView = (() => {
                 closeChanged(picker(),changed);
             }
         }
-        if (launching) {
-            const a=launching, selected=field('agent-project-main').selectedOptions[0];
-            if (!catalog.projects.some(p=>p.id===a.projectId) || (a.target && !bind(a.target.owner)) ||
-                    (selected && !mainDirectories(a).some(d=>d.id===selected.value && d.path===selected.textContent))) {
-                launching=null;
-                closeChanged(agentDialog(),changed);
-            } else if (!a.saving) {
-                sessionSettings();
-            }
-        }
     }
 
     function listStamp() {
@@ -113,9 +110,13 @@ const projectView = (() => {
         // a node restart, or older nodes without the revision field.
         nextRead = Date.now() + (Number.isSafeInteger(snapshot.mesh?.projects_revision) ? 30000 : 6000);
         pending = ticket;
+        field('project-refresh').disabled = true;
         try {
             const value = await api({action:'project-list'});
             if (ticket !== readVersion || currentScope() !== scope) return;
+            const signature = JSON.stringify(value);
+            if (signature !== catalogStamp) pageStamp = '';
+            catalogStamp = signature;
             catalog = value;
             if (!project()) {
                 preferences.selected = value.projects[0]?.id || '';
@@ -124,13 +125,19 @@ const projectView = (() => {
             show('project-error', '');
             reconcileDialogs();
             renderPage();
+            if (force && launching && !launching.reading && !launching.saving && launching.target) readSessions(true);
         } catch (e) {
             if (ticket === readVersion) {
                 nextRead = Date.now() + 6000;
                 show('project-error', e.message);
                 if (!catalog) field('project-summary').textContent = '项目列表暂不可用。';
             }
-        } finally { if (ticket === readVersion) pending = null; }
+        } finally {
+            if (ticket === readVersion) {
+                pending = null;
+                field('project-refresh').disabled = false;
+            }
+        }
     }
 
     function openDirectory(dir, terminal) {
@@ -155,73 +162,166 @@ const projectView = (() => {
         }
     }
 
-    function editName(p) {
-        const name = window.prompt('项目名称', p.name)?.trim();
-        if (name && name !== p.name)
+    function askName(title, label, initial = '') {
+        const dialog = field('project-name-dialog'), input = field('project-name-value');
+        field('project-name-title').textContent = title;
+        field('project-name-label').textContent = label;
+        input.value = initial;
+        dialog.returnValue = '';
+        return new Promise(resolve => {
+            const form = dialog.querySelector('form');
+            const finish = () => {
+                if (dialog.open) return;
+                form.removeEventListener('submit', submit);
+                dialog.removeEventListener('close', finish);
+                resolve(dialog.returnValue === 'save' ? input.value.trim() : '');
+            };
+            const submit = event => {
+                event.preventDefault();
+                dialog.close('save');
+                finish();
+            };
+            form.addEventListener('submit', submit);
+            dialog.addEventListener('close', finish);
+            dialog.showModal();
+            input.select();
+        });
+    }
+
+    async function editName(p) {
+        const domain = scope;
+        const name = await askName('重命名项目', '项目名称', p.name);
+        if (name && name !== p.name && domain === currentScope() && project()?.id === p.id)
             mutate({action:'project-rename',project_id:p.id,name}).catch(e => show('project-error', e.message));
     }
 
-    function removeRecord(p, dir) {
-        const label = dir ? '移除目录登记「' + dir.path + '」？' : '删除项目「' + p.name + '」及其目录登记？';
-        if (window.confirm(label + ' 设备上的文件将保留。'))
-            mutate({action:dir?'project-directory-remove':'project-remove',project_id:p.id,directory_id:dir?.id})
-                .catch(e => show('project-error', e.message));
+    async function removeRecord(p, dir) {
+        const domain = scope;
+        const confirmed = await window.WeviarUI.confirm({
+            title: dir ? '移除项目目录？' : '删除项目「' + p.name + '」？',
+            description: dir ? '从「' + p.name + '」移除这条登记。' : '从织域移除此项目及其全部目录登记。',
+            impact: (dir ? dir.path + '。' : '') + '设备上的文件将保留。',
+            confirmLabel: dir ? '移除登记' : '删除项目'
+        });
+        if (!confirmed) return;
+        const current = project(), selected = dir && current?.directories.find(d => d.id === dir.id);
+        if (domain !== currentScope() || current?.id !== p.id ||
+                (dir && (current.directories.length <= 1 || !sameMember(dir, selected) || dir.path !== selected.path))) {
+            show('project-error','登记已变化，请重新选择。');
+            return;
+        }
+        try {
+            await mutate({action:dir?'project-directory-remove':'project-remove',project_id:p.id,directory_id:dir?.id});
+            window.WeviarUI.toast(dir ? '已移除目录登记。' : '已删除项目。');
+        } catch (e) { show('project-error', e.message); }
     }
 
-    function renderDirectories(p) {
+    function groupedDirectories(p) {
         const groups = new Map();
         for (const d of p.directories) {
-            // Two enrollments can occupy the same endpoint at different times.
+            // A device can appear twice if it left and enrolled again.
             const key = [d.device_id,d.member,d.incarnation].join('/');
             if (!groups.has(key)) groups.set(key, []);
             groups.get(key).push(d);
         }
-        return Array.from(groups.values(), dirs => {
-            const first = dirs[0], active = sameMember(device(first.device_id),first) && first.active !== false;
-            const online = active && available(device(first.device_id));
-            const label = active ? (online ? '在线' : '设备不可用') : '原成员已离开';
-            const heading = el('h4','',txt(first.device_name || first.device_id),statusText(label, online?'good':'none'));
-            heading.title = first.device_id;
+        return [...groups.values()];
+    }
+
+    function groupOnline(d) {
+        return d.active !== false && sameMember(device(d.device_id), d) && available(device(d.device_id));
+    }
+
+    function deviceRoute(id) {
+        return id === catalog.local_device_id ? '本机回环' : route(findPeer(id)?.result?.route);
+    }
+
+    function renderDirectories(p, groups) {
+        return groups.map(dirs => {
+            const first = dirs[0], current = device(first.device_id);
+            const active = sameMember(current, first) && first.active !== false, online = groupOnline(first);
+            const label = active ? (online ? '在线' : '离线') : '原成员已离开';
+            const name = create('strong', first.device_name || first.device_id);
+            name.title = first.device_id;
+            const metadata = active ? [platform(current.platform || source(first.device_id)?.platform), online && deviceRoute(first.device_id)].filter(Boolean).join(' · ') : '';
+            const add = button('＋ 添加目录', () => openPicker(p, null, first.device_id), 'ghost');
+            add.disabled = !online;
+            const head = el('header','project-device-head',consoleIcon('computer'),name,small(metadata),
+                statusText(label, online?'good':'error'),add);
             const rows = dirs.map(d => {
-                const open = button('打开文件夹', () => openDirectory(d, false));
-                const terminal = button('打开终端', () => openDirectory(d, true));
+                const open = button('存储', () => openDirectory(d, false));
+                const terminal = button('终端', () => openDirectory(d, true));
                 open.disabled = terminal.disabled = !available(d);
                 const peer = d.device_id === catalog.local_device_id ? snapshot.local : findPeer(d.device_id)?.result?.node;
                 terminal.disabled ||= !peer?.capabilities?.includes('terminal.sessions') || !!operation;
-                const path = el('div','grow',el('span','mono',d.path));
-                if (online && !d.available) path.append(create('p','路径不可用','quiet'));
-                const remove=button('移除',()=>removeRecord(p,d),'danger');
+                const text = create('span', d.path, 'mono project-path');
+                text.title = d.path;
+                const copy = toolButton('', 'copy', () => copyValue(d.path), 'ghost project-copy');
+                copy.title = '复制路径';
+                copy.setAttribute('aria-label', copy.title);
+                const path = el('div','project-directory-path',el('div','project-directory-line',text,copy));
+                if (online && !d.available) path.append(statusText('路径不可用','error'));
+                const remove=button('移除',()=>removeRecord(p,d),'ghost project-remove-directory');
                 remove.disabled=p.directories.length===1;
-                if (remove.disabled) remove.title='项目需要保留一个目录；要移除此项目可以删除项目。';
-                return el('div','setting-row',path,el('div','actions',open,terminal,button('修改',()=>openPicker(p,d)),remove));
+                if (remove.disabled) remove.title='项目至少需要保留一个目录。';
+                return el('div','project-directory-row',path,el('div','actions',open,terminal,button('修改',()=>openPicker(p,d),'ghost'),remove));
             });
-            return el('section','project-group',heading,el('div','panel',...rows));
+            return el('section','panel project-device-card',head,...rows);
         });
     }
 
-    function renderPage() {
-        const p = project(), projects = catalog?.projects || [];
-        const stamp = JSON.stringify([scope,catalog,preferences.selected,snapshot?.mesh?.members,
-            snapshot?.storage_devices,snapshot?.peers?.map(r=>r.result?.node?.capabilities),!!operation]);
-        if (stamp === catalogStamp) return;
-        catalogStamp = stamp;
-        field('project-list').replaceChildren(...projects.map(row=>{
-            const b = button('',()=>select(row.id),'device-button');
-            b.append(consoleIcon('folder'),create('span',row.name,'device-label'));
-            b.setAttribute('aria-pressed',String(row.id===p?.id)); b.title=row.name;
+    function renderProjectList() {
+        const term = field('project-filter').value.trim().toLocaleLowerCase();
+        const projects = (catalog?.projects || []).filter(row => row.name.toLocaleLowerCase().includes(term));
+        field('project-count').textContent = String(projects.length);
+        const rows = projects.map(p => {
+            const groups = groupedDirectories(p), online = groups.some(dirs => groupOnline(dirs[0]));
+            const b = button('',()=>select(p.id),'project-rail-item');
+            const dot = el('span','indicator');
+            dot.dataset.tone = online ? 'good' : 'error';
+            dot.setAttribute('aria-label', online ? '有在线设备' : '无在线设备');
+            b.append(el('span','project-rail-label',txt(p.name),dot),small(groups.length+' 台设备 · '+p.directories.length+' 个目录'));
+            b.setAttribute('aria-current', String(p.id === preferences.selected));
+            b.title = p.name;
             return b;
-        }));
-        field('project-create').disabled = !catalog?.devices.some(available);
+        });
+        if (term && !rows.length) rows.push(create('p','没有匹配的项目。','quiet'));
+        field('project-list').replaceChildren(...rows);
+    }
+
+    function renderPage() {
+        const p = project(), mesh = snapshot?.mesh;
+        const stamp = JSON.stringify([preferences.selected, listStamp(), mesh?.pending_sync, mesh?.error,
+            snapshot?.local?.capabilities, snapshot?.peers?.map(r=>[r.result?.node?.capabilities,r.result?.route]), !!operation]);
+        if (stamp === pageStamp) return;
+        pageStamp = stamp;
+        renderProjectList();
+        field('project-create').disabled = field('project-empty-create').disabled = !catalog?.devices.some(available);
+        field('project-add').disabled = field('project-create').disabled;
         field('project-detail').hidden = field('project-actions').hidden = !p;
+        field('project-empty').hidden = !!p || (!!scope && !catalog);
+        field('project-empty-create').hidden = !scope;
+        field('project-empty-mesh').hidden = !!scope;
+        field('project-empty-title').textContent = scope ? '还没有登记项目' : '先接入织域';
+        field('project-empty-hint').textContent = scope ? '创建项目并选择第一个工作目录，之后可添加其他设备上的目录。'
+            : '加入或创建织域后，就可以在这里登记各台设备的项目目录。';
         field('project-title').textContent = p?.name || '项目空间';
+        if (layout.active === PROJECTS) field('footer-context').textContent = context();
         field('project-crumb').textContent = p?.name || '项目列表';
-        const needsDirectory = p && (p.needs_directory || !p.directories.length);
-        field('project-agent').disabled = !p || needsDirectory;
-        field('project-summary').textContent = needsDirectory ? '目录已全部移除，请添加目录以继续。'
-            : p ? p.directories.length+' 个目录 · '+new Set(p.directories.map(d=>d.device_id)).size+' 台设备'
-            : !scope ? '先加入或创建织域，即可登记项目目录。'
-            : !catalog ? '正在读取项目…' : '从左侧创建项目，选择第一个文件夹。';
-        field('project-directories').replaceChildren(...(p ? renderDirectories(p) : []));
+        const summary = p && !p.directories.length ? '目录已全部移除，请添加目录以继续。'
+            : scope && !catalog ? '正在读取项目…' : '';
+        field('project-summary').textContent = summary;
+        field('project-summary').hidden = !summary;
+        if (p) {
+            const groups = groupedDirectories(p);
+            field('project-devices-online').textContent = groups.filter(dirs=>groupOnline(dirs[0])).length + ' / ' + groups.length;
+            field('project-directory-count').textContent = field('project-directory-badge').textContent = String(p.directories.length);
+            const roster = field('project-roster'), incarnation = mesh.members.find(m=>m.local)?.incarnation;
+            const sync = mesh.error ? '同步异常' : mesh.pending_sync?.length ? '待同步' : Array.isArray(mesh.pending_sync) ? '已同步' : '本机名册';
+            roster.textContent = sync + (incarnation ? ' · '+incarnation.slice(0,8) : '');
+            roster.title = [mesh.error, incarnation && '本机成员代次 '+incarnation].filter(Boolean).join(' · ');
+            field('project-directories').replaceChildren(...renderDirectories(p,groups));
+        }
+        synchronizeLauncher(p);
     }
 
     function options(select, rows, selected) {
@@ -313,9 +413,9 @@ const projectView = (() => {
         browse(path ?? e.target?.start ?? '',false,!!path || e.target?.id===LOCAL);
     }
 
-    function openPicker(p, dir, preferredDevice, afterSave) {
+    function openPicker(p, dir, preferredDevice) {
         const initial = dir && available(dir) ? dir : null;
-        editing={p,dir,afterSave,version:0};
+        editing={p,dir,version:0};
         field('picker-title').textContent=!p?'创建项目':dir?'修改目录':'添加目录';
         field('picker-confirm').textContent=!p?'创建项目并登记':dir?'保存目录':'确认添加到项目';
         field('picker-name-label').hidden=!!p;
@@ -339,8 +439,9 @@ const projectView = (() => {
     async function mkdir() {
         const e=editing;
         if (!e || field('picker-mkdir').disabled) return;
-        const name=window.prompt('新文件夹名称');
-        if (!name) return;
+        const path = e.page.path, target = e.target;
+        const name = await askName('新建文件夹', '文件夹名称');
+        if (!name || e !== editing || e.target !== target || e.page?.path !== path || field('picker-mkdir').disabled) return;
         e.saving=true; pickerState();
         try {
             const t=checked(e.target);
@@ -369,7 +470,6 @@ const projectView = (() => {
             if (e!==editing) return;
             editing=null;
             picker().close();
-            e.afterSave?.();
         } catch (err) { if (editing===e) field('picker-error').textContent=err.message; }
         finally { if (editing===e) { e.saving=false; pickerState(); } }
     }
@@ -389,30 +489,41 @@ const projectView = (() => {
         const a=launching;
         if (!a) return;
         const session=a.sessions.find(s=>s.id===field('agent-project-session').value);
-        const dirs=mainDirectories(a);
-        const main=field('agent-project-main');
-        options(main,dirs.map(d=>[d.id,d.path]),session?.main_directory || main.value || preferences.agent[a.projectId]?.main);
+        const dirs=mainDirectories(a), main=field('agent-project-main');
+        options(main,dirs.map(d=>[d.id,d.path]), session?.main_directory || main.value || preferences.agent[a.projectId]?.main);
         if (session) main.value = dirs.some(d=>d.id===session.main_directory && d.path===session.path) ? session.main_directory : '';
-        main.disabled=!!session || a.saving;
+        main.disabled=!!session || a.saving || !dirs.length;
         const codex=a.kind==='codex';
+        for (const b of field('agent-project-kind').querySelectorAll('button')) b.setAttribute('aria-pressed',String(b.dataset.kind === a.kind));
         field('agent-project-task-label').hidden=!codex;
         field('agent-project-task').required=codex;
+        field('agent-project-task').disabled=a.saving;
         field('agent-project-add').hidden=dirs.length>0 || !a.target;
+        field('agent-project-add').disabled=a.saving;
         field('agent-project-submit').disabled=!main.value || a.reading || a.saving;
-        field('agent-project-submit').textContent=session?'恢复会话':(codex?'提交任务':'打开 Claude Code');
-        field('agent-project-session').disabled=a.reading || a.saving;
-        field('agent-project-kind').disabled=field('agent-project-device').disabled=field('agent-project-close').disabled=a.saving;
+        field('agent-project-submit').textContent = codex ? (session ? '继续 Codex 会话' : '提交 Codex 任务') : '打开 Claude Code 协作台';
+        field('agent-project-hint').textContent = codex ? '任务在选定设备的项目目录中执行，审批沿用 Codex 原生策略。' : '在新标签页打开执行设备的 Claude Code 协作台。';
+        field('agent-project-route').textContent = a.target ? deviceRoute(a.target.owner.device_id) : '';
+        field('project-agent-state').textContent = a.saving ? '提交中' : a.reading ? '读取会话中' : main.value ? '可执行' : '待选目录';
+        field('project-agent-state').dataset.ready = String(!field('agent-project-submit').disabled);
+        field('agent-project-session').disabled=a.reading || a.saving || !a.target;
+        field('agent-project-kind').disabled=field('agent-project-device').disabled=a.saving;
     }
 
-    async function readSessions() {
+    async function readSessions(preserveSession = false) {
         const a=launching;
+        if (!a || a.saving) return;
+        const previous = preserveSession ? field('agent-project-session').value : '';
         const ticket=++a.version;
-        a.kind=field('agent-project-kind').value;
         a.target=bind(device(field('agent-project-device').value));
-        a.sessions=[]; a.reading=true;
-        options(field('agent-project-session'),[['','新建会话']]);
+        a.reading=!!a.target;
+        if (!preserveSession) {
+            a.sessions=[];
+            options(field('agent-project-session'),[['','新建会话']]);
+        }
         sessionSettings();
         field('agent-project-error').textContent='';
+        if (!a.target) return;
         try {
             const response=await agentParams(a,'project-agent-sessions',{});
             if (a!==launching || ticket!==a.version) return;
@@ -423,7 +534,11 @@ const projectView = (() => {
                 const usable=dirs.some(d=>d.id===s.main_directory && s.path===d.path);
                 return [s.id,(s.label || s.id)+' · '+s.path+(usable?'':' · 登记已变化'),!usable];
             });
-            options(field('agent-project-session'),[['','新建会话'],...rows]);
+            if (previous && !rows.some(([id,,disabled])=>id===previous && !disabled)) {
+                invalidateLauncher('原会话或主目录已变化，请重新选择执行设备。');
+                return;
+            }
+            options(field('agent-project-session'),[['','新建会话'],...rows],previous);
         } catch (err) {
             if (a===launching && a.version===ticket) field('agent-project-error').textContent=err.message;
         } finally {
@@ -431,17 +546,54 @@ const projectView = (() => {
         }
     }
 
-    function openAgent(p, preferredDevice, draft) {
-        const pref=preferences.agent[p.id] || {};
-        launching={projectId:p.id,sessions:[],version:0,saving:false};
-        field('agent-project-kind').value=draft?.kind || pref.kind || 'codex';
-        field('agent-project-task').value=draft?.task || '';
-        field('agent-project-main').replaceChildren();
-        const local=p.directories.find(d=>d.device_id===catalog.local_device_id && available(d));
-        const initial=local || p.directories.find(available);
-        deviceOptions(field('agent-project-device'),preferredDevice || pref.device || initial?.device_id || catalog.local_device_id);
-        agentDialog().showModal();
-        readSessions();
+    function invalidateLauncher(message) {
+        const a=launching;
+        if (!a) return;
+        ++a.version;
+        // Never redirect a command drafted for a previous path or enrollment.
+        launching={projectId:a.projectId,kind:a.kind,sessions:[],version:0,needsSelection:true};
+        const devices=field('agent-project-device');
+        deviceOptions(devices);
+        devices.prepend(new Option('重新选择执行设备',''));
+        devices.value='';
+        field('agent-project-task').value='';
+        options(field('agent-project-session'),[['','新建会话']]);
+        field('agent-project-error').textContent=message;
+        sessionSettings();
+    }
+
+    function synchronizeLauncher(p) {
+        const card = field('project-agent-dialog');
+        card.hidden = !p?.directories.length;
+        if (card.hidden) { launching = null; return; }
+        const select = field('agent-project-device');
+        if (!launching || launching.projectId !== p.id) {
+            const pref = preferences.agent[p.id] || {};
+            const initial = p.directories.find(d=>d.device_id===catalog.local_device_id && available(d)) || p.directories.find(available);
+            launching = {projectId:p.id,kind:pref.kind==='claude'?'claude':'codex',sessions:[],version:0};
+            field('agent-project-task').value='';
+            field('agent-project-main').replaceChildren();
+            const preferred = available(device(pref.device)) ? pref.device : initial?.device_id;
+            deviceOptions(select, preferred || catalog.local_device_id);
+            readSessions();
+            return;
+        }
+        const a=launching, current=bind(a.target?.owner), selected=field('agent-project-main').selectedOptions[0];
+        if (a.target && (!current || current.connection !== a.target.connection ||
+                (selected && !mainDirectories(a).some(d=>d.id===selected.value && d.path===selected.textContent)))) {
+            invalidateLauncher('项目目录或设备连接已变化，请重新选择执行设备。');
+            return;
+        }
+        const oldDevice=select.value;
+        deviceOptions(select,oldDevice);
+        if (a.needsSelection) {
+            select.prepend(new Option('重新选择执行设备',''));
+            select.value='';
+        } else if (!a.target && select.value) {
+            readSessions();
+            return;
+        }
+        sessionSettings();
     }
 
     function requestId(operation, signature, bytes) {
@@ -456,6 +608,7 @@ const projectView = (() => {
         event.preventDefault();
         const a=launching;
         if (!a || field('agent-project-submit').disabled) return;
+        const domain=scope, name=project()?.name || a.projectId;
         const id=field('agent-project-main').value, session=field('agent-project-session').value;
         const path=field('agent-project-main').selectedOptions[0]?.textContent;
         const codex=a.kind==='codex', task=codex?field('agent-project-task').value:'';
@@ -473,37 +626,49 @@ const projectView = (() => {
             if (!main || main.path!==path) throw Error('主工作目录已变更，请重新选择。');
             const value=await agentParams(a,'project-agent-open',{main_directory:id,working_directory:path,session,task,request_id});
             checked(a.target);
-            if (a!==launching) throw Error('执行设备已变更。');
+            if (domain!==currentScope()) throw Error('本机织域身份已变化。');
             preferences.agent[a.projectId]={kind:a.kind,device:a.target.owner.device_id,main:id};
             save();
             if (codex) {
-                agentDialog().close();
-                nodeManagement.open(a.target.id,'agents',value.record.id);
-                show('operation-message',value.record.submission_warning || 'Codex 已受理任务 '+value.record.id+'。');
+                if (a===launching && layout.active === PROJECTS) nodeManagement.open(a.target.id,'agents',value.record.id);
+                show('operation-message','「'+name+'」：'+(value.record.submission_warning || 'Codex 已受理任务 '+value.record.id+'。'));
             } else {
                 const opened=await api({action:'claude-open',endpoint:a.target.id,connection:a.target.connection});
                 checked(a.target);
-                if (a!==launching) throw Error('执行设备已变更。');
+                if (domain!==currentScope()) throw Error('本机织域身份已变化。');
                 const url=new URL(opened.url);
                 url.searchParams.set('project',value.route); url.searchParams.set('session',value.session);
-                agentDialog().close();
                 if (tab && !tab.closed) tab.location.replace(url.href);
                 else location.assign(url.href);
+            }
+            a.signature = undefined;
+            a.saving = false;
+            // Switching the inline launcher does not cancel an accepted
+            // operation. Preserve the new project's inputs and report the
+            // original result without opening its task over the new view.
+            if (a===launching) {
+                field('agent-project-task').value = '';
+                readSessions();
             }
         } catch(err) {
             if (tab && !tab.closed) tab.close();
             if (a===launching) field('agent-project-error').textContent=err.message;
-        } finally { if (a===launching) { a.saving=false; sessionSettings(); } }
+            else if (domain===currentScope()) show('operation-message','「'+name+'」：'+err.message,'danger');
+        } finally { a.saving=false; if (a===launching) sessionSettings(); }
     }
 
     function init() {
         const on=(id,event,fn)=>field(id).addEventListener(event,fn);
         on('project-refresh','click',()=>reload(true));
-        on('project-create','click',()=>openPicker(null));
+        for (const id of ['project-create','project-empty-create']) on(id,'click',()=>openPicker(null));
+        on('project-filter','input',renderProjectList);
+        on('project-empty-mesh','click',()=>field('mesh-settings').click());
+        on('project-name-cancel','click',()=>field('project-name-dialog').close());
+        field('project-empty-icon').append(consoleIcon('folder'));
+        field('project-agent-icon').append(consoleIcon('bot'));
         on('project-add','click',()=>openPicker(project()));
         on('project-rename','click',()=>editName(project()));
         on('project-remove','click',()=>removeRecord(project()));
-        on('project-agent','click',()=>openAgent(project()));
         on('picker-device','change',()=>pickDevice());
         on('picker-name','input',pickerState);
         on('picker-path','input',()=>{
@@ -526,20 +691,24 @@ const projectView = (() => {
         on('picker-close','click',()=>picker().close());
         on('project-picker','cancel',event=>{if(editing?.saving) event.preventDefault();});
         on('project-picker','close',()=>{if(!picker().open) editing=null;});
-        on('agent-project-close','click',()=>agentDialog().close());
-        on('project-agent-dialog','cancel',event=>{if(launching?.saving) event.preventDefault();});
-        on('project-agent-dialog','close',()=>{if(!agentDialog().open) launching=null;});
-        on('agent-project-kind','change',readSessions);
-        on('agent-project-device','change',readSessions);
+        on('agent-project-kind','click',event=>{
+            const kind = event.target.closest('button[data-kind]')?.dataset.kind;
+            if (!kind || !launching || launching.saving || kind === launching.kind) return;
+            launching.kind=kind;
+            readSessions();
+        });
+        on('agent-project-device','change',()=>{
+            if (!launching || launching.saving) return;
+            launching.needsSelection=false;
+            field('agent-project-main').replaceChildren();
+            readSessions();
+        });
         on('agent-project-session','change',sessionSettings);
         on('agent-project-form','submit',startAgent);
         on('agent-project-add','click',()=>{
             const a=launching, p=catalog.projects.find(item=>item.id===a?.projectId);
             if (!p || !a.target) return;
-            const owner=a.target.owner.device_id;
-            const draft={kind:a.kind,task:field('agent-project-task').value};
-            agentDialog().close();
-            openPicker(p,null,owner,()=>{const saved=project(); if(saved?.id===p.id) openAgent(saved,owner,draft);});
+            openPicker(p,null,a.target.owner.device_id);
         });
         document.addEventListener('wevia-directory-invalidated',event=>{
             const e=editing, location=e?.location;
@@ -564,12 +733,12 @@ const projectView = (() => {
         document.addEventListener('wevia-connections-invalidated',event=>{
             const message='目标设备连接已变化，请重新选择。';
             if (editing?.target && event.detail.has(editing.target.id)) { editing=null; closeChanged(picker(),message); }
-            if (launching?.target && event.detail.has(launching.target.id)) { launching=null; closeChanged(agentDialog(),message); }
+            if (launching?.target && event.detail.has(launching.target.id)) invalidateLauncher(message);
         });
         initialized=true;
     }
 
-    return {show() {
+    return {context, show() {
         if (!initialized) init();
         resetDomain();
         renderPage();

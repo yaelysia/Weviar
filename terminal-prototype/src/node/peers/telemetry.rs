@@ -49,6 +49,9 @@ pub fn valid_resources(v: &Value) -> Option<Value> {
             let mut disk = usage(r);
             disk["path"] = label(&r["path"], 1024);
             disk["name"] = label(&r["name"], 256);
+            if r["filesystem"].as_str().is_some_and(|kind| !kind.is_empty()) {
+                disk["filesystem"] = label(&r["filesystem"], 64);
+            }
             disk
         })
         .collect();
@@ -82,7 +85,10 @@ mod tests {
     fn legacy_gpu_rows_and_inconsistent_memory_are_not_republished() {
         let mut sample = json!({"sampled_at":1,"memory":{"total":100,"available":40,"used":60,"free":30,"reclaimable":20},
             "gpus":[{"name":"Intel UHD Graphics"},{"name":"NVIDIA GeForce RTX 3060"},{"name":"VMware SVGA"}]});
+        sample["disks"] = json!([{"path":"/data","total":12,"filesystem":"ext4"},{"path":"/old","total":20}]);
         let value = valid_resources(&sample).unwrap();
+        assert_eq!(value["disks"][0]["filesystem"], "ext4");
+        assert!(value["disks"][1].get("filesystem").is_none());
         assert_eq!(value["gpus"].as_array().unwrap().len(), 1);
         assert!(value["memory"].get("free").is_none());
         sample["memory"]["reclaimable"] = 10.into();

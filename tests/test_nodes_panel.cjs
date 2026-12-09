@@ -6,7 +6,7 @@ function element() {
     return {
         children: [], dataset: {}, textContent: '', style: {}, classList: {toggle() {}, add() {}},
         append(...nodes) { this.children.push(...nodes); },
-        replaceChildren(...nodes) { this.children = nodes; },
+        replaceChildren(...nodes) { this.children = nodes; this.replacements = (this.replacements || 0) + 1; },
         setAttribute(name, value) { this[name] = value; },
         addEventListener(name, listener) { this['on' + name] = listener; }
     };
@@ -34,12 +34,12 @@ async function check() {
         send(name, data) { this.handlers[name]({data: JSON.stringify(data)}); }
         close() { this.closed = true; }
     }
-    const statuses = [];
+    const statuses = [], toasts = [];
     const context = vm.createContext({
-        storageView: {sync: value => storageSnapshots.push(value), show() {}, setCloudRows() {}, openLocation() {}, setStatusStream() {}, receiveStatus: data => statuses.push(data)},
+        storageView: {sync: value => storageSnapshots.push(value), show() {}, setCloudRows() {}, openLocation() {}, setStatusStream() {}, receiveStatus: data => statuses.push(data), refreshTransferSummary: async () => []},
         document: {hidden: true, getElementById: get, createElement: element, addEventListener() {}},
         location: {origin: 'http://localhost'}, setInterval() {}, endpoint, EventSource: EventStream,
-        fetch: (...args) => fetchNodes(...args), TypeError, TextDecoder, atob: globalThis.atob, confirm: () => true
+        fetch: (...args) => fetchNodes(...args), TypeError, TextDecoder, atob: globalThis.atob, WeviarUI: {confirm: async () => true, setCommands() {}, toast: (...args) => toasts.push(args)}
     });
     vm.runInContext(fs.readFileSync('nodes.js', 'utf8'), context);
     const run = script => vm.runInContext(script, context);
@@ -79,26 +79,37 @@ async function check() {
     run('activate(OVERVIEW)');
     assert.equal(get('overview-devices').children[0].children[1].children.length, 2);
     assert.equal(get('device-view').hidden, true);
-    const summaryValue = index => flatten(get('overview-summary').children[index].children[1]).at(-1);
+    const summaryValue = index => flatten(get('overview-metric-' + index).children[1]).at(-1);
     const peer = {...reply.peers[0], last_checked: new Date().toISOString(), result: {
         node: {version: '0.8.25'}, resources: {...sampled, sampled_at: sampled.sampled_at - 61}
     }};
     reply = {...reply, peers: [peer]};
     await run('load()');
-    const sampleSummary = flatten(get('overview-summary').children[0]);
-    assert.ok(sampleSummary.includes('最新资源采样'));
-    assert.ok(sampleSummary.includes('含本机 · 1 台暂无最新采样'));
-    assert.equal(summaryValue(0), '1 / 2');
-    assert.ok(get('summary').textContent.includes('本机可连接 1 台'));
+    assert.equal(summaryValue(0), '2 / 2');
+    assert.ok(flatten(get('overview-devices')).some(text => text?.includes('等待最新资源采样')));
+    assert.equal(flatten(get('overview-transfers').children[1]).at(-1), '— / 2');
+    assert.ok(get('summary').textContent.includes('2 台设备在线'));
     reply = {...reply, peers: [{...peer, result: {...peer.result, resources: sampled}}]};
     await run('load()');
     assert.equal(summaryValue(0), '2 / 2');
+    assert.equal(summaryValue(1), '未知');
     assert.equal(summaryValue(2), '未知');
-    assert.equal(summaryValue(3), '未知');
+    const overviewTable = get('overview-devices').children[0];
+    const overviewCells = overviewTable.children[1].children.flatMap(row => row.children);
+    const replacements = overviewCells.map(cell => cell.replacements);
+    reply = {...reply, local_resources: {...sampled, sampled_at: sampled.sampled_at + .5}};
+    await run('load()');
+    assert.equal(get('overview-devices').children[0], overviewTable);
+    assert.deepEqual(overviewCells.map(cell => cell.replacements), replacements);
+    reply = {...reply, local_resources: {...reply.local_resources, cpu: {...sampled.cpu, percent: 26}}};
+    await run('load()');
+    assert.equal(get('overview-devices').children[0], overviewTable);
+    assert.deepEqual(overviewCells.map((cell, index) => cell.replacements - replacements[index]),
+        overviewCells.map((_, index) => index === 1 ? 1 : 0));
     reply = {...reply, local_resources: {...sampled, memory: {available: 0}, gpus: [{name: 'Fixture GPU', memory: {available: 0}}]}};
     await run('load()');
+    assert.equal(summaryValue(1), '0 B');
     assert.equal(summaryValue(2), '0 B');
-    assert.equal(summaryValue(3), '0 B');
     run('selectDevice(endpoint)');
     run("terminalResults.set('terminal:' + endpoint, {command: 'old'}); sessionPanels.set('sessions:' + endpoint, {items: []})");
     reply = {...reply, peers: [{endpoint, ssh_user: 'new'}]};
@@ -112,9 +123,28 @@ async function check() {
     reply = {...reply, mesh};
     await run('load()');
 
-    run('document.hidden = false; startPanelEvents()');
+    run('document.hidden = false; activate(OVERVIEW); startPanelEvents()');
     assert.equal(eventStream.url, '/api/nodes-events');
+    let fallbackReads = 0;
+    context.storageView.refreshTransferSummary = async () => {
+        fallbackReads++;
+        return [{phase:'running',speed:2048}];
+    };
+    await run('update()');
+    assert.equal(fallbackReads, 1);
+    assert.ok(flatten(get('overview-transfers')).includes('2 KiB/s'));
+    let finishFallback;
+    context.storageView.refreshTransferSummary = () => new Promise(resolve => { finishFallback = resolve; });
+    const pendingFallback = run('update()');
     eventStream.send('snapshot', {...reply, storage_status: {jobs: []}});
+    finishFallback([{phase:'running',speed:4096}]);
+    await pendingFallback;
+    assert.ok(flatten(get('overview-transfers')).includes('0 / 2'));
+    assert.equal(run('overviewFallbackJobs'), null);
+    run('activate(OVERVIEW)');
+    eventStream.send('patch', {storage_status: {jobs: [{phase:'running',speed:1024}]}});
+    assert.ok(flatten(get('overview-transfers')).includes('1 / 2'));
+    assert.ok(flatten(get('overview-transfers')).includes('1 KiB/s'));
     eventStream.send('patch', {message: '推送状态', storage_status: {jobs: [{id: 'sample'}]}});
     assert.equal(run('snapshot.message'), '推送状态');
     assert.equal(run('snapshot.peers[0].endpoint'), endpoint);
@@ -166,7 +196,7 @@ async function check() {
     assert.ok(flatten(conflicts[0]).includes('签名身份 ' + conflictOne.member));
     assert.ok(flatten(conflicts[1]).includes('签名身份 ' + conflictTwo.member));
     assert.equal(conflicts[1].children.at(-1).children.length,1);
-    conflicts[1].children.at(-1).children[0].onclick();
+    await conflicts[1].children.at(-1).children[0].onclick();
     await settled();
     assert.deepEqual(membershipWrites.pop(),{action:'mesh-retire',endpoint:gossip,member:conflictTwo.member,incarnation:conflictTwo.incarnation});
     reply = {...reply, mesh:{...mesh, domain:null, conflicted:true}};
@@ -175,7 +205,7 @@ async function check() {
     assert.match(get('mesh-domain').textContent,/身份冲突/);
     reply = originalPanel;
     await run('load()');
-    get('mesh-leave').onclick();
+    await get('mesh-leave').onclick();
     await settled();
     assert.deepEqual(membershipWrites.pop(), {action:'mesh-leave'});
     assert.equal(get('node-workspace').hidden === true, false);
@@ -191,7 +221,6 @@ async function check() {
     assert.equal(get('mesh-enroll').hidden,true);
     const managementTabs = get('management-tabs'), dialog = get('management-dialog');
     managementTabs.querySelectorAll = () => managementTabs.children;
-    managementTabs.after = b => { managementTabs.refresh = b; };
     dialog.showModal = () => { dialog.open = true; };
     dialog.close = () => { dialog.open = false; dialog.onclose(); };
     context.document.createElement = () => Object.assign(element(), {isConnected: true});
@@ -209,21 +238,25 @@ async function check() {
             'codex-task-list': {jobs, total: 1}}[operation];
         return {ok: true, json: async () => data};
     };
-    run("layout.selected='local'");
+    run("layout.selected='local';document.hidden=false");
     vm.runInContext(fs.readFileSync('management.js', 'utf8'), context);
     get('manage-device').onclick();
     await idle();
-    managementTabs.children.find(b => b.textContent === 'Agent').onclick();
+    managementTabs.children.find(b => b.textContent === 'Agent 状态').onclick();
     await idle();
     const tick = () => { const fn = timer; timer = null; return fn(); };
     assert.ok(flatten(get('management-body')).some(t => t?.includes('已排队')));
+    context.document.hidden = true;
+    await tick();
+    assert.deepEqual(operations, ['status','agent-info','codex-task-list']);
+    context.document.hidden = false;
     phase = 'complete';
     await tick();
     assert.ok(flatten(get('management-body')).some(t => t?.includes('已完成')));
     assert.equal(timer, null);
     assert.deepEqual(operations, ['status','agent-info','codex-task-list','codex-task-list']);
     phase = 'running';
-    managementTabs.refresh.onclick();
+    get('management-refresh').onclick();
     await idle();
     let resolveTask;
     delayed = new Promise(resolve => { resolveTask = resolve; });
@@ -240,13 +273,15 @@ async function check() {
         return {ok: false, status: 400, json: async () => ({error: '正在安装更新'})};
     };
     await get('exit-node').onclick();
-    assert.equal(get('api-error').textContent, '正在安装更新');
+    assert.deepEqual(toasts.at(-1), ['正在安装更新','danger']);
     assert.equal(get('exit-node').disabled, false);
 
     fetchNodes = async () => ({ok: true, json: async () => ({accepted: true})});
     await get('exit-node').onclick();
     assert.equal(get('node-workspace').hidden, true);
     assert.equal(get('exit-view').hidden, false);
+    assert.equal(get('workspace-tabs').hidden, true);
+    assert.equal(get('btn-open-cmd').hidden, true);
     assert.equal(get('exit-status').textContent, '正在停止本机服务…');
     fetchNodes = async () => ({ok: false, status: 503, json: async () => ({error: '暂不可用'})});
     await run('load()');
@@ -254,6 +289,7 @@ async function check() {
     fetchNodes = async () => { throw new TypeError('Network error'); };
     await run('load()');
     assert.match(get('exit-status').textContent, /本机服务已停止/);
+    assert.equal(get('current-device').textContent, '本机已停止');
     context.document.hidden = false;
     let polled = false;
     fetchNodes = async () => {

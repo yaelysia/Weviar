@@ -327,4 +327,6 @@ def valid_snapshot(value):
             if isinstance(row, dict) and label(row.get('path'), 1024):
                 result['disks'].append({'path': label(row['path'], 1024), 'name': label(row.get('name')),
                                         **usage(row)})
+                if kind := label(row.get('filesystem'), 64):
+                    result['disks'][-1]['filesystem'] = kind
     return result
