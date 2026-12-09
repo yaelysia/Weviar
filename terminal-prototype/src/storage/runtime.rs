@@ -70,7 +70,7 @@ fn valid_id(id: &str) -> bool {
 
 // The worker holds its lock until it has published the terminal receipt.
 // A missing or unreadable receipt must not release a live transfer's reservation.
-fn receipt(folder: &Path) -> Result<Option<Value>> {
+pub(super) fn receipt(folder: &Path) -> Result<Option<Value>> {
     let path = folder.join("job.json");
     let read = || {
         crate::node::json_file(&path).ok().filter(|row| {
@@ -337,7 +337,7 @@ impl Runtime {
         Ok(result)
     }
 
-    fn job(&self, id: &Value) -> Result<PathBuf> {
+    pub(super) fn job(&self, id: &Value) -> Result<PathBuf> {
         let id = id
             .as_str()
             .filter(|s| valid_id(s))
@@ -444,6 +444,8 @@ impl Runtime {
             Some("storage-mkdir") => self.mkdir(host, request),
             Some("storage-browse") => self.browse(host, request),
             Some("storage-copy") => self.copy(host, request),
+            Some("storage-file-info") => self.file_info(host, &request["location"]),
+            Some("storage-file-read") => self.read_text(host, request),
             Some("storage-sources") => {
                 let mut sources = self.device_sources(host)?;
                 sources[0]["roots"] = json!(locations::roots());

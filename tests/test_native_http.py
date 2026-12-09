@@ -394,7 +394,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         tools = {tool['name']: tool for tool in json.loads(data)['result']['tools']}
         self.assertEqual(set(tools), {'list_capabilities', 'describe_capability', 'call_capability',
                                     'list_devices', 'get_device_status', 'get_system_resources',
-                                    'list_storage_sources', 'browse_files',
+                                    'list_storage_sources', 'browse_files', 'get_file_info', 'read_file',
                                     'list_claude_projects', 'list_claude_sessions',
                                     'list_agent_providers', 'get_environment', 'list_processes',
                                     'copy_files', 'list_transfers', 'get_transfer_results',
@@ -422,6 +422,8 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(set(query['matches'][0]['inputSchema']['required']), {'device', 'remote'})
         schema = self.mcp('describe_capability', {'id': 'storage.directory.browse'})['operations'][0]['inputSchema']
         self.assertEqual(schema, tools['browse_files']['inputSchema'])
+        schema = self.mcp('describe_capability', {'id': 'storage.file.read'})['operations'][0]['inputSchema']
+        self.assertEqual(schema, tools['read_file']['inputSchema'])
         self.assertIn('error', self.mcp('browse_files', {'location': {'source': 'local'}}, error=True))
         self.assertIn('error', self.mcp('call_capability', {'id': 'future.not.implemented'}, error=True))
         code, _ = self.request('POST', '/mcp', json.dumps({

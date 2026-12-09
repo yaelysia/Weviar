@@ -158,6 +158,11 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
             if id == "storage.directory.browse" { result["source"] = args["location"]["source"].clone(); }
             Ok(result)
         }
+        "storage.file.info" | "storage.file.read" => {
+            let mut request = args.clone();
+            request["action"] = json!(if id == "storage.file.info" { "storage-file-info" } else { "storage-file-read" });
+            node.operate(&request)
+        }
         _ if id.starts_with("event.github.") ||
             (id.starts_with("task.record.") && (args["kind"]=="github" || args["task"]["kind"]=="github")) => m4::invoke(node,id,args),
         _ if id.starts_with("agent.codex.") || id=="task.record.respond" => m3::invoke(node,id,args),

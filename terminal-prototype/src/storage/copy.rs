@@ -537,6 +537,10 @@ impl Runtime {
         Ok((format!("remote/{name}"), value))
     }
     pub(super) fn copy(&self, host: &impl Host, req: &Value) -> Result<Value> {
+        self.copy_with_limit(host, req, None)
+    }
+
+    pub(super) fn copy_with_limit(&self, host: &impl Host, req: &Value, max_file_bytes: Option<u64>) -> Result<Value> {
         let directory = req["directory"]
             .as_bool()
             .context("请选择要复制的文件或目录。")?;
@@ -592,6 +596,10 @@ impl Runtime {
             );
             if let Some(id) = req["source"].get("object_id") {
                 ensure!(*id == actual["ID"], "来源项目已变化，请刷新后重新选择。");
+            }
+            if let Some(limit) = max_file_bytes {
+                ensure!(!directory && actual["Size"].as_u64().is_some_and(|size| size <= limit),
+                    "正文读取要求文件大小已知且不超过 1 MiB。");
             }
             Ok(actual)
         };
@@ -740,7 +748,7 @@ impl Runtime {
                 .skip(11 - running).cloned().collect();
             let mut ledger=self.ledger.lock().unwrap();ledger.retain(&old,&folder,now)?;
             let cloud_flags=ledger.flags(&remotes,&jobs,&folder,now,if directory{None}else{actual["Size"].as_u64()},
-                &std::env::var("RCLONE_DISABLE").unwrap_or_default())?;drop(ledger);
+                &std::env::var("RCLONE_DISABLE").unwrap_or_default(),max_file_bytes)?;drop(ledger);
             let mut command_flags=flags(directory);
             command_flags.extend(cloud_flags.iter().map(String::as_str));
             let mut commands=vec![rclone::cli(&exe,op,&[&source.argument,&target.argument],&command_flags)];

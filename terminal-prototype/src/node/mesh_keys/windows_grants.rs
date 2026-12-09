@@ -309,13 +309,20 @@ pub(in crate::node) fn request_install(state: &Path) -> Result<bool> {
 const OFFERED: &str = "mesh-ssh-install-offered";
 const OFFER_ACTION: &str = "__ssh-grants-offer";
 
-fn offer_needed(state: &Path) -> Result<bool> {
+#[derive(Debug, Eq, PartialEq)]
+enum Offer {
+    Install,
+    Update,
+}
+
+fn pending_offer(state: &Path, after_upgrade: bool) -> Result<Option<Offer>> {
     if let Some(record) = binding(state)? {
-        return Ok(record.revision < PROJECTION_REVISION && !update_offer_marker(state).try_exists()?);
+        return Ok((record.revision < PROJECTION_REVISION && !update_offer_marker(state).try_exists()?)
+            .then_some(Offer::Update));
     }
-    if state.join(OFFERED).try_exists()? { return Ok(false); }
+    if after_upgrade || state.join(OFFERED).try_exists()? { return Ok(None); }
     let (file, shared) = super::location()?;
-    Ok(shared && file.is_file())
+    Ok((shared && file.is_file()).then_some(Offer::Install))
 }
 
 fn update_offer_marker(state: &Path) -> PathBuf {
@@ -345,11 +352,11 @@ fn present_offer(state: &Path, upgrade: bool) -> Result<()> {
         Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
         Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
     }
-    if !offer_needed(state)? {
+    let Some(offer) = pending_offer(state, upgrade)? else {
         return Ok(());
-    }
+    };
     let title = wide(if upgrade { "Wevia 织域更新" } else { "Wevia 织域安装" });
-    let updating_helper = binding(state)?.is_some();
+    let updating_helper = offer == Offer::Update;
     let message = wide(if updating_helper {
         "要更新织域的 SSH 公钥授权助手吗？\n\n新版修复了共享管理员公钥写入失败的问题。Windows 会请求一次管理员批准。暂缓时，尚未迁入的设备仍可通过旧配对访问。"
     } else {
@@ -358,13 +365,13 @@ fn present_offer(state: &Path, upgrade: bool) -> Result<()> {
     let choice = unsafe { MessageBoxW(ptr::null_mut(), message.as_ptr(), title.as_ptr(),
         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) };
     ensure!(choice != 0, "无法在 Windows 桌面显示授权提示。");
+    fs::File::create(if updating_helper { update_offer_marker(state) } else { state.join(OFFERED) })?;
     if choice == IDYES {
         if let Err(error) = request_install(state) {
             unsafe { MessageBoxW(ptr::null_mut(), wide(error.to_string()).as_ptr(), title.as_ptr(), MB_OK | MB_SETFOREGROUND) };
             return Err(error);
         }
     }
-    fs::File::create(if updating_helper { update_offer_marker(state) } else { state.join(OFFERED) })?;
     Ok(())
 }
 
@@ -419,7 +426,7 @@ pub fn upgraded_launch(app: &Path) -> Result<()> {
 
 pub(in crate::node) fn offer_after_upgrade(app: &Path) -> Result<()> {
     let Some(state) = committed_state(app)? else { return Ok(()); };
-    if !offer_needed(state)? { return Ok(()); }
+    if pending_offer(state, true)?.is_none() { return Ok(()); }
     let exe = node::runtime_launcher(app)?;
     if interactive_desktop() {
         let mut command = Command::new(&exe);
@@ -678,8 +685,9 @@ mod tests {
         assert_eq!(committed_state(&app).unwrap(), None);
         write_json(&pointer, &json!({"version":"1.2.3","slot":slot})).unwrap();
         assert_eq!(committed_state(&app).unwrap(), Some(state));
+        assert_eq!(pending_offer(state, true).unwrap(), None);
         fs::File::create(state.join(OFFERED)).unwrap();
-        assert!(!offer_needed(state).unwrap());
+        assert_eq!(pending_offer(state, false).unwrap(), None);
     }
 
     #[test]

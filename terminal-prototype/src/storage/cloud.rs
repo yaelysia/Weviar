@@ -404,12 +404,10 @@ impl Ledger {
         now: f64,
         expected: Option<u64>,
         disabled: &str,
+        hard_cap: Option<u64>,
     ) -> Result<Vec<String>> {
         let mut flags = Vec::new();
-        if remotes.is_empty() {
-            return Ok(flags);
-        }
-        let (limits, rates) = self.with_db(|ledger, db| {
+        let policies = |ledger: &mut Self, db: &mut Connection| {
             let tx = db.transaction()?;
             ledger.settle(&tx, jobs, folder, now)?;
             let (mut limits, mut rates) = (Vec::new(), Vec::new());
@@ -433,8 +431,9 @@ impl Ledger {
             }
             tx.commit()?;
             Ok((limits, rates))
-        })?;
-        if let Some(r) = limits.into_iter().min() {
+        };
+        let (limits, rates) = if remotes.is_empty() { (Vec::new(), Vec::new()) } else { self.with_db(policies)? };
+        if let Some(r) = limits.into_iter().chain(hard_cap).min() {
             ensure!(
                 !expected.is_some_and(|n| n > r),
                 "所选文件超过云盘日/月剩余流量额度。"
@@ -717,6 +716,7 @@ mod tests {
             now,
             Some(50),
             "Sync",
+            None,
         )?;
         assert_eq!(
             flags,
@@ -732,7 +732,7 @@ mod tests {
             ]
         );
         assert!(ledger
-            .flags(&[("fixture", "upload")], &[], &folder, now, Some(51), "")
+            .flags(&[("fixture", "upload")], &[], &folder, now, Some(51), "", None)
             .is_err());
         Ok(())
     }

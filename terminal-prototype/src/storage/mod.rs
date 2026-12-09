@@ -4,6 +4,7 @@ mod browse;
 pub mod cloud;
 mod controller;
 mod copy;
+mod file_read;
 pub mod helper;
 pub mod listing;
 mod locations;

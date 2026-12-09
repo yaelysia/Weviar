@@ -275,6 +275,143 @@
     }
   },
   {
+    "id": "storage.file.info",
+    "description": "查询存储中单个文件的大小和修改时间。Get file information.",
+    "keywords": [
+      "文件信息",
+      "文件大小",
+      "stat"
+    ],
+    "tags": [
+      "storage",
+      "development"
+    ],
+    "scope": "access_node",
+    "requires_rclone": true,
+    "read_only": true,
+    "direct_tool": "get_file_info",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "location": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "description": "从 list_storage_sources 返回的实际存储来源 ID。"
+            },
+            "path": {
+              "type": "string",
+              "description": "browse_files 返回的单个文件的 path，包含文件名。"
+            },
+            "connection": {
+              "type": "string",
+              "description": "成员设备必须提供 browse_files 返回的当前连接代次。"
+            },
+            "object_id": {
+              "type": "string",
+              "description": "如果选定条目包含对象 ID，原样提供。"
+            },
+            "path_error": {
+              "type": [
+                "string",
+                "boolean",
+                "null"
+              ],
+              "description": "如果条目标注路径歧义，原样保留。"
+            }
+          },
+          "required": [
+            "source",
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "location"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "storage.file.read",
+    "description": "读取本机、成员设备或云盘中单个文本文件的正文，文件最大 1 MiB。Read text from a storage file.",
+    "keywords": [
+      "读取文件",
+      "文件正文",
+      "文本",
+      "read text"
+    ],
+    "tags": [
+      "storage",
+      "development"
+    ],
+    "scope": "access_node",
+    "requires_rclone": true,
+    "read_only": true,
+    "direct_tool": "read_file",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "location": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "description": "从 list_storage_sources 返回的实际存储来源 ID。"
+            },
+            "path": {
+              "type": "string",
+              "description": "browse_files 返回的单个文件的 path，包含文件名。"
+            },
+            "connection": {
+              "type": "string",
+              "description": "成员设备必须提供 browse_files 返回的当前连接代次。"
+            },
+            "object_id": {
+              "type": "string",
+              "description": "如果选定条目包含对象 ID，原样提供。"
+            },
+            "path_error": {
+              "type": [
+                "string",
+                "boolean",
+                "null"
+              ],
+              "description": "如果条目标注路径歧义，原样保留。"
+            }
+          },
+          "required": [
+            "source",
+            "path"
+          ],
+          "additionalProperties": false
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1048576,
+          "description": "从 0 开始计数的 Unicode 字符位置，续读使用上次返回的 next_offset。"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12000,
+          "description": "本页最多返回的字符数，默认 8000。"
+        },
+        "revision": {
+          "type": "string",
+          "description": "续读时原样传入上一页的 revision。"
+        }
+      },
+      "required": [
+        "location"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
     "id": "storage.cloud.capacity",
     "description": "查询选定节点账户已配置 Rclone 云盘的容量。返回已有采样、采样时间及可能的警告；不查询服务商账单。Query cloud quota/capacity.",
     "keywords": [
