@@ -12,7 +12,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet}, fs::{self, File}, io::{BufReader, Write},
-    path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex},
+    path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
 
@@ -363,28 +363,25 @@ pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port
     Ok(profile)
 }
 
-struct Snapshot { proof: Proof, view: View }
+struct Snapshot { proof: Proof, view: View, wire: OnceLock<WireSnapshot> }
+#[derive(Clone)]
+pub(super) struct WireSnapshot {
+    pub value: Arc<Value>,
+    pub digest: String,
+}
+impl Snapshot {
+    fn wire(&self) -> Result<WireSnapshot> {
+        if let Some(wire) = self.wire.get() { return Ok(wire.clone()); }
+        // Hash the same JSON Value representation used by the v1 wire protocol.
+        let value = serde_json::to_value(&self.proof)?;
+        let digest = hash(&serde_json::to_vec(&value)?);
+        let _ = self.wire.set(WireSnapshot {value: Arc::new(value), digest});
+        Ok(self.wire.get().expect("wire snapshot initialized").clone())
+    }
+}
 struct Cached { path: PathBuf, identity:(u64,u128), stamp: SystemTime, len:u64, data:Arc<Snapshot> }
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 
-#[cfg(unix)]
-fn ledger_identity(_: &File, metadata: &fs::Metadata) -> Option<(u64, u128)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((metadata.dev(), metadata.ino().into()))
-}
-
-#[cfg(windows)]
-fn ledger_identity(file: &File, _: &fs::Metadata) -> Option<(u64, u128)> {
-    use std::{mem::size_of, os::windows::io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO};
-    let mut info = FILE_ID_INFO::default();
-    let result = unsafe {
-        GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo,
-            (&mut info as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32)
-    };
-    let id = u128::from_le_bytes(info.FileId.Identifier);
-    (result != 0 && id != 0).then_some((info.VolumeSerialNumber, id))
-}
 
 fn verified_view(proof:&Proof)->Result<View> {
     let view=proof.verify()?;
@@ -404,7 +401,7 @@ fn verified_view(proof:&Proof)->Result<View> {
 
 fn checked(proof: Proof) -> Result<Snapshot> {
     let view=verified_view(&proof)?;
-    Ok(Snapshot {proof,view})
+    Ok(Snapshot {proof,view,wire:OnceLock::new()})
 }
 
 // The privileged Windows helper must never persist anything through the
@@ -437,7 +434,7 @@ fn load(state:&Path) -> Result<Option<Arc<Snapshot>>> {
     let stamp = meta.modified()?;
     // Store only the identity. A retained read handle prevents Windows from
     // atomically replacing the roster even when that handle shares deletion.
-    let identity = ledger_identity(&file, &meta);
+    let identity = super::file_identity(&file, &meta);
     let cached = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = cached.as_ref().filter(|c| c.path==path && Some(c.identity)==identity && c.len==meta.len() && c.stamp==stamp) {
         return Ok(Some(Arc::clone(&c.data)));
@@ -519,14 +516,24 @@ pub fn enrollments_active(state:&Path, local:&Profile, remote:&Profile)->Result<
     let Some(s)=load(state)? else {return Ok(false);};
     Ok([local,remote].iter().all(|p|permits(&s.view,&p.endpoint,&p.member,&p.incarnation)))
 }
-pub fn export_for(state:&Path,local:&Profile,endpoint:&str,member:&str,incarnation:&str)->Result<Value> {
+pub(super) fn export_for_snapshot(state:&Path,local:&Profile,endpoint:&str,member:&str,incarnation:&str)->Result<WireSnapshot> {
     let s=load(state)?.context("本机尚未加入织域。")?;
     ensure!(permits(&s.view,&local.endpoint,&local.member,&local.incarnation) &&
         permits(&s.view,endpoint,member,incarnation),"成员身份已变化，无法提供现役名册。");
-    Ok(serde_json::to_value(&s.proof)?)
+    s.wire()
+}
+pub fn export_for(state:&Path,local:&Profile,endpoint:&str,member:&str,incarnation:&str)->Result<Value> {
+    Ok((*export_for_snapshot(state,local,endpoint,member,incarnation)?.value).clone())
+}
+pub(super) fn export_snapshot(state:&Path) -> Result<WireSnapshot> {
+    load(state)?.context("本机尚未加入织域。")?.wire()
 }
 pub fn export(state:&Path) -> Result<Value> {
-    Ok(serde_json::to_value(&load(state)?.context("本机尚未加入织域。")?.proof)?)
+    Ok((*export_snapshot(state)?.value).clone())
+}
+pub(super) fn roster_revision(state:&Path) -> Result<Option<(String, Vec<Profile>, Vec<Profile>, Vec<Profile>, String)>> {
+    let Some(s) = load(state)? else { return Ok(None); };
+    Ok(Some((s.proof.domain.clone(),s.view.active(),history_of(&s),s.view.conflicted(),s.wire()?.digest)))
 }
 pub fn history(state:&Path) -> Result<Vec<Profile>> {
     Ok(load(state)?.map_or_else(Vec::new, |s| history_of(&s)))

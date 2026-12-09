@@ -306,7 +306,7 @@ impl Gateway {
             h.target_member.as_ref().is_none_or(|m|m==&local.member), "目标成员身份已变化。");
         let before = mesh::active(&self.state)?;
         if h.action == Action::Ssh { ensure!(before.iter().any(|p|p.same_enrollment(&local)),"本机已退出织域。"); }
-        let local_hash = if matches!(h.action, Action::Admit|Action::Depart) { String::new() } else { digest(&mesh::export(&self.state)?)? };
+        let local_hash = if matches!(h.action, Action::Admit|Action::Depart) { String::new() } else { mesh::export_snapshot(&self.state)?.digest };
         let nonce = nonce()?;
         let signature = sign_for(&self.state,&local,&transcript("server",&h,&nonce,&local_hash,"")?)?;
         write(&mut socket,&Challenge { nonce:nonce.clone(),digest:local_hash.clone(),signature,ended:None },HEADER_LIMIT)?;
@@ -395,7 +395,7 @@ impl Gateway {
                 mesh::merge(&self.state,proof)?;
             }
         }
-        let _ = node.apply_mesh();
+        let _ = node.apply_mesh_cached();
         let effective = mesh::active(&self.state)?;
         if !effective.iter().any(matches) {
             ensure!(h.action == Action::Sync,"成员已退役。");
@@ -407,9 +407,8 @@ impl Gateway {
             ensure!(h.action == Action::Sync,"本机已退出织域。");
             return respond(&mut socket,Reply {projects:None,proof:mesh::removal_proof(&self.state,&local)?,applied:node.mesh_revocations_applied()});
         }
-        let proof = mesh::export_for(&self.state,&local,&h.from,&h.member,&h.incarnation)?;
-        let changed = digest(&proof)? != supplied;
-        let proof = changed.then_some(proof);
+        let snapshot = mesh::export_for_snapshot(&self.state,&local,&h.from,&h.member,&h.incarnation)?;
+        let proof = (snapshot.digest != supplied).then(|| (*snapshot.value).clone());
         if h.action == Action::Sync {
             let mut reply = Reply {projects:None,proof,applied:node.mesh_access_applied(&h.from,&h.member,&h.incarnation)};
             if let Some(offer) = &req.projects {
@@ -430,7 +429,7 @@ impl Gateway {
                         return respond(&mut socket, reply);
                     }
                 };
-                let hash = digest(&catalog)?;
+                let hash = catalog.digest.clone();
                 let changed = hash != offer.digest;
                 reply.projects = Some(hash);
                 respond(&mut socket, reply)?;
@@ -438,7 +437,7 @@ impl Gateway {
                     let incoming = projects::Catalog::receive(&mut socket)?;
                     ensure!(digest(&incoming)? == offer.digest, "项目总表与成员签名不匹配。");
                     if projects::incorporate(&self.state, &local, target, incoming)? { node.schedule_project_sync(); }
-                    catalog.send(&mut socket)?;
+                    catalog.table.send(&mut socket)?;
                 }
                 return Ok(());
             }

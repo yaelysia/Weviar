@@ -15,6 +15,33 @@ pub mod update;
 
 pub const POLL: Duration = Duration::from_millis(200);
 
+// Reuse the roster's handle-based identity for immutable file snapshots.
+// Retain only metadata, never an open handle that blocks Windows replacement.
+#[cfg(unix)]
+fn file_identity(_: &File, metadata: &fs::Metadata) -> Option<(u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino().into()))
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File, _: &fs::Metadata) -> Option<(u64, u128)> {
+    use std::{mem::size_of, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO};
+    let mut info = FILE_ID_INFO::default();
+    let result = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32)
+    };
+    let id = u128::from_le_bytes(info.FileId.Identifier);
+    (result != 0 && id != 0).then_some((info.VolumeSerialNumber, id))
+}
+
+pub(crate) type FileStamp = ((u64, u128), std::time::SystemTime, u64);
+pub(crate) fn snapshot_stamp(file: &File) -> Option<FileStamp> {
+    let meta = file.metadata().ok()?;
+    Some((file_identity(file, &meta)?, meta.modified().ok()?, meta.len()))
+}
+
 pub fn private_directory(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
