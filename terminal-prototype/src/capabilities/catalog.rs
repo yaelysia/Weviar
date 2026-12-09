@@ -425,7 +425,6 @@ mod tests {
             assert!(names.insert(tool["name"].as_str().unwrap()));
         }
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(operations().len(),105);
         for op in operations() {
             assert!(ids.insert(op.id.as_str()));
             if let Some(name) = &op.direct_tool {
@@ -505,11 +504,23 @@ mod tests {
         let a=call("list_capabilities",json!({"query":"copy-files","limit":1})).unwrap();
         assert_eq!(a["matches"][0]["id"],"storage.transfer.start");
         let first=call("list_capabilities",json!({"limit":1})).unwrap();
-        let groups=first["groups"].as_array().unwrap();
-        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),105);
-        assert_eq!(groups.iter().map(|v|v["direct_tools"].as_u64().unwrap()).sum::<u64>(),33);
-        let storage=call("list_capabilities",json!({"domain":"storage","limit":1})).unwrap();
-        assert_eq!(storage["groups"].as_array().unwrap().iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),12);
+        for domain in [None,Some("storage")] {
+            let args=match domain {
+                Some(domain)=>json!({"domain":domain,"limit":1}),
+                None=>json!({"limit":1}),
+            };
+            let listed=call("list_capabilities",args).unwrap();
+            let mut grouped:BTreeMap<&str,Vec<&Operation>>=BTreeMap::new();
+            for op in operations().iter().filter(|op|domain.is_none_or(|d|op.domain()==d)) {
+                grouped.entry(op.group()).or_default().push(op);
+            }
+            let expected:Vec<_>=grouped.iter().map(|(group,ops)|json!({
+                "group":group,"domain":ops[0].domain(),"total":ops.len(),
+                "direct_tools":ops.iter().filter(|op|op.direct_tool.is_some()).count(),
+            })).collect();
+            assert_eq!(listed["groups"],json!(expected));
+            assert_eq!(listed["total"],json!(grouped.values().map(Vec::len).sum::<usize>()));
+        }
         let next=call("list_capabilities",json!({"limit":1,"cursor":first["next_cursor"]})).unwrap();
         assert!(next.get("groups").is_none());
     }
@@ -519,21 +530,33 @@ mod tests {
         assert_eq!(r["matches"][0]["id"],"storage.cloud.capacity");
         assert!(r["matches"][0]["inputSchema"].is_object());
         let all=call("list_capabilities",json!({"domain":"storage","limit":2})).unwrap();
+        let expected=operations().iter().filter(|op|op.domain()=="storage")
+            .map(|op|op.id.clone()).collect::<std::collections::HashSet<_>>();
         assert_eq!(all["matches"].as_array().unwrap().len(),2);
-        assert_eq!(all["total"],12);
+        assert_eq!(all["total"],json!(expected.len()));
         let mut cursor=all["next_cursor"].clone();
         let mut ids=all["matches"].as_array().unwrap().iter()
             .map(|row|row["id"].as_str().unwrap().to_owned()).collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids.len(),all["matches"].as_array().unwrap().len());
         while !cursor.is_null() {
             let next=call("list_capabilities",json!({"domain":"storage","limit":2,"cursor":cursor})).unwrap();
-            for row in next["matches"].as_array().unwrap() {
+            assert_eq!(next["total"],all["total"]);
+            let page=next["matches"].as_array().unwrap();
+            assert!(!page.is_empty() && page.len()<=2);
+            for row in page {
                 assert!(ids.insert(row["id"].as_str().unwrap().to_owned()));
             }
             cursor=next["next_cursor"].clone();
         }
-        assert_eq!(ids.len(),12);
+        assert_eq!(ids,expected);
         let group=call("describe_capability",json!({"group":"agent.claude"})).unwrap();
-        assert_eq!(group["operations"].as_array().unwrap().len(),41);
+        let rows=group["operations"].as_array().unwrap();
+        let ids=rows.iter().map(|row|row["id"].as_str().unwrap())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids.len(),rows.len());
+        let expected=operations().iter().filter(|op|op.group()=="agent.claude")
+            .map(|op|op.id.as_str()).collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids,expected);
         let denied=call("list_capabilities",json!({"device":"shared","group":"agent.claude","available_only":true})).unwrap();
         assert_eq!(denied["total"],0);
         let old=call("list_capabilities",json!({})).unwrap();

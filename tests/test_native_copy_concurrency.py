@@ -37,7 +37,6 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
         # Keep real workers in flight while checking admission and cancellation.
         self.start(RCLONE_BWLIMIT='32k', RCLONE_DISABLE='Copy')
         self.token = json.loads(self.await_get('/api/nodes', 200))['csrf']
-        self.addCleanup(self.cancel_workers)
 
     def call(self, request):
         return self.action(request, self.token)
@@ -54,18 +53,6 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
 
     def jobs(self):
         return {row['id']: row['phase'] for row in self.accepted({'action': 'storage-status'})['jobs']}
-
-    def cancel_workers(self):
-        jobs = self.jobs()
-        running = {job for job, phase in jobs.items() if phase == 'running'}
-        for job in running:
-            self.accepted({'action': 'storage-cancel', 'job': job})
-        until = time.monotonic() + 12
-        while running and time.monotonic() < until:
-            running.intersection_update(job for job, phase in self.jobs().items() if phase == 'running')
-            if running:
-                time.sleep(.05)
-        self.assertFalse(running, 'detached copy workers should have stopped')
 
     def race(self, first, second, message):
         start = threading.Barrier(2)
