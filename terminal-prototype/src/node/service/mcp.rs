@@ -57,36 +57,52 @@ fn mesh_status(mesh: &Value) -> Value {
 pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
     let local = node.local()?;
     let local_id = identity(node,&local);
-    let mut directory: BTreeMap<String,Value> = node.peers.directory(&local,None)?.0
+    let directory: BTreeMap<String,Value> = node.peers.directory(&local,None)?.0
         .into_iter().filter_map(|v| {
             let id = v["id"].as_str()?.to_owned();
             (id != local_id).then_some((id,v))
         }).collect();
     let mesh = mesh_status(&node.mesh_panel());
-    let mut members: BTreeMap<&str, &Value> = mesh["members"].as_array().into_iter().flatten()
-        .filter(|m| m["local"] != true).filter_map(|m| Some((m["endpoint"].as_str()?, m))).collect();
-    members.remove(local_id.as_str());
-    let mut conflicts: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
-    for row in mesh["conflicts"].as_array().into_iter().flatten() {
-        if let Some(id) = row["endpoint"].as_str() { conflicts.entry(id).or_default().push(row); }
-    }
-    let local_conflicts = conflicts.remove(local_id.as_str()).unwrap_or_default();
-    for id in conflicts.keys() { members.remove(id); }
+    let local_conflicts: Vec<_> = mesh["conflicts"].as_array().into_iter().flatten()
+        .filter(|m| m["endpoint"] == local_id).collect();
     let local_member = mesh["members"].as_array().into_iter().flatten()
         .chain(local_conflicts.iter().copied()).find(|m| m["local"] == true).unwrap_or(&Value::Null);
-    let pending = mesh["migration_pending"].as_array();
     let mut rows = vec![json!({"id":local_id,"name":local["name"],"platform":local["platform"],
         "version":local["version"],"membership":mesh["membership"],"member":local_member["member"],"incarnation":local_member["incarnation"],
         "access_applied":local_member["applied"],"conflicts":local_conflicts,"membership_error":mesh["error"],
         "local":true,"paired":false,"connection_state":"local","reachable":true,"ssh_enabled":local["ssh_enabled"],
         "capabilities":local["capabilities"],"capability_source":"local","ssh_account":local["ssh_account"],
         "resources":node.resources.value(),"rclone_present":storage::rclone::program(&node.app).is_some()})];
+    rows.extend(peer_rows(&local_id, &mesh, node.peers.panel(), directory));
+    Ok(rows)
+}
+
+fn peer_rows(local_id: &str, mesh: &Value, peers: Vec<Value>, mut directory: BTreeMap<String, Value>) -> Vec<Value> {
+    let mut members: BTreeMap<&str, &Value> = mesh["members"].as_array().into_iter().flatten()
+        .filter(|m| m["local"] != true).filter_map(|m| Some((m["endpoint"].as_str()?, m))).collect();
+    members.remove(local_id);
+    let mut conflicts: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for row in mesh["conflicts"].as_array().into_iter().flatten() {
+        if let Some(id) = row["endpoint"].as_str().filter(|id| *id != local_id) {
+            conflicts.entry(id).or_default().push(row);
+        }
+    }
+    for id in conflicts.keys() { members.remove(id); }
+    let pending = mesh["migration_pending"].as_array();
+    let mut rows = Vec::new();
     let now: DateTime<Utc> = std::time::SystemTime::now().into();
-    for peer in node.peers.panel() {
+    for peer in peers {
         let Some(id) = peer["endpoint"].as_str() else { continue };
         if id == local_id { continue; }
         // An endpoint conflict has no single accepted identity or connection.
         if conflicts.contains_key(id) { members.remove(id); continue; }
+        // Membership and probe projections are sampled separately. A replaced
+        // enrollment/account must not inherit the old connection's online state
+        // or capabilities; leave its current member below as an unknown device.
+        if members.get(id).is_some_and(|m| peer["mesh_member"] != m["member"]
+            || peer["mesh_incarnation"] != m["incarnation"] || peer["ssh_user"] != m["ssh_user"]) {
+            continue;
+        }
         let member = members.remove(id);
         if member.is_none() && !pending.is_some_and(|ids| ids.iter().any(|v| v == id)) { continue; }
         let shared = directory.remove(id).unwrap_or_default();
@@ -137,13 +153,49 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
             "ssh_enabled":null,"connection_state":"unknown","reachable":null,"connection":null,
             "capabilities":[],"capability_source":"membership","resources":null}));
     }
-    rows[1..].sort_by(|a,b| a["id"].as_str().cmp(&b["id"].as_str()));
-    Ok(rows)
+    rows.sort_by(|a,b| a["id"].as_str().cmp(&b["id"].as_str()));
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_diagnostics_do_not_attach_a_previous_enrollment_or_account_probe() {
+        let member = json!({"endpoint":"peer","member":"current-member","incarnation":"current-incarnation",
+            "ssh_user":"current-account","status":"active","name":"Current device","applied":true});
+        let mesh = json!({"members":[member],"migration_pending":[]});
+        let peer = json!({"endpoint":"peer","mesh_member":"current-member","mesh_incarnation":"current-incarnation",
+            "ssh_user":"current-account","last_checked":Utc::now().to_rfc3339(),"connection":"current-connection",
+            "result":{"node":{"name":"Verified device","capabilities":["fixture.capability"],"ssh_enabled":true}}});
+        let current = peer_rows("local", &mesh, vec![peer.clone()], BTreeMap::new());
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0]["connection_state"], "online");
+        assert_eq!(current[0]["connection"], "current-connection");
+        for field in ["mesh_member", "mesh_incarnation", "ssh_user"] {
+            let mut stale = peer.clone();
+            stale[field] = "previous-identity".into();
+            let rows = peer_rows("local", &mesh, vec![stale], BTreeMap::new());
+            assert_eq!(rows.len(), 1, "{field}");
+            assert_eq!(rows[0]["member"], "current-member");
+            assert_eq!(rows[0]["ssh_account"], "current-account");
+            assert_eq!(rows[0]["membership"], "active");
+            assert_eq!(rows[0]["connection_state"], "unknown", "{field}");
+            assert_eq!(rows[0]["paired"], false);
+            assert!(rows[0]["connection"].is_null());
+            assert_eq!(rows[0]["capabilities"], json!([]));
+        }
+        // Legacy pairs still appear during migration without a mesh identity.
+        let mut legacy = peer;
+        legacy.as_object_mut().unwrap().remove("mesh_member");
+        legacy.as_object_mut().unwrap().remove("mesh_incarnation");
+        let rows = peer_rows("local", &json!({"members":[],"migration_pending":["peer"]}),
+            vec![legacy], BTreeMap::new());
+        assert_eq!(rows[0]["membership"], "migration_pending");
+        assert_eq!(rows[0]["paired"], true);
+        assert_eq!(rows[0]["connection_state"], "online");
+    }
 
     #[test]
     fn mesh_diagnostics_use_actual_membership_and_a_public_projection() {
