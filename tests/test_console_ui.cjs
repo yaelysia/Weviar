@@ -33,6 +33,13 @@ async function exerciseNode() {
     const calls = [];
     let sessions = [{id: sessionId, pid: 24831, attached: false}];
     let listMode = 'deferred', finishFirstList, copied, opened, launchCommand = '';
+    let failReads = false, holdRead = false, rejectRead, eventStream;
+    window.EventSource = class {
+        constructor() { this.handlers = {}; eventStream = this; }
+        addEventListener(name, handler) { this.handlers[name] = handler; }
+        send(name, value) { this.handlers[name]({data: JSON.stringify(value)}); }
+        close() {}
+    };
     const narrow = window.innerWidth < 500;
     const confirmAction = () => {
         check($id('confirm-dialog').open, 'missing action confirmation');
@@ -56,6 +63,8 @@ async function exerciseNode() {
     }
     window.fetch = async (url, options = {}) => {
         check(url === '/api/nodes', 'unexpected endpoint ' + url);
+        if (!options.body && holdRead) await new Promise((resolve, reject) => { rejectRead = reject; });
+        if (!options.body && failReads) throw new TypeError('synthetic connection loss');
         let value = panel;
         if (options.body) {
             const p = JSON.parse(options.body);
@@ -89,6 +98,24 @@ async function exerciseNode() {
     await until(() => !$id('mesh-settings').disabled, 'node snapshot not rendered');
     const nav = $id('workspace-tabs');
     check(!$id('overview-view').hidden && $id('device-view').hidden, 'overview is not a separate initial workspace');
+    eventStream.send('snapshot', panel);
+    failReads = true;
+    await load();
+    check($id('current-device').dataset.tone === 'error' && $id('summary').textContent.includes('连接中断'), 'failed read did not indicate disconnection');
+    clickText(nav, '设备');
+    check($id('current-device').dataset.tone === 'error' && $id('summary').textContent.includes('连接中断'), 'navigation presented stale data as a live connection');
+    failReads = false;
+    eventStream.send('patch', {local_resources: {sampled_at: Date.now() / 1000}});
+    check($id('current-device').dataset.tone === 'good' && $id('summary').textContent.includes('已连接织域') && $id('api-error').hidden,
+        'resource-only push did not restore the connection indicator');
+    holdRead = true;
+    const delayedRead = load();
+    await until(() => rejectRead, 'delayed read was not started');
+    eventStream.send('patch', {local_resources: {sampled_at: Date.now() / 1000}});
+    holdRead = false;
+    rejectRead(new TypeError('superseded read failed'));
+    await delayedRead;
+    check($id('current-device').dataset.tone === 'good' && $id('api-error').hidden, 'older read failure overrode a newer live update');
     const theme = mode => $id('theme-mode-seg').querySelector('[data-mode="' + mode + '"]');
     theme('dark').click();
     check(document.documentElement.dataset.theme === 'dark' && theme('dark').getAttribute('aria-pressed') === 'true'
@@ -106,14 +133,18 @@ async function exerciseNode() {
     check(!$id('command-dialog').open && $id('device-title').textContent === 'Server', 'command did not select the matching peer');
     $id('node-name').dispatchEvent(new KeyboardEvent('keydown', {key:'/', bubbles:true}));
     check(!$id('command-dialog').open, 'slash shortcut intercepted text entry');
-    clickText(nav, '设备');
+    const deviceTab = [...nav.querySelectorAll('button')].find(item => item.textContent.trim() === '设备');
+    deviceTab.focus(); deviceTab.click();
+    check(deviceTab.isConnected && document.activeElement === deviceTab, 'workspace navigation discarded keyboard focus');
     const topRect = nav.getBoundingClientRect();
     check(topRect.top === 0 && topRect.height === 50, 'global navigation is not in the 50px header');
     check($id('node-toolbar').getBoundingClientRect().height === 46, 'tool row does not match storage height');
     check($id('devices').querySelectorAll('.device-group').length === 2, 'expected local and mesh members');
     const device = name => [...$id('devices').querySelectorAll('.device-button')].find(row => row.querySelector('.device-label').textContent === name);
     check(!device('Shared only'), 'untrusted directory row offered as a member');
-    device('Server').click();
+    const serverButton = device('Server');
+    serverButton.focus(); serverButton.click();
+    check(serverButton.isConnected && document.activeElement === serverButton, 'device selection discarded keyboard focus');
     check($id('device-facts').textContent.includes('ubuntu') && $id('device-facts').textContent.includes('Iroh IP 直连'), 'missing actual connection fields');
     $id('node-details-toggle').click();
     check($id('connection-details').hidden, 'details did not collapse');
@@ -130,7 +161,9 @@ async function exerciseNode() {
     clickText(nav, '本机设置');
     check(!$id('setting-ssh').hidden && $id('setting-name').hidden && $id('devices').hidden, 'settings categories not isolated');
     const category = name => [...$id('settings-nav').querySelectorAll('button')].find(row => row.textContent.trim() === name);
-    category('设备名称').click();
+    const nameCategory = category('设备名称');
+    nameCategory.focus(); nameCategory.click();
+    check(nameCategory.isConnected && document.activeElement === nameCategory, 'settings selection discarded keyboard focus');
     $id('node-name').value = 'Desk renamed';
     category('SSH 接入').click();
     check($id('local-port').disabled && !$id('disable').hidden, 'SSH settings lost backend state');
@@ -170,7 +203,9 @@ async function exerciseNode() {
     $id('exit-node-service').click();
     confirmAction();
     await until(() => calls.some(p => p.action === 'exit-node') && !operation, 'service exit did not use original API');
-    check($id('api-error').textContent.includes('正在安装更新') && !$id('node-workspace').hidden, 'failed exit did not preserve panel');
+    check($id('toast-stack').textContent.includes('正在安装更新') && !$id('node-workspace').hidden, 'failed exit did not preserve panel or explain failure');
+    await load();
+    check($id('toast-stack').textContent.includes('正在安装更新'), 'snapshot refresh swallowed the operation error');
     check(nav.getBoundingClientRect().top === topRect.top, 'settings moved global tabs');
     $id('back-device').click();
     device('Server').click();
@@ -312,12 +347,13 @@ async function exerciseManagement() {
     const endpoint='a'.repeat(64), shared='b'.repeat(64);
     const caps=['node.management.v1','terminal.ssh'];
     const local={name:'Local',version:'0.8.10',platform:'linux',capabilities:caps};
-    const remote={name:'Remote',version:'0.8.10',platform:'linux',capabilities:caps};
+    const remote={name:'Remote',version:'0.8.10',platform:'linux',capabilities:caps,control_version:1};
     const panel={local,csrf:'fixture',mesh:{domain:'mesh',members:[{endpoint,incarnation:'v1',name:'Remote',applied:true}],migration_pending:[]},directory:[{id:endpoint,...remote},{id:shared,name:'Shared',platform:'linux',capabilities:caps}],
         storage_devices:[{id:'peer/'+endpoint,kind:'peer',connection:'pair-1'}],
         peers:[{endpoint,ssh_user:'alice',result:{node:remote,route:'direct'},last_checked:new Date().toISOString()}]};
     const calls=[];
     let failNetwork=false, releaseLookups=0, serverConnection='pair-1';
+    let holdProcess=false, releaseProcess, processSample=1, processCpu=3, processWarning='采样暂时失败，保留上次结果';
     async function decide(accept) {
         const confirm = $id('confirm-dialog');
         await until(() => confirm.open, '缺少危险操作确认');
@@ -360,7 +396,10 @@ async function exerciseManagement() {
                 if(p.operation==='cloud-capacity')value={quota:{total:4096,used:1024,free:3072}};
                 if(p.operation==='cloud-policy')policy=p.params.policy;
                 if(p.operation==='agent-info')value={agents:[{id:'codex',installed:true,version:'codex 1.0',ready:true,skill:true,job:{phase:'idle'}}]};
-                if(p.operation==='process-list')value={total:1,protected_pid:99,cpu_note:'test',processes:[{pid:42,name:'worker',cpu:3,memory:1024,identity:'fixture-process'}]};
+                if(['process-list','process-refresh'].includes(p.operation)){
+                    value={sampled_at:processSample,refreshing:true,warning:processWarning,total:1,protected_pid:99,cpu_note:'test',processes:[{pid:42,name:'worker',cpu:processCpu,memory:1024,identity:'fixture-process'}]};
+                    if(holdProcess)await new Promise(resolve=>{releaseProcess=resolve;});
+                }
                 if(p.operation==='power-info')value={supported:['reboot'],job:{phase:'idle'}};
                 if(p.operation==='network'){
                     if(failNetwork)return new Response(JSON.stringify({error:'无法读取网络'}),{status:503});
@@ -411,9 +450,43 @@ async function exerciseManagement() {
     await until(()=>!body.inert&&calls.some(p=>p.operation==='cloud-policy'&&p.params.remote==='archive'),
                 'Cloud policy escaped the selected remote on a capacity error');
     await tab('Agent 状态','codex 1.0');
-    await tab('进程监控','worker');click(body,'结束');
+    await tab('进程监控','worker');
+    check($id('management-message').textContent===processWarning,'读取完成时清除了采样失败提示');
+    processWarning='';
+    // A sampling response already in flight must not invalidate an open confirmation.
+    holdProcess=true;processSample++;
+    await until(()=>releaseProcess,'No automatic process sampling');
+    const stopBeforeConfirmation=buttonNamed('结束');
+    click(body,'结束');
+    await until(()=>$id('confirm-dialog').open,'缺少进程确认');
+    holdProcess=false;releaseProcess();releaseProcess=null;
+    await new Promise(resolve=>setTimeout(resolve,20));
+    check(stopBeforeConfirmation.isConnected,'自动采样替换了正在确认的进程操作');
     await decide(false);
     check(!calls.some(p=>p.operation==='process-terminate'),'取消确认后仍执行了操作');
+    // Polling preserves a draft filter and continues to update process measurements.
+    const search=body.querySelector('[aria-label="PID / 进程名称"]');
+    search.value='unfinished filter';search.focus();processSample++;processCpu=7;
+    await until(()=>body.textContent.includes('7.0%'),'编辑筛选时进程采样没有继续刷新');
+    check(!$id('management-message').textContent.includes('采样暂时失败'),'采样恢复后保留了过期错误');
+    check(search.isConnected&&search.value==='unfinished filter'&&document.activeElement===search,'自动采样丢失了进程筛选输入或焦点');
+    search.blur();
+    // Manual refresh is a single in-flight operation, including while background sampling exists.
+    holdProcess=true;
+    await until(()=>releaseProcess,'No background process refresh');
+    const releaseOld=releaseProcess;
+    processSample++;processCpu=9;
+    click(dialog,'刷新当前页');
+    await until(()=>releaseProcess!==releaseOld,'Manual process refresh not issued');
+    check($id('management-refresh').disabled&&body.inert,'手动采样未锁定重复刷新');
+    const refreshes=calls.filter(p=>p.operation==='process-refresh').length;
+    $id('management-refresh').click();
+    check(calls.filter(p=>p.operation==='process-refresh').length===refreshes,'重复点击并发采样');
+    holdProcess=false;releaseProcess();releaseProcess=null;
+    await until(()=>!body.inert&&body.textContent.includes('9.0%'),'Manual process refresh did not settle');
+    releaseOld();
+    await new Promise(resolve=>setTimeout(resolve,20));
+    check(body.textContent.includes('9.0%'),'较旧的自动采样覆盖了手动刷新结果');
     click(body,'结束');await decide(true);
     await until(()=>!body.inert&&calls.some(p=>p.operation==='process-terminate'),'Process operation missing');
     await tab('电源控制','重启设备');click(body,'重启设备');await decide(true);
@@ -509,16 +582,20 @@ async function exerciseProjects() {
             result:{node:{name:'Windows 节点',capabilities:['terminal.sessions']},resources:{sampled_at:1}}}]};
     const calls = [], projects = [];
     let opened, answered=false, deferPath, delayedPath, lostCreation=true;
+    let holdCatalog=false, releaseCatalog, holdLaunch=false, releaseLaunch;
     const heldReads = new Map();
     let holdSessions, releaseSessions;
     const task={id:'codex_fixture',project_binding:{id:'p'},phase:'waiting_input'};
-    window.open = ()=>({location:{replace(url){opened=url;}},close(){}});
+    window.open = ()=>({closed:false,location:{replace(url){opened=url;}},close(){this.closed=true;}});
     window.fetch = async (_,options={})=>{
         const p=options.body && JSON.parse(options.body);
         let value=panel;
         if (p) {
             calls.push(p);
-            if (p.action==='project-list') value={projects,devices,local_device_id:a};
+            if (p.action==='project-list') {
+                if (holdCatalog) await new Promise(resolve=>{releaseCatalog=resolve;});
+                value={projects,devices,local_device_id:a};
+            }
             else if (p.action==='storage-browse') {
                 let path=p.location.path;
                 if (deferPath && path===deferPath) await new Promise(resolve=>{delayedPath=resolve;});
@@ -549,7 +626,10 @@ async function exerciseProjects() {
             } else if (p.operation==='project-agent-sessions') {
                 if (holdSessions===p.params.project_id) await new Promise(resolve=>{releaseSessions=resolve;});
                 value={sessions:p.endpoint===b?[{id:'linked-session',label:'原生会话',path:'W:\\',main_directory:'d1'}]:[]};
-            } else if (p.operation==='project-agent-open') value=p.params.agent==='codex'?{record:task}:{route:'native-route',session:p.params.session};
+            } else if (p.operation==='project-agent-open') {
+                if (holdLaunch) await new Promise(resolve=>{releaseLaunch=resolve;});
+                value=p.params.agent==='codex'?{record:task}:{route:'native-route',session:p.params.session};
+            }
             else if (p.operation==='agent-info') value={agents:[],codex_owner_tasks:true};
             else if (p.operation==='codex-task-list') value={jobs:[task],total:1};
             else if (p.operation==='codex-task-get') value={...task,result:{content:[{text:'合成输出'}]},pending:answered?[]:[
@@ -577,6 +657,14 @@ async function exerciseProjects() {
     await until(()=>calls.filter(p=>p.action==='project-list').length>beforeRevision,'SSE 项目版本变化未触发读取');
     await new Promise(r=>setTimeout(r,0));
     check(!id('project-empty').hidden,'空项目列表缺少首次创建引导');
+    const beforeRefresh=calls.filter(p=>p.action==='project-list').length;
+    holdCatalog=true;
+    for (let i=0;i<6;i++) id('project-refresh').click();
+    await until(()=>releaseCatalog,'没有发起项目刷新');
+    check(calls.filter(p=>p.action==='project-list').length===beforeRefresh+1,
+        '连续刷新发起了重复的在途项目列表请求');
+    holdCatalog=false;releaseCatalog();
+    await until(()=>!id('project-refresh').disabled,'项目刷新完成后未恢复刷新按钮');
     id('project-empty-create').click();
     check(id('picker-mkdir').closest('dialog')===id('project-picker'),'新建文件夹未包含在选择器');
     id('picker-name').value='测试项目';
@@ -800,6 +888,34 @@ async function exerciseProjects() {
     holdSessions=null;releaseSessions();await new Promise(r=>setTimeout(r,0));
     check(id('agent-project-task').value==='' && id('agent-project-main').value==='another-dir' &&
         id('agent-project-device').value===a && id('project-title').textContent==='另一个项目','旧项目请求覆盖了新项目的上下文');
+
+    // The inline launcher allows navigation while the original operation is
+    // pending. Finish that operation without replacing the new project's form.
+    click(id('agent-project-kind'),'Claude Code');
+    await until(()=>!id('agent-project-submit').disabled,'新项目 Claude 未就绪');
+    opened=null;holdLaunch=true;releaseLaunch=null;
+    id('agent-project-form').requestSubmit();
+    await until(()=>releaseLaunch,'没有发起等待中的 Claude 打开请求');
+    projectButton('测试项目').click();
+    await until(()=>!id('agent-project-submit').disabled,'切换项目后未恢复主目录');
+    id('agent-project-task').value='当前项目草稿';
+    holdLaunch=false;releaseLaunch();
+    await until(()=>opened,'切换项目后丢弃了已创建的 Claude 会话');
+    check(id('project-title').textContent==='测试项目' && id('agent-project-task').value==='当前项目草稿',
+        '完成原项目 Claude 请求覆盖了新项目的草稿');
+
+    holdLaunch=true;releaseLaunch=null;
+    id('toast-stack').replaceChildren();
+    id('agent-project-form').requestSubmit();
+    await until(()=>releaseLaunch,'没有发起等待中的 Codex 提交');
+    projectButton('另一个项目').click();
+    await until(()=>!id('agent-project-submit').disabled,'再次切换项目后未恢复主目录');
+    click(id('agent-project-kind'),'Codex');
+    id('agent-project-task').value='另一个项目的新草稿';
+    holdLaunch=false;releaseLaunch();
+    await until(()=>id('toast-stack').textContent.includes(task.id),'切换项目后遗漏已受理的 Codex 任务反馈');
+    check(!id('management-dialog').open && id('project-title').textContent==='另一个项目' &&
+        id('agent-project-task').value==='另一个项目的新草稿','原项目受理结果打断了当前项目');
     projects.splice(0,projects.length,{id:'second',name:'同一时间新增的项目',needs_directory:true,directories:[]});
     id('project-refresh').click();
     await until(()=>id('project-agent-dialog').hidden && id('project-title').textContent==='同一时间新增的项目',
@@ -809,3 +925,96 @@ async function exerciseProjects() {
         !id('project-remove').disabled, '空项目应允许补目录或删除，并暂停 Agent 启动');
 }
 test('项目选择器登记真实目录并在选定执行设备上恢复原生会话', t=>browserCheck(t,'nodes.html',exerciseProjects));
+
+async function exerciseConsoleFeedback() {
+    const id = key => document.getElementById(key);
+    const check = (value, message) => { if (!value) throw Error(message); };
+    const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const panel = {local:{name:'反馈测试节点',platform:'linux',version:'fixture',capabilities:[]},
+        peers:[],directory:[],storage_devices:[],csrf:'fixture'};
+    window.fetch = async (_, options = {}) => {
+        const action = options.body && JSON.parse(options.body).action;
+        const value = !action ? panel : action === 'storage-cloud-summary' ? {remotes:[]}
+            : action === 'storage-status' ? {jobs:[]} : {sources:[],available:true};
+        return new Response(JSON.stringify(value));
+    };
+    window.EventSource = class { addEventListener() {} close() {} };
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', {configurable:true,get:()=>hidden});
+    await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once:true}));
+    await tick(0);
+
+    const first = WeviarUI.confirm({title:'第一项操作'});
+    id('confirm-accept').click();
+    const second = WeviarUI.confirm({title:'第二项操作'});
+    check(await first, '确认未返回成功');
+    await tick(0);
+    check(id('confirm-dialog').open && id('confirm-title').textContent === '第二项操作', '前一个 close 事件关闭了新确认框');
+    check(await WeviarUI.confirm({title:'不能覆盖的操作'}) === false, '并发确认覆盖了当前确认框');
+    id('confirm-dialog').querySelector('[value=cancel]').click();
+    check(await second === false, '取消确认仍返回成功');
+
+    // DOM order differs from the modal stack: the second-opened dialog was
+    // inserted first. Existing feedback must follow the actual top layer.
+    const upper = document.createElement('dialog'), lower = document.createElement('dialog');
+    for (const [dialog, label] of [[upper,'上层'],[lower,'下层']]) {
+        const button = document.createElement('button');
+        button.textContent = label;
+        dialog.append(button);
+    }
+    document.body.append(upper, lower);
+    lower.showModal();
+    WeviarUI.toast('弹窗中的通知', 'danger');
+    const notice = id('toast-stack').lastElementChild;
+    function visibleOnTop(message) {
+        notice.style.pointerEvents = 'auto';
+        const bounds = notice.getBoundingClientRect();
+        const hit = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        notice.style.pointerEvents = '';
+        check(hit === notice || notice.contains(hit), message);
+    }
+    visibleOnTop('通知被弹窗的背景遮罩遮挡');
+    upper.showModal();
+    await tick(0);
+    visibleOnTop('已显示的通知未跟随新打开的顶层弹窗');
+    upper.close();
+    await tick(0);
+    visibleOnTop('关闭顶层弹窗后通知仍留在已关闭的框中');
+    lower.close();
+    await tick(0);
+    visibleOnTop('关闭全部弹窗后通知未回到正文');
+    check(id('operation-message').getAttribute('aria-live') === 'polite', '移动通知丢失无障碍实时区域');
+    upper.remove(); lower.remove();
+
+    let executed = false;
+    WeviarUI.setCommands(() => [
+        {label:'a'.repeat(64),hint:'设备',run(){executed=true;}},
+        {label:'节点管理',hint:'b'.repeat(64),run(){}}
+    ]);
+    id('btn-open-cmd').click();
+    const dialog = id('command-dialog'), list = id('command-list'), input = id('command-query');
+    check(innerWidth === 360 && dialog.open, '命令回归未在 360px 中打开');
+    check(dialog.scrollWidth <= dialog.clientWidth + 1 && list.scrollWidth <= list.clientWidth + 1,
+        '长设备标识或提示撑出了命令面板');
+    for (const row of list.children) check(row.scrollWidth <= row.clientWidth + 1, '命令条目内容横向溢出');
+    input.value = 'a'.repeat(16);
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',bubbles:true}));
+    check(executed && !dialog.open, '折行后无法筛选并执行命令');
+
+    id('toast-stack').replaceChildren();
+    WeviarUI.toast('可见时间测试');
+    const timed = id('toast-stack').lastElementChild;
+    await tick(600);
+    hidden = true; document.dispatchEvent(new Event('visibilitychange'));
+    WeviarUI.toast('后台返回的操作失败', 'danger');
+    const error = id('toast-stack').lastElementChild;
+    await tick(4200);
+    check(timed.isConnected && error.isConnected, '后台期间通知继续倒计时');
+    hidden = false; document.dispatchEvent(new Event('visibilitychange'));
+    await tick(4000);
+    check(!timed.isConnected && error.isConnected, '恢复可见后没有按剩余展示时间计时');
+    await tick(4200);
+    check(!error.isConnected, '后台产生的错误通知没有在展示后正常消失');
+}
+test('公共确认、命令面板及通知在窄屏、叠层和后台恢复时保持可用', t=>browserCheck(t,'nodes.html',exerciseConsoleFeedback,false,true));

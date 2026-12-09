@@ -54,7 +54,7 @@
 .project-copy { flex: none; padding: 4px; min-height: 26px }
 .project-directory-row .actions { gap: 6px }
 .project-directory-row .actions button { padding: 3px 9px; font-size: 12px; min-height: 28px }
-.project-remove-directory { color: var(--danger) }
+.project-remove-directory { color: var(--error) }
 #project-agent-dialog.project-launch {
   position: sticky; top: 0; max-height: none; overflow: visible;
 }

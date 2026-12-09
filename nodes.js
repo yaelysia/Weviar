@@ -20,6 +20,7 @@ const workbenchUrl = 'http://127.0.0.1:18765/';
 const platform = value => ({windows: 'Windows', linux: 'Linux', darwin: 'macOS'}[value] || '');
 const route = value => ({direct: 'Iroh IP 直连', relay: 'Iroh 公共中继'}[value] || '未报告');
 const time = value => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '尚未记录';
+const resourceNumber = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
 const fresh = peer => Date.now() - Date.parse(peer.last_checked) < 120000;
 const keyFor = tab => tab.kind + ':' + tab.endpoint;
 
@@ -28,6 +29,7 @@ let devices = new Map();
 let reading;
 let operation = '';
 let exitStatus = '';
+let connectionError = '';
 let nextRead = 0;
 let portValue;
 let renderedDevice;
@@ -89,7 +91,7 @@ function show(id, message, tone = 'good') {
         return;
     }
     const element = $(id);
-    element.textContent = message || '';
+    if (element.textContent !== (message || '')) element.textContent = message || '';
     element.hidden = !message;
 }
 
@@ -336,12 +338,11 @@ function renderTabs() {
         const name = tab.endpoint === LOCAL ? snapshot?.local.name : sharedDevice(tab.endpoint)?.name;
         return {key: keyFor(tab), label: (name || (peer ? peerName(peer) : tab.label || tab.endpoint.slice(0, 12))) + ' · ' + workKinds[tab.kind]};
     })];
-    updateList('workspace-tabs', [state, layout.active], () => state.map(row => {
+    updateList('workspace-tabs', state, () => state.map(row => {
         const group = create('div', '', 'tab-group');
-        group.dataset.selected = String(layout.active === row.key);
+        group.dataset.key = row.key;
         const tab = button(row.label, () => activate(row.key), 'tab');
         decorateButton(tab, row.icon || (row.key.startsWith('claude:') ? 'code' : 'terminal'));
-        if (layout.active === row.key) tab.setAttribute('aria-current', 'page');
         group.append(tab);
         if (!row.icon) {
             const close = button('×', () => closeTab(row.key), 'close-tab');
@@ -350,6 +351,11 @@ function renderTabs() {
         }
         return group;
     }));
+    for (const group of $('workspace-tabs').children) {
+        const selected = group.dataset.key === layout.active;
+        group.dataset.selected = String(selected);
+        group.children[0].setAttribute('aria-current', selected ? 'page' : 'false');
+    }
 }
 
 function renderSidebar() {
@@ -369,7 +375,7 @@ function renderSidebar() {
                 : state.tone === 'error' ? '离线' : state.label,
             note: [platform(device.platform), state.label].filter(Boolean).join(' · ')};
     })].sort((left,right) => left.identity.localeCompare(right.identity));
-    updateList('devices', [rows, chosen], () => {
+    updateList('devices', rows, () => {
         const groups = [];
         for (const [key, label] of [['local','当前设备'],['members','织域成员'],['pending','等待迁入']]) {
             const group = create('section', '', 'device-group');
@@ -379,7 +385,7 @@ function renderSidebar() {
             group.append(heading);
             for (const row of members) {
                 const control = button('', () => selectDevice(row.id), 'device-button' + (row.tone === 'error' ? ' offline' : ''));
-                control.setAttribute('aria-pressed', String(row.id === chosen));
+                control.dataset.endpoint = row.id;
                 control.setAttribute('aria-label', row.name + ' · ' + row.note);
                 control.title = row.name + ' · ' + row.note;
                 const marker = create('span', '', 'indicator');
@@ -395,6 +401,11 @@ function renderSidebar() {
         }
         return groups;
     });
+    for (const group of $('devices').children) {
+        for (const control of group.children) {
+            if (control.dataset.endpoint) control.setAttribute('aria-pressed', String(control.dataset.endpoint === chosen));
+        }
+    }
 }
 
 function capability(title, description, action) {
@@ -413,7 +424,7 @@ function capability(title, description, action) {
 }
 
 function renderSettingNavigation() {
-    updateList('settings-nav', [settingCategory], () => [
+    updateList('settings-nav', settingCategories, () => [
         ['本机', settingCategories.slice(0,2)],
         ['设备与 Agent', settingCategories.slice(2,5)],
         ['维护', settingCategories.slice(5)],
@@ -422,12 +433,17 @@ function renderSettingNavigation() {
         group.append(create('div', label, 'rail-heading'));
         for (const [key,title,icon] of items) {
             const control = button('', () => { settingCategory = key; render(); }, 'device-button');
-            control.setAttribute('aria-pressed', String(settingCategory === key));
+            control.dataset.category = key;
             control.append(consoleIcon(icon), create('span', title, 'device-label'));
             group.append(control);
         }
         return group;
     }));
+    for (const group of $('settings-nav').children) {
+        for (const control of group.children) {
+            if (control.dataset.category) control.setAttribute('aria-pressed', String(control.dataset.category === settingCategory));
+        }
+    }
     const [, title, icon, description] = settingCategories.find(([key]) => key === settingCategory);
     $('settings-title').textContent = title;
     $('settings-crumb').textContent = title;
@@ -441,7 +457,7 @@ function resourceBytes(value) {
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
     let unit = 0;
     while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
-    return new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1}).format(value) + ' ' + units[unit];
+    return resourceNumber.format(value) + ' ' + units[unit];
 }
 
 function availableSpaceText(value, estimated) {
@@ -564,8 +580,15 @@ function renderResources() {
     });
 }
 let cloudData = null, cloudRequest = null, cloudSelected = '', cloudFetched = 0, cloudEditing = null;
-let cloudCapacityLoading = false, cloudError = '';
+let cloudCapacityLoading = false, cloudCapacityRefresh = false, cloudError = '';
 const cloudCapacities = new Map();
+const cloudPartStamps = new WeakMap();
+function updateCloudPart(root, values, build) {
+    const stamp = JSON.stringify(values);
+    if (cloudPartStamps.get(root) === stamp) return;
+    root.replaceChildren(...build());
+    cloudPartStamps.set(root, stamp);
+}
 function cloudUsage(c,d,period){const day=period==='day';return {used:day?c.usage[d].today:c.usage[d].bytes,limit:c.policy[d+(day?'_day_limit':'_limit')],remaining:day?c.usage[d].day_remaining:c.usage[d].remaining};}
 function quotaPressure(c){return ['upload','download'].some(d=>['day','month'].some(p=>{const x=cloudUsage(c,d,p);return x.limit!=null&&(x.limit===0||x.used/x.limit>=.9);}));}
 function quotaCell(c,d,p,compact=false){
@@ -585,7 +608,9 @@ function capacityCell(q, warning, stale){
     } else {
         root.append(el('strong', '', available));
     }
-    root.append(small(hasTotal || Number.isFinite(q?.used) ? '已用 ' + resourceBytes(q.used) : (warning || '服务商未提供')));
+    const hasUsage = hasTotal || Number.isFinite(q?.used);
+    root.append(small(hasUsage ? '已用 ' + resourceBytes(q.used) : (warning || '服务商未提供'), !hasUsage && warning ? 'limit-text' : ''));
+    if (hasUsage && warning) root.append(small(warning, 'limit-text'));
     if (stale) root.append(small('上次采样'));
     return root;
 }
@@ -608,7 +633,8 @@ function publishCloud() {
 }
 
 async function refreshCloudCapacities(force = false) {
-    if (cloudCapacityLoading || !cloudData) return;
+    if (cloudCapacityLoading) { cloudCapacityRefresh ||= force; return; }
+    if (!cloudData) return;
     const names = cloudData.remotes.map(row => row.name).filter(name =>
         force || !cloudCapacities.has(name) || Date.now() >= cloudCapacities.get(name).expires);
     if (!names.length) return;
@@ -630,7 +656,13 @@ async function refreshCloudCapacities(force = false) {
         }
     };
     try { await Promise.all([worker(), worker()]); }
-    finally { cloudCapacityLoading = false; }
+    finally {
+        cloudCapacityLoading = false;
+        if (cloudCapacityRefresh) {
+            cloudCapacityRefresh = false;
+            refreshCloudCapacities(true);
+        }
+    }
 }
 
 function refreshCloud(force = false) {
@@ -681,7 +713,7 @@ function sumReported(values) {
 }
 let overviewFallbackJobs = null;
 function transferSummary() {
-    const jobs = snapshot.storage_status?.jobs ?? overviewFallbackJobs;
+    const jobs = panelLive ? snapshot.storage_status?.jobs : overviewFallbackJobs;
     if (!Array.isArray(jobs)) return ['— / 2', '等待传输状态'];
     const running = jobs.filter(job => job.phase === 'running');
     const speed = running.length && running.every(job => Number.isFinite(job.speed))
@@ -692,6 +724,60 @@ function transferSummary() {
 function drawOverviewTransfers() {
     const values = transferSummary();
     updateList('overview-transfers', values, () => [small('活跃传输槽位'), el('strong','summary-value',values[0]), small(values[1])]);
+}
+
+const overviewRows = new Map();
+function drawOverviewDevices(rows) {
+    updateList('overview-devices', rows.map(row => row.id), () => {
+        overviewRows.clear();
+        return [makeTable(['设备','CPU 负载','可用内存 / 总量','显卡 / 可用显存','主磁盘可用 / 总量','操作'], rows.map(row => {
+            const cells = Array.from({length:6}, () => rowCell(''));
+            const element = el('tr','',...cells);
+            overviewRows.set(row.id, {element, cells, stamps:[]});
+            return element;
+        }), 'data-table overview-table')];
+    });
+    for (const row of rows) {
+        const view = overviewRows.get(row.id), s = row.sample;
+        const update = (index, value, build) => {
+            const stamp = JSON.stringify(value);
+            if (Object.hasOwn(view.stamps, index) && view.stamps[index] === stamp) return;
+            view.cells[index].replaceChildren(build());
+            view.stamps[index] = stamp;
+        };
+        update(0, [row.name,row.label,row.tone,s?.os,row.platform], () =>
+            el('div','overview-device',button(row.name,() => selectDevice(row.id),'text-button node-name'),
+                statusText(row.label,row.tone),small(s?.os || platform(row.platform) || '系统未知')));
+        update(5, [row.offline,row.manageable,Boolean(operation)], () => {
+            const action = row.offline ? button('探测',() => perform({action:'check',endpoint:row.id}), 'text-button')
+                : row.manageable ? button('管理',() => nodeManagement.open(row.id),'text-button')
+                : button('详情',() => selectDevice(row.id),'text-button');
+            if (row.offline) action.disabled = Boolean(operation);
+            return action;
+        });
+        const stale = !s || row.stale;
+        view.element.className = stale ? 'stale-row' : '';
+        view.cells[1].colSpan = stale ? 4 : 1;
+        for (let index = 2; index <= 4; index++) view.cells[index].hidden = stale;
+        if (stale) {
+            update(1, ['stale',row.offline,s?.sampled_at], () => {
+                const stamp = Number.isFinite(s?.sampled_at) ? '上次采样 ' + new Date(s.sampled_at*1000).toLocaleString() + '。' : '';
+                return stamp + (row.offline ? '节点离线，恢复连接后自动刷新。' : '等待最新资源采样。');
+            });
+            continue;
+        }
+        update(1, s.cpu, () => el('div','overview-cpu',el('strong','',resourcePercent(s.cpu?.percent)),bar(s.cpu?.percent,100,'CPU 占用'),
+            small([s.cpu?.logical && s.cpu.logical + ' 核',s.cpu?.model].filter(Boolean).join(' · ') || '型号未知')));
+        update(2, s.memory, () => el('div','overview-ram',el('strong','',amountPair(s.memory?.available,s.memory?.total)),
+            bar(s.memory?.used,s.memory?.total,'内存占用'),small(memoryDetail(s.memory))));
+        update(3, s.gpus, () => el('div','overview-gpus',...(s.gpus?.length ? s.gpus.map(g => el('div','overview-gpu-row',
+            el('strong','',amountPair(g.memory?.available,g.memory?.total)),bar(g.memory?.used,g.memory?.total,'显存占用'),small(g.name))) : [small('未上报')])));
+        const disk = s.disks?.[0], mountPoints = (s.disks || []).map(d => d.path).join(' · ');
+        update(4, [disk?.available,disk?.total,disk?.used,mountPoints], () => {
+            const paths = small(mountPoints); paths.title = mountPoints;
+            return disk ? el('div','overview-volume',el('strong','',amountPair(disk.available,disk.total)),bar(disk.used,disk.total,'磁盘占用'),paths) : small('未上报');
+        });
+    }
 }
 
 function renderOverview() {
@@ -726,35 +812,7 @@ function renderOverview() {
     $('overview-warning').hidden = !issues.length;
     $('overview-reprobe').disabled = Boolean(operation);
     updateList('overview-issues', issues, () => issues.map(([title, detail]) => el('div','',el('strong','',title),el('p','quiet',detail))));
-    updateList('overview-devices', [rows, Boolean(operation)], () => [makeTable(
-        ['设备','CPU 负载','可用内存 / 总量','显卡 / 可用显存','主磁盘可用 / 总量','操作'],
-        rows.map(row => {
-            const s = row.sample;
-            const identity = rowCell(el('div','overview-device',button(row.name,() => selectDevice(row.id),'text-button node-name'),
-                statusText(row.label, row.tone), small(s?.os || platform(row.platform) || '系统未知')));
-            const action = row.offline ? button('探测',() => perform({action:'check',endpoint:row.id}), 'text-button')
-                : row.manageable ? button('管理',() => nodeManagement.open(row.id),'text-button')
-                : button('详情',() => selectDevice(row.id),'text-button');
-            if (row.offline) action.disabled = Boolean(operation);
-            if (!s || row.stale) {
-                const stamp = Number.isFinite(s?.sampled_at) ? '上次采样 ' + new Date(s.sampled_at*1000).toLocaleString() + '。' : '';
-                const note = rowCell(stamp + (row.offline ? '节点离线，恢复连接后自动刷新。' : '等待最新资源采样。'));
-                note.colSpan = 4;
-                return el('tr','stale-row',identity,note,rowCell(action));
-            }
-            const cpu = el('div','overview-cpu',el('strong','',resourcePercent(s.cpu?.percent)),bar(s.cpu?.percent,100,'CPU 占用'),
-                small([s.cpu?.logical && s.cpu.logical + ' 核',s.cpu?.model].filter(Boolean).join(' · ') || '型号未知'));
-            const ram = el('div','overview-ram',el('strong','',amountPair(s.memory?.available,s.memory?.total)),
-                bar(s.memory?.used,s.memory?.total,'内存占用'),small(memoryDetail(s.memory)));
-            const gpu = el('div','overview-gpus',...(s.gpus?.length ? s.gpus.map(g => el('div','overview-gpu-row',
-                el('strong','',amountPair(g.memory?.available,g.memory?.total)),bar(g.memory?.used,g.memory?.total,'显存占用'),small(g.name))) : [small('未上报')]));
-            const disk = s.disks?.[0];
-            const mountPoints = (s.disks || []).map(d => d.path).join(' · ');
-            const paths = small(mountPoints);
-            paths.title = mountPoints;
-            const storage = disk ? el('div','overview-volume',el('strong','',amountPair(disk.available,disk.total)),bar(disk.used,disk.total,'磁盘占用'),paths) : small('未上报');
-            return el('tr','',identity,rowCell(cpu),rowCell(ram),rowCell(gpu),rowCell(storage),rowCell(action));
-        }), 'data-table overview-table')]);
+    drawOverviewDevices(rows);
     drawOverviewClouds();
     refreshCloud();
 }
@@ -809,19 +867,16 @@ function drawCloud() {
         summaryItem('今日下载载荷', resourceBytes(today('download')), '当前速率 ' + speedText(totalSpeed(rows, 'download'))),
         summaryItem('额度预警', near.length + ' 项', near.length ? '日 / 月额度已用达 90%' : '各盘额度正常', near.length ? 'limit-text' : '')
     ]);
-    updateList('cloud-table', rows, () => {
+    // Cloud identities and actions stay mounted while capacity and traffic change.
+    updateList('cloud-table', rows.map(cloud => cloud.name), () => {
         if (!rows.length) return [el('p', 'missing-info quiet', '本机未配置 Rclone 云盘。')];
         const tableRows = rows.map(cloud => {
             const choose = button(cloud.name, () => selectCloud(cloud.name), 'node-name text-button');
-            const warning = quotaPressure(cloud);
-            const status = warning ? '额度接近上限' : cloud.usage.upload.running || cloud.usage.download.running ? '传输中' : '已配置';
-            const identity = el('div', 'cloud-name', choose, small(status, warning ? 'limit-text' : ''));
+            const identity = el('div', 'cloud-name', choose, small('', 'cloud-state'));
             const actions = el('div', 'cloud-row-actions',
                 button('设置限额', () => editCloudPolicy(cloud.name)),
                 button('打开目录', () => openCloudStorage(cloud.name), 'text-button'));
-            const row = el('tr', '', rowCell(identity), rowCell(capacityCell(cloud.quota, cloud.capacity_warning, cloud.capacity_stale)),
-                rowCell(cloudPeriodCell(cloud, 'day')), rowCell(cloudPeriodCell(cloud, 'month')),
-                rowCell(cloud.policy.zone + ' · ' + cloud.policy.reset), rowCell(actions));
+            const row = el('tr', '', rowCell(identity), rowCell(), rowCell(), rowCell(), rowCell(), rowCell(actions));
             row.dataset.remote = cloud.name;
             row.addEventListener('click', event => {
                 if (!event.target.closest('button')) selectCloud(cloud.name);
@@ -830,13 +885,27 @@ function drawCloud() {
         });
         return [makeTable(['云盘名称', '容量使用', '今日上传 / 今日下载', '本月上传 / 本月下载', '重置周期', '操作'], tableRows, 'data-table cloud-table')];
     });
+    const byName = new Map(rows.map(cloud => [cloud.name, cloud]));
     for (const row of $('cloud-table').querySelectorAll('tr[data-remote]')) {
+        const cloud = byName.get(row.dataset.remote), warning = quotaPressure(cloud);
+        const state = row.querySelector('.cloud-state');
+        const label = warning ? '额度接近上限' : cloud.usage.upload.running || cloud.usage.download.running ? '传输中' : '已配置';
+        if (state.textContent !== label) state.textContent = label;
+        state.classList.toggle('limit-text', warning);
+        updateCloudPart(row.children[1], [cloud.quota, cloud.capacity_warning, cloud.capacity_stale],
+            () => [capacityCell(cloud.quota, cloud.capacity_warning, cloud.capacity_stale)]);
+        for (const [index, period] of [[2, 'day'], [3, 'month']])
+            updateCloudPart(row.children[index], ['upload', 'download'].map(direction => cloudUsage(cloud, direction, period)),
+                () => [cloudPeriodCell(cloud, period)]);
+        updateCloudPart(row.children[4], [cloud.policy.zone, cloud.policy.reset],
+            () => [cloud.policy.zone + ' · ' + cloud.policy.reset]);
         const selected = String(row.dataset.remote === cloudSelected);
         row.dataset.selected = selected;
         row.querySelector('.node-name').setAttribute('aria-pressed', selected);
     }
     const current = rows.find(cloud => cloud.name === cloudSelected);
-    updateList('cloud-details', current || null, () => current ? [cloudDetail(current)] : []);
+    updateList('cloud-details', current?.name || null, () => current ? [cloudDetail()] : []);
+    if (current) updateCloudDetails(current);
 }
 
 function selectCloud(name) {
@@ -857,23 +926,30 @@ function totalSpeed(rows, direction) {
     return speeds.every(Number.isFinite) ? speeds.reduce((a, b) => a + b, 0) : null;
 }
 
-function cloudDetail(cloud) {
+function cloudLimitContent(cloud) {
     const limitRows = ['upload', 'download'].map(direction => el('tr', '',
         rowCell(direction === 'upload' ? '上传' : '下载'), rowCell(quotaCell(cloud, direction, 'day')),
         rowCell(quotaCell(cloud, direction, 'month')), rowCell(el('div', 'quota-cell',
             el('strong', '', speedText(cloud.usage[direction].speed)), small('上限 ' + formatLimit(cloud.policy[direction + '_rate'], true))))));
-    const limits = el('section', 'panel cloud-detail-card', el('div', 'heading',
+    const content = [el('div', 'heading',
         el('h3', '', cloud.name + ' · 限额明细'), small(cloud.policy.zone + ' · ' + cloud.policy.reset)),
-        makeTable(['方向', '日额度', '月额度', '当前 / 限速'], limitRows, 'data-table limits-table'));
+        makeTable(['方向', '日额度', '月额度', '当前 / 限速'], limitRows, 'data-table limits-table')];
     if (cloud.usage.upload.uncertain || cloud.usage.download.uncertain)
-        limits.append(el('p', 'reset-caption quiet', '统计含未完整记录的传输，额度为估计值。'));
+        content.push(el('p', 'reset-caption quiet', '统计含未完整记录的传输，额度为估计值。'));
     if (cloud.legacy_unallocated)
-        limits.append(el('p', 'reset-caption quiet', '旧记录缺少日期，未计入日额度。'));
+        content.push(el('p', 'reset-caption quiet', '旧记录缺少日期，未计入日额度。'));
+    return content;
+}
 
+function updateCloudDetails(cloud) {
+    const root = $('cloud-details');
+    updateCloudPart(root.querySelector('.cloud-limit-detail'), [cloud.policy, cloud.usage, cloud.legacy_unallocated],
+        () => cloudLimitContent(cloud));
     const history = (cloud.history || []).slice(-7);
     const peak = Math.max(1, ...history.flatMap(day => [day.upload, day.download]));
-    const chart = el('div', 'traffic-chart');
-    for (const day of history) {
+    const chart = root.querySelector('.traffic-chart');
+    chart.hidden = !history.length;
+    updateCloudPart(chart, history, () => history.map(day => {
         const bars = el('div', 'traffic-bar-group');
         for (const [direction, label] of [['upload','上传'], ['download','下载']]) {
             const mark = el('div', 'traffic-bar ' + direction);
@@ -881,41 +957,58 @@ function cloudDetail(cloud) {
             mark.title = day.date + ' ' + label + ' ' + resourceBytes(day[direction]);
             bars.append(mark);
         }
-        chart.append(el('div', 'traffic-day', bars, small(day.date)));
-    }
+        return el('div', 'traffic-day', bars, small(day.date));
+    }));
+    const disclosure = root.querySelector('.history-disclosure');
+    disclosure.hidden = !history.length;
+    root.querySelector('.history-empty').hidden = Boolean(history.length);
+    const historyScroll = root.querySelector('.history-scroll');
+    const scroll = historyScroll.scrollTop;
+    updateCloudPart(historyScroll, history, () => [makeTable(['日期', '上传', '下载'],
+        [...history].reverse().map(day => el('tr', '', rowCell(day.date), rowCell(resourceBytes(day.upload)), rowCell(resourceBytes(day.download)))),
+        'data-table history-table')]);
+    historyScroll.scrollTop = scroll;
+}
+
+function cloudDetail() {
+    const limits = el('section', 'panel cloud-detail-card cloud-limit-detail');
     const trend = el('section', 'panel cloud-detail-card trend-card', el('div', 'heading', el('h3', '', '近 7 日流量'),
         el('span', 'chart-legend', el('i', 'legend-upload'), '上传', el('i', 'legend-download'), '下载')));
-    if (history.length) {
-        const disclosure = el('details', 'history-disclosure', el('summary', '', '每日明细'),
-            el('div', 'history-scroll', makeTable(['日期', '上传', '下载'],
-                [...history].reverse().map(day => el('tr', '', rowCell(day.date), rowCell(resourceBytes(day.upload)), rowCell(resourceBytes(day.download)))),
-                'data-table history-table')));
-        trend.append(chart, disclosure);
-    } else {
-        trend.append(el('p', 'missing-info quiet', '暂无历史流量记录。'));
-    }
+    trend.append(el('div', 'traffic-chart'),
+        el('details', 'history-disclosure', el('summary', '', '每日明细'), el('div', 'history-scroll')),
+        el('p', 'missing-info quiet history-empty', '暂无历史流量记录。'));
     return el('div', 'cloud-detail-grid', limits, trend);
 }
 function editCloudPolicy(name){
     const c=cloudData?.remotes.find(c=>c.name===name);if(!c)return;
-    cloudEditing=name;$('cloud-policy-title').textContent=name+' · 传输限制';$('cloud-policy-note').textContent='当前节点 · 仅修改此云盘的传输限制；保存后用于新增任务。';
+    cloudEditing={remote:name,saving:false};$('cloud-policy-title').textContent=name+' · 传输限制';$('cloud-policy-note').textContent='当前节点 · 仅修改此云盘的传输限制；保存后用于新增任务。';
     const fields=el('div','policy-matrix');fields.append(el('div','policy-label'),el('strong','','上传'),el('strong','','下载'));
     for(const [suffix,label,factor] of [['_day_limit','日额度 (GiB)',2**30],['_limit','月额度 (GiB)',2**30],['_rate','限速 (MiB/s)',2**20]]){
         fields.append(el('span','policy-label',label));
         for(const d of ['upload','download']){const key=d+suffix,input=create('input');input.type='number';input.name=key;input.min='0';input.step='any';input.placeholder='不限';input.setAttribute('aria-label',(d==='upload'?'上传':'下载')+' '+label);input.value=c.policy[key]==null?'':String(c.policy[key]/factor);fields.append(input);}
     }
-    $('cloud-policy-fields').replaceChildren(fields);$('cloud-reset-zone').value=c.policy.zone;$('cloud-reset-time').value=c.policy.reset;$('cloud-policy-error').textContent='';$('cloud-policy-dialog').showModal();
+    $('cloud-policy-fields').replaceChildren(fields);$('cloud-reset-zone').value=c.policy.zone;$('cloud-reset-time').value=c.policy.reset;$('cloud-policy-error').textContent='';
+    $('cloud-policy-form').querySelector('[type=submit]').disabled=false;$('cloud-policy-dialog').showModal();
 }
 async function saveCloudPolicy(event){
-    event.preventDefault();const form=$('cloud-policy-form'),policy={zone:$('cloud-reset-zone').value,reset:$('cloud-reset-time').value};
+    event.preventDefault();
+    const editing=cloudEditing;
+    if(!editing||editing.saving)return;
+    const form=$('cloud-policy-form'),policy={zone:$('cloud-reset-zone').value,reset:$('cloud-reset-time').value};
     for(const input of form.querySelectorAll('input[type=number]')){
         const factor=input.name.endsWith('_rate')?2**20:2**30;const value=input.value===''?null:Math.round(input.valueAsNumber*factor);
         if(value!==null&&(!Number.isSafeInteger(value)||value<(input.name.endsWith('_rate')?1:0))){$('cloud-policy-error').textContent='请输入有效的额度或正数限速，留空表示不限。';input.focus();return;}
         policy[input.name]=value;
     }
-    const submit=form.querySelector('[type=submit]');submit.disabled=true;
-    const remote = cloudEditing;
-    try{await api({action:'storage-cloud-policy',remote,policy});$('cloud-policy-dialog').close();cloudFetched=0;await refreshCloud(true);}catch(e){$('cloud-policy-error').textContent=e.message;}finally{submit.disabled=false;}
+    const submit=form.querySelector('[type=submit]');submit.disabled=true;editing.saving=true;
+    try{
+        await api({action:'storage-cloud-policy',remote:editing.remote,policy});
+        if(cloudEditing===editing)$('cloud-policy-dialog').close();
+        cloudFetched=0;await refreshCloud(true);
+    }catch(e){
+        if(cloudEditing===editing&&$('cloud-policy-dialog').open)$('cloud-policy-error').textContent=e.message;
+        else WeviarUI.toast(editing.remote+' · '+e.message,'danger');
+    }finally{editing.saving=false;if(cloudEditing===editing)submit.disabled=false;}
 }
 
 function renderDevice() {
@@ -1407,6 +1500,20 @@ function changeTerminalSession(tab, action, id, cwd, connection = findPeer(tab.e
     });
 }
 
+function renderConnection() {
+    const name = snapshot?.local.name || (connectionError ? '本机未连接' : '正在连接…');
+    if ($('current-device').textContent !== name) $('current-device').textContent = name;
+    $('current-device').dataset.tone = connectionError ? 'error' : snapshot ? 'good' : 'none';
+    $('summary').dataset.tone = connectionError ? 'error' : snapshot ? 'good' : 'none';
+    let summary = connectionError ? '本机节点连接中断' : '正在读取节点…';
+    if (!connectionError && snapshot) {
+        const online = snapshot.peers.filter(peer => fresh(peer) && peer.result?.node).length;
+        summary = snapshot.mesh?.domain ? '已连接织域 · ' + (online + 1) + ' 台设备在线' : '本机在线 · 尚未加入织域';
+    }
+    if ($('summary').textContent !== summary) $('summary').textContent = summary;
+    show('api-error', connectionError);
+}
+
 function render() {
     if (exitStatus) {
         $('workspace-tabs').hidden = $('btn-open-cmd').hidden = true;
@@ -1418,15 +1525,12 @@ function render() {
         return;
     }
     renderTabs();
+    renderConnection();
     if (!snapshot) return;
     $('console-loading').hidden = true;
     const local = snapshot.local;
     if (!layout.selected || (layout.selected !== LOCAL && !sharedDevice(layout.selected))) layout.selected = LOCAL;
     renderSidebar();
-    $('current-device').textContent = local.name || '本机';
-    $('current-device').dataset.tone = 'good';
-    const online = snapshot.peers.filter(peer => fresh(peer) && peer.result?.node).length;
-    $('summary').textContent = snapshot.mesh?.domain ? '已连接织域 · ' + (online + 1) + ' 台设备在线' : '本机在线 · 尚未加入织域';
     const tab = layout.tabs.find(item => keyFor(item) === layout.active);
     const storage = layout.active === STORAGE;
     const projects = layout.active === PROJECTS;
@@ -1547,8 +1651,8 @@ function applySnapshot(value, changes = value) {
     snapshot = value;
     updateInProgress = ['checking', 'downloading', 'switching'].includes(value.update?.phase);
     nextRead = Date.now() + (value.busy || updateInProgress || value.peers.some(peer => peer.checking) ? 1500 : 8000);
-    show('api-error', '');
-    $('summary').dataset.tone = 'good';
+    connectionError = '';
+    renderConnection();
     if (changes.management_jobs) document.dispatchEvent(new Event('wevia-management-jobs'));
     if (changes.mesh || changes.local || changes.peers || changes.directory || changes.storage_devices || changes.update || changes.busy !== undefined ||
             changes.claude_discovery || changes.agent_skills || changes.custom_name !== undefined || changes.message !== undefined) {
@@ -1581,13 +1685,12 @@ function load() {
             }
             return;
         }
+        if (panelLive && revision !== panelRevision) return;
         nextRead = Date.now() + (updateInProgress ? 1500 : 8000);
-        $('summary').dataset.tone = 'error';
-        $('summary').textContent = '本机节点连接中断';
-        $('current-device').dataset.tone = 'error';
         $('console-loading').hidden = true;
-        show('api-error', updateInProgress ? '更新正在重启织域节点，正在重新连接…'
-            : '无法读取本机节点服务。请确认节点程序已启动，页面会自动重试。');
+        connectionError = updateInProgress ? '更新正在重启织域节点，正在重新连接…'
+            : '无法读取本机节点服务。请确认节点程序已启动，页面会自动重试。';
+        renderConnection();
     }).finally(() => { reading = null; });
     return reading;
 }
@@ -1610,7 +1713,7 @@ async function perform(payload, complete, failed) {
     } catch (error) {
         if (error.status === 403) await load();
         if (failed) failed(error.message);
-        else show('api-error', error.message);
+        else show('operation-message', error.message, 'danger');
     } finally {
         operation = '';
         render();
@@ -1748,7 +1851,7 @@ async function update() {
     if (snapshot && layout.active === PROJECTS) projectView.show();
     if (!panelLive && Date.now() >= nextRead) await load();
     startPanelEvents();
-    if (snapshot && !panelEvents && layout.active === OVERVIEW && !exitStatus) {
+    if (snapshot && !panelLive && layout.active === OVERVIEW && !exitStatus) {
         const jobs = await storageView.refreshTransferSummary();
         if (!panelLive && layout.active === OVERVIEW) {
             overviewFallbackJobs = jobs;

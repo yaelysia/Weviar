@@ -6,7 +6,7 @@ function element() {
     return {
         children: [], dataset: {}, textContent: '', style: {}, classList: {toggle() {}, add() {}},
         append(...nodes) { this.children.push(...nodes); },
-        replaceChildren(...nodes) { this.children = nodes; },
+        replaceChildren(...nodes) { this.children = nodes; this.replacements = (this.replacements || 0) + 1; },
         setAttribute(name, value) { this[name] = value; },
         addEventListener(name, listener) { this['on' + name] = listener; }
     };
@@ -34,12 +34,12 @@ async function check() {
         send(name, data) { this.handlers[name]({data: JSON.stringify(data)}); }
         close() { this.closed = true; }
     }
-    const statuses = [];
+    const statuses = [], toasts = [];
     const context = vm.createContext({
-        storageView: {sync: value => storageSnapshots.push(value), show() {}, setCloudRows() {}, openLocation() {}, setStatusStream() {}, receiveStatus: data => statuses.push(data)},
+        storageView: {sync: value => storageSnapshots.push(value), show() {}, setCloudRows() {}, openLocation() {}, setStatusStream() {}, receiveStatus: data => statuses.push(data), refreshTransferSummary: async () => []},
         document: {hidden: true, getElementById: get, createElement: element, addEventListener() {}},
         location: {origin: 'http://localhost'}, setInterval() {}, endpoint, EventSource: EventStream,
-        fetch: (...args) => fetchNodes(...args), TypeError, TextDecoder, atob: globalThis.atob, WeviarUI: {confirm: async () => true, setCommands() {}, toast() {}}
+        fetch: (...args) => fetchNodes(...args), TypeError, TextDecoder, atob: globalThis.atob, WeviarUI: {confirm: async () => true, setCommands() {}, toast: (...args) => toasts.push(args)}
     });
     vm.runInContext(fs.readFileSync('nodes.js', 'utf8'), context);
     const run = script => vm.runInContext(script, context);
@@ -94,6 +94,18 @@ async function check() {
     assert.equal(summaryValue(0), '2 / 2');
     assert.equal(summaryValue(1), '未知');
     assert.equal(summaryValue(2), '未知');
+    const overviewTable = get('overview-devices').children[0];
+    const overviewCells = overviewTable.children[1].children.flatMap(row => row.children);
+    const replacements = overviewCells.map(cell => cell.replacements);
+    reply = {...reply, local_resources: {...sampled, sampled_at: sampled.sampled_at + .5}};
+    await run('load()');
+    assert.equal(get('overview-devices').children[0], overviewTable);
+    assert.deepEqual(overviewCells.map(cell => cell.replacements), replacements);
+    reply = {...reply, local_resources: {...reply.local_resources, cpu: {...sampled.cpu, percent: 26}}};
+    await run('load()');
+    assert.equal(get('overview-devices').children[0], overviewTable);
+    assert.deepEqual(overviewCells.map((cell, index) => cell.replacements - replacements[index]),
+        overviewCells.map((_, index) => index === 1 ? 1 : 0));
     reply = {...reply, local_resources: {...sampled, memory: {available: 0}, gpus: [{name: 'Fixture GPU', memory: {available: 0}}]}};
     await run('load()');
     assert.equal(summaryValue(1), '0 B');
@@ -111,9 +123,24 @@ async function check() {
     reply = {...reply, mesh};
     await run('load()');
 
-    run('document.hidden = false; startPanelEvents()');
+    run('document.hidden = false; activate(OVERVIEW); startPanelEvents()');
     assert.equal(eventStream.url, '/api/nodes-events');
+    let fallbackReads = 0;
+    context.storageView.refreshTransferSummary = async () => {
+        fallbackReads++;
+        return [{phase:'running',speed:2048}];
+    };
+    await run('update()');
+    assert.equal(fallbackReads, 1);
+    assert.ok(flatten(get('overview-transfers')).includes('2 KiB/s'));
+    let finishFallback;
+    context.storageView.refreshTransferSummary = () => new Promise(resolve => { finishFallback = resolve; });
+    const pendingFallback = run('update()');
     eventStream.send('snapshot', {...reply, storage_status: {jobs: []}});
+    finishFallback([{phase:'running',speed:4096}]);
+    await pendingFallback;
+    assert.ok(flatten(get('overview-transfers')).includes('0 / 2'));
+    assert.equal(run('overviewFallbackJobs'), null);
     run('activate(OVERVIEW)');
     eventStream.send('patch', {storage_status: {jobs: [{phase:'running',speed:1024}]}});
     assert.ok(flatten(get('overview-transfers')).includes('1 / 2'));
@@ -211,7 +238,7 @@ async function check() {
             'codex-task-list': {jobs, total: 1}}[operation];
         return {ok: true, json: async () => data};
     };
-    run("layout.selected='local'");
+    run("layout.selected='local';document.hidden=false");
     vm.runInContext(fs.readFileSync('management.js', 'utf8'), context);
     get('manage-device').onclick();
     await idle();
@@ -219,6 +246,10 @@ async function check() {
     await idle();
     const tick = () => { const fn = timer; timer = null; return fn(); };
     assert.ok(flatten(get('management-body')).some(t => t?.includes('已排队')));
+    context.document.hidden = true;
+    await tick();
+    assert.deepEqual(operations, ['status','agent-info','codex-task-list']);
+    context.document.hidden = false;
     phase = 'complete';
     await tick();
     assert.ok(flatten(get('management-body')).some(t => t?.includes('已完成')));
@@ -242,7 +273,7 @@ async function check() {
         return {ok: false, status: 400, json: async () => ({error: '正在安装更新'})};
     };
     await get('exit-node').onclick();
-    assert.equal(get('api-error').textContent, '正在安装更新');
+    assert.deepEqual(toasts.at(-1), ['正在安装更新','danger']);
     assert.equal(get('exit-node').disabled, false);
 
     fetchNodes = async () => ({ok: true, json: async () => ({accepted: true})});

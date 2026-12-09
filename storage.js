@@ -55,6 +55,8 @@ const storageView = (() => {
     let statusError = '', receivedStatus = false, needsStatusRead = false;
     let readbackIds = [];
     const cancelling = new Set();
+    let drawerDom = null, renderedClipboard = null, renderedService = '';
+    const drawerRows = new Map();
     let deviceSnapshot = null, deviceEpoch = 0, loadedSources = false;
     let inflightBrowses = 0;
     const MAX_BROWSES = 4;
@@ -96,6 +98,11 @@ const storageView = (() => {
         control.dataset.label = text;
         control.replaceChildren(icon(name), create('span', text));
         if (caret) control.append(icon('down', 'tiny'));
+    }
+
+    function setText(element, value) {
+        const text = String(value);
+        if (element.textContent !== text) element.textContent = text;
     }
 
     function bytes(size) {
@@ -724,6 +731,15 @@ const storageView = (() => {
         const source = findSource(pane);
         const info = capacityInfo(source, pane.location.path);
         const root = pane.dom.capacity;
+        const cloud = info?.cloud;
+        const stamp = JSON.stringify([source?.id, source?.name, source?.status, info && [
+            info.name, info.display, info.path, info.total, info.used, info.available, info.freeEstimated, info.stale,
+            cloud && [cloud.name, cloud.usage.upload.today, cloud.usage.download.today, cloud.policy.upload_day_limit,
+                cloud.policy.download_day_limit, cloud.usage.upload.day_remaining, cloud.usage.download.day_remaining, quotaPressure(cloud)]
+        ]]);
+        if (pane.dom.capacityStamp === stamp) return;
+        pane.dom.capacityStamp = stamp;
+        const focusedQuota = document.activeElement?.matches('.quota-shortcut') && root.contains(document.activeElement);
         if (!info) {
             root.replaceChildren(create('strong', source?.name || pane.location.source),
                 create('span', source?.status === 'offline' ? '设备离线' : '容量未知'));
@@ -742,13 +758,13 @@ const storageView = (() => {
         }
         root.append(free);
         if (info.stale) root.append(create('span', '上次采样', 'stale'));
-        if (info.cloud) {
-            const cloud = info.cloud;
+        if (cloud) {
             const usage = create('span', '今日 ↑ ' + resourceBytes(cloud.usage.upload.today) + ' · ↓ ' +
                 resourceBytes(cloud.usage.download.today), quotaPressure(cloud) ? 'limit-text' : '');
             usage.title = ['upload', 'download'].map(dir => (dir === 'upload' ? '上传' : '下载') +
                 (cloud.policy[dir + '_day_limit'] == null ? '日额度不限' : '日额度剩 ' + resourceBytes(cloud.usage[dir].day_remaining))).join(' · ');
             root.append(usage, button('限额设置', () => editCloudPolicy(cloud.name), 'quota-shortcut'));
+            if (focusedQuota) root.querySelector('.quota-shortcut').focus({preventScroll: true});
         }
     }
 
@@ -1160,19 +1176,26 @@ const storageView = (() => {
         }
         const clip = ui('clipboard');
         clip.hidden = !clipboard;
-        if (clipboard) clip.replaceChildren(icon('copy'), create('span', '已复制：' + clipboard.name),
-            iconButton('x', '清空复制选择', () => { clipboard = null; toolbar(); }));
+        if (clipboard !== renderedClipboard) {
+            renderedClipboard = clipboard;
+            clip.replaceChildren(...(clipboard ? [icon('copy'), create('span', '已复制：' + clipboard.name),
+                iconButton('x', '清空复制选择', () => { clipboard = null; toolbar(); })] : []));
+        }
         const running = runningCount();
         const transfer = ui('transferBtn');
         transfer.setAttribute('aria-expanded', String(drawerOpen));
         const count = ui('runningCount');
         if (count) {
             count.hidden = running === 0;
-            count.textContent = String(running);
+            setText(count, running);
         }
         setLabel(ui('transferFooter'), 'transfer', running ? '传输 · ' + running + ' 项进行中' : '传输');
-        ui('service').replaceChildren(create('i', '', 'dot' + (!available ? ' off' : '')),
-            document.createTextNode(loadingSources ? '正在读取存储位置…' : available ? '存储服务可用' : '存储服务不可用'));
+        const service = loadingSources ? '正在读取存储位置…' : available ? '存储服务可用' : '存储服务不可用';
+        const serviceStamp = available + ':' + service;
+        if (renderedService !== serviceStamp) {
+            renderedService = serviceStamp;
+            ui('service').replaceChildren(create('i', '', 'dot' + (!available ? ' off' : '')), document.createTextNode(service));
+        }
     }
 
     function selectedPayload() {
@@ -1270,39 +1293,77 @@ const storageView = (() => {
         return name + ' · ' + (location.path || '/');
     }
 
+    function makeJobRow(job) {
+        const root = create('div', '', 'job');
+        const name = create('span'), phase = create('span');
+        const head = create('div', '', 'jobtop');
+        head.append(glyph(job.directory ? 'folder' : 'file'), name, phase);
+        const path = create('div', '', 'jobpath');
+        const source = create('div'), destination = create('div');
+        path.append(source, destination);
+        const track = create('div', '', 'progress'), fill = create('div');
+        track.append(fill);
+        const actions = create('div', '', 'jobactions'), controls = create('div'), message = create('span');
+        const cancel = button('取消', () => cancelJob(job));
+        const expand = button('文件明细', () => {
+            if (detail?.id === job.id) { detail = null; drawDrawer(); }
+            else loadDetails(job.id);
+        });
+        controls.append(cancel, expand);
+        actions.append(message, controls);
+        const details = create('div');
+        root.append(head, path, track, actions, details);
+        return {root, name, phase, source, destination, track, fill, message, cancel, expand, details};
+    }
+
     function drawDrawer() {
         const drawer = ui('transferDrawer');
         drawer.classList.toggle('open', drawerOpen);
         drawer.inert = !drawerOpen;
         if (!drawerOpen) return;
-        const scroll = drawer.querySelector('.transferlist')?.scrollTop || 0;
-        const header = create('div', '', 'drawerhead');
-        header.append(icon('transfer'), create('strong', '传输记录'),
-            create('span', '并行槽位 ' + runningCount() + ' / 2', 'slot-badge'), iconButton('x', '关闭传输记录', toggleDrawer));
-        const list = create('div', '', 'transferlist');
-        if (statusError) list.append(create('p', statusError, 'error'), button('重试', refreshStatus));
-        if (!statusError && !jobs.length) list.append(create('p', '暂无传输记录。', 'quiet'));
+        if (!drawerDom) {
+            const header = create('div', '', 'drawerhead'), slots = create('span', '', 'slot-badge');
+            const close = iconButton('x', '关闭传输记录', toggleDrawer);
+            header.append(icon('transfer'), create('strong', '传输记录'), slots, close);
+            const list = create('div', '', 'transferlist'), notices = create('div');
+            const error = create('p', '', 'error'), retry = button('重试', refreshStatus);
+            const empty = create('p', '暂无传输记录。', 'quiet');
+            notices.append(error, retry, empty);
+            list.append(notices);
+            drawer.replaceChildren(header, list);
+            drawerDom = {list, slots, close, error, retry, empty};
+        }
+        const {list, slots, close, error, retry, empty} = drawerDom;
+        const scroll = list.scrollTop, focused = drawer.contains(document.activeElement) ? document.activeElement : null;
+        setText(slots, '并行槽位 ' + runningCount() + ' / 2');
+        setText(error, statusError);
+        error.hidden = retry.hidden = !statusError;
+        empty.hidden = Boolean(statusError || jobs.length);
+        const ids = new Set(jobs.map(job => job.id));
+        for (const [id, row] of drawerRows) if (!ids.has(id)) { row.root.remove(); drawerRows.delete(id); }
+        let index = 1;
         for (const job of jobs) {
-            const row = create('div', '', 'job');
-            const head = create('div', '', 'jobtop');
+            let row = drawerRows.get(job.id);
+            if (!row) { row = makeJobRow(job); drawerRows.set(job.id, row); }
+            // Progress frames update existing nodes; action focus and expanded
+            // file results must survive while bytes and speed change.
+            if (list.children[index] !== row.root) list.insertBefore(row.root, list.children[index] || null);
+            index++;
             const phase = job.phase;
             const label = job.failure?.code === 'conflict' ? '同名冲突' : phaseLabels[phase] || phase;
-            head.append(glyph(job.directory ? 'folder' : 'file'), create('span', job.name),
-                create('span', label, 'jobphase ' + phase));
-            const path = create('div', '', 'jobpath');
-            if (job.source) path.append(create('div', locationLabel(job.source)));
+            setText(row.name, job.name);
+            setText(row.phase, label);
+            row.phase.className = 'jobphase ' + phase;
+            row.source.hidden = !job.source;
+            setText(row.source, locationLabel(job.source));
             // Older journals only recorded the final target path.
-            path.append(create('div', '→ ' + (locationLabel(job.destination) || job.target || '—')));
-            row.append(head, path);
+            setText(row.destination, '→ ' + (locationLabel(job.destination) || job.target || '—'));
             const message = job.failure?.message || job.error || '';
             let progress = '';
+            row.track.hidden = phase !== 'running' || !(job.total > 0);
             if (phase === 'running' && job.total > 0) {
                 const percent = Math.max(0, Math.min(100, Math.floor(100 * (job.bytes || 0) / job.total)));
-                const track = create('div', '', 'progress');
-                const fill = create('div');
-                fill.style.width = percent + '%';
-                track.append(fill);
-                row.append(track);
+                row.fill.style.width = percent + '%';
                 progress = bytes(job.bytes || 0) + ' / ' + bytes(job.total) + ' · ' + percent + '%';
                 if (job.stage === 'upload') progress = '发送归档 · ' + progress;
                 if (job.stage === 'materialize') progress = '正在目标设备写入文件 · ' + progress;
@@ -1312,24 +1373,21 @@ const storageView = (() => {
             if (phase === 'running' && Number.isFinite(job.speed)) {
                 progress = [progress, bytes(job.speed) + '/s'].filter(Boolean).join(' · ');
             }
-            const actions = create('div', '', 'jobactions');
-            const controls = create('div');
-            if (phase === 'running') {
-                const cancel = button('取消', () => cancelJob(job));
-                cancel.disabled = cancelling.has(job.id);
-                controls.append(cancel);
+            setText(row.message, progress || message || (phase === 'running' ? '正在传输…' : ''));
+            row.cancel.hidden = phase !== 'running';
+            row.cancel.disabled = cancelling.has(job.id);
+            const expanded = detail?.id === job.id ? detail : null;
+            setText(row.expand, expanded ? '收起' : '文件明细');
+            if (row.detail !== expanded || row.detailLoading !== expanded?.loading) {
+                row.detail = expanded;
+                row.detailLoading = expanded?.loading;
+                row.details.replaceChildren(...(expanded ? [drawDetails()] : []));
             }
-            controls.append(button(detail?.id === job.id ? '收起' : '文件明细', () => {
-                if (detail?.id === job.id) { detail = null; drawDrawer(); }
-                else loadDetails(job.id);
-            }));
-            actions.append(create('span', progress || message || (phase === 'running' ? '正在传输…' : '')), controls);
-            row.append(actions);
-            if (detail?.id === job.id) row.append(drawDetails());
-            list.append(row);
+            row.details.hidden = !expanded;
+            if (focused === row.cancel && row.cancel.hidden) row.expand.focus({preventScroll: true});
         }
-        drawer.replaceChildren(header, list);
         list.scrollTop = scroll;
+        if (focused && !focused.isConnected) close.focus({preventScroll: true});
     }
 
     function invalidateDestination(destination, job) {
@@ -1518,9 +1576,16 @@ const storageView = (() => {
         folderCreated(parent) { invalidateDestination(parent, {}); },
         setCloudRows(rows) {
             const next = new Map(rows.map(row => [row.name, row]));
-            const changed = JSON.stringify([...cloudMetadata]) !== JSON.stringify([...next]);
+            // The rail displays capacity and quota pressure, not transfer speed
+            // or seven-day history. Those updates must not disturb its controls.
+            const railState = map => [...map].map(([name, cloud]) =>
+                [name, cloud.quota, cloud.capacity_stale, quotaPressure(cloud)]);
+            const changed = JSON.stringify(railState(cloudMetadata)) !== JSON.stringify(railState(next));
             cloudMetadata = next;
-            if (changed && started) { renderRail(); for (const pane of [primary, secondary].filter(Boolean)) drawCapacity(pane); }
+            if (started) {
+                if (changed) renderRail();
+                for (const pane of [primary, secondary].filter(Boolean)) drawCapacity(pane);
+            }
         },
         show() {
             if (!started) { started = true; initialize(); }

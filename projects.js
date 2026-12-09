@@ -59,6 +59,7 @@ const projectView = (() => {
         scope = currentScope();
         readVersion++;
         catalog = pending = null;
+        field('project-refresh').disabled = false;
         catalogStamp = pageStamp = ''; nextRead = 0; readStamp = undefined;
         if (picker().open) picker().close();
         if (field('project-name-dialog').open) field('project-name-dialog').close();
@@ -109,6 +110,7 @@ const projectView = (() => {
         // a node restart, or older nodes without the revision field.
         nextRead = Date.now() + (Number.isSafeInteger(snapshot.mesh?.projects_revision) ? 30000 : 6000);
         pending = ticket;
+        field('project-refresh').disabled = true;
         try {
             const value = await api({action:'project-list'});
             if (ticket !== readVersion || currentScope() !== scope) return;
@@ -130,7 +132,12 @@ const projectView = (() => {
                 show('project-error', e.message);
                 if (!catalog) field('project-summary').textContent = '项目列表暂不可用。';
             }
-        } finally { if (ticket === readVersion) pending = null; }
+        } finally {
+            if (ticket === readVersion) {
+                pending = null;
+                field('project-refresh').disabled = false;
+            }
+        }
     }
 
     function openDirectory(dir, terminal) {
@@ -601,6 +608,7 @@ const projectView = (() => {
         event.preventDefault();
         const a=launching;
         if (!a || field('agent-project-submit').disabled) return;
+        const domain=scope, name=project()?.name || a.projectId;
         const id=field('agent-project-main').value, session=field('agent-project-session').value;
         const path=field('agent-project-main').selectedOptions[0]?.textContent;
         const codex=a.kind==='codex', task=codex?field('agent-project-task').value:'';
@@ -618,29 +626,35 @@ const projectView = (() => {
             if (!main || main.path!==path) throw Error('主工作目录已变更，请重新选择。');
             const value=await agentParams(a,'project-agent-open',{main_directory:id,working_directory:path,session,task,request_id});
             checked(a.target);
-            if (a!==launching) throw Error('执行设备已变更。');
+            if (domain!==currentScope()) throw Error('本机织域身份已变化。');
             preferences.agent[a.projectId]={kind:a.kind,device:a.target.owner.device_id,main:id};
             save();
             if (codex) {
-                if (layout.active === PROJECTS) nodeManagement.open(a.target.id,'agents',value.record.id);
-                show('operation-message',value.record.submission_warning || 'Codex 已受理任务 '+value.record.id+'。');
+                if (a===launching && layout.active === PROJECTS) nodeManagement.open(a.target.id,'agents',value.record.id);
+                show('operation-message','「'+name+'」：'+(value.record.submission_warning || 'Codex 已受理任务 '+value.record.id+'。'));
             } else {
                 const opened=await api({action:'claude-open',endpoint:a.target.id,connection:a.target.connection});
                 checked(a.target);
-                if (a!==launching) throw Error('执行设备已变更。');
+                if (domain!==currentScope()) throw Error('本机织域身份已变化。');
                 const url=new URL(opened.url);
                 url.searchParams.set('project',value.route); url.searchParams.set('session',value.session);
                 if (tab && !tab.closed) tab.location.replace(url.href);
                 else location.assign(url.href);
             }
-            field('agent-project-task').value = '';
             a.signature = undefined;
             a.saving = false;
-            readSessions();
+            // Switching the inline launcher does not cancel an accepted
+            // operation. Preserve the new project's inputs and report the
+            // original result without opening its task over the new view.
+            if (a===launching) {
+                field('agent-project-task').value = '';
+                readSessions();
+            }
         } catch(err) {
             if (tab && !tab.closed) tab.close();
             if (a===launching) field('agent-project-error').textContent=err.message;
-        } finally { if (a===launching) { a.saving=false; sessionSettings(); } }
+            else if (domain===currentScope()) show('operation-message','「'+name+'」：'+err.message,'danger');
+        } finally { a.saving=false; if (a===launching) sessionSettings(); }
     }
 
     function init() {

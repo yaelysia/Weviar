@@ -32,16 +32,55 @@
         if (event.key === storageKey || event.key === null) applyTheme(event.newValue);
     });
 
+    const toastTimers = new Map(), openDialogs = [];
+    let feedbackObserver;
+    function placeFeedback(records = feedbackObserver?.takeRecords() || []) {
+        for (const {target} of records) {
+            if (target.tagName !== 'DIALOG') continue;
+            const index = openDialogs.indexOf(target);
+            if (index !== -1) openDialogs.splice(index, 1);
+            if (target.open) openDialogs.push(target);
+        }
+        for (let i = openDialogs.length - 1; i >= 0; i--)
+            if (!openDialogs[i].open || !openDialogs[i].isConnected) openDialogs.splice(i, 1);
+        const region = byId('operation-message'), host = openDialogs.at(-1) || document.body;
+        // A live region outside a modal is inert and painted below its backdrop.
+        // Keep the existing region inside the top modal, including nested dialogs.
+        if (region && region.parentNode !== host) host.append(region);
+    }
+    function removeToast(item) {
+        clearTimeout(toastTimers.get(item)?.timer);
+        toastTimers.delete(item);
+        item.remove();
+    }
+    function syncToastTimers() {
+        const now = performance.now();
+        for (const [item, state] of toastTimers) {
+            if (!item.isConnected) { removeToast(item); continue; }
+            if (document.hidden && state.timer !== null) {
+                clearTimeout(state.timer);
+                state.remaining = Math.max(0, state.remaining - (now - state.started));
+                state.timer = null;
+            } else if (!document.hidden && state.timer === null) {
+                state.started = now;
+                state.timer = setTimeout(() => removeToast(item), state.remaining);
+            }
+        }
+    }
+    document.addEventListener('visibilitychange', syncToastTimers);
+
     function toast(message, tone = 'good') {
         if (!message) return;
+        placeFeedback();
         const stack = byId('toast-stack');
         const item = document.createElement('div');
         item.className = 'toast-item';
         item.dataset.tone = tone;
         item.textContent = message;
-        while (stack.childElementCount >= 4) stack.firstElementChild.remove();
+        while (stack.childElementCount >= 4) removeToast(stack.firstElementChild);
         stack.append(item);
-        setTimeout(() => item.remove(), tone === 'danger' ? 8000 : 4500);
+        toastTimers.set(item, {remaining:tone === 'danger' ? 8000 : 4500, started:0, timer:null});
+        syncToastTimers();
     }
 
     function confirm({title, description, impact, confirmLabel = '确认'}) {
@@ -79,6 +118,10 @@
     window.WeviarUI = {toast, confirm, setCommands(provider) { commandProvider = provider; }};
 
     document.addEventListener('DOMContentLoaded', () => {
+        openDialogs.push(...document.querySelectorAll('dialog[open]'));
+        feedbackObserver = new MutationObserver(placeFeedback);
+        feedbackObserver.observe(document.body, {attributes:true, subtree:true, attributeFilter:['open']});
+        placeFeedback();
         applyTheme(root.dataset.mode);
         byId('theme-mode-seg').addEventListener('click', event => {
             const control = event.target.closest('button[data-mode]');
@@ -116,10 +159,14 @@
                 item.tabIndex = -1;
                 item.id = 'quick-command-' + i;
                 item.setAttribute('role', 'option');
-                item.textContent = label;
+                const name = document.createElement('span');
+                name.className = 'command-label';
+                name.textContent = label;
+                item.title = label;
                 const detail = document.createElement('small');
                 detail.textContent = hint;
-                item.append(detail);
+                detail.title = hint;
+                item.append(name, detail);
                 item.addEventListener('click', () => execute(i));
                 return item;
             }));
