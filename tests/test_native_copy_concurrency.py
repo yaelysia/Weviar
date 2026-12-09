@@ -40,7 +40,12 @@ class NativeCopyConcurrencyTest(NodeFixture, unittest.TestCase):
         self.addCleanup(self.cancel_workers)
 
     def call(self, request):
-        return self.action(request, self.token)
+        # Copy admission performs real Rclone preflight before returning a job.
+        # Allow the same I/O window as the storage path fixtures, especially on
+        # a cold Windows runner; timing out here also hides a late-created worker
+        # from cleanup. Status and cancellation keep their short deadline.
+        return self.action(request, self.token,
+                           timeout=45 if request['action'] == 'storage-copy' else 3)
 
     def accepted(self, request):
         status, result = self.call(request)

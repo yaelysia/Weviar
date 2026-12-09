@@ -101,10 +101,11 @@ class NodeFixture:
             raise AssertionError(result)
         return result['structuredContent']
 
-    def action(self, op, token):
+    def action(self, op, token, *, timeout=3):
         status, body = self.request(
             'POST', '/api/nodes', json.dumps(op),
             {'Content-Type': 'application/json', 'Origin': self.origin, 'X-Workbench-Node': token},
+            timeout=timeout,
         )
         return status, json.loads(body)
 
