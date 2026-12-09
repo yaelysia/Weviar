@@ -137,7 +137,7 @@ fn digest(values: &[Value]) -> Result<String> {
 }
 
 impl Runtime {
-    fn peer_cache_key(&self, peer: &Peer, config: &str) -> Option<String> {
+    pub(super) fn peer_cache_key(&self, peer: &Peer, config: &str) -> Option<String> {
         let (identity, hosts) = if let Some(incarnation) = &peer.mesh_incarnation {
             let local = crate::node::mesh::current_profile(&self.state).ok()??;
             (crate::node::mesh::identity_path(&self.state, &local.incarnation).ok()?,

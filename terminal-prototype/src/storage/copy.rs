@@ -741,11 +741,9 @@ impl Runtime {
             }
             if proof_parent.is_some() { plan["proof_notice"] = json!(true); }
             let now = now();
-            let running = jobs.iter().filter(|row| row["phase"] == "running").count();
-            // Keep eleven rows plus the task being created. A long-running
-            // transfer may be older than all of the retained history.
-            let old: Vec<_> = jobs.iter().filter(|row| row["phase"] != "running")
-                .skip(11 - running).cloned().collect();
+            // Internal reads share admission and accounting with copies, but
+            // never evict a user's twelve transfer-history rows.
+            let old = history_to_remove(&jobs, max_file_bytes.is_some());
             let mut ledger=self.ledger.lock().unwrap();ledger.retain(&old,&folder,now)?;
             let cloud_flags=ledger.flags(&remotes,&jobs,&folder,now,if directory{None}else{actual["Size"].as_u64()},
                 &std::env::var("RCLONE_DISABLE").unwrap_or_default(),max_file_bytes)?;drop(ledger);
@@ -758,6 +756,7 @@ impl Runtime {
             let mut row=json!({"id":id,"name":name,"target":target.path,"phase":"running","created":now,
                 "source":src,"destination":dst,"directory":directory,
                 "source_identity":source_identity,"target_identity":target_identity});
+            if max_file_bytes.is_some() { row["purpose"] = json!("read"); }
             if let Some(parent) = proof_parent { row["source_proof_parent"] = json!(parent); }
             if !remotes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(now as i64,0).unwrap().format("%Y-%m").to_string());}
             crate::node::write_json(&job.join("job.json"),&row)?;
@@ -781,9 +780,27 @@ impl Runtime {
     }
 }
 
+fn history_to_remove(jobs: &[Value], reading: bool) -> Vec<Value> {
+    if reading {
+        return Vec::new();
+    }
+    let running = jobs.iter().filter(|row| row["purpose"] != "read" && row["phase"] == "running").count();
+    jobs.iter().filter(|row| row["purpose"] != "read" && row["phase"] != "running")
+        .skip(11usize.saturating_sub(running)).cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_reads_do_not_evict_or_count_towards_user_history_retention() {
+        let mut jobs: Vec<_> = (0..12).map(|id| json!({"id":id,"phase":"complete"})).collect();
+        jobs.insert(0, json!({"id":"internal","purpose":"read","phase":"running"}));
+        jobs.push(json!({"id":"old-read","purpose":"read","phase":"error"}));
+        assert!(history_to_remove(&jobs, true).is_empty());
+        assert_eq!(history_to_remove(&jobs, false), [json!({"id":11,"phase":"complete"})]);
+    }
 
     #[test]
     fn concurrent_peer_writes_require_comparable_sftp_paths() {

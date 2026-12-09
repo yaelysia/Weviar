@@ -45,6 +45,7 @@ pub struct Runtime {
     prefix: OnceLock<String>,
     pub(super) pool: rclone::Pool,
     pub(super) browse_cache: Arc<super::browse::Cache>,
+    pub(super) read_cache: super::file_read::Cache,
     pub(super) ledger: Mutex<cloud::Ledger>,
     remotes: Mutex<Option<(String, Instant, Vec<String>)>>,
     capacities: Arc<Capacities>,
@@ -161,6 +162,7 @@ impl Runtime {
             prefix: OnceLock::new(),
             pool: rclone::Pool::default(),
             browse_cache: Default::default(),
+            read_cache: Default::default(),
             remotes: Mutex::new(None),
             capacities: Arc::default(),
             capacity_slots: AtomicUsize::new(0),
@@ -186,13 +188,22 @@ impl Runtime {
     }
     pub fn reap(&self) {
         self.pool.reap();
+        self.read_cache.reap();
+        // A reader waits at most fifteen seconds. Older terminal receipts can
+        // be recovered after a timeout or a node restart, after settling bytes.
+        let _ = self.reap_reads(Duration::from_secs(120));
     }
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.read_cache.clear();
+        self.cancel_reads(None);
         self.pool.close();
     }
     pub fn forget(&self, endpoint: &str) {
-        self.pool.forget(&format!("peer/{endpoint}"));
+        let source = format!("peer/{endpoint}");
+        self.read_cache.forget(&source);
+        self.cancel_reads(Some(&source));
+        self.pool.forget(&source);
     }
     pub(super) fn invalidate(&self, row: &Value) {
         invalidate(&self.browse_cache, &self.capacities, row)
@@ -390,6 +401,7 @@ impl Runtime {
     pub fn status(&self) -> Result<Value> {
         let folder = self.folder();
         let mut jobs = records(&folder)?;
+        jobs.retain(|row| row["purpose"] != "read");
         let mut finished = self.finished.lock().unwrap();
         let mut current = std::collections::HashSet::new();
         for row in jobs.iter().filter(|j| j["phase"] != "running") {
@@ -518,6 +530,9 @@ impl Runtime {
 }
 
 fn invalidate(cache: &super::browse::Cache, capacities: &Capacities, row: &Value) {
+    if row["purpose"] == "read" {
+        return;
+    }
     cache.invalidate(row);
     let mut capacities = capacities.lock().unwrap();
     for (remote, _) in cloud::scope(&row["source"], &row["destination"]) {
@@ -544,6 +559,20 @@ impl Drop for Slot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_read_does_not_invalidate_cloud_capacity() {
+        let runtime = Runtime::new(PathBuf::new(), PathBuf::new());
+        runtime.capacities.lock().unwrap().insert("fixture".into(),
+            ("config".into(), Instant::now() + Duration::from_secs(60), json!({"quota":{"free":42}})));
+        let mut row = json!({"purpose":"read","source":{"source":"remote/fixture"},
+            "destination":{"source":"local","path":"/stage"},"target":"/stage/file"});
+        runtime.invalidate(&row);
+        assert!(runtime.capacities.lock().unwrap().contains_key("fixture"));
+        row.as_object_mut().unwrap().remove("purpose");
+        runtime.invalidate(&row);
+        assert!(!runtime.capacities.lock().unwrap().contains_key("fixture"));
+    }
 
     #[test]
     fn capacity_summary_reuses_fresh_and_expired_samples_for_current_config() {

@@ -280,7 +280,7 @@
   },
   {
     "id": "storage.file.info",
-    "description": "查询存储中单个文件的大小和修改时间。Get file information.",
+    "description": "查询存储中单个文件的大小和修改时间。普通本机路径无需 Rclone；设备、云盘及特殊编码路径需要 Rclone。Get file information.",
     "keywords": [
       "文件信息",
       "文件大小",
@@ -291,7 +291,7 @@
       "development"
     ],
     "scope": "access_node",
-    "requires_rclone": true,
+    "requires_rclone": false,
     "read_only": true,
     "direct_tool": "get_file_info",
     "schema": {
@@ -340,7 +340,7 @@
   },
   {
     "id": "storage.file.read",
-    "description": "读取本机、成员设备或云盘中单个文本文件的正文，文件最大 1 MiB。Read text from a storage file.",
+    "description": "按同一捕获快照读取最大 1 MiB 的 UTF-8 或带 BOM 的 UTF-16 文本。普通本机路径无需 Rclone；远端首取遵守原传输并发和云盘额度。返回 sampled_at 与内容哈希 revision，续页不重新下载全文；快照过期或对象身份变化时从头读取。Read a bounded text snapshot.",
     "keywords": [
       "读取文件",
       "文件正文",
@@ -352,7 +352,7 @@
       "development"
     ],
     "scope": "access_node",
-    "requires_rclone": true,
+    "requires_rclone": false,
     "read_only": true,
     "direct_tool": "read_file",
     "schema": {
@@ -406,7 +406,7 @@
         },
         "revision": {
           "type": "string",
-          "description": "续读时原样传入上一页的 revision。"
+          "description": "续读必须原样传入上一页的 revision（捕获字节的内容哈希），不带 revision 从头捕获。快照空闲 120 秒或缓存淘汰后需重新开始。"
         }
       },
       "required": [

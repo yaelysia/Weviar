@@ -34,12 +34,15 @@ fn path_error(path: &Path, error: io::Error) -> ReadError {
     }
 }
 
-pub(super) fn standard_local(exe: &Path, env: &rclone::Env) -> bool {
+pub(super) fn default_local_options(env: &rclone::Env) -> bool {
     let local_option = |key: &str| key.to_ascii_uppercase().starts_with("RCLONE_CONFIG_LOCAL_");
     rclone::pool_allowed(env)
         && !env.keys().any(|key| local_option(key))
         && !std::env::vars_os().any(|(key, _)| local_option(&key.to_string_lossy()))
-        && super::path_names::default_local_config(exe)
+}
+
+pub(super) fn standard_local(exe: &Path, env: &rclone::Env) -> bool {
+    default_local_options(env) && super::path_names::default_local_config(exe)
 }
 
 fn try_local<T>(

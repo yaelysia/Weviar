@@ -1,0 +1,266 @@
+use super::*;
+use super::super::{cloud, runtime::Peer};
+
+#[derive(Default)]
+struct TestHost {
+    peer: Mutex<Option<Peer>>,
+    account: Mutex<String>,
+}
+
+impl Host for TestHost {
+    fn device(&self) -> Value { json!({"endpoint":"a".repeat(64),"name":"fixture"}) }
+    fn peers(&self) -> Result<Vec<Peer>> { Ok(self.peer.lock().unwrap().clone().into_iter().collect()) }
+    fn ssh(&self, endpoint: &str, connection: &str) -> Result<Vec<String>> {
+        let peers = self.peers()?;
+        ensure!(peers.iter().any(|p| p.endpoint == endpoint && p.connection == connection), "fixture: stale connection");
+        Ok(vec!["false".into(), "-tt".into(), format!("{}@fixture", self.account.lock().unwrap())])
+    }
+    fn mkdir_on_peer(&self, _: &str, _: &str, _: &str, _: &str) -> Result<()> { bail!("unused") }
+    fn authorize_copy(&self, bindings: &[(String, String)], start: impl FnOnce() -> Result<Value>) -> Result<Value> {
+        for (endpoint, connection) in bindings { self.ssh(endpoint, connection)?; }
+        start()
+    }
+}
+
+#[test]
+fn text_pages_preserve_unicode_and_require_matching_revision() {
+    let input = "织域🙂\n第二行".as_bytes();
+    let first = text_page(input, &json!({"limit":3})).unwrap();
+    assert_eq!(first["text"], "织域🙂");
+    assert_eq!(first["next_offset"], 3);
+    let request = json!({"offset":first["next_offset"], "revision":first["revision"]});
+    assert_eq!(text_page(input, &request).unwrap()["text"], "\n第二行");
+    assert!(text_page(b"changed", &request).is_err());
+    assert!(text_page(b"abc\0", &json!({})).is_err());
+    assert_eq!(text_page(&[0xff, 0xfe, 0x2d, 0x4e], &json!({})).unwrap()["text"], "中");
+}
+
+#[test]
+fn local_read_and_info_work_without_rclone() {
+    if std::env::var_os("WEVIA_TEST_READ_NO_RCLONE").is_none() {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "storage::file_read::tests::local_read_and_info_work_without_rclone"])
+            .env("PATH", "").env("WEVIA_TEST_READ_NO_RCLONE", "1").env_remove("WEVIA_LOCAL_LISTING");
+        for (key, _) in std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("RCLONE_")) {
+            cmd.env_remove(key);
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("text.txt");
+    fs::write(&path, "织域🙂\n第二行").unwrap();
+    let runtime = Runtime::new(tmp.path().join("app"), tmp.path().into());
+    let host = TestHost::default();
+    assert!(rclone::program(&runtime.app).is_none());
+    let location = json!({"source":"local","path":path});
+    assert_eq!(runtime.file_info(&host, &location).unwrap()["size"], path.metadata().unwrap().len());
+    let first = runtime.read_text(&host, &json!({"location":location,"limit":3})).unwrap();
+    let request = json!({"location":location,"offset":first["next_offset"],"revision":first["revision"]});
+    assert_eq!(first["text"], "织域🙂");
+    assert_eq!(first["consistency"], "snapshot");
+    assert!(first["sampled_at"].as_f64().unwrap() > 0.0);
+    let second = runtime.read_text(&host, &request).unwrap();
+    assert_eq!(second["text"], "\n第二行");
+    assert_eq!(second["sampled_at"], first["sampled_at"]);
+    assert!(!runtime.folder().exists());
+    assert!(runtime.read_text(&host, &json!({"location":location,"offset":1})).is_err());
+    fs::write(&path, "replacement").unwrap();
+    assert!(runtime.read_text(&host, &request).unwrap_err().to_string().contains("变化"));
+    fs::write(&path, vec![b'x'; MAX_BYTES as usize + 1]).unwrap();
+    assert!(runtime.file_info(&host, &location).is_ok());
+    assert!(runtime.read_text(&host, &json!({"location":location})).is_err());
+    let mut ambiguous = location.clone();
+    ambiguous["path_error"] = json!("ambiguous");
+    assert!(runtime.file_info(&host, &ambiguous).is_err());
+    #[cfg(unix)] {
+        let link = tmp.path().join("link.txt");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(runtime.file_info(&host, &json!({"source":"local","path":link})).is_err());
+    }
+}
+
+#[test]
+fn snapshots_are_bounded_expire_and_are_revoked_without_content_fallback() {
+    let cache = Cache::default();
+    let key = |i| Key { source:"peer/fixture".into(), path:format!("file{i}"), authority:"account-a".into() };
+    let value = || Arc::new(Snapshot { bytes:vec![b'x'; MAX_BYTES as usize], revision:"same-content".into(),
+        metadata:json!({}), sampled_at:1.0 });
+    for i in 0..17 { cache.insert(key(i), value(), 0).unwrap(); }
+    assert_eq!(cache.entries.lock().unwrap().len(), 16);
+    assert!(cache.get(&key(0), "same-content").is_err());
+    let mut changed_account = key(16);
+    changed_account.authority = "account-b".into();
+    assert!(cache.get(&changed_account, "same-content").is_err());
+    cache.entries.lock().unwrap().back_mut().unwrap().2 = Instant::now() - CACHE_TTL;
+    assert!(cache.get(&key(16), "same-content").err().unwrap().to_string().contains("过期"));
+    cache.forget("peer/fixture");
+    assert!(cache.get(&key(15), "same-content").is_err());
+    assert!(cache.insert(key(18), value(), 0).is_err());
+}
+
+#[cfg(unix)]
+struct Fixture {
+    tmp: tempfile::TempDir,
+    runtime: Runtime,
+    host: TestHost,
+}
+
+#[cfg(unix)]
+impl Fixture {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        let bin = app.join("tool-bin").join(crate::node::arch());
+        fs::create_dir_all(&bin).unwrap();
+        let state = tmp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        for (path, script) in [
+            (bin.join("rclone"), include_str!("../../../tests/fixtures/storage_read_rclone.py")),
+            (tmp.path().join("wevia"), include_str!("../../../tests/fixtures/storage_read_worker.py")),
+        ] {
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(tmp.path().join("payload"), b"abcdefgh").unwrap();
+        fs::write(tmp.path().join("object-id"), b"original").unwrap();
+        fs::write(state.join("ssh_ed25519"), b"fixture-key").unwrap();
+        fs::write(state.join("known_hosts"), b"fixture-host").unwrap();
+        Self { runtime:Runtime::new(app, state), tmp, host:TestHost::default() }
+    }
+    fn location(&self) -> Value { json!({"source":"remote/fixture","path":"notes.txt","object_id":"original"}) }
+    fn downloads(&self) -> Vec<Value> {
+        fs::read_to_string(self.tmp.path().join("downloads")).unwrap_or_default()
+            .lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+    fn bytes(&self) -> u64 {
+        self.runtime.ledger.lock().unwrap().summary(&["fixture".into()], &records(&self.runtime.folder()).unwrap(),
+            &self.runtime.folder(), now()).unwrap()["remotes"][0]["usage"]["download"]["bytes"].as_u64().unwrap()
+    }
+    fn peer(&self) -> Value {
+        let endpoint = "b".repeat(64);
+        *self.host.peer.lock().unwrap() = Some(Peer { endpoint:endpoint.clone(), name:"peer".into(),
+            platform:"linux".into(), status:"online".into(), connection:"generation-one".into(),
+            can_transfer:false, mesh_member:None, mesh_incarnation:None });
+        *self.host.account.lock().unwrap() = "alice".into();
+        json!({"source":format!("peer/{endpoint}"),"path":"/notes.txt","connection":"generation-one"})
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_pages_share_one_snapshot_preserve_history_and_account_download_once() {
+    let fixture = Fixture::new();
+    let runtime = &fixture.runtime;
+    for i in 0..12 {
+        let folder = runtime.folder().join(format!("{i:032x}"));
+        fs::create_dir_all(&folder).unwrap();
+        crate::node::write_json(&folder.join("job.json"), &json!({"created":now()-100.0-i as f64,"phase":"complete"})).unwrap();
+    }
+    let mut policy = cloud::default_policy();
+    policy["download_limit"] = json!(8);
+    policy["download_rate"] = json!(64);
+    runtime.ledger.lock().unwrap().save("fixture", &policy).unwrap();
+    let location = fixture.location();
+    let first = runtime.read_text(&fixture.host, &json!({"location":location,"limit":3})).unwrap();
+    assert_eq!(first["text"], "abc");
+    let mut request = json!({"location":location,"offset":first["next_offset"],"revision":first["revision"],"limit":3});
+    let second = runtime.read_text(&fixture.host, &request).unwrap();
+    request["offset"] = second["next_offset"].clone();
+    assert_eq!(runtime.read_text(&fixture.host, &request).unwrap()["text"], "gh");
+    let commands = fixture.downloads();
+    assert_eq!(commands.len(), 1);
+    let args = commands[0].as_array().unwrap();
+    assert!(args.windows(2).any(|pair| pair == [json!("--bwlimit"),json!("64B")]));
+    assert!(args.windows(2).any(|pair| pair == [json!("--max-transfer"),json!("8B")]));
+    assert_eq!(fixture.bytes(), 8);
+    assert_eq!(runtime.status().unwrap()["jobs"].as_array().unwrap().len(), 12);
+    runtime.reap_reads(Duration::ZERO).unwrap();
+    assert_eq!(records(&runtime.folder()).unwrap().len(), 12);
+    assert!(runtime.read_text(&fixture.host, &json!({"location":location})).unwrap_err().to_string().contains("额度"));
+    assert_eq!(fixture.downloads().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_partial_read_is_settled_before_receipt_cleanup_and_survives_restart() {
+    let fixture = Fixture::new();
+    fs::write(fixture.tmp.path().join("fail-download"), b"fail").unwrap();
+    let error = fixture.runtime.read_text(&fixture.host, &json!({"location":fixture.location()})).unwrap_err();
+    assert!(error.to_string().contains("fixture download failed"));
+    assert_eq!(fixture.bytes(), 3);
+    fixture.runtime.reap_reads(Duration::ZERO).unwrap();
+    assert!(records(&fixture.runtime.folder()).unwrap().is_empty());
+    let mut reopened = cloud::Ledger::new(&fixture.runtime.state);
+    let result = reopened.summary(&["fixture".into()], &[], &fixture.runtime.folder(), now()).unwrap();
+    assert_eq!(result["remotes"][0]["usage"]["download"]["bytes"], 3);
+    assert_eq!(fixture.bytes(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_revision_identifies_captured_bytes_and_current_object_identity_is_required() {
+    let fixture = Fixture::new();
+    let location = fixture.location();
+    let first = fixture.runtime.read_text(&fixture.host, &json!({"location":location,"limit":3})).unwrap();
+    let request = json!({"location":location,"offset":3,"revision":first["revision"]});
+    // Same size/mtime is deliberately undetectable to metadata. The remaining
+    // page must come from captured bytes, never splice in a new download.
+    fs::write(fixture.tmp.path().join("payload"), b"ABCDEFGH").unwrap();
+    assert_eq!(fixture.runtime.read_text(&fixture.host, &request).unwrap()["text"], "defgh");
+    assert_eq!(fixture.downloads().len(), 1);
+    let fresh = fixture.runtime.read_text(&fixture.host, &json!({"location":location})).unwrap();
+    assert_eq!(fresh["text"], "ABCDEFGH");
+    assert_ne!(fresh["revision"], first["revision"]);
+    fs::write(fixture.tmp.path().join("object-id"), b"replacement").unwrap();
+    assert!(fixture.runtime.read_text(&fixture.host, &request).is_err());
+    assert_eq!(fixture.downloads().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn peer_pages_recheck_account_connection_membership_and_host_identity() {
+    let fixture = Fixture::new();
+    let location = fixture.peer();
+    let first = fixture.runtime.read_text(&fixture.host, &json!({"location":location,"limit":3})).unwrap();
+    let request = json!({"location":location,"offset":3,"revision":first["revision"]});
+    *fixture.host.account.lock().unwrap() = "bob".into();
+    assert!(fixture.runtime.read_text(&fixture.host, &request).is_err());
+    *fixture.host.account.lock().unwrap() = "alice".into();
+    fs::write(fixture.runtime.state.join("known_hosts"), b"new host identity").unwrap();
+    assert!(fixture.runtime.read_text(&fixture.host, &request).is_err());
+    fixture.host.peer.lock().unwrap().as_mut().unwrap().connection = "generation-two".into();
+    assert!(fixture.runtime.read_text(&fixture.host, &request).is_err());
+    *fixture.host.peer.lock().unwrap() = None;
+    assert!(fixture.runtime.read_text(&fixture.host, &request).is_err());
+    assert_eq!(fixture.downloads().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn cloud_config_replacement_revokes_cached_pages() {
+    let fixture = Fixture::new();
+    let location = fixture.location();
+    let first = fixture.runtime.read_text(&fixture.host, &json!({"location":location,"limit":3})).unwrap();
+    let exe = fixture.runtime.program().unwrap();
+    fs::write(exe.with_file_name("rclone.conf"), b"[fixture]\ntype = memory\n").unwrap();
+    let request = json!({"location":location,"offset":3,"revision":first["revision"]});
+    assert!(fixture.runtime.read_text(&fixture.host, &request).is_err());
+    assert_eq!(fixture.downloads().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn first_remote_read_obeys_the_existing_same_cloud_admission() {
+    let fixture = Fixture::new();
+    let job = fixture.runtime.folder().join("e".repeat(32));
+    fs::create_dir_all(&job).unwrap();
+    crate::node::write_json(&job.join("job.json"), &json!({"phase":"running","created":now(),
+        "source":{"source":"remote/fixture"},"destination":{"source":"local"}})).unwrap();
+    let error = fixture.runtime.read_text(&fixture.host, &json!({"location":fixture.location()})).unwrap_err();
+    assert!(error.to_string().contains("已有复制任务"));
+    assert!(fixture.downloads().is_empty());
+}
