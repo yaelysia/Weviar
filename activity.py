@@ -22,6 +22,7 @@ IMAGE_CACHE_BYTES = 32 << 20
 IMAGE_IDLE_SECONDS = 120
 IMAGE_CACHE = OrderedDict()
 IMAGE_LOCK = threading.Lock()
+IMAGE_READS = threading.BoundedSemaphore(2)
 
 
 def wb():
@@ -347,14 +348,57 @@ def _read_image(path, offset, session_id, identifier, index, maximum=None):
 
 def tool_image(route, session_id, identifier, index, maximum=None):
     path, offset, _, _ = _image_reference(route, session_id, identifier, index)
-    raw, kind, _ = _read_image(path, offset, session_id, identifier, index, maximum)
+    with _image_reader(maximum is not None):
+        raw, kind, _ = _read_image(path, offset, session_id, identifier, index, maximum)
     return raw, kind
+
+
+@contextmanager
+def _image_reader(bounded=True):
+    if bounded and not IMAGE_READS.acquire(blocking=False):
+        raise ValueError('图片读取繁忙，请稍后重试')
+    try:
+        yield
+    finally:
+        if bounded:
+            IMAGE_READS.release()
 
 
 def _image_record_end(path, end):
     with path.open('rb') as stream:
         stream.seek(end - 1)
         return stream.read(1) == b'\n'
+
+
+def _cached_image(key, path, source, revision):
+    now = time.monotonic()
+    with IMAGE_LOCK:
+        for old in [key for key, value in IMAGE_CACHE.items() if now - value['used'] >= IMAGE_IDLE_SECONDS]:
+            del IMAGE_CACHE[old]
+        cached = IMAGE_CACHE.get(key)
+        stamp = dict(cached) if cached else None
+    # No filesystem or database I/O holds the shared cache lock. Refresh stat
+    # after looking up the entry, so a concurrent capture cannot make an older
+    # pre-lock observation invalidate a newer, still-valid snapshot.
+    if cached:
+        stat = path.stat()
+        valid = source == stamp['source'] and source[:2] == (stat.st_dev, stat.st_ino) and stat.st_size >= stamp['end'] and (
+            stat.st_mtime_ns == stamp['modified'] or
+            (stat.st_size > stamp['observed_size'] and _image_record_end(path,stamp['end'])))
+        if valid:
+            if revision is not None and revision != stamp['revision']:
+                raise ValueError('图片内容版本不匹配，请从头读取')
+            with IMAGE_LOCK:
+                if IMAGE_CACHE.get(key) is cached:
+                    cached.update(used=time.monotonic(), observed_size=stat.st_size, modified=stat.st_mtime_ns)
+                    IMAGE_CACHE.move_to_end(key)
+            return stamp
+        with IMAGE_LOCK:
+            if IMAGE_CACHE.get(key) is cached:
+                del IMAGE_CACHE[key]
+    if revision is not None:
+        raise ValueError('图片快照已过期或来源已变化，请从头读取')
+    return None
 
 
 def tool_image_chunk(route, session_id, identifier, index, offset=0, limit=65536, revision=None):
@@ -368,39 +412,29 @@ def tool_image_chunk(route, session_id, identifier, index, offset=0, limit=65536
     # to a different route or to a removed/replaced journal object.
     path, position, source, stat = _image_reference(route, session_id, identifier, index)
     key = (str(path.resolve()), session_id, identifier, index)
-    now = time.monotonic()
-    with IMAGE_LOCK:
-        for old in [key for key, value in IMAGE_CACHE.items() if now - value['used'] >= IMAGE_IDLE_SECONDS]:
-            del IMAGE_CACHE[old]
-        cached = IMAGE_CACHE.get(key)
-        valid = cached and cached['source'] == source and stat.st_size >= cached['end'] and (
-            stat.st_mtime_ns == cached['modified'] or
-            (stat.st_size > cached['observed_size'] and _image_record_end(path,cached['end'])))
-        if not valid or revision is None:
-            IMAGE_CACHE.pop(key, None)
-            if revision is not None:
-                raise ValueError('图片快照已过期或来源已变化，请从头读取')
+    cached = _cached_image(key, path, source, revision)
+    if cached is None:
+        with _image_reader():
             raw, kind, end = _read_image(path, position, session_id, identifier, index, IMAGE_BYTES)
             _, _, current, current_stat = _image_reference(route, session_id, identifier, index)
             if current != source or current_stat.st_size < end or (current_stat.st_mtime_ns != stat.st_mtime_ns and (
                     current_stat.st_size <= stat.st_size or not _image_record_end(path,end))):
                 raise ValueError('图片来源在读取时变化，请重新读取')
             stat = current_stat
-            while IMAGE_CACHE and (len(IMAGE_CACHE) >= 8 or sum(len(v['raw']) for v in IMAGE_CACHE.values()) + len(raw) > IMAGE_CACHE_BYTES):
-                IMAGE_CACHE.popitem(last=False)
-            cached = {'source':source, 'raw':raw, 'media_type':kind, 'revision':hashlib.sha256(raw).hexdigest(), 'end':end}
-            IMAGE_CACHE[key] = cached
-        if revision is not None and revision != cached['revision']:
-            raise ValueError('图片内容版本不匹配，请从头读取')
-        cached.update(used=now, observed_size=stat.st_size, modified=stat.st_mtime_ns)
-        IMAGE_CACHE.move_to_end(key)
-        raw = cached['raw']
-        if offset > len(raw):
-            raise ValueError('图片读取位置超出末尾')
-        end = min(offset + limit, len(raw))
-        return {'data':base64.b64encode(raw[offset:end]).decode('ascii'), 'encoding':'base64',
-                'media_type':cached['media_type'], 'revision':cached['revision'], 'size':len(raw),
-                'offset':offset, 'next_offset':end, 'more':end < len(raw)}
+            cached = {'source':source, 'raw':raw, 'media_type':kind, 'revision':hashlib.sha256(raw).hexdigest(), 'end':end,
+                      'used':time.monotonic(), 'observed_size':stat.st_size, 'modified':stat.st_mtime_ns}
+            with IMAGE_LOCK:
+                IMAGE_CACHE.pop(key, None)
+                while IMAGE_CACHE and (len(IMAGE_CACHE) >= 8 or sum(len(v['raw']) for v in IMAGE_CACHE.values()) + len(raw) > IMAGE_CACHE_BYTES):
+                    IMAGE_CACHE.popitem(last=False)
+                IMAGE_CACHE[key] = cached
+    raw = cached['raw']
+    if offset > len(raw):
+        raise ValueError('图片读取位置超出末尾')
+    end = min(offset + limit, len(raw))
+    return {'data':base64.b64encode(raw[offset:end]).decode('ascii'), 'encoding':'base64',
+            'media_type':cached['media_type'], 'revision':cached['revision'], 'size':len(raw),
+            'offset':offset, 'next_offset':end, 'more':end < len(raw)}
 
 
 def historical_tool(route, session, identifier, offset, fetch):

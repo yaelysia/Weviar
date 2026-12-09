@@ -259,14 +259,16 @@ class RuntimeInputCheck(unittest.TestCase):
                     self.assertEqual(json.load(response)['attachments'][0]['id'],image['id'])
         finally:server.shutdown();server.server_close();thread.join()
 
-    def image_result(self, raw):
-        event = {'session_id':self.sid,'message':{'content':[{'type':'tool_result','tool_use_id':'image-tool',
+    def image_result(self, raw, identifier='image-tool', append=False):
+        event = {'session_id':self.sid,'message':{'content':[{'type':'tool_result','tool_use_id':identifier,
             'content':[{'type':'image','source':{'type':'base64','media_type':'image/png',
                 'data':base64.b64encode(raw).decode('ascii')}}]}]}}
         path = wb.folder(self.project)/'stream.jsonl'
-        path.write_text(json.dumps(event)+'\n',encoding='utf-8')
+        with path.open('ab' if append else 'wb') as stream:
+            position=stream.tell()
+            stream.write((json.dumps(event)+'\n').encode('utf-8'))
         with activity.database(self.project) as db:
-            activity.store_pages(db,self.sid,'image-tool','',{'image_offset':0,'image_count':1})
+            activity.store_pages(db,self.sid,identifier,'',{'image_offset':position,'image_count':1})
         return path
 
     def test_tool_image_pages_capture_once_and_preserve_bytes_across_log_append(self):
@@ -288,6 +290,88 @@ class RuntimeInputCheck(unittest.TestCase):
             self.assertEqual(reads.call_count,1)
         self.assertEqual(bytes(result),raw)
         self.assertNotIn('type',page,'A byte page is not an MCP image block')
+
+    def test_image_first_page_reuses_valid_snapshot_and_recaptures_changed_source(self):
+        self.image_result(PNG)
+        with patch.object(activity,'_read_image',wraps=activity._read_image) as reads:
+            first=activity.tool_image_chunk(self.project,self.sid,'image-tool',0,0,8)
+            again=activity.tool_image_chunk(self.project,self.sid,'image-tool',0,0,8)
+            self.assertEqual(again,first)
+            self.assertEqual(reads.call_count,1)
+            self.image_result(PNG+b'replaced')
+            changed=activity.tool_image_chunk(self.project,self.sid,'image-tool',0,0,8)
+            self.assertNotEqual(changed['revision'],first['revision'])
+            self.assertEqual(reads.call_count,2)
+
+    def test_cached_image_page_does_not_wait_for_another_image_capture(self):
+        self.image_result(PNG)
+        first=activity.tool_image_chunk(self.project,self.sid,'image-tool',0,0,8)
+        self.image_result(PNG+b'other','slow-image',append=True)
+        entered=threading.Event();release=threading.Event();done=threading.Event()
+        errors=[];results={}
+        read=activity._read_image
+        def slow_read(path,position,session,identifier,index,maximum=None):
+            if identifier=='slow-image':
+                entered.set()
+                if not release.wait(5):raise RuntimeError('capture was not released')
+            return read(path,position,session,identifier,index,maximum)
+        def capture():
+            try:results['cold']=activity.tool_image_chunk(self.project,self.sid,'slow-image',0,0,8)
+            except Exception as error:errors.append(error)
+        def cached():
+            try:results['cached']=activity.tool_image_chunk(self.project,self.sid,'image-tool',0,8,8,first['revision'])
+            except Exception as error:errors.append(error)
+            finally:done.set()
+        with patch.object(activity,'_read_image',side_effect=slow_read):
+            cold=threading.Thread(target=capture);cold.start()
+            self.assertTrue(entered.wait(2))
+            hit=threading.Thread(target=cached);hit.start()
+            try:completed_before_release=done.wait(2)
+            finally:
+                release.set();cold.join(5);hit.join(5)
+        self.assertTrue(completed_before_release,'A cached page must not queue behind unrelated JSON/image decoding')
+        self.assertFalse(cold.is_alive());self.assertFalse(hit.is_alive())
+        self.assertEqual(errors,[])
+        self.assertEqual(base64.b64decode(results['cached']['data']),PNG[8:16])
+
+    def test_image_capture_limit_does_not_block_cached_pages_or_browser_reads(self):
+        self.image_result(PNG)
+        first=activity.tool_image_chunk(self.project,self.sid,'image-tool',0,0,8)
+        self.image_result(PNG,'other-image',append=True)
+        slots=threading.BoundedSemaphore(1)
+        with patch.object(activity,'IMAGE_READS',slots):
+            slots.acquire()
+            try:
+                for invoke in (
+                        lambda:activity.tool_image_chunk(self.project,self.sid,'other-image',0),
+                        lambda:activity.tool_image(self.project,self.sid,'image-tool',0,2 << 20)):
+                    with self.assertRaisesRegex(ValueError,'繁忙'),patch.object(activity,'_read_image') as read:
+                        invoke()
+                    read.assert_not_called()
+                page=activity.tool_image_chunk(self.project,self.sid,'image-tool',0,8,8,first['revision'])
+                self.assertEqual(base64.b64decode(page['data']),PNG[8:16])
+                self.assertEqual(activity.tool_image(self.project,self.sid,'image-tool',0),(PNG,'image/png'))
+            finally:slots.release()
+            with patch.object(activity,'_read_image',side_effect=ValueError('synthetic read failure')):
+                with self.assertRaisesRegex(ValueError,'synthetic'):
+                    activity.tool_image_chunk(self.project,self.sid,'other-image',0)
+            self.assertEqual(activity.tool_image_chunk(self.project,self.sid,'other-image',0)['size'],len(PNG))
+
+    def test_image_snapshot_eviction_and_idle_expiry_reject_continuation(self):
+        revisions=[]
+        with patch.object(activity,'IMAGE_CACHE_BYTES',2*len(PNG)):
+            for index in range(3):
+                tool='image-'+str(index)
+                self.image_result(PNG,tool,append=index>0)
+                revisions.append(activity.tool_image_chunk(self.project,self.sid,tool,0,0,8)['revision'])
+            with self.assertRaisesRegex(ValueError,'过期'):
+                activity.tool_image_chunk(self.project,self.sid,'image-0',0,8,8,revisions[0])
+            page=activity.tool_image_chunk(self.project,self.sid,'image-2',0,8,8,revisions[2])
+            self.assertEqual(base64.b64decode(page['data']),PNG[8:16])
+            expired=activity.time.monotonic()+activity.IMAGE_IDLE_SECONDS+1
+            with patch.object(activity.time,'monotonic',return_value=expired):
+                with self.assertRaisesRegex(ValueError,'过期'):
+                    activity.tool_image_chunk(self.project,self.sid,'image-2',0,8,8,revisions[2])
 
     def test_tool_image_pages_reject_changed_owner_object_and_expired_snapshot(self):
         self.image_result(PNG)

@@ -79,6 +79,24 @@ mod tests {
     }
 
     #[test]
+    fn maximum_inline_image_fits_the_existing_node_reply_transport() {
+        let mut bytes = vec![0; INLINE_LIMIT];
+        bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let data = json!({"data":STANDARD.encode(&bytes), "encoding":"base64", "media_type":"image/png", "size":bytes.len()});
+        let rendered = result(Ok(data), true);
+        assert_eq!(rendered["isError"], false);
+        assert_eq!(rendered["content"].as_array().unwrap().len(), 1);
+        assert_eq!(rendered["content"][0]["type"], "image");
+        let rpc = json!({"jsonrpc":"2.0", "id":1, "result":rendered});
+        let body = serde_json::to_vec(&rpc).unwrap();
+        let mut wire = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        wire.extend_from_slice(&body);
+        let (status, decoded, _) = crate::peer_control::read_reply(&mut std::io::Cursor::new(wire)).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_str::<Value>(decoded.get()).unwrap(), rpc);
+    }
+
+    #[test]
     fn rpc_uses_declared_result_type_for_canonical_operations() {
         struct Host;
         impl super::super::Host for Host {
