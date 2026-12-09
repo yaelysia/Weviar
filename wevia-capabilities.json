@@ -30,6 +30,10 @@
         "type": "integer",
         "minimum": 0
       },
+      "refresh": {
+        "type": "boolean",
+        "description": "Refresh the native session catalog instead of reusing its cached result."
+      },
       "request_id": {
         "type": "string",
         "description": "Pending request ID in session_state."
@@ -72,7 +76,7 @@
     "actions": {
       "projects": {"method": "GET", "path": "/api/projects", "description": "List projects on the selected node."},
       "register_project": {"method": "POST", "path": "/api/projects", "description": "Register an existing directory on the selected node.", "required": ["workspace"]},
-      "sessions": {"method": "GET", "path": "/api/sessions", "description": "List managed sessions. Nodes advertising agent.claude-code.history also discover sessions created outside Wevia.", "required": ["id"]},
+      "sessions": {"method": "GET", "path": "/api/sessions", "description": "List managed sessions. Nodes advertising agent.claude-code.history also discover sessions created outside Wevia.", "required": ["id"], "optional": ["refresh"]},
       "new_session": {"method": "POST", "path": "/api/session-new", "description": "Create a draft session. This does not start a model turn.", "required": ["id"]},
       "resume_session": {"method": "POST", "path": "/api/session-resume", "description": "Continue a managed session. Opening an external native session requires agent.claude-code.history.", "required": ["id", "session"]},
       "send": {"method": "POST", "path": "/api/message", "description": "Send a message. Use session_state to follow the turn.", "required": ["id", "session", "text"], "optional": ["message_mode"]},

@@ -614,7 +614,7 @@
   },
   {
     "id": "agent.claude.tool_image",
-    "description": "读取实际工具结果中指定图片的 Base64 字节及 MIME，单次最多2MiB。Read tool image.",
+    "description": "返回工具结果中的完整 MCP 图片和兼容 JSON，内联最多 2 MiB；大图使用 tool_image_read。Read a complete tool image.",
     "keywords": [
       "tool image",
       "读取实际工具结果中指定图片的 Base64 字节及 MIME，单次最多2MiB"
@@ -667,7 +667,11 @@
     "component": {
       "method": "GET",
       "path": "/api/tool-image",
-      "binary": true
+      "binary": true,
+      "image": true,
+      "defaults": {
+        "inline": true
+      }
     }
   },
   {
@@ -2091,6 +2095,234 @@
         "request_id"
       ],
       "additionalProperties": false
+    }
+  },
+  {
+    "id": "agent.claude.tool_image_read",
+    "description": "按字节分页读取同一工具图片快照，单图最多 16 MiB，每块最多 65536 字节；续读保留 revision。Read tool image bytes.",
+    "keywords": [
+      "tool image read",
+      "大图",
+      "图片分片"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "tool": {
+          "type": "string",
+          "description": "工具调用 ID。"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "图片序号，默认0。"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "输出或历史分页位置，默认0。"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536,
+          "description": "每次读取字节数，默认65536。"
+        },
+        "revision": {
+          "type": "string",
+          "description": "续读使用首块返回的内容哈希；快照过期时从 offset=0 重新开始。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "tool"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/tool-image-chunk"
+    }
+  },
+  {
+    "id": "agent.claude.attachment_image",
+    "description": "返回当前会话的完整图片附件，内联最多 2 MiB；更大附件使用 attachment_read。Read a complete attachment image.",
+    "keywords": [
+      "attachment image",
+      "图片附件"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "attachment": {
+          "type": "string",
+          "description": "附件 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "attachment"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/attachment-image",
+      "binary": true,
+      "image": true
+    }
+  },
+  {
+    "id": "agent.claude.check_cli_update",
+    "description": "触发执行账户对应 host 的 Claude CLI 版本检查；通过 state.updates 读取结果。Check Claude CLI updates.",
+    "keywords": [
+      "cli update check",
+      "检查Claude版本"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/cli-update-check"
+    }
+  },
+  {
+    "id": "agent.claude.set_cli_update_settings",
+    "description": "保存对应 host 共用的 CLI 自动检查设置，不安装更新。Configure Claude CLI update checks.",
+    "keywords": [
+      "cli update settings",
+      "自动检查设置"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "settings": {
+          "type": "object",
+          "properties": {
+            "auto_check": {
+              "type": "boolean"
+            },
+            "interval_hours": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "description": "有限正数，单位小时。"
+            }
+          },
+          "required": [
+            "auto_check",
+            "interval_hours"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "settings"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/cli-update-settings"
     }
   }
 ]

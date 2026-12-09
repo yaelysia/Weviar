@@ -1,12 +1,15 @@
 """Incremental native tool/task index on the existing Linux runtime filesystem."""
 from contextlib import contextmanager
+from collections import OrderedDict
 from datetime import datetime, timezone
 import base64
+import hashlib
 import json
 from pathlib import Path
 import re
 import sqlite3
 import threading
+import time
 
 import attachments
 import wevia_native_journal
@@ -14,6 +17,11 @@ import wevia_native_journal
 LOCKS = {}
 INDEX_VERSION = '4'
 PAGE_CHARS = 16000
+IMAGE_BYTES = 16 << 20
+IMAGE_CACHE_BYTES = 32 << 20
+IMAGE_IDLE_SECONDS = 120
+IMAGE_CACHE = OrderedDict()
+IMAGE_LOCK = threading.Lock()
 
 
 def wb():
@@ -299,25 +307,100 @@ def tool(route, identifier, session_id=None, offset=0, max_chars=16000):
                 **output_page(db,key,length,offset,max_chars)}
 
 
-def tool_image(route, session_id, identifier, index):
+def _image_reference(route, session_id, identifier, index):
     with database(route) as db:
         row = db.execute('SELECT detail FROM output_meta WHERE session=? AND id=?',(session_id,identifier)).fetchone()
     detail = json.loads(row['detail']) if row and row['detail'] else {}
-    if not 0<=index<detail.get('image_count',0):
+    if type(index) is not int or not 0<=index<detail.get('image_count',0):
         raise ValueError('没有找到这张工具输出图片')
-    with (wb().folder(route)/'stream.jsonl').open('rb') as stream:
-        stream.seek(detail['image_offset'])
-        event = json.loads(stream.readline())
+    path = wb().folder(route)/'stream.jsonl'
+    stat = path.stat()
+    return path, detail['image_offset'], (stat.st_dev, stat.st_ino, detail['image_offset'], detail['image_count']), stat
+
+
+def _read_image(path, offset, session_id, identifier, index, maximum=None):
+    with path.open('rb') as stream:
+        stream.seek(offset)
+        # The ordinary browser path keeps its existing behavior. MCP reads
+        # bound the journal record before JSON parsing and Base64 decoding.
+        record = stream.readline((64 << 20) + 1 if maximum is not None else -1)
+        end = stream.tell()
+    if maximum is not None and len(record) > 64 << 20:
+        raise ValueError('图片所在记录超过 64 MiB 读取上限')
+    event = json.loads(record)
     if event.get('session_id', session_id)==session_id:
         for block in event['message']['content']:
             if block.get('type')=='tool_result' and block.get('tool_use_id')==identifier:
                 images = image_sources(block.get('content'))
                 if index<len(images):
-                    raw = base64.b64decode(images[index]['data'],validate=True)
+                    encoded = images[index]['data']
+                    if maximum is not None and len(encoded) > ((maximum + 2) // 3) * 4:
+                        raise ValueError(f'工具图片超过 {maximum >> 20} MiB 上限，请使用 agent.claude.tool_image_read 分片读取')
+                    raw = base64.b64decode(encoded,validate=True)
+                    if maximum is not None and len(raw) > maximum:
+                        raise ValueError(f'工具图片超过 {maximum >> 20} MiB 上限，请使用 agent.claude.tool_image_read 分片读取')
                     kind = attachments.image_type(raw)
                     if kind:
-                        return raw,kind
+                        return raw,kind,end
     raise ValueError('没有找到有效的工具输出图片')
+
+
+def tool_image(route, session_id, identifier, index, maximum=None):
+    path, offset, _, _ = _image_reference(route, session_id, identifier, index)
+    raw, kind, _ = _read_image(path, offset, session_id, identifier, index, maximum)
+    return raw, kind
+
+
+def _image_record_end(path, end):
+    with path.open('rb') as stream:
+        stream.seek(end - 1)
+        return stream.read(1) == b'\n'
+
+
+def tool_image_chunk(route, session_id, identifier, index, offset=0, limit=65536, revision=None):
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 65536:
+        raise ValueError('图片读取位置或长度无效')
+    if revision is not None and (not isinstance(revision, str) or not re.fullmatch('[a-f0-9]{64}', revision)):
+        raise ValueError('图片内容版本无效')
+    if offset and revision is None:
+        raise ValueError('图片续读须保留首块返回的 revision')
+    # Resolve the session/tool entry on every page. A cache never grants access
+    # to a different route or to a removed/replaced journal object.
+    path, position, source, stat = _image_reference(route, session_id, identifier, index)
+    key = (str(path.resolve()), session_id, identifier, index)
+    now = time.monotonic()
+    with IMAGE_LOCK:
+        for old in [key for key, value in IMAGE_CACHE.items() if now - value['used'] >= IMAGE_IDLE_SECONDS]:
+            del IMAGE_CACHE[old]
+        cached = IMAGE_CACHE.get(key)
+        valid = cached and cached['source'] == source and stat.st_size >= cached['end'] and (
+            stat.st_mtime_ns == cached['modified'] or
+            (stat.st_size > cached['observed_size'] and _image_record_end(path,cached['end'])))
+        if not valid or revision is None:
+            IMAGE_CACHE.pop(key, None)
+            if revision is not None:
+                raise ValueError('图片快照已过期或来源已变化，请从头读取')
+            raw, kind, end = _read_image(path, position, session_id, identifier, index, IMAGE_BYTES)
+            _, _, current, current_stat = _image_reference(route, session_id, identifier, index)
+            if current != source or current_stat.st_size < end or (current_stat.st_mtime_ns != stat.st_mtime_ns and (
+                    current_stat.st_size <= stat.st_size or not _image_record_end(path,end))):
+                raise ValueError('图片来源在读取时变化，请重新读取')
+            stat = current_stat
+            while IMAGE_CACHE and (len(IMAGE_CACHE) >= 8 or sum(len(v['raw']) for v in IMAGE_CACHE.values()) + len(raw) > IMAGE_CACHE_BYTES):
+                IMAGE_CACHE.popitem(last=False)
+            cached = {'source':source, 'raw':raw, 'media_type':kind, 'revision':hashlib.sha256(raw).hexdigest(), 'end':end}
+            IMAGE_CACHE[key] = cached
+        if revision is not None and revision != cached['revision']:
+            raise ValueError('图片内容版本不匹配，请从头读取')
+        cached.update(used=now, observed_size=stat.st_size, modified=stat.st_mtime_ns)
+        IMAGE_CACHE.move_to_end(key)
+        raw = cached['raw']
+        if offset > len(raw):
+            raise ValueError('图片读取位置超出末尾')
+        end = min(offset + limit, len(raw))
+        return {'data':base64.b64encode(raw[offset:end]).decode('ascii'), 'encoding':'base64',
+                'media_type':cached['media_type'], 'revision':cached['revision'], 'size':len(raw),
+                'offset':offset, 'next_offset':end, 'more':end < len(raw)}
 
 
 def historical_tool(route, session, identifier, offset, fetch):

@@ -366,6 +366,14 @@ pub(crate) fn component_action(id: &str) -> Option<(&'static Value, bool)> {
     let op = find(id).ok()?;
     Some((op.component.as_ref()?, !op.read_only))
 }
+pub(super) fn complete_image(name: &str, args: &Value) -> bool {
+    let op = if name == "call_capability" {
+        args["id"].as_str().and_then(|id| find(id).ok())
+    } else {
+        operations().iter().find(|op| op.direct_tool.as_deref() == Some(name))
+    };
+    op.and_then(|op| op.component.as_ref()).is_some_and(|action| action["image"] == true)
+}
 pub(super) fn mutates(request: &Value) -> bool {
     if request["method"] != "tools/call" { return false; }
     let params = &request["params"];

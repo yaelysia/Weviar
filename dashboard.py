@@ -458,7 +458,7 @@ class Handler(HTTPHandler):
             elif url.path == '/api/events':
                 self.events(query.get('id',[''])[0],query.get('session',[''])[0], query.get('message_deltas') == ['1'])
             elif url.path == '/api/sessions':
-                self.send_value(200, sessions.catalog(query.get('id',[''])[0],refresh=query.get('refresh',['0'])[0]=='1'))
+                self.send_value(200, sessions.catalog(query.get('id',[''])[0],refresh=query.get('refresh',['0'])[0].lower() in ('1','true')))
             elif url.path == '/api/session-history':
                 self.send_value(200, sessions.history(query.get('id',[''])[0],query.get('session',[''])[0],int(query.get('offset',['0'])[0])))
             elif url.path == '/api/models':
@@ -467,8 +467,13 @@ class Handler(HTTPHandler):
                 self.send_value(200, session_service.tool(query.get('id',[''])[0],query.get('session',[''])[0],query.get('tool',[''])[0],int(query.get('offset',['0'])[0])))
             elif url.path == '/api/tool-image':
                 data,kind = session_service.tool_image(query.get('id',[''])[0],query.get('session',[''])[0],
-                                                      query.get('tool',[''])[0],int(query.get('index',['0'])[0]))
+                    query.get('tool',[''])[0],int(query.get('index',['0'])[0]),
+                    (2 << 20) if query.get('inline',['0'])[0].lower() in ('1','true') else None)
                 self.send_value(200,data,kind)
+            elif url.path == '/api/tool-image-chunk':
+                self.send_value(200, session_service.tool_image_chunk(query.get('id',[''])[0],query.get('session',[''])[0],
+                    query.get('tool',[''])[0],int(query.get('index',['0'])[0]),int(query.get('offset',['0'])[0]),
+                    int(query.get('limit',['65536'])[0]),query.get('revision',[None])[0]))
             elif url.path == '/api/native-task-output':
                 project=query.get('id',[''])[0]
                 route=sessions.resolve(project,query.get('session',[''])[0]) or project
@@ -488,6 +493,16 @@ class Handler(HTTPHandler):
                 next_offset = offset + len(raw)
                 self.send_value(200, {'attachment': meta, 'data': base64.b64encode(raw).decode('ascii'),
                     'encoding': 'base64', 'offset': offset, 'next_offset': next_offset, 'size': size, 'more': next_offset < size})
+            elif url.path == '/api/attachment-image':
+                meta, file = attachments.find(query.get('id',[''])[0],query.get('session',[None])[0],query.get('attachment',[''])[0])
+                if file.stat().st_size > 2 << 20:
+                    raise ValueError('图片超过 2 MiB 内联上限，请使用 agent.claude.attachment_read 分片读取')
+                with file.open('rb') as stream:
+                    raw = stream.read((2 << 20) + 1)
+                kind = attachments.image_type(raw)
+                if len(raw) > 2 << 20 or not kind or kind != meta['media_type']:
+                    raise ValueError('附件不是可内联的完整图片')
+                self.send_value(200,raw,kind)
             elif url.path in ('/api/attachment', '/api/attachment-preview'):
                 meta, file = attachments.find(query.get('id', [''])[0], query.get('session', [None])[0], query.get('attachment', [''])[0])
                 if url.path == '/api/attachment-preview':

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 mod ffi;
 mod local_http;
 mod catalog;
+mod media;
 pub(crate) use catalog::component_action;
 pub const CLAUDE: &str = "agent.claude-code.console";
 pub(crate) const PROJECT_AGENT_MCP: &str = "project.agent.mcp.v1";
@@ -289,6 +290,7 @@ fn invoke(host: &mut impl Host, args: &Map<String, Value>) -> Result<Value, Stri
                     })
             }
             Some("string") => v.is_string(),
+            Some("boolean") => v.is_boolean(),
             Some("object") => v.is_object(),
             _ => false,
         };
@@ -315,9 +317,11 @@ pub(crate) fn invoke_component_at(
     let base = &target.url;
     let path = action["path"].as_str().ok_or("能力路径无效")?;
     let deadline = Duration::from_secs(35);
+    let mut merged = action["defaults"].as_object().cloned().unwrap_or_default();
+    merged.extend(params.clone());
     if action["method"] == "GET" {
         let mut req = backend().get(&format!("{base}{path}")).timeout(deadline);
-        for (k, v) in params {
+        for (k, v) in &merged {
             let text = v
                 .as_str()
                 .map(str::to_owned)
@@ -332,8 +336,11 @@ pub(crate) fn invoke_component_at(
             };
             let mime=res.header("Content-Type").unwrap_or("application/octet-stream").to_owned();
             let mut data=Vec::new();
-            res.into_reader().take((2<<20)+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
-            if data.len()>2<<20{return Err("工具图片超过 2 MiB，请通过原控制台查看".into());}
+            res.into_reader().take((media::INLINE_LIMIT + 1) as u64).read_to_end(&mut data).map_err(|e|e.to_string())?;
+            if data.len()>media::INLINE_LIMIT {
+                let reader=if path=="/api/tool-image" {"agent.claude.tool_image_read"} else {"agent.claude.attachment_read"};
+                return Err(format!("图片超过 2 MiB 内联上限，请使用 {reader} 分片读取"));
+            }
             return Ok(json!({"data":STANDARD.encode(&data),"encoding":"base64","media_type":mime,"size":data.len()}));
         }
         let mut result = response(req.call(), true).map_err(display)?;
@@ -344,8 +351,6 @@ pub(crate) fn invoke_component_at(
         }
         Ok(result)
     } else {
-        let mut merged = action["defaults"].as_object().cloned().unwrap_or_default();
-        merged.extend(params.clone());
         component_write(target, path, Value::Object(merged), deadline, resolve)
     }
 }
@@ -467,9 +472,7 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
                     _ => Err("工具名称或参数无效".into()),
                 }
             })();
-            let error = value.is_err();
-            let data = value.unwrap_or_else(|msg| json!({"error":msg}));
-            json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data,"isError":error})
+            media::result(value, native && catalog::complete_image(params["name"].as_str().unwrap_or(""), args))
         }
         _ => return failure(-32601, "Method not found"),
     };

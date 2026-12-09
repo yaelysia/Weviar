@@ -1,11 +1,13 @@
 """Native runtime and multimodal input checks. No Claude requests or SSH."""
 import base64
+import hashlib
 import json
 from pathlib import Path
 import threading
 import unittest
 from unittest.mock import patch
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 import uuid
 import zlib
 
@@ -17,6 +19,7 @@ import remote_session as rs
 import sessions
 import session_service
 import live_updates
+import wevia_capabilities
 from tests import test_dashboard as fixtures
 import workbench as wb
 
@@ -30,6 +33,8 @@ class RuntimeInputCheck(unittest.TestCase):
         wb.update_state(self.project,session_id=self.sid,cli_alive=True,native={'generation':'first'})
 
     def tearDown(self):
+        with activity.IMAGE_LOCK:
+            activity.IMAGE_CACHE.clear()
         self.fixture.tearDown()
 
     def upload(self,name,data):
@@ -252,6 +257,102 @@ class RuntimeInputCheck(unittest.TestCase):
                 with urlopen(Request(base+'/api/message',data=json.dumps(payload).encode(),headers={'X-Workspace-Token':ui.CSRF,'Origin':base})) as response:
                     self.assertEqual(json.load(response)['attachments'][0]['id'],image['id'])
         finally:server.shutdown();server.server_close();thread.join()
+
+    def image_result(self, raw):
+        event = {'session_id':self.sid,'message':{'content':[{'type':'tool_result','tool_use_id':'image-tool',
+            'content':[{'type':'image','source':{'type':'base64','media_type':'image/png',
+                'data':base64.b64encode(raw).decode('ascii')}}]}]}}
+        path = wb.folder(self.project)/'stream.jsonl'
+        path.write_text(json.dumps(event)+'\n',encoding='utf-8')
+        with activity.database(self.project) as db:
+            activity.store_pages(db,self.sid,'image-tool','',{'image_offset':0,'image_count':1})
+        return path
+
+    def test_tool_image_pages_capture_once_and_preserve_bytes_across_log_append(self):
+        raw = PNG + b'fixture' * 22000
+        path = self.image_result(raw)
+        result = bytearray()
+        revision = None
+        offset = 0
+        with patch.object(activity,'_read_image',wraps=activity._read_image) as reads:
+            while True:
+                page = activity.tool_image_chunk(self.project,self.sid,'image-tool',0,offset,65536,revision)
+                result.extend(base64.b64decode(page['data'],validate=True))
+                self.assertEqual(page['revision'],hashlib.sha256(raw).hexdigest())
+                with path.open('a',encoding='utf-8') as stream:
+                    stream.write('{}\n')
+                if not page['more']:
+                    break
+                offset,revision = page['next_offset'],page['revision']
+            self.assertEqual(reads.call_count,1)
+        self.assertEqual(bytes(result),raw)
+        self.assertNotIn('type',page,'A byte page is not an MCP image block')
+
+    def test_tool_image_pages_reject_changed_owner_object_and_expired_snapshot(self):
+        self.image_result(PNG)
+        first = activity.tool_image_chunk(self.project,self.sid,'image-tool',0,0,8)
+        revision = first['revision']
+        with self.assertRaisesRegex(ValueError,'revision'):
+            activity.tool_image_chunk(self.project,self.sid,'image-tool',0,8,8)
+        with self.assertRaisesRegex(ValueError,'没有找到'):
+            activity.tool_image_chunk(self.project,str(uuid.uuid4()),'image-tool',0,8,8,revision)
+        with self.assertRaisesRegex(ValueError,'版本不匹配'):
+            activity.tool_image_chunk(self.project,self.sid,'image-tool',0,8,8,'0'*64)
+        with activity.IMAGE_LOCK:
+            activity.IMAGE_CACHE.clear()
+        with self.assertRaisesRegex(ValueError,'过期'):
+            activity.tool_image_chunk(self.project,self.sid,'image-tool',0,8,8,revision)
+        first = activity.tool_image_chunk(self.project,self.sid,'image-tool',0,0,8)
+        self.image_result(PNG+b'replacement')
+        with self.assertRaisesRegex(ValueError,'过期|变化'):
+            activity.tool_image_chunk(self.project,self.sid,'image-tool',0,8,8,first['revision'])
+        with activity.database(self.project) as db:
+            db.execute('DELETE FROM output_meta WHERE session=? AND id=?',(self.sid,'image-tool'))
+        with self.assertRaisesRegex(ValueError,'没有找到'):
+            activity.tool_image_chunk(self.project,self.sid,'image-tool',0,0,8)
+
+    def test_tool_image_decode_is_bounded_before_base64_allocation(self):
+        self.image_result(PNG)
+        with patch.object(activity,'IMAGE_BYTES',8),patch.object(activity.base64,'b64decode') as decode:
+            with self.assertRaisesRegex(ValueError,'上限'):
+                activity.tool_image_chunk(self.project,self.sid,'image-tool',0)
+            decode.assert_not_called()
+
+    def test_http_image_reads_and_boolean_refresh_keep_existing_contracts(self):
+        image=self.upload('image.png',PNG)
+        other=self.upload('note.txt',b'ordinary text')
+        large=self.upload('large.png',PNG+b'x'*(2 << 20))
+        self.image_result(PNG)
+        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        base='http://127.0.0.1:'+str(server.server_address[1])
+        query='?id='+self.project+'&session='+self.sid
+        try:
+            with urlopen(base+'/api/attachment-image'+query+'&attachment='+image['id']) as response:
+                self.assertEqual(response.read(),PNG)
+            for invalid in (other,large):
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(base+'/api/attachment-image'+query+'&attachment='+invalid['id'])
+                self.assertEqual(error.exception.code,400)
+                error.exception.close()
+            with urlopen(base+'/api/attachment-chunk'+query+'&attachment='+large['id']+'&limit=8') as response:
+                page=json.load(response)
+                self.assertTrue(page['more']);self.assertEqual(base64.b64decode(page['data']),PNG[:8])
+            with urlopen(base+'/api/tool-image-chunk'+query+'&tool=image-tool&limit=8') as response:
+                page=json.load(response)
+                self.assertEqual(page['size'],len(PNG));self.assertEqual(page['next_offset'],8)
+            with patch.object(sessions,'catalog',return_value={'sessions':[]}) as catalog:
+                for flag,expected in [('1',True),('true',True),('True',True),('false',False),('0',False)]:
+                    with urlopen(base+'/api/sessions?id='+self.project+'&refresh='+flag) as response:
+                        self.assertEqual(json.load(response),{'sessions':[]})
+                    self.assertEqual(catalog.call_args.kwargs['refresh'],expected)
+                class Node:
+                    def component_url(self,device,identifier):return base
+                self.assertEqual(wevia_capabilities.invoke(Node(),'local','agent.claude-code.console','sessions',
+                    {'id':self.project,'refresh':True}),{'sessions':[]})
+                self.assertTrue(catalog.call_args.kwargs['refresh'])
+        finally:
+            server.shutdown();server.server_close();thread.join()
 
 
 if __name__=='__main__':unittest.main()
