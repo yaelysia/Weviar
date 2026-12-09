@@ -537,16 +537,19 @@ fn project_retries_preserve_identity_and_the_accepted_enrollment() {
     let extra = projects::edit(a.path(), "project-directory-add", &add).unwrap();
     assert_eq!(projects::edit(a.path(), "project-directory-add", &add).unwrap(), extra);
     let peer = json!({"endpoint":remote.endpoint,"mesh_member":remote.member,"mesh_incarnation":remote.incarnation,
-        "result":{"node":{"endpoint":remote.endpoint}}, "last_checked":"2000-01-01T00:00:00Z"});
+        "result":{"node":{"endpoint":remote.endpoint},"resources":{"sampled_at":1}}, "last_checked":"2000-01-01T00:00:00Z"});
     let mut peers = [peer];
     let selected = first["project_id"].as_str();
     let project = |peers: &[Value]| projects::list(a.path(), peers, "本机", selected).unwrap()["projects"][0].clone();
     assert_eq!(project(&peers)["directories"].as_array().unwrap().len(), 2);
     let online = |peers: &[Value]| project(peers)["directories"].as_array().unwrap().iter()
         .find(|d| d["id"] == extra["directory_id"]).unwrap()["device_online"].clone();
-    assert_eq!(online(&peers), false);
-    peers[0]["last_checked"] = chrono::Utc::now().to_rfc3339().into();
     assert_eq!(online(&peers), true);
+    let result = std::mem::take(&mut peers[0]["result"]);
+    assert_eq!(online(&peers), false);
+    peers[0]["result"] = result;
+    peers[0]["mesh_incarnation"] = "0".repeat(32).into();
+    assert_eq!(online(&peers), false);
     assert_eq!(projects::list(a.path(), &peers, "本机", Some("missing")).unwrap()["projects"], json!([]));
 
     projects::edit(a.path(), "project-directory-remove", &extra).unwrap();

@@ -472,7 +472,8 @@ async function exerciseProjects() {
         {id:'peer/'+b,kind:'peer',platform:'windows',path:'/',connection:'connection-b'}];
     const panel = {directory_self:a,csrf:'fixture',mesh:{domain:'fixture-domain',members},directory:[],
         local:{name:'工作站',platform:'linux',capabilities:['terminal.sessions']},storage_devices:sources,
-        peers:[{endpoint:b,connection:'connection-b',result:{node:{name:'Windows 节点',capabilities:['terminal.sessions']}}}]};
+        peers:[{endpoint:b,connection:'connection-b',last_checked:'2000-01-01T00:00:00Z',
+            result:{node:{name:'Windows 节点',capabilities:['terminal.sessions']},resources:{sampled_at:1}}}]};
     const calls = [], projects = [];
     let prompt = 'new-folder', opened, answered=false, deferPath, delayedPath, lostCreation=true;
     const task={id:'codex_fixture',project_binding:{id:'p'},phase:'waiting_input'};
