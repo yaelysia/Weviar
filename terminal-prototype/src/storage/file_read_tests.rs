@@ -55,6 +55,17 @@ fn local_read_and_info_work_without_rclone() {
     let runtime = Runtime::new(tmp.path().join("app"), tmp.path().into());
     let host = TestHost::default();
     assert!(rclone::program(&runtime.app).is_none());
+    let mkdir = json!({"location":{"source":"local","path":tmp.path()},"name":"新目录"});
+    let created = runtime.mkdir(&host, &mkdir).unwrap();
+    assert_eq!(created["location"]["path"], tmp.path().join("新目录").to_str().unwrap());
+    assert!(tmp.path().join("新目录").is_dir());
+    assert!(runtime.mkdir(&host, &mkdir).is_err());
+    for name in ["child/grandchild", "..", "．"] {
+        let mut invalid = mkdir.clone();
+        invalid["name"] = json!(name);
+        assert!(runtime.mkdir(&host, &invalid).is_err());
+    }
+    assert!(!tmp.path().join("．").exists());
     let location = json!({"source":"local","path":path});
     assert_eq!(runtime.file_info(&host, &location).unwrap()["size"], path.metadata().unwrap().len());
     let first = runtime.read_text(&host, &json!({"location":location,"limit":3})).unwrap();
