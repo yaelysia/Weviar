@@ -642,6 +642,14 @@ async function exerciseProjects() {
     check(id('picker-confirm').disabled,'预读尚未返回时允许登记目录');
     deferPath=null; delayedPath();
     await until(()=>!id('picker-confirm').disabled,'未选中远端目录');
+    deferPath='W:\\';delayedPath=null;
+    storageView.folderCreated({source:'peer/'+b,connection:'connection-b',path:'/W:/'});
+    check(id('picker-confirm').disabled,'远端目录失效后仍可登记');
+    await until(()=>delayedPath,'已确认目录未以原生路径重新核验');
+    const recheck=calls.filter(p=>p.action==='storage-browse' && p.project_directory).at(-1);
+    check(recheck.location.native_path && recheck.location.path==='W:\\','自动刷新丢失用户选择的原生路径');
+    deferPath=null;delayedPath();
+    await until(()=>!id('picker-confirm').disabled,'远端目录重新核验失败');
     id('picker-confirm').click();
     await until(()=>!id('project-picker').open && id('project-directories').children.length===2,'目录没有按设备分组');
     check(projects[0].directories[1].path==='W:\\','SFTP 路径未转为设备原生路径');

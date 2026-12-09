@@ -214,6 +214,7 @@ const storageView = (() => {
         const affects = location => predicate(location) || pendingPredicate(location) ||
             (location.native_path && !!aliasFor(location) && predicate(aliasFor(location)));
         for (const entry of activeReads) {
+            if (entry.invalidated) continue;
             if (!affects(entry.location)) {
                 // Check the server's eventual canonical path too. This covers
                 // paths whose normalization was not known at dispatch time.

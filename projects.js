@@ -541,6 +541,10 @@ const projectView = (() => {
         document.addEventListener('wevia-directory-invalidated',event=>{
             const e=editing, location=e?.location;
             if (!picker().open || !location || !event.detail(location)) return;
+            // Revalidate the selected OS directory, not an old Rclone
+            // display spelling that may map elsewhere after a config change.
+            const retry=e.page?.native_path ?
+                {...location,path:e.page.native_path,native_path:true} : location;
             const ticket=++e.version;
             e.page=null; e.location=null; e.reading=false;
             field('picker-folders').replaceChildren();
@@ -551,7 +555,7 @@ const projectView = (() => {
             // not let an older response re-enable registration.
             if (!e.saving) queueMicrotask(()=>{
                 if (editing===e && e.version===ticket && picker().open)
-                    browse(location.path,false,!!location.native_path);
+                    browse(retry.path,false,!!retry.native_path);
             });
         });
         document.addEventListener('wevia-connections-invalidated',event=>{
