@@ -470,7 +470,7 @@ async function exerciseProjects() {
     const devices = members.map(m=>({...m,device_id:m.endpoint,device_name:m.name,available:true}));
     const sources = [{id:'local',kind:'local',platform:'linux',path:'/work'},
         {id:'peer/'+b,kind:'peer',platform:'windows',path:'/',connection:'connection-b'}];
-    const panel = {directory_self:a,csrf:'fixture',mesh:{domain:'fixture-domain',members},directory:[],
+    const panel = {directory_self:a,csrf:'fixture',mesh:{domain:'fixture-domain',members,projects_revision:0},directory:[],
         local:{name:'工作站',platform:'linux',capabilities:['terminal.sessions']},storage_devices:sources,
         peers:[{endpoint:b,connection:'connection-b',result:{node:{name:'Windows 节点',capabilities:['terminal.sessions']}}}]};
     const calls = [], projects = [];
@@ -534,6 +534,11 @@ async function exerciseProjects() {
     const tabs=id('workspace-tabs');
     click(tabs,'项目');
     await until(()=>!id('project-create').disabled,'项目未加载');
+    const beforeRevision=calls.filter(p=>p.action==='project-list').length;
+    panel.mesh={...panel.mesh,projects_revision:1};
+    applySnapshot(panel,{mesh:panel.mesh});
+    await until(()=>calls.filter(p=>p.action==='project-list').length>beforeRevision,'SSE 项目版本变化未触发读取');
+    await new Promise(r=>setTimeout(r,0));
     id('project-create').click();
     check(id('picker-mkdir').closest('dialog')===id('project-picker'),'新建文件夹未包含在选择器');
     id('picker-name').value='测试项目';
@@ -572,6 +577,11 @@ async function exerciseProjects() {
     await until(()=>delayedPath,'缓存预览后未向设备核验当前目录');
     deferPath=null; delayedPath();
     await new Promise(r=>setTimeout(r,0));
+    const drive=[...id('picker-folders').querySelectorAll('button')].find(b=>b.textContent.trim()==='W:');
+    drive.dispatchEvent(new Event('pointerenter'));
+    await until(()=>calls.some(p=>p.action==='storage-browse' && !p.project_directory && p.location.path==='/W:/'),
+        '项目选择器没有复用目录悬停预读');
+    drive.dispatchEvent(new Event('pointerleave'));
     click(id('picker-folders'),'W:');
     await until(()=>!id('picker-confirm').disabled,'未选中远端目录');
     id('picker-confirm').click();

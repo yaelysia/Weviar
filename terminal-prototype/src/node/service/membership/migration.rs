@@ -26,11 +26,14 @@ impl Node {
     fn legacy_key(&self,id:&str,key:&Value)->Result<()> {
         let Some(raw) = key.as_str().filter(|k| !k.trim().is_empty()) else { return Ok(()); };
         let key = crate::node::transport::invitation_key(raw)?;
-        let _guard = self.fabric.projection.lock().unwrap();
+        let mut projection = self.fabric.projection.lock().unwrap();
         let path = self.state.join("mesh/legacy-keys.json");
         crate::node::private_directory(path.parent().unwrap())?;
         let mut keys = mesh_keys::load_legacy(&path)?;
-        if keys.entry(id.to_owned()).or_default().insert(key) { write_json(&path, &json!(keys))?; }
+        if keys.entry(id.to_owned()).or_default().insert(key) {
+            *projection = None;
+            write_json(&path, &json!(keys))?;
+        }
         Ok(())
     }
     fn migration_domain(&self) -> Result<String> {

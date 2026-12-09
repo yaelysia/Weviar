@@ -62,7 +62,7 @@ const storageView = (() => {
     // lifetime and cursor. Keep only a small, session-memory LRU, never disk.
     const PAGE_CACHE_LIMIT = 48, PAGE_CACHE_BYTES = 4 * 1024 * 1024;
     const PAGE_CACHE_AGE = 300000;
-    const pageCache = new Map(), pendingReads = new Map(), warmQueue = new Map();
+    const pageCache = new Map(), pendingReads = new Map(), warmQueue = new Map(), nativeAliases = new Map();
     let pageBytes = 0, cacheGeneration = 0, warming = false;
 
 
@@ -151,8 +151,23 @@ const storageView = (() => {
         if (item) { pageBytes -= item.weight; pageCache.delete(key); }
     }
 
-    function cachedPage(payload) {
-        if (!validLocation(payload.location, payload.project_directory)) return null;
+    const aliasKey = location => JSON.stringify([location.source, location.connection || '', location.path]);
+
+    function rememberAlias(location, canonical) {
+        const key = aliasKey(location);
+        nativeAliases.delete(key);
+        nativeAliases.set(key, canonical);
+        while (nativeAliases.size > PAGE_CACHE_LIMIT * 2)
+            nativeAliases.delete(nativeAliases.keys().next().value);
+    }
+
+    function cachedPage(payload, project = !!payload.project_directory) {
+        if (!validLocation(payload.location, project)) return null;
+        if (payload.location.native_path) {
+            const canonical = nativeAliases.get(aliasKey(payload.location));
+            if (!canonical) return null;
+            payload = {...payload, location:canonical};
+        }
         // Either view can preview the listing. Only the project response
         // from the current request verifies the native path for registration.
         const keys = [listingKey(payload), listingKey({...payload, project_directory: !payload.project_directory})];
@@ -185,30 +200,33 @@ const storageView = (() => {
     function invalidatePages(predicate = () => true) {
         ++cacheGeneration;
         for (const [key, item] of pageCache) if (predicate(item.location)) forgetPage(key);
+        for (const [key, location] of nativeAliases) if (predicate(location)) nativeAliases.delete(key);
         // Late responses may finish their own requests, but cannot repopulate
         // an invalidated cache or satisfy a newer request through coalescing.
         pendingReads.clear();
         warmQueue.clear();
     }
 
-    function readListing(payload, refresh = false) {
+    function readListing(payload, refresh = false, project = !!payload.project_directory) {
         const key = listingKey(payload);
         if (!refresh && pendingReads.has(key)) return pendingReads.get(key);
         const generation = cacheGeneration, location = payload.location;
         const request = api({...payload, ...(refresh ? {refresh: true} : {})}).then(result => {
-            if (!validLocation(location, payload.project_directory) || (location.connection && result.connection !== location.connection))
+            if (!validLocation(location, project) || (location.connection && result.connection !== location.connection))
                 throw new Error('存储连接已变更，请重新浏览并选择文件。');
             if (typeof result.path !== 'string' || !Array.isArray(result.entries))
                 throw new Error('目录响应无效。');
             if (generation === cacheGeneration) {
-                // Native input is resolved by the owning filesystem on each open.
-                // Only cache canonical storage locations for later pages and navigation.
+                // Native aliases are only preview hints. Every foreground
+                // request still resolves the real path and checks its connection.
+                const canonical = {...location, path:result.path};
+                delete canonical.native_path;
                 if (!location.native_path) rememberPage(payload, result);
-                if (location.native_path || location.path !== result.path) {
-                    const canonical = {...location, path:result.path};
-                    delete canonical.native_path;
+                if (location.native_path || location.path !== result.path)
                     rememberPage({...payload, location:canonical}, result);
-                }
+                if (location.native_path) rememberAlias(location, canonical);
+                if (typeof result.native_path === 'string' && result.native_path)
+                    rememberAlias({...location, path:result.native_path}, canonical);
             }
             return result;
         }).finally(() => {
@@ -220,44 +238,62 @@ const storageView = (() => {
 
     function projectDirectory(location, after) {
         const payload = {...listingPayload(location, '', 'name', 'asc', after), project_directory: true};
-        return {preview: cachedPage(payload)?.result, response: readListing(payload)};
+        const preview = cachedPage(payload)?.result;
+        inflightBrowses++;
+        const response = readListing(payload).finally(() => {
+            inflightBrowses--;
+            pumpBrowses();
+        });
+        return {preview, response};
     }
 
-    function queueWarm(location, priority = false) {
-        if (!available || !validLocation(location) ||
-            sources.find(s => s.id === location.source)?.status === 'offline') return;
+    function warmAvailable(location, project) {
+        const source = (project ? deviceSnapshot : sources)?.find(s => s.id === location.source);
+        return (project ? $('project-picker')?.open : available) &&
+            validLocation(location, project) && source?.status !== 'offline';
+    }
+
+    function queueWarm(location, priority = false, project = false) {
+        if (!warmAvailable(location, project)) return;
+        // Warm the ordinary listing, not the project-only write-path check.
+        // Both views reuse this page and the backend directory index.
         const payload = listingPayload(location), key = listingKey(payload);
-        const cached = cachedPage(payload);
+        const cached = cachedPage(payload, project);
         if ((cached && Date.now() - cached.at < 10000) || pendingReads.has(key)) return;
+        const item = {payload, project};
         warmQueue.delete(key);
         if (priority) {
             const rest = [...warmQueue];
-            warmQueue.clear(); warmQueue.set(key, payload);
+            warmQueue.clear(); warmQueue.set(key, item);
             for (const [k, v] of rest) warmQueue.set(k, v);
-        } else warmQueue.set(key, payload);
+        } else warmQueue.set(key, item);
         while (warmQueue.size > 8) warmQueue.delete([...warmQueue.keys()].at(-1));
         pumpWarm();
     }
 
-    function hintWarm(element, location) {
+    function hintWarm(element, location, project = false) {
         let timer;
         element.addEventListener('pointerenter', () => {
-            timer = setTimeout(() => queueWarm(location, true), 120);
+            timer = setTimeout(() => {
+                if (element.isConnected) queueWarm(location, true, project);
+            }, 120);
         });
         element.addEventListener('pointerleave', () => clearTimeout(timer));
     }
 
     function pumpWarm() {
-        // At most one speculative read, leaving slots for real navigation.
-        if (warming || document.hidden || ui('view').hidden || inflightBrowses >= MAX_BROWSES - 1) return;
+        // At most one speculative read, shared by the explorer and project
+        // picker. An unopened explorer need not initialize its entire UI.
+        if (warming || document.hidden || inflightBrowses >= MAX_BROWSES - 1) return;
         while (warmQueue.size) {
-            const [key, payload] = warmQueue.entries().next().value;
+            const [key, {payload, project}] = warmQueue.entries().next().value;
             warmQueue.delete(key);
-            if (!available || !validLocation(payload.location) || pendingReads.has(key)) continue;
-            const cached = cachedPage(payload);
+            if ((!project && ui('view').hidden) ||
+                !warmAvailable(payload.location, project) || pendingReads.has(key)) continue;
+            const cached = cachedPage(payload, project);
             if (cached && Date.now() - cached.at < 10000) continue;
             warming = true; inflightBrowses++;
-            readListing(payload).catch(() => {}).finally(() => {
+            readListing(payload, false, project).catch(() => {}).finally(() => {
                 warming = false; inflightBrowses--; pumpBrowses();
             });
             break;
@@ -536,6 +572,11 @@ const storageView = (() => {
         if (!Array.isArray(panel.storage_devices)) return;
         const next = annotateDevices(panel.storage_devices, panel);
         if (JSON.stringify(deviceSnapshot) === JSON.stringify(next)) return;
+        const changed = new Set((deviceSnapshot || []).filter(old => {
+            const current = next.find(s => s.id === old.id);
+            return !current || old.connection !== current.connection;
+        }).map(old => old.id));
+        if (changed.size) invalidatePages(location => changed.has(location.source));
         deviceSnapshot = next;
         deviceEpoch++;
         if (started && loadedSources) reconcileSources(withDeviceSnapshot(sources, deviceSnapshot), available);
@@ -1342,6 +1383,7 @@ const storageView = (() => {
         },
         openLocation: openStorageLocation,
         projectDirectory,
+        hintProjectDirectory(element, location) { hintWarm(element, location, true); },
         folderCreated(parent) { invalidateDestination(parent, {}); },
         setCloudRows(rows) {
             const next = new Map(rows.map(row => [row.name, row]));

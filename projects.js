@@ -4,7 +4,7 @@ const projectView = (() => {
     const field = id => document.getElementById(id);
     const picker = () => field('project-picker');
     const agentDialog = () => field('project-agent-dialog');
-    let scope, preferences, catalog, pending, nextRead = 0, readVersion = 0;
+    let scope, preferences, catalog, pending, nextRead = 0, readVersion = 0, readStamp;
     let editing, launching, initialized = false, catalogStamp = '';
     const project = () => catalog?.projects.find(p => p.id === preferences?.selected);
     const device = id => catalog?.devices.find(d => d.device_id === id);
@@ -54,7 +54,7 @@ const projectView = (() => {
         scope = currentScope();
         readVersion++;
         catalog = pending = null;
-        catalogStamp = ''; nextRead = 0;
+        catalogStamp = ''; nextRead = 0; readStamp = undefined;
         if (picker().open) picker().close();
         if (agentDialog().open) agentDialog().close();
         editing = launching = null;
@@ -94,10 +94,23 @@ const projectView = (() => {
         }
     }
 
+    function listStamp() {
+        return JSON.stringify([snapshot.mesh?.projects_revision,
+            snapshot.mesh?.members?.map(m=>[m.endpoint,m.member,m.incarnation,m.name]),
+            snapshot.storage_devices?.map(s=>[s.id,s.connection,s.status,s.platform,s.name]),
+            snapshot.peers?.map(p=>[p.endpoint,p.result?.node?.endpoint,p.result?.node?.name,p.result?.node?.platform]),
+            snapshot.local?.name]);
+    }
+
     async function reload(force = false) {
-        if (!scope || (!force && (pending || Date.now() < nextRead))) return;
+        const stamp = listStamp();
+        if (!scope || (!force && (pending || (stamp === readStamp && Date.now() < nextRead)))) return;
         const ticket = ++readVersion;
-        nextRead = Date.now() + 6000;
+        readStamp = stamp;
+        // The shared panel stream publishes the project revision and device
+        // changes. Keep a slower fallback for local filesystem availability,
+        // a node restart, or older nodes without the revision field.
+        nextRead = Date.now() + (Number.isSafeInteger(snapshot.mesh?.projects_revision) ? 30000 : 6000);
         pending = ticket;
         try {
             const value = await api({action:'project-list'});
@@ -112,6 +125,7 @@ const projectView = (() => {
             renderPage();
         } catch (e) {
             if (ticket === readVersion) {
+                nextRead = Date.now() + 6000;
                 show('project-error', e.message);
                 if (!catalog) field('project-summary').textContent = '项目列表暂不可用。';
             }
@@ -241,6 +255,10 @@ const projectView = (() => {
             const b = button('', () => browse(row.path), 'device-button');
             b.append(consoleIcon('folder'), create('span', row.name, 'device-label'));
             b.title = row.name;
+            const target = editing?.target;
+            if (target) storageView.hintProjectDirectory(b, {
+                source:target.source, connection:target.connection, path:row.path
+            });
             folders.append(b);
         }
         if (!folders.children.length && !page.next)

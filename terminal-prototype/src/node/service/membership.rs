@@ -206,6 +206,8 @@ impl Node {
     }
 
     fn refresh_legacy_state(&self) {
+        let mut projection = self.fabric.projection.lock().unwrap();
+        *projection = None;
         *self.fabric.legacy_error.lock().unwrap() = self.load_legacy_state().err()
             .map(|e|format!("旧连接迁移记录无法读取：{e}"));
     }
