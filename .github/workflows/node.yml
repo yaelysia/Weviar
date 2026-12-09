@@ -76,7 +76,7 @@ jobs:
         run: python -B tools/test-ui.py
       - name: 验证发行组装与页面资源检查
         if: runner.os == 'Linux'
-        run: python -B -m unittest -v tests.test_node_release tests.test_node_package_assets
+        run: python -B -m unittest -v tests.test_node_release tests.test_node_package_assets tests.test_node_publish
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
@@ -160,3 +160,93 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+  publish:
+    name: 发布已验收的正式版本
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [node, git-compat]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 仅发布本次主线提交增加的版本
+        id: release
+        run: python -B tools/prepare-node-release.py plan
+      - uses: actions/download-artifact@v5
+        if: steps.release.outputs.publish == 'true'
+        with:
+          pattern: wevia-*
+          merge-multiple: true
+          path: output/publish
+      - name: 核对平台与版本并生成正式资产摘要
+        if: steps.release.outputs.publish == 'true'
+        run: python -B tools/prepare-node-release.py assets
+      - name: 上传全部验收资产后发布 GitHub Release
+        if: steps.release.outputs.publish == 'true'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const crypto = require('node:crypto');
+            const {owner, repo} = context.repo;
+            const manifest = JSON.parse(fs.readFileSync('wevia-release.json', 'utf8'));
+            const tag = 'v' + manifest.version;
+            const folder = path.join('output/publish', manifest.version);
+            const files = fs.readdirSync(folder).sort();
+            const notes = fs.readFileSync(`docs/releases/${manifest.version}.md`, 'utf8');
+            let tagObject;
+            try {
+              tagObject = (await github.rest.git.getRef({owner, repo, ref: 'tags/' + tag})).data.object;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+            if (tagObject && (tagObject.type !== 'commit' || tagObject.sha !== context.sha)) {
+              throw new Error(`${tag} already points to another commit; refusing to move it.`);
+            }
+            const releases = await github.paginate(github.rest.repos.listReleases, {owner, repo, per_page: 100});
+            let release = releases.find(item => item.tag_name === tag);
+            if (release && !release.draft) {
+              if (!tagObject) throw new Error(`${tag} is published without the expected commit tag.`);
+              core.notice(`${tag} is already published; no assets were changed.`);
+              return;
+            }
+            if (release && release.target_commitish !== context.sha) {
+              throw new Error(`${tag} has a draft for another commit; refusing to replace it.`);
+            }
+            if (!tagObject) {
+              await github.rest.git.createRef({owner, repo, ref: 'refs/tags/' + tag, sha: context.sha});
+            }
+            if (!release) {
+              release = (await github.rest.repos.createRelease({owner, repo, tag_name: tag,
+                target_commitish: context.sha, name: 'Weviar ' + tag, body: notes, draft: true, prerelease: false})).data;
+            }
+            // Only this commit's unpublished draft may be resumed after an interrupted upload.
+            const previous = await github.paginate(github.rest.repos.listReleaseAssets,
+              {owner, repo, release_id: release.id, per_page: 100});
+            if (previous.some(asset => !files.includes(asset.name))) {
+              throw new Error(`${tag} contains unexpected draft assets; refusing to replace them.`);
+            }
+            for (const asset of previous) {
+              await github.rest.repos.deleteReleaseAsset({owner, repo, asset_id: asset.id});
+            }
+            for (const name of files) {
+              const data = fs.readFileSync(path.join(folder, name));
+              const asset = (await github.rest.repos.uploadReleaseAsset({owner, repo, release_id: release.id,
+                name, data, headers: {'content-type': name.endsWith('.zip') ? 'application/zip' : 'text/plain'}})).data;
+              const digest = 'sha256:' + crypto.createHash('sha256').update(data).digest('hex');
+              if (asset.size !== data.length || asset.digest !== digest || asset.state !== 'uploaded') {
+                throw new Error(`${name}: GitHub did not confirm the uploaded size and SHA-256.`);
+              }
+            }
+            const published = (await github.rest.repos.updateRelease({owner, repo, release_id: release.id,
+              body: notes, draft: false, prerelease: false, make_latest: 'legacy'})).data;
+            core.notice(`Published ${published.html_url} from ${context.sha}.`);
