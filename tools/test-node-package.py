@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime
+from html.parser import HTMLParser
 import json
 import os
 import platform
@@ -17,12 +18,64 @@ import sys
 import tempfile
 import time
 from urllib.error import HTTPError
+from urllib.parse import urljoin, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 import zipfile
 
 
 SKILL = Path('workbench-remote/SKILL.md')
 MANAGED = '<!-- Managed by Claude Workbench -->'
+
+
+class PageAssets(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.references = []
+
+    def handle_starttag(self, tag, attributes):
+        attributes = dict(attributes)
+        if tag == 'script' and 'src' in attributes:
+            self.references.append((attributes['src'] or '', 'script'))
+        elif tag == 'link' and 'stylesheet' in (attributes.get('rel') or '').lower().split():
+            self.references.append((attributes.get('href') or '', 'stylesheet'))
+
+
+def verify_page_assets(opener, origin, assets_root):
+    """Follow the packaged page's own asset URLs through the running HTTP server."""
+    with opener.open(origin + '/', timeout=5) as response:
+        assert response.headers.get_content_type() == 'text/html', 'The node homepage is not HTML.'
+        html = response.read().decode('utf-8')
+    page = PageAssets()
+    page.feed(html)
+    local = urlsplit(origin)
+    assets = set()
+    for reference, kind in page.references:
+        url = urlsplit(urljoin(origin + '/', reference))
+        if (url.scheme, url.netloc) == (local.scheme, local.netloc):
+            assets.add((url._replace(fragment='').geturl(), kind))
+    assert {kind for _, kind in assets} == {'script', 'stylesheet'}, 'The homepage must load local scripts and styles.'
+    for url, kind in sorted(assets):
+        with opener.open(url, timeout=5) as response:
+            expected = {'text/javascript', 'application/javascript'} if kind == 'script' else {'text/css'}
+            content_type = response.headers.get_content_type()
+            assert 200 <= response.status < 300, f'{url}: HTTP {response.status}'
+            assert content_type in expected, f'{url}: expected {kind} MIME type, got {content_type}'
+            content = response.read()
+            assert content.strip(), f'{url}: empty {kind}'
+            packaged = assets_root / urlsplit(url).path.lstrip('/')
+            assert content == packaged.read_bytes(), f'{url}: response does not match the packaged asset'
+    return html
+
+
+def verify_browser(origin, root, node_name):
+    node = shutil.which('node')
+    assert node, '--browser requires host Node.js 24 and Chrome.'
+    directory = root / 'browser files'
+    directory.mkdir()
+    entry = directory / 'package-browser.txt'
+    entry.write_text('Isolated package browser fixture.\n', encoding='utf-8')
+    subprocess.run([node, str(Path(__file__).with_name('test-node-browser.cjs')), origin,
+                    str(directory), entry.name, node_name], check=True, timeout=80)
 
 
 def node_action(opener, origin, csrf, **payload):
@@ -687,7 +740,7 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
     print('Native-only package passed startup, management, PTY, SSE, browsing and copy.', flush=True)
 
 
-def verify(package, require_rclone=False):
+def verify(package, require_rclone=False, browser=False):
     windows = os.name == 'nt'
     launcher = 'Wevia.exe' if windows else 'wevia'
     with tempfile.TemporaryDirectory(prefix='wevia-package-check-') as folder, report_package_logs(Path(folder)):
@@ -709,7 +762,8 @@ def verify(package, require_rclone=False):
             source_skill = Path(__file__).resolve().parents[1] / 'skills' / SKILL
             assert archive.read(f'app/skills/{SKILL.as_posix()}') == source_skill.read_bytes()
             references=sorted((source_skill.parent/'references').glob('*.md'))
-            assert {p.name for p in references}=={'devices.md','projects.md','terminal.md','storage.md','codex.md','claude.md','events.md'}
+            required = {'devices.md', 'projects.md', 'terminal.md', 'storage.md', 'codex.md', 'claude.md', 'events.md'}
+            assert required <= {p.name for p in references}, 'Missing a required Skill reference guide.'
             for reference in references:
                 relative=reference.relative_to(source_skill.parent).as_posix()
                 assert archive.read('app/skills/workbench-remote/'+relative)==reference.read_bytes()
@@ -810,9 +864,13 @@ def verify(package, require_rclone=False):
             assert (codex_refs/'personal.md').read_bytes()==personal
             devices = subprocess.run([str(cli), 'devices'], env=environment, capture_output=True, check=True, timeout=5)
             assert b'DEVICE ID' in devices.stdout
-            with opener.open(origin + '/', timeout=5) as response:
-                html = response.read().decode()
-                assert '织域更新' in html and '退出织域' in html
+            html = verify_page_assets(opener, origin, app / 'app/web')
+            assert '织域更新' in html and '退出织域' in html
+            if browser:
+                # The SSE check renames the node; use its current state for the UI assertion.
+                with opener.open(origin + '/api/nodes', timeout=5) as response:
+                    node_name = json.load(response)['local']['name']
+                verify_browser(origin, root, node_name)
             def operate(**payload):
                 return node_action(opener, origin, panel['csrf'], **payload)
 
@@ -842,15 +900,11 @@ def verify(package, require_rclone=False):
             assert 'projects' in projects and 'csrf' not in projects
             verify_project_claude(opener, dashboard, claude_state, root)
             toolset_before=verify_agent_discovery(opener,origin)
-            with opener.open(origin + '/projects.js', timeout=5) as response:
-                assert b'project-list' in response.read(), 'Packaged panel is missing the project workspace UI.'
             with opener.open(dashboard + '/assets/session-ui.js', timeout=5) as response:
                 assert response.read(1), 'Packaged dashboard is missing its session UI.'
             if bundled_rclone:
                 assert 'storage.peer-transfer.v1' in panel['local']['capabilities']
                 verify_storage_helper(app / 'app', environment, root)
-                with opener.open(origin + '/storage.js', timeout=5) as response:
-                    assert b'storage-copy' in response.read()
                 completed_copy = verify_storage(
                     operate, root, rclone, lambda name, args: mcp_call(opener, origin, name, args))
                 sources = mcp_call(opener, origin, 'list_storage_sources')
@@ -874,8 +928,6 @@ def verify(package, require_rclone=False):
             # Exercise the real packaged management entry and detached restart,
             # including the new CSRF and unchanged installed version.
             assert 'node.management.v1' in panel['local']['capabilities']
-            with opener.open(origin + '/management.js', timeout=5) as response:
-                assert b'node-manage' in response.read()
             # The last copy can publish its receipt before its detached worker exits.
             deadline = time.monotonic() + 15
             while True:
@@ -1003,6 +1055,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('package', type=Path)
     parser.add_argument('--require-rclone', action='store_true', help='Require and exercise the bundled storage component.')
+    parser.add_argument('--browser', action='store_true', help='Exercise the packaged UI with host Node.js 24 and Chrome (Linux CI).')
     args = parser.parse_args()
     if os.name == 'nt':
         # A descendant retaining a Windows pipe can keep communicate() blocked
@@ -1010,7 +1063,7 @@ if __name__ == '__main__':
         import faulthandler
         faulthandler.dump_traceback_later(180, repeat=True)
     try:
-        verify(args.package.resolve(), args.require_rclone)
+        verify(args.package.resolve(), args.require_rclone, args.browser)
     finally:
         if os.name == 'nt':
             faulthandler.cancel_dump_traceback_later()

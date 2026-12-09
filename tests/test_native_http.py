@@ -1,5 +1,5 @@
 """Exercise the installed Rust server in a synthetic slot with an empty PATH."""
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
@@ -19,6 +19,10 @@ class NodeFixture:
         self.cleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
         self.state = root / 'state'
+        self.node_log = root / 'node-process.log'
+        # Registered before start(): stop every node first, then cancel its
+        # detached copies before removing the isolated installation directory.
+        self.cleanup(self.cancel_transfers)
         self.slot = 'v1.2.3-' + 'a' * 32
         install = self.state / 'updates/versions' / self.slot
         self.app = app = install / 'app'
@@ -50,20 +54,89 @@ class NodeFixture:
         fixture_codex = self.home / 'codex'
         if fixture_codex.is_file():
             env['WORKBENCH_CODEX'] = str(fixture_codex)
-        self.child = subprocess.Popen(
-            [self.exe, 'serve', '--state', str(self.state)], cwd=self.home, env=env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        self.cleanup(self.reap)
+        with self.node_log.open('ab') as log:
+            self.child = subprocess.Popen(
+                [self.exe, 'serve', '--state', str(self.state)], cwd=self.home, env=env,
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            )
+        child = self.child
+        self.cleanup(lambda: self.reap(child))
 
-    def reap(self):
-        if self.child.poll() is None:
-            (self.state / f'node-stop-{self.child.pid}').touch()
+    def reap(self, child=None):
+        child = child or self.child
+        if child.poll() is None:
+            (self.state / f'node-stop-{child.pid}').touch()
             try:
-                self.child.wait(timeout=8)
+                child.wait(timeout=8)
             except subprocess.TimeoutExpired:
-                self.child.kill()
-        self.child.wait(timeout=8)
+                child.kill()
+        child.wait(timeout=8)
+
+    def cancel_transfers(self):
+        jobs = set(self.state.glob('storage-transfers/*'))
+        if not jobs:
+            return
+        if os.name == 'nt':
+            import wevia_windows_lock as fcntl
+        else:
+            import fcntl
+        # This is final fixture cleanup, not an API assertion. The marker also
+        # works when HTTP is broken or a test deliberately corrupts job.json.
+        for job in jobs:
+            (job / 'cancel').touch()
+        deadline = time.monotonic() + 12
+        while jobs and time.monotonic() < deadline:
+            for job in tuple(jobs):
+                try:
+                    with (job / 'worker.lock').open('a+b') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        try:
+                            row = json.loads((job / 'job.json').read_bytes())
+                        except (OSError, ValueError):
+                            row = {}
+                        if not isinstance(row, dict):
+                            row = {}
+                        # A spawned worker may not have acquired its lock yet.
+                        # Once started, a free lock proves it has exited its
+                        # transfer routine even if its receipt is unreadable.
+                        if row.get('phase') != 'running' or row.get('started'):
+                            jobs.remove(job)
+                except BlockingIOError:
+                    pass
+            if jobs:
+                time.sleep(.05)
+        if jobs:
+            raise AssertionError(f'detached copy workers did not stop: {sorted(p.name for p in jobs)}\n'
+                                 + self.diagnostics())
+        if os.name == 'nt':
+            # The worker releases its lock just before process exit. Wait for
+            # Windows to release this fixture's executable before rmtree, using
+            # the same cleanup deadline rather than a second timeout budget.
+            while True:
+                try:
+                    Path(self.exe).unlink(missing_ok=True)
+                    break
+                except PermissionError as error:
+                    if error.winerror not in (5, 32) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.05)
+
+    def diagnostics(self):
+        paths = [self.node_log, self.state / 'nodes.log']
+        for job in sorted(self.state.glob('storage-transfers/*'))[-4:]:
+            paths.extend((job / 'job.json', job / 'transfer.log'))
+        output = []
+        for path in paths:
+            try:
+                with path.open('rb') as log:
+                    log.seek(0, os.SEEK_END)
+                    log.seek(max(0, log.tell() - 4096))
+                    tail = log.read().decode('utf-8', errors='replace')
+            except OSError:
+                continue
+            if tail:
+                output.append(f'--- {path.relative_to(self.state.parent)} ---\n{tail}')
+        return '\n'.join(output) or '(no node or transfer output)'
 
     def request(self, method, path, body=None, headers=None, timeout=3):
         conn = HTTPConnection('127.0.0.1', self.port, timeout=timeout)
@@ -71,20 +144,26 @@ class NodeFixture:
             conn.request(method, path, body, headers or {})
             res = conn.getresponse()
             return res.status, res.read()
+        except (OSError, HTTPException) as error:
+            error.add_note(f'{method} {path}, node exit={self.child.poll()}\n{self.diagnostics()}')
+            raise
         finally:
             conn.close()
 
     def await_get(self, path, status, matches=lambda data: True):
         deadline = time.monotonic() + 12
+        last = 'no response'
         while time.monotonic() < deadline and self.child.poll() is None:
             try:
                 code, data = self.request('GET', path)
                 if code == status and matches(data):
                     return data
-            except OSError:
-                pass
+                last = f'{code}: {data[:512]!r}'
+            except (OSError, HTTPException) as error:
+                last = repr(error)
             time.sleep(.04)
-        raise AssertionError(f'{path} did not return the expected {status} response, exit={self.child.poll()}')
+        raise AssertionError(f'{path} did not return the expected {status} response, '
+                             f'exit={self.child.poll()}, last={last}\n{self.diagnostics()}')
 
     def mcp(self, name, args=None, *, path='/mcp', bearer=None, error=False):
         headers = {'Content-Type': 'application/json'}
@@ -378,6 +457,63 @@ while line := src.readline():
 ''', encoding='utf-8')
         relay.chmod(0o700)
         return relay.with_suffix('.starts')
+
+
+class NodeFixtureCleanupTest(unittest.TestCase):
+    def test_non_object_receipts_do_not_skip_other_workers(self):
+        worker = '''
+import os, sys, time
+from pathlib import Path
+if os.name == 'nt':
+    import wevia_windows_lock as fcntl
+else:
+    import fcntl
+job = Path(sys.argv[1])
+with (job / 'worker.lock').open('a+b') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    (job / 'ready').touch()
+    while not (job / 'cancel').exists():
+        time.sleep(.01)
+    time.sleep(float(sys.argv[2]))
+    (job / 'done').touch()
+'''
+        for receipt in ('null', '[]'):
+            with self.subTest(receipt=receipt), tempfile.TemporaryDirectory() as tmp:
+                fixture = NodeFixture()
+                fixture.state = Path(tmp) / 'state'
+                fixture.node_log = Path(tmp) / 'node.log'
+                fixture.exe = Path(tmp) / 'fixture.exe'
+                fixture.exe.touch()
+                jobs, children = [], []
+                try:
+                    for index, payload, delay in [(1, receipt, .02), (2, '{"phase":"running","started":true}', .15)]:
+                        job = fixture.state / 'storage-transfers' / f'{index:032x}'
+                        job.mkdir(parents=True)
+                        (job / 'job.json').write_text(payload, encoding='utf-8')
+                        jobs.append(job)
+                        children.append(subprocess.Popen(
+                            [sys.executable, '-B', '-c', worker, str(job), str(delay)],
+                            cwd=Path(__file__).resolve().parents[1], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                        ))
+                    deadline = time.monotonic() + 5
+                    while not all((job / 'ready').exists() for job in jobs):
+                        self.assertLess(time.monotonic(), deadline, 'workers did not acquire their locks')
+                        self.assertTrue(all(child.poll() is None for child in children))
+                        time.sleep(.01)
+                    fixture.cancel_transfers()
+                    self.assertTrue(all((job / 'done').exists() for job in jobs),
+                                    'cleanup returned while a worker still held its lock')
+                finally:
+                    for job in jobs:
+                        (job / 'cancel').touch()
+                    for child in children:
+                        try:
+                            child.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait(timeout=5)
+                self.assertTrue(all(child.returncode == 0 for child in children))
 
 
 class NativeHttpTest(NodeFixture, unittest.TestCase):
