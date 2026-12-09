@@ -230,6 +230,7 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
         let mut params = args.as_object().context("组件参数无效")?.clone();
         params.remove("device");
         params.remove("connection");
+        params.remove("owner_account");
         return target.component_action(node, action, &Value::Object(params));
     }
     match id {
@@ -267,7 +268,7 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
         }
         _ if id.starts_with("event.github.") ||
             (id.starts_with("task.record.") && (args["kind"]=="github" || args["task"]["kind"]=="github")) => m4::invoke(node,id,args),
-        _ if id.starts_with("agent.codex.") || id=="task.record.respond" => m3::invoke(node,id,args),
+        _ if id.starts_with("agent.codex.") || matches!(id,"task.record.respond"|"project.agent.sessions"|"agent.claude.project_open") => m3::invoke(node,id,args),
         _ if id.starts_with("terminal.") || id.starts_with("task.") => m2::invoke(node,id,args),
         _ => m1::invoke(node,id,args),
     }

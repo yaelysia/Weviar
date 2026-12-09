@@ -1,0 +1,185 @@
+"""Run project MCP submissions through the real node/worker and a synthetic model."""
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+
+from tests.test_native_mesh import CatalogNode
+from tests.test_native_http import NodeFixture
+from wevia_platform import ARCH
+
+
+APP_SERVER = r'''
+import json, sys, uuid
+from pathlib import Path
+root = Path(__file__).parent
+if sys.argv[1:] == ['--version']:
+    print('codex-cli 1.2.3'); raise SystemExit
+assert sys.argv[1:5] == ['app-server','--stdio','--enable','default_mode_request_user_input']
+assert sys.argv[5] == '-c' and sys.argv[6].startswith('mcp_servers.wevia={url="http://127.0.0.1:')
+thread = None
+def emit(value):
+    print(json.dumps(value),flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    with (root/'requests.jsonl').open('a') as stream:
+        print(json.dumps(request),file=stream)
+    method = request.get('method')
+    if method == 'initialized':
+        continue
+    if method == 'initialize':
+        result = {}
+    elif method in ('thread/start','thread/resume','thread/fork'):
+        thread = request['params']['threadId'] if method == 'thread/resume' else str(uuid.uuid4())
+        result = {'thread':{'id':thread},'runtimeWorkspaceRoots':request['params']['runtimeWorkspaceRoots']}
+    elif method in ('turn/start','review/start'):
+        turn = str(uuid.uuid4())
+        emit({'id':request['id'],'result':{'turn':{'id':turn}}})
+        emit({'method':'item/completed','params':{'threadId':thread,'turnId':turn,
+              'item':{'type':'agentMessage','text':'合成项目结果'}}})
+        emit({'method':'turn/completed','params':{'threadId':thread,'turnId':turn,
+              'turn':{'id':turn,'status':'completed'}}})
+        continue
+    else:
+        raise AssertionError(request)
+    emit({'id':request['id'],'result':result})
+'''
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux account-local node fixture')
+class ProjectAgentMcpTest(unittest.TestCase):
+    def test_project_codex_start_resume_fork_receipt_and_ui_policy(self):
+        with tempfile.TemporaryDirectory() as routes:
+            node = CatalogNode(self,routes,'a')
+            node.reap()
+            cli = node.home/'codex'
+            cli.write_text('#!'+sys.executable+'\n'+APP_SERVER,encoding='utf-8')
+            cli.chmod(0o700)
+            worker = node.app/'terminal-bin'/ARCH/'workbench'
+            worker.parent.mkdir(parents=True)
+            shutil.copy2(Path(__file__).resolve().parents[1]/'terminal-prototype/target/release/workbench',worker)
+            node.start_terminal_fixture()
+            node.restart()
+            node.op('mesh-create')
+            created = node.op('project-create',name='合成项目',device_id=node.endpoint,path=str(node.home))
+            project_id = created['project_id']
+            directory_id = created['directory_id']
+            context = node.mcp('call_capability',{'id':'project.workspace.get','arguments':{
+                'project_id':project_id,'directory_id':directory_id}})
+            directory = next(d for d in context['directories'] if d['id']==directory_id)
+            selected = {'project_id':project_id,'directory_id':directory_id,
+                        'working_directory':directory['path'],
+                        **{key:directory[key] for key in ('member','incarnation')}}
+            arguments = {'device':'local','request_id':uuid.uuid4().hex[:24],'task':'first turn',
+                         'weviar_project':selected,'skip_git_repo_check':True,'model':'fixture-model',
+                         'reasoning_effort':'high','web_search':'disabled','output_schema':{'type':'object'}}
+
+            def wait(task):
+                deadline = time.monotonic()+20
+                while time.monotonic()<deadline:
+                    value = node.mcp('get_task',{'task':task})
+                    if value['phase']=='complete':
+                        return value
+                    self.assertNotIn(value['phase'],('error','cancelled','unknown'),value)
+                    time.sleep(.05)
+                self.fail(value)
+
+            def requests():
+                return [json.loads(line) for line in (node.home/'requests.jsonl').read_text().splitlines()]
+
+            def submit(options):
+                receipt = node.mcp('delegate_to_codex',options)
+                self.addCleanup(node.mcp,'cancel_task',{'task':receipt['task']})
+                return receipt['task'],wait(receipt['task'])
+
+            task, first = submit(arguments)
+            self.assertEqual(task['owner_device'],node.endpoint)
+            self.assertTrue(task['owner_account'])
+            self.assertNotIn('connection',task)
+            record = first['record']
+            self.assertEqual(record['project_binding']['id'],project_id)
+            self.assertEqual(record['project_binding']['incarnation'],directory['incarnation'])
+            started = next(r['params'] for r in requests() if r.get('method')=='thread/start')
+            self.assertEqual(started['sandbox'],'read-only')
+            self.assertEqual(started['model'],'fixture-model')
+            self.assertEqual(started['config']['model_reasoning_effort'],'high')
+            turn = next(r['params'] for r in requests() if r.get('method')=='turn/start')
+            self.assertIn(project_id,turn['input'][0]['text'])
+            self.assertEqual(turn['input'][1]['text'],'first turn')
+            self.assertEqual(turn['outputSchema'],{'type':'object'})
+            self.assertEqual(node.mcp('delegate_to_codex',arguments)['task'],task)
+            for key,value in [('write',True),('model','different'),('reasoning_effort','low')]:
+                error = node.mcp('delegate_to_codex',{**arguments,key:value},error=True)
+                self.assertIn('同一 request_id',error['error'])
+            self.assertEqual(sum(r.get('method')=='turn/start' for r in requests()),1)
+
+            for key in ('member','incarnation','working_directory'):
+                rejected = {**arguments,'request_id':uuid.uuid4().hex[:24],
+                            'weviar_project':{**selected,key:'stale'}}
+                self.assertIn('变化',node.mcp('delegate_to_codex',rejected,error=True)['error'])
+            for key in ('workspace','worktree','cwd'):
+                rejected = {**arguments,'request_id':uuid.uuid4().hex[:24],key:str(node.home)}
+                self.assertIn('不能另选',node.mcp('delegate_to_codex',rejected,error=True)['error'])
+            rejected = {**arguments,'request_id':uuid.uuid4().hex[:24],'owner_account':'another-account'}
+            self.assertIn('账户',node.mcp('delegate_to_codex',rejected,error=True)['error'])
+
+            resumed_task, resumed = submit({**arguments,'request_id':uuid.uuid4().hex[:24],'task':'resume',
+                'owner_account':task['owner_account'],'session':{'action':'resume','task_id':task['id']}})
+            self.assertEqual(resumed['record']['codex_session_id'],record['codex_session_id'])
+            fork_task, forked = submit({**arguments,'request_id':uuid.uuid4().hex[:24],'task':'fork',
+                'session':{'action':'fork','thread_id':record['codex_session_id']}})
+            self.assertNotEqual(forked['record']['codex_session_id'],record['codex_session_id'])
+            direct = {key:value for key,value in arguments.items() if key!='weviar_project'}
+            _, continued = submit({**direct,'request_id':uuid.uuid4().hex[:24],'task':'legacy direct resume',
+                'session':{'action':'resume','task_id':resumed_task['id']}})
+            self.assertEqual(continued['record']['project_binding']['id'],project_id)
+            self.assertEqual(continued['record']['codex_session_id'],record['codex_session_id'])
+            sessions = node.mcp('list_project_agent_sessions',{'device':'local','project_id':project_id,'agent':'codex'})['sessions']
+            self.assertEqual(len(sessions),2)
+            self.assertTrue(all(row['task']['owner_account']==task['owner_account'] for row in sessions))
+            self.assertTrue(any(row['task']==fork_task for row in sessions))
+
+            # The old UI launches through the same executor with its existing
+            # explicit workspace-write / non-Git-directory policy.
+            ui = node.op('node-manage',endpoint='local',connection=None,operation='project-agent-open',params={
+                'project_id':project_id,'agent':'codex','main_directory':directory_id,
+                'working_directory':directory['path'],'session':'','task':'UI turn','request_id':uuid.uuid4().hex[:24]})
+            ui_task = {**task,'id':ui['record']['id']}
+            self.addCleanup(node.mcp,'cancel_task',{'task':ui_task})
+            wait(ui_task)
+            self.assertEqual([r['params']['sandbox'] for r in requests() if r.get('method')=='thread/start'][-1],'workspace-write')
+
+            # Replaying a confirmed receipt must not require the project to
+            # remain registered, and must never start another native turn.
+            before = len(requests())
+            node.op('project-remove',project_id=project_id)
+            self.assertEqual(node.mcp('delegate_to_codex',arguments)['task'],task)
+            self.assertEqual(len(requests()),before)
+            error = node.mcp('delegate_to_codex',{**arguments,'request_id':uuid.uuid4().hex[:24]},error=True)
+            self.assertIn('项目',error['error'])
+
+    def test_component_session_owner_is_checked_and_not_sent_to_http_backend(self):
+        node = NodeFixture()
+        node.prepare(self.addCleanup)
+        capability = node.serve_agent_component()
+        (node.state/'updates/current.json').write_text(json.dumps({'slot':node.slot,'version':'1.2.3'}))
+        node.start()
+        node.await_get('/api/node-info',200,lambda raw:capability in json.loads(raw)['capabilities'])
+        device = node.mcp('get_device_status',{'device':'local'})
+        owner = device['ssh_account']
+        handle = {'device':'local','owner_account':owner,'id':'target-project','session':'synthetic-session'}
+        result = node.mcp('call_capability',{'id':'agent.claude.runtime_apply','arguments':{
+            **handle,'settings':{'model':'fixture','effort':'high'}}})
+        self.assertEqual(result['runtime']['applied'],{'model':'fixture','effort':'high'})
+        self.assertEqual(node.mcp('list_claude_sessions',{
+            key:value for key,value in handle.items() if key!='session'})['sessions'][0]['session_id'],'synthetic-session')
+        error = node.mcp('get_claude_session',{**handle,'owner_account':'different'},error=True)
+        self.assertIn('账户',error['error'])
+
+
+if __name__ == '__main__':
+    unittest.main()

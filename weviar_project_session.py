@@ -21,7 +21,7 @@ def owner_operation(operation, arguments):
             binding = info.get('weviar_project', {})
             if binding.get('project_id') != project_id:
                 continue
-            rows.append({'id': info['session_id'], 'main_directory': binding['directory_id'],
+            rows.append({'id': info['session_id'], 'native_project_id': info['project_id'], 'main_directory': binding['directory_id'],
                          'path': binding['working_directory'], 'label': info.get('title') or info['session_id'],
                          'phase': wb.state(route).get('phase'), 'created_at': info['created_at']})
         return {'sessions': sorted(rows, key=lambda row: row['created_at'], reverse=True)}
@@ -58,7 +58,10 @@ def owner_operation(operation, arguments):
         wb.bridge.save(cache_path(wb, route), context)
     if arguments.get('session'):
         sessions.activate(project, identifier)
-    return {'route': project, 'session': identifier}
+    state = wb.state(route)
+    return {'route': project, 'id': project, 'session': identifier,
+            'draft': not sessions.has_conversation(route, state=state), 'phase': state.get('phase'),
+            'model_turn_enqueued': False}
 
 
 def _read(arguments):

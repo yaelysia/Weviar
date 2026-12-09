@@ -15,6 +15,28 @@ pub(super) struct Target {
     structured_terminal:bool,
 }
 impl Target {
+    pub(super) fn project_management(&self, node: &Node, operation: &str, arguments: &Value) -> Result<Value> {
+        ensure!(matches!(operation,"project-codex-submit"|"project-claude-open"|"project-agent-sessions"),
+            "未知项目 Agent 操作");
+        let device = if self.local() { "local" } else { &self.id };
+        let result = super::manage::invoke(node, device, operation, arguments, &json!(self.connection))?;
+        self.check_connection(node)?;
+        Ok(result)
+    }
+
+    pub(super) fn component_reference(&self, id: &Value, session: &Value) -> Value {
+        json!({"device":self.id,"owner_account":self.account,"id":id,"session":session})
+    }
+
+    fn check_connection(&self, node: &Node) -> Result<()> {
+        if let Some(generation)=&self.connection {
+            let (actual,peer)=node.peers.pairing(&self.id)?;
+            ensure!(&actual==generation && peer["ssh_user"]==self.account.as_str(),
+                "设备连接已变化，请查询原任务，不要重复执行写操作");
+        }
+        Ok(())
+    }
+
     pub(super) fn owner_management(&self, node: &Node, operation: &str, arguments: &Value) -> Result<Value> {
         let device = if self.local() { "local" } else { &self.id };
         super::manage::invoke(node, device, "github-owner", &json!({ "operation": operation, "arguments": arguments }),
@@ -45,11 +67,7 @@ impl Target {
             &target, action, params.as_object().context("组件参数无效")?,
             || resolve().map_err(|error| error.to_string()),
         ).map_err(anyhow::Error::msg)?;
-        if let Some(generation)=&self.connection {
-            let (actual,peer)=node.peers.pairing(&self.id)?;
-            ensure!(&actual==generation && peer["ssh_user"]==self.account.as_str(),
-                "设备连接已变化，请查询原任务，不要重复执行写操作");
-        }
+        self.check_connection(node)?;
         Ok(result)
     }
     pub(super) fn terminal(&self,node:&Node,op:&str,args:&Value)->Result<Value> {

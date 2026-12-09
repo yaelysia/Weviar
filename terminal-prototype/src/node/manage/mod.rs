@@ -78,6 +78,8 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "transfer-results" => &["job","offset"],
         "task-management-get" | "task-management-log" => &["category","job"],
         "project-agent-sessions" => &["project_id", "agent"],
+        "project-codex-submit" => &["project", "arguments"],
+        "project-claude-open" => &["project", "session", "request_id"],
         "project-agent-open" if params.get("working_directory").is_some() =>
             &["project_id", "agent", "main_directory", "session", "task", "request_id", "working_directory"],
         "project-agent-open" => &["project_id", "agent", "main_directory", "session", "task", "request_id"],
@@ -338,7 +340,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
                 "busy":state["busy"],"resources":h.manage_resources(false)?}),
             )
         }
-        "project-agent-open" | "project-agent-sessions" => h.project_agent(action, p),
+        "project-agent-open" | "project-agent-sessions" | "project-codex-submit" | "project-claude-open" => h.project_agent(action, p),
         "github-owner" => h.github_owner(p),
         "resources" => Ok(json!({"accepted":true,"resources":h.manage_resources(true)?})),
         "logs" => {

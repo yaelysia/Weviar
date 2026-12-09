@@ -73,6 +73,51 @@ class SessionDraftCheck(unittest.TestCase):
         self.assertNotIn(sessions.new_draft(self.project), [sessions.runtime(self.project, row['session'])
                                                            for row in (first, other)])
 
+    def test_project_open_returns_native_handles_without_sending_or_exposing_credentials(self):
+        import weviar_project_session as projects
+        workspace = str(self.fixture.workspace)
+        args = {'project_id':'mesh-project','main_directory':'main','session':'','request_id':'c'*24,
+                'context':{'working_directory':workspace,'execution_device':'node_a',
+                           'directories':[{'id':'main','member':'member','incarnation':'first'}]}}
+        with patch.object(wb,'start_remote') as start, patch.object(wb,'ensure_watch') as watch, \
+                patch.object(wb,'send') as send:
+            value = projects.owner_operation('open', args)
+            self.assertEqual(value, projects.owner_operation('open', args))
+            self.assertEqual(value['id'],value['route'])
+            self.assertTrue(value['draft'])
+            self.assertFalse(value['model_turn_enqueued'])
+            start.assert_not_called();watch.assert_not_called();send.assert_not_called()
+        self.assertEqual(set(value),{'route','id','session','draft','phase','model_turn_enqueued'})
+        row, = projects.owner_operation('list', {'project_id':'mesh-project'})['sessions']
+        self.assertEqual((row['native_project_id'],row['id']),(value['id'],value['session']))
+        route = sessions.runtime(value['id'],value['session'])
+        native_runtime.apply(route,{'model':'chosen-model','effort':'high'})
+        self.assertEqual(wb.state(route)['launch_settings'],{'model':'chosen-model','effort':'high'})
+        changed = {**args,'context':{**args['context'],'directories':[
+            {'id':'main','member':'member','incarnation':'second'}]}}
+        with self.assertRaisesRegex(ValueError,'主目录已变化'):
+            projects.owner_operation('open',changed)
+
+    def test_project_resume_reconnects_without_duplicating_existing_queued_message(self):
+        import weviar_project_session as projects
+        args = {'project_id':'mesh-project','main_directory':'main','session':'','request_id':'d'*24,
+                'context':{'working_directory':str(self.fixture.workspace),'execution_device':'node_a'}}
+        value = projects.owner_operation('open',args)
+        route = sessions.runtime(value['id'],value['session'])
+        with patch.object(wb,'ensure_watch'):
+            queued = wb.send(route,'already queued')
+        wb.update_state(route,cli_alive=False,fresh_session=False,conversation_started=True)
+        before = wb.messages(route)
+        with patch.object(wb,'start_remote') as start, patch.object(wb,'ensure_watch') as watch, \
+                patch.object(wb,'send') as send:
+            resumed = projects.owner_operation('open',{**args,'session':value['session']})
+        start.assert_called_once_with(route);watch.assert_called_once_with(route);send.assert_not_called()
+        self.assertEqual(resumed['session'],value['session'])
+        self.assertFalse(resumed['draft'])
+        self.assertFalse(resumed['model_turn_enqueued'])
+        self.assertEqual(wb.messages(route),before)
+        self.assertEqual([p.stem for p in (wb.folder(route)/'outbox').glob('*.json')],[queued['id']])
+
     def test_new_reuses_unsubmitted_draft_and_hides_it_from_history(self):
         with patch.object(wb,'start_remote') as start,patch.object(wb,'ensure_watch') as watch:
             route=sessions.new_draft(self.project)

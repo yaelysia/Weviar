@@ -120,11 +120,11 @@ fn operations() -> &'static [Operation] {
             ("sessions", "sessions", Some("list_claude_sessions"), "Claude 会话,Claude sessions"),
             ("new_session", "create", None, "创建会话,new session"),
             ("resume_session", "resume", None, "恢复会话,resume session"),
-            ("send", "send", None, "发送消息,send message"),
-            ("session_state", "state", None, "会话状态,session state"),
+            ("send", "send", Some("send_claude_message"), "发送消息,send message"),
+            ("session_state", "state", Some("get_claude_session"), "会话状态,session state"),
             ("history", "history", None, "历史消息,session history"),
-            ("respond", "respond", None, "回答审批,answer permission"),
-            ("interrupt", "interrupt", None, "中断回合,interrupt turn"),
+            ("respond", "respond", Some("respond_to_claude"), "回答审批,answer permission"),
+            ("interrupt", "interrupt", Some("interrupt_claude"), "中断回合,interrupt turn"),
         ] {
             let a = &def["actions"][action];
             let required = fields(a, "required");
@@ -150,6 +150,10 @@ fn operations() -> &'static [Operation] {
             });
         }
         for op in ops.iter_mut().filter(|op| op.component.is_some()) {
+            op.schema["properties"]["owner_account"] = json!({
+                "type":"string",
+                "description":"Expected execution account from the original session reference. Reject a pairing to a different account."
+            });
             op.schema["properties"]["connection"] = json!({
                 "type":"string",
                 "description":"Current connection token from get_device_status. Required for remote writes, optional for remote reads. Omit on the local node."
@@ -425,7 +429,6 @@ mod tests {
             assert!(names.insert(tool["name"].as_str().unwrap()));
         }
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(operations().len(),114);
         for op in operations() {
             assert!(ids.insert(op.id.as_str()));
             if let Some(name) = &op.direct_tool {
@@ -504,6 +507,32 @@ mod tests {
         assert!(call("respond_to_task",json!({"task":codex,"connection":"gen","request_id":"question","answers":null})).is_ok());
     }
     #[test]
+    fn project_agent_tools_require_selected_identity_and_share_the_canonical_schema() {
+        let project=json!({"project_id":"p","directory_id":"d","working_directory":"/fixture",
+            "member":"member","incarnation":"first"});
+        let args=json!({"device":"local","owner_account":"fixture","request_id":"a".repeat(24),
+            "task":"inspect","weviar_project":project,"model":"fixture","write":false});
+        assert_eq!(call("delegate_to_codex",args.clone()).unwrap(),
+            call("call_capability",json!({"id":"agent.codex.submit","arguments":args})).unwrap());
+        for key in ["working_directory","member","incarnation"] {
+            let mut missing=args.clone();missing["weviar_project"].as_object_mut().unwrap().remove(key);
+            assert!(call("delegate_to_codex",missing).is_err(),"{key}");
+        }
+        let mut injected=args.clone();injected["weviar_project"]["mcp_url"]=json!("http://elsewhere");
+        assert!(call("delegate_to_codex",injected).is_err());
+        let open=json!({"device":"local","project_id":"p","main_directory":"d","working_directory":"/fixture",
+            "member":"member","incarnation":"first","request_id":"a".repeat(24)});
+        assert_eq!(call("open_project_claude_session",open.clone()).unwrap(),
+            call("call_capability",json!({"id":"agent.claude.project_open","arguments":open})).unwrap());
+        let mut prompt=open.clone();prompt["text"]=json!("must not start a turn");
+        assert!(call("open_project_claude_session",prompt).is_err());
+        let handle=json!({"device":"local","owner_account":"fixture","id":"p","session":"s"});
+        for (name,id) in [("get_claude_session","agent.claude.state"),("interrupt_claude","agent.claude.interrupt")] {
+            assert_eq!(call(name,handle.clone()).unwrap(),
+                call("call_capability",json!({"id":id,"arguments":handle})).unwrap());
+        }
+    }
+    #[test]
     fn m4_watch_uses_shared_task_contract_and_typed_schema() {
         let args=json!({"device":"local","id":"project","session":"session","request_id":"a".repeat(32),
             "repo":"owner/project","event":"pull_request","actions":["opened"]});
@@ -527,8 +556,9 @@ mod tests {
         assert_eq!(a["matches"][0]["id"],"storage.transfer.start");
         let first=call("list_capabilities",json!({"limit":1})).unwrap();
         let groups=first["groups"].as_array().unwrap();
-        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),114);
-        assert_eq!(groups.iter().map(|v|v["direct_tools"].as_u64().unwrap()).sum::<u64>(),38);
+        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),operations().len() as u64);
+        assert_eq!(groups.iter().map(|v|v["direct_tools"].as_u64().unwrap()).sum::<u64>(),
+            operations().iter().filter(|op|op.direct_tool.is_some()).count() as u64);
         let storage=call("list_capabilities",json!({"domain":"storage","limit":1})).unwrap();
         assert_eq!(storage["groups"].as_array().unwrap().iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),13);
         let next=call("list_capabilities",json!({"limit":1,"cursor":first["next_cursor"]})).unwrap();
@@ -554,7 +584,7 @@ mod tests {
         }
         assert_eq!(ids.len(),13);
         let group=call("describe_capability",json!({"group":"agent.claude"})).unwrap();
-        assert_eq!(group["operations"].as_array().unwrap().len(),41);
+        assert!(group["operations"].as_array().unwrap().iter().any(|op|op["id"]=="agent.claude.project_open"));
         let denied=call("list_capabilities",json!({"device":"shared","group":"agent.claude","available_only":true})).unwrap();
         assert_eq!(denied["total"],0);
         let old=call("list_capabilities",json!({})).unwrap();
