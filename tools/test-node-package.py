@@ -40,7 +40,7 @@ class PageAssets(HTMLParser):
             self.references.append((attributes.get('href') or '', 'stylesheet'))
 
 
-def verify_page_assets(opener, origin):
+def verify_page_assets(opener, origin, assets_root):
     """Follow the packaged page's own asset URLs through the running HTTP server."""
     with opener.open(origin + '/', timeout=5) as response:
         assert response.headers.get_content_type() == 'text/html', 'The node homepage is not HTML.'
@@ -60,7 +60,10 @@ def verify_page_assets(opener, origin):
             content_type = response.headers.get_content_type()
             assert 200 <= response.status < 300, f'{url}: HTTP {response.status}'
             assert content_type in expected, f'{url}: expected {kind} MIME type, got {content_type}'
-            assert response.read().strip(), f'{url}: empty {kind}'
+            content = response.read()
+            assert content.strip(), f'{url}: empty {kind}'
+            packaged = assets_root / urlsplit(url).path.lstrip('/')
+            assert content == packaged.read_bytes(), f'{url}: response does not match the packaged asset'
     return html
 
 
@@ -861,7 +864,7 @@ def verify(package, require_rclone=False, browser=False):
             assert (codex_refs/'personal.md').read_bytes()==personal
             devices = subprocess.run([str(cli), 'devices'], env=environment, capture_output=True, check=True, timeout=5)
             assert b'DEVICE ID' in devices.stdout
-            html = verify_page_assets(opener, origin)
+            html = verify_page_assets(opener, origin, app / 'app/web')
             assert '织域更新' in html and '退出织域' in html
             if browser:
                 # The SSE check renames the node; use its current state for the UI assertion.

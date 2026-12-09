@@ -94,6 +94,8 @@ class NodeFixture:
                             row = json.loads((job / 'job.json').read_bytes())
                         except (OSError, ValueError):
                             row = {}
+                        if not isinstance(row, dict):
+                            row = {}
                         # A spawned worker may not have acquired its lock yet.
                         # Once started, a free lock proves it has exited its
                         # transfer routine even if its receipt is unreadable.
@@ -453,6 +455,63 @@ while line := src.readline():
 ''', encoding='utf-8')
         relay.chmod(0o700)
         return relay.with_suffix('.starts')
+
+
+class NodeFixtureCleanupTest(unittest.TestCase):
+    def test_non_object_receipts_do_not_skip_other_workers(self):
+        worker = '''
+import os, sys, time
+from pathlib import Path
+if os.name == 'nt':
+    import wevia_windows_lock as fcntl
+else:
+    import fcntl
+job = Path(sys.argv[1])
+with (job / 'worker.lock').open('a+b') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    (job / 'ready').touch()
+    while not (job / 'cancel').exists():
+        time.sleep(.01)
+    time.sleep(float(sys.argv[2]))
+    (job / 'done').touch()
+'''
+        for receipt in ('null', '[]'):
+            with self.subTest(receipt=receipt), tempfile.TemporaryDirectory() as tmp:
+                fixture = NodeFixture()
+                fixture.state = Path(tmp) / 'state'
+                fixture.node_log = Path(tmp) / 'node.log'
+                fixture.exe = Path(tmp) / 'fixture.exe'
+                fixture.exe.touch()
+                jobs, children = [], []
+                try:
+                    for index, payload, delay in [(1, receipt, .02), (2, '{"phase":"running","started":true}', .15)]:
+                        job = fixture.state / 'storage-transfers' / f'{index:032x}'
+                        job.mkdir(parents=True)
+                        (job / 'job.json').write_text(payload, encoding='utf-8')
+                        jobs.append(job)
+                        children.append(subprocess.Popen(
+                            [sys.executable, '-B', '-c', worker, str(job), str(delay)],
+                            cwd=Path(__file__).resolve().parents[1], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                        ))
+                    deadline = time.monotonic() + 5
+                    while not all((job / 'ready').exists() for job in jobs):
+                        self.assertLess(time.monotonic(), deadline, 'workers did not acquire their locks')
+                        self.assertTrue(all(child.poll() is None for child in children))
+                        time.sleep(.01)
+                    fixture.cancel_transfers()
+                    self.assertTrue(all((job / 'done').exists() for job in jobs),
+                                    'cleanup returned while a worker still held its lock')
+                finally:
+                    for job in jobs:
+                        (job / 'cancel').touch()
+                    for child in children:
+                        try:
+                            child.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait(timeout=5)
+                self.assertTrue(all(child.returncode == 0 for child in children))
 
 
 class NativeHttpTest(NodeFixture, unittest.TestCase):

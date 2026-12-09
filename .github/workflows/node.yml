@@ -99,7 +99,7 @@ jobs:
           if [[ "$RUNNER_OS" != Windows ]]; then
             export WEVIA_TEST_TERMINAL="$PWD/terminal-prototype/target/release/workbench-terminal"
           fi
-          python -B -m unittest tests.test_wevia_manage tests.test_node_performance.NodePerformanceTest tests.test_node_performance.StorageInvalidationTest tests.test_wevia_capabilities tests.test_wevia_update tests.test_node_routing.NodeRoutingTest.test_panel_exit_stops_node_and_receiver_preserves_receiver_settings tests.test_agent_component_update tests.test_agent_job tests.test_agent_probe tests.test_agent_recovery.RecoveryTest.test_native_rejected_handshake_ends_worker_and_keeps_input tests.test_agent_console.AgentConsoleTest.test_history_and_each_sdk_mutation_are_independent tests.test_agent_platform.AgentPlatformTest.test_windows_cache_leaves_nested_junction_target_intact
+          python -B -m unittest tests.test_wevia_manage tests.test_wevia_capabilities tests.test_wevia_update tests.test_node_routing.NodeRoutingTest.test_panel_exit_stops_node_and_receiver_preserves_receiver_settings tests.test_agent_component_update tests.test_agent_job tests.test_agent_probe tests.test_agent_recovery.RecoveryTest.test_native_rejected_handshake_ends_worker_and_keeps_input tests.test_agent_console.AgentConsoleTest.test_history_and_each_sdk_mutation_are_independent tests.test_agent_platform.AgentPlatformTest.test_windows_cache_leaves_nested_junction_target_intact
       - name: 验证协作台输入与状态更新
         if: runner.os == 'Linux'
         shell: bash
@@ -142,7 +142,7 @@ jobs:
           os.environ['PATH'] = str(binary_dir) + os.pathsep + os.environ['PATH']
           subprocess.run([sys.executable, '-B', '-m', 'unittest', 'tests.test_storage_browse',
                           'tests.test_storage_metadata', 'tests.test_wevia_storage',
-                          'tests.test_node_performance.PooledCloudTest',
+                          'tests.test_node_performance',
                           'tests.test_native_copy_concurrency', 'tests.test_native_mesh.ProjectStoragePathsTest'], check=True)
           if os.name == 'posix':
               os.environ['WEVIA_TEST_PAIRED_RCLONE'] = str(binary_dir / 'rclone')

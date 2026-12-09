@@ -35,7 +35,7 @@ Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行�
 
 小改动优先运行覆盖变更及其相关风险的定向测试。根据影响面扩大验证范围，复用对应提交的 CI 结果和通过验收的产物。已有充分验证时停止重复运行。
 
-- CI 使用 Rust 1.100.1、Python 3.12 和 Node 24。Rust 测试与 release 构建分别检查退出码；缓存仅加速依赖和已校验的 Rclone 下载，每次仍验证当前提交并生成本次发行包。
+- CI 固定 Rust 1.100.1；节点主矩阵使用 Python 3.12，Linux 前端使用 Node 24，旧 Git 容器使用发行版 Python。Rust 测试与 release 构建分别检查退出码；缓存仅加速依赖和已校验的 Rclone 下载，每次仍验证当前提交并生成本次发行包。
 - 同一 PR 的新提交取消其过期运行，主线和手动验收保持独立。仅修改根 `README.md`、`AGENTS.md` 或 `docs/` 的普通说明时跳过自动工作流；`NODE-README.md`、Skills、发行配置和代码变更继续保留三平台验证。手动运行始终完整验证。
 - 界面回归通过 `python -B tools/test-ui.py` 从仓库根按文件独立执行 `tests/test_*.cjs`；浏览器用例需要 Chrome/Chromium。原生库、真实 SSH 和发行版 Rclone 的用例在各自依赖就绪后执行，不能将缺少本组依赖造成的跳过视为验证通过。
 - 公共工具保留独立名称与行为契约，目录分组和分页核对集合及唯一性，不在多处复制能力总数。Skill 必需指南保持存在，允许增加其他指南，并验证链接、打包和安装内容一致。
@@ -43,4 +43,4 @@ Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行�
 - 原生系统接入：python -B -m unittest -v tests.test_native_system；使用上一步生成的动态库及隔离子进程。
 - 节点：tests.test_wevia_capabilities、tests.test_wevia_manage、tests.test_node_performance。存储：tests.test_storage_browse、tests.test_storage_metadata、tests.test_wevia_storage 和 tests.test_native_http。界面：tests/test_*.cjs 对应回归。
 - 名册与项目见 `node::mesh::tests` 和 `tests.test_native_mesh`，覆盖缓存读取后的名册替换、旧配对迁入和成员项目可用性。需打开监听的回归使用隔离状态目录和回环端口，结束后退出测试进程并清理临时目录。
-- 发行包使用 `python -B tools/build-node-release.py --build-native --with-rclone` 构建，通过 `tools/test-node-package.py` 检查实际 ZIP 的启动、页面资源、资源采样、存储、终端和更新。Linux CI 另传 `--browser`，用实际 HTTP 页面验证本机信息和临时目录浏览；复用本次节点及 ZIP，不使用真实账号、模型或外部设备。优先在自有设备验证，已有平台构建可提供本机缺失的目标产物。
+- 发行包使用 `python -B tools/build-node-release.py --build-native --with-rclone` 构建，通过 `tools/test-node-package.py` 检查实际 ZIP 的启动、页面资源、资源采样、存储、终端和更新；页面资源的 HTTP 响应须与解压包中的静态文件一致。Linux CI 另传 `--browser`，用实际 HTTP 页面验证本机信息和临时目录浏览；复用本次节点及 ZIP，不使用真实账号、模型或外部设备。优先在自有设备验证，已有平台构建可提供本机缺失的目标产物。

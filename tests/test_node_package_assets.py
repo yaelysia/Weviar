@@ -2,9 +2,11 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 from pathlib import Path
+import tempfile
 import threading
 import unittest
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 
@@ -26,6 +28,15 @@ class PackageAssetsTest(unittest.TestCase):
             '/nodes.js?version=1': ('application/javascript; charset=utf-8', b'window.ready = true;'),
             '/styles/panel.css': ('text/css; charset=utf-8', b'body { color: black; }'),
         }
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.assets = Path(folder.name)
+        for route, (_, content) in self.routes.items():
+            if route == '/':
+                continue
+            asset = self.assets / urlsplit(route).path.lstrip('/')
+            asset.parent.mkdir(parents=True, exist_ok=True)
+            asset.write_bytes(content)
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -53,13 +64,13 @@ class PackageAssetsTest(unittest.TestCase):
         self.server.server_close()
 
     def test_follows_local_scripts_and_styles_from_the_page(self):
-        package.verify_page_assets(self.opener, self.origin)
+        package.verify_page_assets(self.opener, self.origin, self.assets)
         self.assertCountEqual(self.requests, ['/', '/nodes.js?version=1', '/styles/panel.css'])
 
     def test_missing_stylesheet_route_fails(self):
         del self.routes['/styles/panel.css']
         with self.assertRaises(HTTPError) as failure:
-            package.verify_page_assets(self.opener, self.origin)
+            package.verify_page_assets(self.opener, self.origin, self.assets)
         self.assertEqual(failure.exception.code, 404)
         self.assertTrue(failure.exception.url.endswith('/styles/panel.css'))
 
@@ -75,14 +86,28 @@ class PackageAssetsTest(unittest.TestCase):
                 self.routes[resource] = (content_type, body)
                 try:
                     with self.assertRaisesRegex(AssertionError, message):
-                        package.verify_page_assets(self.opener, self.origin)
+                        package.verify_page_assets(self.opener, self.origin, self.assets)
+                finally:
+                    self.routes[resource] = previous
+
+    def test_correct_mime_with_wrong_or_truncated_asset_fails(self):
+        for resource, content in (
+            ('/nodes.js?version=1', b'/* valid JavaScript, wrong route content */'),
+            ('/styles/panel.css', b'body { color: black;'),
+        ):
+            with self.subTest(resource=resource):
+                previous = self.routes[resource]
+                self.routes[resource] = (previous[0], content)
+                try:
+                    with self.assertRaisesRegex(AssertionError, 'does not match the packaged asset'):
+                        package.verify_page_assets(self.opener, self.origin, self.assets)
                 finally:
                     self.routes[resource] = previous
 
     def test_page_without_local_assets_fails(self):
         self.routes['/'] = ('text/html', b'<html>error page</html>')
         with self.assertRaisesRegex(AssertionError, 'local scripts and styles'):
-            package.verify_page_assets(self.opener, self.origin)
+            package.verify_page_assets(self.opener, self.origin, self.assets)
 
 
 if __name__ == '__main__':
