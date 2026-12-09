@@ -425,7 +425,7 @@ mod tests {
             assert!(names.insert(tool["name"].as_str().unwrap()));
         }
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(operations().len(),105);
+        assert_eq!(operations().len(),114);
         for op in operations() {
             assert!(ids.insert(op.id.as_str()));
             if let Some(name) = &op.direct_tool {
@@ -433,7 +433,7 @@ mod tests {
                 assert_eq!(tool["inputSchema"],op.schema);
             }
         }
-        let args = json!({"location":{"source":"local","path":"/"},"refresh":false,"after":[true,"a"]});
+        let args = json!({"location":{"source":"local","path":"/"},"refresh":false,"project_directory":true,"after":[true,"a"]});
         assert_eq!(call("browse_files",args.clone()).unwrap(),
             call("call_capability",json!({"id":"storage.directory.browse","arguments":args})).unwrap());
         for invalid in [
@@ -447,6 +447,27 @@ mod tests {
         }
         assert!(call("call_capability",json!({"id":"future.operation.not_implemented"})).is_err());
         assert!(call("call_capability",json!({"id":"device.directory.list","device":"local"})).is_err());
+    }
+    #[test]
+    fn project_and_directory_tools_keep_identity_guards_and_mutation_annotations() {
+        let args = json!({"name":"项目","device_id":"a".repeat(64),"member":"b".repeat(64),
+            "incarnation":"c".repeat(32),"local_incarnation":"d".repeat(32),"request_id":"e".repeat(32),"path":"/fixture"});
+        assert_eq!(call("create_project", args.clone()).unwrap(),
+            call("call_capability", json!({"id":"project.workspace.create","arguments":args})).unwrap());
+        for required in ["member", "incarnation", "local_incarnation", "request_id"] {
+            let mut missing = args.clone();
+            missing.as_object_mut().unwrap().remove(required);
+            assert!(call("create_project", missing).is_err(), "{required}");
+        }
+        assert!(call("list_projects", json!({})).is_ok());
+        assert!(call("get_project_workspace", json!({"project_id":"fixture"})).is_ok());
+        assert!(call("create_directory", json!({"location":{"source":"local","path":"/fixture"},"name":"child"})).is_ok());
+        assert!(call("create_directory", json!({"location":{"source":"local","path":"/fixture"},"name":"child","recursive":true})).is_err());
+        assert!(mutates(&json!({"method":"tools/call","params":{"name":"create_project","arguments":args}})));
+        assert!(!mutates(&json!({"method":"tools/call","params":{"name":"list_projects"}})));
+        assert!(find("device.mesh.status").unwrap().read_only);
+        assert!(find("project.workspace.remove").unwrap().destructive);
+        assert!(!find("storage.directory.create").unwrap().destructive);
     }
     #[test]
     fn m1_direct_and_generic_use_the_same_validation_and_annotations() {
@@ -506,10 +527,10 @@ mod tests {
         assert_eq!(a["matches"][0]["id"],"storage.transfer.start");
         let first=call("list_capabilities",json!({"limit":1})).unwrap();
         let groups=first["groups"].as_array().unwrap();
-        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),105);
-        assert_eq!(groups.iter().map(|v|v["direct_tools"].as_u64().unwrap()).sum::<u64>(),33);
+        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),114);
+        assert_eq!(groups.iter().map(|v|v["direct_tools"].as_u64().unwrap()).sum::<u64>(),38);
         let storage=call("list_capabilities",json!({"domain":"storage","limit":1})).unwrap();
-        assert_eq!(storage["groups"].as_array().unwrap().iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),12);
+        assert_eq!(storage["groups"].as_array().unwrap().iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),13);
         let next=call("list_capabilities",json!({"limit":1,"cursor":first["next_cursor"]})).unwrap();
         assert!(next.get("groups").is_none());
     }
@@ -520,7 +541,7 @@ mod tests {
         assert!(r["matches"][0]["inputSchema"].is_object());
         let all=call("list_capabilities",json!({"domain":"storage","limit":2})).unwrap();
         assert_eq!(all["matches"].as_array().unwrap().len(),2);
-        assert_eq!(all["total"],12);
+        assert_eq!(all["total"],13);
         let mut cursor=all["next_cursor"].clone();
         let mut ids=all["matches"].as_array().unwrap().iter()
             .map(|row|row["id"].as_str().unwrap().to_owned()).collect::<std::collections::HashSet<_>>();
@@ -531,7 +552,7 @@ mod tests {
             }
             cursor=next["next_cursor"].clone();
         }
-        assert_eq!(ids.len(),12);
+        assert_eq!(ids.len(),13);
         let group=call("describe_capability",json!({"group":"agent.claude"})).unwrap();
         assert_eq!(group["operations"].as_array().unwrap().len(),41);
         let denied=call("list_capabilities",json!({"device":"shared","group":"agent.claude","available_only":true})).unwrap();

@@ -13,10 +13,47 @@ fn access(node: &Node, action: &str, mut params: Value) -> Result<Value> {
     Ok(result)
 }
 
+// The panel's older API accepts omitted identity guards for compatibility.
+// MCP writes always bind the identities selected by the caller. Do not replace
+// them with a newer enrollment, or require the owning device to be online.
+fn project_identity(args: &Value, directory: bool, creates: bool) -> Result<()> {
+    let hex = |field: &str, length: usize| -> Result<()> {
+        ensure!(args[field].as_str().is_some_and(|s| s.len() == length
+            && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+            "{field} 必须是 {length} 位小写十六进制身份或请求 ID");
+        Ok(())
+    };
+    hex("local_incarnation", 32)?;
+    if directory {
+        hex("device_id", 64)?;
+        hex("member", 64)?;
+        hex("incarnation", 32)?;
+    }
+    if creates { hex("request_id", 32)?; }
+    Ok(())
+}
+
 pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
     let read = |op, params: Value| manage_read(node, a, op, &params);
     let write = |op, params: Value| manage_write(node, a, op, &params);
     match id {
+        "project.workspace.list" => access(node, "project-list", a.clone()),
+        "project.workspace.create" | "project.workspace.rename" | "project.workspace.remove" |
+        "project.directory.add" | "project.directory.update" | "project.directory.remove" => {
+            let action = match id {
+                "project.workspace.create" => "project-create",
+                "project.workspace.rename" => "project-rename",
+                "project.workspace.remove" => "project-remove",
+                "project.directory.add" => "project-directory-add",
+                "project.directory.update" => "project-directory-update",
+                _ => "project-directory-remove",
+            };
+            project_identity(a, matches!(id, "project.workspace.create" | "project.directory.add" | "project.directory.update"),
+                matches!(id, "project.workspace.create" | "project.directory.add"))?;
+            // Node::operate owns persistence and scheduling member synchronization.
+            access(node, action, a.clone())
+        }
+        "storage.directory.create" => access(node, "storage-mkdir", a.clone()),
         "device.lifecycle.status" => read("status", json!({})),
         "device.connection.get" => read("config", json!({})),
         "device.connection.network" => read("network", json!({})),
@@ -73,5 +110,76 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
         "storage.cloud.summary" => read("cloud-summary",json!({})),
         "storage.cloud.set_policy" => write("cloud-policy",json!({"remote":a["remote"],"policy":a["policy"]})),
         _ => bail!("未知原生能力操作"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::{mesh, projects, write_json};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::path::Path;
+
+    fn member(state: &Path, seed: u8) -> mesh::Profile {
+        let mut bytes = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
+        bytes.extend([seed; 32]);
+        let key = format!("ssh-ed25519 {}", STANDARD.encode(bytes));
+        let profile = mesh::Profile {
+            endpoint: format!("{seed:02x}").repeat(32), member: mesh::local_member(state).unwrap(),
+            incarnation: format!("{seed:02x}").repeat(16), ssh_user: "fixture".into(), control_port: 18769,
+            public_key: key.clone(), host_keys: vec![key], name: "fixture".into(),
+        };
+        write_json(&state.join("mesh/profile.json"), &json!(profile)).unwrap();
+        profile
+    }
+
+    #[test]
+    fn mcp_project_guards_preserve_offline_registration_and_reject_reenrollment() {
+        let (a, b, replacement) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let local = member(a.path(), 1);
+        let remote = member(b.path(), 2);
+        mesh::create(a.path(), &local).unwrap();
+        mesh::admit(a.path(), &remote).unwrap();
+        let missing = b.path().join("offline-directory");
+        let request = json!({"name":"离线项目","device_id":remote.endpoint,"member":remote.member,
+            "incarnation":remote.incarnation,"path":missing,"local_incarnation":local.incarnation,"request_id":"a".repeat(32)});
+        project_identity(&request, true, true).unwrap();
+        let first = projects::edit(a.path(), "project-create", &request).unwrap();
+        assert_eq!(projects::edit(a.path(), "project-create", &request).unwrap(), first);
+        assert!(!missing.exists(), "registration must not create physical directories");
+        let listed = projects::list(a.path(), &[], "fixture", None).unwrap();
+        assert_eq!(listed["projects"][0]["directories"][0]["device_online"], false);
+
+        for field in ["local_incarnation", "device_id", "member", "incarnation", "request_id"] {
+            let mut bad = request.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert!(project_identity(&bad, true, true).is_err(), "{field}");
+            bad[field] = "A".repeat(if matches!(field, "device_id" | "member") {64} else {32}).into();
+            assert!(project_identity(&bad, true, true).is_err(), "{field}");
+        }
+        for field in ["local_incarnation", "member", "incarnation"] {
+            let mut stale = request.clone();
+            stale[field] = "0".repeat(if field == "member" {64} else {32}).into();
+            project_identity(&stale, true, true).unwrap();
+            assert!(projects::edit(a.path(), "project-create", &stale).is_err(), "{field}");
+        }
+        mesh::retire(a.path(), &remote.endpoint, &remote.incarnation).unwrap();
+        let mut new_remote = member(replacement.path(), 3);
+        new_remote.endpoint = remote.endpoint.clone();
+        mesh::admit(a.path(), &new_remote).unwrap();
+        let mut add = request.clone();
+        add["project_id"] = first["project_id"].clone();
+        add["request_id"] = "b".repeat(32).into();
+        assert!(projects::edit(a.path(), "project-directory-add", &add).is_err());
+        add["member"] = new_remote.member.into();
+        add["incarnation"] = new_remote.incarnation.into();
+        project_identity(&add, true, true).unwrap();
+        projects::edit(a.path(), "project-directory-add", &add).unwrap();
+        let remove = json!({"project_id":first["project_id"],"local_incarnation":local.incarnation});
+        project_identity(&remove, false, false).unwrap();
+        projects::edit(a.path(), "project-remove", &remove).unwrap();
+        assert_eq!(projects::list(a.path(), &[], "fixture", None).unwrap()["projects"], json!([]));
+        assert!(b.path().is_dir());
+        assert!(projects::edit(a.path(), "project-create", &request).is_err());
     }
 }

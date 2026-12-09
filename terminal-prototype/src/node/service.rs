@@ -918,7 +918,7 @@ impl manage::Host for Node {
         let device = self.device();
         let life = self.lifecycle.lock().unwrap();
         json!({"custom_name":device["name"].as_str().unwrap_or(""),
-            "port":life.port,"running":life.running,"busy":life.busy,"message":life.message})
+            "port":life.port,"running":life.running,"ssh_enabled":life.enabled,"busy":life.busy,"message":life.message})
     }
     fn operate(&self, r: &Value) -> Result<Value> {
         Node::operate(self, r)
