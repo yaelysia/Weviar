@@ -476,6 +476,7 @@ async function exerciseProjects() {
             result:{node:{name:'Windows 节点',capabilities:['terminal.sessions']},resources:{sampled_at:1}}}]};
     const calls = [], projects = [];
     let prompt = 'new-folder', opened, answered=false, deferPath, delayedPath, lostCreation=true;
+    const heldReads = new Map();
     const task={id:'codex_fixture',project_binding:{id:'p'},phase:'waiting_input'};
     window.prompt = ()=>prompt;
     window.confirm = ()=>true;
@@ -489,6 +490,7 @@ async function exerciseProjects() {
             else if (p.action==='storage-browse') {
                 let path=p.location.path;
                 if (deferPath && path===deferPath) await new Promise(resolve=>{delayedPath=resolve;});
+                if (path.startsWith('/queued/')) await new Promise(resolve=>heldReads.set(path,resolve));
                 if (p.location.native_path && path==='W:\\') path='/W:/';
                 const entries=path==='/'?[{name:'W:',path:'/W:/',directory:true}]:[];
                 const native=path==='/W:/'?'W:\\':path==='/'?null:path;
@@ -545,6 +547,21 @@ async function exerciseProjects() {
     id('picker-name').value='测试项目';
     id('picker-name').dispatchEvent(new Event('input'));
     await until(()=>!id('picker-mkdir').disabled,'不可新建文件夹');
+    // Slow remote reads must not accumulate an unbounded queue while the
+    // picker changes paths. Only the newest queued navigation should start.
+    for(let i=0;i<7;i++) {
+        id('picker-path').value='/queued/'+i;
+        id('picker-jump').requestSubmit();
+    }
+    await until(()=>heldReads.size===2,'项目目录没有遵循每个视图的并发上限');
+    check(heldReads.has('/queued/0') && heldReads.has('/queued/1'),'预期两个正在执行的目录请求');
+    heldReads.get('/queued/0')(); heldReads.delete('/queued/0');
+    await until(()=>heldReads.has('/queued/6'),'未派发最新目录选择');
+    check(!calls.some(p=>p.action==='storage-browse' && /^\/queued\/[2-5]$/.test(p.location.path)),
+        '已经被替换的目录请求仍占用查询槽位');
+    heldReads.get('/queued/1')(); heldReads.delete('/queued/1');
+    heldReads.get('/queued/6')(); heldReads.delete('/queued/6');
+    await until(()=>id('picker-path').value==='/queued/6' && !id('picker-mkdir').disabled,'最新目录结果未生效');
     deferPath='/slow';
     id('picker-path').value=deferPath;id('picker-jump').requestSubmit();
     await until(()=>delayedPath,'没有发出目录定位');

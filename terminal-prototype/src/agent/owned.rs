@@ -6,7 +6,7 @@ use crate::{codex_provider as provider,node,terminal_agent,terminal_client as te
 use anyhow::{bail,ensure,Context,Result};
 use serde_json::{json,Value};
 use std::{fs,fs::{File,OpenOptions},io::{self,Read,Seek,SeekFrom},path::{Path,PathBuf},
-    collections::{HashMap, HashSet}, process::Stdio, sync::{Mutex, OnceLock}, time::{Duration,SystemTime}};
+    collections::{BTreeSet, HashMap, HashSet}, process::Stdio, sync::{Mutex, OnceLock}, time::{Duration,Instant,SystemTime}};
 
 fn hex(s:&str,n:usize)->bool {
     s.len()==n && s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
@@ -371,69 +371,143 @@ pub(crate) fn project_submit(params:&Value, context:&Value, port:u16, worker:&Pa
     submit(&root()?, &args, Some(worker), Some((context,port)))
 }
 
-// Workers update their own status files in other processes. Revalidate each
-// file's identity on enumeration, retaining only compact terminal summaries.
-// Active tasks still use record_value and its existing crash recovery.
+// The authoritative status files are atomically replaced by independent
+// workers. Reuse root enumeration and compact terminal project records.
+// Check filesystem metadata, not every historical JSON file, on each query.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct TaskStamp {
+    directory: node::MetadataStamp,
+    status: node::MetadataStamp,
+}
+fn task_stamp(dir: &Path) -> Option<TaskStamp> {
+    let directory = fs::symlink_metadata(dir).ok()?;
+    let status = fs::symlink_metadata(dir.join("status.json")).ok()?;
+    if !directory.is_dir() || !status.is_file() { return None; }
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if directory.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || status.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return None; }
+    }
+    Some(TaskStamp {directory:node::metadata_stamp(&directory)?, status:node::metadata_stamp(&status)?})
+}
+
 struct IndexedSession {
-    stamp: node::FileStamp,
+    stamp: TaskStamp,
     row: Option<(String, Value)>,
 }
-#[derive(Default)]
 struct SessionIndex {
     base: PathBuf,
+    root_stamp: Option<node::MetadataStamp>,
+    enumerated: Option<Instant>,
+    keys: Vec<String>,
     entries: HashMap<String, IndexedSession>,
+    by_project: HashMap<String, BTreeSet<String>>,
+    age: BTreeSet<(SystemTime, String)>,
+    limit: usize,
+    #[cfg(test)]
+    reads: usize,
+    #[cfg(test)]
+    scans: usize,
+}
+impl Default for SessionIndex {
+    fn default() -> Self {
+        Self {base:PathBuf::new(),root_stamp:None,enumerated:None,keys:vec![],entries:HashMap::new(),
+            by_project:HashMap::new(),age:BTreeSet::new(),limit:4096,
+            #[cfg(test)] reads:0, #[cfg(test)] scans:0}
+    }
 }
 impl SessionIndex {
-    fn read(&mut self, dir: &Path, key: &str) -> Result<Option<(String, Value)>> {
-        let file = match File::open(dir.join("status.json")) {
-            Ok(file) => file,
-            Err(error) => {
-                self.entries.remove(key);
-                return Err(error.into());
-            }
-        };
-        let stamp = node::snapshot_stamp(&file);
-        if let Some(entry) = self.entries.get(key).filter(|e| Some(e.stamp) == stamp) {
-            return Ok(entry.row.clone());
-        }
-        self.entries.remove(key);
-        let value = store::read_file(file)?;
-        let terminal = |v: &Value| matches!(v["status"].as_str(),Some("completed"|"cancelled"|"failed"));
-        let cacheable = terminal(&value);
-        let record = record_value(dir, value)?;
-        let binding = &record["project_binding"];
-        let row = if terminal(&record) && record["codex_session_id"].is_string() {
-            binding["id"].as_str().map(|project| (project.to_owned(), json!({
-                "id":key,"native_session_id":record["codex_session_id"],"main_directory":binding["main_directory"],
-                "path":binding["path"],"label":record["codex_session_id"],"phase":record_phase(&record),"updated_at":record["updated_at"]
-            })))
-        } else { None };
-        if cacheable && self.entries.len() < 4096 {
-            if let Some(stamp) = stamp {
-                self.entries.insert(key.to_owned(), IndexedSession {stamp, row:row.clone()});
+    fn remove(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.age.remove(&(entry.stamp.status.modified, key.to_owned()));
+            if let Some((project, _)) = entry.row {
+                if let Some(keys) = self.by_project.get_mut(&project) {
+                    keys.remove(key);
+                    if keys.is_empty() { self.by_project.remove(&project); }
+                }
             }
         }
-        Ok(row)
     }
 
-    fn sessions(&mut self, base: &Path, project: &str) -> Result<Value> {
-        if self.base != base {
-            self.base = base.to_owned();
-            self.entries.clear();
+    fn insert(&mut self, key: &str, entry: IndexedSession) {
+        self.remove(key);
+        if self.limit == 0 { return; }
+        let age = (entry.stamp.status.modified, key.to_owned());
+        if self.entries.len() >= self.limit {
+            let Some(oldest) = self.age.first().cloned() else { return; };
+            if age <= oldest { return; }
+            self.remove(&oldest.1);
         }
-        let mut rows = Vec::new();
-        let mut present = HashSet::new();
+        if let Some((project, _)) = &entry.row {
+            self.by_project.entry(project.clone()).or_default().insert(key.to_owned());
+        }
+        self.age.insert(age);
+        self.entries.insert(key.to_owned(), entry);
+    }
+
+    fn enumerate(&mut self, base: &Path) -> Result<()> {
+        let stamp = fs::symlink_metadata(base).ok().and_then(|meta| node::metadata_stamp(&meta));
+        // Directory metadata changes when tasks are created or deleted.
+        // Periodically rescan even on filesystems with delayed timestamps.
+        if stamp.is_some() && stamp == self.root_stamp
+            && self.enumerated.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) { return Ok(()); }
+        let mut keys = Vec::new();
         for entry in fs::read_dir(base)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() { continue; }
             let name = entry.file_name();
-            let Some(key) = name.to_str().filter(|s| id(s)) else { continue };
-            present.insert(key.to_owned());
-            if let Ok(Some((owner, row))) = self.read(&folder(base, key)?, key) {
-                if owner == project { rows.push(row); }
+            if let Some(key) = name.to_str().filter(|s| id(s)) { keys.push(key.to_owned()); }
+        }
+        keys.sort_unstable();
+        let present: HashSet<_> = keys.iter().map(String::as_str).collect();
+        let removed: Vec<_> = self.entries.keys().filter(|k| !present.contains(k.as_str())).cloned().collect();
+        for key in removed { self.remove(&key); }
+        self.keys = keys;
+        self.root_stamp = stamp;
+        self.enumerated = Some(Instant::now());
+        #[cfg(test)] { self.scans += 1; }
+        Ok(())
+    }
+
+    fn sessions(&mut self, base: &Path, project: &str) -> Result<Value> {
+        if self.base != base {
+            let limit = self.limit;
+            *self = Self {base:base.to_owned(),limit,..Self::default()};
+        }
+        self.enumerate(base)?;
+        // Seed only the requested project's rows. The current result remains
+        // complete even if a newer record evicts an older cache entry.
+        let mut rows: HashMap<String, Value> = self.by_project.get(project).into_iter().flatten()
+            .filter_map(|key| self.entries.get(key).and_then(|entry| entry.row.as_ref())
+                .map(|(_, row)| (key.clone(),row.clone()))).collect();
+        for key in self.keys.clone() {
+            let dir = base.join(&key);
+            let stamp = task_stamp(&dir);
+            if self.entries.get(&key).is_some_and(|entry| Some(entry.stamp) == stamp) { continue; }
+            self.remove(&key);
+            rows.remove(&key);
+            #[cfg(test)] { self.reads += 1; }
+            // Do not let one deleted or invalid task hide other sessions.
+            let Ok(record) = folder(base, &key).and_then(|dir| record(&dir)) else { continue; };
+            let terminal = matches!(record["status"].as_str(),Some("completed"|"cancelled"|"failed"));
+            let binding = &record["project_binding"];
+            let row = if terminal && record["codex_session_id"].is_string() {
+                binding["id"].as_str().map(|owner| (owner.to_owned(),json!({
+                    "id":key,"native_session_id":record["codex_session_id"],"main_directory":binding["main_directory"],
+                    "path":binding["path"],"label":record["codex_session_id"],"phase":record_phase(&record),"updated_at":record["updated_at"]
+                })))
+            } else { None };
+            if let Some((owner, row)) = &row {
+                if owner == project { rows.insert(key.clone(),row.clone()); }
+            }
+            // A live worker or a replacement during the read must be checked
+            // again. Never cache the recovery result under an older stamp.
+            if terminal && stamp.is_some() && stamp == task_stamp(&dir) {
+                self.insert(&key, IndexedSession {stamp:stamp.unwrap(),row});
             }
         }
-        self.entries.retain(|key, _| present.contains(key));
+        let mut rows: Vec<_> = rows.into_values().collect();
         rows.sort_by(|a,b| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()).then_with(|| a["id"].as_str().cmp(&b["id"].as_str())));
         let mut seen = HashSet::new();
         rows.retain(|row| seen.insert(row["native_session_id"].as_str().unwrap_or_default().to_owned()));
@@ -566,7 +640,9 @@ mod project_tests {
         let mut index = SessionIndex::default();
         assert_eq!(index.sessions(base.path(),"p").unwrap()["sessions"][0]["path"], "/one");
         assert!(index.entries.contains_key(&key));
+        assert_eq!((index.scans,index.reads), (1,1));
         assert_eq!(index.sessions(base.path(),"q").unwrap()["sessions"], json!([]));
+        assert_eq!((index.scans,index.reads), (1,1), "unchanged history must not be opened or enumerated again");
         status["project_binding"]["id"] = json!("q");
         status["project_binding"]["path"] = json!("/two");
         store::save(&path, &status).unwrap();
@@ -579,6 +655,31 @@ mod project_tests {
         assert!(!index.entries.contains_key(&key));
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(index.sessions(base.path(),"q").unwrap()["sessions"], json!([]));
+    }
+
+    #[test]
+    fn project_session_index_keeps_new_records_and_lists_evicted_history() {
+        let base = tempfile::tempdir().unwrap();
+        let mut index = SessionIndex {limit:2,..SessionIndex::default()};
+        let keys: Vec<_> = (1..=3).map(|n| format!("codex_{n:024x}")).collect();
+        for (i,key) in keys.iter().enumerate() {
+            let dir = base.path().join(key);
+            node::private_directory(&dir).unwrap();
+            let path = dir.join("status.json");
+            store::save(&path,&json!({"id":key,"status":"completed","owner_managed":true,
+                "codex_session_id":key,"updated_at":format!("2026-01-0{}",i+1),
+                "project_binding":{"id":"p","main_directory":"d","path":"/one"}})).unwrap();
+            File::open(&path).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(100+i as u64)).unwrap();
+            let rows = index.sessions(base.path(),"p").unwrap();
+            assert_eq!(rows["sessions"].as_array().unwrap().len(), i+1);
+        }
+        assert_eq!(index.entries.len(), 2);
+        assert!(!index.entries.contains_key(&keys[0]));
+        assert!(index.entries.contains_key(&keys[2]));
+        assert_eq!(index.sessions(base.path(),"p").unwrap()["sessions"].as_array().unwrap().len(), 3);
+        let reads = index.reads;
+        index.sessions(base.path(),"p").unwrap();
+        assert_eq!(index.reads - reads, 1, "only evicted history needs parsing");
     }
 
     #[test]
