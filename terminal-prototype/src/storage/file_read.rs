@@ -206,7 +206,7 @@ impl Runtime {
         let remotes = if configured { self.remotes(exe.as_deref().context("云盘读取需要 Rclone。")?, false)? } else { Vec::new() };
         let loc = locations::resolve(self, host, location, &mut env, &remotes)?;
         let direct = loc.source == "local" && native::plain_local_path(Path::new(&loc.path))
-            && exe.as_deref().map_or_else(|| native::default_local_options(&env), |exe| native::standard_local(exe, &env));
+            && exe.as_deref().map_or_else(|| native::local_without_rclone(&env), |exe| native::standard_local(exe, &env));
         if direct {
             // Keep a readable handle only for this call, never in the cache.
             // Permission revocation and replacement are rechecked on every page.

@@ -184,24 +184,16 @@ pub fn stamp(path: &Path) -> std::io::Result<String> {
     }
 }
 
-pub fn config_key(program: &Path, env: &Env) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
-    let mut add = |v: &[u8]| {
-        digest.update((v.len() as u64).to_be_bytes());
-        digest.update(v);
-    };
-    add(program.as_os_str().as_encoded_bytes());
-    let vars: BTreeMap<_, _> = std::env::vars_os()
-        .chain(env.iter().map(|(k, v)| (k.into(), v.into())))
-        .collect();
+fn config_paths(program: Option<&Path>, vars: &BTreeMap<std::ffi::OsString, std::ffi::OsString>) -> Option<Vec<PathBuf>> {
     let mut paths = Vec::new();
     if let Some(explicit) = vars.get(std::ffi::OsStr::new("RCLONE_CONFIG")) {
         if !explicit.is_empty() {
             paths.push(PathBuf::from(explicit));
         }
     } else {
-        paths.push(program.canonicalize().ok()?.with_file_name("rclone.conf"));
+        if let Some(program) = program {
+            paths.push(program.canonicalize().ok()?.with_file_name("rclone.conf"));
+        }
         for key in ["APPDATA", "XDG_CONFIG_HOME"] {
             if key != "APPDATA" || cfg!(windows) {
                 if let Some(v) = vars
@@ -220,6 +212,33 @@ pub fn config_key(program: &Path, env: &Env) -> Option<String> {
         }
         paths.push(".rclone.conf".into());
     }
+    Some(paths)
+}
+
+pub(super) fn no_config_without_program(env: &Env) -> bool {
+    let vars: BTreeMap<_, _> = std::env::vars_os()
+        .chain(env.iter().map(|(k, v)| (k.into(), v.into()))).collect();
+    config_paths(None, &vars).is_some_and(|paths| paths.into_iter().all(|path| {
+        match path.metadata() {
+            // An absent or empty config cannot change local name encoding.
+            Ok(meta) => meta.is_file() && meta.len() == 0,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }))
+}
+
+pub fn config_key(program: &Path, env: &Env) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut add = |v: &[u8]| {
+        digest.update((v.len() as u64).to_be_bytes());
+        digest.update(v);
+    };
+    add(program.as_os_str().as_encoded_bytes());
+    let vars: BTreeMap<_, _> = std::env::vars_os()
+        .chain(env.iter().map(|(k, v)| (k.into(), v.into())))
+        .collect();
+    let paths = config_paths(Some(program), &vars)?;
     for path in paths {
         add(path.as_os_str().as_encoded_bytes());
         match stamp(&path) {

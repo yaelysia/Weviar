@@ -5,6 +5,16 @@ fn text_page(bytes: &[u8], request: &Value) -> Result<Value> {
     Snapshot::capture(bytes.to_vec(), Value::Null, 0.0)?.page(request)
 }
 
+fn no_rclone_command(test: &str, marker: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test]).env("PATH", "").env(marker, "1").env_remove("WEVIA_LOCAL_LISTING");
+    for (key, _) in std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("RCLONE_")) {
+        cmd.env_remove(key);
+    }
+    cmd.env("RCLONE_CONFIG", "");
+    cmd
+}
+
 #[derive(Default)]
 struct TestHost {
     peer: Mutex<Option<Peer>>,
@@ -86,13 +96,8 @@ fn snapshot_budget_counts_utf16_expansion() {
 #[test]
 fn local_read_and_info_work_without_rclone() {
     if std::env::var_os("WEVIA_TEST_READ_NO_RCLONE").is_none() {
-        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", "storage::file_read::tests::local_read_and_info_work_without_rclone"])
-            .env("PATH", "").env("WEVIA_TEST_READ_NO_RCLONE", "1").env_remove("WEVIA_LOCAL_LISTING");
-        for (key, _) in std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("RCLONE_")) {
-            cmd.env_remove(key);
-        }
-        let result = cmd.output().unwrap();
+        let result = no_rclone_command("storage::file_read::tests::local_read_and_info_work_without_rclone",
+            "WEVIA_TEST_READ_NO_RCLONE").output().unwrap();
         assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
         assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
         return;
@@ -139,6 +144,67 @@ fn local_read_and_info_work_without_rclone() {
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(runtime.file_info(&host, &json!({"source":"local","path":link})).is_err());
     }
+}
+
+#[test]
+fn native_operations_without_rclone_reject_unresolved_file_configuration() {
+    if std::env::var_os("WEVIA_TEST_READ_CONFIG").is_none() {
+        for mode in ["explicit", "default", "disabled"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = tmp.path().join("rclone/rclone.conf");
+            fs::create_dir(config.parent().unwrap()).unwrap();
+            let mut cmd = no_rclone_command(
+                "storage::file_read::tests::native_operations_without_rclone_reject_unresolved_file_configuration",
+                "WEVIA_TEST_READ_CONFIG");
+            cmd.env("WEVIA_TEST_CONFIG_FILE", &config)
+                .env("XDG_CONFIG_HOME", tmp.path()).env("APPDATA", tmp.path());
+            if mode == "explicit" { cmd.env("RCLONE_CONFIG", &config); }
+            if mode == "default" {
+                // Only this isolated child searches defaults; do not inspect
+                // or modify the developer's actual configuration directories.
+                cmd.env_remove("RCLONE_CONFIG").env("HOME", tmp.path())
+                    .env("USERPROFILE", tmp.path()).current_dir(tmp.path());
+            }
+            let result = cmd.output().unwrap();
+            assert!(result.status.success(), "{mode}: {}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        }
+        return;
+    }
+    let config = PathBuf::from(std::env::var_os("WEVIA_TEST_CONFIG_FILE").unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(tmp.path().join("app"), tmp.path().into());
+    let host = TestHost::default();
+    assert!(rclone::program(&runtime.app).is_none());
+    let literal = tmp.path().join("token;leaf");
+    fs::write(&literal, b"literal path").unwrap();
+    fs::write(tmp.path().join("token；leaf"), b"custom encoded path").unwrap();
+    let location = json!({"source":"local","path":literal});
+    let read = json!({"location":location});
+    let mkdir = json!({"location":{"source":"local","path":tmp.path()},"name":"child"});
+    if std::env::var_os("RCLONE_CONFIG").is_some_and(|value| value.is_empty()) {
+        // Rclone's explicit empty config disables the default file altogether.
+        fs::write(&config, b"[local]\ntype = local\nencoding = Slash,Dot,Semicolon\n").unwrap();
+        assert_eq!(runtime.read_text(&host, &read).unwrap()["text"], "literal path");
+        assert!(runtime.mkdir(&host, &mkdir).is_ok());
+        return;
+    }
+    // An explicit missing or empty config has no local encoding to resolve.
+    assert_eq!(runtime.read_text(&host, &read).unwrap()["text"], "literal path");
+    fs::write(&config, b"").unwrap();
+    assert!(runtime.file_info(&host, &location).is_ok());
+    assert!(runtime.mkdir(&host, &mkdir).is_ok());
+    fs::remove_dir(tmp.path().join("child")).unwrap();
+    fs::write(&config, b"[local]\ntype = local\nencoding = Slash,Dot,Semicolon\n").unwrap();
+    assert!(runtime.file_info(&host, &location).is_err());
+    assert!(runtime.read_text(&host, &read).is_err());
+    assert!(runtime.mkdir(&host, &mkdir).is_err());
+    assert!(!tmp.path().join("child").exists());
+    fs::remove_file(&config).unwrap();
+    fs::create_dir(&config).unwrap();
+    assert!(runtime.mkdir(&host, &mkdir).is_err());
+    fs::remove_dir(&config).unwrap();
+    assert!(runtime.mkdir(&host, &mkdir).is_ok());
 }
 
 #[test]

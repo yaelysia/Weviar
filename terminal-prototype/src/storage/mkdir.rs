@@ -62,7 +62,7 @@ impl Runtime {
         let exe = rclone::program(&self.app);
         let direct = local && native::plain_local_path(Path::new(&parent.path))
             && native::plain_local_path(Path::new(name))
-            && exe.as_deref().map_or_else(|| native::default_local_options(&env),
+            && exe.as_deref().map_or_else(|| native::local_without_rclone(&env),
                 |exe| native::standard_local(exe, &env));
         let (native_parent, display_name) = if direct {
             (parent.path.clone(), name.to_owned())
