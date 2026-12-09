@@ -150,7 +150,7 @@
             },
             "thread_id": {
               "type": "string",
-              "description": "同一执行账户已存在的原生线程 ID；用于旧任务或原生会话迁移，需指定 workspace。"
+            "description": "同一执行账户已存在的原生线程 ID；未绑定项目时需指定 workspace，带 weviar_project 时省略 workspace/worktree/cwd，使用所选主目录。"
             }
           },
           "required": [

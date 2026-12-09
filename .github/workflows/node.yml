@@ -74,7 +74,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          python -B -m unittest tests.test_runtime_inputs tests.test_connection_recovery
+          python -B -m unittest tests.test_runtime_inputs tests.test_connection_recovery tests.test_cli_updates.LocalUpdateCheck
           python -B -m unittest tests.test_session_drafts tests.test_performance.ViewPerformanceCheck
           node tests/test_runtime_inputs.cjs
           node tests/test_session_ui.cjs
