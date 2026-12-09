@@ -124,8 +124,8 @@ const storageView = (() => {
     const findSource = pane => sources.find(item => item.id === pane?.location.source);
     const defaultLocation = source => ({source: source.id, path: source.path,
         ...(source.kind === 'peer' ? {connection: source.connection} : {})});
-    const validLocation = location => {
-        const source = sources.find(item => item.id === location?.source);
+    const validLocation = (location, project = false) => {
+        const source = (project ? deviceSnapshot : sources)?.find(item => item.id === location?.source);
         return !!source && (source.kind !== 'peer' || (!!source.connection && source.connection === location.connection));
     };
     const visible = pane => pane === primary || pane === secondary;
@@ -143,7 +143,7 @@ const storageView = (() => {
 
     function listingKey(payload) {
         const {location, after, query, sort, order} = payload;
-        return JSON.stringify([location.source, location.path, !!location.native_path, location.connection || '', query, sort, order, after]);
+        return JSON.stringify([location.source, location.path, !!location.native_path, location.connection || '', query, sort, order, after, !!payload.project_directory]);
     }
 
     function forgetPage(key) {
@@ -152,11 +152,19 @@ const storageView = (() => {
     }
 
     function cachedPage(payload) {
-        const key = listingKey(payload), item = pageCache.get(key);
-        if (!item) return null;
-        if (Date.now() - item.at >= PAGE_CACHE_AGE || !validLocation(payload.location)) {
-            forgetPage(key); return null;
+        if (!validLocation(payload.location, payload.project_directory)) return null;
+        // Either view can preview the listing. Only the project response
+        // from the current request verifies the native path for registration.
+        const keys = [listingKey(payload), listingKey({...payload, project_directory: !payload.project_directory})];
+        let latest = null;
+        for (const key of keys) {
+            const item = pageCache.get(key);
+            if (!item) continue;
+            if (Date.now() - item.at >= PAGE_CACHE_AGE) forgetPage(key);
+            else if (!latest || item.at > latest[1].at) latest = [key, item];
         }
+        if (!latest) return null;
+        const [key, item] = latest;
         pageCache.delete(key);
         pageCache.set(key, item);
         return item;
@@ -188,7 +196,7 @@ const storageView = (() => {
         if (!refresh && pendingReads.has(key)) return pendingReads.get(key);
         const generation = cacheGeneration, location = payload.location;
         const request = api({...payload, ...(refresh ? {refresh: true} : {})}).then(result => {
-            if (!validLocation(location) || (location.connection && result.connection !== location.connection))
+            if (!validLocation(location, payload.project_directory) || (location.connection && result.connection !== location.connection))
                 throw new Error('存储连接已变更，请重新浏览并选择文件。');
             if (typeof result.path !== 'string' || !Array.isArray(result.entries))
                 throw new Error('目录响应无效。');
@@ -208,6 +216,11 @@ const storageView = (() => {
         });
         pendingReads.set(key, request);
         return request;
+    }
+
+    function projectDirectory(location, after) {
+        const payload = {...listingPayload(location, '', 'name', 'asc', after), project_directory: true};
+        return {preview: cachedPage(payload)?.result, response: readListing(payload)};
     }
 
     function queueWarm(location, priority = false) {
@@ -444,7 +457,7 @@ const storageView = (() => {
         const availabilityChanged = available !== usable;
         sources = next;
         available = usable;
-        if (reload || availabilityChanged) invalidatePages();
+        if (reload || (previous.length && availabilityChanged)) invalidatePages();
         else {
             const changedSources = new Set(previous.filter(old => {
                 const current = next.find(s => s.id === old.id);
@@ -545,8 +558,8 @@ const storageView = (() => {
         } finally {
             loadingSources = false;
         }
+        reconcileSources(next, usable, loadedSources);
         loadedSources = true;
-        reconcileSources(next, usable, true);
         // Warm a few directly paired roots during the initial local view.
         // Remaining roots / subdirectories are fetched only on hover.
         if (usable) for (const source of sources.filter(s => s.kind === 'peer' && s.status === 'online').slice(0, 3))
@@ -1156,7 +1169,8 @@ const storageView = (() => {
 
     function invalidateDestination(destination, job) {
         if (!destination) return;
-        const source = sources.find(item => item.id === destination.source);
+        const source = sources.find(item => item.id === destination.source)
+            || deviceSnapshot?.find(item => item.id === destination.source);
         const normalize = path => normalizeDiskPath(source, path);
         const folder = normalize(destination.path);
         const target = job.directory && job.target != null ? normalize(job.target) : null;
@@ -1327,7 +1341,8 @@ const storageView = (() => {
             nextStatus = active ? Infinity : 0;
         },
         openLocation: openStorageLocation,
-        folderCreated(parent) { if (started) invalidateDestination(parent, {}); },
+        projectDirectory,
+        folderCreated(parent) { invalidateDestination(parent, {}); },
         setCloudRows(rows) {
             const next = new Map(rows.map(row => [row.name, row]));
             const changed = JSON.stringify([...cloudMetadata]) !== JSON.stringify([...next]);

@@ -561,6 +561,17 @@ async function exerciseProjects() {
     id('picker-device').dispatchEvent(new Event('change'));
     await until(()=>id('picker-folders').textContent.includes('W:'),'未浏览远端盘符');
     check(id('picker-mkdir').disabled && id('picker-confirm').disabled,'虚拟根目录被当成了实际可写路径');
+    id('picker-device').value=a;
+    id('picker-device').dispatchEvent(new Event('change'));
+    await until(()=>!id('picker-mkdir').disabled,'未返回本机目录');
+    deferPath='/'; delayedPath=null;
+    id('picker-device').value=b;
+    id('picker-device').dispatchEvent(new Event('change'));
+    check(id('picker-folders').textContent.includes('W:'),'重复打开时没有先显示已缓存的目录');
+    check(id('picker-confirm').disabled && id('picker-mkdir').disabled,'将缓存预览当成了当前的路径核验结果');
+    await until(()=>delayedPath,'缓存预览后未向设备核验当前目录');
+    deferPath=null; delayedPath();
+    await new Promise(r=>setTimeout(r,0));
     click(id('picker-folders'),'W:');
     await until(()=>!id('picker-confirm').disabled,'未选中远端目录');
     id('picker-confirm').click();

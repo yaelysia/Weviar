@@ -234,6 +234,19 @@ const projectView = (() => {
         field('picker-jump').inert = field('picker-folders').inert = !!e?.saving;
     }
 
+    function renderPickerFolders(page, append) {
+        const folders = field('picker-folders');
+        if (!append) folders.replaceChildren();
+        for (const row of page.entries.filter(row => row.directory && !row.path_error)) {
+            const b = button('', () => browse(row.path), 'device-button');
+            b.append(consoleIcon('folder'), create('span', row.name, 'device-label'));
+            b.title = row.name;
+            folders.append(b);
+        }
+        if (!folders.children.length && !page.next)
+            folders.append(create('p', '没有可浏览的子目录。', 'quiet'));
+    }
+
     async function browse(path, append = false, nativeInput = false) {
         const e = editing;
         if (!e || e.saving) return;
@@ -248,22 +261,14 @@ const projectView = (() => {
         pickerState();
         try {
             checked(target);
-            const page=await api({action:'storage-browse',project_directory:true,
-                location:{source:target.source,connection:target.connection,path,...(nativeInput?{native_path:true}:{})},
-                after:append?e.page.next:null});
+            const location={source:target.source,connection:target.connection,path,...(nativeInput?{native_path:true}:{})};
+            const {preview, response} = storageView.projectDirectory(location, append ? e.page.next : null);
+            if (!append && preview) renderPickerFolders(preview, false);
+            const page = await response;
             if (editing!==e || e.version!==ticket) return;
             checked(target);
             if (target.connection && page.connection!==target.connection) throw Error('存储连接已变更，请重新浏览。');
-            const dirs=page.entries.filter(row=>row.directory && !row.path_error);
-            if (!append) field('picker-folders').replaceChildren();
-            for (const row of dirs) {
-                const b=button('',()=>browse(row.path),'device-button');
-                b.append(consoleIcon('folder'),create('span',row.name,'device-label'));
-                b.title=row.name;
-                field('picker-folders').append(b);
-            }
-            if (!field('picker-folders').children.length && !page.next)
-                field('picker-folders').append(create('p','没有可浏览的子目录。','quiet'));
+            renderPickerFolders(page, append);
             e.page=page;
             field('picker-path').value=page.native_path || page.path;
             if (!page.native_path) field('picker-error').textContent='请选择可映射到设备实际路径的文件夹。';

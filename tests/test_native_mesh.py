@@ -403,8 +403,19 @@ class MeshTransportTest(unittest.TestCase):
         rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
         with tempfile.TemporaryDirectory() as routes:
             a, b = (MeshNode(self, routes, ch, autostart=False) for ch in 'ab')
+            stat_log = a.home / 'rclone-cli-stat.log'
             for node in (a, b):
-                (node.home / 'rclone').symlink_to(rclone)
+                program = node.home / 'rclone'
+                if node is a:
+                    program.write_text(
+                        f'#!{sys.executable}\nimport os, sys\nfrom pathlib import Path\n'
+                        'args = sys.argv[1:]\n'
+                        'if args and args[0] == "lsjson" and "--stat" in args and any(a.startswith("wevia_") for a in args):\n'
+                        f'    with Path({str(stat_log)!r}).open("a") as log: log.write("stat\\n")\n'
+                        f'os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])\n')
+                    program.chmod(0o700)
+                else:
+                    program.symlink_to(rclone)
                 (node.home / 'rclone.conf').touch()
                 node.restart()
             a.op('mesh-create')
@@ -442,6 +453,12 @@ class MeshTransportTest(unittest.TestCase):
             self.assertEqual([item['name'] for item in page['entries']], ['member.bin'])
             (folder / 'added-after-listing').touch()
             self.assertEqual(a.op('storage-browse', location=location)['entries'], page['entries'])
+            before = stat_log.read_bytes() if stat_log.exists() else b''
+            for _ in range(2):
+                picked = a.op('storage-browse', location=location, project_directory=True)
+                self.assertEqual(Path(picked['native_path']), folder)
+                self.assertEqual(picked['entries'], page['entries'])
+            self.assertEqual(stat_log.read_bytes() if stat_log.exists() else b'', before)
             check_project_storage_paths(self, a, bound, folder / 'picker-fixture')
             self.check_project_mcp(a, b, folder, bound)
             a.op('mesh-retire', endpoint=b.endpoint, incarnation=b.profile()['incarnation'], member=b.profile()['member'])

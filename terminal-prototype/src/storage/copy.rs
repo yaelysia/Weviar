@@ -423,6 +423,18 @@ impl Runtime {
         };
         self.pool.call(&loc.source, &id, exe, env, op, &params)
     }
+
+    pub(super) fn rclone_stat(&self, exe: &Path, env: &Env, loc: &Location) -> Result<Value> {
+        if let Some(item) = self.pooled_query(exe, env, loc, &loc.argument, "stat")?
+            .and_then(|mut reply| reply.as_object_mut()?.remove("item"))
+        {
+            return Ok(item);
+        }
+        Ok(serde_json::from_reader(rclone::query(
+            exe, env, "lsjson", &[&loc.argument], &["--stat", "--no-mimetype"],
+        )?)?)
+    }
+
     fn identity(
         &self,
         ssh: Option<&[String]>,
@@ -572,17 +584,7 @@ impl Runtime {
             let actual = if let Some(row) = native::source_stat(&source, &env, &exe)? {
                 row
             } else {
-                let pooled = self.pooled_query(&exe, &env, &source, &source.argument, "stat")?;
-                match pooled.filter(|v| v.get("item").is_some()) {
-                    Some(v) => v["item"].clone(),
-                    None => serde_json::from_reader(rclone::query(
-                        &exe,
-                        &env,
-                        "lsjson",
-                        &[&source.argument],
-                        &["--stat", "--no-mimetype"],
-                    )?)?,
-                }
+                self.rclone_stat(&exe, &env, &source)?
             };
             ensure!(
                 actual["IsDir"].as_bool() == Some(directory),

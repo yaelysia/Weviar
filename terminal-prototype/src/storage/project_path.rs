@@ -1,6 +1,6 @@
 //! Translate between the OS paths used by native sessions and Rclone Standard
 //! paths used by the explorer. Use the installed backend for ambiguous names.
-use super::{locations::Location, native, path_names, rclone};
+use super::{locations::Location, native, path_names, rclone, runtime::Runtime};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
@@ -149,16 +149,10 @@ pub(super) fn child_display(exe: &Path, loc: &Location, name: &str) -> Result<St
     translate_name(exe, loc, name, true)
 }
 
-pub(super) fn selected_directory(exe: &Path, env: &rclone::Env, loc: &Location) -> Result<String> {
+pub(super) fn selected_directory(rt: &Runtime, exe: &Path, env: &rclone::Env, loc: &Location) -> Result<String> {
     let path = translate(exe, loc, false)?;
     if loc.peer.is_some() {
-        let stat: Value = serde_json::from_reader(rclone::query(
-            exe,
-            env,
-            "lsjson",
-            &[&loc.argument],
-            &["--stat"],
-        )?)?;
+        let stat = rt.rclone_stat(exe, env, loc)?;
         ensure!(stat["IsDir"] == true, "请选择文件夹。");
     } else {
         ensure!(Path::new(&path).is_dir(), "请选择存在的文件夹。");

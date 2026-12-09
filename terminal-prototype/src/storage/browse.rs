@@ -389,6 +389,8 @@ impl Runtime {
         };
         drop(snap);
         native::mark_unaddressable(&loc, &env, &exe, &mut page.0, standard_local)?;
+        let project_path = (req["project_directory"] == true)
+            .then(|| super::project_path::selected_directory(self, &exe, &env, &loc).ok());
         if let Some(p) = &loc.peer {
             ensure!(
                 host.peers()?
@@ -404,8 +406,8 @@ impl Runtime {
             json!(loc.path)
         };
         let mut result = json!({"path":loc.path,"parent":parent,"breadcrumbs":crumbs,"entries":page.0,"next":page.1,"total":total,"matched":matched});
-        if req["project_directory"] == true {
-            result["native_path"] = json!(super::project_path::selected_directory(&exe, &env, &loc).ok());
+        if let Some(path) = project_path {
+            result["native_path"] = json!(path);
         }
         if connection.is_some() {
             result["connection"] = json!(connection);
