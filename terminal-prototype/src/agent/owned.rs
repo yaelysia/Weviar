@@ -124,11 +124,17 @@ fn snapshot(base:&Path,key:&str)->Result<Value> {
     if phase=="unknown" {v["message"]="当前无法确认执行状态；查询原任务，不要重新派单".into();}
     Ok(v)
 }
-fn normalize(base:&Path,v:&Value)->Result<Value> {
-    let fields=["request_id","task","workspace","worktree","cwd","write","model","reasoning_effort","session",
-        "review","images","output_schema","ephemeral","web_search","skip_git_repo_check","expect_head","project"];
+const SUBMISSION_FIELDS: &[&str] = &["request_id","task","workspace","worktree","cwd","write","model","reasoning_effort","session",
+    "review","images","output_schema","ephemeral","web_search","skip_git_repo_check","expect_head","project"];
+
+fn submission_fields(v:&Value)->Result<()> {
     let args=v.as_object().context("派单参数必须是对象")?;
-    ensure!(args.keys().all(|k|fields.contains(&k.as_str())),"未知 Codex 派单参数");
+    ensure!(args.keys().all(|k|SUBMISSION_FIELDS.contains(&k.as_str())),"未知 Codex 派单参数");
+    Ok(())
+}
+
+fn normalize(base:&Path,v:&Value)->Result<Value> {
+    submission_fields(v)?;
     for k in ["write","ephemeral","skip_git_repo_check"] {
         ensure!(v.get(k).is_none_or(Value::is_boolean),"参数 {k} 必须是布尔值");
     }
@@ -252,6 +258,12 @@ pub(super) fn refreshed_project(binding:&Value)->Result<Value> {
                 "项目主目录所属的成员身份已变化");
         }
     }
+    if let Some(expected) = binding["native_cwd"].as_str() {
+        // Dispatch already resolved this directory. A symlink retargeted while
+        // queued must not silently add a new root alongside the accepted cwd.
+        ensure!(provider::canonical(Path::new(text(context,"working_directory")?))? == Path::new(expected),
+            "原主目录的实际路径已变化，请从项目新建会话");
+    }
     Ok(context.clone())
 }
 
@@ -340,34 +352,42 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
 }
 /// An already-published operation stays queryable by its original request even
 /// when the node restarts, its port changes, or the registration disappears.
-pub(crate) fn project_receipt(params:&Value)->Result<Option<Value>> {
-    project_receipt_at(&root()?, params)
+pub(crate) fn project_receipt(project:&Value, arguments:&Value)->Result<Option<Value>> {
+    project_receipt_at(&root()?, project, arguments)
 }
 
-fn project_receipt_at(base:&Path, params:&Value)->Result<Option<Value>> {
-    let key = text(params,"request_id")?;
+fn project_receipt_at(base:&Path, project:&Value, arguments:&Value)->Result<Option<Value>> {
+    let key = text(arguments,"request_id")?;
     ensure!(hex(key,24), "项目启动编号无效");
     let task = format!("codex_{key}");
     let dir = base.join(&task);
     if !dir.join("status.json").try_exists()? { return Ok(None); }
     let receipt = store::read(&folder(base,&task)?.join("submission.json"))?;
     let binding = &receipt["project_binding"];
-    let args = &receipt["arguments"];
-    ensure!(binding.is_object() && binding["id"] == params["project_id"]
-        && binding["main_directory"] == params["main_directory"]
-        && params.get("working_directory").is_none_or(|path| path == &binding["path"])
-        && args["task"] == params["task"]
-        && args["session"]["task_id"].as_str().unwrap_or("") == params["session"].as_str().unwrap_or(""),
+    ensure!(binding.is_object() && binding["id"] == project["project_id"]
+        && binding["main_directory"] == project["directory_id"]
+        && ["working_directory","member","incarnation"].iter().all(|key|
+            project.get(*key).is_none_or(|value| value == &binding[if *key=="working_directory" {"path"} else {*key}])),
         "同一 request_id 已用于不同派单");
+    // Build the complete expected arguments from the saved directory. No live
+    // project/path lookup is required to recover a published receipt. Transport
+    // generations and the node's current loopback port are not submission intent.
+    let expected = project_arguments(arguments, text(binding,"path")?)?;
+    ensure!(receipt["arguments"] == expected, "同一 request_id 已用于不同派单");
     Ok(Some(snapshot(base, &task)?))
 }
 
-pub(crate) fn project_submit(params:&Value, context:&Value, port:u16, worker:&Path)->Result<Value> {
-    let mut args = json!({"request_id":text(params,"request_id")?, "task":text(params,"task")?,
-        "workspace":text(context,"working_directory")?, "write":true, "skip_git_repo_check":true});
-    if let Some(session) = params["session"].as_str().filter(|s| !s.is_empty()) {
-        args["session"] = json!({"action":"resume","task_id":session});
-    }
+fn project_arguments(arguments:&Value, workspace:&str)->Result<Value> {
+    submission_fields(arguments)?;
+    ensure!(["workspace","worktree","cwd"].iter().all(|key| arguments.get(*key).is_none()),
+        "织域项目派单使用所选主目录，不能另选 workspace、worktree 或 cwd");
+    let mut args = arguments.clone();
+    args["workspace"] = json!(workspace);
+    Ok(args)
+}
+
+pub(crate) fn project_submit(arguments:&Value, context:&Value, port:u16, worker:&Path)->Result<Value> {
+    let args = project_arguments(arguments, text(context,"working_directory")?)?;
     submit(&root()?, &args, Some(worker), Some((context,port)))
 }
 
@@ -690,13 +710,60 @@ mod project_tests {
         let task = format!("codex_{key}");
         let dir = base.path().join(&task);
         node::private_directory(&dir).unwrap();
-        let binding = json!({"id":"p","main_directory":"d","path":"/registered"});
-        store::save(&dir.join("submission.json"), &json!({"project_binding":binding,"arguments":{"task":"inspect"}})).unwrap();
+        let binding = json!({"id":"p","main_directory":"d","path":"/registered","member":"member","incarnation":"first",
+            "mcp_url":"http://127.0.0.1:1/mcp"});
+        let arguments = json!({"request_id":key,"task":"inspect","write":false,"model":"fixture","reasoning_effort":"high",
+            "images":["sample.png"],"output_schema":{"type":"object"},"web_search":"disabled",
+            "skip_git_repo_check":true,"expect_head":"abcdef0","project":"annotation"});
+        store::save(&dir.join("submission.json"), &json!({"project_binding":binding,
+            "arguments":project_arguments(&arguments,"/registered").unwrap()})).unwrap();
         store::save(&dir.join("status.json"), &json!({"id":task,"status":"completed","owner_managed":true})).unwrap();
-        let mut params = json!({"request_id":key,"task":"inspect","session":"","project_id":"p",
-                                "main_directory":"d","working_directory":"/registered"});
-        assert_eq!(project_receipt_at(base.path(),&params).unwrap().unwrap()["id"],task);
-        params["project_id"] = json!("another");
-        assert!(project_receipt_at(base.path(),&params).is_err());
+        let project = json!({"project_id":"p","directory_id":"d","working_directory":"/registered",
+            "member":"member","incarnation":"first"});
+        assert_eq!(project_receipt_at(base.path(),&project,&arguments).unwrap().unwrap()["id"],task);
+        for (key,value) in [
+            ("task",json!("different")),("write",json!(true)),("model",json!("other")),
+            ("reasoning_effort",json!("low")),("review",json!({"target":"uncommitted"})),
+            ("images",json!([])),("output_schema",json!({"type":"string"})),("ephemeral",json!(true)),
+            ("web_search",json!("live")),("skip_git_repo_check",json!(false)),("expect_head",json!("1234567")),
+            ("project",json!("other")),("session",json!({"action":"resume","task_id":"previous"})),
+        ] {
+            let mut changed=arguments.clone();changed[key]=value;
+            assert!(project_receipt_at(base.path(),&project,&changed).is_err(),"changed {key}");
+        }
+        for key in ["project_id","directory_id","working_directory","member","incarnation"] {
+            let mut changed=project.clone();changed[key]=json!("another");
+            assert!(project_receipt_at(base.path(),&changed,&arguments).is_err(),"changed {key}");
+        }
+        // A generic legacy task with the same request ID cannot become a
+        // project-bound task just because its task text happens to match.
+        store::save(&dir.join("submission.json"),&arguments).unwrap();
+        assert!(project_receipt_at(base.path(),&project,&arguments).is_err());
+    }
+
+    #[test]
+    fn project_submission_keeps_options_and_uses_only_the_main_directory() {
+        let base=tempfile::tempdir().unwrap();
+        let workspace=tempfile::tempdir().unwrap();
+        let main=workspace.path().to_str().unwrap();
+        let options=json!({"request_id":"a".repeat(24),"task":"inspect","model":"fixture","reasoning_effort":"high",
+            "skip_git_repo_check":true,"output_schema":{"type":"object"},"web_search":"cached"});
+        let args=project_arguments(&options,main).unwrap();
+        let spec=normalize(base.path(),&args).unwrap();
+        assert_ne!(spec["write"],true,"ordinary MCP remains read-only by default");
+        assert_eq!(spec["model"],"fixture");
+        assert_eq!(spec["reasoning_effort"],"high");
+        assert_eq!(spec["cwd"],json!(provider::canonical(workspace.path()).unwrap()));
+        assert_eq!(spec["output_schema"],options["output_schema"]);
+        for key in ["workspace","worktree","cwd","unexpected"] {
+            let mut changed=options.clone();changed[key]=json!(main);
+            assert!(project_arguments(&changed,main).is_err(),"{key}");
+        }
+        let mut ui=options.clone();ui["write"]=json!(true);
+        assert_eq!(normalize(base.path(),&project_arguments(&ui,main).unwrap()).unwrap()["write"],true);
+        let mut review=json!({"request_id":"b".repeat(24),"review":{"target":"base","ref":"main"},"skip_git_repo_check":true});
+        assert!(normalize(base.path(),&project_arguments(&review,main).unwrap()).is_ok());
+        review["write"]=json!(true);
+        assert!(normalize(base.path(),&project_arguments(&review,main).unwrap()).is_err());
     }
 }

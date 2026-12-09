@@ -762,7 +762,7 @@ def verify(package, require_rclone=False, browser=False):
             source_skill = Path(__file__).resolve().parents[1] / 'skills' / SKILL
             assert archive.read(f'app/skills/{SKILL.as_posix()}') == source_skill.read_bytes()
             references=sorted((source_skill.parent/'references').glob('*.md'))
-            required = {'devices.md', 'terminal.md', 'storage.md', 'codex.md', 'claude.md', 'events.md'}
+            required = {'devices.md', 'projects.md', 'terminal.md', 'storage.md', 'codex.md', 'claude.md', 'events.md'}
             assert required <= {p.name for p in references}, 'Missing a required Skill reference guide.'
             for reference in references:
                 relative=reference.relative_to(source_skill.parent).as_posix()

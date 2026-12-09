@@ -233,6 +233,10 @@
           "additionalProperties": false,
           "description": "实际存储位置，不能将另一节点的本地路径误当作本机路径。"
         },
+        "project_directory": {
+          "type": "boolean",
+          "description": "确认当前目录的系统原生路径，响应增加 native_path（不可确认时为 null）。用于登记项目目录，默认 false；它不锁定目录，实际执行仍重新检查。"
+        },
         "query": {
           "type": "string",
           "description": "当前目录名称检索，不递归。"
@@ -276,7 +280,7 @@
   },
   {
     "id": "storage.file.info",
-    "description": "查询存储中单个文件的大小和修改时间。Get file information.",
+    "description": "查询存储中单个文件的大小和修改时间。普通本机路径无需 Rclone；设备、云盘及特殊编码路径需要 Rclone。Get file information.",
     "keywords": [
       "文件信息",
       "文件大小",
@@ -287,7 +291,7 @@
       "development"
     ],
     "scope": "access_node",
-    "requires_rclone": true,
+    "requires_rclone": false,
     "read_only": true,
     "direct_tool": "get_file_info",
     "schema": {
@@ -336,7 +340,7 @@
   },
   {
     "id": "storage.file.read",
-    "description": "读取本机、成员设备或云盘中单个文本文件的正文，文件最大 1 MiB。Read text from a storage file.",
+    "description": "按同一捕获快照读取最大 1 MiB 的 UTF-8 或带 BOM 的 UTF-16 文本。普通本机路径无需 Rclone；远端首取遵守原传输并发和云盘额度。返回 sampled_at 与内容哈希 revision，续页不重新下载全文；快照过期或对象身份变化时从头读取。Read a bounded text snapshot.",
     "keywords": [
       "读取文件",
       "文件正文",
@@ -348,7 +352,7 @@
       "development"
     ],
     "scope": "access_node",
-    "requires_rclone": true,
+    "requires_rclone": false,
     "read_only": true,
     "direct_tool": "read_file",
     "schema": {
@@ -402,7 +406,7 @@
         },
         "revision": {
           "type": "string",
-          "description": "续读时原样传入上一页的 revision。"
+          "description": "续读必须原样传入上一页的 revision（捕获字节的内容哈希），不带 revision 从头捕获。快照空闲 120 秒或缓存淘汰后需重新开始。"
         }
       },
       "required": [
@@ -464,15 +468,64 @@
     "tags": ["development", "storage"],
     "scope": "access_node",
     "read_only": true,
+    "direct_tool": "get_project_workspace",
     "schema": {
       "type": "object",
       "properties": {
-        "project_id": {"type": "string", "minLength": 1, "description": "Weviar 项目 ID，来自启动或恢复时的项目上下文。"},
+        "project_id": {"type": "string", "minLength": 1, "description": "Weviar 项目 ID，来自 list_projects 或项目上下文。"},
         "execution_device": {"type": "string", "minLength": 1, "description": "实际执行设备完整 ID，默认 local（MCP 接入节点）。"},
         "allow_missing": {"type": "boolean", "description": "项目或成员已移除时返回 definition_status=unavailable。"},
         "directory_id": {"type": "string", "minLength": 1, "description": "该执行设备上选中的主目录登记 ID，省略时读取完整目录集合。"}
       },
       "required": ["project_id"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "project.workspace.list",
+    "description": "读取当前织域的项目目录登记和成员身份，包括离线目录及可用于登记的 device_id、member、incarnation。List Weviar project registrations.",
+    "keywords": [
+      "织域项目",
+      "项目列表",
+      "目录登记",
+      "list projects"
+    ],
+    "tags": [
+      "development",
+      "storage"
+    ],
+    "scope": "access_node",
+    "requires_rclone": false,
+    "read_only": true,
+    "direct_tool": "list_projects",
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "device.mesh.status",
+    "description": "读取当前接入节点的织域成员、身份代次、冲突、迁移、同步和授权诊断，不返回私钥或加入凭据。Read mesh membership status.",
+    "keywords": [
+      "织域状态",
+      "成员状态",
+      "身份冲突",
+      "同步状态",
+      "mesh status"
+    ],
+    "tags": [
+      "diagnostics",
+      "device"
+    ],
+    "scope": "access_node",
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
       "additionalProperties": false
     }
   }

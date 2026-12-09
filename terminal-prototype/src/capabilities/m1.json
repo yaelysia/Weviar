@@ -1476,5 +1476,363 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "project.workspace.create",
+    "description": "创建织域项目及首个目录登记，保存后按现有成员通道同步。只写登记，不创建目录；允许所属设备离线。Create a Weviar project registration.",
+    "keywords": [
+      "创建项目",
+      "登记项目",
+      "create project"
+    ],
+    "tags": [
+      "development",
+      "storage"
+    ],
+    "scope": "access_node",
+    "requires_rclone": false,
+    "read_only": false,
+    "direct_tool": "create_project",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "项目名称。"
+        },
+        "device_id": {
+          "type": "string",
+          "description": "list_projects.devices 返回的完整设备 ID，64 位小写十六进制；不能使用 local。设备可以离线。"
+        },
+        "member": {
+          "type": "string",
+          "description": "同一设备条目的 member，64 位小写十六进制；用于拒绝身份重入后的旧登记请求。"
+        },
+        "incarnation": {
+          "type": "string",
+          "description": "同一设备条目的 incarnation，32 位小写十六进制。"
+        },
+        "path": {
+          "type": "string",
+          "description": "所属设备的系统原生绝对路径。在线选择可使用 browse_files(project_directory=true) 返回的非空 native_path；已知路径可离线登记，不要求目录当前存在。"
+        },
+        "local_incarnation": {
+          "type": "string",
+          "description": "当前接入节点的入域代次，取自 device.mesh.status 中 local=true 的成员 incarnation；必须为 32 位小写十六进制。"
+        },
+        "request_id": {
+          "type": "string",
+          "description": "本次创建请求的 32 位小写十六进制 ID。重试必须复用原 ID 和相同参数；登记已修改或移除时旧请求不会恢复它。"
+        }
+      },
+      "required": [
+        "name",
+        "device_id",
+        "member",
+        "incarnation",
+        "path",
+        "local_incarnation",
+        "request_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "project.workspace.rename",
+    "description": "修改织域项目名称并同步登记。Rename a Weviar project.",
+    "keywords": [
+      "重命名项目",
+      "rename project"
+    ],
+    "tags": [
+      "development",
+      "storage"
+    ],
+    "scope": "access_node",
+    "requires_rclone": false,
+    "read_only": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "description": "list_projects 返回的项目 ID。"
+        },
+        "name": {
+          "type": "string",
+          "description": "新的项目名称。"
+        },
+        "local_incarnation": {
+          "type": "string",
+          "description": "当前接入节点的入域代次，取自 device.mesh.status 中 local=true 的成员 incarnation；必须为 32 位小写十六进制。"
+        }
+      },
+      "required": [
+        "project_id",
+        "name",
+        "local_incarnation"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "project.workspace.remove",
+    "description": "移除织域项目及其目录登记并同步；保留设备上的文件。已移除登记的旧请求不能恢复它。Remove a project registration.",
+    "keywords": [
+      "移除项目",
+      "删除项目登记",
+      "remove project"
+    ],
+    "tags": [
+      "development",
+      "storage"
+    ],
+    "scope": "access_node",
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "description": "list_projects 返回的项目 ID。"
+        },
+        "local_incarnation": {
+          "type": "string",
+          "description": "当前接入节点的入域代次，取自 device.mesh.status 中 local=true 的成员 incarnation；必须为 32 位小写十六进制。"
+        }
+      },
+      "required": [
+        "project_id",
+        "local_incarnation"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "project.directory.add",
+    "description": "向织域项目添加目录登记并同步；允许设备离线，不创建或验证物理目录。Add a project directory registration.",
+    "keywords": [
+      "添加项目目录",
+      "登记目录",
+      "add project directory"
+    ],
+    "tags": [
+      "development",
+      "storage"
+    ],
+    "scope": "access_node",
+    "requires_rclone": false,
+    "read_only": false,
+    "direct_tool": "add_project_directory",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "description": "list_projects 返回的项目 ID。"
+        },
+        "device_id": {
+          "type": "string",
+          "description": "list_projects.devices 返回的完整设备 ID，64 位小写十六进制；不能使用 local。设备可以离线。"
+        },
+        "member": {
+          "type": "string",
+          "description": "同一设备条目的 member，64 位小写十六进制；用于拒绝身份重入后的旧登记请求。"
+        },
+        "incarnation": {
+          "type": "string",
+          "description": "同一设备条目的 incarnation，32 位小写十六进制。"
+        },
+        "path": {
+          "type": "string",
+          "description": "所属设备的系统原生绝对路径。在线选择可使用 browse_files(project_directory=true) 返回的非空 native_path；已知路径可离线登记，不要求目录当前存在。"
+        },
+        "local_incarnation": {
+          "type": "string",
+          "description": "当前接入节点的入域代次，取自 device.mesh.status 中 local=true 的成员 incarnation；必须为 32 位小写十六进制。"
+        },
+        "request_id": {
+          "type": "string",
+          "description": "本次创建请求的 32 位小写十六进制 ID。重试必须复用原 ID 和相同参数；登记已修改或移除时旧请求不会恢复它。"
+        }
+      },
+      "required": [
+        "project_id",
+        "device_id",
+        "member",
+        "incarnation",
+        "path",
+        "local_incarnation",
+        "request_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "project.directory.update",
+    "description": "更新一个项目目录登记的所属成员和原生路径并同步，不移动设备上的文件。Update a project directory registration.",
+    "keywords": [
+      "修改项目目录",
+      "修改目录登记",
+      "update project directory"
+    ],
+    "tags": [
+      "development",
+      "storage"
+    ],
+    "scope": "access_node",
+    "requires_rclone": false,
+    "read_only": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "description": "list_projects 返回的项目 ID。"
+        },
+        "directory_id": {
+          "type": "string",
+          "description": "list_projects 返回的目录登记 ID。"
+        },
+        "device_id": {
+          "type": "string",
+          "description": "list_projects.devices 返回的完整设备 ID，64 位小写十六进制；不能使用 local。设备可以离线。"
+        },
+        "member": {
+          "type": "string",
+          "description": "同一设备条目的 member，64 位小写十六进制；用于拒绝身份重入后的旧登记请求。"
+        },
+        "incarnation": {
+          "type": "string",
+          "description": "同一设备条目的 incarnation，32 位小写十六进制。"
+        },
+        "path": {
+          "type": "string",
+          "description": "所属设备的系统原生绝对路径。在线选择可使用 browse_files(project_directory=true) 返回的非空 native_path；已知路径可离线登记，不要求目录当前存在。"
+        },
+        "local_incarnation": {
+          "type": "string",
+          "description": "当前接入节点的入域代次，取自 device.mesh.status 中 local=true 的成员 incarnation；必须为 32 位小写十六进制。"
+        }
+      },
+      "required": [
+        "project_id",
+        "directory_id",
+        "device_id",
+        "member",
+        "incarnation",
+        "path",
+        "local_incarnation"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "project.directory.remove",
+    "description": "移除一个项目目录登记并同步，保留物理目录；不能直接移除项目的最后一个有效登记。Remove a project directory registration.",
+    "keywords": [
+      "移除项目目录",
+      "删除目录登记",
+      "remove project directory"
+    ],
+    "tags": [
+      "development",
+      "storage"
+    ],
+    "scope": "access_node",
+    "requires_rclone": false,
+    "read_only": false,
+    "destructive": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "description": "list_projects 返回的项目 ID。"
+        },
+        "directory_id": {
+          "type": "string",
+          "description": "list_projects 返回的目录登记 ID。"
+        },
+        "local_incarnation": {
+          "type": "string",
+          "description": "当前接入节点的入域代次，取自 device.mesh.status 中 local=true 的成员 incarnation；必须为 32 位小写十六进制。"
+        }
+      },
+      "required": [
+        "project_id",
+        "directory_id",
+        "local_incarnation"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "storage.directory.create",
+    "description": "在本机或成员设备的所选目录下创建一个子目录，返回其存储位置。普通本机路径无需 Rclone；成员设备及特殊编码路径需要 Rclone。不递归创建、不覆盖已有目录，不支持云盘。Create one child directory.",
+    "keywords": [
+      "新建目录",
+      "创建文件夹",
+      "mkdir",
+      "create directory"
+    ],
+    "tags": [
+      "storage",
+      "development"
+    ],
+    "scope": "access_node",
+    "requires_rclone": false,
+    "read_only": false,
+    "direct_tool": "create_directory",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "location": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "description": "list_storage_sources 返回的 local 或 peer/<设备 ID>。"
+            },
+            "path": {
+              "type": "string",
+              "description": "所选父目录的存储路径。"
+            },
+            "connection": {
+              "type": "string",
+              "description": "成员设备必须提供选定来源返回的 connection，原样保留。"
+            },
+            "native_path": {
+              "type": "boolean",
+              "description": "输入为系统原生绝对路径时设为 true，与 browse_files 相同。"
+            },
+            "path_error": {
+              "type": [
+                "string",
+                "boolean",
+                "null"
+              ],
+              "description": "来源条目标注的路径歧义，若存在原样保留。"
+            }
+          },
+          "required": [
+            "source",
+            "path"
+          ],
+          "additionalProperties": false
+        },
+        "name": {
+          "type": "string",
+          "description": "单个子目录名称，不能包含路径分隔符或控制字符，Windows 保留名称会被拒绝。"
+        }
+      },
+      "required": [
+        "location",
+        "name"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

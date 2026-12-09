@@ -22,6 +22,8 @@ Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行�
 - 发行包的节点启动、在线更新及跨设备存储接收由 Rust 处理。仓库根的 `workbench_node.py` 用于源码开发和回归验证。新增节点业务接到 Rust 主入口。
 - 终端沿用 portable-pty、vt100 与独立的 workbench-terminal；节点重启保留持久终端。Rclone 负责实际存储传输，节点负责缓存、预检、限速和任务状态。保留只读连接池、目录预读、分页与精确缓存失效。节点最多并行两个互不冲突的复制任务。同一云盘共用一个复制名额，参与写入的重叠路径互斥。复制不能覆盖已有不同内容，安装更新和复制互斥。
 - 项目登记在有效织域成员间同步，按成员身份区分设备重新入域。项目设备列表取自有效名册，远端目录选择依赖当前成员代次、已核验的探测设备 ID 和当前存储连接。项目目录的实际文件与 Agent 会话分别保存在所属节点和执行账户。Agent 每轮解析最新目录，已确认退出或更换成员身份时清除旧项目上下文。
+- 项目 MCP 的登记写入统一经过 `Node::operate` 与既有项目同步，保留离线登记语义。绑定 Agent 时在执行节点比对当前项目、主目录路径和成员代次；普通派单保留只读默认、完整参数与原 request_id 收据。项目新协议使用 `project.agent.mcp.v1`，不能静默降级成未绑定项目的普通任务。Claude 原生 id/session 与织域 project_id 分开，后续接口保留实际 owner_account。
+- 正文读取缓存表示有界快照：本机普通路径直接读，远端首读复用既有复制、互斥和流量结算，续页重新核验来源身份与元数据。内部读取记录不占用户复制历史，清理前先结算已下载流量。完整图片通过 MCP ImageContent 返回；字节分片保持结构化数据，读取上限在实际解码前实施。
 - 资源采集、进程管理、节点控制、SSE、存储、Agent 通用运行时分阶段迁移，不按 Rust 占比决定范围。系统原生接口优先复用现有 libc / windows-sys；不重复建设成熟组件。
 - Agent 共用节点的 MCP 入口，能力目录见 `terminal-prototype/src/capabilities/`，执行适配见 `node/service/mcp/`，`skills/workbench-remote/` 按需提供各能力用法。任务记录归执行设备和 OS 账户，远端写入核验当前连接代次。保留受管 Claude 会话的 Tasks 协商与票据。验证使用合成 Agent 或协议夹具，不主动调用真实模型。Git 与同步保持原授权、状态和冲突语义。
 
@@ -42,5 +44,5 @@ Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行�
 - Rust：cargo test --locked --manifest-path terminal-prototype/Cargo.toml；cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml。
 - 原生系统接入：python -B -m unittest -v tests.test_native_system；使用上一步生成的动态库及隔离子进程。
 - 节点：tests.test_wevia_capabilities、tests.test_wevia_manage、tests.test_node_performance。存储：tests.test_storage_browse、tests.test_storage_metadata、tests.test_wevia_storage 和 tests.test_native_http。界面：tests/test_*.cjs 对应回归。
-- 名册与项目见 `node::mesh::tests` 和 `tests.test_native_mesh`，覆盖缓存读取后的名册替换、旧配对迁入和成员项目可用性。需打开监听的回归使用隔离状态目录和回环端口，结束后退出测试进程并清理临时目录。
+- 名册与项目见 `node::mesh::tests` 和 `tests.test_native_mesh`，覆盖缓存读取后的名册替换、旧配对迁入和成员项目可用性；项目 MCP 首启、续接与收据见 `tests.test_project_agents_mcp`，使用合成 App Server。需打开监听的回归使用隔离状态目录和回环端口，结束后退出测试进程并清理临时目录。
 - 发行包使用 `python -B tools/build-node-release.py --build-native --with-rclone` 构建，通过 `tools/test-node-package.py` 检查实际 ZIP 的启动、页面资源、资源采样、存储、终端和更新；页面资源的 HTTP 响应须与解压包中的静态文件一致。Linux CI 另传 `--browser`，用实际 HTTP 页面验证本机信息和临时目录浏览；复用本次节点及 ZIP，不使用真实账号、模型或外部设备。优先在自有设备验证，已有平台构建可提供本机缺失的目标产物。

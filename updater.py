@@ -24,10 +24,21 @@ def folder(project):
     return wb().STATE/'cli-updates'/hashlib.sha256(host.encode()).hexdigest()[:24]
 
 
+def valid_interval(hours):
+    try:
+        return type(hours) in (int, float) and hours > 0 and math.isfinite(hours * 3600)
+    except OverflowError:
+        return False
+
+
 def status(project):
     base = folder(project)
     value = wb().read_cached(base/'status.json', {})
     settings = {**DEFAULTS, **wb().read_cached(base/'settings.json', {})}
+    # Older writers accepted finite hours whose conversion to seconds overflows.
+    # Keep those files readable without changing the user's automatic-check flag.
+    if not valid_interval(settings['interval_hours']):
+        settings['interval_hours'] = DEFAULTS['interval_hours']
     return {**value, 'settings': settings,
             'next_check_at': (value['checked_at']+settings['interval_hours']*3600) if settings['auto_check'] and value.get('checked_at') else None}
 
@@ -35,8 +46,8 @@ def status(project):
 def save_settings(project, value):
     if not isinstance(value, dict) or set(value) != set(DEFAULTS):raise ValueError('更新检测设置不完整')
     hours = value['interval_hours']
-    if type(value['auto_check']) is not bool or isinstance(hours, bool) or not isinstance(hours, (int,float)) or not math.isfinite(hours) or hours <= 0:
-        raise ValueError('检测间隔必须为正数，自动检测必须为开关值')
+    if type(value['auto_check']) is not bool or not valid_interval(hours):
+        raise ValueError('检测间隔必须为可换算为有限秒数的正数，自动检测必须为开关值')
     with LOCK:bridge.save(folder(project)/'settings.json', value)
     notify(project)
     return status(project)

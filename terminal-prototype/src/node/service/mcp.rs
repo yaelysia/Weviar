@@ -18,27 +18,91 @@ fn identity(node: &Node, local: &Value) -> String {
         .unwrap_or("local").to_owned()
 }
 
+fn membership(mesh: &Value) -> &'static str {
+    if mesh["unavailable"] == true { "unavailable" }
+    else if mesh["conflicted"] == true { "conflicted" }
+    else if mesh["left"] == true { "left" }
+    else if mesh["members"].as_array().is_some_and(|rows|
+        rows.iter().any(|row| row["local"] == true && row["status"] == "active")) { "active" }
+    else { "none" }
+}
+
+// Keep public diagnostics independent of future additions to the internal view.
+// In particular, no enrollment tickets, signatures or private keys are exposed.
+fn mesh_status(mesh: &Value) -> Value {
+    let rows = |field: &str| -> Vec<Value> {
+        mesh[field].as_array().into_iter().flatten().map(|row| {
+            let mut public = json!({"endpoint":row["endpoint"],"member":row["member"],
+                "incarnation":row["incarnation"],"name":row["name"],"ssh_user":row["ssh_user"],"local":row["local"]});
+            if field == "members" {
+                public["status"] = row["status"].clone();
+                public["applied"] = row["applied"].clone();
+            }
+            public
+        }).collect()
+    };
+    let strings = |field: &str| -> Vec<&str> {
+        mesh[field].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+    };
+    let migration_errors: BTreeMap<_, _> = mesh["migration_errors"].as_object().into_iter().flatten()
+        .filter_map(|(id, error)| error.as_str().map(|error| (id, error))).collect();
+    json!({"membership":membership(mesh),"domain":mesh["domain"],"left":mesh["left"],
+        "unavailable":mesh["unavailable"],"conflicted":mesh["conflicted"],
+        "revocations_applied":mesh["revocations_applied"],"requires_shared_admin":mesh["requires_shared_admin"],
+        "error":mesh["error"],"members":rows("members"),"conflicts":rows("conflicts"),
+        "migration_pending":strings("migration_pending"),"migration_errors":migration_errors,
+        "pending_sync":strings("pending_sync"),"projects_revision":mesh["projects_revision"]})
+}
+
 pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
     let local = node.local()?;
     let local_id = identity(node,&local);
-    let mut directory: BTreeMap<String,Value> = node.peers.directory(&local,None)?.0
+    let directory: BTreeMap<String,Value> = node.peers.directory(&local,None)?.0
         .into_iter().filter_map(|v| {
             let id = v["id"].as_str()?.to_owned();
             (id != local_id).then_some((id,v))
         }).collect();
-    let mesh = node.mesh_panel();
-    let mut members: BTreeMap<&str, &Value> = mesh["members"].as_array().into_iter().flatten()
-        .filter(|m| m["local"] != true).filter_map(|m| Some((m["endpoint"].as_str()?, m))).collect();
-    members.remove(local_id.as_str());
-    let pending = mesh["migration_pending"].as_array();
+    let mesh = mesh_status(&node.mesh_panel());
+    let local_conflicts: Vec<_> = mesh["conflicts"].as_array().into_iter().flatten()
+        .filter(|m| m["endpoint"] == local_id).collect();
+    let local_member = mesh["members"].as_array().into_iter().flatten()
+        .chain(local_conflicts.iter().copied()).find(|m| m["local"] == true).unwrap_or(&Value::Null);
     let mut rows = vec![json!({"id":local_id,"name":local["name"],"platform":local["platform"],
-        "version":local["version"],"membership":if mesh["domain"].is_string() {"active"}else{"none"},"local":true,"paired":false,"connection_state":"local","reachable":true,
+        "version":local["version"],"membership":mesh["membership"],"member":local_member["member"],"incarnation":local_member["incarnation"],
+        "access_applied":local_member["applied"],"conflicts":local_conflicts,"membership_error":mesh["error"],
+        "local":true,"paired":false,"connection_state":"local","reachable":true,"ssh_enabled":local["ssh_enabled"],
         "capabilities":local["capabilities"],"capability_source":"local","ssh_account":local["ssh_account"],
         "resources":node.resources.value(),"rclone_present":storage::rclone::program(&node.app).is_some()})];
+    rows.extend(peer_rows(&local_id, &mesh, node.peers.panel(), directory));
+    Ok(rows)
+}
+
+fn peer_rows(local_id: &str, mesh: &Value, peers: Vec<Value>, mut directory: BTreeMap<String, Value>) -> Vec<Value> {
+    let mut members: BTreeMap<&str, &Value> = mesh["members"].as_array().into_iter().flatten()
+        .filter(|m| m["local"] != true).filter_map(|m| Some((m["endpoint"].as_str()?, m))).collect();
+    members.remove(local_id);
+    let mut conflicts: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for row in mesh["conflicts"].as_array().into_iter().flatten() {
+        if let Some(id) = row["endpoint"].as_str().filter(|id| *id != local_id) {
+            conflicts.entry(id).or_default().push(row);
+        }
+    }
+    for id in conflicts.keys() { members.remove(id); }
+    let pending = mesh["migration_pending"].as_array();
+    let mut rows = Vec::new();
     let now: DateTime<Utc> = std::time::SystemTime::now().into();
-    for peer in node.peers.panel() {
+    for peer in peers {
         let Some(id) = peer["endpoint"].as_str() else { continue };
         if id == local_id { continue; }
+        // An endpoint conflict has no single accepted identity or connection.
+        if conflicts.contains_key(id) { members.remove(id); continue; }
+        // Membership and probe projections are sampled separately. A replaced
+        // enrollment/account must not inherit the old connection's online state
+        // or capabilities; leave its current member below as an unknown device.
+        if members.get(id).is_some_and(|m| peer["mesh_member"] != m["member"]
+            || peer["mesh_incarnation"] != m["incarnation"] || peer["ssh_user"] != m["ssh_user"]) {
+            continue;
+        }
         let member = members.remove(id);
         if member.is_none() && !pending.is_some_and(|ids| ids.iter().any(|v| v == id)) { continue; }
         let shared = directory.remove(id).unwrap_or_default();
@@ -62,13 +126,15 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
         let resources = if peer["result"]["resources"].is_object() { &peer["result"]["resources"] }
             else { &peer["last_resources"] };
         rows.push(json!({"id":id,"name":name,
-            "membership":if member.is_some() {"active"}else{"migration_pending"},
+            "membership":member.and_then(|m| m["status"].as_str()).unwrap_or("migration_pending"),
+            "member":member.map(|m| &m["member"]),"incarnation":member.map(|m| &m["incarnation"]),
             "access_applied":member.map(|m| &m["applied"]), "local":false,"paired":true,
-            "ssh_account":peer["ssh_user"],"platform":reported["platform"].as_str().or_else(||shared["platform"].as_str()),
+            "ssh_account":peer["ssh_user"],"ssh_enabled":reported["ssh_enabled"],"platform":reported["platform"].as_str().or_else(||shared["platform"].as_str()),
             "version":reported["version"],"connection_state":state,
             "connection":peer["connection"],
             "reachable":match state { "online"|"ssh_only"=>json!(true),"offline"=>json!(false),_=>Value::Null },
             "checked_at":peer["last_checked"],"last_seen":peer["last_seen"],"checking":peer["checking"],
+            "error":peer["error"],"message":peer["result"]["message"],
             "route":peer["result"]["route"],"elapsed_ms":peer["result"]["elapsed_ms"],
             "capabilities":if caps.is_array(){caps.clone()}else{json!([])},
             "capability_source":source,
@@ -76,12 +142,90 @@ pub(super) fn snapshot(node: &Node) -> Result<Vec<Value>> {
     }
     for (id, member) in members {
         rows.push(json!({"id":id, "name":member["name"], "local":false, "paired":false,
-            "membership":"active", "access_applied":member["applied"], "ssh_account":member["ssh_user"],
+            "membership":member["status"],"member":member["member"],"incarnation":member["incarnation"],
+            "access_applied":member["applied"],"ssh_account":member["ssh_user"],"ssh_enabled":null,
             "connection_state":"unknown", "reachable":null, "connection":null, "capabilities":[],
             "capability_source":"membership","resources":null}));
     }
-    rows[1..].sort_by(|a,b| a["id"].as_str().cmp(&b["id"].as_str()));
-    Ok(rows)
+    for (id, conflicts) in conflicts {
+        rows.push(json!({"id":id,"name":conflicts[0]["name"],"local":false,"paired":false,
+            "membership":"conflicted","member":null,"incarnation":null,"access_applied":false,"conflicts":conflicts,
+            "ssh_enabled":null,"connection_state":"unknown","reachable":null,"connection":null,
+            "capabilities":[],"capability_source":"membership","resources":null}));
+    }
+    rows.sort_by(|a,b| a["id"].as_str().cmp(&b["id"].as_str()));
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_diagnostics_do_not_attach_a_previous_enrollment_or_account_probe() {
+        let member = json!({"endpoint":"peer","member":"current-member","incarnation":"current-incarnation",
+            "ssh_user":"current-account","status":"active","name":"Current device","applied":true});
+        let mesh = json!({"members":[member],"migration_pending":[]});
+        let peer = json!({"endpoint":"peer","mesh_member":"current-member","mesh_incarnation":"current-incarnation",
+            "ssh_user":"current-account","last_checked":Utc::now().to_rfc3339(),"connection":"current-connection",
+            "result":{"node":{"name":"Verified device","capabilities":["fixture.capability"],"ssh_enabled":true}}});
+        let current = peer_rows("local", &mesh, vec![peer.clone()], BTreeMap::new());
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0]["connection_state"], "online");
+        assert_eq!(current[0]["connection"], "current-connection");
+        for field in ["mesh_member", "mesh_incarnation", "ssh_user"] {
+            let mut stale = peer.clone();
+            stale[field] = "previous-identity".into();
+            let rows = peer_rows("local", &mesh, vec![stale], BTreeMap::new());
+            assert_eq!(rows.len(), 1, "{field}");
+            assert_eq!(rows[0]["member"], "current-member");
+            assert_eq!(rows[0]["ssh_account"], "current-account");
+            assert_eq!(rows[0]["membership"], "active");
+            assert_eq!(rows[0]["connection_state"], "unknown", "{field}");
+            assert_eq!(rows[0]["paired"], false);
+            assert!(rows[0]["connection"].is_null());
+            assert_eq!(rows[0]["capabilities"], json!([]));
+        }
+        // Legacy pairs still appear during migration without a mesh identity.
+        let mut legacy = peer;
+        legacy.as_object_mut().unwrap().remove("mesh_member");
+        legacy.as_object_mut().unwrap().remove("mesh_incarnation");
+        let rows = peer_rows("local", &json!({"members":[],"migration_pending":["peer"]}),
+            vec![legacy], BTreeMap::new());
+        assert_eq!(rows[0]["membership"], "migration_pending");
+        assert_eq!(rows[0]["paired"], true);
+        assert_eq!(rows[0]["connection_state"], "online");
+    }
+
+    #[test]
+    fn mesh_diagnostics_use_actual_membership_and_a_public_projection() {
+        let mut mesh = json!({"domain":"fixture-domain","members":[],"join_code":"private",
+            "signing_key":"private","error":"SSH grant unavailable","pending_sync":["peer"],
+            "migration_errors":{"peer":"offline"},"projects_revision":4});
+        assert_eq!(mesh_status(&mesh)["membership"], "none");
+        mesh["members"] = json!([{"endpoint":"fixture","member":"member","incarnation":"incarnation",
+            "local":true,"status":"active","applied":false,"private_key":"private","join_code":"private"}]);
+        let public = mesh_status(&mesh);
+        assert_eq!(public["membership"], "active");
+        assert_eq!(public["members"][0]["applied"], false);
+        assert_eq!(public["members"][0]["incarnation"], "incarnation");
+        assert_eq!(public["error"], "SSH grant unavailable");
+        assert_eq!(public["pending_sync"], json!(["peer"]));
+        assert_eq!(public["projects_revision"], 4);
+        assert!(!public.to_string().contains("private"));
+        mesh["conflicted"] = true.into();
+        mesh["conflicts"] = mesh["members"].clone();
+        let conflicted = mesh_status(&mesh);
+        assert_eq!(conflicted["membership"], "conflicted");
+        assert!(!conflicted.to_string().contains("private"));
+        mesh["unavailable"] = true.into();
+        assert_eq!(mesh_status(&mesh)["membership"], "unavailable");
+        mesh["unavailable"] = false.into();
+        mesh["conflicted"] = false.into();
+        mesh["members"] = json!([]);
+        mesh["left"] = true.into();
+        assert_eq!(mesh_status(&mesh)["membership"], "left");
+    }
 }
 fn devices(node:&Node,args:&Value) -> Result<Value> {
     let mut rows = snapshot(node)?;
@@ -122,7 +266,12 @@ fn manage_operation(node:&Node,args:&Value,op:&str,params:&Value,write:bool) -> 
     Ok(result)
 }
 fn manage_read(node:&Node,args:&Value,op:&str,params:&Value) -> Result<Value> {
-    manage_operation(node,args,op,params,false)
+    let mut result = manage_operation(node,args,op,params,false)?;
+    if matches!(op, "status" | "config") && result.get("ssh_enabled").is_none() {
+        // Older targets report gateway liveness without reporting SSH ingress.
+        result["ssh_enabled"] = Value::Null;
+    }
+    Ok(result)
 }
 fn manage_write(node:&Node,args:&Value,op:&str,params:&Value) -> Result<Value> {
     manage_operation(node,args,op,params,true)
@@ -133,6 +282,7 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
         let mut params = args.as_object().context("组件参数无效")?.clone();
         params.remove("device");
         params.remove("connection");
+        params.remove("owner_account");
         return target.component_action(node, action, &Value::Object(params));
     }
     match id {
@@ -142,6 +292,11 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
                 args["allow_missing"].as_bool().unwrap_or(false))
         }
         "device.directory.list" => devices(node,args),
+        "device.mesh.status" => {
+            let mut result = mesh_status(&node.mesh_panel());
+            result["access_device"] = identity(node, &node.local()?).into();
+            Ok(result)
+        }
         "device.directory.get" => {
             let id = args["device"].as_str().context("缺少目标设备")?;
             snapshot(node)?.into_iter().find(|row| row["id"] == id || (id=="local" && row["local"]==true))
@@ -165,7 +320,7 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
         }
         _ if id.starts_with("event.github.") ||
             (id.starts_with("task.record.") && (args["kind"]=="github" || args["task"]["kind"]=="github")) => m4::invoke(node,id,args),
-        _ if id.starts_with("agent.codex.") || id=="task.record.respond" => m3::invoke(node,id,args),
+        _ if id.starts_with("agent.codex.") || matches!(id,"task.record.respond"|"project.agent.sessions"|"agent.claude.project_open") => m3::invoke(node,id,args),
         _ if id.starts_with("terminal.") || id.starts_with("task.") => m2::invoke(node,id,args),
         _ => m1::invoke(node,id,args),
     }

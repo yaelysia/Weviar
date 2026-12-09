@@ -78,6 +78,8 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "transfer-results" => &["job","offset"],
         "task-management-get" | "task-management-log" => &["category","job"],
         "project-agent-sessions" => &["project_id", "agent"],
+        "project-codex-submit" => &["project", "arguments"],
+        "project-claude-open" => &["project", "session", "request_id"],
         "project-agent-open" if params.get("working_directory").is_some() =>
             &["project_id", "agent", "main_directory", "session", "task", "request_id", "working_directory"],
         "project-agent-open" => &["project_id", "agent", "main_directory", "session", "task", "request_id"],
@@ -333,12 +335,12 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             let (updating, copying) = h.manage_flags()?;
             Ok(
                 json!({"name":local["name"],"custom_name":state["custom_name"],"version":local["version"],"platform":local["platform"],"arch":super::arch(),
-                "owner":account_name()?,"running":local["running"],"ssh_port":local["ssh_port"],"capabilities":local["capabilities"],
+                "owner":account_name()?,"running":local["running"],"ssh_enabled":local["ssh_enabled"],"ssh_port":local["ssh_port"],"capabilities":local["capabilities"],
                 "update":super::update::status(h.state()),"updating":updating,"copying":copying,
                 "busy":state["busy"],"resources":h.manage_resources(false)?}),
             )
         }
-        "project-agent-open" | "project-agent-sessions" => h.project_agent(action, p),
+        "project-agent-open" | "project-agent-sessions" | "project-codex-submit" | "project-claude-open" => h.project_agent(action, p),
         "github-owner" => h.github_owner(p),
         "resources" => Ok(json!({"accepted":true,"resources":h.manage_resources(true)?})),
         "logs" => {
@@ -449,7 +451,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
         "config" => {
             let state = h.manage_state();
             Ok(
-                json!({"peers":h.manage_peers(),"port":state["port"],"running":state["running"],"message":state["message"],"busy":state["busy"]}),
+                json!({"peers":h.manage_peers(),"port":state["port"],"running":state["running"],"ssh_enabled":state["ssh_enabled"],"message":state["message"],"busy":state["busy"]}),
             )
         }
         "pair-save" | "pair-forget" => h.manage_pair(action, p),
@@ -488,6 +490,7 @@ mod tests {
         samples: Snapshots,
         control: Cell<usize>,
         lose: Cell<bool>,
+        ssh: Cell<Option<bool>>,
     }
     impl TestHost {
         fn new() -> Self {
@@ -496,6 +499,7 @@ mod tests {
                 samples: Snapshots::default(),
                 control: Cell::new(0),
                 lose: Cell::new(false),
+                ssh: Cell::new(None),
             }
         }
     }
@@ -510,11 +514,11 @@ mod tests {
             &self.samples
         }
         fn local(&self) -> Result<Value> {
-            Ok(json!({"endpoint":"synthetic","capabilities":["terminal.sessions"]}))
+            Ok(json!({"endpoint":"synthetic","capabilities":["terminal.sessions"],"running":true,"ssh_enabled":self.ssh.get()}))
         }
         fn github_owner(&self, _: &Value) -> Result<Value> { bail!("unused") }
         fn manage_state(&self) -> Value {
-            json!({"custom_name":"node","port":2222,"running":false,"busy":false,"message":"ready"})
+            json!({"custom_name":"node","port":2222,"running":true,"ssh_enabled":self.ssh.get(),"busy":false,"message":"ready"})
         }
         fn operate(&self, req: &Value) -> Result<Value> {
             Ok(req.clone())
@@ -561,6 +565,22 @@ mod tests {
         }
         fn manage_power(&self, _: &str) -> Result<Value> {
             bail!("unused")
+        }
+    }
+
+    #[test]
+    fn status_distinguishes_gateway_liveness_from_paused_or_unknown_ssh() {
+        let h = TestHost::new();
+        for op in ["status", "config"] {
+            let unknown = execute(&h, op, &json!({})).unwrap();
+            assert_eq!(unknown["running"], true);
+            assert!(unknown["ssh_enabled"].is_null());
+        }
+        h.ssh.set(Some(false));
+        for op in ["status", "config"] {
+            let paused = execute(&h, op, &json!({})).unwrap();
+            assert_eq!(paused["running"], true);
+            assert_eq!(paused["ssh_enabled"], false);
         }
     }
 

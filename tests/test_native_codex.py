@@ -417,6 +417,50 @@ class NativeCodexTest(unittest.TestCase):
         after = [json.loads(line) for line in (self.root/'requests.jsonl').read_text(encoding='utf-8').splitlines()]
         self.assertFalse(any(row.get('method') == 'turn/start' for row in after[previous:]))
 
+    @unittest.skipIf(os.name == 'nt', 'directory symlink fixture requires Unix')
+    def test_project_rejects_retargeted_main_directory_before_starting_model(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        original = self.root / 'original'
+        redirected = self.root / 'redirected'
+        original.mkdir()
+        redirected.mkdir()
+        main = self.root / 'main'
+        main.symlink_to(original, target_is_directory=True)
+        binding = {'id':'fixture_project', 'execution_device':'node_a', 'main_directory':'main',
+                   'path':str(main), 'native_cwd':str(main.resolve())}
+        context = {'project':{'id':binding['id']}, 'execution_device':'node_a', 'mcp_access_device':'node_a',
+                   'working_directory':str(main), 'main_directory_id':'main', 'directories':[
+                       {'id':'main', 'path':str(main), 'access':'local', 'native_available':True}]}
+        class ProjectNode(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                payload = json.dumps({'result':{'isError':False, 'structuredContent':context}}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+        node = ThreadingHTTPServer(('127.0.0.1', 0), ProjectNode)
+        self.addCleanup(node.server_close)
+        threading.Thread(target=node.serve_forever, daemon=True).start()
+        self.addCleanup(node.shutdown)
+        binding['mcp_url'] = f'http://127.0.0.1:{node.server_port}/mcp'
+        self.request.update(workspace=str(original), cwd=str(original),
+                            project_binding=binding, project_mcp_url=binding['mcp_url'])
+        (self.root/'scenario').write_text('project-live', encoding='utf-8')
+        (self.root/'mcp-argument').write_text('mcp_servers.wevia={url=' + json.dumps(binding['mcp_url']) + '}', encoding='utf-8')
+        # The registration text remains unchanged after dispatch, while its
+        # filesystem target no longer matches the accepted request's cwd.
+        main.unlink()
+        main.symlink_to(redirected, target_is_directory=True)
+        status = self.result(self.launch())
+        self.assertEqual(status['status'], 'failed', status)
+        self.assertIn('主目录的实际路径已变化', status['error'])
+        self.assertFalse((self.root/'requests.jsonl').exists(), 'must reject before initializing the model')
+
     def test_explicit_resume_keeps_an_active_external_thread_unarchived(self):
         source = '00000000-0000-4000-8000-000000000002'
         (self.root/'scenario').write_text('active-native', encoding='utf-8')

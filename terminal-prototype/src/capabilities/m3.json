@@ -67,7 +67,7 @@
   },
   {
     "id": "agent.codex.submit",
-    "description": "向选定执行账户提交持久 Codex 任务，执行节点持有原生轮次和日志。默认只读；获授权才 write=true。提交后使用 task 引用查询、读取输出和响应。Submit durable Codex delegation.",
+    "description": "向选定执行账户提交持久 Codex 任务，执行节点持有原生轮次和日志。默认只读；获授权才 write=true。提交后使用 task 引用查询、读取输出和响应。Submit durable Codex delegation. 可提供 weviar_project 绑定织域项目及其主目录；会实际执行一轮，不是创建草稿。",
     "keywords": [
       "Codex派单",
       "代码审查",
@@ -110,15 +110,15 @@
         },
         "workspace": {
           "type": "string",
-          "description": "执行设备上实际已有绝对目录；通过此前 owner task_id 续接时可省略。"
+          "description": "执行设备上实际已有绝对目录；通过此前 owner task_id 续接时可省略。 使用 weviar_project 时省略，由所选主目录确定。"
         },
         "worktree": {
           "type": "string",
-          "description": "属于 workspace 仓库的 Git 工作树根，可相对或绝对；续接已有任务不另选。"
+          "description": "属于 workspace 仓库的 Git 工作树根，可相对或绝对；续接已有任务不另选。 使用 weviar_project 时省略，由所选主目录确定。"
         },
         "cwd": {
           "type": "string",
-          "description": "所选工作树内的实际目录，默认根目录。"
+          "description": "所选工作树内的实际目录，默认根目录。 使用 weviar_project 时省略，由所选主目录确定。"
         },
         "write": {
           "type": "boolean",
@@ -150,7 +150,7 @@
             },
             "thread_id": {
               "type": "string",
-              "description": "同一执行账户已存在的原生线程 ID；用于旧任务或原生会话迁移，需指定 workspace。"
+            "description": "同一执行账户已存在的原生线程 ID；未绑定项目时需指定 workspace，带 weviar_project 时省略 workspace/worktree/cwd，使用所选主目录。"
             }
           },
           "required": [
@@ -218,6 +218,44 @@
         "project": {
           "type": "string",
           "description": "可选项目关联标识，不作为目录或授权依据。"
+        },
+        "owner_account": {
+          "type": "string",
+          "description": "原会话或任务返回的执行账户；当前配对账户不同则拒绝，恢复时应原样携带。"
+        },
+        "weviar_project": {
+          "type": "object",
+          "properties": {
+            "project_id": {
+              "type": "string",
+              "description": "织域项目 ID，来自项目列表或 project.workspace.get。"
+            },
+            "directory_id": {
+              "type": "string",
+              "description": "所选主目录登记 ID；必须属于实际执行节点。"
+            },
+            "working_directory": {
+              "type": "string",
+              "description": "所选登记的原生绝对路径，执行端与当前登记严格比对。"
+            },
+            "member": {
+              "type": "string",
+              "description": "所选目录所属成员 ID，原样携带。"
+            },
+            "incarnation": {
+              "type": "string",
+              "description": "所选目录所属成员入域代次，原样携带。"
+            }
+          },
+          "required": [
+            "project_id",
+            "directory_id",
+            "working_directory",
+            "member",
+            "incarnation"
+          ],
+          "additionalProperties": false,
+          "description": "以织域项目发起或继续任务；执行节点核对目录、路径和成员身份。不能同时填写 workspace、worktree、cwd。 远端须支持 project.agent.mcp.v1，旧节点需先更新。"
         }
       },
       "required": [
@@ -576,7 +614,7 @@
   },
   {
     "id": "agent.claude.tool_image",
-    "description": "读取实际工具结果中指定图片的 Base64 字节及 MIME，单次最多2MiB。Read tool image.",
+    "description": "返回工具结果中的完整 MCP 图片和兼容 JSON，内联最多 2 MiB；大图使用 tool_image_read。Read a complete tool image.",
     "keywords": [
       "tool image",
       "读取实际工具结果中指定图片的 Base64 字节及 MIME，单次最多2MiB"
@@ -629,7 +667,11 @@
     "component": {
       "method": "GET",
       "path": "/api/tool-image",
-      "binary": true
+      "binary": true,
+      "image": true,
+      "defaults": {
+        "inline": true
+      }
     }
   },
   {
@@ -1916,6 +1958,371 @@
     "component": {
       "method": "POST",
       "path": "/api/quota-cancel"
+    }
+  },
+  {
+    "id": "project.agent.sessions",
+    "description": "列出实际执行账户持有的织域项目 Agent 会话及所有者引用。Codex 活跃任务使用任务查询；不会启动会话。List project Agent sessions.",
+    "keywords": [
+      "项目会话",
+      "项目Agent",
+      "恢复会话",
+      "project agent sessions"
+    ],
+    "tags": [
+      "project",
+      "agent"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1",
+      "project.agent.mcp.v1"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "direct_tool": "list_project_agent_sessions",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "owner_account": {
+          "type": "string",
+          "description": "原会话或任务返回的执行账户；当前配对账户不同则拒绝，恢复时应原样携带。"
+        },
+        "project_id": {
+          "type": "string",
+          "description": "织域项目 ID，来自项目列表或 project.workspace.get。"
+        },
+        "agent": {
+          "type": "string",
+          "enum": [
+            "codex",
+            "claude"
+          ],
+          "description": "所选 Agent；Codex 返回已有原生线程的已结束可恢复任务，Claude 返回项目绑定会话。"
+        }
+      },
+      "required": [
+        "device",
+        "project_id",
+        "agent"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "agent.claude.project_open",
+    "description": "在实际执行节点创建织域项目 Claude 草稿，或恢复原绑定会话；不添加用户消息。返回 session_ref 可用于发送、查询和回应。模型/思考设置使用 runtime_apply。Prepare or resume a project Claude session.",
+    "keywords": [
+      "项目Claude",
+      "项目会话",
+      "创建草稿",
+      "恢复项目会话",
+      "open project Claude"
+    ],
+    "tags": [
+      "project",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "node.management.v1",
+      "agent.claude-code.console",
+      "project.agent.mcp.v1"
+    ],
+    "read_only": false,
+    "destructive": false,
+    "direct_tool": "open_project_claude_session",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+        },
+        "owner_account": {
+          "type": "string",
+          "description": "原会话或任务返回的执行账户；当前配对账户不同则拒绝，恢复时应原样携带。"
+        },
+        "project_id": {
+          "type": "string",
+          "description": "织域项目 ID，来自项目列表或 project.workspace.get。"
+        },
+        "main_directory": {
+          "type": "string",
+          "description": "所选主目录登记 ID；必须属于实际执行节点。"
+        },
+        "working_directory": {
+          "type": "string",
+          "description": "所选登记的原生绝对路径，执行端与当前登记严格比对。"
+        },
+        "member": {
+          "type": "string",
+          "description": "所选目录所属成员 ID，原样携带。"
+        },
+        "incarnation": {
+          "type": "string",
+          "description": "所选目录所属成员入域代次，原样携带。"
+        },
+        "session": {
+          "type": "string",
+          "description": "原项目会话 UUID；省略或空字符串创建草稿。恢复不添加新消息，既有待发消息可能继续。"
+        },
+        "request_id": {
+          "type": "string",
+          "description": "调用方生成的24位小写十六进制请求ID；同项目新建重试须复用，相同ID不能改选目录。"
+        }
+      },
+      "required": [
+        "device",
+        "project_id",
+        "main_directory",
+        "working_directory",
+        "member",
+        "incarnation",
+        "request_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "agent.claude.tool_image_read",
+    "description": "按字节分页读取同一工具图片快照，单图最多 16 MiB，每块最多 65536 字节；续读保留 revision。Read tool image bytes.",
+    "keywords": [
+      "tool image read",
+      "大图",
+      "图片分片"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "tool": {
+          "type": "string",
+          "description": "工具调用 ID。"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "图片序号，默认0。"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "输出或历史分页位置，默认0。"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536,
+          "description": "每次读取字节数，默认65536。"
+        },
+        "revision": {
+          "type": "string",
+          "description": "续读使用首块返回的内容哈希；快照过期时从 offset=0 重新开始。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "tool"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/tool-image-chunk"
+    }
+  },
+  {
+    "id": "agent.claude.attachment_image",
+    "description": "返回当前会话的完整图片附件，内联最多 2 MiB；更大附件使用 attachment_read。Read a complete attachment image.",
+    "keywords": [
+      "attachment image",
+      "图片附件"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "session": {
+          "type": "string",
+          "description": "实际 Claude 原生会话 ID。"
+        },
+        "attachment": {
+          "type": "string",
+          "description": "附件 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "session",
+        "attachment"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "GET",
+      "path": "/api/attachment-image",
+      "binary": true,
+      "image": true
+    }
+  },
+  {
+    "id": "agent.claude.check_cli_update",
+    "description": "触发执行账户对应 host 的 Claude CLI 版本检查；通过 state.updates 读取结果。Check Claude CLI updates.",
+    "keywords": [
+      "cli update check",
+      "检查Claude版本"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        }
+      },
+      "required": [
+        "device",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/cli-update-check"
+    }
+  },
+  {
+    "id": "agent.claude.set_cli_update_settings",
+    "description": "保存对应 host 共用的 CLI 自动检查设置，不安装更新。Configure Claude CLI update checks.",
+    "keywords": [
+      "cli update settings",
+      "自动检查设置"
+    ],
+    "tags": [
+      "development",
+      "agent",
+      "claude"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "agent.claude-code.console"
+    ],
+    "read_only": false,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "id": {
+          "type": "string",
+          "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+        },
+        "settings": {
+          "type": "object",
+          "properties": {
+            "auto_check": {
+              "type": "boolean"
+            },
+            "interval_hours": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "description": "有限正数，单位小时。"
+            }
+          },
+          "required": [
+            "auto_check",
+            "interval_hours"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "device",
+        "id",
+        "settings"
+      ],
+      "additionalProperties": false
+    },
+    "component": {
+      "method": "POST",
+      "path": "/api/cli-update-settings"
     }
   }
 ]

@@ -727,6 +727,9 @@ def check_project_storage_paths(test, node, source, base):
     picked = lookup(entry['path'])
     test.assertEqual(Path(picked['native_path']), native)
     test.assertEqual([r['name'] for r in picked['entries']], [marker.name])
+    confirmed = node.mcp('browse_files', {'location':{**source, 'path':entry['path']},
+                                         'project_directory':True})
+    test.assertEqual(Path(confirmed['native_path']), native)
 
     explorer = lookup(native, native_input=True, directory=False)
     test.assertEqual(explorer['path'], picked['path'])
@@ -741,6 +744,17 @@ def check_project_storage_paths(test, node, source, base):
     test.assertTrue(child.is_dir(), 'mkdir must use the selected native parent')
     test.assertEqual(Path(lookup(made['location']['path'])['native_path']), child)
     test.assertTrue(marker.is_file())
+    mcp_request = {'location':{**source, 'path':picked['path']}, 'name':'MCP 新建目录'}
+    created = node.mcp('create_directory', mcp_request)
+    mcp_child = native / mcp_request['name']
+    test.assertTrue(mcp_child.is_dir())
+    test.assertEqual(Path(lookup(created['location']['path'])['native_path']), mcp_child)
+    test.assertIn('error', node.mcp('create_directory', mcp_request, error=True))
+    test.assertIn('error', node.mcp('create_directory', {**mcp_request, 'name':'../escape'}, error=True))
+    if source['source'].startswith('peer/'):
+        stale = {'location':{**source, 'path':picked['path'], 'connection':'obsolete'}, 'name':'stale'}
+        test.assertIn('error', node.mcp('create_directory', stale, error=True))
+        test.assertFalse((native / 'stale').exists())
     if os.name == 'posix':
         tabbed = base / 'tab\tname'
         tabbed.mkdir()
@@ -796,37 +810,76 @@ class CatalogNode(MeshNode):
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux member transport fixture')
 class ProjectRegistryTest(unittest.TestCase):
     def test_projects_converge_after_offline_edits_without_ssh_and_survive_restart(self):
+        def project(node, operation, *, error=False, **params):
+            catalog = node.mcp('list_projects')
+            local = next(d for d in catalog['devices'] if d['device_id'] == catalog['local_device_id'])
+            if 'device_id' in params:
+                owner = next(d for d in catalog['devices'] if d['device_id'] == params['device_id'])
+                params = {'member':owner['member'], 'incarnation':owner['incarnation'], **params}
+            params = {'local_incarnation':local['incarnation'], **params}
+            direct = {'project.workspace.create':'create_project', 'project.directory.add':'add_project_directory'}
+            if operation in direct:
+                return node.mcp(direct[operation], params, error=error)
+            return node.mcp('call_capability', {'id':operation, 'arguments':params}, error=error)
+
         with tempfile.TemporaryDirectory() as routes:
             a, b = (CatalogNode(self, routes, letter) for letter in 'ab')
             a.op('mesh-create')
             a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
             # Project sync uses the authenticated member channel even with SSH paused.
             a.op('disable')
-            created = a.op('project-create', name='样例', device_id=a.endpoint, path=str(a.home))
+            a.await_get('/api/nodes', 200, lambda raw: json.loads(raw)['local']['ssh_enabled'] is False)
+            mesh = a.mcp('call_capability', {'id':'device.mesh.status'})
+            self.assertEqual(mesh['membership'], 'active')
+            self.assertEqual(len(mesh['members']), 2)
+            status = a.mcp('get_device_status', {'device':'local'})
+            self.assertEqual(status['membership'], 'active')
+            self.assertFalse(status['ssh_enabled'])
+            for operation in ['device.lifecycle.status', 'device.connection.get']:
+                state = a.mcp('call_capability', {'id':operation, 'arguments':{'device':'local'}})
+                self.assertTrue(state['running'])
+                self.assertFalse(state['ssh_enabled'])
+            create = {'name':'样例', 'device_id':a.endpoint, 'path':str(a.home), 'request_id':'1'*32}
+            revision = lambda: a.mcp('call_capability', {'id':'device.mesh.status'})['projects_revision']
+            before_create = revision()
+            created = project(a, 'project.workspace.create', **create)
+            created_revision = revision()
+            self.assertGreater(created_revision, before_create)
+            self.assertEqual(project(a, 'project.workspace.create', **create), created)
+            self.assertEqual(revision(), created_revision, 'an idempotent retry must not reschedule member sync')
+            self.assertIn('error', a.mcp('create_project', create, error=True))
+            self.assertIn('error', project(a, 'project.workspace.create', **create, local_incarnation='0'*32, error=True))
             pid = created['project_id']
+            self.assertEqual(a.mcp('get_project_workspace', {'project_id':pid})['project']['id'], pid)
             original = b.await_projects(lambda rows: any(p['id'] == pid for p in rows))[0]
             self.assertEqual(original['directories'][0]['id'], created['directory_id'])
             b.reap()
-            a.op('project-directory-add', project_id=pid, device_id=a.endpoint, path='/a/addition')
-            a.op('project-directory-remove', project_id=pid, directory_id=created['directory_id'])
+            # A known active member may be offline; registration does not require a filesystem probe.
+            added = project(a, 'project.directory.add', project_id=pid, device_id=b.endpoint,
+                            path='/a/addition', request_id='2'*32)
+            project(a, 'project.directory.remove', project_id=pid, directory_id=created['directory_id'])
+            self.assertIn('error', project(a, 'project.directory.remove', project_id=pid,
+                                          directory_id=added['directory_id'], error=True))
             a.reap()
             b.restart()
-            b.op('project-directory-update', project_id=pid, directory_id=created['directory_id'],
-                 device_id=b.endpoint, path='/stale')
-            b.op('project-directory-add', project_id=pid, device_id=b.endpoint, path='/b/addition')
-            b.op('project-rename', project_id=pid, name='新名称')
+            project(b, 'project.directory.update', project_id=pid, directory_id=created['directory_id'],
+                    device_id=b.endpoint, path='/stale')
+            project(b, 'project.directory.add', project_id=pid, device_id=b.endpoint,
+                    path='/b/addition', request_id='3'*32)
+            project(b, 'project.workspace.rename', project_id=pid, name='新名称')
             a.restart()
             def merged(rows):
                 return len(rows) == 1 and rows[0]['name'] == '新名称' and {
                     d['path'] for d in rows[0]['directories']} == {'/a/addition', '/b/addition'}
             a.await_projects(merged)
             b.await_projects(merged)
-            b.op('project-remove', project_id=pid)
+            project(b, 'project.workspace.remove', project_id=pid)
             a.await_projects(lambda rows: rows == [])
             self.assertTrue(a.home.is_dir())
+            self.assertIn('error', project(a, 'project.workspace.create', **create, error=True))
             a.reap()
             a.restart()
-            self.assertEqual(a.op('project-list')['projects'], [])
+            self.assertEqual(a.mcp('list_projects')['projects'], [])
 
             b.op('mesh-leave')
             view = b.mcp('call_capability', {'id':'project.workspace.get', 'arguments': {

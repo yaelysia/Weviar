@@ -78,14 +78,17 @@ def invoke(node, device, identifier, operation, arguments):
         raise ValueError('能力参数不匹配，请先查询能力说明')
     for key, value in arguments.items():
         field = capability['parameters'][key]
-        kind = {'integer': int, 'string': str, 'object': dict}[field['type']]
+        kind = {'integer': int, 'string': str, 'object': dict, 'boolean': bool}[field['type']]
         if (type(value) is not kind or ('enum' in field and value not in field['enum'])
                 or ('minimum' in field and value < field['minimum'])):
             raise ValueError(f'能力参数 {key} 无效')
     base = node.component_url(device, identifier)
     path = action['path']
     if action['method'] == 'GET':
-        value = component_json(base, path + ('?' + urlencode(arguments) if arguments else ''))
+        # Keep the wire format understood by components that only recognize 1/0.
+        query = {key: ('1' if value else '0') if type(value) is bool else value
+                 for key, value in arguments.items()}
+        value = component_json(base, path + ('?' + urlencode(query) if query else ''))
         if path == '/api/projects':
             value.pop('csrf', None)
         return value

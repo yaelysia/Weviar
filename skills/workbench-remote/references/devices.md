@@ -7,7 +7,7 @@
 1. `list_devices`：默认列出本机、织域成员和待迁移连接，可从 membership 和 connection 读取成员与连接状态；include=["resources"] 获取已有采样；requires 筛选公布能力（例如 agent.codex.delegate）。cursor/limit 分页。
    旧配对等待迁入时可继续使用原连接。中控台「织域成员」显示该设备最近一次迁入失败的原因。项目空间会在名册接纳设备后列出该设备，远端目录选择还需要有效的连接探测。
    Windows 需要安装或更新共享管理员 SSH 授权助手时，可从目标节点面板发起。无头设备使用运行节点的同一账户，在已有管理员权限的终端执行 `Wevia.exe ssh-grants-install`，自定义状态目录同时传入原 `--state`。该命令也能更新 0.8.23 或更早版本安装的助手，保留原有授权记录。
-2. 用完整设备 ID 调用 `get_device_status`，核对 ssh_account、platform、connection_state、connection。缓存采样与当前运行条件不同；unknown 不表示离线，ssh_only 不表示已接通节点管理。
+2. 用完整设备 ID 调用 `get_device_status`，核对 ssh_account、platform、connection_state、connection。缓存采样与当前运行条件不同；unknown 不表示离线，ssh_only 不表示已接通节点管理。`ssh_enabled=false` 表示 SSH 已暂停，不能用 gateway 的 running 推断可接受 SSH；旧节点缺此字段时值为 null。
 3. `get_system_resources(device)` 请求实际节点更新采样；`get_environment(device)` 和 `list_agent_providers(device)` 选择工具环境及可接单账户。必要时用 `list_processes(device,query)` 核对进程。
 
 例如寻找可接 Codex 的目标：list_codex_devices → get_device_status → list_codex_models；硬件或环境有特殊要求时再查询对应资源。不凭显示名称猜工作区。
@@ -15,6 +15,8 @@
 ## 管理与诊断
 
 使用 list_capabilities 的 query、domain="device"/"system" 或具体 group。device.lifecycle.status 查目标真实运行与版本；device.connection.get/network/probe 查连接配置和路径；device.logs.read 读取固定类型日志。设备管理、进程终止、云盘策略等操作复用现有授权入口。
+
+`device.mesh.status` 是当前接入节点的只读织域诊断：查看成员、身份冲突、旧连接迁入、同步/撤权状态及错误。membership 为 none/left/conflicted/unavailable 时不能按 active 处理；保留 domain 信息不等于仍获授权。冲突成员不会被自动选成有效连接。项目登记使用其中当前本机成员代次，具体流程见 [projects.md](projects.md)。
 
 远端管理写操作携带 get_device_status 的当前 connection，本机省略。Windows 管理需要 SSH 账户和节点运行账户一致。加入、退出和退役只在织域面板办理。
 

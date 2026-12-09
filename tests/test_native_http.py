@@ -180,10 +180,11 @@ class NodeFixture:
             raise AssertionError(result)
         return result['structuredContent']
 
-    def action(self, op, token):
+    def action(self, op, token, *, timeout=3):
         status, body = self.request(
             'POST', '/api/nodes', json.dumps(op),
             {'Content-Type': 'application/json', 'Origin': self.origin, 'X-Workbench-Node': token},
+            timeout=timeout,
         )
         return status, json.loads(body)
 
@@ -320,7 +321,8 @@ class NodeFixture:
                 if method=='server/discover':
                     result={'capabilities':{'tools':{}},'_meta':{'wevia/toolsetRevision':'a'*64}}
                 elif method=='tools/list':
-                    result={'tools':[github_events.TOOL]}
+                    import codex_tasks
+                    result={'tools':[github_events.TOOL,codex_tasks.TOOL]}
                 elif method=='tasks/get':
                     result=store.status('fixture-session','synthetic-session',request['params']['taskId'])
                 elif method=='tools/call' and request['params']['name']=='wait_for_github_event':
@@ -532,6 +534,8 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
                                     'list_devices', 'get_device_status', 'get_system_resources',
                                     'list_storage_sources', 'browse_files', 'get_file_info', 'read_file',
                                     'list_claude_projects', 'list_claude_sessions',
+                                    'list_projects', 'get_project_workspace', 'create_project',
+                                    'add_project_directory', 'create_directory',
                                     'list_agent_providers', 'get_environment', 'list_processes',
                                     'copy_files', 'list_transfers', 'get_transfer_results',
                                     'cancel_transfer', 'get_transfer_log',
@@ -539,6 +543,8 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
                                     'write_terminal', 'close_terminal', 'start_background_command',
                                     'list_tasks', 'get_task', 'get_task_output', 'cancel_task',
                                     'delegate_to_codex', 'list_codex_models', 'list_codex_devices', 'respond_to_task',
+                                    'list_project_agent_sessions', 'open_project_claude_session',
+                                    'send_claude_message', 'get_claude_session', 'respond_to_claude', 'interrupt_claude',
                                     'wait_for_github_event'})
         listing = self.mcp('list_devices', {'include': ['resources'], 'paired_only': True})
         self.assertEqual(listing['total'], 1)
@@ -765,6 +771,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(status['custom_name'], panel['custom_name'])
         self.assertEqual(manage('config'), {
             'peers': [], 'port': panel['local']['ssh_port'], 'running': panel['local']['running'],
+            'ssh_enabled': panel['local']['ssh_enabled'],
             'message': panel['message'], 'busy': panel['busy'],
         })
 
@@ -1018,6 +1025,9 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             'extensions':{'io.modelcontextprotocol/tasks':{}}}}
         # Same bound session, two different negotiated tool contracts.
         listing=session_call('tools/list',{'_meta':plain_meta})
+        codex=[t for t in listing['tools'] if t['name']=='delegate_to_codex']
+        self.assertEqual(len(codex),1)
+        self.assertIn('weviar_project',codex[0]['inputSchema']['properties'])
         direct=[t for t in listing['tools'] if t['name']=='wait_for_github_event']
         self.assertEqual(len(direct),1)
         self.assertEqual(set(direct[0]['inputSchema']['required']),{'device','id','session','request_id','repo','event'})
@@ -1027,6 +1037,9 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertFalse(direct_call['isError'],direct_call)
         self.assertEqual(direct_call['structuredContent']['task'],task)
         listing=session_call('tools/list',{'_meta':ticket_meta})
+        codex=[t for t in listing['tools'] if t['name']=='delegate_to_codex']
+        self.assertEqual(len(codex),1)
+        self.assertNotIn('weviar_project',codex[0]['inputSchema']['properties'])
         bound=[t for t in listing['tools'] if t['name']=='wait_for_github_event']
         self.assertEqual(len(bound),1)
         self.assertEqual(bound[0]['inputSchema']['required'],['repo','event'])

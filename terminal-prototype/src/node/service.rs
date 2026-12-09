@@ -286,7 +286,7 @@ impl Node {
             let l = self.lifecycle.lock().unwrap();
             (l.running, l.endpoint.clone(), l.port, l.enabled)
         };
-        let mut caps = vec!["node.management.v1"];
+        let mut caps = vec!["node.management.v1", capabilities::PROJECT_AGENT_MCP];
         #[cfg(windows)]
         {
             let version = self.owner_pipe_version.load(Ordering::Acquire);
@@ -611,8 +611,8 @@ impl Node {
             "project-list" => self.project_list(None),
             "project-create" | "project-rename" | "project-remove" | "project-directory-add"
             | "project-directory-update" | "project-directory-remove" => {
-                let result = super::projects::edit(&self.state, op, v)?;
-                self.schedule_project_sync();
+                let (result, changed) = super::projects::edit(&self.state, op, v)?;
+                if changed { self.schedule_project_sync(); }
                 Ok(result)
             }
             "node-manage" => manage::invoke(
@@ -918,7 +918,7 @@ impl manage::Host for Node {
         let device = self.device();
         let life = self.lifecycle.lock().unwrap();
         json!({"custom_name":device["name"].as_str().unwrap_or(""),
-            "port":life.port,"running":life.running,"busy":life.busy,"message":life.message})
+            "port":life.port,"running":life.running,"ssh_enabled":life.enabled,"busy":life.busy,"message":life.message})
     }
     fn operate(&self, r: &Value) -> Result<Value> {
         Node::operate(self, r)

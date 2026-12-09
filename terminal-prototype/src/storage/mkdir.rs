@@ -1,7 +1,7 @@
 //! Create one child under the selected directory, on its owning node.
 use super::{
-    locations, project_path,
-    rclone::Env,
+    locations, native, project_path,
+    rclone::{self, Env},
     runtime::{Host, Runtime},
 };
 use anyhow::{ensure, Context, Result};
@@ -52,15 +52,24 @@ fn windows_reserved(name: &str) -> bool {
 impl Runtime {
     pub(super) fn mkdir(&self, host: &impl Host, request: &Value) -> Result<Value> {
         let selected = &request["location"];
-        let parent = locations::resolve(self, host, selected, &mut Env::new(), &[])?;
+        let mut env = Env::new();
+        let parent = locations::resolve(self, host, selected, &mut env, &[])?;
         let local = parent.source == "local";
         let name = child_name(
             request["name"].as_str().context("缺少文件夹名称。")?,
             parent.windows_peer() || (local && cfg!(windows)),
         )?;
-        let exe = self.program()?;
-        let native_parent = project_path::translate(&exe, &parent, false)?;
-        let display_name = project_path::child_display(&exe, &parent, name)?;
+        let exe = rclone::program(&self.app);
+        let direct = local && native::plain_local_path(Path::new(&parent.path))
+            && native::plain_local_path(Path::new(name))
+            && exe.as_deref().map_or_else(|| native::local_without_rclone(&env),
+                |exe| native::standard_local(exe, &env));
+        let (native_parent, display_name) = if direct {
+            (parent.path.clone(), name.to_owned())
+        } else {
+            let exe = exe.context("此路径需要 Rclone 进行名称转换，请使用包含 Rclone 的织域安装包。")?;
+            (project_path::translate(&exe, &parent, false)?, project_path::child_display(&exe, &parent, name)?)
+        };
         let path = locations::join(&parent.path, &display_name, local);
         let mut location = json!({"source":parent.source, "path":path});
         if let Some(peer) = &parent.peer {

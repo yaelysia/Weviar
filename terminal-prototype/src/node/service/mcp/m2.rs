@@ -13,8 +13,38 @@ pub(super) struct Target {
     platform:String,
     task_access:bool,
     structured_terminal:bool,
+    project_agent_mcp:bool,
 }
 impl Target {
+    fn require_project_protocol(&self) -> Result<()> {
+        ensure!(self.local() || self.project_agent_mcp,
+            "目标节点尚不支持项目 MCP 协议，请更新目标节点并重新探测后再使用项目 Agent 功能");
+        Ok(())
+    }
+
+    pub(super) fn project_management(&self, node: &Node, operation: &str, arguments: &Value) -> Result<Value> {
+        ensure!(matches!(operation,"project-codex-submit"|"project-claude-open"|"project-agent-sessions"),
+            "未知项目 Agent 操作");
+        self.require_project_protocol()?;
+        let device = if self.local() { "local" } else { &self.id };
+        let result = super::manage::invoke(node, device, operation, arguments, &json!(self.connection))?;
+        self.check_connection(node)?;
+        Ok(result)
+    }
+
+    pub(super) fn component_reference(&self, id: &Value, session: &Value) -> Value {
+        json!({"device":self.id,"owner_account":self.account,"id":id,"session":session})
+    }
+
+    fn check_connection(&self, node: &Node) -> Result<()> {
+        if let Some(generation)=&self.connection {
+            let (actual,peer)=node.peers.pairing(&self.id)?;
+            ensure!(&actual==generation && peer["ssh_user"]==self.account.as_str(),
+                "设备连接已变化，请查询原任务，不要重复执行写操作");
+        }
+        Ok(())
+    }
+
     pub(super) fn owner_management(&self, node: &Node, operation: &str, arguments: &Value) -> Result<Value> {
         let device = if self.local() { "local" } else { &self.id };
         super::manage::invoke(node, device, "github-owner", &json!({ "operation": operation, "arguments": arguments }),
@@ -45,11 +75,7 @@ impl Target {
             &target, action, params.as_object().context("组件参数无效")?,
             || resolve().map_err(|error| error.to_string()),
         ).map_err(anyhow::Error::msg)?;
-        if let Some(generation)=&self.connection {
-            let (actual,peer)=node.peers.pairing(&self.id)?;
-            ensure!(&actual==generation && peer["ssh_user"]==self.account.as_str(),
-                "设备连接已变化，请查询原任务，不要重复执行写操作");
-        }
+        self.check_connection(node)?;
         Ok(result)
     }
     pub(super) fn terminal(&self,node:&Node,op:&str,args:&Value)->Result<Value> {
@@ -76,7 +102,8 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
     let id=args[key].as_str().context("缺少目标设备")?;
     let target=if id=="local" || id==own {
         ensure!(args["connection"].is_null(),"本机目标不应携带远端连接代次");
-        Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into(),task_access:true,structured_terminal:true}
+        Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into(),
+            task_access:true,structured_terminal:true,project_agent_mcp:true}
     } else {
         let (generation,peer)=node.peers.pairing(id)?;
         if write || !args["connection"].is_null() {
@@ -86,7 +113,8 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
         let reported=peer["result"]["node"].as_object().map(|_|&peer["result"]["node"]).unwrap_or(&peer["last_node"]);
         let advertises=|name:&str| reported["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v==name));
         Target{id:id.into(),account,connection:Some(generation),platform:reported["platform"].as_str().unwrap_or("").into(),
-            task_access:advertises("node.task-access.v1"),structured_terminal:advertises("terminal.command.v1")}
+            task_access:advertises("node.task-access.v1"),structured_terminal:advertises("terminal.command.v1"),
+            project_agent_mcp:advertises(crate::capabilities::PROJECT_AGENT_MCP)}
     };
     if let Some(expected)=args["owner_account"].as_str() {
         ensure!(expected==target.account,"任务或终端所属账户与当前连接账户不一致");
@@ -248,4 +276,24 @@ pub(super) fn managed_job(node:&Node,a:&Value,op:&str,params:&Value,category:&st
         result["task"]=target.reference("management",&result["job"],Some(category));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod project_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn project_operations_require_the_new_remote_protocol_without_affecting_task_references() {
+        let mut target=Target{id:"remote".into(),account:"owner".into(),connection:Some("generation".into()),
+            platform:"linux".into(),task_access:true,structured_terminal:true,project_agent_mcp:false};
+        assert!(target.require_project_protocol().unwrap_err().to_string().contains("更新目标节点"));
+        // Existing owner tasks on older nodes keep their ordinary reference
+        // contract; the protocol gate is only in project_management.
+        assert_eq!(target.reference("codex",&json!("codex_fixture"),None)["owner_account"],"owner");
+        target.project_agent_mcp=true;
+        assert!(target.require_project_protocol().is_ok());
+        target.project_agent_mcp=false;
+        target.connection=None;
+        assert!(target.require_project_protocol().is_ok());
+    }
 }

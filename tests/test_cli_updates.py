@@ -124,6 +124,29 @@ class LocalUpdateCheck(unittest.TestCase):
         updater.RUNNING.discard(str(updater.folder(self.project)))
         for invalid in (0,-1,float('nan'),True):
             with self.assertRaises(ValueError):updater.save_settings(self.project,{'auto_check':True,'interval_hours':invalid})
+    def test_interval_overflow_is_rejected_without_replacing_saved_settings(self):
+        updater.write(self.project,checked_at=123)
+        expected=updater.save_settings(self.project,{'auto_check':True,'interval_hours':.5})
+        self.assertEqual(expected['next_check_at'],1923)
+        for invalid in (1e308,10**400,float('inf')):
+            with self.subTest(interval=invalid),self.assertRaises(ValueError):
+                updater.save_settings(self.project,{'auto_check':True,'interval_hours':invalid})
+            self.assertEqual(updater.status(self.project),expected)
+        json.dumps(updater.status(self.project),allow_nan=False)
+    def test_old_overflowing_settings_remain_readable_without_rewriting_them(self):
+        updater.write(self.project,checked_at=123)
+        path=updater.folder(self.project)/'settings.json'
+        saved={'auto_check':False,'interval_hours':1e308}
+        bridge.save(path,saved)
+        value=updater.status(self.project)
+        self.assertFalse(value['settings']['auto_check'])
+        self.assertEqual(value['settings']['interval_hours'],updater.DEFAULTS['interval_hours'])
+        self.assertIsNone(value['next_check_at'])
+        self.assertEqual(wb.read(path),saved)
+        json.dumps(value,allow_nan=False)
+        with patch.object(updater.threading,'Thread') as thread:
+            updater.queue(self.project,automatic=True)
+            thread.assert_not_called()
     def test_lost_connection_resumes_monitoring_same_remote_job(self):
         updater.write(self.project,id='a'*32,phase='installing')
         with patch.object(wb,'rpc',side_effect=[OSError('ssh lost'),{'phase':'complete','installed_version':'2.1.321'}]) as rpc,patch.object(updater.time,'sleep'):

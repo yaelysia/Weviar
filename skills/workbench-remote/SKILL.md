@@ -1,6 +1,6 @@
 ---
 name: workbench-remote
-description: 使用织域 Wevia MCP 和 CLI 选择设备、运行命令、持久任务、文件与云盘传输、Codex/Claude 协作及 GitHub 事件监听。涉及多设备操作、远端开发或接回任务时使用。
+description: 使用织域 Wevia MCP 和 CLI 选择设备、登记跨设备项目、启动或恢复项目 Agent、运行命令、跟进持久任务、读文件和图片、传输文件与云盘及监听 GitHub 事件。涉及多设备操作、远端开发或接回任务时使用。
 ---
 
 <!-- Managed by Claude Workbench -->
@@ -24,8 +24,9 @@ description: 使用织域 Wevia MCP 和 CLI 选择设备、运行命令、持久
 | 任务 | 参考 |
 | --- | --- |
 | 设备选择、硬件/环境、连接、维护与更新 | [devices.md](references/devices.md) |
+| 项目登记、主目录选择、首次启动或恢复项目 Agent | [projects.md](references/projects.md) |
 | 运行命令、持久终端、后台任务、断线接回 | [terminal.md](references/terminal.md) |
-| 目录、复制、传输、云盘容量及策略 | [storage.md](references/storage.md) |
+| 目录、正文快照、复制、传输、云盘容量及策略 | [storage.md](references/storage.md) |
 | Codex 派单、模型、审批、恢复与分叉 | [codex.md](references/codex.md) |
 | Claude 会话、附件、运行设置、MCP 自愈 | [claude.md](references/claude.md) |
 | GitHub 监听、事件结果与会话投递 | [events.md](references/events.md) |

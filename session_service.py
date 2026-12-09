@@ -146,11 +146,18 @@ def tool(project, session_id, tool_id, offset=0):
 
 
 
-def tool_image(project, session_id, tool_id, index):
+def tool_image(project, session_id, tool_id, index, maximum=None):
     route = sessions.resolve(project, session_id)
     if not route:
         raise ValueError('没有找到本地会话图片')
-    return activity.tool_image(route,session_id,tool_id,index)
+    return activity.tool_image(route,session_id,tool_id,index,maximum)
+
+
+def tool_image_chunk(project, session_id, tool_id, index, offset=0, limit=65536, revision=None):
+    route = sessions.resolve(project, session_id)
+    if not route:
+        raise ValueError('没有找到本地会话图片')
+    return activity.tool_image_chunk(route,session_id,tool_id,index,offset,limit,revision)
 
 
 def task_action(route, action, task_id=None, tool_id=None):
