@@ -98,7 +98,8 @@ const projectView = (() => {
         return JSON.stringify([snapshot.mesh?.projects_revision,
             snapshot.mesh?.members?.map(m=>[m.endpoint,m.member,m.incarnation,m.name]),
             snapshot.storage_devices?.map(s=>[s.id,s.connection,s.status,s.platform,s.name]),
-            snapshot.peers?.map(p=>[p.endpoint,p.result?.node?.endpoint,p.result?.node?.name,p.result?.node?.platform]),
+            snapshot.peers?.map(p=>[p.endpoint,p.mesh_member,p.mesh_incarnation,
+                p.result?.node?.endpoint,p.last_node?.name,p.last_node?.platform]),
             snapshot.local?.name]);
     }
 
@@ -280,7 +281,8 @@ const projectView = (() => {
         try {
             checked(target);
             const location={source:target.source,connection:target.connection,path,...(nativeInput?{native_path:true}:{})};
-            const {preview, response} = storageView.projectDirectory(location, append ? e.page.next : null);
+            const {preview, response} = storageView.projectDirectory(location, append ? e.page.next : null,
+                () => editing===e && e.version===ticket && picker().open);
             if (!append && preview) renderPickerFolders(preview, false);
             const page = await response;
             if (editing!==e || e.version!==ticket) return;

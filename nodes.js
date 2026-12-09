@@ -647,10 +647,10 @@ function renderOverview(){
     const ready=rows.filter(r=>r.sample&&!r.stale);
     $('overview-count').textContent=rows.length+' 台';
     updateList('overview-summary',rows,()=>[
-        summaryItem('可用节点',ready.length+' / '+rows.length,'含当前设备 · '+(rows.length-ready.length)+' 台待更新'),
-        summaryItem('在线逻辑核心',String(sumReported(ready.map(r => r.sample.cpu?.logical)) ?? '未知'),'按已上报核心数汇总'),
-        summaryItem('在线可用内存',resourceBytes(sumReported(ready.map(r => r.sample.memory?.available))),'含系统估计可回收内存'),
-        summaryItem('在线可用独显显存',resourceBytes(sumReported(ready.flatMap(r => (r.sample.gpus || []).map(g => g.memory?.available)))),'按已上报显存汇总')
+        summaryItem('最新资源采样',ready.length+' / '+rows.length,'含本机 · '+(rows.length-ready.length)+' 台暂无最新采样'),
+        summaryItem('逻辑核心',String(sumReported(ready.map(r => r.sample.cpu?.logical)) ?? '未知'),'按最新采样汇总'),
+        summaryItem('可用内存',resourceBytes(sumReported(ready.map(r => r.sample.memory?.available))),'含系统估计可回收内存'),
+        summaryItem('可用独显显存',resourceBytes(sumReported(ready.flatMap(r => (r.sample.gpus || []).map(g => g.memory?.available)))),'按最新采样汇总')
     ]);
     updateList('overview-devices',rows,()=>[makeTable(['设备 / 状态','CPU','可用内存 / 总量','GPU / 可用显存','磁盘可用 / 总量','操作'],rows.map(r=>{
         const s=r.sample;

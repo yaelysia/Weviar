@@ -1,6 +1,6 @@
 //! Project definitions belong to the fabric. Key snapshots by this installation's
 //! enrollment, which survives legacy domain unions and rotates on a fresh join.
-use super::{mesh, peers, private_directory};
+use super::{mesh, private_directory};
 use sha2::{Digest, Sha256};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -446,8 +446,10 @@ pub(super) fn list(state: &Path, peers: &[Value], local_name: &str, selected: Op
         } else {
             peer.and_then(|r| r["last_node"]["platform"].as_str())
         };
+        // The matching probe identifies the device for this enrollment.
+        // Browsing and management check the live connection when invoked.
         json!({"platform":platform,"device_id":p.endpoint, "device_name":name, "member":p.member, "incarnation":p.incarnation,
-            "available":own || peer.is_some_and(|r| !peers::stale(r, 120) && r["result"]["node"]["endpoint"] == p.endpoint.as_str())})
+            "available":own || peer.is_some_and(|r| r["result"]["node"]["endpoint"] == p.endpoint.as_str())})
     };
     let devices: Vec<_> = active.iter().map(device).collect();
     let projects: Vec<_> = table.table.projects.iter().filter_map(|(id,p)| {

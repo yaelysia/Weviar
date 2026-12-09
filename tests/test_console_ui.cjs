@@ -472,7 +472,8 @@ async function exerciseProjects() {
         {id:'peer/'+b,kind:'peer',platform:'windows',path:'/',connection:'connection-b'}];
     const panel = {directory_self:a,csrf:'fixture',mesh:{domain:'fixture-domain',members,projects_revision:0},directory:[],
         local:{name:'工作站',platform:'linux',capabilities:['terminal.sessions']},storage_devices:sources,
-        peers:[{endpoint:b,connection:'connection-b',result:{node:{name:'Windows 节点',capabilities:['terminal.sessions']}}}]};
+        peers:[{endpoint:b,connection:'connection-b',last_checked:'2000-01-01T00:00:00Z',
+            result:{node:{name:'Windows 节点',capabilities:['terminal.sessions']},resources:{sampled_at:1}}}]};
     const calls = [], projects = [];
     let prompt = 'new-folder', opened, answered=false, deferPath, delayedPath, lostCreation=true;
     const task={id:'codex_fixture',project_binding:{id:'p'},phase:'waiting_input'};
@@ -491,7 +492,7 @@ async function exerciseProjects() {
                 if (p.location.native_path && path==='W:\\') path='/W:/';
                 const entries=path==='/'?[{name:'W:',path:'/W:/',directory:true}]:[];
                 const native=path==='/W:/'?'W:\\':path==='/'?null:path;
-                const next=!p.project_directory && path==='/W:/' && !p.after ? [false,'first'] : null;
+                const next=path==='/W:/' && !p.after ? [false,'first'] : null;
                 value={path,parent:path,breadcrumbs:[],connection:p.location.connection,entries,next,
                     native_path:p.project_directory?native:undefined,total:entries.length,matched:entries.length};
             } else if (p.action==='storage-sources') value={sources,available:true};
@@ -578,17 +579,32 @@ async function exerciseProjects() {
     deferPath=null; delayedPath();
     await new Promise(r=>setTimeout(r,0));
     const drive=[...id('picker-folders').querySelectorAll('button')].find(b=>b.textContent.trim()==='W:');
+    deferPath='/W:/'; delayedPath=null;
     drive.dispatchEvent(new Event('pointerenter'));
-    await until(()=>calls.some(p=>p.action==='storage-browse' && !p.project_directory && p.location.path==='/W:/'),
+    await until(()=>delayedPath && calls.some(p=>p.action==='storage-browse' && p.project_directory && p.location.path==='/W:/'),
         '项目选择器没有复用目录悬停预读');
     drive.dispatchEvent(new Event('pointerleave'));
+    const warmingReads=calls.filter(p=>p.action==='storage-browse' && p.location.path==='/W:/').length;
     click(id('picker-folders'),'W:');
+    await new Promise(r=>setTimeout(r,0));
+    check(calls.filter(p=>p.action==='storage-browse' && p.location.path==='/W:/').length===warmingReads,
+        '点击正在预读的项目目录重复发起请求');
+    check(id('picker-confirm').disabled,'预读尚未返回时允许登记目录');
+    deferPath=null; delayedPath();
     await until(()=>!id('picker-confirm').disabled,'未选中远端目录');
     id('picker-confirm').click();
     await until(()=>!id('project-picker').open && id('project-directories').children.length===2,'目录没有按设备分组');
     check(projects[0].directories[1].path==='W:\\','SFTP 路径未转为设备原生路径');
+    deferPath='W:\\'; delayedPath=null;
     click(id('project-directories').children[1],'打开文件夹');
-    await until(()=>[...id('storage-panes').querySelectorAll('button')].some(c=>c.textContent==='下一页'),'浏览器未进入选定目录');
+    const nextPage=()=>[...id('storage-panes').querySelectorAll('button')].find(c=>c.textContent==='下一页');
+    await until(()=>delayedPath && nextPage(),'原生路径缓存未即时显示分页预览');
+    check(nextPage().disabled,'尚未核验原生路径时允许使用缓存分页');
+    check(id('storage-panes').querySelector('[aria-label="上一级"]').disabled,'尚未核验原生路径时允许返回父目录');
+    nextPage().click();
+    check(!calls.some(p=>p.action==='storage-browse' && p.after),'预览产生了未经核验的分页请求');
+    deferPath=null; delayedPath();
+    await until(()=>nextPage() && !nextPage().disabled,'核验完成后未恢复分页');
     click(id('storage-panes'),'下一页');
     await until(()=>calls.some(p=>p.action==='storage-browse' && p.after),'未取得文件浏览分页');
     const page=calls.find(p=>p.action==='storage-browse' && p.after);

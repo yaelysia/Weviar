@@ -80,6 +80,19 @@ async function check() {
     assert.equal(get('overview-devices').children[0].children[1].children.length, 2);
     assert.equal(get('device-view').hidden, true);
     const summaryValue = index => flatten(get('overview-summary').children[index].children[1]).at(-1);
+    const peer = {...reply.peers[0], last_checked: new Date().toISOString(), result: {
+        node: {version: '0.8.25'}, resources: {...sampled, sampled_at: sampled.sampled_at - 61}
+    }};
+    reply = {...reply, peers: [peer]};
+    await run('load()');
+    const sampleSummary = flatten(get('overview-summary').children[0]);
+    assert.ok(sampleSummary.includes('最新资源采样'));
+    assert.ok(sampleSummary.includes('含本机 · 1 台暂无最新采样'));
+    assert.equal(summaryValue(0), '1 / 2');
+    assert.ok(get('summary').textContent.includes('本机可连接 1 台'));
+    reply = {...reply, peers: [{...peer, result: {...peer.result, resources: sampled}}]};
+    await run('load()');
+    assert.equal(summaryValue(0), '2 / 2');
     assert.equal(summaryValue(2), '未知');
     assert.equal(summaryValue(3), '未知');
     reply = {...reply, local_resources: {...sampled, memory: {available: 0}, gpus: [{name: 'Fixture GPU', memory: {available: 0}}]}};

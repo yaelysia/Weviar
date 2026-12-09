@@ -64,6 +64,7 @@ const storageView = (() => {
     const PAGE_CACHE_AGE = 300000;
     const pageCache = new Map(), pendingReads = new Map(), warmQueue = new Map(), nativeAliases = new Map();
     let pageBytes = 0, cacheGeneration = 0, warming = false;
+    let queuedProject = null, projectInflight = 0;
 
 
     function icon(name, className = '') {
@@ -156,18 +157,26 @@ const storageView = (() => {
     function rememberAlias(location, canonical) {
         const key = aliasKey(location);
         nativeAliases.delete(key);
-        nativeAliases.set(key, canonical);
+        nativeAliases.set(key, {location:canonical, at:Date.now()});
         while (nativeAliases.size > PAGE_CACHE_LIMIT * 2)
             nativeAliases.delete(nativeAliases.keys().next().value);
     }
 
+    function aliasFor(location) {
+        if (!location?.native_path) return location;
+        const key = aliasKey(location), alias = nativeAliases.get(key);
+        if (!alias || Date.now() - alias.at >= PAGE_CACHE_AGE) {
+            nativeAliases.delete(key);
+            return null;
+        }
+        return alias.location;
+    }
+
     function cachedPage(payload, project = !!payload.project_directory) {
         if (!validLocation(payload.location, project)) return null;
-        if (payload.location.native_path) {
-            const canonical = nativeAliases.get(aliasKey(payload.location));
-            if (!canonical) return null;
-            payload = {...payload, location:canonical};
-        }
+        const canonical = aliasFor(payload.location);
+        if (!canonical) return null;
+        payload = {...payload, location:canonical};
         // Either view can preview the listing. Only the project response
         // from the current request verifies the native path for registration.
         const keys = [listingKey(payload), listingKey({...payload, project_directory: !payload.project_directory})];
@@ -200,7 +209,7 @@ const storageView = (() => {
     function invalidatePages(predicate = () => true) {
         ++cacheGeneration;
         for (const [key, item] of pageCache) if (predicate(item.location)) forgetPage(key);
-        for (const [key, location] of nativeAliases) if (predicate(location)) nativeAliases.delete(key);
+        for (const [key, alias] of nativeAliases) if (predicate(alias.location)) nativeAliases.delete(key);
         // Late responses may finish their own requests, but cannot repopulate
         // an invalidated cache or satisfy a newer request through coalescing.
         pendingReads.clear();
@@ -236,15 +245,34 @@ const storageView = (() => {
         return request;
     }
 
-    function projectDirectory(location, after) {
+    function projectDirectory(location, after, current) {
         const payload = {...listingPayload(location, '', 'name', 'asc', after), project_directory: true};
         const preview = cachedPage(payload)?.result;
-        inflightBrowses++;
-        const response = readListing(payload).finally(() => {
-            inflightBrowses--;
+        const response = new Promise((resolve, reject) => {
+            // Like a pane, retain at most two active reads and only the latest
+            // queued navigation; obsolete requests never take a new slot.
+            if (queuedProject) queuedProject.reject(new Error('目录选择已变更。'));
+            queuedProject = {payload, current, resolve, reject};
             pumpBrowses();
         });
         return {preview, response};
+    }
+
+    function pumpProject() {
+        const job = queuedProject;
+        if (!job) return;
+        if (!job.current() || !validLocation(job.payload.location, true)) {
+            queuedProject = null;
+            job.reject(new Error('目录选择或设备连接已变更。'));
+            return;
+        }
+        if (projectInflight >= 2 || inflightBrowses >= MAX_BROWSES) return;
+        queuedProject = null;
+        projectInflight++; inflightBrowses++;
+        readListing(job.payload).then(job.resolve, job.reject).finally(() => {
+            projectInflight--; inflightBrowses--;
+            pumpBrowses();
+        });
     }
 
     function warmAvailable(location, project) {
@@ -255,9 +283,11 @@ const storageView = (() => {
 
     function queueWarm(location, priority = false, project = false) {
         if (!warmAvailable(location, project)) return;
-        // Warm the ordinary listing, not the project-only write-path check.
-        // Both views reuse this page and the backend directory index.
-        const payload = listingPayload(location), key = listingKey(payload);
+        // A project hover and a click share the exact in-flight request,
+        // including the current native-path verification. Completed previews
+        // never authorize registration without a fresh foreground response.
+        const payload = {...listingPayload(location), ...(project ? {project_directory:true} : {})};
+        const key = listingKey(payload);
         const cached = cachedPage(payload, project);
         if ((cached && Date.now() - cached.at < 10000) || pendingReads.has(key)) return;
         const item = {payload, project};
@@ -284,7 +314,7 @@ const storageView = (() => {
     function pumpWarm() {
         // At most one speculative read, shared by the explorer and project
         // picker. An unopened explorer need not initialize its entire UI.
-        if (warming || document.hidden || inflightBrowses >= MAX_BROWSES - 1) return;
+        if (warming || queuedProject || document.hidden || inflightBrowses >= MAX_BROWSES - 1) return;
         while (warmQueue.size) {
             const [key, {payload, project}] = warmQueue.entries().next().value;
             warmQueue.delete(key);
@@ -333,7 +363,10 @@ const storageView = (() => {
         // Show exactly this page immediately; never display another directory
         // as the new one. Copy/paste stays disabled until the server confirms.
         pane.result = cachedPage(payload)?.result || null;
-        if (refresh) invalidatePages(location => same(location, payload.location));
+        if (refresh) {
+            const canonical = aliasFor(payload.location);
+            invalidatePages(location => same(location, payload.location) || same(location, canonical));
+        }
         if (visible(pane)) updatePane(pane);
         pumpBrowses();
     }
@@ -342,6 +375,7 @@ const storageView = (() => {
         // A newer navigation may overtake one slow obsolete read. Retain
         // the global bound and at most two requests per pane, even if a
         // tab is closed before its old request actually finishes.
+        pumpProject();
         for (const pane of new Set([active, primary, secondary, ...tabs])) {
             if (inflightBrowses >= MAX_BROWSES) break;
             if (pane && !pane.disposed && pane.loading && pane.requested !== pane.request &&
@@ -367,7 +401,7 @@ const storageView = (() => {
             if (!validLocation(location) || (location.connection && result.connection !== location.connection)) {
                 throw new Error('存储连接已变更，请重新浏览并选择文件。');
             }
-            unchanged = Boolean(pane.result && location.path === result.path &&
+            unchanged = Boolean(pane.result && !location.native_path && location.path === result.path &&
                 JSON.stringify(pane.result) === JSON.stringify(result));
             if (!unchanged) {
                 const selected = pane.selected;
@@ -754,8 +788,14 @@ const storageView = (() => {
         if (entry.path_error) notify(entry.path_error);
     }
 
+    // Cached native-path previews contain canonical display paths, not native
+    // paths. Do not navigate using them before the server resolves the input.
+    const derivedNavigation = pane => !pane.location.native_path && validLocation(pane.location);
+
     function openEntry(pane, entry) {
-        if (entry.directory && !entry.path_error) navigate(pane, {...pane.location, path: entry.path});
+        if (entry.directory && !entry.path_error) {
+            if (derivedNavigation(pane)) navigate(pane, {...pane.location, path: entry.path});
+        }
         else select(pane, entry);
     }
 
@@ -788,7 +828,11 @@ const storageView = (() => {
         if (source) crumbs.append(button(source.name, () => navigate(pane, defaultLocation(source)), 'crumb'));
         for (const crumb of pane.result?.breadcrumbs || []) {
             if (crumb.name === source?.name && crumb.path === source.path) continue;
-            crumbs.append(icon('chev'), button(crumb.name, () => navigate(pane, {...pane.location, path: crumb.path}), 'crumb'));
+            const control = button(crumb.name, () => {
+                if (derivedNavigation(pane)) navigate(pane, {...pane.location, path: crumb.path});
+            }, 'crumb');
+            control.disabled = !derivedNavigation(pane);
+            crumbs.append(icon('chev'), control);
         }
         if (!pane.result && pane.location.path) crumbs.append(create('span', pane.location.path, 'crumb'));
         address.replaceChildren(glyph(sourceIcon(source)), crumbs, iconButton('edit', '编辑路径', () => editAddress(pane), 'edit'));
@@ -813,7 +857,7 @@ const storageView = (() => {
         const back = iconButton('back', '后退', () => step(pane, -1));
         const forward = iconButton('forward', '前进', () => step(pane, 1));
         const up = iconButton('up', '上一级', () => {
-            if (pane.result && validLocation(pane.location)) navigate(pane, {...pane.location, path: pane.result.parent});
+            if (pane.result && derivedNavigation(pane)) navigate(pane, {...pane.location, path: pane.result.parent});
         });
         back.disabled = pane.index === 0;
         forward.disabled = pane.index === pane.history.length - 1;
@@ -879,11 +923,19 @@ const storageView = (() => {
     function pageControl(pane) {
         const controls = create('div', '', 'storage-pagination');
         if (pane.cursors.length > 1) {
-            controls.append(button('上一页', () => { pane.cursors.pop(); browse(pane); }));
+            const previous = button('上一页', () => {
+                if (derivedNavigation(pane)) { pane.cursors.pop(); browse(pane); }
+            });
+            previous.disabled = !derivedNavigation(pane);
+            controls.append(previous);
         }
         controls.append(create('span', '第 ' + pane.cursors.length + ' 页'));
         if (pane.result?.next != null) {
-            controls.append(button('下一页', () => { pane.cursors.push(pane.result.next); browse(pane); }));
+            const next = button('下一页', () => {
+                if (derivedNavigation(pane)) { pane.cursors.push(pane.result.next); browse(pane); }
+            });
+            next.disabled = !derivedNavigation(pane);
+            controls.append(next);
         }
         return controls;
     }
@@ -929,7 +981,8 @@ const storageView = (() => {
                 } else row.append(glyph(image), name, create('small', entry.directory ? kind : bytes(entry.size)));
                 row.addEventListener('click', () => select(pane, entry));
                 row.addEventListener('dblclick', () => openEntry(pane, entry));
-                if (entry.directory && !entry.path_error) hintWarm(row, {...pane.location, path: entry.path});
+                if (entry.directory && !entry.path_error && derivedNavigation(pane))
+                    hintWarm(row, {...pane.location, path: entry.path});
                 row.addEventListener('keydown', event => {
                     if (event.key === 'Enter' || event.key === ' ') {
                         event.preventDefault();
@@ -941,7 +994,7 @@ const storageView = (() => {
                     event.preventDefault();
                     select(pane, entry);
                     menu(row, [
-                        {icon: 'folder', text: '打开', disabled: !entry.directory || !!entry.path_error, run: () => openEntry(pane, entry)},
+                        {icon: 'folder', text: '打开', disabled: !entry.directory || !!entry.path_error || !derivedNavigation(pane), run: () => openEntry(pane, entry)},
                         {icon: 'copy', text: '复制', disabled: !!entry.path_error || !ready(pane), run: copySelection},
                         {icon: 'arrow', text: '复制到另一栏', disabled: !!entry.path_error || !ready(pane) || !ready(other()) || busy(), run: directCopy}
                     ], {left: event.clientX, top: event.clientY});
@@ -979,7 +1032,7 @@ const storageView = (() => {
     function drawPane(pane) {
         const dom = pane.dom;
         if (!dom) return;
-        dom.up.disabled = !pane.result || !validLocation(pane.location) || pane.result.parent === pane.location.path;
+        dom.up.disabled = !pane.result || !derivedNavigation(pane) || pane.result.parent === pane.location.path;
         dom.input.placeholder = '搜索 ' + title(pane);
         if (!dom.address.querySelector('input')) drawAddress(pane);
         const source = findSource(pane);
@@ -1222,9 +1275,10 @@ const storageView = (() => {
             return current === folder || (target !== null &&
                 (target === '/' || current === target || current.startsWith(target + '/')));
         };
+        const affectedPanes = [...tabs, secondary].filter(pane => pane &&
+            (affected(pane.location) || (aliasFor(pane.location) && affected(aliasFor(pane.location)))));
         invalidatePages(affected);
-        for (const pane of [...tabs, secondary].filter(Boolean)) {
-            if (!affected(pane.location)) continue;
+        for (const pane of affectedPanes) {
             resetPage(pane);
             if (visible(pane)) browse(pane);
             else {

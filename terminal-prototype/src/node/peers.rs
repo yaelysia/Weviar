@@ -771,7 +771,13 @@ impl Peers {
             let mut ids: Vec<_> = reg
                 .pairs
                 .iter()
-                .filter(|(_, p)| p.entry["mesh_incarnation"].is_null() && stale(&p.entry, 20))
+                .filter(|(_, p)| {
+                    // Refresh reachable members between roster syncs. Failed
+                    // member connections are retried through membership sync.
+                    let entry = &p.entry;
+                    (entry["mesh_incarnation"].is_null() || entry["result"]["node"].is_object())
+                        && stale(entry, 20)
+                })
                 .map(|(id, p)| {
                     (
                         p.entry["last_checked"].as_str().unwrap_or("").to_owned(),
@@ -1101,6 +1107,34 @@ mod tests {
         assert_ne!(peers.pairing(&id).unwrap().0, original);
         assert!(peers.selected_peer(&id, Some(&json!(original))).is_err());
         assert!(fs::read_to_string(state.join("agent-devices.tsv")).unwrap().contains(&id));
+    }
+
+    #[test]
+    fn periodic_probes_refresh_reachable_members_and_legacy_pairs() {
+        let temp = tempfile::tempdir().unwrap();
+        let reachable = "b".repeat(64);
+        let recent = "c".repeat(64);
+        let offline = "d".repeat(64);
+        let legacy = "e".repeat(64);
+        let old = (now() - chrono::TimeDelta::seconds(40)).to_rfc3339();
+        let member = |id: &str, checked: &str, node: Value| {
+            json!({"endpoint":id,"ssh_user":"fixture","mesh_incarnation":"member",
+                "last_checked":checked,"result":{"node":node}})
+        };
+        let info = |id: &str| json!({"endpoint":id,"name":"peer","platform":"linux","capabilities":[]});
+        write_json(&temp.path().join("nodes.json"), &json!([
+            member(&reachable, &old, info(&reachable)),
+            member(&recent, &stamp(), info(&recent)),
+            member(&offline, &old, Value::Null),
+            {"endpoint":legacy,"ssh_user":"fixture"}
+        ])).unwrap();
+        let peers = Peers::open(temp.path().into(), 18769, Arc::new(|_, _| unreachable!())).unwrap();
+        // Leave the selected probes in the queue so the test needs no SSH process.
+        peers.stopped.store(true, Ordering::Release);
+        let local = json!({"endpoint":"a".repeat(64),"name":"local","platform":"linux","capabilities":[]});
+        peers.tick(&local).unwrap();
+        let queued: Vec<_> = lock(&peers.inner).pending.iter().cloned().collect();
+        assert_eq!(queued, vec![legacy, reachable]);
     }
 
     #[test]
