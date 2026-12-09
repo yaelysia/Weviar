@@ -6,6 +6,7 @@ from pathlib import Path
 import threading
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 import uuid
@@ -351,6 +352,25 @@ class RuntimeInputCheck(unittest.TestCase):
                 self.assertEqual(wevia_capabilities.invoke(Node(),'local','agent.claude-code.console','sessions',
                     {'id':self.project,'refresh':True}),{'sessions':[]})
                 self.assertTrue(catalog.call_args.kwargs['refresh'])
+        finally:
+            server.shutdown();server.server_close();thread.join()
+
+    def test_boolean_refresh_reaches_components_that_only_accept_one(self):
+        class OldSessions(ui.Handler):
+            def do_GET(self):
+                query = parse_qs(urlsplit(self.path).query)
+                self.send_value(200, {'refreshed':query.get('refresh') == ['1'],
+                                      'wire':query.get('refresh')})
+        server = ui.ThreadingHTTPServer(('127.0.0.1',0),OldSessions)
+        thread = threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        base = 'http://127.0.0.1:'+str(server.server_address[1])
+        class Node:
+            def component_url(self,device,identifier):return base
+        try:
+            for flag, wire in [(True,'1'),(False,'0')]:
+                result = wevia_capabilities.invoke(Node(),'local','agent.claude-code.console','sessions',
+                                                  {'id':self.project,'refresh':flag})
+                self.assertEqual(result, {'refreshed':flag, 'wire':[wire]})
         finally:
             server.shutdown();server.server_close();thread.join()
 

@@ -322,10 +322,12 @@ pub(crate) fn invoke_component_at(
     if action["method"] == "GET" {
         let mut req = backend().get(&format!("{base}{path}")).timeout(deadline);
         for (k, v) in &merged {
-            let text = v
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| v.to_string());
+            // Older components accept HTTP flags as 1/0, including refresh.
+            let text = match v {
+                Value::String(value) => value.clone(),
+                Value::Bool(value) => if *value { "1" } else { "0" }.to_owned(),
+                _ => v.to_string(),
+            };
             req = req.query(k, &text);
         }
         if action["binary"]==true {
@@ -562,4 +564,51 @@ pub fn session_rpc(
         public["result"]["_meta"]["wevia/toolsetRevision"]=json!(toolset_revision(host.native_catalog(),version,revision));
     }
     Ok(Some(public))
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn get_boolean_flags_work_with_old_components_and_image_defaults() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let target = Component { url: format!("http://{}", listener.local_addr().unwrap()), pairing: None };
+        let server = std::thread::spawn(move || {
+            for expected in ["refresh=1", "refresh=0", "inline=1"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                assert!(request.contains(expected), "{request}");
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" { break; }
+                }
+                let (mime, body) = if expected == "inline=1" {
+                    ("image/png", b"\x89PNG\r\n\x1a\nfixture".to_vec())
+                } else {
+                    // Match the pre-upgrade dashboard's literal refresh=1 rule.
+                    ("application/json", serde_json::to_vec(&json!({"refreshed":request.contains("refresh=1")})).unwrap())
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        let sessions = &definition(CLAUDE).unwrap()["actions"]["sessions"];
+        for refresh in [true, false] {
+            let result = invoke_component_at(&target, sessions,
+                json!({"id":"fixture","refresh":refresh}).as_object().unwrap(), || unreachable!()).unwrap();
+            assert_eq!(result["refreshed"], refresh);
+        }
+        let (image, _) = component_action("agent.claude.tool_image").unwrap();
+        let result = invoke_component_at(&target, image,
+            json!({"id":"fixture","session":"session","tool":"tool"}).as_object().unwrap(), || unreachable!()).unwrap();
+        assert_eq!(result["media_type"], "image/png");
+        assert_eq!(result["size"], 15);
+        server.join().unwrap();
+    }
 }

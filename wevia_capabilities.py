@@ -85,7 +85,10 @@ def invoke(node, device, identifier, operation, arguments):
     base = node.component_url(device, identifier)
     path = action['path']
     if action['method'] == 'GET':
-        value = component_json(base, path + ('?' + urlencode(arguments) if arguments else ''))
+        # Keep the wire format understood by components that only recognize 1/0.
+        query = {key: ('1' if value else '0') if type(value) is bool else value
+                 for key, value in arguments.items()}
+        value = component_json(base, path + ('?' + urlencode(query) if query else ''))
         if path == '/api/projects':
             value.pop('csrf', None)
         return value
