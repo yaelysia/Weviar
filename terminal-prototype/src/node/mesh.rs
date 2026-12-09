@@ -362,7 +362,12 @@ pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port
     Ok(profile)
 }
 
-struct Snapshot { proof: Proof, view: View, wire: OnceLock<Result<WireSnapshot, String>> }
+struct Snapshot {
+    proof: Proof,
+    view: View,
+    wire: OnceLock<Result<WireSnapshot, String>>,
+    history: OnceLock<Vec<Profile>>,
+}
 #[derive(Clone)]
 pub(super) struct WireSnapshot {
     pub value: Arc<Value>,
@@ -402,7 +407,7 @@ fn verified_view(proof:&Proof)->Result<View> {
 
 fn checked(proof: Proof) -> Result<Snapshot> {
     let view=verified_view(&proof)?;
-    Ok(Snapshot {proof,view,wire:OnceLock::new()})
+    Ok(Snapshot {proof,view,wire:OnceLock::new(),history:OnceLock::new()})
 }
 
 // The privileged Windows helper must never persist anything through the
@@ -535,30 +540,34 @@ pub fn export(state:&Path) -> Result<Value> {
 }
 pub(super) fn roster_revision(state:&Path) -> Result<Option<(String, Vec<Profile>, Vec<Profile>, Vec<Profile>, String)>> {
     let Some(s) = load(state)? else { return Ok(None); };
-    Ok(Some((s.proof.domain.clone(),s.view.active(),history_of(&s),s.view.conflicted(),s.wire()?.digest)))
+    Ok(Some((s.proof.domain.clone(),s.view.active(),history_of(&s).to_vec(),s.view.conflicted(),s.wire()?.digest)))
 }
 pub fn history(state:&Path) -> Result<Vec<Profile>> {
-    Ok(load(state)?.map_or_else(Vec::new, |s| history_of(&s)))
+    Ok(load(state)?.map_or_else(Vec::new, |s| history_of(&s).to_vec()))
 }
 
 pub fn roster(state:&Path)->Result<Option<(String, Vec<Profile>, Vec<Profile>, Vec<Profile>)>> {
-    Ok(load(state)?.map(|s| (s.proof.domain.clone(),s.view.active(),history_of(&s),s.view.conflicted())))
+    Ok(load(state)?.map(|s| (s.proof.domain.clone(),s.view.active(),history_of(&s).to_vec(),s.view.conflicted())))
 }
 
-fn history_of(s:&Snapshot)->Vec<Profile> {
-    let mut known=BTreeMap::new();
-    for entry in s.proof.entries.values() {
-        if let Change::Create(p)|Change::Migrate(p)|Change::Include(p)=&entry.checkpoint.change {
-            known.insert(Instance::from(p),p.clone());
+fn history_of(s:&Snapshot)->&[Profile] {
+    s.history.get_or_init(|| {
+        // Historical enrollments are an immutable derivative of this proof.
+        // Repeated handshakes and project list requests need not rebuild it.
+        let mut known=BTreeMap::new();
+        for entry in s.proof.entries.values() {
+            if let Change::Create(p)|Change::Migrate(p)|Change::Include(p)=&entry.checkpoint.change {
+                known.insert(Instance::from(p),p.clone());
+            }
         }
-    }
-    for (id, profile) in &s.view.members {
-        known.insert(id.clone(),profile.clone());
-    }
-    known.into_values().collect()
+        for (id, profile) in &s.view.members {
+            known.insert(id.clone(),profile.clone());
+        }
+        known.into_values().collect()
+    })
 }
 pub fn known(state:&Path,endpoint:&str)->Result<bool>{
-    Ok(history(state)?.iter().any(|p|p.endpoint==endpoint))
+    Ok(load(state)?.is_some_and(|s|history_of(&s).iter().any(|p|p.endpoint==endpoint)))
 }
 pub fn last_profile(state:&Path,endpoint:&str)->Result<Option<Profile>>{
     if let Some(p)=active(state)?.into_iter().find(|p|p.endpoint==endpoint){return Ok(Some(p));}

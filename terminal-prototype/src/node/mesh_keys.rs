@@ -67,17 +67,26 @@ impl ProjectionStamp {
         self.0.iter().all(|(path, stamp)| grant_file_stamp(path) == Some(*stamp))
     }
 
-    fn after_apply(state: &Path, file: &Path, shared: bool) -> Option<Self> {
+    fn before_apply(state: &Path, file: &Path, shared: bool) -> Option<(Self, Vec<PathBuf>)> {
         let paths = vec![file.to_owned(), state.join("mesh/legacy-keys.json"),
             state.join("mesh-legacy-candidates.json"), state.join("mesh/legacy-unlabelled.json"),
             state.join("mesh/ssh-projected"), state.join("mesh-shared-admin")];
         #[cfg(windows)]
-        let paths = if shared {
-            paths.into_iter().chain(windows_grants::projection_files(state).ok()?).collect()
-        } else { paths };
+        let (paths, receipts) = if shared {
+            let (inputs, receipts) = windows_grants::projection_files(state).ok()?;
+            (paths.into_iter().chain(inputs).collect(), receipts)
+        } else { (paths, vec![]) };
         #[cfg(not(windows))]
-        let _ = shared;
-        Self::capture(paths)
+        let receipts = { let _ = shared; vec![] };
+        Some((Self::capture(paths)?, receipts))
+    }
+
+    fn finish(mut self, receipts: Vec<PathBuf>) -> Option<Self> {
+        // Capture only outputs written by the successful helper after the
+        // projection. Input stamps must still match their *pre*-apply values:
+        // a concurrent edit cannot acquire a successful receipt retroactively.
+        self.0.extend(Self::capture(receipts)?.0);
+        self.current().then_some(self)
     }
 }
 
@@ -349,17 +358,18 @@ pub(super) fn apply(state: &Path, domain: &str, members: &[Profile], migrated: &
     let (file, shared) = location()?;
     let id = |p: &Profile| grant_id(domain, p);
     let wanted = members.iter().map(|p| (id(p), p.public_key.clone())).collect();
+    let before = ProjectionStamp::before_apply(state, &file, shared);
     #[cfg(windows)]
     if shared && broker {
         let blocked = windows_grants::project(state, &wanted, migrated)?;
         return Ok((members.iter().filter(|p| blocked.contains(&id(p))).map(|p| p.endpoint.clone()).collect(),
-            ProjectionStamp::after_apply(state, &file, shared)));
+            before.and_then(|(stamp, receipts)| stamp.finish(receipts))));
     }
     if members.is_empty() && !file.try_exists()? { return Ok((BTreeSet::new(), None)); }
     if shared { check_shared_admin(state, &file)?; }
     let blocked = apply_file(state, &state.join("mesh/ssh-projected"), &file, shared, &wanted, migrated)?;
     Ok((members.iter().filter(|p| blocked.contains(&id(p))).map(|p| p.endpoint.clone()).collect(),
-        ProjectionStamp::after_apply(state, &file, shared)))
+        before.and_then(|(stamp, receipts)| stamp.finish(receipts))))
 }
 
 #[cfg(test)]
@@ -407,6 +417,27 @@ mod tests {
         let replaced = capture();
         fs::remove_file(&file).unwrap();
         assert!(!replaced.current());
+    }
+
+    #[test]
+    fn a_projection_cannot_cache_a_concurrent_change_as_applied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keys = tmp.path().join("authorized_keys");
+        let receipt = tmp.path().join("receipt");
+        fs::write(&keys, b"verified").unwrap();
+        let before = ProjectionStamp::capture(vec![keys.clone()]).unwrap();
+        fs::write(&receipt, b"success").unwrap();
+        assert!(before.finish(vec![receipt.clone()]).unwrap().current());
+
+        // A write between validating the grant and collecting the receipt
+        // must not be mistaken for the grant that was just applied.
+        let before = ProjectionStamp::capture(vec![keys.clone()]).unwrap();
+        super::super::transport::atomic(&keys, b"external", false).unwrap();
+        assert!(before.finish(vec![receipt.clone()]).is_none());
+        let stable = ProjectionStamp::capture(vec![keys.clone()]).unwrap()
+            .finish(vec![receipt.clone()]).unwrap();
+        fs::remove_file(receipt).unwrap();
+        assert!(!stable.current());
     }
 
     #[test]

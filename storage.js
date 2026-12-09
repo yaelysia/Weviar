@@ -63,7 +63,8 @@ const storageView = (() => {
     const PAGE_CACHE_LIMIT = 48, PAGE_CACHE_BYTES = 4 * 1024 * 1024;
     const PAGE_CACHE_AGE = 300000;
     const pageCache = new Map(), pendingReads = new Map(), warmQueue = new Map(), nativeAliases = new Map();
-    let pageBytes = 0, cacheGeneration = 0, warming = false;
+    const activeReads = new Set();
+    let pageBytes = 0, warming = false;
     let queuedProject = null, projectInflight = 0;
 
 
@@ -206,43 +207,60 @@ const storageView = (() => {
         }
     }
 
-    function invalidatePages(predicate = () => true) {
-        ++cacheGeneration;
+    function invalidatePages(predicate = () => true, pendingPredicate = predicate) {
+        // Keep unrelated in-flight reads and warm requests reusable. A native
+        // request can resolve to a different display path, so the caller may
+        // also invalidate unresolved reads in the affected source.
+        const affects = location => predicate(location) || pendingPredicate(location) ||
+            (location.native_path && !!aliasFor(location) && predicate(aliasFor(location)));
+        for (const entry of activeReads) {
+            if (!affects(entry.location)) {
+                // Check the server's eventual canonical path too. This covers
+                // paths whose normalization was not known at dispatch time.
+                entry.invalidations.push(predicate);
+                if (entry.invalidations.length <= 32) continue;
+            }
+            entry.invalidated = true;
+            if (pendingReads.get(entry.key) === entry) pendingReads.delete(entry.key);
+        }
         for (const [key, item] of pageCache) if (predicate(item.location)) forgetPage(key);
         for (const [key, alias] of nativeAliases) if (predicate(alias.location)) nativeAliases.delete(key);
-        // Late responses may finish their own requests, but cannot repopulate
-        // an invalidated cache or satisfy a newer request through coalescing.
-        pendingReads.clear();
-        warmQueue.clear();
+        for (const [key, item] of warmQueue) if (affects(item.payload.location)) warmQueue.delete(key);
+        document.dispatchEvent(new CustomEvent('wevia-directory-invalidated', {detail: affects}));
     }
 
     function readListing(payload, refresh = false, project = !!payload.project_directory) {
         const key = listingKey(payload);
-        if (!refresh && pendingReads.has(key)) return pendingReads.get(key);
-        const generation = cacheGeneration, location = payload.location;
-        const request = api({...payload, ...(refresh ? {refresh: true} : {})}).then(result => {
+        if (!refresh && pendingReads.has(key)) return pendingReads.get(key).request;
+        const location = payload.location;
+        const entry = {key, location, invalidated:false, invalidations:[]};
+        activeReads.add(entry);
+        entry.request = api({...payload, ...(refresh ? {refresh: true} : {})}).then(result => {
             if (!validLocation(location, project) || (location.connection && result.connection !== location.connection))
                 throw new Error('存储连接已变更，请重新浏览并选择文件。');
             if (typeof result.path !== 'string' || !Array.isArray(result.entries))
                 throw new Error('目录响应无效。');
-            if (generation === cacheGeneration) {
-                // Native aliases are only preview hints. Every foreground
-                // request still resolves the real path and checks its connection.
-                const canonical = {...location, path:result.path};
-                delete canonical.native_path;
-                if (!location.native_path) rememberPage(payload, result);
-                if (location.native_path || location.path !== result.path)
-                    rememberPage({...payload, location:canonical}, result);
-                if (location.native_path) rememberAlias(location, canonical);
-                if (typeof result.native_path === 'string' && result.native_path)
-                    rememberAlias({...location, path:result.native_path}, canonical);
-            }
+            const canonical = {...location, path:result.path};
+            delete canonical.native_path;
+            // Invalidated replies must not become a fresh verification in
+            // either view, even when their connection token is still valid.
+            if (entry.invalidated || entry.invalidations.some(matches => matches(canonical)))
+                throw new Error('目录内容已变更，请重新读取。');
+            // Native aliases are only preview hints. Every foreground
+            // request still resolves the real path and checks its connection.
+            if (!location.native_path) rememberPage(payload, result);
+            if (location.native_path || location.path !== result.path)
+                rememberPage({...payload, location:canonical}, result);
+            if (location.native_path) rememberAlias(location, canonical);
+            if (typeof result.native_path === 'string' && result.native_path)
+                rememberAlias({...location, path:result.native_path}, canonical);
             return result;
         }).finally(() => {
-            if (pendingReads.get(key) === request) pendingReads.delete(key);
+            activeReads.delete(entry);
+            if (pendingReads.get(key) === entry) pendingReads.delete(key);
         });
-        pendingReads.set(key, request);
-        return request;
+        pendingReads.set(key, entry);
+        return entry.request;
     }
 
     function projectDirectory(location, after, current) {
@@ -266,11 +284,14 @@ const storageView = (() => {
             job.reject(new Error('目录选择或设备连接已变更。'));
             return;
         }
-        if (projectInflight >= 2 || inflightBrowses >= MAX_BROWSES) return;
+        const shared = pendingReads.has(listingKey(job.payload));
+        if (projectInflight >= 2 || (!shared && inflightBrowses >= MAX_BROWSES)) return;
         queuedProject = null;
-        projectInflight++; inflightBrowses++;
+        projectInflight++;
+        if (!shared) inflightBrowses++;
         readListing(job.payload).then(job.resolve, job.reject).finally(() => {
-            projectInflight--; inflightBrowses--;
+            projectInflight--;
+            if (!shared) inflightBrowses--;
             pumpBrowses();
         });
     }
@@ -365,7 +386,9 @@ const storageView = (() => {
         pane.result = cachedPage(payload)?.result || null;
         if (refresh) {
             const canonical = aliasFor(payload.location);
-            invalidatePages(location => same(location, payload.location) || same(location, canonical));
+            const matches = location => same(location, payload.location) || same(location, canonical);
+            invalidatePages(matches, location => matches(location) || (location.native_path &&
+                location.source === payload.location.source && location.connection === payload.location.connection));
         }
         if (visible(pane)) updatePane(pane);
         pumpBrowses();
@@ -1277,7 +1300,9 @@ const storageView = (() => {
         };
         const affectedPanes = [...tabs, secondary].filter(pane => pane &&
             (affected(pane.location) || (aliasFor(pane.location) && affected(aliasFor(pane.location)))));
-        invalidatePages(affected);
+        invalidatePages(affected, location => affected(location) || (location.native_path &&
+            location.source === destination.source &&
+            (!destination.connection || location.connection === destination.connection)));
         for (const pane of affectedPanes) {
             resetPage(pane);
             if (visible(pane)) browse(pane);

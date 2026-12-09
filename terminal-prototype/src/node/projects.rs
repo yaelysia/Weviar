@@ -25,7 +25,9 @@ pub(super) struct CatalogSnapshot {
 }
 impl CatalogSnapshot {
     fn new(table: Catalog) -> Result<Arc<Self>> {
-        let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&table)?));
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &table)?;
+        let digest = format!("{:x}", hash.finalize());
         Ok(Arc::new(Self { table, digest }))
     }
 }

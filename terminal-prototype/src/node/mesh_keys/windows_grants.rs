@@ -67,10 +67,11 @@ fn installation(id: &str) -> Result<PathBuf> {
     Ok(known_folder(&FOLDERID_ProgramFiles)?.join(format!("{NAME}{id}")))
 }
 
-pub(super) fn projection_files(state: &Path) -> Result<Vec<PathBuf>> {
+pub(super) fn projection_files(state: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let dir = installation(&state_id(state)?)?;
-    Ok(["installed.json", "binding.json", "ssh-grants.exe", "status.json", "roster.json", "ssh-projected"]
-        .iter().map(|name| dir.join(name)).collect())
+    Ok((["installed.json", "binding.json", "ssh-grants.exe", "ssh-projected"]
+        .iter().map(|name| dir.join(name)).collect(),
+        ["status.json", "roster.json"].iter().map(|name| dir.join(name)).collect()))
 }
 
 fn plain(path: &Path, directory: bool) -> Result<()> {

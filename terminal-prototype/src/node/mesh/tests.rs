@@ -40,6 +40,9 @@ fn wire_snapshot_preserves_v1_digest_and_shares_the_encoded_value() {
     assert!(copies.iter().all(|next| Arc::ptr_eq(&first.value, &next.value)));
     assert_eq!(*first.value, old_value);
     assert_eq!(first.digest, hash(&serde_json::to_vec(&old_value).unwrap()));
+    let history = history_of(&snapshot);
+    assert_eq!(history, &[p]);
+    assert!(std::ptr::eq(history, history_of(&snapshot)));
 }
 
 #[test]

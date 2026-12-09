@@ -281,6 +281,7 @@ const projectView = (() => {
         try {
             checked(target);
             const location={source:target.source,connection:target.connection,path,...(nativeInput?{native_path:true}:{})};
+            e.location=location;
             const {preview, response} = storageView.projectDirectory(location, append ? e.page.next : null,
                 () => editing===e && e.version===ticket && picker().open);
             if (!append && preview) renderPickerFolders(preview, false);
@@ -290,6 +291,7 @@ const projectView = (() => {
             if (target.connection && page.connection!==target.connection) throw Error('存储连接已变更，请重新浏览。');
             renderPickerFolders(page, append);
             e.page=page;
+            e.location={source:target.source,connection:target.connection,path:page.path};
             field('picker-path').value=page.native_path || page.path;
             if (!page.native_path) field('picker-error').textContent='请选择可映射到设备实际路径的文件夹。';
         } catch (error) {
@@ -502,7 +504,10 @@ const projectView = (() => {
         on('picker-device','change',()=>pickDevice());
         on('picker-name','input',pickerState);
         on('picker-path','input',()=>{
-            if (editing) { editing.version++; editing.reading=false; }
+            if (editing) {
+                editing.version++; editing.reading=false;
+                editing.page=null; editing.location=null;
+            }
             pickerState();
         });
         on('picker-jump','submit',e=>{
@@ -532,6 +537,22 @@ const projectView = (() => {
             const draft={kind:a.kind,task:field('agent-project-task').value};
             agentDialog().close();
             openPicker(p,null,owner,()=>{const saved=project(); if(saved?.id===p.id) openAgent(saved,owner,draft);});
+        });
+        document.addEventListener('wevia-directory-invalidated',event=>{
+            const e=editing, location=e?.location;
+            if (!picker().open || !location || !event.detail(location)) return;
+            const ticket=++e.version;
+            e.page=null; e.location=null; e.reading=false;
+            field('picker-folders').replaceChildren();
+            field('picker-error').textContent='目录内容已变更，正在重新核验。';
+            pickerState();
+            // Mutations in this picker already navigate to the newly created
+            // folder. Other mutations must refresh the current selection,
+            // not let an older response re-enable registration.
+            if (!e.saving) queueMicrotask(()=>{
+                if (editing===e && e.version===ticket && picker().open)
+                    browse(location.path,false,!!location.native_path);
+            });
         });
         document.addEventListener('wevia-connections-invalidated',event=>{
             const message='目标设备连接已变化，请重新选择。';

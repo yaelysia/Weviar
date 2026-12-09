@@ -562,6 +562,39 @@ async function exerciseProjects() {
     heldReads.get('/queued/1')(); heldReads.delete('/queued/1');
     heldReads.get('/queued/6')(); heldReads.delete('/queued/6');
     await until(()=>id('picker-path').value==='/queued/6' && !id('picker-mkdir').disabled,'最新目录结果未生效');
+
+    // A directory mutation during an in-flight verification must supersede
+    // that verification; an unrelated source mutation must not duplicate it.
+    deferPath='/changed'; delayedPath=null;
+    id('picker-path').value=deferPath;id('picker-jump').requestSubmit();
+    await until(()=>delayedPath,'未发起待失效的路径核验');
+    const outdated=delayedPath; delayedPath=null;
+    storageView.folderCreated({source:'local',path:'/changed'});
+    check(id('picker-confirm').disabled,'目录变更后仍可登记旧路径');
+    await until(()=>delayedPath,'目录变更后未重新核验');
+    const replacement=delayedPath;
+    outdated();await new Promise(r=>setTimeout(r,0));
+    check(id('picker-confirm').disabled && id('picker-mkdir').disabled,'失效响应恢复了写操作');
+    deferPath=null;replacement();
+    await until(()=>!id('picker-confirm').disabled,'最新核验未恢复登记');
+    deferPath='/unchanged';delayedPath=null;
+    id('picker-path').value=deferPath;id('picker-jump').requestSubmit();
+    await until(()=>delayedPath,'未发起无关目录读取');
+    const unrelated=delayedPath;
+    storageView.folderCreated({source:'peer/'+b,connection:'connection-b',path:'/'});
+    id('picker-jump').requestSubmit();
+    await new Promise(r=>setTimeout(r,0));
+    check(calls.filter(p=>p.action==='storage-browse' && p.location.path==='/unchanged').length===1,
+        '无关设备的目录失效破坏请求复用');
+    deferPath=null;unrelated();
+    await until(()=>!id('picker-mkdir').disabled,'无关设备变更中断了当前核验');
+    deferPath='/unchanged';delayedPath=null;
+    storageView.folderCreated({source:'local',path:'/unchanged'});
+    check(id('picker-confirm').disabled,'已核验页面未随目录失效');
+    await until(()=>delayedPath,'已核验页面变更后未自动刷新');
+    deferPath=null;delayedPath();
+    await until(()=>!id('picker-confirm').disabled,'变更后重新核验失败');
+
     deferPath='/slow';
     id('picker-path').value=deferPath;id('picker-jump').requestSubmit();
     await until(()=>delayedPath,'没有发出目录定位');
