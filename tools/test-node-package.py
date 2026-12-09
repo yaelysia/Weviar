@@ -864,7 +864,10 @@ def verify(package, require_rclone=False, browser=False):
             html = verify_page_assets(opener, origin)
             assert '织域更新' in html and '退出织域' in html
             if browser:
-                verify_browser(origin, root, panel['local']['name'])
+                # The SSE check renames the node; use its current state for the UI assertion.
+                with opener.open(origin + '/api/nodes', timeout=5) as response:
+                    node_name = json.load(response)['local']['name']
+                verify_browser(origin, root, node_name)
             def operate(**payload):
                 return node_action(opener, origin, panel['csrf'], **payload)
 
