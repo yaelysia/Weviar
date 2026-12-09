@@ -17,13 +17,17 @@ def owner_operation(operation, arguments):
     project_id = arguments['project_id']
     if operation == 'list':
         rows = []
-        for route, info in sessions.routes().items():
-            binding = info.get('weviar_project', {})
-            if binding.get('project_id') != project_id:
-                continue
-            rows.append({'id': info['session_id'], 'native_project_id': info['project_id'], 'main_directory': binding['directory_id'],
-                         'path': binding['working_directory'], 'label': info.get('title') or info['session_id'],
-                         'phase': wb.state(route).get('phase'), 'created_at': info['created_at']})
+        # Resolving every state path also consults the account-wide route table.
+        # Reuse the same detached snapshot throughout this read, not N copies
+        # of all N routes. The next request still observes later edits.
+        with wb.read_scope():
+            for route, info in sessions._route_snapshot().items():
+                binding = info.get('weviar_project', {})
+                if binding.get('project_id') != project_id:
+                    continue
+                rows.append({'id': info['session_id'], 'native_project_id': info['project_id'], 'main_directory': binding['directory_id'],
+                             'path': binding['working_directory'], 'label': info.get('title') or info['session_id'],
+                             'phase': wb.state(route).get('phase'), 'created_at': info['created_at']})
         return {'sessions': sorted(rows, key=lambda row: row['created_at'], reverse=True)}
     if operation != 'open':
         raise ValueError('未知的项目会话操作')

@@ -73,6 +73,20 @@ class SessionDraftCheck(unittest.TestCase):
         self.assertNotIn(sessions.new_draft(self.project), [sessions.runtime(self.project, row['session'])
                                                            for row in (first, other)])
 
+    def test_project_session_list_shares_one_route_table_and_sees_later_changes(self):
+        import weviar_project_session as projects
+        binding = {'project_id':'mesh-project', 'directory_id':'main',
+                   'working_directory':str(self.fixture.workspace)}
+        routes = [sessions.create(self.project, weviar_project=binding) for _ in range(12)]
+        with patch.object(sessions, 'routes', wraps=sessions.routes) as read_routes:
+            rows = projects.owner_operation('list', {'project_id':'mesh-project'})['sessions']
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(read_routes.call_count, 1)
+        session = wb.state(routes[0])['session_id']
+        sessions.rename(self.project, session, '新名称')
+        rows = projects.owner_operation('list', {'project_id':'mesh-project'})['sessions']
+        self.assertEqual(next(row['label'] for row in rows if row['id'] == session), '新名称')
+
     def test_project_open_returns_native_handles_without_sending_or_exposing_credentials(self):
         import weviar_project_session as projects
         workspace = str(self.fixture.workspace)
