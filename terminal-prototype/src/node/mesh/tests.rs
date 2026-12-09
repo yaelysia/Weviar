@@ -32,9 +32,12 @@ fn wire_snapshot_preserves_v1_digest_and_shares_the_encoded_value() {
     let proof = decode(&export(a.path()).unwrap()).unwrap();
     let old_value = serde_json::to_value(&proof).unwrap();
     let snapshot = checked(proof).unwrap();
-    let first = snapshot.wire().unwrap();
-    let next = snapshot.wire().unwrap();
-    assert!(Arc::ptr_eq(&first.value, &next.value));
+    let copies = std::thread::scope(|scope| {
+        let threads = (0..8).map(|_| scope.spawn(|| snapshot.wire().unwrap())).collect::<Vec<_>>();
+        threads.into_iter().map(|thread| thread.join().unwrap()).collect::<Vec<_>>()
+    });
+    let first = &copies[0];
+    assert!(copies.iter().all(|next| Arc::ptr_eq(&first.value, &next.value)));
     assert_eq!(*first.value, old_value);
     assert_eq!(first.digest, hash(&serde_json::to_vec(&old_value).unwrap()));
 }

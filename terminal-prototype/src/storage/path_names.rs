@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) fn stable_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|s| {
@@ -37,7 +37,7 @@ fn profile(exe: &Path, backend: &str) -> Option<Profile> {
     // or environment selects a fresh cache; never retain the config output.
     type Profiles = (String, HashMap<String, Profile>);
     static CACHE: OnceLock<Mutex<Profiles>> = OnceLock::new();
-    let stamp = rclone::config_key(exe, &rclone::Env::new())?;
+    let stamp = format!("{}:{}", rclone::stamp(exe).ok()?, rclone::config_key(exe, &rclone::Env::new())?);
     let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
     if cache.0 != stamp {
         cache.0 = stamp;
@@ -112,7 +112,8 @@ struct MappingKey {
     to_display: bool,
     path: PathBuf,
 }
-static MAPPINGS: Mutex<VecDeque<(MappingKey, PathBuf)>> = Mutex::new(VecDeque::new());
+type MappingSlot = Arc<Mutex<Option<PathBuf>>>;
+static MAPPINGS: Mutex<VecDeque<(MappingKey, MappingSlot)>> = Mutex::new(VecDeque::new());
 
 /// Cache only successful name conversions, not a filesystem's existence or
 /// access checks. The executable identity and effective config select the
@@ -126,22 +127,31 @@ pub(super) fn cached_mapping<E>(
         config: rclone::config_key(exe, &rclone::Env::new())?,
         encoding: encoding.clone(), to_display, path:path.to_owned(),
     }))();
-    if let Some(key) = &key {
+    let Some(key) = key else { return compute(); };
+    let slot = {
         let mut cache = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = cache.iter().position(|(k, _)| k == key) {
+        if let Some(i) = cache.iter().position(|(k, _)| k == &key) {
             let item = cache.remove(i).unwrap();
-            let result = item.1.clone();
+            let slot = Arc::clone(&item.1);
             cache.push_back(item);
-            return Ok(result);
+            slot
+        } else {
+            while cache.len() >= 512 {
+                let Some(i) = cache.iter().position(|(_, slot)| Arc::strong_count(slot) == 1)
+                    else { drop(cache); return compute(); };
+                cache.remove(i);
+            }
+            let slot = Arc::new(Mutex::new(None));
+            cache.push_back((key, Arc::clone(&slot)));
+            slot
         }
-    }
+    };
+    // Only callers of this exact mapping wait for its cold probe; unrelated
+    // directories and encodings can still run concurrently.
+    let mut value = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(result) = value.as_ref() { return Ok(result.clone()); }
     let result = compute()?;
-    if let Some(key) = key {
-        let mut cache = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
-        cache.retain(|(k, _)| k != &key);
-        cache.push_back((key, result.clone()));
-        while cache.len() > 512 { cache.pop_front(); }
-    }
+    *value = Some(result.clone());
     Ok(result)
 }
 
@@ -260,6 +270,31 @@ fn decode_with_encoding(exe: &Path, path: &Path, encoding: Option<String>) -> Op
 #[cfg(test)]
 mod mapping_tests {
     use super::*;
+
+    #[test]
+    fn concurrent_cold_mapping_runs_one_probe() {
+        use std::sync::{Barrier, atomic::{AtomicUsize, Ordering}};
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("rclone");
+        fs::write(&exe, b"fixture concurrent").unwrap();
+        let calls = AtomicUsize::new(0);
+        let start = Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let (exe, calls, start) = (&exe, &calls, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    let result = cached_mapping(exe, Path::new("special‛name"), &None, false, || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok::<_, ()>(PathBuf::from("decoded"))
+                    }).unwrap();
+                    assert_eq!(result, PathBuf::from("decoded"));
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn mapping_cache_uses_direction_encoding_and_executable_identity() {

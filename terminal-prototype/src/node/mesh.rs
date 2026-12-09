@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet}, fs::{self, File}, io::{BufReader, Write},
     path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex, OnceLock},
-    time::SystemTime,
 };
 
 const NORMAL_PROOF_BYTES: usize = 4 << 20;
@@ -363,7 +362,7 @@ pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port
     Ok(profile)
 }
 
-struct Snapshot { proof: Proof, view: View, wire: OnceLock<WireSnapshot> }
+struct Snapshot { proof: Proof, view: View, wire: OnceLock<Result<WireSnapshot, String>> }
 #[derive(Clone)]
 pub(super) struct WireSnapshot {
     pub value: Arc<Value>,
@@ -371,15 +370,17 @@ pub(super) struct WireSnapshot {
 }
 impl Snapshot {
     fn wire(&self) -> Result<WireSnapshot> {
-        if let Some(wire) = self.wire.get() { return Ok(wire.clone()); }
-        // Hash the same JSON Value representation used by the v1 wire protocol.
-        let value = serde_json::to_value(&self.proof)?;
-        let digest = hash(&serde_json::to_vec(&value)?);
-        let _ = self.wire.set(WireSnapshot {value: Arc::new(value), digest});
-        Ok(self.wire.get().expect("wire snapshot initialized").clone())
+        self.wire.get_or_init(|| {
+            // Serialize and hash exactly once, including simultaneous first
+            // handshakes. Preserve the original v1 JSON Value wire format.
+            let value = serde_json::to_value(&self.proof).map_err(|e| e.to_string())?;
+            let mut hasher = Sha256::new();
+            serde_json::to_writer(&mut hasher, &value).map_err(|e| e.to_string())?;
+            Ok(WireSnapshot {value: Arc::new(value), digest:hex(&hasher.finalize())})
+        }).as_ref().cloned().map_err(|error| anyhow!("{error}"))
     }
 }
-struct Cached { path: PathBuf, identity:(u64,u128), stamp: SystemTime, len:u64, data:Arc<Snapshot> }
+struct Cached { path: PathBuf, stamp: super::FileStamp, data:Arc<Snapshot> }
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
 
 
@@ -421,30 +422,31 @@ pub(super) fn readonly_grant_roster(
 
 fn load(state:&Path) -> Result<Option<Arc<Snapshot>>> {
     let path = directory(state).join("ledger.json");
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let file = match File::open(&path) {
         Ok(f) => f,
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound => {
-            ensure!(!has_history(state)?, "本机已登记的织域名册缺失，请恢复原状态目录。");
-            return Ok(None);
+        Err(e) => {
+            if cache.as_ref().is_some_and(|c| c.path == path) { *cache = None; }
+            if e.kind()==std::io::ErrorKind::NotFound {
+                ensure!(!has_history(state)?, "本机已登记的织域名册缺失，请恢复原状态目录。");
+                return Ok(None);
+            }
+            return Err(e.into());
         }
-        Err(e) => return Err(e.into()),
     };
-    let meta = file.metadata()?;
-    ensure!(meta.len() <= PROOF_LIMIT as u64, "织域名册过大。");
-    let stamp = meta.modified()?;
-    // Store only the identity. A retained read handle prevents Windows from
-    // atomically replacing the roster even when that handle shares deletion.
-    let identity = super::file_identity(&file, &meta);
-    let cached = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(c) = cached.as_ref().filter(|c| c.path==path && Some(c.identity)==identity && c.len==meta.len() && c.stamp==stamp) {
+    ensure!(file.metadata()?.len() <= PROOF_LIMIT as u64, "织域名册过大。");
+    // Share cold verification as well as the derived wire snapshot. Never
+    // retain a read handle after this load (Windows atomic replacement).
+    let stamp = super::snapshot_stamp(&file);
+    if let Some(c) = cache.as_ref().filter(|c| c.path == path && Some(c.stamp) == stamp) {
         return Ok(Some(Arc::clone(&c.data)));
     }
-    drop(cached);
+    if cache.as_ref().is_some_and(|c| c.path == path) { *cache = None; }
     let proof = serde_json::from_reader(BufReader::new(file))?;
     let data = Arc::new(checked(proof)?);
     mark_enrolled(state)?;
-    if let Some(identity) = identity {
-        *CACHE.lock().unwrap_or_else(|e|e.into_inner()) = Some(Cached {path,identity,stamp,len:meta.len(),data:Arc::clone(&data)});
+    if let Some(stamp) = stamp {
+        *cache = Some(Cached {path,stamp,data:Arc::clone(&data)});
     }
     Ok(Some(data))
 }
