@@ -479,6 +479,9 @@ mod tests {
         assert!(find("device.mesh.status").unwrap().read_only);
         assert!(find("project.workspace.remove").unwrap().destructive);
         assert!(!find("storage.directory.create").unwrap().destructive);
+        assert_eq!(availability(find("storage.directory.create").unwrap(),
+            &json!({"id":"local","local":true,"connection_state":"local","rclone_present":false}))["state"],
+            "candidate", "ordinary local mkdir must remain discoverable without Rclone");
     }
     #[test]
     fn m1_direct_and_generic_use_the_same_validation_and_annotations() {

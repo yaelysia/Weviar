@@ -1771,7 +1771,7 @@
   },
   {
     "id": "storage.directory.create",
-    "description": "在本机或成员设备的所选目录下创建一个子目录，返回其存储位置。不递归创建、不覆盖已有目录，不支持云盘。Create one child directory.",
+    "description": "在本机或成员设备的所选目录下创建一个子目录，返回其存储位置。普通本机路径无需 Rclone；成员设备及特殊编码路径需要 Rclone。不递归创建、不覆盖已有目录，不支持云盘。Create one child directory.",
     "keywords": [
       "新建目录",
       "创建文件夹",
@@ -1783,7 +1783,7 @@
       "development"
     ],
     "scope": "access_node",
-    "requires_rclone": true,
+    "requires_rclone": false,
     "read_only": false,
     "direct_tool": "create_directory",
     "schema": {
