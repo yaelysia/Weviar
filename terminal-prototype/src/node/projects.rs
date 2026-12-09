@@ -215,19 +215,27 @@ impl Catalog {
     }
 
     fn load(state: &Path, local: &mesh::Profile) -> Result<Arc<CatalogSnapshot>> {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        Self::load_cached(state, local, &mut cache)
+    }
+
+    fn load_cached(state: &Path, local: &mesh::Profile, cache: &mut Option<CachedCatalog>) -> Result<Arc<CatalogSnapshot>> {
         let path = state.join("projects").join(format!("{}.json", local.member));
         let file = match File::open(&path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return CatalogSnapshot::new(Self::default());
+            Err(e) => {
+                if cache.as_ref().is_some_and(|c| c.path == path) { *cache = None; }
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    return CatalogSnapshot::new(Self::default());
+                }
+                return Err(e.into());
             }
-            Err(e) => return Err(e.into()),
         };
         let stamp = super::snapshot_stamp(&file);
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = cache.as_ref().filter(|c| c.path == path && Some(c.stamp) == stamp) {
             return Ok(Arc::clone(&c.data));
         }
+        if cache.as_ref().is_some_and(|c| c.path == path) { *cache = None; }
         let table: Self = serde_json::from_reader(BufReader::new(file))?;
         table.validate()?;
         let data = CatalogSnapshot::new(table)?;
@@ -502,20 +510,24 @@ mod cache_tests {
             name: Record::new(&local.member, "first".into()), directories:BTreeMap::new(),
         });
         catalog.save(state.path(), &local).unwrap();
-        let first = Catalog::load(state.path(), &local).unwrap();
-        let next = Catalog::load(state.path(), &local).unwrap();
+        // Other mesh tests exercise distinct state directories in parallel.
+        // Test the actual cache implementation with its own single-entry slot.
+        let mut cache = None;
+        let first = Catalog::load_cached(state.path(), &local, &mut cache).unwrap();
+        let next = Catalog::load_cached(state.path(), &local, &mut cache).unwrap();
         assert!(Arc::ptr_eq(&first, &next));
         assert_eq!(first.digest, format!("{:x}", Sha256::digest(serde_json::to_vec(&catalog).unwrap())));
         catalog.projects.get_mut(&id).unwrap().name.set(&local.member, Some("other".into())).unwrap();
         let path = state.path().join("projects").join(format!("{}.json", local.member));
         mesh::durable_replace(&path, &serde_json::to_vec(&catalog).unwrap()).unwrap();
-        let changed = Catalog::load(state.path(), &local).unwrap();
+        let changed = Catalog::load_cached(state.path(), &local, &mut cache).unwrap();
         assert_ne!(first.digest, changed.digest);
         assert_eq!(changed.table.projects[&id].name.value.as_deref(), Some("other"));
         assert_eq!(first.table.projects[&id].name.value.as_deref(), Some("first"));
         mesh::durable_replace(&path, b"invalid json").unwrap();
-        assert!(Catalog::load(state.path(), &local).is_err());
+        assert!(Catalog::load_cached(state.path(), &local, &mut cache).is_err());
+        assert!(cache.is_none());
         std::fs::remove_file(path).unwrap();
-        assert!(Catalog::load(state.path(), &local).unwrap().table.projects.is_empty());
+        assert!(Catalog::load_cached(state.path(), &local, &mut cache).unwrap().table.projects.is_empty());
     }
 }
