@@ -89,7 +89,10 @@ impl Node {
     fn legacy_rpc(&self, id: &str, user: &str, token: &str, op: &str, params: Value) -> Result<Value> {
         let req = json!({"recipient":id,"account":user,"operation":op,"params":params});
         let (status, result) = self.peers.control(id, user, token, &req)?;
-        ensure!(status == 200 && result["endpoint"] == id, "目标账户尚未接受织域迁入。");
+        if status != 200 {
+            bail!("{}", result["error"].as_str().unwrap_or("目标账户尚未接受织域迁入。"));
+        }
+        ensure!(result["endpoint"] == id, "织域迁入响应来自其他设备。");
         ensure!(result["result"].get("error").is_none(), "原连接迁入失败。");
         Ok(result["result"].clone())
     }
@@ -109,22 +112,22 @@ impl Node {
             bail!("等待原连接完成节点能力探测。");
         }
         let user = str_field(&row,"ssh_user")?;
-        let info = self.legacy_rpc(id,user,&token,"legacy-mesh-status",json!({}))?;
+        let info = self.legacy_rpc(id,user,&token,"legacy-mesh-status",json!({})).context("检查对端 SSH 授权")?;
         ensure!(info["migration"] == 1, "目标不支持此版本的成员迁入。");
         self.legacy_key(id,&info["key"])?;
         let domain = self.migration_domain()?;
-        let own = self.mesh_profile()?;
+        let own = self.mesh_profile().context("核对本机入域资料")?;
         let response = self.legacy_rpc(id,user,&token,"legacy-mesh-offer",json!({
             "domain":domain, "endpoint":own.endpoint, "key":self.local()?["ssh_public_key"]
-        }))?;
+        })).context("获取对端签名名册")?;
         let (current, _) = self.peers.pairing(id)?;
         ensure!(current == token, "迁入期间原连接身份发生变化。");
         if response["proof"]["domain"] == domain {
             ensure!(mesh::standalone_active(&response["proof"])?.iter().any(|p|p.endpoint==id),
                 "原连接目标不是当前有效成员。");
-            mesh::merge(&self.state,&response["proof"])?;
+            mesh::merge(&self.state,&response["proof"]).context("保存对端成员名册")?;
         } else {
-            mesh::unify_migration(&self.state,&response,id)?;
+            mesh::unify_migration(&self.state,&response,id).context("合并双方签名名册")?;
         }
         self.apply_mesh()?;
         // If delivery fails, the committed roster is retained. The scheduler

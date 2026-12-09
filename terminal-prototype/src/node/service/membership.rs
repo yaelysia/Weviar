@@ -27,6 +27,7 @@ struct Schedule {
     busy: bool,
     next: Instant,
     due: BTreeMap<String,(Instant,u32)>,
+    migration_errors: BTreeMap<String,String>,
     signature: Vec<(String,String,String,u16)>,
     confirmed: BTreeSet<String>,
     reconcile: Instant,
@@ -51,7 +52,7 @@ impl Runtime {
             ssh_grants_seen: AtomicBool::new(false),
             inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
             schedule:Mutex::new(Schedule {projects_revision:0,busy:false,next:Instant::now(),due:BTreeMap::new(),
-                signature:vec![],confirmed:BTreeSet::new(),reconcile:Instant::now()}) }
+                migration_errors:BTreeMap::new(),signature:vec![],confirmed:BTreeSet::new(),reconcile:Instant::now()}) }
     }
 }
 
@@ -134,8 +135,11 @@ impl Node {
             };
             if let Some(name)=display.filter(|s|!s.is_empty()) {row["name"]=name.into();}
         }
-        view["migration_pending"]=json!(self.legacy_candidates());
+        let candidates = self.legacy_candidates();
+        view["migration_pending"]=json!(candidates);
         let plan=self.fabric.schedule.lock().unwrap();
+        view["migration_errors"]=json!(plan.migration_errors.iter()
+            .filter(|(id, _)| candidates.contains(id)).collect::<BTreeMap<_,_>>());
         let local=self.membership_identity();
         let mut pending:BTreeSet<_>=plan.signature.iter().filter(|_|view["domain"].is_string()).map(|(id,_,_,_)|id.clone())
             .filter(|id| id!=&local && !plan.confirmed.contains(id)).collect();
@@ -440,6 +444,7 @@ impl Node {
         if plan.busy || plan.next>now {return Ok(());}
         plan.next=now+Duration::from_secs(2);
         let mut tasks:BTreeSet<String>=self.legacy_candidates().into_iter().collect();
+        plan.migration_errors.retain(|id, _| tasks.contains(id));
         if self.fabric.view.lock().unwrap()["domain"].is_string() {
             let local=self.membership_identity();
             let active:BTreeSet<_>=plan.signature.iter().map(|(id,_,_,_)|id.as_str()).collect();
@@ -465,7 +470,8 @@ impl Node {
         let node=self.this.upgrade().context("节点已关闭。")?;
         drop(plan);
         thread::spawn(move || {
-            let was_sync=!outbox.contains_key(&id) && !node.legacy_candidates().contains(&id);
+            let migrating=!outbox.contains_key(&id) && node.legacy_candidates().contains(&id);
+            let was_sync=!outbox.contains_key(&id) && !migrating;
             let result=if let Some((path,recipient))=outbox.get(&id) {
                 node.deliver_departure(path,recipient)
             } else if !was_sync {
@@ -476,6 +482,13 @@ impl Node {
             let mut plan=node.fabric.schedule.lock().unwrap();
             plan.busy=false;
             if before != plan.signature { return; }
+            if migrating {
+                if let Err(error) = &result {
+                    plan.migration_errors.insert(id.clone(), format!("{error:#}"));
+                } else {
+                    plan.migration_errors.remove(&id);
+                }
+            }
             if was_sync && result.is_ok() {plan.confirmed.insert(id.clone());}
             let attempts=if result.is_ok(){0}else{plan.due.get(&id).map_or(1,|(_,n)|n.saturating_add(1))};
             let dirty = revision != plan.projects_revision && was_sync &&

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet}, fs::{self, File}, io::Write,
+    collections::{BTreeMap, BTreeSet}, fs::{self, File}, io::{BufReader, Write},
     path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex},
     time::SystemTime,
 };
@@ -365,8 +365,27 @@ pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port
 }
 
 struct Snapshot { proof: Proof, view: View }
-struct Cached { path: PathBuf, file:same_file::Handle, stamp: SystemTime, len:u64, data:Arc<Snapshot> }
+struct Cached { path: PathBuf, identity:(u64,u128), stamp: SystemTime, len:u64, data:Arc<Snapshot> }
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+
+#[cfg(unix)]
+fn ledger_identity(_: &File, metadata: &fs::Metadata) -> Option<(u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino().into()))
+}
+
+#[cfg(windows)]
+fn ledger_identity(file: &File, _: &fs::Metadata) -> Option<(u64, u128)> {
+    use std::{mem::size_of, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO};
+    let mut info = FILE_ID_INFO::default();
+    let result = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32)
+    };
+    let id = u128::from_le_bytes(info.FileId.Identifier);
+    (result != 0 && id != 0).then_some((info.VolumeSerialNumber, id))
+}
 
 fn verified_view(proof:&Proof)->Result<View> {
     let view=proof.verify()?;
@@ -417,15 +436,20 @@ fn load(state:&Path) -> Result<Option<Arc<Snapshot>>> {
     let meta = file.metadata()?;
     ensure!(meta.len() <= PROOF_LIMIT as u64, "织域名册过大。");
     let stamp = meta.modified()?;
-    let handle = same_file::Handle::from_file(file.try_clone()?)?;
+    // Store only the identity. A retained read handle prevents Windows from
+    // atomically replacing the roster even when that handle shares deletion.
+    let identity = ledger_identity(&file, &meta);
     let cached = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(c) = cached.as_ref().filter(|c| c.path==path && c.file==handle && c.len==meta.len() && c.stamp==stamp) {
+    if let Some(c) = cached.as_ref().filter(|c| c.path==path && Some(c.identity)==identity && c.len==meta.len() && c.stamp==stamp) {
         return Ok(Some(Arc::clone(&c.data)));
     }
     drop(cached);
-    let data = Arc::new(checked(serde_json::from_reader(file)?)?);
+    let proof = serde_json::from_reader(BufReader::new(file))?;
+    let data = Arc::new(checked(proof)?);
     mark_enrolled(state)?;
-    *CACHE.lock().unwrap_or_else(|e|e.into_inner()) = Some(Cached {path,file:handle,stamp,len:meta.len(),data:Arc::clone(&data)});
+    if let Some(identity) = identity {
+        *CACHE.lock().unwrap_or_else(|e|e.into_inner()) = Some(Cached {path,identity,stamp,len:meta.len(),data:Arc::clone(&data)});
+    }
     Ok(Some(data))
 }
 

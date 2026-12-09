@@ -881,7 +881,11 @@ function renderMembers() {
         $('mesh-code').value = '';
     }
     const pending = mesh.migration_pending || [];
-    show('mesh-pending', pending.length ? '等待自动迁入 · ' + pending.map(id => devices.get(id)?.name || id).join('、') : '');
+    show('mesh-pending', pending.length ? '等待自动迁入 · ' + pending.map(id => {
+        const name = devices.get(id)?.name || id;
+        const reason = mesh.migration_errors?.[id];
+        return reason ? `${name}（${reason}）` : name;
+    }).join('、') : '');
     const unsynced = mesh.pending_sync || [];
     show('mesh-propagation', unsynced.length ? (mesh.left ? '退出通知等待送达' : '成员变更等待同步') + ' · '
         + unsynced.map(id => devices.get(id)?.name || id).join('、') : '');

@@ -25,6 +25,23 @@ fn participant(state:&Path, endpoint:u8, generation:u8)->Profile {
 }
 
 #[test]
+fn cached_roster_allows_atomic_replacement_and_reads_the_new_proof() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let pa = participant(a.path(), 10, 1);
+    let pb = participant(b.path(), 20, 1);
+    seed(a.path(), &pa).unwrap();
+    seed(b.path(), &pb).unwrap();
+
+    let consent = migration_consent(b.path(), &domain(a.path()).unwrap().unwrap()).unwrap();
+    assert_eq!(active(a.path()).unwrap(), vec![pa.clone()]);
+    unify_migration(a.path(), &consent, &pb.endpoint).unwrap();
+    let roster = active(a.path()).unwrap();
+    assert_eq!(roster.len(), 2);
+    assert!(roster.contains(&pa) && roster.contains(&pb));
+}
+
+#[test]
 fn offline_roster_is_portable_and_old_retirement_does_not_revoke_rejoin() {
     let a=tempfile::tempdir().unwrap();
     let b=tempfile::tempdir().unwrap();

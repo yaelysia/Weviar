@@ -5,6 +5,7 @@
 ## 选择执行设备
 
 1. `list_devices`：默认列出本机、织域成员和待迁移连接，可从 membership 和 connection 读取成员与连接状态；include=["resources"] 获取已有采样；requires 筛选公布能力（例如 agent.codex.delegate）。cursor/limit 分页。
+   旧配对等待迁入时可继续使用原连接。中控台「织域成员」显示该设备最近一次迁入失败的原因。
    Windows 共享管理员公钥授权由目标 Windows 桌面发起。在线升级可自动提示，无可见桌面时在运行节点的同一账户下次登录提示。等待批准时原有 SSH 连接仍可用。 长期无桌面的 Windows 节点可从同一节点账户的管理员终端执行 Wevia.exe ssh-grants-install。 获批后由助手核对共享文件并处理成员公钥。
 2. 用完整设备 ID 调用 `get_device_status`，核对 ssh_account、platform、connection_state、connection。缓存采样与当前运行条件不同；unknown 不表示离线，ssh_only 不表示已接通节点管理。
 3. `get_system_resources(device)` 请求实际节点更新采样；`get_environment(device)` 和 `list_agent_providers(device)` 选择工具环境及可接单账户。必要时用 `list_processes(device,query)` 核对进程。
