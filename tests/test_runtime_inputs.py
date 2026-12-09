@@ -373,6 +373,47 @@ class RuntimeInputCheck(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'过期'):
                     activity.tool_image_chunk(self.project,self.sid,'image-2',0,8,8,revisions[2])
 
+    def test_late_image_capture_cannot_replace_or_invalidate_newer_snapshot(self):
+        for pause in ('after_validation','after_first_reference'):
+            with self.subTest(pause=pause):
+                with activity.IMAGE_LOCK:activity.IMAGE_CACHE.clear()
+                old=PNG+b'old';new=PNG+b'new-longer-image'
+                self.image_result(old)
+                entered=threading.Event();release=threading.Event();errors=[]
+                original_hash=activity.hashlib.sha256
+                original_reference=activity._image_reference
+                first_reference=True
+                def wait():
+                    entered.set()
+                    if not release.wait(5):raise RuntimeError('old reader was not released')
+                def blocked_hash(raw):
+                    if pause=='after_validation' and raw==old:wait()
+                    return original_hash(raw)
+                def blocked_reference(*args):
+                    nonlocal first_reference
+                    value=original_reference(*args)
+                    if pause=='after_first_reference' and threading.current_thread().name=='old-image-reader' and first_reference:
+                        first_reference=False;wait()
+                    return value
+                def capture_old():
+                    try:activity.tool_image_chunk(self.project,self.sid,'image-tool',0,0,8)
+                    except Exception as error:errors.append(error)
+                with patch.object(activity.hashlib,'sha256',side_effect=blocked_hash),patch.object(activity,'_image_reference',side_effect=blocked_reference):
+                    reader=threading.Thread(target=capture_old,name='old-image-reader');reader.start()
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        # Appending another result for the same tool changes its
+                        # authoritative journal offset while retaining the file.
+                        self.image_result(new,append=pause=='after_first_reference')
+                        current=activity.tool_image_chunk(self.project,self.sid,'image-tool',0,0,8)
+                    finally:release.set();reader.join(5)
+                self.assertFalse(reader.is_alive())
+                self.assertEqual(len(errors),1)
+                self.assertIsInstance(errors[0],ValueError)
+                self.assertIn('变化',str(errors[0]))
+                page=activity.tool_image_chunk(self.project,self.sid,'image-tool',0,8,8,current['revision'])
+                self.assertEqual(base64.b64decode(page['data']),new[8:16])
+
     def test_tool_image_pages_reject_changed_owner_object_and_expired_snapshot(self):
         self.image_result(PNG)
         first = activity.tool_image_chunk(self.project,self.sid,'image-tool',0,0,8)

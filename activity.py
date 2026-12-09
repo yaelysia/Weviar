@@ -370,7 +370,7 @@ def _image_record_end(path, end):
         return stream.read(1) == b'\n'
 
 
-def _cached_image(key, path, source, revision):
+def _cached_image(key, path, source, revision, captured_at):
     now = time.monotonic()
     with IMAGE_LOCK:
         for old in [key for key, value in IMAGE_CACHE.items() if now - value['used'] >= IMAGE_IDLE_SECONDS]:
@@ -395,6 +395,8 @@ def _cached_image(key, path, source, revision):
             return stamp
         with IMAGE_LOCK:
             if IMAGE_CACHE.get(key) is cached:
+                if cached['captured_at'] >= captured_at:
+                    raise ValueError('图片来源在并发读取时变化，请重新读取')
                 del IMAGE_CACHE[key]
     if revision is not None:
         raise ValueError('图片快照已过期或来源已变化，请从头读取')
@@ -410,9 +412,12 @@ def tool_image_chunk(route, session_id, identifier, index, offset=0, limit=65536
         raise ValueError('图片续读须保留首块返回的 revision')
     # Resolve the session/tool entry on every page. A cache never grants access
     # to a different route or to a removed/replaced journal object.
+    # Order captures before their first source observation, independently from
+    # LRU access times. A delayed reader must not evict a newer published image.
+    captured_at = time.monotonic_ns()
     path, position, source, stat = _image_reference(route, session_id, identifier, index)
     key = (str(path.resolve()), session_id, identifier, index)
-    cached = _cached_image(key, path, source, revision)
+    cached = _cached_image(key, path, source, revision, captured_at)
     if cached is None:
         with _image_reader():
             raw, kind, end = _read_image(path, position, session_id, identifier, index, IMAGE_BYTES)
@@ -422,12 +427,21 @@ def tool_image_chunk(route, session_id, identifier, index, offset=0, limit=65536
                 raise ValueError('图片来源在读取时变化，请重新读取')
             stat = current_stat
             cached = {'source':source, 'raw':raw, 'media_type':kind, 'revision':hashlib.sha256(raw).hexdigest(), 'end':end,
-                      'used':time.monotonic(), 'observed_size':stat.st_size, 'modified':stat.st_mtime_ns}
+                      'used':time.monotonic(), 'observed_size':stat.st_size, 'modified':stat.st_mtime_ns,
+                      'captured_at':captured_at}
             with IMAGE_LOCK:
-                IMAGE_CACHE.pop(key, None)
-                while IMAGE_CACHE and (len(IMAGE_CACHE) >= 8 or sum(len(v['raw']) for v in IMAGE_CACHE.values()) + len(raw) > IMAGE_CACHE_BYTES):
-                    IMAGE_CACHE.popitem(last=False)
-                IMAGE_CACHE[key] = cached
+                current = IMAGE_CACHE.get(key)
+                if current and current['captured_at'] >= captured_at:
+                    if current['source'] != source or current['revision'] != cached['revision']:
+                        raise ValueError('图片来源在并发读取时变化，请重新读取')
+                    cached = current
+                    cached['used'] = time.monotonic()
+                    IMAGE_CACHE.move_to_end(key)
+                else:
+                    IMAGE_CACHE.pop(key, None)
+                    while IMAGE_CACHE and (len(IMAGE_CACHE) >= 8 or sum(len(v['raw']) for v in IMAGE_CACHE.values()) + len(raw) > IMAGE_CACHE_BYTES):
+                        IMAGE_CACHE.popitem(last=False)
+                    IMAGE_CACHE[key] = cached
     raw = cached['raw']
     if offset > len(raw):
         raise ValueError('图片读取位置超出末尾')
