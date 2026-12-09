@@ -425,7 +425,7 @@ mod tests {
             assert!(names.insert(tool["name"].as_str().unwrap()));
         }
         let mut ids = std::collections::HashSet::new();
-        assert_eq!(operations().len(),103);
+        assert_eq!(operations().len(),105);
         for op in operations() {
             assert!(ids.insert(op.id.as_str()));
             if let Some(name) = &op.direct_tool {
@@ -506,10 +506,10 @@ mod tests {
         assert_eq!(a["matches"][0]["id"],"storage.transfer.start");
         let first=call("list_capabilities",json!({"limit":1})).unwrap();
         let groups=first["groups"].as_array().unwrap();
-        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),103);
-        assert_eq!(groups.iter().map(|v|v["direct_tools"].as_u64().unwrap()).sum::<u64>(),31);
+        assert_eq!(groups.iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),105);
+        assert_eq!(groups.iter().map(|v|v["direct_tools"].as_u64().unwrap()).sum::<u64>(),33);
         let storage=call("list_capabilities",json!({"domain":"storage","limit":1})).unwrap();
-        assert_eq!(storage["groups"].as_array().unwrap().iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),10);
+        assert_eq!(storage["groups"].as_array().unwrap().iter().map(|v|v["total"].as_u64().unwrap()).sum::<u64>(),12);
         let next=call("list_capabilities",json!({"limit":1,"cursor":first["next_cursor"]})).unwrap();
         assert!(next.get("groups").is_none());
     }
@@ -520,7 +520,7 @@ mod tests {
         assert!(r["matches"][0]["inputSchema"].is_object());
         let all=call("list_capabilities",json!({"domain":"storage","limit":2})).unwrap();
         assert_eq!(all["matches"].as_array().unwrap().len(),2);
-        assert_eq!(all["total"],10);
+        assert_eq!(all["total"],12);
         let mut cursor=all["next_cursor"].clone();
         let mut ids=all["matches"].as_array().unwrap().iter()
             .map(|row|row["id"].as_str().unwrap().to_owned()).collect::<std::collections::HashSet<_>>();
@@ -531,7 +531,7 @@ mod tests {
             }
             cursor=next["next_cursor"].clone();
         }
-        assert_eq!(ids.len(),10);
+        assert_eq!(ids.len(),12);
         let group=call("describe_capability",json!({"group":"agent.claude"})).unwrap();
         assert_eq!(group["operations"].as_array().unwrap().len(),41);
         let denied=call("list_capabilities",json!({"device":"shared","group":"agent.claude","available_only":true})).unwrap();
