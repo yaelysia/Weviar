@@ -289,7 +289,7 @@ list_project_agent_sessions 返回实际执行账户的项目会话及 task/sess
 
 返回的 task 含 owner_device、owner_account、kind=codex、id。保存原引用，通过 list_tasks(owner_device,kind="codex") 查找，通过 get_task(task) 接回真实执行状态；get_task_output 可分别读取 result/events/stderr，用 next_offset 翻页。根据 pending 中的原问题 request_id 调用 respond_to_task(task,request_id,answers)，answers 按实际问题 ID 填写，null 跳过；取消调用 cancel_task(task)。远端提交、回答和取消另传当前 connection，不复用旧代次。审批须依据真实请求与用户授权，不自动批准。accepted 仅表示受理；离线或未知时查询原任务，不重新派单。节点退出或控制连接断开不等于执行账户的持久服务退出。
 
-接回运行中的任务只读原 task；续接已完成且有原生线程的任务，使用新 request_id、session={action:"resume" 或 "fork",task_id:"codex_..."}。已知原生线程时也可用 session.thread_id 并提供实际 workspace。新执行路径需要目标账户的新版 Workbench helper、Codex CLI 和持久进程服务；旧节点不自动降级启动另一任务。节点管理 → Agent 页显示所选节点实际账户的 Codex 任务及取消入口。
+接回运行中的任务只读原 task；续接已完成且有原生线程的任务，使用新 request_id、session={action:"resume" 或 "fork",task_id:"codex_..."}。已知原生线程时也可用 session.thread_id：未绑定项目时提供实际 workspace，带 weviar_project 时省略 workspace/worktree/cwd，由所选主目录确定。项目主目录的实际路径在 Worker 启动模型前再次核对，排队期间符号链接改指向会拒绝本轮执行。新执行路径需要目标账户的新版 Workbench helper、Codex CLI 和持久进程服务；旧节点不自动降级启动另一任务。节点管理 → Agent 页显示所选节点实际账户的 Codex 任务及取消入口。
 
 受管 Claude 会话中的旧专有派单工具保留票据式调用和问题交接；其新任务同样由执行账户持有。普通 MCP 与旧票据参数不同，按工具实际 Schema 调用。协商 Tasks 的客户端需要完整 weviar_project 选择时，通过 call_capability(id="agent.codex.submit",arguments=...) 使用普通任务引用流程。历史任务继续使用原有读取入口，已保存的原生会话可续接。
 

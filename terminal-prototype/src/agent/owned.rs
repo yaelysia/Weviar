@@ -258,6 +258,12 @@ pub(super) fn refreshed_project(binding:&Value)->Result<Value> {
                 "项目主目录所属的成员身份已变化");
         }
     }
+    if let Some(expected) = binding["native_cwd"].as_str() {
+        // Dispatch already resolved this directory. A symlink retargeted while
+        // queued must not silently add a new root alongside the accepted cwd.
+        ensure!(provider::canonical(Path::new(text(context,"working_directory")?))? == Path::new(expected),
+            "原主目录的实际路径已变化，请从项目新建会话");
+    }
     Ok(context.clone())
 }
 
