@@ -21,6 +21,66 @@ fn location() -> Result<(PathBuf, bool)> {
 
 pub(super) type LegacyGrants = BTreeMap<String, BTreeSet<String>>;
 
+// Authorization is an OS projection, not just a function of the ledger.
+// Check the actual grant inputs and protected helper receipts before reusing
+// a successful projection. Unknown metadata is never a cache hit.
+pub(super) struct ProjectionStamp(Vec<(PathBuf, Option<super::FileStamp>)>);
+
+pub(super) fn grant_file_stamp(path: &Path) -> Option<Option<super::FileStamp>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    if !meta.is_file() { return None; }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)] {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return None; }
+        // The non-elevated node may read attributes but not the shared keys.
+        options.access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() { return None; }
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        if file.metadata().ok()?.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    super::snapshot_stamp(&file).map(Some)
+}
+
+impl ProjectionStamp {
+    fn capture(paths: Vec<PathBuf>) -> Option<Self> {
+        paths.into_iter().map(|path| Some((path.clone(), grant_file_stamp(&path)?)))
+            .collect::<Option<Vec<_>>>().map(Self)
+    }
+
+    pub(super) fn current(&self) -> bool {
+        self.0.iter().all(|(path, stamp)| grant_file_stamp(path) == Some(*stamp))
+    }
+
+    fn after_apply(state: &Path, file: &Path, shared: bool) -> Option<Self> {
+        let paths = vec![file.to_owned(), state.join("mesh/legacy-keys.json"),
+            state.join("mesh-legacy-candidates.json"), state.join("mesh/legacy-unlabelled.json"),
+            state.join("mesh/ssh-projected"), state.join("mesh-shared-admin")];
+        #[cfg(windows)]
+        let paths = if shared {
+            paths.into_iter().chain(windows_grants::projection_files(state).ok()?).collect()
+        } else { paths };
+        #[cfg(not(windows))]
+        let _ = shared;
+        Self::capture(paths)
+    }
+}
+
 pub(super) fn load_legacy(path: &Path) -> Result<LegacyGrants> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -278,13 +338,13 @@ fn grant_id(domain: &str, profile: &Profile) -> String {
 
 /// Returns only the endpoints whose unmanaged key would be widened by granting
 /// access. Other grants and retirements are committed in the same replacement.
-pub(super) fn apply(state: &Path, domain: &str, members: &[Profile], migrated: &LegacyGrants) -> Result<BTreeSet<String>> {
+pub(super) fn apply(state: &Path, domain: &str, members: &[Profile], migrated: &LegacyGrants) -> Result<(BTreeSet<String>, Option<ProjectionStamp>)> {
     #[cfg(windows)]
     let broker = windows_grants::binding(state)?.is_some();
     #[cfg(not(windows))]
     let broker = false;
     if !broker && members.is_empty() && migrated.is_empty() && !state.join("mesh/ssh-projected").try_exists()? {
-        return Ok(BTreeSet::new());
+        return Ok((BTreeSet::new(), None));
     }
     let (file, shared) = location()?;
     let id = |p: &Profile| grant_id(domain, p);
@@ -292,12 +352,14 @@ pub(super) fn apply(state: &Path, domain: &str, members: &[Profile], migrated: &
     #[cfg(windows)]
     if shared && broker {
         let blocked = windows_grants::project(state, &wanted, migrated)?;
-        return Ok(members.iter().filter(|p| blocked.contains(&id(p))).map(|p| p.endpoint.clone()).collect());
+        return Ok((members.iter().filter(|p| blocked.contains(&id(p))).map(|p| p.endpoint.clone()).collect(),
+            ProjectionStamp::after_apply(state, &file, shared)));
     }
-    if members.is_empty() && !file.try_exists()? { return Ok(BTreeSet::new()); }
+    if members.is_empty() && !file.try_exists()? { return Ok((BTreeSet::new(), None)); }
     if shared { check_shared_admin(state, &file)?; }
     let blocked = apply_file(state, &state.join("mesh/ssh-projected"), &file, shared, &wanted, migrated)?;
-    Ok(members.iter().filter(|p| blocked.contains(&id(p))).map(|p| p.endpoint.clone()).collect())
+    Ok((members.iter().filter(|p| blocked.contains(&id(p))).map(|p| p.endpoint.clone()).collect(),
+        ProjectionStamp::after_apply(state, &file, shared)))
 }
 
 #[cfg(test)]
@@ -326,6 +388,25 @@ mod tests {
         assert!(String::from_utf8_lossy(&bytes).contains("ssh-ed25519 new"));
         apply_file(&moved, &moved.join("mesh/ssh-projected"), &file, false, &Grants::new(), &empty).unwrap();
         assert_eq!(fs::read(file).unwrap(), prefix);
+    }
+
+    #[test]
+    fn projection_receipt_detects_external_grant_and_migration_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("authorized_keys");
+        let journal = tmp.path().join("journal");
+        fs::write(&file, b"first").unwrap();
+        let capture = || ProjectionStamp::capture(vec![file.clone(), journal.clone()]).unwrap();
+        let original = capture();
+        assert!(original.current());
+        fs::write(&journal, b"migration").unwrap();
+        assert!(!original.current());
+        let applied = capture();
+        super::super::transport::atomic(&file, b"other", false).unwrap();
+        assert!(!applied.current());
+        let replaced = capture();
+        fs::remove_file(&file).unwrap();
+        assert!(!replaced.current());
     }
 
     #[test]

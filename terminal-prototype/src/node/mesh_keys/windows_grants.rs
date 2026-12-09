@@ -67,6 +67,12 @@ fn installation(id: &str) -> Result<PathBuf> {
     Ok(known_folder(&FOLDERID_ProgramFiles)?.join(format!("{NAME}{id}")))
 }
 
+pub(super) fn projection_files(state: &Path) -> Result<Vec<PathBuf>> {
+    let dir = installation(&state_id(state)?)?;
+    Ok(["installed.json", "binding.json", "ssh-grants.exe", "status.json", "roster.json", "ssh-projected"]
+        .iter().map(|name| dir.join(name)).collect())
+}
+
 fn plain(path: &Path, directory: bool) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(metadata.is_dir() == directory && (directory || metadata.is_file())
@@ -463,16 +469,9 @@ fn run(state: &Path, wanted: Option<Grants>, migrated: LegacyGrants) -> Result<B
     let job = Job { id: id.clone(), wanted, migrated };
     let expected = job.digest()?;
     let status = installation(&name)?.join(job.status_file());
-    if job.wanted.is_some()
-        && status.metadata().and_then(|m| m.modified()).ok()
-            .and_then(|t| t.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(5))
-    {
-        if let Ok(previous) = json_file(&status) {
-            if previous["digest"] == expected && previous["applied"] == true {
-                return validate_result(&previous);
-            }
-        }
-    }
+    // A recent receipt alone cannot prove the actual authorized_keys file
+    // is unchanged. The node reuses projections with matching file stamps;
+    // an explicit helper call performs the real check.
     let manager = ServiceHandle::checked(unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) })?;
     let service = ServiceHandle::checked(unsafe { OpenServiceW(manager.0, wide(format!("{NAME}{name}")).as_ptr(), SERVICE_START) })
         .context("当前节点账户无法启动 SSH 授权助手。")?;

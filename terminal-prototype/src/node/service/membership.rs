@@ -7,7 +7,7 @@ use crate::node::{json_file, mesh_keys, write_json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Runtime {
-    projection: Mutex<Option<(String,String,String)>>,
+    projection: Mutex<Option<((String,String,String), mesh_keys::ProjectionStamp)>>,
     departures: Mutex<Option<departures::Queue>>,
     legacy: Mutex<BTreeSet<String>>,
     legacy_error: Mutex<Option<String>>,
@@ -283,7 +283,8 @@ impl Node {
         // Only successful projections of this exact roster and local identity
         // may be reused on routine handshakes. Explicit reconciliation, changes,
         // failures and retirements still run the full application.
-        if reuse && enrolled && projection_key.is_some() && *applied == projection_key
+        if reuse && enrolled && applied.as_ref().is_some_and(|(key, stamp)|
+            projection_key.as_ref() == Some(key) && stamp.current())
             && self.fabric.schedule.lock().unwrap().reconcile > Instant::now()
             && self.mesh_revocations_applied() {
             return Ok(());
@@ -308,12 +309,16 @@ impl Node {
         }
 
         let mut revocations_applied = true;
-        let migrated = match mesh_keys::load_legacy(&self.state.join("mesh/legacy-keys.json")) {
+        let legacy_path = self.state.join("mesh/legacy-keys.json");
+        let legacy_stamp = mesh_keys::grant_file_stamp(&legacy_path);
+        let migrated = match mesh_keys::load_legacy(&legacy_path) {
             Ok(mut keys) => { keys.retain(|id, _| known.contains(id) || left); keys }
             Err(e) => { revocations_applied = false; errors.push(format!("旧 SSH 授权：{e}")); BTreeMap::new() }
         };
+        let mut grant_stamp = None;
         let blocked = match mesh_keys::apply(&self.state, &domain, &wanted, &migrated) {
-            Ok(blocked) => {
+            Ok((blocked, stamp)) => {
+                grant_stamp = stamp;
                 if !blocked.is_empty() {
                     errors.push(format!("以下成员的 SSH 公钥已由其他配置管理：{}",
                         blocked.iter().map(String::as_str).collect::<Vec<_>>().join("、")));
@@ -379,7 +384,10 @@ impl Node {
             "revocations_applied":revocations_applied,"unavailable":!key_available,"conflicted":conflicted,"conflicts":conflict_rows,"members":rows,
             "error":error,"requires_shared_admin":error.as_deref().is_some_and(mesh_keys::needs_shared_admin)});
         if let Some(e) = error { bail!("{e}"); }
-        if enrolled && revocations_applied { *applied = projection_key; }
+        if enrolled && revocations_applied && legacy_stamp.is_some()
+            && legacy_stamp == mesh_keys::grant_file_stamp(&legacy_path) {
+            *applied = projection_key.zip(grant_stamp);
+        }
         Ok(())
     }
 
