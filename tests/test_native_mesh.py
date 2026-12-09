@@ -840,8 +840,13 @@ class ProjectRegistryTest(unittest.TestCase):
                 self.assertTrue(state['running'])
                 self.assertFalse(state['ssh_enabled'])
             create = {'name':'样例', 'device_id':a.endpoint, 'path':str(a.home), 'request_id':'1'*32}
+            revision = lambda: a.mcp('call_capability', {'id':'device.mesh.status'})['projects_revision']
+            before_create = revision()
             created = project(a, 'project.workspace.create', **create)
+            created_revision = revision()
+            self.assertGreater(created_revision, before_create)
             self.assertEqual(project(a, 'project.workspace.create', **create), created)
+            self.assertEqual(revision(), created_revision, 'an idempotent retry must not reschedule member sync')
             self.assertIn('error', a.mcp('create_project', create, error=True))
             self.assertIn('error', project(a, 'project.workspace.create', **create, local_incarnation='0'*32, error=True))
             pid = created['project_id']

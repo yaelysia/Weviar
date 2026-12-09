@@ -144,8 +144,9 @@ mod tests {
         let request = json!({"name":"离线项目","device_id":remote.endpoint,"member":remote.member,
             "incarnation":remote.incarnation,"path":missing,"local_incarnation":local.incarnation,"request_id":"a".repeat(32)});
         project_identity(&request, true, true).unwrap();
-        let first = projects::edit(a.path(), "project-create", &request).unwrap();
-        assert_eq!(projects::edit(a.path(), "project-create", &request).unwrap(), first);
+        let (first, changed) = projects::edit(a.path(), "project-create", &request).unwrap();
+        assert!(changed);
+        assert_eq!(projects::edit(a.path(), "project-create", &request).unwrap(), (first.clone(), false));
         assert!(!missing.exists(), "registration must not create physical directories");
         let listed = projects::list(a.path(), &[], "fixture", None).unwrap();
         assert_eq!(listed["projects"][0]["directories"][0]["device_online"], false);

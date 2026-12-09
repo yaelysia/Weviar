@@ -401,7 +401,7 @@ fn enrolled(state: &Path) -> Result<(mesh::Profile, Vec<mesh::Profile>)> {
     Ok((local, active))
 }
 
-pub(super) fn edit(state: &Path, action: &str, v: &Value) -> Result<Value> {
+pub(super) fn edit(state: &Path, action: &str, v: &Value) -> Result<(Value, bool)> {
     let _guard = mesh::lock(state)?;
     let (local, active) = enrolled(state)?;
     ensure!(v.get("local_incarnation").is_none_or(|id| id == local.incarnation.as_str()),
@@ -409,7 +409,7 @@ pub(super) fn edit(state: &Path, action: &str, v: &Value) -> Result<Value> {
     let mut table = Catalog::load(state, &local)?.table.clone();
     let (result, changed) = table.edit(action, v, &local, &active)?;
     if changed { table.save(state, &local)?; }
-    Ok(result)
+    Ok((result, changed))
 }
 
 pub(super) fn list(state: &Path, peers: &[Value], local_name: &str, selected: Option<&str>) -> Result<Value> {

@@ -611,8 +611,8 @@ impl Node {
             "project-list" => self.project_list(None),
             "project-create" | "project-rename" | "project-remove" | "project-directory-add"
             | "project-directory-update" | "project-directory-remove" => {
-                let result = super::projects::edit(&self.state, op, v)?;
-                self.schedule_project_sync();
+                let (result, changed) = super::projects::edit(&self.state, op, v)?;
+                if changed { self.schedule_project_sync(); }
                 Ok(result)
             }
             "node-manage" => manage::invoke(

@@ -478,7 +478,7 @@ fn offline_project_edits_merge_per_registration_and_deletions_survive_replay() {
 
     let first = projects::edit(a.path(), "project-create", &json!({
         "name":"工具集","device_id":pa.endpoint,"path":a.path()
-    })).unwrap();
+    })).unwrap().0;
     let pid = first["project_id"].as_str().unwrap();
     let did = &first["directory_id"];
     let start = projects::snapshot(a.path(), &pa, &pb).unwrap().table.clone();
@@ -545,8 +545,9 @@ fn project_retries_preserve_identity_and_the_accepted_enrollment() {
 
     let create = json!({"request_id":"a".repeat(32),"local_incarnation":local.incarnation,
         "device_id":local.endpoint,"path":a.path(),"name":"项目"});
-    let first = projects::edit(a.path(), "project-create", &create).unwrap();
-    assert_eq!(projects::edit(a.path(), "project-create", &create).unwrap(), first);
+    let (first, changed) = projects::edit(a.path(), "project-create", &create).unwrap();
+    assert!(changed);
+    assert_eq!(projects::edit(a.path(), "project-create", &create).unwrap(), (first.clone(), false));
     let mut stale = create.clone();
     stale["local_incarnation"] = "0".repeat(32).into();
     assert!(projects::edit(a.path(), "project-create", &stale).is_err());
@@ -555,8 +556,9 @@ fn project_retries_preserve_identity_and_the_accepted_enrollment() {
     assert!(projects::edit(a.path(), "project-create", &stale).is_err());
     let mut add = json!({"request_id":"b".repeat(32),"project_id":first["project_id"],
         "device_id":remote.endpoint,"path":r"D:\source"});
-    let extra = projects::edit(a.path(), "project-directory-add", &add).unwrap();
-    assert_eq!(projects::edit(a.path(), "project-directory-add", &add).unwrap(), extra);
+    let (extra, changed) = projects::edit(a.path(), "project-directory-add", &add).unwrap();
+    assert!(changed);
+    assert_eq!(projects::edit(a.path(), "project-directory-add", &add).unwrap(), (extra.clone(), false));
     let peer = json!({"endpoint":remote.endpoint,"mesh_member":remote.member,"mesh_incarnation":remote.incarnation,
         "result":{"node":{"endpoint":remote.endpoint},"resources":{"sampled_at":1}}, "last_checked":"2000-01-01T00:00:00Z"});
     let mut peers = [peer];
@@ -573,15 +575,15 @@ fn project_retries_preserve_identity_and_the_accepted_enrollment() {
     assert_eq!(online(&peers), false);
     assert_eq!(projects::list(a.path(), &peers, "本机", Some("missing")).unwrap()["projects"], json!([]));
 
-    projects::edit(a.path(), "project-directory-remove", &extra).unwrap();
-    projects::edit(a.path(), "project-directory-remove", &extra).unwrap();
+    assert!(projects::edit(a.path(), "project-directory-remove", &extra).unwrap().1);
+    assert!(!projects::edit(a.path(), "project-directory-remove", &extra).unwrap().1);
     assert!(projects::edit(a.path(), "project-directory-add", &add).is_err());
     add["device_id"] = local.endpoint.clone().into();
     add["path"] = "relative/directory".into();
     add["request_id"] = "d".repeat(32).into();
     assert!(projects::edit(a.path(), "project-directory-add", &add).is_err());
-    projects::edit(a.path(), "project-remove", &first).unwrap();
-    projects::edit(a.path(), "project-remove", &first).unwrap();
+    assert!(projects::edit(a.path(), "project-remove", &first).unwrap().1);
+    assert!(!projects::edit(a.path(), "project-remove", &first).unwrap().1);
     assert!(projects::edit(a.path(), "project-create", &create).is_err());
 }
 
@@ -597,16 +599,16 @@ fn a_project_with_all_concurrently_removed_directories_can_be_repaired_without_r
     adopt(b.path(), &roster, &pb).unwrap();
     adopt(c.path(), &roster, &pc).unwrap();
 
-    let first = projects::edit(a.path(), "project-create", &json!({"device_id":pa.endpoint,"path":a.path(),"name":"保留项目"})).unwrap();
+    let first = projects::edit(a.path(), "project-create", &json!({"device_id":pa.endpoint,"path":a.path(),"name":"保留项目"})).unwrap().0;
     let pid = &first["project_id"];
-    let second = projects::edit(a.path(), "project-directory-add", &json!({"project_id":pid,"device_id":pb.endpoint,"path":b.path()})).unwrap();
+    let second = projects::edit(a.path(), "project-directory-add", &json!({"project_id":pid,"device_id":pb.endpoint,"path":b.path()})).unwrap().0;
     let original = projects::snapshot(a.path(), &pa, &pb).unwrap().table.clone();
     projects::incorporate(b.path(), &pb, &pa, original.clone()).unwrap();
     projects::incorporate(c.path(), &pc, &pa, original.clone()).unwrap();
 
     projects::edit(a.path(), "project-directory-remove", &first).unwrap();
     projects::edit(b.path(), "project-directory-remove", &second).unwrap();
-    let third = projects::edit(c.path(), "project-directory-add", &json!({"project_id":pid,"device_id":pc.endpoint,"path":c.path()})).unwrap();
+    let third = projects::edit(c.path(), "project-directory-add", &json!({"project_id":pid,"device_id":pc.endpoint,"path":c.path()})).unwrap().0;
     let x = projects::snapshot(a.path(), &pa, &pb).unwrap().table.clone();
     let y = projects::snapshot(b.path(), &pb, &pa).unwrap().table.clone();
     let z = projects::snapshot(c.path(), &pc, &pa).unwrap().table.clone();
