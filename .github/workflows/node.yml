@@ -62,7 +62,7 @@ jobs:
         if: runner.os == 'Linux'
         run: python -B -m unittest -v tests.test_native_mesh
       - name: 验证原生业务入口及兼容适配
-        run: python -B -m unittest -v tests.test_native_system tests.test_native_peer tests.test_native_codex tests.test_native_http tests.test_node_codex_dispatch tests.test_github_events tests.test_skill_references
+        run: python -B -m unittest -v tests.test_native_system tests.test_native_peer tests.test_native_codex tests.test_native_http tests.test_node_codex_dispatch tests.test_project_agents_mcp tests.test_github_events tests.test_skill_references
       - name: 验证节点能力与更新流程
         shell: bash
         run: |

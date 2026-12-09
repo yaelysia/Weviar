@@ -162,7 +162,7 @@ Claude Code 继续使用独立控制台，采用与中控台相同的灰蓝色�
 
 在「本机连接设置 → Agent 接入」可复制 Wevia MCP 地址并安装 `workbench-remote` Skill。Skill 安装到当前账户的用户级目录，新开的 Agent 会话可用它操作本机成员设备。也可用 `wevia agent-install --agent claude-code` 或 `--agent codex` 安装，Windows 使用 `Wevia.exe`。
 
-节点启动后会用当前分发包刷新同一状态目录下已安装的托管 Skill（入口 SKILL.md 与 references 下六份指南一起安装/更新）。原先 Agent 会话可能仍在使用启动时加载的 Skill，更新后可开新会话，或在支持的受管 Claude 会话中重新加载 Skills。自定义同名 Skill、用户自己的参考文件和绑定到另一节点状态的 Skill 保留；托管参考文件与自定义文件同名时拒绝覆盖并保留原入口，避免影响节点启动。
+节点启动后会用当前分发包刷新同一状态目录下已安装的托管 Skill（入口 SKILL.md 与 references 下七份指南一起安装/更新）。原先 Agent 会话可能仍在使用启动时加载的 Skill，更新后可开新会话，或在支持的受管 Claude 会话中重新加载 Skills。自定义同名 Skill、用户自己的参考文件和绑定到另一节点状态的 Skill 保留；托管参考文件与自定义文件同名时拒绝覆盖并保留原入口，避免影响节点启动。
 
 CLI 随节点包提供，复用本机已有的 Pigeons 和 OpenSSH 配置。`devices` 列出节点，`ssh <设备> -- <命令>` 直接返回远端输出和退出码，`attach <设备> <会话 ID>` 接回持久终端。Skill 内记录可直接执行的 CLI 路径。需要在 WSL 使用 Agent 时，SSH 链路也必须在该运行环境内可用。
 
@@ -196,9 +196,22 @@ M0—M5 在正式 Rust 节点提供以下核心直接工具。工具名称和能
 | `get_device_status` | `device.directory.get` | 查询单个设备的已知状态、连接、能力和资源 |
 | `get_system_resources` | `system.resources.get` | 经本地或远端既有管理入口请求资源刷新，返回当前采样 |
 | `list_storage_sources` | `storage.source.list` | 发现本机、成员设备和本机 Rclone 云盘的存储来源 |
-| `browse_files` | `storage.directory.browse` | 按现有位置、检索、排序及游标浏览目录 |
+| `browse_files` | `storage.directory.browse` | 浏览目录；project_directory=true 可确认目录原生路径 |
+| `create_directory` | `storage.directory.create` | 在本机或成员设备的已有目录下新建一个子目录 |
+| `get_file_info` | `storage.file.info` | 查询单个文件的大小和修改时间 |
+| `read_file` | `storage.file.read` | 分页读取同次捕获的文本快照 |
+| `list_projects` | `project.workspace.list` | 查询当前织域项目、目录和可登记成员身份 |
+| `get_project_workspace` | `project.workspace.get` | 按执行设备读取项目最新目录和访问位置 |
+| `create_project` | `project.workspace.create` | 创建项目及首个目录登记 |
+| `add_project_directory` | `project.directory.add` | 增加项目目录登记 |
 | `list_claude_projects` | `agent.claude.projects` | 查询实际执行节点的 Claude 项目 |
-| `list_claude_sessions` | `agent.claude.sessions` | 查询实际项目的 Claude 会话 |
+| `list_claude_sessions` | `agent.claude.sessions` | 查询实际项目的 Claude 会话；refresh=true 请求刷新索引 |
+| `list_project_agent_sessions` | `project.agent.sessions` | 列出执行账户的项目 Agent 会话及原所有者引用 |
+| `open_project_claude_session` | `agent.claude.project_open` | 准备项目 Claude 草稿或恢复原绑定会话 |
+| `send_claude_message` | `agent.claude.send` | 向原生会话发送消息 |
+| `get_claude_session` | `agent.claude.state` | 查询会话状态及待交互项 |
+| `respond_to_claude` | `agent.claude.respond` | 回应真实原生确认或问答 |
+| `interrupt_claude` | `agent.claude.interrupt` | 请求中断当前轮次 |
 | `get_environment` | `system.environment.get` | 查询所选节点开发环境与工具版本 |
 | `list_processes` | `system.process.list` | 查询进程快照及实际启动身份 |
 | `list_agent_providers` | `agent.provider.list` | 查询 Agent 运行环境、接单状态及管理任务 |
@@ -242,6 +255,16 @@ M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`devic
 
 复制参数 source、destination 使用真实存储位置对象，destination 为已有目标目录，跨成员设备复制须保留来源返回的 connection。返回 job 和 owner_device；列表及日志可按所有者节点查询；M2 新节点还支持远端逐文件结果和取消，远端取消需要当前连接代次。云盘流量、容量和策略通过 storage.cloud.summary/capacity 查询；set_policy 接受完整 policy，额度以字节、速率以字节/秒表示，null 表示不限。管理安装、更新、电源操作返回原有受理/任务结果，通过相应状态查询跟进，不把受理当作完成。
 
+### 项目登记、文件读取与状态
+
+项目能力复用面板的登记与同步业务。list_projects 返回当前名册中的完整设备和成员身份；创建、添加、更新目录携带所属成员的 device_id/member/incarnation，登记写操作还携带接入节点的 local_incarnation。创建和添加的 request_id 为 32 位小写十六进制。登记允许成员离线，不要求物理目录已存在；实际执行时重新核验账户及路径。project.workspace.rename/remove 和 project.directory.update/remove 经通用入口调用；移除只改登记并保留物理文件，旧请求不能恢复被移除的登记。
+
+在线选择目录时，browse_files(project_directory=true) 返回可确认的 native_path 或 null；create_directory 复用本机和 peer 的单层创建，不支持云盘，也不覆盖已有项。项目读取、启动与续接的完整参数流程见 [项目操作指南](skills/workbench-remote/references/projects.md)。
+
+read_file 读取最大 1 MiB 的 UTF-8 或带 BOM 的 UTF-16，offset/next_offset 按 Unicode 字符计数。首段返回 revision、sampled_at 和 consistency=snapshot；续页使用原 revision，读取同次捕获内容。普通本机路径无需 Rclone。远端首次捕获沿用既有传输并发、同云盘互斥、额度与限速；续页不重复完整下载。每页重新核验当前来源、账号/成员/连接及可观察的对象元数据；失效后从头重读。快照空闲 120 秒过期，总缓存最多 16 MiB、32 项；内部读取任务不挤占用户传输历史，失败前的下载流量也会结算。
+
+device.mesh.status 提供当前接入节点的成员身份、冲突、迁入、同步和撤权诊断，只读且不返回凭据。list_devices/get_device_status 的 membership 依据真实名册状态；不能由 domain 非空推断 active。ssh_enabled 独立于 gateway 的 running；旧目标缺字段时为 null。成员创建、接纳、退出和退役仍仅由面板办理。
+
 ### M2 命令、终端与任务
 
 短命令使用 `run_command`：device、command、可选绝对 cwd、shell（native/sh/powershell）、timeout_seconds（1—30，默认 15）、output_limit（每流最大 65536 字节）。远端执行另传当前 connection。原生 SSH-only 账户可明确选择 shell="ssh"，command 按远端登录 Shell 原样执行，不另传 cwd；SSH 255 或连接超时只能确认结果未知。普通命令退出码非零会返回真实 exit_code、stdout、stderr，而非 MCP 协议错误。native 结构化执行复用已安装 Workbench helper，不自动降级重放命令。
@@ -260,13 +283,19 @@ M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`devic
 
 普通 MCP 使用 list_codex_devices 选择目标，list_codex_models(device) 查询模型。delegate_to_codex 传 device、request_id、workspace（执行设备实际绝对目录）、task；固定目标 review 不传 task。request_id 是调用方保存的 24 位小写十六进制字符串，对应 codex_ 前缀任务 ID。同一提交重试必须使用相同 ID 和参数。默认只读，只有获授权才传 write=true。支持可选 worktree、cwd、model、reasoning_effort、images、output_schema、review、expect_head 等，按实际 Schema 填写。
 
+项目派单增加 weviar_project={project_id,directory_id,working_directory,member,incarnation}，与 get_project_workspace 返回的所选目录严格比对；此模式不再填写 workspace/worktree/cwd。write 默认仍为 false，模型、思考、审查、原生续接、输出 Schema 等参数完整保留。普通 project 字符串仅作标签。新项目接口要求目标公布 project.agent.mcp.v1，旧节点明确提示升级；同一 request_id 的已受理重试取回原收据，不因目录后来消失而重开任务。
+
+list_project_agent_sessions 返回实际执行账户的项目会话及 task/session_ref。Codex 可恢复列表只含已结束且有原生线程的记录，活跃任务仍用 list_tasks；新轮次使用新 request_id。open_project_claude_session 在所选主目录准备草稿或恢复原会话，返回 device、owner_account、实际原生 id/session，不返回浏览器访问凭据。新草稿不启动模型；恢复原会话可能继续既有待发消息，本次打开不添加消息。Claude 模型和思考设置使用 runtime_apply，发消息、状态、回应和中断有四个直接工具。后续调用保留 session_ref 中的账户，配对账户变化时拒绝访问。
+
 返回的 task 含 owner_device、owner_account、kind=codex、id。保存原引用，通过 list_tasks(owner_device,kind="codex") 查找，通过 get_task(task) 接回真实执行状态；get_task_output 可分别读取 result/events/stderr，用 next_offset 翻页。根据 pending 中的原问题 request_id 调用 respond_to_task(task,request_id,answers)，answers 按实际问题 ID 填写，null 跳过；取消调用 cancel_task(task)。远端提交、回答和取消另传当前 connection，不复用旧代次。审批须依据真实请求与用户授权，不自动批准。accepted 仅表示受理；离线或未知时查询原任务，不重新派单。节点退出或控制连接断开不等于执行账户的持久服务退出。
 
 接回运行中的任务只读原 task；续接已完成且有原生线程的任务，使用新 request_id、session={action:"resume" 或 "fork",task_id:"codex_..."}。已知原生线程时也可用 session.thread_id 并提供实际 workspace。新执行路径需要目标账户的新版 Workbench helper、Codex CLI 和持久进程服务；旧节点不自动降级启动另一任务。节点管理 → Agent 页显示所选节点实际账户的 Codex 任务及取消入口。
 
-受管 Claude 会话中的旧专有派单工具保留票据式调用和问题交接；其新任务同样由执行账户持有。普通 MCP 与旧票据参数不同，按工具实际 Schema 调用。历史任务继续使用原有读取入口，已保存的原生会话可续接。
+受管 Claude 会话中的旧专有派单工具保留票据式调用和问题交接；其新任务同样由执行账户持有。普通 MCP 与旧票据参数不同，按工具实际 Schema 调用。协商 Tasks 的客户端需要完整 weviar_project 选择时，通过 call_capability(id="agent.codex.submit",arguments=...) 使用普通任务引用流程。历史任务继续使用原有读取入口，已保存的原生会话可续接。
 
-通过 describe_capability(group="agent.claude") 可查询 41 项规范操作（含原十项）。这些规范操作在远端写入时必须传入所选设备当前的 `connection`；本机省略。旧式十项调用继续沿用原有接口。新增原生会话管理、工具详情及图片、原生任务操作、附件上传/预览/分页读取/移除及带附件发送、文件建议、项目设置、规则、模型目录、运行设置、权限模式、用量和扩展管理。依赖特定 Claude SDK 或组件版本的操作以目标实际能力为准。GitHub 监听和 MCP 自动恢复见 M4。
+通过 describe_capability(group="agent.claude") 可查询当前完整的规范操作（含原十项）。这些规范操作在远端写入时必须传入所选设备当前的 `connection`；本机省略。旧式十项调用继续沿用原有接口。新增原生会话管理、工具详情及图片、原生任务操作、附件上传/预览/分页读取/移除及带附件发送、文件建议、项目设置、规则、模型目录、运行设置、权限模式、用量和扩展管理。依赖特定 Claude SDK 或组件版本的操作以目标实际能力为准。GitHub 监听和 MCP 自动恢复见 M4。
+
+agent.claude.tool_image 和 attachment_image 对 PNG/JPEG/GIF/WebP 的完整图片返回标准 MCP ImageContent，并保留 structuredContent，单次内联上限 2 MiB。大工具图使用 tool_image_read，单图至多 16 MiB、每块至多 65536 字节，续页保留 revision；附件继续用 attachment_read。分片保持 JSON 字节数据，不包装成无法显示的图片块。工具图片快照空闲 120 秒失效，最多 32 MiB、8 项，始终核验原项目/会话/工具来源。list_claude_sessions 的 refresh 为布尔值；check_cli_update 和 set_cli_update_settings 进入组件现有检查与设置业务，设置按实际执行账户生效。
 
 ### M4 GitHub 监听与 MCP 自愈
 
@@ -294,7 +323,7 @@ list_tasks(owner_device,kind="github")、get_task(task)、get_task_output(task,s
 
 ### M5 Agent 工作流与兼容
 
-Skill 入口保留原 workbench-remote 名称与安装位置，只按需加载六份参考指南：设备/系统、终端/任务、存储、Codex、Claude、GitHub 事件。各指南描述真实工作流与状态语义，参数以当前 MCP 的 Schema 为准。安装 Skill 不会替客户端改写 MCP 配置。
+Skill 入口保留原 workbench-remote 名称与安装位置，只按需加载七份参考指南：设备/系统、项目、终端/任务、存储、Codex、Claude、GitHub 事件。各指南描述真实工作流与状态语义，参数以当前 MCP 的 Schema 为准。安装 Skill 不会替客户端改写 MCP 配置。
 
 list_capabilities 支持直接工具名精确查找（例如 copy_files）、中英文关键词、域/组及场景筛选；无查询条件的第一页 summary 还返回 groups 概览（总操作数及直接工具数），不用逐页猜能力分类。detail="schema" 一次返回命中操作的参数定义。已知工具或规范 ID 可直接调用。能力可用性来自已有连接和采样，不会为检索逐台启动组件或探测模型。
 
