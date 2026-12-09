@@ -977,17 +977,7 @@ impl manage::Host for Node {
             (l.running, l.port, l.generation)
         };
         fn keys(port: u16) -> Result<HashSet<(String, String)>> {
-            let bytes = update::output(
-                Command::new(transport::ssh_program("ssh-keyscan")).args([
-                    "-T",
-                    "3",
-                    "-p",
-                    &port.to_string(),
-                    "127.0.0.1",
-                ]),
-                6,
-                256 << 10,
-            )?;
+            let bytes = transport::scan_local_host_keys(port, 6)?;
             let set: HashSet<_> = String::from_utf8_lossy(&bytes)
                 .lines()
                 .filter_map(|l| {

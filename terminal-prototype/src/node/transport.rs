@@ -26,6 +26,33 @@ pub fn ssh_program(name: &str) -> String {
     }
 }
 
+#[cfg(windows)]
+fn git_keyscan() -> Option<PathBuf> {
+    let git = super::components::user_executable("git");
+    git.iter().flat_map(|exe| exe.ancestors().skip(2).take(3))
+        .map(|root| root.join("usr/bin/ssh-keyscan.exe"))
+        .chain(["ProgramFiles", "ProgramW6432"].into_iter().filter_map(std::env::var_os)
+            .map(|root| PathBuf::from(root).join("Git/usr/bin/ssh-keyscan.exe")))
+        .chain(std::env::var_os("LOCALAPPDATA").map(|root|
+            PathBuf::from(root).join("Programs/Git/usr/bin/ssh-keyscan.exe")))
+        .find(|path| path.is_file())
+}
+
+pub(super) fn scan_local_host_keys(port: u16, timeout: u64) -> Result<Vec<u8>> {
+    let port = port.to_string();
+    let scan = |program: &std::ffi::OsStr| super::update::output(Command::new(program)
+        .args(["-T", "3", "-p", &port, "127.0.0.1"]), timeout, 256 << 10);
+    let system = ssh_program("ssh-keyscan");
+    let result = scan(std::ffi::OsStr::new(&system));
+    #[cfg(windows)]
+    if result.is_err() {
+        if let Some(program) = git_keyscan() {
+            return scan(program.as_os_str()).context("Git 附带的 SSH 主机公钥探测也失败了。");
+        }
+    }
+    result
+}
+
 pub fn quiet(command: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {

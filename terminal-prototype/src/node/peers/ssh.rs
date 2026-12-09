@@ -209,7 +209,7 @@ impl Peers {
         if status == 200 {
             if value["protocol"] == 1 && value["endpoint"] == id {
                 if let Some(info) = Record::parse(&value, id, 0) {
-                    node = json!({"name":info.name,"platform":info.platform,"capabilities":info.capabilities,
+                    node = json!({"endpoint":id,"name":info.name,"platform":info.platform,"capabilities":info.capabilities,
                         "version":value["version"].as_str().unwrap_or("")});
                     if value["mesh_migration_version"] == 1 { node["mesh_migration_version"] = 1.into(); }
                     if shared && value["control_version"] == 1 {

@@ -417,6 +417,8 @@ class MeshTransportTest(unittest.TestCase):
 
             panel = json.loads(a.await_get('/api/nodes', 200, probed))
             peer = next(p for p in panel['storage_devices'] if p['id'] == 'peer/' + b.endpoint)
+            project_target = next(d for d in a.op('project-list')['devices'] if d['device_id'] == b.endpoint)
+            self.assertTrue(project_target['available'], project_target)
             bound = {'source': peer['id'], 'connection': peer['connection']}
             folder = b.home / 'member-storage'
             folder.mkdir()

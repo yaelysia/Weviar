@@ -23,6 +23,8 @@ Windows、Linux 和 macOS 设备可独立运行节点。节点面板在本机的
 
 从 0.8.23 或更早版本升级时，已安装的旧版助手也需要更新一次。可从新版启动器执行同一条命令，原有授权记录会保留。等待更新期间，尚未迁入的旧配对可以继续连接。
 
+Windows 系统自带的 `ssh-keyscan` 超时或失败时，织域可以使用本机已有 Git for Windows 附带的探测器读取实际 SSH 监听端口的主机公钥。
+
 ## Linux 和 macOS 节点包
 
 解压后运行 `./wevia`，普通节点直接使用包内 Rust 程序，跨设备连接需要 OpenSSH 客户端。使用可选的 Claude Code 控制台时需要 Python 3.10+。无桌面环境可运行 `./wevia start`，停止时运行 `./wevia stop`。可在「本机连接设置」启用接入，或启动时加 `--ssh-port 22`。

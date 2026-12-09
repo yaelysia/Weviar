@@ -12,7 +12,7 @@ Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行�
 
 - 所有节点拥有同一控制面板。Pigeons/Iroh 负责连通，OpenSSH 负责账户授权与主机密钥校验。共享发现只用于定位设备，成员名册用于配置受管访问。创建、加入、退出和退役均由面板办理，不在 MCP 增加或映射成员写操作。管理写请求绑定目标及当前连接代次，断线后不自动重放不确定结果。
 - Web 入口沿用 nodes.html/nodes.js/storage.js/management.js。正式节点从 terminal-prototype/src/bin/wevia.rs 进入 node/http.rs，业务编排在 node/service.rs，SSE 共享采样在 node/events.rs。系统接口见 system.rs 和 system/，Python 专项组件按需要使用 ABI 3 动态库。回环账户、进程启动身份与管理连接代次在执行端校验。
-- 成员与接入见 node/mesh.rs、node/mesh_gateway.rs，SSH 控制连接见 node/peers.rs、peer_control.rs。名册缓存保留文件标识与已验证的数据，读取后释放文件句柄，以便 Windows 原子落盘。旧配对迁入失败时保留原连接，并在成员页显示最近一次失败原因。存储见 storage/，Codex 通用工作进程见 agent/，安装与更新见 node/update.rs。独立工作进程通过原有状态文件交接，启动候选版本时保持旧安装槽可恢复。
+- 成员与接入见 node/mesh.rs、node/mesh_gateway.rs，SSH 控制连接见 node/peers.rs、peer_control.rs。名册缓存保留文件标识与已验证的数据，读取后释放文件句柄，以便 Windows 原子落盘。旧配对迁入失败时保留原连接，并在成员页显示最近一次失败原因。Windows 系统主机公钥探测失败时，复用已有 Git for Windows 的探测器，仍探测本机的实际 SSH 监听端口。存储见 storage/，Codex 通用工作进程见 agent/，安装与更新见 node/update.rs。独立工作进程通过原有状态文件交接，启动候选版本时保持旧安装槽可恢复。
 - Windows 的同账户跨会话管理走本机命名管道，管道 DACL 只允许节点账户 SID，远端仍经已授权的 SSH 连接。管道仅接受节点管理请求，保留目标节点和账户核验。普通回环 TCP 沿用进程账户核验。Windows 共享管理员 SSH 公钥由经 UAC 批准的专用服务维护。首次安装和成功切换到新版本后均会主动发起授权。后台升级在当前 Windows 账户的下一次登录继续提示。 无头 Windows 可由运行节点的同一账户在已具备服务安装权限的终端执行 Wevia.exe ssh-grants-install。服务只有固定的公钥投影操作，核对签名名册，保留 OpenSSH 要求的共享文件 ACL。 已安装助手时，共享授权文件的检查、空名册投影和撤权均交给助手。节点、Agent 与终端沿用普通权限。
 - 发行包的节点启动、在线更新及跨设备存储接收由 Rust 处理。仓库根的 `workbench_node.py` 用于源码开发和回归验证。新增节点业务接到 Rust 主入口。
 - 终端沿用 portable-pty、vt100 与独立的 workbench-terminal；节点重启保留持久终端。Rclone 负责实际存储传输，节点负责缓存、预检、限速和任务状态。保留只读连接池、目录预读、分页与精确缓存失效。节点最多并行两个互不冲突的复制任务。同一云盘共用一个复制名额，参与写入的重叠路径互斥。复制不能覆盖已有不同内容，安装更新和复制互斥。
