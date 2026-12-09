@@ -64,6 +64,7 @@ class ProjectAgentMcpTest(unittest.TestCase):
             shutil.copy2(Path(__file__).resolve().parents[1]/'terminal-prototype/target/release/workbench',worker)
             node.start_terminal_fixture()
             node.restart()
+            self.assertIn('project.agent.mcp.v1',node.mcp('get_device_status',{'device':'local'})['capabilities'])
             node.op('mesh-create')
             created = node.op('project-create',name='合成项目',device_id=node.endpoint,path=str(node.home))
             project_id = created['project_id']

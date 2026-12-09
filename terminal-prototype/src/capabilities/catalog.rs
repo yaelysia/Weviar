@@ -508,6 +508,11 @@ mod tests {
     }
     #[test]
     fn project_agent_tools_require_selected_identity_and_share_the_canonical_schema() {
+        for id in ["project.agent.sessions","agent.claude.project_open"] {
+            assert!(find(id).unwrap().required_capabilities.iter().any(|cap|cap==super::super::PROJECT_AGENT_MCP));
+        }
+        assert!(!find("agent.codex.submit").unwrap().required_capabilities.iter()
+            .any(|cap|cap==super::super::PROJECT_AGENT_MCP),"plain delegation remains available on older nodes");
         let project=json!({"project_id":"p","directory_id":"d","working_directory":"/fixture",
             "member":"member","incarnation":"first"});
         let args=json!({"device":"local","owner_account":"fixture","request_id":"a".repeat(24),

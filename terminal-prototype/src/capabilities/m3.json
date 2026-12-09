@@ -255,7 +255,7 @@
             "incarnation"
           ],
           "additionalProperties": false,
-          "description": "以织域项目发起或继续任务；执行节点核对目录、路径和成员身份。不能同时填写 workspace、worktree、cwd。"
+          "description": "以织域项目发起或继续任务；执行节点核对目录、路径和成员身份。不能同时填写 workspace、worktree、cwd。 远端须支持 project.agent.mcp.v1，旧节点需先更新。"
         }
       },
       "required": [
@@ -1971,7 +1971,8 @@
     ],
     "scope": "device",
     "required_capabilities": [
-      "node.management.v1"
+      "node.management.v1",
+      "project.agent.mcp.v1"
     ],
     "read_only": true,
     "destructive": false,
@@ -2030,7 +2031,8 @@
     "scope": "device",
     "required_capabilities": [
       "node.management.v1",
-      "agent.claude-code.console"
+      "agent.claude-code.console",
+      "project.agent.mcp.v1"
     ],
     "read_only": false,
     "destructive": false,

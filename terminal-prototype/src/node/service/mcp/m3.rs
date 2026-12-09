@@ -23,7 +23,9 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
             let target=select(node,a,"device",true)?;
             let row=if a.get("weviar_project").is_some() {
                 let params=project_submission(a)?;
-                target.project_management(node,"project-codex-submit",&params)?["record"].clone()
+                let result=target.project_management(node,"project-codex-submit",&params)?;
+                project_result_string(&result["record"],"id")?;
+                result["record"].clone()
             } else {
                 target.terminal(node,"codex-submit",a)?
             };
@@ -33,11 +35,14 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
             let target=select(node,a,"device",false)?;
             let mut result=target.project_management(node,"project-agent-sessions",
                 &json!({"project_id":a["project_id"],"agent":a["agent"]}))?;
-            let rows=result["sessions"].as_array_mut().context("执行节点未返回项目会话列表")?;
+            let rows=result["sessions"].as_array_mut().context("执行节点项目会话列表不兼容，请更新目标节点及 Claude 组件")?;
             for row in rows {
+                project_result_string(row,"id")?;
                 if a["agent"]=="codex" {
+                    project_result_string(row,"native_session_id")?;
                     row["task"]=target.reference("codex",&row["id"],None);
                 } else {
+                    project_result_string(row,"native_project_id")?;
                     row["session_ref"]=target.component_reference(&row["native_project_id"],&row["id"]);
                 }
             }
@@ -49,6 +54,8 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
                 "working_directory":a["working_directory"],"member":a["member"],"incarnation":a["incarnation"]},
                 "session":a["session"].as_str().unwrap_or(""),"request_id":a["request_id"]});
             let row=target.project_management(node,"project-claude-open",&params)?;
+            project_result_string(&row,"id")?;
+            project_result_string(&row,"session")?;
             let reference=target.component_reference(&row["id"],&row["session"]);
             Ok(json!({"device":reference["device"],"owner_account":reference["owner_account"],
                 "id":reference["id"],"session":reference["session"],"session_ref":reference,
@@ -66,6 +73,11 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
         }
         _=>bail!("未知 Agent 能力"),
     }
+}
+
+fn project_result_string<'a>(value:&'a Value,key:&str)->Result<&'a str> {
+    value[key].as_str().filter(|text|!text.trim().is_empty()&&!text.contains('\0'))
+        .with_context(||format!("执行节点项目 Agent 结果不兼容：缺少有效的 {key}，请更新目标节点及 Claude 组件；原操作可能已受理，勿重复派单"))
 }
 
 fn project_submission(a:&Value)->Result<Value> {
@@ -99,6 +111,22 @@ mod tests {
         for key in ["workspace","worktree","cwd"] {
             let mut changed=args.clone();changed[key]=json!("/fixture");
             assert!(project_submission(&changed).is_err(),"{key}");
+        }
+    }
+
+    #[test]
+    fn project_results_reject_missing_or_invalid_native_ids_before_creating_references() {
+        // Older Claude components named the native project ID route, not id;
+        // never turn a missing native project ID into a null session_ref.
+        let old=json!({"route":"project","session":"session"});
+        assert!(project_result_string(&old,"id").unwrap_err().to_string().contains("更新目标节点"));
+        for key in ["id","native_project_id","native_session_id","session"] {
+            for bad in [Value::Null,json!(42),json!(""),json!("  "),json!("bad\0id")] {
+                let mut value=json!({});value[key]=bad;
+                assert!(project_result_string(&value,key).is_err(),"{key}");
+            }
+            let mut value=json!({});value[key]=json!("valid-id");
+            assert_eq!(project_result_string(&value,key).unwrap(),"valid-id");
         }
     }
 }

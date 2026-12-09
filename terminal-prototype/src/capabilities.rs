@@ -12,6 +12,7 @@ mod local_http;
 mod catalog;
 pub(crate) use catalog::component_action;
 pub const CLAUDE: &str = "agent.claude-code.console";
+pub(crate) const PROJECT_AGENT_MCP: &str = "project.agent.mcp.v1";
 const PROTOCOL: &str = "2025-11-25";
 const STATELESS: &str = "2026-07-28";
 const TASKS: &str = "io.modelcontextprotocol/tasks";
