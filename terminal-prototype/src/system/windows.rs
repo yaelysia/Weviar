@@ -73,8 +73,9 @@ pub fn volumes() -> Vec<Volume> {
             // DRIVE_REMOVABLE and DRIVE_FIXED, matching the old CIM filter.
             if !matches!(GetDriveTypeW(root.as_ptr()), 2 | 3) { continue; }
             let mut label = [0u16;256];
+            let mut filesystem = [0u16;256];
             let ok = GetVolumeInformationW(root.as_ptr(), label.as_mut_ptr(), label.len() as u32,
-                ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0) != 0;
+                ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), filesystem.as_mut_ptr(), filesystem.len() as u32) != 0;
             let name = if ok { string(&label) } else { String::new() };
             let (mut total, mut free) = (0, 0);
             // Match shutil.disk_usage: total bytes and total free bytes.
@@ -82,6 +83,7 @@ pub fn volumes() -> Vec<Volume> {
                 rows.push(Volume {
                     name: if name.is_empty() { path.clone() } else { name },
                     path,
+                    filesystem: if ok { string(&filesystem) } else { String::new() },
                     total: total.into(),
                     used: i128::from(total) - i128::from(free),
                     available: free.into(),

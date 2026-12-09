@@ -27,6 +27,7 @@ pub(super) struct Memory {
 
 pub(super) struct Volume {
     path: String,
+    filesystem: String,
     name: String,
     total: i128,
     used: i128,
@@ -34,7 +35,7 @@ pub(super) struct Volume {
 }
 
 #[cfg(unix)]
-fn unix_volume(path: &std::ffi::OsStr) -> Option<Volume> {
+fn unix_volume(path: &std::ffi::OsStr, filesystem: String) -> Option<Volume> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = CString::new(path.as_bytes()).ok()?;
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -50,6 +51,7 @@ fn unix_volume(path: &std::ffi::OsStr) -> Option<Volume> {
     Some(Volume {
         name: path.clone(),
         path,
+        filesystem,
         total: blocks * unit,
         used: (blocks - i128::from(stats.f_bfree)) * unit,
         available: i128::from(stats.f_bavail) * unit,
@@ -149,8 +151,8 @@ pub(crate) fn snapshot() -> String {
         })
         .unwrap_or_else(|| "{}".into());
     let volumes: Vec<_> = platform::volumes().iter().map(|v| format!(
-        r#"{{"path":{},"name":{},"total":{},"used":{},"available":{}}}"#,
-        quote(&v.path), quote(&v.name), v.total, v.used, v.available)).collect();
+        r#"{{"path":{},"name":{},"filesystem":{},"total":{},"used":{},"available":{}}}"#,
+        quote(&v.path), quote(&v.name), quote(&v.filesystem), v.total, v.used, v.available)).collect();
     let gpus: Vec<_> = platform::gpus().iter().map(|name| format!(r#"{{"name":{}}}"#, quote(name))).collect();
     format!(r#"{{"cpu":{{"model":{},"percent":{}}},"memory":{},"volumes":[{}],"gpus":[{}]}}"#,
         quote(MODEL.get_or_init(platform::model)), number(load), memory, volumes.join(","), gpus.join(","))

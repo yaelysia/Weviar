@@ -67,7 +67,7 @@ pub fn memory() -> Option<Memory> {
     }
 }
 
-fn mount_paths() -> Option<Vec<OsString>> {
+fn mount_paths() -> Option<Vec<(OsString, String)>> {
     unsafe {
         let count = libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT);
         if count <= 0 || count > 65536 { return None; }
@@ -78,15 +78,16 @@ fn mount_paths() -> Option<Vec<OsString>> {
             let device = CStr::from_ptr(row.f_mntfromname.as_ptr()).to_bytes();
             if !device.starts_with(b"/dev/") { return None; }
             let path = CStr::from_ptr(row.f_mntonname.as_ptr()).to_bytes();
-            Some(OsStr::from_bytes(path).to_owned())
+            let kind = CStr::from_ptr(row.f_fstypename.as_ptr()).to_string_lossy().into_owned();
+            Some((OsStr::from_bytes(path).to_owned(), kind))
         }).take(128).collect())
     }
 }
 
 pub fn volumes() -> Vec<Volume> {
     let mut paths = mount_paths().unwrap_or_default();
-    if paths.is_empty() { paths.push(OsString::from("/")); }
-    paths.iter().filter_map(|path| unix_volume(path)).collect()
+    if paths.is_empty() { paths.push((OsString::from("/"), String::new())); }
+    paths.into_iter().filter_map(|(path, kind)| unix_volume(&path, kind)).collect()
 }
 pub fn gpus() -> Vec<String> { Vec::new() }
 

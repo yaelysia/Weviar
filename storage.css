@@ -1,228 +1,251 @@
-/* Storage-specific layout. The console shell and palette live in nodes.css / wevia-ui.css. */
+/* The explorer consumes the same semantic colors and metrics as the console shell. */
 #storage-view {
-  flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column;
-  background: var(--wevia-surface); color: var(--wevia-ink);
-  font: 13px/1.4 var(--wevia-font);
-  --line: var(--wevia-line); --hover: var(--wevia-hover); --selected: var(--wevia-selected); --dim: var(--wevia-dim);
+  --storage-rail-width: 256px;
+  position: relative;
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  grid-template-columns: var(--storage-rail-width) minmax(0, 1fr);
+  grid-template-rows: 40px 46px auto minmax(0, 1fr);
+  grid-template-areas: "rail tabs" "rail toolbar" "rail alert" "rail files";
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  transition: grid-template-columns 160ms var(--ease-out);
 }
-#storage-error { margin: 0 }
+#storage-view[hidden] { display: none }
+#storage-view.rail-closed { grid-template-columns: 0 minmax(0, 1fr) }
+#storage-view.rail-closed .rail { visibility: hidden }
+#storage-view button { font: inherit; color: inherit }
+#storage-view :is(.tool,.iconbtn,.tabname,.tabclose,.navrow,.crumb,.edit,.table-head button,.dropdown button) {
+  margin: 0; border: 0; background: transparent; box-shadow: none; min-height: 0; border-radius: 6px;
+}
+#storage-view button:not(:disabled):hover { background: var(--hover) }
+#storage-view button:disabled { cursor: default; opacity: .55 }
+#storage-view svg {
+  display: block; width: 17px; height: 17px; flex: none;
+  stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.65; fill: none;
+}
+#storage-view button svg { pointer-events: none }
+#storage-view .glyph { display: inline-grid; place-items: center; flex: none }
+#storage-view .glyph svg { width: 19px; height: 19px }
+#storage-view .folder svg { color: var(--warn); fill: var(--folder-fill) }
+#storage-view :is(.cloud,.computer,.imagefile,.codefile) svg { color: var(--accent); fill: var(--selected) }
+#storage-view :is(.file,.drive,.archive) svg { color: var(--ink-muted); fill: var(--surface-subtle) }
+#storage-view .filedetail { fill: none }
+#storage-view .drive .light { fill: var(--good); stroke: none }
 
-:where(#storage-view) button, :where(#storage-view) input { font: inherit; margin: 0 }
-:where(#storage-view) button { color: inherit; border: 0; background: transparent; cursor: pointer; padding: 0; border-radius: 0; min-height: 0 }
-:where(#storage-view) button:disabled { color: #a3abb4; cursor: default; opacity: 1 }
-:where(#storage-view) button:not(:disabled):hover { background: var(--hover) }
-:where(#storage-view) button:focus-visible, :where(#storage-view) input:focus-visible, :where(#storage-view) [tabindex]:focus-visible { outline: 2px solid #4787d6; outline-offset: -2px }
-:where(#storage-view) svg { flex-shrink: 0; display: block; width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
-:where(#storage-view) button svg { pointer-events: none }
-:where(#storage-view) .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #42916e; flex: none }
-:where(#storage-view) .dot.off { background: #ad7373 }
-:where(#storage-view) .tabbar { display: flex; align-items: end; padding: 8px 12px 0 12px; background: var(--wevia-tabs); height: 47px; gap: 3px; flex: none; border-bottom: 1px solid #e0e4e9 }
-:where(#storage-view) .tabs { display: flex; gap: 3px; overflow: auto; min-width: 0 }
-:where(#storage-view) .tab { display: flex; align-items: center; gap: 8px; height: 38px; min-width: 130px; max-width: 230px; width: 208px; padding: 0 9px 0 12px; background: transparent; border-radius: 8px 8px 0 0; color: #5b6470; position: relative; white-space: nowrap }
-:where(#storage-view) .tab.active { background: #fff; color: #22282f; box-shadow: 0 -1px 2px #00000008 }
-:where(#storage-view) .tab .tabname { overflow: hidden; text-overflow: ellipsis; flex: 1; font-size: 12px; text-align: left; cursor: pointer }
-:where(#storage-view) .tab .tabname:focus-visible { outline-offset: 1px }
-:where(#storage-view) .tab .tabclose { width: 25px; height: 25px; border-radius: 4px; display: grid; place-items: center; padding: 0 }
-:where(#storage-view) .tabclose svg { width: 14px; height: 14px }
-:where(#storage-view) .iconbtn { display: flex; align-items: center; justify-content: center; border-radius: 5px; width: 34px; height: 34px; padding: 0; color: #4e5c6c; flex: none }
-:where(#storage-view) .plus { margin: 0 0 3px 3px }
-:where(#storage-view) .tabend { margin-left: auto; display: flex; align-items: center; gap: 6px; margin-bottom: 4px }
-:where(#storage-view) .tabend .iconbtn { width: 30px; height: 30px }
-:where(#storage-view) .toolbar { display: flex; align-items: center; gap: 5px; padding: 6px 13px; height: var(--wevia-toolbar-height); background: var(--wevia-surface); border-bottom: 1px solid var(--line); flex: none }
-:where(#storage-view) .tool { display: flex; align-items: center; gap: 7px; padding: 8px 11px; height: 35px; border-radius: 5px; white-space: nowrap; color: #455466 }
-:where(#storage-view) .tool:not(:disabled) svg { color: #45617e }
-:where(#storage-view) .tool:disabled svg { opacity: .6 }
-:where(#storage-view) .tool.active { background: #e6effa; color: #215b9b }
-:where(#storage-view) .tool .tiny { width: 13px; height: 13px; color: #7b8590 }
-:where(#storage-view) .sep { width: 1px; height: 24px; background: #e2e6eb; margin: 0 5px; flex: none }
-:where(#storage-view) .toolright { margin-left: auto; display: flex; align-items: center; gap: 4px }
-:where(#storage-view) .clipboard { display: flex; align-items: center; gap: 7px; min-width: 0; max-width: 320px; border: 1px solid #dbe6f4; background: #f3f7fc; border-radius: 5px; padding: 5px 7px; color: #365d89; margin-left: 5px; font-size: 12px }
-:where(#storage-view) .clipboard span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-:where(#storage-view) .clipboard button { padding: 2px; border-radius: 3px }
-:where(#storage-view) .clipboard svg { width: 14px; height: 14px }
-:where(#storage-view) .work { display: flex; flex: 1; min-height: 0; min-width: 0; background: #fff }
-:where(#storage-view) .rail { width: var(--wevia-rail-width); flex: none; background: var(--wevia-rail); border-right: 1px solid var(--line); overflow: auto; padding: 13px 9px 14px; scrollbar-width: thin }
-:where(#storage-view) .rail-heading { display: flex; justify-content: space-between; align-items: center; color: #777f89; font-size: 11px; font-weight: 600; margin: 13px 10px 6px; letter-spacing: .3px }
-:where(#storage-view) .rail-heading:first-child { margin-top: 3px }
-:where(#storage-view) .rail-heading button { padding: 2px; border-radius: 4px; color: #738292 }
-:where(#storage-view) .rail-heading svg { width: 14px; height: 14px }
-:where(#storage-view) .navrow { height: 33px; width: 100%; display: flex; gap: 9px; align-items: center; border-radius: 5px; text-align: left; padding: 0 9px; white-space: nowrap; font-size: 12px; position: relative }
-:where(#storage-view) .navrow.selected { background: #e5edf8; color: #204e88 }
-:where(#storage-view) .navrow.selected:before { content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 3px; border-radius: 2px; background: #3975ba }
-:where(#storage-view) .navrow .nlabel { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis }
-:where(#storage-view) .navrow .hint { font-size: 10px; color: #7c8691; flex: none }
-:where(#storage-view) .navrow.offline { color: #7d858e }
-:where(#storage-view) .navrow.child { padding-left: 36px; height: 31px }
-:where(#storage-view) .navrow.child .hint { font-size: 10px }
-:where(#storage-view) .navrow .chev { width: 13px; height: 13px; color: #79838c; margin-right: -5px }
-:where(#storage-view) .navrow .chev:hover { color: #1f416c }
-:where(#storage-view) .navrow .glyph { width: 19px; height: 19px }
-:where(#storage-view) .navrow .glyph svg { width: 19px; height: 19px }
-:where(#storage-view) .navdivider { height: 1px; background: #e7e9ed; margin: 14px 10px }
-:where(#storage-view) .railnote { margin: 10px 10px 0; font-size: 11px; color: #8a929c; line-height: 1.65 }
-:where(#storage-view) .panes { display: flex; flex: 1; min-width: 0; min-height: 0; position: relative }
-:where(#storage-view) .pane { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative }
-:where(#storage-view) .pane+.pane { border-left: 1px solid #ced6e0 }
-:where(#storage-view) .pane.active.split { box-shadow: inset 0 2px 0 #4782c1 }
-:where(#storage-view) .pane-head { display: flex; align-items: center; gap: 7px; height: 42px; flex: none; padding: 0 13px; background: #f6f8fb; border-bottom: 1px solid var(--line); font-size: 12px }
-:where(#storage-view) .pane-head .label { font-weight: 600; color: #44668f }
-:where(#storage-view) .pane-head .endpoint { color: #6d7987; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-:where(#storage-view) .pane-head .state { margin-left: auto; color: #7a8796; white-space: nowrap; font-size: 11px }
-:where(#storage-view) .pane-head .active-label { color: #2764aa }
-:where(#storage-view) .navline { height: 55px; display: flex; align-items: center; gap: 7px; padding: 8px 12px; flex: none; background: #fff; border-bottom: 1px solid #eef0f3 }
-:where(#storage-view) .navcontrols { display: flex; gap: 2px }
-:where(#storage-view) .navcontrols .iconbtn { width: 31px; height: 33px }
-:where(#storage-view) .navcontrols .iconbtn svg { width: 17px; height: 17px }
-:where(#storage-view) .address { height: 35px; display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; border: 1px solid #dce1e7; border-radius: 5px; padding: 0 8px; background: #fff; overflow: hidden }
-:where(#storage-view) .address:focus-within { border-color: #78a2d5 }
-:where(#storage-view) .address>.glyph { width: 19px; height: 19px }
-:where(#storage-view) .crumbs { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; overflow: auto; scrollbar-width: none; white-space: nowrap }
-:where(#storage-view) .crumbs::-webkit-scrollbar { display: none }
-:where(#storage-view) .crumb { padding: 4px 5px; border-radius: 3px; font-size: 12px; white-space: nowrap }
-:where(#storage-view) .crumb:first-child { font-weight: 600 }
-:where(#storage-view) .crumbs>svg { width: 11px; height: 11px; color: #a0a8b2; flex: none }
-:where(#storage-view) .address .edit { width: 25px; height: 26px; display: grid; place-items: center; border-radius: 3px; margin-left: auto; color: #788592; padding: 0 }
-:where(#storage-view) .address .edit svg { width: 15px; height: 15px }
-:where(#storage-view) .address input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 12px; color: #303944 }
-:where(#storage-view) .searchbox { height: 35px; border: 1px solid #dce1e7; border-radius: 5px; display: flex; align-items: center; padding: 0 9px; gap: 7px; width: 226px; max-width: 28%; color: #86909c; flex: none }
-:where(#storage-view) .searchbox svg { width: 15px; height: 15px }
-:where(#storage-view) .searchbox input { border: 0; outline: 0!important; min-width: 0; flex: 1; color: #303944; font-size: 12px; background: transparent }
-:where(#storage-view) .searchbox input::placeholder { color: #9098a1 }
-:where(#storage-view) .searchbox:focus-within { border-color: #78a2d5 }
-:where(#storage-view) .pane.split .navline { flex-wrap: wrap; height: auto; gap: 5px; padding: 9px }
-:where(#storage-view) .pane.split .searchbox { max-width: none; width: 100%; height: 30px }
-:where(#storage-view) .pane.split .navcontrols .iconbtn { width: 27px }
-:where(#storage-view) .locationline { height: 34px; flex: none; display: flex; align-items: center; padding: 0 17px; gap: 6px; color: #74808d; font-size: 11px }
-:where(#storage-view) .locationline .where { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: #3f4d5c }
-:where(#storage-view) .locationline .pathnote { margin-left: auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #788595 }
-:where(#storage-view) .filearea { flex: 1; overflow: auto; min-height: 0; position: relative; scrollbar-width: thin }
-:where(#storage-view) .filetable { min-width: 0; width: 100%; padding: 0 11px 10px }
-:where(#storage-view) .table-head, :where(#storage-view) .filerow { display: grid; grid-template-columns: minmax(160px,1fr) minmax(110px,24%) minmax(74px,15%); align-items: center; text-align: left; gap: 0 }
-:where(#storage-view) .table-head { position: sticky; top: 0; background: #fff; z-index: 2; border-bottom: 1px solid #e2e6eb; min-height: 33px; color: #6a7480; font-size: 12px }
-:where(#storage-view) .table-head button { height: 33px; text-align: left; padding: 0 10px; display: flex; align-items: center; gap: 5px; border-radius: 0 }
-:where(#storage-view) .table-head button+button { border-left: 1px solid #edf0f3 }
-:where(#storage-view) .table-head button:last-child, :where(#storage-view) .filerow .size { text-align: right; justify-content: flex-end; padding-right: 15px }
-:where(#storage-view) .table-head button svg { height: 12px; width: 12px }
-:where(#storage-view) .filerow { width: 100%; height: 38px; border: 1px solid transparent; border-radius: 3px; cursor: default; color: #303944; font-size: 12px; user-select: none }
-:where(#storage-view) .filerow:hover { background: #f0f5fa }
-:where(#storage-view) .filerow.selected { background: #e4effc; border-color: #b7d3f2 }
-:where(#storage-view) .filerow .filename { display: flex; gap: 9px; align-items: center; padding: 0 10px; min-width: 0; font-size: 13px }
-:where(#storage-view) .filename .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-:where(#storage-view) .filename .glyph { width: 22px; height: 22px; display: grid; place-items: center; flex: none }
-:where(#storage-view) .filename .glyph svg { width: 22px; height: 22px }
-:where(#storage-view) .filerow .type, :where(#storage-view) .filerow .size { padding-left: 10px; color: #65717e; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-:where(#storage-view) .pane.split .table-head, :where(#storage-view) .pane.split .filerow { grid-template-columns: minmax(115px,1fr) minmax(67px,25%) minmax(54px,20%) }
-:where(#storage-view) .pane.split .filerow { height: 33px }
-:where(#storage-view) .pane.split .filerow .filename { gap: 6px; padding-left: 5px }
-:where(#storage-view) .pane.split .filerow .type { font-size: 11px }
-:where(#storage-view) .filegrid { display: grid; grid-template-columns: repeat(auto-fill,minmax(115px,1fr)); gap: 6px; padding: 8px 14px 20px; align-content: start }
-:where(#storage-view) .filecard { height: 103px; border: 1px solid transparent; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 5px; padding: 9px 4px; border-radius: 5px; user-select: none; cursor: default; text-align: center }
-:where(#storage-view) .filecard:hover { background: #f0f5fa }
-:where(#storage-view) .filecard.selected { background: #e4effc; border-color: #b7d3f2 }
-:where(#storage-view) .filecard .glyph svg { width: 42px; height: 42px }
-:where(#storage-view) .filecard .name { font-size: 12px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-:where(#storage-view) .filecard small { color: #808b98; font-size: 10px }
-:where(#storage-view) .empty { height: 80%; min-height: 130px; display: flex; justify-content: center; align-items: center; flex-direction: column; gap: 12px; color: #818b97; font-size: 13px; margin: 0 }
-:where(#storage-view) .empty svg { width: 38px; height: 38px; color: #a4b2c1; stroke-width: 1.1 }
-:where(#storage-view) .empty .secondary { font-size: 11px; color: #98a1ab }
-:where(#storage-view) .panel-status { height: 32px; border-top: 1px solid #e9edf1; display: flex; align-items: center; padding: 0 16px; gap: 13px; color: #677380; font-size: 11px; flex: none }
-:where(#storage-view) .panel-status .sel { color: #385c85 }
-:where(#storage-view) .panel-status .selection-divider { height: 12px; width: 1px; background: #dce2e8 }
-:where(#storage-view) .footer { height: 37px; display: flex; align-items: center; background: #f7f9fb; border-top: 1px solid #dce2e8; padding: 0 13px; gap: 9px; flex: none; font-size: 11px; color: #74808c }
-:where(#storage-view) .footer .grow { flex: 1 }
-:where(#storage-view) .footer button { display: flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 4px; font-size: 12px; color: #536477; height: 27px }
-:where(#storage-view) .footer button svg { width: 16px; height: 16px }
-:where(#storage-view) .footer button.active { background: #e6eef8; color: #2764aa }
-:where(#storage-view) .footer .status { display: flex; align-items: center; gap: 6px; color: #667782 }
-:where(#storage-view) .footer .transfercount { color: #2d64a0; font-weight: 600 }
-:where(#storage-view) .smalltext { font-size: 11px; color: #6e7b89 }
-:where(#storage-view) .pane-close { margin-left: auto }
-:where(#storage-view) .pane-close svg { width: 14px; height: 14px }
-:where(#storage-view) .glyph { display: inline-grid; place-items: center; flex: none }
-:where(#storage-view) .glyph svg { stroke-width: 1.45 }
-:where(#storage-view) .folder svg { stroke: #b98b29; fill: #f5d47a }
-:where(#storage-view) .folder svg .folderfront { fill: #ffdd82; stroke: #c59b42 }
-:where(#storage-view) .file svg { stroke: #8b9cae; fill: #f7f9fc }
-:where(#storage-view) .file svg .filefold { fill: #d9e4f1 }
-:where(#storage-view) .file svg .filedetail { stroke: #90a6bf; fill: none }
-:where(#storage-view) .archive svg { stroke: #9d8d74; fill: #f2e3c8 }
-:where(#storage-view) .archive svg .filedetail { stroke: #ad8656 }
-:where(#storage-view) .imagefile svg { stroke: #7b96ad; fill: #e9f2fa }
-:where(#storage-view) .codefile svg { stroke: #7792a9; fill: #eff5fb }
-:where(#storage-view) .drive svg { stroke: #768699; fill: #ecf0f4 }
-:where(#storage-view) .drive svg .light { fill: #56a578; stroke: none }
-:where(#storage-view) .computer svg { stroke: #537996; fill: #deebf5 }
-:where(#storage-view) .computer svg .screen { fill: #b5d5f0; stroke: #698cae }
-:where(#storage-view) .cloud svg { stroke: #6093bf; fill: #e3f0fc }
-:where(#storage-view) .quick svg { stroke: #647f9c }
-:where(#storage-view) .dropdown { position: fixed; z-index: 20; min-width: 166px; max-width: 280px; background: #fff; border: 1px solid #dce2e9; box-shadow: 0 6px 22px #253c5521; border-radius: 7px; padding: 5px; display: none }
-:where(#storage-view) .dropdown.open { display: block }
-:where(#storage-view) .dropdown button { width: 100%; height: 34px; display: flex; align-items: center; gap: 9px; padding: 0 10px; text-align: left; border-radius: 4px; font-size: 12px; color: #354659; white-space: nowrap }
-:where(#storage-view) .dropdown button svg { width: 15px; height: 15px }
-:where(#storage-view) .dropdown button .check { margin-left: auto; color: #2764aa }
-:where(#storage-view) .dropdown hr { border: 0; border-top: 1px solid #e8ebef; margin: 4px }
-:where(#storage-view) .transfer { position: fixed; right: 13px; bottom: 47px; z-index: 15; width: min(410px,calc(100vw - 26px)); max-height: calc(100vh - 80px); overflow: auto; border: 1px solid #dbe2e9; border-radius: 9px; background: #fff; box-shadow: 0 9px 36px #203a5826; display: none }
-:where(#storage-view) .transfer.open { display: block }
-:where(#storage-view) .drawerhead { display: flex; align-items: center; padding: 15px 16px 11px; border-bottom: 1px solid #ebedf0; gap: 8px; font-size: 14px; font-weight: 600 }
-:where(#storage-view) .drawerhead button { margin-left: auto }
-:where(#storage-view) .transferlist { padding: 5px 15px 12px }
-:where(#storage-view) .job { padding: 13px 0; border-bottom: 1px solid #eceff2 }
-:where(#storage-view) .job:last-child { border: 0 }
-:where(#storage-view) .jobtop { display: flex; align-items: center; gap: 9px; font-weight: 600 }
-:where(#storage-view) .jobtop > span:not(.glyph, .jobphase) { overflow-wrap: anywhere; min-width: 0 }
-:where(#storage-view) .jobtop .jobphase { flex-shrink: 0; margin-left: auto; font-size: 11px; font-weight: 400; color: #667d68 }
-:where(#storage-view) .jobtop .jobphase.error { color: #ac5550 }
-:where(#storage-view) .jobtop .jobphase.running { color: #2764aa }
-:where(#storage-view) .jobpath { font-size: 11px; color: #788492; overflow-wrap: anywhere; line-height: 1.6; margin: 7px 0 }
-:where(#storage-view) .progress { height: 5px; border-radius: 4px; background: #e6ebf1; overflow: hidden; margin: 8px 0 }
-:where(#storage-view) .progress>div { height: 100%; background: #4384c8; border-radius: 4px; transition: width .2s }
-:where(#storage-view) .jobactions > span { min-width: 0; overflow-wrap: anywhere }
-:where(#storage-view) .jobactions > div { flex-shrink: 0 }
-:where(#storage-view) .jobactions { display: flex; align-items: center; justify-content: space-between; color: #697887; font-size: 11px }
-:where(#storage-view) .jobactions button { padding: 5px 8px; border: 1px solid #e2e6eb; border-radius: 4px; font-size: 11px }
-:where(#storage-view) .jobdetail { background: #f7f8fa; padding: 8px; margin-top: 8px; line-height: 1.6; font-size: 11px; color: #677380; overflow-wrap: anywhere }
-:where(#storage-view) .toast { position: fixed; z-index: 30; bottom: 54px; left: 50%; transform: translateX(-50%); background: #26384d; color: white; padding: 10px 16px; border-radius: 6px; box-shadow: 0 4px 18px #23384b25; font-size: 12px; display: none; max-width: 80%; text-align: center }
-:where(#storage-view) .toast.show { display: block }
-#storage-view.rail-closed .rail { display: none }
+#storage-view .rail {
+  grid-area: rail; width: 100%; min-width: 0; padding: 12px 10px; overflow: auto;
+  background: var(--rail); border-right: 1px solid var(--line);
+}
+#storage-view .rail-heading { display: flex; align-items: center; justify-content: space-between; margin: 2px 5px 6px; font-size: 12px; font-weight: 600; color: var(--ink-muted) }
+#storage-view .navdivider { border-top: 1px solid var(--line); margin: 14px 0 10px }
+#storage-view .navrow {
+  position: relative; width: 100%; display: flex; align-items: center; gap: 9px; padding: 7px 10px;
+  min-height: 32px; text-align: left; color: var(--ink-secondary);
+}
+#storage-view .navrow.selected { background: var(--selected); color: var(--selected-ink) }
+#storage-view .navrow.selected::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px; border-radius: 2px; background: var(--accent) }
+#storage-view .navrow.child { padding-left: 28px }
+#storage-view .navrow.capacity-row { align-items: flex-start }
+#storage-view .navrow .nlabel { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+#storage-view .hint, #storage-view .capacity-hint { color: var(--ink-muted); font-size: 12px }
+#storage-view .nav-capacity-body { display: grid; gap: 4px; min-width: 0; flex: 1 }
+#storage-view .capacity-hint.limit-text { color: var(--warn) }
+#storage-view .usage-bar { height: 4px }
+#storage-view .dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--good) }
+#storage-view .dot.off { background: var(--danger) }
+#storage-view .storage-source-group { display: flex; align-items: center }
+#storage-view .storage-source-group>.navrow { min-width: 0; flex: 1 }
+#storage-view .storage-source-group>.iconbtn { width: 22px }
+
+#storage-view .tabbar { grid-area: tabs; display: flex; align-items: flex-end; gap: 4px; padding: 6px 12px 0; background: var(--tabs-bg); border-bottom: 1px solid var(--line); min-width: 0 }
+#storage-view .tabs { display: flex; align-items: flex-end; gap: 3px; overflow-x: auto; min-width: 0; scrollbar-width: none }
+#storage-view .tab {
+  display: flex; align-items: center; gap: 6px; height: 33px; min-width: 126px; max-width: 240px;
+  padding: 0 6px 0 10px; background: transparent; border: 1px solid transparent; border-bottom: 0;
+  border-radius: 7px 7px 0 0; color: var(--ink-secondary);
+}
+#storage-view .tab.active { background: var(--surface); border-color: var(--line); color: var(--ink); font-weight: 600 }
+#storage-view .tab .tabname { flex: 1; min-width: 0; padding: 5px 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; font-size: 12px }
+#storage-view :is(.iconbtn,.tabclose,.edit) { display: grid; place-items: center; padding: 0; width: 28px; height: 28px; flex: none; color: var(--ink-secondary) }
+#storage-view .tabclose { width: 22px; height: 22px }
+#storage-view .tabclose svg { width: 14px; height: 14px }
+#storage-view .plus { margin-bottom: 3px }
+#storage-toolbar { grid-area: toolbar; display: flex; align-items: center; gap: 4px; min-width: 0; padding: 0 12px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none }
+#storage-view .toolright { margin-left: auto; display: flex; align-items: center; gap: 4px }
+#storage-view .tool { display: inline-flex; flex: none; align-items: center; gap: 6px; height: 30px; padding: 0 8px; white-space: nowrap; color: var(--ink-secondary) }
+#storage-view .tool.active, #storage-view .tool[aria-expanded=true] { color: var(--selected-ink); background: var(--selected) }
+#storage-view .tool.primary { background: var(--accent); color: var(--accent-ink) }
+#storage-view .tool.primary:not(:disabled):hover { background: var(--accent-hover) }
+#storage-view .to-left svg { transform: rotate(180deg) }
+#storage-view .sep { width: 1px; height: 19px; background: var(--line); margin: 0 3px; flex: none }
+#storage-view .tool .tiny { width: 12px; height: 12px }
+#storage-view .clipboard { display: flex; align-items: center; gap: 5px; max-width: 220px; min-width: 68px; height: 28px; padding: 0 4px 0 8px; border-radius: 999px; color: var(--selected-ink); background: var(--selected); font-size: 12px }
+#storage-view .clipboard span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+#storage-view .clipboard .iconbtn { width: 20px; height: 20px }
+#storage-view #storage-transferBtn { border: 1px solid var(--line-strong) }
+#storage-view .transfer-count, #storage-view .slot-badge { border-radius: 999px; padding: 2px 7px; font-size: 12px; font-weight: 600; white-space: nowrap; background: var(--selected); color: var(--selected-ink) }
+#storage-view .transfer-count { background: var(--accent); color: var(--accent-ink) }
+#storage-error { grid-area: alert; margin: 0 }
+#storage-panes { grid-area: files; display: grid; grid-template-columns: minmax(0,1fr); min-width: 0; min-height: 0 }
+#storage-panes.split { grid-template-columns: repeat(2,minmax(0,1fr)) }
+#storage-view .pane { min-width: 0; min-height: 0; display: flex; flex-direction: column }
+#storage-view .pane+.pane { border-left: 1px solid var(--line-strong) }
+#storage-view .navline { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border-bottom: 1px solid var(--line); min-width: 0 }
+#storage-view .pane.active.split .navline { box-shadow: inset 0 2px var(--accent) }
+#storage-view .pane-side { white-space: nowrap; border-radius: 4px; font-size: 12px; padding: 2px 5px; color: var(--ink-secondary); background: var(--surface-subtle) }
+#storage-view .pane.active .pane-side { color: var(--selected-ink); background: var(--selected) }
+#storage-view .navcontrols { display: flex }
+#storage-view .navcontrols .iconbtn { width: 26px }
+#storage-view .address, #storage-view .searchbox {
+  height: 32px; min-width: 0; display: flex; align-items: center; gap: 4px; padding: 0 6px;
+  border-radius: 6px; border: 1px solid var(--line); background: var(--surface-subtle); color: var(--ink-secondary);
+}
+#storage-view .address { flex: 1 }
+#storage-view .searchbox { flex: 0 1 150px; max-width: 26% }
+#storage-view :is(.address,.searchbox):focus-within { border-color: var(--accent); background: var(--surface); box-shadow: 0 0 0 2px var(--focus-ring) }
+#storage-view :is(.address,.searchbox) input { width: 100%; min-width: 0; border: 0; outline: 0; box-shadow: none; background: transparent; color: var(--ink); padding: 0; font-size: 12px }
+#storage-view .address input, #storage-view .jobpath { font-family: var(--font-mono) }
+#storage-view .crumbs { flex: 1; min-width: 0; display: flex; align-items: center; overflow-x: auto; scrollbar-width: none; white-space: nowrap }
+#storage-view .crumbs svg { width: 11px; height: 11px }
+#storage-view .crumb { flex: none; padding: 3px 4px; font-size: 12px }
+#storage-view .crumb:last-child { font-weight: 600 }
+#storage-view .edit { width: 20px; height: 24px }
+#storage-view .edit svg { width: 14px; height: 14px }
+#storage-view .current-volume {
+  display: flex; align-items: center; gap: 9px; height: 36px; padding: 0 12px; flex: none; min-width: 0;
+  overflow-x: auto; scrollbar-width: none; white-space: nowrap; border-bottom: 1px solid var(--line);
+  background: var(--surface-subtle); font-size: 12px; color: var(--ink-secondary);
+}
+#storage-view .current-volume>* { flex: none }
+#storage-view .current-volume .volume-name { color: var(--ink); max-width: 22ch; overflow: hidden; text-overflow: ellipsis }
+#storage-view .current-volume .usage-bar { width: clamp(42px,6vw,110px) }
+#storage-view .current-volume .stale { color: var(--warn) }
+#storage-view .quota-shortcut { padding: 2px 6px; margin-left: auto; font-size: 12px; color: var(--selected-ink) }
+#storage-view .filearea { flex: 1; min-height: 0; position: relative; overflow: auto }
+#storage-view .filetable { padding: 0 6px 10px }
+#storage-view :is(.table-head,.filerow) { display: grid; align-items: center; gap: 8px; padding: 0 10px; grid-template-columns: minmax(100px,1fr) minmax(64px,110px) minmax(56px,82px) minmax(85px,160px) }
+#storage-view .table-head { height: 34px; position: sticky; top: 0; z-index: 2; background: var(--surface); color: var(--ink-muted); border-bottom: 1px solid var(--line); font-size: 12px }
+#storage-view .table-head button { display: flex; align-items: center; justify-content: flex-start; gap: 4px; padding: 5px 0; font-weight: 600 }
+#storage-view .table-head svg { width: 12px; height: 12px }
+#storage-view .table-head .col-size { justify-content: flex-end }
+#storage-view .filerow, #storage-view .filecard { border: 1px solid transparent; border-radius: 6px; user-select: none; cursor: default }
+#storage-view .filerow { height: 38px }
+#storage-view .filerow:hover, #storage-view .filecard:hover { background: var(--hover) }
+#storage-view .filerow.selected, #storage-view .filecard.selected { background: var(--selected); border-color: var(--accent-border); color: var(--selected-ink) }
+#storage-view .filename { display: flex; align-items: center; gap: 8px; min-width: 0 }
+#storage-view :is(.name,.size,.modified,.type) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#storage-view :is(.size,.modified,.type) { color: var(--ink-secondary); font-size: 12px }
+#storage-view .size { text-align: right }
+#storage-view .pane.split :is(.table-head,.filerow) { grid-template-columns: minmax(75px,1fr) minmax(56px,84px) minmax(50px,75px) }
+#storage-view .pane.split :is(.col-modified,.modified) { display: none }
+#storage-view .filegrid { display: grid; grid-template-columns: repeat(auto-fill,minmax(115px,1fr)); gap: 8px; padding: 12px }
+#storage-view .grid-rows { display: contents }
+#storage-view .filecard { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 12px 7px; min-width: 0 }
+#storage-view .filecard .glyph svg { width: 34px; height: 34px }
+#storage-view .filecard .name { max-width: 100% }
+#storage-view .filecard small { color: var(--ink-muted); font-size: 12px }
+#storage-view .panel-status { display: flex; align-items: center; gap: 10px; flex: none; height: 30px; padding: 0 12px; border-top: 1px solid var(--line); color: var(--ink-muted); font-size: 12px; white-space: nowrap; overflow-x: auto }
+#storage-view .panel-status .sel { margin-left: auto; color: var(--selected-ink) }
+#storage-view .empty { min-height: 140px; display: grid; justify-items: center; align-content: center; gap: 10px; color: var(--ink-muted); padding: 14px; text-align: center }
+#storage-view .empty svg { width: 32px; height: 32px }
+#storage-view .storage-pagination { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 10px auto }
+#storage-view .dropdown { display: none; position: fixed; z-index: 25; min-width: 160px; max-width: 260px; padding: 5px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); box-shadow: var(--shadow-dialog) }
+#storage-view .dropdown.open { display: block }
+#storage-view .dropdown button { width: 100%; display: flex; align-items: center; gap: 8px; padding: 5px 8px; text-align: left }
+#storage-view .dropdown .check { margin-left: auto; color: var(--accent) }
+#storage-view .dropdown hr { margin: 4px 0; border: 0; border-top: 1px solid var(--line) }
+#storage-view .transfer {
+  position: absolute; right: 14px; bottom: 14px; z-index: 20; display: flex; flex-direction: column;
+  width: min(420px,calc(100% - 28px)); max-height: calc(100% - 64px); border: 1px solid var(--line-strong);
+  border-radius: 12px; background: var(--surface); box-shadow: var(--shadow-dialog); overflow: hidden;
+  visibility: hidden; opacity: 0; transform: translateY(8px) scale(.985);
+  transition: visibility 160ms, opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+}
+#storage-view .transfer.open { visibility: visible; opacity: 1; transform: none }
+#storage-view .drawerhead { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line) }
+#storage-view .drawerhead strong { font-size: 16px }
+#storage-view .drawerhead button { margin-left: auto }
+#storage-view .transferlist { min-height: 0; overflow: auto; padding: 4px 14px 12px }
+#storage-view .job { padding: 10px 0; border-bottom: 1px solid var(--line) }
+#storage-view .job:last-child { border-bottom: 0 }
+#storage-view .jobtop, #storage-view .jobactions { display: flex; align-items: center; gap: 8px }
+#storage-view .jobtop { font-weight: 600; overflow-wrap: anywhere }
+#storage-view .jobphase { margin-left: auto; white-space: nowrap; font-size: 12px; color: var(--ink-secondary) }
+#storage-view .jobphase.error { color: var(--danger) }
+#storage-view .jobphase.running { color: var(--accent) }
+#storage-view .jobphase.complete { color: var(--good) }
+#storage-view .jobpath, #storage-view .jobdetail { overflow-wrap: anywhere; line-height: 1.6; margin: 6px 0; color: var(--ink-secondary); font-size: 12px }
+#storage-view .progress { height: 5px; background: var(--bar-track); border-radius: 999px; overflow: hidden; margin: 7px 0 }
+#storage-view .progress>div { height: 100%; background: var(--accent); transition: width 160ms var(--ease-out) }
+#storage-view .jobactions { justify-content: space-between; color: var(--ink-secondary); font-size: 12px }
+#storage-view .jobactions>div { display: flex; gap: 4px; flex: none }
+#storage-view :is(.jobactions,.jobdetail,.storage-pagination,.empty) button { padding: 3px 7px; min-height: 26px; font-size: 12px }
+#storage-view .jobdetail { padding: 8px; background: var(--surface-subtle); border-radius: 6px }
+#storage-view [hidden] { display: none !important }
+
+#cloud-view .cloud-list-head { margin-top: 16px }
+.cloud-list-head h3 { display: flex; align-items: center; gap: 8px }
+.cloud-table { min-width: 790px }
+.cloud-table tr { cursor: pointer }
+.cloud-table tr[data-selected=true] { background: var(--selected) }
+.cloud-name, .quota-cell, .capacity-cell { display: grid; gap: 4px; min-width: 0 }
+.cloud-name strong, .cloud-name .node-name { overflow-wrap: anywhere; text-align: left }
+.quota-value { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px }
+.quota-value>* { white-space: nowrap }
+.quota-cell small, .capacity-cell small { color: var(--ink-secondary); font-size: 12px }
+.cloud-row-actions { display: flex; align-items: center; gap: 5px; white-space: nowrap }
+.cloud-detail-grid { display: grid; grid-template-columns: minmax(0,1.05fr) minmax(0,1fr); gap: 16px; margin-top: 16px }
+.cloud-detail-card { min-width: 0; padding: 16px; overflow-x: auto }
+.cloud-detail-card .heading { gap: 8px; flex-wrap: wrap; margin-bottom: 10px }
+.cloud-detail-card h3 { font-size: 16px }
+.cloud-detail-card .chart-legend, .chart-legend i, .traffic-bar { display: inline-block }
+.chart-legend { color: var(--ink-secondary); font-size: 12px; white-space: nowrap }
+.chart-legend i { width: 9px; height: 9px; border-radius: 2px; margin: 0 4px 0 8px }
+.legend-upload, .traffic-bar.upload { background: var(--accent) }
+.legend-download, .traffic-bar.download { background: var(--bar-secondary) }
+.traffic-chart { display: grid; grid-template-columns: repeat(7,minmax(0,1fr)); gap: 6px; border-top: 1px dashed var(--line); padding: 8px 0 }
+.traffic-day { display: grid; justify-items: center; gap: 4px; min-width: 0 }
+.traffic-day small { white-space: nowrap; font-size: 12px }
+.traffic-bar-group { height: 92px; width: 100%; display: flex; align-items: flex-end; justify-content: center; gap: 3px; border-bottom: 1px solid var(--line) }
+.traffic-bar { width: min(12px,38%); border-radius: 3px 3px 0 0 }
+.history-disclosure { font-size: 12px; color: var(--ink-secondary); margin-top: 6px }
+.history-disclosure summary { cursor: pointer }
+.history-scroll { max-height: 160px; overflow: auto; margin-top: 6px }
+.reset-caption { font-size: 12px; margin-top: 8px }
+#cloud-policy-dialog { width: min(540px,calc(100vw - 28px)); max-height: calc(100dvh - 28px); overflow: auto }
+#cloud-policy-note, .policy-hint { margin-block: 8px; color: var(--ink-secondary); font-size: 12px }
+.policy-matrix { display: grid; grid-template-columns: minmax(90px,auto) repeat(2,minmax(0,1fr)); gap: 8px; align-items: center; margin: 16px 0 }
+.policy-matrix input, .reset-settings input { width: 100%; min-width: 0 }
+.policy-label { font-size: 13px; color: var(--ink-secondary) }
+.reset-settings { display: grid; grid-template-columns: 1fr 1fr; gap: 12px }
+.reset-settings label { display: grid; gap: 4px; font-size: 12px }
+.policy-actions { justify-content: flex-end }
 
 @media (max-width: 1100px) {
-  :where(#storage-view) .rail { width: 205px }
-  :where(#storage-view) .tool { padding: 8px }
-  :where(#storage-view) .clipboard { max-width: 200px }
-  :where(#storage-view) .searchbox { width: 180px }
-  :where(#storage-view) .pane.split :is(.table-head, .filerow) { grid-template-columns: minmax(100px, 1fr) 65px }
-  :where(#storage-view) .pane.split :is(.table-head button:nth-child(2), .filerow .type) { display: none }
+  #storage-view { --storage-rail-width: 210px }
+  #storage-view .tool { padding-inline: 6px }
+  #storage-view .pane.split .navcontrols .iconbtn { width: 22px }
+  #storage-view .pane.split .searchbox { max-width: 21% }
+  #storage-view .pane.split :is(.table-head,.filerow) { grid-template-columns: minmax(90px,1fr) 64px }
+  #storage-view .pane.split :is(.col-type,.type) { display: none }
+  .cloud-detail-grid { grid-template-columns: minmax(0,1fr) }
 }
-@media (max-width: 750px) {
-  :where(#storage-view) .rail { width: min(36vw, 170px); padding-inline: 5px }
-  :where(#storage-view) .navrow { gap: 6px }
-  :where(#storage-view) .navrow .hint { display: none }
-  :where(#storage-view) .toolbar { padding: 6px; gap: 2px; overflow-x: auto; scrollbar-width: thin }
-  :where(#storage-view) .tool { padding: 7px; gap: 4px }
-  :where(#storage-view) .toolright { flex-shrink: 0; gap: 1px }
-  :where(#storage-view) .sep { margin: 0 2px }
-  :where(#storage-view) .clipboard { display: none }
-  :where(#storage-view) .navline { flex-wrap: wrap; height: auto; padding: 7px 6px; gap: 3px }
-  :where(#storage-view) .navcontrols .iconbtn { width: 25px }
-  :where(#storage-view) .searchbox { width: 100%; max-width: none; height: 30px }
-  :where(#storage-view) .panes.split { flex-direction: column }
-  :where(#storage-view) .pane { min-height: 0 }
-  :where(#storage-view) .pane + .pane { border: 0; border-top: 1px solid #ced6e0 }
-  :where(#storage-view) .pane.split .navline { padding: 5px }
-  :where(#storage-view) :is(.table-head, .filerow),
-  :where(#storage-view) .pane.split :is(.table-head, .filerow) { grid-template-columns: minmax(55px, 1fr) 56px }
-  :where(#storage-view) :is(.table-head button:nth-child(2), .filerow .type) { display: none }
+@media (max-width: 700px) {
+  #storage-view, #storage-view.rail-closed { grid-template-columns: 0 minmax(0,1fr) }
+  #storage-view .rail { position: absolute; top: 86px; bottom: 0; left: 0; width: min(256px,80%); z-index: 5; box-shadow: var(--shadow-dialog); grid-area: auto }
+  #storage-panes.split { grid-template-columns: minmax(0,1fr); grid-template-rows: repeat(2,minmax(0,1fr)) }
+  #storage-view .pane+.pane { border-left: 0; border-top: 1px solid var(--line-strong) }
+  #storage-view .navline { padding: 5px; gap: 3px }
+  #storage-view .navcontrols .iconbtn { width: 22px }
+  #storage-view :is(.table-head,.filerow) { grid-template-columns: minmax(75px,1fr) 70px }
+  #storage-view :is(.col-type,.type,.col-modified,.modified) { display: none }
+  #storage-view .transfer { right: 6px; bottom: 6px; max-height: calc(100% - 90px); width: min(400px,calc(100% - 12px)) }
 }
-@media (max-width: 500px) {
-  :where(#storage-view) .rail { width: min(32vw, 132px) }
-  :where(#storage-view) .navrow { font-size: 11px; padding-left: 5px }
-  :where(#storage-view) .navrow.child { padding-left: 18px }
-  :where(#storage-view) .tab { width: 150px; min-width: 100px }
-  :where(#storage-view) .footer { padding: 0 6px; gap: 3px }
+@media (prefers-reduced-motion: reduce) {
+  #storage-view, #storage-view *, #storage-view *::before { transition: none !important; animation: none !important }
 }
-:where(#storage-view) .storage-source-group { display: flex; align-items: center }
-:where(#storage-view) .storage-source-group > .iconbtn { width: 20px; height: 30px }
-:where(#storage-view) .storage-source-group > .navrow { min-width: 0; flex: 1 }
-:where(#storage-view) .storage-pagination { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 10px; color: #536477 }
-:where(#storage-view) .storage-pagination button,
-:where(#storage-view) .empty button { border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px }

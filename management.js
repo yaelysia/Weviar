@@ -8,11 +8,16 @@ const nodeManagement = (() => {
     let batchRows = [], batchCatalog, snapshotTimer, projectTask;
     const retained = new Map();
     const batchSelected = new Set(), batchStatus = new Map();
-    const tabs = [['node','节点与更新'],['cloud','云盘'],['agents','Agent'],['processes','进程'],['power','电源'],['network','网络'],['config','节点配置'],['environment','运行环境'],['logs','日志']];
+    const groups = [
+        ['运行与维护', [['node','节点与更新'],['processes','进程监控'],['power','电源控制'],['logs','运行日志']]],
+        ['服务与能力', [['cloud','云盘配置'],['agents','Agent 状态']]],
+        ['系统与网络', [['network','网络与路由'],['config','节点配置'],['environment','运行环境']]]
+    ];
     const dialog = $m('dialog');
     function setPending(value) {
         pending = value;
         $m('body').inert = value;
+        $m('refresh').disabled = value;
         $m('body').setAttribute('aria-busy', String(value));
         $m('tabs').querySelectorAll('button').forEach(b=>{b.disabled=value;});
     }
@@ -21,12 +26,18 @@ const nodeManagement = (() => {
         const input = create('input'); input.type = type; input.value = value ?? '';
         input.setAttribute('aria-label', name); return el('label','management-field',name,input);
     }
-    function control(name, fn, dangerous=false) {
-        return button(name, () => {
+    function control(name, fn, impact = '') {
+        const item = button(name, async () => {
             if (pending) return;
-            if (dangerous && !window.confirm(label + '：' + name + '？')) return;
-            fn();
-        }, dangerous?'danger':'');
+            if (impact) {
+                const ticket = generation;
+                const accepted = await window.WeviarUI.confirm({title:name, description:'目标：' + label,
+                    impact, confirmLabel:'确认执行'});
+                if (!accepted || ticket !== generation || !dialog.open || pending || !item.isConnected || item.disabled) return;
+            }
+            return fn();
+        }, impact ? 'danger' : '');
+        return item;
     }
     function row(name, detail, ...controls) {
         return el('div','setting-row',el('div','grow',el('strong','',name),el('p','quiet',detail)),el('div','actions',...controls));
@@ -90,15 +101,27 @@ const nodeManagement = (() => {
         finally { if(ticket===generation)setPending(false); }
     }
     function nav() {
-        $m('tabs').replaceChildren(...(page==='batch'?[['batch','批量更新']]:tabs).map(([key,name])=>{
-            const b=control(name,()=>{
-                if(page===key)return;
-                generation++;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);page=key;selectedCloud='';
-                $m('body').replaceChildren();
-                nav();refresh();
-            });
-            b.setAttribute('aria-pressed',String(key===page));b.disabled=pending;return b;
-        }));
+        const items = [];
+        for (const [title, pages] of page === 'batch' ? [['运行与维护', [['batch','批量更新']]]] : groups) {
+            items.push(el('div','management-group',title));
+            for (const [key,name] of pages) {
+                const item = control(name, () => {
+                    if (page === key) return;
+                    generation++;
+                    clearTimeout(monitorTimer);
+                    clearTimeout(snapshotTimer);
+                    page = key;
+                    selectedCloud = '';
+                    $m('body').replaceChildren();
+                    nav();
+                    refresh();
+                });
+                if (key === page) item.setAttribute('aria-current','page');
+                item.disabled = pending;
+                items.push(item);
+            }
+        }
+        $m('tabs').replaceChildren(...items);
     }
     async function refresh() {
         if(pending)return;
@@ -198,7 +221,7 @@ const nodeManagement = (() => {
                         ...tasks.jobs.map(t=>row(t.id,jobText(t)+' · '+(t.cwd||t.workspace||'')+
                             (t.cancel_requested?' · 已请求取消':''),...(t.project_binding?
                                 [control('查看任务',()=>readTask(t.id))]:[]),...(active(t)&&!t.cancel_requested?
-                                [control('取消任务',()=>action('codex-task-cancel',{id:t.id}),true)]:[]))));
+                                [control('取消任务',()=>action('codex-task-cancel',{id:t.id}), '将请求停止任务 ' + t.id + '。')]:[]))));
                     previous=version;
                 }
                 const selected=tasks.jobs.find(t=>t.id===projectTask);
@@ -221,18 +244,18 @@ const nodeManagement = (() => {
         if(page==='node') {
             const s=await call('status');if(ticket!==generation)return;
             label=s.name;
-            $m('title').textContent=label+' · 节点管理';
+            $m('title').textContent='节点管理 · '+label;
             const name=field('共享名称',s.custom_name);
             const update=s.update||{};
             const blocked=s.copying?'文件复制尚未结束':s.updating?'已有节点操作在执行':s.busy?'接入正在变更':'';
-            const restart=control('重启 Wevia',()=>action('restart',{},false),true);
-            const install=control('安装 '+update.latest,()=>action('update-install',{version:update.latest},false),true);
+            const restart=control('重启 Weviar',()=>action('restart',{},false),'目标节点服务会重启，连接将短暂中断。');
+            const install=control('安装 '+update.latest,()=>action('update-install',{version:update.latest},false),'目标节点会安装此版本并重启服务。');
             const check=control('检查更新',()=>action('update-check',{},false));
             restart.disabled=install.disabled=Boolean(blocked);
             check.disabled=Boolean(s.updating);
             const rows=[row('节点账户',s.owner+' · '+s.platform),
                 row('设备名称',s.name,name,control('保存名称',()=>action('rename',{name:name.querySelector('input').value}))),
-                row('Wevia '+s.version,jobText(update)+(update.message?' · '+update.message:''),
+                row('Weviar '+s.version,jobText(update)+(update.message?' · '+update.message:''),
                     check, ...(update.phase==='available'?[install]:[])),
                 row('节点服务',[s.running?'接入已启用':'接入未启用',blocked].filter(Boolean).join(' · '),restart),
                 row('资源采样',s.resources?new Date(s.resources.sampled_at*1000).toLocaleString():'等待采样',
@@ -279,8 +302,8 @@ const nodeManagement = (() => {
             const rows=data.agents.map(a=>row(a.id==='claude-code'?'Claude Code':'Codex',
                 (a.installed?(a.version||'已安装，版本未知'):'未安装')+' · '+(a.ready?'能力可用':'能力未就绪')+
                 ' · Skill '+(a.skill?'已接入':'未接入')+' · '+jobText(a.job)+(a.job?.message?' · '+a.job.message:''),
-                control(a.installed?'更新 CLI':'安装 CLI',()=>action('agent-cli',{agent:a.id,mode:a.installed?'update':'install'}),true),
-                control('安装 Wevia Skill',()=>action('agent-install',{agent:a.id}))));
+                control(a.installed?'更新 CLI':'安装 CLI',()=>action('agent-cli',{agent:a.id,mode:a.installed?'update':'install'}),'将更改目标账户的 ' + a.id + ' CLI 安装。'),
+                control('安装 Weviar Skill',()=>action('agent-install',{agent:a.id}))));
             const taskPanel=data.codex_owner_tasks ? el('div','panel') : null;
             const detail=el('section','project-task-detail');
             body.replaceChildren(el('p','quiet','CLI 在目标账户执行安装/更新，不自动登录或调用模型。Codex 使用 npm 发行版；Claude 已安装时使用原生 update。'),
@@ -293,7 +316,7 @@ const nodeManagement = (() => {
             const mac=field('目标 MAC 地址',''),broadcast=field('IPv4 广播地址','255.255.255.255');
             const names={shutdown:'关机',reboot:'重启设备',sleep:'休眠 / 挂起'};
             body.replaceChildren(el('div','panel',row('系统电源','使用目标账户现有系统权限；不会自动提升权限。'+jobText(data.job),
-                ...data.supported.map(a=>control(names[a],()=>action('power-action',{action:a},false),true))),
+                ...data.supported.map(a=>control(names[a],()=>action('power-action',{action:a},false),'目标设备上的运行任务和连接可能中断。'))),
                 row('网络唤醒','由当前在线节点发送 Wake-on-LAN 魔术包到目标所在网络，不保证硬件实际唤醒。',mac,broadcast,
                     control('发送唤醒包',()=>action('power-wake',{mac:mac.querySelector('input').value,broadcast:broadcast.querySelector('input').value},false)))));
         } else if(page==='network') {
@@ -309,7 +332,7 @@ const nodeManagement = (() => {
             const data=await call('config');if(ticket!==generation)return;
             const port=field('SSH 接入转发端口',data.port,'number');
             body.replaceChildren(el('div','panel',row('SSH 接入',data.message || (data.running?'接入已启用':'接入未启用'),port,
-                control('切换接入端口',()=>action('receiver-port',{port:port.querySelector('input').valueAsNumber},false),true))),
+                control('切换接入端口',()=>action('receiver-port',{port:port.querySelector('input').valueAsNumber},false),'切换 SSH 端口将短暂断开连接。'))),
                 el('p','quiet','切换端口会核对 SSH 主机密钥并短暂断开当前连接。'));
         } else if(page==='logs') {
             const controls=el('div','actions');
@@ -343,7 +366,7 @@ const nodeManagement = (() => {
                 small(data.refreshing ? '正在采样 · 共 '+data.total+' 项' : '共 '+data.total+' 项，最多显示 300 项')),
                 el('p','quiet',data.cpu_note+' 结束进程可能中断正在执行的任务。'),
                 el('div','panel table-scroll management-processes',makeTable(['PID','进程','CPU','内存','操作'],data.processes.map(p=>{
-                    const stop=control('结束 '+p.pid+' '+p.name,()=>action('process-terminate',{pid:p.pid,identity:p.identity}),true);
+                    const stop=control('结束 '+p.pid+' '+p.name,()=>action('process-terminate',{pid:p.pid,identity:p.identity}),'将结束此进程，未保存的数据可能丢失。');
                     stop.textContent='结束';stop.title='结束 '+p.pid+' '+p.name;
                     stop.disabled=!p.identity||p.pid<=1||p.pid===data.protected_pid;
                     return el('tr','',rowCell(String(p.pid)),rowCell(p.name),rowCell(p.cpu==null?'未知':p.cpu.toFixed(1)+'%'),rowCell(resourceBytes(p.memory)),rowCell(stop));
@@ -418,7 +441,7 @@ const nodeManagement = (() => {
             return el('tr','',rowCell(check),rowCell(t.name),rowCell(status?.version||t.version||'未知'),
                 rowCell(batchResult(status)),rowCell(batchVersion(status)||'—'));
         });
-        const install=control('安装所选节点的更新',()=>runBatch('update-install'),true);
+        const install=control('安装所选节点的更新',()=>runBatch('update-install'),'将依次安装所选设备的可用更新，并重启对应的节点服务。');
         install.disabled=pending||!batchRows.some(t=>batchSelected.has(t.id)&&batchVersion(batchStatus.get(t.id)));
         const selection=control(batchSelected.size===batchRows.length?'取消全选':'全选',()=>{
             if(batchSelected.size===batchRows.length)batchSelected.clear();
@@ -528,9 +551,11 @@ const nodeManagement = (() => {
     }
     function open(id, initialPage='node', taskId) {
         projectTask=taskId;
-        target=bindTarget(id);label=id==='local'?snapshot.local.name:peerName(findPeer(id));page=initialPage;
+        const peer = id === 'local' ? null : findPeer(id);
+        if (!snapshot || (id !== 'local' && !peer)) return;
+        target=bindTarget(id);label=id==='local'?(snapshot.local.name || '本机'):peerName(peer);page=initialPage;
         generation++;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);selectedCloud='';processQuery='';
-        $m('title').textContent=label+' · 节点管理';$m('context').textContent='操作在目标节点运行账户下执行。';
+        $m('title').textContent='节点管理 · '+label;$m('context').textContent=id === 'local' ? '本机运行账户' : '管理操作绑定本次设备连接。';
         $m('body').replaceChildren();nav();dialog.showModal();refresh();
     }
     document.getElementById('manage-device').addEventListener('click',()=>open(layout.selected));
@@ -553,11 +578,12 @@ const nodeManagement = (() => {
         if(dialog.open&&target?.id==='local'&&['agents','power'].includes(page)&&!pending&&
             !(page==='agents'&&$m('body').querySelector('.project-ticket')))refresh();
     });
-    $m('tabs').after(control('刷新当前页',()=>{
+    $m('refresh').addEventListener('click',()=>{
+        if (pending) return;
         if(['environment','processes'].includes(page)){
             const ticket=generation;
             drawSnapshot(ticket,true).catch(error=>{if(ticket===generation)message(error.message);});
         }else refresh();
-    }));
+    });
     return {open};
 })();

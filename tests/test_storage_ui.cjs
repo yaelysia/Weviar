@@ -134,6 +134,12 @@ async function exerciseExplorer() {
     await tick();
     check(byId('rail').textContent.includes('3 KiB 可用') && panes()[0].querySelector('.current-volume').textContent.includes('3 KiB 可用'), 'Volume capacity missing from storage navigation or current directory');
     check(row(panes()[0], 'sample.txt').dataset.path === '/work/sample.txt', 'A stale browse replaced the current directory');
+    const initialReads = calls.filter(c => c.action === 'storage-browse').length;
+    byId('viewBtn').click();
+    check(row(panes()[0], 'sample.txt').classList.contains('filecard'), 'Grid switch did not render cards');
+    byId('viewBtn').click();
+    check(panes()[0].querySelector('.table-head .col-modified') && calls.filter(c => c.action === 'storage-browse').length === initialReads,
+        'Switching presentation refetched the directory or lost the modified column');
     holdReturn = true;
     byId('newTab').click();
     check(byId('tabs').children.length === 2 && row(panes()[0], 'sample.txt'),
@@ -159,6 +165,11 @@ async function exerciseExplorer() {
     await waitFor(() => byId('rail').textContent.includes('0 B 可用') &&
         right.querySelector('.current-volume').textContent.includes('0 B 可用'), 'Late capacity response did not update the cloud rail and open directory');
     check(calls.filter(c => c.action === 'storage-browse').length === browsesBeforeCapacity, 'Cloud capacity update rescanned the directory');
+    check(byId('crossCopy').hidden, 'Cross-pane copy was offered before a selection');
+    const metadataAction = textButton(right.querySelector('.current-volume'), '限额设置');
+    metadataAction.click();
+    check(document.getElementById('cloud-policy-dialog').open, 'Pane quota shortcut did not target its cloud');
+    document.getElementById('cloud-policy-cancel').click();
     const duplicates = right.querySelectorAll('[role="option"]');
     duplicates[1].click();
     check(right.querySelectorAll('[aria-selected="true"]').length === 1 && duplicates[1].classList.contains('selected'),
@@ -195,6 +206,8 @@ async function exerciseExplorer() {
     check(row(right, 'sample.txt'), 'Left navigation changed the destination pane');
 
     row(left, 'needle2.txt').click();
+    check(!byId('crossCopy').hidden && byId('crossCopy').textContent === '复制到右栏',
+        'Source selection did not expose the directional action');
     byId('copyBtn').click();
     check(!byId('clipboard').hidden && !calls.some(c => c.action === 'storage-copy'), 'Selecting Copy should only fill the clipboard');
     byId('crossCopy').click();
@@ -286,10 +299,12 @@ async function exerciseExplorer() {
     const beforeSecond = polls.length;
     byId('crossCopy').click();
     await waitFor(() => polls.length > beforeSecond, 'The second concurrent copy was not accepted');
-    const fileJob = {id: 'new3', phase: 'running', name: 'sample.txt', target: '/sample.txt', bytes: 9, total: 10};
+    const fileJob = {id: 'new3', phase: 'running', name: 'sample.txt', target: '/sample.txt', bytes: 9, total: 10, speed: 2048};
     polls.at(-1)({jobs: [fileJob, docsJob]});
     await waitFor(() => byId('transferFooter').textContent.includes('2 项进行中'), 'Two running jobs were not shown');
     check(byId('pasteBtn').disabled && byId('crossCopy').disabled, 'Two running transfers left copy controls enabled');
+    check(byId('transferDrawer').textContent.includes('并行槽位 2 / 2') && byId('runningCount').textContent === '2'
+        && byId('transferDrawer').textContent.includes('2 KB/s'), 'Transfer count, slot use or speed missing');
     const fullCount = calls.filter(c => c.action === 'storage-copy').length;
     document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'v', ctrlKey: true, bubbles: true}));
     check(calls.filter(c => c.action === 'storage-copy').length === fullCount, 'Keyboard paste submitted a third copy');
@@ -357,7 +372,7 @@ async function exerciseExplorer() {
     await waitFor(() => !cloudPage.hidden && cloudTable.textContent.includes('0 B 可用'), 'Cloud workspace did not preserve zero and unknown capacity');
     check(cloudTable.textContent.includes('今日上传') && cloudTable.textContent.includes('本月下载') &&
         document.getElementById('cloud-details').textContent.includes('近 7 日流量'), 'Cloud periods and history were not presented separately');
-    textButton(cloudTable, '编辑限制').click();
+    textButton(cloudTable, '设置限额').click();
     check(dialog.open, 'Selected cloud did not open policy editor');
     check(document.getElementById('cloud-reset-zone').value === 'UTC+05:45', 'Editor lost the existing fractional UTC offset');
     dialog.querySelector('[name="upload_day_limit"]').value = '2';
@@ -407,10 +422,12 @@ async function exerciseExplorer() {
     check(calls.filter(c => c.action === 'update-catalog').length === 1, 'Batch check fetched release metadata more than once');
     const current = [...batch.querySelectorAll('tr')].find(row => row.textContent.includes('current-peer'));
     check(current.children[3].textContent === '已是最新' && current.children[4].textContent === '—', 'Current node displayed an update');
-    window.confirm = () => true;
     const schedule = window.setTimeout;
     window.setTimeout = (fn, ms, ...args) => schedule(fn, ms === 2000 ? 10 : ms, ...args);
     textButton(batch, installLabel).click();
+    check(document.getElementById('confirm-dialog').open && updateTrace.length === 0,
+        'Install did not wait for the confirmation dialog');
+    document.getElementById('confirm-accept').click();
     await waitFor(() => updateTrace.length === 4, 'Batch did not observe the installation results');
     check(updateTrace.join(',') === 'install update-peer,complete update-peer,install local,complete local',
         'The dashboard restarted its controller before confirming remote installation');

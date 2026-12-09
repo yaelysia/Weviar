@@ -39,7 +39,7 @@ async function check() {
         storageView: {sync: value => storageSnapshots.push(value), show() {}, setCloudRows() {}, openLocation() {}, setStatusStream() {}, receiveStatus: data => statuses.push(data)},
         document: {hidden: true, getElementById: get, createElement: element, addEventListener() {}},
         location: {origin: 'http://localhost'}, setInterval() {}, endpoint, EventSource: EventStream,
-        fetch: (...args) => fetchNodes(...args), TypeError, TextDecoder, atob: globalThis.atob, confirm: () => true
+        fetch: (...args) => fetchNodes(...args), TypeError, TextDecoder, atob: globalThis.atob, WeviarUI: {confirm: async () => true, setCommands() {}, toast() {}}
     });
     vm.runInContext(fs.readFileSync('nodes.js', 'utf8'), context);
     const run = script => vm.runInContext(script, context);
@@ -79,26 +79,25 @@ async function check() {
     run('activate(OVERVIEW)');
     assert.equal(get('overview-devices').children[0].children[1].children.length, 2);
     assert.equal(get('device-view').hidden, true);
-    const summaryValue = index => flatten(get('overview-summary').children[index].children[1]).at(-1);
+    const summaryValue = index => flatten(get('overview-metric-' + index).children[1]).at(-1);
     const peer = {...reply.peers[0], last_checked: new Date().toISOString(), result: {
         node: {version: '0.8.25'}, resources: {...sampled, sampled_at: sampled.sampled_at - 61}
     }};
     reply = {...reply, peers: [peer]};
     await run('load()');
-    const sampleSummary = flatten(get('overview-summary').children[0]);
-    assert.ok(sampleSummary.includes('最新资源采样'));
-    assert.ok(sampleSummary.includes('含本机 · 1 台暂无最新采样'));
-    assert.equal(summaryValue(0), '1 / 2');
-    assert.ok(get('summary').textContent.includes('本机可连接 1 台'));
+    assert.equal(summaryValue(0), '2 / 2');
+    assert.ok(flatten(get('overview-devices')).some(text => text?.includes('等待最新资源采样')));
+    assert.equal(flatten(get('overview-transfers').children[1]).at(-1), '— / 2');
+    assert.ok(get('summary').textContent.includes('2 台设备在线'));
     reply = {...reply, peers: [{...peer, result: {...peer.result, resources: sampled}}]};
     await run('load()');
     assert.equal(summaryValue(0), '2 / 2');
+    assert.equal(summaryValue(1), '未知');
     assert.equal(summaryValue(2), '未知');
-    assert.equal(summaryValue(3), '未知');
     reply = {...reply, local_resources: {...sampled, memory: {available: 0}, gpus: [{name: 'Fixture GPU', memory: {available: 0}}]}};
     await run('load()');
+    assert.equal(summaryValue(1), '0 B');
     assert.equal(summaryValue(2), '0 B');
-    assert.equal(summaryValue(3), '0 B');
     run('selectDevice(endpoint)');
     run("terminalResults.set('terminal:' + endpoint, {command: 'old'}); sessionPanels.set('sessions:' + endpoint, {items: []})");
     reply = {...reply, peers: [{endpoint, ssh_user: 'new'}]};
@@ -115,6 +114,10 @@ async function check() {
     run('document.hidden = false; startPanelEvents()');
     assert.equal(eventStream.url, '/api/nodes-events');
     eventStream.send('snapshot', {...reply, storage_status: {jobs: []}});
+    run('activate(OVERVIEW)');
+    eventStream.send('patch', {storage_status: {jobs: [{phase:'running',speed:1024}]}});
+    assert.ok(flatten(get('overview-transfers')).includes('1 / 2'));
+    assert.ok(flatten(get('overview-transfers')).includes('1 KiB/s'));
     eventStream.send('patch', {message: '推送状态', storage_status: {jobs: [{id: 'sample'}]}});
     assert.equal(run('snapshot.message'), '推送状态');
     assert.equal(run('snapshot.peers[0].endpoint'), endpoint);
@@ -166,7 +169,7 @@ async function check() {
     assert.ok(flatten(conflicts[0]).includes('签名身份 ' + conflictOne.member));
     assert.ok(flatten(conflicts[1]).includes('签名身份 ' + conflictTwo.member));
     assert.equal(conflicts[1].children.at(-1).children.length,1);
-    conflicts[1].children.at(-1).children[0].onclick();
+    await conflicts[1].children.at(-1).children[0].onclick();
     await settled();
     assert.deepEqual(membershipWrites.pop(),{action:'mesh-retire',endpoint:gossip,member:conflictTwo.member,incarnation:conflictTwo.incarnation});
     reply = {...reply, mesh:{...mesh, domain:null, conflicted:true}};
@@ -175,7 +178,7 @@ async function check() {
     assert.match(get('mesh-domain').textContent,/身份冲突/);
     reply = originalPanel;
     await run('load()');
-    get('mesh-leave').onclick();
+    await get('mesh-leave').onclick();
     await settled();
     assert.deepEqual(membershipWrites.pop(), {action:'mesh-leave'});
     assert.equal(get('node-workspace').hidden === true, false);
@@ -191,7 +194,6 @@ async function check() {
     assert.equal(get('mesh-enroll').hidden,true);
     const managementTabs = get('management-tabs'), dialog = get('management-dialog');
     managementTabs.querySelectorAll = () => managementTabs.children;
-    managementTabs.after = b => { managementTabs.refresh = b; };
     dialog.showModal = () => { dialog.open = true; };
     dialog.close = () => { dialog.open = false; dialog.onclose(); };
     context.document.createElement = () => Object.assign(element(), {isConnected: true});
@@ -213,7 +215,7 @@ async function check() {
     vm.runInContext(fs.readFileSync('management.js', 'utf8'), context);
     get('manage-device').onclick();
     await idle();
-    managementTabs.children.find(b => b.textContent === 'Agent').onclick();
+    managementTabs.children.find(b => b.textContent === 'Agent 状态').onclick();
     await idle();
     const tick = () => { const fn = timer; timer = null; return fn(); };
     assert.ok(flatten(get('management-body')).some(t => t?.includes('已排队')));
@@ -223,7 +225,7 @@ async function check() {
     assert.equal(timer, null);
     assert.deepEqual(operations, ['status','agent-info','codex-task-list','codex-task-list']);
     phase = 'running';
-    managementTabs.refresh.onclick();
+    get('management-refresh').onclick();
     await idle();
     let resolveTask;
     delayed = new Promise(resolve => { resolveTask = resolve; });
