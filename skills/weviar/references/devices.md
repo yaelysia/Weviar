@@ -21,3 +21,10 @@
 远端管理写操作携带 get_device_status 的当前 connection，本机省略。Windows 管理需要 SSH 账户和节点运行账户一致。加入、退出和退役只在织域面板办理。
 
 版本更新、电源、组件与启动器由 device.update、device.component、system.power 等组按需发现。进程终止保留 list_processes 返回的 pid 和 identity。受理后查实际状态，不能把 accepted 当成操作成功；连接断开时不要自动重复不确定的写操作。节点更新及重启使用现有试运行和回滚机制。
+
+### 成员提供更新包
+
+- 使用 `device.update.catalog` 查询明确正式版本；可指定 provider_device 和对应的当前 provider_connection 查询由该成员可访问的发行信息。
+- 调用 `device.update.install`，指定 device、version、远端目标的当前 connection；需要代下载时额外指定 provider_device（local 表示接入节点）及远端提供者的当前 provider_connection。目标需公布 node.update-staged.v1，提供者需公布 node.update-provider.v1；不支持时使用原更新方式或首次手动正式包迁移。实际发行包由提供者获取校验，目标重新校验后走原安装与回滚。
+- 保存返回的 request_id 与 provider。到原提供节点查询 `device.lifecycle.status`（distribution_request_id 为原编号）。accepted、installing、unknown 都不是完成；unknown 时允许只读核实目标的原安装回执与运行版本，不自动再次下载、传包或安装。
+- 批量更新应让提供者完成所有已受理的分发（包括接入节点本身）后才更新自己。不要依据显示名称代替身份，不要用新成员或新请求替换未知回执。
