@@ -1,8 +1,10 @@
 """Run one delegated turn through Codex App Server over local stdio."""
 from contextlib import suppress
 import json
+import os
 from pathlib import Path
 import queue
+import signal
 import subprocess
 import threading
 import time
@@ -14,6 +16,35 @@ import codex_questions
 import codex_remote
 import workbench as wb
 import wevia_process
+
+
+def close_process_group(child, timeout=2):
+    """Keep the Unix leader waitable until all same-group children are stopped."""
+    if hasattr(child, 'close_job'):
+        child.close_job()
+        child.wait()
+        return
+    deadline = time.monotonic() + timeout
+    observed = None
+    while True:
+        try:
+            observed = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except InterruptedError:
+            continue
+        # ECHILD must propagate: its PID no longer belongs to this waiter.
+        if observed is not None or time.monotonic() >= deadline:
+            break
+        time.sleep(.02)
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin can report EPERM for a group containing only the zombie
+        # leader. It is still ours to reap; never signal after that wait.
+        if observed is None:
+            raise
+    child.wait()
 
 
 class Client:
@@ -223,12 +254,7 @@ class Client:
         finally:
             with suppress(OSError):
                 self.child.stdin.close()
-            try:
-                self.child.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                wevia_process.stop_agent(self.child)
-            if hasattr(self.child, 'close_job'):
-                self.child.close_job()
+            close_process_group(self.child)
             self.reader.join(timeout=1)
             self.child.stdout.close()
 

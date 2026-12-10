@@ -23,6 +23,8 @@ pub fn cancelled(target: &Path) -> io::Result<()> {
 pub(crate) struct ChildGroup {
     child: GroupChild,
     reaped: bool,
+    #[cfg(unix)]
+    observed_exit: Option<std::process::ExitStatus>,
 }
 impl ChildGroup {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
@@ -34,16 +36,58 @@ impl ChildGroup {
         Ok(Self {
             child: builder.spawn()?,
             reaped: false,
+            #[cfg(unix)]
+            observed_exit: None,
         })
     }
     pub fn inner(&mut self) -> &mut std::process::Child {
         self.child.inner()
     }
+    #[cfg(unix)]
+    fn observe_exit(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(status) = self.observed_exit {
+            return Ok(Some(status));
+        }
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let result = unsafe {
+                libc::waitid(libc::P_PID, self.child.id() as libc::id_t, &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+            };
+            if result == -1 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted { continue; }
+                if error.raw_os_error() == Some(libc::ECHILD) {
+                    // Another waiter consumed the identity. Never signal a
+                    // potentially reused PID/PGID on this error path.
+                    self.reaped = true;
+                }
+                return Err(error);
+            }
+            if unsafe { info.si_pid() } == 0 { return Ok(None); }
+            let code = unsafe { info.si_status() };
+            let raw = match info.si_code {
+                libc::CLD_EXITED => code << 8,
+                libc::CLD_KILLED => code,
+                libc::CLD_DUMPED => code | 0x80,
+                _ => return Err(error("子进程退出状态无效")),
+            };
+            let status = std::process::ExitStatus::from_raw(raw);
+            self.observed_exit = Some(status);
+            return Ok(Some(status));
+        }
+    }
+    #[cfg(windows)]
+    fn observe_exit(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() { self.reaped = true; }
+        Ok(status)
+    }
     pub fn wait_for(&mut self, timeout: Duration) -> io::Result<Option<std::process::ExitStatus>> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(status) = self.child.try_wait()? {
-                self.reaped = true;
+            if let Some(status) = self.observe_exit()? {
                 return Ok(Some(status));
             }
             if Instant::now() >= deadline {
@@ -60,6 +104,7 @@ impl Drop for ChildGroup {
         if !self.reaped {
             let _ = self.child.kill();
             let _ = self.child.inner().wait();
+            self.reaped = true;
         }
     }
 }
@@ -301,5 +346,59 @@ impl Transport {
         drop(self.input.take());
         self.group.wait_for(Duration::from_secs(2))?;
         result
+    }
+}
+
+#[cfg(all(test, unix))]
+mod group_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn running(pid: i32) -> bool {
+        let output = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()])
+            .output().unwrap();
+        output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+            && !String::from_utf8_lossy(&output.stdout).trim().starts_with('Z')
+    }
+
+    #[test]
+    fn natural_leader_exit_still_stops_same_group_descendants() {
+        let mut group = ChildGroup::spawn(Command::new("sh").args([
+            "-c", r#"trap '' TERM; sleep 60 & printf '%s\n' "$!"; exit 7"#,
+        ]).stdout(Stdio::piped())).unwrap();
+        let mut line = String::new();
+        BufReader::new(group.inner().stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let pid: i32 = line.trim().parse().unwrap();
+        let result = (|| {
+            assert_eq!(group.wait_for(Duration::from_secs(3)).unwrap().unwrap().code(), Some(7));
+            assert_eq!(group.wait_for(Duration::ZERO).unwrap().unwrap().code(), Some(7));
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::waitid(libc::P_PID, group.child.id() as libc::id_t, &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) }, 0);
+            assert_eq!(unsafe { info.si_pid() } as u32, group.child.id());
+            assert!(running(pid));
+            drop(group);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while running(pid) && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
+            !running(pid)
+        })();
+        if !result { unsafe { libc::kill(pid, libc::SIGKILL); } }
+        assert!(result, "same-group descendant survived cleanup");
+    }
+
+    #[test]
+    fn observes_signal_exit_and_running_child_without_reaping() {
+        let mut group = ChildGroup::spawn(Command::new("sh").args(["-c", "read ready; kill -TERM $$"]).stdin(Stdio::piped())).unwrap();
+        assert!(group.wait_for(Duration::ZERO).unwrap().is_none());
+        group.inner().stdin.take().unwrap().write_all(b"ready\n").unwrap();
+        assert_eq!(group.wait_for(Duration::from_secs(3)).unwrap().unwrap().signal(), Some(libc::SIGTERM));
+    }
+
+    #[test]
+    fn an_external_waiter_disables_later_group_signals() {
+        let mut group = ChildGroup::spawn(Command::new("sh").args(["-c", "exit 0"])).unwrap();
+        group.inner().wait().unwrap();
+        assert_eq!(group.wait_for(Duration::ZERO).unwrap_err().raw_os_error(), Some(libc::ECHILD));
+        assert!(group.reaped);
     }
 }
