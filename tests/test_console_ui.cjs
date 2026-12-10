@@ -263,75 +263,49 @@ async function exerciseNode() {
 }
 
 async function exerciseClaude() {
-    const $id = id => document.getElementById(id);
-    const check = (condition, message) => { if (!condition) throw Error(message); };
-    const tick = ms => new Promise(resolve => setTimeout(resolve, ms));
-    async function until(condition, message) {
-        for (let i = 0; i < 150; i++) { if (condition()) return; await tick(10); }
-        throw Error(message);
-    }
-    const sid = '11111111-1111-4111-8111-111111111111', calls = [];
-    const config = {name:'Wevia',workspace:'/work/wevia',host:'local',model:'',effort:'',message_mode:'steer',
-        system_prompt:'',quota_resume_prompt:'',auto_resume_on_limit:true};
-    const project = {id:'fixture',route_id:'fixture',config,state:{phase:'idle',connected:true,cli_alive:true,session_id:sid,
-        native:{api_version:2,permission_mode:'auto'},last_usage:{input_tokens:1000,output_tokens:284}},
-        messages:[{id:'message',kind:'assistant',text:'接口保持原有语义。'}],jobs:[],changes:[],local_changes:[],
-        activity:{tools:[],tasks:[]},session_title:'统一界面',now:new Date().toISOString()};
-    window.EventSource = class { addEventListener(){} close(){} };
-    window.fetch = async (url, options = {}) => {
-        const api = url.split('?')[0], payload = options.body ? JSON.parse(options.body) : null;
-        calls.push({api,payload});
-        let data;
-        if (api === '/api/projects') data = {projects:[{id:'fixture',name:config.name,workspace:config.workspace}],selected:'fixture',quota:null};
-        else if (api === '/api/project') data = project;
-        else if (api === '/api/settings') data = {revision:'fixture',config};
-        else if (api === '/api/sessions') data = {sessions:[{session_id:sid,title:'统一界面',alive:true,phase:'idle'}]};
-        else if (api === '/api/token-usage') data = {};
-        else if (api === '/api/message') data = {accepted:true};
-        else if (api === '/api/connect') data = {message:'已请求连接'};
-        else throw Error('unexpected Claude endpoint '+url);
-        return new Response(JSON.stringify(data));
+    const byId = id => document.getElementById(id);
+    let registered = false, opened;
+    window.fetch = async (url, options={}) => {
+        const u = new URL(url, 'https://fixture.invalid');
+        const body = options.body ? JSON.parse(options.body) : null;
+        let data = {};
+        if (u.pathname === '/api/project-folders') {
+            const inside = u.searchParams.has('path');
+            data = {path:inside?'/exec/项目甲':'/exec',parent:'/',roots:['/'],
+                folders:inside?[]:[{name:'项目甲',path:'/exec/项目甲'}]};
+        } else if (u.pathname === '/api/projects' && body) {
+            if (body.workspace !== '/exec/项目甲') throw Error('提交了错误设备的路径');
+            registered = true;data = {id:'fixture'};
+        } else if (u.pathname === '/api/projects') {
+            data = {projects:registered?[{id:'fixture',workspace:'/exec/项目甲',name:'项目甲'}]:[],selected:'fixture'};
+        } else if (u.pathname === '/api/sessions') data = {sessions:[]};
+        else if (u.pathname === '/api/cc-open') {opened=body;data={terminal:'fixture-pty',session:body.session};}
+        else if (u.pathname === '/api/cc-terminal' && body.action==='screen') data={revision:1,rows:30,cols:100,screen:'Claude Code'};
+        else if (u.pathname === '/api/cc-files') data=[];
+        return {ok:true,json:async()=>data};
     };
-    await new Promise(resolve => document.addEventListener('DOMContentLoaded',resolve,{once:true}));
-    await until(() => $id('desktop-sessions').textContent.includes('统一界面') && $id('chat').textContent.includes('接口保持原有语义'), 'project/session fixture did not render');
-    check(document.querySelector('.desktop-global-header').getBoundingClientRect().height === 48, 'Claude header height differs');
-    check(document.querySelector('.desktop-global-tools').getBoundingClientRect().height === 49, 'Claude toolbar height differs');
-    check($id('workspace-sidebar').getBoundingClientRect().top === 97, 'Claude rail is not under toolbar');
-    check($id('desktop-execution-device').textContent.includes('执行设备测试'), 'execution device missing');
-    check($id('history-load').parentElement === $id('desktop-session-tools') && $id('connect-button').parentElement === $id('desktop-session-tools'), 'session controls lost their visible toolbar');
-    check($id('native-mode').closest('#message-form') && $id('runtime-open').closest('#message-form'), 'composer native controls were detached');
-    $id('workspace-settings').click();
-    check($id('workspace-settings-dialog').open, 'project settings dialog no longer accessible');
-    await until(() => $id('cfg-name').value === 'Wevia' && $id('settings-message').textContent === '已载入项目设置', 'project settings failed to load: ' + $id('settings-message').textContent);
-    $id('desktop-settings-close').click();
-    if (!document.body.classList.contains('rail-open')) $id('desktop-details').click();
-    check($id('quota-value').closest('.desktop-rail-usage') && $id('quota-value').textContent === '—', 'details rail should display real unknown usage');
-    $id('desktop-usage-open').click();
-    await until(() => $id('desktop-usage').matches(':popover-open') && $id('quota-value').closest('#desktop-usage'), 'usage popover lost live metrics');
-    $id('desktop-usage').hidePopover();
-    await until(() => $id('quota-value').closest('.desktop-rail-usage'), 'metrics did not return to rail');
-    $id('desktop-details').click();
-    check($id('quota-value').closest('#desktop-usage') && $id('evidence').getBoundingClientRect().width === 0, 'closing details hid usage permanently');
-    $id('message-input').value='仅测试 UI 请求';
-    $id('message-form').requestSubmit();
-    await until(() => calls.some(c=>c.api==='/api/message') && !$id('send-button').disabled, 'send control no longer works');
-    check(calls.find(c=>c.api==='/api/message').payload.text === '仅测试 UI 请求', 'message payload changed');
-    check(calls.filter(c=>c.api==='/api/message').length === 1, 'duplicate message event');
-    check(new Set([...document.querySelectorAll('[id]')].map(el=>el.id)).size === document.querySelectorAll('[id]').length, 'duplicate controls in Claude UI');
-    const entry = $id('project-sync-entry');
-    entry.dataset.phase = 'synced';
-    const normal = getComputedStyle(entry).color;
-    entry.dataset.phase = 'conflict';
-    const warning = getComputedStyle(entry).color;
-    entry.dataset.phase = 'disconnected';
-    const error = getComputedStyle(entry).color;
-    check(warning !== normal && error !== normal && error !== warning, 'sync conflict/error lost semantic colors');
-    const feedback = $id('project-sync-feedback'), editor = $id('project-sync-result');
-    feedback.dataset.state = 'error'; editor.setAttribute('aria-invalid', 'true');
-    check(getComputedStyle(feedback).color === error && getComputedStyle(editor).borderTopColor === error,
-        'sync validation error no longer uses error color');
+    await new Promise(r=>addEventListener('load',r,{once:true}));
+    async function until(fn,msg) {
+        for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,10));}
+        throw Error(msg);
+    }
+    byId('add-project').click();
+    await until(()=>byId('children').children.length,'执行端目录没有列出');
+    byId('children').firstElementChild.click();
+    await until(()=>byId('folder-path').textContent==='/exec/项目甲','进入目录失败');
+    byId('choose-folder').click();
+    await until(()=>registered && !byId('new-session').disabled,'登记失败');
+    byId('new-session').click();
+    await until(()=>opened && !byId('attach').disabled,'新终端没有启动');
+    if(!opened.session || !opened.new || opened.id!=='fixture')throw Error('启动参数错误');
+    byId('commands-open').click();
+    byId('command-search').value='权限';
+    byId('command-search').dispatchEvent(new Event('input'));
+    if(!byId('command-list').children.length)throw Error('缺少原有中文命令说明');
+    if(!byId('attach').textContent.includes('当前电脑') || !byId('mention').textContent.includes('执行设备'))throw Error('附件来源不明确');
+    const ids=[...document.querySelectorAll('[id]')].map(e=>e.id);
+    if(ids.length!==new Set(ids).size)throw Error('重复控件');
 }
-
 
 async function exerciseManagement() {
     const $id = id => document.getElementById(id);
@@ -535,8 +509,8 @@ function browserCheck(t, file, exercise, claude = false, narrow = false) {
     t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
     const root = path.resolve(__dirname,'..');
     let html = fs.readFileSync(path.join(root,file),'utf8').replace(/(href|src)="\/(?:assets\/)?([^"/]+)"/g,
-        (_,attr,name)=>attr+'="'+pathToFileURL(path.join(root,name==='markdown-it.min.js'?'vendor/'+name:name)).href+'"');
-    if (claude) html = html.replace('<body>','<body class="wevia-node-claude" data-native-history="available" data-native-rename="available" data-native-fork="available" data-execution-device="执行设备测试">');
+        (_,attr,name)=>attr+'="'+pathToFileURL(path.join(root,['markdown-it.min.js','xterm.js','xterm.css'].includes(name)?'vendor/'+name:name)).href+'"');
+    if (claude) html = html.replace(/<!-- standalone -->[\s\S]*?<!-- \/standalone -->/g,'').replace('<body>','<body class="wevia-node-claude" data-native-history="available" data-native-rename="available" data-native-fork="available" data-execution-device="执行设备测试">');
     const harness = '<script>const testErrors=[];window.addEventListener("error",e=>testErrors.push(e.message||"asset error"));window.addEventListener("unhandledrejection",e=>testErrors.push(String(e.reason)));function report(value){document.body.textContent=value;if(parent!==window)parent.postMessage(value,"*");}('+exercise.toString()+')().then(()=>report(testErrors.length?"CONSOLE_FAIL "+testErrors.join(";"):"CONSOLE_PASS"),e=>report("CONSOLE_FAIL "+e.stack+" "+testErrors.join(";")));</script>';
     let page = path.join(dir,'index.html');
     fs.writeFileSync(page,html.replace('<head>','<head>'+harness));
@@ -554,7 +528,7 @@ function browserCheck(t, file, exercise, claude = false, narrow = false) {
     assert.match(stdout.slice(stdout.lastIndexOf('<body')), /CONSOLE_PASS<\/body>/);
 }
 test('unified node workspace keeps existing operations and selected terminal identity', t=>browserCheck(t,'nodes.html',exerciseNode));
-test('Claude workspace moves existing controls and live metric elements without duplicating actions', t=>browserCheck(t,'dashboard.html',exerciseClaude,true));
+test('Claude terminal uses the execution device folder picker and Chinese controls', t=>browserCheck(t,'cc.html',exerciseClaude,true));
 test('unified node tables and operations fit a 360px viewport with the rail open', t=>browserCheck(t,'nodes.html',exerciseNode,false,true));
 
 test('remote management keeps the selected device and routes batch updates independently', t=>browserCheck(t,'nodes.html',exerciseManagement));

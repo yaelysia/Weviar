@@ -141,6 +141,21 @@ pub fn install_skill(app: &Path, state: &Path, agent: &str) -> Result<Value> {
     Ok(json!({"accepted":true,"skill":path}))
 }
 
+pub fn install_agent(app: &Path, state: &Path, agent: &str, port: u16) -> Result<Value> {
+    if agent == "claude-code" {
+        let cli = claude_cli().context("执行账户未找到 Claude Code CLI")?;
+        let runtime = app.join("runtime/python.exe");
+        let python = if cfg!(windows) && runtime.is_file() { runtime } else {
+            executable(if cfg!(windows) { "python.exe" } else { "python3" }).context("找不到 Claude 组件的 Python 运行时")?
+        };
+        let mut cmd=Command::new(python);
+        cmd.args(["-B","-X","utf8"]).arg(app.join("wevia_claude.py")).arg("--install-user-mcp")
+            .env("WEVIA_CLAUDE_CLI",cli).env("WEVIA_LOOPBACK_PORT",port.to_string());
+        super::update::output(&mut cmd,15,65536).context("无法安装当前账户的 Claude Code MCP")?;
+    }
+    install_skill(app,state,agent)
+}
+
 fn install_skill_files(source:&Path,destination:&Path,command:&str)->Result<()> {
     let mut files=Vec::new();
     for entry in fs::read_dir(source.join("references"))? {

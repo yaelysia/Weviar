@@ -2,10 +2,12 @@
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,6 +37,24 @@ class NativePackageTest(unittest.TestCase):
                 self.assertIn('wevia', output.namelist())
                 self.assertIn(f'app/terminal-bin/{ARCH}/workbench', output.namelist())
                 self.assertIn('app/wevia_console.py', output.namelist())
+                self.assertNotIn('app/project_sync.py',output.namelist())
+                self.assertNotIn('app/sync_merge.py',output.namelist())
+                self.assertNotIn('app/web/sync-editor.js',output.namelist())
+                self.assertNotIn(b'id="sync-dialog"',output.read('app/web/dashboard.html'))
+                self.assertIn(b'id="terminal-pane"',output.read('app/web/dashboard.html'))
+                for name in ('app/cc_terminal.py','app/cc_history_migration.py','app/web/cc.js','app/web/reset-cards.js',
+                             'app/web/vendor/xterm.js','app/web/vendor/xterm.css','app/web/vendor/xterm.LICENSE'):
+                    self.assertIn(name,output.namelist())
+                output.extractall(folder/'unpacked')
+                subprocess.run([sys.executable,'-I','-B','-c',
+                    "import sys;sys.path.insert(0,sys.argv[1]);import dashboard,workbench as w;"
+                    "p=w.register(sys.argv[2])['id'];w.prepare(p);assert 'automatic_sync' not in w.config(p);"
+                    "route=w.sessions.create(p);sid=w.state(route)['session_id'];"
+                    "w.append(route,'user','migration fixture',session_id=sid);"
+                    "v=w.overview(route);assert v['messages'][-1]['text']=='migration fixture';"
+                    "assert 'usage_ledger' in v and 'cache_management' not in v",
+                    str(folder/'unpacked/app'),str(folder)],check=True,cwd=folder,
+                    env={**os.environ,'WEVIA_CLAUDE_STATE':str(folder/'cc')})
                 for name in release.NATIVE_TLS_LICENSES:
                     self.assertEqual(output.read('app/licenses/' + name),
                                      (release.ROOT / 'vendor/native-tls' / name).read_bytes())

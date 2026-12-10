@@ -3,6 +3,8 @@ import io
 import json
 import re
 import subprocess
+import tempfile
+from pathlib import Path
 from contextlib import redirect_stdout
 from types import SimpleNamespace
 import unittest
@@ -13,6 +15,32 @@ import remote_browser
 
 
 class ResetCardsCheck(unittest.TestCase):
+    def setUp(self):
+        # Old standalone browser routing reads the deployment alias from STATE.
+        # The regression fixture must not depend on the developer's deployment.
+        import workbench
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        local_state = patch.object(workbench,'STATE',Path(directory.name))
+        local_state.start()
+        self.addCleanup(local_state.stop)
+
+    def test_node_viewer_uses_execution_account_service_and_configured_url(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state=Path(directory)
+            with self.assertRaises(ValueError):
+                remote_browser.node_browser(state,'direct')
+            url='http://127.0.0.1:16082/vnc.html'
+            (state/'browser-viewer.json').write_text(json.dumps({'direct':url}))
+            with patch.object(remote_browser.bridge,'command') as command:
+                self.assertEqual(remote_browser.node_browser(state,'direct')['url'],url)
+                self.assertEqual(command.call_args_list[0].args[0],['systemctl','start','claude-browser.service'])
+                remote_browser.node_browser(state)
+                self.assertEqual(command.call_args.args[0],['systemctl','stop','claude-browser.service'])
+            (state/'browser-viewer.json').write_text(json.dumps({'direct':'http://example.org'}))
+            with self.assertRaises(ValueError):
+                remote_browser.node_viewers(state)
+
     def test_vnc_password_file_legacy_des_bit_order(self):
         key=re.search(r"'-K','([a-f0-9]+)'",remote_browser.REMOTE).group(1)
         result=subprocess.run(['openssl','enc','-d','-des-ecb','-nopad','-K',key,'-provider','legacy'],

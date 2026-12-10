@@ -277,6 +277,9 @@ class GithubEventCheck(unittest.TestCase):
                 send.assert_not_called()
                 wb.update_state('route', phase='idle', cli_alive=True)
                 wb.offer_github_event('route')
+                send.assert_not_called()
+                wb.update_state('route', native={'github_event_watch': True, 'input_delivery_version': 2})
+                wb.offer_github_event('route')
                 wb.offer_github_event('route')
                 send.assert_called_once()
                 message = send.call_args.kwargs['message']

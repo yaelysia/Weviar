@@ -375,7 +375,9 @@ class WeviaDispatchTest(unittest.TestCase):
                     json.dump({'state':str(state),'endpoint':endpoint}, output)
                 base = sender.operate({'action':'claude-open','endpoint':endpoint})['url'].rstrip('/')
                 with urlopen(base + '/',timeout=5) as reply:
-                    self.assertIn('id="message-form"', reply.read().decode())
+                    page = reply.read().decode()
+                    self.assertIn('id="terminal-pane"', page)
+                    self.assertIn('src="/assets/xterm.js"', page)
 
                 def call(operation, arguments=None):
                     method = {'name':'call_capability','arguments':{'device':endpoint,'capability':capabilities.CLAUDE,
