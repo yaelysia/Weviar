@@ -42,9 +42,29 @@
 
 ## 实施期间补出的具体问题
 
-除了审计原项，还修复了联调中直接发现的缺口：旧控制台没有 descriptor 时按精确受管身份停止；macOS Python 没有 `os.waitid` 时改用 kqueue；Windows descriptor 路径别名交给原生 same_file/ACL 验证；区分原生 Linux-on-WSL 节点与旧独立协作台；拒绝 `OPTIONS *` 避免代理 URI 解析 panic；枚举 descriptor 时容忍另一实例刚删除文件；磁盘缓存创建时明确设0700；恢复队列轮转；Windows gate 避免 suspended→AssignJob 间遗留孤儿。
+除了审计原项，还修复了联调中直接发现的缺口：旧控制台没有 descriptor 时按精确受管身份停止；macOS Python 没有 `os.waitid` 时改用 kqueue，并显式关闭不支持上下文管理协议的 kqueue 对象；Windows descriptor 路径别名交给原生 same_file/ACL 验证；区分原生 Linux-on-WSL 节点与旧独立协作台；拒绝 `OPTIONS *` 避免代理 URI 解析 panic；枚举 descriptor 时容忍另一实例刚删除文件；磁盘缓存创建时明确设0700；Windows缓存标记显式设置当前用户SID为owner，按普通文件对象核验；恢复队列轮转；Windows gate 避免 suspended→AssignJob 间遗留孤儿。
 
 新 rcgen、tokio-rustls 使用锁文件确定版本，许可随包存入 `app/licenses`。Windows Python SSL组件保留。普通控制台URL与owner base已在源码/发行包测试中分开；升级后重新通过 `claude-open` 获取代理URL。
+
+## 核心修复提交索引
+
+下面使用已推送的GitHub提交，便于逐项定位产品修改。平台收尾与夹具修正继续保留独立提交；完整顺序见[PR提交列表](https://github.com/yaelysia/Weviar/pull/23/commits)。
+
+| 项目 | 核心提交 |
+| --- | --- |
+| F01 | [写者生命周期](https://github.com/yaelysia/Weviar/commit/48f110addb00cf7e229bdf4fd48d235fded8826f)、[恢复状态界面](https://github.com/yaelysia/Weviar/commit/770d72a417afb595f5f8b24e2d93ab27186969b2)、[恢复轮转](https://github.com/yaelysia/Weviar/commit/a178d1b849784b66259bd265fa2532f0fc9ad876)、[Windows gate](https://github.com/yaelysia/Weviar/commit/6772795c370d6bb4b24dfa497fe6265fee35e636) |
+| F02 | [保留未确认输入及原生确认](https://github.com/yaelysia/Weviar/commit/3ba391d7b2e87b2d8265811b0a9254027adf08c5) |
+| F03 | [进程组退出顺序](https://github.com/yaelysia/Weviar/commit/bb0242e5110ff5e01eb055c539afc20beb0869d3)、[macOS kqueue](https://github.com/yaelysia/Weviar/commit/99dc33eeef8a99cc0bbd494ce7db9a67ce65b210) |
+| F04 | [Python控制台接入](https://github.com/yaelysia/Weviar/commit/df23fa60d39173aa48febe35d86ec4bb38ec47bc)、[原生TLS及代理](https://github.com/yaelysia/Weviar/commit/047a25c498c8b1ee1fed635e9e391a20900e8ca0)、[WSL与描述符兼容](https://github.com/yaelysia/Weviar/commit/e78cfb26f0a08740007f61446ae0d54be8241388) |
+| F05、F05b、F08、K03 | [终端与RPC身份](https://github.com/yaelysia/Weviar/commit/9f153464affbe97ff378e66113bcd6f5f0f8bf0c)、[管理helper及请求上限](https://github.com/yaelysia/Weviar/commit/047a25c498c8b1ee1fed635e9e391a20900e8ca0) |
+| F06、F18 | [任务恢复及列表摘要](https://github.com/yaelysia/Weviar/commit/5912a11f8f30f6279c08691cdc3e00e1c52ef3c5) |
+| F07 | [同步调度与实际进展限时](https://github.com/yaelysia/Weviar/commit/13575f63599de34bff614b3effa81dbeed0dbdc5)、[同步状态显示](https://github.com/yaelysia/Weviar/commit/4ef47e3b7aeff02a4d18d864c69d93da19ceef7b) |
+| F09、F10、F11、F17 | [异步界面状态及Markdown](https://github.com/yaelysia/Weviar/commit/9de4cd6a426c29383883671e2d5954e87645c08c) |
+| F12 | [当期账本查询](https://github.com/yaelysia/Weviar/commit/347d7a33a8858c68686d09a8fa6bebe704d380f4) |
+| F13 | [原生磁盘快照](https://github.com/yaelysia/Weviar/commit/659ab5aaf4ff861628124e543169031c4a09cb00)、[Python后端](https://github.com/yaelysia/Weviar/commit/87c1a2a7ce695d6024f61dd0a91238538c7ef2d7)、[Windows回收](https://github.com/yaelysia/Weviar/commit/7fec01a113155f7a76362da9e94594e1517370ef) |
+| F14、F15、F16 | [路由快照、Git引用及历史拼接](https://github.com/yaelysia/Weviar/commit/ba5bc11829eb8b6855bc37b636a9a1d0a58d0620) |
+| K01、K02 | [旧PowerShell授权与原生迁移](https://github.com/yaelysia/Weviar/commit/388842799d6793a128191751b54a478244d6715f) |
+| O02 | [单次SFTP批量解析](https://github.com/yaelysia/Weviar/commit/fc7896cd1021be2d4e1d739e897744892634b33b) |
 
 ## 性能结果
 
