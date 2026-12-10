@@ -30,6 +30,9 @@ pub trait Host {
     fn peers(&self) -> Result<Vec<Peer>>;
     fn ssh(&self, endpoint: &str, connection: &str) -> Result<Vec<String>>;
     fn mkdir_on_peer(&self, id: &str, connection: &str, parent: &str, name: &str) -> Result<()>;
+    fn resource_supported(&self,_peer:&Peer)->Result<bool>{Ok(false)}
+    fn resource_peer(&self,_peer:&Peer,_op:&str,_params:&Value)->Result<Value>{bail!("目标不支持受管资源占用。")}
+    fn resource_member(&self)->Result<Option<super::reservation::MemberRef>>{Ok(None)}
     fn authorize_copy(
         &self,
         bindings: &[(String, String)],
@@ -201,9 +204,11 @@ impl Runtime {
         Ok(self.prefix.get().unwrap())
     }
     pub fn copying(&self) -> Result<bool> {
-        Ok(records(&self.folder())?
-            .iter()
-            .any(|j| j["phase"] == "running"))
+        if records(&self.folder())?.iter().any(|j|j["phase"]=="running"){return Ok(true);}
+        if !self.state.join("storage-reservations").is_dir(){return Ok(false);}
+        let table=super::reservation::Table::open(&self.state)?;
+        table.reap(&self.state)?;
+        table.busy()
     }
     pub fn reap(&self) {
         // Recovery/cancellation must advance without an open storage panel.
@@ -213,6 +218,7 @@ impl Runtime {
         // A reader waits at most fifteen seconds. Older terminal receipts can
         // be recovered after a timeout or a node restart, after settling bytes.
         let _ = self.reap_reads(Duration::from_secs(120));
+        if self.state.join("storage-reservations").is_dir() {if let Ok(table)=super::reservation::Table::open(&self.state){let _=table.reap(&self.state);}}
     }
     pub fn recover_helpers(&self, host: &impl Host) {
         if self.closed.load(Ordering::Acquire) || self.helper_recovery.load(Ordering::Acquire) { return; }

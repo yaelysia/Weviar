@@ -6,6 +6,7 @@ mod controller;
 mod copy;
 pub(crate) mod dispatch_receipt;
 pub mod reservation;
+mod resource_transfer;
 mod disk_listing;
 mod file_read;
 pub mod helper;

@@ -69,6 +69,7 @@ pub struct Node {
     agents: Arc<Cache>,
     claude: Arc<Cache>,
     storage_ready: AtomicBool,
+    resource_recovery: AtomicBool,
 }
 fn accepted() -> Value {
     json!({"accepted":true})
@@ -208,6 +209,7 @@ impl Node {
             agents: Cache::new(json!({})),
             claude: Cache::new(json!({"label":"正在检测 Claude Code","message":"","ready":false})),
             storage_ready: false.into(),
+            resource_recovery: false.into(),
             #[cfg(windows)]
             owner_pipe_version: 0.into(),
         });
@@ -300,6 +302,7 @@ impl Node {
         }
         if self.storage_ready.load(Ordering::Acquire) {
             caps.push("storage.peer-transfer.v1");
+            if storage::reservation::server().is_some(){caps.push("storage.resource-lease.v1");}
         }
         let agents = self.agents.value();
         caps.extend(["terminal.command.v1","agent.codex.owned.v1"]);
@@ -483,6 +486,12 @@ impl Node {
         components::reap_terminal_launchers();
         self.storage.reap();
         self.storage.recover_helpers(self);
+        if self.state.join("storage-resource-out").is_dir() && !self.resource_recovery.swap(true,Ordering::AcqRel){
+            if let Some(node)=self.this.upgrade(){std::thread::spawn(move||{
+                let _=node.storage.release_finished_grants(node.as_ref());
+                node.resource_recovery.store(false,Ordering::Release);
+            });}else{self.resource_recovery.store(false,Ordering::Release);}
+        }
         self.probe(false, false);
         let mesh_result = self.tick_mesh();
         let local=self.local()?;
@@ -631,6 +640,28 @@ impl Node {
                 self.resources(true);
                 self.peers
                     .operate(&json!({"action":"recheck"}), &self.local()?)
+            }
+            "storage-resource-reserve" => {
+                let p=&v["params"];
+                let executor:storage::reservation::MemberRef=serde_json::from_value(p["executor"].clone())?;
+                let scopes:Vec<storage::reservation::WireClaim>=serde_json::from_value(p["scopes"].clone())?;
+                let owner:storage::reservation::MemberRef=serde_json::from_value(p["owner"].clone())?;
+                ensure!(owner==storage::reservation::MemberRef::local(&self.state)?,"资源所属节点已变化。");
+                runtime::Host::authorize_copy(self,&[],||self.storage.reserve_resource(executor,str_field(p,"request_id")?,scopes))
+            }
+            "storage-resource-confirm" | "storage-resource-release" => {
+                let p=&v["params"];
+                let executor:storage::reservation::MemberRef=serde_json::from_value(p["executor"].clone())?;
+                let owner:storage::reservation::MemberRef=serde_json::from_value(p["owner"].clone())?;
+                ensure!(owner==storage::reservation::MemberRef::local(&self.state)?,"资源所属节点已变化。");
+                let table=storage::reservation::Table::open(&self.state)?;
+                let id=str_field(p,"grant")?;
+                if op=="storage-resource-confirm" {
+                    let grant=table.confirm(&self.state,id,&executor)?;
+                    Ok(json!({"grant":grant,"ticket":storage::reservation::ticket(&self.state,id)?}))
+                }else{
+                    Ok(json!({"released":table.release(&self.state,id,&executor,p["cancel"]==true)?}))
+                }
             }
             op if op.starts_with("storage-") => self.storage.operate(self, v),
             "authorize-peer-key" => {
@@ -884,6 +915,19 @@ impl runtime::Host for Node {
     fn mkdir_on_peer(&self, id: &str, connection: &str, parent: &str, name: &str) -> Result<()> {
         manage::invoke(self, id, "storage-mkdir", &json!({"parent":parent, "name":name}), &json!(connection))?;
         Ok(())
+    }
+    fn resource_member(&self)->Result<Option<storage::reservation::MemberRef>>{
+        if mesh::domain(&self.state)?.is_none(){return Ok(None);}
+        Ok(Some(storage::reservation::MemberRef::local(&self.state)?))
+    }
+    fn resource_supported(&self,peer:&runtime::Peer)->Result<bool>{
+        let (generation,entry)=self.peers.pairing(&peer.endpoint)?;
+        ensure!(generation==peer.connection,"设备连接已变化。");
+        let info=entry["result"].get("node").filter(|v|v.is_object()).unwrap_or(&entry["last_node"]);
+        Ok(info["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v=="storage.resource-lease.v1")))
+    }
+    fn resource_peer(&self,peer:&runtime::Peer,op:&str,params:&Value)->Result<Value>{
+        manage::invoke(self,&peer.endpoint,op,params,&json!(peer.connection))
     }
     fn authorize_copy(
         &self,

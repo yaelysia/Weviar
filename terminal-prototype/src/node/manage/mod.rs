@@ -69,6 +69,9 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         | "terminal-list"
         | "terminal-new" => &[],
         "storage-mkdir" => &["parent", "name"],
+        "resource-reserve" => &["executor","owner","request_id","scopes"],
+        "resource-confirm" => &["executor","owner","grant"],
+        "resource-release" => &["executor","owner","grant","cancel"],
         "rename" => &["name"],
         "update-install" => &["version"],
         "cloud-capacity" => &["remote", "refresh"],
@@ -300,6 +303,8 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             );
             h.terminal("local", action, p["session_id"].as_str().unwrap_or(""))
         }
+        "resource-reserve" | "resource-confirm" | "resource-release" =>
+            h.operate(&json!({"action":format!("storage-{action}"),"params":p})),
         "storage-mkdir" => h.operate(&json!({"action":"storage-mkdir",
             "location":{"source":"local","path":p["parent"],"native_path":true}, "name":p["name"]})),
         "status" => {
