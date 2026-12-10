@@ -86,7 +86,7 @@ impl Runtime {
     pub(crate) fn transfer_record(&self,request:&Value)->Result<Value>{
         self.verify_transfer_owner(request)?;
         let id=request["job"].as_str().filter(|s|super::dispatch_receipt::valid_id(s)).context("复制任务编号无效。")?;
-        if let Some(mut row)=self.status()?["jobs"].as_array().and_then(|jobs|jobs.iter().find(|r|r["id"]==id)).cloned(){
+        if let Some(mut row)=self.task_snapshot(id)?{
             if row["task_owner"].is_null(){
                 if let Some(receipt)=self.inbound_receipt(id)?.filter(|r|matches_dispatch(&row,r)){row["task_owner"]=receipt["request"]["executor"].clone();}
             }

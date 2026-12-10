@@ -263,9 +263,24 @@ fn seal(folder:&Path,package:&Package)->Result<()>{
     let mut input=File::open(&upload)?;
     ensure!(input.metadata()?.is_file()&&same_file::Handle::from_file(input.try_clone()?)?==same_file::Handle::from_path(&upload)?,"安装包暂存文件已变化。");
     let mut temp=tempfile::NamedTempFile::new_in(folder)?;
-    ensure!(io::copy(&mut (&mut input).take(package.size+1),&mut temp)?==package.size,"安装包传输不完整或大小不符。");
+    // Hash the exact bytes written into the independent snapshot, instead
+    // of reading the entire ZIP a second time before publication.
+    ensure!((1..=MAX_DOWNLOAD).contains(&package.size),"安装包大小无效。");
+    let mut input=(&mut input).take(package.size+1);
+    let mut hash=Sha256::new();
+    let mut bytes=vec![0u8;128*1024];
+    let mut written=0u64;
+    loop{
+        let count=input.read(&mut bytes)?;
+        if count==0{break;}
+        written+=count as u64;
+        ensure!(written<=package.size,"安装包传输不完整或大小不符。");
+        temp.write_all(&bytes[..count])?;
+        hash.update(&bytes[..count]);
+    }
+    ensure!(written==package.size,"安装包传输不完整或大小不符。");
+    ensure!(package.digest==format!("sha256:{:x}",hash.finalize()),"安装包与 GitHub 发布的 SHA-256 不一致。");
     temp.as_file().sync_all()?;
-    verify_archive(&package.asset(),temp.path())?;
     temp.persist_noclobber(&sealed)?;
     Ok(())
 }

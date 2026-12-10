@@ -139,6 +139,25 @@ pub(super) fn receipt(folder: &Path) -> Result<Option<Value>> {
     }
 }
 
+fn record_at(folder:&Path,id:&str)->Result<Option<Value>>{
+    ensure!(valid_id(id),"复制任务编号无效。");
+    let Some(mut row) = receipt(&folder.join(id))? else { return Ok(None); };
+    if row["phase"] == "error" && row.get("failure").is_none() {
+        let message = row["error"].as_str().unwrap_or("Rclone 执行失败。");
+        let code = match message {
+            "目标已有同名文件，原文件已保留。可改用其他目标目录。" => "conflict",
+            "无法确认 SSH 主机密钥。请在设备页核对目标设备和配对后再重试。"
+            | "无法确认 SSH 主机密钥。请在设备页核对目标设备的连接身份后重试。" => "host_key",
+            "此 Rclone 版本缺少复制所需的临时写入支持。请使用节点随包的 Rclone 或升级 PATH 中的版本。" => "unsupported_version",
+            "复制进程已中断。已写入的文件保留，可查看文件明细。" => "interrupted",
+            _ => "transfer_failed",
+        };
+        row["failure"] = json!({"code":code,"message":message});
+    }
+    row["id"] = json!(id);
+    Ok(Some(row))
+}
+
 pub(super) fn records(folder: &Path) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let children = match fs::read_dir(folder) {
@@ -152,21 +171,7 @@ pub(super) fn records(folder: &Path) -> Result<Vec<Value>> {
         if !valid_id(&id) {
             continue;
         }
-        let Some(mut row) = receipt(&child.path())? else { continue };
-        if row["phase"] == "error" && row.get("failure").is_none() {
-            let message = row["error"].as_str().unwrap_or("Rclone 执行失败。");
-            let code = match message {
-                "目标已有同名文件，原文件已保留。可改用其他目标目录。" => "conflict",
-                "无法确认 SSH 主机密钥。请在设备页核对目标设备和配对后再重试。"
-                | "无法确认 SSH 主机密钥。请在设备页核对目标设备的连接身份后重试。" => "host_key",
-                "此 Rclone 版本缺少复制所需的临时写入支持。请使用节点随包的 Rclone 或升级 PATH 中的版本。" => "unsupported_version",
-                "复制进程已中断。已写入的文件保留，可查看文件明细。" => "interrupted",
-                _ => "transfer_failed",
-            };
-            row["failure"] = json!({"code":code,"message":message});
-        }
-        row["id"] = json!(id);
-        rows.push(row);
+        if let Some(row)=record_at(folder,&id)?{rows.push(row);}
     }
     rows.sort_by(|a, b| {
         b["created"]
@@ -517,6 +522,58 @@ impl Runtime {
         Ok(json!({"entries":rows,"next":null}))
     }
 
+    fn project_record(&self,row:&mut Value)->Result<()>{
+        let folder=self.folder();
+        if let Some(fields) = row.as_object_mut() {
+            fields.remove("source_identity");
+            fields.remove("target_identity");
+            fields.remove("source_proof_parent");
+        }
+        if row["phase"] != "running" {return Ok(());}
+        let job = folder.join(row["id"].as_str().unwrap_or(""));
+        if let Ok(mut file) = File::open(job.join("transfer.log")) {
+            let len = file.seek(SeekFrom::End(0))?;
+            file.seek(SeekFrom::Start(len.saturating_sub(32768)))?;
+            let mut bytes = Vec::new();
+            file.take(32768).read_to_end(&mut bytes)?;
+            for line in bytes.rsplit(|&b| b == b'\n') {
+                let Ok(event) = serde_json::from_slice::<Value>(line) else {
+                    continue;
+                };
+                if let Some(stats) = event["stats"].as_object() {
+                    row["bytes"] = stats.get("bytes").cloned().unwrap_or(json!(0));
+                    row["total"] = stats.get("totalBytes").cloned().unwrap_or(json!(0));
+                    row["speed"] = stats.get("speed").cloned().unwrap_or(Value::Null);
+                    if matches!(event["weviaStage"].as_str(), Some("upload" | "materialize")) {
+                        row["stage"] = event["weviaStage"].clone();
+                    }
+                    break;
+                }
+            }
+        }
+        if job.join("archive.sent").is_file() {
+            row["stage"] = json!("materialize");
+        }
+        Ok(())
+    }
+
+    /// A task-specific lookup should not parse every transfer log or be
+    /// blocked by an unrelated damaged historical receipt.
+    pub(crate) fn task_snapshot(&self,id:&str)->Result<Option<Value>>{
+        let Some(mut row)=record_at(&self.folder(),id)? else{return Ok(None);};
+        if row["purpose"]=="read"{return Ok(None);}
+        if row["phase"]!="running"{
+            let mut finished=self.finished.lock().unwrap();
+            if !finished.contains(id){
+                self.remember_dispatch_terminal(&row)?;
+                self.invalidate(&row);
+                finished.insert(id.to_owned());
+            }
+        }
+        self.project_record(&mut row)?;
+        Ok(Some(row))
+    }
+
     pub fn status(&self) -> Result<Value> {
         let folder = self.folder();
         let mut jobs = records(&folder)?;
@@ -534,40 +591,7 @@ impl Runtime {
         }
         *finished = current;
         drop(finished);
-        for row in &mut jobs {
-            if let Some(fields) = row.as_object_mut() {
-                fields.remove("source_identity");
-                fields.remove("target_identity");
-                fields.remove("source_proof_parent");
-            }
-            if row["phase"] != "running" {
-                continue;
-            }
-            let job = folder.join(row["id"].as_str().unwrap_or(""));
-            if let Ok(mut file) = File::open(job.join("transfer.log")) {
-                let len = file.seek(SeekFrom::End(0))?;
-                file.seek(SeekFrom::Start(len.saturating_sub(32768)))?;
-                let mut bytes = Vec::new();
-                file.take(32768).read_to_end(&mut bytes)?;
-                for line in bytes.rsplit(|&b| b == b'\n') {
-                    let Ok(event) = serde_json::from_slice::<Value>(line) else {
-                        continue;
-                    };
-                    if let Some(stats) = event["stats"].as_object() {
-                        row["bytes"] = stats.get("bytes").cloned().unwrap_or(json!(0));
-                        row["total"] = stats.get("totalBytes").cloned().unwrap_or(json!(0));
-                        row["speed"] = stats.get("speed").cloned().unwrap_or(Value::Null);
-                        if matches!(event["weviaStage"].as_str(), Some("upload" | "materialize")) {
-                            row["stage"] = event["weviaStage"].clone();
-                        }
-                        break;
-                    }
-                }
-            }
-            if job.join("archive.sent").is_file() {
-                row["stage"] = json!("materialize");
-            }
-        }
+        for row in &mut jobs {self.project_record(row)?;}
         Ok(json!({"jobs":jobs,"directory_changes":*self.directory_changes.lock().unwrap()}))
     }
 

@@ -261,9 +261,8 @@ impl Node {
         Ok(json!({"action":"storage-copy","source":source,"destination":destination,"directory":s.directory}))
     }
 
-    fn dispatch_inbound(&self,_s:&Submission,row:&Value)->Result<Value>{
-        let status=self.storage.status()?;
-        let record=status["jobs"].as_array().and_then(|jobs|jobs.iter().find(|j|storage::dispatch::matches_dispatch(j,row))).cloned();
+    fn dispatch_inbound(&self,s:&Submission,row:&Value)->Result<Value>{
+        let record=self.storage.task_snapshot(&s.request_id)?.filter(|j|storage::dispatch::matches_dispatch(j,row));
         let mut result=row.clone();
         if let Some(record)=record{
             result["phase"]=json!("accepted");
