@@ -54,6 +54,11 @@ PROJECT_FAULT = r'''
             sys.exit(0)
 '''
 
+BLOCK_DIRECTION = r'''
+    blocked = routes / ('project-block-' + os.environ['WEVIA_FIXTURE_ENDPOINT'] + '-' + sys.argv[3])
+    if blocked.exists(): sys.exit(3)
+'''
+
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux member transport fixture')
 class ProjectSyncTest(unittest.TestCase):
@@ -80,15 +85,41 @@ class ProjectSyncTest(unittest.TestCase):
             for node in (b, c):
                 a.op('mesh-accept', code=node.op('mesh-join-request')['code'])
             self.wait_until(lambda: all(len(self.mesh(n)['members']) == 3 for n in (a, b, c)))
-            self.wait_until(lambda: all(
-                row['phase'] == 'applied' for row in self.mesh(a)['project_sync'].values()))
+            def settled():
+                return all(row['phase'] == 'applied' for node in (a, b, c)
+                           for row in self.mesh(node)['project_sync'].values())
+            self.wait_until(settled)
 
-            adapter = a.state / 'pigeons'
-            adapter.write_text('#!' + sys.executable + '\n' + PIGEONS.replace(
-                '        sources = [s, 0]', PROJECT_FAULT + '\n        sources = [s, 0]'))
+            script = PIGEONS.replace('        sources = [s, 0]',
+                                     PROJECT_FAULT + '\n        sources = [s, 0]').replace(
+                "elif sys.argv[1:3] == ['fly','--stdio']:",
+                "elif sys.argv[1:3] == ['fly','--stdio']:\n" + BLOCK_DIRECTION)
+            for node in (a, b, c):
+                (node.state / 'pigeons').write_text('#!' + sys.executable + '\n' + script)
             control = routes / ('project-once-' + a.endpoint + '-' + b.endpoint)
             reached = control.with_suffix('.reached')
-            control.write_text('drop')
+            blocked = [routes / ('project-block-' + source.endpoint + '-' + target.endpoint)
+                       for source in (a, b, c) for target in (a, b, c)
+                       if source is not target and (source, target) != (a, b)]
+            def arm(mode):
+                # Once existing exchanges have finished, isolate A -> B until
+                # the fault is reached. Otherwise B can obtain the same table
+                # via B -> A or C first, legitimately skipping table transfer.
+                self.wait_until(settled)
+                for path in blocked:
+                    path.touch()
+                control.write_text(mode)
+            def fault_reached():
+                try:
+                    self.wait_until(reached.exists)
+                except AssertionError as error:
+                    error.add_note(json.dumps({n.endpoint[0]: self.mesh(n)['project_sync']
+                                               for n in (a, b, c)}))
+                    raise
+                finally:
+                    for path in blocked:
+                        path.unlink(missing_ok=True)
+            arm('drop')
             profile = a.profile()
             created = a.mcp('create_project', {
                 'name':'interrupted', 'device_id':a.endpoint, 'path':str(a.home),
@@ -96,7 +127,7 @@ class ProjectSyncTest(unittest.TestCase):
                 'incarnation':profile['incarnation'], 'request_id':'7' * 32,
             })
             pid = created['project_id']
-            self.wait_until(reached.exists)
+            fault_reached()
             self.assertTrue(any(p['id'] == pid for p in b.op('project-list')['projects']))
             self.wait_until(lambda: self.mesh(a)['project_sync'][b.endpoint]['phase'] == 'error')
             view = self.mesh(a)
@@ -107,15 +138,12 @@ class ProjectSyncTest(unittest.TestCase):
             # idempotent and independently confirms the project digest.
             self.wait_until(lambda: self.mesh(a)['project_sync'][b.endpoint]['phase'] == 'applied', seconds=20)
             self.assertEqual([p['id'] for p in b.op('project-list')['projects']], [pid])
-            self.wait_until(lambda: all(row['phase'] == 'applied'
-                                       for row in self.mesh(a)['project_sync'].values()))
-
             reached.unlink()
-            control.write_text('hold')
+            arm('hold')
             a.mcp('call_capability', {'id':'project.workspace.rename', 'arguments':{
                 'project_id':pid, 'name':'held return', 'local_incarnation':profile['incarnation'],
             }})
-            self.wait_until(reached.exists)
+            fault_reached()
             held_pid = int(reached.read_text())
             self.assertEqual(self.mesh(a)['project_sync'][b.endpoint]['phase'], 'in_flight')
             retired = c.profile()
