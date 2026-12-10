@@ -16,6 +16,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zip::ZipArchive;
 
+pub(crate) mod staged;
+
 const REPOSITORY: &str = "yaelysia/Weviar";
 const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 250 * 1024 * 1024;
@@ -496,6 +498,33 @@ fn prune(versions: &Path, old: &Path, installed: &Path, snapshot: impl FnOnce() 
     }
 }
 
+// Both direct and member-provided packages reach the same unpack/switch path.
+// The caller holds the updater operation lock and has verified the archive.
+fn install_archive(app:&Path,state:&Path,pid:u32,workbench:bool,archive:&Path,v:&str,target:&str,
+    report:&impl Fn(Value)->Result<()>) -> Result<()> {
+    let folder=&state.join("updates");
+    let versions = folder.join("versions");
+    private_directory(&versions)?;
+    let temp = tempfile::Builder::new()
+        .prefix("install-")
+        .tempdir_in(folder)?;
+    let staging = temp.path().join("node");
+    unpack(archive, &staging, v, target)?;
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let slot = format!(
+        "v{v}-{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let next = versions.join(&slot);
+    fs::rename(&staging, &next)?;
+    report(json!({"phase":"switching","latest":v}))?;
+    switch(app, state, pid, Some((&next, v, &slot)), workbench)?;
+    report(json!({"phase":"complete","latest":v}))?;
+    prune(&versions, app, &next, process_commands);
+    Ok(())
+}
+
 pub fn run(
     app: &Path,
     state: &Path,
@@ -508,7 +537,7 @@ pub fn run(
         version_key(expected)?;
     }
     ensure!(
-        matches!(action, "restart" | "check" | "install"),
+        matches!(action, "restart" | "check" | "install" | "install-staged"),
         "未知更新操作。"
     );
     let folder = state.join("updates");
@@ -518,6 +547,9 @@ pub fn run(
         Ok(()) => (),
         Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
         Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    if action=="install-staged"{
+        return staged::run_install(app,state,pid,expected,workbench);
     }
     let report = |value: Value| write_json(&folder.join("status.json"), &value);
     let perform = || -> Result<()> {
@@ -553,27 +585,10 @@ pub fn run(
             return report(json!({"phase":"available","latest":v}));
         }
         report(json!({"phase":"downloading","latest":v}))?;
-        let versions = folder.join("versions");
-        private_directory(&versions)?;
-        let temp = tempfile::Builder::new()
-            .prefix("download-")
-            .tempdir_in(&folder)?;
+        let temp = tempfile::Builder::new().prefix("download-").tempdir_in(&folder)?;
         let archive = temp.path().join("node.zip");
-        let staging = temp.path().join("node");
         download(v, asset, &archive, authenticated)?;
-        unpack(&archive, &staging, v, &target)?;
-        let mut bytes = [0u8; 16];
-        getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let slot = format!(
-            "v{v}-{}",
-            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
-        let next = versions.join(&slot);
-        fs::rename(&staging, &next)?;
-        report(json!({"phase":"switching","latest":v}))?;
-        switch(app, state, pid, Some((&next, v, &slot)), workbench)?;
-        report(json!({"phase":"complete","latest":v}))?;
-        prune(&versions, app, &next, process_commands);
+        install_archive(app,state,pid,workbench,&archive,v,&target,&report)?;
         Ok(())
     };
     if let Err(e) = perform() {
@@ -927,6 +942,8 @@ pub fn spawn(
 ) -> Result<Child> {
     if action == "install" {
         version_key(expected)?;
+    } else if action=="install-staged" {
+        ensure!(staged::valid_id(expected),"安装包暂存编号无效。");
     }
     let folder = state.join("updates");
     private_directory(&folder)?;

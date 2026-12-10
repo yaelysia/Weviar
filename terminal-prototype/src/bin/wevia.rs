@@ -46,7 +46,7 @@ struct SshGrantsInstall {
 
 #[derive(Parser)]
 struct Update {
-    #[arg(value_parser=["check","install","restart"])]
+    #[arg(value_parser=["check","install","restart","install-staged"])]
     action: String,
     state: PathBuf,
     pid: u32,
