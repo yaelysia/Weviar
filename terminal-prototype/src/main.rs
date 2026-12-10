@@ -27,6 +27,7 @@ const RESET_VIEW: &str =
 struct Entry {
     session: Mutex<Session>,
     pid: u32,
+    claude_key: Option<String>,
     viewer: Mutex<Option<Arc<AtomicBool>>>,
     agent_input: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
 }
@@ -220,7 +221,8 @@ fn handle(
         "ping" if protocol.is_some() => PROTOCOL.to_owned(),
         "ping" => String::new(),
         "agent-features" => "1".into(),
-        "agent-new" | "agent-read" | "agent-write" | "agent-resize" => {
+        "agent-new" | "agent-read" | "agent-write" | "agent-resize"
+        | "cc-open" | "cc-screen" | "cc-write" | "cc-size" | "cc-stop" => {
             terminal_rpc::handle(operation,id,stream,entries)?
         }
         "process-start" | "process-status" | "process-stop" if valid_id(id) => {
@@ -251,6 +253,7 @@ fn handle(
                 Arc::new(Entry {
                     session: Mutex::new(session),
                     pid,
+                    claude_key: None,
                     viewer: Mutex::new(None),
                     agent_input: Mutex::new(None),
                 }),
@@ -557,10 +560,11 @@ fn main() -> io::Result<()> {
         Some("ensure") => ensure(&directory),
         Some(
             operation @ ("ping" | "list" | "new" | "close" | "attach" | "process-start"
-            | "process-status" | "process-stop"),
+            | "process-status" | "process-stop" | "cc-open" | "cc-screen" | "cc-write" | "cc-size" | "cc-stop"),
         ) => {
             let mut body = Vec::new();
-            if operation == "process-start" {
+            let has_body = matches!(operation, "process-start" | "cc-open" | "cc-write" | "cc-size" | "cc-screen");
+            if has_body {
                 io::stdin()
                     .take(MAX_FRAME as u64 + 1)
                     .read_to_end(&mut body)?;
@@ -572,7 +576,7 @@ fn main() -> io::Result<()> {
                 &directory,
                 operation,
                 args.get(1).map(String::as_str).unwrap_or(""),
-                (operation == "process-start").then_some(&body),
+                has_body.then_some(&body),
             )?;
             if operation == "attach" {
                 return attach(stream, response == PROTOCOL.as_bytes());

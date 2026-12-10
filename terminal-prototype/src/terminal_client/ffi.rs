@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 fn process(directory: &str, op: &str, key: &str, payload: &[u8]) -> Result<Value> {
     match op {
         "ping" => ensure!(key.is_empty() && payload.is_empty(), "Invalid ping"),
-        "process-status" | "process-stop" | "process-start" => {
+        "process-status" | "process-stop" | "process-start"
+        | "cc-open" | "cc-screen" | "cc-write" | "cc-size" | "cc-stop" => {
             ensure!(
                 key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit()),
                 "Invalid process identity"
             );
             ensure!(
-                op == "process-start" || payload.is_empty(),
+                matches!(op, "process-start" | "cc-open" | "cc-write" | "cc-size" | "cc-screen") || payload.is_empty(),
                 "Unexpected process payload"
             );
         }
@@ -27,7 +28,7 @@ fn process(directory: &str, op: &str, key: &str, payload: &[u8]) -> Result<Value
         Path::new(directory),
         op,
         key,
-        (op == "process-start").then_some(payload),
+        matches!(op, "process-start" | "cc-open" | "cc-write" | "cc-size" | "cc-screen").then_some(payload),
         Some(Instant::now() + Duration::from_secs(8)),
     )?;
     if op == "ping" {

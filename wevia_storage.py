@@ -26,7 +26,7 @@ import threading
 from typing import NamedTuple
 import uuid
 
-from wevia_platform import ARCH, BACKGROUND, DETACHED, SUFFIX, WINDOWS
+from wevia_platform import ARCH, BACKGROUND, DETACHED, SUFFIX, WINDOWS, mount_points
 
 from wevia_update import fcntl, read_json, write_json
 import wevia_cloud
@@ -208,14 +208,6 @@ def local_overlap(left, right, directory):
         except (FileNotFoundError, NotADirectoryError):
             continue
     return False
-
-
-def mount_points():
-    if not WINDOWS:
-        return ['/']
-    import ctypes
-    bits = ctypes.windll.kernel32.GetLogicalDrives()
-    return [str(local_path(f'{chr(65 + index)}:/')) for index in range(26) if bits & (1 << index)]
 
 
 def user_shortcuts(home):

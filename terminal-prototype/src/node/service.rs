@@ -711,7 +711,7 @@ impl Node {
             "agent-install" => {
                 components::install_cli(&self.app, &self.state, self.port)?;
                 self.peers.install_devices()?;
-                components::install_skill(&self.app, &self.state, str_field(v, "agent")?)
+                components::install_agent(&self.app, &self.state, str_field(v, "agent")?, self.port)
             }
             "terminal-new" if v.get("cwd").is_some() => mcp::invoke(self, "terminal.session.create",
                 &json!({"device":id, "connection":v["connection"], "cwd":v["cwd"]})),

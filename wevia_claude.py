@@ -32,6 +32,26 @@ def cli_path():
     return shutil.which('claude') or next((path for path in map(str, names) if shutil.which(path)), None)
 
 
+def install_user_mcp():
+    from wevia_update import PORT as node_port
+    cli = cli_path()
+    if not cli:
+        raise ValueError('执行账户未找到 Claude Code CLI')
+    url = f'http://127.0.0.1:{node_port}/mcp'
+    result = cli_query(cli, ['mcp','add','--scope','user','--transport','http','wevia',url])
+    if result.returncode:
+        # Claude refuses duplicate names. Only accept our exact user registration.
+        directory = os.environ.get('CLAUDE_CONFIG_DIR')
+        config = (Path(directory) if directory else Path.home()) / '.claude.json'
+        try:
+            server = json.loads(config.read_text(encoding='utf-8')).get('mcpServers',{}).get('wevia')
+        except (OSError, ValueError):
+            server = None
+        if server != {'type':'http','url':url}:
+            raise ValueError('用户级 MCP 安装失败，请检查 Claude Code 登录账户、CLI 版本及同名配置。')
+    return {'message':'已安装到当前执行账户。新开的 Claude Code 命令行会话可使用织域 MCP。'}
+
+
 def fingerprint(path):
     try:
         stamp = Path(path).stat()
@@ -174,6 +194,9 @@ def ensure_dashboard(state, program, cli, version_text, node_state=None):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--install-user-mcp']:
+        print(json.dumps(install_user_mcp(), ensure_ascii=False))
+        sys.exit(0)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('state', type=Path)
     parser.add_argument('program', type=Path)

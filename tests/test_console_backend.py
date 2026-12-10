@@ -60,6 +60,19 @@ def dispatch(wire, handler=dashboard.Handler, credential=CREDENTIAL):
 
 
 class ConsoleAuthorizationTest(unittest.TestCase):
+    def test_node_console_does_not_serve_standalone_sync_features(self):
+        auth={'X-Wevia-Console':CREDENTIAL}
+        with patch.object(dashboard.wb,'NODE_STATE','fixture'), patch.object(dashboard.native_features,'session_capabilities',return_value={}):
+            status,_,body=dispatch(request('/',headers=auth))[0]
+            self.assertEqual(status,200)
+            for item in (b'id="sync-dialog"',b'id="cfg-advanced"',b'data-evidence="files"',b'/assets/project-sync.js',b'/assets/sync-editor.js'):
+                self.assertNotIn(item,body)
+            self.assertIn(b'id="reset-cards-open"',body)
+            for path in ('/api/sync-plan','/api/project-sync','/assets/sync-editor.js','/api/test-output','/api/artifact?kind=patch'):
+                self.assertEqual(dispatch(request(path,headers=auth))[0][0],404,path)
+            for path in ('/api/context','/api/sync-git','/api/sync-resolve','/api/apply','/api/project-sync'):
+                self.assertEqual(dispatch(request(path,method='POST',headers=auth,body=b'{}'))[0][0],404,path)
+
     def test_every_ordinary_get_requires_console_credential_even_for_same_account(self):
         paths = ('/', '/health', '/api/projects', '/api/project?id=fixture', '/api/events?id=fixture',
                  '/assets/session-ui.js', '/api/tool-image?id=fixture', '/api/attachment-content?id=fixture',

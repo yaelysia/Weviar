@@ -1,0 +1,21 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="workspace-token" content="__CSRF__"><title>Claude 项目协作台</title>
+<link rel="stylesheet" href="/assets/xterm.css"><link rel="stylesheet" href="/assets/cc.css"><link rel="stylesheet" href="/assets/usage-ui.css">
+</head><body>
+<header><button id="sidebar-toggle" aria-label="展开或收起项目与历史">☰</button><strong>Claude Code</strong><span id="device"></span><span class="spacer"></span><button id="usage-open" popovertarget="desktop-usage">使用情况</button></header>
+<main><aside id="sidebar"><div class="heading"><h2>项目</h2><button id="add-project">添加文件夹</button></div><select id="projects" aria-label="执行设备上的项目"></select><small id="project-path"></small>
+<div class="heading"><h2>会话历史</h2><button id="refresh">刷新</button></div><button class="primary" id="new-session">＋ 新建会话</button><div id="history"></div><small id="history-status"></small>
+<button id="settings-open">额度恢复后续接</button></aside>
+<section class="workspace"><div class="heading"><h1 id="title">选择项目</h1><button id="stop" disabled>结束终端</button></div>
+<div class="toolbar" id="actions"><button id="commands-open">命令与中文说明</button><button data-command="model">模型</button><button data-command="effort">思考强度</button><button data-command="permissions">权限</button><button data-command="mcp">MCP</button><button data-command="context">上下文</button><button data-command="tasks">后台任务</button><button data-command="resume">原生历史</button></div>
+<div id="wait-row" hidden><span id="wait-status"></span> <button id="cancel-wait">取消本次续接</button></div>
+<div id="terminal-pane"><div id="terminal"></div><div id="empty"><h2>打开 Claude Code 会话</h2><p>选择执行设备上的文件夹，新建会话或从历史继续。</p></div></div>
+<div id="translation" aria-live="polite"></div><div class="toolbar input-tools"><button id="attach" disabled>从当前电脑上传文件</button><input id="file" type="file" multiple hidden><button id="mention" disabled>@ 执行设备文件</button><button id="session-files" disabled>会话附件</button><span class="spacer"></span><span id="terminal-status" role="status"></span></div><div id="error" role="alert" hidden></div>
+<nav id="touch-keys" aria-label="终端按键"><button data-key="up">↑</button><button data-key="down">↓</button><button data-key="tab">Tab 补全</button><button data-key="mode">切换模式</button><button data-key="esc">Esc 返回</button><button data-key="enter">回车确认</button></nav>
+</section></main>
+<dialog id="folders"><div class="heading"><h2>选择项目文件夹</h2><button data-close>关闭</button></div><small id="folder-device"></small><nav id="roots"></nav><div class="heading"><button id="up">上一级</button><strong id="folder-path"></strong></div><div id="children"></div><p id="folder-status" role="status"></p><button class="primary" id="choose-folder">使用此文件夹</button></dialog>
+<dialog id="commands"><div class="heading"><h2>命令与中文说明</h2><button data-close>关闭</button></div><input type="search" id="command-search" placeholder="搜索命令或中文说明"><div id="command-list"></div></dialog>
+<dialog id="files"><div class="heading"><h2>会话附件</h2><button data-close>关闭</button></div><div id="file-list"></div></dialog>
+<dialog id="quota-settings"><div class="heading"><h2>额度恢复后续接</h2><button data-close>关闭</button></div><label><input id="auto-resume" type="checkbox"> 五小时额度恢复后，自动继续原会话</label><label>续接提示词<textarea id="resume-prompt" rows="4"></textarea></label><button id="save-quota">保存</button></dialog>
+<div id="desktop-usage" popover><div class="heading"><h2>使用情况</h2><button popovertarget="desktop-usage" popovertargetaction="hide">关闭</button></div><div id="desktop-usage-content"><p id="quota-status"></p><button id="quota-refresh">刷新订阅额度</button><h3>额度重置卡</h3><div id="reset-cards-list"></div><p id="reset-cards-detail"></p><div class="toolbar"><button id="reset-cards-open">打开 VPS 浏览器</button><button id="reset-cards-proxy">通过代理打开</button><button id="reset-cards-close">关闭浏览器</button></div></div></div>
+<script nonce="__CSRF__" src="/assets/xterm.js"></script><script nonce="__CSRF__" src="/assets/native-commands.zh-CN.js"></script><script nonce="__CSRF__" src="/assets/reset-cards.js"></script><script nonce="__CSRF__" src="/assets/cc.js"></script><script nonce="__CSRF__" src="/assets/usage-ui.js"></script></body></html>

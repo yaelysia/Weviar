@@ -297,7 +297,6 @@
             <div><strong>节点控制台</strong><p id="settings-claude-console-note">打开独立的 Claude Code 节点控制台。</p></div>
             <div id="settings-claude-action" class="setting-action"></div>
           </div>
-          <div id="legacy-console"></div>
           <p class="notice">Claude Code 是可选能力，不要求所有节点统一安装。</p>
         </section>
         </div></div>
@@ -418,8 +417,8 @@
 </dialog>
 <dialog id="agent-dialog">
   <form id="agent-form">
-    <header class="heading"><h2>安装 weviar Skill</h2><button id="agent-close" type="button">关闭</button></header>
-    <p class="quiet">在当前设备的用户目录安装 Workbench Skill。新会话可用它查设备并通过 SSH 操作。</p>
+    <header class="heading"><h2>接入织域</h2><button id="agent-close" type="button">关闭</button></header>
+    <p class="quiet">为所选 Agent 安装 weviar Skill。选择 Claude Code 时，同时将织域 MCP 安装到当前账户。</p>
     <label for="agent-kind">Agent</label>
     <select id="agent-kind" required>
       <option value="codex">Codex</option>
@@ -428,7 +427,7 @@
     <p class="form-message error" id="agent-error" role="status"></p>
     <label for="agent-manual-command" id="agent-manual-label" hidden>PowerShell 安装命令</label>
     <textarea id="agent-manual-command" class="mono" rows="3" readonly hidden></textarea>
-    <button id="agent-install" type="submit" class="primary">安装 Skill</button>
+    <button id="agent-install" type="submit" class="primary">安装</button>
   </form>
 </dialog>
 <div id="operation-message" aria-live="polite" aria-relevant="additions"><div class="toast-stack" id="toast-stack"></div></div>

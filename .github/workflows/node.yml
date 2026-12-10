@@ -131,7 +131,7 @@ jobs:
         if: runner.os == 'Linux'
         run: python -B -m unittest -v tests.test_native_mesh tests.test_mesh_project_sync
       - name: 验证原生业务入口及兼容适配
-        run: python -B -m unittest -v tests.test_native_system tests.test_native_peer tests.test_native_codex tests.test_native_http tests.test_node_codex_dispatch tests.test_project_agents_mcp tests.test_github_events tests.test_skill_references
+        run: python -B -m unittest -v tests.test_native_system tests.test_native_peer tests.test_native_codex tests.test_native_http tests.test_node_codex_dispatch tests.test_project_agents_mcp tests.test_github_events tests.test_skill_references tests.test_cc_terminal tests.test_cc_history_migration
       - name: 验证审计修复的账户、输入、生命周期和磁盘索引
         shell: bash
         run: |

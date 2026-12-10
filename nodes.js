@@ -16,7 +16,6 @@ const pages = [
 ];
 const workKinds = {terminal: 'SSH 终端', sessions: '终端会话', claude: 'Claude Code'};
 const capabilityNames = {'agent.claude-code': 'Claude Code', 'agent.codex': 'Codex'};
-const workbenchUrl = 'http://127.0.0.1:18765/';
 const platform = value => ({windows: 'Windows', linux: 'Linux', darwin: 'macOS'}[value] || '');
 const route = value => ({direct: 'Iroh IP 直连', relay: 'Iroh 公共中继', member_relay: '织域成员中转'}[value] || '未报告');
 const time = value => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '尚未记录';
@@ -291,30 +290,13 @@ function openTab(kind, peer) {
     return key;
 }
 
-function legacyClaude(peer) {
-    return Boolean(peer && snapshot.local.mode === 'workbench' && snapshot.workbench_endpoint === peer.endpoint);
-}
-
 function canOpenClaude(peer, local = false) {
     const target = local ? snapshot.local : peer?.result?.node;
-    return legacyClaude(peer) || Boolean(target?.capabilities?.includes('agent.claude-code.console'));
-}
-
-function syncConsoleLink(className = 'button') {
-    const link = create('a', '打开同步协作台', className);
-    link.href = workbenchUrl;
-    link.target = '_blank';
-    link.rel = 'noopener';
-    return link;
+    return Boolean(target?.capabilities?.includes('agent.claude-code.console'));
 }
 
 function claudeLink(peer, local = false) {
     const target = local ? {endpoint:LOCAL,name:snapshot.local.name || '本机'} : peer;
-    if (legacyClaude(peer) && !peer.result?.node?.capabilities?.includes('agent.claude-code.console')) {
-        const link = syncConsoleLink('button primary');
-        link.addEventListener('click', () => openTab('claude', target));
-        return link;
-    }
     const open = button('打开节点控制台', () => {
         if (operation) return;
         const tab = window.open('about:blank', '_blank');
@@ -1052,9 +1034,8 @@ function renderDevice() {
     renderResources();
 
     const offers = Array.isArray(source?.capabilities) ? source.capabilities.filter(id => Object.hasOwn(capabilityNames, id)) : [];
-    const boundConsole = legacyClaude(peer);
     const nativeConsole = source?.capabilities?.includes('agent.claude-code.console');
-    const consoleAvailable = boundConsole || nativeConsole;
+    const consoleAvailable = nativeConsole;
     const nativeHistory = source?.capabilities?.includes('agent.claude-code.history');
     if (consoleAvailable && !offers.includes('agent.claude-code')) offers.push('agent.claude-code');
     const sessions = source?.capabilities?.includes('terminal.sessions');
@@ -1066,7 +1047,7 @@ function renderDevice() {
     const canBrowse = isLocal || Boolean(storage?.connection);
     $('device-terminal').disabled = Boolean(operation) || !(peer || (isLocal && sessions));
     const ssh = source?.capabilities?.includes('terminal.ssh');
-    updateList('capabilities', [layout.selected, peer?.connection, name, offers, nativeConsole, nativeHistory, boundConsole, sessions, codexDelegate, canOperate, ssh, canBrowse, storage?.connection, Boolean(operation)], () => {
+    updateList('capabilities', [layout.selected, peer?.connection, name, offers, nativeConsole, nativeHistory, sessions, codexDelegate, canOperate, ssh, canBrowse, storage?.connection, Boolean(operation)], () => {
         const rows = [];
         if (sessions) {
             const manage = canOperate ? button('管理会话', () => openTab('sessions', peer || {endpoint: LOCAL, name})) : null;
@@ -1082,7 +1063,7 @@ function renderDevice() {
         if (canBrowse) rows.push(capability('跨设备存储', '浏览目录，跨节点复制文件。', button('浏览', () => openDeviceStorage(layout.selected, undefined, storage?.connection))));
         for (const id of offers) {
             if (id === 'agent.claude-code' && consoleAvailable) {
-                const detail = nativeHistory ? '使用 ' + name + ' 上的项目目录和 Claude Code 历史。' : nativeConsole ? '新建或继续此设备上由织域管理的会话。' : '继续已有项目、会话和文件同步。';
+                const detail = '使用 ' + name + ' 上的项目目录和 Claude Code 历史。';
                 rows.push(capability('Claude Code', detail, canOperate ? claudeLink(peer, isLocal) : null));
             } else if (id === 'agent.codex' && codexDelegate) {
                 rows.push(capability('Codex', '在已登记的项目目录中执行任务。', button('选择项目', () => activate(PROJECTS))));
@@ -1090,7 +1071,6 @@ function renderDevice() {
                 rows.push(capability(capabilityNames[id], '由 ' + name + ' 提供。'));
             }
         }
-        if (boundConsole && nativeConsole) rows.push(capability('项目同步', '管理本机与云端的文件和 Git 同步。', syncConsoleLink()));
         $('capability-count').textContent = rows.filter(row => row.className === 'capability').length + ' 项';
         return rows.length ? rows : [create('p', '暂无可用能力', 'quiet')];
     });
@@ -1136,11 +1116,6 @@ function renderSettings() {
         const open = claudeLink(null, true);
         open.disabled = !consoleAvailable || Boolean(operation);
         return [decorateButton(open, 'external')];
-    });
-    const previous = findPeer(snapshot.workbench_endpoint);
-    updateList('legacy-console', [legacyClaude(previous), previous && peerName(previous)], () => {
-        if (!legacyClaude(previous)) return [];
-        return [capability('已绑定的同步协作台', peerName(previous), syncConsoleLink())];
     });
     renderMembers();
 }
@@ -1314,7 +1289,7 @@ $('agent-form').addEventListener('submit', async event => {
                 return;
             }
             $('agent-dialog').close();
-            show('operation-message', `${capabilityNames['agent.' + agent]} 的 weviar Skill 已安装。可在新会话按名称查找。`);
+            show('operation-message', agent==='claude-code'?'Claude Code 的用户级 MCP 和 weviar Skill 已安装。':'Codex 的 weviar Skill 已安装。');
         }, message => { $('agent-error').textContent = message; });
     } finally {
         $('agent-install').disabled = false;
@@ -1339,13 +1314,10 @@ function renderWork(tab) {
     badge('work-status', local ? {label:'本机',tone:'good'} : peer ? peerState(peer) : {label: '设备不在列表', tone: 'warn'});
     const key = keyFor(tab);
     const session = terminalResults.get(key);
-    const boundConsole = tab.kind === 'claude' && legacyClaude(peer);
-    const nativeConsole = boundConsole && peer.result?.node?.capabilities?.includes('agent.claude-code.console');
     let message = '已恢复工作区。重新打开时会新建一个 SSH 连接。';
     if (!peer && !local) message = '当前没有此设备的可用连接。请查看织域成员状态。';
     else if (tab.kind === 'claude') {
-        if (boundConsole && !nativeConsole) message = '继续已有项目、会话和文件同步。';
-        else message = canOpenClaude(peer,local) ? '使用 ' + name + ' 上的项目目录和 Claude Code 会话。' : '这台设备还没有公布 Claude Code 工作区。';
+        message = canOpenClaude(peer,local) ? '使用 ' + name + ' 上的项目目录和 Claude Code 会话。' : '这台设备还没有公布 Claude Code 工作区。';
     } else if (session?.phase === 'opening') {
         message = '正在请求打开 ' + name + ' 的系统终端…';
     } else if (session?.phase === 'launched') {
@@ -1366,10 +1338,10 @@ function renderWork(tab) {
     const executable = tab.kind === 'terminal' ? Boolean(peer) : canOpenClaude(peer,local);
     $('work-terminal-open').disabled = !executable || Boolean(operation);
     if (tab.kind === 'terminal') updateList('work-launch-icon', 'terminal', () => [consoleIcon('terminal')]);
-    updateList('work-actions', [key, peer?.connection, executable, boundConsole, nativeConsole, Boolean(operation), Boolean(command)], () => {
+    updateList('work-actions', [key, peer?.connection, executable, Boolean(operation), Boolean(command)], () => {
         if (tab.kind === 'claude') {
             if (!executable) return [];
-            return nativeConsole ? [claudeLink(peer,local), syncConsoleLink()] : [claudeLink(peer,local)];
+            return [claudeLink(peer,local)];
         }
         const open = toolButton('打开系统终端', 'terminal', () => openTerminal(peer));
         const copy = toolButton('复制连接命令', 'copy', () => $('copy-command').click());

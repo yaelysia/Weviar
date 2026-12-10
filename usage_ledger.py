@@ -115,7 +115,7 @@ def scan(projects, database, quota=None, now=None):
 
 def cached():
     import workbench as wb
-    from cache_manager import process_stamp
+    from cli_updates import process_stamp
     value=wb.read(wb.STATE/'usage-ledger.json',{})
     if value.get('refreshing') and (not (stamp := process_stamp(value.get('pid'))) or stamp != value.get('process_stamp')):
         return publish({**value,'refreshing':False,'error':'上次统计进程已退出，可重新查询；保留上次结果。'})
@@ -133,7 +133,7 @@ def publish(value):
 def refresh():
     """Return immediately; scans are serialized and survive page navigation."""
     global RUNNING
-    from cache_manager import process_stamp
+    from cli_updates import process_stamp
     with LOCK:
         if RUNNING:return cached()
         RUNNING=True

@@ -1,6 +1,15 @@
 'use strict';
 // Layout owns presentation only. Session, sync and model actions remain native modules.
+const classicDesktop=!document.body.classList.contains('wevia-node-claude');
 const desktopPrefsKey='claude-workbench.desktop-layout';
+if(classicDesktop){
+ const brand=$('classic-desktop-brand'), newSession=$('session-new'), history=$('session-browser');
+ brand.hidden=false;
+ newSession.className=history.className='sidebar-new';
+ brand.after(newSession,history);
+ $('pigeons-open').textContent='协作中控台';
+ $('connection-text').parentElement.before($('workspace-settings'),$('pigeons-open'),$('updates-open'));
+}
 let desktopPrefs={},desktopCatalogLoading=false,desktopCatalogAttempt='',desktopCatalogNext=0,desktopSessionStamp='';
 try{desktopPrefs=JSON.parse(localStorage.getItem(desktopPrefsKey)||'{}')}catch(_){}
 function saveDesktopPrefs(){try{localStorage.setItem(desktopPrefsKey,JSON.stringify(desktopPrefs))}catch(_){}}
@@ -17,27 +26,27 @@ function renderDesktopStatus(){
  if(!current)return;
  $('desktop-status').textContent=$('status-value').textContent;$('desktop-status').dataset.working=String(current.state.phase==='working'&&current.state.connected!==false);
  $('desktop-usage-value').textContent=$('quota-value').textContent;
- renderResetCards();
-}
-function renderResetCards(){
- const value=index?.quota?.limit_resets,box=$('reset-cards-list');
- const stamp=JSON.stringify([value,index?.quota?.checked_at,(value?.grants||[]).map(grant=>!!grant.ends_at&&Date.parse(grant.ends_at)<=Date.now())]);
- if(box.resetCardsStamp===stamp)return;box.resetCardsStamp=stamp;box.replaceChildren();
- if(!value||value.eligible!==true){
-  $('reset-cards-detail').textContent=value?.ineligible_reason==='surface'?'当前 CLI 查询入口不提供重置卡数量，不代表没有卡。请在 VPS 浏览器的官方使用情况页查看。':'尚无法确认重置卡信息；可刷新订阅额度，或在 VPS 浏览器查看。';return;
- }
- const grants=value.grants||[];
- $('reset-cards-detail').textContent=grants.length?'查询时间 '+time(index.quota.checked_at,true)+' · 兑换由你在 VPS 内的官方页面确认。':'接口当前未返回重置卡；可在 VPS 浏览器核对。';
- for(const grant of grants){
-  const title=grant.gives_back_weekly?'Fable 重置卡':({session:'五小时重置卡',weekly:'周额度重置卡',full:'完整额度重置卡'}[grant.type]||grant.label||'额度重置卡');
-  const row=node('div','reset-card-row');row.append(node('strong','',title+' · 剩余 '+grant.resets_left+' 次'));
-  const expired=grant.ends_at&&Date.parse(grant.ends_at)<=Date.now();
-  row.append(node('div','hint',(grant.ends_at?time(grant.ends_at,true)+(expired?' 已到期':' 到期'):'未提供到期时间')+(grant.paused?' · 暂停使用':'')));
-  box.append(row);
- }
+ renderResetCards(index?.quota);
 }
 let resetBrowserBusy=false;
 const resetBrowserButtons=['reset-cards-open','reset-cards-proxy','reset-cards-close'].map($);
+if(!classicDesktop){
+ document.querySelector('[data-evidence="tools"]').click();
+ const routes=(document.body.dataset.browserRoutes||'').split(' ').filter(Boolean);
+ resetBrowserButtons[0].hidden=!routes.includes('direct');
+ resetBrowserButtons[1].hidden=!routes.includes('proxy');
+ resetBrowserButtons[2].hidden=!routes.length;
+ if(!routes.length)$('reset-cards-browser-status').textContent='当前执行账户尚未配置 VPS 浏览器入口。';
+ const install=node('button','button','安装用户级 Claude Code MCP');
+ install.type='button';
+ install.onclick=async()=>{
+  install.disabled=true;
+  try{toast((await request('/api/install-user-mcp',{})).message)}
+  catch(error){toast(error.message)}
+  finally{install.disabled=false}
+ };
+ $('settings').append(install);
+}
 async function resetCardsBrowser(route){
  const close=route===null;
  if(resetBrowserBusy)return;const view=close?null:window.open('about:blank','_blank');
@@ -90,7 +99,7 @@ function renderDesktopUI(){
  if(!current)return;
  for(const option of $('project-select').options){const project=index?.projects.find(row=>row.id===option.value);if(project)option.textContent=project.name}
  $('desktop-environment-name').textContent=current.config.host==='local'?(document.body.dataset.executionDevice||'当前执行节点'):'SSH · '+(current.config.host||'VPS');$('desktop-environment-path').textContent=current.config.workspace;
- $('desktop-files-count').textContent=$('file-count').textContent;$('desktop-log-back').hidden=view!=='log';
+ if($('desktop-files-count'))$('desktop-files-count').textContent=$('file-count').textContent;$('desktop-log-back').hidden=view!=='log';
  $('interrupt-button').hidden=current.historical||current.state.phase!=='working';
  $('project-path').title=current.config.workspace;
  const helper=$('message-mode-hint').textContent;$('message-mode').title=helper;
@@ -118,7 +127,9 @@ const desktopTabs=oldHeading.querySelector('.tabs');desktopActionMenu.append(des
 for(const id of ['session-fork','rules-button'])desktopActionMenu.append($(id));
 const sessionTools=$('desktop-session-tools');
 for(const [id,icon] of [['native-commands','file'],['history-load','clock'],['extensions-open','grid'],['connect-button','refresh'],['stop-button','stop']]){
- const control=$(id),symbol=document.createElementNS('http://www.w3.org/2000/svg','svg'),use=document.createElementNS('http://www.w3.org/2000/svg','use');
+ const control=$(id);
+ if(classicDesktop){desktopActionMenu.append(control);continue}
+ const symbol=document.createElementNS('http://www.w3.org/2000/svg','svg'),use=document.createElementNS('http://www.w3.org/2000/svg','use');
  symbol.setAttribute('class','icon');symbol.setAttribute('aria-hidden','true');use.setAttribute('href','#i-'+icon);symbol.append(use);control.prepend(symbol);
  if(id==='connect-button')sessionTools.append(node('span','desktop-grow'));
  sessionTools.append(control);
@@ -136,10 +147,10 @@ $('message-mode').setAttribute('aria-label','发送方式');$('message-mode').op
 $('attach-files').textContent='+';$('attach-files').title='添加图片或文件，也可以粘贴或拖入';$('attach-files').setAttribute('aria-label','添加图片或文件');
 leading.append($('attach-files'),$('native-mode'),$('message-mode'));document.querySelector('.composer-footer').prepend(leading);modeLabel.remove();
 $('interrupt-button').textContent='■';$('interrupt-button').setAttribute('aria-label','中断当前回复');$('interrupt-button').title='中断当前回复';document.querySelector('.composer-actions').insertBefore($('interrupt-button'),$('send-button'));
-$('send-button').textContent='↑ 发送';$('send-button').setAttribute('aria-label','发送指令');$('send-button').title='发送指令';
+$('send-button').textContent=classicDesktop?'↑':'↑ 发送';$('send-button').setAttribute('aria-label','发送指令');$('send-button').title='发送指令';
 $('message-input').placeholder='继续这个项目…  / 命令  ·  @ 文件';
 const statusWrap=node('div');statusWrap.append($('output-state'),$('send-state'));
-const consoleFooter=document.querySelector('.console-footer');consoleFooter.prepend(statusWrap);document.body.append(consoleFooter);
+const consoleFooter=document.querySelector('.console-footer');consoleFooter.prepend(statusWrap);if(!classicDesktop)document.body.append(consoleFooter);
 const composerHelp=document.querySelector('.composer-footer>div:not(.composer-leading):not(.composer-actions)');if(composerHelp)composerHelp.remove();
 // One live set of metric elements, shared by the detail rail and popover.
 const desktopMetrics=document.querySelector('.metrics'),quotaControl=$('quota-button');
@@ -166,7 +177,7 @@ for(const button of document.querySelectorAll('[data-view]'))button.addEventList
 $('sidebar-toggle').addEventListener('click',desktopSidebar);$('sidebar-backdrop').addEventListener('click',closeMobileSidebar);
 $('workspace-settings').addEventListener('click',openDesktopSettings);$('desktop-settings-close').addEventListener('click',()=>$('workspace-settings-dialog').close());
 $('desktop-details').addEventListener('click',()=>desktopRail(!document.body.classList.contains('rail-open')));$('desktop-evidence-close').addEventListener('click',()=>desktopRail(false));
-$('desktop-files').addEventListener('click',()=>showDesktopEvidence('files'));
+$('desktop-files')?.addEventListener('click',()=>showDesktopEvidence('files'));
 $('desktop-actions').addEventListener('click',event=>{if(event.target.closest('button'))$('desktop-actions').hidePopover()});
 $('desktop-usage-open').addEventListener('click',()=>{renderDesktopStatus();placeDesktopMetrics()});
 $('desktop-session-refresh').addEventListener('click',()=>loadDesktopSessions(true));

@@ -1,10 +1,13 @@
 """Remote native session helpers. Session files are handled by the official SDK."""
 import codecs
 import dataclasses
+from functools import lru_cache
 from http.client import HTTPConnection, HTTPException
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -40,10 +43,88 @@ def plain(value):
     return dataclasses.asdict(value) if dataclasses.is_dataclass(value) else vars(value)
 
 
+@lru_cache(maxsize=4096)
+def _transcript_entry(path, modified, size):
+    """Read only native project metadata when the optional SDK is unavailable."""
+    identifier = path.stem
+    try:
+        uuid.UUID(identifier)
+    except ValueError:
+        return None
+    cwd = prompt = title = None
+    with path.open('rb') as stream:
+        for raw in stream:
+            try:
+                item = json.loads(raw)
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(item, dict) or item.get('sessionId') != identifier or item.get('isSidechain'):
+                continue
+            if isinstance(item.get('cwd'),str) and Path(item['cwd']).is_absolute():
+                cwd = cwd or item['cwd']
+            if item.get('type') == 'custom-title':
+                title = item.get('customTitle')
+            if prompt is None and item.get('type') == 'user' and not item.get('isMeta'):
+                message = item.get('message')
+                content = message.get('content') if isinstance(message,dict) else None
+                if isinstance(content, list):
+                    content = ' '.join(b['text'] for b in content if isinstance(b,dict) and b.get('type') == 'text'
+                                       and isinstance(b.get('text'),str)) or '附件'
+                if isinstance(content, str):
+                    prompt = content[:160]
+            if cwd and prompt is not None:
+                break
+        stream.seek(max(0, size - 131072))
+        if stream.tell():
+            stream.readline(131072)
+        for raw in stream:
+            if b'"custom-title"' not in raw:
+                continue
+            try:
+                item = json.loads(raw)
+            except (ValueError, UnicodeError):
+                continue
+            if isinstance(item,dict) and item.get('type') == 'custom-title' and item.get('sessionId') == identifier:
+                title = item.get('customTitle')
+    if cwd and prompt is not None:
+        return {'session_id':identifier,'cwd':cwd,'first_prompt':prompt,'custom_title':title,
+                'last_modified':modified//1_000_000,'has_messages':True}
+
+
+def transcript_sessions(project=None):
+    root = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home()/'.claude')/'projects'
+    directories = None
+    if project is not None:
+        directories = {Path(project).resolve()}
+        if (Path(project)/'.git').exists():
+            try:
+                trees = subprocess.run(['git','--no-optional-locks','-C',str(project),'worktree','list','--porcelain','-z'],
+                                       capture_output=True, check=True, timeout=3)
+                directories.update(Path(os.fsdecode(item[9:])).resolve() for item in trees.stdout.split(b'\0')
+                                   if item.startswith(b'worktree '))
+            except (OSError,subprocess.SubprocessError):
+                pass
+    rows = []
+    for path in root.glob('*/*.jsonl'):
+        try:
+            stat = path.stat()
+            row = _transcript_entry(path, stat.st_mtime_ns, stat.st_size)
+            if row and (directories is None or Path(row['cwd']).resolve() in directories):
+                rows.append(dict(row))
+        except (OSError, RuntimeError):
+            continue
+    return rows
+
+
 def session_workspaces():
     workspaces = {}
-    for session in sdk().list_sessions(include_worktrees=False):
-        cwd = getattr(session, 'cwd', None)
+    try:
+        directories = [getattr(s,'cwd',None) for s in sdk().list_sessions(include_worktrees=False)]
+    except ModuleNotFoundError:
+        if not os.environ.get('WEVIA_CLAUDE_STATE'):
+            raise
+        directories = [r['cwd'] for r in transcript_sessions()]
+    for cwd in directories:
         if not cwd:
             continue
         path = Path(cwd)
@@ -53,24 +134,32 @@ def session_workspaces():
 
 
 def session_operation(project, request):
-    api = sdk()
     action = request['action']
+    try:
+        api = sdk()
+    except ModuleNotFoundError:
+        if action == 'list' and os.environ.get('WEVIA_CLAUDE_STATE'):
+            return {'sessions':transcript_sessions(project)}
+        raise
     directory = str(project)
     if action == 'list':
         rows=[]
-        for row in api.list_sessions(directory=directory,include_worktrees=False):
+        for row in api.list_sessions(directory=directory,include_worktrees=bool(os.environ.get('WEVIA_CLAUDE_STATE'))):
             value=plain(row)
             # Official message reads distinguish metadata-only transcripts from
             # image-only conversations, whose first text prompt may be absent.
             value['has_messages']=bool(value.get('first_prompt')) or bool(api.get_session_messages(
-                row.session_id,directory=directory,offset=0,limit=1))
+                row.session_id,directory=getattr(row, 'cwd', None) or directory,offset=0,limit=1))
             rows.append(value)
         return {'sessions':rows}
     identifier = str(uuid.UUID(request['session_id']))
     # Scope mutations and reads to this project's native store, including when
     # SDK versions implement a global lookup fallback for a missing session.
-    if identifier not in {row.session_id for row in api.list_sessions(directory=directory, include_worktrees=False)}:
+    owner = next((row for row in api.list_sessions(directory=directory, include_worktrees=bool(os.environ.get('WEVIA_CLAUDE_STATE')))
+                  if row.session_id == identifier), None)
+    if owner is None:
         raise ValueError('此项目中没有找到原生会话')
+    directory = getattr(owner, 'cwd', None) or directory
     if action in ('rename', 'fork') and not callable(getattr(api, action + '_session', None)):
         raise ValueError(f'当前 Claude Agent SDK 缺少 {action}_session 接口。')
     if action == 'rename':
