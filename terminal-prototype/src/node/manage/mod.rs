@@ -56,6 +56,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
     let keys: &[&str] = match action {
         "status"
         | "update-check"
+        | "update-provider-catalog"
         | "restart"
         | "resources"
         | "cloud-summary"
@@ -315,6 +316,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
         "cloud-catalog" | "cloud-route" | "transfer-prepare" | "transfer-submit" | "transfer-receipt" |
         "resource-reserve" | "resource-confirm" | "resource-release" =>
             h.operate(&json!({"action":format!("storage-{action}"),"params":p})),
+        "update-provider-catalog" => h.operate(&json!({"action":"update-catalog"})),
         "update-provider-submit" | "update-provider-status" |
         "update-stage-prepare" | "update-stage-install" | "update-stage-status" =>
             h.operate(&json!({"action":action,"params":p})),

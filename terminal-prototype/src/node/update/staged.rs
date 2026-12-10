@@ -186,15 +186,23 @@ pub(crate) fn prepare(app:&Path,state:&Path,request:&Request)->Result<Value>{
     }else{
         ensure!(count<4,"目标节点的安装包暂存任务已满。");
         let witness=rclone::token()?;
-        let mut file=File::create_new(folder.join("witness"))?;
-        file.write_all(witness.as_bytes())?;
-        file.sync_all()?;
         let row=json!({"request":request,"created":now(),"phase":"prepared","witness":witness});
         record(&folder.join("receipt.json"),&row)?;
         row
     };
     let mut result=json!({"phase":row["phase"],"request":request});
     if row["phase"]=="prepared"{
+        let witness=row["witness"].as_str().filter(|v|valid_id(v)).context("暂存路径证明无效。")?;
+        let path=folder.join("witness");
+        // A crash before witness publication can be repaired from the
+        // immutable prepared receipt. Never create a second scratch slot.
+        match File::create_new(&path){
+            Ok(mut file)=>{file.write_all(witness.as_bytes())?;file.sync_all()?;}
+            Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{
+                ensure!(fs::read(&path)?==witness.as_bytes(),"暂存路径证明已变化。");
+            }
+            Err(e)=>return Err(e.into()),
+        }
         result["directory"]=json!(wire_dir(&folder)?);
         result["witness"]=row["witness"].clone();
     }
@@ -242,7 +250,11 @@ pub(crate) fn admit(app:&Path,state:&Path,request:&Request,workbench:bool)->Resu
     let result=spawn(app,state,"install-staged",&request.id,workbench);
     match result{
         Ok(child)=>Ok(Some(child)),
-        Err(e)=>{update(&folder,&mut row,"error",Some(e.to_string()))?;Err(e)}
+        Err(e)=>{
+            update(&folder,&mut row,"error",Some(e.to_string()))?;
+            for file in ["witness","upload.zip","sealed.zip"]{let _=fs::remove_file(folder.join(file));}
+            Err(e)
+        }
     }
 }
 pub(crate) fn status(state:&Path,request:&Request)->Result<Value>{

@@ -42,12 +42,17 @@ impl Node{
     // optional distinct provider to their current controller-side pairings.
     pub(super) fn distribute_request(&self,v:&Value)->Result<Value>{
         let id=str_field(v,"endpoint")?;
-        let recipient=member(&self.state,id)?;
         let local=MemberRef::local(&self.state)?;
-        ensure!(recipient!=local,"本机请直接安装，或选择其他成员作为安装包提供端。");
-        let (generation,peer)=self.peers.pairing(id)?;
-        ensure!(v["connection"]==generation&&peer["ssh_user"]==recipient.account,"目标连接已变化，请重新选择。");
-        ensure!(self.dispatch_cap(id,"node.update-staged.v1"),"目标节点不支持代下载，请使用原在线更新或首次手动升级。");
+        let recipient=if id=="local"||id==local.device{
+            ensure!(v["connection"].is_null(),"本机安装不应提供远端连接代次。");
+            local.clone()
+        }else{
+            let recipient=member(&self.state,id)?;
+            let (generation,peer)=self.peers.pairing(id)?;
+            ensure!(v["connection"]==generation&&peer["ssh_user"]==recipient.account,"目标连接已变化，请重新选择。");
+            ensure!(self.dispatch_cap(id,"node.update-staged.v1"),"目标节点不支持代下载，请使用原在线更新或首次手动升级。");
+            recipient
+        };
         let request_id=match v.get("request_id").filter(|v|!v.is_null()){
             Some(v)=>v.as_str().filter(|s|staged::valid_id(s)).context("更新分发任务编号无效。")?.to_owned(),
             None=>rclone::token()?,
@@ -177,7 +182,7 @@ impl Node{
                 match receipt["phase"].as_str(){
                     Some("complete")=>{
                         if let Ok(status)=self.dispatch_rpc(recipient,"status",&json!({})){
-                            if status["version"]==version&&!status["updating"].as_bool().unwrap_or(true){
+                            if status["version"]==version{
                                 return self.distribution_phase(row,"complete","目标已完成新版试运行并确认安装。");
                             }
                         }

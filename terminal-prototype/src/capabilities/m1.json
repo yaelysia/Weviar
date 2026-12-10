@@ -23,6 +23,11 @@
         "device": {
           "type": "string",
           "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "distribution_request_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "可选：查询指定提供节点持有的代下载分发任务；不填则返回节点状态及最近分发任务。"
         }
       },
       "required": [
@@ -328,7 +333,7 @@
   },
   {
     "id": "device.update.catalog",
-    "description": "查询 Weviar 正式发行信息及有资产的平台列表。Query release catalog.",
+    "description": "查询 Weviar 正式发行信息及有资产的平台列表；可指定能够访问 GitHub 的提供节点。Query release catalog.",
     "keywords": [
       "发行列表",
       "版本查询",
@@ -344,7 +349,16 @@
     "read_only": true,
     "schema": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "provider_device": {
+          "type": "string",
+          "description": "指定代下载提供节点 ID 或 local（当前接入节点）。省略时使用原自行下载方式。"
+        },
+        "provider_connection": {
+          "type": "string",
+          "description": "远端提供节点当前连接代次，本机提供端省略。"
+        }
+      },
       "required": [],
       "additionalProperties": false
     }
@@ -382,7 +396,7 @@
   },
   {
     "id": "device.update.install",
-    "description": "请求所选节点安装明确选择的正式版本；沿用更新锁、校验、试运行及回滚。Install selected release.",
+    "description": "安装明确选择的正式版本。可指定 provider_device 代下载并经成员连接传包，目标端复核后沿用原试运行和回滚；返回提供节点及分发任务编号。Install selected release.",
     "keywords": [
       "安装更新",
       "升级节点",
@@ -413,6 +427,19 @@
         "version": {
           "type": "string",
           "description": "发行查询或更新状态返回的精确版本号。"
+        },
+        "provider_device": {
+          "type": "string",
+          "description": "指定代下载提供节点 ID 或 local（当前接入节点）。省略时使用原自行下载方式。"
+        },
+        "provider_connection": {
+          "type": "string",
+          "description": "远端提供节点当前连接代次，本机提供端省略。"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "代下载分发任务幂等编号；提交结果不明时原样重试。"
         }
       },
       "required": [

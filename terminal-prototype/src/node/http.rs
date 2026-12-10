@@ -307,6 +307,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
                     | "cloud-capacity"
                     | "cloud-catalog"
                     | "update-provider-status"
+                    | "update-provider-catalog"
                     | "update-stage-status"
                     | "agent-info"
                     | "transfer-list"

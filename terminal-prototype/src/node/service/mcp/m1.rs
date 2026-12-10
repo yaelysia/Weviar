@@ -54,6 +54,8 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
             access(node, action, a.clone())
         }
         "storage.directory.create" => access(node, "storage-mkdir", a.clone()),
+        "device.lifecycle.status" if a["distribution_request_id"].is_string() =>
+            read("update-provider-status",json!({"request_id":a["distribution_request_id"]})),
         "device.lifecycle.status" => read("status", json!({})),
         "device.connection.get" => read("config", json!({})),
         "device.connection.network" => read("network", json!({})),
@@ -64,9 +66,17 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
         "device.connection.disable" => access(node,"disable",json!({})),
         "device.lifecycle.rename" => write("rename",json!({"name":a["name"]})),
         "device.lifecycle.exit" => access(node,"exit-node",json!({})),
+        "device.update.catalog" if a["provider_device"].is_string() =>
+            manage_read(node,&json!({"device":a["provider_device"],"connection":a["provider_connection"]}),"update-provider-catalog",&json!({})),
         "device.update.catalog" => access(node,"update-catalog",json!({})),
         "device.update.check" => read("update-check",json!({})),
-        "device.update.install" => write("update-install",json!({"version":a["version"]})),
+        "device.update.install" if a["provider_device"].is_string() =>
+            access(node,"update-distribute",json!({"endpoint":a["device"],"connection":a["connection"],"version":a["version"],
+                "provider":a["provider_device"],"provider_connection":a["provider_connection"],"request_id":a["request_id"]})),
+        "device.update.install" => {
+            ensure!(a["request_id"].is_null()&&a["provider_connection"].is_null(),"代下载参数需要 provider_device。");
+            write("update-install",json!({"version":a["version"]}))
+        },
         "device.update.restart" => write("restart",json!({})),
         "device.update.launcher_register" => access(node,"launcher-register",json!({"path":a["path"]})),
         "device.update.launcher_refresh" => access(node,"launcher-refresh",json!({})),
