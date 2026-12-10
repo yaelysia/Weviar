@@ -253,12 +253,14 @@ impl Runtime {
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.read_cache.clear();
+        self.browse_cache.clear();
         self.cancel_reads(None);
         self.pool.close();
     }
     pub fn forget(&self, endpoint: &str) {
         let source = format!("peer/{endpoint}");
         self.read_cache.forget(&source);
+        self.browse_cache.forget(&source);
         self.cancel_reads(Some(&source));
         self.pool.forget(&source);
     }

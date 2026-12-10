@@ -4,6 +4,7 @@ mod browse;
 pub mod cloud;
 mod controller;
 mod copy;
+mod disk_listing;
 mod file_read;
 pub mod helper;
 pub mod listing;
@@ -118,6 +119,23 @@ pub unsafe extern "C" fn wevia_storage_index_open(
 }
 
 /// # Safety
+/// Same handle/count ownership as index_open. Optional for older Python clients.
+#[no_mangle]
+pub unsafe extern "C" fn wevia_storage_disk_open(handle:isize,count:*mut usize)->*mut listing::Index {
+    if count.is_null(){return std::ptr::null_mut();}
+    *count=0;
+    std::panic::catch_unwind(|| {
+        use std::io::Seek;
+        let mut file=copy_file_handle(handle)?;
+        file.rewind()?;
+        Ok::<_,io::Error>(match listing::Index::disk(io::BufReader::new(file))? {
+            Some(index)=>{*count=index.len();Box::into_raw(Box::new(index))},
+            None=>std::ptr::null_mut(),
+        })
+    }).ok().and_then(Result::ok).unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
 /// Release a live pointer returned by index_open after all its views have finished.
 #[no_mangle]
 pub unsafe extern "C" fn wevia_storage_index_drop(ptr: *mut listing::Index) {
@@ -181,7 +199,7 @@ pub unsafe extern "C" fn wevia_storage_view_page(
     export(|| {
         let boundary: Option<listing::Boundary> =
             serde_json::from_slice(std::ffi::CStr::from_ptr(after).to_bytes())?;
-        Ok((*view).page(&*index, boundary.as_ref(), consumed, limit))
+        (*view).page(&*index, boundary.as_ref(), consumed, limit)
     })
 }
 
