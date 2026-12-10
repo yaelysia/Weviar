@@ -435,39 +435,56 @@ mod tests {
     #[test]
     fn parent_death_before_job_assignment_closes_the_waiting_gate() {
         const ROLE:&str="WEVIA_TEST_STORAGE_ASSIGNMENT";
+        const GATE:&str="WEVIA_TEST_STORAGE_ASSIGNMENT_GATE";
+        const TEST:&str="storage::lifetime::tests::parent_death_before_job_assignment_closes_the_waiting_gate";
         if let Some(folder)=std::env::var_os(ROLE).map(PathBuf::from) {
-            let mut command=Command::new("powershell.exe");
-            command.args(["-NoProfile","-NonInteractive","-Command",
-                "[IO.File]::WriteAllText($env:WEVIA_TEST_GATE_READY,'ready'); $go=[Console]::In.ReadLine(); if ($go -eq 'GO') {[IO.File]::WriteAllText($env:WEVIA_TEST_GATE_TARGET,'unexpected')}"])
-                .env("WEVIA_TEST_GATE_READY",folder.join("ready"))
-                .env("WEVIA_TEST_GATE_TARGET",folder.join("target"))
-                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-            let _=StorageChild::spawn_before_assign(&mut command,|child| {
+            if std::env::var_os(GATE).is_some() {
+                fs::write(folder.join("ready"),b"ready").unwrap();
+                let mut go=String::new();
+                io::stdin().read_line(&mut go).unwrap();
+                if go.trim_end()=="GO" {fs::write(folder.join("target"),b"unexpected").unwrap();}
+                return;
+            }
+            // Exercise native process/pipe ownership directly, independent of
+            // PowerShell startup and its console input handling.
+            let mut command=Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact",TEST,"--nocapture"]).env(GATE,"1")
+                .stdin(Stdio::piped()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+            let _gate=StorageChild::spawn_before_assign(&mut command,|child| {
                 let deadline=Instant::now()+Duration::from_secs(10);
                 while !folder.join("ready").exists() {
-                    if Instant::now()>=deadline || child.try_wait()?.is_some() {
-                        return Err(io::Error::other("test gate did not wait for GO"));
+                    if let Some(status)=child.try_wait()? {
+                        return Err(io::Error::other(format!("test gate exited before GO: {status}")));
                     }
+                    if Instant::now()>=deadline {return Err(io::Error::other("test gate did not become ready"));}
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                fs::write(folder.join("pid"),child.id().to_string())?;
+                // Publish atomically: an existing but empty PID file is not
+                // evidence that the unassigned child has reached the gate.
+                crate::node::write_json(&folder.join("pid.json"),&json!({"pid":child.id()}))
+                    .map_err(io::Error::other)?;
                 loop {std::thread::park();}
-            });
+            }).unwrap_or_else(|error|panic!("assignment worker setup failed: {error}"));
             panic!("assignment worker unexpectedly returned");
         }
         let folder=tempfile::tempdir().unwrap();
+        let log_path=folder.path().join("worker.log");
+        let log=File::create(&log_path).unwrap();
         let mut command=Command::new(std::env::current_exe().unwrap());
-        command.args(["--exact","storage::lifetime::tests::parent_death_before_job_assignment_closes_the_waiting_gate","--nocapture"])
-            .env(ROLE,folder.path()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        command.args(["--exact",TEST,"--nocapture"])
+            .env(ROLE,folder.path()).env_remove(GATE).stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap()).stderr(log);
         // The outer Job is fixture cleanup only, and stays open while the
         // unassigned grandchild must prove it exits from its own stdin EOF.
         let mut worker=crate::agent::transport::ChildGroup::spawn(&mut command).unwrap();
+        let diagnostics=||fs::read_to_string(&log_path).unwrap_or_default();
         let deadline=Instant::now()+Duration::from_secs(15);
-        while !folder.path().join("pid").exists() {
-            assert!(Instant::now()<deadline,"assignment worker did not become ready");
-            assert!(worker.wait_for(Duration::from_millis(20)).unwrap().is_none());
+        while !folder.path().join("pid.json").exists() {
+            assert!(Instant::now()<deadline,"assignment worker did not become ready\n{}",diagnostics());
+            let status=worker.wait_for(Duration::from_millis(20)).unwrap();
+            assert!(status.is_none(),"assignment worker exited {status:?}\n{}",diagnostics());
         }
-        let pid=fs::read_to_string(folder.path().join("pid")).unwrap().parse::<u32>().unwrap();
+        let pid=crate::node::json_file(&folder.path().join("pid.json")).unwrap()["pid"].as_u64().unwrap() as u32;
         assert!(identity(pid).unwrap().is_some());
         worker.inner().kill().unwrap();
         assert!(worker.wait_for(Duration::from_secs(5)).unwrap().is_some());
