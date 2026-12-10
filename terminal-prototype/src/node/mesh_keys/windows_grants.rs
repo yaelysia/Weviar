@@ -2,7 +2,7 @@
 /* The installed service has one fixed operation: project this node's signed
  * roster into the OpenSSH administrators file. Its binary, enrollment binding,
  * receipt and write journal are protected by an administrator-only DACL. */
-use super::{apply_file, grant_id, hex64, legacy_entries, read_keys, unlabelled_entries, Grants, LegacyGrants};
+use super::{apply_file, grant_id, hex64, legacy_entries, read_keys, unlabelled_entries, Grants, LegacyGrants, PROJECTION_REVISION, projection_reader_current};
 use crate::{node::{self, json_file, mesh, state_id, windows_ssh::{interactive_desktop, ServiceHandle}, write_json}, system};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -37,8 +37,7 @@ use windows_sys::Win32::{
 
 const NAME: &str = "WeviarSshGrants-";
 const LIMIT: u64 = 8 * 1024 * 1024;
-const PROJECTION_REVISION: u32 = 1;
-pub(super) const UPDATE_REQUIRED: &str = "需要更新织域 SSH 公钥授权助手。可从管理员终端运行 Wevia.exe ssh-grants-install。";
+pub(in crate::node) const UPDATE_REQUIRED: &str = "需要更新织域 SSH 公钥授权助手。可从管理员终端运行 Wevia.exe ssh-grants-install。";
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
@@ -117,7 +116,7 @@ pub(in crate::node) struct Binding {
 }
 
 pub(in crate::node) fn current_binding(state: &Path) -> Result<bool> {
-    Ok(binding(state)?.is_some_and(|record| record.revision >= PROJECTION_REVISION))
+    Ok(binding(state)?.is_some_and(|record| projection_reader_current(record.revision)))
 }
 
 pub(in crate::node) fn binding(state: &Path) -> Result<Option<Binding>> {
@@ -223,7 +222,7 @@ pub fn install(state: &Path, owner: &str) -> Result<()> {
         .open(dir.join("install.lock"))?;
     lock.lock()?;
     let existing = binding(&state)?;
-    if existing.as_ref().is_some_and(|record| record.revision >= PROJECTION_REVISION) { return Ok(()); }
+    if existing.as_ref().is_some_and(|record| projection_reader_current(record.revision)) { return Ok(()); }
     let service = existing.as_ref().map(|_| loader(&manager, &state, owner)).transpose()?;
     let mut record = if let Some(record) = existing {
         // Preserve the enrollment and the legacy grants captured at first consent.
@@ -305,7 +304,7 @@ enum Offer {
 
 fn pending_offer(state: &Path, after_upgrade: bool) -> Result<Option<Offer>> {
     if let Some(record) = binding(state)? {
-        return Ok((record.revision < PROJECTION_REVISION && !update_offer_marker(state).try_exists()?)
+        return Ok((!projection_reader_current(record.revision) && !update_offer_marker(state).try_exists()?)
             .then_some(Offer::Update));
     }
     if after_upgrade || state.join(OFFERED).try_exists()? { return Ok(None); }
@@ -336,7 +335,7 @@ fn present_offer(state: &Path, upgrade: bool) -> Result<()> {
     let title = wide(if upgrade { "Wevia 织域更新" } else { "Wevia 织域安装" });
     let updating_helper = offer == Offer::Update;
     let message = wide(if updating_helper {
-        "要更新织域的 SSH 公钥授权助手吗？\n\n新版修复了共享管理员公钥写入失败的问题。Windows 会请求一次管理员批准。暂缓时，尚未迁入的设备仍可通过旧配对访问。"
+        "要更新织域的 SSH 公钥授权助手吗？\n\n新版授权助手支持 v2 成员名册，并仅为具备 SSH 接入资料的成员维护授权。Windows 会请求一次管理员批准。启用原生成员前需要完成这次更新。"
     } else {
         "要安装织域的 SSH 公钥授权助手吗？\n\n批准后，当前 Windows 账户可通过织域成员名册维护 Windows OpenSSH 的共享管理员公钥。被接纳的设备将获得本机 OpenSSH 管理员登录权限。Windows 将请求一次管理员批准。织域主程序和 Agent 继续使用普通权限。暂不安装时，现有 SSH 连接可继续使用。"
     });
@@ -441,7 +440,7 @@ fn validate_result(value: &Value) -> Result<BTreeSet<String>> {
 
 fn run(state: &Path, wanted: Option<Grants>, migrated: LegacyGrants) -> Result<BTreeSet<String>> {
     let record = binding(state)?.context("织域 SSH 授权助手尚未安装。")?;
-    ensure!(record.revision >= PROJECTION_REVISION, "{UPDATE_REQUIRED}");
+    ensure!(projection_reader_current(record.revision), "{UPDATE_REQUIRED}");
     let work = state.join("mesh");
     node::private_directory(&work)?;
     let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
@@ -516,11 +515,11 @@ fn checked_roster(record: &Binding, dir: &Path, wanted: &Grants) -> Result<Optio
         Err(_) if wanted.is_empty() => return Ok(None),
         Err(error) => return Err(error),
     };
-    ensure!(record.account.eq_ignore_ascii_case(&local.ssh_user), "本机成员身份无效。");
+    ensure!(record.account.eq_ignore_ascii_case(&local.ssh()?.user), "本机成员身份无效。");
     let local_active = active.iter().any(|p| p.same_enrollment(&local));
     let effective: Grants = if local_active {
         active.iter().filter(|p| !p.same_enrollment(&local))
-            .map(|p| (grant_id(&domain, p), p.public_key.clone())).collect()
+            .filter_map(|p| p.ssh_access.as_ref().map(|ssh| (grant_id(&domain, p), ssh.public_key.clone()))).collect()
     } else {
         Grants::new()
     };
@@ -637,8 +636,12 @@ mod tests {
         let legacy = json!({"state":"fixture", "owner":"fixture", "account":"fixture",
             "legacy":{"registered":["old key"]}, "unlabelled":["manual key"]});
         let mut record: Binding = serde_json::from_value(legacy).unwrap();
-        assert!(record.revision < PROJECTION_REVISION);
+        assert!(!projection_reader_current(record.revision));
+        record.revision = 1;
+        assert!(!projection_reader_current(record.revision));
         record.revision = PROJECTION_REVISION;
+        assert!(projection_reader_current(record.revision));
+        assert!(update_offer_marker(Path::new("fixture")).ends_with("mesh-ssh-grants-update-2-offered"));
         let serialized = serde_json::to_value(record).unwrap();
         assert_eq!(serialized["legacy"]["registered"], json!(["old key"]));
         assert_eq!(serialized["unlabelled"], json!(["manual key"]));

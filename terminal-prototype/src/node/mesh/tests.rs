@@ -17,8 +17,8 @@ fn participant(state:&Path, endpoint:u8, generation:u8)->Profile {
     } else {local_member(state).unwrap()};
     let p=Profile{
         endpoint:hex(&[endpoint;32]),member,incarnation,
-        ssh_user:"fixture".into(),control_port:18769, public_key:key(endpoint.wrapping_add(generation)),
-        host_keys:vec![key(endpoint)], name:format!("fixture-{endpoint}"),
+        ssh_access:Some(SshAccess {user:"fixture".into(),control_port:18769, public_key:key(endpoint.wrapping_add(generation)),
+            host_keys:vec![key(endpoint)]}), native_access:None, name:format!("fixture-{endpoint}"),
     };
     super::super::write_json(&directory(state).join("profile.json"),&json!(p)).unwrap();
     p
@@ -94,7 +94,7 @@ fn offline_roster_is_portable_and_old_retirement_does_not_revoke_rejoin() {
     old_control.member=pc.member.clone();
     assert!(admission_offer(b.path(),&pb,&old_control).is_err());
     let mut old_login=new_pc.clone();
-    old_login.public_key=pc.public_key.clone();
+    old_login.ssh_access.as_mut().unwrap().public_key=pc.ssh().unwrap().public_key.clone();
     assert!(admission_offer(b.path(),&pb,&old_login).is_err());
     admit(b.path(),&new_pc).unwrap();
     adopt(c.path(),&export(b.path()).unwrap(),&new_pc).unwrap();
@@ -142,14 +142,14 @@ fn changed_control_port_reaches_offline_member_and_keeps_key_identity() {
     assert!(!update_control_port(a.path(),19876).unwrap());
     let local=current_profile(a.path()).unwrap().unwrap();
     assert!(local.same_enrollment(&pa));
-    assert_eq!(local.control_port,19876);
+    assert_eq!(local.ssh().unwrap().control_port,19876);
     merge(b.path(),&export(a.path()).unwrap()).unwrap();
     merge(a.path(),&previous).unwrap();
     for state in [a.path(),b.path()] {
         let changed=last_profile(state,&pa.endpoint).unwrap().unwrap();
-        assert_eq!(changed.control_port,19876);
-        assert_eq!(changed.public_key,pa.public_key);
-        assert_eq!(changed.host_keys,pa.host_keys);
+        assert_eq!(changed.ssh().unwrap().control_port,19876);
+        assert_eq!(changed.ssh().unwrap().public_key,pa.ssh().unwrap().public_key);
+        assert_eq!(changed.ssh().unwrap().host_keys,pa.ssh().unwrap().host_keys);
     }
 }
 
@@ -214,7 +214,7 @@ fn ordinary_capacity_preserves_retirement_and_offline_delivery() {
         actor:Instance::from(&pb),change:Change::ControlPort(20817)}).unwrap();
     other.entries.insert(event.id().unwrap(),event);
     merge(a.path(),&serde_json::to_value(other).unwrap()).unwrap();
-    assert_eq!(active(a.path()).unwrap().iter().find(|p|p.member==pb.member).unwrap().control_port,20817);
+    assert_eq!(active(a.path()).unwrap().iter().find(|p|p.member==pb.member).unwrap().ssh().unwrap().control_port,20817);
     assert!(admission_offer(a.path(),&pa,&pc).is_err());
     retire(a.path(),&pb.endpoint,&pb.incarnation).unwrap();
     let proof=removal_proof(a.path(),&pb).unwrap().unwrap();

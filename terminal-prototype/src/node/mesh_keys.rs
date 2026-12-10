@@ -2,6 +2,11 @@
 use super::{mesh::Profile, private_directory, state_id, transport};
 #[cfg(windows)]
 pub(super) mod windows_grants;
+// Revision 2 reads signed v2 member profiles while retaining v1 checkpoints.
+#[cfg(any(windows, test))]
+const PROJECTION_REVISION: u32 = 2;
+#[cfg(any(windows, test))]
+fn projection_reader_current(revision: u32) -> bool { revision >= PROJECTION_REVISION }
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{Read, Seek, Write}, path::{Path, PathBuf}};
@@ -352,12 +357,12 @@ pub(super) fn apply(state: &Path, domain: &str, members: &[Profile], migrated: &
     let broker = windows_grants::binding(state)?.is_some();
     #[cfg(not(windows))]
     let broker = false;
-    if !broker && members.is_empty() && migrated.is_empty() && !state.join("mesh/ssh-projected").try_exists()? {
+    if !broker && members.iter().all(|p|p.ssh_access.is_none()) && migrated.is_empty() && !state.join("mesh/ssh-projected").try_exists()? {
         return Ok((BTreeSet::new(), None));
     }
     let (file, shared) = location()?;
     let id = |p: &Profile| grant_id(domain, p);
-    let wanted = members.iter().map(|p| (id(p), p.public_key.clone())).collect();
+    let wanted = members.iter().filter_map(|p| p.ssh_access.as_ref().map(|ssh| (id(p), ssh.public_key.clone()))).collect();
     let before = ProjectionStamp::before_apply(state, &file, shared);
     #[cfg(windows)]
     if shared && broker {
@@ -365,7 +370,7 @@ pub(super) fn apply(state: &Path, domain: &str, members: &[Profile], migrated: &
         return Ok((members.iter().filter(|p| blocked.contains(&id(p))).map(|p| p.endpoint.clone()).collect(),
             before.and_then(|(stamp, receipts)| stamp.finish(receipts))));
     }
-    if members.is_empty() && !file.try_exists()? { return Ok((BTreeSet::new(), None)); }
+    if members.iter().all(|p|p.ssh_access.is_none()) && !file.try_exists()? { return Ok((BTreeSet::new(), None)); }
     if shared { check_shared_admin(state, &file)?; }
     let blocked = apply_file(state, &state.join("mesh/ssh-projected"), &file, shared, &wanted, migrated)?;
     Ok((members.iter().filter(|p| blocked.contains(&id(p))).map(|p| p.endpoint.clone()).collect(),
@@ -375,6 +380,14 @@ pub(super) fn apply(state: &Path, domain: &str, members: &[Profile], migrated: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_roster_requires_a_revision_two_projection_reader() {
+        assert!(!projection_reader_current(0));
+        assert!(!projection_reader_current(1));
+        assert!(projection_reader_current(2));
+        assert!(projection_reader_current(3));
+    }
 
     #[test]
     fn conflicting_manual_key_does_not_block_other_grants_or_revocations() {

@@ -1,5 +1,5 @@
-//! A single current member can forward another member's authenticated SSH
-//! exchange. The inner SSH session keeps both endpoint keys and its encryption.
+//! A current desktop member forwards authenticated SSH or native TLS bytes.
+//! Inner encryption and peer authentication remain between the actual endpoints.
 use super::{client::Flight, mesh, wire, Gateway, ProjectStream, Stream};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -76,7 +76,10 @@ pub(super) fn candidates<'a>(state: &Path, local: &mesh::Profile, target: &mesh:
     let path = hint_path(state, target);
     let hint = crate::node::json_file(&path).ok()
         .and_then(|record| serde_json::from_value::<Member>(record).ok());
-    let mut candidates: Vec<_> = profiles.iter().filter(|p| p.endpoint != local.endpoint && p.endpoint != target.endpoint).collect();
+    // In this compatibility phase only desktop SSH profiles host the WVR1
+    // gateway. Native-only Android members do not advertise relay service.
+    let mut candidates: Vec<_> = profiles.iter().filter(|p| p.ssh_access.is_some()
+        && p.endpoint != local.endpoint && p.endpoint != target.endpoint).collect();
     candidates.sort_by_key(|p| !hint.as_ref().is_some_and(|hint| hint.matches(p)));
     let recent = candidates.first().is_some_and(|p| hint.as_ref().is_some_and(|hint| hint.matches(p)))
         && std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
@@ -98,6 +101,28 @@ pub(super) fn open(state: &Path, source: &mesh::Profile, relay: &mesh::Profile, 
     ensure!(wire::read::<bool>(&mut flight.output, 16)?, "候选设备未受理中转。");
     flight.relay = Some(relay.clone());
     Ok(flight)
+}
+
+// Validate the entire routing frame before opening any target connection.
+// The following TLS/SSH authentication still belongs to the actual target.
+fn validate_inner(prefix: [u8; 4], frame: &serde_json::Value,
+    source: &mesh::Profile, target: &mesh::Profile) -> Result<bool> {
+    use weviar_core::{identity::MemberRef, tunnel::{NativeTunnel, NATIVE_MAGIC}};
+    let native = prefix == NATIVE_MAGIC;
+    ensure!(native || &prefix == wire::MAGIC, "中转仅接受成员 SSH 或原生通道。");
+    if native {
+        let hello: NativeTunnel = serde_json::from_value(frame.clone())?;
+        hello.validate()?;
+        ensure!(hello.source == MemberRef::from(source) && hello.target == MemberRef::from(target)
+            && source.native_access.is_some() && target.native_access.is_some(),
+            "原生中转身份与已授权路径不一致。");
+    } else {
+        let hello: wire::Hello = serde_json::from_value(frame.clone())?;
+        ensure!(hello.action == wire::Action::Ssh && hello.from == source.endpoint && hello.member == source.member
+            && hello.incarnation == source.incarnation && hello.to == target.endpoint && hello.target_incarnation == target.incarnation,
+            "中转内层 SSH 身份与已授权路径不一致。");
+    }
+    Ok(native)
 }
 
 struct Permit<'a>(&'a AtomicUsize);
@@ -128,28 +153,67 @@ impl Gateway {
 
         let mut prefix = [0; 4];
         socket.read_exact(&mut prefix)?;
-        ensure!(&prefix == wire::MAGIC, "中转仅接受成员 SSH 握手。");
-        let hello: wire::Hello = wire::read(&mut socket, wire::HEADER_LIMIT)?;
-        ensure!(hello.action == wire::Action::Ssh && hello.from == source.endpoint && hello.member == source.member
-            && hello.incarnation == source.incarnation && hello.to == target.endpoint && hello.target_incarnation == target.incarnation,
-            "中转内层 SSH 身份与已授权路径不一致。");
+        ensure!(prefix == weviar_core::tunnel::NATIVE_MAGIC || &prefix == wire::MAGIC,
+            "中转仅接受成员 SSH 或原生通道。");
+        let frame: serde_json::Value = wire::read(&mut socket, wire::HEADER_LIMIT)?;
+        let native = validate_inner(prefix, &frame, source, target)?;
         let mut flight = Flight::connect_for(&self.state, &target.endpoint, HANDSHAKE)?;
         let input = flight.input.as_mut().context("中转目标缺少输入。")?;
         input.write_all(&prefix)?;
-        wire::write(input, &hello, wire::HEADER_LIMIT)?;
-        forward_frame(&mut flight.output, &mut socket, wire::HEADER_LIMIT)?;
-        forward_frame(&mut socket, input, wire::PROOF_LIMIT)?;
-        forward_frame(&mut flight.output, &mut socket, wire::PROOF_LIMIT)?;
+        wire::write(input, &frame, wire::HEADER_LIMIT)?;
+        if !native {
+            forward_frame(&mut flight.output, &mut socket, wire::HEADER_LIMIT)?;
+            forward_frame(&mut socket, input, wire::PROOF_LIMIT)?;
+            forward_frame(&mut flight.output, &mut socket, wire::PROOF_LIMIT)?;
+        }
+        // Native traffic now consists entirely of endpoint-to-endpoint TLS.
+        // The relay neither terminates that TLS nor selects a local account.
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         {
             let mut streams = self.streams.lock().unwrap();
             ensure!(!self.closed.load(Ordering::Acquire) && mesh::enrollments_active(&self.state, &local, source)?
                 && mesh::enrollments_active(&self.state, &local, target)?, "中转授权已变化。");
             streams.insert(id, Stream { endpoint: source.endpoint.clone(), member: source.member.clone(),
-                incarnation: source.incarnation.clone(), socket: socket.try_clone()?, sshd: None, member_relay: true });
+                incarnation: source.incarnation.clone(), socket: socket.try_clone()?, sshd: None, member_relay: true, native: false });
         }
         let _stream = ProjectStream { gateway: self, id };
         flight.watch_members(&self.state, &local, target, Some(source));
         flight.forward(socket)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use weviar_core::{identity::{MemberRef, NativeAccess}, tunnel::{NativeTunnel, NATIVE_MAGIC, RelayRoute}};
+
+    fn profile(id: u8) -> mesh::Profile {
+        mesh::Profile { endpoint: format!("{id:02x}").repeat(32),
+            member: format!("{:02x}", id + 10).repeat(32), incarnation: format!("{id:02x}").repeat(16),
+            name: "synthetic route".into(), ssh_access: None,
+            native_access: Some(NativeAccess {protocol:1, ca_der:"route-only-fixture".into()}) }
+    }
+
+    #[test]
+    fn native_route_is_exact_and_preserves_the_existing_relay_transcript() {
+        let (source, relay, target) = (profile(1), profile(2), profile(3));
+        let route = Route {source:(&source).into(), relay:(&relay).into(), destination:(&target).into(), nonce:"41".repeat(32)};
+        let portable = RelayRoute {source:MemberRef::from(&source), relay:MemberRef::from(&relay),
+            destination:MemberRef::from(&target), nonce:route.nonce.clone()};
+        assert_eq!(transcript("source", &route, "challenge").unwrap(),
+            weviar_core::tunnel::relay_transcript("source", &portable, "challenge").unwrap());
+        let header=NativeTunnel {version:1, source:MemberRef::from(&source), target:MemberRef::from(&target)};
+        let frame=serde_json::to_value(&header).unwrap();
+        assert!(validate_inner(NATIVE_MAGIC, &frame, &source, &target).unwrap());
+        assert!(validate_inner(NATIVE_MAGIC, &frame, &relay, &target).is_err());
+        assert!(validate_inner(NATIVE_MAGIC, &frame, &source, &relay).is_err());
+        let mut changed=frame.clone(); changed["target"]["incarnation"]=json!("ff".repeat(16));
+        assert!(validate_inner(NATIVE_MAGIC, &changed, &source, &target).is_err());
+        let mut extra=frame; extra["account"]=json!("root");
+        assert!(validate_inner(NATIVE_MAGIC, &extra, &source, &target).is_err());
+        assert!(validate_inner(*b"GET ", &json!({}), &source, &target).is_err());
+        let mut no_native=target.clone(); no_native.native_access=None;
+        assert!(validate_inner(NATIVE_MAGIC, &serde_json::to_value(header).unwrap(), &source, &no_native).is_err());
     }
 }

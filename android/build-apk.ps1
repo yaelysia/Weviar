@@ -1,0 +1,37 @@
+param(
+    [Parameter(Mandatory=$true)][string]$SdkPath,
+    [Parameter(Mandatory=$true)][string]$JavaHome,
+    [Parameter(Mandatory=$true)][string]$GradlePath,
+    [string]$NativeArtifacts = (Join-Path $PSScriptRoot 'app\build\generated\weviarCore'),
+    [string]$GradleUserHome,
+    [string]$JnaAar,
+    [switch]$Offline
+)
+$ErrorActionPreference = 'Continue'
+if (-not (Test-Path -LiteralPath $GradlePath -PathType Leaf)) {
+    throw 'GradlePath does not point to an existing file.'
+}
+$previous = @{}
+foreach ($key in @('JAVA_HOME', 'ANDROID_HOME', 'ANDROID_SDK_ROOT', 'GRADLE_USER_HOME')) {
+    $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+}
+try {
+    $env:JAVA_HOME = $JavaHome
+    $env:ANDROID_HOME = $SdkPath
+    $env:ANDROID_SDK_ROOT = $SdkPath
+    if ($GradleUserHome) { $env:GRADLE_USER_HOME = $GradleUserHome }
+    $arguments = @('--project-dir', $PSScriptRoot, '--no-daemon', '--max-workers=1', '--console=plain',
+        "-PweviarNativeDir=$(Join-Path $NativeArtifacts 'jniLibs')",
+        "-PweviarBindingsDir=$(Join-Path $NativeArtifacts 'kotlin')", ':app:assembleDebug')
+    if ($Offline) { $arguments += '--offline' }
+    if ($JnaAar) { $arguments += "-PweviarJnaAar=$JnaAar" }
+    $LASTEXITCODE = $null
+    & $GradlePath @arguments
+    if ($null -eq $LASTEXITCODE -or $LASTEXITCODE -ne 0) {
+        throw "Gradle did not complete successfully (exit code: $LASTEXITCODE)."
+    }
+} finally {
+    foreach ($key in $previous.Keys) {
+        [Environment]::SetEnvironmentVariable($key, $previous[$key], 'Process')
+    }
+}

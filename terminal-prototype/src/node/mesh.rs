@@ -1,13 +1,13 @@
-//! Domain membership with a signing identity and an OpenSSH login key per
-//! enrollment. The Pigeons endpoint identifies the installation. Public checkpoints can travel over any member;
+//! Domain membership with a signing identity per enrollment. SSH credentials
+//! are optional access capabilities. The Pigeons endpoint identifies the installation.
+//! Public checkpoints can travel over any member;
 //! local signing keys, SSH keys and application state never enter the wire proof.
 mod ledger;
 use self::ledger::{Change, Checkpoint, Consent, Instance, Proof, Signed, View};
 use super::{private_directory, transport, update};
 use anyhow::{anyhow, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ring::{rand::SystemRandom, signature::{self, Ed25519KeyPair, KeyPair}};
-use serde::{Deserialize, Serialize};
+use ring::{rand::SystemRandom, signature::{Ed25519KeyPair, KeyPair}};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,99 +19,9 @@ const NORMAL_PROOF_BYTES: usize = 4 << 20;
 // The gateway frame is 8 MiB. Reserve room for removals, including their
 // causal parents, without exhausting the frame used by existing peers.
 const PROOF_LIMIT: usize = 7 << 20;
-const MIGRATION_CONTEXT: &[u8] = b"Weviar/legacy-domain-union/v1\0";
-const AUTH_CONTEXT: &[u8] = b"Weviar/member-session/v1\0";
+use weviar_core::identity::{hash, hex, hex_id, key_line, payload, verify_prefixed, AUTH_CONTEXT, MIGRATION_CONTEXT};
+pub use weviar_core::identity::{MemberRef, NativeAccess, Profile, SshAccess};
 const ENDED_CONTEXT: &[u8] = b"Weviar/admission-ended/v1\0";
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Profile {
-    pub endpoint: String,
-    pub member: String,
-    pub incarnation: String,
-    pub ssh_user: String,
-    #[serde(default = "default_control_port", skip_serializing_if = "is_default_port")]
-    pub control_port: u16,
-    pub public_key: String,
-    pub host_keys: Vec<String>,
-    pub name: String,
-}
-
-fn default_control_port() -> u16 { 18769 }
-fn is_default_port(port:&u16) -> bool { *port == default_control_port() }
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-fn hex_id(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-fn member_bytes(s: &str) -> Result<[u8; 32]> {
-    ensure!(hex_id(s, 64), "成员公钥无效。");
-    let mut out = [0u8; 32];
-    for (i,b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[i*2..i*2+2], 16)?;
-    }
-    Ok(out)
-}
-fn hash(bytes: &[u8]) -> String { hex(&Sha256::digest(bytes)) }
-
-fn ssh_field<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let (length, remaining) = input.split_at_checked(4)?;
-    let size = u32::from_be_bytes(length.try_into().ok()?) as usize;
-    let (field, rest) = remaining.split_at_checked(size)?;
-    *input=rest;
-    Some(field)
-}
-
-fn key_line(s: &str, login: bool) -> bool {
-    if s.len()>8192 {return false;}
-    let Some((kind,data))=s.split_once(' ') else {return false;};
-    let Ok(raw)=STANDARD.decode(data) else {return false;};
-    let mut fields=raw.as_slice();
-    if ssh_field(&mut fields)!=Some(kind.as_bytes()) {return false;}
-    let valid=match kind {
-        "ssh-ed25519"=>ssh_field(&mut fields).is_some_and(|v|v.len()==32),
-        "ssh-rsa" if !login=>{
-            // RFC 4251 positive mpints: leading zero is present only to
-            // prevent a negative sign. OpenSSH verifies key strength at use.
-            let positive=|v:&[u8]| match v {
-                [0, b, ..]=>b & 0x80 != 0,
-                [b, ..]=>*b != 0 && b & 0x80 == 0,
-                []=>false,
-            };
-            ssh_field(&mut fields).is_some_and(positive) && ssh_field(&mut fields).is_some_and(positive)
-        }
-        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" if !login=>{
-            let curve=&kind["ecdsa-sha2-".len()..];
-            let bytes=match curve {"nistp256"=>65,"nistp384"=>97,_=>133};
-            ssh_field(&mut fields)==Some(curve.as_bytes()) &&
-                ssh_field(&mut fields).is_some_and(|v|v.len()==bytes && v.first()==Some(&4))
-        }
-        _=>false,
-    };
-    valid && fields.is_empty()
-}
-
-impl Profile {
-    pub fn same_enrollment(&self, other: &Self) -> bool {
-        self.member == other.member && self.incarnation == other.incarnation && self.endpoint == other.endpoint
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        ensure!(hex_id(&self.endpoint, 64) && hex_id(&self.member, 64)
-            && hex_id(&self.incarnation, 32), "成员身份无效。");
-        ensure!(self.control_port != 0, "成员控制端口无效。");
-        ensure!(!self.ssh_user.is_empty() && self.ssh_user.len() <= 64
-            && self.ssh_user.bytes().enumerate().all(|(i,b)| b.is_ascii_alphanumeric()
-                || b == b'_' || i > 0 && matches!(b,b'-'|b'.')), "成员 SSH 账户无效。");
-        ensure!(self.name.chars().count() <= 80 && !self.name.chars().any(char::is_control), "成员名称无效。");
-        ensure!(key_line(&self.public_key,true) && !self.host_keys.is_empty()
-            && self.host_keys.len() <= 16 && self.host_keys.iter().all(|s| key_line(s,false)),
-            "成员 SSH 公钥或主机密钥无效。");
-        Ok(())
-    }
-}
 
 fn directory(state: &Path) -> PathBuf { state.join("mesh") }
 
@@ -194,20 +104,8 @@ fn keys(state: &Path) -> Result<Ed25519KeyPair> {
 
 pub fn local_member(state: &Path) -> Result<String> { Ok(hex(keys(state)?.public_key().as_ref())) }
 
-fn payload(context: &[u8], message: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(context.len() + message.len());
-    out.extend_from_slice(context);
-    out.extend_from_slice(message);
-    out
-}
 fn sign_prefixed(state: &Path, context: &[u8], message: &[u8]) -> Result<String> {
     Ok(STANDARD.encode(keys(state)?.sign(&payload(context,message)).as_ref()))
-}
-fn verify_prefixed(member: &str, context: &[u8], message: &[u8], sig: &str) -> Result<()> {
-    ensure!(sig.len() == 88, "成员签名长度无效。");
-    signature::UnparsedPublicKey::new(&signature::ED25519, member_bytes(member)?)
-        .verify(&payload(context,message), &STANDARD.decode(sig)?)
-        .map_err(|_| anyhow!("成员签名校验失败。"))
 }
 pub fn sign(state: &Path, data: &[u8]) -> Result<String> { sign_prefixed(state, AUTH_CONTEXT, data) }
 pub fn verify(member: &str, data: &[u8], signature: &str) -> Result<()> {
@@ -306,7 +204,7 @@ pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port
     let ledger = load(state)?;
     if let Some(p) = &prior {
         if !ledger.as_ref().is_some_and(|s| s.view.removed.contains(&Instance::from(p))) {
-            ensure!(p.endpoint == endpoint && p.ssh_user == account,
+            ensure!(p.endpoint == endpoint && p.ssh()?.user == account,
                 "本机连接身份已变化，请先退出旧入域身份。");
             ensure!(local_member(state)? == p.member, "本机签名身份与入域资料不匹配。");
             ensure!(identity_path(state,&p.incarnation)?.is_file(), "本次入域的 SSH 私钥缺失，请退出后重新加入。");
@@ -336,8 +234,8 @@ pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port
         .args(["-q","-t","ed25519","-N","","-C","weviar-member","-f"]).arg(&key), 10, 65536)?;
     let text = fs::read_to_string(temp.path().join("login.pub"))?;
     let public_key = text.split_ascii_whitespace().take(2).collect::<Vec<_>>().join(" ");
-    let profile = Profile { endpoint:endpoint.into(), member, incarnation, ssh_user:account.into(),control_port,
-        public_key, host_keys, name:name.into() };
+    let profile = Profile { endpoint:endpoint.into(), member, incarnation, name:name.into(),
+        ssh_access:Some(SshAccess {user:account.into(),control_port,public_key,host_keys}), native_access:None };
     profile.validate()?;
     fs::OpenOptions::new().write(true).open(&key)?.sync_all()?;
     fs::rename(key, &dest)?;
@@ -595,7 +493,7 @@ fn create_inner(state:&Path, local:&Profile, automatic:bool)->Result<()> {
     let event=signed(state,Checkpoint{domain:String::new(),parents:BTreeSet::new(),actor:Instance::from(local),
         change:if automatic {Change::Migrate(local.clone())} else {Change::Create(local.clone())}})?;
     let domain=event.id()?;
-    let proof=Proof{version:1,domain:domain.clone(),entries:BTreeMap::from([(domain,event)])};
+    let proof=Proof{version:local.wire_version(),domain:domain.clone(),entries:BTreeMap::from([(domain,event)])};
     verified_view(&proof)?;
     save(state,&proof)
 }
@@ -606,6 +504,7 @@ fn with_change(state:&Path, s:&Snapshot, change:Change)->Result<Proof> {
     let p=s.view.active().into_iter().find(|p|p.member==actor).context("本机已退出或不属于该织域。")?;
     let event=signed(state,Checkpoint{domain:s.proof.domain.clone(),parents:s.proof.heads(),actor:Instance::from(&p),change})?;
     let mut proof=s.proof.clone();
+    proof.version=proof.version.max(event.checkpoint.change.required_version());
     proof.entries.insert(event.id()?,event);
     if normal {
         ensure!(ordinary_write_fits(&proof)?, "织域普通变更历史已满，保留空间只用于撤权。");
@@ -637,8 +536,8 @@ pub fn admission_offer(state:&Path, local:&Profile, applicant:&Profile)->Result<
         return Ok(serde_json::to_value(&data.proof)?);
     }
     ensure!(!history_of(&data).iter().any(|p|!p.same_enrollment(applicant) &&
-        (p.member==applicant.member || p.public_key==applicant.public_key)),
-        "重新入域需要新的成员签名公钥和 SSH 登录公钥。");
+        (p.member==applicant.member || p.same_login(applicant))),
+        "重新入域需要新的成员签名身份和接入密钥。");
     Ok(serde_json::to_value(with_change(state,&data,Change::Include(applicant.clone()))?)?)
 }
 
@@ -659,8 +558,25 @@ pub fn update_control_port(state:&Path, port:u16)->Result<bool> {
     if let Some(current)=current_profile(state)? {cleanup_rotated_keys(state,&current)?;}
     let local=local_member(state)?;
     let Some(p)=data.view.active().into_iter().find(|p|p.member==local) else {return Ok(false);};
-    if p.control_port==port {return Ok(false);}
+    if p.ssh_access.as_ref().is_none_or(|ssh|ssh.control_port==port) {return Ok(false);}
     append(state,&data,Change::ControlPort(port))?;
+    Ok(true)
+}
+
+/// Explicitly upgrade this member's signed access descriptor. Existing v1
+/// history is retained byte-for-byte; all roster readers must support v2 before
+/// this is enabled. The caller has already persisted its private native CA.
+pub fn publish_native_access(state:&Path, access:&NativeAccess)->Result<bool> {
+    access.validate()?;
+    let _guard=lock(state)?;
+    let data=load(state)?.context("本机尚未加入织域。")?;
+    let member=local_member(state)?;
+    let profile=data.view.active().into_iter().find(|p|p.member==member).context("本机已退出织域。")?;
+    if let Some(current)=&profile.native_access {
+        ensure!(current==access,"同一入域代次不能更换原生 CA。");
+        return Ok(false);
+    }
+    append(state,&data,Change::NativeAccess(access.clone()))?;
     Ok(true)
 }
 
@@ -812,6 +728,7 @@ fn departure_proof(state:&Path, profile:&Profile, self_only:bool)->Result<Option
         entries.insert(h.to_owned(),entry.clone());
     }
     let mut result=Proof{version:1,domain:String::new(),entries};
+    result.version=result.required_version();
     result.domain=result.canonical()?;
     Ok(Some(serde_json::to_value(result)?))
 }

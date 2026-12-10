@@ -1,0 +1,57 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+def nativeDir = file(providers.gradleProperty('weviarNativeDir')
+    .getOrElse('build/generated/weviarCore/jniLibs'))
+def bindingsDir = file(providers.gradleProperty('weviarBindingsDir')
+    .getOrElse('build/generated/weviarCore/kotlin'))
+
+android {
+    namespace 'org.weviar.android'
+    compileSdk 36
+    buildToolsVersion '35.0.0'
+    defaultConfig {
+        applicationId 'org.weviar.android.a1'
+        minSdk 30
+        targetSdk 36
+        versionCode 1
+        versionName '0.1.0-a1'
+        ndk { abiFilters 'x86_64' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+    kotlinOptions { jvmTarget = '21' }
+    sourceSets.main {
+        java.srcDir bindingsDir
+        jniLibs.srcDir nativeDir
+    }
+    buildTypes {
+        debug { debuggable true; minifyEnabled false }
+    }
+}
+
+dependencies {
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.3.21'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
+    if (providers.gradleProperty('weviarJnaAar').isPresent()) {
+        implementation files(file(providers.gradleProperty('weviarJnaAar').get()))
+    } else {
+        implementation 'net.java.dev.jna:jna:5.15.0@aar'
+    }
+}
+
+tasks.register('verifyNativeCore') {
+    doLast {
+        if (!new File(nativeDir, 'x86_64/libweviar_core.so').isFile()) {
+            throw new GradleException('Build the Rust core with android/build-native.sh first.')
+        }
+        if (fileTree(bindingsDir).matching { include '**/*.kt' }.isEmpty()) {
+            throw new GradleException('Generated UniFFI Kotlin bindings are missing.')
+        }
+    }
+}
+tasks.named('preBuild').configure { dependsOn 'verifyNativeCore' }

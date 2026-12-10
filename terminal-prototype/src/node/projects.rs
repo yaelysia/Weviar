@@ -505,8 +505,8 @@ mod cache_tests {
         let state = tempfile::tempdir().unwrap();
         let local = mesh::Profile {
             endpoint:"a".repeat(64), member:"b".repeat(64), incarnation:"c".repeat(32),
-            ssh_user:"fixture".into(), control_port:18769, public_key:String::new(),
-            host_keys:vec![], name:"fixture".into(),
+            ssh_access:Some(mesh::SshAccess {user:"fixture".into(), control_port:18769, public_key:String::new(),
+                host_keys:vec![]}), native_access:None, name:"fixture".into(),
         };
         let id = "d".repeat(32);
         let mut catalog = Catalog::default();

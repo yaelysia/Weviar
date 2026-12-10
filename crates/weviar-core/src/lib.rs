@@ -1,0 +1,20 @@
+//! Portable member identity and authenticated native capabilities.
+//! Platform permissions and OS account selection stay in their owning adapter.
+pub mod identity;
+pub mod ledger;
+pub mod tunnel;
+#[cfg(feature = "rpc")]
+pub mod tls;
+#[cfg(feature = "rpc")]
+pub mod rpc;
+#[cfg(feature = "network")]
+pub mod network;
+#[cfg(feature = "network")]
+pub mod iroh_transport;
+#[cfg(feature = "ffi")]
+pub mod ffi;
+#[cfg(all(feature = "ffi", target_os = "android"))]
+mod android;
+
+#[cfg(feature = "ffi")]
+uniffi::setup_scaffolding!();

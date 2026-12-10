@@ -61,6 +61,7 @@ pub struct Node {
     transport: Arc<Transport>,
     peers: Arc<Peers>,
     pub(super) gateway: Arc<Gateway>,
+    native_runtime: native::NativeRuntime,
     fabric: membership::Runtime,
     mesh_mode: AtomicBool,
     storage: runtime::Runtime,
@@ -198,6 +199,7 @@ impl Node {
             lifecycle: Mutex::new(life),
             receiver: Mutex::new(receiver),
             gateway: gateway.clone(),
+            native_runtime: native::NativeRuntime::new(),
             fabric: membership::Runtime::new(),
             mesh_mode: mesh_mode.into(),
             transport,
@@ -1027,6 +1029,7 @@ mod mcp;
 mod workspace_context;
 mod project_agents;
 mod membership;
+mod native;
 
 impl capabilities::Host for &Node {
     fn native_catalog(&self) -> bool { true }

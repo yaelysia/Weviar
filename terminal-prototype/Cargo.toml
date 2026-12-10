@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+weviar-core = { path = "../crates/weviar-core" }
 anyhow = "1"
 tar = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }

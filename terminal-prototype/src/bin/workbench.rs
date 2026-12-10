@@ -74,7 +74,7 @@ fn current_devices<'a>(directory: &Path, index: &'a str) -> io::Result<Vec<Devic
     }).collect();
     if let Some((members, pending)) = mesh {
         let active: std::collections::HashSet<_> = members.iter()
-            .map(|m| (m.endpoint.as_str(), m.ssh_user.as_str())).collect();
+            .filter_map(|m| m.ssh_access.as_ref().map(|ssh| (m.endpoint.as_str(), ssh.user.as_str()))).collect();
         rows.retain(|row| active.contains(&(row.id, row.account))
             || (pending.contains(row.id) && saved.contains(&(row.id, row.account))));
     } else {

@@ -120,7 +120,13 @@ fn load(path: &Path, default: Value) -> Result<Value> {
 
 fn validated_entry(mut entry: Value) -> Option<(String, Value)> {
     let id = entry["endpoint"].as_str()?.to_string();
-    if !endpoint(&id) || !account(entry["ssh_user"].as_str()?) {
+    let ssh = entry["ssh_user"].as_str().is_some_and(account);
+    let native = serde_json::from_value::<weviar_core::identity::NativeAccess>(entry["native_access"].clone())
+        .is_ok_and(|access| access.validate().is_ok())
+        && (weviar_core::identity::MemberRef { endpoint:id.clone(),
+            member:entry["mesh_member"].as_str().unwrap_or("").into(),
+            incarnation:entry["mesh_incarnation"].as_str().unwrap_or("").into() }).validate().is_ok();
+    if !endpoint(&id) || !(ssh || native) {
         return None;
     }
     let empty = Value::from("");
@@ -506,10 +512,11 @@ impl Peers {
         let mut rows = registry.pairs.clone();
         rows.retain(|id, _| pending.contains(id));
         for member in members {
+            let Some(ssh) = &member.ssh_access else { continue; };
             let record = registry.dir.get(&member.endpoint);
             let entry = json!({
                 "name": record.map(|r|r.name.as_str()).unwrap_or(&member.name),
-                "ssh_user": member.ssh_user,
+                "ssh_user": ssh.user,
                 "last_node": record
             });
             rows.insert(member.endpoint, Pair { entry, generation:String::new() });
@@ -554,10 +561,16 @@ impl Peers {
         }
         for member in members {
             let id = &member.endpoint;
+            let ssh = member.ssh_access.as_ref();
+            let user = json!(ssh.map(|s|&s.user));
+            let host_keys = json!(ssh.map(|s|&s.host_keys));
+            let public_key = json!(ssh.map(|s|&s.public_key));
+            let control_port = json!(ssh.map(|s|s.control_port));
             if let Some(old) = reg.pairs.get_mut(id) {
                 if old.entry["mesh_incarnation"] == member.incarnation.as_str() && old.entry["mesh_member"] == member.member.as_str()
-                    && old.entry["ssh_user"] == member.ssh_user.as_str() && old.entry["host_keys"] == json!(member.host_keys)
-                    && old.entry["mesh_key"] == member.public_key.as_str() && old.entry["control_port"] == member.control_port {
+                    && old.entry["ssh_user"] == user && old.entry["host_keys"] == host_keys
+                    && old.entry["mesh_key"] == public_key && old.entry["control_port"] == control_port
+                    && old.entry["native_access"] == json!(member.native_access) {
                     if old.entry["name"] != member.name.as_str() {
                         old.entry["name"] = json!(member.name);
                         reg.dirty_pairs = true;
@@ -567,8 +580,9 @@ impl Peers {
                 self.remove_projected(&mut reg, id);
             }
             reg.pairs.insert(id.clone(), Pair { generation: random_key()?, entry: json!({
-                "endpoint":id,"name":member.name,"ssh_user":member.ssh_user,"mesh_incarnation":member.incarnation,"mesh_member":member.member,
-                "host_keys":member.host_keys,"mesh_key":member.public_key,"control_port":member.control_port,"result":null,"last_checked":null,"error":""
+                "endpoint":id,"name":member.name,"ssh_user":user,"mesh_incarnation":member.incarnation,"mesh_member":member.member,
+                "host_keys":host_keys,"mesh_key":public_key,"control_port":control_port,"native_access":member.native_access,
+                "result":null,"last_checked":null,"error":""
             }) });
             reg.dirty_pairs = true;
             self.enqueue(&mut reg,id,true);
@@ -645,8 +659,10 @@ impl Peers {
             let local = super::mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
             ensure!(members.contains(&local) && members.iter().any(|m|
                 m.endpoint == id && m.incarnation == incarnation && entry["mesh_member"] == m.member.as_str()
-                && entry["ssh_user"] == m.ssh_user.as_str() && entry["mesh_key"] == m.public_key.as_str()
-                && entry["control_port"] == m.control_port), "织域成员连接身份已变化。");
+                && entry["ssh_user"] == json!(m.ssh_access.as_ref().map(|s|&s.user))
+                && entry["mesh_key"] == json!(m.ssh_access.as_ref().map(|s|&s.public_key))
+                && entry["control_port"] == json!(m.ssh_access.as_ref().map(|s|s.control_port))
+                && entry["native_access"] == json!(m.native_access)), "织域成员连接身份已变化。");
         } else if let Some((_, pending)) = cli_members(&self.state)? {
             ensure!(pending.contains(id), "织域成员连接身份已变化。");
         }
@@ -795,6 +811,9 @@ impl Peers {
     }
 
     fn enqueue(&self, reg: &mut Registry, id: &str, queue: bool) {
+        // Native state uses the authenticated native RPC path. Do not report
+        // a missing SSH account as a failed native device or attempt SSH login.
+        if reg.pairs.get(id).is_some_and(|p|p.entry["ssh_user"].as_str().is_none()) { return; }
         if !reg.suspended && !reg.active.contains(id)
             && !reg.pending.iter().any(|s| s == id)
             && (queue || reg.active.len() + reg.pending.len() < 4)
@@ -812,7 +831,7 @@ impl Peers {
                 continue;
             };
             let generation = pair.generation.clone();
-            let user = pair.entry["ssh_user"].as_str().unwrap().to_owned();
+            let Some(user) = pair.entry["ssh_user"].as_str().map(str::to_owned) else { continue; };
             let worker = self.clone();
             let target = id.clone();
             reg.active.insert(id.clone());
@@ -934,7 +953,7 @@ impl Peers {
                 } else {
                     let gen = random_key()?;
                     if let Some(old) = r.pairs.get(id) {
-                        self.revoke(id, old.entry["ssh_user"].as_str().unwrap())?;
+                        if let Some(user) = old.entry["ssh_user"].as_str() { self.revoke(id, user)?; }
                     }
                     r.pairs.insert(
                         id.into(),
@@ -996,7 +1015,7 @@ impl Peers {
                 r.next = Instant::now();
 
                 if let Some(old) = old {
-                    if let Err(error) = self.revoke(id, old.entry["ssh_user"].as_str().unwrap()) {
+                    if let Err(error) = old.entry["ssh_user"].as_str().map(|user| self.revoke(id,user)).transpose() {
                         eprintln!("设备已退役，清理 SSH 连接配置失败：{error}");
                     }
                 }
@@ -1010,7 +1029,7 @@ impl Peers {
             Some("forget") => {
                 ensure!(!r.active.contains(id), "此节点正在探测。");
                 let old = r.pairs.get(id).context("节点不存在。")?;
-                self.revoke(id, old.entry["ssh_user"].as_str().unwrap())?;
+                if let Some(user) = old.entry["ssh_user"].as_str() { self.revoke(id, user)?; }
                 r.pending.retain(|s| s != id);
                 r.pairs.shift_remove(id);
                 r.dirty_pairs = true;

@@ -32,7 +32,7 @@ struct Schedule {
     next: Instant,
     due: BTreeMap<String,(Instant,u32)>,
     migration_errors: BTreeMap<String,String>,
-    signature: Vec<(String,String,String,u16)>,
+    signature: Vec<(String,String,String,Option<u16>)>,
     confirmed: BTreeSet<String>,
     reconcile: Instant,
 }
@@ -45,7 +45,7 @@ struct ProjectTicket {
     endpoint: String,
     token: u64,
     revision: u64,
-    signature: Vec<(String,String,String,u16)>,
+    signature: Vec<(String,String,String,Option<u16>)>,
 }
 pub(in crate::node) struct ProjectTransfer {
     node: Weak<Node>,
@@ -429,7 +429,7 @@ impl Node {
             Err(e) => {
                 revocations_applied = false;
                 errors.push(format!("本机 SSH 授权：{e}"));
-                wanted.iter().map(|p| p.endpoint.clone()).collect()
+                wanted.iter().filter(|p|p.ssh_access.is_some()).map(|p| p.endpoint.clone()).collect()
             }
         };
         for p in history.iter().filter(|p| p.member == self_key &&
@@ -450,7 +450,7 @@ impl Node {
             let id = peer["endpoint"].as_str().unwrap_or("");
             let keep = wanted.iter().find(|p| p.endpoint == id);
             if keep.is_some_and(|p| peer["mesh_incarnation"] != p.incarnation.as_str()
-                    || peer["control_port"] != p.control_port)
+                    || peer["control_port"] != json!(p.ssh_access.as_ref().map(|ssh|ssh.control_port)))
                 || (keep.is_none() && (!enrolled || known.contains(id) || !legacy.contains(id))) {
                 self.storage.forget(id);
             }
@@ -464,9 +464,9 @@ impl Node {
         let error = (!errors.is_empty()).then(|| errors.join("；"));
         let rows: Vec<_> = active.iter().filter(|_|enrolled).map(|p|json!({
             "endpoint":p.endpoint, "incarnation":p.incarnation, "name":p.name,"member":p.member,
-            "ssh_user":p.ssh_user,"status":"active","local":p.member==self_key,"applied":!blocked.contains(&p.endpoint)
+            "ssh_user":p.ssh_access.as_ref().map(|ssh|&ssh.user),"native":p.native_access.is_some(),"status":"active","local":p.member==self_key,"applied":!blocked.contains(&p.endpoint)
         })).collect();
-        let mut signature: Vec<_> = active.iter().map(|p|(p.endpoint.clone(),p.member.clone(),p.incarnation.clone(),p.control_port)).collect();
+        let mut signature: Vec<_> = active.iter().map(|p|(p.endpoint.clone(),p.member.clone(),p.incarnation.clone(),p.ssh_access.as_ref().map(|ssh|ssh.control_port))).collect();
         signature.sort();
         let mut schedule = self.fabric.schedule.lock().unwrap();
         if schedule.signature != signature {
@@ -481,7 +481,7 @@ impl Node {
         drop(schedule);
         let conflict_rows: Vec<_> = conflicts.iter().filter(|_|enrolled || conflicted).map(|p|json!({
             "endpoint":p.endpoint,"incarnation":p.incarnation,"name":p.name,"member":p.member,
-            "ssh_user":p.ssh_user,"local":is_ours(p)
+            "ssh_user":p.ssh_access.as_ref().map(|ssh|&ssh.user),"native":p.native_access.is_some(),"local":is_ours(p)
         })).collect();
         *self.fabric.view.lock().unwrap() = json!({"domain":(enrolled || conflicted).then_some(domain),"left":left,
             "revocations_applied":revocations_applied,"unavailable":!key_available,"conflicted":conflicted,"conflicts":conflict_rows,"members":rows,
@@ -511,6 +511,7 @@ impl Node {
     pub(super) fn mesh_operation(&self,op:&str,v:&Value)->Result<Value> {
         ensure!(!self.trial.load(Ordering::Acquire) && !self.stopping.load(Ordering::Acquire),"节点正在切换。");
         match op {
+            "mesh-native-enable" => return self.enable_native(),
             "mesh-create" => {
                 self.mesh_ingress()?;
                 mesh::create(&self.state,&self.mesh_profile()?)?;
@@ -651,7 +652,7 @@ mod project_schedule_tests {
         let now = Instant::now();
         let retry = now + Duration::from_secs(120);
         for member in ["ready", "offline", "overdue"] {
-            schedule.signature.push((member.into(), String::new(), String::new(), 1));
+            schedule.signature.push((member.into(), String::new(), String::new(), Some(1)));
         }
         let earlier = now - Duration::from_secs(1);
         for (member, due, attempts) in [("ready",retry,0),("offline",retry,2),("old",retry,1),("overdue",earlier,0)] {
@@ -675,7 +676,7 @@ mod project_schedule_tests {
         let mut plan=runtime.schedule.lock().unwrap();
         let now=Instant::now();
         let tasks:BTreeSet<String>=["a","b","c","offline"].into_iter().map(str::to_owned).collect();
-        plan.signature=tasks.iter().map(|id|(id.clone(),id.clone(),"first".into(),1)).collect();
+        plan.signature=tasks.iter().map(|id|(id.clone(),id.clone(),"first".into(),Some(1))).collect();
         let a=plan.reserve_project("a",now).unwrap();
         let b=plan.reserve_project("b",now).unwrap();
         assert!(plan.reserve_project("a",now).is_none());

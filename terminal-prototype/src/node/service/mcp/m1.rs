@@ -126,8 +126,9 @@ mod tests {
         let key = format!("ssh-ed25519 {}", STANDARD.encode(bytes));
         let profile = mesh::Profile {
             endpoint: format!("{seed:02x}").repeat(32), member: mesh::local_member(state).unwrap(),
-            incarnation: format!("{seed:02x}").repeat(16), ssh_user: "fixture".into(), control_port: 18769,
-            public_key: key.clone(), host_keys: vec![key], name: "fixture".into(),
+            incarnation: format!("{seed:02x}").repeat(16),
+            ssh_access:Some(mesh::SshAccess {user: "fixture".into(), control_port: 18769,
+                public_key: key.clone(), host_keys: vec![key]}), native_access:None, name: "fixture".into(),
         };
         write_json(&state.join("mesh/profile.json"), &json!(profile)).unwrap();
         profile

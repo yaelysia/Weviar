@@ -431,10 +431,12 @@ impl Transport {
             Ok(if cfg!(windows) { format!("\"{path}\"") } else { shell_words::quote(&path).into_owned() })
         };
         let (config,command,identity,known,alias,policy) = if let Some(target) = target {
-            ensure!(target.ssh_user == user, "目标成员的 SSH 账户已变化。");
+            let ssh = target.ssh()?;
+            ensure!(ssh.user == user, "目标成员的 SSH 账户已变化。");
             let local = super::mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
             let helper = native(&std::env::current_exe()?);
             let state = native(&self.state);
+            local.ssh()?;
             let binding = ssh_binding(&local,target);
             let command = format!("{} __mesh-proxy {} {} {} {}",quote_arg(&helper)?,quote_arg(&state)?,
                 endpoint,target.incarnation,binding);
@@ -442,7 +444,7 @@ impl Transport {
             let alias = format!("weviar-{endpoint}-{}",target.incarnation);
             let known = member_known_hosts(&self.state, endpoint, &target.incarnation);
             let mut hosts = String::new();
-            for key in &target.host_keys { hosts.push_str(&format!("{alias} {key}\n")); }
+            for key in &ssh.host_keys { hosts.push_str(&format!("{alias} {key}\n")); }
             if fs::read(&known).ok().as_deref() != Some(hosts.as_bytes()) { atomic(&known,hosts.as_bytes(),false)?; }
             (config,command, native(&super::mesh::identity_path(&self.state,&local.incarnation)?), native(&known),alias,
                 "StrictHostKeyChecking yes\n    GlobalKnownHostsFile none\n    UpdateHostKeys no")
