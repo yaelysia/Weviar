@@ -815,7 +815,7 @@ impl Runtime {
             command_flags.extend(cloud_flags.iter().map(String::as_str));
             let mut commands=vec![rclone::cli(&exe,op,&[&source_arg,&target_arg],&command_flags)];
             if directory{commands.push(rclone::cli(&exe,"mkdir",&[&target_arg],&["--dry-run=false","--use-json-log"]));}
-            for row in old{let id=row["id"].as_str().context("复制任务编号无效。")?;fs::remove_dir_all(folder.join(id))?;}
+            for row in old{self.remember_dispatch_terminal(&row)?;let id=row["id"].as_str().context("复制任务编号无效。")?;fs::remove_dir_all(folder.join(id))?;}
             let job=folder.join(&id);
             ensure!(!job.try_exists()?,"复制任务编号已存在。");
             crate::node::private_directory(&job)?;

@@ -61,9 +61,12 @@ impl Node {
         let destination=v["destination"]["source"].as_str().context("无效的目标。")?;
         let physical=|s:&str|s=="local"||s.starts_with("peer/");
         if !physical(source)||!physical(destination)||destination=="local"{
+            ensure!(v["request_id"].is_null(),"此复制使用本地执行路径，不支持远端派单编号。");
             return local_copy();
         }
-        let origin=match MemberRef::local(&self.state){Ok(m)=>m,Err(_)=>return local_copy()};
+        let origin=match MemberRef::local(&self.state){Ok(m)=>m,Err(_)=>{
+            ensure!(v["request_id"].is_null(),"当前未加入织域，无法提交远端派单。");return local_copy();
+        }};
         let supplied=v.get("request_id").filter(|v|!v.is_null());
         let id=match supplied{
             Some(v)=>v.as_str().filter(|s|receipts::valid_id(s)).context("派单 request_id 无效。")?.to_owned(),
@@ -81,6 +84,7 @@ impl Node {
         let peer_ids=[source,destination].into_iter().filter_map(|s|s.strip_prefix("peer/")).collect::<Vec<_>>();
         // Mixed-version peers stay on the original controller-side path.
         if !peer_ids.iter().all(|id|self.dispatch_cap(id,"storage.dispatch.v1")){
+            ensure!(supplied.is_none(),"参与节点缺少远端派单能力；请升级或使用不带派单编号的原有复制。");
             return local_copy();
         }
         let from=self.storage.dispatch_endpoint(self,&v["source"],false,&origin)?;
@@ -106,7 +110,11 @@ impl Node {
             let result=self.dispatch_rpc(executor,"transfer-submit",&json!({"submission":envelope}));
             let (phase,result)=match result{
                 Ok(reply) if matches!(reply["phase"].as_str(),Some("accepted"|"rejected"))=>{
-                    let phase=reply["phase"].as_str().unwrap().to_owned();(phase,reply["result"].clone())
+                    let phase=reply["phase"].as_str().unwrap().to_owned();
+                    let mut result=reply["result"].clone();
+                    if !result.is_object(){result=json!({});}
+                    if reply["record"].is_object(){result["record"]=reply["record"].clone();}
+                    (phase,result)
                 }
                 Ok(_)=>("unknown".into(),json!({"error":"执行回执尚未确认。"})),
                 Err(e)=>("unknown".into(),json!({"error":e.to_string()})),
@@ -116,6 +124,7 @@ impl Node {
         }
         // The original local-to-remote copy is already a source push; keep
         // that valid route when the destination cannot pull from this node.
+        ensure!(supplied.is_none(),"没有可确认的远端执行路线：{}",failures.join("；"));
         if source=="local"{return local_copy();}
         // A controller not owning either endpoint can still execute the old
         // route; D1 supplies grants wherever the owners support them.
@@ -141,6 +150,8 @@ impl Node {
         if let Some(record)=record{
             result["phase"]=json!("accepted");
             result["record"]=record;
+        }else if row["result"]["record"].is_object(){
+            result["record"]=row["result"]["record"].clone();
         }
         Ok(result)
     }
@@ -171,7 +182,11 @@ impl Node {
             Ok(v)=>("accepted",v),
             Err(e)=>("rejected",json!({"error":e.to_string()})),
         };
-        let row=Journal::open(&self.state,false)?.update(&s.request_id,phase,result)?;
+        let journal=Journal::open(&self.state,false)?;
+        let current=journal.get(&s.request_id)?.context("派单回执不存在。")?;
+        // A fast worker can finish before the submission RPC returns.
+        let row=if current["result"]["record"].is_object(){current}else{journal.update(&s.request_id,phase,result)?};
+        drop(journal);
         self.dispatch_inbound(&s,&row)
     }
 
@@ -196,8 +211,21 @@ impl Node {
                         journal.update(&s.request_id,phase,result)?;
                     }
                 }
+            }else{
+                let journal=Journal::open(&self.state,true)?;
+                if let Some(current)=journal.get(&s.request_id)?{
+                    if !terminal_record(&current["result"]["record"])&&current["phase"]!="rejected"&&current["result"]["stale"]!=true{
+                        let mut result=current["result"].clone();
+                        if !result.is_object(){result=json!({});}
+                        result["stale"]=json!(true);
+                        let phase=current["phase"].as_str().unwrap_or("unknown");
+                        journal.update(&s.request_id,phase,result)?;
+                    }
+                }
             }
         }
+        let now=receipts::clock();
+        Journal::open(&self.state,true)?.prune(now,|row|row["phase"]!="rejected"&&!terminal_record(&row["result"]["record"]))?;
         Ok(())
     }
 
@@ -221,6 +249,10 @@ impl Node {
             record["owner_device"]=json!(s.executor.device);
             record["owner"]=serde_json::to_value(&s.executor)?;
             record["dispatch_phase"]=row["phase"].clone();
+            if !terminal_record(&record)&&(row["result"]["stale"]==true||row["phase"]=="unknown"||row["phase"]=="pending"){
+                record["lifecycle"]=json!("unknown");
+                record["lifecycle_error"]=json!("远端回执尚未确认，保留任务编号以核实实际执行状态。");
+            }
             if !jobs.iter().any(|j|j["id"]==s.request_id){jobs.push(record);}
         }
         Ok(status)

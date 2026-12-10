@@ -478,6 +478,7 @@ impl Runtime {
         let mut finished = self.finished.lock().unwrap();
         let mut current = std::collections::HashSet::new();
         for row in jobs.iter().filter(|j| j["phase"] != "running") {
+            self.remember_dispatch_terminal(row)?;
             if let Some(id) = row["id"].as_str() {
                 if !finished.contains(id) {
                     self.invalidate(row);

@@ -1044,7 +1044,7 @@
   },
   {
     "id": "storage.transfer.start",
-    "description": "使用当前接入节点的现有存储复制业务，从 source 复制到 destination 目录，保留冲突保护、配额、限速及优化路径。返回实际任务所有者与 ID。Copy files.",
+    "description": "从 source 复制到 destination 目录，优先由目标资源节点拉取，其次由来源节点推送；返回实际执行节点及任务 ID。仅新版远端派单接受 request_id 与 issued_at；重试必须使用同一编号、时间和选择，未知回执不得重新派发。Copy files.",
     "keywords": [
       "复制文件",
       "传输文件",
@@ -1138,6 +1138,15 @@
         "directory": {
           "type": "boolean",
           "description": "源项目是否为目录。"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "新版远端派单的调用方幂等编号，32 位小写十六进制；重试原样保留。"
+        },
+        "issued_at": {
+          "type": "integer",
+          "description": "request_id 首次生成时的 UTC Unix 秒；两项须同时提供，重试不得刷新时间。"
         }
       },
       "required": [

@@ -142,7 +142,8 @@ const storageView = (() => {
     const ready = pane => Boolean(available && pane?.result && !pane.loading && !pane.error && validLocation(pane.location));
     const runningCount = () => jobs.filter(job => job.phase === 'running').length;
     const awaitingStatus = () => [...submittedJobs.keys()].some(id => !jobs.some(job => job.id === id));
-    const busy = () => copying || awaitingStatus() || runningCount() >= 2;
+    const localRunningCount = () => jobs.filter(job => job.phase === 'running' && !job.owner_device).length;
+    const busy = () => copying || awaitingStatus() || localRunningCount() >= 2;
     const sourceIcon = source => source?.kind === 'remote' ? 'cloud' : 'computer';
     const title = pane => pane.result?.breadcrumbs?.at(-1)?.name || pane.location.path || findSource(pane)?.name || '目录';
 
@@ -1224,7 +1225,7 @@ const storageView = (() => {
             submittedJobs.set(result.job, destination);
             drawerOpen = true;
             drawDrawer();
-            notify('已开始复制 ' + item.name);
+            notify(result.dispatch_phase === 'unknown' || result.dispatch_phase === 'pending' ? '派单回执待确认：' + item.name : result.dispatch_phase === 'rejected' ? (result.dispatch_error || '远端未接收任务') : '已开始复制 ' + item.name);
             if (jobs.some(job => job.id === result.job && job.phase !== 'running')) receiveStatus({jobs});
         } catch (error) {
             notify(error.message, 'danger');
@@ -1335,7 +1336,7 @@ const storageView = (() => {
         }
         const {list, slots, close, error, retry, empty} = drawerDom;
         const scroll = list.scrollTop, focused = drawer.contains(document.activeElement) ? document.activeElement : null;
-        setText(slots, '并行槽位 ' + runningCount() + ' / 2');
+        setText(slots, '本机并行槽位 ' + localRunningCount() + ' / 2');
         setText(error, statusError);
         error.hidden = retry.hidden = !statusError;
         empty.hidden = Boolean(statusError || jobs.length);
@@ -1354,7 +1355,7 @@ const storageView = (() => {
             const unknown = phase === 'running' && job.lifecycle === 'unknown';
             const label = recovering ? '正在核实写入进程' : unknown ? '写入状态未知'
                 : job.failure?.code === 'conflict' ? '同名冲突' : phaseLabels[phase] || phase;
-            setText(row.name, job.name);
+            setText(row.name, job.name + (job.owner_device ? ' · 执行节点 ' + job.owner_device.slice(0, 8) : ''));
             setText(row.phase, label);
             row.phase.className = 'jobphase ' + phase;
             row.source.hidden = !job.source;

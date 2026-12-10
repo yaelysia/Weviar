@@ -93,7 +93,9 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
                 }
             }
             let owner=identity(node,&node.local()?);
-            let mut result=access(node,"storage-copy",json!({"source":a["source"],"destination":a["destination"],"directory":a["directory"]}))?;
+            let mut request=json!({"source":a["source"],"destination":a["destination"],"directory":a["directory"]});
+            for key in ["request_id","issued_at"]{if let Some(value)=a.get(key){request[key]=value.clone();}}
+            let mut result=access(node,"storage-copy",request)?;
             if result.get("task").is_none(){
                 result["owner_device"]=owner.clone().into();
                 result["task"]=json!({"kind":"transfer","id":result["job"],"owner_device":owner,"owner_account":node.owner});

@@ -580,6 +580,62 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             self.assertEqual(sha256(original), sha256(destination / original.name))
 
     @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
+    def test_third_party_copy_is_owned_by_destination_and_retry_keeps_job(self):
+        rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as routes:
+            a, b, c = (MeshNode(self, routes, ch, autostart=False) for ch in 'abc')
+            for node in (a, b, c):
+                (node.home / 'rclone').symlink_to(rclone)
+                (node.home / 'rclone.conf').touch()
+                node.restart()
+            a.op('mesh-create')
+            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            a.op('mesh-accept', code=c.op('mesh-join-request')['code'])
+
+            def ready(node, others):
+                def matches(raw):
+                    view = json.loads(raw)
+                    peers = {p['endpoint']: (p.get('result') or {}).get('node') or {}
+                             for p in view['peers']}
+                    return all('storage.dispatch.v1' in peers.get(other.endpoint, {}).get('capabilities', [])
+                               and 'storage.resource-lease.v1' in peers[other.endpoint].get('capabilities', [])
+                               for other in others)
+                return json.loads(node.await_get('/api/nodes', 200, matches))
+
+            for left, right in ((a, b), (a, c), (c, b)):
+                left.ssh_config(right)
+            view = ready(a, (b, c))
+            ready(c, (b,))
+            locations = {p['id']: p for p in view['storage_devices']}
+            source = b.home / 'dispatch-source.bin'
+            content = bytes(range(256)) * 32
+            source.write_bytes(content)
+            destination = c.home / 'dispatch-target'
+            destination.mkdir()
+            def bound(node, path):
+                p = locations['peer/' + node.endpoint]
+                return {'source': p['id'], 'connection': p['connection'], 'path': str(path)}
+            params = dict(source=bound(b, source), destination=bound(c, destination),
+                          directory=False, request_id='9' * 32, issued_at=int(time.time()))
+            reply = a.op('storage-copy', **params)
+            self.assertEqual(reply['owner_device'], c.endpoint, reply)
+            self.assertEqual(reply['job'], params['request_id'])
+            self.assertEqual(a.op('storage-copy', **params)['job'], reply['job'])
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                rows = a.op('storage-status')['jobs']
+                row = next((j for j in rows if j['id'] == reply['job']), {})
+                if row.get('phase') in ('complete', 'error', 'cancelled'):
+                    break
+                time.sleep(.25)
+            self.assertEqual(row.get('phase'), 'complete', row)
+            self.assertEqual((destination / source.name).read_bytes(), content)
+            self.assertTrue((c.state / 'storage-transfers' / reply['job'] / 'job.json').is_file())
+            self.assertFalse((a.state / 'storage-transfers' / reply['job']).exists())
+            self.assertFalse((b.state / 'storage-transfers' / reply['job']).exists())
+            self.assertEqual(a.op('storage-copy', **params)['owner_device'], c.endpoint)
+
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
     def test_member_storage_pool_copy_and_retirement(self):
         rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
         with tempfile.TemporaryDirectory() as routes:

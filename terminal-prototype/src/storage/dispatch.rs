@@ -27,6 +27,28 @@ fn wire_path(path:&Path)->Result<String>{
 }
 
 impl Runtime {
+    /// Keep the last authoritative outcome independently of the bounded
+    /// transfer list, including before a later job prunes its history.
+    pub(super) fn remember_dispatch_terminal(&self,row:&Value)->Result<()>{
+        if !matches!(row["phase"].as_str(),Some("complete"|"error"|"cancelled"))||!self.state.join("storage-dispatch-in").is_dir(){return Ok(());}
+        let Some(id)=row["id"].as_str() else{return Ok(());};
+        let journal=super::dispatch_receipt::Journal::open(&self.state,false)?;
+        let Some(receipt)=journal.get(id)? else{return Ok(());};
+        let mut record=row.clone();
+        if let Some(fields)=record.as_object_mut(){
+            fields.remove("source_identity");fields.remove("target_identity");fields.remove("source_proof_parent");
+        }
+        let mut result=receipt["result"].clone();
+        if !result.is_object(){result=json!({});}
+        if result["record"]!=record||receipt["phase"]!="accepted"{
+            result["job"]=json!(id);
+            result["record"]=record;
+            journal.update(id,"accepted",result)?;
+        }
+        Ok(())
+    }
+
+
     /// Obtain owner-side native path evidence using the already authenticated
     /// SFTP connection; a display path is never blindly converted into a
     /// local filesystem path on the chosen executor.
