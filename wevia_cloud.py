@@ -89,6 +89,22 @@ def quota_fields(value):
     return result
 
 
+def timed_uncertain(db, remote, direction, first, last, period):
+    # Only current-window jobs drive the receipt lookup, not all retained history.
+    timed = db.execute('''SELECT COALESCE(SUM(t.uncertain),0)
+        FROM (SELECT DISTINCT job FROM traffic_minutes
+              WHERE remote=?1 AND direction=?2 AND minute BETWEEN ?3 AND ?4) AS b
+        CROSS JOIN traffic AS t
+        WHERE t.job=b.job AND t.remote=?1 AND t.direction=?2 AND t.timed=1''',
+        (remote, direction, first, last)).fetchone()[0]
+    empty = db.execute('''SELECT COALESCE(SUM(t.uncertain),0) FROM traffic AS t
+        WHERE t.month=?3 AND t.remote=?1 AND t.direction=?2 AND t.timed=1 AND t.bytes=0
+        AND NOT EXISTS(SELECT 1 FROM traffic_minutes AS b
+                       WHERE b.job=t.job AND b.remote=t.remote AND b.direction=t.direction)''',
+        (remote, direction, period)).fetchone()[0]
+    return timed + empty
+
+
 def network_bytes(event):
     stats = event.get('stats') if isinstance(event, dict) else None
     if not isinstance(stats, dict):
@@ -347,17 +363,9 @@ class Ledger:
             monthly[direction] += count
             legacy += count
             uncertain[direction] += failures
-        for direction, failures in db.execute(
-                '''SELECT t.direction,SUM(t.uncertain) FROM traffic t
-                   WHERE t.remote=? AND t.timed=1 AND (
-                       EXISTS (SELECT 1 FROM traffic_minutes b
-                               WHERE b.job=t.job AND b.remote=t.remote AND b.direction=t.direction
-                                 AND b.minute BETWEEN ? AND ?)
-                       OR (t.bytes=0 AND t.month=? AND NOT EXISTS (
-                           SELECT 1 FROM traffic_minutes b WHERE b.job=t.job
-                           AND b.remote=t.remote AND b.direction=t.direction))) GROUP BY t.direction''',
-                (remote, min(day_start, month_start), last_minute, logical.strftime('%Y-%m'))):
-            uncertain[direction] += failures
+        for direction in uncertain:
+            uncertain[direction] += timed_uncertain(db, remote, direction, min(day_start, month_start),
+                                                    last_minute, logical.strftime('%Y-%m'))
         usage = {}
         for direction in ('upload', 'download'):
             running = (active or {}).get((remote, direction))

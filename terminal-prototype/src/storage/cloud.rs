@@ -482,6 +482,25 @@ fn database_moved(db: &Connection) -> bool {
     moved != 0 || !matches!(rc, ffi::SQLITE_OK | ffi::SQLITE_NOTFOUND)
 }
 
+fn timed_uncertain(db: &Connection, remote: &str, dir: &str, first: i64, last: i64, period: &str) -> Result<u64> {
+    // Select current jobs before joining their receipts; history can outlive
+    // the small transfer list by years. DISTINCT counts a multi-minute job once.
+    let timed = db.prepare_cached("SELECT COALESCE(SUM(t.uncertain),0)
+        FROM (SELECT DISTINCT job FROM traffic_minutes
+              WHERE remote=?1 AND direction=?2 AND minute BETWEEN ?3 AND ?4) AS b
+        CROSS JOIN traffic AS t
+        WHERE t.job=b.job AND t.remote=?1 AND t.direction=?2 AND t.timed=1")?
+        .query_row(params![remote, dir, first, last], |r| r.get::<_, u64>(0))?;
+    // This disjoint compatibility branch means no minutes at all, not merely
+    // no samples in the requested period. It uses the existing month index.
+    let empty = db.prepare_cached("SELECT COALESCE(SUM(t.uncertain),0) FROM traffic AS t
+        WHERE t.month=?3 AND t.remote=?1 AND t.direction=?2 AND t.timed=1 AND t.bytes=0
+        AND NOT EXISTS(SELECT 1 FROM traffic_minutes AS b
+                       WHERE b.job=t.job AND b.remote=t.remote AND b.direction=t.direction)")?
+        .query_row(params![remote, dir, period], |r| r.get::<_, u64>(0))?;
+    Ok(timed + empty)
+}
+
 fn usage<'a>(
     db: &Connection,
     remote: &str,
@@ -534,10 +553,7 @@ fn usage<'a>(
         )?;
         monthly += old;
         legacy += old;
-        uncertain += db.query_row("SELECT COALESCE(SUM(t.uncertain),0) FROM traffic t WHERE t.remote=? AND t.direction=? AND t.timed=1 AND
-            (EXISTS(SELECT 1 FROM traffic_minutes b WHERE b.job=t.job AND b.remote=t.remote AND b.direction=t.direction AND b.minute BETWEEN ? AND ?)
-            OR(t.bytes=0 AND t.month=? AND NOT EXISTS(SELECT 1 FROM traffic_minutes b WHERE b.job=t.job AND b.remote=t.remote AND b.direction=t.direction)))",
-            params![remote,dir,day.min(month),last,period],|r|r.get::<_,u64>(0))?;
+        uncertain += timed_uncertain(db, remote, dir, day.min(month), last, &period)?;
         let run = active(dir);
         if let Some(s) = run {
             for (&minute, &bytes) in &s.buckets {
@@ -566,6 +582,48 @@ fn usage<'a>(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn timed_uncertainty_preserves_legacy_empty_and_cross_period_receipts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Ledger::new(tmp.path()).open()?;
+        let buckets: [&[i64]; 4] = [&[], &[9], &[10, 11], &[8, 10, 20]];
+        for remote in ["a", "b"] {
+            for dir in DIRECTIONS {
+                for n in 0..64 {
+                    let timed = n & 1;
+                    let uncertain = (n >> 1) & 1;
+                    let bytes = if n & 4 == 0 { 0 } else { 7 };
+                    let month = if n & 8 == 0 { "2026-11" } else { "2026-12" };
+                    let job = n.to_string(); // deliberately shared across remotes and directions
+                    db.execute("INSERT INTO traffic VALUES(?,?,?,?,?,?,?)",
+                        params![job, remote, dir, month, bytes, uncertain, timed])?;
+                    for &minute in buckets[n as usize / 16] {
+                        db.execute("INSERT INTO traffic_minutes VALUES(?,?,?,?,?)",
+                            params![job, remote, dir, minute, 3])?;
+                    }
+                }
+            }
+        }
+        for remote in ["a", "b", "absent"] {
+            for dir in DIRECTIONS {
+                for (first,last) in [(0,8),(9,9),(9,11),(10,10),(10,20),(21,30),(20,10)] {
+                    for period in ["2026-11", "2026-12"] {
+                        let before: u64 = db.query_row("SELECT COALESCE(SUM(t.uncertain),0) FROM traffic t
+                            WHERE t.remote=? AND t.direction=? AND t.timed=1 AND
+                            (EXISTS(SELECT 1 FROM traffic_minutes b WHERE b.job=t.job AND b.remote=t.remote
+                                AND b.direction=t.direction AND b.minute BETWEEN ? AND ?)
+                            OR(t.bytes=0 AND t.month=? AND NOT EXISTS(SELECT 1 FROM traffic_minutes b
+                                WHERE b.job=t.job AND b.remote=t.remote AND b.direction=t.direction)))",
+                            params![remote,dir,first,last,period], |r| r.get(0))?;
+                        assert_eq!(timed_uncertain(&db,remote,dir,first,last,period)?, before,
+                            "{remote}/{dir} {first}..{last} {period}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn save_and_summary_reuse_the_initialized_database() -> Result<()> {
