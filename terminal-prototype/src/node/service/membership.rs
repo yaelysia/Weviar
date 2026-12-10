@@ -24,6 +24,10 @@ pub(super) struct Runtime {
 }
 struct Schedule {
     projects_revision: u64,
+    project_sequence: u64,
+    project_busy: BTreeMap<String,u64>,
+    project_due: BTreeMap<String,(Instant,u32)>,
+    project_status: BTreeMap<String,ProjectStatus>,
     busy: bool,
     next: Instant,
     due: BTreeMap<String,(Instant,u32)>,
@@ -32,14 +36,101 @@ struct Schedule {
     confirmed: BTreeSet<String>,
     reconcile: Instant,
 }
+struct ProjectStatus {
+    phase: &'static str,
+    error: Option<String>,
+    revision: u64,
+}
+struct ProjectTicket {
+    endpoint: String,
+    token: u64,
+    revision: u64,
+    signature: Vec<(String,String,String,u16)>,
+}
+pub(in crate::node) struct ProjectTransfer {
+    node: Weak<Node>,
+    ticket: ProjectTicket,
+    local: mesh::Profile,
+    target: mesh::Profile,
+    finished: bool,
+}
+impl ProjectTransfer {
+    pub(in crate::node) fn start(self, work:impl FnOnce(&Node)->Result<()>+Send+'static) {
+        let Some(node)=self.node.upgrade() else {return;};
+        // The closure owns the flight, snapshot, watcher and this reservation
+        // before the membership scheduler can release its independent busy flag.
+        let _=thread::Builder::new().name("mesh-projects".into()).spawn(move || {
+            match work(&node) {
+                Ok(())=>self.applied(),
+                Err(error)=>self.failed(format!("{error:#}")),
+            }
+        });
+    }
+    fn finish(&mut self, phase: &'static str, error: Option<String>) {
+        if self.finished { return; }
+        self.finished=true;
+        let Some(node)=self.node.upgrade() else {return;};
+        let active=!node.stopping.load(Ordering::Acquire)
+            && mesh::enrollments_active(&node.state,&self.local,&self.target).unwrap_or(false);
+        node.fabric.schedule.lock().unwrap().finish_project(&self.ticket,active,phase,error,Instant::now());
+    }
+    pub(in crate::node) fn applied(mut self) {self.finish("applied",None);}
+    pub(in crate::node) fn not_confirmed(mut self) {self.finish("not_confirmed",None);}
+    pub(in crate::node) fn failed(mut self, error: String) {self.finish("error",Some(error));}
+}
+impl Drop for ProjectTransfer {
+    fn drop(&mut self) {self.finish("error",Some("项目交换中断，等待重试。".into()));}
+}
 impl Schedule {
+    fn candidate(&self, tasks:&BTreeSet<String>, now:Instant)->Option<String> {
+        tasks.iter().filter(|id| {
+            self.due.get(*id).is_none_or(|(t,_)|*t<=now) ||
+                (self.signature.iter().any(|(endpoint,_,_,_)|endpoint==*id)
+                    && self.due.get(*id).is_some_and(|(_,attempts)|*attempts==0)
+                    && self.project_ready(id,now))
+        }).min_by_key(|id| {
+            let membership=self.due.get(*id).map(|(t,_)|*t);
+            let projects=self.project_ready(id,now).then(||self.project_due.get(*id).map(|(t,_)|*t));
+            projects.map_or(membership,|p|p.min(membership))
+        }).cloned()
+    }
+    fn project_ready(&self, endpoint:&str, now:Instant)->bool {
+        self.project_busy.len()<2 && !self.project_busy.contains_key(endpoint)
+            && self.project_due.get(endpoint).is_none_or(|(due,_)|*due<=now)
+    }
+    fn reserve_project(&mut self, endpoint:&str, now:Instant)->Option<ProjectTicket> {
+        if !self.project_ready(endpoint,now) {return None;}
+        self.project_sequence=self.project_sequence.wrapping_add(1);
+        let token=self.project_sequence;
+        self.project_busy.insert(endpoint.to_owned(),token);
+        self.project_status.insert(endpoint.to_owned(),ProjectStatus {
+            phase:"in_flight",error:None,revision:self.projects_revision});
+        Some(ProjectTicket {endpoint:endpoint.to_owned(),token,revision:self.projects_revision,signature:self.signature.clone()})
+    }
+    fn finish_project(&mut self, ticket:&ProjectTicket, active:bool, phase:&'static str, error:Option<String>, now:Instant) {
+        if self.project_busy.get(&ticket.endpoint)!=Some(&ticket.token) {return;}
+        self.project_busy.remove(&ticket.endpoint);
+        if !active {return;}
+        let dirty=ticket.revision!=self.projects_revision || ticket.signature!=self.signature;
+        let attempts=if phase=="error" {self.project_due.get(&ticket.endpoint).map_or(1,|(_,n)|n.saturating_add(1))} else {0};
+        // A new edit must not disappear under an older successful callback.
+        // Existing errors still retain their bounded retry backoff.
+        let phase=if dirty && phase!="error" {"pending"} else {phase};
+        let delay=if attempts!=0 {(4u64<<attempts.min(6)).min(240)} else if dirty {0} else {180};
+        self.project_due.insert(ticket.endpoint.clone(),(now+Duration::from_secs(delay),attempts));
+        self.project_status.insert(ticket.endpoint.clone(),ProjectStatus {phase,error,revision:ticket.revision});
+        self.next=self.next.min(now);
+    }
     fn project_changed(&mut self, now: Instant) {
         self.projects_revision = self.projects_revision.wrapping_add(1);
         // Bring healthy members forward, retaining the ordering of work that
         // was already due. An edit cannot cancel a failed member's backoff.
         for (endpoint, _, _, _) in &self.signature {
-            if let Some((due, 0)) = self.due.get_mut(endpoint) {
+            if let Some((due, 0)) = self.project_due.get_mut(endpoint) {
                 *due = (*due).min(now);
+            }
+            if let Some(status)=self.project_status.get_mut(endpoint) {
+                if matches!(status.phase,"applied"|"not_confirmed") {status.phase="pending";}
             }
         }
         self.next = now;
@@ -51,7 +142,8 @@ impl Runtime {
             #[cfg(windows)]
             ssh_grants_seen: AtomicBool::new(false),
             inbound:Default::default(),unlabelled:Default::default(),verified:Default::default(),view:Mutex::new(json!({"domain":null,"members":[]})),
-            schedule:Mutex::new(Schedule {projects_revision:0,busy:false,next:Instant::now(),due:BTreeMap::new(),
+            schedule:Mutex::new(Schedule {projects_revision:0,project_sequence:0,project_busy:Default::default(),
+                project_due:Default::default(),project_status:Default::default(),busy:false,next:Instant::now(),due:BTreeMap::new(),
                 migration_errors:BTreeMap::new(),signature:vec![],confirmed:BTreeSet::new(),reconcile:Instant::now()}) }
     }
 }
@@ -143,6 +235,15 @@ impl Node {
         let local=self.membership_identity();
         let mut pending:BTreeSet<_>=plan.signature.iter().filter(|_|view["domain"].is_string()).map(|(id,_,_,_)|id.clone())
             .filter(|id| id!=&local && !plan.confirmed.contains(id)).collect();
+        let now=Instant::now();
+        view["project_sync"]=json!(plan.signature.iter().filter(|(id,_,_,_)|id!=&local && view["domain"].is_string())
+            .map(|(id,_,_,_)| {
+                let status=plan.project_status.get(id);
+                (id,json!({"phase":status.map_or(if plan.project_busy.contains_key(id) {"in_flight"} else {"pending"},|s|s.phase),"error":status.and_then(|s|s.error.as_ref()),
+                    "retry_seconds":plan.project_due.get(id).map_or(0,|(due,_)|due.saturating_duration_since(now).as_secs()),
+                    "revision":status.map_or(plan.projects_revision,|s|s.revision),
+                    "dirty":status.is_none_or(|s|s.revision!=plan.projects_revision)}))
+            }).collect::<BTreeMap<_,_>>());
         drop(plan);
         let queue=self.departures();
         pending.extend(queue.pending.into_values().map(|(_,id)|id));
@@ -372,6 +473,8 @@ impl Node {
             schedule.signature = signature;
             schedule.confirmed.clear();
             schedule.due.clear();
+            schedule.project_due.clear();
+            schedule.project_status.clear();
             schedule.next = Instant::now();
         }
         schedule.reconcile = Instant::now() + Duration::from_secs(if error.is_some() {10} else {60});
@@ -461,6 +564,14 @@ impl Node {
         self.fabric.schedule.lock().unwrap().project_changed(Instant::now());
     }
 
+    pub(in crate::node) fn reserve_project_transfer(&self, local:&mesh::Profile, target:&mesh::Profile)->Option<ProjectTransfer> {
+        let mut plan=self.fabric.schedule.lock().unwrap();
+        if ![local,target].iter().all(|profile|plan.signature.iter().any(|(id,member,incarnation,_)|
+            *id==profile.endpoint && *member==profile.member && *incarnation==profile.incarnation)) {return None;}
+        let ticket=plan.reserve_project(&target.endpoint,Instant::now())?;
+        Some(ProjectTransfer {node:self.this.clone(),ticket,local:local.clone(),target:target.clone(),finished:false})
+    }
+
     pub(super) fn tick_mesh(&self)->Result<()> {
         #[cfg(windows)]
         if !self.fabric.ssh_grants_seen.load(Ordering::Acquire)
@@ -495,11 +606,9 @@ impl Node {
         }
         tasks.extend(outbox.keys().cloned());
         plan.due.retain(|id,_|tasks.contains(id));
-        let candidate=tasks.iter().filter(|id|plan.due.get(*id).is_none_or(|(t,_)|*t<=now))
-            .min_by_key(|id|plan.due.get(*id).map(|(t,_)|*t)).cloned();
+        let candidate=plan.candidate(&tasks,now);
         let Some(id)=candidate else{return Ok(())};
         let before=plan.signature.clone();
-        let revision = plan.projects_revision;
         plan.busy=true;
         let node=self.this.upgrade().context("节点已关闭。")?;
         drop(plan);
@@ -525,9 +634,7 @@ impl Node {
             }
             if was_sync && result.is_ok() {plan.confirmed.insert(id.clone());}
             let attempts=if result.is_ok(){0}else{plan.due.get(&id).map_or(1,|(_,n)|n.saturating_add(1))};
-            let dirty = revision != plan.projects_revision && was_sync &&
-                plan.signature.iter().any(|(endpoint,_,_,_)| endpoint == &id);
-            let delay=if attempts!=0 {(4u64<<attempts.min(6)).min(240)} else if dirty {0} else {180};
+            let delay=if attempts!=0 {(4u64<<attempts.min(6)).min(240)} else {180};
             plan.due.insert(id,(now+Duration::from_secs(delay),attempts));
         });
         Ok(())
@@ -549,11 +656,63 @@ mod project_schedule_tests {
         let earlier = now - Duration::from_secs(1);
         for (member, due, attempts) in [("ready",retry,0),("offline",retry,2),("old",retry,1),("overdue",earlier,0)] {
             schedule.due.insert(member.into(), (due, attempts));
+            schedule.project_due.insert(member.into(), (due, attempts));
         }
         schedule.project_changed(now);
-        assert_eq!(schedule.due["ready"], (now, 0));
+        assert_eq!(schedule.due["ready"], (retry, 0));
         assert_eq!(schedule.due["offline"], (retry, 2));
         assert_eq!(schedule.due["old"], (retry, 1));
         assert_eq!(schedule.due["overdue"], (earlier, 0));
+        assert_eq!(schedule.project_due["ready"], (now, 0));
+        assert_eq!(schedule.project_due["offline"], (retry, 2));
+        assert_eq!(schedule.project_due["old"], (retry, 1));
+        assert_eq!(schedule.project_due["overdue"], (earlier, 0));
+    }
+
+    #[test]
+    fn full_project_slots_do_not_block_membership_or_retry_failed_members_early() {
+        let runtime=Runtime::new();
+        let mut plan=runtime.schedule.lock().unwrap();
+        let now=Instant::now();
+        let tasks:BTreeSet<String>=["a","b","c","offline"].into_iter().map(str::to_owned).collect();
+        plan.signature=tasks.iter().map(|id|(id.clone(),id.clone(),"first".into(),1)).collect();
+        let a=plan.reserve_project("a",now).unwrap();
+        let b=plan.reserve_project("b",now).unwrap();
+        assert!(plan.reserve_project("a",now).is_none());
+        assert!(plan.reserve_project("c",now).is_none());
+        for id in ["a","b","offline"] {plan.due.insert(id.into(),(now+Duration::from_secs(120),0));}
+        plan.due.get_mut("offline").unwrap().1=2;
+        assert_eq!(plan.candidate(&tasks,now).as_deref(),Some("c"));
+        plan.due.insert("c".into(),(now+Duration::from_secs(120),0));
+        assert!(plan.candidate(&tasks,now).is_none());
+        plan.finish_project(&a,true,"applied",None,now);
+        assert_eq!(plan.candidate(&tasks,now).as_deref(),Some("c"));
+        plan.finish_project(&b,true,"error",Some("return interrupted".into()),now);
+        assert_eq!(plan.due["b"].0,now+Duration::from_secs(120));
+        assert_eq!(plan.project_due["b"],(now+Duration::from_secs(8),1));
+    }
+
+    #[test]
+    fn old_peer_and_stale_completion_never_mark_new_projects_applied() {
+        let runtime=Runtime::new();
+        let mut plan=runtime.schedule.lock().unwrap();
+        let now=Instant::now();
+        let first=plan.reserve_project("peer",now).unwrap();
+        plan.confirmed.insert("peer".into());
+        plan.finish_project(&first,true,"not_confirmed",None,now);
+        assert!(plan.confirmed.contains("peer"));
+        assert_eq!(plan.project_status["peer"].phase,"not_confirmed");
+        let second=plan.reserve_project("peer",now+Duration::from_secs(181)).unwrap();
+        plan.finish_project(&first,true,"applied",None,now);
+        assert_eq!(plan.project_busy["peer"],second.token);
+        plan.project_changed(now);
+        plan.finish_project(&second,true,"applied",None,now);
+        assert_eq!(plan.project_status["peer"].phase,"pending");
+        assert_eq!(plan.project_due["peer"],(now,0));
+        let third=plan.reserve_project("peer",now).unwrap();
+        plan.project_status.clear();
+        plan.finish_project(&third,false,"applied",None,now);
+        assert!(!plan.project_busy.contains_key("peer"));
+        assert!(!plan.project_status.contains_key("peer"));
     }
 }

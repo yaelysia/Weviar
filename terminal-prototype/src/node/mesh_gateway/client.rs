@@ -7,7 +7,64 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration,Instant};
+
+fn deadline(timeout:Duration, abort:impl FnOnce()+Send+'static)->mpsc::Sender<()> {
+    let (tx,rx)=mpsc::channel();
+    thread::spawn(move || {
+        if rx.recv_timeout(timeout)==Err(mpsc::RecvTimeoutError::Timeout) {abort();}
+    });
+    tx
+}
+
+#[derive(Default)]
+struct Progress {
+    active: Option<Instant>,
+    timed_out: bool,
+}
+struct IdleWatch {
+    progress: Arc<Mutex<Progress>>,
+    _done: mpsc::Sender<()>,
+}
+impl IdleWatch {
+    fn new(timeout:Duration, abort:impl FnOnce()+Send+'static)->Self {
+        let progress=Arc::new(Mutex::new(Progress::default()));
+        let watched=progress.clone();
+        let (done,stop)=mpsc::channel();
+        thread::spawn(move || {
+            let interval=(timeout/4).min(Duration::from_millis(100));
+            while stop.recv_timeout(interval)==Err(mpsc::RecvTimeoutError::Timeout) {
+                let mut state=watched.lock().unwrap();
+                if state.active.is_some_and(|since|since.elapsed()>=timeout) {
+                    state.timed_out=true;
+                    drop(state);
+                    abort();
+                    break;
+                }
+            }
+        });
+        Self {progress,_done:done}
+    }
+}
+fn with_io<T>(progress:&Arc<Mutex<Progress>>, operation:impl FnOnce()->io::Result<T>)->io::Result<T> {
+    {
+        let mut state=progress.lock().unwrap();
+        if state.timed_out {return Err(io::Error::new(io::ErrorKind::TimedOut,"项目传输长时间没有字节进展。"));}
+        state.active=Some(Instant::now());
+    }
+    let result=operation();
+    let mut state=progress.lock().unwrap();
+    state.active=None;
+    if state.timed_out {Err(io::Error::new(io::ErrorKind::TimedOut,"项目传输长时间没有字节进展。"))} else {result}
+}
+struct TimedIo<'a,T> {inner:&'a mut T,progress:Arc<Mutex<Progress>>}
+impl<T:Read> Read for TimedIo<'_,T> {
+    fn read(&mut self, data:&mut [u8])->io::Result<usize> {with_io(&self.progress,||self.inner.read(data))}
+}
+impl<T:Write> Write for TimedIo<'_,T> {
+    fn write(&mut self, data:&[u8])->io::Result<usize> {with_io(&self.progress,||self.inner.write(data))}
+    fn flush(&mut self)->io::Result<()> {with_io(&self.progress,||self.inner.flush())}
+}
 
 pub(super) struct Flight {
     pub(super) input: Option<ChildStdin>,
@@ -15,6 +72,7 @@ pub(super) struct Flight {
     child: Arc<Mutex<Child>>,
     timer: Option<mpsc::Sender<()>>,
     member_watch: Option<mpsc::Sender<()>>,
+    idle_watch: Option<IdleWatch>,
 }
 
 impl Flight {
@@ -26,14 +84,20 @@ impl Flight {
         let input = child.stdin.take();
         let output = child.stdout.take().context("设备连接缺少输出。")?;
         let child = Arc::new(Mutex::new(child));
-        let (tx,rx) = mpsc::channel();
         let watched = child.clone();
-        thread::spawn(move || {
-            if rx.recv_timeout(Duration::from_secs(30)) == Err(mpsc::RecvTimeoutError::Timeout) {
-                let _ = watched.lock().unwrap().kill();
-            }
+        let timer=deadline(Duration::from_secs(30),move || {
+            let _ = watched.lock().unwrap().kill();
         });
-        Ok(Self { input, output, child, timer: Some(tx), member_watch: None })
+        Ok(Self { input, output, child, timer: Some(timer), member_watch: None, idle_watch:None })
+    }
+
+    fn projects(&mut self, state:&Path, local:&mesh::Profile, target:&mesh::Profile) {
+        self.timer.take();
+        self.watch_members(state,local,target);
+        let child=self.child.clone();
+        self.idle_watch=Some(IdleWatch::new(Duration::from_secs(15),move || {
+            let _=child.lock().unwrap().kill();
+        }));
     }
 
     fn watch_members(&mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile) {
@@ -89,6 +153,7 @@ impl Drop for Flight {
     fn drop(&mut self) {
         self.timer.take();
         self.member_watch.take();
+        self.idle_watch.take();
         self.input.take();
         let mut child = self.child.lock().unwrap();
         if !matches!(child.try_wait(),Ok(Some(_))) { let _ = child.kill(); }
@@ -98,7 +163,7 @@ impl Drop for Flight {
 
 enum Traffic<'a> {
     Join(&'a Ticket, &'a Value),
-    Sync(&'a Node),
+    Sync(Option<&'a Arc<projects::CatalogSnapshot>>),
     Ssh,
     Notice(&'a mesh::Profile, &'a Value),
 }
@@ -141,16 +206,8 @@ fn exchange(
     };
     // Old peers ignore the optional offer and retain their original signed receipt.
     // Project bytes only follow a receipt from two still-active enrollments.
-    let catalog = if action == Action::Sync {
-        match projects::snapshot(state, local, target) {
-            Ok(catalog) => Some(catalog),
-            Err(error) => {
-                eprintln!("无法同步项目总表：{error}");
-                None
-            }
-        }
-    } else { None };
-    let offer = catalog.as_ref().map(|table| -> Result<ProjectOffer> {
+    let catalog = if let Traffic::Sync(catalog)=traffic {catalog} else {None};
+    let offer = catalog.map(|table| -> Result<ProjectOffer> {
         let digest = table.digest.clone();
         let signature = sign_for(state, local, &project_offer(&hello, &c.nonce, &digest)?)?;
         Ok(ProjectOffer {digest, signature})
@@ -160,37 +217,21 @@ fn exchange(
     let signed:SignedReply = read(&mut flight.output,PROOF_LIMIT)?;
     let reply=signed.reply;
     mesh::verify(&target.member,&receipt(&hello,&c.nonce,&reply)?,&signed.signature)?;
-    if let Traffic::Sync(node) = traffic {
-        if let Some(proof) = &reply.proof {
-            if mesh::verify_removal(proof,target)? || mesh::verify_removal(proof,local)? {
-                mesh::merge(state,proof)?;
-            } else {
-                mesh::merge_from_active(state,proof,&target.endpoint,&target.member,&target.incarnation)?;
-            }
-        }
-        // Membership authorization is independent of the bulk exchange. Apply
-        // third-party removals before a slow peer can delay closing old streams.
-        let _ = node.apply_mesh_cached();
-        if let Some(remote_hash) = &reply.projects {
-            if let Err(error) = sync_projects(node, local, target, &mut flight, &request, remote_hash, catalog.as_ref()) {
-                eprintln!("名册已同步，项目总表等待下次重试：{error}");
-            }
-        }
-    }
+    if action==Action::Sync {flight.timer.take();}
     ensure!(action != Action::Ssh || reply.applied,"目标尚未应用织域变更。");
     Ok((flight, reply))
 }
 
 fn sync_projects(node: &Node, local: &mesh::Profile, target: &mesh::Profile,
-    flight: &mut Flight, request: &Request, remote_hash: &str, catalog: Option<&Arc<projects::CatalogSnapshot>>) -> Result<()> {
+    flight: &mut Flight, remote_hash: &str, catalog: &Arc<projects::CatalogSnapshot>) -> Result<()> {
     let state = node.state.as_path();
     ensure!(hex(remote_hash, 64) && mesh::enrollments_active(state, local, target)?, "项目同步成员身份已失效。");
-    let local_hash = &request.projects.as_ref().context("缺少本机项目摘要。")?.digest;
+    let local_hash = &catalog.digest;
     if local_hash != remote_hash {
-        flight.watch_members(state, local, target);
+        let progress=flight.idle_watch.as_ref().context("项目传输计时器未就绪。")?.progress.clone();
         let output = flight.input.as_mut().context("设备连接缺少输入。")?;
-        catalog.context("缺少本机项目总表。")?.table.send(output)?;
-        let remote = projects::Catalog::receive(&mut flight.output)?;
+        catalog.table.send(&mut TimedIo {inner:output,progress:progress.clone()})?;
+        let remote = projects::Catalog::receive(&mut TimedIo {inner:&mut flight.output,progress})?;
         ensure!(digest(&remote)? == remote_hash, "项目总表与成员签名不匹配。");
         if projects::incorporate(state, local, target, remote)? { node.schedule_project_sync(); }
     }
@@ -216,7 +257,42 @@ pub(super) fn sync(node:&Node, local:&mesh::Profile, target:&mesh::Profile) -> R
         let _ = node.apply_mesh();
         return Ok(reply.applied);
     }
-    let (_,reply) = exchange(state,local,target,Traffic::Sync(node))?;
+    // Reserve before advertising an offer. Never leave a peer waiting for a
+    // table while this side queues behind its own two outbound transfer slots.
+    let mut transfer=node.reserve_project_transfer(local,target);
+    // Preparing/digesting a local catalog consumes no handshake budget.
+    let catalog=if transfer.is_some() {
+        match projects::snapshot(state,local,target) {
+            Ok(catalog)=>Some(catalog),
+            Err(error)=>{transfer.take().unwrap().failed(format!("无法准备项目总表：{error:#}"));None}
+        }
+    } else {None};
+    let (mut flight,reply) = match exchange(state,local,target,Traffic::Sync(catalog.as_ref())) {
+        Ok(value)=>value,
+        Err(error)=>{
+            if let Some(transfer)=transfer {transfer.failed(format!("项目同步握手未完成：{error:#}"));}
+            return Err(error);
+        }
+    };
+    if let Some(proof) = &reply.proof {
+        if mesh::verify_removal(proof,target)? || mesh::verify_removal(proof,local)? {
+            mesh::merge(state,proof)?;
+        } else {
+            mesh::merge_from_active(state,proof,&target.endpoint,&target.member,&target.incarnation)?;
+        }
+    }
+    // Membership is applied before handing bulk bytes to independent work.
+    let _=node.apply_mesh_cached();
+    if let Some(transfer)=transfer {
+        if let Some(remote_hash)=reply.projects.clone() {
+            let catalog=catalog.context("缺少本机项目总表。")?;
+            flight.projects(state,local,target);
+            let (local,target)=(local.clone(),target.clone());
+            transfer.start(move |node|sync_projects(node,&local,&target,&mut flight,&remote_hash,&catalog));
+        } else {
+            transfer.not_confirmed();
+        }
+    }
     Ok(reply.applied)
 }
 
@@ -243,4 +319,70 @@ pub(super) fn deliver_leave(state:&Path,local:&mesh::Profile,target:&mesh::Profi
     let (_,reply) = exchange(state,local,target,Traffic::Notice(local,proof))?;
     ensure!(reply.applied,"退出记录已送达，目标尚未完成本机撤权。");
     Ok(())
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use std::net::{Ipv4Addr,Shutdown,TcpListener,TcpStream};
+    use std::sync::atomic::{AtomicBool,Ordering};
+
+    fn pair()->(TcpStream,TcpStream) {
+        let listener=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+        let peer=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (listener.accept().unwrap().0,peer)
+    }
+
+    #[test]
+    fn sustained_bytes_outlive_auth_deadline_and_cpu_gaps_do_not_count() {
+        let (mut input,mut output)=pair();
+        let timeout=Duration::from_millis(200);
+        let aborted=Arc::new(AtomicBool::new(false));
+        let signal=aborted.clone();
+        let socket=input.try_clone().unwrap();
+        let auth=deadline(Duration::from_millis(100),move || {signal.store(true,Ordering::Release);let _=socket.shutdown(Shutdown::Both);});
+        // The signed receipt ends the absolute authentication deadline.
+        drop(auth);
+        let socket=input.try_clone().unwrap();
+        let watch=IdleWatch::new(timeout,move || {let _=socket.shutdown(Shutdown::Both);});
+        let started=Instant::now();
+        let sender=thread::spawn(move || {
+            for byte in 0..8 {output.write_all(&[byte]).unwrap();thread::sleep(Duration::from_millis(60));}
+        });
+        let mut timed=TimedIo {inner:&mut input,progress:watch.progress.clone()};
+        for expected in 0..8 {
+            let mut byte=[0];timed.read_exact(&mut byte).unwrap();assert_eq!(byte[0],expected);
+            if expected==2 {thread::sleep(timeout+Duration::from_millis(50));}
+        }
+        sender.join().unwrap();
+        assert!(started.elapsed()>Duration::from_millis(400));
+        assert!(!aborted.load(Ordering::Acquire));
+        assert!(!watch.progress.lock().unwrap().timed_out);
+    }
+
+    #[test]
+    fn blocked_read_has_an_idle_deadline() {
+        let (mut input,_peer)=pair();
+        input.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let socket=input.try_clone().unwrap();
+        let watch=IdleWatch::new(Duration::from_millis(100),move || {let _=socket.shutdown(Shutdown::Both);});
+        let mut timed=TimedIo {inner:&mut input,progress:watch.progress.clone()};
+        assert_eq!(timed.read(&mut [0]).unwrap_err().kind(),io::ErrorKind::TimedOut);
+        assert!(watch.progress.lock().unwrap().timed_out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_write_has_an_idle_deadline() {
+        use std::os::fd::AsRawFd;
+        let (_peer,mut output)=pair();
+        let bytes:libc::c_int=8192;
+        assert_eq!(unsafe {libc::setsockopt(output.as_raw_fd(),libc::SOL_SOCKET,libc::SO_SNDBUF,
+            (&bytes as *const libc::c_int).cast(),std::mem::size_of_val(&bytes) as libc::socklen_t)},0);
+        output.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let socket=output.try_clone().unwrap();
+        let watch=IdleWatch::new(Duration::from_millis(100),move || {let _=socket.shutdown(Shutdown::Both);});
+        let mut timed=TimedIo {inner:&mut output,progress:watch.progress.clone()};
+        assert_eq!(timed.write_all(&vec![0;4*1024*1024]).unwrap_err().kind(),io::ErrorKind::TimedOut);
+    }
 }
