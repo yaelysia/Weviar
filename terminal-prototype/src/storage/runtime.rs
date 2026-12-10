@@ -62,6 +62,7 @@ pub struct Runtime {
     helper_cursor: AtomicUsize,
     pub(super) jobs: Mutex<()>,
     pub(super) closed: AtomicBool,
+    resource_stream: Mutex<Option<super::resource_stream::Server>>,
 }
 
 pub(super) fn now() -> f64 {
@@ -197,6 +198,7 @@ impl Runtime {
             helper_cursor: AtomicUsize::new(0),
             jobs: Mutex::new(()),
             closed: AtomicBool::new(false),
+            resource_stream: Mutex::new(None),
         }
     }
 
@@ -278,8 +280,19 @@ impl Runtime {
         });
     }
 
+    pub(crate) fn start_resource_stream(&self)->Result<()>{
+        let mut stream=self.resource_stream.lock().unwrap();
+        if stream.is_none()&&super::reservation::server().is_some(){
+            *stream=Some(super::resource_stream::Server::start(&self.state)?);
+        }
+        Ok(())
+    }
+    pub(crate) fn resource_stream_port(&self)->Option<u16>{
+        self.resource_stream.lock().unwrap().as_ref().map(|s|s.port())
+    }
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.resource_stream.lock().unwrap().take();
         self.read_cache.clear();
         self.browse_cache.clear();
         self.cancel_reads(None);

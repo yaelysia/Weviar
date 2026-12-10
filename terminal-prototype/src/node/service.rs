@@ -248,7 +248,10 @@ impl Node {
         }
         if storage::rclone::program(&self.app).is_some() {
             match storage::helper::install(&self.app) {
-                Ok(()) => self.storage_ready.store(true, Ordering::Release),
+                Ok(()) => {
+                    if let Err(e)=self.storage.start_resource_stream(){eprintln!("Storage stream: {e}");}
+                    self.storage_ready.store(true, Ordering::Release);
+                },
                 Err(e) => eprintln!("Storage helper: {e}"),
             }
         }
@@ -314,7 +317,11 @@ impl Node {
             caps.push("storage.explicit-dispatch.v1");
             caps.push("storage.remote-cloud.v1");
             caps.push("node.update-provider.v1");
-            if storage::reservation::server().is_some(){caps.push("storage.resource-lease.v1");}
+            if storage::reservation::server().is_some()
+                &&(!cfg!(windows)||self.storage.resource_stream_port().is_some()){
+                caps.push("storage.resource-lease.v1");
+            }
+            if self.storage.resource_stream_port().is_some(){caps.push("storage.resource-stream.v1");}
         }
         // Historical task receipts do not depend on Rclone availability.
         caps.push("storage.task-ref.v1");
@@ -697,7 +704,8 @@ impl Node {
                 let id=str_field(p,"grant")?;
                 if op=="storage-resource-confirm" {
                     let grant=table.confirm(&self.state,id,&executor)?;
-                    Ok(json!({"grant":grant,"ticket":storage::reservation::ticket(&self.state,id)?}))
+                    Ok(json!({"grant":grant,"ticket":storage::reservation::ticket(&self.state,id)?,
+                        "stream_port":self.storage.resource_stream_port()}))
                 }else{
                     Ok(json!({"released":table.release(&self.state,id,&executor,p["cancel"]==true,&|g|self.storage.resource_released(g))?}))
                 }

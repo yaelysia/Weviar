@@ -8,6 +8,7 @@ pub(crate) mod dispatch_receipt;
 pub(crate) mod dispatch;
 pub(crate) mod remote_cloud;
 pub mod reservation;
+mod resource_stream;
 mod resource_transfer;
 mod disk_listing;
 mod file_read;

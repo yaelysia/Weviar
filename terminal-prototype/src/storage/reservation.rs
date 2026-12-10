@@ -404,14 +404,19 @@ impl Table {
     }
 }
 
-/// Only use the installed native OpenSSH server; never rclone serve sftp.
-/// Windows remote-exec binary transport needs separate verification before
-/// this capability is advertised there. Windows can still execute local jobs.
+/// Use the installed native OpenSSH SFTP server, including Win32-OpenSSH.
+/// Windows data sessions use SSH direct-tcpip, not the defective long-lived
+/// SSH exec stdin path. No sshd subsystem configuration is modified.
 pub(crate) fn server() -> Option<PathBuf> {
     #[cfg(unix)]
     { ["/usr/lib/openssh/sftp-server","/usr/libexec/sftp-server","/usr/lib/ssh/sftp-server"]
         .iter().map(PathBuf::from).find(|p|p.is_file()) }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let program=PathBuf::from(node::transport::ssh_program("sftp-server"));
+        program.is_file().then_some(program)
+    }
+    #[cfg(not(any(unix,windows)))]
     { None }
 }
 
@@ -435,6 +440,12 @@ pub fn external_ssh(config:&str,args:&[std::ffi::OsString])->Result<()> {
     let v:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(config)?)?;
     let ssh:Vec<String>=serde_json::from_value(v["ssh"].clone())?;
     let ticket=v["ticket"].as_str().filter(|t| !t.is_empty() && t.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'))).context("资源会话凭证无效。")?;
+    if let Some(port)=v["stream_port"].as_u64(){
+        let port=u16::try_from(port).context("受管数据端口无效。")?;
+        let ticket_value:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(ticket)?)?;
+        let id=ticket_value["id"].as_str().context("资源会话凭证无效。")?;
+        return super::resource_stream::client(&ssh,port,id,b'S');
+    }
     let (program,args)=ssh.split_first().context("缺少 SSH 程序。")?;
     let mut cmd=Command::new(program);
     cmd.args(args).arg(format!(r#"exec "$HOME/.local/share/claude-workbench/storage-helper.sh" --resource-session {ticket}"#));
@@ -448,11 +459,63 @@ pub fn external_ssh(config:&str,args:&[std::ffi::OsString])->Result<()> {
     }
 }
 
-pub(crate) fn ssh_override(ssh:&[String],ticket:&str)->Result<String> {
-    let data=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"ssh":ssh,"ticket":ticket}))?);
+pub(crate) fn ssh_override(ssh:&[String],ticket:&str,stream_port:Option<u16>)->Result<String> {
+    let data=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"ssh":ssh,"ticket":ticket,"stream_port":stream_port}))?);
     let exe=std::env::current_exe()?;
     let args=[exe.to_string_lossy().into_owned(),"__storage-ssh".into(),data];
     Ok(args.iter().map(|s|format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" "))
+}
+
+pub(super) fn serve_socket(state:&Path,id:&str,socket:std::net::TcpStream,stop:&std::sync::atomic::AtomicBool)->Result<()>{
+    use std::{net::Shutdown,sync::atomic::Ordering,thread};
+    // Register the real data process under the same admission lock used by
+    // release/revocation. The inherited writer lease outlives this wrapper.
+    let server=server().context("本机未安装 OpenSSH SFTP 服务。")?;
+    let table=Table::open(state)?;
+    let (folder,_guard,write)=table.session(state,id)?;
+    let mut launch=lifetime::Launch::new(&folder,"sftp-stream",server,true)?;
+    if !write{launch.command().arg("-R");}
+    launch.command().stdout(Stdio::piped());
+    let mut writer=launch.spawn(lifetime::Lease::Stderr)?;
+    drop(table);
+    let mut input=writer.input.take().context("缺少 SFTP 输入。")?;
+    let mut output=writer.stdout().context("缺少 SFTP 输出。")?;
+    let mut inbound=socket.try_clone()?;
+    let mut outbound=socket.try_clone()?;
+    outbound.set_write_timeout(Some(Duration::from_secs(30)))?;
+    thread::scope(|scope|->Result<()>{
+        let upstream=scope.spawn(move||io::copy(&mut inbound,&mut input));
+        let downstream=scope.spawn(move||{
+            let result=io::copy(&mut output,&mut outbound);
+            let _=outbound.shutdown(if result.is_ok(){Shutdown::Write}else{Shutdown::Both});
+            result
+        });
+        let result=(||->Result<()>{
+            loop{
+                if folder.join("cancel").exists()||stop.load(Ordering::Acquire){
+                    bail!("资源会话已取消。");
+                }
+                if let Some(status)=writer.poll()?{
+                    ensure!(status.success(),"SFTP 会话失败。");
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+        })();
+        if result.is_err(){
+            let _=socket.shutdown(Shutdown::Both);
+            let _=writer.cancel();
+        }else{
+            // Drain the child's entire stdout, including the final SFTP
+            // response, before the socket is closed.
+            let _=socket.shutdown(Shutdown::Read);
+        }
+        let _=upstream.join();
+        let out=downstream.join().map_err(|_|anyhow::anyhow!("SFTP 输出中断。"))?;
+        result?;
+        out?;
+        Ok(())
+    })
 }
 
 pub fn serve(state: &Path, id: &str) -> Result<()> {

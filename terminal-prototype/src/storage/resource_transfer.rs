@@ -6,7 +6,7 @@ use serde_json::{json,Value};
 use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf}};
 
 #[derive(Clone)]
-struct Held { peer:Peer, owner:MemberRef, grant:String, ticket:String, alias:String, ssh:Vec<String> }
+struct Held { peer:Peer, owner:MemberRef, grant:String, ticket:String, alias:String, ssh:Vec<String>, stream_port:Option<u16> }
 
 pub(super) struct Grants<'a,H:Host> {
     host:&'a H,
@@ -30,7 +30,7 @@ impl<H:Host> Grants<'_,H> {
     pub(super) fn configure(&self,env:&mut Env)->Result<()> {
         for h in &self.held{
             let prefix=format!("RCLONE_CONFIG_{}_",h.alias.to_ascii_uppercase());
-            env.insert(format!("{prefix}SSH"),super::reservation::ssh_override(&h.ssh,&h.ticket)?);
+            env.insert(format!("{prefix}SSH"),super::reservation::ssh_override(&h.ssh,&h.ticket,h.stream_port)?);
             env.insert(format!("{prefix}SHELL_TYPE"),"none".into());
             env.insert(format!("{prefix}DISABLE_HASHCHECK"),"true".into());
         }
@@ -123,13 +123,19 @@ pub(super) fn acquire<'a,H:Host>(rt:&Runtime,host:&'a H,id:&str,exe:&Path,env:&E
         let grant=&reply["grant"];
         let grant_id=grant["id"].as_str().filter(|s|super::dispatch_receipt::valid_id(s)).context("资源占用编号无效。")?.to_owned();
         ensure!(grant["executor"]==serde_json::to_value(&executor)? && grant["owner"]==serde_json::to_value(&owner)? && grant["request_id"]==id,"资源占用回执身份不匹配。");
-        result.held.push(Held{peer:peer.clone(),owner:owner.clone(),grant:grant_id.clone(),ticket:String::new(),alias:alias.clone(),ssh:vec![]});
+        result.held.push(Held{peer:peer.clone(),owner:owner.clone(),grant:grant_id.clone(),ticket:String::new(),alias:alias.clone(),ssh:vec![],stream_port:None});
         result.persist()?;
         prove(exe,env,&alias,grant)?;
         let reply=host.resource_peer(peer,"resource-confirm",&json!({"executor":executor,"owner":owner,"grant":grant_id}))?;
         let ticket=reply["ticket"].as_str().context("缺少受管资源会话凭证。")?.to_owned();
         let held=result.held.last_mut().unwrap();
         held.ticket=ticket;held.ssh=sftp_argv(host,peer)?;
+        // Retain the established Unix exec data route. Windows must use the
+        // direct-tcpip stream advertised by the owner, not a shell command.
+        if peer.platform=="windows"{
+            held.stream_port=reply["stream_port"].as_u64().and_then(|n|u16::try_from(n).ok()).filter(|n|*n!=0);
+            ensure!(held.stream_port.is_some(),"Windows 节点未提供受管 SFTP 数据转发入口。");
+        }
     }
     Ok(result)
 }
