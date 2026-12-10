@@ -799,7 +799,7 @@ impl Runtime {
             check_running(&jobs, &remotes, &source_identity, &target_identity)?;
             if self.state.join("storage-reservations").is_dir(){
                 let table=super::reservation::Table::open(&self.state)?;
-                table.reap(&self.state)?;
+                table.reap(&self.state,&|g|self.resource_released(g))?;
                 if table.busy()? {
                     ensure!(![&source_identity,&target_identity].iter().any(|i|i.0=="unverified:local"),"无法验证本机资源占用路径。");
                     table.check(&local_claims,None)?;

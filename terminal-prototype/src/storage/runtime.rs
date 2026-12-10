@@ -55,6 +55,7 @@ pub struct Runtime {
     capacities: Arc<Capacities>,
     capacity_slots: AtomicUsize,
     finished: Mutex<std::collections::HashSet<String>>,
+    directory_changes: Mutex<std::collections::VecDeque<Value>>,
     helper_recovery: Arc<AtomicBool>,
     helper_checked: Mutex<Option<Instant>>,
     helper_cursor: AtomicUsize,
@@ -188,6 +189,7 @@ impl Runtime {
             capacities: Arc::default(),
             capacity_slots: AtomicUsize::new(0),
             finished: Mutex::new(Default::default()),
+            directory_changes: Mutex::new(Default::default()),
             helper_recovery: Arc::default(),
             helper_checked: Mutex::new(None),
             helper_cursor: AtomicUsize::new(0),
@@ -209,7 +211,7 @@ impl Runtime {
         if records(&self.folder())?.iter().any(|j|j["phase"]=="running"){return Ok(true);}
         if !self.state.join("storage-reservations").is_dir(){return Ok(false);}
         let table=super::reservation::Table::open(&self.state)?;
-        table.reap(&self.state)?;
+        table.reap(&self.state,&|g|self.resource_released(g))?;
         table.busy()
     }
     pub fn reap(&self) {
@@ -220,7 +222,7 @@ impl Runtime {
         // A reader waits at most fifteen seconds. Older terminal receipts can
         // be recovered after a timeout or a node restart, after settling bytes.
         let _ = self.reap_reads(Duration::from_secs(120));
-        if self.state.join("storage-reservations").is_dir() {if let Ok(table)=super::reservation::Table::open(&self.state){let _=table.reap(&self.state);}}
+        if self.state.join("storage-reservations").is_dir() {if let Ok(table)=super::reservation::Table::open(&self.state){let _=table.reap(&self.state,&|g|self.resource_released(g));}}
     }
     pub fn recover_helpers(&self, host: &impl Host) {
         if self.closed.load(Ordering::Acquire) || self.helper_recovery.load(Ordering::Acquire) { return; }
@@ -280,6 +282,24 @@ impl Runtime {
         self.cancel_reads(Some(&source));
         self.pool.forget(&source);
     }
+    /// A remote writer need not have a job in this node's own transfer
+    /// table. Invalidate its actual physical directory after the last
+    /// managed session ends, then publish a small idempotent UI notification.
+    pub(crate) fn resource_released(&self,grant:&super::reservation::Grant){
+        if !grant.used{return;}
+        for (i,claim) in grant.claims.iter().enumerate().filter(|(_,c)|c.write){
+            self.browse_cache.invalidate_native(&claim.path);
+            let Some(parent)=claim.path.parent()else{continue;};
+            let event=json!({"id":format!("{}:{i}",grant.id),
+                "destination":{"source":"local","path":parent},"target":claim.path,"directory":true});
+            let mut changes=self.directory_changes.lock().unwrap();
+            if !changes.iter().any(|v|v["id"]==event["id"]){
+                changes.push_back(event);
+                while changes.len()>32{changes.pop_front();}
+            }
+        }
+    }
+
     pub(crate) fn invalidate(&self, row: &Value) {
         invalidate(&self.browse_cache, &self.capacities, row)
     }
@@ -524,7 +544,7 @@ impl Runtime {
                 row["stage"] = json!("materialize");
             }
         }
-        Ok(json!({"jobs":jobs}))
+        Ok(json!({"jobs":jobs,"directory_changes":*self.directory_changes.lock().unwrap()}))
     }
 
     pub fn operate(&self, host: &impl Host, request: &Value) -> Result<Value> {

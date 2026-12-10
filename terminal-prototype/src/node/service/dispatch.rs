@@ -50,6 +50,43 @@ impl Node {
         manage::invoke(self,&owner.device,op,params,&json!(generation))
     }
 
+    // Re-project a stable resource onto the access node's current connection.
+    // A historical path cannot invalidate or act on a replacement enrollment.
+    fn display_location(&self,endpoint:&Endpoint,selection:&Value)->Value{
+        let mut location=selection.clone();
+        let source=location["source"].as_str().unwrap_or("").to_owned();
+        let valid=if source=="local"{
+            MemberRef::local(&self.state).is_ok_and(|m|m==endpoint.owner)
+        }else{
+            endpoint.owner.check(&self.state).is_ok()
+                && self.peers.pairing(&endpoint.owner.device).is_ok_and(|(generation,peer)|{
+                    if peer["ssh_user"]!=endpoint.owner.account{return false;}
+                    location["connection"]=json!(generation);
+                    true
+                })
+        };
+        if !valid{location["unavailable"]=json!(true);}
+        location
+    }
+
+    fn project_dispatch(&self,s:&Submission,record:&mut Value){
+        record["source"]=self.display_location(&s.source,&s.selection["source"]);
+        record["destination"]=self.display_location(&s.destination,&s.selection["destination"]);
+        let parent=s.selection["destination"]["path"].as_str().unwrap_or("");
+        record["target"]=if s.selection["destination"]["source"]=="local"{
+            json!(std::path::Path::new(parent).join(&s.source.name))
+        }else{
+            json!(if parent.is_empty(){s.source.name.clone()}else{format!("{}/{}",parent.trim_end_matches('/'),s.source.name)})
+        };
+        record["directory"]=json!(s.directory);
+    }
+
+    fn invalidate_dispatch(&self,s:&Submission){
+        let mut record=json!({});
+        self.project_dispatch(s,&mut record);
+        if record["destination"]["unavailable"]!=true{self.storage.invalidate(&record);}
+    }
+
     fn dispatch_result(&self,s:&Submission,row:&Value)->Value{
         json!({"job":s.request_id,"request_id":s.request_id,"issued_at":s.issued_at,
             "owner_device":s.executor.device,"owner":s.executor,"task":task(s),
@@ -138,6 +175,7 @@ impl Node {
                 Err(e)=>("unknown".into(),json!({"error":e.to_string()})),
             };
             let row=Journal::open(&self.state,true)?.update(&id,&phase,result)?;
+            if phase!="rejected"{self.invalidate_dispatch(&s);}
             return Ok(self.dispatch_result(&s,&row));
         }
         // The original local-to-remote copy is already a source push; keep
@@ -231,7 +269,10 @@ impl Node {
                 let journal=Journal::open(&self.state,true)?;
                 if let Some(current)=journal.get(&s.request_id)?{
                     if !terminal_record(&current["result"]["record"])&&current["phase"]!="rejected"&&(current["phase"]!=phase||current["result"]!=result){
+                        let terminal=terminal_record(&result["record"]);
                         journal.update(&s.request_id,phase,result)?;
+                        drop(journal);
+                        if terminal{self.invalidate_dispatch(&s);}
                     }
                 }
             }else{
@@ -266,12 +307,10 @@ impl Node {
                     "lifecycle":"dispatch_pending","error":row["result"]["error"]});
             }
             if terminal_record(&record){finished+=1;if finished>12{continue;}}
-            record["source"]=s.selection["source"].clone();
-            record["destination"]=s.selection["destination"].clone();
-            let parent=s.selection["destination"]["path"].as_str().unwrap_or("");
-            record["target"]=json!(if parent.is_empty(){s.source.name.clone()}else{format!("{}/{}",parent.trim_end_matches('/'),s.source.name)});
+            self.project_dispatch(&s,&mut record);
             record["owner_device"]=json!(s.executor.device);
             record["owner"]=serde_json::to_value(&s.executor)?;
+            record["owner_name"]=json!(self.peers.storage_peers().iter().find(|p|p.endpoint==s.executor.device).map(|p|p.name.clone()).unwrap_or_else(||s.executor.device.chars().take(8).collect()));
             record["dispatch_phase"]=row["phase"].clone();
             if !terminal_record(&record)&&(row["result"]["stale"]==true||row["phase"]=="unknown"||row["phase"]=="pending"){
                 record["lifecycle"]=json!("unknown");

@@ -135,7 +135,7 @@ impl Runtime {
     pub(crate) fn reserve_resource(&self,executor:MemberRef,id:&str,scopes:Vec<WireClaim>)->Result<Value>{
         let _jobs=self.jobs.lock().unwrap();
         let table=super::reservation::Table::open(&self.state)?;
-        let grant=table.reserve(&self.state,executor,id,scopes,&records(&self.folder())?)?;
+        let grant=table.reserve(&self.state,executor,id,scopes,&records(&self.folder())?,&|g|self.resource_released(g))?;
         Ok(json!({"grant":grant}))
     }
 

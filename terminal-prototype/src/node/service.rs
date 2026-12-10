@@ -687,7 +687,7 @@ impl Node {
                     let grant=table.confirm(&self.state,id,&executor)?;
                     Ok(json!({"grant":grant,"ticket":storage::reservation::ticket(&self.state,id)?}))
                 }else{
-                    Ok(json!({"released":table.release(&self.state,id,&executor,p["cancel"]==true)?}))
+                    Ok(json!({"released":table.release(&self.state,id,&executor,p["cancel"]==true,&|g|self.storage.resource_released(g))?}))
                 }
             }
             op if op.starts_with("storage-") => self.storage.operate(self, v),

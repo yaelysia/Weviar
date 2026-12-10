@@ -68,6 +68,8 @@ pub(crate) struct Grant {
     pub proofs: Vec<Proof>,
     #[serde(default)]
     pub confirmed: bool,
+    #[serde(default)]
+    pub used: bool,
     pub created: f64,
     pub phase: String,
 }
@@ -204,7 +206,7 @@ impl Table {
 
     /// Seal before considering release. Never release an active process on a
     /// timeout; once sealed no late SFTP connection can enter this grant.
-    pub(crate) fn reap(&self, state: &Path) -> Result<()> {
+    pub(crate) fn reap(&self, state: &Path, released: &impl Fn(&Grant)) -> Result<()> {
         for mut grant in self.grants()? {
             let folder = self.dir(&grant.id)?;
             let expired = grant.phase == "reserved" && runtime::now()-grant.created > PREPARE_TTL;
@@ -214,6 +216,7 @@ impl Table {
                     || !members.iter().any(|p|MemberRef::from(p)==grant.executor)
             });
             if expired || revoked {
+                grant.used |= grant.phase=="active";
                 grant.phase = "cancelled".into();
                 save(&folder.join("grant.json"),&grant)?;
             }
@@ -221,6 +224,7 @@ impl Table {
             if sealed && !live_sessions(&folder, grant.phase=="cancelled")? {
                 for proof in &grant.proofs {proof.cleanup()?;}
                 fs::remove_dir_all(folder)?;
+                released(&grant);
             } else if !sealed {
                 // Reap completed per-connection records without releasing the
                 // whole grant. Rclone/segmented downloads may reconnect.
@@ -266,7 +270,7 @@ impl Table {
     }
 
     pub(crate) fn reserve(&self, state: &Path, executor: MemberRef, request_id: &str,
-                          scopes: Vec<WireClaim>, jobs: &[Value]) -> Result<Grant> {
+                          scopes: Vec<WireClaim>, jobs: &[Value], released:&impl Fn(&Grant)) -> Result<Grant> {
         ensure!(dispatch_receipt::valid_id(request_id),"无效的资源请求编号。");
         ensure!(!scopes.is_empty() && scopes.len()<=4,"无效的资源占用范围。");
         let mut claims=Vec::new();
@@ -290,7 +294,7 @@ impl Table {
         }
         let owner=MemberRef::local(state)?;
         executor.check(state)?;
-        self.reap(state)?;
+        self.reap(state,released)?;
         for grant in self.grants()? {
             if grant.executor==executor && grant.request_id==request_id {
                 ensure!(grant.owner==owner && grant.claims==claims && matches!(grant.phase.as_str(),"reserved"|"active"),"同一资源请求已变更或结束。");
@@ -307,7 +311,7 @@ impl Table {
         let id=rclone::token()?;
         let folder=self.dir(&id)?;
         node::private_directory(&folder)?;
-        let grant=Grant {id,request_id:request_id.into(),owner,executor,claims,proofs,confirmed:false,created:runtime::now(),phase:"reserved".into()};
+        let grant=Grant {id,request_id:request_id.into(),owner,executor,claims,proofs,confirmed:false,used:false,created:runtime::now(),phase:"reserved".into()};
         save(&folder.join("grant.json"),&grant)?;
         for proof in &grant.proofs {
             let mut file=OpenOptions::new().write(true).create_new(true).open(&proof.native)?;
@@ -334,7 +338,7 @@ impl Table {
         Ok(grant)
     }
 
-    pub(crate) fn release(&self, state: &Path, id: &str, executor: &MemberRef, cancel: bool) -> Result<bool> {
+    pub(crate) fn release(&self, state: &Path, id: &str, executor: &MemberRef, cancel: bool, released:&impl Fn(&Grant)) -> Result<bool> {
         let Some(mut grant)=self.get(id)? else {return Ok(true)};
         ensure!(&grant.executor==executor,"资源占用所属执行节点不匹配。");
         // The current member check is also done by the caller; revoked work is
@@ -342,11 +346,12 @@ impl Table {
         executor.check(state)?;
         let folder=self.dir(id)?;
         if grant.phase!="cancelled" {
+            grant.used |= grant.phase=="active";
             grant.phase=if cancel {"cancelled"} else {"sealing"}.into();
             save(&folder.join("grant.json"),&grant)?;
         }
         let done=!live_sessions(&folder,grant.phase=="cancelled")?;
-        if done {for proof in &grant.proofs {proof.cleanup()?;} fs::remove_dir_all(folder)?;}
+        if done {for proof in &grant.proofs {proof.cleanup()?;} fs::remove_dir_all(folder)?;released(&grant);}
         Ok(done)
     }
 
@@ -365,6 +370,7 @@ impl Table {
         node::private_directory(&folder)?;
         let guard=lock(&folder.join("worker.lock"))?;
         grant.phase="active".into();
+        grant.used=true;
         save(&parent.join("grant.json"),&grant)?;
         Ok((folder,guard,grant.claims.iter().any(|c|c.write)))
     }
