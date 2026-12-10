@@ -6,7 +6,7 @@ use serde_json::{json,Value};
 use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf}};
 
 #[derive(Clone)]
-struct Held { peer:Peer, owner:MemberRef, grant:String, ticket:String, alias:String, ssh:Vec<String>, stream_port:Option<u16> }
+struct Held { peer:Peer, owner:MemberRef, grant:String, ticket:String, alias:String, ssh:Vec<String>, stream_port:Option<u16>, archive_port:Option<u16>, archive:bool }
 
 pub(super) struct Grants<'a,H:Host> {
     host:&'a H,
@@ -34,6 +34,23 @@ impl<H:Host> Grants<'_,H> {
             env.insert(format!("{prefix}SHELL_TYPE"),"none".into());
             env.insert(format!("{prefix}DISABLE_HASHCHECK"),"true".into());
         }
+        Ok(())
+    }
+    pub(super) fn configure_archive(&self,plan:&mut Value,source_arg:&str,target_arg:&str)->Result<()>{
+        if !plan.is_object(){return Ok(());}
+        let Some(held)=self.held.iter().find(|h|plan["endpoint"]==h.peer.endpoint&&h.archive)else{
+            *plan=Value::Null;return Ok(());
+        };
+        let (_,target)=target_arg.split_once(':').context("归档目标路径无效。")?;
+        let (parent,_)=target.rsplit_once('/').context("归档目标缺少父目录。")?;
+        let parent=if parent.is_empty()||parent.len()==3&&parent.ends_with(':'){format!("{parent}/")}else{parent.to_owned()};
+        plan["target"]=json!(target);plan["folder"]=json!(parent);
+        if plan["op"]=="copy"{
+            let (_,source)=source_arg.split_once(':').context("归档来源路径无效。")?;
+            plan["source"]=json!(source);
+        }
+        plan["managed_ticket"]=json!(held.ticket);
+        plan["managed_stream_port"]=json!(held.archive_port);
         Ok(())
     }
     pub(super) fn adopt(&mut self){self.adopted=true;}
@@ -123,13 +140,15 @@ pub(super) fn acquire<'a,H:Host>(rt:&Runtime,host:&'a H,id:&str,exe:&Path,env:&E
         let grant=&reply["grant"];
         let grant_id=grant["id"].as_str().filter(|s|super::dispatch_receipt::valid_id(s)).context("资源占用编号无效。")?.to_owned();
         ensure!(grant["executor"]==serde_json::to_value(&executor)? && grant["owner"]==serde_json::to_value(&owner)? && grant["request_id"]==id,"资源占用回执身份不匹配。");
-        result.held.push(Held{peer:peer.clone(),owner:owner.clone(),grant:grant_id.clone(),ticket:String::new(),alias:alias.clone(),ssh:vec![],stream_port:None});
+        result.held.push(Held{peer:peer.clone(),owner:owner.clone(),grant:grant_id.clone(),ticket:String::new(),alias:alias.clone(),ssh:vec![],stream_port:None,archive_port:None,archive:false});
         result.persist()?;
         prove(exe,env,&alias,grant)?;
         let reply=host.resource_peer(peer,"resource-confirm",&json!({"executor":executor,"owner":owner,"grant":grant_id}))?;
         let ticket=reply["ticket"].as_str().context("缺少受管资源会话凭证。")?.to_owned();
         let held=result.held.last_mut().unwrap();
         held.ticket=ticket;held.ssh=sftp_argv(host,peer)?;
+        held.archive=reply["managed_archive"]==true;
+        held.archive_port=reply["stream_port"].as_u64().and_then(|n|u16::try_from(n).ok()).filter(|n|*n!=0);
         // Retain the established Unix exec data route. Windows must use the
         // direct-tcpip stream advertised by the owner, not a shell command.
         if peer.platform=="windows"{

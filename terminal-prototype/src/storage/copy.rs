@@ -782,9 +782,9 @@ impl Runtime {
         if grants.managed() {
             grants.configure(&mut env)?;
             if let Some(ref mut segment)=segments {segment.source=source_arg.clone();}
-            // Guarded SFTP owns the remote process. The legacy archive helper
-            // cannot be mixed with an untracked remote writer.
-            plan=Value::Null;
+            // The archive receiver participates in the same owner grant
+            // when supported; otherwise retain the guarded SFTP fallback.
+            grants.configure_archive(&mut plan,&source_arg,&target_arg)?;
         }
         let mut local_claims=Vec::new();
         for (identity,write) in [(&source_identity,false),(&target_identity,true)] {
@@ -807,8 +807,13 @@ impl Runtime {
             crate::node::private_directory(&folder)?;let jobs=records(&folder)?;
             let remotes = cloud::scope(&src, &dst);
             check_running(&jobs, &remotes, &source_identity, &target_identity)?;
-            if self.state.join("storage-reservations").is_dir(){
-                let table=super::reservation::Table::open(&self.state)?;
+            // Keep the account-local admission lock until job publication.
+            // The independently launched archive helper can add proof
+            // claims without taking this node process's jobs mutex.
+            let resource_table=if self.state.join("storage-reservations").is_dir(){
+                Some(super::reservation::Table::open(&self.state)?)
+            }else{None};
+            if let Some(table)=&resource_table{
                 table.reap(&self.state,&|g|self.resource_released(g))?;
                 if table.busy()? {
                     ensure!(![&source_identity,&target_identity].iter().any(|i|i.0=="unverified:local"),"无法验证本机资源占用路径。");
@@ -848,6 +853,7 @@ impl Runtime {
             if let Some(parent) = proof_parent { row["source_proof_parent"] = json!(parent); }
             if !remotes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(now as i64,0).unwrap().format("%Y-%m").to_string());}
             super::lifetime::persist(&job.join("job.json"),&row)?;
+            drop(resource_table);
             grants.adopt();
             let launch=(||->Result<()>{
                 let launcher=self.app.parent().context("安装目录无效。")?.join(if cfg!(windows){"Wevia.exe"}else{"wevia"});

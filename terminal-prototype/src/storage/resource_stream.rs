@@ -63,13 +63,13 @@ fn receive(state:&Path,mut socket:TcpStream,stop:&AtomicBool)->Result<()>{
     let mut frame=[0u8;33];
     socket.read_exact(&mut frame)?;
     let id=std::str::from_utf8(&frame[..32])?;
-    ensure!(super::dispatch_receipt::valid_id(id)&&frame[32]==b'S',"资源数据会话凭证无效。");
+    ensure!(super::dispatch_receipt::valid_id(id)&&matches!(frame[32],b'S'|b'A'),"资源数据会话凭证无效。");
     ensure!(!stop.load(Ordering::Acquire),"节点正在退出。");
     socket.set_read_timeout(None)?;
     socket.set_nodelay(true)?;
     // The grant is checked again under Table's lock before launching any
     // actual server process. A retired/released ID can never open a stream.
-    let result=super::reservation::serve_socket(state,id,socket.try_clone()?,stop);
+    let result=super::reservation::serve_socket(state,id,frame[32],socket.try_clone()?,stop);
     let _=socket.shutdown(Shutdown::Both);
     result
 }
@@ -83,7 +83,7 @@ fn ssh_args(ssh:&[String],port:u16)->Result<Vec<String>>{
 }
 
 pub(super) fn client(ssh:&[String],port:u16,id:&str,mode:u8)->Result<()>{
-    ensure!(super::dispatch_receipt::valid_id(id)&&mode==b'S',"资源数据会话凭证无效。");
+    ensure!(super::dispatch_receipt::valid_id(id)&&matches!(mode,b'S'|b'A'),"资源数据会话凭证无效。");
     let args=ssh_args(ssh,port)?;
     let (program,args)=args.split_first().context("缺少 SSH 程序。")?;
     let mut command=Command::new(program);

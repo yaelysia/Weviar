@@ -76,6 +76,10 @@ pub(crate) struct Grant {
     pub used: bool,
     #[serde(default)]
     pub idle_since: Option<f64>,
+    #[serde(default)]
+    helper_nonce: Option<String>,
+    #[serde(default)]
+    helper_proofs: Vec<Claim>,
     pub created: f64,
     pub phase: String,
 }
@@ -158,6 +162,26 @@ fn save(path: &Path, grant: &Grant) -> Result<()> {
     lifetime::persist(path, &serde_json::to_value(grant)?)
 }
 
+// Only helper-generated, previously absent witness names are recorded.
+ // Never recursively remove a directory or follow a substituted link.
+fn cleanup_helper_proofs(claims:&[Claim]){
+    for claim in claims{
+        let path=&claim.path;
+        let Some(name)=path.file_name().and_then(|n|n.to_str())else{continue;};
+        let Some(suffix)=name.strip_prefix(".wevia-path-")else{continue;};
+        let id=suffix.strip_suffix(".write").or_else(||suffix.strip_suffix(".native")).unwrap_or(suffix);
+        if !dispatch_receipt::valid_id(id){continue;}
+        if let Ok(meta)=path.symlink_metadata(){
+            if !super::batch::ordinary(&meta){continue;}
+            if meta.is_file(){let _=fs::remove_file(path);}
+            else if meta.is_dir(){
+                let check=path.join("check");
+                if check.symlink_metadata().is_ok_and(|m|m.is_file()&&super::batch::ordinary(&m)){let _=fs::remove_file(check);}
+                let _=fs::remove_dir(path);
+            }
+        }
+    }
+}
 fn live_sessions(folder: &Path, cancel: bool) -> Result<bool> {
     let mut active = false;
     let sessions = folder.join("sessions");
@@ -168,6 +192,13 @@ fn live_sessions(folder: &Path, cancel: bool) -> Result<bool> {
     };
     for row in rows {
         let folder = row?.path();
+        if folder.join("helper-receipt.json").is_file(){
+            let row=node::json_file(&folder.join("helper-receipt.json"))?;
+            let nonce=row["nonce"].as_str().context("归档接收回执无效。")?;
+            if super::helper::managed_receipt_live(nonce,cancel)?{active=true;}
+            else{fs::remove_dir_all(&folder)?;}
+            continue;
+        }
         if cancel { File::create(folder.join("cancel"))?; }
         let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(folder.join("worker.lock"))?;
         match f.try_lock() {
@@ -233,6 +264,7 @@ impl Table {
             let sealed = matches!(grant.phase.as_str(),"sealing"|"cancelled");
             if sealed && !live_sessions(&folder, grant.phase=="cancelled")? {
                 for proof in &grant.proofs {proof.cleanup()?;}
+                cleanup_helper_proofs(&grant.helper_proofs);
                 fs::remove_dir_all(folder)?;
                 released(&grant);
             } else if !sealed {
@@ -248,6 +280,7 @@ impl Table {
                             grant.phase="sealing".into();
                             save(&folder.join("grant.json"),&grant)?;
                             for proof in &grant.proofs{proof.cleanup()?;}
+                            cleanup_helper_proofs(&grant.helper_proofs);
                             fs::remove_dir_all(folder)?;
                             released(&grant);
                         }
@@ -267,6 +300,7 @@ impl Table {
         for grant in self.grants()? {
             if except==Some(grant.id.as_str()) {continue;}
             let mut occupied=grant.claims.clone();
+            occupied.extend(grant.helper_proofs.iter().cloned());
             for proof in &grant.proofs {
                 occupied.push(Claim::new(&proof.native,true)?);
                 if proof.write {occupied.push(Claim::new(&proof.challenge(),true)?);}
@@ -338,7 +372,7 @@ impl Table {
         let id=rclone::token()?;
         let folder=self.dir(&id)?;
         node::private_directory(&folder)?;
-        let grant=Grant {id,request_id:request_id.into(),owner,executor,claims,proofs,confirmed:false,used:false,idle_since:None,created:runtime::now(),phase:"reserved".into()};
+        let grant=Grant {id,request_id:request_id.into(),owner,executor,claims,proofs,confirmed:false,used:false,idle_since:None,helper_nonce:None,helper_proofs:vec![],created:runtime::now(),phase:"reserved".into()};
         save(&folder.join("grant.json"),&grant)?;
         for proof in &grant.proofs {
             let mut file=OpenOptions::new().write(true).create_new(true).open(&proof.native)?;
@@ -378,20 +412,63 @@ impl Table {
             save(&folder.join("grant.json"),&grant)?;
         }
         let done=!live_sessions(&folder,grant.phase=="cancelled")?;
-        if done {for proof in &grant.proofs {proof.cleanup()?;} fs::remove_dir_all(folder)?;released(&grant);}
+        if done {for proof in &grant.proofs {proof.cleanup()?;} cleanup_helper_proofs(&grant.helper_proofs);fs::remove_dir_all(folder)?;released(&grant);}
         Ok(done)
+    }
+
+    fn active_grant(&self,state:&Path,id:&str)->Result<Grant>{
+        let grant=self.get(id)?.context("资源占用已释放或不存在。")?;
+        ensure!(matches!(grant.phase.as_str(),"reserved"|"active") && grant.confirmed && grant.proofs.is_empty(),"资源占用未确认或已结束。");
+        ensure!(grant.phase!="reserved" || runtime::now()-grant.created<=PREPARE_TTL,"资源占用已过期。");
+        grant.executor.check(state)?;
+        grant.owner.check(state)?;
+        ensure!(grant.owner==MemberRef::local(state)?,"资源所属节点已变化。");
+        Ok(grant)
+    }
+
+    /// Attach the existing receiver's real process receipt to the resource
+    /// grant. The helper's own worker lock and inherited writer leases remain
+    /// authoritative even if its SSH wrapper or the controller disappears.
+    pub(super) fn attach_helper(&self,state:&Path,id:&str,nonce:&str,source:Option<&Path>,target:&Path,proofs:Vec<Claim>)->Result<()>{
+        ensure!(dispatch_receipt::valid_id(nonce),"归档接收编号无效。");
+        let mut grant=self.active_grant(state,id)?;
+        ensure!(grant.helper_nonce.is_none(),"资源占用已使用归档接收器。");
+        let target_claim=Claim::new(target,true)?;
+        ensure!(grant.claims.contains(&target_claim),"归档目标不在原资源占用范围内。");
+        if let Some(source)=source{
+            ensure!(grant.claims.contains(&Claim::new(source,false)?),"归档来源不在原资源占用范围内。");
+        }
+        ensure!(proofs.iter().all(|p|p.write&&!p.path.exists()),"归档路径证明位置已存在。");
+        self.check(&proofs,Some(id))?;
+        Self::check_jobs(&proofs,&runtime::records(&state.join("storage-transfers"))?)?;
+        let parent=self.dir(id)?;
+        let folder=parent.join("sessions").join(nonce);
+        node::private_directory(&folder)?;
+        lifetime::persist(&folder.join("helper-receipt.json"),&json!({"nonce":nonce}))?;
+        grant.helper_nonce=Some(nonce.into());
+        grant.helper_proofs=proofs;
+        grant.phase="active".into();
+        grant.used=true;
+        grant.idle_since=None;
+        save(&parent.join("grant.json"),&grant)
+    }
+
+    pub(super) fn clear_helper_proofs(&self,id:&str,nonce:&str)->Result<()>{
+        let Some(mut grant)=self.get(id)? else{return Ok(());};
+        ensure!(grant.helper_nonce.as_deref()==Some(nonce),"归档接收身份已变化。");
+        if !grant.helper_proofs.is_empty(){
+            cleanup_helper_proofs(&grant.helper_proofs);
+            grant.helper_proofs.clear();
+            save(&self.dir(id)?.join("grant.json"),&grant)?;
+        }
+        Ok(())
     }
 
     /// Register a session before GO while admission is locked. The returned
     /// worker lock remains held for the entire wrapper lifetime; the actual
     /// process also holds a writer lease and a recoverable identity.
     fn session(&self, state: &Path, id: &str) -> Result<(PathBuf,File,bool)> {
-        let mut grant=self.get(id)?.context("资源占用已释放或不存在。")?;
-        ensure!(matches!(grant.phase.as_str(),"reserved"|"active") && grant.confirmed && grant.proofs.is_empty(),"资源占用未确认或已结束。");
-        ensure!(grant.phase!="reserved" || runtime::now()-grant.created<=PREPARE_TTL,"资源占用已过期。");
-        grant.executor.check(state)?;
-        grant.owner.check(state)?;
-        ensure!(grant.owner==MemberRef::local(state)?,"资源所属节点已变化。");
+        let mut grant=self.active_grant(state,id)?;
         let parent=self.dir(id)?;
         let folder=parent.join("sessions").join(rclone::token()?);
         node::private_directory(&folder)?;
@@ -426,12 +503,16 @@ pub(crate) fn ticket(state:&Path,id:&str)->Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"state":state,"id":id}))?))
 }
 
-pub fn serve_ticket(ticket:&str)->Result<()> {
+pub(super) fn decode_ticket(ticket:&str)->Result<(PathBuf,String)>{
     let v:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(ticket)?)?;
     let state=PathBuf::from(v["state"].as_str().context("资源状态目录无效。")?);
     let id=v["id"].as_str().context("资源占用编号无效。")?;
     ensure!(state.is_absolute() && dispatch_receipt::valid_id(id),"资源会话凭证无效。");
-    serve(&state,id)
+    Ok((state,id.into()))
+}
+pub fn serve_ticket(ticket:&str)->Result<()>{
+    let (state,id)=decode_ticket(ticket)?;
+    serve(&state,&id)
 }
 
 // Preserve Rclone's SFTP subsystem semantics; never forward shell commands.
@@ -466,15 +547,34 @@ pub(crate) fn ssh_override(ssh:&[String],ticket:&str,stream_port:Option<u16>)->R
     Ok(args.iter().map(|s|format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" "))
 }
 
-pub(super) fn serve_socket(state:&Path,id:&str,socket:std::net::TcpStream,stop:&std::sync::atomic::AtomicBool)->Result<()>{
+pub(crate) fn archive_stream_config(ssh:&[String],ticket:&str,port:u16)->Result<String>{
+    Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"ssh":ssh,"ticket":ticket,"port":port}))?))
+}
+pub fn archive_ssh(config:&str)->Result<()>{
+    let v:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(config)?)?;
+    let ssh:Vec<String>=serde_json::from_value(v["ssh"].clone())?;
+    let (_,id)=decode_ticket(v["ticket"].as_str().context("缺少归档占用凭证。")?)?;
+    let port=u16::try_from(v["port"].as_u64().context("缺少归档连接端口。")?)?;
+    super::resource_stream::client(&ssh,port,&id,b'A')
+}
+
+pub(super) fn serve_socket(state:&Path,id:&str,mode:u8,socket:std::net::TcpStream,stop:&std::sync::atomic::AtomicBool)->Result<()>{
     use std::{net::Shutdown,sync::atomic::Ordering,thread};
     // Register the real data process under the same admission lock used by
     // release/revocation. The inherited writer lease outlives this wrapper.
-    let server=server().context("本机未安装 OpenSSH SFTP 服务。")?;
     let table=Table::open(state)?;
     let (folder,_guard,write)=table.session(state,id)?;
-    let mut launch=lifetime::Launch::new(&folder,"sftp-stream",server,true)?;
-    if !write{launch.command().arg("-R");}
+    let mut launch=if mode==b'A'{
+        ensure!(write,"只读占用不能使用归档写入。");
+        let mut launch=lifetime::Launch::new(&folder,"archive-stream",std::env::current_exe()?,true)?;
+        launch.command().arg("__storage-helper").arg("--resource-archive").arg(ticket(state,id)?);
+        launch
+    }else{
+        let server=server().context("本机未安装 OpenSSH SFTP 服务。")?;
+        let mut launch=lifetime::Launch::new(&folder,"sftp-stream",server,true)?;
+        if !write{launch.command().arg("-R");}
+        launch
+    };
     launch.command().stdout(Stdio::piped());
     let mut writer=launch.spawn(lifetime::Lease::Stderr)?;
     drop(table);

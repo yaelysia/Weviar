@@ -122,7 +122,8 @@ fn verify(plan: &Value, hello: &Value, cancel: &Path) -> Result<bool> {
     let sample = staging.path().join("check");
     fs::write(&sample, token.chars().rev().collect::<String>())?;
     let mut args = vec![exe.into(), "copyto".into(), "--ask-password=false".into()];
-    args.extend(copy::flags(false).into_iter().map(str::to_owned));
+    args.extend(copy::flags(false).into_iter().filter(|f|plan["managed_ticket"].is_null()||*f!="--inplace=false").map(str::to_owned));
+    if plan["managed_ticket"].is_string(){args.push("--inplace".into());}
     args.extend(["--".into(), sample.to_string_lossy().into_owned(), target]);
     Ok(probe(&args, cancel, 0)?.is_some())
 }
@@ -173,13 +174,27 @@ struct Session {
 impl Session {
     fn open(plan: &Value, folder: &Path, log: &File) -> Result<Self> {
         let args: Vec<String> = serde_json::from_value(plan["ssh"].clone())?;
-        let (p, args) = args.split_first().context("缺少 SSH 程序。")?;
-        let mut launch = super::lifetime::Launch::new(folder, "helper", p, true)?;
-        launch.command().args(args)
-            .arg(helper::helper_command(
-                plan["platform"].as_str().unwrap_or(""),
-            ))
-            .stdout(Stdio::piped());
+        let mut launch=if let Some(ticket)=plan["managed_ticket"].as_str(){
+            if let Some(port)=plan["managed_stream_port"].as_u64().and_then(|n|u16::try_from(n).ok()){
+                let mut launch=super::lifetime::Launch::new(folder,"helper",std::env::current_exe()?,true)?;
+                launch.command().arg("__storage-archive-ssh")
+                    .arg(super::reservation::archive_stream_config(&args,ticket,port)?);
+                launch
+            }else{
+                let (p,argv)=args.split_first().context("缺少 SSH 程序。")?;
+                ensure!(plan["platform"]!="windows"&&ticket.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_')),
+                    "归档受管连接参数无效。");
+                let mut launch=super::lifetime::Launch::new(folder,"helper",p,true)?;
+                launch.command().args(argv).arg(format!(r#"exec "$HOME/.local/share/claude-workbench/storage-helper.sh" --resource-archive {ticket}"#));
+                launch
+            }
+        }else{
+            let (p,argv)=args.split_first().context("缺少 SSH 程序。")?;
+            let mut launch=super::lifetime::Launch::new(folder,"helper",p,true)?;
+            launch.command().args(argv).arg(helper::helper_command(plan["platform"].as_str().unwrap_or("")));
+            launch
+        };
+        launch.command().stdout(Stdio::piped());
         let mut child = launch.spawn(super::lifetime::Lease::Log(log))?;
         let input = child.input.take();
         let stdout = child.stdout().unwrap();

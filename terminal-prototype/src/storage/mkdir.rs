@@ -87,8 +87,10 @@ impl Runtime {
                 let _jobs=self.jobs.lock().unwrap();
                 let jobs=super::runtime::records(&self.folder())?;
                 super::reservation::Table::check_jobs(std::slice::from_ref(&claim),&jobs)?;
-                if self.state.join("storage-reservations").is_dir(){
-                    let table=super::reservation::Table::open(&self.state)?;
+                let table=if self.state.join("storage-reservations").is_dir(){
+                    Some(super::reservation::Table::open(&self.state)?)
+                }else{None};
+                if let Some(table)=&table{
                     table.reap(&self.state,&|g|self.resource_released(g))?;
                     table.check(std::slice::from_ref(&claim),None)?;
                 }

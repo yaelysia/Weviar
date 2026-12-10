@@ -136,8 +136,15 @@ fn launch() -> Result<()> {
         if args.len()==3 && args[1]=="--resource-session" {
             return workbench_terminal_prototype::storage::reservation::serve_ticket(args[2].to_str().context("资源会话凭证无效。")?);
         }
+        if args.len()==3 && args[1]=="--resource-archive"{
+            std::process::exit(workbench_terminal_prototype::storage::helper::receive_bound(&app,args[2].to_str().context("归档占用凭证无效。")?)?);
+        }
         ensure!(args.len()==1,"无效的存储接收参数。");
         std::process::exit(workbench_terminal_prototype::storage::helper::receive(&app)?);
+    }
+    if args.first().is_some_and(|v| v == "__storage-archive-ssh"){
+        ensure!(args.len()==2,"归档连接参数无效。");
+        return workbench_terminal_prototype::storage::reservation::archive_ssh(args[1].to_str().context("归档连接参数无效。")?);
     }
     if args.first().is_some_and(|v| v == "__storage-ssh") {
         ensure!(args.len()==4,"无效的受管 SFTP 参数。");
