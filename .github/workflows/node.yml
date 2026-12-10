@@ -93,6 +93,13 @@ jobs:
         run: python -B -m unittest -v tests.test_native_mesh
       - name: 验证原生业务入口及兼容适配
         run: python -B -m unittest -v tests.test_native_system tests.test_native_peer tests.test_native_codex tests.test_native_http tests.test_node_codex_dispatch tests.test_project_agents_mcp tests.test_github_events tests.test_skill_references
+      - name: 验证审计修复的账户、输入、生命周期和磁盘索引
+        shell: bash
+        run: |
+          binary=wevia
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=wevia.exe; fi
+          export WEVIA_TEST_BINARY="$PWD/terminal-prototype/target/release/$binary"
+          python -B -m unittest -v tests.test_account_boundaries tests.test_console_backend tests.test_console_proxy tests.test_local_rpc_owner tests.test_windows_compat tests.test_input_delivery tests.test_agent_lifecycle tests.test_agent_scaling tests.test_cloud_ledger_queries tests.test_storage_lifetime tests.test_storage_disk
       - name: 验证节点能力与更新流程
         shell: bash
         run: |
