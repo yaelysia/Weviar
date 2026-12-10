@@ -16,6 +16,7 @@ import posixpath
 import re
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -32,6 +33,7 @@ import wevia_cloud
 import wevia_browse_pool
 import wevia_native_storage
 import wevia_storage_lifetime
+import wevia_directory_disk
 
 ROOT = Path(__file__).resolve().parent
 RC_NAME = 'rclone' + SUFFIX
@@ -102,7 +104,7 @@ class DirectorySnapshot:
             if len(self.indexes) >= BROWSE_CACHE_VIEWS:
                 self.indexes.popitem(last=False)
             query, sort, order = view
-            if isinstance(self.entries, wevia_native_storage.DirectoryIndex):
+            if isinstance(self.entries, (wevia_native_storage.DirectoryIndex, wevia_directory_disk.DiskIndex)):
                 ordered = self.entries.view(query, sort, order == 'desc')
                 self.indexes[view] = ordered
                 return ordered
@@ -699,6 +701,45 @@ class Storage:
                 if snapshot.entries is not None:
                     snapshot.weight = charge
 
+    def reclaim_disk_snapshot(self, key, snapshot):
+        with self.browse_cache_lock:
+            if self.browse_cache.get(key) is not snapshot:
+                return False
+            for old, item in list(self.browse_cache.items()):
+                if item is snapshot or item.lock.locked():
+                    continue
+                index=item.entries
+                if isinstance(index,wevia_directory_disk.DiskIndex) or getattr(index,'disk_backend',False):
+                    del self.browse_cache[old]
+                    return True
+            return False
+
+    def load_disk_snapshot(self, key, snapshot, listing):
+        reserved = self.reserve_browse_bytes(key, snapshot, wevia_directory_disk.MEMORY)
+        if not reserved:
+            return False
+        try:
+            lib = wevia_native_storage.native.library()
+            while True:
+                listing.seek(0)
+                if lib is not None and hasattr(wevia_native_storage.bind(lib), 'wevia_storage_disk_open'):
+                    index = wevia_native_storage.DirectoryIndex.read_disk(lib, listing)
+                else:
+                    index = wevia_directory_disk.DiskIndex.read(listing_entries(listing), modification_key)
+                if index is not None:
+                    break
+                if not self.reclaim_disk_snapshot(key,snapshot):
+                    return False
+            snapshot.entries = index
+            snapshot.weight = wevia_directory_disk.MEMORY
+            snapshot.expires = time.monotonic() + BROWSE_CACHE_SECONDS
+            return True
+        except (OSError, ValueError, sqlite3.Error):
+            return False
+        finally:
+            with self.browse_cache_lock:
+                self.browse_build_bytes -= wevia_directory_disk.MEMORY
+
     def pooled_location(self, key, env):
         if key is None or key[0] == 'local':
             return None
@@ -777,12 +818,13 @@ class Storage:
                     if config_key is not None and self.browse_config_key(env) != config_key:
                         yield streaming_listing(listing, view), None
                         return
-                    # A listing can fit on disk but exceed the decoded budget.
-                    # Stream its next pages directly rather than displacing the
-                    # other cached directories on every retry.
                     retry_later = size == snapshot.stream_bytes and time.monotonic() < snapshot.expires
-                    if key is not None and size <= BROWSE_CACHE_BYTES and not retry_later:
-                        if not self.load_snapshot(key, snapshot, listing):
+                    if key is not None and not retry_later:
+                        if size <= BROWSE_CACHE_BYTES:
+                            self.load_snapshot(key, snapshot, listing)
+                        if snapshot.entries is None:
+                            self.load_disk_snapshot(key, snapshot, listing)
+                        if snapshot.entries is None:
                             snapshot.stream_bytes = size
                             snapshot.expires = time.monotonic() + BROWSE_CACHE_SECONDS
                     if snapshot.entries is None:
@@ -791,7 +833,7 @@ class Storage:
                         return
             total = len(snapshot.entries)
             ordered = snapshot.sorted_view(view, entry_key)
-        yield ordered, total
+            yield ordered, total
 
     def browse(self, location, after=None, query='', sort='name', order='asc', refresh=False):
         # Do not let slow directory scans exhaust the node's HTTP request slots.
@@ -885,8 +927,12 @@ class Storage:
 
         cache_key = self.directory_cache_key(location, path, env, config_key)
         with self.directory_listing(cache_key, argument, env, refresh, (query, sort, order), entry_key, config_key) as (listing, count):
+            if count is not None and self.directory_cache_key(location,path,env,self.browse_config_key(env) if config_key is not None else None) != cache_key:
+                with self.browse_cache_lock:
+                    self.browse_cache.pop(cache_key,None)
+                raise ValueError('存储目录或连接已变化，请刷新后重试。')
             limit = BROWSE_PAGE + 1
-            if isinstance(listing, (wevia_native_storage.DirectoryView, wevia_native_storage.DirectoryStream)):
+            if isinstance(listing, (wevia_native_storage.DirectoryView, wevia_native_storage.DirectoryStream, wevia_directory_disk.DiskView)):
                 boundary = None
                 if after_key is not None:
                     flag, value, folded, name, *object_id = after_key
@@ -1224,6 +1270,13 @@ class Storage:
                         row['stage'] = 'materialize'
             return {'jobs': rows}
 
+    def forget(self, source):
+        self.browse_pool.forget(source)
+        with self.browse_cache_lock:
+            for key in list(self.browse_cache):
+                if key[0] == source:
+                    del self.browse_cache[key]
+
     def reap(self):
         self.browse_pool.reap()
         self.status()
@@ -1231,6 +1284,8 @@ class Storage:
     def close(self):
         with self.lock:
             self.closed = True
+        with self.browse_cache_lock:
+            self.browse_cache.clear()
         self.browse_pool.close()
 
 
