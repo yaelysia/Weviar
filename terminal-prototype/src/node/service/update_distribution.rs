@@ -12,9 +12,17 @@ use std::process::{Command,Stdio};
 #[derive(Default)]
 pub(super) struct Jobs{
     active:Mutex<HashMap<String,MemberRef>>,
+    reaped:Mutex<Option<Instant>>,
 }
 impl Jobs{
     pub(super) fn busy(&self)->bool{!self.active.lock().unwrap().is_empty()}
+    pub(super) fn reap(&self,state:&Path){
+        let mut last=self.reaped.lock().unwrap();
+        if last.is_some_and(|t|t.elapsed()<Duration::from_secs(60)){return;}
+        *last=Some(Instant::now());
+        drop(last);
+        let _=staged::reap(state);
+    }
 }
 fn folder(state:&Path)->PathBuf{state.join("updates/distributions")}
 fn record_path(state:&Path,id:&str)->Result<PathBuf>{

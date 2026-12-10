@@ -15,10 +15,17 @@ struct Sample {
 #[derive(Default)]
 pub(super) struct Catalogs {
     samples:Mutex<HashMap<String,Sample>>,
+    sampling:Mutex<()>,
+    epoch:std::sync::atomic::AtomicU64,
 }
 
 impl Node {
     fn cloud_samples(&self,refresh:bool)->Result<(Vec<Sample>,Vec<String>)>{
+        let requested=Instant::now();
+        // Source discovery and the overview often arrive together. Reuse
+        // the first completed sample instead of duplicating all peer RPCs.
+        let _sampling=self.cloud_catalogs.sampling.lock().unwrap();
+        let epoch=self.cloud_catalogs.epoch.load(Ordering::Acquire);
         let profiles=match mesh::active(&self.state){
             Ok(profiles)=>profiles,
             Err(e)=>return Ok((vec![],vec![format!("远端云盘暂不可查询：{e}")])),
@@ -40,10 +47,11 @@ impl Node {
                     if let Some(mut sample)=old{sample.stale=true;sample.name=peer.name.clone();result.push(sample);}
                     warnings.push(format!("{}：离线",peer.name));continue;
                 }
-                if !refresh{
-                    if let Some(sample)=old.as_ref().filter(|s|s.at.elapsed()<Duration::from_secs(if s.stale{10}else{5})){
-                        result.push(sample.clone());continue;
-                    }
+                if let Some(sample)=old.as_ref().filter(|s|
+                    if refresh{s.at>=requested}else{s.at.elapsed()<Duration::from_secs(if s.stale{10}else{5})}){
+                    let mut sample=sample.clone();
+                    sample.name=peer.name.clone();
+                    result.push(sample);continue;
                 }
                 pending.push((peer,owner,old));
             }
@@ -73,8 +81,15 @@ impl Node {
                         old.clone().map(|mut s|{s.stale=true;s.name=peer.name.clone();s.at=Instant::now();s})
                     }
                 };
-                if let Some(sample)=sample{
-                    self.cloud_catalogs.samples.lock().unwrap().insert(owner.device.clone(),sample.clone());
+                if let Some(mut sample)=sample{
+                    let mut cache=self.cloud_catalogs.samples.lock().unwrap();
+                    if self.cloud_catalogs.epoch.load(Ordering::Acquire)==epoch{
+                        cache.insert(owner.device.clone(),sample.clone());
+                    }else{
+                        // The policy/capacity change overlapped this sample.
+                        // Return it as a stale observation, never a new cache.
+                        sample.stale=true;
+                    }
                     result.push(sample);
                 }
             }
@@ -177,7 +192,9 @@ impl Node {
             if action=="storage-browse"{result["connection"]=json!(generation);}
         }
         if matches!(action,"storage-cloud-policy"|"storage-cloud-capacity"){
-            self.cloud_catalogs.samples.lock().unwrap().remove(&owner.device);
+            let mut cache=self.cloud_catalogs.samples.lock().unwrap();
+            self.cloud_catalogs.epoch.fetch_add(1,Ordering::AcqRel);
+            cache.remove(&owner.device);
         }
         Ok(result)
     }

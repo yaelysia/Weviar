@@ -169,8 +169,16 @@ fn expire_prepared(root:&Path)->Result<usize>{
         if !entry.file_name().to_str().is_some_and(valid_id)||!entry.file_type()?.is_dir(){continue;}
         let folder=entry.path();
         let Ok(guard)=lock(&folder.join("stage.lock"))else{continue;};
-        if guard.try_lock().is_err(){continue;}
+        if guard.try_lock().is_err(){
+            // A sealing stage still consumes its prepared-slot capacity.
+            if read(&folder).is_ok_and(|r|r["phase"]=="prepared"){count+=1;}
+            continue;
+        }
         let Ok(mut row)=read(&folder)else{continue;};
+        if matches!(row["phase"].as_str(),Some("error"|"expired"|"complete")){
+            for file in ["witness","upload.zip","sealed.zip"]{let _=fs::remove_file(folder.join(file));}
+            continue;
+        }
         if row["phase"]=="prepared"{
             if now().saturating_sub(row["created"].as_u64().unwrap_or(0))>86400{
                 update(&folder,&mut row,"expired",None)?;
@@ -181,6 +189,23 @@ fn expire_prepared(root:&Path)->Result<usize>{
         }
     }
     Ok(count)
+}
+
+pub(crate) fn reap(state:&Path)->Result<()>{
+    let root=state.join("updates/incoming");
+    if !root.is_dir(){return Ok(());}
+    let guard=lock(&root.join("admission.lock"))?;
+    if guard.try_lock().is_err(){return Ok(());}
+    expire_prepared(&root)?;
+    // recover_install obtains operation/stage locks nonblocking, and never
+    // starts or replays an updater.
+    for entry in fs::read_dir(&root)?{
+        let entry=entry?;
+        if !entry.file_name().to_str().is_some_and(valid_id)||!entry.file_type()?.is_dir(){continue;}
+        let folder=entry.path();
+        if let Ok(mut row)=read(&folder){recover_install(state,&folder,&mut row)?;}
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare(app:&Path,state:&Path,request:&Request)->Result<Value>{
@@ -324,10 +349,16 @@ fn recover_install(state:&Path,folder:&Path,row:&mut Value)->Result<()>{
     if row["phase"]!="installing"{return Ok(());}
     let status=json_file(&state.join("updates/status.json")).unwrap_or(Value::Null);
     let current=json_file(&state.join("updates/current.json")).unwrap_or(Value::Null);
-    if interrupted_committed(row,&status,&current){
-        update(folder,row,"complete",Some("已核实原安装提交记录。".into()))?;
+    let (phase,message)=if interrupted_committed(row,&status,&current){
+        ("complete","已核实原安装提交记录。")
     }else{
-        update(folder,row,"error",Some("原安装进程已中断，未确认安装成功。请检查目标节点运行版本。".into()))?;
+        ("error","原安装进程已中断，未确认安装成功。请检查目标节点运行版本。")
+    };
+    update(folder,row,phase,Some(message.into()))?;
+    if status["request_id"]==row["request"]["id"]&&matches!(status["phase"].as_str(),Some("checking"|"switching")){
+        let mut report=status;
+        report["phase"]=json!(phase);report["message"]=json!(message);
+        record(&state.join("updates/status.json"),&report)?;
     }
     for file in ["witness","upload.zip","sealed.zip"]{let _=fs::remove_file(folder.join(file));}
     Ok(())

@@ -148,6 +148,7 @@ impl Runtime {
             Ok(v)=>v,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into())
         };
         let peers=host.peers()?;
+        let active=crate::node::mesh::active(&self.state).ok();
         for entry in entries{
             let entry=entry?;
             if entry.path().extension().and_then(|v|v.to_str())!=Some("json"){continue;}
@@ -158,21 +159,29 @@ impl Runtime {
                 Err(std::fs::TryLockError::Error(e))=>return Err(e.into()),
             }
             if !entry.path().try_exists()?{continue;}
-            let row=crate::node::json_file(&entry.path())?;
+            let mut row=crate::node::json_file(&entry.path())?;
             let id=row["job"].as_str().filter(|s|super::dispatch_receipt::valid_id(s)).context("无效的复制任务编号。")?;
             if receipt(&self.folder().join(id))?.is_some_and(|r|r["phase"]=="running"){continue;}
             let executor:MemberRef=serde_json::from_value(row["executor"].clone())?;
-            let mut complete=true;
-            for g in row["grants"].as_array().context("无效的资源占用记录。")?{
+            let grants=row["grants"].as_array().context("无效的资源占用记录。")?;
+            let mut remaining=Vec::new();
+            for g in grants{
                 let owner:MemberRef=serde_json::from_value(g["owner"].clone())?;
                 let Some(peer)=peers.iter().find(|p|p.endpoint==owner.device&&p.mesh_member.as_deref()==Some(owner.member.as_str())&&p.mesh_incarnation.as_deref()==Some(owner.incarnation.as_str()))else{
                     // A removed owner will revoke the grant independently.
-                    complete&=crate::node::mesh::active(&self.state).is_ok_and(|ms|!ms.iter().any(|p|MemberRef::from(p)==owner));continue
+                    if !active.as_ref().is_some_and(|ms|!ms.iter().any(|p|MemberRef::from(p)==owner)){remaining.push(g.clone());}
+                    continue
                 };
-                complete&=host.resource_peer(peer,"resource-release",&json!({"executor":executor,"owner":owner,"grant":g["grant"],"cancel":true}))
-                    .is_ok_and(|r|r["released"]==true);
+                if peer.status=="offline"||!host.resource_peer(peer,"resource-release",&json!({"executor":executor,"owner":owner,"grant":g["grant"],"cancel":true}))
+                    .is_ok_and(|r|r["released"]==true){
+                    remaining.push(g.clone());
+                }
             }
-            if complete{fs::remove_file(entry.path())?;drop(lock);let _=fs::remove_file(lock_path);}
+            if remaining.is_empty(){fs::remove_file(entry.path())?;drop(lock);let _=fs::remove_file(lock_path);}
+            else if remaining.len()!=grants.len(){
+                row["grants"]=json!(remaining);
+                lifetime::persist(&entry.path(),&row)?;
+            }
         }
         Ok(())
     }

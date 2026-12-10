@@ -500,6 +500,7 @@ impl Node {
         #[cfg(unix)]
         components::reap_terminal_launchers();
         self.storage.reap();
+        self.distribution_jobs.reap(&self.state);
         self.storage.recover_helpers(self);
         if self.state.join("storage-resource-out").is_dir() && !self.resource_recovery.swap(true,Ordering::AcqRel){
             if let Some(node)=self.this.upgrade(){std::thread::spawn(move||{
