@@ -16,6 +16,7 @@ import posixpath
 import re
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -31,6 +32,8 @@ from wevia_update import fcntl, read_json, write_json
 import wevia_cloud
 import wevia_browse_pool
 import wevia_native_storage
+import wevia_storage_lifetime
+import wevia_directory_disk
 
 ROOT = Path(__file__).resolve().parent
 RC_NAME = 'rclone' + SUFFIX
@@ -101,7 +104,7 @@ class DirectorySnapshot:
             if len(self.indexes) >= BROWSE_CACHE_VIEWS:
                 self.indexes.popitem(last=False)
             query, sort, order = view
-            if isinstance(self.entries, wevia_native_storage.DirectoryIndex):
+            if isinstance(self.entries, (wevia_native_storage.DirectoryIndex, wevia_directory_disk.DiskIndex)):
                 ordered = self.entries.view(query, sort, order == 'desc')
                 self.indexes[view] = ordered
                 return ordered
@@ -698,6 +701,45 @@ class Storage:
                 if snapshot.entries is not None:
                     snapshot.weight = charge
 
+    def reclaim_disk_snapshot(self, key, snapshot):
+        with self.browse_cache_lock:
+            if self.browse_cache.get(key) is not snapshot:
+                return False
+            for old, item in list(self.browse_cache.items()):
+                if item is snapshot or item.lock.locked():
+                    continue
+                index=item.entries
+                if isinstance(index,wevia_directory_disk.DiskIndex) or getattr(index,'disk_backend',False):
+                    del self.browse_cache[old]
+                    return True
+            return False
+
+    def load_disk_snapshot(self, key, snapshot, listing):
+        reserved = self.reserve_browse_bytes(key, snapshot, wevia_directory_disk.MEMORY)
+        if not reserved:
+            return False
+        try:
+            lib = wevia_native_storage.native.library()
+            while True:
+                listing.seek(0)
+                if lib is not None and hasattr(wevia_native_storage.bind(lib), 'wevia_storage_disk_open'):
+                    index = wevia_native_storage.DirectoryIndex.read_disk(lib, listing)
+                else:
+                    index = wevia_directory_disk.DiskIndex.read(listing_entries(listing), modification_key)
+                if index is not None:
+                    break
+                if not self.reclaim_disk_snapshot(key,snapshot):
+                    return False
+            snapshot.entries = index
+            snapshot.weight = wevia_directory_disk.MEMORY
+            snapshot.expires = time.monotonic() + BROWSE_CACHE_SECONDS
+            return True
+        except (OSError, ValueError, sqlite3.Error):
+            return False
+        finally:
+            with self.browse_cache_lock:
+                self.browse_build_bytes -= wevia_directory_disk.MEMORY
+
     def pooled_location(self, key, env):
         if key is None or key[0] == 'local':
             return None
@@ -776,12 +818,13 @@ class Storage:
                     if config_key is not None and self.browse_config_key(env) != config_key:
                         yield streaming_listing(listing, view), None
                         return
-                    # A listing can fit on disk but exceed the decoded budget.
-                    # Stream its next pages directly rather than displacing the
-                    # other cached directories on every retry.
                     retry_later = size == snapshot.stream_bytes and time.monotonic() < snapshot.expires
-                    if key is not None and size <= BROWSE_CACHE_BYTES and not retry_later:
-                        if not self.load_snapshot(key, snapshot, listing):
+                    if key is not None and not retry_later:
+                        if size <= BROWSE_CACHE_BYTES:
+                            self.load_snapshot(key, snapshot, listing)
+                        if snapshot.entries is None:
+                            self.load_disk_snapshot(key, snapshot, listing)
+                        if snapshot.entries is None:
                             snapshot.stream_bytes = size
                             snapshot.expires = time.monotonic() + BROWSE_CACHE_SECONDS
                     if snapshot.entries is None:
@@ -790,7 +833,7 @@ class Storage:
                         return
             total = len(snapshot.entries)
             ordered = snapshot.sorted_view(view, entry_key)
-        yield ordered, total
+            yield ordered, total
 
     def browse(self, location, after=None, query='', sort='name', order='asc', refresh=False):
         # Do not let slow directory scans exhaust the node's HTTP request slots.
@@ -884,8 +927,12 @@ class Storage:
 
         cache_key = self.directory_cache_key(location, path, env, config_key)
         with self.directory_listing(cache_key, argument, env, refresh, (query, sort, order), entry_key, config_key) as (listing, count):
+            if count is not None and self.directory_cache_key(location,path,env,self.browse_config_key(env) if config_key is not None else None) != cache_key:
+                with self.browse_cache_lock:
+                    self.browse_cache.pop(cache_key,None)
+                raise ValueError('存储目录或连接已变化，请刷新后重试。')
             limit = BROWSE_PAGE + 1
-            if isinstance(listing, (wevia_native_storage.DirectoryView, wevia_native_storage.DirectoryStream)):
+            if isinstance(listing, (wevia_native_storage.DirectoryView, wevia_native_storage.DirectoryStream, wevia_directory_disk.DiskView)):
                 boundary = None
                 if after_key is not None:
                     flag, value, folded, name, *object_id = after_key
@@ -1084,21 +1131,11 @@ class Storage:
     def records(self):
         folder = self.node.state / 'storage-transfers'
         jobs = []
-        for journal in folder.glob('*/job.json'):
-            if not re.fullmatch('[0-9a-f]{32}', journal.parent.name):
+        for job_folder in folder.glob('*/'):
+            if not re.fullmatch('[0-9a-f]{32}', job_folder.name):
                 continue
-            row = read_json(journal, {})
-            if row.get('phase') == 'running':
-                with (journal.parent / 'worker.lock').open('a') as lock:
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        pass
-                    else:
-                        row = read_json(journal, {})
-                        if row.get('phase') == 'running' and (row.get('started') or time.time() - row['created'] > 15):
-                            fail_transfer(row, {'code': 'interrupted', 'message': INTERRUPTED})
-                            write_json(journal, row)
+            journal = job_folder / 'job.json'
+            row = wevia_storage_lifetime.receipt(job_folder)
             if row:
                 if row.get('phase') == 'error' and 'failure' not in row:
                     message = row.get('error') or 'Rclone 执行失败。'
@@ -1107,7 +1144,7 @@ class Storage:
                     row['failure'] = {'code': codes.get(message, 'transfer_failed'), 'message': message}
                 row['id'] = journal.parent.name
                 jobs.append(row)
-        return sorted(jobs, key=lambda row: row['created'], reverse=True)
+        return sorted(jobs, key=lambda row: row.get('created', 0), reverse=True)
 
     def start_copy(self, command, env, name, target, mkdir, *, source=None, destination=None, directory=None,
                    expected_bytes=None):
@@ -1131,7 +1168,7 @@ class Storage:
             identifier = uuid.uuid4().hex
             job = folder / identifier
             job.mkdir(mode=0o700)
-            row = {'id': identifier, 'name': name, 'target': target, 'phase': 'running', 'created': now,
+            row = {'id': identifier, 'name': name, 'target': target, 'phase': 'running', 'created': now, 'lifetime_version': 1, 'lifecycle': 'active',
                    'source': source, 'destination': destination, 'directory': directory}
             if remotes:
                 row['cloud_month'] = period
@@ -1162,9 +1199,9 @@ class Storage:
     def wait_for_copy(self, identifier, worker, row):
         worker.wait()
         with self.lock:
-            if identifier not in self.finished_transfers:
-                self.invalidate_transfer(row)
-                self.finished_transfers.add(identifier)
+            self.invalidate_transfer(row)
+            # status() invalidates again when the last actual writer stops;
+            # worker exit alone cannot consume that terminal transition.
 
     def job_folder(self, identifier):
         if not isinstance(identifier, str) or not re.fullmatch('[0-9a-f]{32}', identifier):
@@ -1233,9 +1270,22 @@ class Storage:
                         row['stage'] = 'materialize'
             return {'jobs': rows}
 
+    def forget(self, source):
+        self.browse_pool.forget(source)
+        with self.browse_cache_lock:
+            for key in list(self.browse_cache):
+                if key[0] == source:
+                    del self.browse_cache[key]
+
+    def reap(self):
+        self.browse_pool.reap()
+        self.status()
+
     def close(self):
         with self.lock:
             self.closed = True
+        with self.browse_cache_lock:
+            self.browse_cache.clear()
         self.browse_pool.close()
 
 
@@ -1254,20 +1304,13 @@ def run_transfer(commands, folder, log):
     for command in commands:
         if (folder / 'cancel').exists():
             return 'cancelled'
-        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=log, **BACKGROUND) as process:
-            while process.poll() is None:
+        with wevia_storage_lifetime.Writer(command, folder, log) as writer:
+            while (status := writer.poll()) is None:
                 if (folder / 'cancel').exists():
-                    process.terminate()
-                    try:
-                        process.wait(timeout=4)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
+                    writer.cancel()
                     return 'cancelled'
-                with suppress(subprocess.TimeoutExpired):
-                    process.wait(timeout=.2)
-        if process.returncode:
+                time.sleep(.1)
+        if status:
             return 'error'
     return 'complete'
 
@@ -1282,17 +1325,26 @@ def transfer_worker(folder):
         try:
             request = json.load(sys.stdin)
             commands = request['commands']
-            row['started'] = True
-            write_json(journal, row)
+            row.update(started=True, lifetime_version=1, lifecycle='active')
+            wevia_storage_lifetime.write_json(journal, row)
             with (folder / 'transfer.log').open('ab', buffering=0) as log:
                 row['phase'] = run_transfer(commands, folder, log)
             if row['phase'] == 'error':
                 fail_transfer(row, transfer_failure(log_tail(folder)))
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             fail_transfer(row, {'code': 'transfer_failed', 'message': str(error)})
+        if wevia_storage_lifetime.recover(folder, row):
+            wevia_storage_lifetime.write_json(journal, row)
+            return
+        # A rejected start gate or an exited writer may be observed before
+        # cancellation. Settle it only after recovery proves all writers gone.
+        if (folder / 'cancel').exists():
+            row['phase'] = 'cancelled'
+            row.pop('error', None)
+            row.pop('failure', None)
         if row.get('cloud_month'):
             row['cloud_bytes'] = wevia_cloud.measure_file(folder / 'transfer.log')
-        write_json(journal, row)
+        wevia_storage_lifetime.write_json(journal, row)
 
 
 if __name__ == '__main__':

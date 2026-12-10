@@ -36,7 +36,7 @@ fn file_identity(file: &File, _: &fs::Metadata) -> Option<(u64, u128)> {
     (result != 0 && id != 0).then_some((info.VolumeSerialNumber, id))
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MetadataStamp {
     pub modified: std::time::SystemTime,
     size: u64,
@@ -487,6 +487,10 @@ pub fn is_slot_app(app: &Path) -> bool {
 pub mod events;
 
 pub mod http;
+#[cfg(unix)]
+mod owner_relay;
+#[cfg(unix)]
+pub use owner_relay::relay as relay_owner;
 #[cfg(windows)]
 mod owner_pipe;
 #[cfg(windows)]

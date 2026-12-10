@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import uuid
 
 
 def trace(stage, **values):
@@ -123,7 +124,8 @@ def verify(launcher, rclone, root):
             # Termination while START is pending must clean up the proofs even
             # if OpenSSH still has the input pipe open.
             env = {**os.environ, 'PATH': str(Path(rclone).parent) + os.pathsep + os.environ.get('PATH', '')}
-            request = {'op': 'upload', 'directory': True, 'folder': protocol(base),
+            nonce = uuid.uuid4().hex
+            request = {'op': 'upload', 'lifetime_nonce': nonce, 'directory': True, 'folder': protocol(base),
                        'target': protocol(base / 'cancelled')}
             with subprocess.Popen([launcher, '__storage-helper'], env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as peer:
@@ -134,6 +136,10 @@ def verify(launcher, rclone, root):
                 assert peer.wait(timeout=5) != 0
             assert not list(base.glob('.wevia-path-*'))
             assert not (base / 'cancelled').exists()
+            control = subprocess.run([launcher, '__storage-helper'], env=env,
+                input=(json.dumps({'op':'lifetime-ack','nonce':nonce})+'\n').encode(),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=True)
+            assert json.loads(control.stdout)['terminal'] is True
 
         for mode in ('copy', 'readonly', 'lost', 'upload'):
             folder = base / mode
@@ -167,7 +173,9 @@ def verify(launcher, rclone, root):
                            env=env, timeout=90, check=True)
             receipt = json.loads((job / 'job.json').read_text(encoding='utf-8'))
             traces = (folder / 'trace.jsonl').read_text(encoding='utf-8').splitlines() if (folder / 'trace.jsonl').exists() else []
-            assert receipt['phase'] == ('error' if mode == 'lost' else 'complete'), (mode, receipt, traces)
+            assert receipt['phase'] == ('running' if mode == 'lost' else 'complete'), (mode, receipt, traces)
+            if mode == 'lost':
+                assert receipt['lifecycle'] == 'unknown'
             assert fallback.exists() == (mode == 'readonly'), (mode, receipt, traces)
             if directory:
                 assert (job / 'archive.sent').exists()
@@ -182,6 +190,17 @@ def verify(launcher, rclone, root):
             if mode == 'copy':
                 assert (job / 'proofs.done').is_file()
             assert not list(dest.glob('.wevia-path-*'))
+            # A lost START reply leaves the sender reserved until this exact
+            # receiving nonce has a durable terminal receipt. Never replay copy.
+            remote = json.loads((job / 'helper.json').read_text(encoding='utf-8'))
+            for operation in ('lifetime-status','lifetime-ack'):
+                control = subprocess.run([launcher,'__storage-helper'],env=env,
+                    input=(json.dumps({'op':operation,'nonce':remote['nonce']})+'\n').encode(),
+                    stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10,check=True)
+                result = json.loads(control.stdout)
+                assert result['nonce'] == remote['nonce'] and result['terminal'] is True
+                if mode in ('copy','lost','upload'):
+                    assert result['phase'] == 'complete'
 
 
 if __name__ == '__main__':

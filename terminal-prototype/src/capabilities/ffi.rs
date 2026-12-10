@@ -33,6 +33,7 @@ impl Host for Bridge {
         if let Some(url) = value.as_str() {
             return Ok(Component {
                 url: url.into(),
+                owner_url: Some(url.into()),
                 pairing: (device == "local").then(|| "local".into()),
             });
         }

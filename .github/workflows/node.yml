@@ -90,9 +90,16 @@ jobs:
         run: cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml
       - name: 三节点离线入域、真实 SSH 和 SFTP 撤权
         if: runner.os == 'Linux'
-        run: python -B -m unittest -v tests.test_native_mesh
+        run: python -B -m unittest -v tests.test_native_mesh tests.test_mesh_project_sync
       - name: 验证原生业务入口及兼容适配
         run: python -B -m unittest -v tests.test_native_system tests.test_native_peer tests.test_native_codex tests.test_native_http tests.test_node_codex_dispatch tests.test_project_agents_mcp tests.test_github_events tests.test_skill_references
+      - name: 验证审计修复的账户、输入、生命周期和磁盘索引
+        shell: bash
+        run: |
+          binary=wevia
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=wevia.exe; fi
+          export WEVIA_TEST_BINARY="$PWD/terminal-prototype/target/release/$binary"
+          python -B -m unittest -v tests.test_account_boundaries tests.test_console_backend tests.test_console_proxy tests.test_local_rpc_owner tests.test_windows_compat tests.test_input_delivery tests.test_agent_lifecycle tests.test_agent_scaling tests.test_cloud_ledger_queries tests.test_storage_lifetime tests.test_storage_disk
       - name: 验证节点能力与更新流程
         shell: bash
         run: |
@@ -140,6 +147,11 @@ jobs:
           if not binary.is_file():
               raise RuntimeError(f'发行版 Rclone 未就绪：{binary}')
           os.environ['PATH'] = str(binary_dir) + os.pathsep + os.environ['PATH']
+          os.environ['WEVIA_TEST_LIFETIME_RCLONE'] = str(binary)
+          os.environ['WEVIA_TEST_BINARY'] = str(Path('terminal-prototype/target/release',
+              'wevia.exe' if os.name == 'nt' else 'wevia').resolve())
+          subprocess.run([sys.executable, '-B', '-m', 'unittest', '-v',
+                          'tests.test_storage_lifetime.LifetimeTest.test_distribution_rclone_keeps_lifetime_after_worker_crash'], check=True)
           subprocess.run([sys.executable, '-B', '-m', 'unittest', 'tests.test_storage_browse',
                           'tests.test_storage_metadata', 'tests.test_wevia_storage',
                           'tests.test_node_performance',

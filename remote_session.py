@@ -1,5 +1,6 @@
 """VPS session worker and file operations. Deployed by the local workbench."""
 import base64
+from contextlib import contextmanager
 import hashlib
 try:
     import fcntl
@@ -158,6 +159,181 @@ def native_request_path(control, identifier):
     return control / 'requests' / (hashlib.sha256(identifier.encode()).hexdigest() + '.json')
 
 
+@contextmanager
+def input_lock(control):
+    with (control / 'message.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def input_record(control, identifier):
+    """Caller holds message.lock. Only an explicit receipt proves delivery."""
+    old_receipt = None
+    queued = None
+    for directory in ('sent', 'inflight', 'native-sent', 'inbox', 'native-inbox'):
+        path = control / directory / (identifier + '.json')
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            continue
+        delivery = data.get('delivery', {})
+        if delivery.get('version') == 2 and delivery.get('state') == 'confirmed':
+            return path, data
+        if directory in ('sent', 'native-sent'):
+            old_receipt = old_receipt or (path, data)
+        elif directory == 'inflight':
+            return path, data
+        else:
+            queued = queued or (path, data)
+    return old_receipt or queued or (None, None)
+
+
+def input_receipt(path, data):
+    if data is None:
+        return {'delivery_state': 'missing'}
+    delivery = data.get('delivery', {})
+    state = delivery.get('state') if delivery.get('version') == 2 else None
+    if path.parent.name in ('sent', 'native-sent') and state != 'confirmed':
+        state = 'legacy_unverified'
+    if state not in ('queued', 'submitted', 'uncertain', 'confirmed'):
+        state = 'queued' if path.parent.name in ('inbox', 'native-inbox') else 'legacy_unverified'
+    return {'delivery_state': state, 'session_id': delivery.get('session_id'),
+            **({'reason': delivery['reason']} if delivery.get('reason') else {})}
+
+
+def confirm_input(control, event, offset):
+    identifier = event.get('uuid')
+    if (event.get('type') != 'user' or not isinstance(identifier, str)
+            or not re.fullmatch(r'[a-f0-9-]{36}', identifier) or not event.get('session_id')):
+        return False
+    with input_lock(control):
+        _path, data = input_record(control, identifier)
+        delivery = (data or {}).get('delivery', {})
+        if delivery.get('version') != 2 or delivery.get('session_id') != event['session_id']:
+            return False
+        if delivery.get('state') not in ('submitted', 'uncertain', 'confirmed'):
+            return False
+        sent = control / 'sent'
+        sent.mkdir(exist_ok=True)
+        save(sent / (identifier + '.json'), {'id': identifier, 'delivery': {
+            'version': 2, 'state': 'confirmed', 'session_id': event['session_id'], 'confirmed_offset': offset}})
+        # Receipt publication is the commit point. A crash during cleanup is
+        # harmless: retries consult confirmed before any duplicate queue copy.
+        for directory in ('inflight', 'inbox', 'native-inbox'):
+            (control / directory / (identifier + '.json')).unlink(missing_ok=True)
+        return True
+
+
+def claim_input(control, path, state):
+    """Persist the attempt before the first possible stdin byte; never replay it."""
+    with input_lock(control):
+        existing, data = input_record(control, path.stem)
+        if existing != path or input_receipt(existing, data)['delivery_state'] != 'queued':
+            if existing != path and existing is not None and input_receipt(existing, data)['delivery_state'] in ('submitted', 'uncertain', 'confirmed'):
+                path.unlink(missing_ok=True)
+            return None
+        wire = dict(data['wire']) if 'wire' in data else user_input(data, state)
+        identifier = wire.get('uuid') or path.stem
+        if identifier != path.stem:
+            raise ValueError('Queued user message identity does not match its filename')
+        previous = data.get('delivery', {}).get('session_id') or wire.get('session_id')
+        current = state.get('session_id')
+        if not current:
+            raise ValueError('原生会话尚未确认，消息仍在队列中')
+        log = (control / 'stream.jsonl').stat()
+        delivery = {'version': 2, 'state': 'submitted', 'session_id': previous or current,
+                    'generation': state['generation'], 'stream_offset': log.st_size,
+                    'stream_identity': [log.st_dev, log.st_ino]}
+        if previous and previous != current:
+            delivery.update(state='uncertain', reason='原生会话已变化，原消息已保留')
+        data.update(id=identifier, delivery=delivery)
+        save(path, data)
+        inflight = control / 'inflight'
+        inflight.mkdir(exist_ok=True)
+        replace_file(path, inflight / path.name)
+        if delivery['state'] == 'uncertain':
+            return None
+        wire['session_id'] = current
+        return wire
+
+
+def uncertain_input(control, identifier, reason):
+    with input_lock(control):
+        path, data = input_record(control, identifier)
+        if data is not None and input_receipt(path, data)['delivery_state'] == 'submitted':
+            data['delivery'].update(state='uncertain', reason=reason)
+            save(path, data)
+
+
+def queued_order(path):
+    try:
+        return path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return -1
+
+
+def submit_input(control, path, state, write):
+    wire = claim_input(control, path, state)
+    if wire is None:
+        return False
+    try:
+        write(wire)
+    except BaseException:
+        uncertain_input(control, path.stem, '写入 CLI 时中断，是否接收尚未确认')
+        raise
+    return True
+
+
+def recover_inputs(control, state, reason=None, identifiers=None):
+    """Search only for positive echoes, once at a lifecycle boundary."""
+    pending = {}
+    with input_lock(control):
+        if identifiers is None:
+            identifiers = {p.stem for directory in ('inflight', 'inbox', 'native-inbox')
+                           for p in (control / directory).glob('*.json')}
+        for identifier in identifiers:
+            path, data = input_record(control, identifier)
+            if data is not None and input_receipt(path, data)['delivery_state'] == 'confirmed':
+                for directory in ('inflight', 'inbox', 'native-inbox'):
+                    (control / directory / (identifier + '.json')).unlink(missing_ok=True)
+                continue
+            if data is None or input_receipt(path, data)['delivery_state'] not in ('submitted', 'uncertain'):
+                continue
+            # A crash between metadata publication and rename must not turn
+            # the attempted message back into an automatically replayable one.
+            if path.parent.name != 'inflight':
+                (control / 'inflight').mkdir(exist_ok=True)
+                replace_file(path, control / 'inflight' / path.name)
+            pending[identifier] = data['delivery']
+    if not pending:
+        return
+    try:
+        with (control / 'stream.jsonl').open('rb') as stream:
+            meta = os.fstat(stream.fileno())
+            eligible = {key: value for key, value in pending.items()
+                        if value.get('stream_identity') == [meta.st_dev, meta.st_ino]
+                        and isinstance(value.get('stream_offset'), int) and 0 <= value['stream_offset'] <= meta.st_size}
+            if eligible:
+                stream.seek(min(value['stream_offset'] for value in eligible.values()))
+                while line := stream.readline():
+                    if not line.endswith(b'\n'):
+                        break
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    delivery = eligible.get(event.get('uuid'))
+                    if delivery and stream.tell() - len(line) >= delivery['stream_offset']:
+                        confirm_input(control, event, stream.tell())
+    except OSError:
+        pass  # Missing history is not evidence that the CLI never received it.
+    for identifier, delivery in pending.items():
+        if reason or delivery.get('generation') != state.get('generation'):
+            uncertain_input(control, identifier, reason or '原 CLI 进程已更换，交付结果尚未确认')
+
+
 def read_native_output(control, state, lifecycle=None):
     log = control / 'stream.jsonl'
     offset = state['control_offset']
@@ -172,7 +348,9 @@ def read_native_output(control, state, lifecycle=None):
             except ValueError:
                 continue
             kind = event.get('type')
-            if event.get('session_id'):
+            if kind == 'user':
+                confirm_input(control, event, offset)
+            if event.get('session_id') and (kind != 'user' or not state.get('session_id') or event['session_id'] == state['session_id']):
                 state['session_id']=event['session_id']
             if event.get('permissionMode'):
                 state['permission_mode']=event['permissionMode']
@@ -225,6 +403,7 @@ def native_status(control, state):
             if not any((control/folder/name).exists() for folder in ('native-inbox','native-sent')):
                 pending.append(item)
     return {'api_version':state.get('api_version',1),'requests':pending,'generation':state.get('generation'),
+            'input_delivery_version':state.get('input_delivery_version'),
             **({'github_event_watch':True} if state.get('github_event_watch') else {}),
             'commands':state.get('commands',[]),'permission_mode':state.get('permission_mode','auto'),
             'last_control_result':state.get('last_control_result'),
@@ -319,7 +498,7 @@ def follow(x, stopping=lambda:False, on_frame=None, request_stream=None):
             try:
                 message=json.loads(line)
                 request=message['request']
-                if request.get('op') not in ('message','control_roundtrip','runtime_settings','capture','release','git_sync_action') and not request.get('op','').startswith('project_sync_'):
+                if request.get('op') not in ('message','message_status','control_roundtrip','runtime_settings','capture','release','git_sync_action') and not request.get('op','').startswith('project_sync_'):
                     raise ValueError('Unsupported live control operation')
                 if request.get('op')=='git_sync_action' and request.get('action') not in ('check','describe'):
                     raise ValueError('Git mutations require a separate request')
@@ -345,7 +524,7 @@ def follow(x, stopping=lambda:False, on_frame=None, request_stream=None):
             status = {k:v for k,v in value.items() if k not in ('chunk','offset','eof')}
             status['state'] = {k:v for k,v in status['state'].items() if k != 'control_offset'}
             if status != previous:
-                emit('status',{**value,'rpc_api_version':6} if request_stream is not None else value)
+                emit('status',{**value,'rpc_api_version':7} if request_stream is not None else value)
                 previous = status
             elif value['offset'] != offset or time.monotonic() >= heartbeat:
                 emit('data',{k:value[k] for k in ('offset','chunk','eof')})
@@ -372,6 +551,9 @@ def worker(config_path):
 def _worker(config):
     import sync_runtime
     root, project, control = session_paths(config)
+    if not config.get('session_id') and not config.get('new_session_id'):
+        config = {**config, 'new_session_id': str(uuid.uuid4())}
+        save(control / 'launch.json', config)
     endpoint = {'type': 'http', 'url': config['mcp_url']}
     if config.get('mcp_token'):
         endpoint['headers'] = {'Authorization': 'Bearer ' + config['mcp_token']}
@@ -431,13 +613,14 @@ def _worker(config):
     state = {'phase': 'starting', 'worker_pid': os.getpid(), 'session_id': config.get('session_id') or config.get('new_session_id'),
              'model': config.get('model'), 'effort': config.get('effort'), 'tmux_session': config.get('tmux_session'),
              'manager': config.get('manager'),
-             'api_version':2,'github_event_watch':True,'sync_guard_version':sync_runtime.GUARD_VERSION,'generation':uuid.uuid4().hex,'permission_mode':config.get('permission_mode'),'initialized':False,
+             'api_version':2,'input_delivery_version':2,'github_event_watch':True,'sync_guard_version':sync_runtime.GUARD_VERSION,'generation':uuid.uuid4().hex,'permission_mode':config.get('permission_mode'),'initialized':False,
              'initialize_id':'initialize-'+uuid.uuid4().hex,
              'control_offset':(control/'stream.jsonl').stat().st_size if (control/'stream.jsonl').exists() else 0}
     lease = sync_runtime.TurnLease(root)
     child = None
     restarting = False
     try:
+        recover_inputs(control, state)
         save(control/'session.json',state)
         while not lease.acquire():
             if (control/'stop').exists():return
@@ -471,7 +654,7 @@ def _worker(config):
                         for event in ('UserPromptSubmit','Stop','StopFailure')}}})
             sent = control / 'sent'
             sent.mkdir(exist_ok=True)
-            has_history = bool(config.get('session_id')) or any(sent.glob('*.json'))
+            has_history = bool(config.get('session_id')) or any(sent.glob('*.json')) or any((control/'inflight').glob('*.json'))
             waiting_for_roots = False
             native_inbox = control/'native-inbox';native_inbox.mkdir(exist_ok=True)
             native_sent = control/'native-sent';native_sent.mkdir(exist_ok=True)
@@ -503,8 +686,9 @@ def _worker(config):
                     break
                 pending=list(native_inbox.glob('*.json'))
                 if state['initialized']:pending.extend((control/'inbox').glob('*.json'))
-                for message in sorted(pending,key=lambda p:p.stat().st_mtime_ns):
-                    data=json.loads(message.read_text(encoding='utf-8'))
+                for message in sorted(pending,key=queued_order):
+                    try:data=json.loads(message.read_text(encoding='utf-8'))
+                    except FileNotFoundError:continue
                     native_user = message.parent == native_inbox and data['wire'].get('type') == 'user'
                     if native_user and not state['initialized']:
                         continue
@@ -528,13 +712,9 @@ def _worker(config):
                             return renewed
                     if message.parent != native_inbox:
                         if not lease.acquire():continue
-                        turn_active=True;state['phase']='working';save(control/'session.json',state)
-                        write(user_input(data,state))
-                        replace_file(message, sent/message.name)
-                        has_history = True
-                        # The durable transcript and attachment files own the content.
-                        # Only the receipt filename is needed for retry deduplication.
-                        save(sent/message.name, {'id':data['id']})
+                        if submit_input(control,message,state,write):
+                            has_history = True
+                            turn_active=True;state['phase']='working';save(control/'session.json',state)
                         continue
                     wire=data['wire']
                     if wire.get('type')=='user':
@@ -543,9 +723,10 @@ def _worker(config):
                         # belong to the resumed session, not the old process.
                         if not state['initialized']:continue
                         if not lease.acquire():continue
-                        turn_active=True;state['phase']='working';save(control/'session.json',state)
-                        write({**wire,'session_id':state.get('session_id') or ''})
-                        has_history = True
+                        if submit_input(control,message,state,write):
+                            has_history = True
+                            turn_active=True;state['phase']='working';save(control/'session.json',state)
+                        continue
                     elif data['generation']==state['generation']:
                         if wire.get('type')=='control_response':
                             path=native_request_path(control,wire['response']['request_id'])
@@ -574,6 +755,7 @@ def _worker(config):
             code = child.returncode if child is not None else None
             state.update(phase='starting' if restarting else 'stopped' if (control / 'stop').exists() else 'error',
                          returncode=code, signal=signal.Signals(-code).name if code is not None and code < 0 else None)
+            recover_inputs(control, state, reason='CLI 已结束，交付结果尚未确认')
             save(control / 'session.json', state)
 
 
@@ -968,6 +1150,21 @@ def dispatch(x):
         bundle.unlink(missing_ok=True)
         return result
     if op == 'start':
+        # An attempted input may have created native history even without an
+        # echo. Continue that identity; never re-open it as a new conversation.
+        with input_lock(control):
+            attempted = [json.loads(path.read_text(encoding='utf-8')).get('delivery', {})
+                         for directory in ('inflight', 'inbox', 'native-inbox')
+                         for path in (control / directory).glob('*.json')]
+            bound = {item['session_id'] for item in attempted if item.get('session_id')
+                     and item.get('state') in ('submitted', 'uncertain')}
+        selected = x.get('session_id') or x.get('new_session_id')
+        if not selected and len(bound) == 1:
+            selected = next(iter(bound))
+        if selected in bound:
+            x = {**x, 'session_id': selected, 'new_session_id': None}
+        elif bound:
+            raise ValueError('此运行通道有未确认输入，请继续其原生会话后核对日志')
         if os.environ.get('WEVIA_CLAUDE_STATE') and os.environ.get('WEVIA_SESSION_PROGRAM'):
             with (control / 'launch.lock').open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -983,7 +1180,7 @@ def dispatch(x):
                 (control / 'launch.json').chmod(0o600)
                 state_path = control / 'session.json'
                 previous = state_path.read_bytes() if state_path.exists() else None
-                starting = {'phase': 'starting', 'manager': 'wevia',
+                starting = {'phase': 'starting', 'manager': 'wevia', 'input_delivery_version': 2,
                             'session_id': x.get('session_id') or x.get('new_session_id')}
                 save(state_path, starting)
                 try:
@@ -1022,7 +1219,7 @@ def dispatch(x):
         # written its first state yet when a new output subscriber polls.
         state_path=control/'session.json'
         previous=state_path.read_bytes() if state_path.exists() else None
-        starting={'phase':'starting','session_id':x.get('session_id') or x.get('new_session_id'),
+        starting={'phase':'starting','input_delivery_version':2,'session_id':x.get('session_id') or x.get('new_session_id'),
                   'tmux_session':tmux,'launch_id':uuid.uuid4().hex}
         save(state_path,starting)
         try:
@@ -1041,11 +1238,14 @@ def dispatch(x):
         if not re.fullmatch(r'[a-f0-9-]{36}', x['message']['id']):
             raise ValueError('Invalid message id')
         name = x['message']['id'] + '.json'
-        with (control/'message.lock').open('a') as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX)
-            if any((control / directory / name).exists() for directory in ('inbox','sent','native-inbox','native-sent')):
-                return {'queued': True}
+        with input_lock(control):
             state = json.loads((control/'session.json').read_text()) if (control/'session.json').exists() else {}
+            if state.get('input_delivery_version') != 2 and (alive(control) or state.get('phase') in
+                    ('starting', 'working', 'idle', 'waiting_input', 'waiting_sync')):
+                raise ValueError('当前 CLI 仍运行旧版输入协议；消息保留在本机队列，请在空闲时停止并继续会话以加载新版')
+            existing, data = input_record(control, x['message']['id'])
+            if existing is not None:
+                return {'queued': True, **input_receipt(existing, data)}
             if x['message'].get('origin') == 'github_event' and (
                     not state.get('session_id') or x['message'].get('expected_session_id') != state['session_id']
                     or not alive(control) or (control/'stop').exists()):
@@ -1055,13 +1255,27 @@ def dispatch(x):
                 x['message']['content'] = attachments.remote_content(control, x['message'])
                 x['message'].pop('attachments')
             user_input(x['message'], state)  # Validate mode before acknowledging.
-            # This queue is already supported by running workers. It survives CLI
-            # generations and converts to native priority only when actually sent.
             inbox = control / 'inbox'
             data = x['message']
+            data['delivery'] = {'version': 2, 'state': 'queued', 'session_id': state.get('session_id')}
             inbox.mkdir(exist_ok=True)
             save(inbox / name, data)
-            return {'queued': True}
+            return {'queued': True, **input_receipt(inbox / name, data)}
+    if op == 'message_status':
+        identifiers = x.get('ids')
+        if (not isinstance(identifiers, list) or len(identifiers) > 200
+                or any(not isinstance(key, str) or not re.fullmatch(r'[a-f0-9-]{36}', key) for key in identifiers)):
+            raise ValueError('Invalid message status batch')
+        state = json.loads((control/'session.json').read_text()) if (control/'session.json').exists() else {}
+        stopped = not alive(control)
+        with input_lock(control):
+            retry = [key for key in identifiers if (record := input_record(control, key))[1] is not None
+                     and input_receipt(*record)['delivery_state'] == 'submitted'
+                     and (stopped or record[1].get('delivery', {}).get('generation') != state.get('generation'))]
+        if retry:
+            recover_inputs(control, state, reason='原 CLI 进程已结束，交付结果尚未确认', identifiers=retry)
+        with input_lock(control):
+            return {'messages': {key: input_receipt(*input_record(control, key)) for key in identifiers}}
     if op in ('native_control','native_response'):
         state=json.loads((control/'session.json').read_text())
         if not alive(control) or state.get('api_version',1)<2:

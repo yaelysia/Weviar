@@ -51,6 +51,9 @@ pub struct Runtime {
     capacities: Arc<Capacities>,
     capacity_slots: AtomicUsize,
     finished: Mutex<std::collections::HashSet<String>>,
+    helper_recovery: Arc<AtomicBool>,
+    helper_checked: Mutex<Option<Instant>>,
+    helper_cursor: AtomicUsize,
     pub(super) jobs: Mutex<()>,
     pub(super) closed: AtomicBool,
 }
@@ -79,9 +82,9 @@ pub(super) fn receipt(folder: &Path) -> Result<Option<Value>> {
         })
     };
     let row = read();
-    if row.as_ref().is_some_and(|row| row["phase"] != "running") {
-        return Ok(row);
-    }
+    if row.as_ref().is_some_and(|value| value["phase"] != "running" && value["lifetime_version"] != 1
+        && value["failure"]["code"] != "interrupted"
+        && value["error"] != "复制进程已中断。已写入的文件保留，可查看文件明细。") { return Ok(row); }
     let lock = match OpenOptions::new()
         .read(true)
         .write(true)
@@ -99,17 +102,30 @@ pub(super) fn receipt(folder: &Path) -> Result<Option<Value>> {
         }))),
         Err(std::fs::TryLockError::Error(err)) => Err(err.into()),
         Ok(()) => {
-            let Some(mut row) = read() else { return Ok(None) };
+            let Some(mut row) = read() else {
+                let mut unknown=json!({"phase":"running","lifetime_version":1,"name":"复制任务（状态暂不可读）"});
+                return Ok(super::lifetime::recover(folder,&mut unknown)?.then_some(unknown));
+            };
+            if (row["lifetime_version"] == 1 && super::lifetime::recover(folder, &mut row)?)
+                || (row["lifetime_version"] != 1 && super::lifetime::legacy(folder, &mut row)?) {
+                crate::node::write_json(&path, &row)?;
+                return Ok(Some(row));
+            }
             if row["phase"] == "running"
                 && (row["started"].as_bool() == Some(true)
                     || row["created"].as_f64().is_some_and(|t| now() - t > 15.0))
             {
                 let message = "复制进程已中断。已写入的文件保留，可查看文件明细。";
-                row["phase"] = json!("error");
+                row["phase"] = json!(if folder.join("cancel").exists() { "cancelled" } else { "error" });
                 row["error"] = json!(message);
                 row["failure"] = json!({"code":"interrupted","message":message});
-                crate::node::write_json(&path, &row)?;
+                if row["cloud_month"].as_str().is_some_and(|s| !s.is_empty()) {
+                    row["cloud_bytes"] = json!(File::open(folder.join("transfer.log"))
+                        .and_then(|f| super::traffic::scan(f, 0, None, 0.0, 0.0, true)).ok().and_then(|s|s.count));
+                }
+                super::lifetime::persist(&path, &row)?;
             }
+            if row["phase"] == "running" && row["lifecycle"] == "finished" { row["lifecycle"] = json!("active"); }
             Ok(Some(row))
         }
     }
@@ -167,6 +183,9 @@ impl Runtime {
             capacities: Arc::default(),
             capacity_slots: AtomicUsize::new(0),
             finished: Mutex::new(Default::default()),
+            helper_recovery: Arc::default(),
+            helper_checked: Mutex::new(None),
+            helper_cursor: AtomicUsize::new(0),
             jobs: Mutex::new(()),
             closed: AtomicBool::new(false),
         }
@@ -187,21 +206,69 @@ impl Runtime {
             .any(|j| j["phase"] == "running"))
     }
     pub fn reap(&self) {
+        // Recovery/cancellation must advance without an open storage panel.
+        let _ = self.status();
         self.pool.reap();
         self.read_cache.reap();
         // A reader waits at most fifteen seconds. Older terminal receipts can
         // be recovered after a timeout or a node restart, after settling bytes.
         let _ = self.reap_reads(Duration::from_secs(120));
     }
+    pub fn recover_helpers(&self, host: &impl Host) {
+        if self.closed.load(Ordering::Acquire) || self.helper_recovery.load(Ordering::Acquire) { return; }
+        {
+            let mut checked = self.helper_checked.lock().unwrap();
+            if checked.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) { return; }
+            *checked = Some(Instant::now());
+        }
+        let Ok(children) = fs::read_dir(self.folder()) else { return };
+        // Offline receipts must not occupy the same two retry slots forever.
+        let mut children=children.flatten().filter(|entry|valid_id(&entry.file_name().to_string_lossy())).collect::<Vec<_>>();
+        children.sort_by_key(|entry|entry.file_name());
+        if !children.is_empty() {
+            let start=self.helper_cursor.fetch_add(2,Ordering::Relaxed)%children.len();
+            children.rotate_left(start);
+        }
+        let mut requests = Vec::new();
+        for entry in children {
+            let folder = entry.path();
+            let Ok(receipt) = crate::node::json_file(&folder.join("helper.json")) else { continue };
+            let Ok(lock) = OpenOptions::new().read(true).write(true).open(folder.join("worker.lock")) else { continue };
+            if lock.try_lock().is_err() { continue; }
+            let (Some(endpoint),Some(connection)) = (receipt["endpoint"].as_str(),receipt["connection"].as_str()) else { continue };
+            // Host::ssh checks current pairing/member authorization, so a
+            // retained receipt can never revive a revoked device connection.
+            let Ok(mut ssh) = host.ssh(endpoint, connection) else { continue };
+            let Some(destination) = ssh.pop() else { continue };
+            if ssh.pop().as_deref() != Some("-tt") { continue; }
+            ssh.extend(["-T".into(),"-o".into(),"StrictHostKeyChecking=yes".into(),destination]);
+            requests.push((folder,ssh,receipt));
+            if requests.len() == 2 { break; }
+        }
+        if requests.is_empty() || self.helper_recovery.swap(true,Ordering::AcqRel) { return; }
+        let busy = Arc::clone(&self.helper_recovery);
+        std::thread::spawn(move || {
+            struct Reset(Arc<AtomicBool>);
+            impl Drop for Reset { fn drop(&mut self) { self.0.store(false,Ordering::Release); } }
+            let _reset = Reset(busy);
+            for (folder,ssh,expected) in requests {
+                let _ = super::controller::recover(&folder, &ssh, &expected);
+                let _ = receipt(&folder);
+            }
+        });
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.read_cache.clear();
+        self.browse_cache.clear();
         self.cancel_reads(None);
         self.pool.close();
     }
     pub fn forget(&self, endpoint: &str) {
         let source = format!("peer/{endpoint}");
         self.read_cache.forget(&source);
+        self.browse_cache.forget(&source);
         self.cancel_reads(Some(&source));
         self.pool.forget(&source);
     }
@@ -452,6 +519,7 @@ impl Runtime {
     }
 
     pub fn operate(&self, host: &impl Host, request: &Value) -> Result<Value> {
+        self.recover_helpers(host);
         match request["action"].as_str() {
             Some("storage-mkdir") => self.mkdir(host, request),
             Some("storage-browse") => self.browse(host, request),

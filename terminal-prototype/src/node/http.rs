@@ -34,7 +34,7 @@ use tokio::time::{sleep, timeout, Sleep};
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 type Reply = Response<Body>;
 const SMALL: usize = 8192;
-const LARGE: usize = 4 * 1024 * 1024;
+const LARGE: usize = peer_control::MANAGEMENT_BODY_LIMIT;
 const CSP:&str="default-src 'self'; frame-ancestors 'none'; base-uri 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:";
 
 struct Server {
@@ -530,6 +530,7 @@ async fn serve_connection(
         handle(server.clone(), cx.clone(), req)
     });
     let future = http1::Builder::new()
+        .max_buf_size(peer_control::REQUEST_HEAD_LIMIT)
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(50))
         .serve_connection(TokioIo::new(socket), service);
@@ -605,6 +606,8 @@ async fn exit_signal() {
 }
 
 async fn run(listener: &TcpListener, node: Arc<Node>, marker: &Path) -> Result<()> {
+    #[cfg(unix)]
+    let _owner_relay=super::owner_relay::Binding::publish(&node.app,node.port)?;
     let host = format!("127.0.0.1:{}", node.port);
     let web = if node.app.join("web").is_dir() {
         node.app.join("web")

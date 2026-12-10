@@ -96,7 +96,7 @@ fn open_claude(node: &Node, project: &Value, session: &str, request: &str) -> Re
 }
 
 fn claude(node: &Node, operation: &str, params: &Value) -> Result<Value> {
-    let base = node.component_target("local", capabilities::CLAUDE)?.url;
+    let base = node.component_target("local", capabilities::CLAUDE)?.owner_url.context("控制台缺少独立 owner 入口。")?;
     let state = components::claude_state(&node.state)?;
     let token: String = serde_json::from_reader(File::open(state.join("github-owner.json"))
         .context("Claude 控制台执行账户凭证不可用")?)?;

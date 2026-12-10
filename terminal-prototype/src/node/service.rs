@@ -18,7 +18,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::Child,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, Weak,
@@ -287,6 +287,8 @@ impl Node {
             (l.running, l.endpoint.clone(), l.port, l.enabled)
         };
         let mut caps = vec!["node.management.v1", capabilities::PROJECT_AGENT_MCP];
+        #[cfg(unix)]
+        caps.push(crate::peer_control::UNIX_MANAGEMENT_RELAY);
         #[cfg(windows)]
         {
             let version = self.owner_pipe_version.load(Ordering::Acquire);
@@ -480,9 +482,12 @@ impl Node {
         #[cfg(unix)]
         components::reap_terminal_launchers();
         self.storage.reap();
+        self.storage.recover_helpers(self);
         self.probe(false, false);
         let mesh_result = self.tick_mesh();
-        self.peers.tick(&self.local()?)?;
+        let local=self.local()?;
+        crate::console::publish_node(self.port,&components::claude_state(&self.state)?,local["endpoint"].as_str().unwrap_or(""))?;
+        self.peers.tick(&local)?;
         mesh_result
     }
     pub fn shutdown(&self) {
@@ -907,7 +912,7 @@ impl manage::Host for Node {
         project_agents::dispatch(self, action, params)
     }
     fn github_owner(&self, params: &Value) -> Result<Value> {
-        let base = self.component_target("local", capabilities::CLAUDE)?.url;
+        let base = self.component_target("local", capabilities::CLAUDE)?.owner_url.context("控制台缺少独立 owner 入口。")?;
         let state = components::claude_state(&self.state)?;
         let token: String = serde_json::from_reader(fs::File::open(state.join("github-owner.json"))
             .context("当前 Claude 组件不支持执行账户事件访问，请更新节点")?)?;

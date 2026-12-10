@@ -247,34 +247,7 @@ pub fn invoke(
             _ => json!({"accepted":true}),
         });
     }
-    let curl = if info["platform"] == "windows" {
-        "curl.exe"
-    } else {
-        "curl"
-    };
-    let port = super::peers::peer_control_port(&peer).unwrap_or(18769);
-    let remote = format!(
-        r#"{curl} -q --silent --show-error --noproxy 127.0.0.1 --max-time 65 -H Content-Type:application/json -H X-Wevia-Management:1 --data-binary "@-" http://127.0.0.1:{port}/api/node-manage"#
-    );
-    let mut command = Command::new(&ssh[0]);
-    command.args(&ssh[1..ssh.len() - 2]).args([
-        "-T",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "peer",
-        &remote,
-    ]);
-    let bytes = jobs::output(
-        &mut command,
-        90,
-        Some(&serde_json::to_vec(&req)?),
-        usize::MAX,
-    )
-    .context("目标节点管理请求未取得结果，请重新探测。操作可能已受理，勿盲目重复提交。")?;
-    response(
-        id,
-        serde_json::from_slice(&bytes).context("目标节点未返回有效管理响应。")?,
-    )
+    bail!("目标节点缺少账户验证管理中继，请升级后重新探测。")
 }
 fn valid_id(id: &str, len: usize) -> bool {
     id.len() == len

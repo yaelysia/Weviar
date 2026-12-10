@@ -46,12 +46,14 @@ import usage_ledger
 import cache_manager
 import local_rpc
 import ssh_exec
+import wevia_console
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / 'web' if (ROOT / 'web').is_dir() else ROOT
 STATE = wb.STATE
 PORT = wb.WEB_PORT
 CSRF = secrets.token_urlsafe(32)
+CSP_NONCE = secrets.token_urlsafe(32)
 PROTOCOL = '2026-07-28'
 TASKS = 'io.modelcontextprotocol/tasks'
 GITHUB_RECEIVER = None
@@ -280,8 +282,18 @@ def rpc_response(project_id, request):
 
 
 class HTTPHandler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
     def log_message(self, *args):
         pass
+
+    def begin_get(self):
+        lengths = self.headers.get_all('Content-Length', [])
+        if self.headers.get('Transfer-Encoding') or (lengths and lengths != ['0']):
+            self.close_connection = True
+            self.send_value(400, {'error': 'GET 请求不能携带正文'})
+            return False
+        return True
 
     def send_value(self, code, value=None, kind='application/json; charset=utf-8', conditional=False, filename=None):
         data = b'' if value is None else value if isinstance(value, bytes) else (json.dumps(value, ensure_ascii=False).encode() if not isinstance(value, str) else value.encode())
@@ -310,8 +322,10 @@ class HTTPHandler(BaseHTTPRequestHandler):
             self.send_header(key,item)
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
+        if self.close_connection:
+            self.send_header('Connection', 'close')
         if isinstance(self, Handler):
-            self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'nonce-" + CSRF +
+            self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'nonce-" + CSP_NONCE +
                              "'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.end_headers()
         if code != 304:
@@ -320,6 +334,7 @@ class HTTPHandler(BaseHTTPRequestHandler):
     def reject_post(self, code, reason):
         # Respond before reading an unauthenticated body. Drain a small pending
         # write so a TCP reset cannot truncate the JSON response on close.
+        self.close_connection = True
         self.send_value(code, {'error':reason})
         self.wfile.flush()
         try:
@@ -331,10 +346,23 @@ class HTTPHandler(BaseHTTPRequestHandler):
             pass
 
     def body(self):
-        length = int(self.headers.get('Content-Length', '0'))
-        if length <= 0:
+        lengths = self.headers.get_all('Content-Length', [])
+        if self.headers.get('Transfer-Encoding') or len(lengths) != 1 or not re.fullmatch(r'[0-9]+', lengths[0]):
+            self.close_connection = True
             raise ValueError('请求长度无效')
-        value = json.loads(self.rfile.read(length))
+        try:
+            length = int(lengths[0])
+        except ValueError:
+            self.close_connection = True
+            raise ValueError('请求长度无效') from None
+        if not 0 < length <= sys.maxsize:
+            self.close_connection = True
+            raise ValueError('请求长度无效')
+        data = self.rfile.read(length)
+        if len(data) != length:
+            self.close_connection = True
+            raise ValueError('请求正文尚未完整接收')
+        value = json.loads(data)
         if not isinstance(value, dict):
             raise ValueError('请求必须是 JSON 对象')
         return value
@@ -342,6 +370,7 @@ class HTTPHandler(BaseHTTPRequestHandler):
 
 class MCPHandler(HTTPHandler):
     def do_GET(self):
+        if not self.begin_get():return
         self.send_value(405, {'error': 'Use JSON-RPC POST'})
 
     def do_POST(self):
@@ -369,13 +398,53 @@ class MCPHandler(HTTPHandler):
             self.send_value(400, {'error': str(exc)})
 
 
-class Handler(HTTPHandler):
+class OwnerHandler(HTTPHandler):
+    """The original HTTP port contains only independently authorized control routes."""
     def local_host(self):
+        host = re.fullmatch(r'(?:127\.0\.0\.1|localhost):([0-9]{1,5})', self.headers.get('Host', ''))
+        return bool(host and 0 < int(host[1]) <= 65535)
+
+    def do_GET(self):
+        if not self.begin_get():return
+        self.send_value(403, {'error': '请从织域面板打开当前账户的控制台。'})
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        if url.path.startswith('/mcp/'):
+            MCPHandler.mcp(self, url)
+            return
+        if url.path not in ('/api/github-owner', '/api/project-owner'):
+            self.reject_post(404, '页面不存在')
+            return
+        import wevia_loopback
+        token = self.headers.get('X-Wevia-Github-Owner', '')
+        if (not self.local_host() or self.headers.get('Origin') is not None
+                or not token.isascii() or not hmac.compare_digest(token, GITHUB_OWNER_TOKEN)
+                or not wevia_loopback.owned_by_node_account(self.connection)):
+            self.reject_post(403, '需要执行账户凭证')
+            return
+        try:
+            request = self.body()
+            if url.path == '/api/project-owner':
+                import weviar_project_session
+                result = weviar_project_session.owner_operation(request.get('operation'), request.get('arguments'))
+            else:
+                result = github_owner_operation(request.get('operation'), request.get('arguments'))
+            self.send_value(200, result)
+        except (ValueError, KeyError, TypeError) as error:
+            self.send_value(400, {'error': str(error)})
+        except Exception as error:
+            self.send_value(500, {'error': str(error)})
+
+
+class Handler(HTTPHandler):
+    def authorized(self):
         port = self.server.server_address[1]
-        if wb.NODE_STATE:
-            host = re.fullmatch(r'(?:127\.0\.0\.1|localhost):([0-9]{1,5})', self.headers.get('Host', ''))
-            return bool(host and 0 < int(host[1]) <= 65535)
-        return self.headers.get('Host') in (f'127.0.0.1:{port}', f'localhost:{port}')
+        expected = getattr(self.server, 'console_credential', None)
+        supplied = self.headers.get('X-Wevia-Console', '')
+        return (self.headers.get('Host') in (f'127.0.0.1:{port}', f'localhost:{port}')
+                and isinstance(expected, str) and bool(expected) and supplied.isascii()
+                and hmac.compare_digest(supplied, expected))
 
     def events(self, project_id, session_id=None, message_deltas=False):
         route = sessions.resolve(project_id, session_id)
@@ -386,9 +455,10 @@ class Handler(HTTPHandler):
         self.send_header('Cache-Control','no-store')
         self.send_header('X-Accel-Buffering','no')
         self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('Connection', 'close')
+        self.close_connection = True
         self.end_headers()
         self.connection.settimeout(15)
-        self.close_connection = True
         version = live.revision(route or project_id)
         heartbeat = 0
         try:
@@ -417,15 +487,15 @@ class Handler(HTTPHandler):
             return
 
     def do_GET(self):
+        if not self.begin_get():return
         url = urlparse(self.path)
-        if url.path.startswith('/mcp/'):
-            self.send_value(405, {'error': 'Use JSON-RPC POST'}); return
-        if not self.local_host():
-            self.send_value(403, {'error': '只允许本机访问'}); return
+        if not self.authorized():
+            self.send_value(403, {'error': '请从织域面板打开当前账户的控制台。'}); return
         query = parse_qs(url.query)
         try:
             if url.path == '/':
-                page = (WEB / 'dashboard.html').read_text(encoding='utf-8').replace('__CSRF__', CSRF)
+                page = (WEB / 'dashboard.html').read_text(encoding='utf-8')
+                page = page.replace('nonce="__CSRF__"', 'nonce="'+CSP_NONCE+'"').replace('__CSRF__', CSRF)
                 if wb.NODE_STATE:
                     flags = native_features.session_capabilities()
                     attributes = ' '.join(f'data-{key.replace("_", "-")}="{"available" if enabled else "unavailable"}"'
@@ -583,35 +653,12 @@ class Handler(HTTPHandler):
 
     def do_POST(self):
         url = urlparse(self.path)
-        if url.path.startswith('/mcp/'):
-            if wb.NODE_STATE:
-                MCPHandler.mcp(self, url)
-            else:
-                self.reject_post(404,'页面不存在')
-            return
-        if wb.NODE_STATE and url.path in ('/api/github-owner', '/api/project-owner'):
-            import wevia_loopback
-            token = self.headers.get('X-Wevia-Github-Owner', '')
-            if (not self.local_host() or self.headers.get('Origin') is not None
-                    or not token.isascii() or not hmac.compare_digest(token, GITHUB_OWNER_TOKEN)
-                    or not wevia_loopback.owned_by_node_account(self.connection)):
-                self.reject_post(403, '需要执行账户凭证')
-                return
-            try:
-                request = self.body()
-                if url.path == '/api/project-owner':
-                    import weviar_project_session
-                    result = weviar_project_session.owner_operation(request.get('operation'), request.get('arguments'))
-                else:
-                    result = github_owner_operation(request.get('operation'), request.get('arguments'))
-                self.send_value(200, result)
-            except (ValueError, KeyError, TypeError) as error:
-                self.send_value(400, {'error': str(error)})
-            except Exception as error:
-                self.send_value(500, {'error': str(error)})
-            return
-        if (not self.local_host() or self.headers.get('X-Workspace-Token') != CSRF
-                or self.headers.get('Origin') != 'http://' + self.headers.get('Host', '')):
+        if not self.authorized():
+            self.reject_post(403, '需要当前控制台实例凭据'); return
+        if url.path.startswith('/mcp/') or url.path in ('/api/github-owner', '/api/project-owner'):
+            self.reject_post(404, '页面不存在'); return
+        if (self.headers.get('X-Workspace-Token') != CSRF
+                or self.headers.get('Origin') != 'https://' + self.headers.get('Host', '')):
             self.reject_post(403,'请求来源校验失败'); return
         try:
             value = self.body()
@@ -754,9 +801,44 @@ class LoopbackServer(ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 
+class TLSConsoleServer(LoopbackServer):
+    """Bound TLS handshakes to workers; one stalled peer cannot block accept()."""
+    def __init__(self, address, identity):
+        self.context = identity.context
+        self.console_credential = identity.value['credential']
+        self.slots = threading.BoundedSemaphore(32)
+        super().__init__(address, Handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        stream = request
+        try:
+            request.settimeout(10)
+            stream = self.context.wrap_socket(request, server_side=True)
+            stream.settimeout(75)
+            self.finish_request(stream, client_address)
+        except (OSError, ValueError):
+            # TLS failures contain no application request to dispatch.
+            pass
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(stream)
+            self.slots.release()
+
+
 def dashboard_health(timeout):
-    base = f'http://127.0.0.1:{PORT}'
-    health = capabilities.component_json(base, '/health', timeout=timeout)
+    legacy = {'legacy_wsl': True} if not wb.NODE_STATE and wevia_console.is_wsl() else {}
+    health = wevia_console.health(STATE, timeout=timeout, **legacy)
     expected = {'root': str(ROOT), 'app': 'wevia-workbench'}
     if wb.NODE_STATE:
         from wevia_update import VERSION
@@ -790,24 +872,47 @@ def launch_server():
                              stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
 
 
+def legacy_dashboard_running():
+    """Recognize the pre-TLS WSL service without contacting its public port."""
+    try:
+        pid = int((STATE/'dashboard.pid').read_text(encoding='utf-8').strip())
+        process = Path('/proc')/str(pid)
+        if pid <= 1 or process.stat().st_uid != os.geteuid():return False
+        argv = process.joinpath('cmdline').read_bytes().split(b'\0')
+        script = str(ROOT/'dashboard.py').encode()
+        return b'serve' in argv and (script in argv or (b'dashboard.py' in argv and (process/'cwd').resolve() == ROOT))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def main():
     global GITHUB_RECEIVER
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('start', 'serve', 'stop'))
+    parser.add_argument('action', choices=('start', 'serve', 'stop', 'stop-backend', 'console-descriptor', 'console-stdio'))
     args = parser.parse_args()
+    if args.action == 'console-descriptor':
+        # No HTTP bootstrap: the legacy Windows launcher crosses WSL only via
+        # this fixed helper and the account-authenticated Unix broker.
+        descriptor = local_rpc.console_descriptor() if not wb.NODE_STATE and wevia_console.is_wsl() else wevia_console.read_descriptor(STATE)
+        print(json.dumps(descriptor, ensure_ascii=False), flush=True)
+        return
+    if args.action == 'console-stdio':
+        wevia_console.stdio(STATE, legacy_wsl=not wb.NODE_STATE and wevia_console.is_wsl())
+        return
     STATE.mkdir(exist_ok=True)
     wb.initialize()
     pid_file = STATE / 'dashboard.pid'
-    if args.action == 'stop':
+    if args.action in ('stop', 'stop-backend'):
         if wb.NODE_STATE and os.environ.get('WEVIA_SESSION_PROGRAM'):
             import wevia_process
             wevia_process.call('process-stop', STATE)
             print('Claude Code 控制台已停止。')
             return
         powershell = Path('/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe')
-        if not wb.NODE_STATE and os.environ.get('WSL_DISTRO_NAME') and powershell.is_file():
+        if args.action == 'stop' and not wb.NODE_STATE and os.environ.get('WSL_DISTRO_NAME') and powershell.is_file():
             win_service = subprocess.run(['wslpath','-w',str(ROOT/'workbench-service.ps1')],check=True,capture_output=True,text=True).stdout.strip()
-            subprocess.run([str(powershell),'-NoLogo','-NoProfile','-NonInteractive','-File',win_service,'-Action','Stop'],check=True,timeout=25,capture_output=True)
+            subprocess.run([str(powershell),'-NoLogo','-NoProfile','-NonInteractive','-File',win_service,'-Action','Stop',
+                            '-Distribution',os.environ['WSL_DISTRO_NAME'],'-LinuxUser',getpass.getuser()],check=True,timeout=25,capture_output=True)
         if pid_file.exists():
             pid = int(pid_file.read_text())
             try:
@@ -849,7 +954,12 @@ def main():
     if args.action == 'start':
         try:
             dashboard_health(.5)
-        except OSError:
+        except OSError as error:
+            if not wb.NODE_STATE and isinstance(error, FileNotFoundError) and legacy_dashboard_running():
+                # An older WSL supervisor may still own 18765 but cannot publish
+                # a descriptor. Retire only the matching account/script process.
+                subprocess.run([sys.executable, '-B', str(ROOT/'dashboard.py'), 'stop'],
+                               check=True, timeout=30, stdin=subprocess.DEVNULL, capture_output=True)
             launch_server()
             deadline = time.monotonic() + 10
             while True:
@@ -861,21 +971,38 @@ def main():
                     break
                 except OSError:
                     time.sleep(min(remaining, .2))
-        print(f'http://127.0.0.1:{PORT}'); return
+        print('请从织域面板打开 Claude Code 控制台。' if wb.NODE_STATE else f'http://127.0.0.1:{PORT}')
+        return
     with (STATE / 'dashboard.log').open('ab', buffering=0) as log:
         os.dup2(log.fileno(), sys.stdout.fileno())
         os.dup2(log.fileno(), sys.stderr.fileno())
     signal.signal(signal.SIGTERM,lambda *_:sys.exit(0))
-    server = mcp_server = None
+    server = owner_server = mcp_server = identity = proxy = None
     try:
-        server = LoopbackServer(('127.0.0.1', PORT), Handler)
+        legacy_wsl = not wb.NODE_STATE and wevia_console.is_wsl()
+        identity = wevia_console.Identity(STATE, app='wevia-claude' if wb.NODE_STATE else 'wevia-workbench',
+                                          root=str(ROOT), version=__import__('wevia_update').VERSION,
+                                          codex_owner_port=codex_tasks.codex_owned.owner_port() if wb.NODE_STATE else None,
+                                          legacy_wsl=legacy_wsl)
+        server = TLSConsoleServer(('127.0.0.1', 0), identity)
+        descriptor = identity.publish(server.server_port)
         if not wb.NODE_STATE:
             wb.retire_legacy_tunnel()
             mcp_server = LoopbackServer(('127.0.0.1', wb.MCP_PORT), MCPHandler)
             threading.Thread(target=mcp_server.serve_forever, name='mcp-http', daemon=True).start()
+            local_rpc.start(console_descriptor=descriptor)
+            proxy = wevia_console.Proxy(descriptor, wevia_console.wsl_transport() if legacy_wsl else None,
+                                         listen=PORT, windows=legacy_wsl)
+            if proxy.child is not None:
+                child = proxy.child
+                def proxy_exited():
+                    child.wait()
+                    server.shutdown()
+                threading.Thread(target=proxy_exited, name='console-proxy-lifetime', daemon=True).start()
         if wb.NODE_STATE:
-            # The public dashboard and its browser CSRF can be SSH-forwarded.
-            # Only the target node reads this process-scoped account credential.
+            owner_server = LoopbackServer(('127.0.0.1', PORT), OwnerHandler)
+            threading.Thread(target=owner_server.serve_forever, name='owner-http', daemon=True).start()
+            # The independent owner/MCP endpoint never serves ordinary UI data.
             bridge.save(wb.STATE / 'github-owner.json', GITHUB_OWNER_TOKEN)
         if (wb.STATE / github_events.CONFIG).is_file():
             status=ensure_github_receiver()
@@ -884,7 +1011,6 @@ def main():
         wb.restore_watchers()
         wb.start_connection_monitor()
         if not wb.NODE_STATE:
-            local_rpc.start()
             wb.start_validation_monitor()
             sync_tasks.start_monitor()
             import project_sync
@@ -893,7 +1019,11 @@ def main():
         updater.start_automatic_checks()
         pid_file.write_text(str(os.getpid()))
         server.serve_forever()
+        if proxy is not None and proxy.child is not None and proxy.child.poll() is not None:
+            raise RuntimeError('当前账户的控制台代理已退出，协作服务需要重新启动。')
     finally:
+        if proxy is not None:proxy.close()
+        if identity is not None:identity.close()
         if GITHUB_RECEIVER is not None:
             GITHUB_RECEIVER.shutdown()
             GITHUB_RECEIVER.server_close()
@@ -905,6 +1035,9 @@ def main():
         if mcp_server is not None:
             mcp_server.shutdown()
             mcp_server.server_close()
+        if owner_server is not None:
+            owner_server.shutdown()
+            owner_server.server_close()
 
 
 if __name__ == '__main__':

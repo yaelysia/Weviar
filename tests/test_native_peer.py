@@ -195,7 +195,7 @@ class NativeRegistryTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         node=Mock()
         base=f'http://127.0.0.1:{server.server_port}'
-        binding = {'url':base, 'pairing':'first'}
+        binding = {'url':base, 'owner_url':base, 'pairing':'first'}
         node.component_url.return_value = binding
         def invoke(op, arguments, device='local'):
             return caps.rpc(node, {'method':'tools/call','id':42,'params':{'name':'call_capability',

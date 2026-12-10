@@ -3,9 +3,8 @@ use crate::capabilities;
 use crate::peer_control::{self, Channel, Reply, WINDOWS_MANAGEMENT_PIPE, WINDOWS_NATIVE_MANAGEMENT_PIPE};
 use command_group::{CommandGroup, GroupChild};
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek};
-use std::net::TcpListener;
 use std::process::{Command, ExitStatus, Stdio};
 
 type Credential = (String, String, String);
@@ -117,7 +116,7 @@ impl Peers {
         pairing: &str,
         payload: &Value,
     ) -> Result<(u16, Value)> {
-        let (owner_pipe, port) = {
+        let (owner_pipe, unix_relay, port) = {
             let reg = lock(&self.inner);
             let pair = self.checked(&reg, id, user, pairing)?;
             let node = reported(&pair.entry);
@@ -130,7 +129,9 @@ impl Peers {
                     None
                 }
             });
-            (pipe, peer_control_port(&pair.entry).unwrap_or(self.port))
+            let unix_relay=matches!(node["platform"].as_str(),Some("linux"|"darwin"))
+                && node["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|cap|cap==peer_control::UNIX_MANAGEMENT_RELAY));
+            (pipe, unix_relay, peer_control_port(&pair.entry).unwrap_or(self.port))
         };
         let body = serde_json::to_vec(payload)?;
         if let Some(native) = owner_pipe {
@@ -138,7 +139,7 @@ impl Peers {
             // open. Deliver one complete request and EOF before reading back.
             let ssh = self.ssh(id, user, pairing)?;
             let command = peer_control::windows_pipe_command(port, native);
-            let request = peer_control::windows_management_request(port, &body);
+            let request = peer_control::windows_management_request(port, &body)?;
             let (status, response, _) = legacy(
                 &ssh,
                 &["-T", "-o", "StrictHostKeyChecking=yes", "peer", &command],
@@ -152,6 +153,7 @@ impl Peers {
                 .context("Windows 节点未返回完整管理结果，请先读取实际状态。")?;
             return Ok((code, as_json(&result)?));
         }
+        ensure!(unix_relay,"目标节点尚未提供账户验证管理中继，请升级后重新探测。");
         let channel = self.channel(id, user, pairing)?;
         let make = || self.ssh(id, user, pairing).map_err(std::io::Error::other);
         let Reply(status, value, _) = channel
@@ -212,7 +214,13 @@ impl Peers {
                     node = json!({"endpoint":id,"name":info.name,"platform":info.platform,"capabilities":info.capabilities,
                         "version":value["version"].as_str().unwrap_or("")});
                     if value["mesh_migration_version"] == 1 { node["mesh_migration_version"] = 1.into(); }
-                    if shared && value["control_version"] == 1 {
+                    let windows_pipe=info.platform=="windows" && info.capabilities.iter().any(|cap|cap==WINDOWS_MANAGEMENT_PIPE||cap==WINDOWS_NATIVE_MANAGEMENT_PIPE);
+                    let unix_relay=matches!(info.platform.as_str(),"linux"|"darwin")
+                        && info.capabilities.iter().any(|cap|cap==peer_control::UNIX_MANAGEMENT_RELAY);
+                    // A cold GET can establish host trust before the strict
+                    // relay is opened. Preserve its advertised relay support;
+                    // control() still authenticates that relay before any POST.
+                    if (shared || windows_pipe || unix_relay) && value["control_version"] == 1 {
                         node["control_version"] = 1.into();
                     }
                     message.clear();
@@ -222,7 +230,7 @@ impl Peers {
             }
         }
         let mut directory = Value::Null;
-        if node.is_object() && value["directory_version"] == 1 {
+        if shared && node.is_object() && value["directory_version"] == 1 {
             let exchange = (|| -> Result<Value> {
                 let outgoing = {
                     let mut reg = lock(&self.inner);
@@ -239,7 +247,7 @@ impl Peers {
                     }
                     serde_json::to_vec(&json!({"recipient":id,"devices":rows}))?
                 };
-                let data = if shared {
+                let data = {
                     let Reply(code, body, _) = ch
                         .request(
                             make,
@@ -251,10 +259,6 @@ impl Peers {
                         .map_err(|_| anyhow!("与目标节点的控制连接已断开。"))?;
                     ensure!(code == 200, "对端未返回有效目录。");
                     as_json(&body)?
-                } else {
-                    let (code,raw,_)=legacy(&native,&["-T","peer",&format!("curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 8 -H Content-Type:application/json --data-binary @- http://127.0.0.1:{fallback_port}/api/directory")],Some(&outgoing),22,|| self.checked(&lock(&self.inner),id,user,token).is_err())?;
-                    ensure!(code.success(), "对端未返回有效目录。");
-                    serde_json::from_slice(&raw)?
                 };
                 ensure!(
                     data["endpoint"] == id
@@ -331,134 +335,87 @@ impl Peers {
         version: &str,
         expected: Option<(&str, &str)>,
     ) -> Result<capabilities::Component> {
+        use crate::console::{self,Config,Proxy,Transport};
         let def = capabilities::definition(cap).context("未知节点能力。")?;
-        let port = def["port"].as_u64().context("组件端口无效。")? as u16;
         let application = def["application"].as_str().context("组件标识无效。")?;
-        let (user, pairing, tunnel) = {
-            let reg = lock(&self.inner);
-            if id == "local" || (!id.is_empty() && (local["endpoint"] == id || reg.owner == id)) {
+        let owner_port=def["port"].as_u64().context("组件端口无效。")? as u16;
+        let (user,generation,platform,control_port,tunnel,is_local)={
+            let reg=lock(&self.inner);
+            ensure!(!self.stopped.load(Ordering::Acquire),"节点正在退出。");
+            let is_local=id=="local" || (!id.is_empty() && (local["endpoint"]==id || reg.owner==id));
+            if is_local {
                 ensure!(expected.is_none(),"执行目标身份已变化");
-                drop(reg);
-                let base = format!("http://127.0.0.1:{port}");
-                let state = super::super::components::claude_state(&self.state)?;
-                ensure!(
-                    health(&base, application, owner, Some((app, version, &state))),
-                    "当前节点的 Claude Code 协作组件尚未启动"
-                );
-                return Ok(capabilities::Component { url: base, pairing: Some("local".into()) });
-            }
-            ensure!(!reg.suspended, "织域访问已暂停。");
-            let pair = reg
-                .pairs
-                .get(id)
-                .context("此设备尚未授权访问或未公布该能力，请重新探测。")?;
-            self.verify_binding(id, &pair.entry)?;
-            if let Some((generation,account))=expected {
-                ensure!(pair.generation==generation && pair.entry["ssh_user"]==account,"设备连接或账户已变化。");
-            }
-            ensure!(
-                pair.entry["result"]["node"]["capabilities"]
-                    .as_array()
-                    .is_some_and(|c| c.iter().any(|s| s == cap)),
-                "此设备尚未授权访问或未公布该能力，请重新探测。"
-            );
-            let key = (id.into(), pair.generation.clone(), cap.into());
-            let tunnel = lock(&self.tunnels).0.entry(key).or_default().clone();
-            (pair.entry["ssh_user"].as_str().unwrap().to_string(), Some(pair.generation.clone()), tunnel)
-        };
-        // Serialize starters for this pairing, but allow revocation to interrupt a
-        // slow SSH setup or health request without taking the node's registry offline.
-        let _starter = lock(&tunnel.starter);
-        tunnel.check()?;
-        let existing = {
-            let mut slot = lock(&tunnel.process);
-            match slot.as_mut() {
-                Some((child, port)) => child.0.try_wait()?.is_none().then_some(*port),
-                _ => None,
+                let key=("local".into(),"local".into(),cap.into());
+                let tunnel=lock(&self.tunnels).0.entry(key).or_default().clone();
+                (owner.to_owned(),"local".to_owned(),String::new(),self.port,tunnel,true)
+            } else {
+                ensure!(!reg.suspended,"织域访问已暂停。");
+                let pair=reg.pairs.get(id).context("此设备尚未授权访问，请重新探测。");
+                let pair=pair?;
+                self.verify_binding(id,&pair.entry)?;
+                if let Some((generation,account))=expected {ensure!(pair.generation==generation && pair.entry["ssh_user"]==account,"设备连接或账户已变化。");}
+                let report=reported(&pair.entry);
+                ensure!(report["capabilities"].as_array().is_some_and(|c|c.iter().any(|s|s==cap)),"此设备未公布该能力，请重新探测。");
+                let key=(id.into(),pair.generation.clone(),cap.into());
+                let tunnel=lock(&self.tunnels).0.entry(key).or_default().clone();
+                (pair.entry["ssh_user"].as_str().context("设备账户无效。")?.to_owned(),pair.generation.clone(),
+                    report["platform"].as_str().unwrap_or("").to_owned(),peer_control_port(&pair.entry).unwrap_or(self.port),tunnel,false)
             }
         };
-        if let Some(port) = existing {
-            let base = format!("http://127.0.0.1:{port}");
-            if health(&base, application, &user, None) {
+        let _starter=lock(&tunnel.starter);tunnel.check()?;
+        let state=super::super::components::claude_state(&self.state)?;
+        let existing=lock(&tunnel.proxy).clone();
+        if let Some((instance,proxy))=existing {
+            let same_instance=!is_local || console::read_descriptor(&state).is_ok_and(|d|d.instance==instance);
+            if same_instance && health(proxy.url(),application,&user,if is_local{Some((app,version,&state))}else{None}) {
                 tunnel.check()?;
-                return Ok(capabilities::Component { url: base, pairing });
+                return Ok(capabilities::Component {url:proxy.url().into(),owner_url:is_local.then(||format!("http://127.0.0.1:{owner_port}")),pairing:Some(format!("{generation}:{instance}"))});
             }
         }
-        let previous = lock(&tunnel.process)
-            .take()
-            .map(|(_, port)| port)
-            .unwrap_or(0);
-        let socket = TcpListener::bind(("127.0.0.1", previous))
-            .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
-        let listen = socket.local_addr()?.port();
-        drop(socket);
-        let base = format!("http://127.0.0.1:{listen}");
-        let argv = self.ssh(id, &user, pairing.as_deref().context("设备连接已变化。")?)?;
-        ensure!(
-            !tunnel.closed.load(Ordering::Acquire),
-            "设备连接已变化，请重新探测。"
-        );
-        let mut cmd = Command::new(&argv[0]);
-        cmd.args(&argv[1..argv.len() - 2]).args([
-            "-N",
-            "-T",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-L",
-            &format!("127.0.0.1:{listen}:127.0.0.1:{port}"),
-            "peer",
-        ]);
-        let log = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(self.state.join("component-tunnels.log"))?;
-        cmd.stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        {
-            let mut slot = lock(&tunnel.process);
-            tunnel.check()?;
-            *slot = Some((Process::spawn(&mut cmd)?, listen));
-        }
-        let deadline = Instant::now() + Duration::from_secs(18);
-        while Instant::now() < deadline {
-            tunnel.check()?;
-            let running = {
-                let mut slot = lock(&tunnel.process);
-                match slot.as_mut() {
-                    Some((child, _)) => child.0.try_wait()?.is_none(),
-                    None => false,
-                }
+        lock(&tunnel.proxy).take();
+        let (descriptor,transport)=if is_local {
+            (console::read_descriptor(&state)?,Transport::Local)
+        } else {
+            let argv=self.ssh(id,&user,&generation)?;
+            let helper=match platform.as_str() {
+                "windows"=>peer_control::windows_pipe_command(control_port,true).replace("__owner-pipe-relay","__console-descriptor"),
+                "linux"|"darwin"=>format!(r#"exec "$HOME/.local/share/claude-workbench/management/Wevia-management-{control_port}" __console-descriptor {control_port}"#),
+                _=>bail!("对端尚未支持经过账户验证的控制台，请升级后重新探测。"),
             };
-            if !running {
-                break;
-            }
-            if health(&base, application, &user, None) {
-                tunnel.check()?;
-                return Ok(capabilities::Component { url: base, pairing });
-            }
-            thread::sleep(Duration::from_millis(150));
+            let (status,bytes,_)=legacy(&argv,&["-T","-o","StrictHostKeyChecking=yes","peer",&helper],None,20,
+                ||tunnel.check().is_err() || self.checked(&lock(&self.inner),id,&user,&generation).is_err())?;
+            ensure!(status.success(),"对端未提供经过账户验证的控制台，请升级后重新探测。");
+            let value:Value=serde_json::from_slice(&bytes).context("对端控制台定位信息无效。")?;
+            ensure!(value["endpoint"]==id,"控制台目标节点身份不匹配。");
+            let descriptor:console::Descriptor=serde_json::from_value(value["descriptor"].clone())?;
+            descriptor.validate()?;
+            let account_matches=if platform=="windows" {caseless::default_case_fold_str(&descriptor.owner)==caseless::default_case_fold_str(&user)} else {descriptor.owner==user};
+            ensure!(account_matches,"控制台账户不匹配。");
+            self.checked(&lock(&self.inner),id,&user,&generation)?;
+            let mut command=argv[..argv.len()-2].to_vec();
+            command.extend(["-o".into(),"StrictHostKeyChecking=yes".into(),"-T".into(),"-W".into(),format!("127.0.0.1:{}",descriptor.port),"peer".into()]);
+            (descriptor,Transport::Command{argv:command})
+        };
+        let instance=descriptor.instance.clone();
+        let proxy=Arc::new(Proxy::start(Config{descriptor,transport,listen:0})?);
+        // Install before health so revocation can cancel an in-progress TLS/SSH
+        // handshake without waiting for the serialized component starter.
+        {
+            let mut slot=lock(&tunnel.proxy);tunnel.check()?;*slot=Some((instance.clone(),proxy.clone()));
         }
-        lock(&tunnel.process).take();
-        bail!("无法打开对端的 Claude Code 组件，请检查设备连接和对端服务。")
+        if !health(proxy.url(),application,&user,if is_local{Some((app,version,&state))}else{None}) {
+            proxy.close();lock(&tunnel.proxy).take();
+            bail!("无法验证控制台健康状态，请检查组件版本、账户与连接。");
+        }
+        tunnel.check()?;
+        Ok(capabilities::Component {url:proxy.url().into(),owner_url:is_local.then(||format!("http://127.0.0.1:{owner_port}")),pairing:Some(format!("{generation}:{instance}"))})
     }
 }
 
 fn health(base: &str, app: &str, owner: &str, local: Option<(&Path, &str, &Path)>) -> bool {
-    let http = ureq::AgentBuilder::new()
-        .try_proxy_from_env(false)
-        .redirects(0)
-        .timeout(Duration::from_millis(500))
-        .build();
-    let Ok(reply) = http.get(&format!("{base}/health")).call() else {
-        return false;
-    };
-    if !(200..300).contains(&reply.status()) {
-        return false;
-    }
-    let Ok(data) = reply.into_json::<Value>() else {
-        return false;
-    };
+    let Ok((status,_,bytes))=crate::console::owned_get(base,"/health",Duration::from_secs(15),64*1024) else {return false;};
+    if status!=200 {return false;}
+    let Ok(data)=serde_json::from_slice::<Value>(&bytes) else {return false;};
     data["app"] == app
         && data["owner"] == owner
         && local.is_none_or(|(path, version, state)| {
@@ -475,7 +432,7 @@ impl Tunnels {
         self.0.retain(|(endpoint, _, _), t| {
             if id.is_none_or(|id| id == endpoint) {
                 t.closed.store(true, Ordering::Release);
-                lock(&t.process).take();
+                if let Some((_,proxy))=lock(&t.proxy).take(){proxy.close();}
                 false
             } else {
                 true
@@ -487,7 +444,7 @@ impl Tunnels {
 struct Tunnel {
     starter: Mutex<()>,
     closed: AtomicBool,
-    process: Mutex<Option<(Process, u16)>>,
+    proxy: Mutex<Option<(String, Arc<crate::console::Proxy>)>>,
 }
 
 impl Tunnel {
@@ -569,4 +526,32 @@ fn legacy(
         Ok(bytes)
     }
     Ok((status, read(&mut stdout)?, read(&mut stderr)?))
+}
+
+#[cfg(all(test,unix))]
+mod discovery_tests {
+    use super::*;
+    #[test]
+    fn cold_readonly_probe_preserves_only_advertised_owner_relay() {
+        for relay in [false,true] {
+            let temp=tempfile::tempdir().unwrap();
+            let id="b".repeat(64);
+            write_json(&temp.path().join("nodes.json"),&json!([{"endpoint":id,"ssh_user":"fixture"}])).unwrap();
+            let mut caps=vec!["node.management.v1"];
+            if relay {caps.push(peer_control::UNIX_MANAGEMENT_RELAY);}
+            let reply=json!({"protocol":1,"endpoint":id,"name":"fixture","platform":"linux",
+                "control_version":1,"mesh_migration_version":1,"capabilities":caps});
+            let script=temp.path().join("cold-ssh.sh");
+            // Strict relay before host discovery fails; the existing readonly
+            // GET succeeds. No write transport is substituted by this fixture.
+            fs::write(&script,format!("case \"$1\" in -n) printf '%s\\n' '{reply}';; *) exit 255;; esac\n")).unwrap();
+            let argv=vec!["/bin/sh".into(),script.to_string_lossy().into_owned(),"-tt".into(),"peer".into()];
+            let peers=Peers::open(temp.path().into(),18769,Arc::new(move|_,_|Ok(argv.clone()))).unwrap();
+            let (token,_)=peers.pairing(&id).unwrap();
+            let result=peers.probe(&id,"fixture",&token).unwrap();
+            assert_eq!(result["node"]["mesh_migration_version"],1);
+            assert_eq!(result["node"]["control_version"]==1,relay);
+            assert!(result["directory"].is_null());
+        }
+    }
 }

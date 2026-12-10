@@ -467,7 +467,7 @@ class Node:
         return list(rows)
 
     def directory_tick(self):
-        self.storage.browse_pool.reap()
+        self.storage.reap()
         with self.lock:
             self.receive()
             self.peer_control.reap()
@@ -774,7 +774,7 @@ class Node:
             except (TypeError, KeyError, ValueError):
                 pass
         shared = None
-        if node is not None and value.get('directory_version') == 1:
+        if shared_control and node is not None and value.get('directory_version') == 1:
             try:
                 with self.lock:
                     rows, digest = self.directory_snapshot()
@@ -802,14 +802,7 @@ class Node:
         }
 
     def exchange_directory(self, native, endpoint, rows):
-        request = json.dumps({'recipient': endpoint, 'devices': rows}, ensure_ascii=False).encode()
-        exchange = subprocess.run([*native[:-2], '-T', 'peer',
-            'curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 8 '
-            '-H Content-Type:application/json --data-binary @- ' + PEER_ORIGIN + '/api/directory'],
-            input=request, capture_output=True, timeout=22, **BACKGROUND)
-        if exchange.returncode == 0:
-            return self.directory_response(json.loads(exchange.stdout), endpoint)
-        raise ValueError('对端未返回有效目录。')
+        raise ValueError('目标节点缺少账户验证中继，请升级后同步目录。')
 
     @staticmethod
     def directory_response(data, endpoint):
@@ -941,74 +934,102 @@ class Node:
             {'id': 'local', 'name': local['name'], 'platform': local['platform'], 'capabilities': local['capabilities']}, *rows]
 
     def component_url(self, endpoint, capability, *, binding=False):
-        definition = capabilities.CAPABILITIES[capability]
-        if not isinstance(endpoint, str) or not endpoint:
-            raise ValueError('请选择 Wevia 节点')
-        local = self.local()
-        if endpoint in ('local', local['endpoint'], self.device.get('endpoint')):
-            base = f'http://127.0.0.1:{definition["port"]}'
-            if not capabilities.component_ready(base, capability, getpass.getuser()):
-                raise ValueError('当前节点的 Claude Code 协作组件尚未启动')
-            return {'url': base, 'pairing': 'local'} if binding else base
+        import wevia_console
+        definition=capabilities.CAPABILITIES[capability]
+        if not isinstance(endpoint,str) or not endpoint:raise ValueError('请选择 Wevia 节点')
+        local=self.local()
+        is_local=endpoint in ('local',local['endpoint'],self.device.get('endpoint'))
+        state=Path(os.environ.get('WEVIA_CLAUDE_STATE') or self.state.parent/'claude-console').resolve()
         with self.lock:
-            peer = self.peers.get(endpoint)
-            reported = ((peer or {}).get('result') or {}).get('node') or {}
-            if not peer or capability not in reported.get('capabilities', []):
-                raise ValueError('此设备尚未配对或未公布该能力，请重新探测')
-            account = peer['ssh_user']
-            pairing = self.storage.peer_connection(endpoint, peer) if binding else None
-        key = (endpoint, account, capability)
+            peer=None if is_local else self.peers.get(endpoint)
+            report=((peer or {}).get('result') or {}).get('node') or (peer or {}).get('last_node') or {}
+            if not is_local and (not peer or capability not in report.get('capabilities',[])):
+                raise ValueError('此设备尚未授权访问或未公布该能力，请重新探测')
+            account=wevia_loopback.account_name() if is_local else peer['ssh_user']
+            generation='local' if is_local else self.storage.peer_connection(endpoint,peer)
+        key=('local' if is_local else endpoint,generation,capability)
         with self.component_lock:
-            if self.peers.get(endpoint) is not peer:
-                raise ValueError('设备配对已更改，请重新探测')
-            cached = self.component_tunnels.get(key)
-            if (cached and cached[0].poll() is None
-                    and capabilities.component_ready(cached[1], capability, account)):
-                return {'url': cached[1], 'pairing': pairing} if binding else cached[1]
-            if cached:
-                self.stop_component_tunnel(cached[0])
-                self.component_tunnels.pop(key, None)
-            with socket.socket() as bound:
-                previous_port = int(cached[1].rsplit(':', 1)[1]) if cached else 0
-                try:
-                    bound.bind(('127.0.0.1', previous_port))
-                except OSError:
-                    bound.bind(('127.0.0.1', 0))
-                port = bound.getsockname()[1]
-            base = f'http://127.0.0.1:{port}'
-            command = self.ssh_command(endpoint, account)
-            forward = f'127.0.0.1:{port}:127.0.0.1:{definition["port"]}'
-            with (self.state / 'component-tunnels.log').open('ab') as log:
-                child = subprocess.Popen([*command[:-2], '-N', '-T', '-o', 'ExitOnForwardFailure=yes', '-L', forward, 'peer'],
-                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, **BACKGROUND)
-            try:
-                deadline = time.monotonic() + 18
-                while time.monotonic() < deadline and child.poll() is None:
-                    if capabilities.component_ready(base, capability, account):
-                        self.component_tunnels[key] = (child, base)
-                        return {'url': base, 'pairing': pairing} if binding else base
-                    time.sleep(.15)
-                raise RuntimeError('无法打开对端的 Claude Code 组件，请检查配对连接和对端服务')
-            finally:
-                if key not in self.component_tunnels:
-                    self.stop_component_tunnel(child)
+            slot=self.component_tunnels.setdefault(key,{'starter':threading.Lock(),'closed':threading.Event(),'proxy':None})
+        def checked():
+            if slot['closed'].is_set():raise ValueError('设备连接已变化，请重新探测')
+            if not is_local:
+                with self.lock:
+                    if self.peers.get(endpoint) is not peer or self.storage.peer_connection(endpoint,peer)!=generation:
+                        raise ValueError('设备连接已变化，请重新探测')
+        def result(proxy,instance):
+            value={'url':proxy.url,'pairing':str(generation)+':'+instance,
+                   'owner_url':f'http://127.0.0.1:{definition["port"]}' if is_local else None}
+            return value if binding else proxy.url
+        with slot['starter']:
+            checked()
+            with self.component_lock:cached=slot.get('proxy')
+            descriptor=wevia_console.read_descriptor(state) if is_local else None
+            if (cached and (not is_local or descriptor['instance']==slot.get('instance'))
+                    and capabilities.component_ready(cached.url,capability,account)):
+                checked();return result(cached,slot['instance'])
+            if cached:cached.close()
+            if is_local:transport={'kind':'local'}
+            else:
+                command=self.ssh_command(endpoint,account)
+                port=int((peer or {}).get('control_port') or PORT)
+                platform=report.get('platform')
+                if platform=='windows':
+                    helper=f'cmd.exe /d /v:on /c start "Wevia console locator" /b /wait "!USERPROFILE!\\AppData\\Local\\ClaudeWorkbench\\Wevia management-{port}.exe" __console-descriptor {port}'
+                elif platform in ('linux','darwin'):
+                    helper=f'exec "$HOME/.local/share/claude-workbench/management/Wevia-management-{port}" __console-descriptor {port}'
+                else:raise ValueError('对端尚未支持账户验证控制台，请升级后重新探测')
+                argv=[*command[:-2],'-T','-o','StrictHostKeyChecking=yes','peer',helper]
+                with tempfile.TemporaryFile() as output:
+                    if WINDOWS:
+                        from wevia_windows_job import JobProcess
+                        child=JobProcess(argv,stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.DEVNULL,**BACKGROUND)
+                    else:
+                        child=subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.DEVNULL,start_new_session=True)
+                    try:
+                        deadline=time.monotonic()+20
+                        while child.poll() is None:
+                            checked()
+                            if time.monotonic()>=deadline:raise TimeoutError('读取对端控制台实例超时')
+                            if output.tell()>65536:raise ValueError('对端控制台定位记录过大')
+                            slot['closed'].wait(.025)
+                        checked()
+                        if child.returncode:raise ValueError('对端未提供账户验证控制台，请升级后重新探测')
+                        output.seek(0);value=json.loads(output.read(65537))
+                    finally:
+                        if WINDOWS:child.close_job()
+                        elif child.poll() is None:
+                            try:os.killpg(child.pid,signal.SIGKILL)
+                            except ProcessLookupError:pass
+                        child.wait()
+                if value.get('endpoint')!=endpoint:raise ValueError('控制台目标节点不匹配')
+                descriptor=value['descriptor']
+                supplied=descriptor.get('owner')
+                if not isinstance(supplied,str) or (supplied.casefold()!=account.casefold() if platform=='windows' else supplied!=account):
+                    raise ValueError('控制台目标账户不匹配')
+                target_port=descriptor.get('port')
+                if type(target_port) is not int or not 0<target_port<=65535:raise ValueError('控制台端口无效')
+                transport={'kind':'command','argv':[*command[:-2],'-o','StrictHostKeyChecking=yes','-T','-W',f'127.0.0.1:{target_port}','peer']}
+            proxy=wevia_console.Proxy(descriptor,transport=transport)
+            checked()
+            with self.component_lock:
+                if slot['closed'].is_set():
+                    proxy.close();raise ValueError('设备连接已变化，请重新探测')
+                slot.update(proxy=proxy,instance=descriptor['instance'])
+            if not capabilities.component_ready(proxy.url,capability,account):
+                proxy.close();raise ValueError('无法验证控制台健康状态，请检查组件和连接')
+            checked();return result(proxy,descriptor['instance'])
 
     @staticmethod
     def stop_component_tunnel(child):
-        if child.poll() is None:
-            child.terminate()
-            try:
-                child.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
+        child.close()
 
     def close_peer_components(self, endpoint=None):
         with self.component_lock:
             for key in list(self.component_tunnels):
-                if endpoint is None or key[0] == endpoint:
-                    process, _ = self.component_tunnels.pop(key)
-                    self.stop_component_tunnel(process)
+                if endpoint is None or key[0]==endpoint:
+                    slot=self.component_tunnels.pop(key)
+                    slot['closed'].set()
+                    if slot.get('proxy') is not None:slot['proxy'].close()
 
     def update_in_progress(self, action=None):
         if action in (None, 'update-install') and (
@@ -1126,7 +1147,7 @@ class Node:
                     self.peers[endpoint] = {'endpoint': endpoint, 'ssh_user': user, 'name': name.strip(),
                                             'result': None, 'last_checked': None, 'last_seen': None, 'error': ''}
                     if previous:
-                        self.storage.browse_pool.forget('peer/' + endpoint)
+                        self.storage.forget('peer/' + endpoint)
                         self.peer_control.forget(endpoint)
                         self.close_peer_components(endpoint)
                         (self.state / f"peer-{endpoint}-{previous['ssh_user']}.conf").unlink(missing_ok=True)
@@ -1145,7 +1166,7 @@ class Node:
                     self.pending_checks.pop(endpoint, None)
                     previous = self.peers.pop(endpoint)
                     self.storage.peer_connections.pop(endpoint, None)
-                    self.storage.browse_pool.forget('peer/' + endpoint)
+                    self.storage.forget('peer/' + endpoint)
                     self.peer_control.forget(endpoint)
                     self.close_peer_components(endpoint)
                     (self.state / f"peer-{endpoint}-{previous['ssh_user']}.conf").unlink(missing_ok=True)

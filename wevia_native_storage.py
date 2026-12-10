@@ -18,6 +18,9 @@ def bind(lib):
     lib.wevia_storage_scan_traffic.restype = ctypes.c_void_p
     lib.wevia_storage_index_open.argtypes = (ctypes.c_ssize_t, ctypes.c_size_t, Reserve, Count)
     lib.wevia_storage_index_open.restype = ctypes.c_void_p
+    if hasattr(lib, 'wevia_storage_disk_open'):
+        lib.wevia_storage_disk_open.argtypes = (ctypes.c_ssize_t, Count)
+        lib.wevia_storage_disk_open.restype = ctypes.c_void_p
     lib.wevia_storage_index_drop.argtypes = (ctypes.c_void_p,)
     lib.wevia_storage_index_drop.restype = None
     lib.wevia_storage_view_new.argtypes = (ctypes.c_void_p, ctypes.c_char_p, Count)
@@ -55,8 +58,9 @@ def scan_traffic(stream, offset, count, created, now, finished=False):
 
 
 class DirectoryIndex:
-    def __init__(self, lib, handle, count):
+    def __init__(self, lib, handle, count, disk_backend=False):
         self.lib, self.handle, self.count = lib, handle, count
+        self.disk_backend = disk_backend
         weakref.finalize(self, lib.wevia_storage_index_drop, handle)
 
     @classmethod
@@ -69,6 +73,15 @@ class DirectoryIndex:
         if count.value:
             raise ValueError('Rclone 返回了无效的目录清单。')
         return None
+
+    @classmethod
+    def read_disk(cls, lib, stream):
+        lib = bind(lib)
+        if not hasattr(lib, 'wevia_storage_disk_open'):
+            return None
+        count = ctypes.c_size_t()
+        handle = lib.wevia_storage_disk_open(file_handle(stream), ctypes.byref(count))
+        return cls(lib, handle, count.value, disk_backend=True) if handle else None
 
     def __len__(self):
         return self.count

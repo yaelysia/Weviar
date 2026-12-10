@@ -31,22 +31,22 @@ class ManagementTest(unittest.TestCase):
                     manage.target_request(self.node, {**body, **change})
             self.assertEqual(action.call_count, 1)
 
-    def test_remote_request_only_fixed_ssh_command_and_recipient(self):
-        peer = {'endpoint': self.endpoint, 'ssh_user': 'alice',
-                'result': {'node': {'capabilities': [manage.CAPABILITY]}}}
-        self.node.peers[self.endpoint] = peer
-        connection = self.node.storage.peer_connection(self.endpoint, peer)
-        name = 'name; $(not a shell command)'
-        with patch.object(self.node, 'ssh_command', return_value=['ssh', '-F', 'config', '-tt', 'peer']), \
-                patch.object(manage.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0,
-                    json.dumps({'endpoint': self.endpoint, 'result': {'accepted': True}}).encode(), b'')) as run:
-            self.assertTrue(manage.invoke(self.node, self.endpoint, 'rename', {'name': name}, connection)['accepted'])
-            self.assertNotIn(name, ' '.join(run.call_args.args[0]))
-            self.assertEqual(json.loads(run.call_args.kwargs['input'])['params'], {'name': name})
-            self.assertIn('StrictHostKeyChecking=yes', run.call_args.args[0])
-            self.node.peers.clear()
-            with self.assertRaises(ValueError):
-                manage.invoke(self.node, self.endpoint, 'rename', {'name': name})
+    def test_remote_request_uses_authenticated_control_without_legacy_post_fallback(self):
+        peer={'endpoint':self.endpoint,'ssh_user':'alice',
+              'result':{'node':{'capabilities':[manage.CAPABILITY],'control_version':1}}}
+        self.node.peers[self.endpoint]=peer
+        connection=self.node.storage.peer_connection(self.endpoint,peer)
+        name='name; $(not a shell command)'
+        with patch.object(self.node,'control_request',return_value=(200,{'endpoint':self.endpoint,'result':{'accepted':True}},'')) as control, \
+                patch.object(manage.subprocess,'run') as legacy:
+            self.assertTrue(manage.invoke(self.node,self.endpoint,'rename',{'name':name},connection)['accepted'])
+            self.assertEqual(control.call_args.args[3]['params'],{'name':name})
+            self.assertEqual(control.call_args.args[3]['recipient'],self.endpoint)
+            control.return_value=(403,{'error':'denied'},'')
+            with self.assertRaises(ValueError):manage.invoke(self.node,self.endpoint,'rename',{'name':name},connection)
+            del peer['result']['node']['control_version']
+            with self.assertRaises(ValueError):manage.invoke(self.node,self.endpoint,'rename',{'name':name},connection)
+            legacy.assert_not_called()
 
     def test_repaired_target_requires_new_selection_before_ssh(self):
         peer = {'endpoint': self.endpoint, 'ssh_user': 'alice', 'last_node': {'capabilities': [manage.CAPABILITY]}}

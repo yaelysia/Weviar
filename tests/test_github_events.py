@@ -303,7 +303,7 @@ class GithubEventCheck(unittest.TestCase):
         checkout = self.state / 'checkout'
         lane = self.state / 'lane'
         lane.mkdir()
-        (lane / 'session.json').write_text('{"session_id":"original-session"}', encoding='utf-8')
+        (lane / 'session.json').write_text('{"session_id":"original-session","input_delivery_version":2}', encoding='utf-8')
         message = {'id': str(uuid4()), 'text': 'GitHub 通知', 'message_mode': 'queue',
                    'origin': 'github_event', 'expected_session_id': 'other-session'}
         with patch.object(remote_session, 'session_paths', return_value=(self.state, checkout, lane)), \
@@ -313,8 +313,9 @@ class GithubEventCheck(unittest.TestCase):
             alive.return_value = False
             self.assertEqual(remote_session.dispatch({'op': 'message', 'message': message}), {'queued': False})
             alive.return_value = True
-            self.assertEqual(remote_session.dispatch({'op': 'message', 'message': message}), {'queued': True})
-            self.assertEqual(remote_session.dispatch({'op': 'message', 'message': message}), {'queued': True})
+            receipt = {'queued': True, 'delivery_state': 'queued', 'session_id': 'original-session'}
+            self.assertEqual(remote_session.dispatch({'op': 'message', 'message': message}), receipt)
+            self.assertEqual(remote_session.dispatch({'op': 'message', 'message': message}), receipt)
         self.assertEqual(len(list((lane / 'inbox').glob('*.json'))), 1)
 
 

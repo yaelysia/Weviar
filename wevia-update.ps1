@@ -24,7 +24,31 @@ function Write-WeviaUpdateFile([string]$file,$value) {
     } finally { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
 }
 
-function Get-WeviaUpdateRoot([string]$state) {
+function Get-WeviaReleaseTarget([string]$root,[string]$expected='') {
+    $root = [IO.Path]::GetFullPath($root)
+    $legacy = Join-Path $root 'workbench-node.ps1'
+    if (Test-Path -LiteralPath $legacy -PathType Leaf) {
+        $app = $root
+        $runtime = 'legacy'
+        $launcher = $legacy
+        $pidName = 'nodes.pid'
+    } else {
+        $app = Join-Path $root 'app'
+        $runtime = 'rust'
+        $launcher = Join-Path $root 'Wevia.exe'
+        $pidName = 'node.pid'
+    }
+    $manifest = Read-WeviaUpdateFile (Join-Path $app 'wevia-release.json')
+    if (!$manifest -or $manifest.version -cnotmatch '^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$' -or
+        ($expected -and $manifest.version -cne $expected) -or
+        ($runtime -eq 'rust' -and $manifest.node_runtime -cne 'rust') -or
+        !(Test-Path -LiteralPath $launcher -PathType Leaf)) {
+        throw '安装目录缺少匹配版本的节点运行程序。'
+    }
+    @{root=$root;app=$app;runtime=$runtime;launcher=$launcher;pid_name=$pidName;version=$manifest.version}
+}
+
+function Get-WeviaUpdateTarget([string]$state) {
     $folder = Join-Path $state 'updates'
     try {
         $pointer = Read-WeviaUpdateFile (Join-Path $folder 'current.json')
@@ -34,14 +58,87 @@ function Get-WeviaUpdateRoot([string]$state) {
             $pointer.version -cmatch '^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$' -and
             $pointer.slot.StartsWith("v$($pointer.version)-") -and [version]$pointer.version -ge [version]$baseline) {
             $candidate = Join-Path $folder "versions\$($pointer.slot)"
-            $manifest = Read-WeviaUpdateFile (Join-Path $candidate 'wevia-release.json')
-            if ($manifest.version -ceq $pointer.version -and
-                (Test-Path -LiteralPath (Join-Path $candidate 'workbench-node.ps1') -PathType Leaf)) {
-                return $candidate
-            }
+            return Get-WeviaReleaseTarget $candidate $pointer.version
         }
     } catch { Write-Verbose "Skipping unreadable update pointer: $_" }
-    $PSScriptRoot
+    Get-WeviaReleaseTarget $PSScriptRoot
+}
+
+function Get-WeviaUpdateRoot([string]$state) {
+    (Get-WeviaUpdateTarget $state).root
+}
+
+function ConvertTo-WeviaNativeArgument([string]$value) {
+    # Windows CRT quoting, including a state directory ending in a backslash.
+    $quoted = [Text.StringBuilder]::new('"')
+    $slashes = 0
+    foreach ($character in $value.ToCharArray()) {
+        if ($character -eq '\') { $slashes++; continue }
+        if ($character -eq '"') {
+            [void]$quoted.Append(('\' * (2 * $slashes + 1)))
+        } else { [void]$quoted.Append(('\' * $slashes)) }
+        [void]$quoted.Append($character)
+        $slashes = 0
+    }
+    [void]$quoted.Append(('\' * (2 * $slashes)))
+    [void]$quoted.Append('"')
+    $quoted.ToString()
+}
+
+function Invoke-WeviaNativeCommand([string]$program,[string[]]$arguments,[int]$timeout=70) {
+    $settings = [Diagnostics.ProcessStartInfo]::new()
+    $settings.FileName = $program
+    $settings.Arguments = ($arguments | ForEach-Object { ConvertTo-WeviaNativeArgument $_ }) -join ' '
+    $settings.UseShellExecute = $false
+    $settings.CreateNoWindow = $true
+    $settings.RedirectStandardInput = $true
+    $settings.RedirectStandardOutput = $true
+    $settings.RedirectStandardError = $true
+    $settings.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $settings.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $process = [Diagnostics.Process]::Start($settings)
+    try {
+        $process.StandardInput.Close()
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errorOutput = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit($timeout * 1000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            throw '原生节点命令超时，请先检查实际运行状态。'
+        }
+        @{exit_code=$process.ExitCode;output=$output.GetAwaiter().GetResult();error=$errorOutput.GetAwaiter().GetResult()}
+    } finally { $process.Dispose() }
+}
+
+function Get-WeviaNativeStateId($target,[string]$state) {
+    $result = Invoke-WeviaNativeCommand $target.launcher @('__state-id',$state) 10
+    $identity = $result.output.Trim()
+    if ($result.exit_code -ne 0 -or $identity -cnotmatch '^[0-9a-f]{64}$') {
+        throw '候选原生节点无法确认原状态目录的身份。'
+    }
+    $identity
+}
+
+function Invoke-WeviaNativeEntry($target,[string]$action,[string]$state,[bool]$workbench,[int]$sshPort,[string]$agent) {
+    $nativeAction = @{Start='start';Stop='stop';InstallAgent='agent-install'}[$action]
+    if (!$nativeAction) { throw '原生节点兼容入口无效。' }
+    $arguments = @($nativeAction,'--state',$state)
+    if ($workbench) { $arguments += '--workbench' }
+    if ($action -eq 'Start' -and $sshPort) { $arguments += @('--ssh-port',[string]$sshPort) }
+    if ($action -eq 'InstallAgent' -and $agent) { $arguments += @('--agent',$agent) }
+    $result = Invoke-WeviaNativeCommand $target.launcher $arguments
+    if ($result.exit_code -ne 0) {
+        if ($result.error) { [Console]::Error.Write($result.error) }
+        return $result
+    }
+    if ($action -eq 'Start') {
+        $url = $result.output.Trim()
+        if ($url -cnotmatch '^http://127\.0\.0\.1:[0-9]{1,5}/$') {
+            throw '原生节点未返回可识别的本机面板地址。'
+        }
+        $result.output = ConvertTo-Json -InputObject @{url=$url} -Compress
+    }
+    $result
 }
 
 function Get-WeviaUpdateStatus([string]$state) {
@@ -142,14 +239,16 @@ function Expand-WeviaNodeRelease([string]$archive,[string]$destination,[string]$
         }
     } finally { $zip.Dispose() }
     [IO.Compression.ZipFile]::ExtractToDirectory($archive,$destination)
-    foreach ($name in @('workbench-node.ps1','nodes.html','wevia-update.ps1',
-                        "terminal-bin/$arch/workbench.exe","terminal-bin/$arch/workbench-terminal.exe")) {
-        if (!(Test-Path -LiteralPath (Join-Path $destination $name) -PathType Leaf)) {
+    $target = Get-WeviaReleaseTarget $destination $version
+    $required = if ($target.runtime -eq 'rust') {
+        @('web/nodes.html',"terminal-bin/$arch/workbench.exe","terminal-bin/$arch/workbench-terminal.exe")
+    } else {
+        @('nodes.html','wevia-update.ps1',"terminal-bin/$arch/workbench.exe","terminal-bin/$arch/workbench-terminal.exe")
+    }
+    foreach ($name in $required) {
+        if (!(Test-Path -LiteralPath (Join-Path $target.app $name) -PathType Leaf)) {
             throw '安装包缺少此平台的组件。'
         }
-    }
-    if ((Read-WeviaUpdateFile (Join-Path $destination 'wevia-release.json')).version -cne $version) {
-        throw '安装包版本与发布标签不一致。'
     }
 }
 
@@ -181,13 +280,14 @@ function Get-WeviaUpdateHealth([string]$origin='http://127.0.0.1:18769') {
     }
 }
 
-function Wait-WeviaUpdatedNode($process,[string]$pidFile,[string]$version,[string]$endpoint) {
+function Wait-WeviaUpdatedNode($process,[string]$pidFile,[string]$version,[string]$endpoint,[string]$stateId='') {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while (!$process.HasExited -and $clock.Elapsed.TotalSeconds -lt 25) {
         $reported = [string](Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)
-        if ($reported.Trim() -ceq [string]$process.Id) {
+        if ($reported -and $reported.Trim() -ceq [string]$process.Id) {
             $health = Get-WeviaUpdateHealth
             if ($health.version -ceq $version -and (!$endpoint -or $endpoint -ceq $health.endpoint) -and
+                (!$stateId -or ($health.protocol -eq 1 -and $health.state_id -ceq $stateId)) -and
                 !$process.HasExited) {
                 return $true
             }
@@ -198,13 +298,23 @@ function Wait-WeviaUpdatedNode($process,[string]$pidFile,[string]$version,[strin
 }
 
 function Start-WeviaUpdatedNode([string]$root,[string]$state,[bool]$compatibility) {
+    $target = Get-WeviaReleaseTarget $root
+    if ($target.runtime -eq 'rust') {
+        $values = @('serve','--state',$state)
+        if ($compatibility) { $values += '--workbench' }
+        $arguments = ($values | ForEach-Object { ConvertTo-WeviaNativeArgument $_ }) -join ' '
+        return Start-Process -FilePath $target.launcher -ArgumentList $arguments -WorkingDirectory $target.app -WindowStyle Hidden -PassThru
+    }
     $script = Join-Path $root 'workbench-node.ps1'
     $arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -Action Serve -StateDirectory "{1}"' -f $script,$state
     if ($compatibility) { $arguments += ' -Workbench' }
     Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WorkingDirectory $root -WindowStyle Hidden -PassThru
 }
 
-function Switch-WeviaNodeRelease([string]$state,[int]$oldPid,[string]$candidate,[string]$slot,[string]$version,[string]$installed,[bool]$compatibility) {
+function Switch-WeviaNodeRelease([string]$state,[int]$oldPid,[string]$candidate,[string]$slot,[string]$version,[string]$installed,[bool]$compatibility,[string]$expectedState='') {
+    # Validate the native protocol before stopping the old PowerShell service.
+    $target = Get-WeviaReleaseTarget $candidate $version
+    if ($target.runtime -eq 'rust' -and !$expectedState) { $expectedState = Get-WeviaNativeStateId $target $state }
     $before = Get-WeviaUpdateHealth
     $oldScript = Join-Path $PSScriptRoot 'workbench-node.ps1'
     $pidFile = Join-Path $state 'nodes.pid'
@@ -241,7 +351,8 @@ function Switch-WeviaNodeRelease([string]$state,[int]$oldPid,[string]$candidate,
     $child = $null
     try {
         $child = Start-WeviaUpdatedNode $candidate $state $compatibility
-        if (!(Wait-WeviaUpdatedNode $child $pidFile $version $before.endpoint)) {
+        $candidatePid = Join-Path $state $target.pid_name
+        if (!(Wait-WeviaUpdatedNode $child $candidatePid $version $before.endpoint $expectedState)) {
             throw '新版节点未通过启动验证。'
         }
         Write-WeviaUpdateFile (Join-Path $state 'updates\current.json') @{slot=$slot;version=$version}
@@ -249,9 +360,18 @@ function Switch-WeviaNodeRelease([string]$state,[int]$oldPid,[string]$candidate,
         $failure = $_.Exception.Message
         Add-Content -LiteralPath (Join-Path $state 'updates\update.log') -Encoding UTF8 -Value $failure -ErrorAction SilentlyContinue
         if ($child -and !$child.HasExited) {
+            if ($target.runtime -eq 'rust') {
+                $marker = Join-Path $state "node-stop-$($child.Id)"
+                try {
+                    [IO.File]::WriteAllText($marker,'')
+                    if (!$child.WaitForExit(10000)) { $child.Kill(); $child.WaitForExit() }
+                } finally { Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue }
+            }
             # The 0.7 bridge launcher may be waiting on its native Python node.
-            $native = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($child.Id)" |
-                Where-Object { $_.ExecutablePath -ieq (Join-Path $candidate 'app\runtime\python.exe') }
+            $native = if ($target.runtime -eq 'legacy') {
+                Get-CimInstance Win32_Process -Filter "ParentProcessId=$($child.Id)" |
+                    Where-Object { $_.ExecutablePath -ieq (Join-Path $candidate 'app\runtime\python.exe') }
+            } else { @() }
             foreach ($process in $native) {
                 $nativeProcess = Get-Process -Id $process.ProcessId -ErrorAction SilentlyContinue
                 if ($nativeProcess) {
@@ -337,6 +457,8 @@ function Invoke-WeviaUpdate([string]$operation,[string]$state,[int]$nodePid,[str
         }
         $stage = Join-Path $temporary 'node'
         Expand-WeviaNodeRelease $archive $stage $version $arch
+        $target = Get-WeviaReleaseTarget $stage $version
+        $expectedState = if ($target.runtime -eq 'rust') { Get-WeviaNativeStateId $target $state } else { '' }
         $slot = "v$version-$ticket"
         $versions = Join-Path $folder 'versions'
         [IO.Directory]::CreateDirectory($versions) | Out-Null
@@ -344,7 +466,7 @@ function Invoke-WeviaUpdate([string]$operation,[string]$state,[int]$nodePid,[str
         [IO.Directory]::Move($stage,$candidate)
         Write-WeviaUpdateFile $statusFile @{phase='switching';latest=$version}
         $previous = (Read-WeviaUpdateFile (Join-Path $folder 'current.json')).slot
-        Switch-WeviaNodeRelease $state $nodePid $candidate $slot $version $manifest.version $compatibility
+        Switch-WeviaNodeRelease $state $nodePid $candidate $slot $version $manifest.version $compatibility $expectedState
         Write-WeviaUpdateFile $statusFile @{phase='complete';latest=$version}
         try {
             $active = ((Get-CimInstance Win32_Process).CommandLine -join "`n")

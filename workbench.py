@@ -266,25 +266,29 @@ def messages(project_id, limit=200):
     # refresh read and parse the entire conversation, including large messages.
     with path.open('rb') as source:
         position = source.seek(0, 2)
-        pending = b''
+        parts = []
+        def accept(line):
+            try:
+                result.append(json.loads(line))
+            except ValueError:
+                return False
+            return len(result) >= limit
         while position:
             size = min(position, 65536)
             position -= size
             source.seek(position)
-            lines = (source.read(size) + pending).split(b'\n')
-            pending = lines[0]
-            for line in reversed(lines[1:]):
-                try:
-                    result.append(json.loads(line))
-                except ValueError:
-                    continue
-                if len(result) >= limit:
+            lines = source.read(size).split(b'\n')
+            if len(lines) == 1:
+                parts.append(lines[0])
+                continue
+            if accept(b''.join([lines[-1], *reversed(parts)])):
+                return list(reversed(result))
+            for line in reversed(lines[1:-1]):
+                if accept(line):
                     return list(reversed(result))
-        if pending:
-            try:
-                result.append(json.loads(pending))
-            except ValueError:
-                pass
+            parts = [lines[0]]
+        if parts:
+            accept(b''.join(reversed(parts)))
     return list(reversed(result))
 
 
@@ -454,9 +458,9 @@ def rpc(project_id, op, **values):
     import local_rpc
     delegated=local_rpc.request(project_id,op,values)
     if delegated is not None:return delegated['result']
-    if op == 'message':
+    if op in ('message', 'message_status'):
         channel = live.control_channel(project_id)
-        if channel and (channel.status or {}).get('rpc_api_version',0) >= 5 and channel.frames.empty():
+        if channel and (channel.status or {}).get('rpc_api_version',0) >= 7 and channel.frames.empty():
             return channel.roundtrip({'op':op,**values}, timeout=30)
     if op.startswith('project_sync_'):
         channel=live.control_channel(project_id)
@@ -816,6 +820,72 @@ def record_queued_input(project_id, message):
         sessions.note_input(project_id, message)
 
 
+def await_input(project_id, message, receipt):
+    """Keep the original message until the native CLI confirms its identity."""
+    bound = (receipt.get('session_id') or message.get('expected_session_id')
+             or message.get('history_session') or state(project_id).get('session_id'))
+    record = {'version': 2, 'message': message, 'session_id': bound,
+              'delivery_state': receipt.get('delivery_state', 'legacy_unverified')}
+    if receipt.get('reason'):
+        record['reason'] = receipt['reason']
+    bridge.save(folder(project_id) / 'awaiting-cli' / message['id'], record)
+    if record['delivery_state'] in ('queued', 'submitted'):
+        update_state(project_id, input_receipts_pending=True)
+    return record
+
+
+def confirm_awaiting_input(project_id, identifier, session_id):
+    with LOCK:
+        path = folder(project_id) / 'awaiting-cli' / identifier
+        if not path.is_file() or not session_id:
+            return False
+        receipt = read(path, {})
+        bound = receipt.get('session_id') or state(project_id).get('session_id')
+        if bound != session_id:
+            return False
+        activity.confirm_input(project_id, identifier)
+        for item in receipt.get('message', {}).get('attachments', ()):
+            (attachments.path(project_id, item['id']) / 'draft').unlink(missing_ok=True)
+        confirmed = now()
+        update_state(project_id, last_delivered_at=confirmed, last_delivered_message_id=identifier,
+                     cli_confirmed_at=confirmed)
+        path.unlink(missing_ok=True)
+        return confirmed
+
+
+def refresh_input_receipts(project_id, after=''):
+    """One bounded batch per watcher tick, including after a lost RPC reply."""
+    base = folder(project_id) / 'awaiting-cli'
+    keys = sorted(path.name for path in base.glob('*')
+                  if path.is_file() and re.fullmatch(r'[a-f0-9-]{36}', path.name) and path.name > after)
+    if not keys:
+        return ''
+    batch = keys[:200]
+    values = rpc(project_id, 'message_status', ids=batch)['messages']
+    with LOCK:
+        for identifier in batch:
+            path = base / identifier
+            if not path.exists():
+                continue
+            value = values[identifier]
+            if value.get('delivery_state') == 'confirmed':
+                confirm_awaiting_input(project_id, identifier, value.get('session_id'))
+                continue
+            previous = read(path, {})
+            updated = {**previous, 'delivery_state': value.get('delivery_state', 'uncertain')}
+            if updated['delivery_state'] == 'missing':
+                updated.update(delivery_state='uncertain', reason='执行端没有找到收据，原消息已保留')
+            if previous.get('session_id') and value.get('session_id') and previous['session_id'] != value['session_id']:
+                updated.update(delivery_state='uncertain', reason='收据的原生会话不匹配，原消息已保留')
+            elif value.get('session_id'):
+                updated['session_id'] = value['session_id']
+            if value.get('reason'):
+                updated['reason'] = value['reason']
+            if updated != previous:
+                bridge.save(path, updated)
+    return batch[-1] if len(keys) > len(batch) else ''
+
+
 def send(project_id, text, message_mode=None, attachment_ids=None, sync_before=False):
     import project_sync
     sync_before = sync_before and not NODE_STATE
@@ -866,17 +936,18 @@ def offer_github_event(route):
     text = 'GitHub 事件通知。请按原监听用途处理此事件；它不会登记新的监听。\n' + json.dumps(event, ensure_ascii=False)
     message = {'id': identifier, 'text': text, 'at': now(), 'origin': 'github_event', 'message_mode': 'queue',
                'expected_session_id': state_now['session_id']}
-    if not rpc(route, 'message', message=message).get('queued'):
+    receipt = rpc(route, 'message', message=message)
+    if not receipt.get('queued'):
         store.release(seq)
         return
     with LOCK:
         base = folder(route)
-        receipts = base / 'awaiting-cli'
-        receipts.mkdir(exist_ok=True)
-        (receipts / identifier).touch()
+        await_input(route, message, receipt)
         if not any(row['id'] == identifier for row in messages(route)):
             append(route, 'user', text, id=identifier, delivery='queued', origin='github_event',
                    message_mode='queue', session_id=state_now['session_id'])
+        if receipt.get('delivery_state') == 'confirmed':
+            confirm_awaiting_input(route, identifier, receipt.get('session_id'))
     store.sent(seq)
 
 
@@ -899,21 +970,25 @@ def reconcile_connections():
     global MCP_RECOVERY, NODE_MCP_RECOVERY_AT
     active=False
     mcp_routes = []
-    for project in projects():
-        for route in sessions.runtimes(project['id']):
-            s=state(route)
-            if not s.get('prepared') or s.get('phase') not in ('starting','working','queued','waiting_input','idle','syncing','quota_wait','quota_paused'):continue
-            if s.get('cli_alive') is False and not s.get('quota_wait') and not any((folder(route)/'outbox').glob('*.json')):continue
-            active=True
-            if s.get('phase') == 'idle' and s.get('cli_alive') and s.get('native', {}).get('initialized'):
-                mcp_routes.append(route)
-            with LOCK:
-                thread=WATCHERS.get(route)
-                if thread is not None and thread.is_alive():continue
-                recovery=s.get('connection_recovery') or {}
-                update_state(route,connected=False,connection_recovery={'status':'connecting','attempt':recovery.get('attempt',0)+1,
-                    'since':recovery.get('since') or now(),'reason':'输出订阅进程已退出，正在恢复'})
-                ensure_watch(route)
+    # Share only this round's route/path metadata; state() still reads current
+    # state under LOCK when update_state writes. New watchers get their own view.
+    with read_scope():
+        for project in projects():
+            for route in sessions.runtimes(project['id']):
+                s=state(route)
+                receipts_pending = s.get('input_receipts_pending')
+                if not s.get('prepared') or (not receipts_pending and s.get('phase') not in ('starting','working','queued','waiting_input','idle','syncing','quota_wait','quota_paused')):continue
+                if s.get('cli_alive') is False and not receipts_pending and not s.get('quota_wait') and not any((folder(route)/'outbox').glob('*.json')):continue
+                active=True
+                if s.get('phase') == 'idle' and s.get('cli_alive') and s.get('native', {}).get('initialized'):
+                    mcp_routes.append(route)
+                with LOCK:
+                    thread=WATCHERS.get(route)
+                    if thread is not None and thread.is_alive():continue
+                    recovery=s.get('connection_recovery') or {}
+                    update_state(route,connected=False,connection_recovery={'status':'connecting','attempt':recovery.get('attempt',0)+1,
+                        'since':recovery.get('since') or now(),'reason':'输出订阅进程已退出，正在恢复'})
+                    ensure_watch(route)
     if active and (NODE_STATE or ensure_tunnel()) and mcp_routes and not (MCP_RECOVERY and MCP_RECOVERY.is_alive()):
         if NODE_STATE:
             if time.monotonic() < NODE_MCP_RECOVERY_AT:
@@ -967,11 +1042,11 @@ def _start_remote(project_id):
     ensure_tunnel()
     c, s = config(project_id), state(project_id)
     selection = native_runtime.launch_selection(c, s)
+    if not s.get('session_id'):
+        update_state(project_id, session_id=str(uuid.uuid4()), fresh_session=True)
+        s = state(project_id)
     if NODE_STATE:
         from wevia_update import PORT
-        if not s.get('session_id'):
-            update_state(project_id, session_id=str(uuid.uuid4()), fresh_session=True)
-            s = state(project_id)
         mcp_url = f'http://127.0.0.1:{PORT}/mcp/{project_id}'
     else:
         mcp_url = f'http://127.0.0.1:{FORWARD_PORT}/mcp/{project_id}'
@@ -1213,12 +1288,14 @@ def _parse_stream(project_id):
             elif kind == 'user':
                 identifier = event.get('uuid')
                 if isinstance(identifier,str) and re.fullmatch(r'[0-9a-f-]{36}',identifier):
+                    # Use the session already established by this stream's
+                    # init record when an old local marker has no binding.
                     receipt = base/'awaiting-cli'/identifier
-                    if receipt.is_file():
-                        activity.confirm_input(project_id,identifier)
-                        apply(last_delivered_at=now(),last_delivered_message_id=identifier,cli_confirmed_at=now())
-                        update_state(project_id, **updates)
-                        receipt.unlink(missing_ok=True)
+                    if receipt.is_file() and not read(receipt, {}).get('session_id') and s.get('session_id'):
+                        bridge.save(receipt, {**read(receipt, {}), 'session_id':s['session_id']})
+                    confirmed = confirm_awaiting_input(project_id, identifier, event.get('session_id'))
+                    if confirmed:
+                        apply(last_delivered_at=confirmed,last_delivered_message_id=identifier,cli_confirmed_at=confirmed)
             elif kind == 'assistant':
                 if event.get('error') == 'rate_limit':
                     apply(quota_error_seen=True)
@@ -1269,6 +1346,8 @@ def watch(project_id):
     awaiting_start = False
     next_quota = 0
     next_github = 0
+    next_receipts = 0
+    receipt_cursor = ''
     try:
         starting_watch = True
         while not live.STOPPING.is_set():
@@ -1307,15 +1386,14 @@ def watch(project_id):
                         start_remote(project_id)
                         awaiting_start = True
                     outgoing = {key: value for key, value in message.items() if key not in ('history_offset', 'history_session')}
-                    rpc(project_id, 'message', message=attachments.wire(project_id, outgoing))
-                    receipts = folder(project_id)/'awaiting-cli'
-                    receipts.mkdir(exist_ok=True)
-                    (receipts/path.stem).touch()
+                    receipt = rpc(project_id, 'message', message=attachments.wire(project_id, outgoing))
+                    if not receipt.get('queued'):
+                        raise ValueError('执行端未接受消息，原消息仍在本机队列中')
                     with LOCK:
-                        # Retain delivered inputs before removing their durable queue reference.
-                        for item in message.get('attachments', ()):
-                            (attachments.path(project_id, item['id']) / 'draft').unlink(missing_ok=True)
+                        await_input(project_id, message, receipt)
                         path.unlink()
+                        if receipt.get('delivery_state') == 'confirmed':
+                            confirm_awaiting_input(project_id, message['id'], receipt.get('session_id'))
                     update_state(project_id, last_queued_at=now(), last_queued_message_id=path.stem)
                 if time.monotonic() >= next_github:
                     next_github = time.monotonic() + 1
@@ -1331,6 +1409,9 @@ def watch(project_id):
                     feed = live.RemoteFollow(project_id, state(project_id).get('stream_offset',0), wake)
                 value = feed.next(timeout=.25)
                 if value is None:
+                    if state(project_id).get('native', {}).get('input_delivery_version') == 2 and time.monotonic() >= next_receipts:
+                        receipt_cursor = refresh_input_receipts(project_id, receipt_cursor)
+                        next_receipts = time.monotonic() + 1
                     if time.monotonic() >= next_quota:
                         check_quota_in_background(project_id)
                         next_quota = time.monotonic()+1
@@ -1371,6 +1452,15 @@ def watch(project_id):
                     update_state(project_id, phase=value['state'].get('phase', 'idle'),
                                  error=None, connection_error=None)
                 parse_stream(project_id)
+                if value.get('native', {}).get('input_delivery_version') == 2 and (not value['alive'] or time.monotonic() >= next_receipts):
+                    receipt_cursor = refresh_input_receipts(project_id, receipt_cursor)
+                    # A stopped worker has no next tick. Finish this pass in
+                    # bounded requests before closing the output subscription.
+                    while not value['alive'] and receipt_cursor:
+                        receipt_cursor = refresh_input_receipts(project_id, receipt_cursor)
+                    if not value['alive']:
+                        update_state(project_id, input_receipts_pending=False)
+                    next_receipts = time.monotonic() + 1
                 # Drain native progress before deciding to add a continuation.
                 check_quota_in_background(project_id)
                 waiting = state(project_id).get('quota_wait')

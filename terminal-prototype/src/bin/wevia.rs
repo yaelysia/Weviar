@@ -70,6 +70,29 @@ fn launch() -> Result<()> {
     let program = dunce::canonicalize(env::current_exe()?)?;
     let app = program.parent().context("安装目录不存在。")?.join("app");
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
+    if let Some(action)=args.first().and_then(|v|v.to_str()) {
+        use workbench_terminal_prototype::console;
+        match action {
+            "__console-certificate"=>{ensure!(args.len()==1,"控制台证书参数无效。");println!("{}",console::certificate()?);return Ok(());}
+            "__console-runtime"=>{ensure!(args.len()==1,"控制台目录参数无效。");println!("{}",serde_json::json!({"path":console::runtime()?}));return Ok(());}
+            "__console-proxy"=>{ensure!(args.len()==1,"控制台代理参数无效。");return console::proxy_stdio();}
+            "__console-descriptor"=>{
+                ensure!(args.len()==2,"控制台定位参数无效。");
+                println!("{}",console::node_descriptor(args[1].to_str().context("端口无效。")?.parse()?)?);return Ok(());
+            }
+            _=>{}
+        }
+    }
+    if args.first().is_some_and(|v| v == "__state-id") {
+        ensure!(args.len() == 2, "状态目录参数无效。");
+        println!("{}", node::state_id(Path::new(&args[1]))?);
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if args.first().is_some_and(|v| v == "__owner-relay") {
+        ensure!(args.len()==2,"管理中继参数无效。");
+        return node::relay_owner(args[1].to_str().context("管理端口无效。")?.parse()?);
+    }
     if args.iter().any(|v| v == "--version") {
         // A direct slot invocation (including trials) reports its own version.
         let mut explicit = None;
@@ -118,6 +141,9 @@ fn launch() -> Result<()> {
             Path::new(&args[1]),
             std::io::stdin().lock(),
         );
+    }
+    if args.first().is_some_and(|v| v == "__storage-exec") {
+        return workbench_terminal_prototype::storage::lifetime::launch(&args[1..]);
     }
     if args.first().is_some_and(|v| v == "__update") {
         let opts = Update::try_parse_from(args)?;

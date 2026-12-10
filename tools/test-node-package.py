@@ -208,13 +208,13 @@ def verify_panel_events(opener, origin, csrf):
         assert 'csrf' not in patch
 
 
-def verify_project_claude(opener, dashboard, claude_state, root):
+def verify_project_claude(opener, owner_base, claude_state, root):
     # Exercise the packaged execution-account adapter without requiring a mesh
     # transport, a Claude subscription or a model turn in the release fixture.
     token = json.loads((claude_state / 'github-owner.json').read_text(encoding='utf-8'))
     def owner(operation, arguments):
         data = json.dumps({'operation': operation, 'arguments': arguments}).encode()
-        request = Request(dashboard + '/api/project-owner', data=data, headers={
+        request = Request(owner_base + '/api/project-owner', data=data, headers={
             'Content-Type': 'application/json', 'X-Wevia-Github-Owner': token})
         with opener.open(request, timeout=15) as response:
             return json.load(response)
@@ -393,6 +393,7 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
             time.sleep(.2)
         else:
             raise AssertionError('Updated node did not advertise its Claude dashboard.')
+        dashboard = node_action(opener, origin, panel['csrf'], action='claude-open', endpoint='local')['url'].rstrip('/')
         with opener.open(dashboard + '/health', timeout=5) as response:
             health = json.load(response)
         assert (health['version'], Path(health['root']).resolve()) == (version, (candidate / 'app').resolve()), health
@@ -898,7 +899,7 @@ def verify(package, require_rclone=False, browser=False):
                 assert 'projects' in json.load(response)
             projects = mcp_call(opener, origin, 'list_claude_projects', {'device': 'local'})
             assert 'projects' in projects and 'csrf' not in projects
-            verify_project_claude(opener, dashboard, claude_state, root)
+            verify_project_claude(opener, f'http://127.0.0.1:{component["port"]}', claude_state, root)
             toolset_before=verify_agent_discovery(opener,origin)
             with opener.open(dashboard + '/assets/session-ui.js', timeout=5) as response:
                 assert response.read(1), 'Packaged dashboard is missing its session UI.'

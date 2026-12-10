@@ -18,11 +18,40 @@ mod pipe;
 
 const MAX_REPLY: usize = 8 * 1024 * 1024;
 const MAX_HEAD: usize = 64 * 1024;
+pub(crate) const MANAGEMENT_BODY_LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const REQUEST_HEAD_LIMIT: usize = 512 * 1024;
+#[cfg(any(windows, test))]
+pub(crate) const MANAGEMENT_FRAME_LIMIT: usize = MANAGEMENT_BODY_LIMIT + REQUEST_HEAD_LIMIT;
 pub(crate) const PIGEONS_ROUTE_LOG: &str = "iroh::_events::path::selected=debug";
 pub const ROUTES: [&str; 3] = ["/api/node-info", "/api/directory", "/api/node-manage"];
 pub(crate) const WINDOWS_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v1";
 
 pub(crate) const WINDOWS_NATIVE_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v2";
+pub(crate) const UNIX_MANAGEMENT_RELAY: &str = "node.management.unix-relay.v1";
+
+#[cfg(any(windows, test))]
+pub(crate) fn check_management_frame_size(frame: &[u8]) -> io::Result<()> {
+    // The Windows relay already stages a complete stdin frame. Check its body
+    // before opening the pipe: a header allowance must not enlarge the JSON
+    // allowance, and an early server close can discard the pipe's error reply.
+    let mut headers = [httparse::EMPTY_HEADER; 100];
+    let mut request = httparse::Request::new(&mut headers);
+    let head = match request.parse(frame) {
+        Ok(httparse::Status::Complete(size)) => size,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "管理请求头无效。")),
+    };
+    if head > REQUEST_HEAD_LIMIT || frame.len() > MANAGEMENT_FRAME_LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "管理请求头过大。"));
+    }
+    if frame.len() - head > MANAGEMENT_BODY_LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "管理请求正文超过 4 MiB。"));
+    }
+    Ok(())
+}
+
+fn unix_relay_command(port: u16) -> String {
+    format!(r#"exec "$HOME/.local/share/claude-workbench/management/Wevia-management-{port}" __owner-relay {port}"#)
+}
 
 pub(crate) fn windows_pipe_command(port: u16, native: bool) -> String {
     if native {
@@ -168,8 +197,16 @@ fn request_bytes(port: u16, route: &str, payload: Option<&[u8]>, connection: &st
     out
 }
 
-pub(crate) fn windows_management_request(port: u16, payload: &[u8]) -> Vec<u8> {
-    request_bytes(port, "/api/node-manage", Some(payload), "close")
+pub(crate) fn windows_management_request(port: u16, payload: &[u8]) -> io::Result<Vec<u8>> {
+    validate_payload(Some(payload))?;
+    Ok(request_bytes(port, "/api/node-manage", Some(payload), "close"))
+}
+
+fn validate_payload(payload: Option<&[u8]>) -> io::Result<()> {
+    if payload.is_some_and(|body| body.len() > MANAGEMENT_BODY_LIMIT) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "管理请求正文超过 4 MiB"));
+    }
+    Ok(())
 }
 
 pub(crate) fn windows_management_reply(mut output: &[u8]) -> io::Result<(u16, Box<RawValue>)> {
@@ -235,7 +272,7 @@ struct Transport {
 }
 
 impl Transport {
-    fn start(argv: &[String], port: u16, strict: bool) -> io::Result<Self> {
+    fn start(argv: &[String], port: u16) -> io::Result<Self> {
         if argv.len() < 3 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -244,10 +281,8 @@ impl Transport {
         }
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..argv.len() - 2]);
-        if strict {
-            cmd.args(["-o", "StrictHostKeyChecking=yes"]);
-        }
-        cmd.args(["-T", "-W", &format!("127.0.0.1:{port}"), "peer"])
+        cmd.args(["-o", "StrictHostKeyChecking=yes"]);
+        cmd.args(["-T", "peer", &unix_relay_command(port)])
             .env("RUST_LOG", PIGEONS_ROUTE_LOG)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -369,6 +404,7 @@ impl Channel {
         if !ROUTES.contains(&route) {
             return Err(Error::Route);
         }
+        validate_payload(payload).map_err(Error::Start)?;
         let start = Instant::now();
         let state = lock(&self.state);
         let (mut state, _) = self
@@ -411,7 +447,7 @@ impl Channel {
                     return Err(Error::Closed);
                 }
                 state.transport = Some(
-                    Transport::start(&argv, port, route == "/api/node-manage")
+                    Transport::start(&argv, port)
                         .map_err(Error::Start)?,
                 );
             }
@@ -529,6 +565,30 @@ impl Drop for Pool {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn management_frames_use_utf8_body_bytes_and_the_receiver_limit() {
+        for body in ["中".repeat(512*1024).into_bytes(), vec![b' '; MANAGEMENT_BODY_LIMIT]] {
+            let frame=windows_management_request(18769,&body).unwrap();
+            let end=frame.windows(4).position(|v|v==b"\r\n\r\n").unwrap()+4;
+            assert_eq!(&frame[end..],body);
+            assert!(std::str::from_utf8(&frame[..end]).unwrap().contains(&format!("Content-Length: {}\r\n",body.len())));
+            assert!(frame.len() <= MANAGEMENT_BODY_LIMIT + REQUEST_HEAD_LIMIT);
+            assert!(check_management_frame_size(&frame).is_ok());
+        }
+        let body=vec![b' ';MANAGEMENT_BODY_LIMIT+1];
+        assert!(windows_management_request(18769,&body).is_err());
+        let mut oversized = format!("POST /api/node-manage HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        oversized.extend_from_slice(&body);
+        assert!(oversized.len() < MANAGEMENT_FRAME_LIMIT);
+        assert!(check_management_frame_size(&oversized).unwrap_err().to_string().contains("正文超过"));
+        let header = format!("GET /api/node-manage HTTP/1.1\r\nX-Padding: {}\r\n\r\n", "x".repeat(REQUEST_HEAD_LIMIT));
+        assert!(check_management_frame_size(header.as_bytes()).unwrap_err().to_string().contains("请求头过大"));
+        assert!(check_management_frame_size(b"POST /api/node-manage HTTP/1.1\r\n").is_err());
+        let channel=Channel::default();
+        let result=channel.request(||panic!("oversized request must not open SSH"),18769,"/api/node-manage",Some(&body),Duration::from_secs(1));
+        assert!(matches!(result,Err(Error::Start(_))));
+    }
 
     #[test]
     fn colored_pigeons_log_reports_the_last_selected_path() {

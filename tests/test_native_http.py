@@ -232,12 +232,20 @@ class NodeFixture:
         console_state.mkdir(exist_ok=True)
         (console_state / 'github-owner.json').write_text(json.dumps('synthetic-owner'),encoding='utf-8')
 
+        import wevia_console
+        from unittest.mock import patch
+        with patch.dict(os.environ, {'HOME':str(self.home), 'USERPROFILE':str(self.home)}):
+            identity=wevia_console.Identity(console_state)
+        self.cleanup(identity.close)
+
         class Component(BaseHTTPRequestHandler):
             # The next package test must bind this exact port without reuse.
             # Let each client close its framed response connection first.
             protocol_version = 'HTTP/1.1'
 
             def do_GET(self):
+                if self.headers.get('X-Wevia-Console')!=getattr(self.server,'console_credential','missing'):
+                    self.send_response(403);self.send_header('Content-Length','0');self.end_headers();return
                 if self.path == '/health':
                     result = health
                 elif self.path == '/api/projects':
@@ -269,7 +277,7 @@ class NodeFixture:
                 request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 if self.path == '/api/runtime-apply':
                     valid = (self.headers.get('X-Workspace-Token') == 'synthetic-token' and
-                             self.headers.get('Origin') == 'http://' + self.headers.get('Host') and
+                             self.headers.get('Origin') == 'https://' + self.headers.get('Host') and
                              request == {'id':'target-project','session':'synthetic-session',
                                          'settings':{'model':'fixture','effort':'high'}})
                     payload = json.dumps({'runtime':{'applied':request['settings']}} if valid else {'error':'invalid settings'}).encode()
@@ -342,6 +350,16 @@ class NodeFixture:
             def log_message(self, *unused):
                 pass
 
+        # Console content uses TLS and a private descriptor. The fixed HTTP
+        # port below serves only the original owner/MCP protocol fixture.
+        import dashboard
+        secure=dashboard.TLSConsoleServer(('127.0.0.1',0),identity)
+        secure.RequestHandlerClass=Component
+        identity.publish(secure.server_port)
+        self.cleanup(secure.server_close)
+        secure_thread=threading.Thread(target=secure.serve_forever,daemon=True);secure_thread.start()
+        self.cleanup(secure_thread.join);self.cleanup(secure.shutdown)
+
         # The component port is part of the real capability manifest. Never
         # connect to an unrelated service if it already occupies that port.
         try:
@@ -403,10 +421,9 @@ class NodeFixture:
         raise AssertionError('terminal fixture did not start')
 
     def forward_to(self, target, sftp_server=None):
-        from tests.test_wevia_capabilities import SSH_FIXTURE
-
         # The two nodes share a loopback address and therefore need different
-        # ports. Stand in for ssh -W and translate only the forwarded HTTP Host.
+        # ports. Execute the real owner relay with the target's private home;
+        # console traffic uses raw stdio so its TLS authentication stays intact.
         # Pairings, HTTP authorization, directory exchange and operations run
         # through the release binaries on both ends.
         relay = self.home / 'ssh'
@@ -417,7 +434,6 @@ owner = pwd.getpwuid(os.getuid()).pw_name
 if '    HostName ' + 'b' * 64 not in config or '    User ' + owner not in config:
     sys.exit(2)
 """
-        forward += f"if '-L' in sys.argv:\n    exec({SSH_FIXTURE!r})\n    sys.exit(0)\n"
         target_env = {'HOME': str(target.home), 'SHELL': '/bin/sh',
                       'WORKBENCH_TERMINAL_HOME': str(target.home / 'terminal-fixture')}
         if (target.home / 'codex').is_file():
@@ -433,27 +449,26 @@ if '    HostName ' + 'b' * 64 not in config or '    User ' + owner not in config
                         "if '-s' in sys.argv and sys.argv[-1] == 'sftp':\n"
                         "    with Path(__file__).with_suffix('.sftp').open('a') as log: log.write('sftp\\n')\n"
                         f"    os.execv({str(sftp_server)!r}, ['sftp-server', '-d', {str(target.home)!r}])\n")
+        forward += f"native={str(target.exe)!r}\n"
         relay.write_text(f'#!{sys.executable}\nTARGET_PORT = {target.port}\n' + forward + r'''
-from http.client import HTTPConnection, parse_headers
-
+if '__console-descriptor' in sys.argv[-1]:
+    os.execve(native,[native,'__console-descriptor',str(TARGET_PORT)],target_env)
+if '__owner-relay' in sys.argv[-1]:
+    with Path(__file__).with_suffix('.starts').open('a') as log:log.write('channel\n')
+    os.execve(native,[native,'__owner-relay',str(TARGET_PORT)],target_env)
 if '-W' not in sys.argv:
     sys.exit(2)
-trace = Path(__file__).with_suffix('.starts')
-with trace.open('a') as log:
-    log.write('channel\n')
-peer = HTTPConnection('127.0.0.1', TARGET_PORT, timeout=5)
-src, dst = sys.stdin.buffer, sys.stdout.buffer
-while line := src.readline():
-    method, path, _ = line.decode().split()
-    headers = parse_headers(src)
-    body = src.read(int(headers.get('Content-Length', '0'))) or None
-    headers.replace_header('Host', f'127.0.0.1:{TARGET_PORT}')
-    peer.request(method, path, body, dict(headers))
-    response = peer.getresponse()
-    payload = response.read()
-    dst.write(f'HTTP/1.1 {response.status} {response.reason}\r\nContent-Length: {len(payload)}\r\n\r\n'.encode())
-    dst.write(payload)
-    dst.flush()
+import socket,threading
+port=int(sys.argv[sys.argv.index('-W')+1].rsplit(':',1)[1])
+channel=socket.create_connection(('127.0.0.1',port))
+def input_to_socket():
+    try:
+        while data:=os.read(0,65536):channel.sendall(data)
+        channel.shutdown(socket.SHUT_WR)
+    except OSError:pass
+threading.Thread(target=input_to_socket,daemon=True).start()
+while data:=channel.recv(65536):
+    sys.stdout.buffer.write(data);sys.stdout.buffer.flush()
 ''', encoding='utf-8')
         relay.chmod(0o700)
         return relay.with_suffix('.starts')
@@ -656,6 +671,20 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         # the account's default shell; neither should consume or recode the HTTP.
         for shell in [f'cmd.exe /d /c {v2}', [powershell, '-NoProfile', '-NonInteractive', '-Command', v2]]:
             self.assertEqual(relay(shell, '/api/node-manage', body=body, headers=headers)[0], 400)
+        # Full v2 frames must carry the common 4 MiB UTF-8 body contract. The
+        # synthetic recipient is intentionally wrong: no operation is executed.
+        large = json.dumps({'recipient':'f'*64,'account':'fixture','operation':'status',
+                            'params':{'text':'中'*524288}},ensure_ascii=False).encode()
+        status, received = relay(v2, '/api/node-manage', body=large, headers=headers)
+        self.assertEqual(status,400);self.assertIn('身份不匹配',received['error'])
+        empty = json.dumps({'recipient':'f'*64,'account':'fixture','operation':'status',
+                            'params':{'text':''}},separators=(',',':')).encode()
+        exact = empty[:-3]+b'x'*(4*1024*1024-len(empty))+empty[-3:]
+        self.assertEqual(len(exact),4*1024*1024)
+        status, received = relay(v2, '/api/node-manage', body=exact, headers=headers)
+        self.assertEqual(status,400);self.assertIn('身份不匹配',received['error'])
+        status, received = relay(v2, '/api/node-manage', body=exact+b' ', headers=headers)
+        self.assertEqual(status,400);self.assertIn('正文超过 4 MiB',received['error'])
         # A desktop may redirect LocalAppData while SSH only sets USERPROFILE.
         env.pop('LOCALAPPDATA')
         self.assertEqual(relay(v2, '/api/node-manage', body=body, headers=headers)[0], 400)
@@ -671,7 +700,9 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         locator.write_text(json.dumps({'pipe': suffix}), encoding='utf-8')
         client = subprocess.run([self.exe, '__owner-pipe-relay', str(self.port)],
                                 env={**os.environ, 'USERPROFILE': str(self.home)},
-                                input=b'fixture', capture_output=True, timeout=8)
+                                input=(f'POST /api/node-manage HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n'
+                                       'Content-Length: 2\r\n\r\n{}').encode('ascii'),
+                                capture_output=True, timeout=8)
         self.assertNotEqual(client.returncode, 0)
         self.assertEqual(client.stdout, b'')
         return client.stderr.decode('utf-8')
@@ -832,7 +863,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         # Old trusted connections must exist on disk before the first upgraded
         # launch. A later write is outside the migration snapshot.
         (self.state / 'nodes.json').write_text(json.dumps([{
-            'endpoint': target_id, 'ssh_user': pwd.getpwuid(os.getuid()).pw_name, 'name': 'saved target'
+            'endpoint': target_id, 'ssh_user': pwd.getpwuid(os.getuid()).pw_name, 'name': 'saved target', 'control_port': target.port
         }]), encoding='utf-8')
         for node, endpoint, name in [(target, target_id, 'target'), (self, source_id, 'source')]:
             node.transport(endpoint)
@@ -881,6 +912,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'target')
         manage(target_id, 'rename', {'name': 'renamed target'}, connection)
         self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'renamed target')
+        self.assertEqual(connections.read_text().splitlines(), ['channel'])
         self.assertEqual(manage('local', 'status')['name'], 'source')
 
         job = '1' * 32
@@ -1059,7 +1091,12 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
             self.assertEqual(code, 401)
         self.assertEqual(target.mcp('get_device_status', {'device': 'local'},
                                     path='/mcp/fixture-session', bearer='synthetic-session-token')['id'], target_id)
-        self.assertEqual(connections.read_text().splitlines(), ['channel'])
+        # Application errors deliberately close the node HTTP connection. A
+        # later read can reconnect; successful hot operations must then reuse it.
+        established = connections.read_text().splitlines()
+        for _ in range(3):
+            self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'M1 target')
+        self.assertEqual(connections.read_text().splitlines(), established)
         # Member management belongs to the panel, including on managed sessions.
         for op in ('device.connection.pair', 'device.connection.unpair', 'device.connection.authorize_key',
                    'device.lifecycle.invite', 'device.lifecycle.retire', 'device.lifecycle.replace'):

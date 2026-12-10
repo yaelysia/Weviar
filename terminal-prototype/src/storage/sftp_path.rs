@@ -24,59 +24,81 @@ fn reply(output: &mut impl Read) -> Option<Vec<u8>> {
     Some(packet)
 }
 
-fn lookup(
-    input: &mut impl Write,
-    output: &mut impl Read,
-    path: &str,
-    id: u32,
-) -> Option<Result<String, ()>> {
-    let mut request = vec![16]; // SSH_FXP_REALPATH
+fn request(input: &mut impl Write, path: &str, id: u32) -> Option<()> {
+    let mut request = vec![16];
     request.extend(id.to_be_bytes());
     request.extend(u32::try_from(path.len()).ok()?.to_be_bytes());
     request.extend(path.as_bytes());
-    frame(input, &request).ok()?;
-    let packet = reply(output)?;
-    if packet.get(1..5)? != id.to_be_bytes() {
-        return None;
-    }
+    frame(input, &request).ok()
+}
+fn name(packet: &[u8]) -> Option<Result<String, ()>> {
     match packet[0] {
         104 if packet.get(5..9)? == 1u32.to_be_bytes() => {
-            // SSH_FXP_NAME
-            let len = u32::from_be_bytes(packet.get(9..13)?.try_into().ok()?) as usize;
-            let value = std::str::from_utf8(packet.get(13..13usize.checked_add(len)?)?).ok()?;
-            (value.starts_with('/') && !value.contains('\0')).then(|| Ok(value.to_owned()))
+            let len=u32::from_be_bytes(packet.get(9..13)?.try_into().ok()?) as usize;
+            let value=std::str::from_utf8(packet.get(13..13usize.checked_add(len)?)?).ok()?;
+            (value.starts_with('/') && !value.contains('\0')).then(||Ok(value.into()))
         }
-        101 if packet.get(5..9)? == 2u32.to_be_bytes() => Some(Err(())), // no such file
+        101 if packet.get(5..9)? == 2u32.to_be_bytes() => Some(Err(())),
         _ => None,
     }
 }
-
+fn canonical_many(input: &mut impl Write, output: &mut impl Read, paths: &[String]) -> Vec<Option<String>> {
+    let mut result=vec![None;paths.len()];
+    let run=(||->Option<()> {
+        frame(input,&[1,0,0,0,3]).ok()?;
+        if reply(output)?.get(..5)? != [2,0,0,0,3] {return None;}
+        // Send all read-only requests before waiting; servers may answer them
+        // out of order. This is one preflight, never a cross-operation cache.
+        for (i,path) in paths.iter().enumerate(){request(input,path,i as u32+1)?;}
+        let mut seen=vec![false;paths.len()];
+        let mut parents=Vec::new();
+        for _ in paths {
+            let packet=reply(output)?;
+            let id=u32::from_be_bytes(packet.get(1..5)?.try_into().ok()?) as usize;
+            if id==0 || id>paths.len() || seen[id-1] {return None;}
+            seen[id-1]=true;
+            match name(&packet) {
+                Some(Ok(path))=>result[id-1]=Some(path),
+                Some(Err(()))=>{
+                    let (parent,child)=match paths[id-1].rsplit_once('/') {
+                        Some(("",name))=>("/",name),Some(pair)=>pair,None=>(".",paths[id-1].as_str())};
+                    if !matches!(child,""|"."|"..") {parents.push((id-1,parent.to_owned(),child.to_owned()));}
+                }
+                None=>{}
+            }
+        }
+        for (i,(_,parent,_)) in parents.iter().enumerate(){request(input,parent,paths.len() as u32+i as u32+1)?;}
+        let mut seen=vec![false;parents.len()];
+        for _ in &parents {
+            let packet=reply(output)?;
+            let id=u32::from_be_bytes(packet.get(1..5)?.try_into().ok()?) as usize;
+            let i=id.checked_sub(paths.len()+1)?;
+            if i>=parents.len() || seen[i] {return None;}
+            seen[i]=true;
+            if let Some(Ok(parent))=name(&packet) {
+                let (target,_,child)=&parents[i];
+                result[*target]=Some(super::locations::join(&parent,child,false));
+            }
+        }
+        Some(())
+    })();
+    let _=run;
+    result
+}
+#[cfg(test)]
 fn canonical(input: &mut impl Write, output: &mut impl Read, path: &str) -> Option<String> {
-    frame(input, &[1, 0, 0, 0, 3]).ok()?;
-    if reply(output)?.get(..5)? != [2, 0, 0, 0, 3] {
-        return None;
-    }
-    if let Ok(value) = lookup(input, output, path, 1)? {
-        return Some(value);
-    }
-    // The worker commonly reserves an absent destination. Resolve its existing
-    // parent in the same session; more deeply missing paths stay unverified.
-    let (parent, name) = match path.rsplit_once('/') {
-        Some(("", name)) => ("/", name),
-        Some(pair) => pair,
-        None => (".", path),
-    };
-    if matches!(name, "" | "." | "..") {
-        return None;
-    }
-    let parent = lookup(input, output, parent, 2)?.ok()?;
-    Some(super::locations::join(&parent, name, false))
+    canonical_many(input,output,&[path.into()]).pop().flatten()
 }
 
 pub(super) fn resolve(ssh: &[String], path: &str) -> Option<String> {
-    if path.len() > 32768 || ssh.len() < 3 || ssh[ssh.len() - 2] != "-tt" {
-        return None;
-    }
+    resolve_many(ssh,&[path.to_owned()]).pop().flatten()
+}
+pub(super) fn resolve_many(ssh: &[String], paths: &[String]) -> Vec<Option<String>> {
+    let fallback=vec![None;paths.len()];
+    if paths.is_empty() || paths.len()>2 || paths.iter().any(|p|p.len()>32768) || ssh.len()<3 || ssh[ssh.len()-2]!="-tt" {return fallback;}
+    resolve_session(ssh,paths).unwrap_or(fallback)
+}
+fn resolve_session(ssh: &[String], paths: &[String]) -> Option<Vec<Option<String>>> {
     let mut command = Command::new(ssh.first()?);
     command.args(&ssh[1..ssh.len() - 2]).args([
         "-T",
@@ -95,10 +117,10 @@ pub(super) fn resolve(ssh: &[String], path: &str) -> Option<String> {
     .ok()?;
     let mut input = child.inner().stdin.take()?;
     let mut output = child.inner().stdout.take()?;
-    let path = path.to_owned();
+    let paths = paths.to_owned();
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let result = canonical(&mut input, &mut output, &path);
+        let result = canonical_many(&mut input, &mut output, &paths);
         drop(input);
         let _ = tx.send(result);
     });
@@ -106,12 +128,35 @@ pub(super) fn resolve(ssh: &[String], path: &str) -> Option<String> {
     // Closing stdin ends a healthy SFTP session. ChildGroup terminates a
     // stalled ssh process and its ProxyCommand at the deadline.
     let _ = child.wait_for(Duration::from_millis(250));
-    result
+    Some(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_accepts_out_of_order_replies_and_resolves_absent_parent_once() {
+        let named=|id:u32,path:&str| {
+            let mut packet=vec![104];packet.extend(id.to_be_bytes());packet.extend(1u32.to_be_bytes());
+            packet.extend((path.len() as u32).to_be_bytes());packet.extend(path.as_bytes());packet
+        };
+        let mut output=Vec::new();
+        frame(&mut output,&[2,0,0,0,3]).unwrap();
+        let mut absent=vec![101];absent.extend(2u32.to_be_bytes());absent.extend(2u32.to_be_bytes());
+        frame(&mut output,&absent).unwrap();
+        frame(&mut output,&named(1,"/actual/source")).unwrap();
+        frame(&mut output,&named(3,"/actual/parent")).unwrap();
+        let mut input=Vec::new();
+        assert_eq!(canonical_many(&mut input,&mut output.as_slice(),&["/link/source".into(),"/link/target".into()]),
+            vec![Some("/actual/source".into()),Some("/actual/parent/target".into())]);
+        let mut packets=input.as_slice();
+        assert_eq!(reply(&mut packets).unwrap(),[1,0,0,0,3]);
+        assert_eq!(&reply(&mut packets).unwrap()[1..5],1u32.to_be_bytes());
+        assert_eq!(&reply(&mut packets).unwrap()[1..5],2u32.to_be_bytes());
+        assert_eq!(&reply(&mut packets).unwrap()[1..5],3u32.to_be_bytes());
+        assert!(packets.is_empty());
+    }
 
     #[test]
     fn unavailable_ssh_or_an_invalid_reply_leaves_the_path_unverified() {

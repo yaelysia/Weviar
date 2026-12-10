@@ -144,6 +144,8 @@ Claude Code 继续使用独立控制台，采用与中控台相同的灰蓝色�
 
 版本显示以当前运行的节点为准。同一台设备上的 Git 工作区即使已经更新，之前安装的发行版仍由状态目录中的版本指针选择。
 
+旧 Windows PowerShell 节点入口仍可使用。首次安装原生发行包时，兼容更新器会保留原账户、状态目录和设备身份，验证新节点后切换版本指针；候选启动或身份核验失败会恢复旧服务。迁移后，原 `open-nodes.cmd` 与 `workbench-node.ps1` 的启动、停止和 Skill 安装会转交当前原生节点，后续更新使用原生更新器。独立同步协作台、云端 tmux 和持久终端不会随此次迁移停止。源码方式使用旧 PowerShell 服务时需保留同目录的 `wevia-loopback.ps1`；该入口只接受节点运行账户发起的回环连接。
+
 ### 首次升级或手动安装
 
 较早的 Windows 节点若检测到新版却提示暂无此平台的包，可从发布页获取 Windows x64 安装包，按下述方式沿用同一状态目录切换。
@@ -250,6 +252,10 @@ M0—M5 在正式 Rust 节点提供以下核心直接工具。工具名称和能
 上述参数传给 `call_capability`。目录浏览的 location.source 取自 `list_storage_sources` 返回的来源 ID；远端来源的 connection 原样保留，下一页使用返回的 next 作为 after。源路径及云盘名称以相应账户实际配置为准。
 
 现有 `describe_capability(capability="agent.claude-code.console")` 与 `call_capability(device=...,capability=...,operation=...,arguments=...)` 仍兼容全部十项 Claude 操作。Claude Code 项目、会话、消息和原生确认复用原协作接口；`agent.claude.state` 对应旧 session_state。原生会话专用 Codex 及 MCP Tasks 工具保留既有票据接口；正式节点的新派单采用执行账户所有权。旧 Python 源码兼容入口只公布其原有能力，不假装提供尚未接通的 Rust 操作。正式节点通过 `project.workspace.get` 提供当前织域项目的目录和访问方式。
+
+Claude Code 控制台请从织域面板或现有 `claude-open` 操作打开。本机和远端均返回当前账户专用的浏览器代理地址；旧的 `http://127.0.0.1:18776` 不再提供项目、页面或健康数据。后台使用每次启动独立的 TLS 证书和私有实例凭据，浏览器不持有该凭据。控制端与目标节点应一同更新，旧版裸 SSH 转发不能继续访问普通控制台。MCP session bearer 与 owner 操作保留原有独立授权。
+
+旧 Windows→WSL 独立协作台继续使用 `workbench-service.ps1` 的 Distribution／LinuxUser 配置及 Windows `18765` 地址。WSL 后台改用临时 TLS 端口，Windows 原生组件提供账户专用代理；启动、停止及崩溃重启共同管理二者，云端 tmux 保留。该兼容入口使用同一版本的源码脚本；原生发行 ZIP 不包含旧 PowerShell 启动脚本。可构建对应 Windows 原生组件，或把发行包的 `app/terminal-bin/windows-*/` 完整目录复制到源码目录下的 `terminal-bin/windows-*/`，供源码入口调用；无需额外安装 Python 加密包。控制台定位凭据只经账户私有目录／Unix RPC 和受控 stdio 传递，不放在项目共享目录。新增 TLS 依赖的版权及许可随发行包保存在 `app/licenses/`。
 
 M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`device.update`、`device.component`、`device.logs`、`system.environment`、`system.process`、`system.power`、`storage.transfer`、`storage.cloud`、`agent.provider` 分组发现。
 

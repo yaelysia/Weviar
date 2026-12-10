@@ -77,6 +77,15 @@ impl Cache {
         charge.1 += bytes;
         true
     }
+    fn reclaim_disk(&self, owner:&Cached)->bool {
+        let mut keys=self.keys.lock().unwrap();
+        let Some(index)=keys.iter().position(|(_,entry)| !Arc::ptr_eq(entry,owner)
+            && Arc::strong_count(entry)==1 && entry.try_lock().is_ok_and(|s|s.loaded.as_ref().is_some_and(|(i,_)|i.is_disk()))) else {return false};
+        keys.remove(index);
+        true
+    }
+    pub fn clear(&self) { self.keys.lock().unwrap().clear(); }
+    pub fn forget(&self, source: &str) { self.keys.lock().unwrap().retain(|((s,_,_),_)| s != source); }
     pub fn invalidate(&self, row: &Value) {
         let (Some(src), Some(folder), Some(target)) = (
             row["destination"]["source"].as_str(),
@@ -324,20 +333,41 @@ impl Runtime {
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
             if key.is_some()
                 && (!configured || rclone::config_key(&exe, &Env::new()) == config)
-                && size <= BUDGET as u64
                 && !retry
             {
-                let mut charge = Charge(Arc::clone(&self.browse_cache.used), 0);
-                let index = Index::load(BufReader::new(&file), BUDGET, |n| {
-                    self.browse_cache.reserve(&owner, &mut charge, n)
-                })?;
-                snap.time = Some(Instant::now());
-                if let Some(index) = index {
-                    snap.loaded = Some((index, charge));
-                    snap.stream_bytes = None;
-                } else {
-                    snap.stream_bytes = Some(size);
+                use std::io::Seek;
+                // Release the failed in-memory charge before reserving the
+                // disk backend's fixed page-cache envelope.
+                if size <= BUDGET as u64 {
+                    let mut charge = Charge(Arc::clone(&self.browse_cache.used), 0);
+                    if let Some(index) = Index::load(BufReader::new(&file), BUDGET, |n| {
+                        self.browse_cache.reserve(&owner, &mut charge, n)
+                    })? {
+                        snap.loaded = Some((index, charge));
+                    }
                 }
+                if snap.loaded.is_none() {
+                    let mut charge = Charge(Arc::clone(&self.browse_cache.used), 0);
+                    if self.browse_cache.reserve(&owner, &mut charge, super::disk_listing::MEMORY) {
+                        loop {
+                            file.rewind()?;
+                            match Index::disk(BufReader::new(&file)) {
+                                Ok(Some(index))=>{snap.loaded=Some((index,charge));break;}
+                                Ok(None) if self.browse_cache.reclaim_disk(&owner)=>continue,
+                                _=>break,
+                            }
+                        }
+                    }
+                }
+                let current = if loc.source=="local" {rclone::stamp(Path::new(&loc.path)).ok()}
+                    else if let Some(peer)=&loc.peer {rclone::config_key(&exe,&env).and_then(|c|self.peer_cache_key(peer,&c))}
+                    else {rclone::config_key(&exe,&Env::new())};
+                if key.as_ref().map(|k|&k.2) != current.as_ref() {
+                    snap.views.clear();snap.loaded=None;
+                    anyhow::bail!("存储目录或连接已变化，请刷新后重试。");
+                }
+                snap.time = Some(Instant::now());
+                snap.stream_bytes = snap.loaded.is_none().then_some(size);
             }
             if snap.loaded.is_none() {
                 use std::io::Seek;
@@ -382,8 +412,9 @@ impl Runtime {
                 }
             };
             let n = view.len();
-            let rows = view.page(index, after.as_ref(), consumed, PAGE + 1);
-            let page = render(&rows, col, &loc, &id, legacy, after.as_ref(), consumed);
+            let rows = view.page(index, after.as_ref(), consumed, PAGE + 1)?;
+            let references = rows.iter().collect::<Vec<_>>();
+            let page = render(&references, col, &loc, &id, legacy, after.as_ref(), consumed);
             snapshot.views.push_back((view_key, view));
             (index.len(), n, page)
         };

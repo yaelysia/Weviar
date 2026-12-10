@@ -1,6 +1,6 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const MarkdownIt=require('../vendor/markdown-it.min.js');
-const {StreamingMarkdown}=require('../streaming-markdown.js');
+const {StreamingMarkdown,hasReferenceDefinition}=require('../streaming-markdown.js');
 const md=new MarkdownIt({html:false,linkify:false,breaks:true});
 const cases=[
  '# 标题\n\n段落🙂\n下一行\n\n- 第一项\n- 第二项\n\n结尾',
@@ -9,8 +9,19 @@ const cases=[
  '> 引用\n>\n> - 子列表\n> - 子列表二\n\n---\n\n1. 列表\n\n   续行\n\n2. 另一项\n',
  '先行\r\n\r\n正文\r\n\r\n~~~js\r\n代码\r\n~~~\r\n',
  '- a\n- b\n\n  b 的段落\n\n末尾\n',
- '[foo]: /first\n\n引用 [foo]\n\n[foo]: /second\n\n最后\n'
+ '[foo]: /first\n\n引用 [foo]\n\n[foo]: /second\n\n最后\n',
+ '[引用][ref]\r\r第一段\r\r第二段\r\r[ref]: /cr\r',
+ '[引用][ref]\n\n保留一\n\n保留二\n\n保留三\n\n[ref]: /late\n',
+ '[ref\u2028label]: /unicode\n\n结尾\u2029下一行',
+ '[ref\ud800label]: /surrogate\n\n结尾🙂'
 ];
+// Preserve the old predicate's raw UTF-16 and LF-only boundaries. In
+// particular, merely checking for "]:" does not avoid the cross-line case.
+for(const [text,expected] of [
+ ['[]:',false],['[[]:',true],['[\r]:',true],['[\u2028]:',true],['[\u2029]:',true],
+ ['[\ud800]:',true],['[🙂]:',true],['[x\r\n]:',false],['[x]no[y]:',true],
+ ['['.repeat(65536),false],['['.repeat(65536)+'\n]:',false]
+])assert.equal(hasReferenceDefinition(text),expected);
 let frames=0;
 for(const text of cases)for(const size of [1,3,11,41]){
  const stream=new StreamingMarkdown(md);

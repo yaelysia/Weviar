@@ -73,7 +73,7 @@ fn turn(
     images: &[String],
     output: &Path,
     archive: &mut std::collections::BTreeSet<String>,
-    mut bind_project: impl FnMut(&str) -> io::Result<()>,
+    mut bind_thread: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<(i32, Value)> {
     client.call("initialize",json!({"clientInfo":{"name":"claude-workbench","version":"1"},"capabilities":{"experimentalApi":true}}))?;
     client.send(&json!({"method":"initialized"}))?;
@@ -136,8 +136,8 @@ fn turn(
     if action == "resume" && source.as_deref() != Some(&thread) {
         return Err(error("Codex 恢复了其他原生会话"));
     }
-    if r["project_binding"].is_object() && r["ephemeral"] != true {
-        bind_project(&thread)?;
+    if r["ephemeral"] != true {
+        bind_thread(&thread)?;
     }
     client.bind(thread.clone(), action == "start");
     // An explicitly selected native thread can already be active in the
@@ -359,7 +359,79 @@ fn inside(root: &Path, candidate: &str, file: bool) -> io::Result<String> {
 pub(super) fn store_status(target: &Path, status: &mut Value) -> io::Result<()> {
     let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
     status["updated_at"] = now.to_rfc3339().into();
-    store::save(&target.join("status.json"), status)
+    store::save(&target.join("status.json"), status)?;
+    if status["owner_managed"] == true {
+        // status.json is the commit point. A missing/stale summary is rebuilt
+        // by readers and must never change the task's execution result.
+        let _ = super::owned::refresh_list_summary(target);
+    }
+    Ok(())
+}
+
+fn remember_thread(jobs: &Path, target: &Path, request: &Value, status: &mut Value,
+    thread: &str) -> io::Result<Option<File>> {
+    let dir = jobs.join("threads").join(thread);
+    fs::create_dir_all(&dir)?;
+    // Resume already owns the source lease; fresh and forked threads need
+    // their own lease before publishing the native identity.
+    let lock = if request["source_thread"].as_str().map(uuid).transpose()?.as_deref() != Some(thread) {
+        Some(store::lock(&dir.join("runner.lock"), false)
+            .map_err(|e| error(format!("原生会话繁忙：{e}")))?)
+    } else { None };
+    if request["project_binding"].is_object() {
+        store::save(&dir.join("project.json"), &request["project_binding"])?;
+    }
+    status["codex_session_id"] = json!(thread);
+    store_status(target, status)?;
+    Ok(lock)
+}
+
+#[cfg(all(test,unix))]
+mod persistence_tests {
+    use super::*;
+    #[test]
+    fn a_thread_is_saved_before_turn_failure_for_generic_and_project_tasks() {
+        let native="01234567-89ab-cdef-0123-456789abcdef";
+        for project in [false,true] {
+            for ephemeral in [false,true] {
+                let jobs=tempfile::tempdir().unwrap();
+                let target=jobs.path().join("codex_0123456789abcdef01234567");
+                fs::create_dir(&target).unwrap();
+                let errors=File::create(target.join("stderr.log")).unwrap();
+                let script=format!(r#"read initialize
+printf '%s\n' '{{"id":1,"result":{{}}}}'
+read initialized
+read thread
+printf '%s\n' '{{"id":2,"result":{{"thread":{{"id":"{native}"}}}}}}'
+read turn
+printf '%s\n' '{{"id":3,"error":{{"message":"synthetic turn failure"}}}}'
+"#);
+                let (group,pipes)=transport::spawn(Command::new("sh").args(["-c",&script]),&errors).unwrap();
+                let mut client=Transport::new(group,pipes,&target,false).unwrap();
+                let mut request=json!({"task":"fixture","ephemeral":ephemeral});
+                if project {request["project_binding"]=json!({"id":"p"});}
+                let mut status=json!({"id":target.file_name().unwrap().to_str().unwrap(),"status":"working","owner_managed":true});
+                let mut held=None;
+                let result=turn(&mut client,&request,"/",&[],&[],&target.join("result.txt"),&mut Default::default(),|thread| {
+                    held=remember_thread(jobs.path(),&target,&request,&mut status,thread)?;Ok(())
+                });
+                assert!(result.unwrap_err().to_string().contains("synthetic turn failure"));
+                client.close().unwrap();
+                let thread=jobs.path().join("threads").join(native);
+                if ephemeral {
+                    assert!(!target.join("status.json").exists());
+                    assert!(!thread.exists());
+                } else {
+                    assert_eq!(store::read(&target.join("status.json")).unwrap()["codex_session_id"],native);
+                    assert_eq!(thread.join("project.json").is_file(),project);
+                    assert!(store::lock(&thread.join("runner.lock"),false).is_err());
+                }
+                assert!(fs::read_to_string(target.join("events.jsonl")).unwrap().contains(native),
+                    "raw events remain an independent native-ID recovery path");
+                drop(held);
+            }
+        }
+    }
 }
 
 fn excerpt(path: &Path, max: u64) -> io::Result<String> {
@@ -568,17 +640,8 @@ pub fn run(
             &target.join("result.txt"),
             &mut archive,
             |thread| {
-                let dir = jobs.join("threads").join(thread);
-                fs::create_dir_all(&dir)?;
-                // Resume already holds this thread's lock. A newly created
-                // or forked thread needs its own lease for the first turn.
-                if req["source_thread"].as_str().map(uuid).transpose()?.as_deref() != Some(thread) {
-                    new_thread_lock = Some(store::lock(&dir.join("runner.lock"), false)
-                        .map_err(|e| error(format!("原生会话繁忙：{e}")))?);
-                }
-                store::save(&dir.join("project.json"), &req["project_binding"])?;
-                status["codex_session_id"] = json!(thread);
-                store_status(target, &mut status)
+                new_thread_lock = remember_thread(jobs, target, &req, &mut status, thread)?;
+                Ok(())
             },
         );
         let closed = client.close();

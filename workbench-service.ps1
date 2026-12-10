@@ -7,6 +7,12 @@ $ErrorActionPreference = 'Stop'
 $taskScript = $PSCommandPath
 $taskRoot = $PSScriptRoot
 $taskPidFile = Join-Path $taskRoot '.state\service.pid'
+$taskSettings = Join-Path $taskRoot '.state\service.json'
+if ($Action -eq 'Stop' -and (Test-Path -LiteralPath $taskSettings)) {
+    $savedSettings = Get-Content -LiteralPath $taskSettings -Raw | ConvertFrom-Json
+    if (-not $PSBoundParameters.ContainsKey('Distribution')) { $Distribution = [string]$savedSettings.distribution }
+    if (-not $PSBoundParameters.ContainsKey('LinuxUser')) { $LinuxUser = [string]$savedSettings.linux_user }
+}
 $arguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -Action Run -Distribution "{1}"' -f $taskScript,$Distribution
 $wslArguments = @('--distribution', $Distribution)
 if ($LinuxUser) {
@@ -45,14 +51,22 @@ switch ($Action) {
             if ($existing.CommandLine -like "*$taskScript*" -and $existing.CommandLine -like '*-Action Run*') { Stop-Process -Id $taskPid }
             Remove-Item -LiteralPath $taskPidFile -ErrorAction SilentlyContinue
         }
+        # Stop the WSL backend as well. Its finally block closes the native
+        # Windows proxy's private stdin, which tears down every browser stream.
+        # This helper does not call this supervisor again or terminate tmux.
+        & (Join-Path $env:WINDIR 'System32\wsl.exe') @wslArguments --cd $taskRoot --exec /usr/bin/python3 -B dashboard.py stop-backend
+        if ($LASTEXITCODE -ne 0) { throw "WSL backend stop failed: $LASTEXITCODE" }
     }
     'Run' {
         $taskMutex = New-Object Threading.Mutex($false,'Local\ClaudeWorkbenchSupervisor')
         if (-not $taskMutex.WaitOne(0)) { $taskMutex.Dispose(); return }
         Set-Location -LiteralPath $taskRoot
+        New-Item -ItemType Directory -Path (Join-Path $taskRoot '.state') -Force | Out-Null
+        @{distribution=$Distribution;linux_user=$LinuxUser} | ConvertTo-Json -Compress | Set-Content -LiteralPath $taskSettings -Encoding UTF8
         Set-Content -LiteralPath $taskPidFile -Value $PID
         try {
-            # Keep WSL attached for Windows SSH interop; restart a crashed server.
+            # The WSL service owns the TLS backend and native Windows account
+            # proxy (18765). Keep interop attached and restart them together.
             while ($true) {
                 & (Join-Path $env:WINDIR 'System32\wsl.exe') @wslArguments --cd $taskRoot --exec /usr/bin/python3 -B dashboard.py serve
                 Start-Sleep -Seconds 5

@@ -37,8 +37,7 @@ def component_json(base, path, payload=None, csrf=None, timeout=15):
     try:
         if payload is not None:
             return owner_post(base, path, headers, payload, timeout)
-        with NO_PROXY.open(Request(base + path), timeout=timeout) as response:
-            return json.load(response)
+        return owner_get(base,path,timeout)
     except HTTPError as error:
         with error:
             raw = error.read(8192)
@@ -88,7 +87,9 @@ def invoke(node, device, identifier, operation, arguments):
         # Keep the wire format understood by components that only recognize 1/0.
         query = {key: ('1' if value else '0') if type(value) is bool else value
                  for key, value in arguments.items()}
-        value = component_json(base, path + ('?' + urlencode(query) if query else ''))
+        url_path=path + ('?' + urlencode(query) if query else '')
+        if action.get('binary'):return owner_get(base,url_path,binary=True)
+        value = component_json(base,url_path)
         if path == '/api/projects':
             value.pop('csrf', None)
         return value
@@ -121,6 +122,26 @@ def owner_post(base, path, headers, message, timeout):
         conn.close()
 
 
+
+def owner_get(base,path,timeout=15,*,binary=False):
+    import wevia_loopback
+    match=re.fullmatch(r'http://127\.0\.0\.1:([0-9]{1,5})',base)
+    if not match or not 0<int(match[1])<=65535:raise ValueError('本机组件地址无效')
+    conn=HTTPConnection('127.0.0.1',int(match[1]),timeout=timeout)
+    try:
+        wevia_loopback.connect_owned(conn)
+        conn.request('GET',path)
+        response=conn.getresponse()
+        if not 200<=response.status<300:
+            raise HTTPError(base+path,response.status,response.reason,response.headers,io.BytesIO(response.read(8192)))
+        if binary:
+            import base64
+            data=response.read(2*1024*1024+1)
+            if len(data)>2*1024*1024:raise ValueError('图片超过 2 MiB 内联上限，请分片读取')
+            return {'data':base64.b64encode(data).decode(),'encoding':'base64','media_type':response.getheader('Content-Type','application/octet-stream'),'size':len(data)}
+        return json.load(response)
+    finally:conn.close()
+
 def session_rpc(node, route, bearer, request):
     """Expose session-owned tasks only through the credential originally issued by its dashboard."""
     lib = wevia_native_system.library()
@@ -136,7 +157,9 @@ def session_rpc(node, route, bearer, request):
     listing = method == 'tools/list' and version == STATELESS_PROTOCOL
     call = method == 'tools/call' and isinstance(params, dict) and params.get('name') in SESSION_TOOLS
     task = method in ('tasks/get', 'tasks/update', 'tasks/cancel') and isinstance(params, dict) and str(params.get('taskId', '')).startswith(('codex_','github_'))
-    base = node.component_url('local', CLAUDE)
+    binding = node.component_url('local', CLAUDE, binding=True)
+    base = binding.get('owner_url') if isinstance(binding,dict) else binding
+    if not base:raise ValueError('组件没有独立的会话控制入口，请升级')
     path = '/mcp/' + route
     headers = {'Content-Type': 'application/json', 'Authorization': bearer}
     if 'id' not in request or not (discover or listing or call or task):

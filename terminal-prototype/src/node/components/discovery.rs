@@ -178,22 +178,8 @@ pub fn claude(app: &Path, state: &Path, force: bool) -> Result<Value> {
     let release = super::super::version(app)?;
     let def =
         capabilities::definition(capabilities::CLAUDE).context("找不到 Claude Code 能力定义。")?;
-    static HTTP: OnceLock<ureq::Agent> = OnceLock::new();
-    let client = HTTP.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .try_proxy_from_env(false)
-            .redirects(0)
-            .timeout(Duration::from_millis(500))
-            .build()
-    });
-    let url = format!(
-        "http://127.0.0.1:{}/health",
-        def["port"].as_u64().context("能力端口无效。")?
-    );
-    if let Ok(res) = client.get(&url).call() {
-        if (200..300).contains(&res.status()) {
-            let health = serde_json::from_reader::<_, Value>(res.into_reader().take(64 << 10))
-                .unwrap_or(Value::Null);
+    if let Ok(health) = crate::console::health(&console_state,Duration::from_secs(2)) {
+        {
             let owner = super::super::manage::account_name()?;
             if health["app"] != def["application"]
                 || health["owner"] != owner

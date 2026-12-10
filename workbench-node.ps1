@@ -42,6 +42,8 @@ $weviaUpdateJob = $null
 . (Join-Path $PSScriptRoot 'wevia-mcp.ps1')
 . (Join-Path $PSScriptRoot 'wevia-directory.ps1')
 . (Join-Path $PSScriptRoot 'wevia-update.ps1')
+. (Join-Path $PSScriptRoot 'wevia-loopback.ps1')
+$nodeAccountSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 
 function Update-ClaudeDiscovery {
     if ($script:claudeJob -and $script:claudeJob.State -in 'Completed','Failed','Stopped') {
@@ -607,8 +609,8 @@ function Send($response,[int]$status,[string]$type,[string]$body) {
 function Handle($context) {
     $r = $context.Request
     $response = $context.Response
-    if ($r.UserHostName -ne '127.0.0.1:18769') {
-        Send $response 403 'text/plain' 'Loopback host required'
+    if ($r.UserHostName -ne '127.0.0.1:18769' -or !(Test-WeviaLoopbackOwner $r)) {
+        Send $response 403 'text/plain' 'Node account required'
         return
     }
     $asset = $null
@@ -665,7 +667,13 @@ function Handle($context) {
 
 try {
     if ($Action -in 'Start','Stop','InstallAgent') {
-        $selected = Get-WeviaUpdateRoot $state
+        $target = Get-WeviaUpdateTarget $state
+        if ($target.runtime -eq 'rust') {
+            $result = Invoke-WeviaNativeEntry $target $Action $state ([bool]$Workbench) $SshPort $Agent
+            if ($result.output) { $result.output }
+            exit $result.exit_code
+        }
+        $selected = $target.root
         if ($selected -ne $PSScriptRoot) {
             $forward = @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $selected 'workbench-node.ps1'),
                          '-Action',$Action,'-StateDirectory',$state)

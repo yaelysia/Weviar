@@ -48,25 +48,19 @@ for line in sys.stdin:
         emit("result", uuid=str(uuid.uuid4()), session_id=session, is_error=False, usage={})
 '''
 SSH_FIXTURE = r'''
-import socket, socketserver, sys, threading
-forward = sys.argv[sys.argv.index("-L") + 1].split(":")
-class Handler(socketserver.BaseRequestHandler):
-    def handle(self):
-        with socket.create_connection((forward[2], int(forward[3]))) as remote:
-            def forward_data(source, destination):
-                try:
-                    while data := source.recv(65536):
-                        destination.sendall(data)
-                    destination.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-            worker = threading.Thread(target=forward_data, args=(self.request,remote), daemon=True)
-            worker.start()
-            forward_data(remote,self.request)
-class Relay(socketserver.ThreadingTCPServer):
-    daemon_threads = True
-with Relay((forward[0],int(forward[1])), Handler) as server:
-    server.serve_forever()
+import os, socket, subprocess, sys, threading
+if '-W' not in sys.argv:
+    raise SystemExit(subprocess.call(sys.argv[-1], shell=True))
+host, port = sys.argv[sys.argv.index('-W')+1].rsplit(':',1)
+with socket.create_connection((host,int(port))) as remote:
+    def send():
+        try:
+            while data := sys.stdin.buffer.read1(65536): remote.sendall(data)
+            remote.shutdown(socket.SHUT_WR)
+        except OSError: pass
+    threading.Thread(target=send,daemon=True).start()
+    while data := remote.recv(65536):
+        sys.stdout.buffer.write(data);sys.stdout.buffer.flush()
 '''
 @contextmanager
 def component_ssh(root, account):
@@ -94,7 +88,8 @@ def component_ssh(root, account):
         config.write_text(f'ListenAddress 127.0.0.1\nPort {port}\nHostKey "{root}/host"\n'
                           f'AuthorizedKeysFile "{authorized.name}"\nPidFile "{root}/sshd.pid"\n'
                           'PasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\n'
-                          'AllowTcpForwarding local\nPermitOpen 127.0.0.1:*\nMaxSessions 0\nLogLevel VERBOSE\n')
+                          f'SetEnv HOME={root}/home\n'
+                          'AllowTcpForwarding local\nPermitOpen 127.0.0.1:*\nMaxSessions 10\nLogLevel VERBOSE\n')
         server = subprocess.Popen([sshd, '-De', '-f', str(config)], stdout=log, stderr=log)
         try:
             for _ in range(100):
@@ -119,13 +114,17 @@ def component_ssh(root, account):
 
 
 BACKEND = r'''
-from http.server import ThreadingHTTPServer
-import dashboard as dashboard
+import dashboard
+import wevia_console
 import workbench as wb
 wb.initialize()
-with ThreadingHTTPServer(('127.0.0.1',0),dashboard.Handler) as server:
-    print(server.server_port,flush=True)
-    server.serve_forever()
+identity=wevia_console.Identity(dashboard.STATE)
+try:
+    with dashboard.TLSConsoleServer(('127.0.0.1',0),identity) as server:
+        identity.publish(server.server_port)
+        print(server.server_port,flush=True)
+        server.serve_forever()
+finally:identity.close()
 '''
 
 
@@ -177,7 +176,7 @@ class WeviaDirectoryTest(unittest.TestCase):
             self.assertIn(peer, rows)
             self.assertEqual(restored.directory_snapshot(local), (rows, digest))
 
-    def test_probe_reuses_matching_directory_and_old_peers_still_exchange(self):
+    def test_authenticated_probe_reuses_directory_and_legacy_discovery_never_posts(self):
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             stack.enter_context(patch.object(workbench_node.wevia_resources.sampler, 'snapshot', return_value=None))
             left_id, right_id = 'a'*64, 'b'*64
@@ -199,26 +198,32 @@ class WeviaDirectoryTest(unittest.TestCase):
             calls = []
             legacy = False
 
-            def transport(argv, **kwargs):
-                exchange = argv[-1].endswith('/api/directory')
-                path = '/api/directory' if exchange else '/api/node-info'
+            def exchange(path, data=None):
+                directory = path == '/api/directory'
                 calls.append(path)
                 conn = HTTPConnection('127.0.0.1', port, timeout=2)
                 try:
-                    conn.request('POST' if exchange else 'GET', path, kwargs.get('input'),
-                                 {'Content-Type': 'application/json'} if exchange else {})
+                    conn.request('POST' if directory else 'GET', path, json.dumps(data).encode() if data else None,
+                                 {'Content-Type': 'application/json'} if directory else {})
                     response = conn.getresponse()
                     self.assertEqual(response.status, 200)
                     data = json.load(response)
                 finally:
                     conn.close()
-                if legacy and not exchange:
+                if legacy and not directory:
                     del data['directory_digest']
-                return subprocess.CompletedProcess(argv, 0, json.dumps(data).encode(), b'')
+                return data
+
+            def transport(argv, **kwargs):
+                self.assertNotIn('/api/directory', argv[-1])
+                self.assertNotIn('--data', argv[-1])
+                return subprocess.CompletedProcess(argv, 0, json.dumps(exchange('/api/node-info')).encode(), b'')
+
+            def control(endpoint, user, path, data=None, **kwargs):
+                return 200, exchange(path, data), ''
 
             stack.enter_context(patch.object(left, 'ssh_command', return_value=['ssh', '-tt', 'peer']))
-            stack.enter_context(patch.object(left, 'control_request',
-                                              side_effect=workbench_node.wevia_peer_control.ConnectionLost))
+            authenticated = stack.enter_context(patch.object(left, 'control_request', side_effect=control))
             stack.enter_context(patch.object(workbench_node.subprocess, 'run', side_effect=transport))
             def probe():
                 calls.clear()
@@ -248,6 +253,11 @@ class WeviaDirectoryTest(unittest.TestCase):
             legacy = True
             self.assertEqual(probe(), both)
             self.assertEqual(left.directory_rows(), right.directory_rows())
+            authenticated.side_effect = workbench_node.wevia_peer_control.ConnectionLost
+            calls.clear()
+            result = left.probe(right_id, 'alice')
+            self.assertIsNone(result['directory'])
+            self.assertEqual(calls, ['/api/node-info'])
 
     def test_transitive_membership_and_rename_keep_local_pairing_separate(self):
         with tempfile.TemporaryDirectory(prefix='wevia-directory-check-') as temp:
@@ -317,6 +327,9 @@ class WeviaDispatchTest(unittest.TestCase):
     def test_browser_and_agent_share_existing_claude_session_via_node(self):
         with tempfile.TemporaryDirectory(prefix='wevia-node-check-') as temp, ExitStack() as services:
             root = Path(temp).resolve()
+            home = root/'home'
+            home.mkdir(mode=0o700)
+            services.enter_context(patch.dict(os.environ, {'HOME':str(home)}))
             workspace = root / '目标项目'
             workspace.mkdir()
             own_account = getpass.getuser()
@@ -338,7 +351,7 @@ class WeviaDispatchTest(unittest.TestCase):
             sender = workbench_node.Node(root / 'sender', restore=False)
             endpoint = 'b' * 64
             sender.peers[endpoint] = {'endpoint':endpoint,'ssh_user':own_account,'name':'目标节点',
-                                      'result':{'node':{'capabilities':[capabilities.CLAUDE]}}}
+                                      'result':{'node':{'platform':sys.platform,'capabilities':[capabilities.CLAUDE]}}}
             sender.ssh_command = lambda *unused: ssh
             draft = None
             backend = None
@@ -352,10 +365,14 @@ class WeviaDispatchTest(unittest.TestCase):
                 backend = subprocess.Popen([sys.executable, '-B', '-u', '-c', BACKEND], env=env,
                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
                 target_port = int(backend.stdout.readline())
-                definition = capabilities.CAPABILITIES[capabilities.CLAUDE]
-                previous_port = definition['port']
-                definition['port'] = target_port
-                self.addCleanup(definition.update, port=previous_port)
+                import wevia_console
+                helper = home/'.local/share/claude-workbench/management'/f'Wevia-management-{workbench_node.PORT}'
+                helper.parent.mkdir(parents=True,mode=0o700)
+                shutil.copyfile(wevia_console.native_program(), helper)
+                helper.chmod(0o700)
+                locator = wevia_console.runtime()/f'node-{workbench_node.PORT}.json'
+                with os.fdopen(os.open(locator,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w') as output:
+                    json.dump({'state':str(state),'endpoint':endpoint}, output)
                 base = sender.operate({'action':'claude-open','endpoint':endpoint})['url'].rstrip('/')
                 with urlopen(base + '/',timeout=5) as reply:
                     self.assertIn('id="message-form"', reply.read().decode())
@@ -409,8 +426,7 @@ class WeviaDispatchTest(unittest.TestCase):
                             time.sleep(.25)
                         else:
                             subprocess.run([program,'process-stop',key], env=env, capture_output=True, timeout=5)
-                for child, _ in sender.component_tunnels.values():
-                    sender.stop_component_tunnel(child)
+                sender.close_peer_components()
                 sender.executor.shutdown()
                 if backend:
                     backend.terminate()

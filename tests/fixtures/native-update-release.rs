@@ -27,7 +27,8 @@ fn failed_candidate(root: &Path, state: &Path) -> io::Result<()> {
     let body = if fault == "ingress" {
         fs::read_to_string(root.join("health-ingress.json"))?
     } else {
-        r#"{"protocol":1,"version":"9.0.1","state_id":"other-fixture"}"#.to_owned()
+        format!("{{\"protocol\":1,\"version\":\"{}\",\"state_id\":\"other-fixture\",\"endpoint\":\"{}\"}}",
+            env::var("WEVIA_TEST_HEALTH_VERSION").unwrap_or_else(|_|"9.0.1".into()), "a".repeat(64))
     };
     while !marker.exists() && Instant::now() < deadline {
         match listener.accept() {
@@ -86,6 +87,15 @@ fn main() {
         "agent-install" => {
             println!("{}", args.join("\n"));
             process::exit(23);
+        }
+        "__state-id" => print!("{}", fs::read_to_string(root.join("state-id.txt")).unwrap()),
+        "start" => {
+            // Observe the PowerShell compatibility mapping without mutating SSH.
+            let values: Vec<String> = args.iter().map(|value| {
+                format!("\"{}\"",value.replace('\\',"\\\\").replace('"',"\\\""))
+            }).collect();
+            fs::write(root.join("compat-start.json"),format!("[{}]",values.join(","))).unwrap();
+            println!("{}/",env::var("WEVIA_TEST_ORIGIN").unwrap());
         }
         "ensure" => (),
         "serve" => failed_candidate(root, Path::new(&args[2])).unwrap(),

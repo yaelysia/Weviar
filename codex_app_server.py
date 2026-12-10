@@ -1,9 +1,11 @@
 """Run one delegated turn through Codex App Server over local stdio."""
 from contextlib import suppress
 import json
+import os
 from pathlib import Path
 import queue
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -14,6 +16,7 @@ import codex_questions
 import codex_remote
 import workbench as wb
 import wevia_process
+from wevia_process import close_process_group
 
 
 class Client:
@@ -223,12 +226,7 @@ class Client:
         finally:
             with suppress(OSError):
                 self.child.stdin.close()
-            try:
-                self.child.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                wevia_process.stop_agent(self.child)
-            if hasattr(self.child, 'close_job'):
-                self.child.close_job()
+            close_process_group(self.child)
             self.reader.join(timeout=1)
             self.child.stdout.close()
 

@@ -18,7 +18,7 @@ struct RcloneEntry {
     id: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Entry {
     pub name: String,
     pub folded: String,
@@ -29,11 +29,11 @@ pub struct Entry {
     pub object_id: String,
     pub ambiguous: bool,
     #[serde(skip)]
-    modified_key: OnceLock<Option<Box<str>>>,
+    pub(super) modified_key: OnceLock<Option<Box<str>>>,
 }
 
 impl Entry {
-    fn modification_key(&self) -> Option<&str> {
+    pub(super) fn modification_key(&self) -> Option<&str> {
         let Some(stamp) = &self.modified else {
             return Some("");
         };
@@ -118,11 +118,11 @@ pub(super) fn read_entries(reader: impl BufRead) -> impl Iterator<Item = io::Res
     })
 }
 
-pub struct Index {
+pub struct MemoryIndex {
     entries: Vec<Entry>,
 }
 
-impl Index {
+impl MemoryIndex {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -177,7 +177,7 @@ impl Index {
         Ok(Some(Self { entries: rows }))
     }
 
-    pub fn view(&self, query: &str, column: Column, descending: bool) -> io::Result<View> {
+    pub fn view(&self, query: &str, column: Column, descending: bool) -> io::Result<MemoryView> {
         let mut rows: Vec<usize> = self
             .entries
             .iter()
@@ -199,7 +199,7 @@ impl Index {
             let (x, y) = (&self.entries[a], &self.entries[b]);
             column.compare(x, y, descending).then(a.cmp(&b))
         });
-        Ok(View {
+        Ok(MemoryView {
             rows,
             column,
             descending,
@@ -238,7 +238,7 @@ impl Column {
             .then(if descending { order.reverse() } else { order })
     }
 
-    fn compare_boundary(self, e: &Entry, key: &Boundary, descending: bool) -> Ordering {
+    pub(super) fn compare_boundary(self, e: &Entry, key: &Boundary, descending: bool) -> Ordering {
         let order = match self {
             Self::Size => {
                 if let Some(n) = key.value.as_i64() {
@@ -264,7 +264,7 @@ impl Column {
     }
 }
 
-pub struct View {
+pub struct MemoryView {
     rows: Vec<usize>,
     column: Column,
     descending: bool,
@@ -279,7 +279,7 @@ pub struct Boundary {
     pub id: Option<String>,
 }
 
-impl View {
+impl MemoryView {
     pub fn len(&self) -> usize {
         self.rows.len()
     }
@@ -289,7 +289,7 @@ impl View {
 
     pub fn page<'a>(
         &self,
-        index: &'a Index,
+        index: &'a MemoryIndex,
         after: Option<&Boundary>,
         consumed: usize,
         limit: usize,
@@ -336,12 +336,19 @@ pub fn stream_page(
     consumed: usize,
     limit: usize,
 ) -> io::Result<Page> {
+    stream_entries(read_entries(reader),query,column,descending,after,consumed,limit)
+}
+
+pub(super) fn stream_entries(
+    entries: impl IntoIterator<Item=io::Result<Entry>>, query: &str, column: Column, descending: bool,
+    after: Option<&Boundary>, consumed: usize, limit: usize,
+) -> io::Result<Page> {
     let mut candidates = Vec::new();
     let (mut total, mut matched, mut equal) = (0, 0, 0);
     let compare = |(i, a): &(usize, Entry), (j, b): &(usize, Entry)| {
         column.compare(a, b, descending).then(i.cmp(j))
     };
-    for item in read_entries(reader) {
+    for item in entries {
         let item = item?;
         total += 1;
         if !item.folded.contains(query) {
@@ -386,4 +393,34 @@ pub fn stream_page(
         matched,
         entries,
     })
+}
+
+
+/// The opaque C handle retains its ABI while either backend owns its storage.
+pub enum Index { Memory(MemoryIndex), Disk(super::disk_listing::Index) }
+pub enum View { Memory(MemoryView), Disk(super::disk_listing::View) }
+impl Index {
+    pub fn load(reader: impl BufRead,budget:usize,reserve:impl FnMut(usize)->bool)->io::Result<Option<Self>> {
+        Ok(MemoryIndex::load(reader,budget,reserve)?.map(Self::Memory))
+    }
+    pub fn disk(reader: impl BufRead)->io::Result<Option<Self>> {
+        Ok(super::disk_listing::Index::load(reader)?.map(Self::Disk))
+    }
+    pub fn len(&self)->usize{match self{Self::Memory(i)=>i.len(),Self::Disk(i)=>i.len()}}
+    pub fn is_empty(&self)->bool{self.len()==0}
+    pub(super) fn is_disk(&self)->bool { matches!(self,Self::Disk(_)) }
+    pub fn view(&self,query:&str,column:Column,descending:bool)->io::Result<View>{
+        match self{Self::Memory(i)=>i.view(query,column,descending).map(View::Memory),Self::Disk(i)=>i.view(query,column,descending).map(View::Disk)}
+    }
+}
+impl View {
+    pub fn len(&self)->usize{match self{Self::Memory(v)=>v.len(),Self::Disk(v)=>v.len()}}
+    pub fn is_empty(&self)->bool{self.len()==0}
+    pub fn page(&self,index:&Index,after:Option<&Boundary>,consumed:usize,limit:usize)->io::Result<Vec<Entry>>{
+        match (self,index){
+            (Self::Memory(v),Index::Memory(i))=>Ok(v.page(i,after,consumed,limit).into_iter().cloned().collect()),
+            (Self::Disk(v),Index::Disk(_))=>v.page(after,consumed,limit),
+            _=>Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
 }

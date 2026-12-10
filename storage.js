@@ -1350,7 +1350,10 @@ const storageView = (() => {
             if (list.children[index] !== row.root) list.insertBefore(row.root, list.children[index] || null);
             index++;
             const phase = job.phase;
-            const label = job.failure?.code === 'conflict' ? '同名冲突' : phaseLabels[phase] || phase;
+            const recovering = phase === 'running' && job.lifecycle === 'recovering';
+            const unknown = phase === 'running' && job.lifecycle === 'unknown';
+            const label = recovering ? '正在核实写入进程' : unknown ? '写入状态未知'
+                : job.failure?.code === 'conflict' ? '同名冲突' : phaseLabels[phase] || phase;
             setText(row.name, job.name);
             setText(row.phase, label);
             row.phase.className = 'jobphase ' + phase;
@@ -1373,7 +1376,8 @@ const storageView = (() => {
             if (phase === 'running' && Number.isFinite(job.speed)) {
                 progress = [progress, bytes(job.speed) + '/s'].filter(Boolean).join(' · ');
             }
-            setText(row.message, progress || message || (phase === 'running' ? '正在传输…' : ''));
+            setText(row.message, unknown ? job.lifecycle_error || '暂时无法确认写入进程状态，请稍后重试。'
+                : recovering ? '正在核实写入进程' : progress || message || (phase === 'running' ? '正在传输…' : ''));
             row.cancel.hidden = phase !== 'running';
             row.cancel.disabled = cancelling.has(job.id);
             const expanded = detail?.id === job.id ? detail : null;

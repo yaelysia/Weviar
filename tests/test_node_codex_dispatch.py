@@ -28,7 +28,7 @@ class NodeDispatchTest(unittest.TestCase):
         ctx = patch.object(wb, 'NODE_STATE', str(wb.STATE))
         ctx.start()
         self.addCleanup(ctx.stop)
-        server = ThreadingHTTPServer(('127.0.0.1', 0), dashboard.Handler)
+        server = ThreadingHTTPServer(('127.0.0.1', 0), dashboard.OwnerHandler)
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
@@ -107,7 +107,7 @@ class NodeDispatchTest(unittest.TestCase):
             with caps.NO_PROXY.open(request) as response:
                 return json.load(response)
         with self.assertRaises(HTTPError) as rejected:
-            owner('list', credential=caps.component_json(base,'/api/projects')['csrf'])
+            owner('list', credential=dashboard.CSRF)
         self.assertEqual(rejected.exception.code, 403)
         rejected.exception.close()
         with patch.object(dashboard,'GITHUB_RECEIVER',receiver):
@@ -210,11 +210,20 @@ for line in sys.stdin:
     def test_attachment_chunk_reads_existing_session_attachment(self):
         import attachments
         import base64
+        import wevia_console
         from urllib.parse import urlencode
 
         data = b'\x00\xffWevia\x01'
         uploaded = attachments.upload(self.route, 'fixture.bin', base64.b64encode(data).decode('ascii'))
-        base = self.node.component_url.return_value
+        identity = wevia_console.Identity(wb.STATE)
+        self.addCleanup(identity.close)
+        server = dashboard.TLSConsoleServer(('127.0.0.1', 0), identity)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        proxy = wevia_console.Proxy(identity.publish(server.server_port))
+        self.addCleanup(proxy.close)
+        base = proxy.url
         params = {'id': self.fixture.project_id, 'session': wb.state(self.route)['session_id'],
                   'attachment': uploaded['id'], 'offset': 0, 'limit': 3}
 

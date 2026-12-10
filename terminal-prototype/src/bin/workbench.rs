@@ -198,6 +198,15 @@ fn provider_command(peer: &Device<'_>, operation: &str) -> io::Result<String> {
 }
 
 fn run(args: &[String]) -> io::Result<i32> {
+    if let [action]=args {
+        use workbench_terminal_prototype::console;
+        match action.as_str() {
+            "__console-certificate"=>{println!("{}",console::certificate().map_err(io::Error::other)?);return Ok(0);}
+            "__console-runtime"=>{println!("{}",serde_json::json!({"path":console::runtime().map_err(io::Error::other)?}));return Ok(0);}
+            "__console-proxy"=>{console::proxy_stdio().map_err(io::Error::other)?;return Ok(0);}
+            _=>{}
+        }
+    }
     if args.is_empty() || matches!(args, [op] if op == "--help" || op == "help") {
         println!("{USAGE}");
         return Ok(0);

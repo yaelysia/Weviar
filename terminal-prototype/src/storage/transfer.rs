@@ -5,29 +5,8 @@ use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
-
-pub(super) fn cancel(child: &mut Child) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        // SIGTERM lets Rclone clean up staged writes before escalating.
-        unsafe {
-            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
-        }
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
-            if child.try_wait()?.is_some() {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-    }
-    child.kill()?;
-    child.wait()?;
-    Ok(())
-}
+use std::time::Duration;
 
 pub fn run(commands: &[Vec<String>], folder: &Path, log: &File) -> Result<&'static str> {
     let marker = folder.join("cancel");
@@ -39,26 +18,18 @@ pub fn run(commands: &[Vec<String>], folder: &Path, log: &File) -> Result<&'stat
         if marker.exists() {
             return Ok("cancelled");
         }
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(log.try_clone()?);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let mut child = cmd.spawn()?;
+        let mut launch = super::lifetime::Launch::new(folder, "copy", program, false)?;
+        launch.command().args(args).stderr(log.try_clone()?);
+        let mut child = launch.spawn(super::lifetime::Lease::Stdout)?;
         loop {
-            if let Some(status) = child.try_wait()? {
+            if let Some(status) = child.poll()? {
                 if !status.success() {
                     return Ok("error");
                 }
                 break;
             }
             if marker.exists() {
-                cancel(&mut child)?;
+                child.cancel()?;
                 return Ok("cancelled");
             }
             thread::sleep(Duration::from_millis(100));
@@ -127,6 +98,14 @@ pub(super) fn failure_bytes(bytes: &[u8]) -> Value {
     json!({"code":code, "message":message.chars().take(800).collect::<String>()})
 }
 
+fn reset_log(log: &mut File, length: u64) -> Result<()> {
+    log.set_len(length)?;
+    // Truncating does not move the shared cursor. Windows needs the cursor
+    // restored before this same handle is inherited by the fallback writer.
+    log.seek(SeekFrom::End(0))?;
+    Ok(())
+}
+
 pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
     let lock = OpenOptions::new()
         .read(true)
@@ -151,22 +130,17 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
         };
         let commands: Vec<Vec<String>> = serde_json::from_value(commands)?;
         row["started"] = json!(true);
-        node::write_json(&path, &row)?;
-        let mut log = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&log_path)?;
+        row["lifetime_version"] = json!(1);
+        row["lifecycle"] = json!("active");
+        super::lifetime::persist(&path, &row)?;
+        let mut log = super::lifetime::log_file(&log_path)?;
         if let Some(plan) = peer {
             let start = log.metadata()?.len();
             if let Some(phase) = super::controller::run(plan, folder, &mut log)? {
                 return Ok(phase);
             }
             // Handshake declined before any copy. Keep fallback receipts independent.
-            // Windows append-only handles can write receipts but cannot truncate.
-            OpenOptions::new()
-                .write(true)
-                .open(&log_path)?
-                .set_len(start)?;
+            reset_log(&mut log, start)?;
             let _ = std::fs::remove_file(folder.join("archive.sent"));
             if plan["proof_notice"] == true {
                 File::create(folder.join("proofs.done"))?;
@@ -187,6 +161,19 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
         row["error"] = error["message"].clone();
         row["failure"] = error;
     }
+    if super::lifetime::recover(folder, &mut row)? {
+        return super::lifetime::persist(&path, &row);
+    }
+    // A gate can reject GO, or the writer can exit, before our polling loop
+    // observes cancellation. Only after every writer is gone may that exit
+    // be published as cancellation instead of a spurious transfer failure.
+    if folder.join("cancel").exists() {
+        row["phase"] = json!("cancelled");
+        if let Some(fields) = row.as_object_mut() {
+            fields.remove("error");
+            fields.remove("failure");
+        }
+    }
     if row["cloud_month"].as_str().is_some_and(|s| !s.is_empty()) {
         let count = File::open(log_path)
             .and_then(|file| super::traffic::scan(file, 0, None, 0.0, 0.0, true))
@@ -194,5 +181,33 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
             .and_then(|r| r.count);
         row["cloud_bytes"] = json!(count);
     }
-    node::write_json(&path, &row)
+    super::lifetime::persist(&path, &row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn fallback_log_preserves_receipts_and_shared_append_cursor() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("transfer.log");
+        std::fs::write(&path, b"previous receipt\n").unwrap();
+        let mut log = super::super::lifetime::log_file(&path).unwrap();
+        let start = log.metadata().unwrap().len();
+        let mut inherited = log.try_clone().unwrap();
+        inherited.write_all(b"declined helper diagnostic\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous receipt\ndeclined helper diagnostic\n");
+        reset_log(&mut log, start).unwrap();
+        inherited.write_all(b"fallback\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous receipt\nfallback\n");
+        #[cfg(windows)]
+        assert_eq!(OpenOptions::new().write(true).open(&path).unwrap_err().raw_os_error(), Some(32));
+        drop(log);
+        #[cfg(windows)]
+        assert_eq!(OpenOptions::new().write(true).open(&path).unwrap_err().raw_os_error(), Some(32));
+        drop(inherited);
+        assert!(OpenOptions::new().write(true).open(&path).is_ok());
+    }
 }

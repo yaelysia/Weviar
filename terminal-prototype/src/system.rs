@@ -232,6 +232,29 @@ pub fn socket_owner(client: std::net::SocketAddrV4, server: std::net::SocketAddr
             u32::from_ne_bytes(server.ip().octets()), server.port())
 }
 
+/// Authenticate the *server* end of an already connected loopback socket.
+/// No credential or application bytes may be sent until this succeeds.
+pub(crate) fn verify_socket_server(stream: &std::net::TcpStream, deadline: Option<Instant>) -> std::io::Result<()> {
+    use std::{io, net::SocketAddr, time::Duration};
+    let (SocketAddr::V4(server), SocketAddr::V4(client)) = (stream.peer_addr()?, stream.local_addr()?) else {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "服务端连接地址无效"));
+    };
+    if !server.ip().is_loopback() || !client.ip().is_loopback() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "服务端必须位于回环地址"));
+    }
+    let until = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(1))
+        .min(Instant::now() + Duration::from_secs(1));
+    // The accepted socket may not yet appear in the OS connection table.
+    loop {
+        if socket_owner(server, client) { return Ok(()); }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "无法确认服务端属于当前账户"));
+        }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn wevia_system_owner(client: u32, cp: u16, server: u32, sp: u16) -> i32 {
     let addr = |ip: u32, port| std::net::SocketAddrV4::new(std::net::Ipv4Addr::from(ip.to_ne_bytes()),port);

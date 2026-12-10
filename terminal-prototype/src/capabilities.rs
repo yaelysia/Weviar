@@ -3,7 +3,6 @@
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::io::Read;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -51,6 +50,8 @@ fn tools() -> &'static Value {
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
 pub struct Component {
     pub url: String,
+    #[serde(default)]
+    pub owner_url: Option<String>,
     /// Pairing generation, "local" for the native local component, or None for
     /// an older remote host callback that cannot verify a retry.
     pub pairing: Option<String>,
@@ -82,38 +83,6 @@ fn backend() -> &'static ureq::Agent {
             .redirects(0)
             .build()
     })
-}
-
-fn business_message(res: ureq::Response) -> Option<String> {
-    let mut data = Vec::new();
-    res.into_reader().take(8192).read_to_end(&mut data).ok()?;
-    let value: Value = serde_json::from_slice(&data).ok()?;
-    value["error"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn response(
-    value: Result<ureq::Response, ureq::Error>,
-    business_error: bool,
-) -> Result<Value, Failure> {
-    let res = match value {
-        Ok(v) | Err(ureq::Error::Status(_, v)) => v,
-        Err(ureq::Error::Transport(e)) => return Err(Failure::Invalid(e.to_string())),
-    };
-    if !(200..300).contains(&res.status()) {
-        let status = res.status();
-        let message = res.status_text().to_owned();
-        if business_error {
-            if let Some(msg) = business_message(res) {
-                return Err(Failure::Invalid(msg));
-            }
-        }
-        return Err(Failure::Http(status, message));
-    }
-    serde_json::from_reader(res.into_reader()).map_err(|e| Failure::Invalid(e.to_string()))
 }
 
 fn display(e: Failure) -> String {
@@ -171,19 +140,19 @@ fn forget_token(target: &Component, slot: &TokenSlot) {
 }
 
 fn fetch_token(base: &str, deadline: Duration) -> Result<String, String> {
-    let projects = response(
-        backend()
-            .get(&format!("{base}/api/projects"))
-            .timeout(deadline)
-            .call(),
-        true,
-    )
-    .map_err(display)?;
+    let projects = owned_json(base,"/api/projects",deadline)?;
     projects["csrf"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| "组件缺少会话令牌".into())
+}
+
+fn owned_json(base:&str,path:&str,deadline:Duration)->Result<Value,String> {
+    let (status,_,data)=crate::console::owned_get(base,path,deadline,16*1024*1024).map_err(|e|e.to_string())?;
+    let value:Value=serde_json::from_slice(&data).map_err(|e|e.to_string())?;
+    if !(200..300).contains(&status) {return Err(value["error"].as_str().unwrap_or("组件拒绝读取请求").into());}
+    Ok(value)
 }
 
 fn component_token(
@@ -332,20 +301,18 @@ pub(crate) fn invoke_component_at(
         }
         if action["binary"]==true {
             use base64::{engine::general_purpose::STANDARD,Engine};
-            let res=match req.call() {
-                Ok(res) if (200..300).contains(&res.status())=>res,
-                other=>return response(other,true).map_err(display),
-            };
-            let mime=res.header("Content-Type").unwrap_or("application/octet-stream").to_owned();
-            let mut data=Vec::new();
-            res.into_reader().take((media::INLINE_LIMIT + 1) as u64).read_to_end(&mut data).map_err(|e|e.to_string())?;
+            let url=req.url().to_owned();
+            let (status,headers,data)=crate::console::owned_get(base,url.strip_prefix(base).ok_or("组件地址无效")?,deadline,media::INLINE_LIMIT+1).map_err(|e|e.to_string())?;
+            if !(200..300).contains(&status){return Err(format!("组件拒绝图片读取：HTTP {status}"));}
+            let mime=headers.get("content-type").and_then(|v|v.to_str().ok()).unwrap_or("application/octet-stream");
             if data.len()>media::INLINE_LIMIT {
                 let reader=if path=="/api/tool-image" {"agent.claude.tool_image_read"} else {"agent.claude.attachment_read"};
                 return Err(format!("图片超过 2 MiB 内联上限，请使用 {reader} 分片读取"));
             }
             return Ok(json!({"data":STANDARD.encode(&data),"encoding":"base64","media_type":mime,"size":data.len()}));
         }
-        let mut result = response(req.call(), true).map_err(display)?;
+        let url=req.url().to_owned();
+        let mut result = owned_json(base,url.strip_prefix(base).ok_or("组件地址无效")?,deadline)?;
         if path == "/api/projects" {
             if let Some(obj) = result.as_object_mut() {
                 obj.remove("csrf");
@@ -527,7 +494,7 @@ pub fn session_rpc(
     let base = host
         .component(&Value::from("local"), CLAUDE)
         .map_err(Failure::Invalid)?
-        .url;
+        .owner_url.ok_or_else(||Failure::Invalid("组件没有独立的会话控制入口，请升级。".into()))?;
     let path = format!("/mcp/{route}");
     if request.get("id").is_none() || !(discover || listing || call || task) {
         // Even public/canonical operations invoked through a session URL
@@ -575,7 +542,7 @@ mod query_tests {
     #[test]
     fn get_boolean_flags_work_with_old_components_and_image_defaults() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let target = Component { url: format!("http://{}", listener.local_addr().unwrap()), pairing: None };
+        let target = Component { url: format!("http://{}", listener.local_addr().unwrap()), owner_url: None, pairing: None };
         let server = std::thread::spawn(move || {
             for expected in ["refresh=1", "refresh=0", "inline=1"] {
                 let (mut stream, _) = listener.accept().unwrap();
