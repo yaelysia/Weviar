@@ -31,7 +31,7 @@ pub fn install(app: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let path = home.join("storage-helper.sh");
         let text = format!(
-            "#!/bin/sh\nexec {} __storage-helper\n",
+            "#!/bin/sh\nexec {} __storage-helper \"$@\"\n",
             shell_words::quote(&launcher.to_string_lossy())
         );
         if fs::read_to_string(&path).ok().as_deref() != Some(&text) {
@@ -63,7 +63,7 @@ pub(super) fn helper_command(platform: &str) -> String {
     }
 }
 
-fn native_path(raw: &str) -> Result<PathBuf> {
+pub(super) fn native_path(raw: &str) -> Result<PathBuf> {
     ensure!(!raw.is_empty(), "unsupported path");
     #[cfg(windows)]
     let raw = {

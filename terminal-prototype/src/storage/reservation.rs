@@ -5,13 +5,14 @@ use crate::node::{self, mesh};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs::{self, File, OpenOptions}, io, path::{Path, PathBuf}, process::Stdio, time::Duration};
+use std::{fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 const PREPARE_TTL: f64 = 180.0;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct MemberRef {
+pub struct MemberRef {
     pub device: String,
     pub member: String,
     pub incarnation: String,
@@ -63,8 +64,64 @@ pub(crate) struct Grant {
     pub executor: MemberRef,
     pub owner: MemberRef,
     pub claims: Vec<Claim>,
+    #[serde(default)]
+    pub proofs: Vec<Proof>,
+    #[serde(default)]
+    pub confirmed: bool,
     pub created: f64,
     pub phase: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Proof {
+    native: PathBuf,
+    pub wire: String,
+    pub token: String,
+    pub write: bool,
+}
+impl Proof {
+    fn challenge(&self) -> PathBuf {
+        let mut name=self.native.as_os_str().to_owned();
+        name.push(".write");
+        PathBuf::from(name)
+    }
+    fn cleanup(&self) -> Result<()> {
+        for path in [&self.native,&self.challenge()] {
+            match fs::remove_file(path) {
+                Ok(())=>(),
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>(),
+                Err(e)=>return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+    fn verify(&self) -> Result<()> {
+        let read=|path:&Path|->Result<String>{
+            let mut text=String::new();
+            File::open(path)?.take(65).read_to_string(&mut text)?;
+            Ok(text)
+        };
+        ensure!(read(&self.native)?==self.token,"资源路径证明已变化。");
+        if self.write {
+            ensure!(read(&self.challenge())?==self.token.chars().rev().collect::<String>(),
+                "无法确认 SFTP 写入路径与原生路径一致。");
+            #[cfg(unix)] {
+                use std::os::unix::fs::MetadataExt;
+                let a=fs::metadata(&self.native)?;
+                let b=fs::metadata(self.challenge())?;
+                ensure!((a.mode() & 0o777,a.uid(),a.gid())==(b.mode() & 0o777,b.uid(),b.gid()),
+                    "原生与 SFTP 创建权限不同。");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WireClaim {
+    pub path: String,
+    pub write: bool,
 }
 
 pub(crate) struct Table {
@@ -144,13 +201,18 @@ impl Table {
         for mut grant in self.grants()? {
             let folder = self.dir(&grant.id)?;
             let expired = grant.phase == "reserved" && runtime::now()-grant.created > PREPARE_TTL;
-            let revoked = grant.owner.check(state).is_err() || grant.executor.check(state).is_err();
+            // Unreadable membership is not evidence of retirement.
+            let revoked = mesh::active(state).is_ok_and(|members| {
+                !members.iter().any(|p|MemberRef::from(p)==grant.owner)
+                    || !members.iter().any(|p|MemberRef::from(p)==grant.executor)
+            });
             if expired || revoked {
                 grant.phase = "cancelled".into();
                 save(&folder.join("grant.json"),&grant)?;
             }
             let sealed = matches!(grant.phase.as_str(),"sealing"|"cancelled");
             if sealed && !live_sessions(&folder, grant.phase=="cancelled")? {
+                for proof in &grant.proofs {proof.cleanup()?;}
                 fs::remove_dir_all(folder)?;
             } else if !sealed {
                 // Reap completed per-connection records without releasing the
@@ -166,7 +228,12 @@ impl Table {
     pub(crate) fn check(&self, claims: &[Claim], except: Option<&str>) -> Result<()> {
         for grant in self.grants()? {
             if except==Some(grant.id.as_str()) {continue;}
-            for a in &grant.claims {
+            let mut occupied=grant.claims.clone();
+            for proof in &grant.proofs {
+                occupied.push(Claim::new(&proof.native,true)?);
+                if proof.write {occupied.push(Claim::new(&proof.challenge(),true)?);}
+            }
+            for a in &occupied {
                 for b in claims {
                     ensure!(!a.conflict(b)?, "路径与其他织域传输占用重叠，请稍后重试。");
                 }
@@ -192,9 +259,28 @@ impl Table {
     }
 
     pub(crate) fn reserve(&self, state: &Path, executor: MemberRef, request_id: &str,
-                          claims: Vec<Claim>, jobs: &[Value]) -> Result<Grant> {
+                          scopes: Vec<WireClaim>, jobs: &[Value]) -> Result<Grant> {
         ensure!(dispatch_receipt::valid_id(request_id),"无效的资源请求编号。");
-        ensure!(!claims.is_empty() && claims.len()<=4,"无效的资源占用范围。");
+        ensure!(!scopes.is_empty() && scopes.len()<=4,"无效的资源占用范围。");
+        let mut claims=Vec::new();
+        let mut proofs=Vec::new();
+        for scope in &scopes {
+            let native=super::helper::native_path(&scope.path)?;
+            let claim=Claim::new(&native,scope.write)?;
+            // Prove the selected directory itself for a destination folder,
+            // otherwise its parent. Never write into a source directory.
+            let (native_parent,wire_parent)=if scope.write && native.is_dir() {
+                (native.as_path(),scope.path.trim_end_matches('/'))
+            } else {
+                (native.parent().context("资源路径缺少父目录。")?,scope.path.rsplit_once('/').context("资源路径缺少父目录。")?.0)
+            };
+            ensure!(native_parent.is_dir(),"资源路径父目录不存在。");
+            if !scope.write {ensure!(native.exists(),"来源已不存在。");}
+            claims.push(claim);
+            let name=format!(".wevia-resource-{}",rclone::token()?);
+            let token=rclone::token()?;
+            proofs.push(Proof {native:copy::canonical(native_parent)?.join(&name),wire:format!("{wire_parent}/{name}"),token,write:scope.write});
+        }
         let owner=MemberRef::local(state)?;
         executor.check(state)?;
         self.reap(state)?;
@@ -204,13 +290,40 @@ impl Table {
                 return Ok(grant);
             }
         }
-        self.check(&claims,None)?;
-        Self::check_jobs(&claims,jobs)?;
+        let mut occupied=claims.clone();
+        for proof in &proofs {
+            occupied.push(Claim::new(&proof.native,true)?);
+            if proof.write {occupied.push(Claim::new(&proof.challenge(),true)?);}
+        }
+        self.check(&occupied,None)?;
+        Self::check_jobs(&occupied,jobs)?;
         let id=rclone::token()?;
         let folder=self.dir(&id)?;
         node::private_directory(&folder)?;
-        let grant=Grant {id,request_id:request_id.into(),owner,executor,claims,created:runtime::now(),phase:"reserved".into()};
+        let grant=Grant {id,request_id:request_id.into(),owner,executor,claims,proofs,confirmed:false,created:runtime::now(),phase:"reserved".into()};
         save(&folder.join("grant.json"),&grant)?;
+        for proof in &grant.proofs {
+            let mut file=OpenOptions::new().write(true).create_new(true).open(&proof.native)?;
+            file.write_all(proof.token.as_bytes())?;
+            file.sync_all()?;
+        }
+        Ok(grant)
+    }
+
+    pub(crate) fn confirm(&self,state:&Path,id:&str,executor:&MemberRef)->Result<Grant> {
+        let mut grant=self.get(id)?.context("资源占用不存在。")?;
+        ensure!(&grant.executor==executor && grant.phase=="reserved","资源证明请求已变化。");
+        executor.check(state)?;
+        grant.owner.check(state)?;
+        ensure!(runtime::now()-grant.created<=PREPARE_TTL,"资源证明已过期。");
+        if !grant.confirmed {
+            for proof in &grant.proofs {proof.verify()?;}
+            grant.confirmed=true;
+            save(&self.dir(id)?.join("grant.json"),&grant)?;
+        }
+        for proof in &grant.proofs {proof.cleanup()?;}
+        grant.proofs.clear();
+        save(&self.dir(id)?.join("grant.json"),&grant)?;
         Ok(grant)
     }
 
@@ -226,7 +339,7 @@ impl Table {
             save(&folder.join("grant.json"),&grant)?;
         }
         let done=!live_sessions(&folder,grant.phase=="cancelled")?;
-        if done {fs::remove_dir_all(folder)?;}
+        if done {for proof in &grant.proofs {proof.cleanup()?;} fs::remove_dir_all(folder)?;}
         Ok(done)
     }
 
@@ -235,7 +348,7 @@ impl Table {
     /// process also holds a writer lease and a recoverable identity.
     fn session(&self, state: &Path, id: &str) -> Result<(PathBuf,File,bool)> {
         let mut grant=self.get(id)?.context("资源占用已释放或不存在。")?;
-        ensure!(matches!(grant.phase.as_str(),"reserved"|"active"),"资源占用已结束。");
+        ensure!(matches!(grant.phase.as_str(),"reserved"|"active") && grant.confirmed && grant.proofs.is_empty(),"资源占用未确认或已结束。");
         ensure!(grant.phase!="reserved" || runtime::now()-grant.created<=PREPARE_TTL,"资源占用已过期。");
         grant.executor.check(state)?;
         grant.owner.check(state)?;
@@ -263,6 +376,44 @@ pub(crate) fn server() -> Option<PathBuf> {
 
 /// Internal native CLI. The state locator comes from the owner's authenticated
 /// reservation response; the grant is looked up in that account's state.
+pub(crate) fn ticket(state:&Path,id:&str)->Result<String> {
+    Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"state":state,"id":id}))?))
+}
+
+pub fn serve_ticket(ticket:&str)->Result<()> {
+    let v:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(ticket)?)?;
+    let state=PathBuf::from(v["state"].as_str().context("资源状态目录无效。")?);
+    let id=v["id"].as_str().context("资源占用编号无效。")?;
+    ensure!(state.is_absolute() && dispatch_receipt::valid_id(id),"资源会话凭证无效。");
+    serve(&state,id)
+}
+
+// Preserve Rclone's SFTP subsystem semantics; never forward shell commands.
+pub fn external_ssh(config:&str,args:&[std::ffi::OsString])->Result<()> {
+    ensure!(args.len()==2 && args[0]=="-s" && args[1]=="sftp","无效的受管 SFTP 请求。");
+    let v:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(config)?)?;
+    let ssh:Vec<String>=serde_json::from_value(v["ssh"].clone())?;
+    let ticket=v["ticket"].as_str().filter(|t| !t.is_empty() && t.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'))).context("资源会话凭证无效。")?;
+    let (program,args)=ssh.split_first().context("缺少 SSH 程序。")?;
+    let mut cmd=Command::new(program);
+    cmd.args(args).arg(format!(r#"exec "$HOME/.local/share/claude-workbench/storage-helper.sh" --resource-session {ticket}"#));
+    #[cfg(unix)] {
+        use std::os::unix::process::CommandExt;
+        Err(cmd.exec().into())
+    }
+    #[cfg(not(unix))] {
+        ensure!(cmd.status()?.success(),"受管 SFTP 会话失败。");
+        Ok(())
+    }
+}
+
+pub(crate) fn ssh_override(ssh:&[String],ticket:&str)->Result<String> {
+    let data=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"ssh":ssh,"ticket":ticket}))?);
+    let exe=std::env::current_exe()?;
+    let args=[exe.to_string_lossy().into_owned(),"__storage-ssh".into(),data];
+    Ok(args.iter().map(|s|format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" "))
+}
+
 pub fn serve(state: &Path, id: &str) -> Result<()> {
     let server=server().context("本机未提供可验证的受管 SFTP 服务。")?;
     let table=Table::open(state)?;

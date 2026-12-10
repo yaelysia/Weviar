@@ -133,7 +133,15 @@ fn launch() -> Result<()> {
         );
     }
     if args.first().is_some_and(|v| v == "__storage-helper") {
+        if args.len()==3 && args[1]=="--resource-session" {
+            return workbench_terminal_prototype::storage::reservation::serve_ticket(args[2].to_str().context("资源会话凭证无效。")?);
+        }
+        ensure!(args.len()==1,"无效的存储接收参数。");
         std::process::exit(workbench_terminal_prototype::storage::helper::receive(&app)?);
+    }
+    if args.first().is_some_and(|v| v == "__storage-ssh") {
+        ensure!(args.len()==4,"无效的受管 SFTP 参数。");
+        return workbench_terminal_prototype::storage::reservation::external_ssh(args[1].to_str().context("受管 SFTP 配置无效。")?, &args[2..]);
     }
     if args.first().is_some_and(|v| v == "__storage-transfer") {
         ensure!(args.len() == 2, "复制工作进程缺少任务目录。");
