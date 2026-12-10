@@ -4,6 +4,8 @@ mod browse;
 pub mod cloud;
 mod controller;
 mod copy;
+pub(crate) mod dispatch_receipt;
+pub mod reservation;
 mod disk_listing;
 mod file_read;
 pub mod helper;
