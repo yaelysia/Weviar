@@ -87,8 +87,13 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "cloud-capacity" => &["remote", "refresh"],
         "cloud-policy" => &["remote", "policy"],
         "logs" => &["kind"],
-        "transfer-log" | "transfer-cancel" | "transfer-get" => &["job","owner"],
-        "transfer-results" => &["job","offset","owner"],
+        // Task identity was added in D5 as an optional extension. Keep the
+        // original exact parameter contract for callers with legacy task
+        // references (including standalone nodes that have never joined).
+        "transfer-log" | "transfer-cancel" | "transfer-get" if params.get("owner").is_some() => &["job","owner"],
+        "transfer-log" | "transfer-cancel" | "transfer-get" => &["job"],
+        "transfer-results" if params.get("owner").is_some() => &["job","offset","owner"],
+        "transfer-results" => &["job","offset"],
         "task-management-get" | "task-management-log" => &["category","job"],
         "project-agent-sessions" => &["project_id", "agent"],
         "project-codex-submit" => &["project", "arguments"],
@@ -117,6 +122,14 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         _ => bail!("未知节点管理操作。"),
     };
     ensure!(fields(params, keys), "节点管理参数不匹配。");
+    if matches!(action,"transfer-log"|"transfer-cancel"|"transfer-get"|"transfer-results"){
+        if let Some(owner)=params.get("owner"){
+            // A supplied binding is never silently discarded. The owner
+            // runtime checks its actual identity and the stored job receipt.
+            let _:crate::storage::reservation::MemberRef=serde_json::from_value(owner.clone())
+                .context("复制任务所属成员参数无效。")?;
+        }
+    }
     Ok(())
 }
 
@@ -601,6 +614,33 @@ mod tests {
         req["recipient"] = "synthetic".into();
         req["account"] = "".into();
         assert!(target_request(&host, &req).is_err());
+    }
+    #[test]
+    fn transfer_arguments_accept_legacy_and_bound_shapes_only() {
+        let id="a".repeat(32);
+        let owner=json!({"device":"b".repeat(64),"account":"fixture","member":"c".repeat(64),"incarnation":"d".repeat(32)});
+        for op in ["transfer-log","transfer-cancel","transfer-get","transfer-results"]{
+            let mut legacy=json!({"job":id});
+            if op=="transfer-results"{legacy["offset"]=json!(0);}
+            arguments(op,&legacy).unwrap();
+            let mut bound=legacy.clone();
+            bound["owner"]=owner.clone();
+            arguments(op,&bound).unwrap();
+            let mut extra=bound.clone();
+            extra["extra"]=json!(true);
+            assert!(arguments(op,&extra).is_err(),"{op} accepted extra fields");
+            let mut missing=bound.clone();
+            missing.as_object_mut().unwrap().remove("job");
+            assert!(arguments(op,&missing).is_err(),"{op} accepted missing job");
+            for bad in [Value::Null,json!("fixture"),json!({"device":"fixture"}),json!({
+                "device":"fixture","account":"fixture","member":"fixture","incarnation":"fixture","extra":true
+            })]{
+                let mut malformed=legacy.clone();
+                malformed["owner"]=bad;
+                assert!(arguments(op,&malformed).is_err(),"{op} accepted malformed owner");
+            }
+        }
+        assert!(arguments("transfer-results",&json!({"job":id})).is_err());
     }
     #[test]
     fn stale_pairing_and_uncertain_remote_writes_never_replay() {
