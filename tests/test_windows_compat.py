@@ -190,8 +190,8 @@ try {
         if ($agent.exit_code -ne 23 -or ($actual -join '|') -cne ("agent-install|--state|$state|--workbench|--agent|codex")) { throw 'Native Agent/state mapping changed' }
         $start=Invoke-WeviaNativeEntry $mock 'Start' $state $true 2222 ''
         if ($start.exit_code -ne 0 -or ($start.output | ConvertFrom-Json).url -cne ($env:WEVIA_TEST_ORIGIN+'/')) { throw 'Start wrapper did not preserve JSON' }
-        $mapped=Get-Content -LiteralPath (Join-Path $root 'compat-start.json') -Raw | ConvertFrom-Json
-        if (($mapped -join '|') -cne ("start|--state|$state|--workbench|--ssh-port|2222")) { throw 'Native SSH port/state mapping changed' }
+        $mapped=Read-WeviaUpdateFile (Join-Path $root 'compat-start.json')
+        if (($mapped -join '|') -cne ("start|--state|$state|--workbench|--ssh-port|2222")) { throw "Native SSH port/state mapping changed: $($mapped | ConvertTo-Json -Compress)" }
         # The running service is now native: the next update check uses its updater.
         Copy-Item -LiteralPath $env:WEVIA_TEST_FIXTURE -Destination (Join-Path $root 'gh.exe')
         $env:PATH=$root+';'+$env:PATH
