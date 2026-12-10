@@ -1160,6 +1160,19 @@ async function retireMember(member, conflict = false) {
     });
 }
 
+function memberProjectSync(state) {
+    const labels = {pending: '项目待同步', in_flight: '项目同步中', applied: '项目已同步',
+        not_confirmed: '项目同步尚未确认', error: '项目同步失败'};
+    if (!state || typeof labels[state.phase] !== 'string') return '';
+    let text = state.phase === 'applied' && state.dirty ? labels.pending : labels[state.phase];
+    if (state.phase === 'error' || state.phase === 'not_confirmed') {
+        if (state.error) text += ' · ' + state.error;
+        if (Number.isSafeInteger(state.retry_seconds) && state.retry_seconds > 0)
+            text += ' · ' + state.retry_seconds + ' 秒后重试';
+    }
+    return text;
+}
+
 function renderMembers() {
     const mesh = snapshot.mesh || {};
     const joined = Boolean(mesh.domain);
@@ -1189,7 +1202,8 @@ function renderMembers() {
         const local = member.local === true;
         const peer = findPeer(member.endpoint);
         const reachable = local ? '本机' : peer ? peerState(peer).label : '尚无连接采样';
-        return {member, local, reachable, name: devices.get(member.endpoint)?.name || member.name || member.endpoint};
+        return {member, local, reachable, projectSync: local ? null : mesh.project_sync?.[member.endpoint],
+            name: devices.get(member.endpoint)?.name || member.name || member.endpoint};
     });
     const conflicts = new Map((mesh.conflicts || []).map(member =>
         [member.member + '/' + member.incarnation, {member, conflict:true, local:member.local === true,
@@ -1200,7 +1214,7 @@ function renderMembers() {
         const head = create('div', '', 'member-table-head');
         head.append(...['设备', 'SSH 账号', '本机授权 / 连接', '操作'].map(label => create('span', label)));
         table.append(head);
-        for (const {member, local, reachable, name, conflict} of [...members, ...conflicts.values()]) {
+        for (const {member, local, reachable, projectSync, name, conflict} of [...members, ...conflicts.values()]) {
             const row = create('div', '', 'member-row');
             const identity = create('div', '', 'member-name');
             const label = create('div', '', 'member-name-text');
@@ -1213,6 +1227,8 @@ function renderMembers() {
             const status = create('div', '', 'member-state');
             status.append(create('span', conflict ? '身份冲突' : local ? '本机' : member.applied === true ? '已就绪' : '待应用', 'badge'));
             if (conflict || !local) status.append(create('p', conflict ? '访问已暂停' : reachable, 'quiet'));
+            const projectStatus = memberProjectSync(projectSync);
+            if (projectStatus) status.append(create('p', projectStatus, 'quiet'));
             const actions = create('div', '', 'actions member-actions');
             if (!local) {
                 if (!conflict) actions.append(button('查看设备', () => selectDevice(member.endpoint)));
