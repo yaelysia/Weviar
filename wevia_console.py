@@ -55,6 +55,9 @@ def library():
     lib.wevia_console_proxy_drop.restype = None
     lib.wevia_console_read_descriptor.argtypes = (ctypes.c_char_p,)
     lib.wevia_console_read_descriptor.restype = ctypes.c_void_p
+    if WINDOWS:
+        lib.wevia_console_publish_descriptor.argtypes = (ctypes.c_char_p, ctypes.c_char_p)
+        lib.wevia_console_publish_descriptor.restype = ctypes.c_void_p
     return lib
 
 
@@ -203,6 +206,18 @@ class Identity:
     def publish(self, port):
         self.value['port'] = port
         validate_descriptor(self.value, self.value['state'])
+        if WINDOWS:
+            # Elevated tokens can default new files to the Administrators owner.
+            # The native publisher creates an exact SID-private file before the
+            # atomic replacement, matching the reader's owner and ACL checks.
+            lib = library()
+            if lib is None:
+                raise RuntimeError('安装包缺少原生控制台权限验证组件。')
+            result = _native_json(lib, 'wevia_console_publish_descriptor', str(self.path).encode('utf-8'),
+                                  json.dumps(self.value, ensure_ascii=False).encode('utf-8'))
+            if result.get('published') is not True:
+                raise RuntimeError('原生控制台未确认私有定位记录发布。')
+            return self.value
         temporary = self.path.with_name(self.path.name+'.'+secrets.token_hex(8)+'.tmp')
         try:
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

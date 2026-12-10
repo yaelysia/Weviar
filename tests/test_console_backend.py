@@ -203,6 +203,24 @@ class ConsoleClientTest(unittest.TestCase):
                 with patch.object(console.wevia_native_system, 'read_json', return_value=value):
                     with self.assertRaises(expected):console._native_json(Mock(), 'wevia_console_read_descriptor', b'fixture')
 
+    def test_windows_publication_uses_native_creation_and_never_falls_back(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary).resolve()
+            identity = console.Identity.__new__(console.Identity)
+            identity.path = state / ('a'*64+'.json')
+            identity.value = fixture_descriptor(state)
+            with patch.object(console, 'WINDOWS', True), patch.object(console, 'library', return_value=Mock()), \
+                    patch.object(console, '_native_json', return_value={'published': True}) as publish, \
+                    patch.object(console.os, 'open', side_effect=AssertionError('unprotected Python file creation')):
+                self.assertEqual(identity.publish(PORT), identity.value)
+                self.assertEqual(publish.call_args.args[1], 'wevia_console_publish_descriptor')
+                self.assertEqual(Path(publish.call_args.args[2].decode()), identity.path)
+                self.assertEqual(json.loads(publish.call_args.args[3]), identity.value)
+                publish.side_effect = RuntimeError('native owner validation failed')
+                with self.assertRaisesRegex(RuntimeError, 'owner validation failed'):
+                    identity.publish(PORT)
+            self.assertFalse(identity.path.exists())
+
     def test_native_proxy_bootstrap_keeps_secrets_in_stdin_and_closes_failed_child(self):
         child = Mock()
         child.stdout.readline.return_value = b''
@@ -327,6 +345,113 @@ class NativeCertificateTest(unittest.TestCase):
             with self.assertRaises(ssl.SSLCertVerificationError):self.handshake(second, first.value['ca_der'])
             self.assertFalse(list(state.glob('tls-*')), 'temporary PEM files survived load_cert_chain')
             self.assertNotIn('private_key_pem', first.value)
+
+    def test_real_native_publication_round_trips_through_private_reader(self):
+        import ctypes
+        function = self.lib.wevia_console_publish_descriptor
+        function.argtypes = (ctypes.c_char_p, ctypes.c_char_p)
+        function.restype = ctypes.c_void_p
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.dict(os.environ, {'HOME': temporary, 'USERPROFILE': temporary, 'LOCALAPPDATA': temporary}):
+            state = Path(temporary).resolve()/'state';state.mkdir()
+            identity = console.Identity(state)
+            try:
+                identity.value['port'] = PORT
+                self.assertEqual(console._native_json(self.lib, 'wevia_console_publish_descriptor',
+                    str(identity.path).encode(), json.dumps(identity.value).encode()), {'published': True})
+                found = console._native_json(self.lib, 'wevia_console_read_descriptor', str(state).encode())
+                self.assertEqual(found['instance'], identity.value['instance'])
+                self.assertNotIn('private_key_pem', found)
+            finally:
+                identity.close()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows private file DACL')
+    def test_windows_reader_rejects_public_acl_until_republished(self):
+        import ctypes as ct
+        from ctypes import wintypes as wt
+        security = ct.WinDLL('advapi32', use_last_error=True)
+        kernel = ct.WinDLL('kernel32', use_last_error=True)
+        security.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (wt.LPCWSTR, wt.DWORD, ct.POINTER(ct.c_void_p), ct.c_void_p)
+        security.SetFileSecurityW.argtypes = (wt.LPCWSTR, wt.DWORD, ct.c_void_p)
+        kernel.LocalFree.argtypes = (ct.c_void_p,)
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.dict(os.environ, {'HOME': temporary, 'USERPROFILE': temporary, 'LOCALAPPDATA': temporary}):
+            state = Path(temporary).resolve()/'state';state.mkdir()
+            identity = console.Identity(state)
+            descriptor = ct.c_void_p()
+            try:
+                identity.publish(PORT)
+                if not security.ConvertStringSecurityDescriptorToSecurityDescriptorW('D:P(A;;FA;;;WD)', 1, ct.byref(descriptor), None):
+                    raise ct.WinError(ct.get_last_error())
+                if not security.SetFileSecurityW(str(identity.path), 4 | 0x80000000, descriptor):
+                    raise ct.WinError(ct.get_last_error())
+                with self.assertRaisesRegex(RuntimeError, '其他账户'):
+                    console.read_descriptor(state)
+                identity.publish(PORT)
+                self.assertEqual(console.read_descriptor(state)['instance'], identity.value['instance'])
+            finally:
+                identity.close()
+                if descriptor:kernel.LocalFree(descriptor)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows private file owner and DACL')
+    def test_windows_publisher_replaces_admin_owner_with_exact_account(self):
+        import ctypes as ct
+        from ctypes import wintypes as wt
+        import msvcrt
+
+        class Attributes(ct.Structure):
+            _fields_ = [('length', wt.DWORD), ('descriptor', ct.c_void_p), ('inherit', wt.BOOL)]
+
+        kernel = ct.WinDLL('kernel32', use_last_error=True)
+        security = ct.WinDLL('advapi32', use_last_error=True)
+        kernel.CreateFileW.argtypes = (wt.LPCWSTR, wt.DWORD, wt.DWORD, ct.POINTER(Attributes), wt.DWORD, wt.DWORD, wt.HANDLE)
+        kernel.CreateFileW.restype = wt.HANDLE
+        kernel.CloseHandle.argtypes = (wt.HANDLE,)
+        kernel.LocalFree.argtypes = (ct.c_void_p,)
+        security.GetNamedSecurityInfoW.argtypes = (wt.LPWSTR, wt.DWORD, wt.DWORD,
+            ct.POINTER(ct.c_void_p), ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.POINTER(ct.c_void_p))
+        security.GetNamedSecurityInfoW.restype = wt.DWORD
+        security.ConvertSidToStringSidW.argtypes = (ct.c_void_p, ct.POINTER(wt.LPWSTR))
+        security.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (wt.LPCWSTR, wt.DWORD, ct.POINTER(ct.c_void_p), ct.c_void_p)
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.dict(os.environ, {'HOME': temporary, 'USERPROFILE': temporary, 'LOCALAPPDATA': temporary}):
+            state = Path(temporary).resolve()/'state';state.mkdir()
+            identity = console.Identity(state)
+            owner, original, text, descriptor = ct.c_void_p(), ct.c_void_p(), wt.LPWSTR(), ct.c_void_p()
+            try:
+                result = security.GetNamedSecurityInfoW(str(identity.path.parent), 1, 1, ct.byref(owner),
+                                                        None, None, None, ct.byref(original))
+                if result:raise ct.WinError(result)
+                if not security.ConvertSidToStringSidW(owner, ct.byref(text)):
+                    raise ct.WinError(ct.get_last_error())
+                # Reproduce an elevated token's default owner without changing
+                # the token or granting any other account access to the file.
+                sddl = f'O:BAD:P(A;;FA;;;{text.value})'
+                if not security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ct.byref(descriptor), None):
+                    raise ct.WinError(ct.get_last_error())
+                attributes = Attributes(ct.sizeof(Attributes), descriptor, False)
+                handle = kernel.CreateFileW(str(identity.path), 0xC0000000, 7, ct.byref(attributes), 1, 0x80, None)
+                if handle == wt.HANDLE(-1).value:
+                    error = ct.get_last_error()
+                    if error in (5, 1307, 1314):
+                        self.skipTest('requires permission to assign the Administrators file owner')
+                    raise ct.WinError(error)
+                try:
+                    fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+                except BaseException:
+                    kernel.CloseHandle(handle)
+                    raise
+                with os.fdopen(fd, 'wb') as output:
+                    output.write(json.dumps({**identity.value, 'port': PORT}).encode('utf-8'))
+                with self.assertRaisesRegex(RuntimeError, '账户|权限'):
+                    console.read_descriptor(state)
+                identity.publish(PORT)
+                self.assertEqual(console.read_descriptor(state)['instance'], identity.value['instance'])
+                self.assertFalse(list(identity.path.parent.glob('*.tmp')))
+            finally:
+                identity.close()
+                for value in (descriptor, text, original):
+                    if value:kernel.LocalFree(value)
 
     def test_tls_handshake_worker_releases_its_slot_on_failure(self):
         server = dashboard.TLSConsoleServer.__new__(dashboard.TLSConsoleServer)
