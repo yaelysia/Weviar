@@ -71,6 +71,13 @@ fn recover_record(dir:&Path, v:Value, query:impl Fn(&str)->Result<bool>)->Result
             }
             return Ok(current);
         }
+        // The worker publishes its terminal status before releasing the lease.
+        // A busy lease forbids recovery, but must not hide an already published
+        // status behind the caller's older snapshot. This path is read-only.
+        if let Ok(current) = read_status(dir) {
+            owned_record(dir, &current)?;
+            return Ok(current);
+        }
     }
     Ok(v)
 }
@@ -735,15 +742,25 @@ mod project_tests {
         let original=store::read(&dir.join("status.json")).unwrap();
         let lock=store::lock(&dir.join("runner.lock"),false).unwrap();
         assert_eq!(recover_record(&dir,original.clone(),|_|panic!("locked worker must not be queried")).unwrap()["status"],"working");
-        drop(lock);
-        assert_eq!(recover_record(&dir,original.clone(),|_|Ok(true)).unwrap()["status"],"working");
-        assert_eq!(recover_record(&dir,original.clone(),|_|bail!("service unavailable")).unwrap()["status"],"working");
-        assert_eq!(recover_record(&dir,original.clone(),|_|Ok(false)).unwrap()["status"],"failed");
-        assert_eq!(store::read(&dir.join("status.json")).unwrap()["status"],"failed");
-        // A terminal status published after the initial read wins over recovery.
+        // A real worker publishes status before its summary and lease release.
+        // A terminal status after the initial read must win even with a busy lease.
         let mut completed=original.clone();completed["status"]=json!("completed");
         store::save(&dir.join("status.json"),&completed).unwrap();
-        assert_eq!(recover_record(&dir,original,|_|panic!("terminal task must not be queried")).unwrap()["status"],"completed");
+        assert_eq!(recover_record(&dir,original.clone(),|_|panic!("terminal task must not be queried")).unwrap()["status"],"completed");
+        completed["owner_managed"]=false.into();
+        store::save(&dir.join("status.json"),&completed).unwrap();
+        assert!(recover_record(&dir,original.clone(),|_|panic!("locked worker must not be queried")).is_err());
+        fs::write(dir.join("status.json"),b"broken").unwrap();
+        assert_eq!(recover_record(&dir,original,|_|panic!("locked worker must not be queried")).unwrap()["status"],"working");
+        drop(lock);
+        // Separate leases keep the availability cases independent of concurrent
+        // process-spawning tests that can briefly inherit another test's lock.
+        for (n,reply,expected) in [(2,Some(true),"working"),(3,None,"working"),(4,Some(false),"failed")] {
+            let dir=fixture(base.path(),n,"working");
+            let original=store::read(&dir.join("status.json")).unwrap();
+            assert_eq!(recover_record(&dir,original,|_|reply.context("service unavailable")).unwrap()["status"],expected);
+            assert_eq!(store::read(&dir.join("status.json")).unwrap()["status"],expected);
+        }
         for bytes in [b"{}".as_slice(),b"{\"running\":null}",b"{\"running\":0}",b"broken"] {
             assert!(running_reply(bytes).is_err());
         }
