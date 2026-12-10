@@ -17,7 +17,8 @@ class AgentLifecycleTest(unittest.TestCase):
     def test_darwin_observer_never_uses_reaping_waitid_fallback(self):
         for outcome in ([], [SimpleNamespace(flags=0, data=0)], ProcessLookupError()):
             with self.subTest(outcome=type(outcome).__name__):
-                queue = MagicMock(); queue.__enter__.return_value = queue
+                # Real kqueue has close(), but no context-manager protocol.
+                queue = SimpleNamespace(control=MagicMock(), close=MagicMock())
                 if isinstance(outcome, BaseException): queue.control.side_effect = outcome
                 else: queue.control.return_value = outcome
                 child = SimpleNamespace(pid=12345, returncode=None, wait=MagicMock())
@@ -30,6 +31,22 @@ class AgentLifecycleTest(unittest.TestCase):
                 terminate.assert_called_once_with(child.pid, signal.SIGKILL)
                 child.wait.assert_called_once_with()
                 self.assertEqual(queue.control.call_args.args[1:], (1, .25))
+                queue.close.assert_called_once_with()
+
+    def test_darwin_observer_closes_queue_when_observation_fails(self):
+        queue = SimpleNamespace(control=MagicMock(side_effect=OSError('observe failed')),
+                                close=MagicMock())
+        child = SimpleNamespace(pid=12345, returncode=None, wait=MagicMock())
+        with patch.object(codex_app_server.sys, 'platform', 'darwin'), \
+             patch.multiple(codex_app_server.select, kqueue=MagicMock(return_value=queue),
+                            kevent=MagicMock(), KQ_FILTER_PROC=1, KQ_EV_ADD=2, KQ_EV_ONESHOT=4,
+                            KQ_NOTE_EXIT=8, KQ_EV_ERROR=16, create=True), \
+             patch.object(codex_app_server.os, 'killpg') as terminate:
+            with self.assertRaisesRegex(OSError, 'observe failed'):
+                close_process_group(child, timeout=.25)
+        queue.close.assert_called_once_with()
+        terminate.assert_not_called()
+        child.wait.assert_not_called()
 
     def test_exited_leader_keeps_exit_status_and_loses_no_descendants(self):
         program = ('import subprocess,sys;'

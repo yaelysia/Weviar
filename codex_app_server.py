@@ -27,7 +27,8 @@ def wait_unreaped(child, timeout):
     if sys.platform == 'darwin':
         # CPython does not expose waitid on macOS. EVFILT_PROC observes exit
         # without consuming wait status; this Client exclusively owns Popen.
-        with select.kqueue() as queue:
+        queue = select.kqueue()
+        try:
             change = select.kevent(child.pid, filter=select.KQ_FILTER_PROC,
                                    flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
                                    fflags=select.KQ_NOTE_EXIT)
@@ -41,6 +42,8 @@ def wait_unreaped(child, timeout):
                 if events[0].data != errno.ESRCH:
                     raise OSError(events[0].data, 'cannot observe Codex process')
             return bool(events)
+        finally:
+            queue.close()
     deadline = time.monotonic() + timeout
     while True:
         try:
