@@ -226,6 +226,9 @@ pub(crate) fn selected_route(line: &[u8]) -> Option<&'static str> {
         line
     };
     let log = String::from_utf8_lossy(raw);
+    if log.trim_end().strip_prefix("Weviar member relay ").is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Some("member_relay");
+    }
     let (_, after) = log.split_once("iroh::_events::path::selected:")?;
     let (_, path) = after.split_once("network_path=")?;
     if path.starts_with("Ip(") {
@@ -251,8 +254,9 @@ fn route_hints(stderr: impl Read, route: Arc<AtomicU8>) {
             break;
         }
         match selected_route(&line) {
-            Some("direct") => route.store(1, Ordering::Relaxed),
-            Some("relay") => route.store(2, Ordering::Relaxed),
+            Some("member_relay") => route.store(3, Ordering::Relaxed),
+            Some("direct") if route.load(Ordering::Relaxed) != 3 => route.store(1, Ordering::Relaxed),
+            Some("relay") if route.load(Ordering::Relaxed) != 3 => route.store(2, Ordering::Relaxed),
             _ => {}
         }
     }
@@ -481,6 +485,7 @@ impl Channel {
                 let selected = match route_hint.load(Ordering::Relaxed) {
                     1 => "direct",
                     2 => "relay",
+                    3 => "member_relay",
                     _ => "",
                 };
                 return Ok(Reply(code, value, selected));

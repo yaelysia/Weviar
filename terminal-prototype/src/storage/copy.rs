@@ -693,6 +693,29 @@ impl Runtime {
         };
         let src = json!({"source":source.source,"name":label(&source),"path":source.path});
         let dst = json!({"source":dest.source,"name":label(&dest),"path":dest.path});
+        let mut segments = None;
+        if max_file_bytes.is_none() && !directory && dest.source == "local"
+            && source.peer.as_ref().is_some_and(|peer| peer.mesh_incarnation.is_some())
+            && target_identity.0 == "physical:local" && native::standard_local(&exe, &env)
+            && native::plain_local_path(Path::new(&target.path))
+            && !std::env::vars_os().any(|(key, _)| {
+                let key = key.to_string_lossy();
+                key.starts_with("RCLONE_") && key != "RCLONE_CONFIG"
+            })
+        {
+            if let Some(size) = actual["Size"].as_u64().filter(|size| *size >= super::segmented::MIN_SIZE) {
+                if actual["ModTime"].as_str().is_some_and(|value| !value.is_empty()) {
+                    segments = Some(super::segmented::Plan {
+                        program: exe.clone(),
+                        source: source.argument.clone(),
+                        target: PathBuf::from(&target_identity.1),
+                        size,
+                        modified: actual["ModTime"].as_str().unwrap().to_owned(),
+                        object: actual["ID"].clone(),
+                    });
+                }
+            }
+        }
         let mut plan = Value::Null;
         if let Some(p) = dest.peer.as_ref().filter(|p| {
             p.can_transfer && matches!(p.platform.as_str(), "windows" | "darwin" | "linux")
@@ -766,6 +789,7 @@ impl Runtime {
                 "source":src,"destination":dst,"directory":directory,
                 "source_identity":source_identity,"target_identity":target_identity});
             if max_file_bytes.is_some() { row["purpose"] = json!("read"); }
+            if segments.is_some() { row["mode"] = json!("segmented"); }
             if let Some(parent) = proof_parent { row["source_proof_parent"] = json!(parent); }
             if !remotes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(now as i64,0).unwrap().format("%Y-%m").to_string());}
             crate::node::write_json(&job.join("job.json"),&row)?;
@@ -777,7 +801,7 @@ impl Runtime {
                 crate::node::detached(&mut cmd);
                 let mut p=cmd.spawn()?;
                 let mut input=p.stdin.take().context("复制工作进程缺少输入。")?;
-                let request=json!({"commands":commands,"peer":plan});
+                let request=json!({"commands":commands,"peer":plan,"segments":segments});
                 let sent=serde_json::to_writer(&mut input,&request);let flush=input.flush();drop(input);
                 self.wait_for_transfer(p,row.clone());
                 sent?;flush?;Ok(())

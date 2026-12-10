@@ -257,7 +257,7 @@ def build(path, arch, binaries, with_rclone=False):
                 archive_file(output, ROOT / 'vendor/native-tls' / name, 'app/licenses/' + name)
             for name in ('markdown-it.min.js', 'markdown-it.LICENSE', 'markdown-it.json'):
                 archive_file(output, ROOT / 'vendor' / name, 'app/web/vendor/' + name)
-            skill = ROOT / 'skills/workbench-remote'
+            skill = ROOT / 'skills/weviar'
             references = sorted((skill/'references').glob('*.md'))
             linked = re.findall(r'\]\(references/([^)]*)\)', (skill/'SKILL.md').read_text(encoding='utf-8'))
             if not linked or not set(linked).issubset(p.name for p in references if p.is_file()):

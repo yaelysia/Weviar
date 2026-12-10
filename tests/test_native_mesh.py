@@ -3,6 +3,7 @@
 The small Pigeons adapter only substitutes endpoint routing with loopback TCP.
 It never generates, validates or installs member / SSH credentials.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -51,6 +52,9 @@ elif sys.argv[1] == 'roost':
             connection, _ = listener.accept()
             threading.Thread(target=relay,args=(connection,),daemon=True).start()
 elif sys.argv[1:3] == ['fly','--stdio']:
+    edge = routes / ('block-' + os.environ['WEVIA_FIXTURE_ENDPOINT'][0] + '-' + sys.argv[3][0])
+    if edge.exists():
+        sys.exit('Connection reset by peer')
     with socket.create_connection(('127.0.0.1',int((routes / sys.argv[3]).read_text())), timeout=3) as s:
         s.settimeout(None)
         # Drop an otherwise unmodified application exchange at a selected
@@ -74,8 +78,8 @@ elif sys.argv[1:3] == ['fly','--stdio']:
                 frame(incoming)
             sys.exit(0)
         sources = [s, 0]
-        while sources:
-            ready, _, _ = select.select(sources, [], [])
+        while sources and not edge.exists():
+            ready, _, _ = select.select(sources, [], [], .1)
             if s in ready:
                 data = s.recv(32768)
                 if not data:
@@ -264,7 +268,7 @@ sys.exit(ssh.wait())
         binary=self.app/'terminal-bin/linux-x86_64/workbench'
         binary.parent.mkdir(parents=True)
         shutil.copy2(root/'terminal-prototype/target/release/workbench',binary)
-        shutil.copytree(root/'skills/workbench-remote',self.app/'skills/workbench-remote')
+        shutil.copytree(root/'skills/weviar',self.app/'skills/weviar')
         env={**os.environ,**self.env,'CODEX_HOME':str(self.home/'.codex'),'WEVIA_LOOPBACK_PORT':str(self.port)}
         result=subprocess.run([self.exe,'agent-install','--state',self.state,'--agent','codex'],
                               capture_output=True,env=env,timeout=20)
@@ -483,6 +487,97 @@ class MeshTransportTest(unittest.TestCase):
             a.restart()
             a.wait_for_mesh(lambda v: len(v['members'])==2 and key in authorized.read_text())
             b.ssh_config(a)
+
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
+    def test_segmented_transfer_recovers_through_member_relay(self):
+        rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as folder:
+            routes = Path(folder)
+            a, b, c = (MeshNode(self, routes, ch, autostart=False) for ch in 'abc')
+            attempts = b.home / 'parts.log'
+            proceed = routes / 'continue-range'
+            for node in (a, b, c):
+                tool = node.home / 'rclone'
+                if node is b:
+                    tool.write_text(f'''#!{sys.executable}
+import os, sys, time
+args = sys.argv[1:]
+if args[0] == 'cat':
+    offset = next(arg.split('=', 1)[1] for arg in args if arg.startswith('--offset='))
+    with open({str(attempts)!r}, 'a') as log:
+        log.write(offset + '\\n')
+    if offset == '16777216':
+        while not os.path.exists({str(proceed)!r}):
+            time.sleep(.03)
+os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
+''')
+                    tool.chmod(0o700)
+                else:
+                    tool.symlink_to(rclone)
+                (node.home / 'rclone.conf').touch()
+                node.restart()
+            a.op('mesh-create')
+            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            a.op('mesh-accept', code=c.op('mesh-join-request')['code'])
+            for node in (b, c):
+                node.ssh_config(a)
+            b.ssh_config(c)
+
+            def ready(raw):
+                return any(p['id'] == 'peer/' + a.endpoint and p['status'] == 'online'
+                           for p in json.loads(raw)['storage_devices'])
+
+            snapshot = json.loads(b.await_get('/api/nodes', 200, ready))
+            peer = next(p for p in snapshot['storage_devices'] if p['id'] == 'peer/' + a.endpoint)
+            original = a.home / 'segments.bin'
+            with original.open('wb') as file:
+                for part in range(4):
+                    file.write(bytes([part]) * (16 * 1024 * 1024))
+                file.write(b'tail')
+            destination = b.home / 'received'
+            destination.mkdir()
+            (routes / 'block-b-a').touch()
+            try:
+                b.ssh_config(a)
+            except AssertionError as error:
+                self.fail(f'{error}\n{a.diagnostics()}\n{b.diagnostics()}\n{c.diagnostics()}')
+            try:
+                job = b.op('storage-copy', source={'source': peer['id'], 'connection': peer['connection'], 'path': str(original)},
+                           destination={'source': 'local', 'path': str(destination)}, directory=False)['job']
+            except TimeoutError:
+                self.fail(b.diagnostics() + '\n' + c.diagnostics())
+            log = b.state / 'storage-transfers' / job / 'transfer.log'
+
+            def wait_for(check, timeout=50):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    if check():
+                        return
+                    time.sleep(.05)
+                progress = b.op('storage-status')
+                self.fail(f'transfer did not reach expected state: {progress} {log.read_text() if log.exists() else ""}')
+
+            wait_for(lambda: log.is_file() and '"part":0' in log.read_text())
+            self.assertFalse((destination / original.name).exists())
+            (routes / 'block-b-c').touch()
+            try:
+                proceed.touch()
+                wait_for(lambda: attempts.read_text().splitlines().count(str(16 * 1024 * 1024)) > 1)
+            finally:
+                (routes / 'block-b-c').unlink()
+            status = lambda: next(row for row in b.op('storage-status')['jobs'] if row['id'] == job)
+            wait_for(lambda: status()['phase'] != 'running')
+            self.assertEqual(status()['phase'], 'complete', status())
+            self.assertEqual(status()['mode'], 'segmented')
+            self.assertEqual(attempts.read_text().splitlines().count('0'), 1)
+            def sha256(path):
+                digest = hashlib.sha256()
+                with path.open('rb') as file:
+                    for data in iter(lambda: file.read(1024 * 1024), b''):
+                        digest.update(data)
+                return digest.digest()
+
+            self.assertEqual(sha256(original), sha256(destination / original.name))
 
     @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
     def test_member_storage_pool_copy_and_retirement(self):

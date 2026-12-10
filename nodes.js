@@ -18,7 +18,7 @@ const workKinds = {terminal: 'SSH 终端', sessions: '终端会话', claude: 'Cl
 const capabilityNames = {'agent.claude-code': 'Claude Code', 'agent.codex': 'Codex'};
 const workbenchUrl = 'http://127.0.0.1:18765/';
 const platform = value => ({windows: 'Windows', linux: 'Linux', darwin: 'macOS'}[value] || '');
-const route = value => ({direct: 'Iroh IP 直连', relay: 'Iroh 公共中继'}[value] || '未报告');
+const route = value => ({direct: 'Iroh IP 直连', relay: 'Iroh 公共中继', member_relay: '织域成员中转'}[value] || '未报告');
 const time = value => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '尚未记录';
 const resourceNumber = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
 const fresh = peer => Date.now() - Date.parse(peer.last_checked) < 120000;
@@ -371,7 +371,7 @@ function renderSidebar() {
         const state = peer ? peerState(peer) : {label: '尚无连接采样', tone: 'none'};
         return {id: device.id, identity: device.id, name: device.name, tone: state.tone,
             group: device.incarnation ? 'members' : 'pending',
-            hint: state.tone === 'good' ? ({direct: '直连', relay: '中继'}[peer?.result?.route] || '在线')
+            hint: state.tone === 'good' ? ({direct: '直连', relay: '公共中继', member_relay: '成员中转'}[peer?.result?.route] || '在线')
                 : state.tone === 'error' ? '离线' : state.label,
             note: [platform(device.platform), state.label].filter(Boolean).join(' · ')};
     })].sort((left,right) => left.identity.localeCompare(right.identity));
@@ -785,7 +785,7 @@ function renderOverview() {
     const ready = rows.filter(row => row.sample && !row.stale);
     const connected = rows.filter(row => row.online);
     const direct = connected.filter(row => row.route === 'direct').length;
-    const relay = connected.filter(row => row.route === 'relay').length;
+    const relay = connected.filter(row => ['relay', 'member_relay'].includes(row.route)).length;
     const memory = sumReported(ready.map(row => row.sample.memory?.available));
     const total = sumReported(ready.map(row => row.sample.memory?.total));
     const gpus = ready.flatMap(row => row.sample.gpus || []);
@@ -1314,7 +1314,7 @@ $('agent-form').addEventListener('submit', async event => {
                 return;
             }
             $('agent-dialog').close();
-            show('operation-message', `${capabilityNames['agent.' + agent]} 的 Skill 已安装。打开新会话即可使用。`);
+            show('operation-message', `${capabilityNames['agent.' + agent]} 的 weviar Skill 已安装。可在新会话按名称查找。`);
         }, message => { $('agent-error').textContent = message; });
     } finally {
         $('agent-install').disabled = false;

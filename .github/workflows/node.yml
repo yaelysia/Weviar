@@ -162,7 +162,8 @@ jobs:
                               'tests.test_native_http.NativeHttpTest.test_native_node_browses_and_copies_paired_sftp_bytes'], check=True)
               if sys.platform.startswith('linux'):
                   subprocess.run([sys.executable, '-B', '-m', 'unittest', '-v',
-                                  'tests.test_native_mesh.MeshTransportTest.test_member_storage_pool_copy_and_retirement'], check=True)
+                                  'tests.test_native_mesh.MeshTransportTest.test_member_storage_pool_copy_and_retirement',
+                                  'tests.test_native_mesh.MeshTransportTest.test_segmented_transfer_recovers_through_member_relay'], check=True)
       - name: 保存本次验收包（非正式发布）
         if: success()
         uses: actions/upload-artifact@v7

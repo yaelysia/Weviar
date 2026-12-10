@@ -73,10 +73,15 @@ pub(super) struct Flight {
     timer: Option<mpsc::Sender<()>>,
     member_watch: Option<mpsc::Sender<()>>,
     idle_watch: Option<IdleWatch>,
+    pub(super) relay: Option<mesh::Profile>,
 }
 
 impl Flight {
     pub(super) fn connect(state: &Path, target: &str) -> Result<Self> {
+        Self::connect_for(state, target, Duration::from_secs(30))
+    }
+
+    pub(super) fn connect_for(state: &Path, target: &str, timeout: Duration) -> Result<Self> {
         ensure!(hex(target,64), "织域设备地址无效。");
         let binary = Transport::new(state).ensure()?;
         let mut child = quiet(Command::new(binary).args(["fly","--stdio",target]))
@@ -85,31 +90,34 @@ impl Flight {
         let output = child.stdout.take().context("设备连接缺少输出。")?;
         let child = Arc::new(Mutex::new(child));
         let watched = child.clone();
-        let timer=deadline(Duration::from_secs(30),move || {
+        let timer=deadline(timeout,move || {
             let _ = watched.lock().unwrap().kill();
         });
-        Ok(Self { input, output, child, timer: Some(timer), member_watch: None, idle_watch:None })
+        Ok(Self { input, output, child, timer: Some(timer), member_watch: None, idle_watch:None, relay:None })
     }
 
     fn projects(&mut self, state:&Path, local:&mesh::Profile, target:&mesh::Profile) {
         self.timer.take();
-        self.watch_members(state,local,target);
+        self.watch_members(state,local,target,None);
         let child=self.child.clone();
         self.idle_watch=Some(IdleWatch::new(Duration::from_secs(15),move || {
             let _=child.lock().unwrap().kill();
         }));
     }
 
-    fn watch_members(&mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile) {
+    pub(super) fn watch_members(&mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile,
+        relay: Option<&mesh::Profile>) {
         // Revocation also stops outgoing project bytes if the other node has
         // not yet received the new roster.
         let (done, stopped) = mpsc::channel();
         self.member_watch = Some(done);
         let (state, local, target) = (state.to_path_buf(), local.clone(), target.clone());
+        let relay = relay.cloned();
         let child = self.child.clone();
         thread::spawn(move || {
             while stopped.recv_timeout(Duration::from_secs(1)) == Err(mpsc::RecvTimeoutError::Timeout) {
-                let live = mesh::enrollments_active(&state, &local, &target).unwrap_or(false);
+                let live = mesh::enrollments_active(&state, &local, &target).unwrap_or(false)
+                    && relay.as_ref().is_none_or(|p| mesh::enrollments_active(&state, &local, p).unwrap_or(false));
                 if !live {
                     let _ = child.lock().unwrap().kill();
                     break;
@@ -120,7 +128,8 @@ impl Flight {
 
     fn bridge(mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile) -> Result<()> {
         self.timer.take();
-        self.watch_members(state, local, target);
+        let relay = self.relay.take();
+        self.watch_members(state, local, target, relay.as_ref());
         self.copy_stdio()
     }
 
@@ -129,23 +138,46 @@ impl Flight {
         self.copy_stdio()
     }
 
+    pub(super) fn forward(mut self, mut socket: std::net::TcpStream) -> Result<()> {
+        self.timer.take();
+        socket.set_read_timeout(None)?;
+        socket.set_write_timeout(None)?;
+        let mut upstream = self.input.take().context("中转连接缺少输入。")?;
+        let mut incoming = socket.try_clone()?;
+        let child = self.child.clone();
+        let read = thread::spawn(move || {
+            let result = pump(&mut incoming, &mut upstream);
+            let _ = child.lock().unwrap().kill();
+            result
+        });
+        let result = pump(&mut self.output, &mut socket);
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+        drop(self);
+        let _ = read.join();
+        result?;
+        Ok(())
+    }
+
     fn copy_stdio(mut self) -> Result<()> {
         let mut input = self.input.take().context("SSH 管道已关闭。")?;
         thread::spawn(move || { let _ = io::copy(&mut io::stdin().lock(), &mut input); });
         // StdoutLock is line buffered. SSH key exchange and interactive input
         // include short binary packets with no newline.
-        let mut stdout = io::stdout().lock();
-        let mut buffer = [0u8; 32 * 1024];
-        loop {
-            let count = match self.output.read(&mut buffer) {
-                Ok(0) => return Ok(()),
-                Ok(count) => count,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
-            };
-            stdout.write_all(&buffer[..count])?;
-            stdout.flush()?;
-        }
+        Ok(pump(&mut self.output, &mut io::stdout().lock())?)
+    }
+}
+
+fn pump(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let count = match input.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        output.write_all(&buffer[..count])?;
+        output.flush()?;
     }
 }
 
@@ -171,6 +203,14 @@ enum Traffic<'a> {
 fn exchange(
     state:&Path, local:&mesh::Profile, target:&mesh::Profile, traffic:Traffic<'_>,
 ) -> Result<(Flight,Reply)> {
+    let flight = Flight::connect(state,&target.endpoint)?;
+    exchange_on(state, local, target, traffic, flight, &mut false)
+}
+
+fn exchange_on(
+    state: &Path, local: &mesh::Profile, target: &mesh::Profile, traffic: Traffic<'_>,
+    mut flight: Flight, received_challenge: &mut bool,
+) -> Result<(Flight, Reply)> {
     let (action, ticket, departing, proof, hash) = match traffic {
         Traffic::Join(ticket, proof) => (Action::Admit,Some(ticket.challenge.clone()),None,Arc::new(proof.clone()),digest(proof)?),
         Traffic::Notice(subject, proof) => (Action::Depart,None,Some(subject.clone()),Arc::new(proof.clone()),digest(proof)?),
@@ -188,11 +228,11 @@ fn exchange(
         to:target.endpoint.clone(), target_incarnation:target.incarnation.clone(),
         target_member:(action==Action::Depart).then(||target.member.clone()), nonce:nonce()?,
         digest:hash.clone(), ticket };
-    let mut flight = Flight::connect(state,&target.endpoint)?;
     let input = flight.input.as_mut().context("设备连接缺少输入。")?;
     input.write_all(MAGIC)?;
     write(input,&hello,HEADER_LIMIT)?;
     let c:Challenge = read(&mut flight.output,HEADER_LIMIT)?;
+    *received_challenge = true;
     if let Some(signature) = &c.ended {
         ensure!(action == Action::Depart, "目标成员已退出。");
         mesh::verify_ended_receipt(target,signature)?;
@@ -305,7 +345,7 @@ pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, binding:Option<&str>)
     if let Some(binding) = binding {
         ensure!(binding == super::super::transport::ssh_binding(local,target), "织域连接身份已变化。");
     }
-    let (flight,reply) = exchange(state,local,target,Traffic::Ssh)?;
+    let (flight,reply) = ssh_route(state,local,target,&profiles)?;
     if let Some(proof) = reply.proof {
         // The resident service alone writes and projects roster changes. This
         // helper can still reject an SSH session using newer retirement data.
@@ -313,6 +353,34 @@ pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, binding:Option<&str>)
         ensure!(effective.iter().any(|p|p.same_enrollment(local)) && effective.iter().any(|p|p.same_enrollment(target)),"本次织域访问授权已失效。");
     }
     flight.bridge(state,local,target)
+}
+
+fn ssh_route(state: &Path, local: &mesh::Profile, target: &mesh::Profile, profiles: &[mesh::Profile]) -> Result<(Flight, Reply)> {
+    let (candidates, recent) = super::relay::candidates(state, local, target, profiles);
+    let mut paths: Vec<_> = candidates.into_iter().take(2).map(Some).collect();
+    paths.insert(usize::from(recent), None);
+    let mut last_error = None;
+    for relay in paths {
+        let mut received_challenge = false;
+        let flight = match relay {
+            Some(relay) => super::relay::open(state, local, relay, target),
+            None => Flight::connect_for(state, &target.endpoint, Duration::from_secs(7)),
+        };
+        match flight.and_then(|flight| exchange_on(state, local, target, Traffic::Ssh, flight, &mut received_challenge)) {
+            Ok(connection) => {
+                if let Some(relay) = relay {
+                    // A short-lived hint avoids spending a direct timeout for every
+                    // range of one download. Once it ages out, recheck the direct path.
+                    if !recent || last_error.is_some() { super::relay::remember(state, target, relay); }
+                    eprintln!("Weviar member relay {}", relay.endpoint);
+                }
+                return Ok(connection);
+            }
+            Err(error) if received_challenge => return Err(error),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.expect("direct path must be tried")).context("无法直达目标，也未找到可用的织域成员中转。")
 }
 
 pub(super) fn deliver_leave(state:&Path,local:&mesh::Profile,target:&mesh::Profile,_domain:&str,proof:&Value)->Result<()> {

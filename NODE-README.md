@@ -113,6 +113,10 @@ Claude Code 继续使用独立控制台，采用与中控台相同的灰蓝色�
 
 复制遇到同名文件时会保留原文件并提示冲突，从而覆盖远端无法核对内容的情况。可以更换目标目录或处理冲突后重试。复制目录时会在目标支持的情况下保留空目录。传输由独立进程执行，面板重启后仍可查看进度、取消复制和查看逐文件结果。最近 12 个任务保存在状态目录的 `storage-transfers/`。部分文件发生冲突或取消时，已经复制的文件会保留。全部复制任务结束后可安装织域更新。文件和 Git 同步沿项目已有规则配置。
 
+原有 Iroh 路径连不到现役成员时，织域会尝试经其他现役成员转发同一个 SSH 会话。中转设备需要支持此能力，目标设备仍按原成员身份、账户和主机密钥校验。设备详情显示「织域成员中转」。
+
+从成员设备复制至少 32 MiB 的单个文件到当前节点的普通路径时，最多三个分片并行下载。短时断线只重取尚未完成的分片。目标端核对来源元数据和分片摘要，通过后一次性发布文件并记录 SHA-256。目录、云盘及其他复制仍使用原有传输流程。
+
 ### 云盘管理
 
 「云盘管理」独立工作区（也可从存储工具栏进入）列出当前节点运行账户已配置的 Rclone 远端。列表直接显示容量、今日及本月上传下载用量与剩余额度；选中云盘可查看近七日流量图表和每日明细、当前速率与限速。点击「编辑限制」才进入配置。容量通过 Rclone about 查询。服务商未单列可用量、已提供有效总量和已用量，且未报告独立占用的回收站或其他存储时，按差值显示约可用容量。缺少计算依据时显示未知，无需扫描文件树。查询按需并发两项，结果短时缓存，可手动刷新。
@@ -164,9 +168,9 @@ Claude Code 继续使用独立控制台，采用与中控台相同的灰蓝色�
 
 ## 接入 Agent
 
-在「本机连接设置 → Agent 接入」可复制 Wevia MCP 地址并安装 `workbench-remote` Skill。Skill 安装到当前账户的用户级目录，新开的 Agent 会话可用它操作本机成员设备。也可用 `wevia agent-install --agent claude-code` 或 `--agent codex` 安装，Windows 使用 `Wevia.exe`。
+在「本机连接设置 → Agent 接入」可复制 Wevia MCP 地址并安装 `weviar` Skill。Skill 安装到当前账户的用户级目录，Agent 可按 Weviar、Wevia 或「织域」发现指南，并通过已连接的 MCP 调用工具。也可用 `wevia agent-install --agent claude-code` 或 `--agent codex` 安装，Windows 使用 `Wevia.exe`。
 
-节点启动后会用当前分发包刷新同一状态目录下已安装的托管 Skill（入口 SKILL.md 与 references 下七份指南一起安装/更新）。原先 Agent 会话可能仍在使用启动时加载的 Skill，更新后可开新会话，或在支持的受管 Claude 会话中重新加载 Skills。自定义同名 Skill、用户自己的参考文件和绑定到另一节点状态的 Skill 保留；托管参考文件与自定义文件同名时拒绝覆盖并保留原入口，避免影响节点启动。
+节点启动后会用当前分发包刷新同一状态目录下已安装的托管 Skill（入口 SKILL.md 与 references 下七份指南一起安装/更新）。同一状态目录原有的托管 `workbench-remote` 会触发新版 `weviar` 的安装，旧入口及参考文件保留。原先 Agent 会话可能仍在使用启动时加载的 Skill，更新后可开新会话，或在支持的受管 Claude 会话中重新加载 Skills。自定义同名 Skill、用户自己的参考文件和绑定到另一节点状态的 Skill 保留；托管参考文件与自定义文件同名时拒绝覆盖并保留原入口，避免影响节点启动。
 
 CLI 随节点包提供，复用本机已有的 Pigeons 和 OpenSSH 配置。`devices` 列出节点，`ssh <设备> -- <命令>` 直接返回远端输出和退出码，`attach <设备> <会话 ID>` 接回持久终端。Skill 内记录可直接执行的 CLI 路径。需要在 WSL 使用 Agent 时，SSH 链路也必须在该运行环境内可用。
 
@@ -267,7 +271,7 @@ M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`devic
 
 项目能力复用面板的登记与同步业务。list_projects 返回当前名册中的完整设备和成员身份；创建、添加、更新目录携带所属成员的 device_id/member/incarnation，登记写操作还携带接入节点的 local_incarnation。创建和添加的 request_id 为 32 位小写十六进制。登记允许成员离线，不要求物理目录已存在；实际执行时重新核验账户及路径。project.workspace.rename/remove 和 project.directory.update/remove 经通用入口调用；移除只改登记并保留物理文件，旧请求不能恢复被移除的登记。
 
-在线选择目录时，browse_files(project_directory=true) 返回可确认的 native_path 或 null；create_directory 复用本机和 peer 的单层创建，不支持云盘，也不覆盖已有项。项目读取、启动与续接的完整参数流程见 [项目操作指南](skills/workbench-remote/references/projects.md)。
+在线选择目录时，browse_files(project_directory=true) 返回可确认的 native_path 或 null；create_directory 复用本机和 peer 的单层创建，不支持云盘，也不覆盖已有项。项目读取、启动与续接的完整参数流程见 [项目操作指南](skills/weviar/references/projects.md)。
 
 read_file 读取最大 1 MiB 的 UTF-8 或带 BOM 的 UTF-16，offset/next_offset 按 Unicode 字符计数。首段返回 revision、sampled_at 和 consistency=snapshot；续页使用原 revision，读取同次捕获内容。普通本机路径无需 Rclone。远端首次捕获沿用既有传输并发、同云盘互斥、额度与限速；续页不重复完整下载。每页重新核验当前来源、账号/成员/连接及可观察的对象元数据；失效后从头重读。快照空闲 120 秒过期，总缓存最多 16 MiB、32 项；内部读取任务不挤占用户传输历史，失败前的下载流量也会结算。
 
@@ -331,7 +335,7 @@ list_tasks(owner_device,kind="github")、get_task(task)、get_task_output(task,s
 
 ### M5 Agent 工作流与兼容
 
-Skill 入口保留原 workbench-remote 名称与安装位置，只按需加载七份参考指南：设备/系统、项目、终端/任务、存储、Codex、Claude、GitHub 事件。各指南描述真实工作流与状态语义，参数以当前 MCP 的 Schema 为准。安装 Skill 不会替客户端改写 MCP 配置。
+通过 `weviar` Skill 按需加载设备/系统、项目、终端/任务、存储、Codex、Claude、GitHub 事件指南。各指南描述真实工作流与状态语义，参数以当前 MCP 的 Schema 为准。MCP 连接由客户端配置。
 
 list_capabilities 支持直接工具名精确查找（例如 copy_files）、中英文关键词、域/组及场景筛选；无查询条件的第一页 summary 还返回 groups 概览（总操作数及直接工具数），不用逐页猜能力分类。detail="schema" 一次返回命中操作的参数定义。已知工具或规范 ID 可直接调用。能力可用性来自已有连接和采样，不会为检索逐台启动组件或探测模型。
 

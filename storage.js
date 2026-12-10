@@ -1376,6 +1376,7 @@ const storageView = (() => {
             if (phase === 'running' && Number.isFinite(job.speed)) {
                 progress = [progress, bytes(job.speed) + '/s'].filter(Boolean).join(' · ');
             }
+            if (job.mode === 'segmented' && phase === 'running') progress = progress ? '并行分片 · ' + progress : '正在接收分片…';
             setText(row.message, unknown ? job.lifecycle_error || '暂时无法确认写入进程状态，请稍后重试。'
                 : recovering ? '正在核实写入进程' : progress || message || (phase === 'running' ? '正在传输…' : ''));
             row.cancel.hidden = phase !== 'running';

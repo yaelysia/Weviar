@@ -95,6 +95,10 @@ pub fn invocation(state: &Path) -> String {
         shell_words::quote(&s).into_owned()
     }
 }
+const SKILL_NAME: &str = "weviar";
+const LEGACY_SKILL_NAME: &str = "workbench-remote";
+const MARKER: &str = "<!-- Managed by Claude Workbench -->";
+
 fn skill(agent: &str) -> Result<PathBuf> {
     Ok(home()?
         .join(match agent {
@@ -102,27 +106,38 @@ fn skill(agent: &str) -> Result<PathBuf> {
             "claude-code" => ".claude",
             _ => bail!("请选择 Claude Code 或 Codex。"),
         })
-        .join("skills/workbench-remote/SKILL.md"))
+        .join("skills")
+        .join(SKILL_NAME)
+        .join("SKILL.md"))
 }
-const MARKER: &str = "<!-- Managed by Claude Workbench -->";
 
 pub fn managed_skills(state: &Path) -> Vec<String> {
+    registered_skills(state, false)
+}
+
+fn registered_skills(state: &Path, include_legacy: bool) -> Vec<String> {
     let prefix = format!("{} ", invocation(state));
     ["claude-code", "codex"]
         .into_iter()
-        .filter(|a| {
-            skill(a)
-                .ok()
-                .and_then(|p| fs::read_to_string(p).ok())
-                .is_some_and(|v| v.contains(MARKER) && v.lines().any(|l| l.starts_with(&prefix)))
-        })
+        .filter(|a| skill(a).is_ok_and(|path| registered_skill(&path, &prefix, include_legacy)))
         .map(str::to_owned)
         .collect()
 }
 
+fn registered_skill(path: &Path, prefix: &str, include_legacy: bool) -> bool {
+    let content = fs::read_to_string(path).or_else(|error| {
+        if include_legacy && error.kind() == std::io::ErrorKind::NotFound {
+            fs::read_to_string(path.parent().unwrap().with_file_name(LEGACY_SKILL_NAME).join("SKILL.md"))
+        } else {
+            Err(error)
+        }
+    });
+    content.is_ok_and(|text| text.contains(MARKER) && text.lines().any(|line| line.starts_with(prefix)))
+}
+
 pub fn install_skill(app: &Path, state: &Path, agent: &str) -> Result<Value> {
     let path = skill(agent)?;
-    install_skill_files(&app.join("skills/workbench-remote"),path.parent().unwrap(),&invocation(state))?;
+    install_skill_files(&app.join("skills").join(SKILL_NAME), path.parent().unwrap(), &invocation(state))?;
     Ok(json!({"accepted":true,"skill":path}))
 }
 
@@ -145,7 +160,7 @@ fn install_skill_files(source:&Path,destination:&Path,command:&str)->Result<()> 
     // Publish the entry only after all referenced files are present.
     files.push(PathBuf::from("SKILL.md"));
     // A personal references directory may itself point outside the skill.
-    for relative in std::iter::once(Path::new("references")).chain(files.iter().map(PathBuf::as_path)) {
+    for relative in [Path::new(""), Path::new("references")].into_iter().chain(files.iter().map(PathBuf::as_path)) {
         let target = destination.join(relative);
         match fs::symlink_metadata(&target) {
             Ok(meta) => ensure!(crate::storage::batch::ordinary(&meta),
@@ -191,7 +206,7 @@ pub fn install_cli(app: &Path, state: &Path, port: u16) -> Result<()> {
     if super::json_file(&binding).ok().as_ref() != Some(&value) {
         write_json(&binding, &value)?;
     }
-    for agent in managed_skills(state) {
+    for agent in registered_skills(state, true) {
         if let Err(error)=install_skill(app,state,&agent) {
             // A custom reference must not prevent the node CLI from updating.
             eprintln!("Agent Skill ({agent}): {error}");
@@ -365,6 +380,23 @@ mod launcher_tests {
 #[cfg(test)]
 mod skill_tests {
     use super::*;
+
+    #[test]
+    fn legacy_skill_triggers_install_only_when_bound_to_this_node() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join(LEGACY_SKILL_NAME);
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("SKILL.md"), format!("{MARKER}\nfixture devices\n")).unwrap();
+        let target = temp.path().join(SKILL_NAME).join("SKILL.md");
+
+        assert!(!registered_skill(&target, "fixture ", false));
+        assert!(!registered_skill(&target, "other-node ", true));
+        assert!(registered_skill(&target, "fixture ", true));
+
+        fs::create_dir(target.parent().unwrap()).unwrap();
+        fs::write(&target, "Personal skill").unwrap();
+        assert!(!registered_skill(&target, "fixture ", true));
+    }
 
     #[test]
     fn reference_install_preserves_personal_files_and_preflights_conflicts() {

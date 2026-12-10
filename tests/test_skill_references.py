@@ -10,6 +10,25 @@ import workbench_node as node
 
 
 class SkillReferenceTest(unittest.TestCase):
+    def test_managed_legacy_install_gets_weviar_in_the_same_account(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(Path, 'home', return_value=Path(temp)):
+            root = Path(temp)
+            state = root / 'node'
+            invocation = node.agent_invocation(state)
+            current = node.agent_skill_file('codex')
+            legacy = current.parent.with_name(node.LEGACY_SKILL_NAME) / 'SKILL.md'
+            legacy.parent.mkdir(parents=True)
+            legacy_content = f'{node.SKILL_MARKER}\n{invocation} devices\n'
+            legacy.write_text(legacy_content, encoding='utf-8')
+
+            self.assertFalse(current.exists())
+            node.refresh_agent_skills(root / 'other-node')
+            self.assertFalse(current.exists())
+            node.refresh_agent_skills(state)
+            self.assertEqual([agent for agent, _, _ in node.managed_agent_skills(invocation)], ['codex'])
+            self.assertTrue((current.parent / 'references/projects.md').is_file())
+            self.assertEqual(legacy.read_text(encoding='utf-8'), legacy_content)
+
     def test_source_compat_refresh_preflights_and_preserves_personal_files(self):
         with tempfile.TemporaryDirectory() as temp:
             target=Path(temp)/'installed'/'SKILL.md'

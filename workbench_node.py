@@ -68,7 +68,8 @@ CLI_NAME = 'workbench' + SUFFIX
 NODE_CLI = Path('agent-bin') / CLI_NAME
 CODEX_PROVIDER = wevia_codex_probe.PROVIDER
 AGENT_SKILLS = {'claude-code': '.claude/skills', 'codex': '.agents/skills'}
-SKILL_NAME = 'workbench-remote'
+SKILL_NAME = 'weviar'
+LEGACY_SKILL_NAME = 'workbench-remote'
 SKILL_MARKER = '<!-- Managed by Claude Workbench -->'
 SKILL_TEMPLATE = ROOT / 'skills' / SKILL_NAME / 'SKILL.md'
 ENDPOINT = re.compile(r'[a-f0-9]{64}')
@@ -161,16 +162,19 @@ def read_agent_skill(path):
         return None
 
 
-def managed_agent_skills(invocation):
+def managed_agent_skills(invocation, *, include_legacy=False):
     for agent in AGENT_SKILLS:
         path = agent_skill_file(agent)
         try:
-            content = read_agent_skill(path)
+            current = read_agent_skill(path)
+            content = current
+            if current is None and include_legacy:
+                content = read_agent_skill(path.parent.with_name(LEGACY_SKILL_NAME) / 'SKILL.md')
         except (OSError, UnicodeError):
             continue
         # Earlier packages already wrote the state-specific CLI path into each command example.
         if content and SKILL_MARKER in content and any(line.startswith(invocation + ' ') for line in content.splitlines()):
-            yield agent, path, content
+            yield agent, path, current
 
 
 def write_agent_skill(path, invocation, previous):
@@ -180,7 +184,7 @@ def write_agent_skill(path, invocation, previous):
     names = {path.name for path in refs if path.is_file()}
     if not names or any(name not in names for name in re.findall(r'\]\(references/([^)]*)\)', entry)):
         raise ValueError('节点包缺少 Skill 参考文件')
-    for relative in [Path('references'), *(p.relative_to(source) for p in refs), Path('SKILL.md')]:
+    for relative in [Path(), Path('references'), *(p.relative_to(source) for p in refs), Path('SKILL.md')]:
         target = path.parent / relative
         try:
             metadata = target.lstat()
@@ -208,7 +212,7 @@ def write_agent_skill(path, invocation, previous):
 
 def refresh_agent_skills(state):
     invocation = agent_invocation(state)
-    for agent, path, previous in managed_agent_skills(invocation):
+    for agent, path, previous in managed_agent_skills(invocation, include_legacy=True):
         try:
             write_agent_skill(path, invocation, previous)
         except (OSError, ValueError) as error:

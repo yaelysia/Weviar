@@ -134,6 +134,10 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
         row["lifecycle"] = json!("active");
         super::lifetime::persist(&path, &row)?;
         let mut log = super::lifetime::log_file(&log_path)?;
+        if request["segments"].is_object() {
+            let plan = serde_json::from_value(request["segments"].clone())?;
+            return super::segmented::receive(&plan, folder, &log);
+        }
         if let Some(plan) = peer {
             let start = log.metadata()?.len();
             if let Some(phase) = super::controller::run(plan, folder, &mut log)? {

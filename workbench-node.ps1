@@ -33,7 +33,8 @@ $terminalCapability = 'terminal.sessions'
 $agentIndex = Join-Path $state 'agent-devices.tsv'
 $codexProvider = Join-Path $env:LOCALAPPDATA 'ClaudeWorkbench\bin\workbench.exe'
 $agentSkillDirs = [ordered]@{'claude-code'='.claude\skills'; 'codex'='.agents\skills'}
-$agentSkillName = 'workbench-remote'
+$agentSkillName = 'weviar'
+$legacyAgentSkillName = 'workbench-remote'
 $agentSkillMarker = '<!-- Managed by Claude Workbench -->'
 $claudeJob = $null
 $claudeAt = [DateTimeOffset]::MinValue
@@ -160,8 +161,8 @@ function Save-Peers {
     Save-AgentDevices
 }
 
-function Get-AgentSkillFile([string]$agent) {
-    Join-Path $HOME (Join-Path $agentSkillDirs[$agent] "$agentSkillName\SKILL.md")
+function Get-AgentSkillFile([string]$agent, [string]$skillName = $agentSkillName) {
+    Join-Path $HOME (Join-Path $agentSkillDirs[$agent] "$skillName\SKILL.md")
 }
 
 function Install-NodeCli {
@@ -194,8 +195,9 @@ function Write-AgentSkillFiles($templateRoot, $destination, $invocation) {
         if ($link.Groups[1].Value -cnotin $references.Name) { throw "节点包缺少 Skill 参考文件：$link" }
     }
     $files = @($references | ForEach-Object { 'references/' + $_.Name }) + @('SKILL.md')
-    foreach ($relative in @('references') + $files) {
-        $item = Get-Item -LiteralPath (Join-Path $destination $relative) -Force -ErrorAction SilentlyContinue
+    $targets = @($destination) + @((@('references') + $files) | ForEach-Object { Join-Path $destination $_ })
+    foreach ($target in $targets) {
+        $item = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
         if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "已存在用户链接，请保留或重命名后再接入：$($item.FullName)"
         }
@@ -739,8 +741,9 @@ try {
             $invocation = "& '" + $program.Replace("'","''") + "'"
             foreach ($agent in $agentSkillDirs.Keys) {
                 $entry = Get-AgentSkillFile $agent
-                if (!(Test-Path -LiteralPath $entry -PathType Leaf)) { continue }
-                $text = [IO.File]::ReadAllText($entry,$utf8)
+                $registered = if (Test-Path -LiteralPath $entry) { $entry } else { Get-AgentSkillFile $agent $legacyAgentSkillName }
+                if (!(Test-Path -LiteralPath $registered -PathType Leaf)) { continue }
+                $text = [IO.File]::ReadAllText($registered,$utf8)
                 if ($text.Contains($agentSkillMarker) -and
                         [regex]::IsMatch($text, '(?m)^' + [regex]::Escape($invocation) + ' ')) {
                     try { Write-AgentSkillFiles (Join-Path $PSScriptRoot "skills/$agentSkillName") (Split-Path -Parent $entry) $invocation }

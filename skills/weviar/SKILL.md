@@ -1,17 +1,18 @@
 ---
-name: workbench-remote
-description: 使用织域 Wevia MCP 和 CLI 选择设备、登记跨设备项目、启动或恢复项目 Agent、运行命令、跟进持久任务、读文件和图片、传输文件与云盘及监听 GitHub 事件。涉及多设备操作、远端开发或接回任务时使用。
+name: weviar
+description: 使用 Weviar（Wevia、织域）的 MCP 和 CLI 操作成员设备。涉及跨设备项目、远端终端和命令、Agent 会话与任务、文件或云盘传输、GitHub 事件监听时使用。
 ---
 
 <!-- Managed by Claude Workbench -->
 
-# Wevia Agent 操作指南
+# Weviar 织域操作指南
 
 优先使用已经接通的 Wevia MCP；它提供真实结构化能力、目标身份和任务状态。CLI 是 SSH 与交互终端的原生补充。不要为了调用 MCP 而重新实现 Git、Shell 或 Rclone。
 
 ## 入口与选择
 
-- MCP 地址从当前节点「Agent 接入」取得（默认 http://127.0.0.1:18769/mcp）。安装 Skill 不代表客户端已接通 MCP。普通入口使用节点运行账户；受管 Claude 会话使用其实际配置的凭证。
+- MCP 地址从当前节点「Agent 接入」取得（默认 http://127.0.0.1:18769/mcp）。先在客户端已连接的 MCP 服务中找 `wevia` 或对应配置名，也可按 `list_devices`、`get_device_status` 或所需的具体工具名检索。普通入口使用节点运行账户，受管 Claude 会话使用其实际配置的凭证。
+- 旧协作台的 `workbench` 连接提供旧派单和监听工具。需要项目或存储工具时，确认当前连接实际提供相应工具，再执行操作。
 - 已知工具直接调用；不熟悉的操作用 `list_capabilities(query=...,detail="schema")`，按工具名、关键词、domain/group 筛选。无 query 的首个 summary 页提供 groups 概览。用 `describe_capability(id=...)` 或 ids 查询精确 Schema。通过 `call_capability(id=...,arguments=...)` 执行长尾能力，不强制先发现。
 - `local` 指 MCP 接入节点，不一定是 Agent 客户端设备。先用 `list_devices(include=["resources"])` 和 `get_device_status` 选择真实目标；本机授权和实际可达性见成员状态。远端执行及写操作按 Schema 保留当前 connection，不把旧代次当作稳定任务 ID。
 - 长任务保存实际返回的 task 引用；通过 `list_tasks`、`get_task`、`get_task_output`、`cancel_task` 访问原所有者。accepted、queued、waiting_event 等不代表完成；状态未知不盲目重放。

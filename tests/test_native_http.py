@@ -30,7 +30,8 @@ class NodeFixture:
         (app / 'wevia-release.json').write_text('{"version":"1.2.3"}', encoding='utf-8')
         (app / 'nodes.html').write_text('fixture panel', encoding='utf-8')
         exe = 'wevia.exe' if os.name == 'nt' else 'wevia'
-        binary = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release' / exe
+        binary = Path(os.environ.get('WEVIA_TEST_NODE_BINARY') or
+                      Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release' / exe)
         self.exe = shutil.copy2(binary, install / exe)
         self.home = root / 'home'
         self.home.mkdir()
@@ -145,7 +146,8 @@ class NodeFixture:
             res = conn.getresponse()
             return res.status, res.read()
         except (OSError, HTTPException) as error:
-            error.add_note(f'{method} {path}, node exit={self.child.poll()}\n{self.diagnostics()}')
+            if hasattr(error, 'add_note'):
+                error.add_note(f'{method} {path}, node exit={self.child.poll()}\n{self.diagnostics()}')
             raise
         finally:
             conn.close()

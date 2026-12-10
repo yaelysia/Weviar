@@ -23,7 +23,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 import zipfile
 
 
-SKILL = Path('workbench-remote/SKILL.md')
+SKILL = Path('weviar/SKILL.md')
 MANAGED = '<!-- Managed by Claude Workbench -->'
 
 
@@ -767,7 +767,7 @@ def verify(package, require_rclone=False, browser=False):
             assert required <= {p.name for p in references}, 'Missing a required Skill reference guide.'
             for reference in references:
                 relative=reference.relative_to(source_skill.parent).as_posix()
-                assert archive.read('app/skills/workbench-remote/'+relative)==reference.read_bytes()
+                assert archive.read(f'app/skills/{SKILL.parent.as_posix()}/{relative}')==reference.read_bytes()
                 assert '('+relative+')' in source_skill.read_text(encoding='utf-8')
             archive.extractall(app)
             for info in archive.infolist():
@@ -787,13 +787,15 @@ def verify(package, require_rclone=False, browser=False):
         invocation = "& '" + str(cli).replace("'", "''") + "'" if windows else shlex.quote(str(cli))
         codex_skill = root / '.agents/skills' / SKILL
         claude_skill = root / '.claude/skills' / SKILL
-        for skill in (codex_skill, claude_skill):
+        legacy_skill = codex_skill.parent.with_name('workbench-remote') / 'SKILL.md'
+        for skill in (legacy_skill, claude_skill):
             skill.parent.mkdir(parents=True)
-        codex_skill.write_text(f'{MANAGED}\n{invocation} devices\n', encoding='utf-8-sig')
+        legacy_content = f'{MANAGED}\n{invocation} devices\n'
+        legacy_skill.write_text(legacy_content, encoding='utf-8-sig')
         personal = b'Personal skill with the same name.'
         claude_skill.write_bytes(personal)
         codex_refs=codex_skill.parent/'references'
-        codex_refs.mkdir()
+        codex_refs.mkdir(parents=True)
         (codex_refs/'terminal.md').write_text(MANAGED+'\nobsolete guide',encoding='utf-8')
         (codex_refs/'personal.md').write_bytes(personal)
         with socket.socket() as listener:
@@ -858,6 +860,7 @@ def verify(package, require_rclone=False, browser=False):
             assert panel['agent_skills'] == ['codex'], panel['agent_skills']
             expected = source_skill.read_text(encoding='utf-8').replace('__WORKBENCH_COMMAND__', invocation)
             assert codex_skill.read_text(encoding='utf-8') == expected
+            assert legacy_skill.read_text(encoding='utf-8-sig') == legacy_content
             assert claude_skill.read_bytes() == personal
             assert not (claude_skill.parent/'references').exists()
             for reference in references:

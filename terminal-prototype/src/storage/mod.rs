@@ -15,6 +15,7 @@ mod native;
 mod path_names;
 mod project_path;
 pub mod rclone;
+mod segmented;
 pub mod runtime;
 mod sftp_path;
 pub mod traffic;

@@ -160,6 +160,12 @@ pub(super) struct Writer {
     record: Value,
 }
 impl Writer {
+    pub fn open_log(&self) -> Result<File> {
+        let folder = self.path.parent().context("缺少复制任务目录。")?;
+        let lease = self.record["lease"].as_str().context("缺少复制进程日志。")?;
+        Ok(File::open(folder.join(lease))?)
+    }
+
     pub fn stdout(&mut self) -> Option<ChildStdout> { self.group.as_mut()?.inner().stdout.take() }
     pub fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
         self.group.as_mut().unwrap().wait_for(Duration::ZERO)

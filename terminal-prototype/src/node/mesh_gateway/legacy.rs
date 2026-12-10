@@ -82,7 +82,7 @@ impl Gateway {
             ensure!(!self.closed.load(Ordering::Acquire) && node.mesh_ssh_port()==Some(port) &&
                 node.permits_legacy_key(&request.from,&request.key)?, "旧 SSH 连接已失效。");
             streams.insert(id,Stream{endpoint:String::new(),member:String::new(),incarnation:String::new(),
-                socket:socket.try_clone()?,sshd:Some(sshd.try_clone()?)});
+                socket:socket.try_clone()?,sshd:Some(sshd.try_clone()?),member_relay:false});
         }
         node.verified_legacy_stream(&request.from,&request.key);
         let result = wire::write(&mut socket,&true,16).and_then(|_|super::bridge(socket,sshd));

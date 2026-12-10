@@ -12,6 +12,7 @@ use subtle::ConstantTimeEq;
 
 mod client;
 mod legacy;
+mod relay;
 pub use legacy::legacy_proxy;
 pub(super) use legacy::prepare_legacy;
 mod wire;
@@ -24,6 +25,7 @@ struct Stream {
     incarnation: String,
     socket: TcpStream,
     sshd: Option<TcpStream>,
+    member_relay: bool,
 }
 
 impl Stream {
@@ -64,6 +66,7 @@ pub struct Gateway {
     last_members: Mutex<Vec<(String,String,String)>>,
     ticket: Mutex<Option<Application>>,
     verifying: AtomicUsize,
+    relaying: AtomicUsize,
 }
 
 impl Gateway {
@@ -74,7 +77,7 @@ impl Gateway {
             .filter(|a| a.expires>now().unwrap_or(u64::MAX));
         Ok(Arc::new(Self { state:state.to_owned(), port:listener.local_addr()?.port(),
             listener:Mutex::new(Some(listener)), next:0.into(), serving:0.into(), closed:false.into(),
-            streams:Default::default(),last_members:Default::default(), ticket:Mutex::new(saved), verifying:0.into() }))
+            streams:Default::default(),last_members:Default::default(), ticket:Mutex::new(saved), verifying:0.into(), relaying:0.into() }))
     }
 
     pub fn port(&self) -> u16 { self.port }
@@ -139,7 +142,7 @@ impl Gateway {
     fn project_stream(&self, socket: &TcpStream, local: &mesh::Profile, peer: &mesh::Profile)
         -> Result<Option<ProjectStream<'_>>> {
         let mut streams = self.streams.lock().unwrap();
-        let mut transfers = streams.values().filter(|s| s.sshd.is_none());
+        let mut transfers = streams.values().filter(|s| s.sshd.is_none() && !s.member_relay);
         if transfers.clone().any(|s| s.member == peer.member) || transfers.by_ref().take(2).count() == 2 {
             return Ok(None);
         }
@@ -147,7 +150,7 @@ impl Gateway {
             "项目同步成员已退役。");
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         streams.insert(id, Stream { endpoint:peer.endpoint.clone(), member:peer.member.clone(),
-            incarnation:peer.incarnation.clone(), socket:socket.try_clone()?, sshd:None });
+            incarnation:peer.incarnation.clone(), socket:socket.try_clone()?, sshd:None, member_relay:false });
         Ok(Some(ProjectStream { gateway:self, id }))
     }
 
@@ -246,6 +249,10 @@ impl Gateway {
         socket.set_write_timeout(Some(Duration::from_secs(15)))?;
         let mut prefix = [0;4];
         socket.read_exact(&mut prefix)?;
+        if prefix == relay::MAGIC {
+            ensure!(!node.trial.load(Ordering::Acquire), "节点正在切换。");
+            return self.serve_relay(socket);
+        }
         if prefix == legacy::MAGIC {
             ensure!(!node.trial.load(Ordering::Acquire), "节点正在切换。");
             return self.serve_legacy_candidate(node, socket);
@@ -260,7 +267,7 @@ impl Gateway {
                 let mut streams=self.streams.lock().unwrap();
                 ensure!(!self.closed.load(Ordering::Acquire) && node.mesh_ssh_port()==Some(port) && node.mesh_legacy_allowed(),"旧连接已停止。");
                 streams.insert(id,Stream{endpoint:String::new(),member:String::new(),incarnation:String::new(),
-                    socket:socket.try_clone()?,sshd:Some(service.try_clone()?)});
+                    socket:socket.try_clone()?,sshd:Some(service.try_clone()?),member_relay:false});
             }
             let result=bridge(socket,service);
             self.streams.lock().unwrap().remove(&id);
@@ -453,7 +460,7 @@ impl Gateway {
             let now = mesh::active(&self.state)?;
             ensure!(!self.closed.load(Ordering::Acquire) && node.mesh_ssh_port()==Some(port) && now.iter().any(|p|p.same_enrollment(&local)) && now.iter().any(matches),
                 "成员已退役。");
-            live.insert(id,Stream { endpoint:h.from.clone(),member:h.member.clone(),incarnation:h.incarnation.clone(),socket:socket.try_clone()?,sshd:Some(service.try_clone()?) });
+            live.insert(id,Stream { endpoint:h.from.clone(),member:h.member.clone(),incarnation:h.incarnation.clone(),socket:socket.try_clone()?,sshd:Some(service.try_clone()?),member_relay:false });
         }
         let result = respond(&mut socket,reply);
         drop(verification);
@@ -507,7 +514,7 @@ mod project_stream_tests {
         let (mut accepted, _) = listener.accept().unwrap();
         gateway.streams.lock().unwrap().insert(1, Stream {
             endpoint:identity.0, member:identity.1, incarnation:identity.2,
-            socket:accepted.try_clone().unwrap(), sshd:None,
+            socket:accepted.try_clone().unwrap(), sshd:None, member_relay:false,
         });
         gateway.disconnect_ssh();
         accepted.write_all(b"p").unwrap();
