@@ -48,7 +48,7 @@ class InputDeliveryTest(unittest.TestCase):
         return self.control / 'inbox' / (MID + '.json')
 
     def record(self, directory='inflight'):
-        return json.loads((self.control / directory / (MID + '.json')).read_text())
+        return json.loads((self.control / directory / (MID + '.json')).read_text(encoding='utf-8'))
 
     def echo(self, session=SID, newline=True):
         event = {'type': 'user', 'uuid': MID, 'session_id': session,
@@ -78,7 +78,7 @@ class InputDeliveryTest(unittest.TestCase):
             return original(source, target)
         with patch.object(remote, 'replace_file', side_effect=interrupted):
             with self.assertRaises(OSError): remote.claim_input(self.control, path, self.state)
-        self.assertEqual(json.loads(path.read_text())['delivery']['state'], 'submitted')
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['delivery']['state'], 'submitted')
         remote.recover_inputs(self.control, {**self.state, 'generation': 'second'})
         self.assertFalse(path.exists()); self.assertEqual(self.record()['text'], self.message['text'])
         other = {**self.message, 'id': OTHER}
@@ -86,7 +86,7 @@ class InputDeliveryTest(unittest.TestCase):
         with self.assertRaises(BrokenPipeError):
             remote.submit_input(self.control, self.control/'inbox'/(OTHER+'.json'), self.state,
                                 lambda wire: (_ for _ in ()).throw(BrokenPipeError('partial write')))
-        record = json.loads((self.control/'inflight'/(OTHER+'.json')).read_text())
+        record = json.loads((self.control/'inflight'/(OTHER+'.json')).read_text(encoding='utf-8'))
         self.assertEqual(record['delivery']['state'], 'uncertain'); self.assertEqual(record['text'], other['text'])
 
     def test_echo_requires_same_session_and_a_complete_record(self):
@@ -172,7 +172,7 @@ class InputDeliveryTest(unittest.TestCase):
         remote.claim_input(self.control, self.queued(), self.state)
         with patch.object(remote, 'alive', return_value=False), patch.object(remote.subprocess, 'run'):
             self.dispatch('start', id='fixture', source='', session_id=None, new_session_id=SID)
-        launch = json.loads((self.control/'launch.json').read_text())
+        launch = json.loads((self.control/'launch.json').read_text(encoding='utf-8'))
         self.assertEqual(launch['session_id'], SID); self.assertIsNone(launch['new_session_id'])
 
     def test_github_event_keeps_original_live_session_and_native_queue_priority(self):
@@ -204,7 +204,7 @@ with open(sys.argv[1],'a') as out: out.write(json.dumps(message)+'\\n')
             self.assertEqual(self.record()['delivery']['state'], 'uncertain')
             self.assertEqual(self.record()['text'], self.message['text'])
             remote._worker(config)
-        self.assertEqual(len(received.read_text().splitlines()), 1)
+        self.assertEqual(len(received.read_text(encoding='utf-8').splitlines()), 1)
 
     @unittest.skipIf(os.name == 'nt', 'synthetic subprocess launcher uses Unix groups')
     def test_cli_that_only_initializes_cannot_discard_unread_input(self):
