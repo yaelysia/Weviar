@@ -279,8 +279,11 @@ pub(super) fn permissions(path:&Path)->Result<String>{
     let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
     unsafe{
         let mut descriptor=ptr::null_mut();
+        let mut owner=ptr::null_mut();
+        let mut group=ptr::null_mut();
+        let mut dacl=ptr::null_mut();
         let result=GetNamedSecurityInfoW(path.as_ptr(),SE_FILE_OBJECT,flags,
-            ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),&mut descriptor);
+            &mut owner,&mut group,&mut dacl,ptr::null_mut(),&mut descriptor);
         if result!=0{return Err(io::Error::from_raw_os_error(result as i32).into());}
         let mut text=ptr::null_mut();
         let mut len=0;

@@ -172,7 +172,120 @@ class DispatchD0Test(unittest.TestCase):
                     stream.close()
 
 
+
+def windows_forward_fixture():
+    """Emulate only the SSH direct-tcpip carrier, not the native SFTP server.
+
+    The production Windows adapter must send a grant header and then preserve
+    all binary frames through multiple stdin writes. The actual native gate
+    runs the system's Win32-OpenSSH sftp-server.exe.
+    """
+    if sys.argv[2:] != ["-T", "-W", "127.0.0.1:12345", "peer"]:
+        raise SystemExit("Expected the fixed SSH forwarding command")
+    if sys.stdin.buffer.read(33) != (os.environ["WEVIA_D0_GRANT"] + "S").encode("ascii"):
+        raise SystemExit("Incorrect resource stream preamble")
+    folder = Path(os.environ["WEVIA_D0_SESSIONS"]) / uuid.uuid4().hex
+    folder.mkdir()
+    nonce = uuid.uuid4().hex
+    record = folder / f"writer-{nonce}.json"
+    ready = folder / f"writer-{nonce}.ready"
+
+    def persist(value):
+        temp = record.with_suffix(".tmp")
+        temp.write_text(json.dumps(value), encoding="utf-8")
+        temp.replace(record)
+
+    persist({"nonce": nonce, "stage": "prepared"})
+    with (folder / "server.log").open("ab") as log:
+        child = subprocess.Popen(
+            [os.environ["WEVIA_TEST_BINARY"], "__storage-exec", str(folder),
+             nonce, "pipe", os.environ["WEVIA_D0_SFTP"]],
+            stdin=subprocess.PIPE, stdout=sys.stdout.buffer, stderr=log,
+            cwd=os.environ["WEVIA_D0_ROOT"],
+        )
+        try:
+            wait_until(ready.is_file, 5)
+            identity = json.loads(ready.read_bytes())
+            persist({"nonce": nonce, "stage": "armed", "identity": identity})
+            child.stdin.write(nonce.encode("ascii"))
+            child.stdin.flush()
+            while True:
+                data = sys.stdin.buffer.read1(65536)
+                if not data:
+                    break
+                child.stdin.write(data)
+                child.stdin.flush()
+            child.stdin.close()
+            return child.wait(timeout=10)
+        except BrokenPipeError:
+            return child.wait(timeout=10)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+
+
+@unittest.skipUnless(os.name == "nt" and os.environ.get("WEVIA_TEST_LIFETIME_RCLONE"),
+                     "requires Windows and packaged Rclone")
+class WindowsNativeStreamTest(unittest.TestCase):
+    def test_native_windows_adapter_and_system_sftp_binary_stream(self):
+        import base64
+        server = Path(os.environ["WINDIR"]) / "System32/OpenSSH/sftp-server.exe"
+        self.assertTrue(server.is_file(), "Windows OpenSSH Server is required for this test")
+        native = Path(os.environ["WEVIA_TEST_BINARY"]).resolve(strict=True)
+        rclone = Path(os.environ["WEVIA_TEST_LIFETIME_RCLONE"]).resolve(strict=True)
+        with tempfile.TemporaryDirectory(prefix="weviar-windows-stream-") as temporary:
+            root = Path(temporary).resolve()
+            sessions = root / "sessions"
+            sessions.mkdir()
+            remote = root / "remote"
+            remote.mkdir()
+            source = root / "source.bin"
+            received = root / "received.bin"
+            # Multiple SFTP request/response windows, including NUL and
+            # non-UTF8 bytes. A one-shot stdin/EOF relay cannot pass this.
+            payload = bytes(range(256)) * 8193
+            source.write_bytes(payload)
+            grant = uuid.uuid4().hex
+
+            def encode(value):
+                return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+
+            config = encode({
+                "ssh": [Path(sys.executable).as_posix(), "-B", Path(__file__).resolve().as_posix(),
+                        "--windows-forward", "-T", "peer"],
+                "ticket": encode({"id": grant}),
+                "stream_port": 12345,
+            })
+            external = f'"{native.as_posix()}" __storage-ssh {config}'
+            env = {
+                **{k:v for k,v in os.environ.items() if not k.startswith("RCLONE_")},
+                "WEVIA_TEST_BINARY": str(native), "WEVIA_D0_GRANT": grant,
+                "WEVIA_D0_SESSIONS": str(sessions), "WEVIA_D0_ROOT": str(root),
+                "WEVIA_D0_SFTP": str(server), "RCLONE_CONFIG_D0_TYPE": "sftp",
+                "RCLONE_CONFIG_D0_SSH": external, "RCLONE_CONFIG_D0_SHELL_TYPE": "none",
+                "RCLONE_CONFIG_D0_DISABLE_HASHCHECK": "true",
+            }
+            target = "d0:/" + (remote / "data.bin").as_posix()
+
+            def copy(src, dst):
+                result = subprocess.run(
+                    [str(rclone), "copyto", str(src), str(dst), "--config", os.devnull,
+                     "--transfers", "1", "--checkers", "1", "--retries", "1",
+                     "--low-level-retries", "1", "--immutable"],
+                    env=env, timeout=45, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
+            copy(source, target)
+            self.assertEqual((remote / "data.bin").read_bytes(), payload)
+            copy(target, received)
+            self.assertEqual(received.read_bytes(), payload)
+            self.assertTrue(list(sessions.glob("*/writer-*.ready")), "native launch gate did not run")
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--windows-forward":
+        sys.exit(windows_forward_fixture())
     if len(sys.argv) > 1 and sys.argv[1] == "--ssh":
         sys.exit(external_ssh())
     unittest.main()

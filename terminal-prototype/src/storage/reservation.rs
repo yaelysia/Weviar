@@ -648,6 +648,22 @@ pub fn serve(state: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_write_proof_compares_native_file_acl()->Result<()>{
+        let tmp=tempfile::tempdir()?;
+        let proof=Proof {native:tmp.path().join("witness"),wire:"/fixture".into(),token:"ab".repeat(16),write:true};
+        fs::write(&proof.native,proof.token.as_bytes())?;
+        fs::write(proof.challenge(),proof.token.chars().rev().collect::<String>())?;
+        proof.verify()?;
+        // Two files with identical bytes can have different inherited ACLs.
+        // Disable inheritance on only the synthetic challenge, retaining the
+        // copied ACEs so the test process can still read and remove it.
+        let status=Command::new("icacls.exe").arg(proof.challenge()).arg("/inheritance:d").status()?;
+        ensure!(status.success(),"无法设置 Windows ACL 测试夹具。");
+        assert!(proof.verify().is_err());
+        Ok(())
+    }
     #[cfg(unix)]
     #[test]
     fn write_proof_rejects_unequal_creation_permissions_even_when_tokens_match() -> Result<()> {
