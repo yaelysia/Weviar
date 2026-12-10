@@ -214,13 +214,18 @@ class LocalUpdateCheck(unittest.TestCase):
         self.assertEqual(updater.status(self.project)['phase'],'error')
         self.assertIn('状态处理失败',updater.status(self.project)['error'])
     def test_http_update_actions_have_csrf_and_do_not_stop_or_message_cli(self):
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
+        server.console_credential='fixture-console-credential'
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         base='http://127.0.0.1:'+str(server.server_address[1]);payload=json.dumps({'id':self.project}).encode()
+        auth={'X-Wevia-Console':server.console_credential}
         try:
             with patch.object(updater,'queue',return_value={'phase':'starting'}) as action,patch.object(wb,'stop') as stop,patch.object(wb,'send') as send:
-                with self.assertRaises(HTTPError) as error:urlopen(Request(base+'/api/cli-update-install',data=payload))
-                self.assertEqual(error.exception.code,403);action.assert_not_called()
-                with urlopen(Request(base+'/api/cli-update-install',data=payload,headers={'Origin':base,'X-Workspace-Token':ui.CSRF})) as response:value=json.load(response)
+                for headers in ({},auth):
+                    with self.assertRaises(HTTPError) as error:urlopen(Request(base+'/api/cli-update-install',data=payload,headers=headers))
+                    self.assertEqual(error.exception.code,403);error.exception.close();action.assert_not_called()
+                headers={**auth,'Origin':base.replace('http:','https:'),'X-Workspace-Token':ui.CSRF}
+                with urlopen(Request(base+'/api/cli-update-install',data=payload,headers=headers)) as response:value=json.load(response)
                 self.assertEqual(value['updates']['phase'],'starting');action.assert_called_once_with(self.project,'install');stop.assert_not_called();send.assert_not_called()
         finally:server.shutdown();server.server_close();thread.join()
 

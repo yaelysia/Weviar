@@ -247,15 +247,19 @@ class RuntimeInputCheck(unittest.TestCase):
 
     def test_http_binary_preview_and_image_only_messages(self):
         image=self.upload('截图.png',PNG);file=self.upload('note.txt','中文预览🙂'.encode())
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
+        server.console_credential='fixture-console-credential'
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         base='http://127.0.0.1:'+str(server.server_address[1]);query='?id='+self.project+'&session='+self.sid+'&attachment='
+        auth={'X-Wevia-Console':server.console_credential}
         try:
-            with urlopen(base+'/api/attachment'+query+image['id']) as response:
+            with urlopen(Request(base+'/api/attachment'+query+image['id'],headers=auth)) as response:
                 self.assertEqual(response.read(),PNG);self.assertEqual(response.headers['Content-Type'],'image/png')
-            with urlopen(base+'/api/attachment-preview'+query+file['id']) as response:self.assertEqual(json.load(response)['text'],'中文预览🙂')
+            with urlopen(Request(base+'/api/attachment-preview'+query+file['id'],headers=auth)) as response:self.assertEqual(json.load(response)['text'],'中文预览🙂')
             with patch.object(wb,'ensure_watch'):
                 payload={'id':self.project,'session':self.sid,'text':'','attachments':[image['id']]}
-                with urlopen(Request(base+'/api/message',data=json.dumps(payload).encode(),headers={'X-Workspace-Token':ui.CSRF,'Origin':base})) as response:
+                headers={**auth,'X-Workspace-Token':ui.CSRF,'Origin':base.replace('http:','https:')}
+                with urlopen(Request(base+'/api/message',data=json.dumps(payload).encode(),headers=headers)) as response:
                     self.assertEqual(json.load(response)['attachments'][0]['id'],image['id'])
         finally:server.shutdown();server.server_close();thread.join()
 
@@ -450,32 +454,41 @@ class RuntimeInputCheck(unittest.TestCase):
         large=self.upload('large.png',PNG+b'x'*(2 << 20))
         self.image_result(PNG)
         server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
+        server.console_credential='fixture-console-credential'
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         base='http://127.0.0.1:'+str(server.server_address[1])
         query='?id='+self.project+'&session='+self.sid
+        def get(path):
+            return urlopen(Request(base+path,headers={'X-Wevia-Console':server.console_credential}))
         try:
-            with urlopen(base+'/api/attachment-image'+query+'&attachment='+image['id']) as response:
+            with get('/api/attachment-image'+query+'&attachment='+image['id']) as response:
                 self.assertEqual(response.read(),PNG)
             for invalid in (other,large):
                 with self.assertRaises(HTTPError) as error:
-                    urlopen(base+'/api/attachment-image'+query+'&attachment='+invalid['id'])
+                    get('/api/attachment-image'+query+'&attachment='+invalid['id'])
                 self.assertEqual(error.exception.code,400)
                 error.exception.close()
-            with urlopen(base+'/api/attachment-chunk'+query+'&attachment='+large['id']+'&limit=8') as response:
+            with get('/api/attachment-chunk'+query+'&attachment='+large['id']+'&limit=8') as response:
                 page=json.load(response)
                 self.assertTrue(page['more']);self.assertEqual(base64.b64decode(page['data']),PNG[:8])
-            with urlopen(base+'/api/tool-image-chunk'+query+'&tool=image-tool&limit=8') as response:
+            with get('/api/tool-image-chunk'+query+'&tool=image-tool&limit=8') as response:
                 page=json.load(response)
                 self.assertEqual(page['size'],len(PNG));self.assertEqual(page['next_offset'],8)
             with patch.object(sessions,'catalog',return_value={'sessions':[]}) as catalog:
                 for flag,expected in [('1',True),('true',True),('True',True),('false',False),('0',False)]:
-                    with urlopen(base+'/api/sessions?id='+self.project+'&refresh='+flag) as response:
+                    with get('/api/sessions?id='+self.project+'&refresh='+flag) as response:
                         self.assertEqual(json.load(response),{'sessions':[]})
                     self.assertEqual(catalog.call_args.kwargs['refresh'],expected)
                 class Node:
                     def component_url(self,device,identifier):return base
-                self.assertEqual(wevia_capabilities.invoke(Node(),'local','agent.claude-code.console','sessions',
-                    {'id':self.project,'refresh':True}),{'sessions':[]})
+                def proxy_get(address,path,timeout=15):
+                    # The real owner proxy adds this private instance header.
+                    # Keep the capability query and backend handler real here.
+                    self.assertEqual(address,base)
+                    with get(path) as response:return json.load(response)
+                with patch.object(wevia_capabilities,'owner_get',side_effect=proxy_get):
+                    self.assertEqual(wevia_capabilities.invoke(Node(),'local','agent.claude-code.console','sessions',
+                        {'id':self.project,'refresh':True}),{'sessions':[]})
                 self.assertTrue(catalog.call_args.kwargs['refresh'])
         finally:
             server.shutdown();server.server_close();thread.join()
