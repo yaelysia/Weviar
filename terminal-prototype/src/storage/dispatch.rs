@@ -49,6 +49,50 @@ fn wire_path(path:&Path)->Result<String>{
 }
 
 impl Runtime {
+    fn inbound_receipt(&self,id:&str)->Result<Option<Value>>{
+        if !self.state.join("storage-dispatch-in").is_dir(){return Ok(None);}
+        super::dispatch_receipt::Journal::open(&self.state,false)?.get(id)
+    }
+
+    /// Bound requests must refer to the original executing enrollment, not
+    /// merely a later enrollment using the same endpoint and OS account.
+    pub(crate) fn verify_transfer_owner(&self,request:&Value)->Result<()>{
+        if request["owner"].is_null(){return Ok(());}
+        let owner:MemberRef=serde_json::from_value(request["owner"].clone())?;
+        ensure!(owner==MemberRef::local(&self.state)?,"复制任务所属成员身份已变化。");
+        let id=request["job"].as_str().filter(|s|super::dispatch_receipt::valid_id(s)).context("复制任务编号无效。")?;
+        let job=self.folder().join(id).join("job.json");
+        let actual=if job.is_file(){
+            crate::node::json_file(&job)?["task_owner"].clone()
+        }else{Value::Null};
+        let actual=if actual.is_object(){actual}else{
+            self.inbound_receipt(id)?.map(|r|r["request"]["executor"].clone()).unwrap_or(Value::Null)
+        };
+        ensure!(actual==serde_json::to_value(&owner)?,"复制任务与原所属成员不匹配或历史已清理。");
+        Ok(())
+    }
+
+    pub(crate) fn transfer_record(&self,request:&Value)->Result<Value>{
+        self.verify_transfer_owner(request)?;
+        let id=request["job"].as_str().filter(|s|super::dispatch_receipt::valid_id(s)).context("复制任务编号无效。")?;
+        if let Some(mut row)=self.status()?["jobs"].as_array().and_then(|jobs|jobs.iter().find(|r|r["id"]==id)).cloned(){
+            if row["task_owner"].is_null(){
+                if let Some(receipt)=self.inbound_receipt(id)?{row["task_owner"]=receipt["request"]["executor"].clone();}
+            }
+            return Ok(row);
+        }
+        let receipt=self.inbound_receipt(id)?.context("找不到复制任务，详细历史可能已清理。")?;
+        let mut row=receipt["result"]["record"].clone();
+        if !row.is_object(){
+            row=json!({"id":id,"name":receipt["request"]["source"]["name"],
+                "phase":if receipt["phase"]=="rejected"{"error"}else{"unknown"},
+                "dispatch_phase":receipt["phase"],"error":receipt["result"]["error"]});
+        }
+        row["task_owner"]=receipt["request"]["executor"].clone();
+        row["history_pruned"]=json!(true);
+        Ok(row)
+    }
+
     /// Keep the last authoritative outcome independently of the bounded
     /// transfer list, including before a later job prunes its history.
     pub(super) fn remember_dispatch_terminal(&self,row:&Value)->Result<()>{
@@ -57,6 +101,7 @@ impl Runtime {
         let journal=super::dispatch_receipt::Journal::open(&self.state,false)?;
         let Some(receipt)=journal.get(id)? else{return Ok(());};
         let mut record=row.clone();
+        record["task_owner"]=receipt["request"]["executor"].clone();
         if let Some(fields)=record.as_object_mut(){
             fields.remove("source_identity");fields.remove("target_identity");fields.remove("source_proof_parent");
         }

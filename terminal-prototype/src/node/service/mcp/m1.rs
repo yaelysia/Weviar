@@ -109,6 +109,10 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
             if result.get("task").is_none(){
                 result["owner_device"]=owner.clone().into();
                 result["task"]=json!({"kind":"transfer","id":result["job"],"owner_device":owner,"owner_account":node.owner});
+                if result["task_owner"].is_object(){
+                    result["task"]["owner_member"]=result["task_owner"]["member"].clone();
+                    result["task"]["owner_incarnation"]=result["task_owner"]["incarnation"].clone();
+                }
             }
             Ok(result)
         }

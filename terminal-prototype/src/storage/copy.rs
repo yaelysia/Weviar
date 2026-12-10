@@ -773,6 +773,7 @@ impl Runtime {
         let op = if directory { "copy" } else { "copyto" };
         let folder = self.folder();
         let id=match forced_id {Some(v)=>v.to_owned(),None=>rclone::token()?};
+        let task_owner=host.resource_member().ok().flatten();
         let mut grants=super::resource_transfer::acquire(self,host,&id,&exe,&env,&source,&target,forced_id.is_some())?;
         let source_arg=grants.argument(&source);
         let target_arg=grants.argument(&target);
@@ -830,6 +831,7 @@ impl Runtime {
             let mut row=json!({"id":id,"name":name,"target":target.path,"phase":"running","lifetime_version":1,"lifecycle":"active","created":now,
                 "source":src,"destination":dst,"directory":directory,
                 "source_identity":source_identity,"target_identity":target_identity});
+            if let Some(owner)=&task_owner {row["task_owner"]=serde_json::to_value(owner)?;}
             if max_file_bytes.is_some() { row["purpose"] = json!("read"); }
             if segments.is_some() { row["mode"] = json!("segmented"); }
             if let Some(parent) = proof_parent { row["source_proof_parent"] = json!(parent); }
@@ -851,7 +853,7 @@ impl Runtime {
             })();
             if let Err(err)=launch{row["phase"]=json!("error");row["error"]=json!(err.to_string());row["failure"]=json!({"code":"transfer_failed","message":err.to_string()});
                 crate::node::write_json(&job.join("job.json"),&row)?;return Err(err);}
-            self.invalidate(&row);Ok(json!({"job":id}))
+            self.invalidate(&row);Ok(json!({"job":id,"task_owner":task_owner}))
         })
     }
 }

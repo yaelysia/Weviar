@@ -280,7 +280,7 @@ impl Runtime {
         self.cancel_reads(Some(&source));
         self.pool.forget(&source);
     }
-    pub(super) fn invalidate(&self, row: &Value) {
+    pub(crate) fn invalidate(&self, row: &Value) {
         invalidate(&self.browse_cache, &self.capacities, row)
     }
     pub(super) fn wait_for_transfer(&self, mut child: std::process::Child, row: Value) {
@@ -593,8 +593,10 @@ impl Runtime {
                 }
             }
             Some("storage-status") => self.status(),
-            Some("storage-results") => self.results(request),
+            Some("storage-transfer-record") => self.transfer_record(request),
+            Some("storage-results") => {self.verify_transfer_owner(request)?;self.results(request)},
             Some("storage-cancel") => {
+                self.verify_transfer_owner(request)?;
                 let job = self.job(&request["job"])?;
                 if receipt(&job)?.context("找不到复制任务。")?["phase"] == "running" {
                     OpenOptions::new()

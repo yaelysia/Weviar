@@ -201,6 +201,14 @@
           "type": "string",
           "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
         },
+        "owner_member": {
+          "type": "string",
+          "description": "新版复制任务返回的原成员身份；与 owner_incarnation 一起原样保留。"
+        },
+        "owner_incarnation": {
+          "type": "string",
+          "description": "新版复制任务返回的原入域代次，不能用当前连接代次替代。"
+        },
         "session_id": {
           "type": "string",
           "description": "目标账户持久终端的实际 16 位十六进制会话 ID。"
@@ -247,6 +255,14 @@
         "owner_account": {
           "type": "string",
           "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+        },
+        "owner_member": {
+          "type": "string",
+          "description": "新版复制任务返回的原成员身份；与 owner_incarnation 一起原样保留。"
+        },
+        "owner_incarnation": {
+          "type": "string",
+          "description": "新版复制任务返回的原入域代次，不能用当前连接代次替代。"
         },
         "session_id": {
           "type": "string",
@@ -297,6 +313,14 @@
         "owner_account": {
           "type": "string",
           "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+        },
+        "owner_member": {
+          "type": "string",
+          "description": "新版复制任务返回的原成员身份；与 owner_incarnation 一起原样保留。"
+        },
+        "owner_incarnation": {
+          "type": "string",
+          "description": "新版复制任务返回的原入域代次，不能用当前连接代次替代。"
         },
         "session_id": {
           "type": "string",
@@ -357,6 +381,14 @@
         "owner_account": {
           "type": "string",
           "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+        },
+        "owner_member": {
+          "type": "string",
+          "description": "新版复制任务返回的原成员身份；与 owner_incarnation 一起原样保留。"
+        },
+        "owner_incarnation": {
+          "type": "string",
+          "description": "新版复制任务返回的原入域代次，不能用当前连接代次替代。"
         },
         "session_id": {
           "type": "string",
@@ -534,6 +566,14 @@
               "type": "string",
               "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
             },
+            "owner_member": {
+              "type": "string",
+              "description": "新版复制任务的原成员身份"
+            },
+            "owner_incarnation": {
+              "type": "string",
+              "description": "新版复制任务的原入域代次"
+            },
             "kind": {
               "type": "string",
               "enum": [
@@ -608,6 +648,14 @@
             "owner_account": {
               "type": "string",
               "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+            },
+            "owner_member": {
+              "type": "string",
+              "description": "新版复制任务的原成员身份"
+            },
+            "owner_incarnation": {
+              "type": "string",
+              "description": "新版复制任务的原入域代次"
             },
             "kind": {
               "type": "string",
@@ -714,6 +762,14 @@
             "owner_account": {
               "type": "string",
               "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+            },
+            "owner_member": {
+              "type": "string",
+              "description": "新版复制任务的原成员身份"
+            },
+            "owner_incarnation": {
+              "type": "string",
+              "description": "新版复制任务的原入域代次"
             },
             "kind": {
               "type": "string",

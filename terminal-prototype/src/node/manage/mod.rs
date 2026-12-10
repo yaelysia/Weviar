@@ -87,8 +87,8 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "cloud-capacity" => &["remote", "refresh"],
         "cloud-policy" => &["remote", "policy"],
         "logs" => &["kind"],
-        "transfer-log" | "transfer-cancel" => &["job"],
-        "transfer-results" => &["job","offset"],
+        "transfer-log" | "transfer-cancel" | "transfer-get" => &["job","owner"],
+        "transfer-results" => &["job","offset","owner"],
         "task-management-get" | "task-management-log" => &["category","job"],
         "project-agent-sessions" => &["project_id", "agent"],
         "project-codex-submit" => &["project", "arguments"],
@@ -352,8 +352,9 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
         "transfer-list" => {
             Ok(json!({"jobs":h.owned_storage(&json!({"action":"storage-status"}))?["jobs"]}))
         }
-        "transfer-results" => h.owned_storage(&json!({"action":"storage-results","job":p["job"],"offset":p["offset"]})),
-        "transfer-cancel" => h.owned_storage(&json!({"action":"storage-cancel","job":p["job"]})),
+        "transfer-get" => h.owned_storage(&json!({"action":"storage-transfer-record","job":p["job"],"owner":p["owner"]})),
+        "transfer-results" => h.owned_storage(&json!({"action":"storage-results","job":p["job"],"offset":p["offset"],"owner":p["owner"]})),
+        "transfer-cancel" => h.owned_storage(&json!({"action":"storage-cancel","job":p["job"],"owner":p["owner"]})),
         "task-management-list" => {
             let mut rows=Vec::new();
             for category in ["codex","claude-code","power"] {
@@ -381,6 +382,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
         "transfer-log" => {
             let id = text(p, "job")?;
             ensure!(valid_id(id, 32), "复制任务编号无效。");
+            if !p["owner"].is_null(){h.owned_storage(&json!({"action":"storage-transfer-record","job":id,"owner":p["owner"]}))?;}
             let dir = h.state().join("storage-transfers").join(id);
             ensure!(dir.join("job.json").is_file(), "找不到复制任务。");
             tail(&dir.join("transfer.log"))

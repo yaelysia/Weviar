@@ -12,6 +12,7 @@ pub(super) struct Target {
     connection:Option<String>,
     platform:String,
     task_access:bool,
+    transfer_ref:bool,
     structured_terminal:bool,
     project_agent_mcp:bool,
 }
@@ -103,7 +104,7 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
     let target=if id=="local" || id==own {
         ensure!(args["connection"].is_null(),"本机目标不应携带远端连接代次");
         Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into(),
-            task_access:true,structured_terminal:true,project_agent_mcp:true}
+            task_access:true,transfer_ref:true,structured_terminal:true,project_agent_mcp:true}
     } else {
         let (generation,peer)=node.peers.pairing(id)?;
         if write || !args["connection"].is_null() {
@@ -113,11 +114,20 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
         let reported=peer["result"]["node"].as_object().map(|_|&peer["result"]["node"]).unwrap_or(&peer["last_node"]);
         let advertises=|name:&str| reported["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v==name));
         Target{id:id.into(),account,connection:Some(generation),platform:reported["platform"].as_str().unwrap_or("").into(),
-            task_access:advertises("node.task-access.v1"),structured_terminal:advertises("terminal.command.v1"),
+            task_access:advertises("node.task-access.v1"),transfer_ref:advertises("storage.task-ref.v1"),structured_terminal:advertises("terminal.command.v1"),
             project_agent_mcp:advertises(crate::capabilities::PROJECT_AGENT_MCP)}
     };
     if let Some(expected)=args["owner_account"].as_str() {
         ensure!(expected==target.account,"任务或终端所属账户与当前连接账户不一致");
+    }
+    let bound=!args["owner_member"].is_null()||!args["owner_incarnation"].is_null();
+    if bound{
+        let owner=crate::storage::reservation::MemberRef{
+            device:target.id.clone(),account:target.account.clone(),
+            member:args["owner_member"].as_str().context("任务缺少原成员身份")?.into(),
+            incarnation:args["owner_incarnation"].as_str().context("任务缺少原入域代次")?.into()
+        };
+        owner.check(&node.state)?;
     }
     Ok(target)
 }
@@ -126,7 +136,15 @@ pub(super) fn wrap(target:&Target,kind:&str,row:Value,category:Option<&str>)->Va
         else if kind=="codex" {json!(["get","output","cancel","respond"])}
         else{json!(["get","output","cancel"])};
     let streams=match kind {"command"=>json!(["stdout","stderr"]),"codex"=>json!(["result","events","stderr"]),"github"=>json!(["events"]),"transfer" if target.task_access=>json!(["results","log"]),_=>json!(["log"])};
-    json!({"task":target.reference(kind,&row["id"],category),"phase":row["phase"],"record":row,"operations":ops,"streams":streams})
+    let mut task=target.reference(kind,&row["id"],category);
+    if kind=="transfer"&&row["task_owner"].is_object(){
+        let owner=&row["task_owner"];
+        task["owner_device"]=owner["device"].clone();
+        task["owner_account"]=owner["account"].clone();
+        task["owner_member"]=owner["member"].clone();
+        task["owner_incarnation"]=owner["incarnation"].clone();
+    }
+    json!({"task":task,"phase":row["phase"],"record":row,"operations":ops,"streams":streams})
 }
 fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
     let (op,write)=match id {
@@ -203,12 +221,20 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
     let category=task["category"].as_str();
     if kind=="management" {ensure!(category.is_some(),"管理任务须携带类别");}
     else {ensure!(category.is_none(),"此任务不应携带管理类别");}
-    let reference=target.reference(kind,&json!(job),category);
+    let mut reference=target.reference(kind,&json!(job),category);
+    let mut transfer_params=json!({"job":job});
+    if kind=="transfer"&&task["owner_member"].is_string(){
+        reference["owner_member"]=task["owner_member"].clone();
+        reference["owner_incarnation"]=task["owner_incarnation"].clone();
+        if target.transfer_ref{
+            transfer_params["owner"]=json!({"device":target.id,"account":target.account,"member":task["owner_member"],"incarnation":task["owner_incarnation"]});
+        }
+    }
     if cancel {
         let result=match kind {
             "command"=>target.terminal(node,"background-cancel",&json!({"id":job}))?,
             "codex"=>target.terminal(node,"codex-cancel",&json!({"id":job}))?,
-            "transfer"=>manage_write(node,&target.args(),"transfer-cancel",&json!({"job":job}))?,
+            "transfer"=>manage_write(node,&target.args(),"transfer-cancel",&transfer_params)?,
             _=>bail!("此类型任务没有取消接口"),
         };
         return Ok(json!({"task":reference,"accepted":result["accepted"],"record":result}));
@@ -217,6 +243,7 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
         let row=match kind {
             "command"=>target.terminal(node,"background-get",&json!({"id":job}))?,
             "codex"=>target.terminal(node,"codex-get",&json!({"id":job}))?,
+            "transfer" if target.transfer_ref=>manage_read(node,&target.args(),"transfer-get",&transfer_params)?,
             "transfer"=>{
                 let r=manage_read(node,&target.args(),"transfer-list",&json!({}))?;
                 r["jobs"].as_array().context("复制任务列表无效")?.iter().find(|v|v["id"]==job).cloned().context("找不到复制任务")?
@@ -235,8 +262,8 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
         "transfer"=>{
             ensure!(a.get("format").is_none()&&a.get("limit").is_none(),"复制结果沿用原有分页大小和格式");
             match stream {
-                "results"=>manage_read(node,&target.args(),"transfer-results",&json!({"job":job,"offset":offset}))?,
-                "log" if offset==0=>manage_read(node,&target.args(),"transfer-log",&json!({"job":job}))?,
+                "results"=>{transfer_params["offset"]=json!(offset);manage_read(node,&target.args(),"transfer-results",&transfer_params)?},
+                "log" if offset==0=>manage_read(node,&target.args(),"transfer-log",&transfer_params)?,
                 _=>bail!("复制输出只支持 results 游标或 log 尾部"),
             }
         }
@@ -285,7 +312,7 @@ mod project_protocol_tests {
     #[test]
     fn project_operations_require_the_new_remote_protocol_without_affecting_task_references() {
         let mut target=Target{id:"remote".into(),account:"owner".into(),connection:Some("generation".into()),
-            platform:"linux".into(),task_access:true,structured_terminal:true,project_agent_mcp:false};
+            platform:"linux".into(),task_access:true,transfer_ref:true,structured_terminal:true,project_agent_mcp:false};
         assert!(target.require_project_protocol().unwrap_err().to_string().contains("更新目标节点"));
         // Existing owner tasks on older nodes keep their ordinary reference
         // contract; the protocol gate is only in project_management.

@@ -311,6 +311,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
                     | "update-stage-status"
                     | "agent-info"
                     | "transfer-list"
+                    | "transfer-get"
                     | "transfer-results"
                     | "task-management-list"
                     | "codex-task-list"

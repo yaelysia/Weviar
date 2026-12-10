@@ -27,7 +27,8 @@ fn selection(v:&Value)->Value{
 }
 
 fn task(s:&Submission)->Value{
-    json!({"kind":"transfer","id":s.request_id,"owner_device":s.executor.device,"owner_account":s.executor.account})
+    json!({"kind":"transfer","id":s.request_id,"owner_device":s.executor.device,"owner_account":s.executor.account,
+        "owner_member":s.executor.member,"owner_incarnation":s.executor.incarnation})
 }
 
 fn terminal_record(v:&Value)->bool{
@@ -276,24 +277,30 @@ impl Node {
                 record["lifecycle"]=json!("unknown");
                 record["lifecycle_error"]=json!("远端回执尚未确认，保留任务编号以核实实际执行状态。");
             }
-            if !jobs.iter().any(|j|j["id"]==s.request_id){jobs.push(record);}
+            jobs.push(record);
         }
         Ok(status)
     }
 
     pub(super) fn dispatch_access(&self,op:&str,v:&Value)->Result<Value>{
         let id=v["job"].as_str().filter(|s|receipts::valid_id(s)).context("复制任务编号无效。")?;
+        if v["task_scope"]=="local"{return self.storage.operate(self,v);}
         if self.state.join("storage-dispatch-out").is_dir(){
             let row=Journal::open(&self.state,true)?.get(id)?;
             if let Some(row)=row{
                 let s:Submission=serde_json::from_value(row["request"].clone())?;
+                if !v["owner"].is_null(){ensure!(v["owner"]==serde_json::to_value(&s.executor)?,"复制任务所属节点已变化。");}
+                let mut params=json!({"job":id});
+                if self.dispatch_cap(&s.executor.device,"storage.task-ref.v1"){params["owner"]=serde_json::to_value(&s.executor)?;}
                 return if op=="storage-cancel"{
-                    self.dispatch_rpc(&s.executor,"transfer-cancel",&json!({"job":id}))
+                    self.dispatch_rpc(&s.executor,"transfer-cancel",&params)
                 }else{
-                    self.dispatch_rpc(&s.executor,"transfer-results",&json!({"job":id,"offset":v["offset"].as_u64().unwrap_or(0)}))
+                    params["offset"]=json!(v["offset"].as_u64().unwrap_or(0));
+                    self.dispatch_rpc(&s.executor,"transfer-results",&params)
                 };
             }
         }
+        ensure!(v["task_scope"]!="remote","找不到原远端派单记录。");
         self.storage.operate(self,v)
     }
 }
