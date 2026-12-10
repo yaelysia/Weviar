@@ -112,7 +112,7 @@ fn main() -> Result<()> {
             .and_then(|command| handle(&node, &directory, command));
         let reply = match result {
             Ok(value) => json!({"ok":true,"result":value}),
-            Err(error) => json!({"ok":false,"error":error.to_string()}),
+            Err(error) => json!({"ok":false,"error":format!("{error:#}")}),
         };
         writeln!(output, "{reply}")?;
         output.flush()?;

@@ -319,31 +319,49 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
 async fn exchange_on(inner: &Arc<Inner>, endpoint: &Endpoint, target: &Profile,
     proof: &Proof, action: Action, ticket: Option<String>, hint: &DialHint) -> Result<Reply>
 {
-    ensure!(hint.endpoint == target.endpoint, "连接提示与申请设备不匹配。");
-    let value = serde_json::to_value(proof)?;
-    let hash = digest(&value)?;
-    let hello = Hello { action, domain:proof.domain.clone(), from:inner.profile.endpoint.clone(),
-        member:inner.profile.member.clone(), incarnation:inner.profile.incarnation.clone(), to:target.endpoint.clone(),
-        target_incarnation:target.incarnation.clone(), target_member:None, nonce:nonce()?, digest:hash.clone(), ticket };
-    let (connection, mut stream) = iroh_transport::connect(endpoint, hint).await?;
-    // This one-shot exchange must also close its Iroh connection when cancelled
-    // during setup or while waiting for the signed receipt.
-    let _owned = super::PendingConnection { connection, established:false };
-    stream.write_all(MAGIC).await?;
-    tunnel::write_frame(&mut stream, &hello, HEADER_LIMIT).await?;
-    let challenge: Challenge = tunnel::read_frame(&mut stream, HEADER_LIMIT).await?;
-    ensure!(challenge.ended.is_none() && hex(&challenge.nonce,64)
-        && (challenge.digest.is_empty() || hex(&challenge.digest,64)), "对端挑战无效。");
-    identity::verify(&target.member, &transcript("server", &hello, &challenge.nonce, &challenge.digest, "")?, &challenge.signature)?;
-    let (_, current) = snapshot(inner)?;
-    ensure!(current.permits(&Instance::from(&inner.profile))
-        && (action == Action::Admit || current.permits(&Instance::from(target))), "同步成员已失效。");
-    let signature = inner.identity.sign(&transcript("client", &hello, &challenge.nonce, &challenge.digest, &hash)?);
-    let request = Request { projects:None, proof:(hash != challenge.digest).then_some(value), signature, departing:None };
-    tunnel::write_frame(&mut stream, &request, PROOF_LIMIT).await?;
-    let signed: SignedReply = tunnel::read_frame(&mut stream, PROOF_LIMIT).await?;
-    identity::verify(&target.member, &receipt(&hello, &challenge.nonce, &signed.reply)?, &signed.signature)?;
-    Ok(signed.reply)
+    let mut trace = inner.diagnostics.begin(inner.run_epoch.load(std::sync::atomic::Ordering::Acquire),
+        "outbound", None);
+    trace.phase(if action == Action::Admit {"membership_admit"} else {"membership_sync"});
+    let result: Result<Reply> = async {
+        ensure!(hint.endpoint == target.endpoint, "连接提示与申请设备不匹配。");
+        let value = serde_json::to_value(proof)?;
+        let hash = digest(&value)?;
+        let hello = Hello { action, domain:proof.domain.clone(), from:inner.profile.endpoint.clone(),
+            member:inner.profile.member.clone(), incarnation:inner.profile.incarnation.clone(), to:target.endpoint.clone(),
+            target_incarnation:target.incarnation.clone(), target_member:None, nonce:nonce()?, digest:hash.clone(), ticket };
+        let connection = iroh_transport::dial_observed(endpoint, hint, |phase|trace.phase(phase)).await?;
+        trace.connection(&connection);
+        // This one-shot exchange must also close its Iroh connection when cancelled
+        // during setup or while waiting for the signed receipt.
+        let _owned = super::PendingConnection { connection, established:false };
+        trace.phase("stream_open");
+        let mut stream = iroh_transport::open_stream(&_owned.connection).await?;
+        trace.phase("wvm1_hello");
+        stream.write_all(MAGIC).await?;
+        tunnel::write_frame(&mut stream, &hello, HEADER_LIMIT).await?;
+        trace.phase("wvm1_challenge");
+        let challenge: Challenge = tunnel::read_frame(&mut stream, HEADER_LIMIT).await?;
+        ensure!(challenge.ended.is_none() && hex(&challenge.nonce,64)
+            && (challenge.digest.is_empty() || hex(&challenge.digest,64)), "对端挑战无效。");
+        identity::verify(&target.member, &transcript("server", &hello, &challenge.nonce, &challenge.digest, "")?, &challenge.signature)?;
+        let (_, current) = snapshot(inner)?;
+        ensure!(current.permits(&Instance::from(&inner.profile))
+            && (action == Action::Admit || current.permits(&Instance::from(target))), "同步成员已失效。");
+        let signature = inner.identity.sign(&transcript("client", &hello, &challenge.nonce, &challenge.digest, &hash)?);
+        let request = Request { projects:None, proof:(hash != challenge.digest).then_some(value), signature, departing:None };
+        trace.phase("wvm1_request");
+        tunnel::write_frame(&mut stream, &request, PROOF_LIMIT).await?;
+        trace.phase("wvm1_receipt");
+        let signed: SignedReply = tunnel::read_frame(&mut stream, PROOF_LIMIT).await?;
+        trace.phase("wvm1_verify");
+        identity::verify(&target.member, &receipt(&hello, &challenge.nonce, &signed.reply)?, &signed.signature)?;
+        Ok(signed.reply)
+    }.await;
+    match &result {
+        Ok(_) => trace.finish("ok", None),
+        Err(error) => trace.finish("failed", Some(&format!("{error:#}"))),
+    }
+    result
 }
 
 async fn sync_to(inner: &Arc<Inner>, endpoint: &Endpoint, target: &Profile) -> Result<()> {
@@ -533,6 +551,18 @@ mod tests {
         assert_eq!(result["accepted"], true);
         assert_eq!(state(&applicant)["admission"]["state"], "active");
         assert_eq!(state(&host)["members"].as_array().unwrap().len(), 2);
+        let observed = state(&host);
+        let diagnostics = &observed["connection_diagnostics"];
+        let admission = diagnostics.as_array().unwrap().iter().find(|entry|
+            entry["steps"].as_array().unwrap().iter().any(|step|step["phase"] == "membership_admit")).unwrap();
+        assert_eq!(admission["status"], "ok");
+        assert_eq!(admission["peer_endpoint"], ticket.profile.endpoint);
+        let phases: Vec<_> = admission["steps"].as_array().unwrap().iter()
+            .filter_map(|step|step["phase"].as_str()).collect();
+        assert!(phases.contains(&"address_resolve") && phases.contains(&"iroh_handshake")
+            && phases.contains(&"wvm1_receipt") && phases.contains(&"wvm1_verify"));
+        assert!(!admission["paths"].as_array().unwrap().is_empty());
+        assert!(!diagnostics.to_string().contains(&ticket.challenge), "diagnostics must not retain admission tickets");
         let retried: Value = serde_json::from_str(&host.accept_join(&ticket.encode().unwrap(), "{}").unwrap()).unwrap();
         assert_eq!(retried["already_member"], true);
         applicant.stop().unwrap();
