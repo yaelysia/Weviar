@@ -490,6 +490,10 @@ pub mod http;
 #[cfg(windows)]
 mod owner_pipe;
 #[cfg(windows)]
+mod windows_ssh;
+#[cfg(windows)]
+pub use windows_ssh::first_launch as prepare_windows_ssh;
+#[cfg(windows)]
 pub use owner_pipe::relay as relay_owner_pipe;
 #[cfg(windows)]
 pub use mesh_keys::windows_grants::{first_launch as offer_ssh_grants, install as install_ssh_grants, install_from_terminal as install_ssh_grants_from_terminal, serve as serve_ssh_grants, upgraded_launch as offer_upgraded_ssh_grants};

@@ -3,7 +3,7 @@
  * roster into the OpenSSH administrators file. Its binary, enrollment binding,
  * receipt and write journal are protected by an administrator-only DACL. */
 use super::{apply_file, grant_id, hex64, legacy_entries, read_keys, unlabelled_entries, Grants, LegacyGrants};
-use crate::{node::{self, json_file, mesh, state_id, write_json}, system};
+use crate::{node::{self, json_file, mesh, state_id, windows_ssh::{interactive_desktop, ServiceHandle}, write_json}, system};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -28,12 +28,11 @@ use windows_sys::Win32::{
         Com::CoTaskMemFree,
         Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ},
         Services::*,
-        StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, USEROBJECTFLAGS, UOI_FLAGS},
         Threading::{GetExitCodeProcess, WaitForSingleObject},
     },
     UI::{Shell::{SHGetKnownFolderPath, ShellExecuteExW, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
-        WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_SETFOREGROUND, MB_ICONQUESTION, MB_OK, MB_YESNO, SW_HIDE, WSF_VISIBLE}},
+        WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_SETFOREGROUND, MB_ICONQUESTION, MB_OK, MB_YESNO, SW_HIDE}},
 };
 
 const NAME: &str = "WeviarSshGrants-";
@@ -130,17 +129,6 @@ pub(in crate::node) fn binding(state: &Path) -> Result<Option<Binding>> {
     ensure!(record.owner == system::current_user_sid()? && state_id(&record.state)? == id,
         "授权助手属于其他节点或账户。");
     Ok(Some(record))
-}
-
-struct ServiceHandle(SC_HANDLE);
-impl ServiceHandle {
-    fn checked(handle: SC_HANDLE) -> Result<Self> {
-        if handle.is_null() { return Err(io::Error::last_os_error().into()); }
-        Ok(Self(handle))
-    }
-}
-impl Drop for ServiceHandle {
-    fn drop(&mut self) { unsafe { CloseServiceHandle(self.0) }; }
 }
 
 fn installed_service_matches(service: &ServiceHandle, command: &[u16]) -> Result<()> {
@@ -327,16 +315,6 @@ fn pending_offer(state: &Path, after_upgrade: bool) -> Result<Option<Offer>> {
 
 fn update_offer_marker(state: &Path) -> PathBuf {
     state.join(format!("mesh-ssh-grants-update-{PROJECTION_REVISION}-offered"))
-}
-
-fn interactive_desktop() -> bool {
-    let mut flags: USEROBJECTFLAGS = unsafe { std::mem::zeroed() };
-    let read = unsafe {
-        GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS,
-            (&mut flags as *mut USEROBJECTFLAGS).cast(),
-            std::mem::size_of_val(&flags) as u32, ptr::null_mut())
-    };
-    read != 0 && flags.dwFlags & WSF_VISIBLE as u32 != 0
 }
 
 fn present_offer(state: &Path, upgrade: bool) -> Result<()> {

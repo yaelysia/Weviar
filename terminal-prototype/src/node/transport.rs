@@ -515,11 +515,7 @@ pub struct Receiver {
 impl Receiver {
     pub fn load(state: &Path) -> Self {
         let settings = json_file(&state.join("receiver.json")).unwrap_or_default();
-        let port = settings["port"]
-            .as_u64()
-            .and_then(|n| u16::try_from(n).ok())
-            .filter(|p| *p != 0)
-            .unwrap_or(22);
+        let port = receiver_port(&settings);
         #[cfg(windows)]
         let process = windows_receiver::Existing::open(state).map(Process::Existing);
         #[cfg(not(windows))]
@@ -646,6 +642,14 @@ impl Receiver {
         self.enabled = false;
         Ok(())
     }
+}
+
+pub(super) fn receiver_port(settings: &serde_json::Value) -> u16 {
+    settings["port"]
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(22)
 }
 
 pub(super) fn logged_endpoint(state: &Path) -> Option<String> {

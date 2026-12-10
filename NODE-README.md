@@ -8,7 +8,9 @@ Windows、Linux 和 macOS 设备可独立运行节点。节点面板在本机的
 
 ## Windows 节点包
 
-解压到本机目录，双击 `Wevia.exe`。节点服务使用包内 Rust 程序。包内 Python 供可选 Claude 控制台使用。首次启用或探测时会核对本机 Pigeons 版本，按需下载并校验 v0.2.4。Windows ARM64 使用系统的 x64 仿真运行上游 Windows x64 传输程序。使用 SSH 连接时需要已有的 Windows OpenSSH。
+解压到本机目录，双击 `Wevia.exe`。节点服务使用包内 Rust 程序。包内 Python 供可选 Claude 控制台使用。首次启用或探测时会核对本机 Pigeons 版本，按需下载并校验 v0.2.4。Windows ARM64 使用系统的 x64 仿真运行上游 Windows x64 传输程序。
+
+双击启动或在桌面运行 `Wevia.exe start --open` 时，织域会检查配置的 SSH 端口能否返回有效的主机公钥。缺少 OpenSSH Server 时，可从提示打开 Windows「可选功能」，安装后重新打开织域。服务已安装但停止时，织域会尝试启动 `sshd`，需要管理员权限时由 Windows 弹出 UAC。服务已启动但端口不可用时，提示会列出织域正在探测的端口。也可以先使用本机面板，之后再配置入域。
 
 命令行可用 `Wevia.exe start --ssh-port 22` 启动节点和 SSH 接入，或用 `Wevia.exe stop` 停止面板。节点列表、公钥、主机信任和连接设置保存在本机 `%LOCALAPPDATA%\ClaudeWorkbench\pigeons`。
 

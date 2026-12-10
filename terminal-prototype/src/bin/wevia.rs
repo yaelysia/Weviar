@@ -177,9 +177,12 @@ fn launch() -> Result<()> {
     let state = dunce::canonicalize(state)?;
     node::configure(&state, opts.ssh_port, &opts.offer)?;
     #[cfg(windows)]
-    if first_launch {
-        if let Err(error) = node::offer_ssh_grants(&state) {
-            show_error(&format!("SSH 授权助手尚未安装。{error}"));
+    if opts.action == "start" && opts.open {
+        let ssh_ready = node::prepare_windows_ssh(&state);
+        if first_launch && ssh_ready {
+            if let Err(error) = node::offer_ssh_grants(&state) {
+                show_error(&format!("SSH 授权助手尚未安装。{error}"));
+            }
         }
     }
     match opts.action.as_str() {

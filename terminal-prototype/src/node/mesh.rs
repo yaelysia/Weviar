@@ -274,7 +274,7 @@ pub fn identity_path(state: &Path, incarnation: &str) -> Result<PathBuf> {
     Ok(directory(state).join(format!("login-{incarnation}")))
 }
 
-fn host_keys(port: u16) -> Result<Vec<String>> {
+pub(super) fn host_keys(port: u16) -> Result<Vec<String>> {
     ensure!(port != 0, "SSH 端口无效。");
     let out = transport::scan_local_host_keys(port, 7)
         .context("无法取得本机 SSH 主机公钥，请检查 SSH 接入端口。")?;
