@@ -182,10 +182,36 @@ def windows_forward_fixture():
     """
     if sys.argv[2:] != ["-T", "-W", "127.0.0.1:12345", "peer"]:
         raise SystemExit("Expected the fixed SSH forwarding command")
-    if sys.stdin.buffer.read(33) != (os.environ["WEVIA_D0_GRANT"] + "S").encode("ascii"):
+    import base64
+    frame = sys.stdin.buffer.read(65)
+    prefix = (os.environ["WEVIA_D0_GRANT"] + "S").encode("ascii")
+    if len(frame) != 65 or frame[:33] != prefix:
         raise SystemExit("Incorrect resource stream preamble")
+    client = frame[33:]
+    server = uuid.uuid4().hex.encode("ascii")
     folder = Path(os.environ["WEVIA_D0_SESSIONS"]) / uuid.uuid4().hex
     folder.mkdir()
+    # Test-only signer. Git for Windows ships OpenSSL; use its actual
+    # Ed25519 implementation rather than duplicating cryptography in Python.
+    openssl=os.environ["WEVIA_D0_OPENSSL"]
+    signer=os.environ["WEVIA_D0_SIGNER"]
+    def material(role):
+        return b"Weviar/member-session/v1\0Weviar/storage-stream/v2\0"+role+prefix+client+server
+    message=folder/"auth-message"
+    message.write_bytes(material(b"S"))
+    signature=subprocess.check_output([openssl,"pkeyutl","-sign","-rawin","-inkey",signer,"-keyform","DER","-in",str(message)])
+    sys.stdout.buffer.write(server+base64.b64encode(signature))
+    sys.stdout.buffer.flush()
+    sig=folder/"auth-signature"
+    sig.write_bytes(base64.b64decode(sys.stdin.buffer.read(88),validate=True))
+    message.write_bytes(material(b"C"))
+    key=Path(os.environ["WEVIA_D0_EXECUTOR_STATE"])/"mesh/member.pk8"
+    pub=folder/"executor-public.der"
+    subprocess.run([openssl,"pkey","-in",str(key),"-inform","DER","-pubout","-outform","DER","-out",str(pub)],check=True,capture_output=True)
+    subprocess.run([openssl,"pkeyutl","-verify","-rawin","-pubin","-inkey",str(pub),"-keyform","DER",
+                    "-in",str(message),"-sigfile",str(sig)],check=True,capture_output=True)
+    sys.stdout.buffer.write(b"OK")
+    sys.stdout.buffer.flush()
     nonce = uuid.uuid4().hex
     record = folder / f"writer-{nonce}.json"
     ready = folder / f"writer-{nonce}.ready"
@@ -230,6 +256,7 @@ def windows_forward_fixture():
 class WindowsNativeStreamTest(unittest.TestCase):
     def test_native_windows_adapter_and_system_sftp_binary_stream(self):
         import base64
+        import shutil
         server = Path(os.environ["WINDIR"]) / "System32/OpenSSH/sftp-server.exe"
         self.assertTrue(server.is_file(), "Windows OpenSSH Server is required for this test")
         native = Path(os.environ["WEVIA_TEST_BINARY"]).resolve(strict=True)
@@ -247,6 +274,18 @@ class WindowsNativeStreamTest(unittest.TestCase):
             payload = bytes(range(256)) * 8193
             source.write_bytes(payload)
             grant = uuid.uuid4().hex
+            executor_state=root/"executor"
+            executor_state.mkdir()
+            git=shutil.which("git")
+            candidates=[shutil.which("openssl")]
+            if git:
+                candidates.append(str(Path(git).resolve().parents[1]/"usr/bin/openssl.exe"))
+            openssl=next((str(p) for p in candidates if p and Path(p).is_file()),None)
+            self.assertIsNotNone(openssl,"OpenSSL from Git for Windows is required for the synthetic signing peer")
+            signer=root/"fixture-signer.der"
+            signer.write_bytes(bytes.fromhex("302e020100300506032b657004220420")+bytes(range(1,33)))
+            public=subprocess.check_output([openssl,"pkey","-in",str(signer),"-inform","DER","-pubout","-outform","DER"])
+            owner_member=public[-32:].hex()
 
             def encode(value):
                 return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
@@ -256,11 +295,14 @@ class WindowsNativeStreamTest(unittest.TestCase):
                         "--windows-forward", "-T", "peer"],
                 "ticket": encode({"id": grant}),
                 "stream_port": 12345,
+                "executor_state":str(executor_state),"owner_member":owner_member,
             })
             external = f'"{native.as_posix()}" __storage-ssh {config}'
             env = {
                 **{k:v for k,v in os.environ.items() if not k.startswith("RCLONE_")},
                 "WEVIA_TEST_BINARY": str(native), "WEVIA_D0_GRANT": grant,
+                "WEVIA_D0_OPENSSL":openssl,"WEVIA_D0_SIGNER":str(signer),
+                "WEVIA_D0_EXECUTOR_STATE":str(executor_state),
                 "WEVIA_D0_SESSIONS": str(sessions), "WEVIA_D0_ROOT": str(root),
                 "WEVIA_D0_SFTP": str(server), "RCLONE_CONFIG_D0_TYPE": "sftp",
                 "RCLONE_CONFIG_D0_SSH": external, "RCLONE_CONFIG_D0_SHELL_TYPE": "none",

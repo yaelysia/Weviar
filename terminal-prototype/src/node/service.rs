@@ -322,7 +322,7 @@ impl Node {
                 &&(!cfg!(windows)||self.storage.resource_stream_port().is_some()){
                 caps.push("storage.resource-lease.v1");
             }
-            if self.storage.resource_stream_port().is_some(){caps.push("storage.resource-stream.v1");}
+            if self.storage.resource_stream_port().is_some(){caps.push("storage.resource-stream.v2");}
         }
         // Historical task receipts do not depend on Rclone availability.
         caps.push("storage.task-ref.v1");
@@ -707,7 +707,7 @@ impl Node {
                 if op=="storage-resource-confirm" {
                     let grant=table.confirm(&self.state,id,&executor)?;
                     Ok(json!({"grant":grant,"ticket":storage::reservation::ticket(&self.state,id)?,
-                        "stream_port":self.storage.resource_stream_port(),"managed_archive":true}))
+                        "stream_port":self.storage.resource_stream_port(),"stream_version":2,"managed_archive":true}))
                 }else{
                     Ok(json!({"released":table.release(&self.state,id,&executor,p["cancel"]==true,&|g|self.storage.resource_released(g))?}))
                 }

@@ -178,7 +178,9 @@ impl Session {
             if let Some(port)=plan["managed_stream_port"].as_u64().and_then(|n|u16::try_from(n).ok()){
                 let mut launch=super::lifetime::Launch::new(folder,"helper",std::env::current_exe()?,true)?;
                 launch.command().arg("__storage-archive-ssh")
-                    .arg(super::reservation::archive_stream_config(&args,ticket,port)?);
+                    .arg(super::reservation::archive_stream_config(&args,ticket,port,
+                        Path::new(plan["managed_executor_state"].as_str().context("缺少执行节点状态目录。")?),
+                        plan["managed_owner_member"].as_str().context("缺少资源所属成员身份。")?)?);
                 launch
             }else{
                 let (p,argv)=args.split_first().context("缺少 SSH 程序。")?;

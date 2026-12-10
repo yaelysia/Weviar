@@ -7,6 +7,20 @@ use std::{io::{self,Read,Write},net::{Ipv4Addr,TcpListener,TcpStream,Shutdown},
     thread,time::Duration};
 
 const SESSIONS:usize=64;
+const AUTH_TIMEOUT:Duration=Duration::from_secs(10);
+const CONTEXT:&[u8]=b"Weviar/storage-stream/v2\0";
+
+fn auth_bytes(role:u8,id:&str,mode:u8,client:&[u8;32],server:&[u8;32])->Vec<u8>{
+    let mut bytes=Vec::with_capacity(CONTEXT.len()+98);
+    bytes.extend_from_slice(CONTEXT);
+    bytes.push(role);bytes.extend_from_slice(id.as_bytes());bytes.push(mode);
+    bytes.extend_from_slice(client);bytes.extend_from_slice(server);
+    bytes
+}
+fn nonce(bytes:&[u8;32])->Result<()>{
+    ensure!(std::str::from_utf8(bytes).is_ok_and(super::dispatch_receipt::valid_id),"数据会话挑战无效。");
+    Ok(())
+}
 
 pub(super) struct Server{
     port:u16,
@@ -62,19 +76,38 @@ impl Drop for Server{
 }
 
 fn receive(state:&Path,mut socket:TcpStream,stop:&AtomicBool)->Result<()>{
-    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-    // The random grant ID is sent only over authenticated management and
-    // SSH. No state path, command, local port or file path is accepted here.
-    let mut frame=[0u8;33];
+    socket.set_read_timeout(Some(AUTH_TIMEOUT))?;
+    socket.set_write_timeout(Some(AUTH_TIMEOUT))?;
+    socket.set_nodelay(true)?;
+    // Grant IDs may be visible in process arguments. Require a fresh
+    // proof of possession of the *specific* member's existing signing key
+    // before starting a process as the node account.
+    let mut frame=[0u8;65];
     socket.read_exact(&mut frame)?;
     let id=std::str::from_utf8(&frame[..32])?;
-    ensure!(super::dispatch_receipt::valid_id(id)&&matches!(frame[32],b'S'|b'A'),"资源数据会话凭证无效。");
+    let mode=frame[32];
+    let client:[u8;32]=frame[33..].try_into().unwrap();
+    ensure!(super::dispatch_receipt::valid_id(id)&&matches!(mode,b'S'|b'A'),"资源数据会话凭证无效。");
+    nonce(&client)?;
     ensure!(!stop.load(Ordering::Acquire),"节点正在退出。");
+    let (owner,executor)=super::reservation::Table::open(state)?.stream_members(state,id,mode)?;
+    let server:[u8;32]=super::rclone::token()?.into_bytes().try_into().unwrap();
+    let response=crate::node::mesh::sign(state,&auth_bytes(b'S',id,mode,&client,&server))?;
+    socket.write_all(&server)?;
+    socket.write_all(response.as_bytes())?;
+    let mut signature=[0u8;88];
+    socket.read_exact(&mut signature)?;
+    crate::node::mesh::verify(&executor.member,&auth_bytes(b'C',id,mode,&client,&server),std::str::from_utf8(&signature)?)?;
+    // Recheck after the I/O: the grant may have been cancelled or retired
+    // during authentication. No data process has been started yet.
+    let current=super::reservation::Table::open(state)?.stream_members(state,id,mode)?;
+    ensure!(current==(owner,executor)&&!stop.load(Ordering::Acquire),"数据会话所属成员已变化。");
+    socket.write_all(b"OK")?;
     socket.set_read_timeout(None)?;
-    socket.set_nodelay(true)?;
+    socket.set_write_timeout(None)?;
     // The grant is checked again under Table's lock before launching any
     // actual server process. A retired/released ID can never open a stream.
-    let result=super::reservation::serve_socket(state,id,frame[32],socket.try_clone()?,stop);
+    let result=super::reservation::serve_socket(state,id,mode,socket.try_clone()?,stop);
     let _=socket.shutdown(Shutdown::Both);
     result
 }
@@ -105,7 +138,28 @@ fn ssh_args(ssh:&[String],port:u16)->Result<Vec<String>>{
     Ok(args)
 }
 
-pub(super) fn client(ssh:&[String],port:u16,id:&str,mode:u8)->Result<()>{
+fn authenticate(input:&mut impl Write,output:&mut impl Read,state:&Path,owner:&str,id:&str,mode:u8)->Result<()>{
+    let client:[u8;32]=super::rclone::token()?.into_bytes().try_into().unwrap();
+    input.write_all(id.as_bytes())?;
+    input.write_all(&[mode])?;
+    input.write_all(&client)?;
+    input.flush()?;
+    let mut server=[0u8;32];
+    let mut signature=[0u8;88];
+    output.read_exact(&mut server).context("未收到资源所属端挑战。")?;
+    nonce(&server)?;
+    output.read_exact(&mut signature)?;
+    crate::node::mesh::verify(owner,&auth_bytes(b'S',id,mode,&client,&server),std::str::from_utf8(&signature)?)?;
+    let signature=crate::node::mesh::sign(state,&auth_bytes(b'C',id,mode,&client,&server))?;
+    input.write_all(signature.as_bytes())?;
+    input.flush()?;
+    let mut ack=[0u8;2];
+    output.read_exact(&mut ack)?;
+    ensure!(&ack==b"OK","资源所属端未确认成员身份。");
+    Ok(())
+}
+
+pub(super) fn client(ssh:&[String],port:u16,id:&str,mode:u8,state:&Path,owner:&str)->Result<()>{
     ensure!(super::dispatch_receipt::valid_id(id)&&matches!(mode,b'S'|b'A'),"资源数据会话凭证无效。");
     let args=ssh_args(ssh,port)?;
     let (program,args)=args.split_first().context("缺少 SSH 程序。")?;
@@ -118,9 +172,17 @@ pub(super) fn client(ssh:&[String],port:u16,id:&str,mode:u8)->Result<()>{
     let mut input=child.inner().stdin.take().context("SSH 数据连接缺少输入。")?;
     let mut output=child.inner().stdout.take().context("SSH 数据连接缺少输出。")?;
     let mut errors=child.inner().stderr.take().context("SSH 数据连接缺少错误输出。")?;
-    input.write_all(id.as_bytes())?;
-    input.write_all(&[mode])?;
-    input.flush()?;
+    thread::spawn(move||{let _=pump(&mut errors,&mut io::stderr().lock());});
+    // Keep a bounded authentication wait without a lifetime limit on the
+    // actual transfer. The SSH process is killed by its group on timeout.
+    let state=state.to_owned();let owner=owner.to_owned();let id=id.to_owned();
+    let (send,recv)=std::sync::mpsc::sync_channel(1);
+    thread::spawn(move||{
+        let result=authenticate(&mut input,&mut output,&state,&owner,&id,mode);
+        let _=send.send(result.map(|_|(input,output)));
+    });
+    let (mut input,mut output)=recv.recv_timeout(Duration::from_secs(35))
+        .context("受管 SSH 数据会话认证超时。")??;
     let (tx,rx)=std::sync::mpsc::channel::<(bool,io::Result<()>)>();
     let incoming=tx.clone();
     thread::spawn(move||{
@@ -133,9 +195,6 @@ pub(super) fn client(ssh:&[String],port:u16,id:&str,mode:u8)->Result<()>{
             other=>other,
         };
         let _=incoming.send((false,result.map(|_|())));
-    });
-    thread::spawn(move||{
-        let _=pump(&mut errors,&mut io::stderr().lock());
     });
     // Keep the output pump in a separate thread so EOF on the input side
     // can also bound a stuck SSH channel, without imposing a file-size or
@@ -187,12 +246,31 @@ mod tests{
         Ok(())
     }
     #[test]
+    fn signatures_bind_direction_grant_mode_and_fresh_nonces()->Result<()>{
+        let a=tempfile::tempdir()?;let b=tempfile::tempdir()?;
+        let member=crate::node::mesh::local_member(a.path())?;
+        let other=crate::node::mesh::local_member(b.path())?;
+        let id="a".repeat(32);
+        let client=[b'b';32];let server=[b'c';32];
+        let bytes=auth_bytes(b'C',&id,b'S',&client,&server);
+        let sig=crate::node::mesh::sign(a.path(),&bytes)?;
+        crate::node::mesh::verify(&member,&bytes,&sig)?;
+        assert!(crate::node::mesh::verify(&other,&bytes,&sig).is_err());
+        for changed in [auth_bytes(b'S',&id,b'S',&client,&server),
+            auth_bytes(b'C',&id,b'A',&client,&server),
+            auth_bytes(b'C',&"d".repeat(32),b'S',&client,&server),
+            auth_bytes(b'C',&id,b'S',&client,&[b'e';32])]{
+            assert!(crate::node::mesh::verify(&member,&changed,&sig).is_err());
+        }
+        Ok(())
+    }
+    #[test]
     fn listener_is_loopback_and_rejects_unregistered_grants()->Result<()>{
         let tmp=tempfile::tempdir()?;
         let server=Server::start(tmp.path())?;
         let mut socket=TcpStream::connect((Ipv4Addr::LOCALHOST,server.port()))?;
         socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-        socket.write_all(format!("{}S","0".repeat(32)).as_bytes())?;
+        socket.write_all(format!("{}S{}","0".repeat(32),"a".repeat(32)).as_bytes())?;
         assert_eq!(socket.read(&mut [0u8;1])?,0);
         assert!(!tmp.path().join("storage-reservations").join("0".repeat(32)).exists());
         Ok(())

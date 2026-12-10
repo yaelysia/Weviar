@@ -30,7 +30,7 @@ impl<H:Host> Grants<'_,H> {
     pub(super) fn configure(&self,env:&mut Env)->Result<()> {
         for h in &self.held{
             let prefix=format!("RCLONE_CONFIG_{}_",h.alias.to_ascii_uppercase());
-            env.insert(format!("{prefix}SSH"),super::reservation::ssh_override(&h.ssh,&h.ticket,h.stream_port)?);
+            env.insert(format!("{prefix}SSH"),super::reservation::ssh_override(&h.ssh,&h.ticket,h.stream_port,&self.state,&h.owner.member)?);
             env.insert(format!("{prefix}SHELL_TYPE"),"none".into());
             env.insert(format!("{prefix}DISABLE_HASHCHECK"),"true".into());
         }
@@ -51,6 +51,8 @@ impl<H:Host> Grants<'_,H> {
         }
         plan["managed_ticket"]=json!(held.ticket);
         plan["managed_stream_port"]=json!(held.archive_port);
+        plan["managed_executor_state"]=json!(self.state);
+        plan["managed_owner_member"]=json!(held.owner.member);
         Ok(())
     }
     pub(super) fn adopt(&mut self){self.adopted=true;}
@@ -148,11 +150,12 @@ pub(super) fn acquire<'a,H:Host>(rt:&Runtime,host:&'a H,id:&str,exe:&Path,env:&E
         let held=result.held.last_mut().unwrap();
         held.ticket=ticket;held.ssh=sftp_argv(host,peer)?;
         held.archive=reply["managed_archive"]==true;
-        held.archive_port=reply["stream_port"].as_u64().and_then(|n|u16::try_from(n).ok()).filter(|n|*n!=0);
+        held.archive_port=(reply["stream_version"]==2).then(||reply["stream_port"].as_u64())
+            .flatten().and_then(|n|u16::try_from(n).ok()).filter(|n|*n!=0);
         // Retain the established Unix exec data route. Windows must use the
         // direct-tcpip stream advertised by the owner, not a shell command.
         if peer.platform=="windows"{
-            held.stream_port=reply["stream_port"].as_u64().and_then(|n|u16::try_from(n).ok()).filter(|n|*n!=0);
+            held.stream_port=held.archive_port;
             ensure!(held.stream_port.is_some(),"Windows 节点未提供受管 SFTP 数据转发入口。");
         }
     }

@@ -437,6 +437,12 @@ impl Table {
         Ok(grant)
     }
 
+    pub(super) fn stream_members(&self,state:&Path,id:&str,mode:u8)->Result<(MemberRef,MemberRef)>{
+        let grant=self.active_grant(state,id)?;
+        ensure!(mode==b'S'||(mode==b'A'&&grant.claims.iter().any(|c|c.write)),"只读占用不能使用归档写入。");
+        Ok((grant.owner,grant.executor))
+    }
+
     /// Attach the existing receiver's real process receipt to the resource
     /// grant. The helper's own worker lock and inherited writer leases remain
     /// authoritative even if its SSH wrapper or the controller disappears.
@@ -542,7 +548,9 @@ pub fn external_ssh(config:&str,args:&[std::ffi::OsString])->Result<()> {
     if let Some(port)=v["stream_port"].as_u64(){
         let port=u16::try_from(port).context("受管数据端口无效。")?;
         let id=ticket_id(ticket)?;
-        return super::resource_stream::client(&ssh,port,&id,b'S');
+        let state=PathBuf::from(v["executor_state"].as_str().context("缺少本机执行状态目录。")?);
+        ensure!(state.is_absolute(),"本机执行状态目录无效。");
+        return super::resource_stream::client(&ssh,port,&id,b'S',&state,v["owner_member"].as_str().context("缺少资源所属成员身份。")?);
     }
     let (program,args)=ssh.split_first().context("缺少 SSH 程序。")?;
     let mut cmd=Command::new(program);
@@ -557,15 +565,15 @@ pub fn external_ssh(config:&str,args:&[std::ffi::OsString])->Result<()> {
     }
 }
 
-pub(crate) fn ssh_override(ssh:&[String],ticket:&str,stream_port:Option<u16>)->Result<String> {
-    let data=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"ssh":ssh,"ticket":ticket,"stream_port":stream_port}))?);
+pub(crate) fn ssh_override(ssh:&[String],ticket:&str,stream_port:Option<u16>,state:&Path,owner:&str)->Result<String> {
+    let data=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"ssh":ssh,"ticket":ticket,"stream_port":stream_port,"executor_state":state,"owner_member":owner}))?);
     let exe=std::env::current_exe()?;
     let args=[exe.to_string_lossy().into_owned(),"__storage-ssh".into(),data];
     Ok(args.iter().map(|s|format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" "))
 }
 
-pub(crate) fn archive_stream_config(ssh:&[String],ticket:&str,port:u16)->Result<String>{
-    Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"ssh":ssh,"ticket":ticket,"port":port}))?))
+pub(crate) fn archive_stream_config(ssh:&[String],ticket:&str,port:u16,state:&Path,owner:&str)->Result<String>{
+    Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"ssh":ssh,"ticket":ticket,"port":port,"executor_state":state,"owner_member":owner}))?))
 }
 pub fn archive_ssh(config:&str)->Result<()>{
     let v:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(config)?)?;
@@ -574,7 +582,9 @@ pub fn archive_ssh(config:&str)->Result<()>{
     // Linux path rules to C:\ paths, and vice versa.
     let id=ticket_id(v["ticket"].as_str().context("缺少归档占用凭证。")?)?;
     let port=u16::try_from(v["port"].as_u64().context("缺少归档连接端口。")?)?;
-    super::resource_stream::client(&ssh,port,&id,b'A')
+    let state=PathBuf::from(v["executor_state"].as_str().context("缺少本机执行状态目录。")?);
+    ensure!(state.is_absolute(),"本机执行状态目录无效。");
+    super::resource_stream::client(&ssh,port,&id,b'A',&state,v["owner_member"].as_str().context("缺少资源所属成员身份。")?)
 }
 
 pub(super) fn serve_socket(state:&Path,id:&str,mode:u8,socket:std::net::TcpStream,stop:&std::sync::atomic::AtomicBool)->Result<()>{

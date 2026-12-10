@@ -1149,7 +1149,7 @@ sys.exit(2)
             a.ssh_config(b)
             def ready(raw):
                 peer=next((p for p in json.loads(raw)['peers'] if p['endpoint']==b.endpoint),{})
-                return 'storage.resource-stream.v1' in ((peer.get('result') or {}).get('node') or {}).get('capabilities',[])
+                return 'storage.resource-stream.v2' in ((peer.get('result') or {}).get('node') or {}).get('capabilities',[])
             view=json.loads(a.await_get('/api/nodes',200,ready))
             device=next(p for p in view['storage_devices'] if p['id']=='peer/'+b.endpoint)
             connection=device['connection']
@@ -1184,7 +1184,8 @@ sys.exit(2)
                            key=lambda p:p.stat().st_mtime_ns)
                 ssh=[str(a.home/'ssh'),'-F',str(config),'-T','-o','StrictHostKeyChecking=yes','peer']
                 data=base64.urlsafe_b64encode(json.dumps({'ssh':ssh,'ticket':confirmed['ticket'],
-                    'stream_port':confirmed['stream_port']}).encode()).decode().rstrip('=')
+                    'stream_port':confirmed['stream_port'],'executor_state':str(a.state),
+                    'owner_member':b.profile()['member']}).encode()).decode().rstrip('=')
                 external=' '.join('"'+str(arg).replace('"','""')+'"' for arg in (a.exe,'__storage-ssh',data))
                 env={**{k:v for k,v in os.environ.items() if not k.startswith('RCLONE_')},**a.env,
                      'RCLONE_CONFIG_STREAM_TYPE':'sftp','RCLONE_CONFIG_STREAM_SSH':external,
