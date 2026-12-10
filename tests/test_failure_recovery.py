@@ -49,7 +49,7 @@ for line in sys.stdin:
             except BaseException as error:errors.append(error)
         with patch.object(remote,'root_paths',return_value=(self.fixture.base,project,control)),patch.object(remote.subprocess,'Popen',side_effect=fake_cli):
             remote.dispatch({'root':'fixture','op':'message','message':{'id':normal,'text':'durable user','message_mode':'queue'}})
-            old_wire=remote.user_input({'id':legacy,'text':'legacy user','message_mode':'steer'},{'session_id':'old-sid'})
+            old_wire=remote.user_input({'id':legacy,'text':'legacy user','message_mode':'steer'},{'session_id':sid})
             bridge.save(control/'native-inbox'/(legacy+'.json'),{'generation':'old','wire':old_wire})
             os.utime(control/'inbox'/(normal+'.json'),ns=(100,100))
             os.utime(control/'native-inbox'/(legacy+'.json'),ns=(200,200))

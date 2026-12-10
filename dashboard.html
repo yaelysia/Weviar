@@ -307,7 +307,8 @@ function renderDelivery(){
  else if(ids.length&&s.phase==='queued')$('status-value').textContent='等待发送';
  else if($('status-value').textContent==='连接无响应')renderSummary();
  $('send-state').textContent=ids.length?ids.length+' 条指令待发送'+(stale||s.connected===false?'，连接恢复后自动投递':'，正在连接项目会话'):
-  (current.awaiting_cli_ids||[]).length?'已在云端排队，等待 CLI 确认':s.cli_confirmed_at?'指令已送达'+(s.phase==='working'?'，Claude 正在处理':''):'';
+  current.messages?.some(item=>['uncertain','legacy_unverified'].includes(item.delivery_state))?'部分指令结果未知，原消息已保留；请核对原生会话':
+  (current.awaiting_cli_ids||[]).length?'等待 CLI 确认收到指令':s.cli_confirmed_at?'指令已送达'+(s.phase==='working'?'，Claude 正在处理':''):'';
 }
 function renderQuotaWait(){
  const q=current?.state?.quota_wait,notice=$('quota-wait-notice');notice.hidden=!q;if(!q)return;
@@ -341,8 +342,8 @@ async function renderChat(){
   const wanted=[],ids=new Set(),pending=new Set(current.pending_message_ids||[]),awaiting=new Set(current.awaiting_cli_ids||[]);
   if(messagesChanged||chatMessages===null){for(const item of current.messages){
    ids.add(item.id);let cached=chatRows.get(item.id);const key=cached?.item===item?cached.key:JSON.stringify(item)+':'+pending.has(item.id);
-   const delivered=cached?.pending!==pending.has(item.id)||cached?.awaiting!==awaiting.has(item.id);
-   if(!cached||cached.key!==key||delivered){const row=node('div','message '+item.kind);if(['assistant','user'].includes(item.kind)){const author=node('div','author');author.append(node('strong','',item.kind==='user'?({quota_resume:'自动续接',github_event:'GitHub'}[item.origin]||'你'):'Claude'),node('span','',time(item.at)));if(item.message_mode)author.append(node('span','',item.message_mode==='queue'?'排队':'引导'));if(item.kind==='user'&&item.delivery==='queued')author.append(node('span','',pending.has(item.id)?'待发送':awaiting.has(item.id)?'云端排队':item.cli_confirmed?'已送达':'送达未确认'));row.append(author,messageBody(item.text,item.kind==='assistant'))}else row.textContent=item.text;cached={key,row,item,pending:pending.has(item.id),awaiting:awaiting.has(item.id)};chatRows.set(item.id,cached);changed=true}
+   const delivered=cached?.pending!==pending.has(item.id)||cached?.awaiting!==awaiting.has(item.id)||cached?.deliveryState!==item.delivery_state;
+   if(!cached||cached.key!==key||delivered){const row=node('div','message '+item.kind);if(['assistant','user'].includes(item.kind)){const author=node('div','author');author.append(node('strong','',item.kind==='user'?({quota_resume:'自动续接',github_event:'GitHub'}[item.origin]||'你'):'Claude'),node('span','',time(item.at)));if(item.message_mode)author.append(node('span','',item.message_mode==='queue'?'排队':'引导'));if(item.kind==='user'&&item.delivery==='queued')author.append(node('span','',pending.has(item.id)?'待发送':item.cli_confirmed?'已送达':['uncertain','legacy_unverified'].includes(item.delivery_state)?'结果未知 · 原消息已保留':awaiting.has(item.id)?'等待 CLI 确认':'送达未确认'));row.append(author,messageBody(item.text,item.kind==='assistant'))}else row.textContent=item.text;cached={key,row,item,pending:pending.has(item.id),awaiting:awaiting.has(item.id),deliveryState:item.delivery_state};chatRows.set(item.id,cached);changed=true}
    if(typeof decorateNativeMessage==='function')decorateNativeMessage(cached.row,item);
    if(typeof decorateMessageFiles==='function')decorateMessageFiles(cached.row,item);
    wanted.push(cached.row);

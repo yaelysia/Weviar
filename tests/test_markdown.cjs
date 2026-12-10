@@ -164,6 +164,11 @@ function checkDelivery() {
   state.current.pending_message_ids=[];
   Object.assign(state.current.state,{phase:'working',last_poll_at:state.current.now,cli_confirmed_at:state.current.now});
   state.renderDelivery();assert.ok(elements.get('send-state').textContent.includes('已送达'));assert.equal(elements.get('status-value').textContent,'正在处理','A fresh heartbeat clears the stale connection label');
+  state.current.messages=[{id:'uncertain',delivery_state:'uncertain'}];
+  state.renderDelivery();assert.ok(elements.get('send-state').textContent.includes('结果未知'));
+  state.current.messages=[];state.current.awaiting_cli_ids=['submitted'];
+  state.renderDelivery();assert.ok(elements.get('send-state').textContent.includes('等待 CLI 确认'));
+  state.current.awaiting_cli_ids=[];
   state.time = () => '04:40';state.current.config = {auto_resume_on_limit:true};
   state.current.state.phase='quota_wait';
   state.current.state.quota_wait={next_check_at:1793997615,cancelled:false};

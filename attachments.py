@@ -63,10 +63,12 @@ def discard(route, identifier):
         if not (folder / 'draft').is_file():
             raise ValueError('该附件已用于消息，无法移除')
         # The queue owns its inputs from the moment the outbox record is published.
-        for pending in (w.folder(route) / 'outbox').glob('*.json'):
+        references = list((w.folder(route) / 'outbox').glob('*.json')) + list((w.folder(route) / 'awaiting-cli').glob('*'))
+        for pending in references:
             if pending.is_dir():
                 continue
-            message = json.loads(pending.read_text(encoding='utf-8-sig'))
+            message = w.read(pending, {})
+            message = message.get('message', message)
             if any(item['id'] == identifier for item in message.get('attachments', ())):
                 raise ValueError('该附件已用于消息，无法移除')
         meta, file = get(route, identifier)

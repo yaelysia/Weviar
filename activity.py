@@ -68,11 +68,21 @@ def confirm_input(route, identifier):
 
 def with_input_receipts(route, messages):
     ids=[row['id'] for row in messages if row.get('delivery')=='queued']
-    if not ids or not (wb().runtime_folder(route)/'activity.sqlite').is_file():return messages
-    with database(route) as db:
-        placeholders=','.join('?' for _ in ids)
-        confirmed={r[0] for r in db.execute('SELECT id FROM input_receipts WHERE id IN ('+placeholders+')',ids)}
-    return [{**row,'cli_confirmed':True} if row['id'] in confirmed else row for row in messages]
+    if not ids:return messages
+    w=wb();confirmed=set()
+    if (w.runtime_folder(route)/'activity.sqlite').is_file():
+        with database(route) as db:
+            placeholders=','.join('?' for _ in ids)
+            confirmed={r[0] for r in db.execute('SELECT id FROM input_receipts WHERE id IN ('+placeholders+')',ids)}
+    records={}
+    for key in ids:
+        if key not in confirmed:
+            path=w.folder(route)/'awaiting-cli'/key
+            record=w.read_cached(path)
+            if record is not None or path.is_file():records[key]=record or {}
+    return [{**row,'cli_confirmed':True,'delivery_state':'confirmed'} if row['id'] in confirmed else
+            {**row,'delivery_state':records[row['id']].get('delivery_state','legacy_unverified')}
+            if row['id'] in records else row for row in messages]
 
 
 def timestamp(event):

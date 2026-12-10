@@ -330,6 +330,8 @@ class ProjectSource:
                 self.versions[key] = version
                 if key=='state' and value[key].get('cli_confirmed_at')!=previous.get('state',{}).get('cli_confirmed_at'):
                     self.versions.pop('messages',None)
+                if key=='awaiting_cli_ids':
+                    self.versions.pop('messages',None)
                 if key == 'config':self.next_metadata = 0
                 if key=='state' and value[key].get('session_id')!=previous.get('state',{}).get('session_id'):
                     self.versions.pop('messages',None)
