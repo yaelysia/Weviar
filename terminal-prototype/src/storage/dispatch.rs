@@ -14,6 +14,28 @@ pub(crate) struct Endpoint {
     pub name: String,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub object_id: Option<Value>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub cloud: Option<CloudEndpoint>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CloudEndpoint {
+    pub remote:String,
+    pub revision:String,
+}
+
+impl Endpoint {
+    pub(crate) fn cloud(reference:&super::remote_cloud::CloudRef,owner:MemberRef,v:&Value,write:bool)->Result<Self>{
+        ensure!(v["path_error"].is_null()||v["path_error"]==false||v["path_error"]=="","云盘路径有歧义，请重新选择。");
+        ensure!(v["native_path"]!=true,"云盘不提供本机原生路径。");
+        let path=v["path"].as_str().filter(|s|!s.bytes().any(|b|b<32)).context("云盘路径无效。")?;
+        let wire=locations::posix_normal(path);
+        let name=wire.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_owned();
+        ensure!(write||!matches!(name.as_str(),""|"."|".."),"请选择云盘内的文件或目录。");
+        Ok(Self{owner,native:String::new(),wire,name,object_id:v.get("object_id").filter(|v|!v.is_null()).cloned(),
+            cloud:Some(CloudEndpoint{remote:reference.remote.clone(),revision:reference.revision.clone()})})
+    }
 }
 
 fn wire_path(path:&Path)->Result<String>{
@@ -91,14 +113,23 @@ impl Runtime {
         if !write{
             ensure!(!loc.name.is_empty()&&wire.trim_end_matches('/').rsplit('/').next()==Some(loc.name.as_str()),"选定名称与物理路径不同，请使用原有复制方式。");
         }
-        Ok(Endpoint{owner,native,wire,name:loc.name,object_id:v.get("object_id").filter(|v|!v.is_null()).cloned()})
+        Ok(Endpoint{owner,native,wire,name:loc.name,object_id:v.get("object_id").filter(|v|!v.is_null()).cloned(),cloud:None})
     }
 
     /// Rebind only to the current incarnation and pairing on this executor.
     /// The executor subsequently acquires its own resource grants in copy_impl.
     pub(crate) fn dispatch_location(&self,host:&impl Host,ep:&Endpoint,local:&MemberRef,write:bool)->Result<Value>{
         ep.owner.check(&self.state)?;
-        let mut v=if ep.owner==*local{
+        let mut v=if let Some(cloud)=&ep.cloud{
+            ensure!(ep.owner==*local&&ep.native.is_empty(),"云盘任务必须由配置所属节点执行。");
+            let exe=self.program()?;
+            self.check_cloud_revision(&exe,&cloud.revision)?;
+            let names=self.remotes(&exe,false)?;
+            let v=json!({"source":format!("remote/{}",cloud.remote),"path":ep.wire,"cloud_revision":cloud.revision});
+            let loc=locations::resolve(self,host,&v,&mut Env::new(),&names)?;
+            ensure!(loc.path==ep.wire&&loc.name==ep.name,"云盘位置已变化，请重新选择。");
+            v
+        }else if ep.owner==*local{
             let exe=self.program()?;
             ensure!(native::standard_local(&exe,&Env::new()),"执行端本机路径编码不支持原生派发。");
             let physical=PathBuf::from(&ep.native);

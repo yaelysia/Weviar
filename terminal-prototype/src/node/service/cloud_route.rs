@@ -19,7 +19,10 @@ pub(super) struct Catalogs {
 
 impl Node {
     fn cloud_samples(&self,refresh:bool)->Result<(Vec<Sample>,Vec<String>)>{
-        let profiles=mesh::active(&self.state)?;
+        let profiles=match mesh::active(&self.state){
+            Ok(profiles)=>profiles,
+            Err(e)=>return Ok((vec![],vec![format!("远端云盘暂不可查询：{e}")])),
+        };
         let peers=runtime::Host::peers(self)?;
         let mut result=Vec::new();
         let mut warnings=Vec::new();

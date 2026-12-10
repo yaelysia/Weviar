@@ -561,6 +561,14 @@ impl Runtime {
         } else {
             None
         };
+        for location in [&req["source"],&req["destination"]] {
+            if location["source"].as_str().is_some_and(|s|s.starts_with("remote/")) {
+                if let Some(revision)=location.get("cloud_revision"){
+                    let key=self.check_cloud_revision(&exe,revision.as_str().context("云盘配置代次无效。")?)?;
+                    ensure!(config.as_ref()==Some(&key),"云盘配置已变化，请重新选择。");
+                }
+            }
+        }
         let names = if uses_remote {
             rclone::remotes(&exe, &env)?
         } else {

@@ -60,12 +60,16 @@ impl Node {
         let source=v["source"]["source"].as_str().context("无效的来源。")?;
         let destination=v["destination"]["source"].as_str().context("无效的目标。")?;
         let physical=|s:&str|s=="local"||s.starts_with("peer/");
-        if !physical(source)||!physical(destination)||destination=="local"{
+        let remote_cloud=source.starts_with("cloud/")||destination.starts_with("cloud/");
+        if remote_cloud{
+            ensure!((physical(source)||source.starts_with("cloud/"))&&(physical(destination)||destination.starts_with("cloud/")),
+                "不同节点上的云盘之间暂不支持直接复制。");
+        }else if !physical(source)||!physical(destination)||destination=="local"{
             ensure!(v["request_id"].is_null(),"此复制使用本地执行路径，不支持远端派单编号。");
             return local_copy();
         }
         let origin=match MemberRef::local(&self.state){Ok(m)=>m,Err(_)=>{
-            ensure!(v["request_id"].is_null(),"当前未加入织域，无法提交远端派单。");return local_copy();
+            ensure!(!remote_cloud&&v["request_id"].is_null(),"当前未加入织域，无法提交远端派单。");return local_copy();
         }};
         let supplied=v.get("request_id").filter(|v|!v.is_null());
         let id=match supplied{
@@ -84,17 +88,30 @@ impl Node {
         let peer_ids=[source,destination].into_iter().filter_map(|s|s.strip_prefix("peer/")).collect::<Vec<_>>();
         // Mixed-version peers stay on the original controller-side path.
         if !peer_ids.iter().all(|id|self.dispatch_cap(id,"storage.dispatch.v1")){
-            ensure!(supplied.is_none(),"参与节点缺少远端派单能力；请升级或使用不带派单编号的原有复制。");
+            ensure!(!remote_cloud&&supplied.is_none(),"参与节点缺少远端派单能力；请升级或使用不带派单编号的原有复制。");
             return local_copy();
         }
-        let from=self.storage.dispatch_endpoint(self,&v["source"],false,&origin)?;
-        let to=self.storage.dispatch_endpoint(self,&v["destination"],true,&origin)?;
+        // Resolve cloud ownership before physical path proof/temporary files.
+        // A different-owner cloud-to-cloud copy has no legal executor.
+        let cloud_endpoint=|location:&Value,write:bool|->Result<Option<Endpoint>>{
+            let Some(id)=location["source"].as_str().filter(|s|s.starts_with("cloud/"))else{return Ok(None);};
+            let (reference,owner,_)=self.cloud_binding(id,&location["connection"])?;
+            Ok(Some(Endpoint::cloud(&reference,owner,location,write)?))
+        };
+        let from_cloud=cloud_endpoint(&v["source"],false)?;
+        let to_cloud=cloud_endpoint(&v["destination"],true)?;
+        if let (Some(a),Some(b))=(&from_cloud,&to_cloud){
+            ensure!(a.owner==b.owner,"不同节点上的云盘之间暂不支持直接复制。");
+        }
+        let from=match from_cloud{Some(ep)=>ep,None=>self.storage.dispatch_endpoint(self,&v["source"],false,&origin)?};
+        let to=match to_cloud{Some(ep)=>ep,None=>self.storage.dispatch_endpoint(self,&v["destination"],true,&origin)?};
         let directory=v["directory"].as_bool().context("请选择要复制的文件或目录。")?;
         let mut failures=Vec::new();
         // Target pull is preferred, then source push. No network copy is
         // attempted during preparation and no alternate executor is chosen
         // once the outbound journal has been published.
-        for executor in [&to.owner,&from.owner]{
+        let executors=if from.cloud.is_some(){vec![&from.owner]}else if to.cloud.is_some(){vec![&to.owner]}else{vec![&to.owner,&from.owner]};
+        for executor in executors{
             if executor==&origin{continue;}
             let s=Submission{request_id:id.clone(),issued_at:issued,origin:origin.clone(),executor:executor.clone(),
                 source:from.clone(),destination:to.clone(),directory,selection:selection(v)};
@@ -124,7 +141,7 @@ impl Node {
         }
         // The original local-to-remote copy is already a source push; keep
         // that valid route when the destination cannot pull from this node.
-        ensure!(supplied.is_none(),"没有可确认的远端执行路线：{}",failures.join("；"));
+        ensure!(!remote_cloud&&supplied.is_none(),"没有可确认的远端执行路线：{}",failures.join("；"));
         if source=="local"{return local_copy();}
         // A controller not owning either endpoint can still execute the old
         // route; D1 supplies grants wherever the owners support them.
@@ -138,6 +155,11 @@ impl Node {
         let local=MemberRef::local(&self.state)?;
         ensure!(local==s.executor&&(s.source.owner==local||s.destination.owner==local),"派单与本机资源身份不匹配。");
         s.origin.check(&self.state)?;
+        for endpoint in [&s.source,&s.destination]{
+            if endpoint.cloud.is_some(){
+                ensure!(endpoint.owner==local,"云盘凭据及流量账本必须留在执行节点。");
+            }
+        }
         let source=self.storage.dispatch_location(self,&s.source,&local,false)?;
         let destination=self.storage.dispatch_location(self,&s.destination,&local,true)?;
         Ok(json!({"action":"storage-copy","source":source,"destination":destination,"directory":s.directory}))
@@ -245,7 +267,8 @@ impl Node {
             if terminal_record(&record){finished+=1;if finished>12{continue;}}
             record["source"]=s.selection["source"].clone();
             record["destination"]=s.selection["destination"].clone();
-            record["target"]=json!(format!("{}/{}",s.selection["destination"]["path"].as_str().unwrap_or("").trim_end_matches('/'),s.source.name));
+            let parent=s.selection["destination"]["path"].as_str().unwrap_or("");
+            record["target"]=json!(if parent.is_empty(){s.source.name.clone()}else{format!("{}/{}",parent.trim_end_matches('/'),s.source.name)});
             record["owner_device"]=json!(s.executor.device);
             record["owner"]=serde_json::to_value(&s.executor)?;
             record["dispatch_phase"]=row["phase"].clone();
