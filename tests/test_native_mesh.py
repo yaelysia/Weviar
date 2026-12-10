@@ -786,6 +786,201 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             self.assertEqual(a.mcp('read_file', {'location': location(new, 'sample.txt')})['text'], 'replacement')
 
     @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
+    def test_member_update_uses_one_download_and_offline_install_with_rollback(self):
+        import zipfile
+        rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
+        repository = Path(__file__).resolve().parents[1]
+        manifest = json.loads((repository / 'wevia-release.json').read_text())
+        with tempfile.TemporaryDirectory() as routes:
+            a, b, c = (MeshNode(self, routes, ch, autostart=False) for ch in 'abc')
+            fixture = a.home / 'release-fixture'
+            fixture.mkdir()
+            downloads = fixture / 'downloads.log'
+            permit = fixture / 'permit'
+            # Only the provider has a working release client. The receiver
+            # scripts record accidental attempts to contact GitHub.
+            (a.home / 'gh').write_text(f'#!{sys.executable}\n' + r'''
+import json, sys, shutil, time
+from pathlib import Path
+root=Path(__file__).parent/'release-fixture'
+args=sys.argv[1:]
+if args[0]=='api' and args[1].startswith('repos/yaelysia/Weviar/releases/'):
+    print((root/'release.json').read_text())
+elif args[:2]==['release','download']:
+    with (root/'downloads.log').open('a') as log:
+        log.write(args[2]+'\n')
+    deadline=time.monotonic()+60
+    while not (root/'permit').exists():
+        if time.monotonic()>deadline: sys.exit(3)
+        time.sleep(.05)
+    shutil.copyfile(root/'asset.zip', args[-1])
+else:
+    sys.exit(2)
+''')
+            (a.home / 'gh').chmod(0o700)
+            for node in (b, c):
+                (node.home / 'gh').write_text(f'#!{sys.executable}\n' + r'''
+import sys
+from pathlib import Path
+args=sys.argv[1:]
+if (args and args[0]=='api' and 'repos/yaelysia/Weviar/releases/' in ' '.join(args)) or args[:2]==['release','download']:
+    with (Path(__file__).parent/'unexpected-release.log').open('a') as log:
+        log.write(' '.join(args)+'\n')
+sys.exit(2)
+''')
+                (node.home / 'gh').chmod(0o700)
+                # Fail closed if an updater attempts unauthenticated HTTPS
+                # after its GH command fails. Loopback health stays direct.
+                node.env.update(HTTPS_PROXY='http://127.0.0.1:1',
+                                HTTP_PROXY='http://127.0.0.1:1',
+                                https_proxy='http://127.0.0.1:1',
+                                http_proxy='http://127.0.0.1:1',
+                                NO_PROXY='localhost,127.0.0.1',
+                                no_proxy='localhost,127.0.0.1')
+            for node in (a,b,c):
+                (node.app/'wevia-release.json').write_text(json.dumps({**manifest,'version':'1.2.3'}))
+                (node.home/'rclone').symlink_to(rclone)
+                (node.home/'rclone.conf').touch()
+                node.restart()
+
+            def stop_current(node):
+                # A successful trial or rollback starts a new PID, which is
+                # not the original fixture child. Stop the selected state.
+                pidfile=node.state/'node.pid'
+                if pidfile.is_file():
+                    pid=pidfile.read_text().strip()
+                    (node.state/f'node-stop-{pid}').touch()
+                    deadline=time.monotonic()+15
+                    while pidfile.is_file() and time.monotonic()<deadline:
+                        time.sleep(.05)
+            self.addCleanup(stop_current,b)
+            self.addCleanup(stop_current,c)
+            a.op('mesh-create')
+            a.op('mesh-accept',code=b.op('mesh-join-request')['code'])
+            a.op('mesh-accept',code=c.op('mesh-join-request')['code'])
+            for left,right in ((a,b),(a,c),(b,a)):
+                left.ssh_config(right)
+            def bound(node,other,cap):
+                def ready(raw):
+                    panel=json.loads(raw)
+                    row=next((p for p in panel['peers'] if p['endpoint']==other.endpoint),{})
+                    return cap in ((row.get('result') or {}).get('node') or {}).get('capabilities',[])
+                panel=json.loads(node.await_get('/api/nodes',200,ready))
+                return next(p['connection'] for p in panel['storage_devices'] if p['id']=='peer/'+other.endpoint)
+            conn_b=bound(a,b,'node.update-staged.v1')
+            conn_c=bound(a,c,'node.update-staged.v1')
+            conn_a=bound(b,a,'node.update-provider.v1')
+
+            def release(version,broken=False):
+                archive=fixture/'asset.zip'
+                with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as out:
+                    if broken:
+                        info=zipfile.ZipInfo('wevia')
+                        info.create_system=3
+                        info.external_attr=0o100755<<16
+                        out.writestr(info,b'#!/bin/sh\nexit 1\n')
+                    else:
+                        out.write(a.exe,'wevia')
+                    out.writestr('app/wevia-release.json',json.dumps({**manifest,'version':version}))
+                    out.writestr('app/web/nodes.html','<title>fixture</title>')
+                    for component in ('workbench','workbench-terminal'):
+                        out.writestr('app/terminal-bin/linux-x86_64/'+component,b'fixture component')
+                asset={'name':manifest['archives']['linux-x86_64'].format(version=version),
+                       'size':archive.stat().st_size,
+                       'digest':'sha256:'+hashlib.sha256(archive.read_bytes()).hexdigest()}
+                (fixture/'release.json').write_text(json.dumps({'tag_name':'v'+version,'draft':False,
+                                                                  'prerelease':False,'assets':[asset]}))
+                return {'repository':manifest['repository'],'version':version,'target':'linux-x86_64',**asset}
+            package=release('1.2.4')
+            before={}
+            for node in (b,c):
+                code,raw=node.request('GET','/api/node-health')
+                self.assertEqual(code,200)
+                before[node.endpoint]=json.loads(raw)
+
+            # The receiving node, not the provider, owns the installation
+            # input. Exercise a full-length corrupt scratch file first.
+            def member(node):
+                p=node.profile()
+                return {'device':p['endpoint'],'member':p['member'],'incarnation':p['incarnation'],'account':p['ssh_user']}
+            bad={'id':'4'*32,'provider':member(a),'recipient':member(b),'package':package}
+            prepared=a.op('node-manage',endpoint=b.endpoint,connection=conn_b,
+                          operation='update-stage-prepare',params={'request':bad})
+            self.assertEqual(prepared['phase'],'prepared')
+            scratch=b.state/'updates/incoming'/bad['id']/'upload.zip'
+            with scratch.open('wb') as out:
+                out.truncate(package['size'])
+            code,error=a.action({'action':'node-manage','endpoint':b.endpoint,'connection':conn_b,
+                                 'operation':'update-stage-install','params':{'request':bad}},a.csrf,timeout=45)
+            self.assertNotEqual(code,200,error)
+            self.assertIn('SHA-256',error['error'])
+            self.assertFalse((scratch.parent/'sealed.zip').exists())
+            self.assertEqual(json.loads((b.state/'updates/current.json').read_text())['version'],'1.2.3')
+
+            try:
+                # First target is also the access node. It delegates the
+                # download to another member and has no usable GitHub client.
+                first=b.mcp('call_capability',{'id':'device.update.install','arguments':{
+                    'device':'local','version':'1.2.4','provider_device':a.endpoint,
+                    'provider_connection':conn_a,'request_id':'5'*32}})
+                second=a.op('update-distribute',endpoint=c.endpoint,connection=conn_c,
+                            provider='local',version='1.2.4',request_id='6'*32)
+                self.assertEqual(first['provider']['device'],a.endpoint)
+                self.assertEqual(second['provider']['device'],a.endpoint)
+                self.assertEqual(first['request_id'],'5'*32)
+                self.assertEqual(second['request_id'],'6'*32)
+                again=a.op('update-distribute',endpoint=c.endpoint,connection=conn_c,
+                           provider='local',version='1.2.4',request_id='6'*32)
+                self.assertEqual(again['request_id'],second['request_id'])
+                # Both jobs were accepted, but no browser needs to remain
+                # connected. The provider must not restart during delivery.
+                code,error=a.action({'action':'node-restart'},a.csrf)
+                self.assertNotEqual(code,200,error)
+            finally:
+                permit.touch()
+            def wait_job(id,timeout=200):
+                deadline=time.monotonic()+timeout
+                row={}
+                while time.monotonic()<deadline:
+                    row=a.op('update-distribution-status',request_id=id)
+                    if row.get('phase') in ('complete','error','unknown'):
+                        return row
+                    time.sleep(.25)
+                self.fail(f'update distribution timed out: {row}\n{a.diagnostics()}')
+            for node,id in ((b,'5'*32),(c,'6'*32)):
+                result=wait_job(id)
+                self.assertEqual(result['phase'],'complete',result)
+                code,raw=node.request('GET','/api/node-health')
+                self.assertEqual(code,200)
+                health=json.loads(raw)
+                self.assertEqual(health['version'],'1.2.4')
+                for key in ('state_id','endpoint'):
+                    self.assertEqual(health[key],before[node.endpoint][key])
+                self.assertTrue(health['mesh_ingress'])
+                self.assertFalse((node.home/'unexpected-release.log').exists())
+                self.assertEqual(json.loads((node.state/'updates/current.json').read_text())['version'],'1.2.4')
+                receipt=json.loads((node.state/'updates/incoming'/id/'receipt.json').read_text())
+                self.assertEqual(receipt['phase'],'complete')
+            self.assertEqual(downloads.read_text().splitlines(),['v1.2.4'])
+            # A verified but nonstarting newer release must go through the
+            # very same rollback path. Neither receiver may download it.
+            release('1.2.5',broken=True)
+            conn_b=bound(a,b,'node.update-staged.v1')
+            a.op('update-distribute',endpoint=b.endpoint,connection=conn_b,
+                 provider='local',version='1.2.5',request_id='7'*32)
+            result=wait_job('7'*32)
+            self.assertEqual(result['phase'],'error',result)
+            self.assertIn('已恢复旧版',result['message'])
+            code,raw=b.request('GET','/api/node-health')
+            self.assertEqual(code,200)
+            health=json.loads(raw)
+            self.assertEqual(health['version'],'1.2.4')
+            self.assertEqual(health['state_id'],before[b.endpoint]['state_id'])
+            self.assertEqual(health['endpoint'],before[b.endpoint]['endpoint'])
+            self.assertFalse((b.home/'unexpected-release.log').exists())
+            self.assertEqual(downloads.read_text().splitlines(),['v1.2.4','v1.2.5'])
+
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
     def test_member_storage_pool_copy_and_retirement(self):
         rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
         with tempfile.TemporaryDirectory() as routes:

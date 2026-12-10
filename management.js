@@ -90,7 +90,7 @@ const nodeManagement = (() => {
         for(const p of providerChoices(exclude)){
             const option=create('option',p.name);option.value=p.id;select.append(option);
         }
-        select.value=choice;select.disabled=pending;
+        select.value=choice;
         select.addEventListener('change',()=>change(select.value));
         return select;
     }
@@ -163,7 +163,7 @@ const nodeManagement = (() => {
                 singleCatalog=null;
                 // Rebind the management page only after the original task
                 // confirms the running version. The backend verified identity.
-                await refreshDevice(device).catch(()=>{});
+                await Promise.resolve(refreshDevice(device)).catch(()=>{});
                 if(current()){target=bindTarget(device.id);await draw(ticket);}
             }
         }finally{if(current())setPending(false);}
