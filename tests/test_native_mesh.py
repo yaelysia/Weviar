@@ -178,11 +178,20 @@ from pathlib import Path
 args=sys.argv[1:]
 exe=REAL_SSH
 ports=CONTROL_PORTS
-if ('-W' not in args and '__owner-relay' not in args[-1]) or '-F' not in args:
+discovery='curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:'
+address_tail=args[-1].removeprefix(discovery)
+readonly_info=(args[-1].startswith(discovery) and address_tail.endswith('/api/node-info')
+               and address_tail.removesuffix('/api/node-info').isdigit())
+if ('-W' not in args and '__owner-relay' not in args[-1] and not readonly_info) or '-F' not in args:
     os.execv(exe,[exe,*args])
 config=Path(args[args.index('-F')+1]).read_text()
 endpoint=next(line.split()[1] for line in config.splitlines() if line.lstrip().startswith('HostName '))
 if endpoint not in ports:
+    os.execv(exe,[exe,*args])
+if readonly_info:
+    # The first strict relay handshake can precede accept-new host-key
+    # discovery. This existing GET fallback uses the peer's panel port too.
+    args[-1]=discovery+str(ports[endpoint])+'/api/node-info'
     os.execv(exe,[exe,*args])
 address=f'127.0.0.1:{ports[endpoint]}'
 if '-W' in args:
@@ -293,6 +302,34 @@ sys.exit(ssh.wait())
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux OpenSSH integration fixture")
+class LegacyPortFixtureTest(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'the Unix SSH fixture uses executable scripts')
+    def test_initial_readonly_discovery_uses_the_selected_fixture_port(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            real=root/'record-ssh'
+            real.write_text('#!'+sys.executable+'\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n')
+            real.chmod(0o700)
+            node=MeshNode.__new__(MeshNode)
+            node.state=root/'state';node.state.mkdir()
+            node.home=root/'home';node.home.mkdir()
+            (node.state/'receiver.json').write_text('{}')
+            (node.home/'ssh').touch()
+            remote=SimpleNamespace(endpoint='e'*64,port=43219)
+            with patch.object(shutil,'which',return_value=str(real)):
+                node.enable_legacy([remote])
+            config=root/'peer.conf'
+            config.write_text('Host peer\n HostName '+remote.endpoint+'\n')
+            discovery='curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:18769/api/node-info'
+            for command,expected in [(discovery,discovery.replace(':18769/',':43219/')),
+                                     ('curl --data-binary @- http://127.0.0.1:18769/api/node-manage',None)]:
+                reply=subprocess.run([str(node.home/'ssh'),'-F',str(config),'-n','-T','peer',command],
+                                     capture_output=True,text=True,check=True)
+                self.assertEqual(json.loads(reply.stdout)[-1],expected or command)
+
+
 class MeshTransportTest(unittest.TestCase):
     def test_cli_generates_request_for_the_selected_node(self):
         with tempfile.TemporaryDirectory() as routes:

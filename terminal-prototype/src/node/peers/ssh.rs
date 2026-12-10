@@ -215,7 +215,12 @@ impl Peers {
                         "version":value["version"].as_str().unwrap_or("")});
                     if value["mesh_migration_version"] == 1 { node["mesh_migration_version"] = 1.into(); }
                     let windows_pipe=info.platform=="windows" && info.capabilities.iter().any(|cap|cap==WINDOWS_MANAGEMENT_PIPE||cap==WINDOWS_NATIVE_MANAGEMENT_PIPE);
-                    if (shared || windows_pipe) && value["control_version"] == 1 {
+                    let unix_relay=matches!(info.platform.as_str(),"linux"|"darwin")
+                        && info.capabilities.iter().any(|cap|cap==peer_control::UNIX_MANAGEMENT_RELAY);
+                    // A cold GET can establish host trust before the strict
+                    // relay is opened. Preserve its advertised relay support;
+                    // control() still authenticates that relay before any POST.
+                    if (shared || windows_pipe || unix_relay) && value["control_version"] == 1 {
                         node["control_version"] = 1.into();
                     }
                     message.clear();
@@ -521,4 +526,32 @@ fn legacy(
         Ok(bytes)
     }
     Ok((status, read(&mut stdout)?, read(&mut stderr)?))
+}
+
+#[cfg(all(test,unix))]
+mod discovery_tests {
+    use super::*;
+    #[test]
+    fn cold_readonly_probe_preserves_only_advertised_owner_relay() {
+        for relay in [false,true] {
+            let temp=tempfile::tempdir().unwrap();
+            let id="b".repeat(64);
+            write_json(&temp.path().join("nodes.json"),&json!([{"endpoint":id,"ssh_user":"fixture"}])).unwrap();
+            let mut caps=vec!["node.management.v1"];
+            if relay {caps.push(peer_control::UNIX_MANAGEMENT_RELAY);}
+            let reply=json!({"protocol":1,"endpoint":id,"name":"fixture","platform":"linux",
+                "control_version":1,"mesh_migration_version":1,"capabilities":caps});
+            let script=temp.path().join("cold-ssh.sh");
+            // Strict relay before host discovery fails; the existing readonly
+            // GET succeeds. No write transport is substituted by this fixture.
+            fs::write(&script,format!("case \"$1\" in -n) printf '%s\\n' '{reply}';; *) exit 255;; esac\n")).unwrap();
+            let argv=vec!["/bin/sh".into(),script.to_string_lossy().into_owned(),"-tt".into(),"peer".into()];
+            let peers=Peers::open(temp.path().into(),18769,Arc::new(move|_,_|Ok(argv.clone()))).unwrap();
+            let (token,_)=peers.pairing(&id).unwrap();
+            let result=peers.probe(&id,"fixture",&token).unwrap();
+            assert_eq!(result["node"]["mesh_migration_version"],1);
+            assert_eq!(result["node"]["control_version"]==1,relay);
+            assert!(result["directory"].is_null());
+        }
+    }
 }
