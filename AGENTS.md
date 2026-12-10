@@ -15,6 +15,10 @@ Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行�
 
 ## 工程边界
 
+- Android 原生节点方案见 `docs/ANDROID_NATIVE_PLAN.md`。共享成员/名册与原生认证在 `crates/weviar-core`；Android 平台层在 `android/`。原生成员不伪造 SSH 账号，桌面保留原 SSH 路径。v1 历史签名序列化保持原样；启用 v2 原生资料前，参与同步的节点及 Windows SSH 授权助手都须支持 v2，不在普通启动时自动升级名册。
+- 原生入口使用成员绑定的标准 mTLS 和受限 NativeTunnel。执行账户由所属节点固定，远端不能指定账户或代理任意 localhost 管理接口。MCP 继续通过现有能力目录接入，不新增成员写操作或独立 Android MCP 服务。
+- Android 测试默认使用合成成员和明确选定的模拟器；真机是否可用以当前用户指令为准。已登记上层项目目录覆盖其子目录，不重复登记实验/缓存目录。中间构建产物集中在忽略目录，阶段结束归档关键结果并清理本次临时文件和进程。
+
 - 所有节点拥有同一控制面板。Pigeons/Iroh 负责连通，OpenSSH 负责账户授权与主机密钥校验。共享发现只用于定位设备，成员名册用于配置受管访问。本机可从面板或 CLI 生成入域申请码。创建、接纳、退出和退役由面板办理，不在 MCP 增加或映射成员写操作。管理写请求绑定目标及当前连接代次，断线后不自动重放不确定结果。
 - Web 入口沿用 nodes.html/nodes.js/storage.js/management.js。正式节点从 terminal-prototype/src/bin/wevia.rs 进入 node/http.rs，业务编排在 node/service.rs，SSE 共享采样在 node/events.rs。系统接口见 system.rs 和 system/，Python 专项组件按需要使用 ABI 3 动态库。回环账户、进程启动身份与管理连接代次在执行端校验。
 - 成员与接入见 `node/mesh.rs`、`node/mesh_gateway.rs`，SSH 控制连接见 `node/peers.rs`、`peer_control.rs`。旧配对迁入失败时保留原连接，并在成员页显示最近一次失败原因。成员名册缓存保存文件标识与已验证的数据，并及时释放读句柄供 Windows 原子替换。Windows 系统主机公钥探测失败时，复用已有 Git for Windows 的探测器，仍探测本机实际 SSH 监听端口。
