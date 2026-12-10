@@ -87,7 +87,7 @@ pub(super) fn prove(exe:&Path,env:&Env,alias:&str,grant:&Value)->Result<()>{
 }
 
 pub(super) fn acquire<'a,H:Host>(rt:&Runtime,host:&'a H,id:&str,exe:&Path,env:&Env,source:&Location,target:&Location,required:bool)->Result<Grants<'a,H>>{
-    let executor=host.resource_member()?;
+    let executor=if source.peer.is_some()||target.peer.is_some(){host.resource_member()?}else{None};
     let mut result=Grants {host,state:rt.state.clone(),id:id.into(),executor,held:vec![],arguments:BTreeMap::new(),_guard:None,adopted:false};
     if result.executor.is_none(){ensure!(!required||(source.peer.is_none()&&target.peer.is_none()),"本机尚未加入织域。");return Ok(result);}
     let mut groups:BTreeMap<String,(&Peer,String,Vec<WireClaim>)>=BTreeMap::new();

@@ -1,0 +1,101 @@
+//! Physical endpoint references are independent of the controller's pairing.
+use super::{copy, locations, native, reservation::{MemberRef, WireClaim}, resource_transfer, rclone::{self, Env}, runtime::{Host, Runtime}};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Endpoint {
+    pub owner: MemberRef,
+    pub native: String,
+    pub wire: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub object_id: Option<Value>,
+}
+
+fn wire_path(path:&Path)->Result<String>{
+    let raw=path.to_str().context("路径不是有效文本。")?;
+    #[cfg(windows)]
+    let wire=format!("/{}",raw.replace('\\',"/"));
+    #[cfg(not(windows))]
+    let wire=raw.to_owned();
+    ensure!(super::helper::native_path(&wire)?==path,"此本机路径不能安全地转换为 SFTP 路径。");
+    Ok(wire)
+}
+
+impl Runtime {
+    /// Obtain owner-side native path evidence using the already authenticated
+    /// SFTP connection; a display path is never blindly converted into a
+    /// local filesystem path on the chosen executor.
+    pub(crate) fn dispatch_endpoint(&self,host:&impl Host,v:&Value,write:bool,origin:&MemberRef)->Result<Endpoint>{
+        let mut env=Env::new();
+        let loc=locations::resolve(self,host,v,&mut env,&[])?;
+        let exe=self.program()?;
+        let (owner,native,wire)=if let Some(peer)=&loc.peer{
+            ensure!(v["connection"].as_str()==Some(peer.connection.as_str()),"设备连接已变化，请重新选择。");
+            let owner=resource_transfer::peer_owner(peer,&self.state)?;
+            let (raw,ordinary)=copy::sftp_path(&loc,&loc.argument,"")?;
+            ensure!(ordinary,"此路径不能安全地派发。");
+            let ssh=host.ssh(&peer.endpoint,&peer.connection)?;
+            let wire=super::sftp_path::resolve(&ssh,&raw).context("无法确定选定的 SFTP 路径。")?;
+            let alias=loc.argument.split_once(':').context("无效的存储别名。")?.0;
+            let proof_id=rclone::token()?;
+            let reply=host.resource_peer(peer,"resource-reserve",&json!({"executor":origin,"owner":owner,
+                "request_id":proof_id,"scopes":[WireClaim{path:wire.clone(),write}]}))?;
+            let grant=&reply["grant"];
+            let id=grant["id"].as_str().context("资源证明编号无效。")?;
+            let proved=(||->Result<String>{
+                ensure!(grant["owner"]==serde_json::to_value(&owner)?&&grant["executor"]==serde_json::to_value(origin)?&&grant["request_id"]==proof_id,"资源证明身份不匹配。");
+                resource_transfer::prove(&exe,&env,alias,grant)?;
+                let confirmed=host.resource_peer(peer,"resource-confirm",&json!({"executor":origin,"owner":owner,"grant":id}))?;
+                let g=&confirmed["grant"];
+                ensure!(g["id"]==id&&g["confirmed"]==true&&g["claims"]==grant["claims"],"资源证明未确认。");
+                Ok(g["claims"][0]["path"].as_str().context("资源证明缺少原生路径。")?.to_owned())
+            })();
+            let released=host.resource_peer(peer,"resource-release",&json!({"executor":origin,"owner":owner,"grant":id,"cancel":true}));
+            let native=proved?;
+            ensure!(released?["released"]==true,"资源证明尚未释放。");
+            (owner,native,wire)
+        }else{
+            ensure!(loc.source=="local"&&native::standard_local(&exe,&env)&&native::plain_local_path(Path::new(&loc.path)),"此本机路径不能安全地派发。");
+            let physical=copy::canonical(Path::new(&loc.path))?;
+            ensure!(physical.exists(),"选定的本机路径不存在。");
+            let wire=wire_path(&physical)?;
+            (origin.clone(),physical.to_str().context("无效的本机路径。")?.to_owned(),wire)
+        };
+        if !write{
+            ensure!(!loc.name.is_empty()&&wire.trim_end_matches('/').rsplit('/').next()==Some(loc.name.as_str()),"选定名称与物理路径不同，请使用原有复制方式。");
+        }
+        Ok(Endpoint{owner,native,wire,name:loc.name,object_id:v.get("object_id").filter(|v|!v.is_null()).cloned()})
+    }
+
+    /// Rebind only to the current incarnation and pairing on this executor.
+    /// The executor subsequently acquires its own resource grants in copy_impl.
+    pub(crate) fn dispatch_location(&self,host:&impl Host,ep:&Endpoint,local:&MemberRef,write:bool)->Result<Value>{
+        ep.owner.check(&self.state)?;
+        let mut v=if ep.owner==*local{
+            let exe=self.program()?;
+            ensure!(native::standard_local(&exe,&Env::new()),"执行端本机路径编码不支持原生派发。");
+            let physical=PathBuf::from(&ep.native);
+            ensure!(physical.is_absolute()&&native::plain_local_path(&physical)&&copy::canonical(&physical)?==physical,"本机物理路径已变化。");
+            ensure!(super::helper::native_path(&ep.wire).and_then(|p|copy::canonical(&p))?==physical,"SFTP 与本机路径不再一致。");
+            ensure!(if write{physical.is_dir()}else{physical.exists()},"选定位置已不存在或类型不符。");
+            if !write{ensure!(physical.file_name().and_then(|n|n.to_str())==Some(ep.name.as_str()),"来源名称已变化。");}
+            json!({"source":"local","path":ep.native})
+        }else{
+            let peers=host.peers()?;
+            let peer=peers.iter().find(|p|p.endpoint==ep.owner.device&&p.mesh_member.as_deref()==Some(ep.owner.member.as_str())&&p.mesh_incarnation.as_deref()==Some(ep.owner.incarnation.as_str())).context("执行端无法访问选定成员。")?;
+            ensure!(resource_transfer::peer_owner(peer,&self.state)?==ep.owner&&host.resource_supported(peer)?,"执行端缺少当前成员的受管 SFTP 能力。");
+            let v=json!({"source":format!("peer/{}",peer.endpoint),"path":ep.wire,"connection":peer.connection});
+            let loc=locations::resolve(self,host,&v,&mut Env::new(),&[])?;
+            let (raw,ordinary)=copy::sftp_path(&loc,&loc.argument,"")?;
+            ensure!(ordinary&&super::sftp_path::resolve(&host.ssh(&peer.endpoint,&peer.connection)?,&raw).as_deref()==Some(ep.wire.as_str()),"执行端看到的物理路径与选定路径不同。");
+            v
+        };
+        if !write{if let Some(id)=&ep.object_id{v["object_id"]=id.clone();}}
+        Ok(v)
+    }
+}

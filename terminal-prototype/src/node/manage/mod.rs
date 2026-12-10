@@ -22,6 +22,7 @@ pub trait Host {
     fn project_agent(&self, _action: &str, _params: &Value) -> Result<Value> { bail!("项目 Agent 不可用") }
     fn github_owner(&self, params: &Value) -> Result<Value>;
     fn operate(&self, request: &Value) -> Result<Value>;
+    fn owned_storage(&self,request:&Value)->Result<Value>{self.operate(request)}
     fn terminal(&self, endpoint: &str, action: &str, id: &str) -> Result<Value>;
     fn snapshots(&self) -> &Snapshots;
     fn manage_peers(&self) -> Vec<Value>;
@@ -69,6 +70,8 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         | "terminal-list"
         | "terminal-new" => &[],
         "storage-mkdir" => &["parent", "name"],
+        "transfer-prepare" | "transfer-submit" => &["submission"],
+        "transfer-receipt" => &["request_id","origin","executor"],
         "resource-reserve" => &["executor","owner","request_id","scopes"],
         "resource-confirm" => &["executor","owner","grant"],
         "resource-release" => &["executor","owner","grant","cancel"],
@@ -303,6 +306,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             );
             h.terminal("local", action, p["session_id"].as_str().unwrap_or(""))
         }
+        "transfer-prepare" | "transfer-submit" | "transfer-receipt" |
         "resource-reserve" | "resource-confirm" | "resource-release" =>
             h.operate(&json!({"action":format!("storage-{action}"),"params":p})),
         "storage-mkdir" => h.operate(&json!({"action":"storage-mkdir",
@@ -335,10 +339,10 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             tail(&h.state().join(path))
         }
         "transfer-list" => {
-            Ok(json!({"jobs":h.operate(&json!({"action":"storage-status"}))?["jobs"]}))
+            Ok(json!({"jobs":h.owned_storage(&json!({"action":"storage-status"}))?["jobs"]}))
         }
-        "transfer-results" => h.operate(&json!({"action":"storage-results","job":p["job"],"offset":p["offset"]})),
-        "transfer-cancel" => h.operate(&json!({"action":"storage-cancel","job":p["job"]})),
+        "transfer-results" => h.owned_storage(&json!({"action":"storage-results","job":p["job"],"offset":p["offset"]})),
+        "transfer-cancel" => h.owned_storage(&json!({"action":"storage-cancel","job":p["job"]})),
         "task-management-list" => {
             let mut rows=Vec::new();
             for category in ["codex","claude-code","power"] {

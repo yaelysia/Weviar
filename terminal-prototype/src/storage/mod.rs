@@ -5,6 +5,7 @@ pub mod cloud;
 mod controller;
 mod copy;
 pub(crate) mod dispatch_receipt;
+pub(crate) mod dispatch;
 pub mod reservation;
 mod resource_transfer;
 mod disk_listing;

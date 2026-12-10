@@ -70,6 +70,7 @@ pub struct Node {
     claude: Arc<Cache>,
     storage_ready: AtomicBool,
     resource_recovery: AtomicBool,
+    dispatch_recovery: AtomicBool,
 }
 fn accepted() -> Value {
     json!({"accepted":true})
@@ -210,6 +211,7 @@ impl Node {
             claude: Cache::new(json!({"label":"正在检测 Claude Code","message":"","ready":false})),
             storage_ready: false.into(),
             resource_recovery: false.into(),
+            dispatch_recovery: false.into(),
             #[cfg(windows)]
             owner_pipe_version: 0.into(),
         });
@@ -302,6 +304,7 @@ impl Node {
         }
         if self.storage_ready.load(Ordering::Acquire) {
             caps.push("storage.peer-transfer.v1");
+            caps.push("storage.dispatch.v1");
             if storage::reservation::server().is_some(){caps.push("storage.resource-lease.v1");}
         }
         let agents = self.agents.value();
@@ -424,7 +427,7 @@ impl Node {
     pub fn events_panel(&self) -> Result<(Value, bool)> {
         let mut v = self.panel()?;
         v["local_resources"] = self.resources(false);
-        v["storage_status"] = self.storage.status()?;
+        v["storage_status"] = self.dispatch_view()?;
         let mut jobs = json!({});
         for kind in ["claude-code", "codex", "power"] {
             jobs[kind] = manage::job_status(&self.state, kind)?;
@@ -491,6 +494,12 @@ impl Node {
                 let _=node.storage.release_finished_grants(node.as_ref());
                 node.resource_recovery.store(false,Ordering::Release);
             });}else{self.resource_recovery.store(false,Ordering::Release);}
+        }
+        if self.state.join("storage-dispatch-out").is_dir() && !self.dispatch_recovery.swap(true,Ordering::AcqRel){
+            if let Some(node)=self.this.upgrade(){std::thread::spawn(move||{
+                let _=node.refresh_dispatches();
+                node.dispatch_recovery.store(false,Ordering::Release);
+            });}else{self.dispatch_recovery.store(false,Ordering::Release);}
         }
         self.probe(false, false);
         let mesh_result = self.tick_mesh();
@@ -641,6 +650,10 @@ impl Node {
                 self.peers
                     .operate(&json!({"action":"recheck"}), &self.local()?)
             }
+            "storage-copy" => self.dispatch_copy(v),
+            "storage-status" => self.dispatch_view(),
+            "storage-results" | "storage-cancel" => self.dispatch_access(op,v),
+            "storage-transfer-prepare" | "storage-transfer-submit" | "storage-transfer-receipt" => self.dispatch_receive(op,&v["params"]),
             "storage-resource-reserve" => {
                 let p=&v["params"];
                 let executor:storage::reservation::MemberRef=serde_json::from_value(p["executor"].clone())?;
@@ -972,6 +985,7 @@ impl manage::Host for Node {
     fn operate(&self, r: &Value) -> Result<Value> {
         Node::operate(self, r)
     }
+    fn owned_storage(&self,r:&Value)->Result<Value>{self.storage.operate(self,r)}
     fn terminal(&self, id: &str, a: &str, sid: &str) -> Result<Value> {
         Node::terminal(self, id, a, sid, None)
     }
@@ -1067,6 +1081,7 @@ impl manage::Host for Node {
         manage::start_job(&self.app, &self.state, "power", action)
     }
 }
+mod dispatch;
 mod mcp;
 mod workspace_context;
 mod project_agents;
