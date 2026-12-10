@@ -53,6 +53,7 @@ pub struct Runtime {
     finished: Mutex<std::collections::HashSet<String>>,
     helper_recovery: Arc<AtomicBool>,
     helper_checked: Mutex<Option<Instant>>,
+    helper_cursor: AtomicUsize,
     pub(super) jobs: Mutex<()>,
     pub(super) closed: AtomicBool,
 }
@@ -184,6 +185,7 @@ impl Runtime {
             finished: Mutex::new(Default::default()),
             helper_recovery: Arc::default(),
             helper_checked: Mutex::new(None),
+            helper_cursor: AtomicUsize::new(0),
             jobs: Mutex::new(()),
             closed: AtomicBool::new(false),
         }
@@ -220,10 +222,16 @@ impl Runtime {
             *checked = Some(Instant::now());
         }
         let Ok(children) = fs::read_dir(self.folder()) else { return };
+        // Offline receipts must not occupy the same two retry slots forever.
+        let mut children=children.flatten().filter(|entry|valid_id(&entry.file_name().to_string_lossy())).collect::<Vec<_>>();
+        children.sort_by_key(|entry|entry.file_name());
+        if !children.is_empty() {
+            let start=self.helper_cursor.fetch_add(2,Ordering::Relaxed)%children.len();
+            children.rotate_left(start);
+        }
         let mut requests = Vec::new();
-        for entry in children.flatten() {
+        for entry in children {
             let folder = entry.path();
-            if !valid_id(&entry.file_name().to_string_lossy()) { continue; }
             let Ok(receipt) = crate::node::json_file(&folder.join("helper.json")) else { continue };
             let Ok(lock) = OpenOptions::new().read(true).write(true).open(folder.join("worker.lock")) else { continue };
             if lock.try_lock().is_err() { continue; }
