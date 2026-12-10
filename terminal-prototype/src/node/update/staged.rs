@@ -108,10 +108,14 @@ pub(crate) struct Request{
     pub package:Package,
 }
 impl Request{
-    fn validate(&self,app:&Path,state:&Path)->Result<()>{
+    fn identity(&self,state:&Path)->Result<()>{
         ensure!(valid_id(&self.id),"安装包暂存编号无效。");
         self.provider.check(state)?;
         ensure!(self.recipient==MemberRef::local(state)?&&self.provider!=self.recipient,"安装包所属节点身份不匹配。");
+        Ok(())
+    }
+    fn validate(&self,app:&Path,state:&Path)->Result<()>{
+        self.identity(state)?;
         let config=json_file(&app.join("wevia-release.json"))?;
         self.package.validate(&config)?;
         ensure!(self.package.target==arch(),"安装包平台与本机不匹配。");
@@ -169,7 +173,7 @@ fn expire_prepared(root:&Path)->Result<usize>{
 }
 
 pub(crate) fn prepare(app:&Path,state:&Path,request:&Request)->Result<Value>{
-    request.validate(app,state)?;
+    request.identity(state)?;
     let folder=incoming(state,&request.id)?;
     let root=folder.parent().unwrap();
     private_directory(root)?;
@@ -184,6 +188,7 @@ pub(crate) fn prepare(app:&Path,state:&Path,request:&Request)->Result<Value>{
         check_request(&row,request)?;
         row
     }else{
+        request.validate(app,state)?;
         ensure!(count<4,"目标节点的安装包暂存任务已满。");
         let witness=rclone::token()?;
         let row=json!({"request":request,"created":now(),"phase":"prepared","witness":witness});
@@ -192,6 +197,7 @@ pub(crate) fn prepare(app:&Path,state:&Path,request:&Request)->Result<Value>{
     };
     let mut result=json!({"phase":row["phase"],"request":request});
     if row["phase"]=="prepared"{
+        request.validate(app,state)?;
         let witness=row["witness"].as_str().filter(|v|valid_id(v)).context("暂存路径证明无效。")?;
         let path=folder.join("witness");
         // A crash before witness publication can be repaired from the
@@ -228,9 +234,34 @@ fn seal(folder:&Path,package:&Package)->Result<()>{
     Ok(())
 }
 
-// Admission is invoked with the node's existing lifecycle lock held, after
-// checking ordinary/owner-side copy occupancy. The staged installer takes the
-// same operation lock as the direct updater.
+// Hashing/copying an archive may take seconds or minutes. Only the stage
+// lock is held here; do not stall node management, power or copy admission
+// while validating scratch bytes. Admission below rechecks the version and
+// lifecycle after this operation.
+pub(crate) fn seal_request(app:&Path,state:&Path,request:&Request)->Result<()>{
+    let folder=incoming(state,&request.id)?;
+    let guard=lock(&folder.join("stage.lock"))?;
+    guard.lock()?;
+    let mut row=read(&folder)?;
+    check_request(&row,request)?;
+    if matches!(row["phase"].as_str(),Some("installing"|"complete")){return Ok(());}
+    ensure!(row["phase"]=="prepared"&&now().saturating_sub(row["created"].as_u64().unwrap_or(0))<=86400,"安装包暂存请求已结束或过期。");
+    request.validate(app,state)?;
+    if let Err(e)=seal(&folder,&request.package){
+        update(&folder,&mut row,"error",Some(e.to_string()))?;
+        for file in ["witness","upload.zip","sealed.zip"]{let _=fs::remove_file(folder.join(file));}
+        return Err(e);
+    }
+    // The scratch copy is no longer needed. The installer will hash the
+    // sealed snapshot again under the operation lock.
+    for file in ["witness","upload.zip"]{let _=fs::remove_file(folder.join(file));}
+    row["sealed"]=json!(true);
+    record(&folder.join("receipt.json"),&row)?;
+    Ok(())
+}
+
+// Called with the existing node lifecycle lock held. Do not hash large
+// packages here. Only a sealed receipt may launch the detached updater.
 pub(crate) fn admit(app:&Path,state:&Path,request:&Request,workbench:bool)->Result<Option<Child>>{
     let folder=incoming(state,&request.id)?;
     let guard=lock(&folder.join("stage.lock"))?;
@@ -240,12 +271,9 @@ pub(crate) fn admit(app:&Path,state:&Path,request:&Request,workbench:bool)->Resu
     if row["phase"]=="installing"||row["phase"]=="complete"{return Ok(None);}
     ensure!(row["phase"]=="prepared"&&now().saturating_sub(row["created"].as_u64().unwrap_or(0))<=86400,"安装包暂存请求已结束或过期。");
     request.validate(app,state)?;
-    if let Err(e)=seal(&folder,&request.package){
-        update(&folder,&mut row,"error",Some(e.to_string()))?;
-        let _=fs::remove_file(folder.join("upload.zip"));
-        let _=fs::remove_file(folder.join("witness"));
-        return Err(e);
-    }
+    ensure!(row["sealed"]==true&&fs::symlink_metadata(folder.join("sealed.zip")).is_ok_and(|m|m.is_file()&&m.len()==request.package.size),
+        "安装包尚未封存或已变化。");
+    row["admitted_at"]=json!(now());
     update(&folder,&mut row,"installing",None)?;
     let result=spawn(app,state,"install-staged",&request.id,workbench);
     match result{
@@ -257,11 +285,48 @@ pub(crate) fn admit(app:&Path,state:&Path,request:&Request,workbench:bool)->Resu
         }
     }
 }
+// Only a completion report belonging to this exact request or the exact
+// committed installation slot proves success. A matching version alone
+// could have come from a different update.
+fn interrupted_committed(row:&Value,status:&Value,current:&Value)->bool{
+    let request=&row["request"];
+    if status["request_id"]!=request["id"]||status["latest"]!=request["package"]["version"]{return false;}
+    if status["phase"]=="complete"{return true;}
+    status["phase"]=="switching"&&status["slot"].is_string()&&status["slot"]==current["slot"]
+        &&current["version"]==request["package"]["version"]
+}
+fn recover_install(state:&Path,folder:&Path,row:&mut Value)->Result<()>{
+    if row["phase"]!="installing"||now().saturating_sub(row["admitted_at"].as_u64().or_else(||row["created"].as_u64()).unwrap_or(0))<30{return Ok(());}
+    let operation=operation_lock(&state.join("updates"))?;
+    match operation.try_lock(){
+        Ok(())=>(),
+        Err(std::fs::TryLockError::WouldBlock)=>return Ok(()),
+        Err(std::fs::TryLockError::Error(e))=>return Err(e.into()),
+    }
+    let guard=lock(&folder.join("stage.lock"))?;
+    match guard.try_lock(){
+        Ok(())=>(),
+        Err(std::fs::TryLockError::WouldBlock)=>return Ok(()),
+        Err(std::fs::TryLockError::Error(e))=>return Err(e.into()),
+    }
+    *row=read(folder)?;
+    if row["phase"]!="installing"{return Ok(());}
+    let status=json_file(&state.join("updates/status.json")).unwrap_or(Value::Null);
+    let current=json_file(&state.join("updates/current.json")).unwrap_or(Value::Null);
+    if interrupted_committed(row,&status,&current){
+        update(folder,row,"complete",Some("已核实原安装提交记录。".into()))?;
+    }else{
+        update(folder,row,"error",Some("原安装进程已中断，未确认安装成功。请检查目标节点运行版本。".into()))?;
+    }
+    for file in ["witness","upload.zip","sealed.zip"]{let _=fs::remove_file(folder.join(file));}
+    Ok(())
+}
 pub(crate) fn status(state:&Path,request:&Request)->Result<Value>{
-    let row=read(&incoming(state,&request.id)?)?;
+    let folder=incoming(state,&request.id)?;
+    let mut row=read(&folder)?;
     check_request(&row,request)?;
-    ensure!(request.recipient==MemberRef::local(state)?,"安装包所属节点身份已变化。");
-    request.provider.check(state)?;
+    request.identity(state)?;
+    recover_install(state,&folder,&mut row)?;
     Ok(json!({"phase":row["phase"],"message":row["message"],"request_id":request.id,"version":request.package.version}))
 }
 pub(super) fn run_install(app:&Path,state:&Path,pid:u32,id:&str,workbench:bool)->Result<()>{
@@ -295,6 +360,39 @@ pub(super) fn run_install(app:&Path,state:&Path,pid:u32,id:&str,workbench:bool)-
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn interrupted_install_recovers_only_its_own_committed_slot()->Result<()>{
+        let dir=tempfile::tempdir()?;
+        let state=dir.path();
+        let folder=state.join("updates/incoming/fixture");
+        fs::create_dir_all(&folder)?;
+        let row=json!({"request":{"id":"one","package":{"version":"9.8.7"}},"phase":"installing","admitted_at":0});
+        let status=json!({"request_id":"one","latest":"9.8.7","slot":"v9.8.7-original","phase":"switching"});
+        let current=json!({"version":"9.8.7","slot":"v9.8.7-original"});
+        assert!(interrupted_committed(&row,&status,&current));
+        assert!(!interrupted_committed(&row,&status,&json!({"version":"9.8.7","slot":"different"})));
+        let mut other=status.clone();other["request_id"]=json!("two");
+        assert!(!interrupted_committed(&row,&other,&current));
+        record(&state.join("updates/status.json"),&status)?;
+        record(&state.join("updates/current.json"),&current)?;
+        record(&folder.join("receipt.json"),&row)?;
+        fs::write(folder.join("sealed.zip"),b"fixture")?;
+        let operation=operation_lock(&state.join("updates"))?;
+        operation.lock()?;
+        let mut active=row.clone();
+        recover_install(state,&folder,&mut active)?;
+        assert_eq!(active["phase"],"installing");
+        drop(operation);
+        recover_install(state,&folder,&mut active)?;
+        assert_eq!(active["phase"],"complete");
+        assert!(!folder.join("sealed.zip").exists());
+        record(&folder.join("receipt.json"),&row)?;
+        record(&state.join("updates/status.json"),&other)?;
+        let mut failed=row;
+        recover_install(state,&folder,&mut failed)?;
+        assert_eq!(failed["phase"],"error");
+        Ok(())
+    }
     #[test]
     fn stage_seals_only_verified_bytes_and_does_not_install_scratch()->Result<()>{
         let dir=tempfile::tempdir()?;

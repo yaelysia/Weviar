@@ -518,9 +518,9 @@ fn install_archive(app:&Path,state:&Path,pid:u32,workbench:bool,archive:&Path,v:
     );
     let next = versions.join(&slot);
     fs::rename(&staging, &next)?;
-    report(json!({"phase":"switching","latest":v}))?;
+    report(json!({"phase":"switching","latest":v,"slot":slot}))?;
     switch(app, state, pid, Some((&next, v, &slot)), workbench)?;
-    report(json!({"phase":"complete","latest":v}))?;
+    report(json!({"phase":"complete","latest":v,"slot":slot}))?;
     prune(&versions, app, &next, process_commands);
     Ok(())
 }

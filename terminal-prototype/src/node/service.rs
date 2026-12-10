@@ -552,6 +552,7 @@ impl Node {
         let status = update::status(&self.state);
         Ok((if install_only {
             matches!(status["phase"].as_str(), Some("downloading" | "switching"))
+                || (status["phase"]=="checking"&&status["request_id"].is_string())
         } else {
             active(&status) || self.distribution_jobs.busy()
         }) || active(&manage::job_status(&self.state, "power")?))

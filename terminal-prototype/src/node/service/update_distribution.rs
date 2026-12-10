@@ -122,8 +122,14 @@ impl Node{
     fn distribution_record(&self,id:&str)->Result<Value>{
         let mut row=super::super::json_file(&record_path(&self.state,id)?)?;
         if phase_active(&row["phase"])&&!self.distribution_jobs.active.lock().unwrap().contains_key(id){
-            row["phase"]=json!("unknown");
-            row["message"]=json!("提供节点已中断，请核对目标版本与原安装回执。");
+            // A worker publishes its terminal receipt before removing its
+            // active entry. Re-read across that boundary instead of showing
+            // an invented interruption for a just-completed job.
+            row=super::super::json_file(&record_path(&self.state,id)?)?;
+            if phase_active(&row["phase"]){
+                row["phase"]=json!("unknown");
+                row["message"]=json!("提供节点已中断，请核对目标版本与原安装回执。");
+            }
         }
         Ok(row)
     }
@@ -303,6 +309,9 @@ impl Node{
             "update-stage-prepare"=>staged::prepare(&self.app,&self.state,&request),
             "update-stage-status"=>staged::status(&self.state,&request),
             "update-stage-install"=>{
+                let status=staged::status(&self.state,&request)?;
+                if matches!(status["phase"].as_str(),Some("installing"|"complete")){return Ok(json!({"accepted":true,"request_id":request.id}));}
+                staged::seal_request(&self.app,&self.state,&request)?;
                 let mut life=self.lifecycle.lock().unwrap();
                 let status=staged::status(&self.state,&request)?;
                 if matches!(status["phase"].as_str(),Some("installing"|"complete")){return Ok(json!({"accepted":true,"request_id":request.id}));}
