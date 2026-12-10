@@ -37,20 +37,36 @@ fn folder(base:&Path,key:&str)->Result<PathBuf> {
     Ok(dir)
 }
 fn record(dir:&Path)->Result<Value> {
-    record_value(dir, store::read(&dir.join("status.json"))?)
+    record_value(dir, read_status(dir)?)
+}
+#[cfg(test)]
+thread_local! { static STATUS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+fn read_status(dir:&Path)->io::Result<Value> {
+    #[cfg(test)] STATUS_READS.with(|count| count.set(count.get()+1));
+    store::read(&dir.join("status.json"))
 }
 fn record_value(dir:&Path, v:Value)->Result<Value> {
+    recover_record(dir, v, running)
+}
+fn owned_record(dir:&Path, v:&Value)->Result<()> {
     ensure!(v["owner_managed"]==true && v["id"].as_str()==dir.file_name().and_then(|x|x.to_str()),
         "找不到执行账户持有的 Codex 任务");
-    if v["status"] == "working" && v["project_binding"].is_object() && v["codex_session_id"].is_string() {
-        // A crash after thread/start must still leave a resumable native
-        // session. Only a definitely stopped owner is recorded as failed.
+    Ok(())
+}
+fn recover_record(dir:&Path, v:Value, query:impl Fn(&str)->Result<bool>)->Result<Value> {
+    owned_record(dir, &v)?;
+    if v["status"] == "working" {
+        // A stopped owner cannot consume a cancellation or finish its status.
+        // Both the runner lease and an explicit negative service reply are
+        // required; an unavailable/malformed reply remains unconfirmed.
         if let Ok(_lock) = store::lock(&dir.join("runner.lock"), false) {
-            let mut current = store::read(&dir.join("status.json"))?;
-            if current["status"] == "working" && matches!(running(text(&current, "worker_key")?), Ok(false)) {
+            let mut current = read_status(dir)?;
+            owned_record(dir, &current)?;
+            if current["status"] == "working" && current["worker_key"].as_str()
+                .filter(|key| !key.is_empty()).is_some_and(|key| matches!(query(key), Ok(false))) {
                 current["status"] = "failed".into();
                 current["stage"] = "结束".into();
-                current["error"] = "Codex 工作进程已退出，可从原项目继续此原生会话".into();
+                current["error"] = "Codex 工作进程已退出；请检查已有输出和原生会话".into();
                 worker::store_status(dir, &mut current)?;
             }
             return Ok(current);
@@ -64,7 +80,10 @@ fn now()->String {
 }
 fn running(key:&str)->Result<bool> {
     let (_,bytes)=terminal::client(&terminal::home()?,"process-status",key)?;
-    Ok(serde_json::from_slice::<Value>(&bytes)?["running"]==true)
+    running_reply(&bytes)
+}
+fn running_reply(bytes:&[u8])->Result<bool> {
+    serde_json::from_slice::<Value>(bytes)?["running"].as_bool().context("进程状态响应无效")
 }
 fn record_phase(v:&Value)->&'static str {
     match v["status"].as_str() {
@@ -341,9 +360,10 @@ fn submit(base:&Path,v:&Value,program:Option<&Path>, project:Option<(&Value,u16)
     let payload=terminal_agent::managed_payload(&dir,&program,&["codex-task",dir.to_str().context("任务路径编码无效")?,"managed"])?;
     store::save(&receipt,&receipt_value)?;
     store::save(&dir.join("request.json"),&spec)?;
-    store::save(&dir.join("status.json"),&json!({"id":task,"name":"Codex","status":"working","stage":"已排队",
+    let mut initial=json!({"id":task,"name":"Codex","status":"working","stage":"已排队",
         "created_at":now(),"updated_at":now(),"manager":"wevia","owner_managed":true,"worker_key":worker_key,
-        "workspace":spec["workspace"],"worktree":spec["workspace"],"cwd":spec["cwd"],"project_binding":binding}))?;
+        "workspace":spec["workspace"],"worktree":spec["workspace"],"cwd":spec["cwd"],"project_binding":binding});
+    worker::store_status(&dir, &mut initial)?;
     let sent=terminal::request(&terminal::home()?,"process-start",&worker_key,Some(payload.as_bytes()));
     drop(_lock);
     let mut result=snapshot(base,&task)?;
@@ -421,6 +441,61 @@ fn task_stamp(dir: &Path) -> Option<TaskStamp> {
     };
     Some(TaskStamp {directory:node::metadata_stamp(&directory)?, status:node::metadata_stamp(&status)?,
         #[cfg(windows)] identity})
+}
+
+// Persistent summaries also serve one-shot SSH terminal-rpc processes. Only
+// status.json participates in this stamp: publishing the summary changes its
+// directory metadata. Directory ownership is checked on every enumeration.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct StatusStamp {
+    status: node::MetadataStamp,
+    #[cfg(windows)]
+    identity: (u64, String, i64),
+}
+fn status_stamp(dir:&Path)->Option<StatusStamp> {
+    let stamp=task_stamp(dir)?;
+    Some(StatusStamp {status:stamp.status,
+        #[cfg(windows)] identity:(stamp.identity.0.0, format!("{:032x}",stamp.identity.0.1),stamp.identity.2)})
+}
+fn compact_record(mut value:Value)->Value {
+    value["phase"]=record_phase(&value).into();
+    let fields=value.as_object_mut().unwrap();
+    fields.remove("result");
+    fields.remove("worker_key");
+    value
+}
+fn publish_summary(dir:&Path, stamp:&StatusStamp, record:&Value)->io::Result<()> {
+    store::save(&dir.join("list-summary.json"),&json!({"version":1,"status_stamp":stamp,"record":record}))
+}
+pub(super) fn refresh_list_summary(dir:&Path)->io::Result<()> {
+    let before=status_stamp(dir).ok_or_else(||io::Error::other("任务状态戳不可用"))?;
+    let value=read_status(dir)?;
+    owned_record(dir,&value).map_err(io::Error::other)?;
+    if status_stamp(dir).as_ref()!=Some(&before) {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    publish_summary(dir,&before,&compact_record(value))
+}
+fn list_record(dir:&Path)->Result<Value> {
+    let before=status_stamp(dir);
+    if let (Some(stamp),Ok(cached))=(&before,store::read(&dir.join("list-summary.json"))) {
+        let same=serde_json::from_value::<StatusStamp>(cached["status_stamp"].clone()).ok().as_ref()==Some(stamp);
+        let row=&cached["record"];
+        let terminal=matches!(row["status"].as_str(),Some("completed"|"cancelled"|"failed"));
+        let phase=matches!(row["phase"].as_str(),Some("complete"|"cancelled"|"error"));
+        if cached["version"]==1 && same && terminal && phase && owned_record(dir,row).is_ok()
+            && row.get("result").is_none() && row.get("worker_key").is_none()
+            && status_stamp(dir).as_ref()==Some(stamp) {
+            return Ok(row.clone());
+        }
+    }
+    let row=compact_record(record(dir)?);
+    // The status is authoritative even if the cache cannot be published. A
+    // replacement during the read must not receive an old row under a new ID.
+    if let Some(stamp)=before.filter(|stamp|status_stamp(dir).as_ref()==Some(stamp)) {
+        let _=publish_summary(dir,&stamp,&row);
+    }
+    Ok(row)
 }
 
 struct IndexedSession {
@@ -551,10 +626,7 @@ fn list(base:&Path,v:&Value)->Result<Value> {
         if !e.file_type()?.is_dir(){continue;}
         let key=e.file_name();
         if let Some(key)=key.to_str().filter(|s|id(s)) {
-            if let Ok(mut row)=folder(base,key).and_then(|dir| record(&dir)) {
-                row["phase"]=record_phase(&row).into();
-                row.as_object_mut().unwrap().remove("result");
-                row.as_object_mut().unwrap().remove("worker_key");
+            if let Ok(mut row)=folder(base,key).and_then(|dir| list_record(&dir)) {
                 row["cancel_requested"]=e.path().join("cancel").is_file().into();
                 rows.push(row);
             }
@@ -646,6 +718,98 @@ pub fn execute(v:&Value,program:Option<&Path>)->Result<Value> {
 #[cfg(test)]
 mod project_tests {
     use super::*;
+
+    fn fixture(base:&Path, n:usize, status:&str)->PathBuf {
+        let key=format!("codex_{n:024x}");
+        let dir=base.join(&key);
+        node::private_directory(&dir).unwrap();
+        store::save(&dir.join("status.json"),&json!({"id":key,"status":status,"owner_managed":true,
+            "worker_key":"worker","created_at":format!("2026-01-{n:02}"),"result":{"content":"x".repeat(512*1024)}})).unwrap();
+        dir
+    }
+
+    #[test]
+    fn stopped_generic_workers_recover_only_after_both_checks() {
+        let base=tempfile::tempdir().unwrap();
+        let dir=fixture(base.path(),1,"working");
+        let original=store::read(&dir.join("status.json")).unwrap();
+        let lock=store::lock(&dir.join("runner.lock"),false).unwrap();
+        assert_eq!(recover_record(&dir,original.clone(),|_|panic!("locked worker must not be queried")).unwrap()["status"],"working");
+        drop(lock);
+        assert_eq!(recover_record(&dir,original.clone(),|_|Ok(true)).unwrap()["status"],"working");
+        assert_eq!(recover_record(&dir,original.clone(),|_|bail!("service unavailable")).unwrap()["status"],"working");
+        assert_eq!(recover_record(&dir,original.clone(),|_|Ok(false)).unwrap()["status"],"failed");
+        assert_eq!(store::read(&dir.join("status.json")).unwrap()["status"],"failed");
+        // A terminal status published after the initial read wins over recovery.
+        let mut completed=original.clone();completed["status"]=json!("completed");
+        store::save(&dir.join("status.json"),&completed).unwrap();
+        assert_eq!(recover_record(&dir,original,|_|panic!("terminal task must not be queried")).unwrap()["status"],"completed");
+        for bytes in [b"{}".as_slice(),b"{\"running\":null}",b"{\"running\":0}",b"broken"] {
+            assert!(running_reply(bytes).is_err());
+        }
+        assert!(!running_reply(b"{\"running\":false}").unwrap());
+    }
+
+    #[test]
+    fn list_summary_child_process() {
+        let Some(base)=std::env::var_os("WEVIA_TEST_LIST_SUMMARY") else {return;};
+        let base=PathBuf::from(base);
+        STATUS_READS.with(|count|count.set(0));
+        let value=list(&base,&json!({"limit":2})).unwrap();
+        store::save(&base.join("child-result.json"),&json!({"reads":STATUS_READS.with(|count|count.get()),"value":value})).unwrap();
+    }
+
+    #[test]
+    fn list_summaries_survive_short_lived_readers_without_loading_results() {
+        let base=tempfile::tempdir().unwrap();
+        for n in 1..=3 {fixture(base.path(),n,"completed");}
+        let child=|| {
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","agent::owned::project_tests::list_summary_child_process","--nocapture"])
+                .env("WEVIA_TEST_LIST_SUMMARY",base.path()).output().unwrap();
+            assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+            store::read(&base.path().join("child-result.json")).unwrap()
+        };
+        let first=child();
+        assert_eq!(first["reads"],3);
+        assert_eq!(first["value"]["total"],3);
+        assert_eq!(first["value"]["next_cursor"],2);
+        assert!(first["value"]["jobs"][0].get("result").is_none());
+        assert!(first["value"]["jobs"][0].get("worker_key").is_none());
+        let second=child();
+        assert_eq!(second["reads"],0,"a fresh process must reuse persistent summaries");
+        assert_eq!(second["value"],first["value"]);
+    }
+
+    #[test]
+    fn summary_repair_observes_replacements_and_preserves_get_contract() {
+        let base=tempfile::tempdir().unwrap();
+        let dir=fixture(base.path(),1,"completed");
+        list_record(&dir).unwrap();
+        STATUS_READS.with(|count|count.set(0));
+        // A receipt changes the directory, not the authoritative status.
+        fs::write(dir.join("cancel"),b"").unwrap();
+        assert!(list(base.path(),&json!({})).unwrap()["jobs"][0]["cancel_requested"].as_bool().unwrap());
+        assert_eq!(STATUS_READS.with(|count|count.get()),0);
+        let mut changed=store::read(&dir.join("status.json")).unwrap();
+        let modified=fs::metadata(dir.join("status.json")).unwrap().modified().unwrap();
+        changed["status"]=json!("cancelled");
+        store::save(&dir.join("status.json"),&changed).unwrap();
+        OpenOptions::new().write(true).open(dir.join("status.json")).unwrap().set_modified(modified).unwrap();
+        assert_eq!(list_record(&dir).unwrap()["phase"],"cancelled");
+        assert_eq!(STATUS_READS.with(|count|count.get()),1);
+        fs::write(dir.join("list-summary.json"),b"{broken").unwrap();
+        assert_eq!(list_record(&dir).unwrap()["phase"],"cancelled");
+        let key=dir.file_name().unwrap().to_str().unwrap();
+        assert_eq!(snapshot(base.path(),key).unwrap()["result"],changed["result"]);
+        // Cache publication failure cannot roll back authoritative completion.
+        fs::remove_file(dir.join("list-summary.json")).unwrap();
+        fs::create_dir(dir.join("list-summary.json")).unwrap();
+        changed["status"]=json!("completed");changed["result"]["isError"]=json!(true);
+        worker::store_status(&dir,&mut changed).unwrap();
+        assert_eq!(list_record(&dir).unwrap()["phase"],"error");
+        assert_eq!(snapshot(base.path(),key).unwrap()["result"],changed["result"]);
+    }
 
     #[test]
     fn project_session_index_observes_atomic_updates_deletion_and_other_projects() {
