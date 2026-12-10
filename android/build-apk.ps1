@@ -25,10 +25,11 @@ try {
         "-PweviarBindingsDir=$(Join-Path $NativeArtifacts 'kotlin')", ':app:assembleDebug')
     if ($Offline) { $arguments += '--offline' }
     if ($JnaAar) { $arguments += "-PweviarJnaAar=$JnaAar" }
-    $LASTEXITCODE = $null
+    $global:LASTEXITCODE = $null
     & $GradlePath @arguments
-    if ($null -eq $LASTEXITCODE -or $LASTEXITCODE -ne 0) {
-        throw "Gradle did not complete successfully (exit code: $LASTEXITCODE)."
+    $gradleExitCode = $global:LASTEXITCODE
+    if ($null -eq $gradleExitCode -or $gradleExitCode -ne 0) {
+        throw "Gradle did not complete successfully (exit code: $gradleExitCode)."
     }
 } finally {
     foreach ($key in $previous.Keys) {
