@@ -24,6 +24,8 @@ RELEASE = json.loads((ROOT / 'wevia-release.json').read_text(encoding='utf-8'))
 BINS = ROOT / 'output/terminal'
 VERSION = RELEASE['version']
 NATIVE = ('wevia', 'workbench', 'workbench-terminal')
+NATIVE_TLS_LICENSES = ('NATIVE-TLS.md', 'rcgen-LICENSE.txt', 'tokio-rustls-LICENSE-MIT.txt',
+                       'tokio-rustls-LICENSE-APACHE.txt')
 
 
 def system_library(arch):
@@ -251,6 +253,8 @@ def build(path, arch, binaries, with_rclone=False):
                 archive_file(output, binaries / artifact, f'app/terminal-bin/{arch}/{artifact}', executable=True)
             library = system_library(arch)
             archive_file(output, binaries / library, f'app/terminal-bin/{arch}/{library}', executable=True)
+            for name in NATIVE_TLS_LICENSES:
+                archive_file(output, ROOT / 'vendor/native-tls' / name, 'app/licenses/' + name)
             for name in ('markdown-it.min.js', 'markdown-it.LICENSE', 'markdown-it.json'):
                 archive_file(output, ROOT / 'vendor' / name, 'app/web/vendor/' + name)
             skill = ROOT / 'skills/workbench-remote'

@@ -34,6 +34,10 @@ class NativePackageTest(unittest.TestCase):
             with zipfile.ZipFile(archive) as output:
                 self.assertIn('wevia', output.namelist())
                 self.assertIn(f'app/terminal-bin/{ARCH}/workbench', output.namelist())
+                self.assertIn('app/wevia_console.py', output.namelist())
+                for name in release.NATIVE_TLS_LICENSES:
+                    self.assertEqual(output.read('app/licenses/' + name),
+                                     (release.ROOT / 'vendor/native-tls' / name).read_bytes())
             smoke = runpy.run_path(str(script.with_name('test-node-package.py')))
             with self.assertRaisesRegex(AssertionError, 'missing its bundled Rclone'):
                 smoke['verify'](archive, require_rclone=True)

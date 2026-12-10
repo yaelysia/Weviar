@@ -255,7 +255,7 @@ M0—M5 在正式 Rust 节点提供以下核心直接工具。工具名称和能
 
 Claude Code 控制台请从织域面板或现有 `claude-open` 操作打开。本机和远端均返回当前账户专用的浏览器代理地址；旧的 `http://127.0.0.1:18776` 不再提供项目、页面或健康数据。后台使用每次启动独立的 TLS 证书和私有实例凭据，浏览器不持有该凭据。控制端与目标节点应一同更新，旧版裸 SSH 转发不能继续访问普通控制台。MCP session bearer 与 owner 操作保留原有独立授权。
 
-旧 Windows→WSL 独立协作台继续使用 `workbench-service.ps1` 的 Distribution／LinuxUser 配置及 Windows `18765` 地址。WSL 后台改用临时 TLS 端口，Windows 原生组件提供账户专用代理；启动、停止及崩溃重启共同管理二者，云端 tmux 保留。源码使用方式需先构建对应 Windows 原生组件，或使用完整发行包中的 `terminal-bin/windows-*/workbench.exe`；无需额外安装 Python 加密包。控制台定位凭据只经账户私有目录／Unix RPC 和受控 stdio 传递，不放在项目共享目录。
+旧 Windows→WSL 独立协作台继续使用 `workbench-service.ps1` 的 Distribution／LinuxUser 配置及 Windows `18765` 地址。WSL 后台改用临时 TLS 端口，Windows 原生组件提供账户专用代理；启动、停止及崩溃重启共同管理二者，云端 tmux 保留。该兼容入口使用同一版本的源码脚本；原生发行 ZIP 不包含旧 PowerShell 启动脚本。可构建对应 Windows 原生组件，或把发行包的 `app/terminal-bin/windows-*/` 完整目录复制到源码目录下的 `terminal-bin/windows-*/`，供源码入口调用；无需额外安装 Python 加密包。控制台定位凭据只经账户私有目录／Unix RPC 和受控 stdio 传递，不放在项目共享目录。新增 TLS 依赖的版权及许可随发行包保存在 `app/licenses/`。
 
 M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`device.update`、`device.component`、`device.logs`、`system.environment`、`system.process`、`system.power`、`storage.transfer`、`storage.cloud`、`agent.provider` 分组发现。
 
