@@ -56,6 +56,7 @@ pub struct Runtime {
     capacity_slots: AtomicUsize,
     finished: Mutex<std::collections::HashSet<String>>,
     directory_changes: Mutex<std::collections::VecDeque<Value>>,
+    dispatch_pruned: Mutex<Option<Instant>>,
     helper_recovery: Arc<AtomicBool>,
     helper_checked: Mutex<Option<Instant>>,
     helper_cursor: AtomicUsize,
@@ -190,6 +191,7 @@ impl Runtime {
             capacity_slots: AtomicUsize::new(0),
             finished: Mutex::new(Default::default()),
             directory_changes: Mutex::new(Default::default()),
+            dispatch_pruned: Mutex::new(None),
             helper_recovery: Arc::default(),
             helper_checked: Mutex::new(None),
             helper_cursor: AtomicUsize::new(0),
@@ -217,6 +219,14 @@ impl Runtime {
     pub fn reap(&self) {
         // Recovery/cancellation must advance without an open storage panel.
         let _ = self.status();
+        if self.state.join("storage-dispatch-in").is_dir(){
+            let mut last=self.dispatch_pruned.lock().unwrap();
+            if last.is_none_or(|t|t.elapsed()>=Duration::from_secs(60)){
+                *last=Some(Instant::now());
+                drop(last);
+                let _=self.prune_dispatch_inbound();
+            }
+        }
         self.pool.reap();
         self.read_cache.reap();
         // A reader waits at most fifteen seconds. Older terminal receipts can
@@ -500,9 +510,9 @@ impl Runtime {
         let mut finished = self.finished.lock().unwrap();
         let mut current = std::collections::HashSet::new();
         for row in jobs.iter().filter(|j| j["phase"] != "running") {
-            self.remember_dispatch_terminal(row)?;
             if let Some(id) = row["id"].as_str() {
                 if !finished.contains(id) {
+                    self.remember_dispatch_terminal(row)?;
                     self.invalidate(row);
                 }
                 current.insert(id.to_owned());

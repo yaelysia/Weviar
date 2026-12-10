@@ -14,7 +14,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 
 pub(crate) fn clock() -> i64 { runtime::now() as i64 }
 
-fn fresh(issued: i64, now: i64) -> bool {
+pub(crate) fn fresh(issued: i64, now: i64) -> bool {
     issued >= now.saturating_sub(WINDOW + SKEW) && issued <= now.saturating_add(SKEW)
 }
 
@@ -93,6 +93,16 @@ impl Journal {
         Ok(row)
     }
 
+    /// Recover an executor's pending intent without replaying its worker.
+    /// Completed/rejected receipts remain independent of detailed history
+    /// until the original request window has expired.
+    pub(crate) fn prune_inbound(&self,now:i64,live:&std::collections::HashSet<String>)->Result<()>{
+        self.prune(now,|row|{
+            request_id(&row["request"]).is_ok_and(|id|live.contains(id))
+                || (row["phase"]=="accepted"&&!matches!(row["result"]["record"]["phase"].as_str(),Some("complete"|"error"|"cancelled")))
+        })
+    }
+
     pub(crate) fn rows(&self) -> Result<Vec<Value>> {
         let mut rows = Vec::new();
         for child in fs::read_dir(&self.dir)? {
@@ -144,6 +154,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn inbound_pruning_keeps_workers_and_rejects_old_intents() -> Result<()> {
+        let tmp=tempfile::tempdir()?;
+        let now=1000000;
+        let journal=Journal::open(tmp.path(),false)?;
+        let active=json!({"request_id":"a".repeat(32),"issued_at":now});
+        let old=json!({"request_id":"b".repeat(32),"issued_at":now});
+        journal.begin(&active,now)?;
+        journal.begin(&old,now)?;
+        let live=std::collections::HashSet::from([request_id(&active)?.to_owned()]);
+        journal.prune_inbound(now+WINDOW+SKEW+1,&live)?;
+        assert!(journal.get(request_id(&active)?)?.is_some());
+        assert!(journal.get(request_id(&old)?)?.is_none());
+        assert!(journal.begin(&old,now+WINDOW+SKEW+1).is_err());
+        Ok(())
+    }
     #[test]
     fn pending_receipt_is_not_a_second_start_permission() -> Result<()> {
         let tmp = tempfile::tempdir()?;

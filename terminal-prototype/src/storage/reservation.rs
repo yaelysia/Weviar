@@ -9,6 +9,10 @@ use std::{fs::{self, File, OpenOptions}, io::{self, Read, Write}, path::{Path, P
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 const PREPARE_TTL: f64 = 180.0;
+// A dead executor may never deliver its release RPC. This timeout applies
+// only after every actual data process has been verified stopped; sealing
+// under the admission lock also prevents any later reconnect.
+const QUIET_TTL: f64 = 1800.0;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,6 +74,8 @@ pub(crate) struct Grant {
     pub confirmed: bool,
     #[serde(default)]
     pub used: bool,
+    #[serde(default)]
+    pub idle_since: Option<f64>,
     pub created: f64,
     pub phase: String,
 }
@@ -207,15 +213,17 @@ impl Table {
     /// Seal before considering release. Never release an active process on a
     /// timeout; once sealed no late SFTP connection can enter this grant.
     pub(crate) fn reap(&self, state: &Path, released: &impl Fn(&Grant)) -> Result<()> {
+        let members=mesh::active(state).ok();
+        let now=runtime::now();
         for mut grant in self.grants()? {
             let folder = self.dir(&grant.id)?;
             let expired = grant.phase == "reserved" && runtime::now()-grant.created > PREPARE_TTL;
             // Unreadable membership is not evidence of retirement.
-            let revoked = mesh::active(state).is_ok_and(|members| {
+            let revoked = members.as_ref().is_some_and(|members| {
                 !members.iter().any(|p|MemberRef::from(p)==grant.owner)
                     || !members.iter().any(|p|MemberRef::from(p)==grant.executor)
             });
-            if expired || revoked {
+            if (expired || revoked) && grant.phase!="cancelled" {
                 grant.used |= grant.phase=="active";
                 grant.phase = "cancelled".into();
                 save(&folder.join("grant.json"),&grant)?;
@@ -226,9 +234,26 @@ impl Table {
                 fs::remove_dir_all(folder)?;
                 released(&grant);
             } else if !sealed {
-                // Reap completed per-connection records without releasing the
-                // whole grant. Rclone/segmented downloads may reconnect.
-                let _ = live_sessions(&folder,false)?;
+                // Keep all actual live writers, even with a missing
+                // controller. A quiet active grant may reconnect during the
+                // grace window, but an orphaned grant cannot block forever.
+                let live=live_sessions(&folder,false)?;
+                if grant.phase=="active"{
+                    if live {
+                        if grant.idle_since.take().is_some(){save(&folder.join("grant.json"),&grant)?;}
+                    }else if let Some(since)=grant.idle_since{
+                        if now-since>=QUIET_TTL{
+                            grant.phase="sealing".into();
+                            save(&folder.join("grant.json"),&grant)?;
+                            for proof in &grant.proofs{proof.cleanup()?;}
+                            fs::remove_dir_all(folder)?;
+                            released(&grant);
+                        }
+                    }else{
+                        grant.idle_since=Some(now);
+                        save(&folder.join("grant.json"),&grant)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -311,7 +336,7 @@ impl Table {
         let id=rclone::token()?;
         let folder=self.dir(&id)?;
         node::private_directory(&folder)?;
-        let grant=Grant {id,request_id:request_id.into(),owner,executor,claims,proofs,confirmed:false,used:false,created:runtime::now(),phase:"reserved".into()};
+        let grant=Grant {id,request_id:request_id.into(),owner,executor,claims,proofs,confirmed:false,used:false,idle_since:None,created:runtime::now(),phase:"reserved".into()};
         save(&folder.join("grant.json"),&grant)?;
         for proof in &grant.proofs {
             let mut file=OpenOptions::new().write(true).create_new(true).open(&proof.native)?;
@@ -371,6 +396,7 @@ impl Table {
         let guard=lock(&folder.join("worker.lock"))?;
         grant.phase="active".into();
         grant.used=true;
+        grant.idle_since=None;
         save(&parent.join("grant.json"),&grant)?;
         Ok((folder,guard,grant.claims.iter().any(|c|c.write)))
     }

@@ -105,6 +105,21 @@ impl Runtime {
         Ok(row)
     }
 
+    pub(super) fn prune_dispatch_inbound(&self)->Result<()>{
+        // Serialize with actual copy admission: an old pending intent must
+        // not disappear while a worker is being published.
+        let _jobs=self.jobs.lock().unwrap();
+        let rows=super::runtime::records(&self.folder())?;
+        let mut live=std::collections::HashSet::new();
+        for row in &rows{
+            if row["phase"]=="running" {
+                if let Some(id)=row["id"].as_str(){live.insert(id.to_owned());}
+            }else{self.remember_dispatch_terminal(row)?;}
+        }
+        super::dispatch_receipt::Journal::open(&self.state,false)?
+            .prune_inbound(super::dispatch_receipt::clock(),&live)
+    }
+
     /// Keep the last authoritative outcome independently of the bounded
     /// transfer list, including before a later job prunes its history.
     pub(super) fn remember_dispatch_terminal(&self,row:&Value)->Result<()>{

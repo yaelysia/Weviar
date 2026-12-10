@@ -132,6 +132,14 @@ impl Node {
             if let Some(row)=prior{
                 let s:Submission=serde_json::from_value(row["request"].clone())?;
                 ensure!(s.origin==origin&&s.issued_at==issued&&s.selection==selection(v),"同一派单请求已变更。");
+                // An explicit same-ID retry is allowed on this protocol.
+                // Never re-run selection, refresh its timestamp or replay a
+                // legacy write. The receiver's journal is the start gate.
+                if matches!(row["phase"].as_str(),Some("pending"|"unknown"))
+                    &&receipts::fresh(s.issued_at,receipts::clock())
+                    &&self.dispatch_cap(&s.executor.device,"storage.dispatch.v1"){
+                    return self.submit_dispatch(&s,&row["request"]);
+                }
                 return Ok(self.dispatch_result(&s,&row));
             }
         }
@@ -200,26 +208,7 @@ impl Node {
             }
             let (row,new)=Journal::open(&self.state,true)?.begin(&envelope,receipts::clock())?;
             if !new{return Ok(self.dispatch_result(&s,&row));}
-            let result=self.dispatch_rpc(executor,"transfer-submit",&json!({"submission":envelope}));
-            let (phase,result)=match result{
-                Ok(reply) if matches!(reply["phase"].as_str(),Some("accepted"|"rejected"))=>{
-                    let phase=reply["phase"].as_str().unwrap().to_owned();
-                    let mut result=reply["result"].clone();
-                    if !result.is_object(){result=json!({});}
-                    if reply["record"].is_object(){result["record"]=reply["record"].clone();}
-                    (phase,result)
-                }
-                Ok(_)=>("unknown".into(),json!({"error":"执行回执尚未确认。"})),
-                Err(e)=>("unknown".into(),json!({"error":e.to_string()})),
-            };
-            let journal=Journal::open(&self.state,true)?;
-            let current=journal.get(&id)?.context("派单回执不存在。")?;
-            let row=if terminal_record(&current["result"]["record"])||current["phase"]=="rejected"{
-                current
-            }else{journal.update(&id,&phase,result)?};
-            drop(journal);
-            if row["phase"]!="rejected"{self.invalidate_dispatch(&s);}
-            return Ok(self.dispatch_result(&s,&row));
+            return self.submit_dispatch(&s,&envelope);
         }
         // The original local-to-remote copy is already a source push; keep
         // that valid route when the destination cannot pull from this node.
@@ -230,6 +219,31 @@ impl Node {
         let mut result=local_copy().with_context(||format!("目标拉取及来源推送均不可用：{}",failures.join("；")))?;
         result["dispatch_fallback"]=json!(failures);
         Ok(result)
+    }
+
+    fn submit_dispatch(&self,s:&Submission,envelope:&Value)->Result<Value>{
+        let result=self.dispatch_rpc(&s.executor,"transfer-submit",&json!({"submission":envelope}));
+        let (phase,result)=match result{
+            Ok(reply) if matches!(reply["phase"].as_str(),Some("accepted"|"rejected"))=>{
+                let phase=reply["phase"].as_str().unwrap().to_owned();
+                let mut result=reply["result"].clone();
+                if !result.is_object(){result=json!({});}
+                if reply["record"].is_object(){result["record"]=reply["record"].clone();}
+                (phase,result)
+            }
+            Ok(_)=>("unknown".into(),json!({"error":"执行回执尚未确认。"})),
+            Err(e)=>("unknown".into(),json!({"error":e.to_string()})),
+        };
+        let journal=Journal::open(&self.state,true)?;
+        let current=journal.get(&s.request_id)?.context("派单回执不存在。")?;
+        let row=if terminal_record(&current["result"]["record"])||current["phase"]=="rejected"{
+            current
+        }else if current["phase"]=="accepted"&&phase=="unknown" {
+            current
+        }else{journal.update(&s.request_id,&phase,result)?};
+        drop(journal);
+        if row["phase"]!="rejected"{self.invalidate_dispatch(s);}
+        return Ok(self.dispatch_result(s,&row));
     }
 
     fn dispatch_validate(&self,s:&Submission)->Result<Value>{
