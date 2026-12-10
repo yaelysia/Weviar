@@ -717,14 +717,17 @@ function transferSummary() {
     const jobs = panelLive ? snapshot.storage_status?.jobs : overviewFallbackJobs;
     if (!Array.isArray(jobs)) return ['— / 2', '等待传输状态'];
     const running = jobs.filter(job => job.phase === 'running');
-    const speed = running.length && running.every(job => Number.isFinite(job.speed))
-        ? speedText(running.reduce((total, job) => total + job.speed, 0)) : '';
-    return [running.length + ' / 2', speed || (running.length ? '传输进行中' : '本机传输槽位空闲')];
+    const local=running.filter(job=>!job.owner_device);
+    const remote=running.length-local.length;
+    const speed = local.length && local.every(job => Number.isFinite(job.speed)&&job.lifecycle!=='unknown')
+        ? speedText(local.reduce((total, job) => total + job.speed, 0)) : '';
+    return [local.length + ' / 2', [speed || (local.length ? '本机传输进行中' : '本机传输槽位空闲'),
+        remote?'远端任务 '+remote+' 项':''].filter(Boolean).join(' · ')];
 }
 
 function drawOverviewTransfers() {
     const values = transferSummary();
-    updateList('overview-transfers', values, () => [small('活跃传输槽位'), el('strong','summary-value',values[0]), small(values[1])]);
+    updateList('overview-transfers', values, () => [small('本机传输槽位'), el('strong','summary-value',values[0]), small(values[1])]);
 }
 
 const overviewRows = new Map();

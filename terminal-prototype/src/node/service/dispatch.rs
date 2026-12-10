@@ -298,6 +298,7 @@ impl Node {
         if !self.state.join("storage-dispatch-out").is_dir(){return Ok(status);}
         let jobs=status["jobs"].as_array_mut().context("复制状态格式无效。")?;
         let mut finished=0;
+        let peers=self.peers.storage_peers();
         for row in Journal::open(&self.state,true)?.rows()?{
             let s:Submission=serde_json::from_value(row["request"].clone())?;
             let mut record=row["result"]["record"].clone();
@@ -310,7 +311,7 @@ impl Node {
             self.project_dispatch(&s,&mut record);
             record["owner_device"]=json!(s.executor.device);
             record["owner"]=serde_json::to_value(&s.executor)?;
-            record["owner_name"]=json!(self.peers.storage_peers().iter().find(|p|p.endpoint==s.executor.device).map(|p|p.name.clone()).unwrap_or_else(||s.executor.device.chars().take(8).collect()));
+            record["owner_name"]=json!(peers.iter().find(|p|p.endpoint==s.executor.device).map(|p|p.name.clone()).unwrap_or_else(||s.executor.device.chars().take(8).collect()));
             record["dispatch_phase"]=row["phase"].clone();
             if !terminal_record(&record)&&(row["result"]["stale"]==true||row["phase"]=="unknown"||row["phase"]=="pending"){
                 record["lifecycle"]=json!("unknown");
