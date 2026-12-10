@@ -3,7 +3,7 @@
 use super::Failure;
 use serde_json::Value;
 use std::io::{self, BufReader, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::time::{Duration, Instant};
 
 pub(super) fn post(
@@ -21,15 +21,8 @@ pub(super) fn post(
     let mut stream = TcpStream::connect_timeout(&remote.into(), timeout).map_err(invalid)?;
     stream.set_read_timeout(Some(timeout)).map_err(invalid)?;
     stream.set_write_timeout(Some(timeout)).map_err(invalid)?;
-    let SocketAddr::V4(local) = stream.local_addr().map_err(invalid)? else {
-        return Err(Failure::Unauthorized);
-    };
-    // The listening process may not yet have accepted the connection.
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !crate::system::socket_owner(remote, local) {
-        if Instant::now() >= deadline { return Err(Failure::Unauthorized); }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    crate::system::verify_socket_server(&stream, Some(Instant::now() + timeout))
+        .map_err(|_| Failure::Unauthorized)?;
     let body = serde_json::to_vec(payload).map_err(|e| Failure::Invalid(e.to_string()))?;
     let origin = if header == "X-Workspace-Token" {format!("Origin: {base}\r\n")} else {String::new()};
     write!(stream, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\nContent-Type: application/json\r\n{origin}{header}: {credential}\r\nContent-Length: {}\r\n\r\n", body.len()).map_err(invalid)?;

@@ -117,6 +117,13 @@ fn request_until(
     body: Option<&[u8]>,
     deadline: Option<Instant>,
 ) -> io::Result<(TcpStream, Vec<u8>)> {
+    request_verified(directory, operation, id, body, deadline, crate::system::verify_socket_server)
+}
+
+fn request_verified(
+    directory: &Path, operation: &str, id: &str, body: Option<&[u8]>, deadline: Option<Instant>,
+    verify: impl FnOnce(&TcpStream, Option<Instant>) -> io::Result<()>,
+) -> io::Result<(TcpStream, Vec<u8>)> {
     #[cfg(unix)]
     check_directory(directory).map_err(|problem| {
         if problem.kind() == io::ErrorKind::NotFound {
@@ -140,6 +147,7 @@ fn request_until(
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    verify(&stream, deadline)?;
     let mut exchange = Exchange {
         stream: &mut stream,
         deadline,
@@ -170,5 +178,29 @@ fn request_until(
         }
         Some((b'-', body)) => Err(error(&String::from_utf8_lossy(body))),
         _ => Err(error("Invalid terminal service response")),
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    #[test]
+    fn rejected_terminal_server_receives_no_token_or_request() {
+        let directory = tempfile::tempdir().unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+        fs::write(directory.path().join("server.info"),format!("{} secret",listener.local_addr().unwrap().port())).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket,_) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut bytes=Vec::new(); socket.read_to_end(&mut bytes).unwrap(); bytes
+        });
+        let result = request_verified(directory.path(),"input","session",Some(b"private payload"),None,
+            |_,_| Err(io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(result.unwrap_err().kind(),io::ErrorKind::PermissionDenied);
+        assert!(server.join().unwrap().is_empty());
     }
 }
