@@ -51,7 +51,19 @@ class LifetimeTest(unittest.TestCase):
     def test_native_worker_receipt_is_recoverable_by_compatibility_node(self):
         self.crash_worker([os.environ['WEVIA_TEST_BINARY'], '__storage-transfer'])
 
-    def crash_worker(self, launcher):
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_LIFETIME_RCLONE'), 'requires the distribution Rclone')
+    def test_distribution_rclone_keeps_lifetime_after_worker_crash(self):
+        rclone = Path(os.environ['WEVIA_TEST_LIFETIME_RCLONE'])
+        self.assertTrue(rclone.is_file())
+        self.assertTrue(Path(os.environ['WEVIA_TEST_BINARY']).is_file())
+        for label, launcher in (
+            ('python', [sys.executable, '-B', str(ROOT / 'wevia_storage.py')]),
+            ('native', [os.environ['WEVIA_TEST_BINARY'], '__storage-transfer']),
+        ):
+            with self.subTest(worker=label):
+                self.crash_worker(launcher, rclone=rclone)
+
+    def crash_worker(self, launcher, *, rclone=None):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             identifier = 'b' * 32
@@ -62,13 +74,31 @@ class LifetimeTest(unittest.TestCase):
             write_json(folder / 'job.json', row)
             script = ('import sys,time,json; f=open(sys.argv[1],"ab",buffering=0);'
                       '\nfor n in range(1000):\n f.write(b"x"); print(json.dumps({"stats":{"bytes":n+1}}),file=sys.stderr,flush=True);time.sleep(.02)')
+            command = [sys.executable, '-B', '-c', script, str(root / 'target')]
+            if rclone is not None:
+                with (root / 'source').open('wb') as output:
+                    output.truncate(4 * 1024 * 1024)
+                # Use the product's non-inplace writes and real standard streams.
+                # Throttling only keeps this disposable copy in flight at SIGKILL.
+                command = [str(rclone), 'copyto', str(root / 'source'), str(root / 'target'),
+                           '--inplace=false', '--disable=Copy', '--bwlimit=32k', '--buffer-size=0',
+                           '--retries=1', '--stats=100ms', '--use-json-log']
+            def written():
+                # Rclone writes a .partial sibling until its atomic rename.
+                size = 0
+                for path in root.glob('target*'):
+                    try:
+                        size += path.stat().st_size
+                    except FileNotFoundError:
+                        pass  # The real writer may remove its partial on exit.
+                return size
             worker = subprocess.Popen([*launcher, str(folder)], stdin=subprocess.PIPE,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            worker.stdin.write(json.dumps(dict(commands=[[sys.executable, '-B', '-c', script, str(root / 'target')]])).encode())
+            worker.stdin.write(json.dumps(dict(commands=[command])).encode())
             worker.stdin.close()
             api = storage.Storage(SimpleNamespace(state=root))
             try:
-                until(lambda: (root / 'target').exists() and (root / 'target').stat().st_size >= 3)
+                until(lambda: written() >= 3, seconds=12 if rclone is not None else 6)
                 worker.kill()
                 worker.wait(timeout=5)
                 if os.name == 'nt':
@@ -84,9 +114,9 @@ class LifetimeTest(unittest.TestCase):
                     api.cancel(identifier)
                     until(lambda: api.status()['jobs'][0]['phase'] == 'cancelled')
                 self.assertFalse(api.copying())
-                size = (root / 'target').stat().st_size
+                size = written()
                 time.sleep(.08)
-                self.assertEqual((root / 'target').stat().st_size, size)
+                self.assertEqual(written(), size)
             finally:
                 (folder / 'cancel').touch()
                 with __import__('contextlib').suppress(Exception):
