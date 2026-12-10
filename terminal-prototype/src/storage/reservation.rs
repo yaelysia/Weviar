@@ -107,10 +107,17 @@ impl Proof {
                 "无法确认 SFTP 写入路径与原生路径一致。");
             #[cfg(unix)] {
                 use std::os::unix::fs::MetadataExt;
-                let a=fs::metadata(&self.native)?;
-                let b=fs::metadata(self.challenge())?;
-                ensure!((a.mode() & 0o777,a.uid(),a.gid())==(b.mode() & 0o777,b.uid(),b.gid()),
-                    "原生与 SFTP 创建权限不同。");
+                let permissions=|path:&Path|->Result<(u32,u32,u32)> {
+                    let m=fs::metadata(path)?;
+                    Ok((m.mode() & 0o7777,m.uid(),m.gid()))
+                };
+                let a=permissions(&self.native)?;
+                let b=permissions(&self.challenge())?;
+                // Do not silently convert a transfer into native writes when
+                // sshd and the running node apply different creation policies.
+                ensure!(a==b,
+                    "原生与 SFTP 创建权限不同（原生 {:04o}, UID/GID {}/{}；SFTP {:04o}, UID/GID {}/{}），无法证明写入等价。",
+                    a.0,a.1,a.2,b.0,b.1,b.2);
             }
         }
         Ok(())
@@ -440,6 +447,24 @@ pub fn serve(state: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn write_proof_rejects_unequal_creation_permissions_even_when_tokens_match() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp=tempfile::tempdir()?;
+        let proof=Proof {native:tmp.path().join("witness"),wire:"/witness".into(),token:"ab".repeat(16),write:true};
+        fs::write(&proof.native,proof.token.as_bytes())?;
+        fs::write(proof.challenge(),proof.token.chars().rev().collect::<String>())?;
+        fs::set_permissions(&proof.native,fs::Permissions::from_mode(0o644))?;
+        fs::set_permissions(proof.challenge(),fs::Permissions::from_mode(0o644))?;
+        proof.verify()?;
+        fs::set_permissions(proof.challenge(),fs::Permissions::from_mode(0o600))?;
+        let error=proof.verify().unwrap_err().to_string();
+        assert!(error.contains("0644") && error.contains("0600"),"{error}");
+        fs::set_permissions(proof.challenge(),fs::Permissions::from_mode(0o2644))?;
+        assert!(proof.verify().is_err());
+        Ok(())
+    }
     #[test]
     fn physical_claims_share_reads_but_reject_overlapping_writes() -> Result<()> {
         let tmp=tempfile::tempdir()?;

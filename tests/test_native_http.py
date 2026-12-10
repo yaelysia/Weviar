@@ -40,7 +40,7 @@ class NodeFixture:
             self.port = bound.getsockname()[1]
         self.origin = f'http://127.0.0.1:{self.port}'
 
-    def start(self, **env_overrides):
+    def start(self, *, process_umask=None, **env_overrides):
         env = {
             **{k: v for k, v in os.environ.items() if not k.startswith('RCLONE_')},
             'HOME': str(self.home), 'USERPROFILE': str(self.home),
@@ -59,6 +59,7 @@ class NodeFixture:
             self.child = subprocess.Popen(
                 [self.exe, 'serve', '--state', str(self.state)], cwd=self.home, env=env,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                **({"umask": process_umask} if process_umask is not None else {}),
             )
         child = self.child
         self.cleanup(lambda: self.reap(child))

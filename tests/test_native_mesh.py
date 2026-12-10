@@ -99,8 +99,9 @@ else:
 
 
 class MeshNode(NodeFixture):
-    def __init__(self, test, routes, char, *, autostart=True):
+    def __init__(self, test, routes, char, *, autostart=True, storage_umask=None):
         self.prepare(test.addCleanup)
+        self.storage_umask = storage_umask
         self.test = test
         self.endpoint = char * 64
         self.env = {'HOME': str(self.home), 'PATH': str(self.home),
@@ -119,6 +120,10 @@ class MeshNode(NodeFixture):
         # loopback-only daemon with a privileged monitor; sessions run as owner.
         monitor = [] if os.geteuid() == 0 else ['sudo','-n']
         config = self.home / 'sshd.conf'
+        # A sudo/PAM login and the runner's node process can inherit different
+        # umasks. A fixture that expects native-path dispatch must explicitly
+        # configure equivalent file creation policies on both paths.
+        subsystem = 'internal-sftp' if storage_umask is None else f'internal-sftp -u {storage_umask:04o}'
         config.write_text(f"""Port {ssh_port}
 ListenAddress 127.0.0.1
 HostKey {key}
@@ -131,7 +136,7 @@ AuthenticationMethods publickey
 UsePAM yes
 AllowUsers {owner}
 PermitRootLogin prohibit-password
-Subsystem sftp internal-sftp
+Subsystem sftp {subsystem}
 SetEnv HOME={self.home}
 """)
         self.ssh_log = self.home / 'sshd.log'
@@ -237,7 +242,7 @@ sys.exit(ssh.wait())
         wrapper.chmod(0o700)
 
     def restart(self):
-        self.start(**self.env)
+        self.start(process_umask=self.storage_umask, **self.env)
         self.csrf=json.loads(self.await_get('/api/nodes',200))['csrf']
         if (self.state / 'mesh/ledger.json').is_file():
             self.await_get('/api/node-health',200,lambda raw: json.loads(raw).get('mesh_ingress') is True)
@@ -502,7 +507,9 @@ class MeshTransportTest(unittest.TestCase):
                     tool.write_text(f'''#!{sys.executable}
 import os, sys, time
 args = sys.argv[1:]
-if args[0] == 'cat':
+# Only the actual byte-range requests are fault-injected. Path proofs
+# also read short files with cat, but have no range offset.
+if args[0] == 'cat' and any(arg.startswith('--offset=') for arg in args):
     offset = next(arg.split('=', 1)[1] for arg in args if arg.startswith('--offset='))
     with open({str(attempts)!r}, 'a') as log:
         log.write(offset + '\\n')
@@ -583,7 +590,9 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
     def test_third_party_copy_is_owned_by_destination_and_retry_keeps_job(self):
         rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
         with tempfile.TemporaryDirectory() as routes:
-            a, b, c = (MeshNode(self, routes, ch, autostart=False) for ch in 'abc')
+            # This positive test proves dispatch with equivalent native and
+            # SFTP creation modes; mismatched modes must still be rejected.
+            a, b, c = (MeshNode(self, routes, ch, autostart=False, storage_umask=0o022) for ch in 'abc')
             for node in (a, b, c):
                 (node.home / 'rclone').symlink_to(rclone)
                 (node.home / 'rclone.conf').touch()
