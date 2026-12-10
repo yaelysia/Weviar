@@ -28,6 +28,31 @@ jobs:
           workspaces: crates/weviar-core -> target
       - name: 验证历史签名、双向认证、撤权与直接连接
         run: cargo test --locked --manifest-path crates/weviar-core/Cargo.toml --features network
+  native-lab-windows:
+    name: Windows 原生协议实验工具
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/weviar-core -> target
+          key: windows-native-lab-dev
+      - name: 构建原生协议对照工具
+        run: cargo build --locked --manifest-path crates/weviar-core/Cargo.toml --features network --example native_lab --jobs 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weviar-native-lab-windows-x86_64
+          path: crates/weviar-core/target/debug/examples/native_lab.exe
+          if-no-files-found: error
+          retention-days: 7
   git-compat:
     name: Ubuntu 22.04 Git 2.34.1 派单
     runs-on: ubuntu-22.04
