@@ -31,6 +31,7 @@ pub trait Host {
     fn ssh(&self, endpoint: &str, connection: &str) -> Result<Vec<String>>;
     fn mkdir_on_peer(&self, id: &str, connection: &str, parent: &str, name: &str) -> Result<()>;
     fn resource_supported(&self,_peer:&Peer)->Result<bool>{Ok(false)}
+    fn resource_path_proof(&self,_peer:&Peer)->Result<bool>{Ok(false)}
     fn resource_peer(&self,_peer:&Peer,_op:&str,_params:&Value)->Result<Value>{bail!("目标不支持受管资源占用。")}
     fn resource_member(&self)->Result<Option<super::reservation::MemberRef>>{Ok(None)}
     fn authorize_copy(

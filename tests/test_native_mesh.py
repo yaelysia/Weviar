@@ -628,7 +628,24 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
                 return {'source': p['id'], 'connection': p['connection'], 'path': str(path)}
             params = dict(source=bound(b, source), destination=bound(c, destination),
                           directory=False, request_id='9' * 32, issued_at=int(time.time()))
-            reply = a.op('storage-copy', **params)
+            # A different child of the destination is already reserved.
+            # Destination path mapping must not lock the whole parent and
+            # force an otherwise independent copy back through the caller.
+            def ref(node):
+                p=node.profile()
+                return {'device':p['endpoint'],'member':p['member'],
+                        'incarnation':p['incarnation'],'account':p['ssh_user']}
+            reserve={'executor':ref(a),'owner':ref(c)}
+            selected=bound(c,destination)
+            sibling=a.op('node-manage',endpoint=c.endpoint,connection=selected['connection'],
+                         operation='resource-reserve',params={**reserve,'request_id':'a'*32,
+                             'scopes':[{'path':str(destination/'independent.bin'),'write':True}]})['grant']
+            try:
+                reply = a.op('storage-copy', **params)
+                self.assertEqual(reply['owner_device'], c.endpoint, reply)
+            finally:
+                a.op('node-manage',endpoint=c.endpoint,connection=selected['connection'],
+                     operation='resource-release',params={**reserve,'grant':sibling['id'],'cancel':True})
             self.assertEqual(reply['owner_device'], c.endpoint, reply)
             self.assertEqual(reply['job'], params['request_id'])
             self.assertEqual(a.op('storage-copy', **params)['job'], reply['job'])

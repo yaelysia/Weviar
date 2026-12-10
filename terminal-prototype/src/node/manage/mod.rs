@@ -76,6 +76,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "cloud-route" => &["owner","remote","revision","request"],
         "transfer-prepare" | "transfer-submit" => &["submission"],
         "transfer-receipt" => &["request_id","origin","executor"],
+        "resource-reserve" if params.get("proof_only").is_some() => &["executor","owner","request_id","scopes","proof_only"],
         "resource-reserve" => &["executor","owner","request_id","scopes"],
         "resource-confirm" => &["executor","owner","grant"],
         "resource-release" => &["executor","owner","grant","cancel"],

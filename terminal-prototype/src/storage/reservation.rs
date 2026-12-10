@@ -13,6 +13,7 @@ const PREPARE_TTL: f64 = 180.0;
 // only after every actual data process has been verified stopped; sealing
 // under the admission lock also prevents any later reconnect.
 const QUIET_TTL: f64 = 1800.0;
+fn is_false(value:&bool)->bool{!*value}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +69,8 @@ pub(crate) struct Grant {
     pub executor: MemberRef,
     pub owner: MemberRef,
     pub claims: Vec<Claim>,
+    #[serde(default,skip_serializing_if="is_false")]
+    pub proof_only: bool,
     #[serde(default)]
     pub proofs: Vec<Proof>,
     #[serde(default)]
@@ -303,7 +306,7 @@ impl Table {
     pub(crate) fn check(&self, claims: &[Claim], except: Option<&str>) -> Result<()> {
         for grant in self.grants()? {
             if except==Some(grant.id.as_str()) {continue;}
-            let mut occupied=grant.claims.clone();
+            let mut occupied=if grant.proof_only{vec![]}else{grant.claims.clone()};
             occupied.extend(grant.helper_proofs.iter().cloned());
             for proof in &grant.proofs {
                 occupied.push(Claim::new(&proof.native,true)?);
@@ -335,7 +338,7 @@ impl Table {
     }
 
     pub(crate) fn reserve(&self, state: &Path, executor: MemberRef, request_id: &str,
-                          scopes: Vec<WireClaim>, jobs: &[Value], released:&impl Fn(&Grant)) -> Result<Grant> {
+                          scopes: Vec<WireClaim>, proof_only:bool,jobs: &[Value], released:&impl Fn(&Grant)) -> Result<Grant> {
         ensure!(dispatch_receipt::valid_id(request_id),"无效的资源请求编号。");
         ensure!(!scopes.is_empty() && scopes.len()<=4,"无效的资源占用范围。");
         let mut claims=Vec::new();
@@ -362,11 +365,14 @@ impl Table {
         self.reap(state,released)?;
         for grant in self.grants()? {
             if grant.executor==executor && grant.request_id==request_id {
-                ensure!(grant.owner==owner && grant.claims==claims && matches!(grant.phase.as_str(),"reserved"|"active"),"同一资源请求已变更或结束。");
+                ensure!(grant.owner==owner && grant.claims==claims && grant.proof_only==proof_only && matches!(grant.phase.as_str(),"reserved"|"active"),"同一资源请求已变更或结束。");
                 return Ok(grant);
             }
         }
-        let mut occupied=claims.clone();
+        // Path-mapping probes are not transfers: only their own witness
+        // writes need arbitration. In particular, resolving a destination
+        // parent must not block an independent child copy already running.
+        let mut occupied=if proof_only{vec![]}else{claims.clone()};
         for proof in &proofs {
             occupied.push(Claim::new(&proof.native,true)?);
             if proof.write {occupied.push(Claim::new(&proof.challenge(),true)?);}
@@ -376,7 +382,7 @@ impl Table {
         let id=rclone::token()?;
         let folder=self.dir(&id)?;
         node::private_directory(&folder)?;
-        let grant=Grant {id,request_id:request_id.into(),owner,executor,claims,proofs,confirmed:false,used:false,idle_since:None,helper_nonce:None,helper_proofs:vec![],created:runtime::now(),phase:"reserved".into()};
+        let grant=Grant {id,request_id:request_id.into(),owner,executor,claims,proof_only,proofs,confirmed:false,used:false,idle_since:None,helper_nonce:None,helper_proofs:vec![],created:runtime::now(),phase:"reserved".into()};
         save(&folder.join("grant.json"),&grant)?;
         for proof in &grant.proofs {
             let mut file=OpenOptions::new().write(true).create_new(true).open(&proof.native)?;
@@ -422,6 +428,7 @@ impl Table {
 
     fn active_grant(&self,state:&Path,id:&str)->Result<Grant>{
         let grant=self.get(id)?.context("资源占用已释放或不存在。")?;
+        ensure!(!grant.proof_only,"路径证明不授权数据会话。");
         ensure!(matches!(grant.phase.as_str(),"reserved"|"active") && grant.confirmed && grant.proofs.is_empty(),"资源占用未确认或已结束。");
         ensure!(grant.phase!="reserved" || runtime::now()-grant.created<=PREPARE_TTL,"资源占用已过期。");
         grant.executor.check(state)?;

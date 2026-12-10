@@ -160,8 +160,14 @@ impl Runtime {
             let wire=super::sftp_path::resolve(&ssh,&raw).context("无法确定选定的 SFTP 路径。")?;
             let alias=loc.argument.split_once(':').context("无效的存储别名。")?.0;
             let proof_id=rclone::token()?;
-            let reply=host.resource_peer(peer,"resource-reserve",&json!({"executor":origin,"owner":owner,
-                "request_id":proof_id,"scopes":[WireClaim{path:wire.clone(),write}]}))?;
+            let mut params=json!({"executor":origin,"owner":owner,
+                "request_id":proof_id,"scopes":[WireClaim{path:wire.clone(),write}]});
+            // Negotiate the narrower mapping-only operation. Older members
+            // retain their original reservation behavior.
+            let probe=host.resource_path_proof(peer)?;
+            if probe{params["proof_only"]=json!(true);}
+            let reply=host.resource_peer(peer,"resource-reserve",&params)?;
+            ensure!(!probe||reply["grant"]["proof_only"]==true,"目标节点未确认路径证明模式。");
             let grant=&reply["grant"];
             let id=grant["id"].as_str().context("资源证明编号无效。")?;
             let proved=(||->Result<String>{

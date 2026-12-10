@@ -314,6 +314,7 @@ impl Node {
         if self.storage_ready.load(Ordering::Acquire) {
             caps.push("storage.peer-transfer.v1");
             caps.push("storage.dispatch.v1");
+            caps.push("storage.path-proof.v1");
             caps.push("storage.explicit-dispatch.v1");
             caps.push("storage.remote-cloud.v1");
             caps.push("node.update-provider.v1");
@@ -693,7 +694,8 @@ impl Node {
                 let scopes:Vec<storage::reservation::WireClaim>=serde_json::from_value(p["scopes"].clone())?;
                 let owner:storage::reservation::MemberRef=serde_json::from_value(p["owner"].clone())?;
                 ensure!(owner==storage::reservation::MemberRef::local(&self.state)?,"资源所属节点已变化。");
-                runtime::Host::authorize_copy(self,&[],||self.storage.reserve_resource(executor,str_field(p,"request_id")?,scopes))
+                let proof_only=p.get("proof_only").map(|v|v.as_bool().context("路径证明模式无效。")).transpose()?.unwrap_or(false);
+                runtime::Host::authorize_copy(self,&[],||self.storage.reserve_resource(executor,str_field(p,"request_id")?,scopes,proof_only))
             }
             "storage-resource-confirm" | "storage-resource-release" => {
                 let p=&v["params"];
@@ -977,6 +979,12 @@ impl runtime::Host for Node {
         ensure!(generation==peer.connection,"设备连接已变化。");
         let info=entry["result"].get("node").filter(|v|v.is_object()).unwrap_or(&entry["last_node"]);
         Ok(info["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v=="storage.resource-lease.v1")))
+    }
+    fn resource_path_proof(&self,peer:&runtime::Peer)->Result<bool>{
+        let (generation,entry)=self.peers.pairing(&peer.endpoint)?;
+        ensure!(generation==peer.connection,"设备连接已变化。");
+        let info=entry["result"].get("node").filter(|v|v.is_object()).unwrap_or(&entry["last_node"]);
+        Ok(info["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v=="storage.path-proof.v1")))
     }
     fn resource_peer(&self,peer:&runtime::Peer,op:&str,params:&Value)->Result<Value>{
         manage::invoke(self,&peer.endpoint,op,params,&json!(peer.connection))
