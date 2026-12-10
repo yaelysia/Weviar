@@ -905,7 +905,7 @@ function drawCloud() {
     }
     const current = rows.find(cloud => cloud.name === cloudSelected);
     updateList('cloud-details', current?.name || null, () => current ? [cloudDetail()] : []);
-    if (current) updateCloudDetails(current);
+    if (current) updateCloudDetails($('cloud-details'), current);
 }
 
 function selectCloud(name) {
@@ -941,8 +941,7 @@ function cloudLimitContent(cloud) {
     return content;
 }
 
-function updateCloudDetails(cloud) {
-    const root = $('cloud-details');
+function updateCloudDetails(root, cloud) {
     updateCloudPart(root.querySelector('.cloud-limit-detail'), [cloud.policy, cloud.usage, cloud.legacy_unallocated],
         () => cloudLimitContent(cloud));
     const history = (cloud.history || []).slice(-7);

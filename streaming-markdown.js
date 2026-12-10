@@ -3,11 +3,24 @@
 // incomplete paragraph can become a continuation of the preceding list.
 // Reference definitions
 // can affect earlier blocks, so changes to that environment require a full parse.
+function hasReferenceDefinition(text){
+ let open=-1;
+ for(let i=0;i<text.length;i++){
+  const c=text[i];
+  if(c==='\n')open=-1;
+  else if(c==='['){if(open<0)open=i}
+  else if(c===']'){
+   if(open>=0&&i-open>1&&text[i+1]===':')return true;
+   open=-1;
+  }
+ }
+ return false;
+}
 class StreamingMarkdown {
  constructor(markdown){this.markdown=markdown;this.reset()}
  reset(){this.text='';this.starts=[];this.blocks=[];this.env={}}
  update(text){
-  if(!text.startsWith(this.text)||Object.keys(this.env.references||{}).length||/(?:^|\n)[^\n]*\[[^\]\n]+\]:/.test(text))this.reset();
+  if(!text.startsWith(this.text)||Object.keys(this.env.references||{}).length||hasReferenceDefinition(text))this.reset();
   let retain=Math.max(0,this.blocks.length-2),start=this.starts[retain]||0,tail=text.slice(start);
   const references=JSON.stringify(this.env.references||{});
   let tokens=this.markdown.parse(tail,this.env);
@@ -31,4 +44,4 @@ function updateStreamingBody(body,state,text){
   const nodes=Array.from(template.content.childNodes);body.append(template.content);state.nodes.push(nodes);
  }
 }
-if(typeof module!=='undefined')module.exports={StreamingMarkdown};
+if(typeof module!=='undefined')module.exports={StreamingMarkdown,hasReferenceDefinition};

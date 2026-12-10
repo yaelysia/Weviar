@@ -127,10 +127,10 @@ async function newSession(){
 }
 function openSessionForm(action,identifier=null,messageId=null,title=''){
  if(action==='new')return newSession();
- sessionForm={action,identifier:identifier||selectedSessionId||current?.state.session_id,messageId};
+ sessionForm={action,identifier:identifier||selectedSessionId||current?.state.session_id,messageId,project:projectId,version:sessionViewVersion,busy:false};
  $('session-command-title').textContent={rename:'重命名原生会话',fork:'分叉会话'}[action];
  $('session-command-description').textContent=action==='fork'?(messageId?'继承到这条消息为止的对话历史。':'继承已有对话历史。')+'新旧会话的项目文件仍共享。':'名称保存到原生会话记录，不请求模型生成标题。';
- $('session-title-input').value=title;$('session-title-input').required=action==='rename';$('session-command-message').textContent='';$('session-command-dialog').showModal();
+ $('session-command-submit').disabled=false;$('session-title-input').value=title;$('session-title-input').required=action==='rename';$('session-command-message').textContent='';$('session-command-dialog').showModal();
 }
 async function resumeSession(identifier){
  const project=projectId,version=sessionViewVersion;
@@ -203,43 +203,70 @@ function renderNativeEvidence(body){
  if(!body.children.length)body.append(node('div','empty-state',evidence==='tools'?'当前会话尚无工具执行记录。':'当前会话尚无原生后台任务。'));
 }
 async function openToolDetails(identifier){
- const version=++executionVersion,project=projectId,session=current.state.session_id;$('execution-title').textContent='正在读取工具调用…';$('execution-output').textContent='';$('execution-output').hidden=false;$('execution-images').replaceChildren();$('execution-input').textContent='';$('execution-edit').hidden=true;$('execution-more').hidden=true;$('execution-arguments').hidden=false;
- if(!$('execution-dialog').open)$('execution-dialog').showModal();let offset=0;
+ const version=++executionVersion,project=projectId,session=current.state.session_id;
+ const dialog=$('execution-dialog'),more=$('execution-more');let offset=0,reading=false;
+ $('execution-title').textContent='正在读取工具调用…';$('execution-output').textContent='';$('execution-output').hidden=false;$('execution-images').replaceChildren();$('execution-input').textContent='';$('execution-edit').hidden=true;more.hidden=true;more.disabled=false;more.textContent='继续读取输出';$('execution-arguments').hidden=false;
+ if(!dialog.open)dialog.showModal();
+ const here=()=>version===executionVersion&&dialog.open;
  const read=async()=>{
-  const value=await request('/api/tool-detail?id='+encodeURIComponent(project)+'&session='+encodeURIComponent(session)+'&tool='+encodeURIComponent(identifier)+'&offset='+offset);if(version!==executionVersion)return;
-  $('execution-title').textContent=value.name||'工具调用';$('execution-meta').textContent=(nativeTaskLabels[value.status]||value.status)+' · '+(value.duration==null?'耗时未报告':(value.duration/1000).toFixed(2)+' 秒')+(value.exit_code==null?'':' · 退出码 '+value.exit_code);
-  $('execution-input').textContent=value.name==='Bash'?value.input.command||JSON.stringify(value.input,null,2):JSON.stringify(value.input,null,2);
-  const edit=value.name==='Edit'&&typeof value.input.old_string==='string';$('execution-edit').hidden=!edit;
-  if(edit){$('execution-old').textContent=value.input.old_string;$('execution-new').textContent=value.input.new_string||''}
-  if(offset===0){
-   const images=$('execution-images');
-   for(let index=0;index<(value.image_count||0);index++){
-    const params=new URLSearchParams({id:project,session,tool:identifier,index});
-    const link=node('a','execution-image');link.href='/api/tool-image?'+params.toString();link.target='_blank';link.rel='noopener';
-    const picture=node('img');picture.src=link.href;picture.alt='工具输出图片 '+(index+1);
-    link.append(picture);images.append(link);
+  if(reading||!here())return;
+  const start=offset;reading=true;more.disabled=true;
+  try{
+   const value=await request('/api/tool-detail?id='+encodeURIComponent(project)+'&session='+encodeURIComponent(session)+'&tool='+encodeURIComponent(identifier)+'&offset='+start);
+   if(!here()||start!==offset)return;
+   $('execution-title').textContent=value.name||'工具调用';$('execution-meta').textContent=(nativeTaskLabels[value.status]||value.status)+' · '+(value.duration==null?'耗时未报告':(value.duration/1000).toFixed(2)+' 秒')+(value.exit_code==null?'':' · 退出码 '+value.exit_code);
+   $('execution-input').textContent=value.name==='Bash'?value.input.command||JSON.stringify(value.input,null,2):JSON.stringify(value.input,null,2);
+   const edit=value.name==='Edit'&&typeof value.input.old_string==='string';$('execution-edit').hidden=!edit;
+   if(edit){$('execution-old').textContent=value.input.old_string;$('execution-new').textContent=value.input.new_string||''}
+   if(start===0)for(let index=0;index<(value.image_count||0);index++){
+    const params=new URLSearchParams({id:project,session,tool:identifier,index}),link=node('a','execution-image');link.href='/api/tool-image?'+params.toString();link.target='_blank';link.rel='noopener';
+    const picture=node('img');picture.src=link.href;picture.alt='工具输出图片 '+(index+1);link.append(picture);$('execution-images').append(link);
    }
-  }
-  const output=$('execution-output');output.textContent+=(value.output||'');output.hidden=!output.textContent&&!!value.image_count;
-  offset=value.next_offset;$('execution-more').hidden=value.eof;$('execution-more').onclick=()=>read().catch(e=>toast(e.message));
+   const output=$('execution-output');output.textContent+=value.output||'';output.hidden=!output.textContent&&!!value.image_count;
+   offset=value.next_offset;more.hidden=value.eof;more.textContent='继续读取输出';
+  }catch(error){if(here()){more.hidden=false;more.textContent='重试读取';toast(error.message)}}
+  finally{reading=false;if(here())more.disabled=false}
  };
- await read();
+ more.onclick=read;await read();
 }
 async function openTaskOutput(identifier){
- const version=++executionVersion,project=projectId,session=current.state.session_id;let offset=0,placeholder=false;$('execution-title').textContent='原生任务 '+identifier;$('execution-meta').textContent='执行位置：会话所在设备';$('execution-arguments').hidden=true;$('execution-edit').hidden=true;$('execution-output').textContent='';$('execution-output').hidden=false;$('execution-images').replaceChildren();$('execution-more').hidden=true;$('execution-dialog').showModal();
- const read=async()=>{const value=await request('/api/native-task-output?id='+encodeURIComponent(project)+'&session='+encodeURIComponent(session)+'&task='+encodeURIComponent(identifier)+'&offset='+offset);if(version!==executionVersion)return;
-  if(!value.available||(!value.text&&offset===0&&value.eof)){if(!placeholder){$('execution-output').textContent=value.available?'任务暂未产生输出，可稍后刷新。':'原生任务尚未提供输出文件，可稍后刷新。';placeholder=true}}else{if(placeholder){$('execution-output').textContent='';placeholder=false}$('execution-output').textContent+=value.text||''}offset=value.next_offset;
-  $('execution-more').textContent=value.eof?'刷新输出':'继续读取输出';$('execution-more').hidden=false;$('execution-more').onclick=()=>read().catch(e=>toast(e.message));};await read();
+ const version=++executionVersion,project=projectId,session=current.state.session_id;
+ const dialog=$('execution-dialog'),more=$('execution-more');let offset=0,placeholder=false,reading=false;
+ $('execution-title').textContent='原生任务 '+identifier;$('execution-meta').textContent='执行位置：会话所在设备';$('execution-arguments').hidden=true;$('execution-edit').hidden=true;$('execution-output').textContent='';$('execution-output').hidden=false;$('execution-images').replaceChildren();more.hidden=true;more.disabled=false;
+ if(!dialog.open)dialog.showModal();
+ const here=()=>version===executionVersion&&dialog.open;
+ const read=async()=>{
+  if(reading||!here())return;
+  const start=offset;reading=true;more.disabled=true;
+  try{
+   const value=await request('/api/native-task-output?id='+encodeURIComponent(project)+'&session='+encodeURIComponent(session)+'&task='+encodeURIComponent(identifier)+'&offset='+start);
+   if(!here()||start!==offset)return;
+   if(!value.available||(!value.text&&start===0&&value.eof)){
+    if(!placeholder){$('execution-output').textContent=value.available?'任务暂未产生输出，可稍后刷新。':'原生任务尚未提供输出文件，可稍后刷新。';placeholder=true}
+   }else{if(placeholder){$('execution-output').textContent='';placeholder=false}$('execution-output').textContent+=value.text||''}
+   offset=value.next_offset;more.textContent=value.eof?'刷新输出':'继续读取输出';more.hidden=false;
+  }catch(error){if(here()){more.hidden=false;more.textContent='重试读取';toast(error.message)}}
+  finally{reading=false;if(here())more.disabled=false}
+ };
+ more.onclick=read;await read();
 }
 $('session-browser').addEventListener('click',()=>{$('session-dialog').showModal();loadSessionRows().catch(e=>toast(e.message))});
 $('sessions-refresh').addEventListener('click',()=>loadSessionRows(true));$('sessions-close').addEventListener('click',()=>$('session-dialog').close());$('session-search').addEventListener('input',renderSessionList);
 $('session-new').addEventListener('click',newSession);$('session-fork').addEventListener('click',()=>openSessionForm('fork'));$('session-resume').addEventListener('click',()=>resumeSession(current.state.session_id).catch(e=>toast(e.message)));
 $('session-command-close').addEventListener('click',()=>$('session-command-dialog').close());
 $('session-command-form').addEventListener('submit',async e=>{
- e.preventDefault();const action=sessionForm;$('session-command-submit').disabled=true;$('session-command-message').textContent='正在处理…';
- try{const value=await request('/api/session-'+action.action,{id:projectId,session:action.identifier,title:$('session-title-input').value,message_id:action.messageId});$('session-command-dialog').close();
-  if(action.action==='rename'){await loadSessionRows();toast('会话名称已保存')}else await selectSession(value.session_id);
- }catch(error){$('session-command-message').textContent=error.message}finally{$('session-command-submit').disabled=false}
+ e.preventDefault();const action=sessionForm,dialog=$('session-command-dialog');
+ const same=()=>sessionForm===action&&projectId===action.project&&sessionViewVersion===action.version;
+ const here=()=>same()&&dialog.open;
+ if(!action||action.busy||!here())return;
+ action.busy=true;$('session-command-submit').disabled=true;$('session-command-message').textContent='正在处理…';
+ try{
+  const value=await request('/api/session-'+action.action,{id:action.project,session:action.identifier,title:$('session-title-input').value,message_id:action.messageId});
+  if(!here())return;
+  dialog.close();
+  if(action.action==='rename'){await loadSessionRows();if(same())toast('会话名称已保存')}else await selectSession(value.session_id);
+ }catch(error){if(here())$('session-command-message').textContent=error.message}
+ finally{action.busy=false;if(sessionForm===action)$('session-command-submit').disabled=false}
 });
 $('history-load').addEventListener('click',async()=>{
  const identifier=current.state.session_id,key=sessionKey(identifier),saved=sessionHistory.get(key);$('history-load').disabled=true;

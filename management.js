@@ -297,12 +297,11 @@ const nodeManagement = (() => {
                     if(policy[key]!==null&&(!Number.isSafeInteger(policy[key])||policy[key]<(key.endsWith('_rate')?1:0))){message('额度或限速无效。');return;}}
                 action('cloud-policy',{remote:c.name,policy});
             });
+            const detail=cloudDetail();
+            updateCloudDetails(detail,c);
             body.replaceChildren(choose,el('div','panel',row(c.name,'总量 '+resourceBytes(q.total)+' · 已用 '+resourceBytes(q.used)+' · 可用 '+resourceBytes(q.free)+(capacity.warning?' · '+capacity.warning:'')),
                 row('日 / 月流量','上传 '+resourceBytes(c.usage.upload.today)+' / '+resourceBytes(c.usage.upload.bytes)+' · 下载 '+resourceBytes(c.usage.download.today)+' / '+resourceBytes(c.usage.download.bytes)),
-                cloudDetail(c),el('div','management-fields',...fields.map(x=>x.f),zone,reset),el('div','actions',save)));
-            // cloudDetail has its own local editor; do not expose that control
-            // for a remote account. All modifications here use this target.
-            body.querySelectorAll('.cloud-detail-section button').forEach(b=>b.remove());
+                detail,el('div','management-fields',...fields.map(x=>x.f),zone,reset),el('div','actions',save)));
         } else if(page==='agents') {
             const data=await call('agent-info');if(ticket!==generation)return;
             const rows=data.agents.map(a=>row(a.id==='claude-code'?'Claude Code':'Codex',
