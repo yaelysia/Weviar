@@ -64,22 +64,77 @@ fn private_tempdir(root:&std::path::Path)->io::Result<tempfile::TempDir> {
     }
     builder.tempdir_in(root)
 }
+#[cfg(not(windows))]
+fn create_owner(path:&std::path::Path)->io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)
+}
+#[cfg(windows)]
+fn create_owner(path:&std::path::Path)->io::Result<std::fs::File> {
+    use std::{os::windows::{ffi::OsStrExt,io::FromRawHandle},ptr};
+    use windows_sys::Win32::{Foundation::{LocalFree,INVALID_HANDLE_VALUE,GENERIC_READ,GENERIC_WRITE},
+        Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,SECURITY_ATTRIBUTES},
+        Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE}};
+    // Elevated tokens may default new objects to the Administrators owner.
+    // The marker identifies this account, so set its owner explicitly.
+    let sid=crate::system::current_user_sid()?;
+    let sddl:Vec<u16>=format!("O:{sid}D:P(A;;FA;;;{sid})").encode_utf16().chain(Some(0)).collect();
+    let mut descriptor=ptr::null_mut();
+    if unsafe{ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),1,&mut descriptor,ptr::null_mut())}==0 {
+        return Err(io::Error::last_os_error());
+    }
+    let attributes=SECURITY_ATTRIBUTES{nLength:std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:descriptor,bInheritHandle:0};
+    let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle=unsafe{CreateFileW(wide.as_ptr(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        &attributes,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,ptr::null_mut())};
+    let error=io::Error::last_os_error();
+    unsafe{LocalFree(descriptor);}
+    if handle==INVALID_HANDLE_VALUE {return Err(error);}
+    Ok(unsafe{std::fs::File::from_raw_handle(handle)})
+}
+#[cfg(windows)]
+fn owner_is_current(file:&std::fs::File)->io::Result<bool> {
+    use std::{os::windows::io::AsRawHandle,ptr};
+    use windows_sys::Win32::{Foundation::LocalFree,Security::{Authorization::{GetSecurityInfo,ConvertSidToStringSidW,SE_FILE_OBJECT},OWNER_SECURITY_INFORMATION}};
+    let mut owner=ptr::null_mut();let mut descriptor=ptr::null_mut();
+    let code=unsafe{GetSecurityInfo(file.as_raw_handle(),SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION,
+        &mut owner,ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),&mut descriptor)};
+    if code!=0 {return Err(io::Error::from_raw_os_error(code as i32));}
+    let mut text=ptr::null_mut();
+    let ok=!owner.is_null() && unsafe{ConvertSidToStringSidW(owner,&mut text)}!=0;
+    let failure=io::Error::last_os_error();
+    unsafe{LocalFree(descriptor);}
+    if !ok{return Err(failure);}
+    let actual=unsafe{
+        let size=(0..).take_while(|i|*text.add(*i)!=0).count();
+        let value=String::from_utf16_lossy(std::slice::from_raw_parts(text,size));
+        LocalFree(text.cast());value
+    };
+    Ok(actual==crate::system::current_user_sid()?)
+}
+fn remove_stale(path:&std::path::Path)->io::Result<bool> {
+    let meta=std::fs::symlink_metadata(path)?;
+    if !meta.is_dir(){return Ok(false);}
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid()!=unsafe{libc::geteuid()} || meta.mode()&0o077!=0 {return Ok(false);}
+    }
+    let owner=std::fs::OpenOptions::new().read(true).write(true).open(path.join("owner.lock"))?;
+    #[cfg(windows)] if !owner_is_current(&owner)?{return Ok(false);}
+    match owner.try_lock() {
+        Ok(())=>{},
+        Err(std::fs::TryLockError::WouldBlock)=>return Ok(false),
+        Err(std::fs::TryLockError::Error(error))=>return Err(error),
+    }
+    // No live snapshot owns it. Close the lock handle before deletion on Windows.
+    drop(owner);
+    std::fs::remove_dir_all(path)?;
+    Ok(true)
+}
 fn reap_stale(root: &std::path::Path) {
     let Ok(entries)=std::fs::read_dir(root) else{return};
     for entry in entries.flatten() {
         if !entry.file_name().to_string_lossy().starts_with("wevia-directory-") {continue;}
-        let Ok(meta)=std::fs::symlink_metadata(entry.path()) else{continue};
-        if !meta.is_dir(){continue;}
-        #[cfg(unix)] {
-            use std::os::unix::fs::MetadataExt;
-            if meta.uid()!=unsafe{libc::geteuid()} || meta.mode()&0o077!=0 {continue;}
-        }
-        let Ok(owner)=std::fs::OpenOptions::new().read(true).write(true).open(entry.path().join("owner.lock")) else{continue};
-        #[cfg(windows)] if !crate::system::handle_owned_by_current_user(&owner).unwrap_or(false){continue;}
-        if owner.try_lock().is_err(){continue;}
-        // No live snapshot owns it. Close the lock handle before deletion on Windows.
-        drop(owner);
-        let _=std::fs::remove_dir_all(entry.path());
+        let _=remove_stale(&entry.path());
     }
 }
 impl Index {
@@ -88,7 +143,7 @@ impl Index {
         REAP.call_once(||reap_stale(&std::env::temp_dir()));
         let Some(quota) = Quota::acquire() else {return Ok(None)};
         let directory = private_tempdir(&std::env::temp_dir())?;
-        let owner=std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(directory.path().join("owner.lock"))?;
+        let owner=create_owner(&directory.path().join("owner.lock"))?;
         owner.lock()?;
         let db=Connection::open(directory.path().join("entries.sqlite")).map_err(error)?;
         configure(&db,SNAPSHOT_BYTES,2048)?;
@@ -199,12 +254,13 @@ mod tests {
     fn stale_cleanup_keeps_a_locked_snapshot() {
         let root=tempfile::tempdir().unwrap();
         let folder=private_tempdir(root.path()).unwrap();
-        let owner=std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(folder.path().join("owner.lock")).unwrap();
+        let owner=create_owner(&folder.path().join("owner.lock")).unwrap();
+        #[cfg(windows)] assert!(owner_is_current(&owner).unwrap(),"cache marker owner differs from creator");
         owner.lock().unwrap();
-        reap_stale(root.path());
+        assert!(!remove_stale(folder.path()).unwrap());
         assert!(folder.path().exists());
         drop(owner);
-        reap_stale(root.path());
+        assert!(remove_stale(folder.path()).unwrap());
         assert!(!folder.path().exists());
     }
 

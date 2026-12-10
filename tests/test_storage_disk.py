@@ -47,7 +47,9 @@ class DiskListingTest(unittest.TestCase):
             root=Path(name)
             stale=root/'wevia-directory-stale'
             stale.mkdir(mode=0o700)
-            owner=(stale/'owner.lock').open('x+b')
+            owner=disk._create_owner(stale/'owner.lock')
+            if __import__('os').name == 'nt':
+                self.assertTrue(disk._windows_owned(owner))
             disk.fcntl.flock(owner,disk.fcntl.LOCK_EX)
             disk._reap_stale(root)
             self.assertTrue(stale.exists())

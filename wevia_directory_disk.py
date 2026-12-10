@@ -56,7 +56,7 @@ def _entry(row):
     return result
 
 
-def _windows_owned(file):
+def _windows_owned(file, *, claim=False):
     import ctypes as ct
     from ctypes import wintypes as wt
     import msvcrt
@@ -70,6 +70,8 @@ def _windows_owned(file):
     security.GetSecurityInfo.argtypes=(wt.HANDLE,wt.DWORD,wt.DWORD,
         ct.POINTER(ct.c_void_p),ct.c_void_p,ct.c_void_p,ct.c_void_p,ct.POINTER(ct.c_void_p))
     security.GetSecurityInfo.restype=wt.DWORD
+    security.SetSecurityInfo.argtypes=(wt.HANDLE,wt.DWORD,wt.DWORD,ct.c_void_p,ct.c_void_p,ct.c_void_p,ct.c_void_p)
+    security.SetSecurityInfo.restype=wt.DWORD
     security.EqualSid.argtypes=(ct.c_void_p,ct.c_void_p)
     owner,descriptor=ct.c_void_p(),ct.c_void_p()
     if security.GetSecurityInfo(msvcrt.get_osfhandle(file.fileno()),1,1,ct.byref(owner),None,None,None,ct.byref(descriptor)):
@@ -86,11 +88,46 @@ def _windows_owned(file):
         if not security.GetTokenInformation(token,1,data,size,ct.byref(size)):
             return False
         sid=ct.cast(data,ct.POINTER(ct.c_void_p)).contents.value
+        if claim:
+            result=security.SetSecurityInfo(msvcrt.get_osfhandle(file.fileno()),1,1,sid,None,None,None)
+            if result:
+                raise ct.WinError(result)
+            return True
         return bool(security.EqualSid(owner,sid))
     finally:
         if token:
             kernel.CloseHandle(token)
         kernel.LocalFree(descriptor)
+
+
+def _create_owner(path):
+    if os.name != 'nt':
+        return path.open('x+b')
+    import ctypes as ct
+    from ctypes import wintypes as wt
+    import msvcrt
+    kernel=ct.WinDLL('kernel32',use_last_error=True)
+    kernel.CreateFileW.argtypes=(wt.LPCWSTR,wt.DWORD,wt.DWORD,ct.c_void_p,wt.DWORD,wt.DWORD,wt.HANDLE)
+    kernel.CreateFileW.restype=wt.HANDLE
+    kernel.CloseHandle.argtypes=(wt.HANDLE,)
+    # WRITE_OWNER lets the creator set the marker to its exact TokenUser SID;
+    # elevated Windows tokens can default ordinary files to Administrators.
+    handle=kernel.CreateFileW(str(path),0xC0080000,7,None,1,0x80,None)
+    if handle==wt.HANDLE(-1).value:
+        raise ct.WinError(ct.get_last_error())
+    try:
+        fd=msvcrt.open_osfhandle(handle,os.O_RDWR|os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+    file=os.fdopen(fd,'r+b')
+    try:
+        if not _windows_owned(file,claim=True):
+            raise OSError('无法设置目录快照的账户所有者')
+        return file
+    except BaseException:
+        file.close()
+        raise
 
 
 def _reap_stale(root):
@@ -131,7 +168,7 @@ class DiskIndex:
         db = owner = None
         try:
             directory = tempfile.TemporaryDirectory(prefix='wevia-directory-')
-            owner = (Path(directory.name)/'owner.lock').open('x+b')
+            owner = _create_owner(Path(directory.name)/'owner.lock')
             fcntl.flock(owner,fcntl.LOCK_EX)
             db = sqlite3.connect(str(Path(directory.name) / 'entries.sqlite'), check_same_thread=False)
             _configure(db, SNAPSHOT_BYTES)
