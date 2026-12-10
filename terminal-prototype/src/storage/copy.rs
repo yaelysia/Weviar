@@ -385,6 +385,16 @@ fn admit_source_proof(
     Ok(true)
 }
 
+fn sftp_path(loc: &Location, arg: &str, child: &str) -> Result<(String,bool)> {
+    let peer=loc.peer.as_ref().context("缺少设备存储身份。")?;
+    let (_,root)=arg.split_once(':').context("无效的对端存储路径。")?;
+    let path=if child.is_empty(){root.into()}else{locations::join(root,child,false)};
+    let ordinary=path.split('/').all(|part|matches!(part,""|"."|"..") ||
+        (peer.platform=="windows" && part.len()==2 && part.as_bytes()[0].is_ascii_alphabetic() && part.ends_with(':')) ||
+        super::batch::portable_name(part));
+    Ok((path,ordinary && std::env::var_os("RCLONE_SFTP_ENCODING").is_none()))
+}
+
 impl Runtime {
     pub(super) fn pooled_query(
         &self,
@@ -438,6 +448,7 @@ impl Runtime {
     fn identity(
         &self,
         ssh: Option<&[String]>,
+        prepared: Option<Option<&str>>,
         exe: &Path,
         env: &Env,
         loc: &Location,
@@ -449,24 +460,11 @@ impl Runtime {
             return local_identity(exe, Path::new(arg).join(child), "local");
         }
         if let Some(peer) = &loc.peer {
-            let (_, root) = arg.split_once(':').context("无效的对端存储路径。")?;
-            let path = if child.is_empty() {
-                root.into()
-            } else {
-                locations::join(root, child, false)
-            };
-            let ordinary = path.split('/').all(|part| {
-                matches!(part, "" | "." | "..")
-                    || (peer.platform == "windows"
-                        && part.len() == 2
-                        && part.as_bytes()[0].is_ascii_alphabetic()
-                        && part.ends_with(':'))
-                    || super::batch::portable_name(part)
-            });
-            let verified = if ordinary && std::env::var_os("RCLONE_SFTP_ENCODING").is_none() {
-                ssh.and_then(|args| super::sftp_path::resolve(args, &path))
-            } else {
-                None
+            let (path, ordinary) = sftp_path(loc,arg,child)?;
+            let verified = match prepared {
+                Some(value) => value.map(str::to_owned),
+                None if ordinary => ssh.and_then(|args|super::sftp_path::resolve(args,&path)),
+                None => None,
             };
             let resolved = verified.is_some();
             let mut path = verified.unwrap_or(path);
@@ -633,19 +631,30 @@ impl Runtime {
         let (actual, source_identity, target_identity) =
             std::thread::scope(|scope| -> Result<_> {
                 let stat = scope.spawn(stat);
-                let src = scope.spawn(|| {
+                let batch = if source.peer.is_some() && dest.peer.is_some() && source_ssh.is_some()
+                    && source_ssh == dest_ssh && source.source == dest.source {
+                    let (a,oa)=sftp_path(&source,&left,if directory {""} else {name})?;
+                    let (b,ob)=sftp_path(&dest,&dest.argument,name)?;
+                    (oa && ob).then(||super::sftp_path::resolve_many(source_ssh.as_ref().unwrap(),&[a,b]))
+                }else{None};
+                let prepared_source = batch.as_ref().map(|v|v[0].clone());
+                let (source_ssh_ref, exe_ref, env_ref, source_ref, left_ref) =
+                    (source_ssh.as_deref(), &exe, &env_left, &source, &left);
+                let src = scope.spawn(move || {
                     self.identity(
-                        source_ssh.as_deref(),
-                        &exe,
-                        &env_left,
-                        &source,
-                        &left,
+                        source_ssh_ref,
+                        prepared_source.as_ref().map(|v|v.as_deref()),
+                        exe_ref,
+                        env_ref,
+                        source_ref,
+                        left_ref,
                         if directory { "" } else { name },
                         endpoint,
                     )
                 });
                 let dst = self.identity(
                     dest_ssh.as_deref(),
+                    batch.as_ref().map(|v|v[1].as_deref()),
                     &exe,
                     &env,
                     &dest,
