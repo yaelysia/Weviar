@@ -21,6 +21,38 @@ def powershell(script, environment, timeout=30):
 
 @unittest.skipUnless(os.name == 'nt', 'Windows PowerShell and native account APIs')
 class WindowsCompatibilityTest(unittest.TestCase):
+    def test_update_wait_does_not_read_health_until_complete_matching_pid(self):
+        code = r'''
+$ErrorActionPreference='Stop'
+. (Join-Path $env:WEVIA_TEST_ROOT 'wevia-update.ps1')
+$script:pidReads=0
+$script:healthReads=0
+function Get-Content {
+    param($LiteralPath,[switch]$Raw,$ErrorAction)
+    $script:pidReads++
+    switch ($script:pidReads) {
+        1 { return $null }
+        2 { return '' }
+        3 { return 'truncated' }
+        4 { return '12345' }
+        default { throw 'Wait did not accept the complete matching PID' }
+    }
+}
+function Start-Sleep { param($Milliseconds) }
+function Get-WeviaUpdateHealth {
+    $script:healthReads++
+    @{version='9.0.0';endpoint=('a'*64)}
+}
+$process=[pscustomobject]@{HasExited=$false;Id=12345}
+if (!(Wait-WeviaUpdatedNode $process 'fixture.pid' '9.0.0' ('a'*64))) { throw 'Complete PID was rejected' }
+if ($pidReads -ne 4 -or $healthReads -ne 1) { throw 'Incomplete PID reached the health check' }
+'''
+        with tempfile.TemporaryDirectory(prefix='wevia-compat-') as temporary:
+            script = Path(temporary) / 'pid-wait.ps1'
+            script.write_text(code, encoding='utf-8-sig')
+            result = powershell(script, {'WEVIA_TEST_ROOT': str(update.ROOT)})
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+
     def test_loopback_guard_checks_real_client_tuple_and_sid(self):
         code = r'''
 $ErrorActionPreference='Stop'
@@ -123,8 +155,8 @@ $root=$env:WEVIA_TEST_ROOT
 $state=Join-Path $root 'state 中文'
 $oldRoot=Join-Path $root 'old'
 . (Join-Path $oldRoot 'wevia-update.ps1')
-$health=${function:Get-WeviaUpdateHealth}
-function Get-WeviaUpdateHealth { & $health $env:WEVIA_TEST_ORIGIN }
+$script:originalHealth=${function:Get-WeviaUpdateHealth}
+function Get-WeviaUpdateHealth { & $script:originalHealth $env:WEVIA_TEST_ORIGIN }
 function Get-WeviaUpdateGitHubCli { 'fixture' }
 function Invoke-WeviaUpdateGitHub($program,$arguments,$timeout) {
     if ($arguments.StartsWith('api ')) { return Get-Content -LiteralPath (Join-Path $root 'release.json') -Raw }

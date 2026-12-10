@@ -284,7 +284,7 @@ function Wait-WeviaUpdatedNode($process,[string]$pidFile,[string]$version,[strin
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while (!$process.HasExited -and $clock.Elapsed.TotalSeconds -lt 25) {
         $reported = [string](Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)
-        if ($reported.Trim() -ceq [string]$process.Id) {
+        if ($reported -and $reported.Trim() -ceq [string]$process.Id) {
             $health = Get-WeviaUpdateHealth
             if ($health.version -ceq $version -and (!$endpoint -or $endpoint -ceq $health.endpoint) -and
                 (!$stateId -or ($health.protocol -eq 1 -and $health.state_id -ceq $stateId)) -and
