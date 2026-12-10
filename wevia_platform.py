@@ -31,7 +31,7 @@ def mount_points():
         return ['/']
     import ctypes
     bits = ctypes.windll.kernel32.GetLogicalDrives()
-    return [str(Path(f'{chr(65 + index)}:/')) for index in range(26) if bits & (1 << index)]
+    return [f'{chr(65 + index)}:\\' for index in range(26) if bits & (1 << index)]
 
 
 def shell_command(args):
