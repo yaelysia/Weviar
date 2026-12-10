@@ -588,14 +588,28 @@ pub(super) fn serve_socket(state:&Path,id:&str,mode:u8,socket:std::net::TcpStrea
     let mut outbound=socket.try_clone()?;
     outbound.set_write_timeout(Some(Duration::from_secs(30)))?;
     thread::scope(|scope|->Result<()>{
-        let upstream=scope.spawn(move||io::copy(&mut inbound,&mut input));
+        let (tx,rx)=std::sync::mpsc::channel();
+        let incoming=tx.clone();
+        let upstream=scope.spawn(move||{
+            let result=super::resource_stream::pump(&mut inbound,&mut input);
+            drop(input);
+            let _=incoming.send(result.as_ref().map(|_|()).map_err(|e|e.to_string()));
+            result
+        });
         let downstream=scope.spawn(move||{
-            let result=io::copy(&mut output,&mut outbound);
+            let result=super::resource_stream::pump(&mut output,&mut outbound);
             let _=outbound.shutdown(if result.is_ok(){Shutdown::Write}else{Shutdown::Both});
+            let _=tx.send(result.as_ref().map(|_|()).map_err(|e|e.to_string()));
             result
         });
         let result=(||->Result<()>{
+            let mut drain=None;
             loop{
+                while let Ok(result)=rx.try_recv(){
+                    result.map_err(anyhow::Error::msg)?;
+                    drain.get_or_insert(std::time::Instant::now()+Duration::from_secs(10));
+                }
+                ensure!(!drain.is_some_and(|t|std::time::Instant::now()>=t),"资源数据会话关闭超时。");
                 if folder.join("cancel").exists()||stop.load(Ordering::Acquire){
                     bail!("资源会话已取消。");
                 }

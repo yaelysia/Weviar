@@ -1173,8 +1173,24 @@ sys.exit(2)
                      'RCLONE_CONFIG_STREAM_TYPE':'sftp','RCLONE_CONFIG_STREAM_SSH':external,
                      'RCLONE_CONFIG_STREAM_SHELL_TYPE':'none','RCLONE_CONFIG_STREAM_DISABLE_HASHCHECK':'true'}
                 def run(*args):
-                    return subprocess.run([str(rclone),*args,'--config',os.devnull,'--retries=1','--low-level-retries=1'],
-                                          env=env,capture_output=True,timeout=40)
+                    # Capture to regular files so an accidentally inherited
+                    # grandchild pipe cannot hide the actual exit/error. Keep
+                    # the timeout and fail with both endpoint diagnostics.
+                    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                        process=subprocess.Popen([str(rclone),*args,'--config',os.devnull,
+                            '--retries=1','--low-level-retries=1','--contimeout=8s','--timeout=15s'],
+                            env=env,stdout=out,stderr=err,start_new_session=True)
+                        try:
+                            code=process.wait(timeout=40)
+                        except subprocess.TimeoutExpired:
+                            import signal
+                            os.killpg(process.pid,signal.SIGKILL)
+                            process.wait(timeout=5)
+                            err.seek(0)
+                            self.fail('forwarded SFTP timeout: '+err.read().decode(errors='replace')+
+                                '\n'+b.diagnostics()+'\n'+b.ssh_log.read_text()[-3000:])
+                        out.seek(0);err.seek(0)
+                        return subprocess.CompletedProcess(args,code,out.read(),err.read())
                 target=a.home/'stream-received.bin'
                 result=run('copyto','stream:'+str(source),str(target))
                 self.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))

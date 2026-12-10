@@ -267,10 +267,12 @@ class WindowsNativeStreamTest(unittest.TestCase):
                 "RCLONE_CONFIG_D0_DISABLE_HASHCHECK": "true",
             }
             target = "d0:/" + (remote / "data.bin").as_posix()
+            empty_config = root / "rclone.conf"
+            empty_config.touch()
 
             def copy(src, dst):
                 result = subprocess.run(
-                    [str(rclone), "copyto", str(src), str(dst), "--config", os.devnull,
+                    [str(rclone), "copyto", str(src), str(dst), "--config", str(empty_config),
                      "--transfers", "1", "--checkers", "1", "--retries", "1",
                      "--low-level-retries", "1", "--immutable"],
                     env=env, timeout=45, capture_output=True,
