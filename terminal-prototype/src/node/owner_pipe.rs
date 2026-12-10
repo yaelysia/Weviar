@@ -116,6 +116,7 @@ pub fn relay(port: u16) -> Result<()> {
     let mut request = Vec::new();
     io::stdin().lock().take(MAX_REQUEST as u64 + 1).read_to_end(&mut request)?;
     ensure!(request.len() <= MAX_REQUEST, "管理请求过大。");
+    crate::peer_control::check_management_frame_size(&request)?;
     let path = format!(r"\\.\pipe\wevia-manage-{name}");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut pipe = loop {

@@ -20,7 +20,7 @@ const MAX_REPLY: usize = 8 * 1024 * 1024;
 const MAX_HEAD: usize = 64 * 1024;
 pub(crate) const MANAGEMENT_BODY_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) const REQUEST_HEAD_LIMIT: usize = 512 * 1024;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) const MANAGEMENT_FRAME_LIMIT: usize = MANAGEMENT_BODY_LIMIT + REQUEST_HEAD_LIMIT;
 pub(crate) const PIGEONS_ROUTE_LOG: &str = "iroh::_events::path::selected=debug";
 pub const ROUTES: [&str; 3] = ["/api/node-info", "/api/directory", "/api/node-manage"];
@@ -28,6 +28,26 @@ pub(crate) const WINDOWS_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v
 
 pub(crate) const WINDOWS_NATIVE_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v2";
 pub(crate) const UNIX_MANAGEMENT_RELAY: &str = "node.management.unix-relay.v1";
+
+#[cfg(any(windows, test))]
+pub(crate) fn check_management_frame_size(frame: &[u8]) -> io::Result<()> {
+    // The Windows relay already stages a complete stdin frame. Check its body
+    // before opening the pipe: a header allowance must not enlarge the JSON
+    // allowance, and an early server close can discard the pipe's error reply.
+    let mut headers = [httparse::EMPTY_HEADER; 100];
+    let mut request = httparse::Request::new(&mut headers);
+    let head = match request.parse(frame) {
+        Ok(httparse::Status::Complete(size)) => size,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "管理请求头无效。")),
+    };
+    if head > REQUEST_HEAD_LIMIT || frame.len() > MANAGEMENT_FRAME_LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "管理请求头过大。"));
+    }
+    if frame.len() - head > MANAGEMENT_BODY_LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "管理请求正文超过 4 MiB。"));
+    }
+    Ok(())
+}
 
 fn unix_relay_command(port: u16) -> String {
     format!(r#"exec "$HOME/.local/share/claude-workbench/management/Wevia-management-{port}" __owner-relay {port}"#)
@@ -554,9 +574,17 @@ mod tests {
             assert_eq!(&frame[end..],body);
             assert!(std::str::from_utf8(&frame[..end]).unwrap().contains(&format!("Content-Length: {}\r\n",body.len())));
             assert!(frame.len() <= MANAGEMENT_BODY_LIMIT + REQUEST_HEAD_LIMIT);
+            assert!(check_management_frame_size(&frame).is_ok());
         }
         let body=vec![b' ';MANAGEMENT_BODY_LIMIT+1];
         assert!(windows_management_request(18769,&body).is_err());
+        let mut oversized = format!("POST /api/node-manage HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        oversized.extend_from_slice(&body);
+        assert!(oversized.len() < MANAGEMENT_FRAME_LIMIT);
+        assert!(check_management_frame_size(&oversized).unwrap_err().to_string().contains("正文超过"));
+        let header = format!("GET /api/node-manage HTTP/1.1\r\nX-Padding: {}\r\n\r\n", "x".repeat(REQUEST_HEAD_LIMIT));
+        assert!(check_management_frame_size(header.as_bytes()).unwrap_err().to_string().contains("请求头过大"));
+        assert!(check_management_frame_size(b"POST /api/node-manage HTTP/1.1\r\n").is_err());
         let channel=Channel::default();
         let result=channel.request(||panic!("oversized request must not open SSH"),18769,"/api/node-manage",Some(&body),Duration::from_secs(1));
         assert!(matches!(result,Err(Error::Start(_))));
