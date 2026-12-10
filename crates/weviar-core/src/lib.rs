@@ -2,6 +2,7 @@
 //! Platform permissions and OS account selection stay in their owning adapter.
 pub mod identity;
 pub mod ledger;
+pub mod membership;
 pub mod tunnel;
 #[cfg(feature = "rpc")]
 pub mod tls;

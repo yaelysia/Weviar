@@ -3,7 +3,7 @@
 //! here. Address hints are never reported as observed connection paths.
 use anyhow::{ensure, Context, Result};
 use iroh::{endpoint::{presets, Connection, RecvStream, SendStream},
-    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr};
+    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{io, net::SocketAddr, pin::Pin, task::{Context as TaskContext, Poll},
@@ -58,12 +58,37 @@ pub async fn bind(secret: [u8; 32], direct_only: bool) -> Result<Endpoint> {
 /// Open exactly one bidirectional stream, matching Pigeons v0.2.4's byte
 /// forwarding contract. The caller supplies the operation/connection deadline.
 pub async fn connect(endpoint: &Endpoint, hint: &DialHint) -> Result<(Connection, BiStream)> {
+    let connection = dial(endpoint, hint).await?;
+    let stream = open_stream(&connection).await?;
+    Ok((connection, stream))
+}
+
+/// Keep QUIC establishment separate from opening a stream so failures in the
+/// native header/TLS stages retain the actual authenticated connection paths.
+pub async fn dial(endpoint: &Endpoint, hint: &DialHint) -> Result<Connection> {
+    dial_observed(endpoint, hint, |_| {}).await
+}
+
+pub(crate) async fn dial_observed<F>(endpoint: &Endpoint, hint: &DialHint,
+    mut phase: F) -> Result<Connection>
+where F: FnMut(&'static str)
+{
     let address = hint.endpoint_addr()?;
     let expected = address.id;
-    let connection = endpoint.connect(address, PIGEONS_ALPN).await?;
+    // In Iroh 1.5 this first future resolves/installs addresses and returns a
+    // Connecting handle. Awaiting that handle performs the QUIC handshake.
+    // A stalled lookup must not be reported as a completed network handshake.
+    phase("address_resolve");
+    let connecting = endpoint.connect_with_opts(address, PIGEONS_ALPN, Default::default()).await?;
+    phase("iroh_handshake");
+    let connection = connecting.await?;
     ensure!(connection.remote_id() == expected, "Iroh 远端身份与目标不匹配。");
+    Ok(connection)
+}
+
+pub async fn open_stream(connection: &Connection) -> Result<BiStream> {
     let (send, recv) = connection.open_bi().await?;
-    Ok((connection, BiStream { send, recv }))
+    Ok(BiStream { send, recv })
 }
 
 pub async fn accept_stream(connection: &Connection) -> Result<BiStream> {
@@ -74,6 +99,17 @@ pub async fn accept_stream(connection: &Connection) -> Result<BiStream> {
 /// Owned Tokio duplex adapter; read/write errors retain the native stream's
 /// standard io::Error mapping. TLS shutdown finishes the outgoing QUIC stream.
 pub struct BiStream { send: SendStream, recv: RecvStream }
+
+impl BiStream {
+    /// A one-shot protocol must not close its QUIC connection immediately
+    /// after flush: that only queues bytes. Wait for delivery before releasing
+    /// the connection; the caller supplies its existing operation deadline.
+    pub async fn finish_delivery(&mut self) -> Result<()> {
+        self.send.finish()?;
+        ensure!(self.send.stopped().await?.is_none(), "远端停止接收原生响应。");
+        Ok(())
+    }
+}
 
 impl AsyncRead for BiStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buffer: &mut ReadBuf<'_>)
@@ -128,4 +164,19 @@ pub fn address(endpoint: &Endpoint) -> Value {
     let relay_url = address.relay_urls().next().map(ToString::to_string);
     json!({"endpoint_id": address.id.to_string(), "direct_addrs": direct_addrs,
         "relay_url": relay_url, "observed_at_unix_ms": observed_at()})
+}
+
+/// An advertised home relay is not proof of a live relay connection. Do not
+/// await Endpoint::online unconditionally: direct-only/LAN operation is valid
+/// and that future has no timeout when relays are disabled or unavailable.
+pub fn relay_status(endpoint: &Endpoint) -> Value {
+    let snapshot = endpoint.home_relay_status().get();
+    let entries: Vec<_> = snapshot.iter().map(|status| {
+        let last_error = status.last_error().map(|error|
+            error.to_string().chars().take(1024).collect::<String>());
+        json!({"url":status.url().to_string(), "connected":status.is_connected(),
+            "last_error":last_error, "auth_denied_reason":status.auth_denied_reason()})
+    }).collect();
+    json!({"connected":snapshot.iter().any(|status| status.is_connected()),
+        "entries":entries, "observed_at_unix_ms":observed_at()})
 }

@@ -214,6 +214,10 @@ impl Node {
             owner_pipe_version: 0.into(),
         });
         gateway.attach(Arc::downgrade(&node));
+        let weak = Arc::downgrade(&node);
+        node.peers.set_native_probe(Arc::new(move |target| {
+            weak.upgrade().context("节点已关闭。")?.probe_native_member(target)
+        }))?;
         if !trial {
             node.restore_mesh()?;
             node.install();

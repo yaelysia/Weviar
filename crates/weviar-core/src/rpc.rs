@@ -186,6 +186,19 @@ impl SnapshotHandler {
         *self.snapshot.write().map_err(|_| anyhow::anyhow!("本机状态快照不可用。"))? = snapshot;
         Ok(())
     }
+
+    pub(crate) fn device_status(&self) -> Result<Value> {
+        Ok(self.snapshot.read().map_err(|_| anyhow::anyhow!("本机状态快照不可用。"))?.device_status.clone())
+    }
+
+    /// The platform-facing boundary validates its allowlist before calling
+    /// this method. Updating sampled fields keeps the registered catalogue.
+    pub(crate) fn merge_device_status(&self, fields: serde_json::Map<String, Value>) -> Result<Value> {
+        let mut snapshot = self.snapshot.write().map_err(|_| anyhow::anyhow!("本机状态快照不可用。"))?;
+        let status = snapshot.device_status.as_object_mut().ok_or_else(|| anyhow::anyhow!("本机状态格式无效。"))?;
+        status.extend(fields);
+        Ok(snapshot.device_status.clone())
+    }
 }
 
 impl ReadOnlyHandler for SnapshotHandler {

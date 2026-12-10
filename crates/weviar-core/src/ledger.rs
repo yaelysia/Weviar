@@ -84,7 +84,7 @@ pub struct Proof {
     pub entries: BTreeMap<String, Signed>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct View {
     pub members: BTreeMap<Instance, Profile>,
     pub removed: BTreeSet<Instance>,

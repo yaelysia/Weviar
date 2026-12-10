@@ -10,14 +10,14 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 /** Debug transport only; native calls still validate their signed member proof. */
-class A1ProbeReceiver : BroadcastReceiver() {
+class ProbeReceiver : BroadcastReceiver() {
     companion object { private val active = ConcurrentHashMap.newKeySet<String>() }
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != "org.weviar.android.A1_PROBE") return
+        if (intent.action != "org.weviar.android.PROBE") return
         val id = intent.getStringExtra("request_id") ?: return
         if (!id.matches(Regex("[A-Za-z0-9_-]{1,64}"))) return
-        val directory = File(context.filesDir, "a1-results").apply { mkdirs() }
+        val directory = File(context.filesDir, "probe-results").apply { mkdirs() }
         val result = File(directory, "$id.json")
         val receipt = File(directory, "$id.request.json")
         if (result.exists() || active.contains(id)) return
@@ -40,7 +40,7 @@ class A1ProbeReceiver : BroadcastReceiver() {
             val bytes = Base64.decode(encoded, Base64.DEFAULT)
             require(bytes.size <= 65_536) { "request_too_large" }
             val request = JSONObject(String(bytes, Charsets.UTF_8))
-            val owner = CoreService.instance ?: error("Open the A1 Activity before sending a probe.")
+            val owner = CoreService.instance ?: error("Open Weviar or enable its continuous connection before sending a probe.")
             receipt.writeText(request.toString())
             active.add(id)
             // The bound Service owns this work; the receiver does not retain a long broadcast.

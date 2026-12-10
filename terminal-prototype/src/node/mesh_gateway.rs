@@ -2,7 +2,6 @@
 //! endpoint. Pigeons' temporary dialer identity is never an access decision.
 use super::{mesh, projects, service::Node};
 use anyhow::{bail, ensure, Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashMap, io::{self,Read,Write}, net::{Ipv4Addr,Shutdown,TcpListener,TcpStream},
@@ -164,9 +163,8 @@ impl Gateway {
     pub fn request_code(&self, node:&Node) -> Result<Value> {
         let p = node.mesh_profile()?;
         let ticket = Ticket { profile:p, challenge:nonce()? };
-        let data = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&ticket)?);
-        let result = json!({"code":format!("wevia-join-v1.{data}"),"profile":ticket.profile,"expires_in":600});
-        let application=Application {ticket,expires:now()?+600,reserved_domain:None};
+        let result = json!({"code":ticket.encode()?,"profile":ticket.profile,"expires_in":JOIN_LIFETIME_SECS});
+        let application=Application {ticket,expires:now()?+JOIN_LIFETIME_SECS,reserved_domain:None};
         let mut stored=self.ticket.lock().unwrap();
         ensure!(mesh::current_profile(&self.state)?.as_ref()==Some(&application.ticket.profile),"本机入域资料已变化。");
         ensure!(!mesh::active(&self.state)?.iter().any(|r|r.member == application.ticket.profile.member),"本机已经加入织域。");
@@ -176,14 +174,16 @@ impl Gateway {
     }
 
     pub fn admit(&self, node:&Node, code:&str) -> Result<Value> {
-        let encoded = code.trim().strip_prefix("wevia-join-v1.").context("申请码格式不正确。")?;
-        ensure!(encoded.len() <= HEADER_LIMIT, "申请码过长。");
-        let ticket:Ticket = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?;
-        ticket.profile.validate()?;
+        let ticket = Ticket::decode(code)?;
         if let Some(access) = &ticket.profile.native_access {
             weviar_core::tls::validate_native_access(access)?;
+            #[cfg(windows)] {
+                use super::mesh_keys::windows_grants;
+                if windows_grants::binding(&self.state)?.is_some() {
+                    ensure!(windows_grants::current_binding(&self.state)?, "{}", windows_grants::UPDATE_REQUIRED);
+                }
+            }
         }
-        ensure!(hex(&ticket.challenge,64), "申请码无效。");
         let local = mesh::current_profile(&self.state)?.context("请先创建或加入织域。")?;
         let members=mesh::active(&self.state)?;
         ensure!(members.iter().any(|p|p.same_enrollment(&local)), "本机成员身份已失效。");
@@ -194,7 +194,7 @@ impl Gateway {
             let _=node.apply_mesh();
             return Ok(json!({"accepted":true,"already_member":true,"profile":enrolled,
                 "authorization_error":(!node.mesh_access_applied(&enrolled.endpoint,&enrolled.member,&enrolled.incarnation))
-                    .then_some("本机 SSH 授权尚待应用。")}));
+                    .then_some("本机成员授权尚待应用。")}));
         }
         let result = client::join(&self.state,&local,&ticket);
         // A lost response can follow a durably committed admission on either side.
@@ -202,9 +202,9 @@ impl Gateway {
         let projection = node.apply_mesh();
         let remote_applied=result?;
         let error=if !node.mesh_access_applied(&ticket.profile.endpoint,&ticket.profile.member,&ticket.profile.incarnation) {
-            Some(projection.err().map_or_else(||"本机 SSH 授权尚待应用。".to_owned(),|e|e.to_string()))
+            Some(projection.err().map_or_else(||"本机成员授权尚待应用。".to_owned(),|e|e.to_string()))
         } else {
-            (!remote_applied).then(||"对端已加入，SSH 授权尚待应用。".to_owned())
+            (!remote_applied).then(||"对端已加入，成员授权尚待应用。".to_owned())
         };
         Ok(json!({"accepted":true,"profile":ticket.profile,"authorization_error":error}))
     }

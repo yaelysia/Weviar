@@ -13,7 +13,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -21,6 +21,7 @@ mod ssh;
 mod telemetry;
 pub use telemetry::valid_resources;
 pub type SshFactory = Arc<dyn Fn(&str, &str) -> Result<Vec<String>> + Send + Sync>;
+pub(crate) type NativeProbe = Arc<dyn Fn(&weviar_core::identity::MemberRef) -> Result<Value> + Send + Sync>;
 
 #[derive(Clone)]
 struct Pair {
@@ -51,6 +52,7 @@ pub struct Peers {
     state: PathBuf,
     port: u16,
     ssh: SshFactory,
+    native_probe: OnceLock<NativeProbe>,
     inner: Mutex<Registry>,
     pool: Pool,
     tunnels: Mutex<ssh::Tunnels>,
@@ -456,6 +458,7 @@ impl Peers {
             state,
             port,
             ssh,
+            native_probe: OnceLock::new(),
             inner: Mutex::new(Registry {
                 suspended: false,
                 pairs,
@@ -481,6 +484,11 @@ impl Peers {
             stopped: false.into(),
             probes_done: Condvar::new(),
         }))
+    }
+
+    pub(crate) fn set_native_probe(&self, probe: NativeProbe) -> Result<()> {
+        ensure!(self.native_probe.set(probe).is_ok(), "原生设备探测器已配置。");
+        Ok(())
     }
 
     pub fn rename(&self, value: &Value) -> Result<()> {
@@ -731,8 +739,11 @@ impl Peers {
             let entry=&p.entry;
             let result=&entry["result"];
             let name=result["node"]["name"].as_str().filter(|s|!s.is_empty()).or_else(||entry["name"].as_str().filter(|s|!s.is_empty())).unwrap_or(&id[..12]);
+            let online = if result["unavailable"] == "local_native_disabled" { Value::Null }
+                else { json!(result["node"].is_object()) };
             json!({"endpoint":id,"name":name,"remark":entry["name"],"ssh_user":entry["ssh_user"],"connection":p.generation,
-                "checked":entry["last_checked"],"online":result["node"].is_object(),"route":result["route"],"elapsed_ms":result["elapsed_ms"],
+                "checked":entry["last_checked"],"online":online,"unavailable":result["unavailable"],"message":result["message"],
+                "route":result["route"],"elapsed_ms":result["elapsed_ms"],
                 "checking":r.active.contains(id),"directory_retired":r.retired.contains(id),"error":entry["error"].as_str().unwrap_or("")})
         }).collect()
     }
@@ -811,9 +822,10 @@ impl Peers {
     }
 
     fn enqueue(&self, reg: &mut Registry, id: &str, queue: bool) {
-        // Native state uses the authenticated native RPC path. Do not report
-        // a missing SSH account as a failed native device or attempt SSH login.
-        if reg.pairs.get(id).is_some_and(|p|p.entry["ssh_user"].as_str().is_none()) { return; }
+        // Native-only members use the same cache and connection generation,
+        // with mTLS instead of inventing an SSH login account.
+        if reg.pairs.get(id).is_some_and(|p|p.entry["ssh_user"].as_str().is_none())
+            && self.native_probe.get().is_none() { return; }
         if !reg.suspended && !reg.active.contains(id)
             && !reg.pending.iter().any(|s| s == id)
             && (queue || reg.active.len() + reg.pending.len() < 4)
@@ -831,14 +843,15 @@ impl Peers {
                 continue;
             };
             let generation = pair.generation.clone();
-            let Some(user) = pair.entry["ssh_user"].as_str().map(str::to_owned) else { continue; };
+            let user = pair.entry["ssh_user"].as_str().map(str::to_owned);
             let worker = self.clone();
             let target = id.clone();
             reg.active.insert(id.clone());
             if let Err(e) = thread::Builder::new()
                 .name("node-peer-probe".into())
                 .spawn(move || {
-                    let found = worker.probe(&target, &user, &generation);
+                    let found = if let Some(user) = user { worker.probe(&target, &user, &generation) }
+                        else { worker.probe_native(&target, &generation) };
                     worker.finish_probe(&target, &generation, found);
                 })
             {
@@ -847,6 +860,26 @@ impl Peers {
                 reg.dirty_pairs = true;
             }
         }
+    }
+
+    fn probe_native(&self, id: &str, generation: &str) -> Result<Value> {
+        let checked = || -> Result<weviar_core::identity::MemberRef> {
+            let reg = lock(&self.inner);
+            ensure!(!reg.suspended, "织域访问已暂停。");
+            let pair = reg.pairs.get(id).context("成员连接已移除。")?;
+            ensure!(pair.generation == generation, "设备连接已变化。");
+            self.verify_binding(id, &pair.entry)?;
+            ensure!(pair.entry["native_access"].is_object(), "成员未开放原生接入。");
+            let member = weviar_core::identity::MemberRef { endpoint:id.to_owned(),
+                member:pair.entry["mesh_member"].as_str().context("成员身份缺失。")?.into(),
+                incarnation:pair.entry["mesh_incarnation"].as_str().context("成员代次缺失。")?.into() };
+            member.validate()?;
+            Ok(member)
+        };
+        let member = checked()?;
+        let result = self.native_probe.get().context("原生设备探测器尚未就绪。")?(&member)?;
+        ensure!(checked()? == member, "设备成员身份已变化。");
+        Ok(result)
     }
 
     fn finish_probe(self: &Arc<Self>, id: &str, generation: &str, found: Result<Value>) {
@@ -887,9 +920,11 @@ impl Peers {
             let entry = &mut reg.pairs[id].entry;
             match outcome {
                 Ok(p) => {
+                    if p["unavailable"] != "local_native_disabled" {
+                        entry["last_seen"] = checked.into();
+                    }
                     entry["result"] = p;
                     entry["error"] = "".into();
-                    entry["last_seen"] = checked.into();
                 }
                 Err(e) => {
                     entry["result"] = Value::Null;
@@ -1154,6 +1189,36 @@ mod tests {
         peers.tick(&local).unwrap();
         let queued: Vec<_> = lock(&peers.inner).pending.iter().cloned().collect();
         assert_eq!(queued, vec![legacy, reachable]);
+    }
+
+    #[test]
+    fn locally_disabled_native_probe_preserves_last_seen_and_cached_phone() {
+        let temporary = tempfile::tempdir().unwrap();
+        let seen = "b".repeat(64);
+        let unseen = "c".repeat(64);
+        let old_stamp = "2026-01-02T03:04:05Z";
+        let cached = json!({"endpoint":seen,"name":"synthetic phone","platform":"android",
+            "capabilities":["device.status"],"battery":{"percent":42}});
+        write_json(&temporary.path().join("nodes.json"), &json!([
+            {"endpoint":seen,"ssh_user":"fixture","last_seen":old_stamp,"last_node":cached},
+            {"endpoint":unseen,"ssh_user":"fixture"}
+        ])).unwrap();
+        let peers = Peers::open(temporary.path().into(), 18769, Arc::new(|_, _|bail!("unexpected probe"))).unwrap();
+        let before = peers.pairing(&seen).unwrap().1["last_node"].clone();
+        for id in [&seen, &unseen] {
+            let (generation, _) = peers.pairing(id).unwrap();
+            peers.finish_probe(id, &generation, Ok(json!({"unavailable":"local_native_disabled",
+                "native_connected":null,"node":null,"message":"本机尚未启用原生接入。","route":"native"})));
+        }
+        let row = peers.pairing(&seen).unwrap().1;
+        assert_eq!(row["last_seen"], old_stamp);
+        assert_eq!(row["last_node"], before);
+        assert_eq!(row["result"]["unavailable"], "local_native_disabled");
+        assert!(row["last_checked"].is_string());
+        assert!(peers.peer_rows().iter().all(|row|row["online"].is_null()
+            && row["unavailable"] == "local_native_disabled"));
+        assert!(peers.pairing(&unseen).unwrap().1["last_seen"].is_null());
+        peers.close();
     }
 
     #[test]

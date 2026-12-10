@@ -1,6 +1,6 @@
 #![cfg(feature = "network")]
 use std::{fs, path::Path, thread, time::{Duration, Instant}};
-use serde_json::Value;
+use serde_json::{json, Value};
 use weviar_core::{identity::{MemberRef, Profile, SigningIdentity}, ledger::{Change, Instance, Proof},
     network::{CallTarget, NativeNode}, rpc::{RpcOperation, RpcRequest}};
 
@@ -103,4 +103,147 @@ fn direct_native_nodes_survive_identity_reload_and_apply_retirement() {
     assert!(NativeNode::open(left_dir.to_str().unwrap(), "left synthetic node").is_err(),
         "a retained signed roster must not silently acquire a replacement private identity");
     assert!(!private_identity.exists());
+}
+
+#[test]
+fn network_notifications_keep_identity_and_platform_updates_stay_bounded() {
+    let temporary = tempfile::tempdir().unwrap();
+    let left_dir = temporary.path().join("left");
+    let right_dir = temporary.path().join("right");
+    let left = NativeNode::open(left_dir.to_str().unwrap(), "left network fixture").unwrap();
+    let right = NativeNode::open(right_dir.to_str().unwrap(), "right network fixture").unwrap();
+    let before = profile(&left);
+    let notification: Value = serde_json::from_str(&left.network_changed().unwrap()).unwrap();
+    assert_eq!(notification["submitted"], false);
+    assert_eq!(notification["running"], false);
+
+    // Both endpoints exist before adoption. The listener must consult the same
+    // updated trust object rather than retaining its empty startup snapshot.
+    left.start(r#"{"direct_only":true}"#).unwrap();
+    right.start(r#"{"direct_only":true}"#).unwrap();
+    let proof = Proof::create(before.clone(), &signer(&left_dir)).unwrap()
+        .changed(&MemberRef::from(&before), Change::Include(profile(&right)), &signer(&left_dir)).unwrap();
+    let encoded = serde_json::to_string(&proof).unwrap();
+    left.install_roster(&encoded).unwrap();
+    right.install_roster(&encoded).unwrap();
+    let target = direct_target(&right);
+    let first = call(&left, &target, "after-late-adoption");
+    assert_direct_status(&first, &target.member);
+    let phases: Vec<_> = first["transport"]["attempt"]["steps"].as_array().unwrap()
+        .iter().filter_map(|step|step["phase"].as_str()).collect();
+    assert!(phases.contains(&"address_resolve") && phases.contains(&"iroh_handshake"));
+
+    right.update_platform_status(&json!({"device":{"model":"synthetic"},
+        "battery":{"percent":61},"network":{"available":true,"validated":false},
+        "resources":{"memory_total":4096},"sampled_at_ms":1234}).to_string()).unwrap();
+    right.update_platform_status(r#"{"screen":{"locked":false}}"#).unwrap();
+    assert!(right.update_platform_status(r#"{"member":"forged"}"#).is_err());
+    assert!(right.update_platform_status(r#"{"owner_account":"other"}"#).is_err());
+    assert!(right.update_platform_status(r#"{"capabilities":["shell"]}"#).is_err());
+    let sampled = call(&left, &target, "platform-sample");
+    assert_direct_status(&sampled, &target.member);
+    assert_eq!(sampled["response"]["result"]["battery"]["percent"], 61);
+    assert_eq!(sampled["response"]["result"]["screen"]["locked"], false);
+    assert_eq!(sampled["response"]["result"]["endpoint"], target.member.endpoint);
+    assert_eq!(sampled["response"]["owner_account"], "native-process");
+
+    let state: Value = serde_json::from_str(&left.status().unwrap()).unwrap();
+    let epoch = state["connectivity"]["run_epoch"].clone();
+    assert_eq!(state["connectivity"]["relay"]["connected"], false);
+    assert!(state["connectivity"]["relay"]["entries"].as_array().unwrap().is_empty());
+    let notification: Value = serde_json::from_str(&left.network_changed().unwrap()).unwrap();
+    assert_eq!(notification["submitted"], true);
+    assert_eq!(notification["run_epoch"], epoch);
+    assert_eq!(profile(&left), before);
+    let after = call(&left, &target, "after-network-notification");
+    assert_direct_status(&after, &target.member);
+    assert_eq!(after["transport"]["run_epoch"], epoch);
+    assert_eq!(after["transport"]["attempt"]["status"], "ok");
+    left.stop().unwrap();
+    right.stop().unwrap();
+}
+
+#[test]
+fn stopping_during_tls_setup_keeps_evidence_and_cannot_fill_the_new_pool() {
+    use tokio::io::AsyncReadExt;
+    use weviar_core::{iroh_transport, tunnel};
+    let temporary = tempfile::tempdir().unwrap();
+    let left_dir = temporary.path().join("left");
+    let peer_dir = temporary.path().join("delayed-peer");
+    let left = NativeNode::open(left_dir.to_str().unwrap(), "restart fixture").unwrap();
+    let peer = NativeNode::open(peer_dir.to_str().unwrap(), "delayed TLS fixture").unwrap();
+    let local = profile(&left);
+    let remote = profile(&peer);
+    let proof = Proof::create(local.clone(), &signer(&left_dir)).unwrap()
+        .changed(&MemberRef::from(&local), Change::Include(remote.clone()), &signer(&left_dir)).unwrap();
+    left.install_roster(&serde_json::to_string(&proof).unwrap()).unwrap();
+    let stored: Value = serde_json::from_slice(&fs::read(peer_dir.join("identity.json")).unwrap()).unwrap();
+    let seed: [u8;32] = serde_json::from_value(stored["endpoint_seed"].clone()).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let endpoint = runtime.block_on(iroh_transport::bind(seed, true)).unwrap();
+    let target = runtime.block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let addresses: Vec<_> = endpoint.addr().ip_addrs().take(8).map(ToString::to_string).collect();
+            if !addresses.is_empty() {
+                break CallTarget { member:MemberRef::from(&remote), direct_addresses:addresses,
+                    relay_url:None, via_member:None };
+            }
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let server_endpoint = endpoint.clone();
+    let server = runtime.spawn(async move {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let connection = server_endpoint.accept().await.unwrap().await.unwrap();
+                let mut stream = iroh_transport::accept_stream(&connection).await.unwrap();
+                let mut magic = [0;4];
+                stream.read_exact(&mut magic).await.unwrap();
+                if magic != tunnel::NATIVE_MAGIC {
+                    connection.close(0u32.into(), b"fixture only accepts native tunnel");
+                    continue;
+                }
+                let _: tunnel::NativeTunnel = tunnel::read_frame(&mut stream, tunnel::HEADER_LIMIT).await.unwrap();
+                arrived_tx.send(()).unwrap();
+                let _ = release_rx.await;
+                connection.close(0u32.into(), b"delayed fixture complete");
+                break;
+            }
+        }).await.unwrap();
+    });
+    left.start(r#"{"direct_only":true}"#).unwrap();
+    let first: Value = serde_json::from_str(&left.status().unwrap()).unwrap();
+    let old_epoch = first["connectivity"]["run_epoch"].clone();
+    let caller = left.clone();
+    let call_thread = thread::spawn(move || call(&caller, &target, "interrupted-tls-setup"));
+    arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let state: Value = serde_json::from_str(&left.status().unwrap()).unwrap();
+        if state["connection_diagnostics"].as_array().unwrap().iter()
+            .any(|entry|entry["request_id"] == "interrupted-tls-setup" && entry["phase"] == "tls_connect") { break; }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    left.stop().unwrap();
+    left.start(r#"{"direct_only":true}"#).unwrap();
+    let _ = release_tx.send(());
+    let result = call_thread.join().unwrap();
+    assert_eq!(result["response"]["status"], "error", "{result}");
+    assert_eq!(result["response"]["error"]["execution"], "not_started");
+    assert_eq!(result["transport"]["attempt"]["phase"], "tls_connect");
+    assert_eq!(result["transport"]["attempt"]["run_epoch"], old_epoch);
+    assert_eq!(result["transport"]["attempt"]["peer_endpoint"], remote.endpoint);
+    assert!(!result["transport"]["paths"].as_array().unwrap().is_empty());
+    let now: Value = serde_json::from_str(&left.status().unwrap()).unwrap();
+    assert_ne!(now["connectivity"]["run_epoch"], old_epoch);
+    assert!(now["connections"].as_array().unwrap().is_empty());
+    assert_eq!(profile(&left), local);
+    left.stop().unwrap();
+    runtime.block_on(server).unwrap();
+    runtime.block_on(endpoint.close());
 }

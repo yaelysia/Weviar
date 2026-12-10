@@ -1,9 +1,20 @@
 package org.weviar.android
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.os.Binder
+import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import org.json.JSONObject
 import org.weviar.core.NativeCore
 import java.io.File
@@ -11,66 +22,333 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** A1 keeps the node alive only while its test Activity is bound. */
+/** One node owner: bound while the page is open, started+foreground on explicit opt-in. */
 class CoreService : Service() {
     companion object {
+        const val CHANNEL = "weviar.connection"
+        private const val PREFERENCES = "node-runtime"
+        private const val NOTIFICATION = 1001
+        private const val ENABLE = "org.weviar.android.ENABLE_CONTINUOUS"
+        private const val STOP = "org.weviar.android.STOP_CONNECTION"
         @Volatile internal var instance: CoreService? = null
             private set
+
+        fun enableContinuous(context: Context) {
+            check(instance?.stopRequested?.get() != true) { "连接正在停止，请稍后再开启。" }
+            context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit().putBoolean("continuous", true).apply()
+            context.startForegroundService(Intent(context, CoreService::class.java).setAction(ENABLE))
+        }
+
+        /** Called only from a visible Activity after the user opens the app. */
+        fun restoreContinuous(context: Context) {
+            if (instance?.foreground != true && instance?.stopRequested?.get() != true &&
+                context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).getBoolean("continuous", false)) {
+                enableContinuous(context)
+            }
+        }
     }
 
     inner class LocalBinder : Binder() { val service get() = this@CoreService }
+    private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "weviar-core") }
+    private val networkWorker = Executors.newSingleThreadExecutor { Thread(it, "weviar-network") }
     private val closed = AtomicBoolean(false)
-    private var core: NativeCore? = null // Accessed only by worker.
+    private val sampling = AtomicBoolean(false)
+    private val stopRequested = AtomicBoolean(false)
+    private val preferences by lazy { getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE) }
+    private lateinit var network: NetworkMonitor
+    private val listeners = mutableSetOf<(JSONObject) -> Unit>()
+    @Volatile private var core: NativeCore? = null // Owned by worker; network notifications only borrow it.
+    private var visible = false
+    @Volatile private var foreground = false
+    @Volatile private var continuous = false
+    @Volatile private var phase = "starting"
+    @Volatile private var busy: String? = null
+    @Volatile private var lastError: String? = null
+    @Volatile private var lastCore = JSONObject()
+    @Volatile private var lastPlatform = JSONObject()
+    @Volatile private var lastNetworkCheck = JSONObject()
+    private var lastNotificationText = ""
 
-    override fun onCreate() { super.onCreate(); instance = this }
-    override fun onBind(intent: Intent): IBinder = LocalBinder()
+    private val timer = object : Runnable {
+        override fun run() {
+            if (closed.get()) return
+            sample()
+            main.postDelayed(this, if (visible) 5_000 else 30_000)
+        }
+    }
+    private val systemState = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) { sample() }
+    }
 
-    private fun open(): NativeCore = core ?: NativeCore(
-        File(noBackupFilesDir, "native-node").absolutePath,
-        "Weviar Android A1",
-    ).also { core = it }
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(CHANNEL, "织域持续连接", NotificationManager.IMPORTANCE_LOW)
+                .apply { description = "显示节点连接状态，并提供停止连接入口。" },
+        )
+        network = NetworkMonitor(this, main) { notifyNetworkChange(); sample() }
+        try { network.start() } catch (error: Exception) { lastError = error.message }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(systemState, filter, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(systemState, filter)
+        main.post(timer)
+    }
 
-    private fun release() {
-        val current = core ?: return
+    override fun onBind(intent: Intent): IBinder {
+        visible = true
+        submit(JSONObject().put("op", "start")) {}
+        return LocalBinder()
+    }
+    override fun onRebind(intent: Intent) { visible = true; sample(); super.onRebind(intent) }
+    override fun onUnbind(intent: Intent): Boolean { visible = false; return true }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == STOP) {
+            submit(JSONObject().put("op", "stop")) {}
+            return START_NOT_STICKY
+        }
+        if ((intent?.action == ENABLE || intent == null) && preferences.getBoolean("continuous", false) && !stopRequested.get()) {
+            try {
+                // Promote before doing any potentially blocking Rust work.
+                lastNotificationText = ""
+                startForeground(NOTIFICATION, notification("正在连接设备…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                foreground = true
+                continuous = true
+                preferences.edit().putBoolean("continuous", true).apply()
+                submit(JSONObject().put("op", "start")) {}
+                publish()
+                return START_STICKY
+            } catch (error: Exception) {
+                continuous = false
+                preferences.edit().putBoolean("continuous", false).apply()
+                lastError = error.message ?: error.javaClass.simpleName
+                phase = "error"
+                publish()
+            }
+        }
+        stopSelf(startId)
+        return START_NOT_STICKY
+    }
+
+    private fun open(): NativeCore = core ?: run {
+        val name = preferences.getString("name", null) ?: "织域 · ${Build.MODEL}".also {
+            preferences.edit().putString("name", it).apply()
+        }
+        NativeCore(File(noBackupFilesDir, "native-node").absolutePath, name).also { core = it }
+    }
+
+    private fun start(options: JSONObject?): JSONObject {
+        val selected = options ?: JSONObject(preferences.getString("connection_options", "{}") ?: "{}")
+        val result = JSONObject(open().start(selected.toString()))
+        preferences.edit().putString("connection_options", selected.toString()).apply()
+        if (!stopRequested.get()) phase = "running"
+        return result
+    }
+
+    private fun release(): JSONObject {
+        val current = core ?: return JSONObject(lastCore.toString()).put("running", false)
         core = null
-        try { current.stop() } finally { current.destroy() }
+        return try {
+            current.stop()
+            JSONObject(current.status())
+        } finally { current.destroy() }
+    }
+
+    private fun updateSample(networkSnapshot: JSONObject) {
+        lastPlatform = PlatformStatus.sample(this, networkSnapshot)
+        core?.let {
+            it.nativeUpdatePlatformStatus(lastPlatform.toString())
+            lastCore = JSONObject(it.status())
+        }
+    }
+
+    private fun notifyNetworkChange() {
+        val current = core ?: return
+        if (closed.get() || stopRequested.get()) return
+        try {
+            networkWorker.execute {
+                if (closed.get() || stopRequested.get() || core !== current) return@execute
+                try {
+                    // Generated UniFFI callWithHandle keeps the Rust object alive for
+                    // this call, including a concurrent destroy(). No second core exists.
+                    val result = JSONObject(current.nativeNetworkChanged())
+                    if (core === current && !closed.get()) lastNetworkCheck = result
+                } catch (error: Exception) {
+                    if (core === current && !closed.get() && !stopRequested.get()) {
+                        lastError = error.message ?: error.javaClass.simpleName
+                    }
+                } finally { main.post { publish() } }
+            }
+        } catch (_: RejectedExecutionException) { /* Service is already closing. */ }
+    }
+
+    private fun sample() {
+        if (closed.get() || !sampling.compareAndSet(false, true)) return
+        val observed = network.snapshot()
+        try {
+            worker.execute {
+                try {
+                    if (!closed.get()) {
+                        updateSample(observed)
+                    }
+                } catch (error: Exception) { lastError = error.message ?: error.javaClass.simpleName }
+                finally {
+                    sampling.set(false)
+                    main.post { publish() }
+                }
+            }
+        } catch (_: RejectedExecutionException) { sampling.set(false) }
     }
 
     internal fun submit(request: JSONObject, done: (JSONObject) -> Unit) {
-        if (closed.get()) {
-            done(JSONObject().put("ok", false).put("error", "service_stopped"))
+        if (closed.get()) { done(failure("service_stopped")); return }
+        val operation = request.optString("op")
+        if (operation == "stop") {
+            if (!stopRequested.compareAndSet(false, true)) {
+                done(JSONObject().put("ok", true).put("result", JSONObject().put("accepted", true).put("phase", "stopping")))
+                return
+            }
+            // Persist the user's stop before waiting for an already running bounded call.
+            continuous = false
+            preferences.edit().putBoolean("continuous", false).apply()
+            phase = "stopping"
+            main.post { publish() }
+        } else if (stopRequested.get() && operation != "status") {
+            done(failure("连接正在停止，请完成后再操作。"))
             return
         }
-        try {
-            worker.execute {
-                val response = try {
-                    val result = when (request.getString("op")) {
-                        "start" -> open().start((request.optJSONObject("options") ?: JSONObject()).toString())
-                        "status" -> core?.status() ?: "{\"state\":\"stopped\"}"
-                        "install_roster" -> open().installRoster(request.getJSONObject("proof").toString())
-                        "call" -> (core ?: error("node_not_started")).call(
-                            request.getJSONObject("target").toString(),
-                            request.getJSONObject("request").toString(),
-                        )
-                        "stop" -> { release(); "{\"state\":\"stopped\"}" }
-                        else -> error("unknown_operation")
-                    }
-                    JSONObject().put("ok", true).put("result", JSONObject(result))
-                } catch (error: Exception) {
-                    JSONObject().put("ok", false).put("error", error.javaClass.simpleName)
-                        .put("message", error.message ?: "")
-                }
-                done(response)
+        if (request.optString("op") == "persistent") {
+            main.post {
+                try {
+                    if (request.optBoolean("enabled", true)) {
+                        enableContinuous(this)
+                        done(JSONObject().put("ok", true).put("result", JSONObject().put("accepted", true)))
+                    } else submit(JSONObject().put("op", "stop"), done)
+                } catch (error: Exception) { done(failure(error.message ?: error.javaClass.simpleName)) }
             }
-        } catch (_: RejectedExecutionException) {
-            done(JSONObject().put("ok", false).put("error", "service_stopped"))
+            return
+        }
+        // NetworkCallback and UI state are main-thread confined; copy before queueing.
+        main.post {
+            if (closed.get()) { done(failure("service_stopped")); return@post }
+            val observed = network.snapshot()
+            try {
+                worker.execute {
+                    if (closed.get()) { done(failure("service_stopped")); return@execute }
+                    if (stopRequested.get() && operation != "stop" && operation != "status") {
+                        done(failure("连接正在停止，请完成后再操作。")); return@execute
+                    }
+                    busy = request.optString("op")
+                    main.post { publish() }
+                    val response = try {
+                        val result = when (request.getString("op")) {
+                            "start" -> start(request.optJSONObject("options"))
+                            "status" -> core?.let { JSONObject(it.status()) } ?: JSONObject(lastCore.toString())
+                            "request_join" -> JSONObject(open().nativeRequestJoin())
+                            "cancel_join_request" -> JSONObject(open().nativeCancelJoinRequest())
+                            "refresh_membership" -> JSONObject(open().nativeRefreshMembership())
+                            "install_roster" -> JSONObject(open().installRoster(request.getJSONObject("proof").toString()))
+                            "call" -> JSONObject((core ?: error("node_not_started")).call(
+                                request.getJSONObject("target").toString(), request.getJSONObject("request").toString(),
+                            ))
+                            "network_changed" -> JSONObject(open().nativeNetworkChanged()).also { lastNetworkCheck = it }
+                            "stop" -> {
+                                phase = "stopping"
+                                try { release().also { lastCore = it } }
+                                finally {
+                                    lastCore = JSONObject(lastCore.toString()).put("running", false)
+                                    main.post {
+                                        foreground = false
+                                        stopForeground(STOP_FOREGROUND_REMOVE)
+                                        stopSelf()
+                                        phase = "stopped"
+                                        stopRequested.set(false)
+                                        publish()
+                                    }
+                                }
+                            }
+                            else -> error("unknown_operation")
+                        }
+                        updateSample(observed)
+                        lastError = null
+                        JSONObject().put("ok", true).put("result", result)
+                    } catch (error: Exception) {
+                        lastError = error.message ?: error.javaClass.simpleName
+                        if (request.optString("op") == "start" && !stopRequested.get()) phase = "error"
+                        failure(lastError ?: "operation_failed")
+                    }
+                    busy = null
+                    main.post {
+                        publish()
+                        if (response.optBoolean("ok") && request.optString("op") in setOf("start", "status", "stop")) {
+                            response.put("result", snapshot())
+                        }
+                        done(response)
+                    }
+                }
+            } catch (_: RejectedExecutionException) { done(failure("service_stopped")) }
         }
     }
+
+    internal fun snapshot(): JSONObject = JSONObject(lastCore.toString())
+        .put("android_runtime", JSONObject().put("phase", if (stopRequested.get()) "stopping" else phase).put("continuous_requested", continuous)
+            .put("foreground", foreground).put("busy", busy ?: JSONObject.NULL)
+            .put("last_error", lastError ?: JSONObject.NULL).put("network_check", lastNetworkCheck))
+        .put("permissions", PlatformStatus.permissions(this)).put("platform_status", lastPlatform)
+
+    internal fun observe(listener: (JSONObject) -> Unit) { listeners.add(listener); listener(snapshot()) }
+    internal fun removeObserver(listener: (JSONObject) -> Unit) { listeners.remove(listener) }
+
+    private fun publish() {
+        if (closed.get()) return
+        val state = snapshot()
+        listeners.toList().forEach { it(JSONObject(state.toString())) }
+        if (foreground) {
+            val networkState = lastPlatform.optJSONObject("network")
+            val text = when {
+                lastError != null -> "连接需要处理，打开织域查看。"
+                networkState?.optBoolean("available") == false -> "等待网络，成员身份已保留。"
+                lastCore.optJSONObject("admission")?.optString("state") == "retired" -> "本机已退役，业务访问已停止。"
+                lastCore.optString("membership") == "active" -> "节点运行中，可接收已授权成员的请求。"
+                lastCore.optJSONObject("admission")?.optString("state") == "pending" -> "等待现有成员接纳入域。"
+                else -> "节点运行中，尚未加入织域。"
+            }
+            if (text != lastNotificationText) {
+                val manager = getSystemService(NotificationManager::class.java)
+                if (manager.areNotificationsEnabled()) {
+                    manager.notify(NOTIFICATION, notification(text))
+                    lastNotificationText = text
+                }
+            }
+        }
+    }
+
+    private fun notification(text: String): Notification {
+        val content = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 1, Intent(this, CoreService::class.java).setAction(STOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentTitle("织域持续连接").setContentText(text).setContentIntent(content).setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "停止连接", stop).build()).build()
+    }
+
+    private fun failure(message: String) = JSONObject().put("ok", false).put("error", "operation_failed").put("message", message)
 
     override fun onDestroy() {
         instance = null
         closed.set(true)
+        main.removeCallbacks(timer)
+        runCatching { network.close() }
+        runCatching { unregisterReceiver(systemState) }
+        listeners.clear()
+        networkWorker.shutdown()
         worker.execute { try { release() } finally { worker.shutdown() } }
         super.onDestroy()
     }

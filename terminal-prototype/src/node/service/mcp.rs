@@ -110,7 +110,8 @@ fn peer_rows(local_id: &str, mesh: &Value, peers: Vec<Value>, mut directory: BTr
         let reported = if current.is_object() { current } else { &peer["last_node"] };
         let checked = peer["last_checked"].as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok());
         let fresh = checked.is_some_and(|t| (0..120).contains(&now.signed_duration_since(t).num_seconds()));
-        let state = if !fresh { "unknown" } else if current.is_object() { "online" }
+        let unavailable = peer["result"]["unavailable"] == "local_native_disabled";
+        let state = if !fresh || unavailable { "unknown" } else if current.is_object() { "online" }
             else if peer["result"]["ssh_connected"] == true { "ssh_only" } else { "offline" };
         let (caps, source) = if current["capabilities"].is_array() {
             (&current["capabilities"], if fresh {"verified_probe"} else {"last_probe"})
@@ -125,7 +126,7 @@ fn peer_rows(local_id: &str, mesh: &Value, peers: Vec<Value>, mut directory: BTr
             .unwrap_or(id);
         let resources = if peer["result"]["resources"].is_object() { &peer["result"]["resources"] }
             else { &peer["last_resources"] };
-        rows.push(json!({"id":id,"name":name,
+        let mut row = json!({"id":id,"name":name,
             "membership":member.and_then(|m| m["status"].as_str()).unwrap_or("migration_pending"),
             "member":member.map(|m| &m["member"]),"incarnation":member.map(|m| &m["incarnation"]),
             "access_applied":member.map(|m| &m["applied"]), "local":false,"paired":true,
@@ -138,7 +139,16 @@ fn peer_rows(local_id: &str, mesh: &Value, peers: Vec<Value>, mut directory: BTr
             "route":peer["result"]["route"],"elapsed_ms":peer["result"]["elapsed_ms"],
             "capabilities":if caps.is_array(){caps.clone()}else{json!([])},
             "capability_source":source,
-            "resources":resources}));
+            "resources":resources});
+        if unavailable { row["probe_unavailable"] = "local_native_disabled".into(); }
+        // Native device samples remain tied to this accepted enrollment and
+        // the existing last-probe timestamps. Never expose arbitrary RPC data.
+        for field in ["device", "battery", "network", "screen", "unsupported", "sampled_at_ms"] {
+            if let Some(value) = reported.get(field) {
+                row[field] = value.clone();
+            }
+        }
+        rows.push(row);
     }
     for (id, member) in members {
         rows.push(json!({"id":id, "name":member["name"], "local":false, "paired":false,
@@ -195,6 +205,40 @@ mod tests {
         assert_eq!(rows[0]["membership"], "migration_pending");
         assert_eq!(rows[0]["paired"], true);
         assert_eq!(rows[0]["connection_state"], "online");
+    }
+
+    #[test]
+    fn native_device_status_uses_existing_projection_without_ssh() {
+        let mesh = json!({"members":[{"endpoint":"phone","member":"member","incarnation":"incarnation",
+            "ssh_user":null,"status":"active","name":"Phone","applied":true}]});
+        let sampled = json!({"name":"Phone","platform":"android","capabilities":["device.status"],
+            "device":{"model":"Synthetic emulator"},"battery":{"percent":75},
+            "screen":{"locked":false},"sampled_at_ms":1000,"unsupported":["cpu.percent"],
+            "private_key":"must not be projected"});
+        let mut peer = json!({"endpoint":"phone","mesh_member":"member","mesh_incarnation":"incarnation",
+            "ssh_user":null,"last_checked":Utc::now().to_rfc3339(),"connection":"generation",
+            "last_node":sampled,"result":{"node":sampled,"resources":{"sampled_at":1}}});
+        let rows = peer_rows("local", &mesh, vec![peer.clone()], BTreeMap::new());
+        assert_eq!(rows[0]["platform"], "android");
+        assert_eq!(rows[0]["connection_state"], "online");
+        assert!(rows[0]["ssh_account"].is_null());
+        assert_eq!(rows[0]["battery"]["percent"],75);
+        assert_eq!(rows[0]["sampled_at_ms"],1000);
+        assert!(rows[0].get("private_key").is_none());
+        peer["result"] = Value::Null;
+        let rows = peer_rows("local", &mesh, vec![peer.clone()], BTreeMap::new());
+        assert_eq!(rows[0]["membership"],"active");
+        assert_eq!(rows[0]["connection_state"],"offline");
+        assert_eq!(rows[0]["sampled_at_ms"],1000);
+        peer["result"] = json!({"unavailable":"local_native_disabled","message":"Native access is not enabled locally"});
+        let rows = peer_rows("local", &mesh, vec![peer.clone()], BTreeMap::new());
+        assert_eq!(rows[0]["connection_state"],"unknown");
+        assert!(rows[0]["reachable"].is_null());
+        assert_eq!(rows[0]["probe_unavailable"],"local_native_disabled");
+        peer["mesh_incarnation"] = "previous".into();
+        let rows = peer_rows("local", &mesh, vec![peer], BTreeMap::new());
+        assert_eq!(rows[0]["connection_state"],"unknown");
+        assert!(rows[0].get("battery").is_none());
     }
 
     #[test]

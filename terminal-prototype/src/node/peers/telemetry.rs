@@ -52,6 +52,11 @@ pub fn valid_resources(v: &Value) -> Option<Value> {
             if r["filesystem"].as_str().is_some_and(|kind| !kind.is_empty()) {
                 disk["filesystem"] = label(&r["filesystem"], 64);
             }
+            // Android reports the internal data volume, not every mounted or
+            // user-authorized storage provider.
+            if r["scope"] == "internal_data" {
+                disk["scope"] = "internal_data".into();
+            }
             disk
         })
         .collect();
@@ -72,8 +77,8 @@ pub fn valid_resources(v: &Value) -> Option<Value> {
     if classified {
         result["gpu_classification"] = "discrete-v1".into();
     }
-    if v["sampler"] == "rust" {
-        result["sampler"] = "rust".into();
+    if matches!(v["sampler"].as_str(), Some("rust" | "android-api")) {
+        result["sampler"] = v["sampler"].clone();
     }
     Some(result)
 }
@@ -81,6 +86,18 @@ pub fn valid_resources(v: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn android_metrics_keep_volume_scope_and_unsupported_values() {
+        let sample = json!({"sampled_at":1,"sampler":"android-api","os":"Android","arch":"x86_64",
+            "memory":{"total":100,"available":40,"used":60},
+            "disks":[{"path":"internal-data","scope":"internal_data","total":200,"available":80}]});
+        let value = valid_resources(&sample).unwrap();
+        assert_eq!(value["sampler"], "android-api");
+        assert_eq!(value["disks"][0]["scope"], "internal_data");
+        assert!(value["cpu"]["percent"].is_null());
+        assert_eq!(valid_resources(&value), Some(value));
+    }
+
     #[test]
     fn legacy_gpu_rows_and_inconsistent_memory_are_not_republished() {
         let mut sample = json!({"sampled_at":1,"memory":{"total":100,"available":40,"used":60,"free":30,"reclaimable":20},

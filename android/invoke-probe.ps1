@@ -24,14 +24,14 @@ if (-not $ReadResultOnly) {
     if ($bytes.Length -gt 65536) { throw 'Request exceeds 65536 bytes.' }
     $encoded = [Convert]::ToBase64String($bytes)
     $broadcast = & $AdbPath -s $Serial shell am broadcast `
-        -n 'org.weviar.android.a1/org.weviar.android.A1ProbeReceiver' `
-        -a 'org.weviar.android.A1_PROBE' --es request_id $RequestId --es request_b64 $encoded 2>&1
+        -n 'org.weviar.android/org.weviar.android.ProbeReceiver' `
+        -a 'org.weviar.android.PROBE' --es request_id $RequestId --es request_b64 $encoded 2>&1
     if ($LASTEXITCODE -ne 0) { throw 'Broadcast result is uncertain. Read this request ID; do not replay it.' }
 }
 $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
 do {
     # Windows PowerShell may decode adb's UTF-8 through the console code page.
-    $resultBase64 = (& $AdbPath -s $Serial shell run-as org.weviar.android.a1 base64 "files/a1-results/$RequestId.json" 2>$null) -join ''
+    $resultBase64 = (& $AdbPath -s $Serial shell run-as org.weviar.android base64 "files/probe-results/$RequestId.json" 2>$null) -join ''
     if ($LASTEXITCODE -eq 0 -and $resultBase64) {
         try {
             $raw = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($resultBase64))

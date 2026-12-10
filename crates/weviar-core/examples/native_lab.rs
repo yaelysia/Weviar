@@ -1,4 +1,4 @@
-//! Bounded stdin fixture for A1 emulator acceptance, not a product management
+//! Bounded stdin fixture for native emulator acceptance, not a product management
 //! API. Private keys remain in the host's isolated state directory. Only public
 //! profiles/proofs are exchanged with the APK.
 use anyhow::{ensure, Context, Result};
@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{fs, io::{self, BufRead, Read, Write}, path::{Path, PathBuf}};
 use weviar_core::{identity::{MemberRef, Profile, SigningIdentity},
-    ledger::{Change, Instance, Proof}, network::{CallTarget, NativeNode},
+    ledger::{Change, Instance, Proof}, network::{CallTarget, NativeNode}, iroh_transport::DialHint,
     rpc::RpcRequest, tls::validate_native_access};
 
 const LINE_LIMIT: u64 = 8 * 1024 * 1024;
@@ -16,6 +16,11 @@ const LINE_LIMIT: u64 = 8 * 1024 * 1024;
 enum Command {
     Start { #[serde(default)] direct_only: bool },
     Status,
+    NetworkChanged,
+    RequestJoin,
+    CancelJoinRequest,
+    RefreshMembership,
+    Admit { code: String, #[serde(default)] hint: Option<DialHint> },
     Call { target: CallTarget, request: RpcRequest },
     InstallRoster { proof: Proof },
     CreateFixture { profiles: Vec<Profile> },
@@ -47,6 +52,12 @@ fn handle(node: &NativeNode, directory: &Path, command: Command) -> Result<Value
     match command {
         Command::Start { direct_only } => Ok(serde_json::from_str(&node.start(&json!({"direct_only":direct_only}).to_string())?)?),
         Command::Status => state(node),
+        Command::NetworkChanged => Ok(serde_json::from_str(&node.network_changed()?)?),
+        Command::RequestJoin => Ok(serde_json::from_str(&node.request_join()?)?),
+        Command::CancelJoinRequest => Ok(serde_json::from_str(&node.cancel_join_request()?)?),
+        Command::RefreshMembership => Ok(serde_json::from_str(&node.refresh_membership()?)?),
+        Command::Admit { code, hint } => Ok(serde_json::from_str(&node.accept_join(&code,
+            &hint.map(|hint| serde_json::to_string(&hint)).transpose()?.unwrap_or_default())?)?),
         Command::Stop => { node.stop()?; state(node) }
         Command::Call { target, request } => Ok(serde_json::from_str(&node.call(
             &serde_json::to_string(&target)?, &serde_json::to_string(&request)?)?)?),
@@ -83,7 +94,7 @@ fn handle(node: &NativeNode, directory: &Path, command: Command) -> Result<Value
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let directory = PathBuf::from(args.next().context("usage: native_lab ABSOLUTE_SYNTHETIC_STATE_DIR [NAME]")?);
-    let name = args.next().unwrap_or_else(|| "A1 synthetic host".into());
+    let name = args.next().unwrap_or_else(|| "Synthetic native host".into());
     ensure!(args.next().is_none(), "夹具不接受其他命令行参数。");
     let node = NativeNode::open(directory.to_str().context("状态目录不是 UTF-8。")?, &name)?;
     let stdin = io::stdin();

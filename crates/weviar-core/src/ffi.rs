@@ -44,6 +44,26 @@ impl NativeCore {
         self.node.install_roster(&proof_json).map_err(Into::into)
     }
 
+    pub fn native_request_join(&self) -> Result<String, CoreError> {
+        self.node.request_join().map_err(Into::into)
+    }
+
+    pub fn native_cancel_join_request(&self) -> Result<String, CoreError> {
+        self.node.cancel_join_request().map_err(Into::into)
+    }
+
+    pub fn native_refresh_membership(&self) -> Result<String, CoreError> {
+        self.node.refresh_membership().map_err(Into::into)
+    }
+
+    pub fn native_network_changed(&self) -> Result<String, CoreError> {
+        self.node.network_changed().map_err(Into::into)
+    }
+
+    pub fn native_update_platform_status(&self, snapshot_json: String) -> Result<String, CoreError> {
+        self.node.update_platform_status(&snapshot_json).map_err(Into::into)
+    }
+
     pub fn call(&self, target_json: String, request_json: String) -> Result<String, CoreError> {
         self.node.call(&target_json, &request_json).map_err(Into::into)
     }

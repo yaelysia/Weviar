@@ -4,10 +4,10 @@ use super::Node;
 use crate::node::{self, mesh};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::{net::TcpStream, path::PathBuf, sync::{Arc, Mutex, OnceLock, Weak}, time::{Duration, Instant}};
+use std::{net::TcpStream, path::PathBuf, process::{Command, Stdio}, sync::{Arc, Mutex, OnceLock, Weak}, time::{Duration, Instant}};
 use weviar_core::{identity::MemberRef, ledger::Proof,
-    rpc::{self, Dispatcher, ErrorCode, ReadContext, ReadFuture, ReadOnlyHandler, RpcError, RpcOperation},
-    tls::{validate_native_access, NativeCredentials, NativeTls, NativeTrust}, tunnel::NativeTunnel};
+    rpc::{self, Dispatcher, ErrorCode, ReadContext, ReadFuture, ReadOnlyHandler, RpcClient, RpcError, RpcOperation, RpcRequest, RpcResponse},
+    tls::{validate_native_access, NativeCredentials, NativeTls, NativeTrust}, tunnel::{self, NativeTunnel}};
 
 struct ContextState {
     digest: String,
@@ -98,6 +98,62 @@ impl Node {
         Ok((tls, trust, member))
     }
 
+    /// Device discovery is a read-only native operation under this node's
+    /// existing OS account. Pigeons still owns the desktop transport.
+    pub(crate) fn probe_native_member(&self, target: &MemberRef) -> Result<Value> {
+        target.validate()?;
+        ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p) == *target
+            && p.native_access.is_some()), "目标原生成员已失效。");
+        if mesh::current_profile(&self.state)?.is_some_and(|p|p.native_access.is_none()) {
+            // No remote bytes have been attempted. A local capability being
+            // disabled says nothing about the phone's current reachability.
+            return Ok(json!({"unavailable":"local_native_disabled","native_connected":null,
+                "node":null,"message":"本机尚未启用原生接入。","route":"native"}));
+        }
+        let (tls, trust, local) = self.native_context()?;
+        let binary = self.transport.ensure()?;
+        let started = Instant::now();
+        let status = self.native_runtime.executor()?.block_on(async {
+            let mut command = Command::new(binary);
+            node::transport::quiet(command.args(["fly", "--stdio", &target.endpoint]))
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+            let mut child = tokio::process::Command::from(command).kill_on_drop(true).spawn()?;
+            let input = child.stdin.take().context("原生连接缺少输入。")?;
+            let output = child.stdout.take().context("原生连接缺少输出。")?;
+            let result = tokio::time::timeout(Duration::from_secs(45), async {
+                let mut stream = tokio::io::join(output, input);
+                tunnel::write_native(&mut stream, &NativeTunnel { version:1, source:local, target:target.clone() }).await?;
+                let authenticated = tls.connect(stream, target).await?;
+                let mut client = RpcClient::connect(authenticated, trust).await?;
+                let request = RpcRequest::new(format!("probe-{}", weviar_core::membership::nonce()?),
+                    RpcOperation::DeviceStatus, Duration::from_secs(15));
+                match client.call(request).await? {
+                    RpcResponse::Ok { result, .. } => Ok::<_, anyhow::Error>(result),
+                    RpcResponse::Error { error, .. } => Err(error.into()),
+                }
+            });
+            tokio::pin!(result);
+            let mut refresh = tokio::time::interval(Duration::from_secs(1));
+            let value = loop {
+                tokio::select! {
+                    result = &mut result => break result.map_err(|_|anyhow!("原生设备状态探测超时。")).and_then(|value|value),
+                    _ = refresh.tick() => {
+                        if let Err(error) = self.native_context().and_then(|_| {
+                            ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p) == *target), "目标成员已退役。");
+                            Ok(())
+                        }) { break Err(error); }
+                    }
+                }
+            };
+            // This child serves one bounded read. Reap it after success as well
+            // as failure; cancelled futures also retain kill_on_drop.
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            value
+        })?;
+        native_probe_result(target, status, started.elapsed())
+    }
+
     pub(crate) fn serve_native(&self, socket: TcpStream, header: NativeTunnel) -> Result<()> {
         header.validate()?;
         let (tls, trust, local) = self.native_context()?;
@@ -127,6 +183,20 @@ impl Node {
     }
 }
 
+fn native_probe_result(target: &MemberRef, mut status: Value, elapsed: Duration) -> Result<Value> {
+    ensure!(status.is_object(), "目标没有返回有效设备状态。");
+    let reported: MemberRef = serde_json::from_value(status["member"].clone()).context("原生设备状态缺少成员身份。")?;
+    ensure!(reported == *target && status["endpoint"] == target.endpoint, "设备状态与原生成员身份不匹配。");
+    let record = crate::peer_directory::Record::parse(&status, &target.endpoint, 0)
+        .context("目标返回的设备资料无效。")?;
+    status["name"] = record.name.into();
+    status["capabilities"] = json!(record.capabilities);
+    status["version"] = status["device"]["version"].as_str().unwrap_or("").into();
+    let resources = super::super::peers::valid_resources(&status["resources"]);
+    Ok(json!({"native_connected":true,"node":status,"resources":resources,
+        "message":"","route":"native","elapsed_ms":elapsed.as_millis() as u64,"directory":[]}))
+}
+
 struct NodeHandler { node: Weak<Node> }
 
 impl ReadOnlyHandler for NodeHandler {
@@ -134,13 +204,16 @@ impl ReadOnlyHandler for NodeHandler {
         let node = self.node.clone();
         Box::pin(async move {
             let node = node.upgrade().ok_or_else(||RpcError::before(ErrorCode::ConnectionClosed, "节点已关闭。"))?;
-            node.native_context().map_err(|_|RpcError::before(ErrorCode::MemberRevoked, "原生接入身份已失效。"))?;
+            let (_, _, local) = node.native_context()
+                .map_err(|_|RpcError::before(ErrorCode::MemberRevoked, "原生接入身份已失效。"))?;
             let active = mesh::active(&node.state).map_err(|_|RpcError::before(ErrorCode::MemberRevoked, "无法核验当前名册。"))?;
             if !active.iter().any(|p|MemberRef::from(p)==context.member) {
                 return Err(RpcError::before(ErrorCode::MemberRevoked, "调用成员已退役。"));
             }
             match operation {
                 RpcOperation::DeviceStatus => node.local().map(|mut status| {
+                    status["member"] = json!(local);
+                    status["resources"] = node.resources(false);
                     status["sampled_at_ms"] = json!(std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64);
                     status["native_protocol"] = 1.into();
@@ -165,4 +238,28 @@ fn capabilities() -> Vec<Value> {
     vec![json!({"id":"device.status","description":"读取所属节点基础状态","read_only":true}),
         json!({"id":"capabilities.list","description":"查询原生入口能力","read_only":true}),
         json!({"id":"capabilities.describe","description":"读取原生能力说明","read_only":true})]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_probe_preserves_android_samples_and_binds_the_member() {
+        let target = MemberRef { endpoint:"a".repeat(64), member:"b".repeat(64), incarnation:"c".repeat(32) };
+        let sample = json!({"endpoint":target.endpoint,"member":target,"name":"synthetic phone","platform":"android",
+            "capabilities":["device.status"],"device":{"model":"synthetic model","version":"0.1.0"},
+            "battery":{"percent":42},"screen":{"interactive":true},"sampled_at_ms":12345,
+            "unsupported":{"cpu_usage":"not_supported"},"resources":{}});
+        let result = native_probe_result(&target, sample.clone(), Duration::from_millis(5)).unwrap();
+        assert_eq!(result["native_connected"], true);
+        assert_eq!(result["node"]["device"], sample["device"]);
+        assert_eq!(result["node"]["battery"], sample["battery"]);
+        assert_eq!(result["node"]["screen"], sample["screen"]);
+        assert_eq!(result["node"]["unsupported"], sample["unsupported"]);
+        assert_eq!(result["node"]["version"], "0.1.0");
+        let mut wrong = sample;
+        wrong["member"]["incarnation"] = "d".repeat(32).into();
+        assert!(native_probe_result(&target, wrong, Duration::ZERO).is_err());
+    }
 }
