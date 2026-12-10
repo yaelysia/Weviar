@@ -188,29 +188,7 @@ def invoke(node, endpoint, action, params, connection=None):
         # The receiver rejected request ownership before executing the action.
         if action.startswith('terminal-'):
             return node.terminal_operation(peer, action, params.get('session_id', ''), legacy=True)
-    native = node.ssh_command(endpoint, account)
-    with node.lock:
-        if node.peers.get(endpoint) is not peer or peer['ssh_user'] != account:
-            raise ValueError('设备配对已变化。')
-    # JSON only on stdin; never interpolate user data into a remote command.
-    # The endpoint uses the same fixed loopback port as existing node probes.
-    curl = 'curl.exe' if info.get('platform') == 'windows' else 'curl'
-    command = [*native[:-2], '-T', '-o', 'StrictHostKeyChecking=yes', 'peer',
-               curl + ' -q --silent --show-error --noproxy 127.0.0.1 --max-time 65 '
-               '-H Content-Type:application/json -H X-Wevia-Management:1 '
-               '--data-binary "@-" http://127.0.0.1:18769/api/node-manage']
-    payload = json.dumps(request, ensure_ascii=False).encode('utf-8')
-    try:
-        result = subprocess.run(command, input=payload, capture_output=True, timeout=90, **BACKGROUND)
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError('目标节点管理请求超时，操作可能已受理；请读取实际状态。') from error
-    if result.returncode:
-        raise RuntimeError('目标节点管理请求未取得结果，请重新探测。操作可能已受理，勿盲目重复提交。')
-    try:
-        value = json.loads(result.stdout)
-    except ValueError as error:
-        raise RuntimeError('目标节点未返回有效管理响应。') from error
-    return management_result(endpoint, value)
+    raise ValueError('目标节点缺少账户验证管理中继，请升级后重新探测。')
 
 
 def management_result(endpoint, value):

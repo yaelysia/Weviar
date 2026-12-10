@@ -96,11 +96,11 @@ def ensure_dashboard(state, program, cli, version_text, node_state=None):
     from wevia_update import VERSION
     stage = '检查已运行的控制台'
     try:
-        base = f'http://127.0.0.1:{PORT}'
+        import wevia_console
         account = getpass.getuser()
         state = Path(os.environ.get('WEVIA_CLAUDE_STATE') or state).resolve()
         try:
-            current = capabilities.component_json(base, '/health', timeout=.5)
+            current = wevia_console.health(state, timeout=.5)
         except (OSError, ValueError):
             current = None
         expected = {'app': capabilities.CAPABILITIES[capabilities.CLAUDE]['application'], 'owner': account,
@@ -125,18 +125,21 @@ def ensure_dashboard(state, program, cli, version_text, node_state=None):
             if not python or 'windowsapps' in Path(python).parts[-2].lower():
                 python = sys.executable
             command = [python, '-B', '-X', 'utf8', str(ROOT / 'dashboard.py')]
-            if current and current.get('state') is None:
-                # Old health records omitted the state directory. Only the process
-                # registered under this exact state's supervisor key can be retired.
+            stop_current = bool(current)
+            if current is None or current.get('state') is None:
+                # Pre-TLS dashboards have no private descriptor. The exact state's
+                # supervisor and pid record identify them without anonymous HTTP.
                 import wevia_process
                 try:
                     pid = int((state / 'dashboard.pid').read_text(encoding='utf-8').strip())
                     managed = wevia_process.call('process-status', state, env=env)
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     managed, pid = {}, 0
-                if not (pid > 0 and managed.get('running') is True and managed.get('pid') == pid):
+                identified = pid > 0 and managed.get('running') is True and managed.get('pid') == pid
+                if (current is not None or managed.get('running') is True) and not identified:
                     return report('Claude Code 控制台端口已占用', '无法确认旧控制台的状态目录。')
-            if current:
+                stop_current = identified
+            if stop_current:
                 stage = '停止旧控制台'
                 # Only the managed dashboard for our state key is stopped. CLI session workers have separate keys.
                 stopped = subprocess.run([*command, 'stop'], env=env, timeout=12, capture_output=True, **BACKGROUND)
@@ -149,13 +152,13 @@ def ensure_dashboard(state, program, cli, version_text, node_state=None):
                                             stdout=output, stderr=output, **BACKGROUND)
                 except subprocess.TimeoutExpired:
                     # The component has its own managed process and may already serve requests.
-                    if not ready(capabilities.component_json(base, '/health', timeout=1)):
+                    if not ready(wevia_console.health(state, timeout=1)):
                         raise
                 else:
                     if result.returncode:
                         return report('Claude Code 控制台启动失败', '请查看此节点的 dashboard-start.log。')
             stage = '读取新控制台状态'
-            current = capabilities.component_json(base, '/health', timeout=1)
+            current = wevia_console.health(state, timeout=1)
             if not ready(current):
                 return report('Claude Code 控制台身份不匹配', '请检查控制台版本、安装位置、账户和状态目录。')
         flags = {key: current.get(key) is True for key in ('native_history','native_rename','native_fork','extended_operations','github_watch_operations')}

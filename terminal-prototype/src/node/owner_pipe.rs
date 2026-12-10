@@ -109,10 +109,10 @@ pub fn relay(port: u16) -> Result<()> {
     let name = locator["pipe"].as_str().context("管理管道定位信息无效。")?;
     ensure!(name.len() == 22 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'),
         "管理管道定位信息无效。");
-    // The management body is capped at 8 KiB; Hyper's maximum HTTP/1 header
-    // is below 512 KiB. Stage one complete frame without occupying a pipe
+    // Use the same body and header limits as the HTTP receiver. Stage one
+    // complete frame without occupying a pipe
     // instance while SSH is still delivering stdin.
-    const MAX_REQUEST: usize = 1024 * 1024;
+    const MAX_REQUEST: usize = crate::peer_control::MANAGEMENT_FRAME_LIMIT;
     let mut request = Vec::new();
     io::stdin().lock().take(MAX_REQUEST as u64 + 1).read_to_end(&mut request)?;
     ensure!(request.len() <= MAX_REQUEST, "管理请求过大。");

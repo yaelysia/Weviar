@@ -80,9 +80,10 @@ class Channel:
                 child.stdout.close()
             native = native() if callable(native) else native
             self.route = ''
-            trust = ['-o', 'StrictHostKeyChecking=yes'] if strict else []
+            trust = ['-o', 'StrictHostKeyChecking=yes']
+            relay = f'exec "$HOME/.local/share/claude-workbench/management/Wevia-management-{port}" __owner-relay {port}'
             self.child = child = subprocess.Popen(
-                [*native[:-2], *trust, '-T', '-W', f'127.0.0.1:{port}', 'peer'],
+                [*native[:-2], *trust, '-T', 'peer', relay],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env={**os.environ, 'RUST_LOG': 'iroh=debug'}, **BACKGROUND)
             threading.Thread(target=self.drain, args=(child,), daemon=True).start()
@@ -91,6 +92,8 @@ class Channel:
     def request(self, native, port, path, data=None, *, timeout):
         if path not in ROUTES:
             raise ValueError('未知节点控制入口。')
+        if data is not None and len(json.dumps(data,ensure_ascii=False).encode())>4*1024*1024:
+            raise ValueError('管理请求正文超过 4 MiB')
         deadline = time.monotonic() + timeout
         if not self.serial.acquire(timeout=timeout):
             raise ConnectionLost('此节点的控制请求仍在处理中。')

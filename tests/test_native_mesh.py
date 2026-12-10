@@ -128,6 +128,7 @@ UsePAM yes
 AllowUsers {owner}
 PermitRootLogin prohibit-password
 Subsystem sftp internal-sftp
+SetEnv HOME={self.home}
 """)
         self.ssh_log = self.home / 'sshd.log'
         with self.ssh_log.open('wb') as log:
@@ -177,14 +178,19 @@ from pathlib import Path
 args=sys.argv[1:]
 exe=REAL_SSH
 ports=CONTROL_PORTS
-if '-W' not in args or '-F' not in args:
+if ('-W' not in args and '__owner-relay' not in args[-1]) or '-F' not in args:
     os.execv(exe,[exe,*args])
 config=Path(args[args.index('-F')+1]).read_text()
 endpoint=next(line.split()[1] for line in config.splitlines() if line.lstrip().startswith('HostName '))
 if endpoint not in ports:
     os.execv(exe,[exe,*args])
 address=f'127.0.0.1:{ports[endpoint]}'
-args[args.index('-W')+1]=address
+if '-W' in args:
+    args[args.index('-W')+1]=address
+else:
+    port=ports[endpoint]
+    args[-1]=f'exec "$HOME/.local/share/claude-workbench/management/Wevia-management-{port}" __owner-relay {port}'
+
 # A production peer uses the same address in the SSH forward AND HTTP Host.
 # Translate only those two addresses; the target receives the original request
 # and independently checks the real SSH socket owner's OS account.

@@ -1,4 +1,6 @@
 use std::error::Error;
+#[path = "console_security.rs"]
+pub mod console;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::sync::{Arc, Condvar, Mutex};
