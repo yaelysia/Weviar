@@ -139,6 +139,33 @@ class LifetimeTest(unittest.TestCase):
     def test_native_worker_receipt_is_recoverable_by_compatibility_node(self):
         self.crash_worker([os.environ['WEVIA_TEST_BINARY'], '__storage-transfer'])
 
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_BINARY'), 'native binary supplied by packaged test job')
+    def test_native_gate_preserves_protocol_bytes_after_go(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            nonce = 'd' * 32
+            target = folder / 'input'
+            record = folder / f'writer-{nonce}.json'
+            ready = folder / f'writer-{nonce}.ready'
+            write_json(record, dict(nonce=nonce, stage='prepared'))
+            script = 'import pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())'
+            child = subprocess.Popen([os.environ['WEVIA_TEST_BINARY'], '__storage-exec', str(folder),
+                nonce, 'pipe', sys.executable, '-B', '-c', script, str(target)],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                until(ready.exists)
+                write_json(record, dict(nonce=nonce, stage='armed', identity=read_json(ready)))
+                payload = b'{"op":"copy"}\n{"start":true}\n' + bytes(range(256))
+                # Coalesce GO and subsequent protocol bytes in one pipe write.
+                # A buffered read of GO must not consume the child's input.
+                _, errors = child.communicate(nonce.encode() + payload, timeout=6)
+                self.assertEqual(child.returncode, 0, errors.decode(errors='replace'))
+                self.assertEqual(target.read_bytes(), payload)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+
     @unittest.skipUnless(os.environ.get('WEVIA_TEST_LIFETIME_RCLONE'), 'requires the distribution Rclone')
     def test_distribution_rclone_keeps_lifetime_after_worker_crash(self):
         rclone = Path(os.environ['WEVIA_TEST_LIFETIME_RCLONE'])

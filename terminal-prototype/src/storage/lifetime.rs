@@ -181,7 +181,8 @@ impl Drop for Writer {
 }
 
 /// Private CLI entry. No actual command can run before armed is durable and a
-/// complete nonce frame arrives. Reading exactly the frame preserves SSH stdin.
+/// complete nonce frame arrives. Read the raw handle so buffering cannot consume
+/// the SSH protocol bytes that follow GO before the actual command inherits it.
 pub fn launch(args: &[OsString]) -> Result<()> {
     ensure!(args.len() >= 4, "无效的复制启动参数。");
     let folder = Path::new(&args[0]);
@@ -193,7 +194,19 @@ pub fn launch(args: &[OsString]) -> Result<()> {
     identity["nonce"] = json!(nonce);
     persist(&folder.join(format!("writer-{nonce}.ready")), &identity)?;
     let mut frame = [0u8; 32];
-    io::stdin().read_exact(&mut frame)?;
+    {
+        #[cfg(unix)]
+        let mut input = {
+            use std::os::fd::AsFd;
+            File::from(io::stdin().as_fd().try_clone_to_owned()?)
+        };
+        #[cfg(windows)]
+        let mut input = {
+            use std::os::windows::io::AsHandle;
+            File::from(io::stdin().as_handle().try_clone_to_owned()?)
+        };
+        input.read_exact(&mut frame)?;
+    }
     ensure!(frame == nonce.as_bytes() && !folder.join("cancel").exists(), "复制启动已撤回。");
     let armed = crate::node::json_file(&path)?;
     ensure!(armed["stage"] == "armed" && armed["identity"] == identity, "复制启动未登记。");
