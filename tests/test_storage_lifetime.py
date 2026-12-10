@@ -44,12 +44,10 @@ class LifetimeTest(unittest.TestCase):
             self.assertNotEqual(child.returncode, 0)
             self.assertFalse(target.exists())
 
-    @unittest.skipIf(os.name == 'nt', 'SIGKILL fault injection is Unix-specific')
     def test_worker_crash_keeps_reservation_then_cancel_stops_real_writer(self):
         self.crash_worker([sys.executable, '-B', str(ROOT / 'wevia_storage.py')])
 
     @unittest.skipUnless(os.environ.get('WEVIA_TEST_BINARY'), 'native binary supplied by packaged test job')
-    @unittest.skipIf(os.name == 'nt', 'SIGKILL fault injection is Unix-specific')
     def test_native_worker_receipt_is_recoverable_by_compatibility_node(self):
         self.crash_worker([os.environ['WEVIA_TEST_BINARY'], '__storage-transfer'])
 
@@ -73,13 +71,18 @@ class LifetimeTest(unittest.TestCase):
                 until(lambda: (root / 'target').exists() and (root / 'target').stat().st_size >= 3)
                 worker.kill()
                 worker.wait(timeout=5)
-                status = api.status()['jobs'][0]
-                self.assertEqual(status['phase'], 'running')
-                self.assertEqual(status['lifecycle'], 'recovering')
-                self.assertTrue(api.copying())
-                api.cancel(identifier)
-                api.cancel(identifier)
-                until(lambda: api.status()['jobs'][0]['phase'] == 'cancelled')
+                if os.name == 'nt':
+                    # The worker owns the Job; killing the node alone does not.
+                    # Worker death must stop every inherited writer itself.
+                    until(lambda: api.status()['jobs'][0]['phase'] == 'error')
+                else:
+                    status = api.status()['jobs'][0]
+                    self.assertEqual(status['phase'], 'running')
+                    self.assertEqual(status['lifecycle'], 'recovering')
+                    self.assertTrue(api.copying())
+                    api.cancel(identifier)
+                    api.cancel(identifier)
+                    until(lambda: api.status()['jobs'][0]['phase'] == 'cancelled')
                 self.assertFalse(api.copying())
                 size = (root / 'target').stat().st_size
                 time.sleep(.08)

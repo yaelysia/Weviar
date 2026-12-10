@@ -1,6 +1,7 @@
 //! A storage-only start gate. The writer inherits a standard-stream lease;
 //! receipts remain active until that lease and the recorded process are gone.
-use crate::agent::transport::ChildGroup;
+#[cfg(unix)]
+use crate::agent::transport::ChildGroup as StorageChild;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::ffi::{OsStr, OsString};
@@ -9,6 +10,66 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+
+// command-group starts Windows children suspended before assigning its Job.
+// A storage launcher must run while awaiting GO so parent death during that
+// assignment window delivers EOF instead of leaving a suspended orphan.
+#[cfg(windows)]
+struct StorageChild {
+    child: std::process::Child,
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+#[cfg(windows)]
+impl StorageChild {
+    fn spawn(command:&mut Command)->io::Result<Self> {
+        Self::spawn_before_assign(command, |_|Ok(()))
+    }
+    fn spawn_before_assign(command:&mut Command, before:impl FnOnce(&mut std::process::Child)->io::Result<()>)->io::Result<Self> {
+        use std::os::windows::{io::{AsRawHandle,FromRawHandle,OwnedHandle},process::CommandExt};
+        use windows_sys::Win32::System::JobObjects::*;
+        let job=unsafe {
+            let handle=CreateJobObjectW(std::ptr::null(),std::ptr::null());
+            if handle.is_null(){return Err(io::Error::last_os_error());}
+            OwnedHandle::from_raw_handle(handle)
+        };
+        let mut limits:JOBOBJECT_EXTENDED_LIMIT_INFORMATION=unsafe{std::mem::zeroed()};
+        limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if unsafe{SetInformationJobObject(job.as_raw_handle(),JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),std::mem::size_of_val(&limits) as u32)}==0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut child=command.creation_flags(0x08000000).spawn()?;
+        let assigned=before(&mut child).and_then(|()| {
+            if unsafe{AssignProcessToJobObject(job.as_raw_handle(),child.as_raw_handle())}==0 {
+                Err(io::Error::last_os_error())
+            } else {Ok(())}
+        });
+        if let Err(error)=assigned {
+            child.stdin.take();
+            let _=child.kill();
+            let _=child.wait();
+            return Err(error);
+        }
+        Ok(Self{child,job:Some(job)})
+    }
+    fn inner(&mut self)->&mut std::process::Child {&mut self.child}
+    fn wait_for(&mut self, timeout:Duration)->io::Result<Option<ExitStatus>> {
+        let deadline=Instant::now()+timeout;
+        loop {
+            if let Some(status)=self.child.try_wait()? {return Ok(Some(status));}
+            if Instant::now()>=deadline {return Ok(None);}
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for StorageChild {
+    fn drop(&mut self) {
+        self.child.stdin.take();
+        self.job.take(); // close the worker's last Job handle, killing descendants
+        let _=self.child.wait();
+    }
+}
 
 pub(super) fn persist(path: &Path, value: &Value) -> Result<()> {
     crate::node::write_json(path,value)?;
@@ -62,7 +123,7 @@ impl Launch {
         }
         // Even if Job assignment fails on Windows, the blocked launcher sees
         // EOF when spawn drops its pipe; no real command has been started.
-        let mut group = ChildGroup::spawn(&mut self.command)?;
+        let mut group = StorageChild::spawn(&mut self.command)?;
         drop(lease);
         let mut input = group.inner().stdin.take().context("缺少启动管道。")?;
         let ready = self.folder.join(format!("writer-{}.ready", self.nonce));
@@ -87,7 +148,7 @@ impl Launch {
 }
 
 pub(super) struct Writer {
-    group: Option<ChildGroup>,
+    group: Option<StorageChild>,
     pub input: Option<ChildStdin>,
     path: PathBuf,
     record: Value,
@@ -347,4 +408,55 @@ pub(super) fn legacy(folder: &Path, row: &mut Value) -> Result<bool> {
         return Ok(true);
     }
     Ok(false)
+}
+
+#[cfg(all(test,windows))]
+mod tests {
+    use super::*;
+    #[test]
+    fn parent_death_before_job_assignment_closes_the_waiting_gate() {
+        const ROLE:&str="WEVIA_TEST_STORAGE_ASSIGNMENT";
+        if let Some(folder)=std::env::var_os(ROLE).map(PathBuf::from) {
+            let mut command=Command::new("powershell.exe");
+            command.args(["-NoProfile","-NonInteractive","-Command",
+                "[IO.File]::WriteAllText($env:WEVIA_TEST_GATE_READY,'ready'); $go=[Console]::In.ReadLine(); if ($go -eq 'GO') {[IO.File]::WriteAllText($env:WEVIA_TEST_GATE_TARGET,'unexpected')}"])
+                .env("WEVIA_TEST_GATE_READY",folder.join("ready"))
+                .env("WEVIA_TEST_GATE_TARGET",folder.join("target"))
+                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+            let _=StorageChild::spawn_before_assign(&mut command,|child| {
+                let deadline=Instant::now()+Duration::from_secs(10);
+                while !folder.join("ready").exists() {
+                    if Instant::now()>=deadline || child.try_wait()?.is_some() {
+                        return Err(io::Error::other("test gate did not wait for GO"));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                fs::write(folder.join("pid"),child.id().to_string())?;
+                loop {std::thread::park();}
+            });
+            panic!("assignment worker unexpectedly returned");
+        }
+        let folder=tempfile::tempdir().unwrap();
+        let mut command=Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact","storage::lifetime::tests::parent_death_before_job_assignment_closes_the_waiting_gate","--nocapture"])
+            .env(ROLE,folder.path()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        // The outer Job is fixture cleanup only, and stays open while the
+        // unassigned grandchild must prove it exits from its own stdin EOF.
+        let mut worker=crate::agent::transport::ChildGroup::spawn(&mut command).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(15);
+        while !folder.path().join("pid").exists() {
+            assert!(Instant::now()<deadline,"assignment worker did not become ready");
+            assert!(worker.wait_for(Duration::from_millis(20)).unwrap().is_none());
+        }
+        let pid=fs::read_to_string(folder.path().join("pid")).unwrap().parse::<u32>().unwrap();
+        assert!(identity(pid).unwrap().is_some());
+        worker.inner().kill().unwrap();
+        assert!(worker.wait_for(Duration::from_secs(5)).unwrap().is_some());
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while identity(pid).unwrap().is_some() {
+            assert!(Instant::now()<deadline,"unassigned gate survived parent death");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!folder.path().join("target").exists());
+    }
 }
