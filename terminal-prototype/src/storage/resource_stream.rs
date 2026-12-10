@@ -126,6 +126,12 @@ pub(super) fn client(ssh:&[String],port:u16,id:&str,mode:u8)->Result<()>{
     thread::spawn(move||{
         let result=pump(&mut io::stdin().lock(),&mut input);
         drop(input); // SSH channel EOF, even on an input failure.
+        // The receiver can finish before the caller closes its input.
+        // Do not drop a pending final response because its input pipe closed.
+        let result=match result{
+            Err(e) if matches!(e.kind(),io::ErrorKind::BrokenPipe|io::ErrorKind::ConnectionReset)=>Ok(0),
+            other=>other,
+        };
         let _=incoming.send((false,result.map(|_|())));
     });
     thread::spawn(move||{

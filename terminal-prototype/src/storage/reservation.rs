@@ -507,12 +507,19 @@ pub(crate) fn ticket(state:&Path,id:&str)->Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"state":state,"id":id}))?))
 }
 
-pub(super) fn decode_ticket(ticket:&str)->Result<(PathBuf,String)>{
+fn ticket_value(ticket:&str)->Result<Value>{
     let v:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(ticket)?)?;
+    ensure!(v["id"].as_str().is_some_and(dispatch_receipt::valid_id),"资源会话凭证无效。");
+    Ok(v)
+}
+fn ticket_id(ticket:&str)->Result<String>{
+    Ok(ticket_value(ticket)?["id"].as_str().unwrap().to_owned())
+}
+pub(super) fn decode_ticket(ticket:&str)->Result<(PathBuf,String)>{
+    let v=ticket_value(ticket)?;
     let state=PathBuf::from(v["state"].as_str().context("资源状态目录无效。")?);
-    let id=v["id"].as_str().context("资源占用编号无效。")?;
-    ensure!(state.is_absolute() && dispatch_receipt::valid_id(id),"资源会话凭证无效。");
-    Ok((state,id.into()))
+    ensure!(state.is_absolute(),"资源状态目录无效。");
+    Ok((state,v["id"].as_str().unwrap().to_owned()))
 }
 pub fn serve_ticket(ticket:&str)->Result<()>{
     let (state,id)=decode_ticket(ticket)?;
@@ -527,9 +534,8 @@ pub fn external_ssh(config:&str,args:&[std::ffi::OsString])->Result<()> {
     let ticket=v["ticket"].as_str().filter(|t| !t.is_empty() && t.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'))).context("资源会话凭证无效。")?;
     if let Some(port)=v["stream_port"].as_u64(){
         let port=u16::try_from(port).context("受管数据端口无效。")?;
-        let ticket_value:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(ticket)?)?;
-        let id=ticket_value["id"].as_str().context("资源会话凭证无效。")?;
-        return super::resource_stream::client(&ssh,port,id,b'S');
+        let id=ticket_id(ticket)?;
+        return super::resource_stream::client(&ssh,port,&id,b'S');
     }
     let (program,args)=ssh.split_first().context("缺少 SSH 程序。")?;
     let mut cmd=Command::new(program);
@@ -557,7 +563,9 @@ pub(crate) fn archive_stream_config(ssh:&[String],ticket:&str,port:u16)->Result<
 pub fn archive_ssh(config:&str)->Result<()>{
     let v:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(config)?)?;
     let ssh:Vec<String>=serde_json::from_value(v["ssh"].clone())?;
-    let (_,id)=decode_ticket(v["ticket"].as_str().context("缺少归档占用凭证。")?)?;
+    // The state path belongs to the receiving OS. Linux must not apply
+    // Linux path rules to C:\ paths, and vice versa.
+    let id=ticket_id(v["ticket"].as_str().context("缺少归档占用凭证。")?)?;
     let port=u16::try_from(v["port"].as_u64().context("缺少归档连接端口。")?)?;
     super::resource_stream::client(&ssh,port,&id,b'A')
 }
@@ -593,7 +601,11 @@ pub(super) fn serve_socket(state:&Path,id:&str,mode:u8,socket:std::net::TcpStrea
         let upstream=scope.spawn(move||{
             let result=super::resource_stream::pump(&mut inbound,&mut input);
             drop(input);
-            let _=incoming.send(result.as_ref().map(|_|()).map_err(|e|e.to_string()));
+            let status=match &result{
+                Err(e) if matches!(e.kind(),io::ErrorKind::BrokenPipe|io::ErrorKind::ConnectionReset)=>Ok(()),
+                other=>other.as_ref().map(|_|()).map_err(|e|e.to_string()),
+            };
+            let _=incoming.send(status);
             result
         });
         let downstream=scope.spawn(move||{
@@ -602,7 +614,7 @@ pub(super) fn serve_socket(state:&Path,id:&str,mode:u8,socket:std::net::TcpStrea
             let _=tx.send(result.as_ref().map(|_|()).map_err(|e|e.to_string()));
             result
         });
-        let result=(||->Result<()>{
+        let result=(||->Result<std::process::ExitStatus>{
             let mut drain=None;
             loop{
                 while let Ok(result)=rx.try_recv(){
@@ -614,8 +626,9 @@ pub(super) fn serve_socket(state:&Path,id:&str,mode:u8,socket:std::net::TcpStrea
                     bail!("资源会话已取消。");
                 }
                 if let Some(status)=writer.poll()?{
-                    ensure!(status.success(),"SFTP 会话失败。");
-                    return Ok(());
+                    // Preserve the final decline/error frame even when the
+                    // archive helper returns a nonzero status.
+                    return Ok(status);
                 }
                 thread::sleep(Duration::from_millis(30));
             }
@@ -630,8 +643,9 @@ pub(super) fn serve_socket(state:&Path,id:&str,mode:u8,socket:std::net::TcpStrea
         }
         let _=upstream.join();
         let out=downstream.join().map_err(|_|anyhow::anyhow!("SFTP 输出中断。"))?;
-        result?;
+        let status=result?;
         out?;
+        ensure!(status.success(),"受管数据会话失败。");
         Ok(())
     })
 }
@@ -662,6 +676,17 @@ pub fn serve(state: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forwarded_ticket_identity_is_independent_of_the_receivers_os()->Result<()>{
+        let id="a".repeat(32);
+        for state in ["/home/fixture/state",r"C:\Users\fixture\AppData\Local\state"]{
+            let encoded=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"state":state,"id":id}))?);
+            assert_eq!(ticket_id(&encoded)?,id);
+        }
+        let invalid=URL_SAFE_NO_PAD.encode(br#"{"state":"/tmp","id":"../invalid"}"#);
+        assert!(ticket_id(&invalid).is_err());
+        Ok(())
+    }
     #[cfg(windows)]
     #[test]
     fn windows_write_proof_compares_native_file_acl()->Result<()>{

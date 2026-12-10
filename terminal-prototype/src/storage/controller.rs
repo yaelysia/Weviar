@@ -380,10 +380,17 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
                     .rx
                     .recv_timeout(Duration::from_secs(1))
                     .unwrap_or(Value::Null);
-                if let Some(join) = sender.take() {
-                    let _ = join.join();
+                let sent=sender.take().is_none_or(|join|join.join().is_ok_and(|r|r.is_ok()));
+                if reply==json!({"declined":true}){
+                    // The helper sends this frame only before arming or
+                    // materializing the target. Any ambiguous disconnect
+                    // after START remains an error and never falls back.
+                    receipt["terminal"]=json!(true);
+                    receipt["phase"]=json!("declined");
+                    super::lifetime::persist(&helper_path,&receipt)?;
+                    return Ok(None);
                 }
-                if status.success() && reply == json!({"complete":true}) {
+                if status.success() && sent && reply == json!({"complete":true}) {
                     receipt["terminal"] = json!(true);
                     receipt["phase"] = json!("complete");
                     super::lifetime::persist(&helper_path, &receipt)?;

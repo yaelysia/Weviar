@@ -674,6 +674,7 @@ fn receive_inner(app: &Path,bound:Option<(PathBuf,String)>) -> Result<i32> {
             send(&mut out, &json!({"declined":true}))?;
             return Ok(2);
         }
+        ensure!(!receipt.folder.join("cancel").exists(),"归档接收已取消。");
         receipt.arm()?;
         go["size"].as_u64().unwrap_or(0)
     };
