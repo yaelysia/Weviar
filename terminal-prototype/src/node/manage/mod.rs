@@ -205,6 +205,10 @@ pub fn invoke(
         .filter(|v| v.is_object())
         .unwrap_or(&peer["last_node"]);
     let terminal = action.starts_with("terminal-");
+    if action=="transfer-get" || (matches!(action,"transfer-log"|"transfer-cancel"|"transfer-results") && params.get("owner").is_some()) {
+        ensure!(info["capabilities"].as_array().is_some_and(|items|items.iter().any(|v|v=="storage.task-ref.v1")),
+            "目标节点尚不支持新版复制任务引用，请更新并重新探测。");
+    }
     if matches!(action,"transfer-results"|"transfer-cancel"|"task-management-list"|"task-management-get"|"task-management-log") {
         ensure!(info["capabilities"].as_array().is_some_and(|items|items.iter().any(|v|v=="node.task-access.v1")),
             "目标节点尚不支持 M2 任务访问，请更新并重新探测");

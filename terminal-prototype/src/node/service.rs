@@ -311,12 +311,13 @@ impl Node {
         if self.storage_ready.load(Ordering::Acquire) {
             caps.push("storage.peer-transfer.v1");
             caps.push("storage.dispatch.v1");
-            caps.push("storage.task-ref.v1");
             caps.push("storage.explicit-dispatch.v1");
             caps.push("storage.remote-cloud.v1");
             caps.push("node.update-provider.v1");
             if storage::reservation::server().is_some(){caps.push("storage.resource-lease.v1");}
         }
+        // Historical task receipts do not depend on Rclone availability.
+        caps.push("storage.task-ref.v1");
         caps.push("node.update-staged.v1");
         let agents = self.agents.value();
         caps.extend(["terminal.command.v1","agent.codex.owned.v1"]);
