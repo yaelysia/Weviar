@@ -351,6 +351,12 @@ async function exerciseExplorer() {
     check(progressElements === 0 && jobRow('sample.txt') === stableJob && document.activeElement === stableCancel &&
         byId('clipboard').querySelector('button') === stableClipboard,
         'Thirty progress frames replaced interactive controls or allocated ' + progressElements + ' DOM elements');
+    storageView.receiveStatus({jobs: [{...fileJob, lifecycle: 'recovering'}, docsJob]});
+    check(stableJob.textContent.includes('正在核实写入进程') && !stableCancel.hidden && !stableCancel.disabled,
+        'Recovering transfer lost its state or cancellation action');
+    storageView.receiveStatus({jobs: [{...fileJob, lifecycle: 'unknown', lifecycle_error: '无法核实远端进程'}, docsJob]});
+    check(stableJob.textContent.includes('无法核实远端进程') && !stableJob.textContent.includes('KB/s') && !stableCancel.hidden,
+        'Unknown transfer hid its uncertainty behind stale progress');
     storageView.receiveStatus({jobs: [fileJob, docsJob]});
     textButton(jobRow('sample.txt'), '文件明细').click();
     textButton(jobRow('docs'), '文件明细').click();
