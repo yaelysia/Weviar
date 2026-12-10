@@ -131,11 +131,12 @@ const storageView = (() => {
     const samePath = (a, b) => a && b && a.source === b.source && a.path === b.path && !!a.native_path === !!b.native_path;
     const same = (a, b) => samePath(a, b) && a.connection === b.connection;
     const findSource = pane => sources.find(item => item.id === pane?.location.source);
+    const boundSource = source => source?.kind === 'peer' || source?.id.startsWith('cloud/');
     const defaultLocation = source => ({source: source.id, path: source.path,
-        ...(source.kind === 'peer' ? {connection: source.connection} : {})});
+        ...(boundSource(source) ? {connection: source.connection} : {})});
     const validLocation = (location, project = false) => {
         const source = (project ? deviceSnapshot : sources)?.find(item => item.id === location?.source);
-        return !!source && (source.kind !== 'peer' || (!!source.connection && source.connection === location.connection));
+        return !!source && (!boundSource(source) || (!!source.connection && source.connection === location.connection));
     };
     const visible = pane => pane === primary || pane === secondary;
     const other = () => active === secondary ? primary : secondary;
@@ -551,7 +552,8 @@ const storageView = (() => {
     function withDeviceSnapshot(list, devices) {
         const local = list.find(source => source.id === 'local');
         return [...devices.map(source => source.id === 'local' ? {...local, ...source, baseRoots: local?.baseRoots || source.baseRoots, roots: [...new Set([...(local?.baseRoots || []), ...(source.roots || [])])]} : source),
-            ...list.filter(source => source.kind === 'remote')];
+            ...list.filter(source => source.kind === 'remote' && (!source.owner_device ||
+                devices.some(device => device.id === 'peer/' + source.owner_device && device.connection === source.connection)))];
     }
 
     function reconcileSources(next, usable, reload = false) {
@@ -563,7 +565,7 @@ const storageView = (() => {
         else {
             const changedSources = new Set(previous.filter(old => {
                 const current = next.find(s => s.id === old.id);
-                return !current || (old.kind === 'peer' && old.connection !== current.connection);
+                return !current || (boundSource(old) && old.connection !== current.connection);
             }).map(old => old.id));
             if (changedSources.size) invalidatePages(location => changedSources.has(location.source));
         }
@@ -578,7 +580,7 @@ const storageView = (() => {
         for (const pane of [...tabs, secondary].filter(Boolean)) {
             const source = findSource(pane);
             const old = previous.find(item => item.id === pane.location.source);
-            const changed = !!source && source.kind === 'peer' && source.connection !== pane.location.connection;
+            const changed = !!source && boundSource(source) && source.connection !== pane.location.connection;
             if (changed) {
                 // Paths (including history) are scoped to the pairing they came from.
                 pane.location = defaultLocation(source);
@@ -704,9 +706,9 @@ const storageView = (() => {
     }
     function capacityInfo(source,path,exact=false){
         if(source?.kind==='remote'){
-            const c=cloudMetadata.get(source.id.slice(7)),q=c?.quota||{};
+            const c=cloudMetadata.get(source.id.startsWith('cloud/') ? source.id : source.id.slice(7)),q=c?.quota||{};
             return {name:source.name,total:q.total,used:q.used,available:q.free,
-                freeEstimated:q.free_estimated,cloud:c,stale:c?.capacity_stale};
+                freeEstimated:q.free_estimated,cloud:c,stale:source.status==='offline'||c?.capacity_stale||c?.stale};
         }
         const volume=exact?exactVolume(source,path):findVolume(source,path);
         return volume?{...volume,stale:source.resource_stale || source.status==='offline'}:null;
@@ -1589,6 +1591,20 @@ const storageView = (() => {
             const changed = JSON.stringify(railState(cloudMetadata)) !== JSON.stringify(railState(next));
             cloudMetadata = next;
             if (started) {
+                // New generations replace old source IDs instead of silently
+                // redirecting an open tab/clipboard to a different account.
+                if (loadedSources) {
+                    const remote = rows.filter(row => row.source_id?.startsWith('cloud/')).map(row => ({
+                        id:row.source_id,kind:'remote',name:row.label||row.remote_name,path:'',
+                        remote_name:row.remote_name,owner_device:row.owner_device,owner_name:row.owner_name,
+                        connection:row.connection,status:row.stale?'offline':'configured',roots:[''],shortcuts:[]
+                    })).filter(source => !deviceSnapshot || deviceSnapshot.some(device =>
+                        device.id==='peer/'+source.owner_device && device.connection===source.connection));
+                    const current = sources.filter(source=>source.id.startsWith('cloud/'));
+                    const signature = list => list.map(source=>[source.id,source.name,source.connection,source.status]);
+                    if (JSON.stringify(signature(current))!==JSON.stringify(signature(remote)))
+                        reconcileSources([...sources.filter(source=>!source.id.startsWith('cloud/')),...remote], available||remote.some(s=>s.status!=='offline'));
+                }
                 if (changed) renderRail();
                 for (const pane of [primary, secondary].filter(Boolean)) drawCapacity(pane);
             }

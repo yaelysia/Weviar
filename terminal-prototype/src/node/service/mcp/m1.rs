@@ -87,9 +87,9 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
         "system.power.wake" => write("power-wake",json!({"mac":a["mac"],"broadcast":a["broadcast"]})),
         "storage.transfer.start" => {
             for location in [&a["source"],&a["destination"]] {
-                if location["source"].as_str().is_some_and(|s|s.starts_with("peer/")) {
+                if location["source"].as_str().is_some_and(|s|s.starts_with("peer/")||s.starts_with("cloud/")) {
                     ensure!(location["connection"].as_str().is_some_and(|s|!s.is_empty()),
-                        "跨设备复制必须保留选定存储来源的 connection");
+                        "跨设备或跨节点云盘复制必须保留选定来源的 connection");
                 }
             }
             let owner=identity(node,&node.local()?);
@@ -112,6 +112,8 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
         }
         "storage.transfer.results" | "storage.transfer.cancel" => super::m2::transfer(node,a,id=="storage.transfer.cancel"),
         "storage.cloud.summary" => read("cloud-summary",json!({})),
+        "storage.cloud.set_policy" if a["remote"].as_str().is_some_and(|s|s.starts_with("cloud/")) =>
+            super::cloud_source_operation(node,a,"storage-cloud-policy"),
         "storage.cloud.set_policy" => write("cloud-policy",json!({"remote":a["remote"],"policy":a["policy"]})),
         _ => bail!("未知原生能力操作"),
     }

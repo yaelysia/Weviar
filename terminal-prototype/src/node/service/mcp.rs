@@ -276,6 +276,16 @@ fn manage_read(node:&Node,args:&Value,op:&str,params:&Value) -> Result<Value> {
 fn manage_write(node:&Node,args:&Value,op:&str,params:&Value) -> Result<Value> {
     manage_operation(node,args,op,params,true)
 }
+fn cloud_source_operation(node:&Node,args:&Value,op:&str)->Result<Value>{
+    let reference=crate::storage::remote_cloud::CloudRef::parse(args["remote"].as_str().context("云盘来源无效。")?)?;
+    anyhow::ensure!(args["device"]==reference.device,"device 必须等于云盘所属节点。");
+    let mut request=json!({"action":op,"remote":args["remote"],"connection":args["connection"]});
+    if op=="storage-cloud-policy"{request["policy"]=args["policy"].clone();}
+    else{request["refresh"]=json!(args["refresh"].as_bool().unwrap_or(false));}
+    let mut result=node.operate(&request)?;
+    result["device"]=json!(reference.device);
+    Ok(result)
+}
 pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
     if let Some((action, write)) = crate::capabilities::component_action(id) {
         let target = m2::select(node, args, "device", write)?;
@@ -303,6 +313,8 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
                 .context("未找到设备")
         }
         "system.resources.get" => manage_read(node,args,"resources",&json!({})),
+        "storage.cloud.capacity" if args["remote"].as_str().is_some_and(|s|s.starts_with("cloud/")) =>
+            cloud_source_operation(node,args,"storage-cloud-capacity"),
         "storage.cloud.capacity" => manage_read(node,args,"cloud-capacity",
             &json!({"remote":args["remote"],"refresh":args["refresh"].as_bool().unwrap_or(false)})),
         "storage.source.list" | "storage.directory.browse" => {

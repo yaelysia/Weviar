@@ -1044,7 +1044,7 @@
   },
   {
     "id": "storage.transfer.start",
-    "description": "从 source 复制到 destination 目录，优先由目标资源节点拉取，其次由来源节点推送；返回实际执行节点及任务 ID。仅新版远端派单接受 request_id 与 issued_at；重试必须使用同一编号、时间和选择，未知回执不得重新派发。Copy files.",
+    "description": "从 source 复制到 destination 目录，普通设备复制优先目标拉取、其次来源推送；云盘任务由凭据所属节点执行，不同节点云盘之间暂不支持直接复制。返回实际执行节点及任务 ID。仅新版远端派单接受 request_id 与 issued_at；重试必须使用同一编号、时间和选择，未知回执不得重新派发。Copy files.",
     "keywords": [
       "复制文件",
       "传输文件",
@@ -1070,7 +1070,7 @@
           "properties": {
             "source": {
               "type": "string",
-              "description": "list_storage_sources 返回的 id：local、peer/<节点 ID> 或 remote/<Rclone 名称>。这些位置相对于当前接入节点。"
+              "description": "list_storage_sources 返回的 id：local、peer/<节点 ID>、本机 remote/<名称> 或远端 cloud/...（含成员及配置代次）。原样保留，不自行拼接。"
             },
             "path": {
               "type": "string",
@@ -1078,7 +1078,7 @@
             },
             "connection": {
               "type": "string",
-              "description": "远端存储返回的连接代次，翻页时原样保留。"
+              "description": "成员设备及远端云盘返回的连接代次，翻页和操作时原样保留。"
             },
             "path_error": {
               "type": [
@@ -1098,14 +1098,14 @@
             "path"
           ],
           "additionalProperties": false,
-          "description": "选中的文件或目录位置；peer 来源必须保留连接代次及已有对象 ID。"
+          "description": "选中的文件或目录位置；peer 或 cloud 来源必须保留连接代次及已有对象 ID。"
         },
         "destination": {
           "type": "object",
           "properties": {
             "source": {
               "type": "string",
-              "description": "list_storage_sources 返回的 id：local、peer/<节点 ID> 或 remote/<Rclone 名称>。这些位置相对于当前接入节点。"
+              "description": "list_storage_sources 返回的 id：local、peer/<节点 ID>、本机 remote/<名称> 或远端 cloud/...（含成员及配置代次）。原样保留，不自行拼接。"
             },
             "path": {
               "type": "string",
@@ -1113,7 +1113,7 @@
             },
             "connection": {
               "type": "string",
-              "description": "远端存储返回的连接代次，翻页时原样保留。"
+              "description": "成员设备及远端云盘返回的连接代次，翻页和操作时原样保留。"
             },
             "path_error": {
               "type": [
@@ -1133,7 +1133,7 @@
             "path"
           ],
           "additionalProperties": false,
-          "description": "已有目标目录位置，不是目标文件全名；peer 位置必须保留连接代次。"
+          "description": "已有目标目录位置，不是目标文件全名；peer 或 cloud 位置必须保留连接代次。"
         },
         "directory": {
           "type": "boolean",
@@ -1396,7 +1396,7 @@
         },
         "remote": {
           "type": "string",
-          "description": "所选节点账户的 Rclone 远端名称，不带 remote/ 或冒号。"
+          "description": "所选节点账户的 Rclone 远端名称，不带 remote/ 或冒号；也可传完整 cloud/... 来源 ID，绑定其配置代次及所属 device、connection。"
         },
         "policy": {
           "type": "object",
