@@ -6,14 +6,14 @@ use crate::network::NativeNode;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum CoreError {
-    #[error("{message}")]
-    Operation { message: String },
+    #[error("{detail}")]
+    Operation { detail: String },
 }
 
 impl From<anyhow::Error> for CoreError {
     fn from(error: anyhow::Error) -> Self {
         Self::Operation {
-            message: format!("{error:#}"),
+            detail: format!("{error:#}"),
         }
     }
 }

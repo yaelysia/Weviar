@@ -27,12 +27,22 @@ export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$compiler_dir/x86_64-linux-andr
 export CC_x86_64_linux_android="$compiler_dir/x86_64-linux-android30-clang"
 export AR_x86_64_linux_android="$compiler_dir/llvm-ar"
 
-"$cargo_bin" build --locked --manifest-path "$manifest" --features ffi \
+# UniFFI 0.31 reads ELF's regular symbol table to generate the Kotlin API.
+CARGO_PROFILE_RELEASE_STRIP=debuginfo "$cargo_bin" build --locked --manifest-path "$manifest" --features ffi \
     --profile "$profile" --target x86_64-linux-android
 library="$CARGO_TARGET_DIR/x86_64-linux-android/$artifact_profile/libweviar_core.so"
 mkdir -p "$output_dir/kotlin" "$output_dir/jniLibs/x86_64"
-"$cargo_bin" run --locked --manifest-path "$manifest" --features bindings \
-    --bin weviar-bindgen -- generate --library "$library" --language kotlin \
-    --config "$repo_dir/crates/weviar-core/uniffi.toml" --out-dir "$output_dir/kotlin"
+bindings_file="$output_dir/kotlin/org/weviar/core/weviar_core.kt"
+rm -f "$bindings_file"
+(
+    cd "$repo_dir/crates/weviar-core"
+    "$cargo_bin" run --locked --manifest-path "$manifest" --features bindings \
+        --bin weviar-bindgen -- generate --library "$library" --language kotlin \
+        --config "$repo_dir/crates/weviar-core/uniffi.toml" --out-dir "$output_dir/kotlin"
+)
+if [ ! -s "$bindings_file" ]; then
+    echo 'UniFFI produced no Kotlin bindings.' >&2
+    exit 1
+fi
 cp "$library" "$output_dir/jniLibs/x86_64/libweviar_core.so"
 echo "Android native artifacts: $output_dir"
