@@ -660,9 +660,15 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             # the executor. Explicit retry must use that same executor.
             receipt_path = a.state / 'storage-dispatch-out' / (reply['job'] + '.json')
             intent = json.loads(receipt_path.read_text())
-            retry = {**params, 'request_id': '3' * 32, 'issued_at': int(time.time())}
+            retry_target = c.home / 'retry-target'
+            retry_target.mkdir()
+            retry = {**params, 'destination': bound(c, retry_target),
+                     'request_id': '3' * 32, 'issued_at': int(time.time())}
             intent['request']['request_id'] = retry['request_id']
             intent['request']['issued_at'] = retry['issued_at']
+            intent['request']['destination'].update(native=str(retry_target.resolve()),
+                wire=str(retry_target.resolve()), name=retry_target.name)
+            intent['request']['selection']['destination']['path'] = str(retry_target)
             intent['phase'] = 'unknown'
             intent['result'] = {}
             retry_path = receipt_path.with_name(retry['request_id'] + '.json')
@@ -679,6 +685,7 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
                     break
                 time.sleep(.25)
             self.assertEqual(result['phase'], 'complete', result)
+            self.assertEqual((retry_target / source.name).read_bytes(), content)
             self.assertEqual(a.op('storage-copy', **retry)['job'], recovered['job'])
 
             # The user may explicitly choose a third member to execute a

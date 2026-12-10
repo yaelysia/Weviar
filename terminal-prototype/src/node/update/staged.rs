@@ -301,7 +301,13 @@ pub(crate) fn seal_request(app:&Path,state:&Path,request:&Request)->Result<()>{
 pub(crate) fn admit(app:&Path,state:&Path,request:&Request,workbench:bool)->Result<Option<Child>>{
     let folder=incoming(state,&request.id)?;
     let guard=lock(&folder.join("stage.lock"))?;
-    guard.lock()?;
+    // A concurrent seal/recovery must not make admission wait while holding
+    // the node lifecycle lock.
+    match guard.try_lock(){
+        Ok(())=>(),
+        Err(std::fs::TryLockError::WouldBlock)=>bail!("安装包暂存正在使用，请查询原请求状态。"),
+        Err(std::fs::TryLockError::Error(e))=>return Err(e.into()),
+    }
     let mut row=read(&folder)?;
     check_request(&row,request)?;
     if row["phase"]=="installing"||row["phase"]=="complete"{return Ok(None);}
