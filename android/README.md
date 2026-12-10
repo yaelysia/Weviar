@@ -74,4 +74,4 @@ Debug APK 含受 `android.permission.DUMP` 保护的 `ProbeReceiver`；Release M
 
 广播 action 为 `org.weviar.android.PROBE`，目标组件为 `org.weviar.android/org.weviar.android.ProbeReceiver`，请求仍为 base64 UTF-8 JSON。结果存于本包 `files/probe-results/<request_id>.json`。每个新动作使用新 ID；结果不明时通过 `-ReadResultOnly` 读取同一 ID。已有回执不重放动作，进程退出遗留的未完成收据返回 unknown。
 
-验收结束保存关键结果，停止本次服务、宿主和模拟器，清理合成私钥、申请码及临时请求文件。具体阶段范围见 [原生节点方案](../docs/ANDROID_NATIVE_PLAN.md) 和 [A1 协议基础](../docs/ANDROID_A1.md)。
+验收结束保存关键结果，停止本次服务、宿主和模拟器，清理合成私钥、申请码及临时请求文件。具体阶段范围见 [原生节点方案](../docs/ANDROID_NATIVE_PLAN.md)、[A1 协议基础](../docs/ANDROID_A1.md) 和 [A2 运行时与验证结果](../docs/ANDROID_A2.md)。
