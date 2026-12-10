@@ -70,6 +70,8 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         | "terminal-list"
         | "terminal-new" => &[],
         "storage-mkdir" => &["parent", "name"],
+        "cloud-catalog" => &["refresh"],
+        "cloud-route" => &["owner","remote","revision","request"],
         "transfer-prepare" | "transfer-submit" => &["submission"],
         "transfer-receipt" => &["request_id","origin","executor"],
         "resource-reserve" => &["executor","owner","request_id","scopes"],
@@ -306,7 +308,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             );
             h.terminal("local", action, p["session_id"].as_str().unwrap_or(""))
         }
-        "transfer-prepare" | "transfer-submit" | "transfer-receipt" |
+        "cloud-catalog" | "cloud-route" | "transfer-prepare" | "transfer-submit" | "transfer-receipt" |
         "resource-reserve" | "resource-confirm" | "resource-release" =>
             h.operate(&json!({"action":format!("storage-{action}"),"params":p})),
         "storage-mkdir" => h.operate(&json!({"action":"storage-mkdir",
@@ -458,7 +460,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             };
             let mut req = p.clone();
             req["action"] = mapped.into();
-            h.operate(&req)
+            if matches!(action,"cloud-summary"|"cloud-capacity"|"cloud-policy"){h.owned_storage(&req)}else{h.operate(&req)}
         }
     }
 }

@@ -51,6 +51,7 @@ pub struct Runtime {
     pub(super) read_cache: super::file_read::Cache,
     pub(super) ledger: Mutex<cloud::Ledger>,
     remotes: Mutex<Option<(String, Instant, Vec<String>)>>,
+    pub(super) cloud_revision: Mutex<Option<(String,String)>>,
     capacities: Arc<Capacities>,
     capacity_slots: AtomicUsize,
     finished: Mutex<std::collections::HashSet<String>>,
@@ -183,6 +184,7 @@ impl Runtime {
             browse_cache: Default::default(),
             read_cache: Default::default(),
             remotes: Mutex::new(None),
+            cloud_revision: Mutex::new(None),
             capacities: Arc::default(),
             capacity_slots: AtomicUsize::new(0),
             finished: Mutex::new(Default::default()),
@@ -576,6 +578,9 @@ impl Runtime {
                     self.remotes(&exe, false)?.iter().any(|n| n == name),
                     "找不到这个 Rclone 云盘。"
                 );
+                if let Some(revision)=request["cloud_revision"].as_str() {
+                    self.check_cloud_revision(&exe,revision)?;
+                }
                 if op == "storage-cloud-policy" {
                     self.ledger.lock().unwrap().save(name, &request["policy"])?;
                     Ok(json!({"accepted":true}))

@@ -35,14 +35,14 @@ fn terminal_record(v:&Value)->bool{
 }
 
 impl Node {
-    fn dispatch_cap(&self,id:&str,cap:&str)->bool{
+    pub(super) fn dispatch_cap(&self,id:&str,cap:&str)->bool{
         self.peers.pairing(id).is_ok_and(|(_,p)|{
             let info=p["result"].get("node").filter(|v|v.is_object()).unwrap_or(&p["last_node"]);
             info["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v==cap))
         })
     }
 
-    fn dispatch_rpc(&self,owner:&MemberRef,op:&str,params:&Value)->Result<Value>{
+    pub(super) fn dispatch_rpc(&self,owner:&MemberRef,op:&str,params:&Value)->Result<Value>{
         owner.check(&self.state)?;
         let (generation,entry)=self.peers.pairing(&owner.device)?;
         ensure!(entry["ssh_user"]==owner.account,"目标执行账户已变化。");

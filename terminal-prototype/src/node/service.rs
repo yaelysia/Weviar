@@ -71,6 +71,7 @@ pub struct Node {
     storage_ready: AtomicBool,
     resource_recovery: AtomicBool,
     dispatch_recovery: AtomicBool,
+    cloud_catalogs: cloud_route::Catalogs,
 }
 fn accepted() -> Value {
     json!({"accepted":true})
@@ -212,6 +213,7 @@ impl Node {
             storage_ready: false.into(),
             resource_recovery: false.into(),
             dispatch_recovery: false.into(),
+            cloud_catalogs: Default::default(),
             #[cfg(windows)]
             owner_pipe_version: 0.into(),
         });
@@ -305,6 +307,7 @@ impl Node {
         if self.storage_ready.load(Ordering::Acquire) {
             caps.push("storage.peer-transfer.v1");
             caps.push("storage.dispatch.v1");
+            caps.push("storage.remote-cloud.v1");
             if storage::reservation::server().is_some(){caps.push("storage.resource-lease.v1");}
         }
         let agents = self.agents.value();
@@ -650,6 +653,12 @@ impl Node {
                 self.peers
                     .operate(&json!({"action":"recheck"}), &self.local()?)
             }
+            "storage-sources" => self.cloud_sources(v),
+            "storage-cloud-summary" => self.cloud_summary(v),
+            "storage-browse" | "storage-file-info" | "storage-file-read" |
+            "storage-cloud-capacity" | "storage-cloud-policy" => self.cloud_operation(v),
+            "storage-cloud-catalog" => self.storage.cloud_catalog(self,v["params"]["refresh"]==true),
+            "storage-cloud-route" => self.storage.cloud_owned_operation(self,&v["params"]),
             "storage-copy" => self.dispatch_copy(v),
             "storage-status" => self.dispatch_view(),
             "storage-results" | "storage-cancel" => self.dispatch_access(op,v),
@@ -1082,6 +1091,7 @@ impl manage::Host for Node {
     }
 }
 mod dispatch;
+mod cloud_route;
 mod mcp;
 mod workspace_context;
 mod project_agents;
