@@ -98,6 +98,14 @@ pub(super) fn failure_bytes(bytes: &[u8]) -> Value {
     json!({"code":code, "message":message.chars().take(800).collect::<String>()})
 }
 
+fn reset_log(log: &mut File, length: u64) -> Result<()> {
+    log.set_len(length)?;
+    // Truncating does not move the shared cursor. Windows needs the cursor
+    // restored before this same handle is inherited by the fallback writer.
+    log.seek(SeekFrom::End(0))?;
+    Ok(())
+}
+
 pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
     let lock = OpenOptions::new()
         .read(true)
@@ -132,8 +140,7 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
                 return Ok(phase);
             }
             // Handshake declined before any copy. Keep fallback receipts independent.
-            // Windows append-only handles can write receipts but cannot truncate.
-            log.set_len(start)?;
+            reset_log(&mut log, start)?;
             let _ = std::fs::remove_file(folder.join("archive.sent"));
             if plan["proof_notice"] == true {
                 File::create(folder.join("proofs.done"))?;
@@ -175,4 +182,32 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
         row["cloud_bytes"] = json!(count);
     }
     super::lifetime::persist(&path, &row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn fallback_log_preserves_receipts_and_shared_append_cursor() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("transfer.log");
+        std::fs::write(&path, b"previous receipt\n").unwrap();
+        let mut log = super::super::lifetime::log_file(&path).unwrap();
+        let start = log.metadata().unwrap().len();
+        let mut inherited = log.try_clone().unwrap();
+        inherited.write_all(b"declined helper diagnostic\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous receipt\ndeclined helper diagnostic\n");
+        reset_log(&mut log, start).unwrap();
+        inherited.write_all(b"fallback\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous receipt\nfallback\n");
+        #[cfg(windows)]
+        assert_eq!(OpenOptions::new().write(true).open(&path).unwrap_err().raw_os_error(), Some(32));
+        drop(log);
+        #[cfg(windows)]
+        assert_eq!(OpenOptions::new().write(true).open(&path).unwrap_err().raw_os_error(), Some(32));
+        drop(inherited);
+        assert!(OpenOptions::new().write(true).open(&path).is_ok());
+    }
 }

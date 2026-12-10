@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -85,11 +85,17 @@ pub(super) fn log_file(path: &Path) -> io::Result<File> {
     options.read(true).write(true).append(true).create(true);
     #[cfg(windows)] {
         use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
         // Readers may inspect progress; another writer cannot masquerade as a
         // free lease while the actual Rclone/OpenSSH still owns this handle.
-        options.share_mode(1 | 4);
+        // append(true) alone omits FILE_WRITE_DATA on Windows, so it cannot
+        // truncate a declined handshake. All writers share this file object's
+        // cursor through try_clone/inheritance; position it at EOF below.
+        options.access_mode(GENERIC_READ | GENERIC_WRITE).share_mode(1 | 4);
     }
-    options.open(path)
+    let mut file = options.open(path)?;
+    file.seek(SeekFrom::End(0))?;
+    Ok(file)
 }
 
 pub(super) struct Launch {
