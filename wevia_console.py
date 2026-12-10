@@ -61,6 +61,8 @@ def library():
 def _native_json(lib, name, *args):
     value = wevia_native_system.read_json(lib, name, *args)
     if not isinstance(value, dict) or value.get('error'):
+        if isinstance(value, dict) and value.get('kind') == 'not_found':
+            raise FileNotFoundError(value['error'])
         raise RuntimeError(value.get('error', '原生控制台接口返回无效结果。') if isinstance(value, dict)
                            else '原生控制台接口返回无效结果。')
     return value
@@ -79,8 +81,8 @@ def native_program(*, windows=False):
     raise RuntimeError('安装包缺少原生控制台组件，请完整构建或更新节点包。')
 
 
-def _command_json(operation):
-    result = subprocess.run([str(native_program(windows=is_wsl())), operation], stdin=subprocess.DEVNULL,
+def _command_json(operation, *, windows=False):
+    result = subprocess.run([str(native_program(windows=windows)), operation], stdin=subprocess.DEVNULL,
                             capture_output=True, timeout=15, **BACKGROUND)
     if result.returncode or len(result.stdout) > MAX_DESCRIPTOR:
         raise RuntimeError('原生控制台组件未能完成私有初始化。')
@@ -98,8 +100,8 @@ def _private_directory(path):
         raise PermissionError('控制台运行目录不是当前账户的私有目录。')
 
 
-def runtime():
-    if is_wsl():
+def runtime(*, legacy_wsl=False):
+    if legacy_wsl:
         # A Windows ACL does not isolate different Linux UIDs on a shared mount.
         # Reuse the legacy broker's Linux-private parent, never the project root.
         import local_rpc
@@ -119,11 +121,11 @@ def runtime():
     return path
 
 
-def descriptor_path(state):
+def descriptor_path(state, *, legacy_wsl=False):
     normalized = str(Path(state).resolve())
     if WINDOWS:
         normalized = normalized.lower()
-    return runtime()/(hashlib.sha256(normalized.encode('utf-8')).hexdigest()+'.json')
+    return runtime(legacy_wsl=legacy_wsl)/(hashlib.sha256(normalized.encode('utf-8')).hexdigest()+'.json')
 
 
 def _read_private(path):
@@ -166,27 +168,24 @@ def validate_descriptor(value, state=None):
     return value
 
 
-def read_descriptor(state):
-    path = descriptor_path(state)
+def read_descriptor(state, *, legacy_wsl=False):
     if WINDOWS:
         # Reuse the native per-file SID/DACL validation, including files with an
         # explicitly broadened ACL inside an otherwise private parent folder.
-        if not path.exists():
-            raise FileNotFoundError('控制台尚未发布实例。')
         lib = library()
         if lib is None:
             raise RuntimeError('安装包缺少原生控制台权限验证组件。')
         value = _native_json(lib, 'wevia_console_read_descriptor', str(Path(state).resolve()).encode())
     else:
-        value = _read_private(path)
+        value = _read_private(descriptor_path(state, legacy_wsl=legacy_wsl))
     return validate_descriptor(value, state)
 
 
 class Identity:
-    def __init__(self, state, **metadata):
+    def __init__(self, state, *, legacy_wsl=False, **metadata):
         lib = library()
-        certificate = _native_json(lib, 'wevia_console_certificate') if lib is not None else _command_json('__console-certificate')
-        self.path = descriptor_path(state)
+        certificate = _native_json(lib, 'wevia_console_certificate') if lib is not None else _command_json('__console-certificate', windows=legacy_wsl)
+        self.path = descriptor_path(state, legacy_wsl=legacy_wsl)
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.minimum_version = ssl.TLSVersion.TLSv1_2
         self.context.set_alpn_protocols(['http/1.1'])
@@ -252,14 +251,14 @@ def request_json(descriptor, path, payload=None, csrf=None, timeout=15):
         connection.close()
 
 
-def health(state, timeout=1):
-    return request_json(read_descriptor(state), '/health', timeout=timeout)
+def health(state, timeout=1, *, legacy_wsl=False):
+    return request_json(read_descriptor(state, legacy_wsl=legacy_wsl), '/health', timeout=timeout)
 
 
 class Proxy:
-    def __init__(self, descriptor, transport=None, listen=0):
+    def __init__(self, descriptor, transport=None, listen=0, *, windows=False):
         config = json.dumps({'descriptor': descriptor, 'transport': transport or {'kind':'local'}, 'listen':listen}).encode()
-        self.lib = None if is_wsl() else library()
+        self.lib = None if windows else library()
         self.handle = None
         self.child = None
         try:
@@ -269,7 +268,7 @@ class Proxy:
                     raise RuntimeError('当前账户的控制台代理未能启动。')
                 value = _native_json(self.lib, 'wevia_console_proxy_url', self.handle)
             else:
-                self.child = subprocess.Popen([str(native_program(windows=is_wsl())), '__console-proxy'],
+                self.child = subprocess.Popen([str(native_program(windows=windows)), '__console-proxy'],
                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **BACKGROUND)
                 self.child.stdin.write(config+b'\n')
                 self.child.stdin.flush()
@@ -311,9 +310,9 @@ def wsl_transport():
             str(ROOT/'dashboard.py'), 'console-stdio']}
 
 
-def stdio(state):
+def stdio(state, *, legacy_wsl=False):
     """The Windows proxy owns HTTP/TLS; this helper only forwards one owned socket."""
-    if is_wsl():
+    if legacy_wsl:
         import local_rpc
         descriptor = validate_descriptor(local_rpc.console_descriptor(), state)
     else:

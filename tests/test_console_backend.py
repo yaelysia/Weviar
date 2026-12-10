@@ -168,6 +168,41 @@ def fixture_descriptor(state):
 
 
 class ConsoleClientTest(unittest.TestCase):
+    def test_native_linux_node_in_wsl_keeps_native_runtime_and_proxy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary).resolve()
+            with patch.object(console, 'is_wsl', return_value=True), patch.object(console, 'library', return_value=Mock()) as library, \
+                    patch.object(console, '_native_json', return_value={'path': str(folder)}), \
+                    patch.object(local_rpc, 'address', side_effect=AssertionError('native node used the legacy broker')):
+                self.assertEqual(console.runtime(), folder)
+            library.assert_called_once()
+            native = Mock()
+            native.wevia_console_proxy_start.return_value = 42
+            with patch.object(console, 'is_wsl', return_value=True), patch.object(console, 'library', return_value=native), \
+                    patch.object(console, '_native_json', return_value={'url': 'http://127.0.0.1:12345'}), \
+                    patch.object(console.subprocess, 'Popen', side_effect=AssertionError('native node launched a Windows proxy')):
+                proxy = console.Proxy(fixture_descriptor(folder))
+                proxy.close()
+            native.wevia_console_proxy_drop.assert_called_once_with(42)
+            with patch.object(dashboard, 'STATE', folder), patch.object(dashboard.wb, 'NODE_STATE', None), \
+                    patch.object(console, 'is_wsl', return_value=True), \
+                    patch.object(console, 'health', return_value={'app': 'wevia-workbench', 'root': str(dashboard.ROOT)}) as health:
+                dashboard.dashboard_health(1)
+                health.assert_called_once_with(folder, timeout=1, legacy_wsl=True)
+
+    def test_windows_descriptor_alias_uses_native_file_and_acl_validation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            descriptor = fixture_descriptor(Path(temporary).resolve())
+            with patch.object(console, 'WINDOWS', True), patch.object(console, 'library', return_value=Mock()), \
+                    patch.object(console, 'descriptor_path', side_effect=AssertionError('filename alias was used as authority')), \
+                    patch.object(console.wevia_native_system, 'read_json', return_value=descriptor) as native:
+                self.assertEqual(console.read_descriptor(temporary), descriptor)
+                self.assertEqual(native.call_args.args[1], 'wevia_console_read_descriptor')
+            for value, expected in (({'error': 'missing', 'kind': 'not_found'}, FileNotFoundError),
+                                    ({'error': 'ACL mismatch'}, RuntimeError)):
+                with patch.object(console.wevia_native_system, 'read_json', return_value=value):
+                    with self.assertRaises(expected):console._native_json(Mock(), 'wevia_console_read_descriptor', b'fixture')
+
     def test_native_proxy_bootstrap_keeps_secrets_in_stdin_and_closes_failed_child(self):
         child = Mock()
         child.stdout.readline.return_value = b''
@@ -252,7 +287,7 @@ class ConsoleClientTest(unittest.TestCase):
                     patch.object(console, 'HTTPConnection') as connection, \
                     patch.object(console.sys, 'stdin') as stdin, \
                     patch.object(wevia_loopback, 'connect_owned', side_effect=PermissionError('wrong uid')):
-                with self.assertRaises(PermissionError):console.stdio(Path(temporary))
+                with self.assertRaises(PermissionError):console.stdio(Path(temporary), legacy_wsl=True)
                 stdin.buffer.read1.assert_not_called()
                 connection.return_value.sock.sendall.assert_not_called()
                 connection.return_value.close.assert_called_once()

@@ -837,7 +837,8 @@ class TLSConsoleServer(LoopbackServer):
 
 
 def dashboard_health(timeout):
-    health = wevia_console.health(STATE, timeout=timeout)
+    legacy = {'legacy_wsl': True} if not wb.NODE_STATE and wevia_console.is_wsl() else {}
+    health = wevia_console.health(STATE, timeout=timeout, **legacy)
     expected = {'root': str(ROOT), 'app': 'wevia-workbench'}
     if wb.NODE_STATE:
         from wevia_update import VERSION
@@ -892,11 +893,11 @@ def main():
     if args.action == 'console-descriptor':
         # No HTTP bootstrap: the legacy Windows launcher crosses WSL only via
         # this fixed helper and the account-authenticated Unix broker.
-        descriptor = local_rpc.console_descriptor() if wevia_console.is_wsl() else wevia_console.read_descriptor(STATE)
+        descriptor = local_rpc.console_descriptor() if not wb.NODE_STATE and wevia_console.is_wsl() else wevia_console.read_descriptor(STATE)
         print(json.dumps(descriptor, ensure_ascii=False), flush=True)
         return
     if args.action == 'console-stdio':
-        wevia_console.stdio(STATE)
+        wevia_console.stdio(STATE, legacy_wsl=not wb.NODE_STATE and wevia_console.is_wsl())
         return
     STATE.mkdir(exist_ok=True)
     wb.initialize()
@@ -978,9 +979,11 @@ def main():
     signal.signal(signal.SIGTERM,lambda *_:sys.exit(0))
     server = owner_server = mcp_server = identity = proxy = None
     try:
+        legacy_wsl = not wb.NODE_STATE and wevia_console.is_wsl()
         identity = wevia_console.Identity(STATE, app='wevia-claude' if wb.NODE_STATE else 'wevia-workbench',
                                           root=str(ROOT), version=__import__('wevia_update').VERSION,
-                                          codex_owner_port=codex_tasks.codex_owned.owner_port() if wb.NODE_STATE else None)
+                                          codex_owner_port=codex_tasks.codex_owned.owner_port() if wb.NODE_STATE else None,
+                                          legacy_wsl=legacy_wsl)
         server = TLSConsoleServer(('127.0.0.1', 0), identity)
         descriptor = identity.publish(server.server_port)
         if not wb.NODE_STATE:
@@ -988,8 +991,8 @@ def main():
             mcp_server = LoopbackServer(('127.0.0.1', wb.MCP_PORT), MCPHandler)
             threading.Thread(target=mcp_server.serve_forever, name='mcp-http', daemon=True).start()
             local_rpc.start(console_descriptor=descriptor)
-            proxy = wevia_console.Proxy(descriptor, wevia_console.wsl_transport() if wevia_console.is_wsl() else None,
-                                         listen=PORT)
+            proxy = wevia_console.Proxy(descriptor, wevia_console.wsl_transport() if legacy_wsl else None,
+                                         listen=PORT, windows=legacy_wsl)
             if proxy.child is not None:
                 child = proxy.child
                 def proxy_exited():
