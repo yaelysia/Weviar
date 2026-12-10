@@ -154,11 +154,11 @@ const storageView = (() => {
     const runningCount = () => jobs.filter(job => job.phase === 'running').length;
     const awaitingStatus = () => [...submittedJobs.keys()].some(key => !jobs.some(job => jobKey(job) === key));
     const localRunningCount = () => jobs.filter(job => job.phase === 'running' && !job.owner_device).length;
-    const busy = (source,destination) => {
+    const busy = (source,destination,executor) => {
         const ids=[source?.source||'',destination?.source||''];
         const remoteCloud=ids.some(id=>id.startsWith('cloud/'));
         const localOnly=ids.some(id=>id.startsWith('remote/'))||(!remoteCloud&&ids[1]==='local')||ids.some(id=>!id);
-        return copying || awaitingStatus() || (localOnly && localRunningCount() >= 2);
+        return copying || awaitingStatus() || ((executor ? executor==='local' : localOnly) && localRunningCount() >= 2);
     };
     const sourceIcon = source => source?.kind === 'remote' ? 'cloud' : 'computer';
     const title = pane => pane.result?.breadcrumbs?.at(-1)?.name || pane.location.path || findSource(pane)?.name || '目录';
@@ -1096,7 +1096,8 @@ const storageView = (() => {
                     menu(row, [
                         {icon: 'folder', text: '打开', disabled: !entry.directory || !!entry.path_error || !derivedNavigation(pane), run: () => openEntry(pane, entry)},
                         {icon: 'copy', text: '复制', disabled: !!entry.path_error || !ready(pane), run: copySelection},
-                        {icon: 'arrow', text: '复制到另一栏', disabled: !!entry.path_error || !ready(pane) || !ready(other()) || busy(pane.location,other()?.location), run: directCopy}
+                        {icon: 'arrow', text: '复制到另一栏', disabled: !!entry.path_error || !ready(pane) || !ready(other()) || busy(pane.location,other()?.location), run: directCopy},
+                        ...(canChooseExecutor(selectedPayload(),other())?[{icon:'computer',text:'指定执行节点并复制',disabled:copying||awaitingStatus(),run:()=>chooseExecutor(row,selectedPayload(),other(),{left:event.clientX,top:event.clientY})}]:[])
                     ], {left: event.clientX, top: event.clientY});
                 });
                 rows.append(row);
@@ -1238,14 +1239,14 @@ const storageView = (() => {
         notify('已复制 ' + item.name + '，可在目标目录粘贴。');
     }
 
-    async function startCopy(item, pane) {
-        if (!item || !validLocation(item.source) || !ready(pane) || busy(item.source,pane?.location)) return;
+    async function startCopy(item, pane, execution = {}) {
+        if (!item || !validLocation(item.source) || !ready(pane) || busy(item.source,pane?.location,execution.executor_device)) return;
         const destination = {...pane.location};
         copying = true;
         ++statusRequest;
         toolbar();
         try {
-            const result = await api({action: 'storage-copy', source: item.source, destination, directory: item.directory});
+            const result = await api({action: 'storage-copy', source: item.source, destination, directory: item.directory, ...execution});
             invalidateDestination(destination, {});
             const key=jobKey(result);
             submittedJobs.set(key, destination);
@@ -1263,6 +1264,23 @@ const storageView = (() => {
     }
 
     function directCopy() { return startCopy(selectedPayload(), other()); }
+    function canChooseExecutor(item,pane) {
+        if(!snapshot?.local?.capabilities?.includes('storage.explicit-dispatch.v1')||!item||!ready(pane)||!validLocation(item.source))return false;
+        return [item.source.source,pane.location.source].every(id=>id==='local'||id.startsWith('peer/'));
+    }
+    function chooseExecutor(anchor,item,pane,position) {
+        if(!canChooseExecutor(item,pane))return;
+        const targets=[{id:'local',name:'当前节点'}];
+        for(const peer of snapshot.peers||[]){
+            const info=peer.result?.node||peer.last_node;
+            const source=sources.find(s=>s.id==='peer/'+peer.endpoint);
+            if(source?.connection&&source.status!=='offline'&&info?.capabilities?.includes('storage.explicit-dispatch.v1'))
+                targets.push({id:peer.endpoint,name:source.name,connection:source.connection});
+        }
+        menu(anchor,targets.map(target=>({icon:'computer',text:'由 '+target.name+' 执行',
+            disabled:busy(item.source,pane.location,target.id),
+            run:()=>startCopy(item,pane,{executor_device:target.id,...(target.connection?{executor_connection:target.connection}:{})})})),position);
+    }
 
     function toggleDrawer() {
         drawerOpen = !drawerOpen;
@@ -1579,6 +1597,12 @@ const storageView = (() => {
             viewBtn: () => setView(active?.view === 'grid' ? 'list' : 'grid')
         };
         for (const [id, action] of Object.entries(actions)) ui(id).addEventListener('click', action);
+        for(const [id,selection,target] of [['pasteBtn',()=>clipboard,()=>active],['crossCopy',selectedPayload,other]]){
+            ui(id).addEventListener('contextmenu',event=>{
+                if(!canChooseExecutor(selection(),target()))return;
+                event.preventDefault();chooseExecutor(ui(id),selection(),target(),{left:event.clientX,top:event.clientY});
+            });
+        }
         document.addEventListener('pointerdown', event => {
             if (!event.target.closest('#storage-menu,#storage-sortBtn,#storage-viewBtn')) closeMenu();
         });

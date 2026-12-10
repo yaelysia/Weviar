@@ -113,7 +113,8 @@ const nodeManagement = (() => {
         return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
     }
     async function memberInstall(device,version,provider,current,progress) {
-        const source=bindTarget(provider), id=newUpdateId();
+        let source=bindTarget(provider);
+        const id=newUpdateId();
         let uncertain='';
         try {
             await api({action:'update-distribute',endpoint:device.id,connection:device.connection,version,
@@ -134,6 +135,11 @@ const nodeManagement = (() => {
             }catch(e){
                 // Only read the original provider receipt after a lost reply.
                 progress('分发状态待确认 · '+e.message);
+                if(device.id==='local'){
+                    await load().catch(()=>{});
+                    const currentSource=bindTarget(provider);
+                    if(currentSource.connection)source=currentSource;
+                }
                 if(uncertain&&++missing>=3)return {unknown:true,error:uncertain+'；请核对原分发任务 '+id};
             }
             await new Promise(resolve=>setTimeout(resolve,2000));
@@ -669,11 +675,17 @@ const nodeManagement = (() => {
                 catch(error){if(current())message(error.message);}
             }
             await workers;
-            if(providerTarget&&current()&&!unconfirmed){
-                await install(providerTarget);
-                if(current()&&!unconfirmed)await load().catch(()=>{});
+            // Every consumer, including the controller itself, must finish
+            // before the selected remote package provider updates itself.
+            if(local&&current()&&!unconfirmed){
+                await install(local);
+                if(providerTarget&&current()&&!unconfirmed)await load().catch(()=>{});
             }
-            if(local&&current()&&!unconfirmed)await install(local);
+            if(providerTarget&&current()&&!unconfirmed){
+                const rebound=bindTarget(providerTarget.id);
+                if(rebound.connection)await install({...providerTarget,...rebound});
+                else {unconfirmed=true;save(providerTarget,{...batchStatus.get(providerTarget.id),error:'提供节点连接尚未恢复，请刷新后更新'});}
+            }
             if(current()&&unconfirmed&&(local||providerTarget))message('远端安装结果尚未确认，提供节点或当前节点尚未开始更新。');
             else if(current()&&(op!=='update-check'||batchCatalog))message('');
         } finally {

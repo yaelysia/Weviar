@@ -1166,6 +1166,14 @@
           "type": "boolean",
           "description": "源项目是否为目录。"
         },
+        "executor_device": {
+          "type": "string",
+          "description": "可选：指定具有 storage.explicit-dispatch.v1 的现役执行节点 ID，或 local（直接由当前节点执行，不带远端幂等编号）；不填自动选择。云盘必须由凭据所属节点执行。"
+        },
+        "executor_connection": {
+          "type": "string",
+          "description": "指定远端执行节点时必填其当前 connection，本机或自动选择不填。"
+        },
         "request_id": {
           "type": "string",
           "pattern": "^[0-9a-f]{32}$",

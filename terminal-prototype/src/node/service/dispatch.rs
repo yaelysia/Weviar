@@ -23,7 +23,9 @@ fn selection(v:&Value)->Value{
         if let Some(fields)=value.as_object_mut(){fields.remove("connection");}
         value
     };
-    json!({"source":stable(&v["source"]),"destination":stable(&v["destination"]),"directory":v["directory"]})
+    let mut selection=json!({"source":stable(&v["source"]),"destination":stable(&v["destination"]),"directory":v["directory"]});
+    if v["executor_device"].is_string(){selection["executor_device"]=v["executor_device"].clone();}
+    selection
 }
 
 fn task(s:&Submission)->Value{
@@ -99,15 +101,25 @@ impl Node {
         let destination=v["destination"]["source"].as_str().context("无效的目标。")?;
         let physical=|s:&str|s=="local"||s.starts_with("peer/");
         let remote_cloud=source.starts_with("cloud/")||destination.starts_with("cloud/");
+        let explicit=match v.get("executor_device").filter(|v|!v.is_null()){
+            Some(v)=>Some(v.as_str().filter(|s|!s.is_empty()).context("指定执行节点无效。")?),
+            None=>None,
+        };
+        ensure!(explicit.is_some()||v["executor_connection"].is_null(),"指定执行连接必须绑定执行节点。");
+        if explicit==Some("local"){
+            ensure!(v["executor_connection"].is_null()&&v["request_id"].is_null()&&!remote_cloud,
+                "本机执行不应携带远端派单编号或连接，也不能借用远端云盘凭据。");
+            return local_copy();
+        }
         if remote_cloud{
             ensure!((physical(source)||source.starts_with("cloud/"))&&(physical(destination)||destination.starts_with("cloud/")),
                 "不同节点上的云盘之间暂不支持直接复制。");
-        }else if !physical(source)||!physical(destination)||destination=="local"{
-            ensure!(v["request_id"].is_null(),"此复制使用本地执行路径，不支持远端派单编号。");
+        }else if !physical(source)||!physical(destination)||(destination=="local"&&explicit.is_none()){
+            ensure!(explicit.is_none()&&v["request_id"].is_null(),"此复制使用本地执行路径，不支持远端执行节点或派单编号。");
             return local_copy();
         }
         let origin=match MemberRef::local(&self.state){Ok(m)=>m,Err(_)=>{
-            ensure!(!remote_cloud&&v["request_id"].is_null(),"当前未加入织域，无法提交远端派单。");return local_copy();
+            ensure!(!remote_cloud&&explicit.is_none()&&v["request_id"].is_null(),"当前未加入织域，无法提交远端派单。");return local_copy();
         }};
         let supplied=v.get("request_id").filter(|v|!v.is_null());
         let id=match supplied{
@@ -126,7 +138,7 @@ impl Node {
         let peer_ids=[source,destination].into_iter().filter_map(|s|s.strip_prefix("peer/")).collect::<Vec<_>>();
         // Mixed-version peers stay on the original controller-side path.
         if !peer_ids.iter().all(|id|self.dispatch_cap(id,"storage.dispatch.v1")){
-            ensure!(!remote_cloud&&supplied.is_none(),"参与节点缺少远端派单能力；请升级或使用不带派单编号的原有复制。");
+            ensure!(!remote_cloud&&explicit.is_none()&&supplied.is_none(),"参与节点缺少远端派单能力；请升级或使用原有本机复制。");
             return local_copy();
         }
         // Resolve cloud ownership before physical path proof/temporary files.
@@ -141,14 +153,40 @@ impl Node {
         if let (Some(a),Some(b))=(&from_cloud,&to_cloud){
             ensure!(a.owner==b.owner,"不同节点上的云盘之间暂不支持直接复制。");
         }
-        let from=match from_cloud{Some(ep)=>ep,None=>self.storage.dispatch_endpoint(self,&v["source"],false,&origin)?};
-        let to=match to_cloud{Some(ep)=>ep,None=>self.storage.dispatch_endpoint(self,&v["destination"],true,&origin)?};
+        let selected=(||->Result<(Endpoint,Endpoint)>{
+            let from=match from_cloud{Some(ep)=>ep,None=>self.storage.dispatch_endpoint(self,&v["source"],false,&origin)?};
+            let to=match to_cloud{Some(ep)=>ep,None=>self.storage.dispatch_endpoint(self,&v["destination"],true,&origin)?};
+            Ok((from,to))
+        })();
+        let (from,to)=match selected{
+            Ok(pair)=>pair,
+            Err(e) if !remote_cloud&&explicit.is_none()&&supplied.is_none()=>{
+                // Legacy execution still passes the original copy admission,
+                // including all applicable D1 resource/permission checks.
+                let mut result=local_copy().with_context(||format!("原路径不能转换为远端派单：{e}"))?;
+                result["dispatch_fallback"]=json!([e.to_string()]);
+                return Ok(result);
+            }
+            Err(e)=>return Err(e),
+        };
         let directory=v["directory"].as_bool().context("请选择要复制的文件或目录。")?;
         let mut failures=Vec::new();
         // Target pull is preferred, then source push. No network copy is
         // attempted during preparation and no alternate executor is chosen
         // once the outbound journal has been published.
-        let executors=if from.cloud.is_some(){vec![&from.owner]}else if to.cloud.is_some(){vec![&to.owner]}else{vec![&to.owner,&from.owner]};
+        let chosen=if let Some(device)=explicit{
+            ensure!(device!=origin.device,"指定本机执行请使用 local。");
+            let selected=mesh::active(&self.state)?.iter().find(|p|p.endpoint==device).map(MemberRef::from)
+                .context("指定执行节点不是现役成员。")?;
+            let (generation,peer)=self.peers.pairing(device)?;
+            ensure!(v["executor_connection"]==generation&&peer["ssh_user"]==selected.account,"指定执行节点连接已变化。");
+            ensure!(self.dispatch_cap(device,"storage.explicit-dispatch.v1"),"指定执行节点尚不支持此派单方式。");
+            for ep in [&from,&to]{
+                ensure!(ep.cloud.is_none()||ep.owner==selected,"云盘任务必须在凭据所属节点执行。");
+            }
+            Some(selected)
+        }else{None};
+        let executors=if let Some(executor)=&chosen{vec![executor]}else if from.cloud.is_some(){vec![&from.owner]}else if to.cloud.is_some(){vec![&to.owner]}else{vec![&to.owner,&from.owner]};
         for executor in executors{
             if executor==&origin{continue;}
             let s=Submission{request_id:id.clone(),issued_at:issued,origin:origin.clone(),executor:executor.clone(),
@@ -180,7 +218,7 @@ impl Node {
         }
         // The original local-to-remote copy is already a source push; keep
         // that valid route when the destination cannot pull from this node.
-        ensure!(!remote_cloud&&supplied.is_none(),"没有可确认的远端执行路线：{}",failures.join("；"));
+        ensure!(!remote_cloud&&explicit.is_none()&&supplied.is_none(),"没有可确认的远端执行路线：{}",failures.join("；"));
         if source=="local"{return local_copy();}
         // A controller not owning either endpoint can still execute the old
         // route; D1 supplies grants wherever the owners support them.
@@ -192,7 +230,7 @@ impl Node {
     fn dispatch_validate(&self,s:&Submission)->Result<Value>{
         ensure!(receipts::valid_id(&s.request_id),"无效的派单编号。");
         let local=MemberRef::local(&self.state)?;
-        ensure!(local==s.executor&&(s.source.owner==local||s.destination.owner==local),"派单与本机资源身份不匹配。");
+        ensure!(local==s.executor&&(s.source.owner==local||s.destination.owner==local||s.selection["executor_device"]==local.device),"派单与本机执行身份不匹配。");
         s.origin.check(&self.state)?;
         for endpoint in [&s.source,&s.destination]{
             if endpoint.cloud.is_some(){
