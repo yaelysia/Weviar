@@ -131,7 +131,7 @@ const nodeManagement = (() => {
                 progress(jobText(job)+(job.message?' · '+job.message:''));
                 if(job.phase==='complete')return {complete:true};
                 if(job.phase==='error')return {error:job.message||'安装包分发失败'};
-                if(job.phase==='unknown')return {unknown:true,error:job.message||'安装结果尚未确认'};
+                if(job.phase==='unknown')return {unknown:true,error:(job.message||'安装结果尚未确认')+' · 原分发任务 '+id};
             }catch(e){
                 // Only read the original provider receipt after a lost reply.
                 progress('分发状态待确认 · '+e.message);
@@ -384,7 +384,16 @@ const nodeManagement = (() => {
                 row('资源采样',s.resources?new Date(s.resources.sampled_at*1000).toLocaleString():'等待采样',
                     control('重新采样',()=>action('resources',{},false)),
                     control('查看设备资源',()=>{dialog.close();selectDevice(target.id);}))];
-            if(s.distributions?.length)rows.push(row('安装包分发任务',s.distributions.map(j=>j.recipient?.device?.slice(0,8)+' · '+j.version+' · '+jobText(j)).join('；')));
+            for(const job of s.distributions||[]){
+                rows.push(row('分发 '+(job.recipient?.device?.slice(0,8)||'')+' · '+job.version,
+                    jobText(job)+' · '+job.request_id+(job.message?' · '+job.message:''),
+                    ...(job.phase==='unknown'?[control('核实原安装结果',async()=>{
+                        try{
+                            const confirmed=await call('update-provider-status',{request_id:job.request_id});
+                            if(ticket===generation){message(jobText(confirmed)+' · '+(confirmed.message||job.request_id));await draw(ticket);}
+                        }catch(error){if(ticket===generation)message(error.message);}
+                    })]:[])));
+            }
             body.replaceChildren(el('div','panel',...rows));
         } else if(page==='cloud') {
             const data=await call('cloud-summary');if(ticket!==generation)return;

@@ -213,9 +213,11 @@ impl Table {
     /// Seal before considering release. Never release an active process on a
     /// timeout; once sealed no late SFTP connection can enter this grant.
     pub(crate) fn reap(&self, state: &Path, released: &impl Fn(&Grant)) -> Result<()> {
+        let grants=self.grants()?;
+        if grants.is_empty(){return Ok(());}
         let members=mesh::active(state).ok();
         let now=runtime::now();
-        for mut grant in self.grants()? {
+        for mut grant in grants {
             let folder = self.dir(&grant.id)?;
             let expired = grant.phase == "reserved" && runtime::now()-grant.created > PREPARE_TTL;
             // Unreadable membership is not evidence of retirement.

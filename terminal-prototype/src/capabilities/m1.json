@@ -1256,6 +1256,18 @@
           "type": "string",
           "description": "持有复制任务的实际节点 ID 或 local，不是文件来源或目的地。"
         },
+        "owner_account": {
+          "type": "string",
+          "description": "原任务返回的执行账户；提供成员身份时必须保留。"
+        },
+        "owner_member": {
+          "type": "string",
+          "description": "原任务返回的成员身份，与 owner_incarnation 一起保留。"
+        },
+        "owner_incarnation": {
+          "type": "string",
+          "description": "原任务返回的入域代次，不能替换成新的连接代次。"
+        },
         "job": {
           "type": "string",
           "description": "已返回的复制任务 ID。"
@@ -1306,6 +1318,18 @@
           "type": "string",
           "description": "持有复制任务的实际节点 ID 或 local，不是文件来源或目的地。"
         },
+        "owner_account": {
+          "type": "string",
+          "description": "原任务返回的执行账户；提供成员身份时必须保留。"
+        },
+        "owner_member": {
+          "type": "string",
+          "description": "原任务返回的成员身份，与 owner_incarnation 一起保留。"
+        },
+        "owner_incarnation": {
+          "type": "string",
+          "description": "原任务返回的入域代次，不能替换成新的连接代次。"
+        },
         "job": {
           "type": "string",
           "description": "已返回的复制任务 ID。"
@@ -1347,6 +1371,18 @@
         "device": {
           "type": "string",
           "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+        },
+        "owner_account": {
+          "type": "string",
+          "description": "原任务返回的执行账户；提供成员身份时必须保留。"
+        },
+        "owner_member": {
+          "type": "string",
+          "description": "原任务返回的成员身份，与 owner_incarnation 一起保留。"
+        },
+        "owner_incarnation": {
+          "type": "string",
+          "description": "原任务返回的入域代次，不能替换成新的连接代次。"
         },
         "job": {
           "type": "string",

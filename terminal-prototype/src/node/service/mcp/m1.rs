@@ -116,15 +116,17 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
             }
             Ok(result)
         }
-        "storage.transfer.list" | "storage.transfer.log" => {
-            let mut result=if id=="storage.transfer.list" {read("transfer-list",json!({}))?}
-                else {read("transfer-log",json!({"job":a["job"]}))?};
-            let owner=result["device"].clone();
-            result["owner_device"]=owner;
-            if id=="storage.transfer.log" {result["job"]=a["job"].clone();}
+        "storage.transfer.list" => {
+            let mut result=read("transfer-list",json!({}))?;
+            result["owner_device"]=result["device"].clone();
             Ok(result)
         }
-        "storage.transfer.results" | "storage.transfer.cancel" => super::m2::transfer(node,a,id=="storage.transfer.cancel"),
+        "storage.transfer.results" | "storage.transfer.cancel" | "storage.transfer.log" =>
+            super::m2::transfer(node,a,match id{
+                "storage.transfer.results"=>"transfer-results",
+                "storage.transfer.cancel"=>"transfer-cancel",
+                _=>"transfer-log"
+            }),
         "storage.cloud.summary" => read("cloud-summary",json!({})),
         "storage.cloud.set_policy" if a["remote"].as_str().is_some_and(|s|s.starts_with("cloud/")) =>
             super::cloud_source_operation(node,a,"storage-cloud-policy"),

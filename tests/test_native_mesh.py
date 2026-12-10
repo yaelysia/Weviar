@@ -652,6 +652,34 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             self.assertEqual(a.mcp('get_task', {'task': task})['phase'], 'complete')
             self.assertIn('error', a.mcp('get_task', {'task': {
                 **task, 'owner_incarnation': '0' * 32}}, error=True))
+            binding = {k: task[k] for k in ('owner_device','owner_account','owner_member','owner_incarnation')}
+            self.assertEqual(a.mcp('get_transfer_results', {**binding, 'job': reply['job']})['task'], task)
+            self.assertIn('error', a.mcp('get_transfer_results', {
+                **binding, 'job': reply['job'], 'owner_incarnation': '0' * 32}, error=True))
+            # Model a durable outbound intent whose first RPC never reached
+            # the executor. Explicit retry must use that same executor.
+            receipt_path = a.state / 'storage-dispatch-out' / (reply['job'] + '.json')
+            intent = json.loads(receipt_path.read_text())
+            retry = {**params, 'request_id': '3' * 32, 'issued_at': int(time.time())}
+            intent['request']['request_id'] = retry['request_id']
+            intent['request']['issued_at'] = retry['issued_at']
+            intent['phase'] = 'unknown'
+            intent['result'] = {}
+            retry_path = receipt_path.with_name(retry['request_id'] + '.json')
+            temp = retry_path.with_suffix('.tmp')
+            temp.write_text(json.dumps(intent))
+            temp.replace(retry_path)
+            recovered = a.op('storage-copy', **retry)
+            self.assertEqual(recovered['owner_device'], c.endpoint, recovered)
+            self.assertEqual(recovered['job'], retry['request_id'])
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                result = a.mcp('get_task', {'task': recovered['task']})
+                if result['phase'] in ('complete', 'error', 'cancelled'):
+                    break
+                time.sleep(.25)
+            self.assertEqual(result['phase'], 'complete', result)
+            self.assertEqual(a.op('storage-copy', **retry)['job'], recovered['job'])
 
             # The user may explicitly choose a third member to execute a
             # copy. Neither endpoint is local to that member.
@@ -686,6 +714,31 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             self.assertTrue(any(e['destination']['path'] == str(third_target) for e in changes), changes)
             self.assertIn(local_source.name, [e['name'] for e in
                           b.mcp('browse_files', {'location': local_target})['entries']])
+
+            # A real resource-side read reservation must also exclude local
+            # mkdir inside that directory, not just another copy.
+            def member_ref(node):
+                profile = node.profile()
+                return {'device':profile['endpoint'],'member':profile['member'],
+                        'incarnation':profile['incarnation'],'account':profile['ssh_user']}
+            grant_params = {'owner':member_ref(b), 'executor':member_ref(a)}
+            reservation = a.op('node-manage', endpoint=b.endpoint,
+                connection=locations['peer/' + b.endpoint]['connection'],
+                operation='resource-reserve', params={**grant_params,
+                    'request_id':'4'*32, 'scopes':[{'path':str(third_target),'write':False}]})['grant']
+            try:
+                self.assertIn('error', b.mcp('create_directory', {
+                    'location':local_target,'name':'blocked'},error=True))
+                self.assertFalse((third_target/'blocked').exists())
+                b.mcp('create_directory', {'location':{'source':'local','path':str(b.home)},
+                                           'name':'nonoverlapping'})
+                self.assertTrue((b.home/'nonoverlapping').is_dir())
+            finally:
+                a.op('node-manage',endpoint=b.endpoint,
+                    connection=locations['peer/' + b.endpoint]['connection'],
+                    operation='resource-release',params={**grant_params,'grant':reservation['id'],'cancel':True})
+            b.mcp('create_directory', {'location':local_target,'name':'after-release'})
+            self.assertTrue((third_target/'after-release').is_dir())
 
             # Model bounded history eviction without doing twelve unnecessary
             # transfers. The original accepted receipt is already durable.

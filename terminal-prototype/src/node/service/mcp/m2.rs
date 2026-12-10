@@ -122,6 +122,7 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
     }
     let bound=!args["owner_member"].is_null()||!args["owner_incarnation"].is_null();
     if bound{
+        ensure!(args["owner_account"].is_string(),"任务缺少原执行账户");
         let owner=crate::storage::reservation::MemberRef{
             device:target.id.clone(),account:target.account.clone(),
             member:args["owner_member"].as_str().context("任务缺少原成员身份")?.into(),
@@ -223,12 +224,8 @@ fn task_access(node:&Node,id:&str,a:&Value)->Result<Value> {
     else {ensure!(category.is_none(),"此任务不应携带管理类别");}
     let mut reference=target.reference(kind,&json!(job),category);
     let mut transfer_params=json!({"job":job});
-    if kind=="transfer"&&task["owner_member"].is_string(){
-        reference["owner_member"]=task["owner_member"].clone();
-        reference["owner_incarnation"]=task["owner_incarnation"].clone();
-        if target.transfer_ref{
-            transfer_params["owner"]=json!({"device":target.id,"account":target.account,"member":task["owner_member"],"incarnation":task["owner_incarnation"]});
-        }
+    if kind=="transfer"{
+        transfer_binding(&target,task,&mut reference,&mut transfer_params)?;
     }
     if cancel {
         let result=match kind {
@@ -282,16 +279,32 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
     if id=="task.record.list" {return task_list(node,a);}
     task_access(node,id,a)
 }
-pub(super) fn transfer(node:&Node,a:&Value,cancel:bool)->Result<Value> {
-    let target=select(node,a,"owner_device",cancel)?;
-    let mut result=if cancel {
-        manage_write(node,&target.args(),"transfer-cancel",&json!({"job":a["job"]}))?
+// Both generic task operations and the legacy convenience tools carry the
+// original enrollment when supplied. Never silently strip a bound reference.
+fn transfer_binding(target:&Target,a:&Value,reference:&mut Value,params:&mut Value)->Result<()>{
+    if a["owner_member"].is_string(){
+        ensure!(target.transfer_ref,"目标节点尚不支持新版复制任务引用，请升级后查询原任务。");
+        reference["owner_member"]=a["owner_member"].clone();
+        reference["owner_incarnation"]=a["owner_incarnation"].clone();
+        params["owner"]=json!({"device":target.id,"account":target.account,"member":a["owner_member"],"incarnation":a["owner_incarnation"]});
+    }
+    Ok(())
+}
+pub(super) fn transfer(node:&Node,a:&Value,op:&str)->Result<Value> {
+    let cancel=op=="transfer-cancel";
+    let target=select(node,a,if op=="transfer-log"{"device"}else{"owner_device"},cancel)?;
+    let mut reference=target.reference("transfer",&a["job"],None);
+    let mut params=json!({"job":a["job"]});
+    transfer_binding(&target,a,&mut reference,&mut params)?;
+    if op=="transfer-results"{params["offset"]=json!(a["offset"].as_u64().unwrap_or(0));}
+    let mut result=if cancel{
+        manage_write(node,&target.args(),op,&params)?
     }else{
-        manage_read(node,&target.args(),"transfer-results",&json!({"job":a["job"],"offset":a["offset"].as_u64().unwrap_or(0)}))?
+        manage_read(node,&target.args(),op,&params)?
     };
     result["owner_device"]=json!(target.id);
     result["job"]=a["job"].clone();
-    result["task"]=target.reference("transfer",&a["job"],None);
+    result["task"]=reference;
     if target.local(){result["access_device"]=json!(target.id);}
     Ok(result)
 }

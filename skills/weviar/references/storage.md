@@ -26,3 +26,5 @@
 storage.cloud.set_policy 先读取 summary 返回的完整 policy，仅修改用户要求的字段后完整提交。额度单位字节，速率字节/秒；null 不限，0 额度禁止新方向传输。保留时区及日重置设置。远端写操作带当前 connection。现有计量按节点和远端名称区分，不是服务商账单或跨节点共用额度。容量可能有警告、缺少采样或提供者不支持；不能据此虚构可用空间。
 
 远端云盘的正文读取和目录浏览在所属端进行，分页保持完整来源 ID。云盘配置变化或所属节点重启后旧来源 ID 失效，重新执行 list_storage_sources(refresh=true) 获取新引用；不要把同名云盘当作同一账号。
+
+直接使用 get_transfer_results、get_transfer_log、cancel_transfer 时也可携带原任务的 owner_account、owner_member、owner_incarnation；旧任务不含这些字段时保留原接口形状。已绑定的新版任务不应降级为未绑定调用。
