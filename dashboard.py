@@ -526,7 +526,7 @@ class Handler(HTTPHandler):
         if not self.authorized():
             self.send_value(403, {'error': '请从织域面板打开当前账户的控制台。'}); return
         query = parse_qs(url.query)
-        if wb.NODE_STATE and (standalone_path(url.path) or url.path == '/api/events'
+        if wb.NODE_STATE and (standalone_path(url.path)
                 or url.path.startswith('/assets/') and url.path not in NODE_CC_ASSETS
                 or url.path == '/api/artifact' and ('job' in query or query.get('kind',[''])[0] not in ('stderr','stream'))):
             self.send_value(404, {'error':'页面不存在'})
