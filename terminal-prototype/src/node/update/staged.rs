@@ -62,13 +62,15 @@ pub(crate) fn acquire(app:&Path,state:&Path,version:&str,target:&str)->Result<Ca
     package.validate(&config)?;
     let folder=state.join("updates/package-cache");
     private_directory(&folder)?;
-    let guard=lock(&folder.join("cache.lock"))?;
-    guard.lock()?;
     let path=folder.join(format!("{}-{}.zip",package.name.trim_end_matches(".zip"),&package.digest[7..]));
+    // Only identical assets serialize downloads. Different platforms can
+    // fetch concurrently, and an active distribution holds a shared pin.
+    let build=lock(&path.with_extension("build.lock"))?;
+    build.lock()?;
     let pin=lock(&path.with_extension("lock"))?;
-    // The cache lock serializes publication. A reader's shared lease prevents
-    // eviction while Rclone still opens the cached archive by path.
+    pin.lock_shared()?;
     if verify_archive(asset,&path).is_err(){
+        pin.unlock()?;
         pin.lock()?;
         let temp=tempfile::Builder::new().prefix("download-").tempdir_in(&folder)?;
         let archive=temp.path().join("asset.zip");
@@ -77,12 +79,17 @@ pub(crate) fn acquire(app:&Path,state:&Path,version:&str,target:&str)->Result<Ca
         if path.exists(){fs::remove_file(&path)?;}
         fs::rename(&archive,&path)?;
         pin.unlock()?;
+        pin.lock_shared()?;
     }
-    pin.lock_shared()?;
+    // The build lock protects the handoff from the exclusive publication
+    // lock to the shared reader pin. Pruning must acquire both locks.
+    drop(build);
     prune_cache(&folder,&path);
     Ok(Cached{package,path,_pin:pin})
 }
 fn prune_cache(folder:&Path,current:&Path){
+    let Ok(guard)=lock(&folder.join("cache.lock"))else{return;};
+    if guard.try_lock().is_err(){return;}
     let Ok(entries)=fs::read_dir(folder)else{return;};
     let mut items=entries.flatten().filter(|p|p.path().extension().and_then(|e|e.to_str())==Some("zip"))
         .map(|p|(p.metadata().and_then(|m|m.modified()).ok(),p.path())).collect::<Vec<_>>();
@@ -91,9 +98,13 @@ fn prune_cache(folder:&Path,current:&Path){
     for (_,path) in items{
         if count<=4{break;}
         if path==current{continue;}
+        let Ok(build)=lock(&path.with_extension("build.lock"))else{continue;};
+        if build.try_lock().is_err(){continue;}
         if let Ok(pin)=lock(&path.with_extension("lock")){
             if pin.try_lock().is_ok()&&fs::remove_file(&path).is_ok(){
-                count-=1;drop(pin);let _=fs::remove_file(path.with_extension("lock"));
+                // Keep the small stable lock files: unlinking an open
+                // lock can split its identity between two waiting writers.
+                count-=1;
             }
         }
     }
@@ -360,6 +371,21 @@ pub(super) fn run_install(app:&Path,state:&Path,pid:u32,id:&str,workbench:bool)-
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn cache_pruning_respects_active_download_and_read_pins()->Result<()>{
+        let dir=tempfile::tempdir()?;
+        let folder=dir.path();
+        let paths=(0..6).map(|i|folder.join(format!("asset-{i}.zip"))).collect::<Vec<_>>();
+        for path in &paths{fs::write(path,b"asset")?;}
+        let build=lock(&paths[0].with_extension("build.lock"))?;
+        build.lock()?;
+        let reader=lock(&paths[1].with_extension("lock"))?;
+        reader.lock_shared()?;
+        prune_cache(folder,&paths[5]);
+        assert!(paths[0].exists()&&paths[1].exists()&&paths[5].exists());
+        assert_eq!(paths.iter().filter(|p|p.exists()).count(),4);
+        Ok(())
+    }
     #[test]
     fn interrupted_install_recovers_only_its_own_committed_slot()->Result<()>{
         let dir=tempfile::tempdir()?;

@@ -86,22 +86,25 @@ pub(super) fn prove(exe:&Path,env:&Env,alias:&str,grant:&Value)->Result<()>{
     Ok(())
 }
 
-pub(super) fn acquire<'a,H:Host>(rt:&Runtime,host:&'a H,id:&str,exe:&Path,env:&Env,source:&Location,target:&Location,required:bool)->Result<Grants<'a,H>>{
-    let executor=if source.peer.is_some()||target.peer.is_some(){host.resource_member()?}else{None};
+pub(super) fn acquire<'a,H:Host>(rt:&Runtime,host:&'a H,id:&str,exe:&Path,env:&Env,source:(&Location,Option<&str>),target:(&Location,Option<&str>),required:bool)->Result<Grants<'a,H>>{
+    let executor=if source.0.peer.is_some()||target.0.peer.is_some(){host.resource_member()?}else{None};
     let mut result=Grants {host,state:rt.state.clone(),id:id.into(),executor,held:vec![],arguments:BTreeMap::new(),_guard:None,adopted:false};
-    if result.executor.is_none(){ensure!(!required||(source.peer.is_none()&&target.peer.is_none()),"本机尚未加入织域。");return Ok(result);}
+    if result.executor.is_none(){ensure!(!required||(source.0.peer.is_none()&&target.0.peer.is_none()),"本机尚未加入织域。");return Ok(result);}
     let mut groups:BTreeMap<String,(&Peer,String,Vec<WireClaim>)>=BTreeMap::new();
-    for (loc,write) in [(source,false),(target,true)]{
+    for ((loc,verified_wire),write) in [(source,false),(target,true)]{
         let Some(peer)=&loc.peer else{continue};
         if peer.mesh_incarnation.is_none()||!host.resource_supported(peer)?{
             ensure!(!required,"目标成员尚不支持受管资源占用。");
             continue
         }
         let alias=loc.argument.split(':').next().context("存储别名无效。")?.to_owned();
-        let (raw,ordinary)=copy::sftp_path(loc,&loc.argument,"")?;
+        // The exact (not case-folded) canonical path was already resolved
+        // by copy preflight. Use that same evidence for reservation and data
+        // transfer instead of opening a second SFTP session and possibly
+        // locking a different path after an intervening alias change.
+        let (_,ordinary)=copy::sftp_path(loc,&loc.argument,"")?;
         ensure!(ordinary,"此路径暂不支持受管资源占用。");
-        let ssh=host.ssh(&peer.endpoint,&peer.connection)?;
-        let canonical=super::sftp_path::resolve(&ssh,&raw).context("无法验证原 SFTP 路径。")?;
+        let canonical=verified_wire.context("无法验证原 SFTP 路径。")?.to_owned();
         result.arguments.insert(loc.argument.clone(),format!("{alias}:{canonical}"));
         groups.entry(peer.endpoint.clone()).or_insert_with(||(peer,alias,vec![])).2.push(WireClaim{path:canonical,write});
     }

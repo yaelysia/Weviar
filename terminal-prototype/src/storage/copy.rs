@@ -455,9 +455,9 @@ impl Runtime {
         arg: &str,
         child: &str,
         endpoint: &str,
-    ) -> Result<PathIdentity> {
+    ) -> Result<(PathIdentity,Option<String>)> {
         if loc.source == "local" {
-            return local_identity(exe, Path::new(arg).join(child), "local");
+            return Ok((local_identity(exe, Path::new(arg).join(child), "local")?,None));
         }
         if let Some(peer) = &loc.peer {
             let (path, ordinary) = sftp_path(loc,arg,child)?;
@@ -467,17 +467,18 @@ impl Runtime {
                 None => None,
             };
             let resolved = verified.is_some();
+            let wire=verified.clone();
             let mut path = verified.unwrap_or(path);
             if peer.endpoint == endpoint {
                 #[cfg(windows)]
                 let path = backend_root(&path);
                 if resolved {
-                    return physical_identity(&PathBuf::from(path));
+                    return Ok((physical_identity(&PathBuf::from(path))?,wire));
                 }
-                return Ok((
+                return Ok(((
                     "unverified:local".into(),
                     PathBuf::from(path).to_string_lossy().into(),
-                ));
+                ),None));
             }
             if peer.platform == "windows" {
                 path = caseless::default_case_fold_str(&path);
@@ -493,7 +494,7 @@ impl Runtime {
             } else {
                 loc.source.clone()
             };
-            return Ok((location, path));
+            return Ok(((location, path),wire));
         }
         let info = self.pooled_query(exe, env, loc, arg, "fsinfo")?;
         let info = match info.filter(|v| {
@@ -518,7 +519,7 @@ impl Runtime {
             #[cfg(windows)]
             let path = backend_root(path);
             let path = Path::new(&path).join(child);
-            return local_identity(exe, path, name);
+            return Ok((local_identity(exe, path, name)?,None));
         }
         let mut value = if child.is_empty() {
             path.into()
@@ -532,7 +533,7 @@ impl Runtime {
         {
             value = caseless::default_case_fold_str(&value);
         }
-        Ok((format!("remote/{name}"), value))
+        Ok(((format!("remote/{name}"), value),None))
     }
     pub(super) fn copy(&self, host: &impl Host, req: &Value) -> Result<Value> {
         self.copy_with_limit(host, req, None)
@@ -643,7 +644,7 @@ impl Runtime {
         } else {
             ssh_for(&dest)?
         };
-        let (actual, source_identity, target_identity) =
+        let (actual, (source_identity,source_wire), (target_identity,target_wire)) =
             std::thread::scope(|scope| -> Result<_> {
                 let stat = scope.spawn(stat);
                 let batch = if source.peer.is_some() && dest.peer.is_some() && source_ssh.is_some()
@@ -774,7 +775,8 @@ impl Runtime {
         let folder = self.folder();
         let id=match forced_id {Some(v)=>v.to_owned(),None=>rclone::token()?};
         let task_owner=host.resource_member().ok().flatten();
-        let mut grants=super::resource_transfer::acquire(self,host,&id,&exe,&env,&source,&target,forced_id.is_some())?;
+        let mut grants=super::resource_transfer::acquire(self,host,&id,&exe,&env,
+            (&source,source_wire.as_deref()),(&target,target_wire.as_deref()),forced_id.is_some())?;
         let source_arg=grants.argument(&source);
         let target_arg=grants.argument(&target);
         if grants.managed() {
@@ -793,6 +795,14 @@ impl Runtime {
         host.authorize_copy(&binds,||{
             let _jobs=self.jobs.lock().unwrap();
             ensure!(!self.closed.load(Ordering::Acquire),"节点正在退出。");
+            if let Some(id)=forced_id{
+                // Inbound receipt pruning shares this admission lock. Do
+                // not publish a worker whose old request expired during
+                // preflight and whose durable start gate was removed.
+                let journal=super::dispatch_receipt::Journal::open(&self.state,false)?;
+                let row=journal.get(id)?.context("原派单受理回执已过期。")?;
+                ensure!(row["phase"]=="pending","原派单已受理或结束。");
+            }
             if config.is_some() {ensure!(rclone::config_key(&exe,&Env::new())==config,"云盘配置已变化，请重新浏览并选择文件。");}
             crate::node::private_directory(&folder)?;let jobs=records(&folder)?;
             let remotes = cloud::scope(&src, &dst);
