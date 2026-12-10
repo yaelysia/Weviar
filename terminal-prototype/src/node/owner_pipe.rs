@@ -116,7 +116,17 @@ pub fn relay(port: u16) -> Result<()> {
     let mut request = Vec::new();
     io::stdin().lock().take(MAX_REQUEST as u64 + 1).read_to_end(&mut request)?;
     ensure!(request.len() <= MAX_REQUEST, "管理请求过大。");
-    crate::peer_control::check_management_frame_size(&request)?;
+    if let Err(error) = crate::peer_control::check_management_frame_size(&request) {
+        // The caller consumes HTTP, and cmd.exe's `start /wait` does not
+        // reliably propagate a GUI-subsystem child's exit status. Return the
+        // local rejection in that protocol, without opening any pipe.
+        let body = json!({"error": error.to_string()}).to_string();
+        let mut output = io::stdout().lock();
+        write!(output, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+        output.write_all(body.as_bytes())?;
+        output.flush()?;
+        return Ok(());
+    }
     let path = format!(r"\\.\pipe\wevia-manage-{name}");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut pipe = loop {

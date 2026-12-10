@@ -643,17 +643,12 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         v2 = script.with_name('owner-pipe-v2.cmd').read_text().strip().replace('__PORT__', str(self.port))
         env = {**os.environ, 'LOCALAPPDATA': str(self.home), 'USERPROFILE': str(self.home)}
 
-        def relay(cmd, path, method='POST', body=b'', headers=(), rejected=None):
+        def relay(cmd, path, method='POST', body=b'', headers=()):
             first = [f'{method} {path} HTTP/1.1', f'Host: 127.0.0.1:{self.port}',
                      'Connection: close', 'X-Wevia-Control: 1', f'Content-Length: {len(body)}', *headers]
             request = ('\r\n'.join(first) + '\r\n\r\n').encode('ascii') + body
             client = subprocess.run(cmd, env=env,
                                     input=request, capture_output=True, timeout=12)
-            if rejected is not None:
-                self.assertNotEqual(client.returncode, 0)
-                self.assertIn(rejected, client.stderr.decode('utf-8', errors='replace'))
-                self.assertEqual(client.stdout, b'')
-                return
             self.assertEqual(client.returncode, 0, client.stderr)
             self.assertTrue(client.stdout.startswith(b'HTTP/1.1 '), client.stdout[:100])
             status, _, payload = client.stdout.partition(b'\r\n\r\n')
@@ -688,7 +683,8 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(len(exact),4*1024*1024)
         status, received = relay(v2, '/api/node-manage', body=exact, headers=headers)
         self.assertEqual(status,400);self.assertIn('身份不匹配',received['error'])
-        relay(v2, '/api/node-manage', body=exact+b' ', headers=headers, rejected='正文超过 4 MiB')
+        status, received = relay(v2, '/api/node-manage', body=exact+b' ', headers=headers)
+        self.assertEqual(status,400);self.assertIn('正文超过 4 MiB',received['error'])
         # A desktop may redirect LocalAppData while SSH only sets USERPROFILE.
         env.pop('LOCALAPPDATA')
         self.assertEqual(relay(v2, '/api/node-manage', body=body, headers=headers)[0], 400)
