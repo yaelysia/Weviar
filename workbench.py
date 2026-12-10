@@ -266,25 +266,29 @@ def messages(project_id, limit=200):
     # refresh read and parse the entire conversation, including large messages.
     with path.open('rb') as source:
         position = source.seek(0, 2)
-        pending = b''
+        parts = []
+        def accept(line):
+            try:
+                result.append(json.loads(line))
+            except ValueError:
+                return False
+            return len(result) >= limit
         while position:
             size = min(position, 65536)
             position -= size
             source.seek(position)
-            lines = (source.read(size) + pending).split(b'\n')
-            pending = lines[0]
-            for line in reversed(lines[1:]):
-                try:
-                    result.append(json.loads(line))
-                except ValueError:
-                    continue
-                if len(result) >= limit:
+            lines = source.read(size).split(b'\n')
+            if len(lines) == 1:
+                parts.append(lines[0])
+                continue
+            if accept(b''.join([lines[-1], *reversed(parts)])):
+                return list(reversed(result))
+            for line in reversed(lines[1:-1]):
+                if accept(line):
                     return list(reversed(result))
-        if pending:
-            try:
-                result.append(json.loads(pending))
-            except ValueError:
-                pass
+            parts = [lines[0]]
+        if parts:
+            accept(b''.join(reversed(parts)))
     return list(reversed(result))
 
 
@@ -899,21 +903,24 @@ def reconcile_connections():
     global MCP_RECOVERY, NODE_MCP_RECOVERY_AT
     active=False
     mcp_routes = []
-    for project in projects():
-        for route in sessions.runtimes(project['id']):
-            s=state(route)
-            if not s.get('prepared') or s.get('phase') not in ('starting','working','queued','waiting_input','idle','syncing','quota_wait','quota_paused'):continue
-            if s.get('cli_alive') is False and not s.get('quota_wait') and not any((folder(route)/'outbox').glob('*.json')):continue
-            active=True
-            if s.get('phase') == 'idle' and s.get('cli_alive') and s.get('native', {}).get('initialized'):
-                mcp_routes.append(route)
-            with LOCK:
-                thread=WATCHERS.get(route)
-                if thread is not None and thread.is_alive():continue
-                recovery=s.get('connection_recovery') or {}
-                update_state(route,connected=False,connection_recovery={'status':'connecting','attempt':recovery.get('attempt',0)+1,
-                    'since':recovery.get('since') or now(),'reason':'输出订阅进程已退出，正在恢复'})
-                ensure_watch(route)
+    # Share only this round's route/path metadata; state() still reads current
+    # state under LOCK when update_state writes. New watchers get their own view.
+    with read_scope():
+        for project in projects():
+            for route in sessions.runtimes(project['id']):
+                s=state(route)
+                if not s.get('prepared') or s.get('phase') not in ('starting','working','queued','waiting_input','idle','syncing','quota_wait','quota_paused'):continue
+                if s.get('cli_alive') is False and not s.get('quota_wait') and not any((folder(route)/'outbox').glob('*.json')):continue
+                active=True
+                if s.get('phase') == 'idle' and s.get('cli_alive') and s.get('native', {}).get('initialized'):
+                    mcp_routes.append(route)
+                with LOCK:
+                    thread=WATCHERS.get(route)
+                    if thread is not None and thread.is_alive():continue
+                    recovery=s.get('connection_recovery') or {}
+                    update_state(route,connected=False,connection_recovery={'status':'connecting','attempt':recovery.get('attempt',0)+1,
+                        'since':recovery.get('since') or now(),'reason':'输出订阅进程已退出，正在恢复'})
+                    ensure_watch(route)
     if active and (NODE_STATE or ensure_tunnel()) and mcp_routes and not (MCP_RECOVERY and MCP_RECOVERY.is_alive()):
         if NODE_STATE:
             if time.monotonic() < NODE_MCP_RECOVERY_AT:

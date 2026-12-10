@@ -173,10 +173,25 @@ def import_specs(state, target, side):
 
 
 def check_import_refs(repo, refs):
+    prefixes = ('refs/remotes/workbench-local/', 'refs/remotes/workbench-cloud/', 'refs/workbench/', 'refs/tags/')
     for ref in refs:
-        if not isinstance(ref,str) or not ref.startswith(('refs/remotes/workbench-local/','refs/remotes/workbench-cloud/','refs/workbench/','refs/tags/')):
+        if not isinstance(ref,str) or not ref.startswith(prefixes):
             raise ValueError('无效的 Git 历史目标引用')
-        if run(repo,'symbolic-ref','--quiet',ref,check=False).returncode==0:
+    refs = list(dict.fromkeys(refs))
+    if not refs:
+        return
+    known = {}
+    if len(refs) > 1:
+        raw = run(repo, 'for-each-ref', '--format=%(refname)%00%(symref)', *prefixes).stdout
+        known = {os.fsdecode(name): bool(target) for line in raw.splitlines()
+                 for name, target in [line.split(b'\0', 1)]}
+    for ref in refs:
+        # for-each-ref omits dangling symbolic refs. An absent row is not proof
+        # that this destination is safe, including when importing a new ref.
+        symbolic = known.get(ref)
+        if symbolic is None:
+            symbolic = run(repo, 'symbolic-ref', '--quiet', ref, check=False).returncode == 0
+        if symbolic:
             raise ValueError('Git 历史目标 '+ref+' 是符号引用，未更新；请检查它指向的分支')
 
 
