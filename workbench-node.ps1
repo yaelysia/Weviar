@@ -670,7 +670,7 @@ try {
         $target = Get-WeviaUpdateTarget $state
         if ($target.runtime -eq 'rust') {
             $result = Invoke-WeviaNativeEntry $target $Action $state ([bool]$Workbench) $SshPort $Agent
-            if ($result.output) { [Console]::Out.WriteLine($result.output) }
+            if ($result.output) { $result.output }
             exit $result.exit_code
         }
         $selected = $target.root
