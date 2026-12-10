@@ -46,6 +46,13 @@
 
 新 rcgen、tokio-rustls 使用锁文件确定版本，许可随包存入 `app/licenses`。Windows Python SSL组件保留。普通控制台URL与owner base已在源码/发行包测试中分开；升级后重新通过 `claude-open` 获取代理URL。
 
+实际安装包与跨平台收尾继续关闭了以下具体问题，均附对应回归：
+
+- 原生 gate 使用带缓冲 stdin 时，可能连同 GO 后的 SSH 协议正文一起预读，随后 exec 丢失正文。现在从原始 stdin 句柄读取恰好一个 nonce；同次写入 GO、JSON 和二进制正文后，子进程必须完整收到余下字节。
+- 取消标记与写者退出竞争时，任务可能错误归为 error；只有确认写者已结束后才归一为 cancelled，未知写者继续占用预留。任务终态已原子发布而 runner 锁尚未释放时，读取方重新取得最新状态并验证归属，避免继续显示旧 working。
+- Windows 管理中继在本地拒绝超限正文时直接返回完整 HTTP 错误，避免 GUI 子进程退出码与提前断管导致回复丢失。旧 PowerShell 更新等待完整 PID，Start/Stop 原生委托保留成功输出流，中文状态路径按 UTF-8 读取。
+- Windows 私有控制台记录在创建时显式指定当前账户 SID 和私有 DACL，再原子发布；Python descriptor 与原生 node locator 采用同一实现。管理员令牌默认的 Administrators 文件所有者不能再造成新实例启动后被严格读校验拒绝；错误所有者或过宽授权仍拒绝。
+
 ## 核心修复提交索引
 
 下面使用已推送的GitHub提交，便于逐项定位产品修改。平台收尾与夹具修正继续保留独立提交；完整顺序见[PR提交列表](https://github.com/yaelysia/Weviar/pull/23/commits)。

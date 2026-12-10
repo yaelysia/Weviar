@@ -1,6 +1,4 @@
-use anyhow::{ensure, Result};
-#[cfg(windows)]
-use anyhow::Context;
+use anyhow::{ensure, Context, Result};
 use std::{fs,path::{Path,PathBuf}};
 
 pub(super) fn runtime()->Result<PathBuf> {
@@ -37,15 +35,43 @@ pub(super) fn check_file(path:&Path)->Result<()> {
     Ok(())
 }
 
+pub(super) fn write_json(path:&Path,value:&serde_json::Value)->Result<()> {
+    use std::{io::Write,time::{Duration,Instant}};
+    let parent=path.parent().context("控制台定位记录缺少父目录。")?;
+    #[cfg(windows)]
+    let mut temporary=tempfile::Builder::new().make_in(parent,windows::file)?;
+    #[cfg(not(windows))]
+    let mut temporary=tempfile::NamedTempFile::new_in(parent)?;
+    // Windows tokens may default a new file's owner to Administrators. The
+    // descriptor must name the actual account, just like its private parent.
+    // Establish both ownership and the DACL when creating the temporary file,
+    // before it contains a credential or becomes visible as a JSON descriptor.
+    serde_json::to_writer(&mut temporary,value)?;
+    temporary.flush()?;
+    let deadline=Instant::now()+Duration::from_secs(1);
+    loop {
+        match temporary.persist(path) {
+            Ok(_)=>return Ok(()),
+            Err(error) if cfg!(windows) && matches!(error.error.raw_os_error(),Some(5|32|33))
+                && Instant::now()<deadline=>{
+                temporary=error.file;
+                std::thread::sleep(Duration::from_millis(20));
+            },
+            Err(error)=>return Err(error.error.into()),
+        }
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use std::{mem,ptr,os::windows::{ffi::OsStrExt,fs::MetadataExt}};
-    use windows_sys::Win32::{Foundation::LocalFree,Security::{
+    use std::{mem,ptr,os::windows::{ffi::OsStrExt,fs::MetadataExt,io::FromRawHandle}};
+    use windows_sys::Win32::{Foundation::{LocalFree,INVALID_HANDLE_VALUE,GENERIC_READ,GENERIC_WRITE},Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW,ConvertSidToStringSidW,GetNamedSecurityInfoW,SE_FILE_OBJECT},
         ACL,ACE_HEADER,ACCESS_ALLOWED_ACE,GetAce,GetAclInformation,AclSizeInformation,ACL_SIZE_INFORMATION,
         PSECURITY_DESCRIPTOR,SECURITY_ATTRIBUTES,OWNER_SECURITY_INFORMATION,DACL_SECURITY_INFORMATION,
-    },Storage::FileSystem::{CreateDirectoryW,FILE_ATTRIBUTE_REPARSE_POINT}};
+    },Storage::FileSystem::{CreateDirectoryW,CreateFileW,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE}};
     fn wide(path:&Path)->Vec<u16>{path.as_os_str().encode_wide().chain(Some(0)).collect()}
     fn sid_text(sid:*mut std::ffi::c_void)->Result<String> {
         ensure!(!sid.is_null(),"控制台目录没有账户所有者。");
@@ -94,5 +120,37 @@ mod windows {
             if ok==0 && error.kind()!=std::io::ErrorKind::AlreadyExists {return Err(error.into());}
         }
         check(path,true)
+    }
+    pub(super) fn file(path:&Path)->std::io::Result<fs::File> {
+        let sid=crate::system::current_user_sid()?;
+        let sddl:Vec<u16>=format!("O:{sid}D:P(A;;FA;;;{sid})").encode_utf16().chain(Some(0)).collect();
+        let mut raw=ptr::null_mut();
+        if unsafe{ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),1,&mut raw,ptr::null_mut())}==0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let attributes=SECURITY_ATTRIBUTES{nLength:mem::size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:raw,bInheritHandle:0};
+        let handle=unsafe{CreateFileW(wide(path).as_ptr(),GENERIC_READ|GENERIC_WRITE,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,&attributes,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,ptr::null_mut())};
+        let error=std::io::Error::last_os_error();
+        unsafe{LocalFree(raw);}
+        if handle==INVALID_HANDLE_VALUE{return Err(error);}
+        Ok(unsafe{fs::File::from_raw_handle(handle)})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn published_records_keep_the_account_owner_and_private_permissions() {
+        let root=tempfile::tempdir().unwrap();
+        let path=root.path().join("locator.json");
+        for generation in 0..2 {
+            let value=serde_json::json!({"generation":generation});
+            write_json(&path,&value).unwrap();
+            check_file(&path).unwrap();
+            assert_eq!(crate::node::json_file(&path).unwrap(),value);
+        }
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(),1);
     }
 }

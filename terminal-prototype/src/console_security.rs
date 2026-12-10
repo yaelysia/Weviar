@@ -109,7 +109,7 @@ pub(crate) fn publish_node(port:u16,state:&Path,endpoint:&str)->Result<()> {
     if endpoint.len()!=64 {return Ok(());}
     let path=runtime()?.join(format!("node-{port}.json"));
     let value=json!({"state":state,"endpoint":endpoint});
-    if read_private(&path).ok().as_ref()!=Some(&value) {crate::node::write_json(&path,&value)?;}
+    if read_private(&path).ok().as_ref()!=Some(&value) {private::write_json(&path,&value)?;}
     Ok(())
 }
 pub fn node_descriptor(port:u16)->Result<Value> {
@@ -141,6 +141,26 @@ pub unsafe extern "C" fn wevia_console_read_descriptor(state:*const c_char)->*mu
         ensure!(!state.is_null(),"缺少控制台状态目录。");
         let state=CStr::from_ptr(state).to_str()?;
         Ok(serde_json::to_value(read_descriptor(Path::new(state))?)?)
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn wevia_console_publish_descriptor(path:*const c_char,value:*const c_char)->*mut c_char {
+    ffi_json(||{
+        ensure!(!path.is_null() && !value.is_null(),"缺少控制台定位记录。");
+        let path=Path::new(CStr::from_ptr(path).to_str()?);
+        let home=runtime()?;
+        ensure!(path.parent().is_some_and(|parent|same_file::is_same_file(parent,&home).unwrap_or(false)),
+            "控制台定位记录不在当前账户运行目录。");
+        let name=path.file_name().and_then(|v|v.to_str()).context("控制台定位记录文件名无效。")?;
+        ensure!(name.strip_suffix(".json").is_some_and(|v|v.len()==64 && v.bytes().all(|b|b.is_ascii_hexdigit())),
+            "控制台定位记录文件名无效。");
+        let bytes=CStr::from_ptr(value).to_bytes();
+        ensure!(bytes.len()<=64*1024,"控制台定位记录过大。");
+        let descriptor:Descriptor=serde_json::from_slice(bytes)?;
+        descriptor.validate()?;
+        ensure!(same_account(&descriptor.owner,&crate::node::manage::account_name()?),"控制台账户不匹配。");
+        private::write_json(path,&serde_json::to_value(descriptor)?)?;
+        Ok(json!({"published":true}))
     })
 }
 #[no_mangle]
