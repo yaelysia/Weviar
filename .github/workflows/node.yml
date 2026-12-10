@@ -165,7 +165,8 @@ jobs:
                   subprocess.run([sys.executable, '-B', '-m', 'unittest', '-v',
                                   'tests.test_native_mesh.MeshTransportTest.test_member_storage_pool_copy_and_retirement',
                                   'tests.test_native_mesh.MeshTransportTest.test_segmented_transfer_recovers_through_member_relay',
-                                  'tests.test_native_mesh.MeshTransportTest.test_third_party_copy_is_owned_by_destination_and_retry_keeps_job'], check=True)
+                                  'tests.test_native_mesh.MeshTransportTest.test_third_party_copy_is_owned_by_destination_and_retry_keeps_job',
+                                  'tests.test_native_mesh.MeshTransportTest.test_remote_cloud_discovery_reads_dispatch_and_owner_ledger'], check=True)
       - name: 保存本次验收包（非正式发布）
         if: success()
         uses: actions/upload-artifact@v7

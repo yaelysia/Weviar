@@ -647,6 +647,141 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             self.assertEqual(a.op('storage-copy', **params)['owner_device'], c.endpoint)
 
     @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
+    def test_remote_cloud_discovery_reads_dispatch_and_owner_ledger(self):
+        rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as routes:
+            a, b, c = (MeshNode(self, routes, ch, autostart=False, storage_umask=0o022) for ch in 'abc')
+            cloud_b, cloud_c = b.home / 'cloud-root', c.home / 'cloud-root'
+            payload = '跨节点云盘 payload\n' * 256
+            for node, root in ((b, cloud_b), (c, cloud_c)):
+                root.mkdir()
+                (root / 'sample.txt').write_text(payload if node is b else 'another account', encoding='utf-8')
+                (node.home / 'rclone.conf').write_text(f'[drive]\ntype = alias\nremote = {root}\n', encoding='utf-8')
+            (a.home / 'rclone.conf').touch()
+            for node in (a, b, c):
+                (node.home / 'rclone').symlink_to(rclone)
+                node.restart()
+            a.op('mesh-create')
+            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            a.op('mesh-accept', code=c.op('mesh-join-request')['code'])
+            for left, right in ((a, b), (a, c), (b, a)):
+                left.ssh_config(right)
+
+            def ready(node, others):
+                def matches(raw):
+                    peers = {p['endpoint']: (p.get('result') or {}).get('node') or {}
+                             for p in json.loads(raw)['peers']}
+                    return all('storage.remote-cloud.v1' in peers.get(other.endpoint, {}).get('capabilities', [])
+                               and 'storage.resource-lease.v1' in peers[other.endpoint].get('capabilities', [])
+                               for other in others)
+                node.await_get('/api/nodes', 200, matches)
+            ready(a, (b, c))
+            ready(b, (a,))
+            def discover():
+                rows = a.mcp('list_storage_sources', {'refresh': True})['sources']
+                return {r['owner_device']: r for r in rows if r['id'].startswith('cloud/')}
+            sources = discover()
+            self.assertEqual(set(sources), {b.endpoint, c.endpoint}, sources)
+            first, second = sources[b.endpoint], sources[c.endpoint]
+            self.assertEqual(first['remote_name'], 'drive')
+            self.assertEqual(second['remote_name'], 'drive')
+            self.assertNotEqual(first['id'], second['id'])
+            self.assertNotIn(str(cloud_b), json.dumps(first))
+            def location(row, path=''):
+                return {'source': row['id'], 'connection': row['connection'], 'path': path}
+            loc = location(first, 'sample.txt')
+            root = a.mcp('browse_files', {'location': location(first)})
+            self.assertEqual(root['connection'], first['connection'])
+            self.assertIn('sample.txt', [e['name'] for e in root['entries']])
+            other = a.mcp('read_file', {'location': location(second, 'sample.txt')})
+            self.assertEqual(other['text'], 'another account')
+
+            def summary(node):
+                data = node.mcp('call_capability', {'id': 'storage.cloud.summary', 'arguments': {'device': 'local'}})
+                return data['remotes']
+            def owner_row():
+                return next(row for row in summary(b) if row['name'] == 'drive')
+            def usage(direction):
+                return owner_row()['usage'][direction]['bytes']
+            before = usage('download')
+            text = a.mcp('read_file', {'location': loc, 'limit': 17})
+            self.assertEqual(text['text'], payload[:17])
+            self.assertEqual(text['location'], loc)
+            self.assertEqual(text['next_offset'], 17)
+            captured = usage('download')
+            self.assertEqual(captured - before, len(payload.encode('utf-8')))
+            tail = a.mcp('read_file', {'location': loc, 'revision': text['revision'],
+                                       'offset': text['next_offset'], 'limit': 12000})
+            self.assertEqual(text['text'] + tail['text'], payload)
+            self.assertEqual(usage('download'), captured)
+            self.assertEqual(summary(a), [])
+            merged = a.op('storage-cloud-summary', refresh=True)
+            self.assertEqual({row['name'] for row in merged['remotes']}, {first['id'], second['id']})
+            capacity = a.mcp('call_capability', {'id': 'storage.cloud.capacity', 'arguments': {
+                'device': b.endpoint, 'remote': first['id'], 'connection': first['connection'], 'refresh': True}})
+            self.assertEqual(capacity['device'], b.endpoint)
+            self.assertIn('quota', capacity)
+            policy = owner_row()['policy']
+            policy.update(upload_day_limit=64 * 1024 * 1024, download_day_limit=64 * 1024 * 1024)
+            def set_policy(p):
+                return a.mcp('call_capability', {'id': 'storage.cloud.set_policy', 'arguments': {
+                    'device': b.endpoint, 'remote': first['id'], 'connection': first['connection'], 'policy': p}})
+            self.assertTrue(set_policy(policy)['accepted'])
+            self.assertEqual(owner_row()['policy'], policy)
+            self.assertIsNone(summary(c)[0]['policy']['upload_day_limit'])
+            destination = a.home / 'cloud-received'
+            destination.mkdir()
+
+            def copy(src, dst, request_id):
+                params = {'source': src, 'destination': dst, 'directory': False,
+                          'request_id': request_id, 'issued_at': int(time.time())}
+                result = a.mcp('copy_files', params)
+                self.assertEqual(result['owner_device'], b.endpoint, result)
+                self.assertEqual(result['job'], request_id)
+                self.assertEqual(a.mcp('copy_files', params)['job'], request_id)
+                deadline = time.monotonic() + 90
+                row = {}
+                while time.monotonic() < deadline:
+                    row = next((j for j in a.op('storage-status')['jobs'] if j['id'] == request_id), {})
+                    if row.get('phase') in ('complete', 'error', 'cancelled'):
+                        break
+                    time.sleep(.25)
+                self.assertEqual(row.get('phase'), 'complete', row)
+                self.assertTrue((b.state / 'storage-transfers' / request_id / 'job.json').is_file())
+                self.assertFalse((a.state / 'storage-transfers' / request_id).exists())
+                return row
+
+            copy(loc, {'source': 'local', 'path': str(destination)}, '7' * 32)
+            self.assertEqual((destination / 'sample.txt').read_text(encoding='utf-8'), payload)
+            self.assertEqual(usage('download') - captured, len(payload.encode('utf-8')))
+            local_upload = a.home / 'upload.txt'
+            local_upload.write_bytes(b'owner-account-upload' * 1024)
+            uploaded_before = usage('upload')
+            copy({'source': 'local', 'path': str(local_upload)}, location(first), '8' * 32)
+            self.assertEqual((cloud_b / local_upload.name).read_bytes(), local_upload.read_bytes())
+            self.assertFalse((cloud_c / local_upload.name).exists())
+            self.assertEqual(usage('upload') - uploaded_before, local_upload.stat().st_size)
+            self.assertEqual(summary(a), [])
+            self.assertEqual(summary(c)[0]['usage']['upload']['bytes'], 0)
+
+            # A cross-owner copy cannot borrow the other owner's credentials.
+            self.assertIn('不同节点', a.mcp('copy_files', {
+                'source': loc, 'destination': location(second), 'directory': False}, error=True)['error'])
+            # Use an already discovered source after replacing the same-named
+            # owner's config: both read and policy paths must reject it.
+            replacement = b.home / 'replacement-cloud'
+            replacement.mkdir()
+            (replacement / 'sample.txt').write_text('replacement', encoding='utf-8')
+            config = b.home / 'rclone.conf'
+            staged = b.home / 'new-rclone.conf'
+            staged.write_text(f'[drive]\ntype = alias\nremote = {replacement}\n', encoding='utf-8')
+            staged.replace(config)
+            self.assertIn('配置已变化', a.mcp('browse_files', {'location': location(first)}, error=True)['error'])
+            new = discover()[b.endpoint]
+            self.assertNotEqual(new['id'], first['id'])
+            self.assertEqual(a.mcp('read_file', {'location': location(new, 'sample.txt')})['text'], 'replacement')
+
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
     def test_member_storage_pool_copy_and_retirement(self):
         rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
         with tempfile.TemporaryDirectory() as routes:
