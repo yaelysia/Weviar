@@ -777,6 +777,10 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             staged.write_text(f'[drive]\ntype = alias\nremote = {replacement}\n', encoding='utf-8')
             staged.replace(config)
             self.assertIn('配置已变化', a.mcp('browse_files', {'location': location(first)}, error=True)['error'])
+            self.assertIn('配置已变化', a.mcp('call_capability', {
+                'id': 'storage.cloud.set_policy', 'arguments': {
+                    'device': b.endpoint, 'remote': first['id'],
+                    'connection': first['connection'], 'policy': policy}}, error=True)['error'])
             new = discover()[b.endpoint]
             self.assertNotEqual(new['id'], first['id'])
             self.assertEqual(a.mcp('read_file', {'location': location(new, 'sample.txt')})['text'], 'replacement')

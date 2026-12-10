@@ -614,7 +614,6 @@ function capacityCell(q, warning, stale){
     if (stale) root.append(small('上次采样'));
     return root;
 }
-const cloudLabel = c => c.label || c.name;
 function cloudName(c){
     return el('div','cloud-name',el('strong','',cloudLabel(c)),small(c.stale?'所属节点离线 / 上次统计':quotaPressure(c)?'额度接近上限':c.usage.upload.running||c.usage.download.running?'传输中':'Rclone 远端',quotaPressure(c)?'limit-text':''));
 }
@@ -923,6 +922,7 @@ function openCloudStorage(name) {
 }
 
 function formatLimit(value, rate = false) { return value == null ? '不限' : resourceBytes(value) + (rate ? '/s' : ''); }
+function cloudLabel(cloud) { return cloud.label || cloud.name; }
 function speedText(value) { return Number.isFinite(value) ? resourceBytes(value) + '/s' : '未知'; }
 function totalSpeed(rows, direction) {
     const speeds = rows.map(cloud => cloud.usage[direction].speed);
