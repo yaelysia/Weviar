@@ -1,0 +1,310 @@
+"""Console authorization, HTTP framing and real TLS without opening OS sockets."""
+import base64
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import ssl
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import dashboard
+import local_rpc
+import wevia_console as console
+import wevia_loopback
+
+
+CREDENTIAL = 'a' * 64
+PORT = 29999
+
+
+class Wire:
+    """Only substitutes the socket boundary of the real HTTP handler."""
+    def __init__(self, data):
+        self.input = io.BytesIO(data)
+        self.output = bytearray()
+        self.timeout = None
+
+    def makefile(self, *_args, **_kwargs):return self.input
+    def sendall(self, data):self.output.extend(data)
+    def settimeout(self, timeout):self.timeout = timeout
+
+
+def request(path, *, method='GET', headers=None, body=b'', close=True):
+    values = {'Host': f'127.0.0.1:{PORT}'}
+    if close:values['Connection'] = 'close'
+    if body:values['Content-Length'] = str(len(body))
+    values.update(headers or {})
+    return (method+' '+path+' HTTP/1.1\r\n'+''.join(k+': '+v+'\r\n' for k,v in values.items())+'\r\n').encode()+body
+
+
+def dispatch(wire, handler=dashboard.Handler, credential=CREDENTIAL):
+    connection = Wire(wire)
+    handler(connection, ('127.0.0.1', 30000), SimpleNamespace(
+        server_address=('127.0.0.1', PORT), console_credential=credential))
+    remaining = bytes(connection.output)
+    responses = []
+    while remaining:
+        head, remaining = remaining.split(b'\r\n\r\n', 1)
+        lines = head.decode().split('\r\n')
+        status = int(lines[0].split()[1])
+        headers = dict(line.split(': ', 1) for line in lines[1:])
+        length = int(headers.get('Content-Length', len(remaining))) if status != 304 else 0
+        body, remaining = remaining[:length], remaining[length:]
+        responses.append((status, headers, body))
+    return responses
+
+
+class ConsoleAuthorizationTest(unittest.TestCase):
+    def test_every_ordinary_get_requires_console_credential_even_for_same_account(self):
+        paths = ('/', '/health', '/api/projects', '/api/project?id=fixture', '/api/events?id=fixture',
+                 '/assets/session-ui.js', '/api/tool-image?id=fixture', '/api/attachment-content?id=fixture',
+                 '/mcp/fixture')
+        with patch.object(wevia_loopback, 'owned_by_node_account', return_value=True) as owner, \
+                patch.object(dashboard.wb, 'projects') as projects:
+            for path in paths:
+                for token in ('', 'wrong'):
+                    status, headers, body = dispatch(request(path, headers={'X-Wevia-Console': token}))[0]
+                    self.assertEqual(status, 403, path)
+                    self.assertNotIn(dashboard.CSRF, json.dumps(headers)+body.decode())
+                    self.assertNotIn(CREDENTIAL, json.dumps(headers)+body.decode())
+            projects.assert_not_called()
+            owner.assert_not_called()
+
+    def test_private_root_nonce_and_conditional_responses_keep_their_boundaries(self):
+        auth = {'X-Wevia-Console': CREDENTIAL}
+        with patch.object(dashboard.wb, 'NODE_STATE', None):
+            status, headers, body = dispatch(request('/', headers=auth))[0]
+        self.assertEqual(status, 200)
+        self.assertIn(('nonce="'+dashboard.CSP_NONCE+'"').encode(), body)
+        self.assertNotIn(dashboard.CSRF, headers['Content-Security-Policy'])
+        self.assertIn(dashboard.CSRF.encode(), body)
+        self.assertEqual(int(headers['Content-Length']), len(body))
+        with patch.object(dashboard.session_service, 'view', return_value={'fixture': True}):
+            _, headers, _ = dispatch(request('/api/project?id=fixture', headers=auth))[0]
+            reply = dispatch(request('/api/project?id=fixture', headers={**auth, 'If-None-Match': headers['ETag']}))[0]
+        self.assertEqual(reply[0], 304)
+        self.assertEqual(reply[2], b'')
+        self.assertNotIn('Transfer-Encoding', reply[1])
+
+    def test_http11_reuses_completed_requests_and_closes_unread_rejections(self):
+        auth = {'X-Wevia-Console': CREDENTIAL}
+        with patch.object(dashboard.wb, 'NODE_STATE', None):
+            replies = dispatch(request('/health', headers=auth, close=False)+request('/health', headers=auth))
+        self.assertEqual([reply[0] for reply in replies], [200, 200])
+        rejected = request('/api/message', method='POST', body=b'{"secret":"body"}', close=False)
+        replies = dispatch(rejected+request('/health', headers=auth))
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0][0], 403)
+        self.assertEqual(replies[0][1]['Connection'], 'close')
+        replies = dispatch(request('/health', body=b'leftover', headers=auth, close=False)
+                           +request('/health', headers=auth))
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0][0], 400)
+        self.assertEqual(replies[0][1]['Connection'], 'close')
+
+    def test_origin_and_framing_are_checked_before_mutation(self):
+        auth = {'X-Wevia-Console': CREDENTIAL, 'X-Workspace-Token': dashboard.CSRF}
+        with patch.object(dashboard.wb, 'register', return_value={'accepted': True}) as register:
+            for origin in ('http://127.0.0.1:'+str(PORT), 'https://example.test'):
+                reply = dispatch(request('/api/projects', method='POST', body=b'{}', headers={**auth, 'Origin': origin}))[0]
+                self.assertEqual(reply[0], 403)
+            register.assert_not_called()
+            allowed = {**auth, 'Origin': f'https://127.0.0.1:{PORT}'}
+            self.assertEqual(dispatch(request('/api/projects', method='POST', body=b'{}', headers=allowed))[0][0], 200)
+            register.assert_called_once()
+            for field in ('Content-Length: 3\r\n', 'Transfer-Encoding: chunked\r\n'):
+                malformed = request('/api/projects', method='POST', body=b'{}', headers=allowed, close=False)
+                malformed = malformed.replace(b'\r\n\r\n', b'\r\n'+field.encode()+b'\r\n', 1)
+                replies = dispatch(malformed+request('/health', headers=auth))
+                self.assertEqual(len(replies), 1)
+                self.assertEqual(replies[0][0], 400)
+                self.assertEqual(replies[0][1]['Connection'], 'close')
+            register.assert_called_once()
+
+    def test_sse_is_explicitly_eof_delimited(self):
+        with patch.object(dashboard.sessions, 'resolve', return_value=None), \
+                patch.object(dashboard.session_service, 'view', return_value={'messages': []}), \
+                patch.object(dashboard.live, 'revision', return_value=1), \
+                patch.object(dashboard.live, 'wait', side_effect=OSError('fixture end')):
+            status, headers, body = dispatch(request('/api/events?id=fixture',
+                                                    headers={'X-Wevia-Console': CREDENTIAL}, close=False))[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(headers['Connection'], 'close')
+        self.assertNotIn('Content-Length', headers)
+        self.assertIn(b'event: snapshot\n', body)
+
+    def test_old_http_port_has_only_independent_mcp_and_owner_routes(self):
+        for path in ('/', '/health', '/api/projects', '/api/events', '/assets/session-ui.js'):
+            status, headers, body = dispatch(request(path), dashboard.OwnerHandler)[0]
+            self.assertEqual(status, 403)
+            self.assertNotIn(dashboard.CSRF, json.dumps(headers)+body.decode())
+        auth = {'Authorization': 'Bearer session-ticket'}
+        with patch.object(dashboard.wb, 'token', return_value='session-ticket'), \
+                patch.object(dashboard, 'rpc_response', return_value={'result': 'accepted'}) as rpc, \
+                patch.object(wevia_loopback, 'owned_by_node_account', return_value=False):
+            reply = dispatch(request('/mcp/fixture', method='POST', headers=auth, body=b'{}'), dashboard.OwnerHandler)[0]
+            self.assertEqual(reply[0], 200)
+            rpc.assert_called_once()
+            for token in (dashboard.CSRF, dashboard.GITHUB_OWNER_TOKEN):
+                reply = dispatch(request('/api/github-owner', method='POST', body=b'{}',
+                                         headers={'X-Wevia-Github-Owner': token}), dashboard.OwnerHandler)[0]
+                self.assertEqual(reply[0], 403)
+        with patch.object(wevia_loopback, 'owned_by_node_account', return_value=True), \
+                patch.object(dashboard, 'github_owner_operation', return_value={'owner': True}):
+            reply = dispatch(request('/api/github-owner', method='POST', body=b'{"operation":"list"}',
+                                     headers={'X-Wevia-Github-Owner': dashboard.GITHUB_OWNER_TOKEN}), dashboard.OwnerHandler)[0]
+            self.assertEqual(reply[0], 200)
+
+
+def fixture_descriptor(state):
+    return {'protocol': 1, 'instance': 'b'*64, 'credential': CREDENTIAL, 'port': PORT,
+            'ca_der': base64.b64encode(b'fixture CA').decode(), 'leaf_der': base64.b64encode(b'fixture leaf').decode(),
+            'owner': wevia_loopback.account_name(), 'state': str(state)}
+
+
+class ConsoleClientTest(unittest.TestCase):
+    def test_native_proxy_bootstrap_keeps_secrets_in_stdin_and_closes_failed_child(self):
+        child = Mock()
+        child.stdout.readline.return_value = b''
+        child.stdin.close.side_effect = BrokenPipeError('already exited')
+        with patch.object(console, 'library', return_value=None), patch.object(console, 'is_wsl', return_value=False), \
+                patch.object(console, 'native_program', return_value=Path('/fixture/native')), \
+                patch.object(console.subprocess, 'Popen', return_value=child) as spawn:
+            with self.assertRaisesRegex(RuntimeError, '有效地址'):
+                console.Proxy({'credential': CREDENTIAL})
+        self.assertNotIn(CREDENTIAL, repr(spawn.call_args))
+        self.assertIn(CREDENTIAL.encode(), child.stdin.write.call_args.args[0])
+        child.wait.assert_called_once()
+        child.kill.assert_not_called()
+        child.stdout.close.assert_called_once()
+
+    def test_legacy_start_retires_only_the_recognized_pre_tls_service(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for owned in (True, False):
+                with patch.object(dashboard, 'STATE', Path(temporary)), patch.object(dashboard.wb, 'NODE_STATE', None), \
+                        patch.object(dashboard.wb, 'initialize'), patch.object(dashboard.sys, 'argv', ['dashboard.py', 'start']), \
+                        patch.object(dashboard, 'dashboard_health', side_effect=[FileNotFoundError(), None]), \
+                        patch.object(dashboard, 'legacy_dashboard_running', return_value=owned), \
+                        patch.object(dashboard, 'launch_server') as launch, patch.object(dashboard.subprocess, 'run') as run, \
+                        redirect_stdout(io.StringIO()):
+                    dashboard.main()
+                    launch.assert_called_once()
+                    if owned:self.assertEqual(run.call_args.args[0][-1], 'stop')
+                    else:run.assert_not_called()
+
+    def test_socket_owner_and_leaf_pin_precede_every_http_byte(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            descriptor = fixture_descriptor(Path(temporary).resolve())
+            for failed in ('owner', 'pin'):
+                connection = Mock()
+                tls = Mock()
+                tls.wrap_socket.return_value.getpeercert.return_value = b'wrong leaf'
+                with patch.object(console, 'HTTPConnection', return_value=connection), \
+                        patch.object(console.ssl, 'SSLContext', return_value=tls), \
+                        patch.object(wevia_loopback, 'connect_owned', side_effect=PermissionError('wrong uid') if failed == 'owner' else None):
+                    with self.assertRaises(PermissionError):
+                        console.request_json(descriptor, '/api/projects', payload={'secret': 'body'})
+                connection.request.assert_not_called()
+                connection.close.assert_called_once()
+                if failed == 'owner':tls.wrap_socket.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os, 'geteuid'), 'Unix private path checks')
+    def test_descriptor_publication_is_private_and_removal_is_instance_scoped(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary).resolve()
+            state = folder/'state';state.mkdir()
+            runtime = folder/'runtime';runtime.mkdir(mode=0o700)
+            with patch.object(console, 'runtime', return_value=runtime):
+                identity = console.Identity.__new__(console.Identity)
+                identity.path = console.descriptor_path(state)
+                identity.value = fixture_descriptor(state)
+                identity.publish(PORT)
+                self.assertEqual(identity.path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(console.read_descriptor(state)['instance'], identity.value['instance'])
+                identity.path.chmod(0o644)
+                with self.assertRaises(PermissionError):console.read_descriptor(state)
+                identity.path.chmod(0o600)
+                newer = {**identity.value, 'instance': 'c'*64}
+                identity.path.write_text(json.dumps(newer), encoding='utf-8')
+                identity.close()
+                self.assertTrue(identity.path.exists())
+                identity.value = newer
+                identity.close()
+                self.assertFalse(identity.path.exists())
+
+    def test_private_rpc_rejects_before_descriptor_write(self):
+        raw = Wire(b'{"operation":"console-descriptor"}\n')
+        with patch.object(local_rpc, 'check_peer', side_effect=PermissionError('wrong uid')), \
+                patch.object(local_rpc, 'CONSOLE_DESCRIPTOR', {'credential': CREDENTIAL}):
+            with self.assertRaises(PermissionError):local_rpc.Handler(raw, None, None)
+        self.assertEqual(raw.output, b'')
+
+    def test_wsl_helper_authenticates_backend_before_forwarding_stdin(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            descriptor = fixture_descriptor(Path(temporary).resolve())
+            with patch.object(console, 'is_wsl', return_value=True), \
+                    patch.object(local_rpc, 'console_descriptor', return_value=descriptor), \
+                    patch.object(console, 'HTTPConnection') as connection, \
+                    patch.object(console.sys, 'stdin') as stdin, \
+                    patch.object(wevia_loopback, 'connect_owned', side_effect=PermissionError('wrong uid')):
+                with self.assertRaises(PermissionError):console.stdio(Path(temporary))
+                stdin.buffer.read1.assert_not_called()
+                connection.return_value.sock.sendall.assert_not_called()
+                connection.return_value.close.assert_called_once()
+
+
+class NativeCertificateTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.lib = console.library()
+        if cls.lib is None:raise unittest.SkipTest('build the native console library first')
+
+    def handshake(self, identity, trusted_ca):
+        client_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        client_context.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(base64.b64decode(trusted_ca)))
+        client_in, client_out, server_in, server_out = [ssl.MemoryBIO() for _ in range(4)]
+        client = client_context.wrap_bio(client_in, client_out, server_hostname='localhost')
+        server = identity.context.wrap_bio(server_in, server_out, server_side=True)
+        done = [False, False]
+        for _ in range(20):
+            for index, peer in enumerate((client, server)):
+                if not done[index]:
+                    try:peer.do_handshake();done[index] = True
+                    except ssl.SSLWantReadError:pass
+                data = (client_out if index == 0 else server_out).read()
+                if data:(server_in if index == 0 else client_in).write(data)
+            if all(done):return client
+        self.fail('TLS handshake did not complete')
+
+    def test_real_native_certificate_and_instance_rotation(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(console, 'runtime', return_value=Path(temporary)):
+            state = Path(temporary).resolve()
+            first, second = console.Identity(state), console.Identity(state)
+            peer = self.handshake(first, first.value['ca_der'])
+            self.assertEqual(peer.getpeercert(binary_form=True), base64.b64decode(first.value['leaf_der']))
+            self.assertNotEqual(first.value['credential'], second.value['credential'])
+            self.assertNotEqual(first.value['instance'], second.value['instance'])
+            with self.assertRaises(ssl.SSLCertVerificationError):self.handshake(second, first.value['ca_der'])
+            self.assertFalse(list(state.glob('tls-*')), 'temporary PEM files survived load_cert_chain')
+            self.assertNotIn('private_key_pem', first.value)
+
+    def test_tls_handshake_worker_releases_its_slot_on_failure(self):
+        server = dashboard.TLSConsoleServer.__new__(dashboard.TLSConsoleServer)
+        server.context = Mock()
+        server.context.wrap_socket.side_effect = ssl.SSLError('synthetic bad handshake')
+        server.slots = threading.BoundedSemaphore(1)
+        server.slots.acquire()
+        server.shutdown_request = Mock()
+        request = Mock()
+        server.process_request_thread(request, ('127.0.0.1', 1))
+        request.settimeout.assert_called_once_with(10)
+        server.shutdown_request.assert_called_once_with(request)
+        self.assertTrue(server.slots.acquire(blocking=False))
+
+
+if __name__ == '__main__':unittest.main()

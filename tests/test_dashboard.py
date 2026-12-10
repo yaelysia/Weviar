@@ -251,8 +251,10 @@ class WorkbenchCheck(unittest.TestCase):
 
     def test_sse_stream_pushes_deltas_and_reconciles_external_job_results(self):
         server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
+        server.console_credential='fixture-console-credential'
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-        response=urlopen('http://127.0.0.1:'+str(server.server_address[1])+'/api/events?id='+self.project_id,timeout=4)
+        response=urlopen(Request('http://127.0.0.1:'+str(server.server_address[1])+'/api/events?id='+self.project_id,
+                                 headers={'X-Wevia-Console':server.console_credential}),timeout=4)
         def event():
             kind=None;value=None
             while True:
@@ -1364,9 +1366,11 @@ os.execv(provider, [provider, *command[2:]])
     def test_sync_http_preview_resolve_apply_and_push_metadata(self):
         self.merge_inputs('src/doc.md', 'base\n', 'local\n', 'cloud\n')
         server = ui.ThreadingHTTPServer(('127.0.0.1', 0), ui.Handler)
+        server.console_credential = 'fixture-console-credential'
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
         base = 'http://127.0.0.1:' + str(server.server_address[1])
-        headers = {'X-Workspace-Token': ui.CSRF, 'Origin': base}
+        headers = {'X-Workspace-Token': ui.CSRF, 'Origin': base.replace('http:', 'https:'),
+                   'X-Wevia-Console': server.console_credential}
         def call(path, value=None):
             body = json.dumps(value).encode() if value is not None else None
             with urlopen(Request(base + path, data=body, headers=headers), timeout=5) as response:
@@ -1424,25 +1428,27 @@ os.execv(provider, [provider, *command[2:]])
 
     def test_http_authorization_and_project_endpoints(self):
         server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
+        server.console_credential='fixture-console-credential'
         thread=threading.Thread(target=server.serve_forever,daemon=True)
         thread.start()
         base='http://127.0.0.1:'+str(server.server_address[1])
         def request(path,body=None,headers=None):
             data=None if body is None else json.dumps(body).encode()
             try:
-                with urlopen(Request(base+path,data=data,headers=headers or {}),timeout=5) as response:
+                with urlopen(Request(base+path,data=data,headers={'X-Wevia-Console':server.console_credential,**(headers or {})}),timeout=5) as response:
                     return response.status,json.load(response)
             except HTTPError as error:
                 if error.code==304:return 304,{'headers':dict(error.headers),'body':error.read()}
                 return error.code,json.load(error)
         try:
+            self.assertEqual(request('/api/projects',headers={'X-Wevia-Console':''})[0],403)
             self.assertEqual(request('/api/projects')[1]['projects'][0]['id'],self.project_id)
             for asset, kind in (('native-commands.zh-CN.js','application/javascript'),('slash-commands.js','application/javascript'),('slash-commands.css','text/css')):
-                with urlopen(base+'/assets/'+asset,timeout=5) as response:
+                with urlopen(Request(base+'/assets/'+asset,headers={'X-Wevia-Console':server.console_credential}),timeout=5) as response:
                     self.assertTrue(response.headers['Content-Type'].startswith(kind))
                     self.assertTrue(response.read())
             self.assertEqual(request('/api/project?id='+self.project_id)[0],200)
-            with urlopen(base+'/api/project?id='+self.project_id,timeout=5) as response:
+            with urlopen(Request(base+'/api/project?id='+self.project_id,headers={'X-Wevia-Console':server.console_credential}),timeout=5) as response:
                 tag=response.headers['ETag'];response.read()
             wb.update_state(self.project_id,last_poll_at='2026-11-09T06:00:00+00:00')
             code,cached=request('/api/project?id='+self.project_id,headers={'If-None-Match':tag})
@@ -1451,7 +1457,7 @@ os.execv(provider, [provider, *command[2:]])
             wb.append(self.project_id,'event','new activity')
             self.assertEqual(request('/api/project?id='+self.project_id,headers={'If-None-Match':tag})[0],200)
             self.assertEqual(request('/api/message',{'id':self.project_id,'text':'x'})[0],403)
-            headers={'X-Workspace-Token':ui.CSRF,'Origin':base}
+            headers={'X-Workspace-Token':ui.CSRF,'Origin':base.replace('http:','https:')}
             settings=request('/api/settings?id='+self.project_id)[1]
             self.assertIsInstance(settings['revision'],str)
             changed={**settings['config'],'name':'saved project'}

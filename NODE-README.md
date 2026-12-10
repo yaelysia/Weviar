@@ -253,6 +253,10 @@ M0—M5 在正式 Rust 节点提供以下核心直接工具。工具名称和能
 
 现有 `describe_capability(capability="agent.claude-code.console")` 与 `call_capability(device=...,capability=...,operation=...,arguments=...)` 仍兼容全部十项 Claude 操作。Claude Code 项目、会话、消息和原生确认复用原协作接口；`agent.claude.state` 对应旧 session_state。原生会话专用 Codex 及 MCP Tasks 工具保留既有票据接口；正式节点的新派单采用执行账户所有权。旧 Python 源码兼容入口只公布其原有能力，不假装提供尚未接通的 Rust 操作。正式节点通过 `project.workspace.get` 提供当前织域项目的目录和访问方式。
 
+Claude Code 控制台请从织域面板或现有 `claude-open` 操作打开。本机和远端均返回当前账户专用的浏览器代理地址；旧的 `http://127.0.0.1:18776` 不再提供项目、页面或健康数据。后台使用每次启动独立的 TLS 证书和私有实例凭据，浏览器不持有该凭据。控制端与目标节点应一同更新，旧版裸 SSH 转发不能继续访问普通控制台。MCP session bearer 与 owner 操作保留原有独立授权。
+
+旧 Windows→WSL 独立协作台继续使用 `workbench-service.ps1` 的 Distribution／LinuxUser 配置及 Windows `18765` 地址。WSL 后台改用临时 TLS 端口，Windows 原生组件提供账户专用代理；启动、停止及崩溃重启共同管理二者，云端 tmux 保留。源码使用方式需先构建对应 Windows 原生组件，或使用完整发行包中的 `terminal-bin/windows-*/workbench.exe`；无需额外安装 Python 加密包。控制台定位凭据只经账户私有目录／Unix RPC 和受控 stdio 传递，不放在项目共享目录。
+
 M1 的其他已有操作可按 `device.connection`、`device.lifecycle`、`device.update`、`device.component`、`device.logs`、`system.environment`、`system.process`、`system.power`、`storage.transfer`、`storage.cloud`、`agent.provider` 分组发现。
 
 远端管理写操作须携带 `get_device_status` 返回的当前 `connection`，本机操作省略。成员加入、退出和退役在织域面板办理。MCP 保留已有设备发现和业务工具，`call_capability` 同样不接受成员管理操作。
