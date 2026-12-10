@@ -26,6 +26,10 @@ struct Record {
     /// Populated only after Iroh authenticates this peer, never from a hint.
     peer_endpoint: Option<String>,
     paths: Value,
+    /// Unauthenticated dial inputs and candidate snapshots; never selected paths.
+    dial_hint: Option<Value>,
+    known_addresses: Vec<Value>,
+    incoming_path: Option<Value>,
     close_reason: Option<String>,
     steps: Vec<Step>,
     error: Option<String>,
@@ -45,7 +49,8 @@ impl Diagnostics {
             id: self.next_id.fetch_add(1, Ordering::Relaxed) + 1,
             direction, run_epoch: epoch, request_id, started_at_ms: super::unix_ms(),
             elapsed_ms: 0, phase: "created", status: "running", peer_endpoint: None,
-            paths: json!([]), close_reason: None,
+            paths: json!([]), dial_hint: None, known_addresses: Vec::new(),
+            incoming_path: None, close_reason: None,
             steps: vec![Step { phase: "created", elapsed_ms: 0 }], error: None,
         };
         self.publish(record.clone());
@@ -101,6 +106,24 @@ impl Trace {
             self.record.steps.push(Step { phase, elapsed_ms: self.record.elapsed_ms });
         }
         self.store.publish(self.record.clone());
+    }
+
+    pub(super) fn dial(&mut self, observation: crate::iroh_transport::DialObservation) {
+        use crate::iroh_transport::DialObservation;
+        match observation {
+            DialObservation::Phase(phase) => { self.phase(phase); return; }
+            DialObservation::Hint(hint) => self.record.dial_hint = Some(hint),
+            DialObservation::KnownAddresses(sample) => {
+                if self.record.known_addresses.len() == 2 { self.record.known_addresses.remove(0); }
+                self.record.known_addresses.push(sample);
+            }
+        }
+        self.store.publish(self.sample());
+    }
+
+    pub(super) fn incoming(&mut self, incoming: &iroh::endpoint::Incoming) {
+        self.record.incoming_path = Some(crate::iroh_transport::incoming_path(incoming));
+        self.store.publish(self.sample());
     }
 
     pub(super) fn connection(&mut self, connection: &Connection) {

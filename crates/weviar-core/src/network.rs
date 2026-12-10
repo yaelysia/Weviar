@@ -559,6 +559,7 @@ async fn serve_endpoint(inner: Arc<Inner>, endpoint: Endpoint, epoch: u64) {
                 tasks.spawn(async move {
                     let mut trace = inner.diagnostics.begin(epoch, "inbound", None);
                     let result: Result<()> = async {
+                        trace.incoming(&incoming);
                         trace.phase("iroh_accept");
                         let connection = timeout(Duration::from_secs(15), incoming).await
                             .context("Iroh 入站握手超时。")??;
@@ -624,7 +625,7 @@ async fn connect(inner: Arc<Inner>, lease: &RunLease, target: &CallTarget,
     } else {
         DialHint { endpoint: target.member.endpoint.clone(), direct_addresses: target.direct_addresses.clone(), relay_url: target.relay_url.clone() }
     };
-    let connection = iroh_transport::dial_observed(&lease.endpoint, &hint, |phase|trace.phase(phase)).await?;
+    let connection = iroh_transport::dial_observed(&lease.endpoint, &hint, |observation|trace.dial(observation)).await?;
     let mut pending = PendingConnection { connection: connection.clone(), established: false };
     trace.connection(&connection);
     check_call_state(&inner, target, lease.epoch)?;

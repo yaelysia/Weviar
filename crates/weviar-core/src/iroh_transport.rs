@@ -2,15 +2,24 @@
 //! headers and end-to-end TLS are handled above this layer; no TCP proxy lives
 //! here. Address hints are never reported as observed connection paths.
 use anyhow::{ensure, Context, Result};
-use iroh::{endpoint::{presets, Connection, RecvStream, SendStream},
+use iroh::{endpoint::{presets, Connection, Incoming, LocalTransportAddr, RecvStream,
+        SendStream, TransportAddrUsage},
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{io, net::SocketAddr, pin::Pin, task::{Context as TaskContext, Poll},
-    time::{SystemTime, UNIX_EPOCH}};
+    time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub const PIGEONS_ALPN: &[u8] = b"/pigeons/0";
+
+const DIAGNOSTIC_ADDRESS_LIMIT: usize = 16;
+
+pub(crate) enum DialObservation {
+    Phase(&'static str),
+    Hint(Value),
+    KnownAddresses(Value),
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,20 +79,85 @@ pub async fn dial(endpoint: &Endpoint, hint: &DialHint) -> Result<Connection> {
 }
 
 pub(crate) async fn dial_observed<F>(endpoint: &Endpoint, hint: &DialHint,
-    mut phase: F) -> Result<Connection>
-where F: FnMut(&'static str)
+    mut observe: F) -> Result<Connection>
+where F: FnMut(DialObservation)
 {
     let address = hint.endpoint_addr()?;
     let expected = address.id;
+    observe(DialObservation::Hint(json!({
+        "endpoint":expected.to_string(),
+        "direct_addresses":address.ip_addrs().take(8).map(ToString::to_string).collect::<Vec<_>>(),
+        "relay_url":address.relay_urls().next().map(public_relay_url),
+    })));
     // In Iroh 1.5 this first future resolves/installs addresses and returns a
     // Connecting handle. Awaiting that handle performs the QUIC handshake.
     // A stalled lookup must not be reported as a completed network handshake.
-    phase("address_resolve");
+    observe(DialObservation::Phase("address_resolve"));
     let connecting = endpoint.connect_with_opts(address, PIGEONS_ALPN, Default::default()).await?;
-    phase("iroh_handshake");
-    let connection = connecting.await?;
+    observe(DialObservation::Phase("iroh_handshake"));
+    observe(DialObservation::KnownAddresses(
+        known_addresses(endpoint, expected, "before_handshake").await));
+    let result = connecting.await;
+    observe(DialObservation::KnownAddresses(
+        known_addresses(endpoint, expected, "after_handshake").await));
+    let connection = result?;
     ensure!(connection.remote_id() == expected, "Iroh 远端身份与目标不匹配。");
     Ok(connection)
+}
+
+/// Candidate data is deliberately separate from authenticated Connection paths.
+/// A remote_info address may be stale; Active means in use, not selected.
+async fn known_addresses(endpoint: &Endpoint, target: EndpointId, phase: &'static str) -> Value {
+    let sample = tokio::time::timeout(Duration::from_millis(25), endpoint.remote_info(target)).await;
+    let (status, addresses, truncated) = match sample {
+        Ok(Some(info)) => {
+            let addresses: Vec<_> = info.addrs().take(DIAGNOSTIC_ADDRESS_LIMIT).map(|item| {
+                let mut value = diagnostic_address(item.addr());
+                value["usage"] = match item.usage() {
+                    TransportAddrUsage::Active => "active",
+                    TransportAddrUsage::Inactive => "inactive",
+                    _ => "other",
+                }.into();
+                value
+            }).collect();
+            ("ok", addresses, info.addrs().count() > DIAGNOSTIC_ADDRESS_LIMIT)
+        }
+        Ok(None) => ("unknown", Vec::new(), false),
+        Err(_) => ("timed_out", Vec::new(), false),
+    };
+    json!({"target_endpoint":target.to_string(), "phase":phase, "sample_status":status,
+        "addresses":addresses, "truncated":truncated, "observed_at_unix_ms":observed_at()})
+}
+
+fn public_relay_url(url: &iroh::RelayUrl) -> String {
+    let mut public = std::ops::Deref::deref(url).clone();
+    let _ = public.set_username("");
+    let _ = public.set_password(None);
+    public.set_query(None);
+    public.set_fragment(None);
+    public.as_str().chars().take(1024).collect()
+}
+
+fn diagnostic_address(address: &TransportAddr) -> Value {
+    match address {
+        TransportAddr::Ip(address) => json!({"kind":"direct", "address":address.to_string()}),
+        TransportAddr::Relay(url) => json!({"kind":"relay", "address":public_relay_url(url)}),
+        _ => json!({"kind":"other"}),
+    }
+}
+
+/// The first packet's path is available before the incoming handshake finishes.
+/// It is not an authenticated peer identity or a later selected path.
+pub(crate) fn incoming_path(incoming: &Incoming) -> Value {
+    let remote: TransportAddr = incoming.remote_addr().into();
+    let local = match incoming.local_addr() {
+        LocalTransportAddr::Ip(address) => json!({"kind":"direct", "address":address.map(|a|a.to_string())}),
+        LocalTransportAddr::Relay(url) => json!({"kind":"relay", "address":public_relay_url(&url)}),
+        _ => json!({"kind":"other"}),
+    };
+    json!({"remote":diagnostic_address(&remote), "local":local,
+        "remote_addr_validated":incoming.remote_addr_validated(),
+        "observed_at_unix_ms":observed_at()})
 }
 
 pub async fn open_stream(connection: &Connection) -> Result<BiStream> {
@@ -179,4 +253,16 @@ pub fn relay_status(endpoint: &Endpoint) -> Value {
     }).collect();
     json!({"connected":snapshot.iter().any(|status| status.is_connected()),
         "entries":entries, "observed_at_unix_ms":observed_at()})
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn relay_observation_excludes_url_credentials_and_query() {
+        let relay: iroh::RelayUrl = "https://user:password@relay.invalid/prefix?token=secret#private".parse().unwrap();
+        let observed = diagnostic_address(&TransportAddr::Relay(relay));
+        assert_eq!(observed, json!({"kind":"relay", "address":"https://relay.invalid/prefix/"}));
+    }
 }

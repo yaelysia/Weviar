@@ -329,7 +329,7 @@ async fn exchange_on(inner: &Arc<Inner>, endpoint: &Endpoint, target: &Profile,
         let hello = Hello { action, domain:proof.domain.clone(), from:inner.profile.endpoint.clone(),
             member:inner.profile.member.clone(), incarnation:inner.profile.incarnation.clone(), to:target.endpoint.clone(),
             target_incarnation:target.incarnation.clone(), target_member:None, nonce:nonce()?, digest:hash.clone(), ticket };
-        let connection = iroh_transport::dial_observed(endpoint, hint, |phase|trace.phase(phase)).await?;
+        let connection = iroh_transport::dial_observed(endpoint, hint, |observation|trace.dial(observation)).await?;
         trace.connection(&connection);
         // This one-shot exchange must also close its Iroh connection when cancelled
         // during setup or while waiting for the signed receipt.
@@ -562,6 +562,10 @@ mod tests {
         assert!(phases.contains(&"address_resolve") && phases.contains(&"iroh_handshake")
             && phases.contains(&"wvm1_receipt") && phases.contains(&"wvm1_verify"));
         assert!(!admission["paths"].as_array().unwrap().is_empty());
+        assert_eq!(admission["dial_hint"]["endpoint"], ticket.profile.endpoint);
+        let candidates = admission["known_addresses"].as_array().unwrap();
+        assert!(!candidates.is_empty() && candidates.len() <= 2);
+        assert!(candidates.iter().all(|sample|sample["addresses"].as_array().unwrap().len() <= 16));
         assert!(!diagnostics.to_string().contains(&ticket.challenge), "diagnostics must not retain admission tickets");
         let retried: Value = serde_json::from_str(&host.accept_join(&ticket.encode().unwrap(), "{}").unwrap()).unwrap();
         assert_eq!(retried["already_member"], true);
