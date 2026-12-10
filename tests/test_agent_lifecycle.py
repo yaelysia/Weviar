@@ -5,12 +5,32 @@ import subprocess
 import sys
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+import codex_app_server
 from codex_app_server import close_process_group
 
 
 @unittest.skipIf(os.name == 'nt', 'Unix non-reaping wait; Windows uses existing Job tests')
 class AgentLifecycleTest(unittest.TestCase):
+    def test_darwin_observer_never_uses_reaping_waitid_fallback(self):
+        for outcome in ([], [SimpleNamespace(flags=0, data=0)], ProcessLookupError()):
+            with self.subTest(outcome=type(outcome).__name__):
+                queue = MagicMock(); queue.__enter__.return_value = queue
+                if isinstance(outcome, BaseException): queue.control.side_effect = outcome
+                else: queue.control.return_value = outcome
+                child = SimpleNamespace(pid=12345, returncode=None, wait=MagicMock())
+                with patch.object(codex_app_server.sys, 'platform', 'darwin'), \
+                     patch.multiple(codex_app_server.select, kqueue=MagicMock(return_value=queue),
+                                    kevent=MagicMock(), KQ_FILTER_PROC=1, KQ_EV_ADD=2, KQ_EV_ONESHOT=4,
+                                    KQ_NOTE_EXIT=8, KQ_EV_ERROR=16, create=True), \
+                     patch.object(codex_app_server.os, 'killpg') as terminate:
+                    close_process_group(child, timeout=.25)
+                terminate.assert_called_once_with(child.pid, signal.SIGKILL)
+                child.wait.assert_called_once_with()
+                self.assertEqual(queue.control.call_args.args[1:], (1, .25))
+
     def test_exited_leader_keeps_exit_status_and_loses_no_descendants(self):
         program = ('import subprocess,sys;'
                    'p=subprocess.Popen([sys.executable,"-c","import time;time.sleep(60)"],'
