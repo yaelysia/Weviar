@@ -47,6 +47,20 @@ class LifetimeTest(unittest.TestCase):
     def test_worker_crash_keeps_reservation_then_cancel_stops_real_writer(self):
         self.crash_worker([sys.executable, '-B', str(ROOT / 'wevia_storage.py')])
 
+    def test_writer_exit_preserves_status_and_releases_lease(self):
+        for code, phase in ((0, 'complete'), (7, 'error')):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                with (folder / 'transfer.log').open('ab', buffering=0) as log:
+                    actual = storage.run_transfer(
+                        [[sys.executable, '-B', '-c', f'import sys;sys.exit({code})']], folder, log)
+                self.assertEqual(actual, phase)
+                records = list(folder.glob('writer-*.json'))
+                self.assertEqual(len(records), 1)
+                record = read_json(records[0])
+                self.assertEqual(record['stage'], 'finished')
+                self.assertFalse(lifetime.lease_busy(folder / record['lease']))
+
     @unittest.skipUnless(os.environ.get('WEVIA_TEST_BINARY'), 'native binary supplied by packaged test job')
     def test_native_worker_receipt_is_recoverable_by_compatibility_node(self):
         self.crash_worker([os.environ['WEVIA_TEST_BINARY'], '__storage-transfer'])
@@ -92,13 +106,23 @@ class LifetimeTest(unittest.TestCase):
                     except FileNotFoundError:
                         pass  # The real writer may remove its partial on exit.
                 return size
-            worker = subprocess.Popen([*launcher, str(folder)], stdin=subprocess.PIPE,
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            worker_errors = folder / 'worker.stderr'
+            with worker_errors.open('wb') as output:
+                worker = subprocess.Popen([*launcher, str(folder)], stdin=subprocess.PIPE,
+                                          stdout=subprocess.DEVNULL, stderr=output)
             worker.stdin.write(json.dumps(dict(commands=[command])).encode())
             worker.stdin.close()
             api = storage.Storage(SimpleNamespace(state=root))
+            def started():
+                if written() >= 3:
+                    return True
+                self.assertIsNone(worker.poll(), 'worker exited before writes: ' +
+                    worker_errors.read_text(errors='replace') + '\n' +
+                    storage.log_tail(folder).decode(errors='replace') + '\n' +
+                    json.dumps(read_json(folder / 'job.json'), ensure_ascii=False))
+                return False
             try:
-                until(lambda: written() >= 3, seconds=12 if rclone is not None else 6)
+                until(started, seconds=12 if rclone is not None else 6)
                 worker.kill()
                 worker.wait(timeout=5)
                 if os.name == 'nt':

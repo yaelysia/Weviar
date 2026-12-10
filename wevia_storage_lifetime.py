@@ -13,6 +13,7 @@ import uuid
 
 from wevia_platform import WINDOWS, BACKGROUND
 from wevia_update import fcntl, read_json, write_json as _write_json
+from wevia_process import wait_unreaped, close_process_group
 
 
 def write_json(path, value):
@@ -200,10 +201,14 @@ class Writer:
     def poll(self):
         if WINDOWS:
             return self.process.poll()
-        value = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        if value is None:
-            return None
-        return value.si_status if value.si_code == os.CLD_EXITED else -value.si_status
+        if self.closed:
+            return self.process.returncode
+        if wait_unreaped(self.process, 0):
+            # Stop descendants before the sole wait releases the leader PID.
+            # macOS kqueue reports exit, while wait() supplies its actual code.
+            self.close()
+            return self.process.returncode
+        return None
 
     def cancel(self):
         if not self.closed:
@@ -226,14 +231,8 @@ class Writer:
         if WINDOWS:
             self.process.close_job()
         else:
-            try:
-                # WNOWAIT has kept the group leader identity owned by us.
-                self.poll()
-            except ChildProcessError:
-                pass
-            else:
-                with suppress(ProcessLookupError):
-                    os.killpg(self.process.pid, signal.SIGKILL)
+            with suppress(ChildProcessError):
+                close_process_group(self.process, timeout=0)
         self.process.wait()
         self.record['stage'] = 'finished'
         write_json(self.path, self.record)

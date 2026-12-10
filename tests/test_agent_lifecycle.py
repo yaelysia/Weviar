@@ -8,7 +8,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import codex_app_server
+import wevia_process
 from codex_app_server import close_process_group
 
 
@@ -22,11 +22,11 @@ class AgentLifecycleTest(unittest.TestCase):
                 if isinstance(outcome, BaseException): queue.control.side_effect = outcome
                 else: queue.control.return_value = outcome
                 child = SimpleNamespace(pid=12345, returncode=None, wait=MagicMock())
-                with patch.object(codex_app_server.sys, 'platform', 'darwin'), \
-                     patch.multiple(codex_app_server.select, kqueue=MagicMock(return_value=queue),
+                with patch.object(wevia_process.sys, 'platform', 'darwin'), \
+                     patch.multiple(wevia_process.select, kqueue=MagicMock(return_value=queue),
                                     kevent=MagicMock(), KQ_FILTER_PROC=1, KQ_EV_ADD=2, KQ_EV_ONESHOT=4,
                                     KQ_NOTE_EXIT=8, KQ_EV_ERROR=16, create=True), \
-                     patch.object(codex_app_server.os, 'killpg') as terminate:
+                     patch.object(wevia_process.os, 'killpg') as terminate:
                     close_process_group(child, timeout=.25)
                 terminate.assert_called_once_with(child.pid, signal.SIGKILL)
                 child.wait.assert_called_once_with()
@@ -37,11 +37,11 @@ class AgentLifecycleTest(unittest.TestCase):
         queue = SimpleNamespace(control=MagicMock(side_effect=OSError('observe failed')),
                                 close=MagicMock())
         child = SimpleNamespace(pid=12345, returncode=None, wait=MagicMock())
-        with patch.object(codex_app_server.sys, 'platform', 'darwin'), \
-             patch.multiple(codex_app_server.select, kqueue=MagicMock(return_value=queue),
+        with patch.object(wevia_process.sys, 'platform', 'darwin'), \
+             patch.multiple(wevia_process.select, kqueue=MagicMock(return_value=queue),
                             kevent=MagicMock(), KQ_FILTER_PROC=1, KQ_EV_ADD=2, KQ_EV_ONESHOT=4,
                             KQ_NOTE_EXIT=8, KQ_EV_ERROR=16, create=True), \
-             patch.object(codex_app_server.os, 'killpg') as terminate:
+             patch.object(wevia_process.os, 'killpg') as terminate:
             with self.assertRaisesRegex(OSError, 'observe failed'):
                 close_process_group(child, timeout=.25)
         queue.close.assert_called_once_with()
@@ -85,7 +85,7 @@ class AgentLifecycleTest(unittest.TestCase):
         child = subprocess.Popen([sys.executable, '-c', 'pass'], start_new_session=True)
         child.wait()
         from unittest.mock import patch
-        with patch('codex_app_server.os.killpg') as kill:
+        with patch('wevia_process.os.killpg') as kill:
             with self.assertRaises(ChildProcessError): close_process_group(child)
             kill.assert_not_called()
 

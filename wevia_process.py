@@ -1,14 +1,80 @@
 """Use the node's terminal session service for background workers."""
 import ctypes
+import errno
 from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
+import time
 
 import wevia_native_system as native
+
+
+def wait_unreaped(child, timeout):
+    """Observe a solely owned Unix child without releasing its process ID."""
+    if child.returncode is not None:
+        raise ChildProcessError(errno.ECHILD, 'child was already reaped')
+    if sys.platform == 'darwin':
+        # CPython does not expose waitid on macOS. EVFILT_PROC observes exit
+        # without consuming wait status; the caller exclusively owns Popen.
+        queue = select.kqueue()
+        try:
+            change = select.kevent(child.pid, filter=select.KQ_FILTER_PROC,
+                                   flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                   fflags=select.KQ_NOTE_EXIT)
+            try:
+                events = queue.control([change], 1, timeout)
+            except ProcessLookupError:
+                # A zombie can leave the kqueue process table before its
+                # parent reaps it. Popen still retains that leader identity.
+                return True
+            if events and events[0].flags & select.KQ_EV_ERROR:
+                if events[0].data != errno.ESRCH:
+                    raise OSError(events[0].data, 'cannot observe child process')
+            return bool(events)
+        finally:
+            queue.close()
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            observed = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except InterruptedError:
+            continue
+        # ECHILD must propagate: its PID no longer belongs to this waiter.
+        if observed is not None or time.monotonic() >= deadline:
+            return observed is not None
+        time.sleep(.02)
+
+
+def close_process_group(child, timeout=2):
+    """Keep the Unix leader waitable until all same-group children are stopped."""
+    if hasattr(child, 'close_job'):
+        child.close_job()
+        child.wait()
+        return
+    observed = wait_unreaped(child, timeout)
+    if child.returncode is not None:
+        raise ChildProcessError(errno.ECHILD, 'child was already reaped')
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin can report EPERM for a group containing only the zombie
+        # leader. It is still ours to reap; never signal after that wait.
+        if not observed:
+            if sys.platform != 'darwin':
+                raise
+            # It may exit between the kqueue timeout and killpg. Reap only if
+            # already stopped; no signal is issued after this check.
+            child.wait(timeout=0)
+            return
+    child.wait()
 
 
 def start_agent(command, **options):
