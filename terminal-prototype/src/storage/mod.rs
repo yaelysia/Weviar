@@ -7,6 +7,7 @@ mod copy;
 mod file_read;
 pub mod helper;
 pub mod listing;
+pub mod lifetime;
 mod locations;
 mod mkdir;
 mod native;

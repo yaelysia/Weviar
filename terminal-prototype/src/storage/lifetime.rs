@@ -1,0 +1,350 @@
+//! A storage-only start gate. The writer inherits a standard-stream lease;
+//! receipts remain active until that lease and the recorded process are gone.
+use crate::agent::transport::ChildGroup;
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+pub(super) fn persist(path: &Path, value: &Value) -> Result<()> {
+    crate::node::write_json(path,value)?;
+    OpenOptions::new().write(true).open(path)?.sync_all()?;
+    #[cfg(unix)] File::open(path.parent().context("缺少复制记录目录。")?)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) enum Lease<'a> { Stdout, Stderr, Log(&'a File) }
+
+pub(super) fn log_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).append(true).create(true);
+    #[cfg(windows)] {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Readers may inspect progress; another writer cannot masquerade as a
+        // free lease while the actual Rclone/OpenSSH still owns this handle.
+        options.share_mode(1 | 4);
+    }
+    options.open(path)
+}
+
+pub(super) struct Launch {
+    command: Command,
+    folder: PathBuf,
+    nonce: String,
+    keep_input: bool,
+    kind: String,
+}
+impl Launch {
+    pub fn new(folder: &Path, kind: &str, program: impl AsRef<OsStr>, keep_input: bool) -> Result<Self> {
+        let nonce = super::rclone::token()?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg("__storage-exec").arg(folder).arg(&nonce)
+            .arg(if keep_input { "pipe" } else { "null" }).arg(program);
+        Ok(Self { command, folder: folder.into(), nonce, keep_input, kind: kind.into() })
+    }
+    pub fn command(&mut self) -> &mut Command { &mut self.command }
+    pub fn spawn(mut self, slot: Lease<'_>) -> Result<Writer> {
+        ensure!(!self.folder.join("cancel").exists(), "复制已取消。");
+        let name = match slot { Lease::Log(_) => "transfer.log".into(), _ => format!("writer-{}.lease", self.nonce) };
+        let lease = match slot { Lease::Log(log) => log.try_clone()?, _ => log_file(&self.folder.join(&name))? };
+        #[cfg(unix)] lease.lock()?;
+        let path = self.folder.join(format!("writer-{}.json", self.nonce));
+        let mut record = json!({"version":1,"nonce":self.nonce,"stage":"prepared","lease":name,"kind":self.kind});
+        persist(&path, &record)?;
+        self.command.stdin(Stdio::piped());
+        match slot {
+            Lease::Stdout => { self.command.stdout(lease.try_clone()?); }
+            Lease::Stderr | Lease::Log(_) => { self.command.stderr(lease.try_clone()?); }
+        }
+        // Even if Job assignment fails on Windows, the blocked launcher sees
+        // EOF when spawn drops its pipe; no real command has been started.
+        let mut group = ChildGroup::spawn(&mut self.command)?;
+        drop(lease);
+        let mut input = group.inner().stdin.take().context("缺少启动管道。")?;
+        let ready = self.folder.join(format!("writer-{}.ready", self.nonce));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let identity = loop {
+            if let Ok(value) = crate::node::json_file(&ready) {
+                ensure!(value["nonce"] == self.nonce && value["pid"].as_u64() == Some(u64::from(group.inner().id())), "复制启动身份不匹配。");
+                break value;
+            }
+            ensure!(!self.folder.join("cancel").exists(), "复制已取消。");
+            ensure!(group.wait_for(Duration::from_millis(20))?.is_none() && Instant::now() < deadline, "复制启动进程未就绪。");
+        };
+        record["identity"] = identity;
+        record["stage"] = json!("armed");
+        persist(&path, &record)?;
+        ensure!(!self.folder.join("cancel").exists(), "复制已取消。");
+        input.write_all(self.nonce.as_bytes())?;
+        input.flush()?;
+        let input = self.keep_input.then_some(input);
+        Ok(Writer { group: Some(group), input, path, record })
+    }
+}
+
+pub(super) struct Writer {
+    group: Option<ChildGroup>,
+    pub input: Option<ChildStdin>,
+    path: PathBuf,
+    record: Value,
+}
+impl Writer {
+    pub fn stdout(&mut self) -> Option<ChildStdout> { self.group.as_mut()?.inner().stdout.take() }
+    pub fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.group.as_mut().unwrap().wait_for(Duration::ZERO)
+    }
+    pub fn cancel(&mut self) -> io::Result<()> {
+        self.input.take();
+        #[cfg(unix)] {
+            // This is our unreaped leader; ChildGroup retains ownership until
+            // Drop kills remaining group members and performs the sole wait.
+            let pid = self.group.as_mut().unwrap().inner().id();
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
+            let _ = self.group.as_mut().unwrap().wait_for(Duration::from_secs(4))?;
+        }
+        self.group.take();
+        Ok(())
+    }
+}
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.input.take();
+        self.group.take(); // group shutdown precedes the finished receipt
+        self.record["stage"] = json!("finished");
+        let _ = persist(&self.path, &self.record);
+    }
+}
+
+/// Private CLI entry. No actual command can run before armed is durable and a
+/// complete nonce frame arrives. Reading exactly the frame preserves SSH stdin.
+pub fn launch(args: &[OsString]) -> Result<()> {
+    ensure!(args.len() >= 4, "无效的复制启动参数。");
+    let folder = Path::new(&args[0]);
+    let nonce = args[1].to_str().filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())).context("启动标识无效。")?;
+    let path = folder.join(format!("writer-{nonce}.json"));
+    let record = crate::node::json_file(&path)?;
+    ensure!(record["nonce"] == nonce && record["stage"] == "prepared", "启动记录无效。");
+    let mut identity = identity(std::process::id())?.context("无法确认复制启动身份。")?;
+    identity["nonce"] = json!(nonce);
+    persist(&folder.join(format!("writer-{nonce}.ready")), &identity)?;
+    let mut frame = [0u8; 32];
+    io::stdin().read_exact(&mut frame)?;
+    ensure!(frame == nonce.as_bytes() && !folder.join("cancel").exists(), "复制启动已撤回。");
+    let armed = crate::node::json_file(&path)?;
+    ensure!(armed["stage"] == "armed" && armed["identity"] == identity, "复制启动未登记。");
+    let mut command = Command::new(&args[3]);
+    command.args(&args[4..]);
+    if args[2] == "null" { command.stdin(Stdio::null()); }
+    else { ensure!(args[2] == "pipe", "启动管道模式无效。"); }
+    #[cfg(unix)] {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec().into())
+    }
+    #[cfg(windows)] {
+        // The launcher was assigned to the worker-owned kill-on-close Job
+        // before GO; its child inherits that membership and all three streams.
+        let status = command.status()?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+fn missing(error: io::Error) -> io::Result<Option<Value>> {
+    #[cfg(unix)] let gone = error.raw_os_error() == Some(libc::ESRCH);
+    #[cfg(windows)] let gone = error.raw_os_error() == Some(87);
+    if error.kind() == io::ErrorKind::NotFound || gone { Ok(None) } else { Err(error) }
+}
+
+#[cfg(target_os="linux")]
+fn identity(pid: u32) -> io::Result<Option<Value>> {
+    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) { Ok(s)=>s, Err(e)=>return missing(e) };
+    let tail = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?.1;
+    let fields: Vec<_> = tail.split_whitespace().collect();
+    if fields.first().is_some_and(|s| matches!(*s,"Z"|"X")) { return Ok(None); }
+    let birth = fields.get(19).ok_or(io::ErrorKind::InvalidData)?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    Ok(Some(json!({"pid":pid,"birth":birth,"boot":boot.trim()})))
+}
+#[cfg(target_os="macos")]
+fn identity(pid: u32) -> io::Result<Option<Value>> {
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of_val(&info) as i32;
+        if libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) != size {
+            return missing(io::Error::last_os_error());
+        }
+        if info.pbi_status == 5 { return Ok(None); } // SZOMB
+        Ok(Some(json!({"pid":pid,"birth":format!("{}:{}",info.pbi_start_tvsec,info.pbi_start_tvusec),"boot":"darwin"})))
+    }
+}
+#[cfg(windows)]
+fn identity(pid: u32) -> io::Result<Option<Value>> {
+    use windows_sys::Win32::{Foundation::*,System::Threading::*};
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() { return missing(io::Error::last_os_error()); }
+        let (mut created,mut exited,mut kernel,mut user): (FILETIME,FILETIME,FILETIME,FILETIME)=std::mem::zeroed();
+        let ok = GetProcessTimes(handle,&mut created,&mut exited,&mut kernel,&mut user);
+        CloseHandle(handle);
+        if ok == 0 { return Err(io::Error::last_os_error()); }
+        if exited.dwLowDateTime != 0 || exited.dwHighDateTime != 0 { return Ok(None); }
+        let birth = ((created.dwHighDateTime as u64)<<32) | created.dwLowDateTime as u64;
+        Ok(Some(json!({"pid":pid,"birth":birth.to_string(),"boot":"windows"})))
+    }
+}
+fn matches(expected: &Value, actual: &Value) -> bool {
+    ["pid","birth","boot"].iter().all(|k| !expected[k].is_null() && expected[k] == actual[k])
+}
+
+// Recovered processes are no longer waitable children. Signal the OS object,
+// never a bare PID that could be replaced after the birth check.
+fn signal_identity(expected: &Value, force: bool) -> io::Result<()> {
+    let pid = expected["pid"].as_u64().and_then(|n|u32::try_from(n).ok()).filter(|n|*n>1).ok_or(io::ErrorKind::InvalidData)?;
+    #[cfg(target_os="linux")] {
+        use std::os::fd::{FromRawFd,AsRawFd,OwnedFd};
+        let raw=unsafe {libc::syscall(libc::SYS_pidfd_open,pid as libc::pid_t,0u32)};
+        if raw<0 { let e=io::Error::last_os_error(); return if e.raw_os_error()==Some(libc::ESRCH) {Ok(())}else{Err(e)}; }
+        let fd=unsafe {OwnedFd::from_raw_fd(raw as i32)};
+        if !identity(pid)?.as_ref().is_some_and(|v|matches(expected,v)) {return Ok(());}
+        let result=unsafe {libc::syscall(libc::SYS_pidfd_send_signal,fd.as_raw_fd(),if force {libc::SIGKILL}else{libc::SIGTERM},std::ptr::null::<libc::siginfo_t>(),0u32)};
+        if result<0 && io::Error::last_os_error().raw_os_error()!=Some(libc::ESRCH) {return Err(io::Error::last_os_error());}
+        Ok(())
+    }
+    #[cfg(target_os="macos")] {
+        #[repr(C)] struct Unique { uuid:[u8;16], unique:u64, parent:u64, version:i32, reserved:[u8;20] }
+        unsafe {
+            type Signal=unsafe extern "C" fn(*const u32,i32)->i32;
+            let api=libc::dlsym(libc::RTLD_DEFAULT,b"proc_signal_with_audittoken\0".as_ptr().cast());
+            if api.is_null(){return Err(io::ErrorKind::Unsupported.into());}
+            let mut info:Unique=std::mem::zeroed(); let size=std::mem::size_of_val(&info) as i32;
+            if libc::proc_pidinfo(pid as i32,17,0,(&mut info as *mut Unique).cast(),size)!=size{return Err(io::Error::last_os_error());}
+            if !identity(pid)?.as_ref().is_some_and(|v|matches(expected,v)){return Ok(());}
+            let mut audit=[0u32;8];audit[5]=pid;audit[7]=info.version as u32;
+            let send:Signal=std::mem::transmute(api);
+            let error=send(audit.as_ptr(),if force{libc::SIGKILL}else{libc::SIGTERM});
+            if error==0 || error==libc::ESRCH {Ok(())}else{Err(io::Error::from_raw_os_error(error))}
+        }
+    }
+    #[cfg(windows)] {
+        use windows_sys::Win32::{Foundation::*,System::Threading::*};
+        unsafe {
+            let handle=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_TERMINATE,0,pid);
+            if handle.is_null(){return Err(io::Error::last_os_error());}
+            let (mut start,mut end,mut kernel,mut user):(FILETIME,FILETIME,FILETIME,FILETIME)=std::mem::zeroed();
+            let ok=GetProcessTimes(handle,&mut start,&mut end,&mut kernel,&mut user);
+            let birth=(((start.dwHighDateTime as u64)<<32)|start.dwLowDateTime as u64).to_string();
+            let result=if ok!=0 && expected["birth"]==birth {TerminateProcess(handle,1)}else{1};
+            CloseHandle(handle);
+            if result==0 {Err(io::Error::last_os_error())}else{Ok(())}
+        }
+    }
+}
+
+fn lease_busy(path: &Path) -> io::Result<bool> {
+    let file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f)=>f,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(false),
+        #[cfg(windows)] Err(e) if e.raw_os_error()==Some(32)=>return Ok(true),
+        Err(e)=>return Err(e),
+    };
+    #[cfg(unix)] {
+        match file.try_lock() {
+            Ok(())=>Ok(false),
+            Err(std::fs::TryLockError::WouldBlock)=>Ok(true),
+            Err(std::fs::TryLockError::Error(e))=>Err(e),
+        }
+    }
+    #[cfg(windows)] { drop(file); Ok(false) }
+}
+
+/// Call only while holding a free worker.lock. The returned value is active
+/// when any guarded writer remains, or evidence cannot be read safely.
+pub(super) fn recover(folder: &Path, row: &mut Value) -> Result<bool> {
+    let mut active=false;
+    let mut unknown=None;
+    let cancel=folder.join("cancel").exists();
+    for entry in fs::read_dir(folder)? {
+        let entry=entry?; let name=entry.file_name(); let name=name.to_string_lossy();
+        if !(name.starts_with("writer-") && name.ends_with(".json")) {continue;}
+        let result=(||->Result<bool>{
+            let mut record=crate::node::json_file(&entry.path())?;
+            let lease=record["lease"].as_str().filter(|s|!s.contains(['/', '\\']) && *s!=".." ).context("复制租约无效。")?;
+            let busy=lease_busy(&folder.join(lease))?;
+            let expected=&record["identity"];
+            let pid=expected["pid"].as_u64().and_then(|n|u32::try_from(n).ok());
+            let live=pid.map(identity).transpose()?.flatten().is_some_and(|v|matches(expected,&v));
+            if cancel && live {
+                let now=super::runtime::now();
+                let sent=record["cancel_sent"].as_f64();
+                signal_identity(expected,sent.is_some_and(|t|now-t>=4.0))?;
+                if sent.is_none(){record["cancel_sent"]=json!(now);persist(&entry.path(),&record)?;}
+            }
+            Ok(busy || live)
+        })();
+        match result {Ok(busy)=>active|=busy,Err(error)=>{active=true;unknown=Some(error.to_string());}}
+    }
+    // A remote helper receipt is required even after the local SSH has exited.
+    let remote=folder.join("helper.json");
+    if remote.exists() {
+        match crate::node::json_file(&remote) {
+            Ok(r) if r["started"]==true && r["terminal"]!=true=>{active=true;unknown.get_or_insert("等待接收设备确认复制已停止。".into());}
+            Err(error)=>{active=true;unknown=Some(error.to_string());}
+            _=>{}
+        }
+    }
+    if active {
+        row["phase"]=json!("running");
+        row["lifecycle"]=json!(if unknown.is_some(){"unknown"}else{"recovering"});
+        row["cancel_requested"]=json!(cancel);
+        if let Some(error)=unknown {row["lifecycle_error"]=json!(error);}
+    } else { row["lifecycle"]=json!("finished"); row.as_object_mut().map(|m|m.remove("lifecycle_error")); }
+    Ok(active)
+}
+
+/// Upgrade only active legacy tasks, or interrupted tasks with a currently
+/// observed writable log handle. A historical error by itself is never live.
+pub(super) fn legacy(folder: &Path, row: &mut Value) -> Result<bool> {
+    let interrupted = row["failure"]["code"] == "interrupted"
+        || row["error"] == "复制进程已中断。已写入的文件保留，可查看文件明细。";
+    if row["phase"] != "running" && !interrupted { return Ok(false); }
+    #[cfg(target_os="linux")] {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(log) = fs::metadata(folder.join("transfer.log")) {
+            for process in fs::read_dir("/proc")?.flatten() {
+                let Some(pid) = process.file_name().to_str().and_then(|v|v.parse::<u32>().ok()) else { continue };
+                if process.metadata().is_ok_and(|m|m.uid()!=unsafe{libc::geteuid()}) { continue; }
+                let Ok(files) = fs::read_dir(process.path().join("fd")) else { continue };
+                let writable = files.flatten().any(|fd| {
+                    if !fs::metadata(fd.path()).is_ok_and(|m|m.dev()==log.dev() && m.ino()==log.ino()) {return false;}
+                    fs::read_to_string(process.path().join("fdinfo").join(fd.file_name())).ok()
+                        .and_then(|s| s.lines().find_map(|l|l.strip_prefix("flags:").and_then(|v|u32::from_str_radix(v.trim(),8).ok())))
+                        .is_some_and(|flags| flags & 3 != 0)
+                });
+                if writable {
+                    if let Some(identity) = identity(pid)? {
+                        let nonce = super::rclone::token()?;
+                        persist(&folder.join(format!("writer-{nonce}.json")), &json!({"version":1,"nonce":nonce,"stage":"armed","kind":"legacy","lease":"transfer.log","identity":identity}))?;
+                        row["lifetime_version"] = json!(1);
+                        return recover(folder,row);
+                    }
+                }
+            }
+        }
+        // A previous boot cannot retain a process from this receipt.
+        if let Ok(uptime) = fs::read_to_string("/proc/uptime") {
+            if let Some(up) = uptime.split_whitespace().next().and_then(|n|n.parse::<f64>().ok()) {
+                if row["created"].as_f64().is_some_and(|n|n < super::runtime::now()-up-1.0) { return Ok(false); }
+            }
+        }
+    }
+    if row["phase"] == "running" && row["started"] == true {
+        row["lifecycle"] = json!("unknown");
+        row["lifecycle_error"] = json!("旧复制任务没有写者身份记录，暂时无法确认已停止。");
+        row["cancel_requested"] = json!(folder.join("cancel").exists());
+        return Ok(true);
+    }
+    Ok(false)
+}

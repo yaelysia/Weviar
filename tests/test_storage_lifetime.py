@@ -1,0 +1,113 @@
+"""Synthetic local subprocesses exercise copy ownership without network access."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+
+import wevia_storage as storage
+import wevia_storage_lifetime as lifetime
+from wevia_update import write_json, read_json
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def until(condition, seconds=6):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        result = condition()
+        if result:
+            return result
+        time.sleep(.03)
+    raise AssertionError('condition did not become true')
+
+
+class LifetimeTest(unittest.TestCase):
+    def test_partial_go_never_runs_target(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            nonce = 'a' * 32
+            target = folder / 'unexpected'
+            write_json(folder / f'writer-{nonce}.json', dict(nonce=nonce, stage='prepared'))
+            child = subprocess.Popen([sys.executable, '-B', str(ROOT / 'wevia_storage_lifetime.py'),
+                str(folder), nonce, sys.executable, '-c', 'from pathlib import Path;Path(__import__("sys").argv[1]).touch()', str(target)],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            until(lambda: (folder / f'writer-{nonce}.ready').exists())
+            child.stdin.write(b'a' * 10)
+            child.stdin.close()
+            child.wait(timeout=5)
+            self.assertNotEqual(child.returncode, 0)
+            self.assertFalse(target.exists())
+
+    @unittest.skipIf(os.name == 'nt', 'SIGKILL fault injection is Unix-specific')
+    def test_worker_crash_keeps_reservation_then_cancel_stops_real_writer(self):
+        self.crash_worker([sys.executable, '-B', str(ROOT / 'wevia_storage.py')])
+
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_BINARY'), 'native binary supplied by packaged test job')
+    @unittest.skipIf(os.name == 'nt', 'SIGKILL fault injection is Unix-specific')
+    def test_native_worker_receipt_is_recoverable_by_compatibility_node(self):
+        self.crash_worker([os.environ['WEVIA_TEST_BINARY'], '__storage-transfer'])
+
+    def crash_worker(self, launcher):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            identifier = 'b' * 32
+            folder = root / 'storage-transfers' / identifier
+            folder.mkdir(parents=True)
+            row = dict(phase='running', created=time.time(), id=identifier, lifetime_version=1,
+                       name='fixture', target=str(root / 'target'), directory=False)
+            write_json(folder / 'job.json', row)
+            script = ('import sys,time,json; f=open(sys.argv[1],"ab",buffering=0);'
+                      '\nfor n in range(1000):\n f.write(b"x"); print(json.dumps({"stats":{"bytes":n+1}}),file=sys.stderr,flush=True);time.sleep(.02)')
+            worker = subprocess.Popen([*launcher, str(folder)], stdin=subprocess.PIPE,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            worker.stdin.write(json.dumps(dict(commands=[[sys.executable, '-B', '-c', script, str(root / 'target')]])).encode())
+            worker.stdin.close()
+            api = storage.Storage(SimpleNamespace(state=root))
+            try:
+                until(lambda: (root / 'target').exists() and (root / 'target').stat().st_size >= 3)
+                worker.kill()
+                worker.wait(timeout=5)
+                status = api.status()['jobs'][0]
+                self.assertEqual(status['phase'], 'running')
+                self.assertEqual(status['lifecycle'], 'recovering')
+                self.assertTrue(api.copying())
+                api.cancel(identifier)
+                api.cancel(identifier)
+                until(lambda: api.status()['jobs'][0]['phase'] == 'cancelled')
+                self.assertFalse(api.copying())
+                size = (root / 'target').stat().st_size
+                time.sleep(.08)
+                self.assertEqual((root / 'target').stat().st_size, size)
+            finally:
+                (folder / 'cancel').touch()
+                with __import__('contextlib').suppress(Exception):
+                    until(lambda: not lifetime.recover(folder, read_json(folder / 'job.json')))
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.wait()
+                api.close()
+
+    def test_finished_historical_interruption_does_not_reopen_reservation(self):
+        with tempfile.TemporaryDirectory() as name:
+            row = dict(phase='error', created=time.time(), failure={'code': 'interrupted'})
+            self.assertFalse(lifetime.legacy(Path(name), row))
+            self.assertEqual(row['phase'], 'error')
+
+    def test_unreadable_helper_receipt_keeps_the_reservation(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder=Path(name)
+            write_json(folder/'job.json',dict(phase='running',started=True,lifetime_version=1,created=0))
+            (folder/'helper.json').write_text('{',encoding='utf-8')
+            row=lifetime.receipt(folder)
+            self.assertEqual(row['phase'],'running')
+            self.assertEqual(row['lifecycle'],'unknown')
+
+
+if __name__ == '__main__':
+    unittest.main()

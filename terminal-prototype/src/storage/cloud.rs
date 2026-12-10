@@ -185,7 +185,8 @@ impl Ledger {
             CREATE INDEX IF NOT EXISTS traffic_period ON traffic(month,remote,direction);
             CREATE TABLE IF NOT EXISTS traffic_minutes(job TEXT NOT NULL,remote TEXT NOT NULL,direction TEXT NOT NULL,
             minute INTEGER NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(job,remote,direction,minute));
-            CREATE INDEX IF NOT EXISTS traffic_minutes_remote ON traffic_minutes(remote,minute,direction);")?;
+            CREATE INDEX IF NOT EXISTS traffic_minutes_remote ON traffic_minutes(remote,minute,direction);
+            CREATE TABLE IF NOT EXISTS traffic_settlements(job TEXT PRIMARY KEY, log_stamp TEXT NOT NULL);")?;
         if !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('traffic') WHERE name='timed')",
             [],
@@ -285,7 +286,12 @@ impl Ledger {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            if let Some((count, true, uncertain)) = stored {
+            let stamp = std::fs::metadata(folder.join(id).join("transfer.log")).ok().and_then(|m| {
+                Some(format!("{}:{}", m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()))
+            });
+            let previous: Option<String> = db.query_row("SELECT log_stamp FROM traffic_settlements WHERE job=?", [id], |r|r.get(0)).optional()?;
+            let repair = stamp.is_some() && stamp != previous && (job["lifetime_version"] == 1 || job["failure"]["code"] == "interrupted");
+            if let Some((count, true, uncertain)) = stored.filter(|_| !repair) {
                 if count != 0
                     || !uncertain
                     || db.query_row(
@@ -328,11 +334,17 @@ impl Ledger {
             for (remote, direction) in remotes {
                 db.execute("INSERT OR REPLACE INTO traffic(job,remote,direction,month,bytes,uncertain,timed) VALUES(?,?,?,?,?,?,?)",
                     params![id,remote,direction,month,count.unwrap_or(0),uncertain,timed])?;
+                if timed {
+                    db.execute("DELETE FROM traffic_minutes WHERE job=? AND remote=? AND direction=?", params![id,remote,direction])?;
+                }
                 let mut insert =
                     db.prepare_cached("INSERT OR REPLACE INTO traffic_minutes VALUES(?,?,?,?,?)")?;
                 for (at, n) in &buckets {
                     insert.execute(params![id, remote, direction, at, n])?;
                 }
+            }
+            if let Some(stamp) = stamp {
+                db.execute("INSERT OR REPLACE INTO traffic_settlements VALUES(?,?)", params![id,stamp])?;
             }
             self.scans.remove(id);
         }
@@ -385,7 +397,7 @@ impl Ledger {
                 let mut result = usage(&tx, remote, &policy, now, |direction| {
                     active
                         .get(&(remote, direction))
-                        .and_then(|id| ledger.scans.get(*id))
+                        .and_then(|id| ledger.scans.get(*id).map(|scan|(*id,scan)))
                 })?;
                 result["name"] = json!(remote);
                 result["policy"] = policy;
@@ -506,7 +518,7 @@ fn usage<'a>(
     remote: &str,
     p: &Value,
     now: f64,
-    active: impl Fn(&'static str) -> Option<&'a Scan>,
+    active: impl Fn(&'static str) -> Option<(&'a str,&'a Scan)>,
 ) -> Result<Value> {
     let shift = shift(p)?;
     let date = DateTime::<Utc>::from_timestamp(now.floor() as i64 + 60 * shift, 0)
@@ -554,23 +566,52 @@ fn usage<'a>(
         monthly += old;
         legacy += old;
         uncertain += timed_uncertain(db, remote, dir, day.min(month), last, &period)?;
-        let run = active(dir);
-        if let Some(s) = run {
-            for (&minute, &bytes) in &s.buckets {
-                if (day..=last).contains(&minute) {
-                    today += bytes;
-                }
-                if (month..=last).contains(&minute) {
-                    monthly += bytes;
-                }
+        let run_with_id = active(dir);
+        let run = run_with_id.map(|(_,scan)|scan);
+        let mut active_count = run.and_then(|scan|scan.count).unwrap_or(0);
+        if let Some((id,s)) = run_with_id {
+            let mut buckets = s.buckets.clone();
+            let stored: Option<(u64,bool,bool,String)> = db.query_row(
+                "SELECT bytes,timed,uncertain,month FROM traffic WHERE job=? AND remote=? AND direction=?",
+                params![id,remote,dir],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+            let mut present = false;
+            let mut in_window = false;
+            let mut q = db.prepare_cached("SELECT minute,bytes FROM traffic_minutes WHERE job=? AND remote=? AND direction=?")?;
+            for row in q.query_map(params![id,remote,dir],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,u64>(1)?)))? {
+                let (minute,bytes) = row?;
+                present = true;
+                in_window |= (day.min(month)..=last).contains(&minute);
+                if (day..=last).contains(&minute) { today = today.saturating_sub(bytes); }
+                if (month..=last).contains(&minute) { monthly = monthly.saturating_sub(bytes); }
                 if (first..=last).contains(&minute) {
-                    let i = ((minute - first) / 1440) as usize;
-                    history[i][dir] = json!(history[i][dir].as_u64().unwrap_or(0) + bytes);
+                    let i=((minute-first)/1440) as usize;
+                    history[i][dir]=json!(history[i][dir].as_u64().unwrap_or(0).saturating_sub(bytes));
+                }
+                buckets.entry(minute).and_modify(|n|*n=(*n).max(bytes)).or_insert(bytes);
+            }
+            let mut estimated=s.uncertain;
+            if let Some((count,timed,failure,stored_month))=stored {
+                active_count=active_count.max(count);
+                let in_month=stored_month==period;
+                if !timed && in_month { monthly=monthly.saturating_sub(count); legacy=legacy.saturating_sub(count); }
+                if failure && ((!timed && in_month) || (timed && (in_window || (count==0 && !present && in_month)))) {
+                    uncertain=uncertain.saturating_sub(1);
+                }
+                estimated|=failure;
+                let missing=count.saturating_sub(buckets.values().sum());
+                if missing>0 && in_month { *buckets.entry(month).or_default()+=missing; estimated=true; }
+            }
+            for (&minute,&bytes) in &buckets {
+                if (day..=last).contains(&minute) { today += bytes; }
+                if (month..=last).contains(&minute) { monthly += bytes; }
+                if (first..=last).contains(&minute) {
+                    let i=((minute-first)/1440) as usize;
+                    history[i][dir]=json!(history[i][dir].as_u64().unwrap_or(0)+bytes);
                 }
             }
-            uncertain += u64::from(s.uncertain);
+            uncertain += u64::from(estimated);
         }
-        out[dir] = json!({"today":today,"bytes":monthly,"active":run.and_then(|s|s.count).unwrap_or(0),
+        out[dir] = json!({"today":today,"bytes":monthly,"active":active_count,
             "running":run.is_some(),"speed":run.map_or(Some(0),|s|s.speed),"uncertain":uncertain,
             "remaining":p[format!("{dir}_limit")].as_u64().map(|n|n.saturating_sub(monthly)),
             "day_remaining":p[format!("{dir}_day_limit")].as_u64().map(|n|n.saturating_sub(today))});
@@ -582,6 +623,34 @@ fn usage<'a>(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn recovered_writer_keeps_tail_without_double_billing() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let root=temp.path();
+        std::fs::create_dir(root.join("tail"))?;
+        let now=chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")?.timestamp() as f64;
+        let row=json!({"id":"tail","phase":"error","created":now-60.0,"cloud_month":"2026-12","lifetime_version":1,
+            "failure":{"code":"interrupted"},"destination":{"source":"remote/a"}});
+        let sample=|count|->Result<()> {
+            let mut log=std::fs::OpenOptions::new().append(true).create(true).open(root.join("tail/transfer.log"))?;
+            writeln!(log,"{}",json!({"time":"2026-12-10T12:00:00Z","stats":{"bytes":count}}))?;Ok(())
+        };
+        let mut ledger=Ledger::new(root);
+        sample(10)?;
+        assert_eq!(ledger.summary(&["a".into()],&[row.clone()],root,now)?["remotes"][0]["usage"]["upload"]["bytes"],10);
+        sample(35)?;
+        let mut active=row.clone();active["phase"]=json!("running");
+        let current=ledger.summary(&["a".into()],&[active],root,now)?;
+        assert_eq!(current["remotes"][0]["usage"]["upload"]["bytes"],35);
+        assert_eq!(current["remotes"][0]["usage"]["upload"]["uncertain"],1);
+        sample(55)?;
+        for _ in 0..2 {
+            assert_eq!(ledger.summary(&["a".into()],&[row.clone()],root,now)?["remotes"][0]["usage"]["upload"]["bytes"],55);
+        }
+        assert_eq!(Ledger::new(root).summary(&["a".into()],&[],root,now)?["remotes"][0]["usage"]["upload"]["bytes"],55);
+        Ok(())
+    }
 
     #[test]
     fn timed_uncertainty_preserves_legacy_empty_and_cross_period_receipts() -> Result<()> {

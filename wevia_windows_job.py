@@ -67,7 +67,7 @@ def resume_main_thread(pid):
 
 
 class JobProcess(subprocess.Popen):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, gated=False, **kwargs):
         handle = create_job(None, None)
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -76,12 +76,16 @@ class JobProcess(subprocess.Popen):
             limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             if not set_limits(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
                 raise ctypes.WinError(ctypes.get_last_error())
-            kwargs['creationflags'] = kwargs.get('creationflags', 0) | 4  # CREATE_SUSPENDED
+            if not gated:
+                kwargs['creationflags'] = kwargs.get('creationflags', 0) | 4  # CREATE_SUSPENDED
+            # A gated launcher reads no command before the caller sends GO.
+            # Starting it unsuspended lets pipe EOF close the assignment window.
             super().__init__(*args, **kwargs)
             try:
                 if not assign_job(handle, int(self._handle)):
                     raise ctypes.WinError(ctypes.get_last_error())
-                resume_main_thread(self.pid)
+                if not gated:
+                    resume_main_thread(self.pid)
             except BaseException:
                 self.kill()
                 self.wait()

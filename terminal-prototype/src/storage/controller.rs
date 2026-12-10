@@ -6,33 +6,20 @@ use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 const HANDSHAKE: Duration = Duration::from_secs(25);
-fn command(program: &str) -> Command {
-    #[allow(unused_mut)]
-    let mut c = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x08000000);
-    }
-    c
-}
 fn probe(args: &[String], cancel: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     let mut output = tempfile::tempfile()?;
-    let mut child = command(&args[0])
-        .args(&args[1..])
-        .stdin(Stdio::null())
-        .stdout(output.try_clone()?)
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut launch = super::lifetime::Launch::new(cancel.parent().unwrap(), "probe", &args[0], false)?;
+    launch.command().args(&args[1..]).stdout(output.try_clone()?);
+    let mut child = launch.spawn(super::lifetime::Lease::Stderr)?;
     let deadline = Instant::now() + HANDSHAKE;
     loop {
-        if let Some(s) = child.try_wait()? {
+        if let Some(s) = child.poll()? {
             if !s.success() || output.metadata()?.len() > limit {
                 return Ok(None);
             }
@@ -42,7 +29,7 @@ fn probe(args: &[String], cancel: &Path, limit: u64) -> Result<Option<Vec<u8>>> 
             return Ok(Some(data));
         }
         if cancel.exists() || Instant::now() > deadline || output.metadata()?.len() > limit {
-            super::transfer::cancel(&mut child)?;
+            child.cancel()?;
             return Ok(None);
         }
         thread::sleep(Duration::from_millis(25));
@@ -142,8 +129,8 @@ fn verify(plan: &Value, hello: &Value, cancel: &Path) -> Result<bool> {
 
 fn pack(plan: &Value, archive: &Path, cancel: &Path) -> Result<bool> {
     let exe = plan["rclone"].as_str().context("缺少 Rclone")?;
-    let mut child = command(exe)
-        .args([
+    let mut launch = super::lifetime::Launch::new(cancel.parent().unwrap(), "archive", exe, false)?;
+    launch.command().args([
             "archive",
             "create",
             "--format",
@@ -152,11 +139,9 @@ fn pack(plan: &Value, archive: &Path, cancel: &Path) -> Result<bool> {
             "--",
             plan["source"].as_str().unwrap(),
         ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdout = child.stdout.take().unwrap();
+        .stdout(Stdio::piped());
+    let mut child = launch.spawn(super::lifetime::Lease::Stderr)?;
+    let mut stdout = child.stdout().unwrap();
     let mut file = File::create_new(archive)?;
     let (tx, rx) = mpsc::channel();
     let writer = thread::spawn(move || {
@@ -168,11 +153,11 @@ fn pack(plan: &Value, archive: &Path, cancel: &Path) -> Result<bool> {
         result
     });
     let result = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = child.poll()? {
             break status.success();
         }
         if cancel.exists() || rx.try_recv() == Ok(false) {
-            super::transfer::cancel(&mut child)?;
+            child.cancel()?;
             break false;
         }
         thread::sleep(Duration::from_millis(40));
@@ -181,7 +166,7 @@ fn pack(plan: &Value, archive: &Path, cancel: &Path) -> Result<bool> {
 }
 
 struct Session {
-    child: Child,
+    child: super::lifetime::Writer,
     input: Option<ChildStdin>,
     rx: mpsc::Receiver<Value>,
 }
@@ -189,17 +174,15 @@ impl Session {
     fn open(plan: &Value, folder: &Path, log: &File) -> Result<Self> {
         let args: Vec<String> = serde_json::from_value(plan["ssh"].clone())?;
         let (p, args) = args.split_first().context("缺少 SSH 程序。")?;
-        let mut child = command(p)
-            .args(args)
+        let mut launch = super::lifetime::Launch::new(folder, "helper", p, true)?;
+        launch.command().args(args)
             .arg(helper::helper_command(
                 plan["platform"].as_str().unwrap_or(""),
             ))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(log.try_clone()?)
-            .spawn()?;
-        let input = child.stdin.take();
-        let stdout = child.stdout.take().unwrap();
+            .stdout(Stdio::piped());
+        let mut child = launch.spawn(super::lifetime::Lease::Log(log))?;
+        let input = child.input.take();
+        let stdout = child.stdout().unwrap();
         let notice = (plan["proof_notice"] == true).then(|| folder.join("proofs.done"));
         let (tx, rx) = mpsc::sync_channel(2);
         thread::spawn(move || {
@@ -235,18 +218,22 @@ impl Drop for Session {
         self.input.take();
         let end = Instant::now() + Duration::from_secs(4);
         while Instant::now() < end {
-            if self.child.try_wait().ok().flatten().is_some() {
+            if self.child.poll().ok().flatten().is_some() {
                 return;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        let _ = super::transfer::cancel(&mut self.child);
+        let _ = self.child.cancel();
     }
 }
 
 pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<&'static str>> {
     let cancel = folder.join("cancel");
     let mut started = false;
+    let nonce = super::rclone::token()?;
+    let helper_path = folder.join("helper.json");
+    let mut receipt = json!({"nonce":nonce,"endpoint":plan["endpoint"],"connection":plan["connection"],"platform":plan["platform"],"started":false,"terminal":false});
+    super::lifetime::persist(&helper_path, &receipt)?;
     let result = (|| -> Result<Option<&'static str>> {
         let mut packed = None;
         let entries = if plan["op"] == "upload" {
@@ -265,7 +252,7 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
             return Ok(Some("cancelled"));
         }
         let mut ssh = Session::open(plan, folder, log)?;
-        let mut request = json!({"op":plan["op"],"directory":plan["directory"],"source":plan["source"],
+        let mut request = json!({"lifetime_nonce":nonce,"op":plan["op"],"directory":plan["directory"],"source":plan["source"],
             "folder":plan["folder"],"target":plan["target"],"sourceStat":plan["sourceStat"]});
         if plan["proof_notice"] == true {
             request["proof_notice"] = json!(true);
@@ -285,7 +272,13 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
                 Err(_) => return Ok(None),
             }
         };
-        if hello["protocol"] != 2 || !verify(plan, &hello, &cancel)? {
+        if hello["protocol"] != 2 || hello["lifetime_receipt"] != 1 {
+            // A legacy helper cannot provide this nonce's receipt. Do not
+            // schedule an endless unsupported recovery probe after fallback.
+            fs::remove_file(&helper_path)?;
+            return Ok(None);
+        }
+        if hello["lifetime_nonce"] != nonce || !verify(plan, &hello, &cancel)? {
             return Ok(None);
         }
         if plan["proof_notice"] == true && hello["proof_notice"] != true {
@@ -319,6 +312,8 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
             .map(|(_, p)| p.metadata().map(|m| m.len()))
             .transpose()?
             .unwrap_or(0);
+        receipt["started"] = json!(true);
+        super::lifetime::persist(&helper_path, &receipt)?;
         started = true;
         helper::send(
             ssh.input.as_mut().unwrap(),
@@ -365,7 +360,7 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
             }));
         }
         loop {
-            if let Some(status) = ssh.child.try_wait()? {
+            if let Some(status) = ssh.child.poll()? {
                 let reply = ssh
                     .rx
                     .recv_timeout(Duration::from_secs(1))
@@ -373,10 +368,10 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
                 if let Some(join) = sender.take() {
                     let _ = join.join();
                 }
-                if status.code() == Some(2) && reply == json!({"declined":true}) {
-                    return Ok(None);
-                }
                 if status.success() && reply == json!({"complete":true}) {
+                    receipt["terminal"] = json!(true);
+                    receipt["phase"] = json!("complete");
+                    super::lifetime::persist(&helper_path, &receipt)?;
                     return Ok(Some("complete"));
                 }
                 return Ok(Some("error"));
@@ -384,7 +379,7 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
             if cancel.exists() {
                 ssh.input.take();
                 if sender.is_some() {
-                    super::transfer::cancel(&mut ssh.child)?;
+                    ssh.child.cancel()?;
                 }
                 if let Some(join) = sender.take() {
                     let _ = join.join();
@@ -405,4 +400,42 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
         }
         Err(_) => Ok(None),
     }
+}
+
+/// One authenticated recovery exchange; it never resends START or copy data.
+pub(super) fn recover(folder: &Path, args: &[String], expected: &Value) -> Result<()> {
+    use crate::agent::transport::ChildGroup;
+    let journal = folder.join("job.json");
+    let job = crate::node::json_file(&journal)?;
+    let ack = expected["terminal"] == true && job["phase"] != "running";
+    let op = if ack { "lifetime-ack" } else if folder.join("cancel").exists() { "lifetime-cancel" } else { "lifetime-status" };
+    let (program, args) = args.split_first().context("缺少 SSH 程序。")?;
+    let mut output = tempfile::tempfile()?;
+    let mut command = std::process::Command::new(program);
+    command.args(args).arg(helper::helper_command(expected["platform"].as_str().unwrap_or("")))
+        .stdin(Stdio::piped()).stdout(output.try_clone()?).stderr(Stdio::null());
+    let mut child = ChildGroup::spawn(&mut command)?;
+    helper::send(child.inner().stdin.as_mut().unwrap(), &json!({"op":op,"nonce":expected["nonce"]}))?;
+    child.inner().stdin.take();
+    ensure!(child.wait_for(Duration::from_secs(5))?.is_some_and(|s|s.success()), "接收设备的复制回执暂不可读。");
+    drop(child);
+    ensure!(output.metadata()?.len() <= 4096, "接收设备的复制回执过大。");
+    output.rewind()?;
+    let reply: Value = serde_json::from_reader(output)?;
+    ensure!(reply["nonce"] == expected["nonce"] && reply["terminal"].is_boolean(), "接收设备的复制回执无效。");
+    // Authorization was resolved before I/O. Merge only into the unchanged
+    // nonce and while no live worker can publish over this recovery result.
+    let lock = fs::OpenOptions::new().read(true).write(true).open(folder.join("worker.lock"))?;
+    lock.try_lock().map_err(|_| anyhow::anyhow!("复制进程仍在发布状态。"))?;
+    let path = folder.join("helper.json");
+    let mut current = crate::node::json_file(&path)?;
+    ensure!(current["nonce"] == expected["nonce"], "复制恢复身份已变化。");
+    if ack && reply["terminal"] == true {
+        fs::remove_file(path)?;
+    } else {
+        current["terminal"] = reply["terminal"].clone();
+        current["phase"] = reply["phase"].clone();
+        super::lifetime::persist(&path, &current)?;
+    }
+    Ok(())
 }

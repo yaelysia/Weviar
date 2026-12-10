@@ -33,6 +33,35 @@ class LedgerQueryTest(unittest.TestCase):
                             with self.subTest(remote=remote,direction=direction,first=first,last=last,month=month):
                                 self.assertEqual(cloud.timed_uncertain(db,remote,direction,first,last,month), previous)
 
+    def test_recovered_writer_does_not_double_bill_and_tail_is_settled_once(self):
+        import json
+        from datetime import datetime, timezone
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            job=root/'tail'; job.mkdir()
+            now=datetime(2026,12,10,12,tzinfo=timezone.utc).timestamp()
+            row=dict(id='tail',phase='error',created=now-60,cloud_month='2026-12',lifetime_version=1,
+                     failure={'code':'interrupted'},destination={'source':'remote/a'})
+            log=job/'transfer.log'
+            def sample(count):
+                with log.open('a') as out:
+                    out.write(json.dumps({'time':'2026-12-10T12:00:00Z','stats':{'bytes':count}})+'\n')
+            ledger=cloud.Ledger(root)
+            sample(10)
+            self.assertEqual(ledger.summary(['a'],[row],root,now)['remotes'][0]['usage']['upload']['bytes'],10)
+            sample(35)
+            active={**row,'phase':'running','lifecycle':'recovering'}
+            current=ledger.summary(['a'],[active],root,now)['remotes'][0]['usage']['upload']
+            self.assertEqual(current['bytes'],35)
+            self.assertEqual(current['active'],35)
+            self.assertEqual(current['uncertain'],1)
+            sample(55)
+            for _ in range(2):
+                finished=ledger.summary(['a'],[row],root,now)['remotes'][0]['usage']['upload']
+                self.assertEqual(finished['bytes'],55)
+                self.assertEqual(finished['uncertain'],1)
+            self.assertEqual(cloud.Ledger(root).summary(['a'],[],root,now)['remotes'][0]['usage']['upload']['bytes'],55)
+
 
 if __name__ == '__main__':
     unittest.main()

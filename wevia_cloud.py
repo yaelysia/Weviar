@@ -255,6 +255,7 @@ class Ledger:
                 minute INTEGER NOT NULL, bytes INTEGER NOT NULL,
                 PRIMARY KEY (job, remote, direction, minute))''')
             db.execute('CREATE INDEX IF NOT EXISTS traffic_minutes_remote ON traffic_minutes(remote, minute, direction)')
+            db.execute('CREATE TABLE IF NOT EXISTS traffic_settlements(job TEXT PRIMARY KEY, log_stamp TEXT NOT NULL)')
         except Exception:
             db.close()
             raise
@@ -288,7 +289,15 @@ class Ledger:
             if not remotes:
                 continue
             stored = db.execute('SELECT bytes, timed, uncertain FROM traffic WHERE job=? LIMIT 1', (job['id'],)).fetchone()
-            if stored and stored[1] and (stored[0] or not stored[2] or db.execute(
+            try:
+                metadata = (folder / job['id'] / 'transfer.log').stat()
+                stamp = f'{metadata.st_size}:{metadata.st_mtime_ns}'
+            except OSError:
+                stamp = None
+            previous = db.execute('SELECT log_stamp FROM traffic_settlements WHERE job=?', (job['id'],)).fetchone()
+            repair = stamp is not None and (not previous or previous[0] != stamp) and (
+                job.get('lifetime_version') == 1 or (job.get('failure') or {}).get('code') == 'interrupted')
+            if not repair and stored and stored[1] and (stored[0] or not stored[2] or db.execute(
                     'SELECT 1 FROM traffic_minutes WHERE job=? LIMIT 1', (job['id'],)).fetchone()):
                 self.scans.pop(job['id'], None)
                 continue
@@ -316,10 +325,15 @@ class Ledger:
             db.executemany('INSERT OR REPLACE INTO traffic VALUES (?,?,?,?,?,?,?)',
                            [(job['id'], remote, direction, job['cloud_month'], count or 0, uncertain, timed)
                             for remote, direction in remotes])
+            if timed:
+                db.executemany('DELETE FROM traffic_minutes WHERE job=? AND remote=? AND direction=?',
+                               [(job['id'], remote, direction) for remote, direction in remotes])
             if timed and buckets:
                 db.executemany('INSERT OR REPLACE INTO traffic_minutes VALUES (?,?,?,?,?)',
                                [(job['id'], remote, direction, minute, value)
                                 for remote, direction in remotes for minute, value in buckets.items()])
+            if stamp is not None:
+                db.execute('INSERT OR REPLACE INTO traffic_settlements VALUES (?,?)', (job['id'], stamp))
             self.scans.pop(job['id'], None)
 
     def retain(self, jobs, folder):
@@ -368,22 +382,55 @@ class Ledger:
                                                     last_minute, logical.strftime('%Y-%m'))
         usage = {}
         for direction in ('upload', 'download'):
-            running = (active or {}).get((remote, direction))
+            current = (active or {}).get((remote, direction))
+            running = current[1] if current else None
+            active_count = (running.count or 0) if running else 0
             if running:
-                for minute, count in running.buckets.items():
+                identifier, _ = current
+                buckets = dict(running.buckets)
+                stored = db.execute('SELECT bytes,timed,uncertain,month FROM traffic WHERE job=? AND remote=? AND direction=?',
+                                    (identifier,remote,direction)).fetchone()
+                present = in_window = False
+                for minute,count in db.execute('SELECT minute,bytes FROM traffic_minutes WHERE job=? AND remote=? AND direction=?',
+                                               (identifier,remote,direction)):
+                    present = True
+                    in_window |= min(day_start,month_start) <= minute <= last_minute
+                    if day_start <= minute <= last_minute:
+                        today[direction] -= count
+                    if month_start <= minute <= last_minute:
+                        monthly[direction] -= count
+                    if history_start <= minute <= last_minute:
+                        history[(minute-history_start)//1440][direction] -= count
+                    buckets[minute] = max(buckets.get(minute,0),count)
+                estimated = running.uncertain
+                if stored:
+                    count,timed,failure,stored_month = stored
+                    active_count = max(active_count,count)
+                    in_month = stored_month == logical.strftime('%Y-%m')
+                    if not timed and in_month:
+                        monthly[direction] -= count
+                        legacy -= count
+                    if failure and ((not timed and in_month) or (timed and (in_window or (count==0 and not present and in_month)))):
+                        uncertain[direction] -= 1
+                    estimated |= failure
+                    missing = max(0,count-sum(buckets.values()))
+                    if missing and in_month:
+                        buckets[month_start] = buckets.get(month_start,0)+missing
+                        estimated = True
+                for minute, count in buckets.items():
                     if day_start <= minute <= last_minute:
                         today[direction] += count
                     if month_start <= minute <= last_minute:
                         monthly[direction] += count
                     if history_start <= minute <= last_minute:
                         history[(minute-history_start)//1440][direction] += count
-                uncertain[direction] += int(running.uncertain)
+                uncertain[direction] += int(estimated)
             daily_limit = policy[direction + '_day_limit']
             monthly_limit = policy[direction + '_limit']
             usage[direction] = {'today': today[direction], 'bytes': monthly[direction],
                 'day_remaining': None if daily_limit is None else max(0, daily_limit-today[direction]),
                 'remaining': None if monthly_limit is None else max(0, monthly_limit-monthly[direction]),
-                'active': (running.count or 0) if running else 0, 'running': running is not None,
+                'active': active_count, 'running': running is not None,
                 'speed': running.speed if running else 0, 'uncertain': uncertain[direction]}
         return usage, history, legacy
 
@@ -398,7 +445,7 @@ class Ledger:
                 scanner = self.scan(job, folder, now)
                 if scanner is not None:
                     for key in scope(job.get('source'), job.get('destination')):
-                        active[key] = scanner
+                        active[key] = (job['id'], scanner)
             self.scans = {key: scanner for key, scanner in self.scans.items()
                           if any(job['id'] == key and job.get('phase') == 'running' for job in jobs)}
             rows = []

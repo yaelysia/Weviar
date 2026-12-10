@@ -5,29 +5,8 @@ use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
-
-pub(super) fn cancel(child: &mut Child) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        // SIGTERM lets Rclone clean up staged writes before escalating.
-        unsafe {
-            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
-        }
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
-            if child.try_wait()?.is_some() {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-    }
-    child.kill()?;
-    child.wait()?;
-    Ok(())
-}
+use std::time::Duration;
 
 pub fn run(commands: &[Vec<String>], folder: &Path, log: &File) -> Result<&'static str> {
     let marker = folder.join("cancel");
@@ -39,26 +18,18 @@ pub fn run(commands: &[Vec<String>], folder: &Path, log: &File) -> Result<&'stat
         if marker.exists() {
             return Ok("cancelled");
         }
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(log.try_clone()?);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let mut child = cmd.spawn()?;
+        let mut launch = super::lifetime::Launch::new(folder, "copy", program, false)?;
+        launch.command().args(args).stderr(log.try_clone()?);
+        let mut child = launch.spawn(super::lifetime::Lease::Stdout)?;
         loop {
-            if let Some(status) = child.try_wait()? {
+            if let Some(status) = child.poll()? {
                 if !status.success() {
                     return Ok("error");
                 }
                 break;
             }
             if marker.exists() {
-                cancel(&mut child)?;
+                child.cancel()?;
                 return Ok("cancelled");
             }
             thread::sleep(Duration::from_millis(100));
@@ -151,11 +122,10 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
         };
         let commands: Vec<Vec<String>> = serde_json::from_value(commands)?;
         row["started"] = json!(true);
-        node::write_json(&path, &row)?;
-        let mut log = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&log_path)?;
+        row["lifetime_version"] = json!(1);
+        row["lifecycle"] = json!("active");
+        super::lifetime::persist(&path, &row)?;
+        let mut log = super::lifetime::log_file(&log_path)?;
         if let Some(plan) = peer {
             let start = log.metadata()?.len();
             if let Some(phase) = super::controller::run(plan, folder, &mut log)? {
@@ -163,10 +133,7 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
             }
             // Handshake declined before any copy. Keep fallback receipts independent.
             // Windows append-only handles can write receipts but cannot truncate.
-            OpenOptions::new()
-                .write(true)
-                .open(&log_path)?
-                .set_len(start)?;
+            log.set_len(start)?;
             let _ = std::fs::remove_file(folder.join("archive.sent"));
             if plan["proof_notice"] == true {
                 File::create(folder.join("proofs.done"))?;
@@ -187,6 +154,9 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
         row["error"] = error["message"].clone();
         row["failure"] = error;
     }
+    if super::lifetime::recover(folder, &mut row)? {
+        return super::lifetime::persist(&path, &row);
+    }
     if row["cloud_month"].as_str().is_some_and(|s| !s.is_empty()) {
         let count = File::open(log_path)
             .and_then(|file| super::traffic::scan(file, 0, None, 0.0, 0.0, true))
@@ -194,5 +164,5 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
             .and_then(|r| r.count);
         row["cloud_bytes"] = json!(count);
     }
-    node::write_json(&path, &row)
+    super::lifetime::persist(&path, &row)
 }

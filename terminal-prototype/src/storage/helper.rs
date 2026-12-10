@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 use std::{fs, io};
 
@@ -392,6 +392,72 @@ mod session_input {
         }
     }
 }
+struct Receipt {
+    folder: PathBuf,
+    row: Value,
+    _lock: fs::File,
+}
+impl Receipt {
+    fn folder(nonce: &str) -> Result<PathBuf> {
+        ensure!(nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()), "invalid lifetime nonce");
+        let base = crate::node::data_home()?.join("storage-helper-jobs");
+        crate::node::private_directory(&base)?;
+        Ok(base.join(nonce))
+    }
+    fn begin(nonce: &str) -> Result<Self> {
+        let folder = Self::folder(nonce)?;
+        fs::create_dir(&folder)?; // a nonce can never replay an earlier operation
+        crate::node::private_directory(&folder)?;
+        let lock = fs::OpenOptions::new().create_new(true).read(true).write(true).open(folder.join("worker.lock"))?;
+        lock.lock()?;
+        let row = json!({"phase":"running","lifetime_version":1,"lifecycle":"active","created":super::runtime::now(),"started":true,"nonce":nonce,"armed":false});
+        super::lifetime::persist(&folder.join("job.json"), &row)?;
+        Ok(Self {folder,row,_lock:lock})
+    }
+    fn arm(&mut self) -> Result<()> {
+        self.row["armed"] = json!(true);
+        super::lifetime::persist(&self.folder.join("job.json"), &self.row)
+    }
+    fn finish(&mut self, phase: &str) -> Result<()> {
+        self.row["phase"] = json!(phase);
+        let _ = super::lifetime::recover(&self.folder, &mut self.row)?;
+        super::lifetime::persist(&self.folder.join("job.json"), &self.row)
+    }
+}
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        if self.row["phase"] == "running" { let _ = self.finish("error"); }
+    }
+}
+fn receipt_control(plan: &Value, out: &mut impl Write) -> Result<i32> {
+    let nonce = plan["nonce"].as_str().context("invalid lifetime nonce")?;
+    let folder = Receipt::folder(nonce)?;
+    // Missing or unreadable evidence is unknown, never a successful cancel.
+    if plan["op"] == "lifetime-ack" && !folder.exists() {
+        send(out, &json!({"nonce":nonce,"terminal":true,"phase":"acknowledged"}))?;
+        return Ok(0);
+    }
+    let mut row = crate::node::json_file(&folder.join("job.json"))?;
+    if plan["op"] == "lifetime-cancel" { fs::File::create(folder.join("cancel"))?; }
+    let lock = fs::OpenOptions::new().read(true).write(true).open(folder.join("worker.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {
+            row = crate::node::json_file(&folder.join("job.json"))?;
+            if !super::lifetime::recover(&folder, &mut row)? && row["phase"] == "running" {
+                row["phase"] = json!(if folder.join("cancel").exists() {"cancelled"} else {"error"});
+            }
+            super::lifetime::persist(&folder.join("job.json"), &row)?;
+        }
+        Err(std::fs::TryLockError::WouldBlock) => { row["phase"] = json!("running"); }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    let terminal = row["phase"] != "running";
+    send(out, &json!({"nonce":nonce,"terminal":terminal,"phase":row["phase"]}))?;
+    drop(lock);
+    if plan["op"] == "lifetime-ack" && terminal { fs::remove_dir_all(folder)?; }
+    Ok(0)
+}
+
 pub fn receive(app: &Path) -> Result<i32> {
     #[cfg(unix)]
     let stdin = session_input::Input::open()?;
@@ -401,6 +467,11 @@ pub fn receive(app: &Path) -> Result<i32> {
     let mut out = io::stdout();
     let plan = line(&mut input, 16384)?;
     let op = plan["op"].as_str().context("invalid transfer request")?;
+    if matches!(op, "lifetime-status" | "lifetime-cancel" | "lifetime-ack") {
+        return receipt_control(&plan, &mut out);
+    }
+    let nonce = plan["lifetime_nonce"].as_str().map(str::to_owned).unwrap_or(rclone::token()?);
+    let mut receipt = Receipt::begin(&nonce)?;
     let dir = plan["directory"]
         .as_bool()
         .context("invalid transfer request")?;
@@ -495,7 +566,7 @@ pub fn receive(app: &Path) -> Result<i32> {
             token: token.chars().rev().collect(),
             dir,
         };
-        let mut hello = json!({"protocol":2,"proofs":proofs,"overlap":overlap,"sourceRead":sampled.as_ref().map_or(0,|(v,_)|*v)});
+        let mut hello = json!({"protocol":2,"lifetime_receipt":1,"lifetime_nonce":nonce,"proofs":proofs,"overlap":overlap,"sourceRead":sampled.as_ref().map_or(0,|(v,_)|*v)});
         if plan["proof_notice"] == true {
             hello["proof_notice"] = json!(true);
         }
@@ -514,6 +585,7 @@ pub fn receive(app: &Path) -> Result<i32> {
             send(&mut out, &json!({"declined":true}))?;
             return Ok(2);
         }
+        receipt.arm()?;
         go["size"].as_u64().unwrap_or(0)
     };
     if plan["proof_notice"] == true {
@@ -564,7 +636,8 @@ pub fn receive(app: &Path) -> Result<i32> {
         &[&arg, &target.to_string_lossy()],
         &copy::flags(dir),
     );
-    let mut cmd = Command::new(&exe);
+    let mut launch = super::lifetime::Launch::new(&receipt.folder, "receive", &exe, false)?;
+    let cmd = launch.command();
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("RCLONE_") {
             cmd.env_remove(k);
@@ -573,21 +646,21 @@ pub fn receive(app: &Path) -> Result<i32> {
     let config = temp.path().join("rclone.conf");
     fs::File::create(&config)?;
     cmd.env("RCLONE_CONFIG", config);
-    let mut child = cmd
-        .args(&args[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()?;
+    cmd.args(&args[1..]);
+    let mut child = launch.spawn(super::lifetime::Lease::Stdout)?;
     loop {
-        if let Some(status) = child.try_wait()? {
-            if status.success() && rx.try_recv().is_err() {
+        if let Some(status) = child.poll()? {
+            let success = status.success() && rx.try_recv().is_err();
+            drop(child);
+            receipt.finish(if success { "complete" } else { "error" })?;
+            if success {
                 send(&mut out, &json!({"complete":true}))?;
                 return Ok(0);
             }
             return Ok(1);
         }
-        if rx.recv_timeout(Duration::from_millis(100)).is_ok() {
-            super::transfer::cancel(&mut child)?;
+        if rx.recv_timeout(Duration::from_millis(100)).is_ok() || receipt.folder.join("cancel").exists() {
+            child.cancel()?;
             return Ok(1);
         }
     }

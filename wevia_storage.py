@@ -31,6 +31,7 @@ from wevia_update import fcntl, read_json, write_json
 import wevia_cloud
 import wevia_browse_pool
 import wevia_native_storage
+import wevia_storage_lifetime
 
 ROOT = Path(__file__).resolve().parent
 RC_NAME = 'rclone' + SUFFIX
@@ -1084,21 +1085,11 @@ class Storage:
     def records(self):
         folder = self.node.state / 'storage-transfers'
         jobs = []
-        for journal in folder.glob('*/job.json'):
-            if not re.fullmatch('[0-9a-f]{32}', journal.parent.name):
+        for job_folder in folder.glob('*/'):
+            if not re.fullmatch('[0-9a-f]{32}', job_folder.name):
                 continue
-            row = read_json(journal, {})
-            if row.get('phase') == 'running':
-                with (journal.parent / 'worker.lock').open('a') as lock:
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        pass
-                    else:
-                        row = read_json(journal, {})
-                        if row.get('phase') == 'running' and (row.get('started') or time.time() - row['created'] > 15):
-                            fail_transfer(row, {'code': 'interrupted', 'message': INTERRUPTED})
-                            write_json(journal, row)
+            journal = job_folder / 'job.json'
+            row = wevia_storage_lifetime.receipt(job_folder)
             if row:
                 if row.get('phase') == 'error' and 'failure' not in row:
                     message = row.get('error') or 'Rclone 执行失败。'
@@ -1107,7 +1098,7 @@ class Storage:
                     row['failure'] = {'code': codes.get(message, 'transfer_failed'), 'message': message}
                 row['id'] = journal.parent.name
                 jobs.append(row)
-        return sorted(jobs, key=lambda row: row['created'], reverse=True)
+        return sorted(jobs, key=lambda row: row.get('created', 0), reverse=True)
 
     def start_copy(self, command, env, name, target, mkdir, *, source=None, destination=None, directory=None,
                    expected_bytes=None):
@@ -1131,7 +1122,7 @@ class Storage:
             identifier = uuid.uuid4().hex
             job = folder / identifier
             job.mkdir(mode=0o700)
-            row = {'id': identifier, 'name': name, 'target': target, 'phase': 'running', 'created': now,
+            row = {'id': identifier, 'name': name, 'target': target, 'phase': 'running', 'created': now, 'lifetime_version': 1, 'lifecycle': 'active',
                    'source': source, 'destination': destination, 'directory': directory}
             if remotes:
                 row['cloud_month'] = period
@@ -1162,9 +1153,9 @@ class Storage:
     def wait_for_copy(self, identifier, worker, row):
         worker.wait()
         with self.lock:
-            if identifier not in self.finished_transfers:
-                self.invalidate_transfer(row)
-                self.finished_transfers.add(identifier)
+            self.invalidate_transfer(row)
+            # status() invalidates again when the last actual writer stops;
+            # worker exit alone cannot consume that terminal transition.
 
     def job_folder(self, identifier):
         if not isinstance(identifier, str) or not re.fullmatch('[0-9a-f]{32}', identifier):
@@ -1233,6 +1224,10 @@ class Storage:
                         row['stage'] = 'materialize'
             return {'jobs': rows}
 
+    def reap(self):
+        self.browse_pool.reap()
+        self.status()
+
     def close(self):
         with self.lock:
             self.closed = True
@@ -1254,20 +1249,13 @@ def run_transfer(commands, folder, log):
     for command in commands:
         if (folder / 'cancel').exists():
             return 'cancelled'
-        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=log, **BACKGROUND) as process:
-            while process.poll() is None:
+        with wevia_storage_lifetime.Writer(command, folder, log) as writer:
+            while (status := writer.poll()) is None:
                 if (folder / 'cancel').exists():
-                    process.terminate()
-                    try:
-                        process.wait(timeout=4)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
+                    writer.cancel()
                     return 'cancelled'
-                with suppress(subprocess.TimeoutExpired):
-                    process.wait(timeout=.2)
-        if process.returncode:
+                time.sleep(.1)
+        if status:
             return 'error'
     return 'complete'
 
@@ -1282,17 +1270,20 @@ def transfer_worker(folder):
         try:
             request = json.load(sys.stdin)
             commands = request['commands']
-            row['started'] = True
-            write_json(journal, row)
+            row.update(started=True, lifetime_version=1, lifecycle='active')
+            wevia_storage_lifetime.write_json(journal, row)
             with (folder / 'transfer.log').open('ab', buffering=0) as log:
                 row['phase'] = run_transfer(commands, folder, log)
             if row['phase'] == 'error':
                 fail_transfer(row, transfer_failure(log_tail(folder)))
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             fail_transfer(row, {'code': 'transfer_failed', 'message': str(error)})
+        if wevia_storage_lifetime.recover(folder, row):
+            wevia_storage_lifetime.write_json(journal, row)
+            return
         if row.get('cloud_month'):
             row['cloud_bytes'] = wevia_cloud.measure_file(folder / 'transfer.log')
-        write_json(journal, row)
+        wevia_storage_lifetime.write_json(journal, row)
 
 
 if __name__ == '__main__':

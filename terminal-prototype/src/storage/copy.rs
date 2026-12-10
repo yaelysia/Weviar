@@ -718,7 +718,7 @@ impl Runtime {
                     "StrictHostKeyChecking=yes".into(),
                     destination,
                 ]);
-                plan = json!({"op":op,"ssh":ssh,"platform":p.platform,"rclone":exe,"remote":dest.argument.split(':').next(),
+                plan = json!({"op":op,"ssh":ssh,"endpoint":p.endpoint,"connection":p.connection,"platform":p.platform,"rclone":exe,"remote":dest.argument.split(':').next(),
                     "source":source.path,"folder":dest.path,"target":target.path,"directory":directory,
                     "sourceStat":{"IsDir":actual["IsDir"],"Size":actual["Size"],"ModTime":actual["ModTime"]}});
             }
@@ -753,7 +753,7 @@ impl Runtime {
             if directory{commands.push(rclone::cli(&exe,"mkdir",&[&target.argument],&["--dry-run=false","--use-json-log"]));}
             for row in old{let id=row["id"].as_str().context("复制任务编号无效。")?;fs::remove_dir_all(folder.join(id))?;}
             let id=rclone::token()?;let job=folder.join(&id);crate::node::private_directory(&job)?;
-            let mut row=json!({"id":id,"name":name,"target":target.path,"phase":"running","created":now,
+            let mut row=json!({"id":id,"name":name,"target":target.path,"phase":"running","lifetime_version":1,"lifecycle":"active","created":now,
                 "source":src,"destination":dst,"directory":directory,
                 "source_identity":source_identity,"target_identity":target_identity});
             if max_file_bytes.is_some() { row["purpose"] = json!("read"); }
