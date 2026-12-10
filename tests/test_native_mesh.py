@@ -1169,57 +1169,69 @@ sys.exit(2)
                     time.sleep(.1)
                 self.fail('managed resource session did not release')
 
-            # Use the production external SSH adapter through a real
-            # direct-tcpip channel, with the target's native SFTP process.
-            # This is the same data route selected for Windows owners.
-            source=b.home/'stream-source.bin'
-            payload=bytes(range(256))*8193
-            source.write_bytes(payload)
-            grant=manage('resource-reserve',{**binding,'request_id':'4'*32,
-                'scopes':[{'path':str(source),'write':False}]})['grant']
-            try:
-                confirmed=manage('resource-confirm',{**binding,'grant':grant['id']})
-                self.assertTrue(confirmed['stream_port'])
-                config=max((a.state/'mesh').glob(f"peer-{b.endpoint}-{b.profile()['incarnation']}-*.conf"),
-                           key=lambda p:p.stat().st_mtime_ns)
-                ssh=[str(a.home/'ssh'),'-F',str(config),'-T','-o','StrictHostKeyChecking=yes','peer']
-                data=base64.urlsafe_b64encode(json.dumps({'ssh':ssh,'ticket':confirmed['ticket'],
-                    'stream_port':confirmed['stream_port'],'executor_state':str(a.state),
-                    'owner_member':b.profile()['member']}).encode()).decode().rstrip('=')
-                external=' '.join('"'+str(arg).replace('"','""')+'"' for arg in (a.exe,'__storage-ssh',data))
-                env={**{k:v for k,v in os.environ.items() if not k.startswith('RCLONE_')},**a.env,
-                     'RCLONE_CONFIG_STREAM_TYPE':'sftp','RCLONE_CONFIG_STREAM_SSH':external,
-                     'RCLONE_CONFIG_STREAM_SHELL_TYPE':'none','RCLONE_CONFIG_STREAM_DISABLE_HASHCHECK':'true'}
-                def run(*args):
-                    # Capture to regular files so an accidentally inherited
-                    # grandchild pipe cannot hide the actual exit/error. Keep
-                    # the timeout and fail with both endpoint diagnostics.
-                    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-                        process=subprocess.Popen([str(rclone),*args,'--config',os.devnull,
-                            '--retries=1','--low-level-retries=1','--contimeout=8s','--timeout=15s'],
-                            env=env,stdout=out,stderr=err,start_new_session=True)
-                        try:
-                            code=process.wait(timeout=40)
-                        except subprocess.TimeoutExpired:
-                            import signal
-                            os.killpg(process.pid,signal.SIGKILL)
-                            process.wait(timeout=5)
-                            err.seek(0)
-                            self.fail('forwarded SFTP timeout: '+err.read().decode(errors='replace')+
-                                '\n'+b.diagnostics()+'\n'+b.ssh_log.read_text()[-3000:])
-                        out.seek(0);err.seek(0)
-                        return subprocess.CompletedProcess(args,code,out.read(),err.read())
-                target=a.home/'stream-received.bin'
-                result=run('copyto','stream:'+str(source),str(target))
-                self.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
-                self.assertEqual(target.read_bytes(),payload)
-                # A read grant cannot be turned into a write session.
-                denied=b.home/'unexpected-stream-write.bin'
-                self.assertNotEqual(run('copyto',str(target),'stream:'+str(denied)).returncode,0)
-                self.assertFalse(denied.exists())
-            finally:
-                release(grant['id'])
-            self.assertNotEqual(run('cat','stream:'+str(source)).returncode,0)
+            with self.subTest(route='forwarded-sftp'):
+                # Use the production external SSH adapter through a real
+                # direct-tcpip channel, with the target's native SFTP process.
+                # This is the same data route selected for Windows owners.
+                source=b.home/'stream-source.bin'
+                payload=bytes(range(256))*8193
+                source.write_bytes(payload)
+                grant=manage('resource-reserve',{**binding,'request_id':'4'*32,
+                    'scopes':[{'path':str(source),'write':False}]})['grant']
+                try:
+                    confirmed=manage('resource-confirm',{**binding,'grant':grant['id']})
+                    self.assertTrue(confirmed['stream_port'])
+                    # A valid grant number alone cannot activate a session.
+                    sessions=b.state/'storage-reservations'/grant['id']/'sessions'
+                    before=set(sessions.glob('*'))
+                    with socket.create_connection(('127.0.0.1',confirmed['stream_port']),timeout=5) as forged:
+                        forged.settimeout(5)
+                        forged.sendall((grant['id']+'S'+'a'*32).encode('ascii'))
+                        with forged.makefile('rb') as stream:
+                            self.assertEqual(len(stream.read(120)),120)
+                            forged.sendall(b'A'*88)
+                            self.assertEqual(stream.read(1),b'')
+                    self.assertEqual(set(sessions.glob('*')),before)
+                    config=max((a.state/'mesh').glob(f"peer-{b.endpoint}-{b.profile()['incarnation']}-*.conf"),
+                               key=lambda p:p.stat().st_mtime_ns)
+                    ssh=[str(a.home/'ssh'),'-F',str(config),'-T','-o','StrictHostKeyChecking=yes','peer']
+                    data=base64.urlsafe_b64encode(json.dumps({'ssh':ssh,'ticket':confirmed['ticket'],
+                        'stream_port':confirmed['stream_port'],'executor_state':str(a.state),
+                        'owner_member':b.profile()['member']}).encode()).decode().rstrip('=')
+                    external=' '.join('"'+str(arg).replace('"','""')+'"' for arg in (a.exe,'__storage-ssh',data))
+                    env={**{k:v for k,v in os.environ.items() if not k.startswith('RCLONE_')},**a.env,
+                         'RCLONE_CONFIG_STREAM_TYPE':'sftp','RCLONE_CONFIG_STREAM_SSH':external,
+                         'RCLONE_CONFIG_STREAM_SHELL_TYPE':'none','RCLONE_CONFIG_STREAM_DISABLE_HASHCHECK':'true'}
+                    def run(*args):
+                        # Capture to regular files so an accidentally inherited
+                        # grandchild pipe cannot hide the actual exit/error. Keep
+                        # the timeout and fail with both endpoint diagnostics.
+                        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                            process=subprocess.Popen([str(rclone),*args,'--config',os.devnull,
+                                '--retries=1','--low-level-retries=1','--contimeout=8s','--timeout=15s'],
+                                env=env,stdout=out,stderr=err,start_new_session=True)
+                            try:
+                                code=process.wait(timeout=40)
+                            except subprocess.TimeoutExpired:
+                                import signal
+                                os.killpg(process.pid,signal.SIGKILL)
+                                process.wait(timeout=5)
+                                err.seek(0)
+                                self.fail('forwarded SFTP timeout: '+err.read().decode(errors='replace')+
+                                    '\n'+b.diagnostics()+'\n'+b.ssh_log.read_text()[-3000:])
+                            out.seek(0);err.seek(0)
+                            return subprocess.CompletedProcess(args,code,out.read(),err.read())
+                    target=a.home/'stream-received.bin'
+                    result=run('copyto','stream:'+str(source),str(target))
+                    self.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
+                    self.assertEqual(target.read_bytes(),payload)
+                    # A read grant cannot be turned into a write session.
+                    denied=b.home/'unexpected-stream-write.bin'
+                    self.assertNotEqual(run('copyto',str(target),'stream:'+str(denied)).returncode,0)
+                    self.assertFalse(denied.exists())
+                finally:
+                    release(grant['id'])
+                self.assertNotEqual(run('cat','stream:'+str(source)).returncode,0)
 
             # Explicit source-side execution keeps the archive-eligible
             # directory route rather than choosing the destination pull.
@@ -1235,7 +1247,7 @@ sys.exit(2)
             folder=a.state/'storage-transfers'/job
             deadline=time.monotonic()+60
             try:
-                while not materializing.exists() and time.monotonic()<deadline:
+                while not (materializing.exists() and (folder/'archive.sent').is_file()) and time.monotonic()<deadline:
                     row=next(j for j in a.op('storage-status')['jobs'] if j['id']==job)
                     if row['phase']!='running':
                         self.fail(f'archive optimizer was not used: {row}')

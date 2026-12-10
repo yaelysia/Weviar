@@ -207,7 +207,13 @@ def windows_forward_fixture():
     message.write_bytes(material(b"C"))
     key=Path(os.environ["WEVIA_D0_EXECUTOR_STATE"])/"mesh/member.pk8"
     pub=folder/"executor-public.der"
-    subprocess.run([openssl,"pkey","-in",str(key),"-inform","DER","-pubout","-outform","DER","-out",str(pub)],check=True,capture_output=True)
+    # ring emits PKCS#8 v2 with an appended Ed25519 public-key BIT STRING.
+    # OpenSSL's private-key decoder does not consistently accept that
+    # optional v2 field. Verify using only the fixture's public key.
+    document=key.read_bytes()
+    if not (document[-35:-32]==b"\x03\x21\x00" or document[-35:-32]==b"\x81\x21\x00"):
+        raise RuntimeError("Unexpected fixture Ed25519 public-key encoding")
+    pub.write_bytes(bytes.fromhex("302a300506032b6570032100")+document[-32:])
     subprocess.run([openssl,"pkeyutl","-verify","-rawin","-pubin","-inkey",str(pub),"-keyform","DER",
                     "-in",str(message),"-sigfile",str(sig)],check=True,capture_output=True)
     sys.stdout.buffer.write(b"OK")
@@ -278,8 +284,11 @@ class WindowsNativeStreamTest(unittest.TestCase):
             executor_state.mkdir()
             git=shutil.which("git")
             candidates=[shutil.which("openssl")]
+            roots=[Path(os.environ.get("ProgramFiles",r"C:\Program Files"))/"Git"]
             if git:
-                candidates.append(str(Path(git).resolve().parents[1]/"usr/bin/openssl.exe"))
+                roots.extend(Path(git).resolve().parents)
+            for root in roots:
+                candidates.extend(str(root/name) for name in ("usr/bin/openssl.exe","mingw64/bin/openssl.exe"))
             openssl=next((str(p) for p in candidates if p and Path(p).is_file()),None)
             self.assertIsNotNone(openssl,"OpenSSL from Git for Windows is required for the synthetic signing peer")
             signer=root/"fixture-signer.der"

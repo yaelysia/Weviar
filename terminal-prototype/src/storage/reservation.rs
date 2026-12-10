@@ -100,25 +100,44 @@ impl Proof {
         name.push(".write");
         PathBuf::from(name)
     }
+    fn matches_token(path:&Path,token:&str)->Result<bool>{
+        let metadata=match path.symlink_metadata(){
+            Ok(meta)=>meta,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(false),
+            Err(e)=>return Err(e.into()),
+        };
+        if !metadata.is_file()||!super::batch::ordinary(&metadata)||metadata.len()!=token.len() as u64{
+            return Ok(false);
+        }
+        let mut bytes=Vec::new();
+        match File::open(path){
+            Ok(file)=>{file.take(65).read_to_end(&mut bytes)?;}
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(false),
+            Err(e)=>return Err(e.into()),
+        }
+        Ok(bytes==token.as_bytes())
+    }
     fn cleanup(&self) -> Result<()> {
-        for path in [&self.native,&self.challenge()] {
+        let remove=|path:&Path,token:&str|->Result<()>{
+            // A witness may have been replaced outside the managed session.
+            // Do not delete data merely because its name resembles a proof.
+            if !Self::matches_token(path,token)?{return Ok(());}
             match fs::remove_file(path) {
-                Ok(())=>(),
-                Err(e) if e.kind()==io::ErrorKind::NotFound=>(),
-                Err(e)=>return Err(e.into()),
+                Ok(())=>Ok(()),
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),
+                Err(e)=>Err(e.into()),
             }
+        };
+        remove(&self.native,&self.token)?;
+        if self.write{
+            remove(&self.challenge(),&self.token.chars().rev().collect::<String>())?;
         }
         Ok(())
     }
     fn verify(&self) -> Result<()> {
-        let read=|path:&Path|->Result<String>{
-            let mut text=String::new();
-            File::open(path)?.take(65).read_to_string(&mut text)?;
-            Ok(text)
-        };
-        ensure!(read(&self.native)?==self.token,"资源路径证明已变化。");
+        ensure!(Self::matches_token(&self.native,&self.token)?,"资源路径证明已变化。");
         if self.write {
-            ensure!(read(&self.challenge())?==self.token.chars().rev().collect::<String>(),
+            ensure!(Self::matches_token(&self.challenge(),&self.token.chars().rev().collect::<String>())?,
                 "无法确认 SFTP 写入路径与原生路径一致。");
             #[cfg(windows)] {
                 ensure!(super::helper::permissions(&self.native)?==super::helper::permissions(&self.challenge())?,
@@ -736,6 +755,24 @@ mod tests {
         assert!(error.contains("0644") && error.contains("0600"),"{error}");
         fs::set_permissions(proof.challenge(),fs::Permissions::from_mode(0o2644))?;
         assert!(proof.verify().is_err());
+        Ok(())
+    }
+    #[test]
+    fn proof_cleanup_only_removes_its_own_witnesses() -> Result<()> {
+        let tmp=tempfile::tempdir()?;
+        let mut proof=Proof{native:tmp.path().join("witness"),wire:"/fixture".into(),token:"ab".repeat(16),write:false};
+        fs::write(&proof.native,proof.token.as_bytes())?;
+        fs::write(proof.challenge(),b"unrelated file")?;
+        proof.cleanup()?;
+        assert!(!proof.native.exists());
+        assert_eq!(fs::read(proof.challenge())?,b"unrelated file");
+        proof.write=true;
+        fs::write(&proof.native,b"replacement data")?;
+        fs::write(proof.challenge(),proof.token.chars().rev().collect::<String>())?;
+        assert!(proof.verify().is_err());
+        proof.cleanup()?;
+        assert_eq!(fs::read(&proof.native)?,b"replacement data");
+        assert!(!proof.challenge().exists());
         Ok(())
     }
     #[test]
