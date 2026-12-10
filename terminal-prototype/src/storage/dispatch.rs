@@ -53,7 +53,7 @@ fn wire_path(path:&Path)->Result<String>{
 /// can establish that relationship; a same-ID unrelated job is not evidence.
 pub(crate) fn matches_dispatch(row:&Value,receipt:&Value)->bool{
     let id=&receipt["request"]["request_id"];
-    row["id"]==*id&&(row["dispatch_request_id"]==*id
+    id.as_str().is_some_and(super::dispatch_receipt::valid_id)&&row["id"]==*id&&(row["dispatch_request_id"]==*id
         || (row["dispatch_request_id"].is_null()&&row["task_owner"].is_null()
             &&receipt["phase"]=="accepted"&&receipt["result"]["job"]==*id))
 }
@@ -208,5 +208,26 @@ impl Runtime {
         };
         if !write{if let Some(id)=&ep.object_id{v["object_id"]=id.clone();}}
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod dispatch_identity_tests{
+    use super::*;
+    #[test]
+    fn same_id_is_not_proof_of_dispatch(){
+        let id="a".repeat(32);
+        let mut receipt=json!({"request":{"request_id":id},"phase":"pending"});
+        let unrelated=json!({"id":id,"task_owner":{"device":"another"}});
+        let worker=json!({"id":id,"dispatch_request_id":id});
+        let legacy=json!({"id":id});
+        assert!(!matches_dispatch(&unrelated,&receipt));
+        assert!(!matches_dispatch(&legacy,&receipt));
+        assert!(matches_dispatch(&worker,&receipt));
+        receipt["phase"]=json!("accepted");
+        receipt["result"]=json!({"job":id});
+        assert!(matches_dispatch(&legacy,&receipt));
+        assert!(!matches_dispatch(&unrelated,&receipt));
+        assert!(!matches_dispatch(&json!({}),&json!({})));
     }
 }

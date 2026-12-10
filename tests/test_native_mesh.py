@@ -613,10 +613,10 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
                                for other in others)
                 return json.loads(node.await_get('/api/nodes', 200, matches))
 
-            for left, right in ((a, b), (a, c), (c, b)):
+            for left, right in ((a, b), (a, c), (c, b), (c, a)):
                 left.ssh_config(right)
             view = ready(a, (b, c))
-            ready(c, (b,))
+            ready(c, (a, b))
             locations = {p['id']: p for p in view['storage_devices']}
             source = b.home / 'dispatch-source.bin'
             content = bytes(range(256)) * 32
@@ -645,6 +645,55 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             self.assertFalse((a.state / 'storage-transfers' / reply['job']).exists())
             self.assertFalse((b.state / 'storage-transfers' / reply['job']).exists())
             self.assertEqual(a.op('storage-copy', **params)['owner_device'], c.endpoint)
+
+            task = reply['task']
+            self.assertEqual(task['owner_member'], c.profile()['member'])
+            self.assertEqual(task['owner_incarnation'], c.profile()['incarnation'])
+            self.assertEqual(a.mcp('get_task', {'task': task})['phase'], 'complete')
+            self.assertIn('error', a.mcp('get_task', {'task': {
+                **task, 'owner_incarnation': '0' * 32}}, error=True))
+
+            # The user may explicitly choose a third member to execute a
+            # copy. Neither endpoint is local to that member.
+            local_source = a.home / 'third-party-source.bin'
+            local_source.write_bytes(content)
+            third_target = b.home / 'third-party-target'
+            third_target.mkdir()
+            local_target = {'source': 'local', 'path': str(third_target)}
+            self.assertEqual(b.mcp('browse_files', {'location': local_target})['entries'], [])
+            explicit = a.mcp('copy_files', {
+                'source': {'source': 'local', 'path': str(local_source)},
+                'destination': bound(b, third_target), 'directory': False,
+                'executor_device': c.endpoint,
+                'executor_connection': locations['peer/' + c.endpoint]['connection'],
+                'request_id': '8' * 32, 'issued_at': int(time.time())})
+            self.assertEqual(explicit['owner_device'], c.endpoint, explicit)
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                result = a.mcp('get_task', {'task': explicit['task']})
+                if result['phase'] in ('complete', 'error', 'cancelled'):
+                    break
+                time.sleep(.25)
+            self.assertEqual(result['phase'], 'complete', result)
+            self.assertEqual((third_target / local_source.name).read_bytes(), content)
+            deadline = time.monotonic() + 20
+            changes = []
+            while time.monotonic() < deadline:
+                changes = b.op('storage-status').get('directory_changes', [])
+                if any(e['destination']['path'] == str(third_target) for e in changes):
+                    break
+                time.sleep(.25)
+            self.assertTrue(any(e['destination']['path'] == str(third_target) for e in changes), changes)
+            self.assertIn(local_source.name, [e['name'] for e in
+                          b.mcp('browse_files', {'location': local_target})['entries']])
+
+            # Model bounded history eviction without doing twelve unnecessary
+            # transfers. The original accepted receipt is already durable.
+            shutil.rmtree(c.state / 'storage-transfers' / reply['job'])
+            retained = a.mcp('get_task', {'task': task})
+            self.assertEqual(retained['phase'], 'complete', retained)
+            self.assertTrue(retained['record']['history_pruned'])
+            self.assertEqual(a.op('storage-copy', **params)['job'], reply['job'])
 
     @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
     def test_remote_cloud_discovery_reads_dispatch_and_owner_ledger(self):
@@ -962,6 +1011,17 @@ sys.exit(2)
                 receipt=json.loads((node.state/'updates/incoming'/id/'receipt.json').read_text())
                 self.assertEqual(receipt['phase'],'complete')
             self.assertEqual(downloads.read_text().splitlines(),['v1.2.4'])
+            # Model the provider's persisted crash window after the receiver
+            # finished but before its terminal confirmation was saved.
+            provider_record = a.state / 'updates/distributions' / ('5' * 32 + '.json')
+            interrupted = json.loads(provider_record.read_text())
+            interrupted['phase'] = 'unknown'
+            pending = provider_record.with_suffix('.tmp')
+            pending.write_text(json.dumps(interrupted))
+            pending.replace(provider_record)
+            recovered = a.op('update-distribution-status', request_id='5' * 32)
+            self.assertEqual(recovered['phase'], 'complete', recovered)
+            self.assertEqual(downloads.read_text().splitlines(), ['v1.2.4'])
             # A verified but nonstarting newer release must go through the
             # very same rollback path. Neither receiver may download it.
             release('1.2.5',broken=True)

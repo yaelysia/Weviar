@@ -132,6 +132,7 @@ impl Node{
     // is started while checking a possibly accepted install.
     pub(super) fn distribution_status(&self,id:&str)->Result<Value>{
         let mut row=self.distribution_record(id)?;
+        ensure!(serde_json::from_value::<MemberRef>(row["provider"].clone())?==MemberRef::local(&self.state)?,"分发任务所属成员已变化。");
         if row["phase"]!="unknown"||!row["package"].is_object()
             ||self.distribution_jobs.active.lock().unwrap().contains_key(id){return Ok(row);}
         let request:Request=serde_json::from_value(json!({"id":id,"provider":row["provider"],

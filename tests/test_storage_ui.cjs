@@ -425,6 +425,40 @@ async function exerciseExplorer() {
     await waitFor(() => !jobRow('sample.txt') && !jobRow('docs') && !byId('pasteBtn').disabled,
         'Pruned transfer history blocked submissions after reconnection');
     storageView.setStatusStream(false);
+    // Two independent workers may have the same opaque ID. Detail and
+    // cancellation requests must retain their execution identity.
+    const remoteOwner = {device: 'remote-executor', account: 'bob', member: 'member', incarnation: 'incarnation'};
+    const sameLocal = {...fileJob, name: 'local-same-id', phase: 'complete'};
+    const sameRemote = {...fileJob, name: 'remote-same-id', owner: remoteOwner,
+        owner_device: remoteOwner.device, owner_name: '执行节点'};
+    storageView.receiveStatus({jobs: [sameLocal, sameRemote]});
+    check(jobRow('local-same-id') && jobRow('remote-same-id'), 'Identical IDs on two owners collapsed into one row');
+    const detailBefore = detailReplies.length;
+    textButton(jobRow('remote-same-id'), '文件明细').click();
+    await waitFor(() => detailReplies.length > detailBefore, 'Remote detail request missing');
+    const remoteDetail = calls.filter(c => c.action === 'storage-results').at(-1);
+    check(remoteDetail.task_scope === 'remote' && remoteDetail.owner.incarnation === remoteOwner.incarnation,
+        'Remote details lost task ownership');
+    detailReplies.at(-1)({entries: []});
+    await tick();
+    const cancelBefore = polls.length;
+    textButton(jobRow('remote-same-id'), '取消').click();
+    await waitFor(() => polls.length > cancelBefore, 'Remote cancellation did not refresh state');
+    const remoteCancel = calls.filter(c => c.action === 'storage-cancel').at(-1);
+    check(remoteCancel.task_scope === 'remote' && remoteCancel.owner.device === remoteOwner.device,
+        'Remote cancellation lost execution ownership');
+    polls.at(-1)({jobs: []});
+    await waitFor(() => !jobRow('remote-same-id'), 'Remote task history did not refresh');
+    const change = {id:'lease:test', destination:{source:'local',path:'/work/docs'},
+        target:'/work/docs/current',directory:true};
+    const changeBefore = browseCalls().length;
+    storageView.receiveStatus({jobs:[],directory_changes:[change]});
+    await waitFor(() => browseCalls().length > changeBefore, 'Resource owner change did not invalidate its directory');
+    await tick();
+    const changed = browseCalls().length;
+    storageView.receiveStatus({jobs:[],directory_changes:[change]});
+    await tick();
+    check(browseCalls().length === changed, 'Repeated resource event caused another refresh');
     peer = null;
     panelDevices = [source];
     await load();
