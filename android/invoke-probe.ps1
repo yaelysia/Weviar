@@ -30,9 +30,13 @@ if (-not $ReadResultOnly) {
 }
 $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
 do {
-    $raw = (& $AdbPath -s $Serial shell run-as org.weviar.android.a1 cat "files/a1-results/$RequestId.json" 2>$null) -join [Environment]::NewLine
-    if ($LASTEXITCODE -eq 0 -and $raw) {
-        $null = $raw | ConvertFrom-Json -ErrorAction Stop
+    # Windows PowerShell may decode adb's UTF-8 through the console code page.
+    $resultBase64 = (& $AdbPath -s $Serial shell run-as org.weviar.android.a1 base64 "files/a1-results/$RequestId.json" 2>$null) -join ''
+    if ($LASTEXITCODE -eq 0 -and $resultBase64) {
+        try {
+            $raw = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($resultBase64))
+            $null = $raw | ConvertFrom-Json -ErrorAction Stop
+        } catch { throw "Invalid probe result encoding or JSON: $($_.Exception.Message)" }
         [IO.Directory]::CreateDirectory($OutputDirectory) | Out-Null
         [IO.File]::WriteAllText((Join-Path $OutputDirectory "$RequestId.json"), $raw, [Text.UTF8Encoding]::new($false))
         $raw
