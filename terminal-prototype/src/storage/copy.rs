@@ -832,6 +832,7 @@ impl Runtime {
                 "source":src,"destination":dst,"directory":directory,
                 "source_identity":source_identity,"target_identity":target_identity});
             if let Some(owner)=&task_owner {row["task_owner"]=serde_json::to_value(owner)?;}
+            if forced_id.is_some(){row["dispatch_request_id"]=json!(id);}
             if max_file_bytes.is_some() { row["purpose"] = json!("read"); }
             if segments.is_some() { row["mode"] = json!("segmented"); }
             if let Some(parent) = proof_parent { row["source_proof_parent"] = json!(parent); }

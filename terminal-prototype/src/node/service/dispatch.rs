@@ -212,8 +212,13 @@ impl Node {
                 Ok(_)=>("unknown".into(),json!({"error":"执行回执尚未确认。"})),
                 Err(e)=>("unknown".into(),json!({"error":e.to_string()})),
             };
-            let row=Journal::open(&self.state,true)?.update(&id,&phase,result)?;
-            if phase!="rejected"{self.invalidate_dispatch(&s);}
+            let journal=Journal::open(&self.state,true)?;
+            let current=journal.get(&id)?.context("派单回执不存在。")?;
+            let row=if terminal_record(&current["result"]["record"])||current["phase"]=="rejected"{
+                current
+            }else{journal.update(&id,&phase,result)?};
+            drop(journal);
+            if row["phase"]!="rejected"{self.invalidate_dispatch(&s);}
             return Ok(self.dispatch_result(&s,&row));
         }
         // The original local-to-remote copy is already a source push; keep
@@ -242,9 +247,9 @@ impl Node {
         Ok(json!({"action":"storage-copy","source":source,"destination":destination,"directory":s.directory}))
     }
 
-    fn dispatch_inbound(&self,s:&Submission,row:&Value)->Result<Value>{
+    fn dispatch_inbound(&self,_s:&Submission,row:&Value)->Result<Value>{
         let status=self.storage.status()?;
-        let record=status["jobs"].as_array().and_then(|jobs|jobs.iter().find(|j|j["id"]==s.request_id)).cloned();
+        let record=status["jobs"].as_array().and_then(|jobs|jobs.iter().find(|j|storage::dispatch::matches_dispatch(j,row))).cloned();
         let mut result=row.clone();
         if let Some(record)=record{
             result["phase"]=json!("accepted");
@@ -274,7 +279,12 @@ impl Node {
         // never authorizes a second worker after a lost reply.
         ensure!(s.executor==MemberRef::local(&self.state)?,"执行节点已变化。");
         s.origin.check(&self.state)?;
-        let (row,new)=Journal::open(&self.state,false)?.begin(&p["submission"],receipts::clock())?;
+        let journal=Journal::open(&self.state,false)?;
+        if journal.get(&s.request_id)?.is_none(){
+            ensure!(!self.state.join("storage-transfers").join(&s.request_id).exists(),"执行端已有相同编号的其他复制任务。");
+        }
+        let (row,new)=journal.begin(&p["submission"],receipts::clock())?;
+        drop(journal);
         if !new{return self.dispatch_inbound(&s,&row);}
         let started=self.dispatch_validate(&s).and_then(|request|self.storage.copy_submitted(self,&request,&s.request_id));
         let (phase,result)=match started{
@@ -289,42 +299,57 @@ impl Node {
         self.dispatch_inbound(&s,&row)
     }
 
-    pub(super) fn refresh_dispatches(&self)->Result<()>{
-        let rows=Journal::open(&self.state,true)?.rows()?;
-        for row in rows{
-            if row["phase"]=="rejected"||terminal_record(&row["result"]["record"]){continue;}
-            let s:Submission=serde_json::from_value(row["request"].clone())?;
-            if let Ok(reply)=self.dispatch_rpc(&s.executor,"transfer-receipt",&json!({"request_id":s.request_id,"origin":s.origin,"executor":s.executor})){
-                let mut result=reply["result"].clone();
-                if !result.is_object(){result=json!({});}
-                if reply["record"].is_object(){result["record"]=reply["record"].clone();}
-                // Preserve the last known live record after executor history
-                // eviction; absence alone never proves successful completion.
-                if result["record"].is_null()&&row["result"]["record"].is_object(){
-                    result["record"]=row["result"]["record"].clone();
-                }
-                let phase=reply["phase"].as_str().unwrap_or("unknown");
-                let journal=Journal::open(&self.state,true)?;
-                if let Some(current)=journal.get(&s.request_id)?{
-                    if !terminal_record(&current["result"]["record"])&&current["phase"]!="rejected"&&(current["phase"]!=phase||current["result"]!=result){
-                        let terminal=terminal_record(&result["record"]);
-                        journal.update(&s.request_id,phase,result)?;
-                        drop(journal);
-                        if terminal{self.invalidate_dispatch(&s);}
-                    }
-                }
-            }else{
-                let journal=Journal::open(&self.state,true)?;
-                if let Some(current)=journal.get(&s.request_id)?{
-                    if !terminal_record(&current["result"]["record"])&&current["phase"]!="rejected"&&current["result"]["stale"]!=true{
-                        let mut result=current["result"].clone();
-                        if !result.is_object(){result=json!({});}
-                        result["stale"]=json!(true);
-                        let phase=current["phase"].as_str().unwrap_or("unknown");
-                        journal.update(&s.request_id,phase,result)?;
-                    }
+    fn refresh_dispatch_row(&self,row:&Value,reachable:bool)->Result<()>{
+        let s:Submission=serde_json::from_value(row["request"].clone())?;
+        let reply=if reachable{self.dispatch_rpc(&s.executor,"transfer-receipt",&json!({"request_id":s.request_id,"origin":s.origin,"executor":s.executor}))}else{Err(anyhow::anyhow!("执行节点暂不可达。"))};
+        if let Ok(reply)=reply{
+            let mut result=reply["result"].clone();
+            if !result.is_object(){result=json!({});}
+            if reply["record"].is_object(){result["record"]=reply["record"].clone();}
+            // Preserve the last known live record after executor history
+            // eviction; absence alone never proves successful completion.
+            if result["record"].is_null()&&row["result"]["record"].is_object(){
+                result["record"]=row["result"]["record"].clone();
+                result["stale"]=json!(true);
+            }
+            let phase=reply["phase"].as_str().unwrap_or("unknown");
+            let journal=Journal::open(&self.state,true)?;
+            if let Some(current)=journal.get(&s.request_id)?{
+                if !terminal_record(&current["result"]["record"])&&current["phase"]!="rejected"&&(current["phase"]!=phase||current["result"]!=result){
+                    let terminal=terminal_record(&result["record"]);
+                    journal.update(&s.request_id,phase,result)?;
+                    drop(journal);
+                    if terminal{self.invalidate_dispatch(&s);}
                 }
             }
+        }else{
+            let journal=Journal::open(&self.state,true)?;
+            if let Some(current)=journal.get(&s.request_id)?{
+                if !terminal_record(&current["result"]["record"])&&current["phase"]!="rejected"&&current["result"]["stale"]!=true{
+                    let mut result=current["result"].clone();
+                    if !result.is_object(){result=json!({});}
+                    result["stale"]=json!(true);
+                    let phase=current["phase"].as_str().unwrap_or("unknown");
+                    journal.update(&s.request_id,phase,result)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+    pub(super) fn refresh_dispatches(&self)->Result<()>{
+        let rows=Journal::open(&self.state,true)?.rows()?;
+        let pending=rows.iter().filter(|row|row["phase"]!="rejected"&&!terminal_record(&row["result"]["record"])).collect::<Vec<_>>();
+        let peers=self.peers.storage_peers();
+        for group in pending.chunks(4){
+            thread::scope(|scope|{
+                let work=group.iter().map(|row|{
+                    let owner=&row["request"]["executor"];
+                    let reachable=peers.iter().any(|p|owner["device"]==p.endpoint&&p.status!="offline");
+                    scope.spawn(move||self.refresh_dispatch_row(row,reachable))
+                }).collect::<Vec<_>>();
+                for worker in work {let _=worker.join();}
+            });
         }
         let now=receipts::clock();
         Journal::open(&self.state,true)?.prune(now,|row|row["phase"]!="rejected"&&!terminal_record(&row["result"]["record"]))?;
@@ -367,6 +392,7 @@ impl Node {
             let row=Journal::open(&self.state,true)?.get(id)?;
             if let Some(row)=row{
                 let s:Submission=serde_json::from_value(row["request"].clone())?;
+                ensure!(v["task_scope"]=="remote"||!v["owner"].is_null()||!self.state.join("storage-transfers").join(id).exists(), "同编号存在本机及远端任务，请提供任务所属节点。");
                 if !v["owner"].is_null(){ensure!(v["owner"]==serde_json::to_value(&s.executor)?,"复制任务所属节点已变化。");}
                 let mut params=json!({"job":id});
                 if self.dispatch_cap(&s.executor.device,"storage.task-ref.v1"){params["owner"]=serde_json::to_value(&s.executor)?;}

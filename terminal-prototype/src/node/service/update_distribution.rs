@@ -89,7 +89,7 @@ impl Node{
             let row=super::super::json_file(&path)?;
             ensure!(row["recipient"]==serde_json::to_value(&recipient)?&&row["provider"]==serde_json::to_value(&provider)?
                 &&row["version"]==version,"更新分发编号已经用于其他任务。");
-            return self.distribution_status(id);
+            return self.distribution_record(id);
         }else{
             json!({"request_id":id,"recipient":recipient,"provider":provider,"version":version,"phase":"queued","accepted":true})
         };
@@ -119,11 +119,41 @@ impl Node{
         Ok(initial)
     }
 
-    pub(super) fn distribution_status(&self,id:&str)->Result<Value>{
+    fn distribution_record(&self,id:&str)->Result<Value>{
         let mut row=super::super::json_file(&record_path(&self.state,id)?)?;
         if phase_active(&row["phase"])&&!self.distribution_jobs.active.lock().unwrap().contains_key(id){
             row["phase"]=json!("unknown");
             row["message"]=json!("提供节点已中断，请核对目标版本与原安装回执。");
+        }
+        Ok(row)
+    }
+    // Explicit receipt queries may reconcile an interrupted provider. The
+    // periodic management snapshot remains local-only. No replay or transfer
+    // is started while checking a possibly accepted install.
+    pub(super) fn distribution_status(&self,id:&str)->Result<Value>{
+        let mut row=self.distribution_record(id)?;
+        if row["phase"]!="unknown"||!row["package"].is_object()
+            ||self.distribution_jobs.active.lock().unwrap().contains_key(id){return Ok(row);}
+        let request:Request=serde_json::from_value(json!({"id":id,"provider":row["provider"],
+            "recipient":row["recipient"],"package":row["package"]}))?;
+        ensure!(request.provider==MemberRef::local(&self.state)?,"分发任务所属成员已变化。");
+        let Ok(receipt)=self.dispatch_rpc(&request.recipient,"update-stage-status",&json!({"request":request}))else{return Ok(row);};
+        ensure!(receipt["request_id"]==id&&receipt["version"]==request.package.version,"目标安装回执身份不匹配。");
+        let outcome=match receipt["phase"].as_str(){
+            Some("complete")=>{
+                let Ok(status)=self.dispatch_rpc(&request.recipient,"status",&json!({}))else{return Ok(row);};
+                let version=status["version"].as_str().context("目标版本无效。")?;
+                if update::version_key(version)?<update::version_key(&request.package.version)?{return Ok(row);}
+                Some(("complete",format!("已核实原安装回执；目标当前运行 {version}。")))
+            }
+            Some("error"|"expired")=>Some(("error",receipt["message"].as_str().unwrap_or("原安装请求已失败或过期。").to_owned())),
+            _=>None,
+        };
+        if let Some((phase,message))=outcome{
+            let latest=self.distribution_record(id)?;
+            if latest["phase"]!="unknown"{return Ok(latest);}
+            row=latest;
+            self.distribution_phase(&mut row,phase,&message)?;
         }
         Ok(row)
     }
@@ -136,7 +166,7 @@ impl Node{
             Some((modified,id.to_owned()))
         }).collect::<Vec<_>>();
         rows.sort_by(|a,b|b.0.cmp(&a.0));
-        json!(rows.into_iter().take(12).filter_map(|(_,id)|self.distribution_status(&id).ok()).collect::<Vec<_>>())
+        json!(rows.into_iter().take(12).filter_map(|(_,id)|self.distribution_record(&id).ok()).collect::<Vec<_>>())
     }
     fn distribution_phase(&self,row:&mut Value,phase:&str,message:&str)->Result<()>{
         row["phase"]=json!(phase);row["message"]=json!(message);

@@ -48,6 +48,16 @@ fn wire_path(path:&Path)->Result<String>{
     Ok(wire)
 }
 
+/// Identify the worker actually created by a dispatch receipt. For the
+/// earlier wire format without a marker, only a previously accepted receipt
+/// can establish that relationship; a same-ID unrelated job is not evidence.
+pub(crate) fn matches_dispatch(row:&Value,receipt:&Value)->bool{
+    let id=&receipt["request"]["request_id"];
+    row["id"]==*id&&(row["dispatch_request_id"]==*id
+        || (row["dispatch_request_id"].is_null()&&row["task_owner"].is_null()
+            &&receipt["phase"]=="accepted"&&receipt["result"]["job"]==*id))
+}
+
 impl Runtime {
     fn inbound_receipt(&self,id:&str)->Result<Option<Value>>{
         if !self.state.join("storage-dispatch-in").is_dir(){return Ok(None);}
@@ -62,12 +72,13 @@ impl Runtime {
         ensure!(owner==MemberRef::local(&self.state)?,"复制任务所属成员身份已变化。");
         let id=request["job"].as_str().filter(|s|super::dispatch_receipt::valid_id(s)).context("复制任务编号无效。")?;
         let job=self.folder().join(id).join("job.json");
+        let receipt=self.inbound_receipt(id)?;
         let actual=if job.is_file(){
-            crate::node::json_file(&job)?["task_owner"].clone()
-        }else{Value::Null};
-        let actual=if actual.is_object(){actual}else{
-            self.inbound_receipt(id)?.map(|r|r["request"]["executor"].clone()).unwrap_or(Value::Null)
-        };
+            let mut row=crate::node::json_file(&job)?;
+            row["id"]=json!(id);
+            if row["task_owner"].is_object(){row["task_owner"].clone()}
+            else{receipt.as_ref().filter(|r|matches_dispatch(&row,r)).map(|r|r["request"]["executor"].clone()).unwrap_or(Value::Null)}
+        }else{receipt.as_ref().map(|r|r["request"]["executor"].clone()).unwrap_or(Value::Null)};
         ensure!(actual==serde_json::to_value(&owner)?,"复制任务与原所属成员不匹配或历史已清理。");
         Ok(())
     }
@@ -77,19 +88,20 @@ impl Runtime {
         let id=request["job"].as_str().filter(|s|super::dispatch_receipt::valid_id(s)).context("复制任务编号无效。")?;
         if let Some(mut row)=self.status()?["jobs"].as_array().and_then(|jobs|jobs.iter().find(|r|r["id"]==id)).cloned(){
             if row["task_owner"].is_null(){
-                if let Some(receipt)=self.inbound_receipt(id)?{row["task_owner"]=receipt["request"]["executor"].clone();}
+                if let Some(receipt)=self.inbound_receipt(id)?.filter(|r|matches_dispatch(&row,r)){row["task_owner"]=receipt["request"]["executor"].clone();}
             }
             return Ok(row);
         }
         let receipt=self.inbound_receipt(id)?.context("找不到复制任务，详细历史可能已清理。")?;
         let mut row=receipt["result"]["record"].clone();
-        if !row.is_object(){
+        let history_pruned=row.is_object();
+        if !history_pruned{
             row=json!({"id":id,"name":receipt["request"]["source"]["name"],
                 "phase":if receipt["phase"]=="rejected"{"error"}else{"unknown"},
                 "dispatch_phase":receipt["phase"],"error":receipt["result"]["error"]});
         }
         row["task_owner"]=receipt["request"]["executor"].clone();
-        row["history_pruned"]=json!(true);
+        row["history_pruned"]=json!(history_pruned);
         Ok(row)
     }
 
@@ -100,6 +112,7 @@ impl Runtime {
         let Some(id)=row["id"].as_str() else{return Ok(());};
         let journal=super::dispatch_receipt::Journal::open(&self.state,false)?;
         let Some(receipt)=journal.get(id)? else{return Ok(());};
+        if !matches_dispatch(row,&receipt){return Ok(());}
         let mut record=row.clone();
         record["task_owner"]=receipt["request"]["executor"].clone();
         if let Some(fields)=record.as_object_mut(){

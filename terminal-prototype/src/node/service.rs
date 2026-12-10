@@ -71,6 +71,7 @@ pub struct Node {
     storage_ready: AtomicBool,
     resource_recovery: AtomicBool,
     dispatch_recovery: AtomicBool,
+    dispatch_checked: Mutex<Option<Instant>>,
     cloud_catalogs: cloud_route::Catalogs,
     distribution_jobs: update_distribution::Jobs,
 }
@@ -214,6 +215,7 @@ impl Node {
             storage_ready: false.into(),
             resource_recovery: false.into(),
             dispatch_recovery: false.into(),
+            dispatch_checked: Mutex::new(None),
             cloud_catalogs: Default::default(),
             distribution_jobs: Default::default(),
             #[cfg(windows)]
@@ -504,7 +506,13 @@ impl Node {
                 node.resource_recovery.store(false,Ordering::Release);
             });}else{self.resource_recovery.store(false,Ordering::Release);}
         }
-        if self.state.join("storage-dispatch-out").is_dir() && !self.dispatch_recovery.swap(true,Ordering::AcqRel){
+        let dispatch_due={
+            let mut last=self.dispatch_checked.lock().unwrap();
+            let due=last.is_none_or(|t|t.elapsed()>=Duration::from_secs(2));
+            if due{*last=Some(Instant::now());}
+            due
+        };
+        if dispatch_due && self.state.join("storage-dispatch-out").is_dir() && !self.dispatch_recovery.swap(true,Ordering::AcqRel){
             if let Some(node)=self.this.upgrade(){std::thread::spawn(move||{
                 let _=node.refresh_dispatches();
                 node.dispatch_recovery.store(false,Ordering::Release);
