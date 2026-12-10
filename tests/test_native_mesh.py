@@ -99,6 +99,8 @@ else:
 
 
 class MeshNode(NodeFixture):
+    storage_umask = None  # Membership-only subclasses have no SFTP daemon.
+
     def __init__(self, test, routes, char, *, autostart=True, storage_umask=None):
         self.prepare(test.addCleanup)
         self.storage_umask = storage_umask
