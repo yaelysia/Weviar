@@ -105,7 +105,7 @@ Windows 管理员账户使用 OpenSSH 的共享授权文件时，织域通过授
 
 ## 接入 Agent
 
-打开「本机连接设置 → Agent 接入」，复制 MCP 地址并安装 `weviar` Skill。默认 MCP 地址是 `http://127.0.0.1:18769/mcp`。在 Agent 客户端添加该连接，随后可以发现设备、项目、存储和任务工具。Skill 提供工作流指南，客户端的 MCP 连接需单独配置。
+打开「本机连接设置 → Agent 接入」安装 `weviar` Skill。选择 Claude Code 同时配置该账户的织域 MCP；其他客户端可复制地址添加连接。默认地址是 `http://127.0.0.1:18769/mcp`。Skill 提供设备、项目、存储和任务工具的使用指南。
 
 也可用 `./wevia agent-install --agent codex` 或 `./wevia agent-install --agent claude-code` 安装。Windows 将 `./wevia` 换成 `Wevia.exe`。新版安装会识别同一状态目录下旧的托管 `workbench-remote`，保留旧入口并安装 `weviar`。新会话可加载新版指南。
 
@@ -114,6 +114,14 @@ Windows 管理员账户使用 OpenSSH 的共享授权文件时，织域通过授
 ### Codex 与 Claude Code
 
 - **Codex** 需要在执行账户中已登录并能启动原生 Codex App Server。设备公布接单能力后，可以从项目页选择目标和目录，或经 MCP 提交任务。已受理的任务由执行节点管理。
+在执行设备的「Agent 接入」选择 Claude Code 安装 Skill 和用户级 MCP，或运行 `wevia agent-install --agent claude-code`。只安装 MCP 可用 `claude mcp add --scope user --transport http wevia http://127.0.0.1:18769/mcp`。自定义回环端口时使用节点的实际端口。从其他目录执行 `claude mcp get wevia` 可核对用户作用域。网页终端和普通命令行都读取 Claude Code 自己的配置。
+
+CC 的「添加文件夹」浏览执行设备的目录。「新建会话」在选中目录打开交互式 Claude。输入区支持中文输入、粘贴、原生权限确认和斜杠命令；「命令与中文说明」可按中文查找。上传文件取自当前浏览器，`@` 引用执行设备的文件。关闭网页保留运行的终端。要换到普通命令行，先在网页终端退出，再在同一目录用 `claude --resume` 选择历史。旧非交互会话可从网页列表凭原 ID 打开。
+
+旧协作台通过 `claude -p` 创建的会话可能被普通终端的历史列表隐藏。在会话停止后，用 `python app/cc_history_migration.py <原生会话文件>` 可只读检查来源、消息数及 SHA-256。加上 `--output-dir <独立暂存目录>` 可生成同名副本，仅调整第一条主会话用户消息的启动来源。安装和更新不会迁移用户历史。该处理在 Claude Code 2.1.337 上通过真实选择器与合成对话验证。
+
+在 Claude Code 控制台的「使用情况」查看订阅返回的额度重置卡。已有 VPS 浏览器的 Linux 执行账户可在 CC 状态目录的 `browser-viewer.json` 中登记 `direct` 和可选的 `proxy` 查看地址。地址支持 HTTPS 或控制设备上的回环 HTTP。例：`{"direct":"http://127.0.0.1:16082/vnc.html?autoconnect=1"}`。该示例要求控制设备已将本机端口 16082 经 SSH 转发到 VPS 的 noVNC 端口。打开或关闭操作使用执行账户已有的 `claude-browser.service`、Chrome 显示环境和查看器认证。兑换由用户在官方页面完成。
+
 - **Claude Code** 协作组件使用执行账户已有的 CLI、登录及 Python 适配。目标公布该能力后可从设备页打开它的协作界面。原生会话保存在目标账户中，可从项目页查询或接回。
 
 ### Agent 调用

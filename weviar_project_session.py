@@ -60,7 +60,7 @@ def owner_operation(operation, arguments):
             if sessions.route_info(route).get('weviar_project') != binding:
                 raise ValueError('同一启动编号已用于其他项目')
         wb.bridge.save(cache_path(wb, route), context)
-    if arguments.get('session'):
+    if arguments.get('session') and not wb.NODE_STATE:
         sessions.activate(project, identifier)
     state = wb.state(route)
     return {'route': project, 'id': project, 'session': identifier,

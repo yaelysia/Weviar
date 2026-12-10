@@ -33,15 +33,16 @@ import bridge
 import subscription
 import project_context
 import live_updates as live
-import sync_merge
 import sessions
 import activity
 import attachments
-import local_changes
 import github_events
 
 ROOT = Path(__file__).resolve().parent
 NODE_STATE = os.environ.get('WEVIA_CLAUDE_STATE')
+if not NODE_STATE and (ROOT/'sync_merge.py').is_file():
+    import sync_merge
+    import local_changes
 STATE = Path(NODE_STATE).expanduser().resolve() if NODE_STATE else ROOT / '.state'
 FORWARD_PORT = 18866
 WEB_PORT = 18776 if NODE_STATE else 18765
@@ -205,6 +206,9 @@ LEGACY_VALIDATION_SETTINGS = frozenset({
     'checks', 'test_timeout_seconds', 'validation_lock', 'validation_python', 'validation_env', 'validation_budget',
 })
 
+STANDALONE_SETTINGS = {'include_paths','data_paths','reference_files','source_commit',
+                       'automatic_sync','auto_git','auto_refresh_cloud'}
+
 
 def settings_snapshot(project_id):
     project_id = sessions.project_id(project_id)
@@ -221,6 +225,9 @@ def settings_snapshot(project_id):
         value.setdefault('message_mode', 'steer')
         value.setdefault('automatic_sync',True)
         value.setdefault('auto_git',True)
+        if NODE_STATE:
+            for key in STANDALONE_SETTINGS:
+                value.pop(key,None)
         return {'config': value, 'revision': revision}
 
 
@@ -295,6 +302,11 @@ def messages(project_id, limit=200):
 def resolve_workspace(value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError('请输入项目文件夹路径')
+    if NODE_STATE:
+        path = Path(value)
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError('请选择执行设备上已有的目录')
+        return path.resolve()
     if not Path(value).is_absolute() or not Path(value).is_dir():
         value = value.strip()
     prefix = '\\\\wsl.localhost\\Ubuntu-22.04\\'
@@ -314,33 +326,39 @@ def resolve_workspace(value):
 
 
 def validate_config(value):
-    keys = {'name', 'workspace', 'host', 'model', 'effort', 'system_prompt', 'include_paths',
-            'data_paths', 'reference_files', 'source_commit', 'auto_resume_on_limit', 'quota_resume_prompt',
-            'message_mode','auto_refresh_cloud','automatic_sync','auto_git'}
-    if isinstance(value,dict):value={**{k: v for k, v in value.items() if k not in LEGACY_VALIDATION_SETTINGS},
-                                     'message_mode':value.get('message_mode','steer'),'auto_refresh_cloud':value.get('auto_refresh_cloud',True),
-                                     'automatic_sync':value.get('automatic_sync',True),'auto_git':value.get('auto_git',True)}
+    keys = {'name','workspace','host','model','effort','system_prompt','auto_resume_on_limit',
+            'quota_resume_prompt','message_mode'}
+    if not NODE_STATE:
+        keys = keys | STANDALONE_SETTINGS
+    if isinstance(value,dict):
+        value = {k:v for k,v in value.items() if k not in LEGACY_VALIDATION_SETTINGS}
+        value.setdefault('message_mode','steer')
+        if not NODE_STATE:
+            for key in ('auto_refresh_cloud','automatic_sync','auto_git'):
+                value.setdefault(key,True)
     if not isinstance(value, dict) or set(value) != keys:
         raise ValueError('项目配置字段缺失或包含不支持的字段')
     value = json.loads(json.dumps(value))
-    for key in ('name', 'workspace', 'model', 'system_prompt', 'source_commit', 'quota_resume_prompt'):
+    for key in ('name', 'workspace', 'model', 'system_prompt', 'quota_resume_prompt'):
         if not isinstance(value[key], str) or '\0' in value[key]:
             raise ValueError(key + ' 必须是文本')
     if not value['name'].strip():
         raise ValueError('项目名称不能为空')
-    if type(value['auto_refresh_cloud']) is not bool:raise ValueError('自动检查云端改动必须为开关值')
-    if any(type(value[k]) is not bool for k in ('automatic_sync','auto_git')):raise ValueError('同步设置必须为开关值')
     if type(value['auto_resume_on_limit']) is not bool or not value['quota_resume_prompt'].strip():
         raise ValueError('自动续接开关必须是布尔值，续接提示词不能为空')
     value['workspace'] = str(resolve_workspace(value['workspace']))
     if value['host'] != ('local' if NODE_STATE else legacy_ssh_host(STATE)):
         raise ValueError('此项目的执行位置由当前协作组件配置决定')
-    if NODE_STATE:
-        value.update(automatic_sync=False, auto_refresh_cloud=False, auto_git=False)
     if value['effort'] not in ('', 'low', 'medium', 'high', 'xhigh', 'max'):
         raise ValueError('无效的思考强度')
     if value['message_mode'] not in ('steer', 'queue'):
         raise ValueError('发送方式必须是 steer（引导）或 queue（排队）')
+    if NODE_STATE:
+        return value
+    if not isinstance(value['source_commit'],str) or '\0' in value['source_commit']:
+        raise ValueError('source_commit 必须是文本')
+    if any(type(value[k]) is not bool for k in ('auto_refresh_cloud','automatic_sync','auto_git')):
+        raise ValueError('同步设置必须为开关值')
     for key in ('include_paths', 'data_paths'):
         if not isinstance(value[key], list) or any(not isinstance(p, str) for p in value[key]):
             raise ValueError(key + ' 必须是路径数组')
@@ -379,11 +397,11 @@ def register(workspace, seed=None, project_id=None, *, select=True):
         project_id = project_id or 'p_' + uuid.uuid4().hex[:12]
         path = STATE / 'projects' / project_id
         seed = seed or {}
-        value = validate_config({'name': seed.get('name') or workspace.name, 'workspace': str(workspace), 'host': 'local' if NODE_STATE else legacy_ssh_host(STATE),
+        value = validate_config({'name': seed.get('name') or workspace.name or str(workspace), 'workspace': str(workspace), 'host': 'local' if NODE_STATE else legacy_ssh_host(STATE),
             'model': seed.get('model', ''), 'effort': seed.get('effort', ''),
-            'system_prompt': DEFAULT_PROMPT, 'include_paths': seed.get('include_paths', ['.']),
+            'system_prompt': DEFAULT_PROMPT, **({} if NODE_STATE else {'include_paths': seed.get('include_paths', ['.']),
             'data_paths': seed.get('data_paths', []),
-            'reference_files': seed.get('reference_files', {}), 'source_commit': seed.get('source_commit', ''),
+            'reference_files': seed.get('reference_files', {}), 'source_commit': seed.get('source_commit', '')}),
             'auto_resume_on_limit': True, 'quota_resume_prompt': DEFAULT_RESUME_PROMPT})
         with ExitStack() as undo:
             path.mkdir(parents=True)
@@ -422,7 +440,7 @@ def discover_native_projects():
         return
     known = {Path(row['workspace']).resolve() for row in read(STATE / 'projects.json', {'projects': []})['projects']}
     for workspace in workspaces:
-        if workspace in known or workspace.parent == workspace:
+        if workspace in known:
             continue
         name = workspace.parent.name if workspace.name == 'project' and (workspace.parent / 'control').is_dir() else workspace.name
         register(str(workspace), seed={'name': name}, select=False)
@@ -545,14 +563,17 @@ def prepare(project_id):
         return
     if state(project_id).get('prepared'):
         return
+    if NODE_STATE:
+        with session_start_lock('prepare:'+project_id):
+            s=state(project_id)
+            if not s.get('prepared'):
+                bridge.save(Path(s['remote_root'])/'control'/'workspace.json', {'directory':config(project_id)['workspace']})
+                rpc(project_id,'prepare')
+                update_state(project_id,prepared=True,phase='stopped')
+        return
     with sync_merge.locked(project_id):
         c, s = config(project_id), state(project_id)
         if s.get('prepared'):
-            return
-        if NODE_STATE:
-            bridge.save(Path(s['remote_root']) / 'control' / 'workspace.json', {'directory': c['workspace']})
-            rpc(project_id, 'prepare')
-            update_state(project_id, prepared=True, phase='stopped')
             return
         update_state(project_id, phase='syncing')
         rpc(project_id, 'prepare')
@@ -887,9 +908,11 @@ def refresh_input_receipts(project_id, after=''):
 
 
 def send(project_id, text, message_mode=None, attachment_ids=None, sync_before=False):
-    import project_sync
     sync_before = sync_before and not NODE_STATE
     with LOCK:
+        if NODE_STATE:
+            from cc_terminal import check_managed_writer
+            check_managed_writer(state(project_id))
         files = attachments.select(project_id, attachment_ids or [])
         if not isinstance(text, str) or (not text.strip() and not files):
             raise ValueError('请输入项目指令')
@@ -903,8 +926,9 @@ def send(project_id, text, message_mode=None, attachment_ids=None, sync_before=F
         outbox = folder(project_id) / 'outbox'
         history = folder(project_id) / 'messages.jsonl'
         queued = {key: item[key] for key in ('id', 'text', 'at', 'message_mode', 'attachments') if key in item}
-        queued.update(sync_before_explicit=bool(sync_before), sync_before=bool(sync_before),
-                      history_offset=history.stat().st_size if history.exists() else 0, history_session=item['session_id'])
+        if not NODE_STATE:
+            queued.update(sync_before_explicit=bool(sync_before), sync_before=bool(sync_before))
+        queued.update(history_offset=history.stat().st_size if history.exists() else 0, history_session=item['session_id'])
         # This one durable record owns delivery and can reconstruct a missing transcript entry.
         bridge.save(outbox / (identifier + '.json'), queued)
         try:
@@ -916,16 +940,19 @@ def send(project_id, text, message_mode=None, attachment_ids=None, sync_before=F
         phase = 'working' if state(project_id).get('phase') == 'working' else 'queued'
         update_state(project_id, phase=phase, quota_wait=None, quota_error_seen=False, turn_rate_limit=None)
     ensure_watch(project_id)
-    if config(project_id).get('automatic_sync',True):project_sync.wake(project_id)
+    if not NODE_STATE and config(project_id).get('automatic_sync',True):
+        import project_sync
+        project_sync.wake(project_id)
     return item
 
 
 def offer_github_event(route):
     """Hand one pending event to the original live CLI without starting it."""
     state_now = state(route)
+    native = state_now.get('native') or {}
     if (state_now.get('quota_wait') or state_now.get('phase') not in ('idle', 'working')
             or not state_now.get('session_id') or not state_now.get('cli_alive') or state_now.get('connected') is False
-            or not state_now.get('native', {}).get('github_event_watch')):
+            or not native.get('github_event_watch') or native.get('input_delivery_version') != 2):
         return
     store = github_events.Store(STATE)
     event = store.claim(route, state_now['session_id'])
@@ -1028,6 +1055,11 @@ def session_start_lock(project_id):
 
 def start_remote(project_id):
     with session_start_lock(project_id):
+        if NODE_STATE and (sid := state(project_id).get('session_id')):
+            from cc_terminal import check_managed_writer
+            with session_start_lock('interactive:' + sid):
+                check_managed_writer(state(project_id))
+                return _start_remote(project_id)
         return _start_remote(project_id)
 
 
@@ -1328,8 +1360,9 @@ def _parse_stream(project_id):
                           error=(event.get('result') or ('CLI 因限额停止，请查看订阅用量' if limited else 'CLI 执行失败，请查看会话日志')) if failed else None,
                           quota_error_seen=False)
                 apply(turn_rate_limit=None, session_id=event.get('session_id') or s.get('session_id'), last_usage=event.get('usage', {}))
-                import cloud_changes
-                cloud_changes.dirty(project_id)
+                if not NODE_STATE:
+                    import cloud_changes
+                    cloud_changes.dirty(project_id)
                 partial = ''
     if offset != s.get('parsed_offset', 0) or updates or partial != s.get('partial_text', ''):
         apply(parsed_offset=offset, partial_text=partial)
@@ -1368,7 +1401,7 @@ def watch(project_id):
                         if not message:
                             continue
                         record_queued_input(project_id, message)
-                        if message.get('sync_before'):
+                        if not NODE_STATE and message.get('sync_before'):
                             import project_sync
                             project_sync.wake(project_id)
                             continue
@@ -1769,28 +1802,32 @@ def apply_changes(project_id):
     return [row['path'] for row in plan['files']]
 
 
-def overview(project_id):
+def standalone_overview(project_id):
     import project_sync
-    import updater
-    import session_service
-    import model_catalog
     import sync_tasks
     import cloud_changes
     import cache_manager
+    return {
+        'sync_waiting_message_ids':[p.stem for p in (folder(project_id)/'outbox').glob('*.json') if read(p, {}).get('sync_before')],
+        'changes':read(folder(sessions.project_id(project_id))/'changes.json', []),
+        'local_changes':local_changes.for_view(project_id), 'sync_task':sync_tasks.latest(project_id),
+        'cloud_diff':cloud_changes.status(project_id), 'project_sync':project_sync.status(project_id),
+        'cache_management':cache_manager.status(project_id), 'sync':sync_merge.current(sessions.project_id(project_id)),
+    }
+
+
+def overview(project_id):
+    import updater
+    import session_service
+    import model_catalog
     import usage_ledger
     return {'id': project_id, 'config': config(project_id), 'state': state(project_id),
-            'messages': activity.with_input_receipts(project_id,messages(project_id)), 'jobs': [{k: v for k, v in row.items() if k != 'result'} for row in jobs(project_id)],
+            'messages': activity.with_input_receipts(project_id,messages(project_id)),
+            'jobs': [] if NODE_STATE else [{k:v for k,v in row.items() if k!='result'} for row in jobs(project_id)],
             'pending_message_ids': [p.stem for p in (folder(project_id) / 'outbox').glob('*.json')],
             'awaiting_cli_ids':[p.name for p in (folder(project_id)/'awaiting-cli').glob('*')],
-            'sync_waiting_message_ids':[p.stem for p in (folder(project_id)/'outbox').glob('*.json') if read(p, {}).get('sync_before')],
-            'changes': read(folder(sessions.project_id(project_id)) / 'changes.json', []),
-            'local_changes': local_changes.for_view(project_id),
-            'sync_task':sync_tasks.latest(project_id),
-            'cloud_diff':cloud_changes.status(project_id),
-            'project_sync':project_sync.status(project_id),
-            'usage_ledger':usage_ledger.cached(),
-            'cache_management':cache_manager.status(project_id),
-            'sync': sync_merge.current(sessions.project_id(project_id)), 'activity':session_service.session_activity(project_id),
+            **({} if NODE_STATE else standalone_overview(project_id)),
+            'usage_ledger':usage_ledger.cached(), 'activity':session_service.session_activity(project_id),
             'context': read(folder(project_id)/'context.json'), 'runtime': read(folder(project_id)/'runtime.json'),
             'github_watches': github_watches(project_id),
             'updates': updater.status(project_id), 'model_catalog':model_catalog.status(project_id), 'now': now()}

@@ -13,6 +13,7 @@ import sys
 import time
 
 import wevia_native_system as native
+from wevia_platform import BACKGROUND
 
 
 def wait_unreaped(child, timeout):
@@ -121,10 +122,10 @@ def _request(lib, env, action, key='', payload=None):
     return value['value']
 
 
-def ensure():
+def ensure(env=None):
     # The client starts a detached server. A descendant can retain inherited
     # pipe handles on Windows after the client exits, preventing communicate() from returning.
-    env = environment()
+    env = environment() if env is None else env
     if (lib := _library()) is not None:
         try:
             _request(lib, env, 'ping')
@@ -134,17 +135,21 @@ def ensure():
     log = Path(env['WEVIA_CLAUDE_STATE']) / 'session-service.log'
     with log.open('ab') as output:
         subprocess.run([env['WEVIA_SESSION_PROGRAM'], 'ensure'], stdin=subprocess.DEVNULL,
-                       stdout=output, stderr=output, env=env, timeout=8, check=True)
+                       stdout=output, stderr=output, env=env, timeout=8, check=True, **BACKGROUND)
 
 
 def call(action, control, payload=None, *, env=None):
     env = environment(env)
-    program = env['WEVIA_SESSION_PROGRAM']
     key = hashlib.sha256(os.fsencode(control.resolve())).hexdigest()[:16]
+    return keyed_call(env, action, key, payload)
+
+
+def keyed_call(env, action, key, payload=None):
+    program = env['WEVIA_SESSION_PROGRAM']
     if (lib := _library()) is not None:
         return _request(lib, env, action, key, payload)
     result = subprocess.run([program, action, key], input=payload if payload is not None else b'',
-                            capture_output=True, env=env, timeout=8)
+                            capture_output=True, env=env, timeout=8, **BACKGROUND)
     if result.returncode:
         raise RuntimeError('织域会话服务：' + result.stderr.decode(errors='replace').strip())
     return json.loads(result.stdout)

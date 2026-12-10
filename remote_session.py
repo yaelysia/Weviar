@@ -1242,6 +1242,8 @@ def dispatch(x):
             state = json.loads((control/'session.json').read_text()) if (control/'session.json').exists() else {}
             if state.get('input_delivery_version') != 2 and (alive(control) or state.get('phase') in
                     ('starting', 'working', 'idle', 'waiting_input', 'waiting_sync')):
+                if x['message'].get('origin') == 'github_event':
+                    return {'queued': False}
                 raise ValueError('当前 CLI 仍运行旧版输入协议；消息保留在本机队列，请在空闲时停止并继续会话以加载新版')
             existing, data = input_record(control, x['message']['id'])
             if existing is not None:

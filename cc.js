@@ -1,0 +1,223 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const node = (tag,cls='',text='') => { const e=document.createElement(tag); e.className=cls; e.textContent=text; return e; };
+const device=document.body.dataset.executionDevice||'执行设备';
+const time=value=>value?new Date(value).toLocaleString('zh-CN'):'';
+const current={usage_ledger:{}};
+const url=new URL(location.href);
+let project=url.searchParams.get('project')||'', opened=null, selection=0, listing=0, browsing=0;
+let folder=null, revision=null, sending=Promise.resolve(), projects=[];
+const term=new Terminal({cursorBlink:true,scrollback:4000,allowProposedApi:false,fontSize:14,
+    fontFamily:'Consolas, "SFMono-Regular", monospace',theme:{background:'#171b21',foreground:'#e2e8f0'}});
+term.open($('terminal'));
+function toast(text){$('error').textContent=text;$('error').hidden=!text}
+async function request(path,body){
+    const options=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json',
+        'X-Workspace-Token':document.querySelector('meta[name=workspace-token]').content},body:JSON.stringify(body)};
+    const response=await fetch(path,options), value=await response.json();
+    if(!response.ok)throw Error(value.error||'请求失败');
+    return value;
+}
+function run(fn){return (...args)=>Promise.resolve().then(()=>fn(...args)).catch(e=>toast(e.message))}
+function button(text,fn){const b=node('button','',text);b.type='button';b.onclick=run(fn);return b}
+function query(path,params){return path+'?'+new URLSearchParams(params)}
+function terminalApi(target,action,extra={}){return request('/api/cc-terminal',{...target,action,...extra})}
+function resetView(){
+    selection++;opened=null;revision=null;term.reset();$('empty').hidden=false;$('title').textContent='选择会话';
+    $('wait-row').hidden=true;
+    $('translation').textContent='';$('terminal-status').textContent='';setControls();
+}
+function setControls(){
+    for(const b of [...document.querySelectorAll('[data-command],[data-key]'),$('mention'),$('attach'),$('session-files'),$('stop')])b.disabled=!opened;
+    $('new-session').disabled=$('settings-open').disabled=!project;
+}
+function saveLocation(sid){
+    const next=new URL(location.href);
+    if(project)next.searchParams.set('project',project);
+    if(sid)next.searchParams.set('session',sid);else next.searchParams.delete('session');
+    history.replaceState(null,'',next);
+}
+async function selectProject(id,save=true){
+    resetView();project=id;const p=projects.find(x=>x.id===id);
+    $('project-path').textContent=p?.workspace||'';$('projects').value=id;setControls();
+    if(save)saveLocation(null);await listHistory();
+}
+async function loadProjects(preferred=project,save=true){
+    const data=await request('/api/projects');projects=data.projects;
+    $('projects').replaceChildren(...projects.map(p=>new Option(p.name+' — '+p.workspace,p.id)));
+    const chosen=projects.find(p=>p.id===preferred)?.id||data.selected||projects[0]?.id||'';
+    await selectProject(chosen,save);renderQuota(data.quota);
+}
+async function listHistory(){
+    const seq=++listing,id=project;
+    if(!id){$('history').replaceChildren();$('history-status').textContent='';return}
+    const data=await request(query('/api/sessions',{id,refresh:'1'}));
+    if(seq!==listing||id!==project)return;
+    $('history-status').textContent=data.warning||(!data.sessions.length?'暂无会话':'');
+    $('history').replaceChildren(...data.sessions.map(row=>{
+        const b=button(row.title||row.session_id,()=>openSession(row.session_id,false,row.title));
+        b.title=[row.cwd,row.session_id].filter(Boolean).join('\n');
+        b.setAttribute('aria-current',String(row.session_id===opened?.session));return b;
+    }));
+}
+function size(){
+    const box=$('terminal'),screen=box.querySelector('.xterm-screen'),bounds=screen?.getBoundingClientRect();
+    if(!bounds?.width||!bounds.height)return {cols:100,rows:30};
+    return {cols:Math.max(12,Math.min(500,Math.floor(box.clientWidth/(bounds.width/term.cols)))),
+        rows:Math.max(4,Math.min(300,Math.floor(box.clientHeight/(bounds.height/term.rows))))};
+}
+async function openSession(sid,fresh,title){
+    if(!project)return;
+    resetView();toast('');const seq=selection,id=project;
+    $('terminal-status').textContent='正在打开原生终端…';
+    const data=await request('/api/cc-open',{id,session:sid,new:fresh,...size()});
+    if(seq!==selection||id!==project)return;
+    opened={id,session:data.session,terminal:data.terminal};revision=null;
+    $('empty').hidden=true;$('title').textContent=title||'Claude Code';
+    $('terminal-status').textContent=device+' · 在命令行接续前请先退出本终端';setControls();saveLocation(sid);
+    if(innerWidth<=720)document.body.classList.add('compact');
+    await resize();term.focus();await listHistory();
+}
+async function resize(){
+    const target=opened;if(!target)return;
+    const {cols,rows}=size();if(cols!==term.cols||rows!==term.rows){
+        term.resize(cols,rows);await terminalApi(target,'resize',{cols,rows});
+    }
+}
+new ResizeObserver(run(resize)).observe($('terminal'));
+function write(data){
+    const target=opened;if(!target||!data)return;
+    // Preserve the order of IME, paste and key events even across a slow device connection.
+    sending=sending.then(async()=>{
+        let chunk='';
+        for(const c of data){
+            if(chunk.length>=1800){if(opened!==target)return;await terminalApi(target,'write',{data:chunk});chunk=''}
+            chunk+=c;
+        }
+        if(opened===target&&chunk)await terminalApi(target,'write',{data:chunk});
+    }).catch(e=>{if(opened===target)toast(e.message)});
+    return sending;
+}
+term.onData(write);
+function helpForScreen(){
+    const b=term.buffer.active,lines=[];
+    for(let i=Math.max(0,b.length-term.rows);i<b.length;i++)lines.push(b.getLine(i)?.translateToString(true)||'');
+    const text=lines.join('\n');
+    if(/trust (?:the files|this folder|this workspace)|trust this (?:folder|directory)/i.test(text))return '目录信任确认 · 核对上方项目路径，再用方向键选择，回车确认。';
+    if(/allow (?:once|always)|yes, allow|do you want to (?:allow|proceed)|permission required/i.test(text))return '权限确认 · Allow once 允许本次，Always allow 始终允许，Deny 拒绝。方向键选择，回车确认。';
+    if(/select (?:a )?model|choose (?:a )?model/i.test(text))return '模型选择 · 方向键选择模型，回车确认，Esc 返回。';
+    if(/thinking effort|select effort|effort level/i.test(text))return '思考强度 · low 低，medium 中，high 高，xhigh 更高，max 最高。';
+    if(/manage MCP servers|MCP server status/i.test(text))return 'MCP 服务 · Connected 已连接，Disconnected 已断开，Failed 连接失败。选中服务可查看工具或重新连接。';
+    if(/background tasks|no .*background tasks/i.test(text))return '后台任务 · Running 运行中，Completed 已完成，Failed 失败，Stopped 已停止。';
+    if(/context usage|context window usage/i.test(text))return '上下文用量 · Messages 对话，System prompt 系统指令，Tools 工具，Free space 可用空间。';
+    if(/select (?:one or more|all that apply)|space to (?:select|toggle)/i.test(text))return '多项选择 · 方向键移动，空格勾选，回车提交。';
+    if(/select (?:a )?(conversation|session)|resume session/i.test(text))return '原生会话历史 · 输入名称搜索，方向键选择，回车继续原会话。';
+    if(/yes.*don.t ask|always allow|allow.*this session/i.test(text))return '工具授权 · Yes 同意本次，Always allow 记住允许，No 拒绝。';
+    if(/plan mode|approve.*plan/i.test(text))return '计划模式 · 核对计划，再在原生选项中选择批准、修改或返回。';
+    if(/enter to select|enter to confirm|esc to cancel/i.test(text))return '↑ ↓ 选择 · Enter 确认 · Esc 返回';
+    if(/shift\+tab to cycle/i.test(text))return 'Shift+Tab 切换权限模式 · / 查看原生命令 · @ 引用执行设备上的文件';
+    return '';
+}
+async function pollScreen(){
+    const target=opened;
+    try{
+        if(target&&!document.hidden){
+            const frame=await terminalApi(target,'screen',{revision});
+            if(opened===target){
+                $('wait-row').hidden=!frame.quota_wait;
+                if(frame.quota_wait)$('wait-status').textContent='等待五小时额度恢复 · '+time(frame.quota_wait*1000)+' 复查';
+                if(frame.session&&frame.session!==target.session){
+                    project=frame.project;opened={...target,id:project,session:frame.session};saveLocation(frame.session);
+                    $('projects').value=project;run(listHistory)();
+                }
+                if(frame.ended){resetView();$('terminal-status').textContent='终端已结束，可在历史中继续';await listHistory()}
+                else if(frame.revision!==revision){
+                    revision=frame.revision;
+                    if(term.cols!==frame.cols||term.rows!==frame.rows)term.resize(frame.cols,frame.rows);
+                    term.write(frame.screen,()=>{if(opened===target)$('translation').textContent=helpForScreen()});
+                }
+            }
+        }
+    }catch(e){if(target&&opened===target)$('terminal-status').textContent=e.message}
+    finally{setTimeout(pollScreen,opened&&!document.hidden?180:650)}
+}
+async function browse(path){
+    const seq=++browsing;folder=null;$('choose-folder').disabled=true;$('folder-status').textContent='正在读取…';
+    try{
+        const data=await request(path?query('/api/project-folders',{path}):'/api/project-folders');
+        if(seq!==browsing)return;folder=data.path;$('folder-path').textContent=folder;
+        $('roots').replaceChildren(button('主目录',()=>browse()),...data.roots.map(p=>button(p,()=>browse(p))));
+        $('up').disabled=!data.parent;$('up').onclick=run(()=>browse(data.parent));
+        $('children').replaceChildren(...data.folders.map(d=>button(d.name,()=>browse(d.path))));
+        $('folder-status').textContent=data.folders.length?'':'当前目录没有子文件夹';$('choose-folder').disabled=false;
+    }catch(e){if(seq===browsing)$('folder-status').textContent=e.message}
+}
+$('add-project').onclick=run(async()=>{$('folders').showModal();await browse()});
+$('choose-folder').onclick=run(async()=>{if(!folder)return;$('choose-folder').disabled=true;
+    try{const data=await request('/api/projects',{workspace:folder});$('folders').close();await loadProjects(data.id)}
+    finally{$('choose-folder').disabled=!folder}});
+$('projects').onchange=run(()=>selectProject($('projects').value));$('refresh').onclick=run(listHistory);
+$('new-session').onclick=run(()=>openSession(crypto.randomUUID(),true,'新会话'));
+$('stop').onclick=run(async()=>{const target=opened;if(!target||!confirm('结束当前 CLI 进程？正在执行的操作会停止，聊天记录会保留。'))return;
+    const result=await terminalApi(target,'stop');if(target===opened){if(result.ended){resetView();await listHistory()}
+        else{$('terminal-status').textContent='请在原生终端完成退出确认，或输入 /exit。';term.focus()}}});
+$('sidebar-toggle').onclick=()=>document.body.classList.toggle('compact');
+$('cancel-wait').onclick=run(()=>opened&&terminalApi(opened,'cancel-wait'));
+for(const b of document.querySelectorAll('[data-close]'))b.onclick=()=>b.closest('dialog').close();
+// Shortcuts insert native commands. Enter always belongs to the person at the terminal.
+for(const b of document.querySelectorAll('[data-command]')){
+    b.title='在终端插入 /'+b.dataset.command;
+    b.onclick=()=>{term.paste('/'+b.dataset.command);term.focus();$('translation').textContent='已填入 /'+b.dataset.command+'，按回车确认。'};
+}
+const keySequences={up:'\x1b[A',down:'\x1b[B',tab:'\t',mode:'\x1b[Z',esc:'\x1b',enter:'\r'};
+for(const b of document.querySelectorAll('[data-key]'))b.onclick=()=>{write(keySequences[b.dataset.key]);term.focus()};
+function commandList(){
+    const q=$('command-search').value.toLowerCase();
+    $('command-list').replaceChildren(...Object.entries(nativeCommandZh).filter(([name,h])=>(name+h.description).toLowerCase().includes(q))
+        .map(([name,h])=>button('/'+name+'　'+h.description,()=>{if(opened){$('commands').close();term.paste('/'+name+' ');term.focus()}})));
+}
+$('commands-open').onclick=()=>{commandList();$('commands').showModal();$('command-search').focus()};$('command-search').oninput=commandList;
+$('mention').onclick=()=>{term.paste('@');term.focus()};$('attach').onclick=()=>$('file').click();
+async function upload(files){
+    const target=opened;if(!target)return;
+    for(const file of files){
+        const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result.split(',')[1]);r.onerror=()=>reject(r.error);r.readAsDataURL(file)});
+        const saved=await request('/api/cc-attachment',{...target,name:file.name,data});
+        if(opened!==target)return;term.paste('@'+JSON.stringify(saved.path)+' ');
+    }
+    term.focus();
+}
+$('file').onchange=run(e=>{const files=[...e.target.files];e.target.value='';return upload(files)});
+$('session-files').onclick=run(async()=>{const target=opened;if(!target)return;
+    const files=await request(query('/api/cc-files',{id:target.id,session:target.session}));if(opened!==target)return;
+    $('file-list').replaceChildren(...files.map(file=>{const link=node('a','',file.name);
+        link.href=query('/api/attachment',{id:target.id,session:target.session,attachment:file.id});link.download=file.name;
+        const p=node('p');p.append(link);return p}));
+    if(!files.length)$('file-list').textContent='当前会话没有上传的附件';$('files').showModal()});
+$('terminal-pane').ondragover=e=>e.preventDefault();
+$('terminal-pane').ondrop=e=>{e.preventDefault();run(upload)([...e.dataTransfer.files])};
+$('terminal-pane').addEventListener('paste',e=>{if(e.clipboardData.files.length){e.preventDefault();e.stopPropagation();run(upload)([...e.clipboardData.files])}},true);
+function renderQuota(value){
+    const usage=value?.usage||{},display=k=>typeof usage[k]?.utilization==='number'?usage[k].utilization+'%':'—';
+    $('quota-status').textContent='五小时额度 '+display('five_hour')+' · 周额度 '+display('seven_day');
+    renderResetCards(value);
+}
+$('quota-refresh').onclick=run(async()=>renderQuota(await request('/api/quota',{})));
+for(const [id,route] of [['reset-cards-open','direct'],['reset-cards-proxy','proxy'],['reset-cards-close','']]){
+    const routes=(document.body.dataset.browserRoutes||'').split(' ').filter(Boolean);
+    $(id).hidden=route?!routes.includes(route):!routes.length;
+    $(id).onclick=run(async()=>{const tab=route?window.open('about:blank','_blank'):null;
+        if(route&&!tab)throw Error('请允许打开 VPS 浏览器窗口');if(tab)tab.opener=null;
+        try{const v=await request(route?'/api/reset-cards-browser':'/api/reset-cards-browser-close',{route});if(tab)tab.location.replace(v.url)}
+        catch(e){tab?.close();throw e}});
+}
+$('settings-open').onclick=run(async()=>{const c=(await request(query('/api/settings',{id:project}))).config;
+    $('auto-resume').checked=c.auto_resume_on_limit;$('resume-prompt').value=c.quota_resume_prompt;$('quota-settings').showModal()});
+$('save-quota').onclick=run(async()=>{await request('/api/cc-quota-settings',{id:project,auto_resume_on_limit:$('auto-resume').checked,quota_resume_prompt:$('resume-prompt').value});$('quota-settings').close()});
+async function usagePoll(){try{if($('desktop-usage').matches(':popover-open')){current.usage_ledger=await request('/api/token-usage');renderTokenUsage()}}
+    catch(e){toast(e.message)}finally{setTimeout(usagePoll,2500)}}
+$('device').textContent='执行设备 · '+device;$('folder-device').textContent='执行设备 · '+device;
+if(innerWidth<=720)document.body.classList.add('compact');setControls();
+run(async()=>{const sid=url.searchParams.get('session'),id=project;await loadProjects(project,false);
+    if(sid&&id===project)await openSession(sid,false,'继续会话')})();
+pollScreen();setTimeout(usagePoll,2500);

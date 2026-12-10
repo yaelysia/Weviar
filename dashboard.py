@@ -38,17 +38,17 @@ import updater
 import model_catalog
 import remote_browser
 import pigeons_devices
-import sync_tasks
-import cloud_changes
 import codex_tasks
 import github_events
 import usage_ledger
-import cache_manager
 import local_rpc
 import ssh_exec
 import wevia_console
 
 ROOT = Path(__file__).resolve().parent
+if not wb.NODE_STATE and (ROOT/'sync_tasks.py').is_file():
+    import sync_tasks
+    import cache_manager
 WEB = ROOT / 'web' if (ROOT / 'web').is_dir() else ROOT
 STATE = wb.STATE
 PORT = wb.WEB_PORT
@@ -86,6 +86,25 @@ def execution_device_name():
         except (OSError, ValueError):
             pass
     return socket.gethostname()
+
+
+def project_folders(path=None):
+    """Browse the same filesystem and account used to start the local Claude CLI."""
+    from wevia_platform import mount_points
+    directory = Path(wb.resolve_workspace(path if path is not None else str(Path.home())))
+    children = []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir():
+                        children.append({'name': entry.name, 'path': entry.path})
+                except OSError:
+                    continue
+    except OSError as error:
+        raise ValueError('无法读取所选目录：' + str(directory)) from error
+    return {'path': str(directory), 'parent': str(directory.parent) if directory.parent != directory else None,
+            'roots': mount_points(), 'folders': sorted(children, key=lambda row: (row['name'].casefold(), row['name']))}
 
 
 def quota():
@@ -437,6 +456,21 @@ class OwnerHandler(HTTPHandler):
             self.send_value(500, {'error': str(error)})
 
 
+STANDALONE_PATHS = {
+    '/api/context', '/api/changes', '/api/apply', '/api/project-sync', '/api/caches',
+    '/api/test-output', '/api/cancel-test', '/api/pigeons',
+    *(f'/assets/{name}.{ext}' for name in ('sync-editor','project-sync','cache-ui') for ext in ('js','css')),
+}
+
+
+def standalone_path(path):
+    return path.startswith('/api/sync-') or path in STANDALONE_PATHS
+
+
+NODE_CC_ASSETS = frozenset(('/assets/cc.js','/assets/cc.css','/assets/xterm.js','/assets/xterm.css',
+                            '/assets/usage-ui.css','/assets/usage-ui.js','/assets/reset-cards.js','/assets/native-commands.zh-CN.js'))
+
+
 class Handler(HTTPHandler):
     def authorized(self):
         port = self.server.server_address[1]
@@ -492,19 +526,37 @@ class Handler(HTTPHandler):
         if not self.authorized():
             self.send_value(403, {'error': '请从织域面板打开当前账户的控制台。'}); return
         query = parse_qs(url.query)
+        if wb.NODE_STATE and (standalone_path(url.path) or url.path == '/api/events'
+                or url.path.startswith('/assets/') and url.path not in NODE_CC_ASSETS
+                or url.path == '/api/artifact' and ('job' in query or query.get('kind',[''])[0] not in ('stderr','stream'))):
+            self.send_value(404, {'error':'页面不存在'})
+            return
         try:
             if url.path == '/':
-                page = (WEB / 'dashboard.html').read_text(encoding='utf-8')
+                template = 'cc.html' if wb.NODE_STATE and WEB == ROOT else 'dashboard.html'
+                page = (WEB / template).read_text(encoding='utf-8')
                 page = page.replace('nonce="__CSRF__"', 'nonce="'+CSP_NONCE+'"').replace('__CSRF__', CSRF)
                 if wb.NODE_STATE:
+                    page = re.sub(r'<!-- standalone -->.*?<!-- /standalone -->','',page,flags=re.S)
                     flags = native_features.session_capabilities()
                     attributes = ' '.join(f'data-{key.replace("_", "-")}="{"available" if enabled else "unavailable"}"'
                                           for key, enabled in flags.items())
                     device = html.escape(execution_device_name(), quote=True)
+                    try:
+                        viewers = ' '.join(remote_browser.node_viewers(STATE))
+                    except (ValueError, OSError):
+                        viewers = ''
+                    attributes += f' data-browser-routes="{viewers}"'
                     page = page.replace('<body>', f'<body class="wevia-node-claude" {attributes} data-execution-device="{device}">', 1)
                     page = page.replace('Claude 项目协作台</title>',
                                         'Claude Code · ' + device + '</title>', 1)
                 self.send_value(200, page, 'text/html; charset=utf-8')
+            elif url.path == '/assets/reset-cards.js':
+                self.send_value(200,(WEB/'reset-cards.js').read_bytes(),'application/javascript')
+            elif wb.NODE_STATE and url.path in ('/assets/cc.js','/assets/cc.css','/assets/xterm.js','/assets/xterm.css'):
+                name = url.path.rsplit('/',1)[1]
+                source = (WEB / 'vendor' if name.startswith('xterm.') else WEB) / name
+                self.send_value(200, source.read_bytes(), 'text/css' if name.endswith('.css') else 'application/javascript')
             elif url.path == '/assets/markdown-it.min.js':
                 self.send_value(200, (WEB / 'vendor/markdown-it.min.js').read_text(), 'application/javascript; charset=utf-8')
             elif url.path in ('/assets/wevia-ui.css', '/assets/project-sync.js', '/assets/project-sync.css', '/assets/streaming-markdown.js', '/assets/sync-editor.js', '/assets/sync-editor.css', '/assets/slash-commands.js', '/assets/slash-commands.css', '/assets/native-commands.zh-CN.js', '/assets/session-ui.js', '/assets/session-ui.css', '/assets/runtime-ui.js', '/assets/runtime-ui.css', '/assets/input-files.js', '/assets/update-ui.js', '/assets/desktop-ui.js', '/assets/desktop-ui.css', '/assets/usage-ui.js', '/assets/usage-ui.css', '/assets/cache-ui.js', '/assets/cache-ui.css'):
@@ -515,7 +567,8 @@ class Handler(HTTPHandler):
                                       'root': str(ROOT), **({'owner': getpass.getuser(), 'state': str(STATE),
                                          'version': __import__('wevia_update').VERSION, 'extended_operations': True, 'github_watch_operations':True,
                                          'codex_owner_port': codex_tasks.codex_owned.owner_port(),
-                                         **native_features.session_capabilities()} if wb.NODE_STATE else {})})
+                                         **native_features.session_capabilities(),
+                                         'interactive_terminal':True} if wb.NODE_STATE else {})})
             elif url.path == '/api/pigeons':
                 self.send_value(200, pigeons_devices.status())
             elif url.path == '/api/projects':
@@ -523,12 +576,22 @@ class Handler(HTTPHandler):
                 self.send_value(200, {'projects': rows, 'selected': wb.read(STATE / 'projects.json', {}).get('selected'),
                                      'quota': wb.read(STATE / 'quota.json'),
                                      **({'csrf': CSRF} if wb.NODE_STATE else {})},conditional=True)
+            elif wb.NODE_STATE and url.path == '/api/project-folders':
+                self.send_value(200, project_folders(query.get('path', [None])[0]))
             elif url.path == '/api/project':
                 self.send_value(200, session_service.view(query.get('id', [''])[0],query.get('session',[''])[0]),conditional=True)
             elif url.path == '/api/events':
                 self.events(query.get('id',[''])[0],query.get('session',[''])[0], query.get('message_deltas') == ['1'])
             elif url.path == '/api/sessions':
-                self.send_value(200, sessions.catalog(query.get('id',[''])[0],refresh=query.get('refresh',['0'])[0].lower() in ('1','true')))
+                project = query.get('id',[''])[0]
+                if wb.NODE_STATE:
+                    import cc_terminal
+                    self.send_value(200,cc_terminal.catalog(project))
+                else:
+                    self.send_value(200, sessions.catalog(project,refresh=query.get('refresh',['0'])[0].lower() in ('1','true')))
+            elif wb.NODE_STATE and url.path == '/api/cc-files':
+                import cc_terminal
+                self.send_value(200,cc_terminal.session_files(query.get('id',[''])[0],query.get('session',[''])[0]))
             elif url.path == '/api/session-history':
                 self.send_value(200, sessions.history(query.get('id',[''])[0],query.get('session',[''])[0],int(query.get('offset',['0'])[0])))
             elif url.path == '/api/models':
@@ -655,7 +718,8 @@ class Handler(HTTPHandler):
         url = urlparse(self.path)
         if not self.authorized():
             self.reject_post(403, '需要当前控制台实例凭据'); return
-        if url.path.startswith('/mcp/') or url.path in ('/api/github-owner', '/api/project-owner'):
+        if (url.path.startswith('/mcp/') or url.path in ('/api/github-owner', '/api/project-owner')
+                or wb.NODE_STATE and (standalone_path(url.path) or url.path in ('/api/codex-answer','/api/github-watch-cancel'))):
             self.reject_post(404, '页面不存在'); return
         if (self.headers.get('X-Workspace-Token') != CSRF
                 or self.headers.get('Origin') != 'https://' + self.headers.get('Host', '')):
@@ -667,7 +731,25 @@ class Handler(HTTPHandler):
             if url.path in ('/api/message','/api/connect','/api/stop','/api/native-control','/api/native-response','/api/quota-cancel','/api/context-usage','/api/native-task','/api/github-watch-cancel',
                     '/api/runtime-settings','/api/runtime-apply','/api/extensions','/api/extension-action','/api/attachment','/api/attachment-discard','/api/codex-answer'):
                 identifier=sessions.resolve(project,value.get('session'),require=True)
-            if url.path == '/api/projects':
+            if wb.NODE_STATE and url.path == '/api/cc-open':
+                import cc_terminal
+                result = cc_terminal.open_session(project,value['session'],value.get('new') is True,
+                                                  value.get('rows',32),value.get('cols',100))
+                result = {k:result[k] for k in ('terminal','session','route')}
+            elif wb.NODE_STATE and url.path == '/api/cc-terminal':
+                import cc_terminal
+                result = cc_terminal.operate(project,value)
+            elif wb.NODE_STATE and url.path == '/api/cc-attachment':
+                import cc_terminal
+                result = cc_terminal.operate(project,{**value,'action':'attachment'})
+            elif wb.NODE_STATE and url.path == '/api/cc-quota-settings':
+                with wb.LOCK:
+                    settings = wb.config(project)
+                    for key in ('auto_resume_on_limit','quota_resume_prompt'):
+                        settings[key] = value[key]
+                    wb.save_config(project,settings)
+                    result = {'auto_resume_on_limit':settings['auto_resume_on_limit']}
+            elif url.path == '/api/projects':
                 result = wb.register(value.get('workspace', ''))
             elif url.path == '/api/settings':
                 with wb.LOCK:
@@ -676,6 +758,8 @@ class Handler(HTTPHandler):
                     wb.save_config(identifier, value['config'])
                     result = {**wb.settings_snapshot(identifier), 'message': '已保存，会话参数在下次启动生效'}
             elif url.path == '/api/message':
+                if wb.NODE_STATE and value.get('sync_before'):
+                    raise ValueError('节点会话直接使用执行设备上的目录')
                 if type(value.get('sync_before',False)) is not bool:raise ValueError('同步后发送必须为开关值')
                 result = wb.send(identifier, value.get('text', ''), value.get('message_mode'), value.get('attachments'),value.get('sync_before',False))
             elif url.path == '/api/github-watch-cancel':
@@ -781,9 +865,12 @@ class Handler(HTTPHandler):
             elif url.path == '/api/caches':
                 self.send_value(202,cache_manager.start(identifier,value.get('action','scan'),value.get('revision'),value.get('items')));return
             elif url.path == '/api/reset-cards-browser':
-                result = remote_browser.open_browser(value.get('route','direct'))
+                route = value.get('route','direct')
+                if route not in remote_browser.PORTS:
+                    raise ValueError('远程浏览器连接方式无效')
+                result = remote_browser.node_browser(STATE, route) if wb.NODE_STATE else remote_browser.open_browser(route)
             elif url.path == '/api/reset-cards-browser-close':
-                result = remote_browser.close_browser()
+                result = remote_browser.node_browser(STATE) if wb.NODE_STATE else remote_browser.close_browser()
             elif url.path == '/api/pigeons':
                 result = pigeons_devices.control(value)
             else:
@@ -890,6 +977,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('start', 'serve', 'stop', 'stop-backend', 'console-descriptor', 'console-stdio'))
     args = parser.parse_args()
+    if not wb.NODE_STATE and args.action in ('start','serve') and (STATE/'weviar-cc-migrated.json').is_file():
+        parser.exit(1,'旧协作台已迁移，请从织域设备页打开 Claude Code。\n')
     if args.action == 'console-descriptor':
         # No HTTP bootstrap: the legacy Windows launcher crosses WSL only via
         # this fixed helper and the account-authenticated Unix broker.
@@ -1016,7 +1105,11 @@ def main():
             import project_sync
             project_sync.start_monitor()
             ssh_exec.start_monitor()
-        updater.start_automatic_checks()
+        if wb.NODE_STATE:
+            import cc_terminal
+            cc_terminal.monitor()
+        else:
+            updater.start_automatic_checks()
         pid_file.write_text(str(os.getpid()))
         server.serve_forever()
         if proxy is not None and proxy.child is not None and proxy.child.poll() is not None:

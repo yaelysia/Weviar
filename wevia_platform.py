@@ -26,6 +26,14 @@ def ssh_program(name):
     return name
 
 
+def mount_points():
+    if not WINDOWS:
+        return ['/']
+    import ctypes
+    bits = ctypes.windll.kernel32.GetLogicalDrives()
+    return [str(Path(f'{chr(65 + index)}:/')) for index in range(26) if bits & (1 << index)]
+
+
 def shell_command(args):
     if WINDOWS:
         return '& ' + ' '.join("'" + str(arg).replace("'", "''") + "'" for arg in args)
