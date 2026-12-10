@@ -268,13 +268,32 @@ fn permissions(path: &Path) -> Result<(u32, u32, u32)> {
     let info = path.metadata()?;
     Ok((info.uid(), info.gid(), info.mode() & 0o7777))
 }
-fn same_permissions(check: &Path, directory: bool, parent: &Path, name: &str) -> Result<bool> {
-    #[cfg(windows)]
-    {
-        let _ = (check, directory, parent, name);
-        Ok(true)
+#[cfg(windows)]
+pub(super) fn permissions(path:&Path)->Result<String>{
+    use std::{os::windows::ffi::OsStrExt,ptr};
+    use windows_sys::Win32::{Foundation::LocalFree,Security::{
+        OWNER_SECURITY_INFORMATION,GROUP_SECURITY_INFORMATION,DACL_SECURITY_INFORMATION,
+        Authorization::{GetNamedSecurityInfoW,ConvertSecurityDescriptorToStringSecurityDescriptorW,SE_FILE_OBJECT,SDDL_REVISION_1}
+    }};
+    let path:Vec<u16>=path.as_os_str().encode_wide().chain([0]).collect();
+    let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
+    unsafe{
+        let mut descriptor=ptr::null_mut();
+        let result=GetNamedSecurityInfoW(path.as_ptr(),SE_FILE_OBJECT,flags,
+            ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),&mut descriptor);
+        if result!=0{return Err(io::Error::from_raw_os_error(result as i32).into());}
+        let mut text=ptr::null_mut();
+        let mut len=0;
+        let ok=ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor,SDDL_REVISION_1,flags,&mut text,&mut len);
+        let result=if ok!=0&&!text.is_null(){
+            Ok(String::from_utf16_lossy(std::slice::from_raw_parts(text,len as usize)))
+        }else{Err(io::Error::last_os_error().into())};
+        if !text.is_null(){LocalFree(text.cast());}
+        LocalFree(descriptor.cast());
+        result
     }
-    #[cfg(unix)]
+}
+fn same_permissions(check: &Path, directory: bool, parent: &Path, name: &str) -> Result<bool> {
     {
         let native = parent.join(format!("{name}.native"));
         if directory {

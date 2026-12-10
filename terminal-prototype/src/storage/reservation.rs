@@ -117,6 +117,10 @@ impl Proof {
         if self.write {
             ensure!(read(&self.challenge())?==self.token.chars().rev().collect::<String>(),
                 "无法确认 SFTP 写入路径与原生路径一致。");
+            #[cfg(windows)] {
+                ensure!(super::helper::permissions(&self.native)?==super::helper::permissions(&self.challenge())?,
+                    "原生与 SFTP 创建的文件所有者或 ACL 不同，无法证明写入等价。");
+            }
             #[cfg(unix)] {
                 use std::os::unix::fs::MetadataExt;
                 let permissions=|path:&Path|->Result<(u32,u32,u32)> {

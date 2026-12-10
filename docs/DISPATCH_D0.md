@@ -136,3 +136,9 @@ D0 将 download 末尾的完整性校验提取为内部 verify_archive，保持�
 - MCP 与 UI：新旧任务引用兼容，直接结果/日志/取消工具也保留新版成员绑定，不隐式丢弃；更新提供端面板显示原分发编号并支持核实未知结果。
 
 仍有限制：Windows 作为原生受管 SFTP 服务端未验证，不公布该能力；需要通过写入权限/路径证明的特殊或只读目录不具备普遍兼容性；旧归档加速在受管路径仍未纳入同一资源租约，继续使用常规和分片数据路径。不同节点云盘直复制仍不在本轮范围。实际性能提升倍数及真实第三方云服务、Windows/macOS 跨机组合需实机验收。D6 修复后的三平台和扩展回归由同一 PR Actions 验证。
+
+## D6 Windows 与归档补完
+
+- Windows 使用系统 Win32-OpenSSH sftp-server.exe，节点启动回环限定的受管流入口，当前有效资源 grant 的随机编号是数据会话凭证。通过原来绑定成员和主机密钥的 SSH direct-tcpip (-W) 转发，不经过远端 exec 的持续 stdin，不修改 sshd 配置。实际 SFTP 仍由已有 native gate/Job/租约管理；只读 grant 使用 -R。Unix 保留原直接子系统包装入口，转发流也用于受管归档。未安装系统 SFTP 或无法创建流入口的 Windows 节点不公布该能力。
+- 归档优化仍由旧 Rclone archive/helper/controller 路径完成。将接收器独立 nonce/worker.lock/实际 writer lease 挂接到目标 grant，释放与取消同时检查真实接收进程。临时路径证明按预先生成的精确随机文件名占用，与本机和其他成员任务仲裁；证明结束后回收，实际文件仍受原 grant 保护。没有受管归档能力的旧节点保持已有行为，新节点仅在明确的写入前拒绝时走原 SFTP。Windows 路径证明追加文件所有者及 DACL 比对。
+- 新增 Linux 实际 SSH 转发/SFTP 的二进制数据、只读会话、释放后拒绝旧凭证、真实小文件归档 materializer、写入时资源冲突、归档字节与临时文件回收用例。真实 Windows 跨设备和服务器 ACL 行为以新增针对性测试及对应实机结果为准。

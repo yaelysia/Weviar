@@ -148,7 +148,7 @@ fn pack(plan: &Value, archive: &Path, cancel: &Path) -> Result<bool> {
     let writer = thread::spawn(move || {
         let result = (|| -> io::Result<bool> {
             let copied = io::copy(&mut (&mut stdout).take(96 * 1024 * 1024), &mut file)?;
-            Ok(copied < 96 * 1024 * 1024 || stdout.read(&mut [0])? == 0)
+            Ok(copied < 96 * 1024 * 1024 || stdout.read(&mut [0u8;1])? == 0)
         })();
         let _ = tx.send(result.as_ref().is_ok_and(|ok| *ok));
         result

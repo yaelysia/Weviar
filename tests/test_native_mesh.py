@@ -1101,6 +1101,138 @@ sys.exit(2)
             self.assertEqual(downloads.read_text().splitlines(),['v1.2.4','v1.2.5'])
 
     @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
+    def test_managed_archive_and_forwarded_sftp_keep_owner_leases(self):
+        import base64
+        rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as routes:
+            a,b=(MeshNode(self,routes,ch,autostart=False,storage_umask=0o022) for ch in 'ab')
+            materializing=b.home/'archive-materializing'
+            permit=b.home/'archive-permit'
+            (a.home/'rclone').symlink_to(rclone)
+            wrapper=b.home/'rclone'
+            wrapper.write_text(f'#!{sys.executable}\n' + '\n'.join([
+                'import os,sys,time',
+                'from pathlib import Path',
+                'args=sys.argv[1:]',
+                'if args and args[0] in ("copy","copyto") and any(s.startswith(":archive:") for s in args):',
+                f'    Path({str(materializing)!r}).touch()',
+                '    deadline=time.monotonic()+60',
+                f'    while not Path({str(permit)!r}).exists():',
+                '        if time.monotonic()>deadline: sys.exit(4)',
+                '        time.sleep(.05)',
+                f'os.execv({str(rclone)!r},[{str(rclone)!r},*args])',
+                ''
+            ]))
+            wrapper.chmod(0o700)
+            for node in (a,b):
+                (node.home/'rclone.conf').touch()
+                node.restart()
+            a.op('mesh-create')
+            a.op('mesh-accept',code=b.op('mesh-join-request')['code'])
+            a.ssh_config(b)
+            def ready(raw):
+                peer=next((p for p in json.loads(raw)['peers'] if p['endpoint']==b.endpoint),{})
+                return 'storage.resource-stream.v1' in ((peer.get('result') or {}).get('node') or {}).get('capabilities',[])
+            view=json.loads(a.await_get('/api/nodes',200,ready))
+            device=next(p for p in view['storage_devices'] if p['id']=='peer/'+b.endpoint)
+            connection=device['connection']
+            def bound(path):
+                return {'source':device['id'],'connection':connection,'path':str(path)}
+            def member(node):
+                p=node.profile()
+                return {'device':p['endpoint'],'member':p['member'],'incarnation':p['incarnation'],'account':p['ssh_user']}
+            binding={'owner':member(b),'executor':member(a)}
+            def manage(operation,params):
+                return a.op('node-manage',endpoint=b.endpoint,connection=connection,operation=operation,params=params)
+            def release(id):
+                deadline=time.monotonic()+15
+                while time.monotonic()<deadline:
+                    if manage('resource-release',{**binding,'grant':id,'cancel':True})['released']:
+                        return
+                    time.sleep(.1)
+                self.fail('managed resource session did not release')
+
+            # Use the production external SSH adapter through a real
+            # direct-tcpip channel, with the target's native SFTP process.
+            # This is the same data route selected for Windows owners.
+            source=b.home/'stream-source.bin'
+            payload=bytes(range(256))*8193
+            source.write_bytes(payload)
+            grant=manage('resource-reserve',{**binding,'request_id':'4'*32,
+                'scopes':[{'path':str(source),'write':False}]})['grant']
+            try:
+                confirmed=manage('resource-confirm',{**binding,'grant':grant['id']})
+                self.assertTrue(confirmed['stream_port'])
+                config=max((a.state/'mesh').glob(f"peer-{b.endpoint}-{b.profile()['incarnation']}-*.conf"),
+                           key=lambda p:p.stat().st_mtime_ns)
+                ssh=[str(a.home/'ssh'),'-F',str(config),'-T','-o','StrictHostKeyChecking=yes','peer']
+                data=base64.urlsafe_b64encode(json.dumps({'ssh':ssh,'ticket':confirmed['ticket'],
+                    'stream_port':confirmed['stream_port']}).encode()).decode().rstrip('=')
+                external=' '.join('"'+str(arg).replace('"','""')+'"' for arg in (a.exe,'__storage-ssh',data))
+                env={**{k:v for k,v in os.environ.items() if not k.startswith('RCLONE_')},**a.env,
+                     'RCLONE_CONFIG_STREAM_TYPE':'sftp','RCLONE_CONFIG_STREAM_SSH':external,
+                     'RCLONE_CONFIG_STREAM_SHELL_TYPE':'none','RCLONE_CONFIG_STREAM_DISABLE_HASHCHECK':'true'}
+                def run(*args):
+                    return subprocess.run([str(rclone),*args,'--config',os.devnull,'--retries=1','--low-level-retries=1'],
+                                          env=env,capture_output=True,timeout=40)
+                target=a.home/'stream-received.bin'
+                result=run('copyto','stream:'+str(source),str(target))
+                self.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
+                self.assertEqual(target.read_bytes(),payload)
+                # A read grant cannot be turned into a write session.
+                denied=b.home/'unexpected-stream-write.bin'
+                self.assertNotEqual(run('copyto',str(target),'stream:'+str(denied)).returncode,0)
+                self.assertFalse(denied.exists())
+            finally:
+                release(grant['id'])
+            self.assertNotEqual(run('cat','stream:'+str(source)).returncode,0)
+
+            # Explicit source-side execution keeps the archive-eligible
+            # directory route rather than choosing the destination pull.
+            many=a.home/'many-small-files'
+            many.mkdir()
+            for i in range(140):
+                (many/f'{i:03}.txt').write_bytes(f'payload-{i}'.encode())
+            dest=b.home/'archive-target'
+            dest.mkdir()
+            reply=a.op('storage-copy',source={'source':'local','path':str(many)},
+                       destination=bound(dest),directory=True,executor_device='local')
+            job=reply['job']
+            folder=a.state/'storage-transfers'/job
+            deadline=time.monotonic()+60
+            try:
+                while not materializing.exists() and time.monotonic()<deadline:
+                    row=next(j for j in a.op('storage-status')['jobs'] if j['id']==job)
+                    if row['phase']!='running':
+                        self.fail(f'archive optimizer was not used: {row}')
+                    time.sleep(.1)
+                self.assertTrue(materializing.exists(), 'actual archive materializer never started')
+                self.assertTrue((folder/'archive.sent').is_file())
+                links=list((b.state/'storage-reservations').glob('*/sessions/*/helper-receipt.json'))
+                self.assertTrue(links,'archive receiver was not registered in the owner grant')
+                actual=dest/many.name
+                self.assertTrue(actual.is_dir())
+                self.assertIn('error',b.mcp('create_directory',{
+                    'location':{'source':'local','path':str(actual)},'name':'conflict'},error=True))
+                self.assertFalse((actual/'conflict').exists())
+            finally:
+                permit.touch()
+            deadline=time.monotonic()+90
+            while time.monotonic()<deadline:
+                row=next(j for j in a.op('storage-status')['jobs'] if j['id']==job)
+                if row['phase']!='running':break
+                time.sleep(.1)
+            self.assertEqual(row['phase'],'complete',row)
+            self.assertEqual({p.name:p.read_bytes() for p in actual.iterdir()},
+                             {p.name:p.read_bytes() for p in many.iterdir()})
+            self.assertFalse(list(dest.glob('.wevia-path-*')))
+            deadline=time.monotonic()+15
+            while time.monotonic()<deadline:
+                if not list((b.state/'storage-reservations').glob('*/grant.json')):break
+                time.sleep(.1)
+            self.assertFalse(list((b.state/'storage-reservations').glob('*/grant.json')))
+
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
     def test_member_storage_pool_copy_and_retirement(self):
         rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
         with tempfile.TemporaryDirectory() as routes:
