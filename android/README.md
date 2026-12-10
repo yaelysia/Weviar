@@ -28,6 +28,18 @@ sh android/build-native.sh
 
 JNA 默认从 Maven Central 解析 net.java.dev.jna:jna:5.15.0@aar。已有本地 JNA AAR 时可传 -JnaAar，避免重复下载。最终 APK 为 android/app/build/outputs/apk/debug/app-debug.apk。
 
+## 原生宿主对照工具
+
+共享核心的 `examples/native_lab.rs` 接收有界 JSON 行输入，提供合成名册、状态调用、退役与停止操作。它与 APK 使用同一份 Rust 核心；实验状态应放在项目内独立目录。
+
+Windows 版本可从手动运行“节点与发行包验证”工作流产生的 `weviar-native-lab-windows-x86_64` artifact 获取。这个构建 job 只在 `workflow_dispatch` 时执行，不加入正式发行的依赖条件。也可在已有 Rust 环境的宿主直接构建：
+
+```sh
+cargo build --locked --manifest-path crates/weviar-core/Cargo.toml --features network --example native_lab
+```
+
+成员资料、调用目标及 RPC 请求与 APK 使用相同类型；宿主夹具另外提供 `create_fixture` 和 `retire`，其命令形状见 `native_lab.rs`。详见 [A1 说明](../docs/ANDROID_A1.md)。低延迟对照与公网路径测试分别记录，公网地址公布成功不能替代实际 RPC 回执。
+
 ## 生命周期与调试入口
 
 启动页绑定私有 CoreService；Service 在单独线程执行粗粒度 UniFFI 调用，状态目录位于 noBackupFilesDir/native-node。页面失去绑定时 Service 停止节点并释放原生对象。本阶段不把这种生命周期称为全天候后台节点。

@@ -70,4 +70,49 @@ Android 构建与测试命令见 [android/README.md](../android/README.md)。Lin
 
 `examples/native_lab.rs` 是有界 JSON 行协议的验收夹具，只使用临时合成成员。它可生成测试织域、接纳 APK 公共资料、调用或退役测试成员。交换的只有公共资料和签名名册，Android 私钥留在应用内。Debug Receiver 仅随 debug APK 打包，要求系统 DUMP 权限；部署脚本必须明确指定 `emulator-*`，不会自动选择真机。
 
-当前验收以 x86_64/API 36 模拟器为对象。API 30 真机、arm64 产物、蜂窝切换、深度 Doze 与厂商后台策略仍留待对应阶段；A1 的前台 Service 不代表已经完成持续连接模式。
+当前验收以 x86_64/API 36 模拟器为对象。API 30 真机、arm64 产物、蜂窝切换、深度 Doze 与厂商后台策略仍留待对应阶段；A1 使用界面绑定的 Service，持续连接模式和 Foreground Service 属于 A2。
+
+## 施工记录（2026-12-10）
+
+代码在 `feat/android-native-a1` 分支维护；A1 不改写已有生产成员资料，也不随测试启用现役节点的 v2 Profile。
+
+| 验证 | 已取得的结果 |
+| --- | --- |
+| 共享身份与签名名册 | 6 项通过，含独立 v1 固定签名夹具、native-only 资料和历史 CA 公钥去重 |
+| mTLS、请求及中转 | 8 项通过，含错误身份、固定账户、撤权、期限和端点间 TLS |
+| 真实 Iroh Runtime | 1 项通过，含连接、身份持久化、退役关闭以及私钥缺失时拒绝静默换身份 |
+| 桌面成员、网关和 SSH 授权助手 | 31 项通过 |
+| 桌面设备连接 | 9 项通过 |
+| 桌面全部二进制 | `cargo check --locked --bins` 通过 |
+| CI | Linux、Windows、macOS、原生成员协议及旧 Git 兼容任务全部通过；未发布正式版本 |
+| Android 原生构建 | NDK r28c / API 30 目标成功编译 x86_64 Rust 库，并生成 Kotlin 绑定 |
+| Android APK | SDK 36 / Gradle 8.13 实际打包通过，debug APK 为 27,693,978 字节 |
+| Android 加载 | API 36 / x86_64 模拟器安装、冷启动及自建 Rust 库的 JNI 初始化通过 |
+| Android → Windows 宿主 | 真实 `device.status` 成功，实际选中直连路径 RTT 约 6.74 ms |
+| Windows 宿主 → Android | 真实 `device.status` 成功，返回 `owner_account=android-app`、`platform=android`，实际直连路径 RTT 约 3.72 ms |
+| Android 进程重启 | 进程实际更换后，endpoint、member、incarnation 和 CA 全部不变，保留有效名册 |
+| 重启后的业务调用 | 再次完成真实 `device.status`，实际直连路径 RTT 约 6.35 ms |
+| 签名退役 | Android 导入有效退役记录后，成员为 `not_active`、连接池为空，调用返回 `member_revoked / not_started` |
+
+最新完整 CI 见 [A1 验证流水线](https://github.com/yaelysia/Weviar/actions/runs/48546680541)，对应提交 `8ab7687673f9dfacee64ef25f2a3ee181881a9dc`，所有验证 job 均成功。APK 使用 `a6e0e15` 的 Android 源码，与该 CI 的共享核心一致；后续 `d756997` 只修正探针脚本的 UTF-8 读取，已通过读取原请求回执验证，没有重放请求。
+
+较早一轮 Windows CI 在未修改的终端重连测试退出阶段返回 `0xC000013A`；同一源码的限定重跑及上述最新运行均通过，没有修改相关终端代码或放宽测试断言。
+
+模拟器与 Windows 宿主使用两套独立的成员身份、同一合成签名名册和双向 mTLS，两端均采用 `direct_only`。反向连接复用 Iroh 已学习的路径，没有使用 ADB 端口转发。上述 RTT 是本次所选网络路径的样本，不是整条 RPC 耗时或真实手机公网性能结论。宿主工具来自 [Windows 对照构建](https://github.com/yaelysia/Weviar/actions/runs/48546680541/job/149152583514)，与 APK 的共享核心源码一致。
+
+撤权测试分两步保留原始语义：宿主先知悉 Android 退役、Android 尚未同步时，旧调用因连接关闭返回 `connection_closed / unknown`，没有取得成功响应，也没有自动重放；Android 同步签名退役记录后，在本地提交前明确拒绝调用。第一步不能被记成已经确定的 `not_started`。
+
+### 公网场景的实际边界
+
+本轮 APK 与远端 Linux 夹具的公网调用未通过。首次前向调用在 Iroh 建连后等待原生 TLS 超时，反向调用在 Iroh 握手期间被关闭。随后加入仅用于诊断的宿主入站日志，使用更新地址再次测试，客户端在业务提交前超时，宿主没有收到入站连接事件。两端当时均处于运行及有效成员状态，Android 保持亮屏、同一进程和持续绑定的 Service。
+
+这些结果尚不足以确认公网失败的根因，也没有得到成功业务连接的路径/RTT 样本。它们与 A0 的公网慢路径记录分别保留；正式协议、认证规则和超时值没有为此修改。临时宿主诊断代码已恢复，测试进程正常结束。低延迟直连对照的结果与此公网场景分别记录。
+
+### 构建中确认的复用边界
+
+- UniFFI 0.31 的 ELF 绑定提取依赖常规符号表。Android 构建单独使用 `strip=debuginfo`，并检查 Kotlin 文件实际生成，避免生成器退出成功但没有绑定文件。
+- 生成绑定的 Android API 注解直接复用 AndroidX Annotation 编译依赖。PowerShell 构建脚本读取原生进程实际写入的退出码，不用局部同名变量遮蔽结果。
+- Android 只加载自建 `weviar-core`。当前 Iroh 1.5 的默认 TLS 配置使用内置 WebPKI 根证书，`ndk_context` 提供 Android DNS 所需上下文，不额外加入官方 Iroh AAR 或未启用的系统证书验证器 AAR。
+- 当前 `netwatch` 的 Android 路由监听尚未实现。A2 由 Kotlin 接入系统网络变化事件，并在相应生命周期下验证重连；A1 的端点启动和协议通信不替代这项工作。
+
+A1 的共享协议基础、自建 Android 核心加载及模拟器直连闭环已完成。公网连接场景仍保留为未通过项，尚未验证真实手机或实际多成员中转部署。下一阶段从 A2 的申请码接入、名册同步、Service 生命周期及网络变化处理继续，同时定位上述公网场景。文件传输与 Computer Use 保留在 A3、A4，分别在实现业务时同步接入现有 MCP 目录。
