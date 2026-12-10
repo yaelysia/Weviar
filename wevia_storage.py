@@ -1336,6 +1336,12 @@ def transfer_worker(folder):
         if wevia_storage_lifetime.recover(folder, row):
             wevia_storage_lifetime.write_json(journal, row)
             return
+        # A rejected start gate or an exited writer may be observed before
+        # cancellation. Settle it only after recovery proves all writers gone.
+        if (folder / 'cancel').exists():
+            row['phase'] = 'cancelled'
+            row.pop('error', None)
+            row.pop('failure', None)
         if row.get('cloud_month'):
             row['cloud_bytes'] = wevia_cloud.measure_file(folder / 'transfer.log')
         wevia_storage_lifetime.write_json(journal, row)

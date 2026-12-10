@@ -157,6 +157,16 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
     if super::lifetime::recover(folder, &mut row)? {
         return super::lifetime::persist(&path, &row);
     }
+    // A gate can reject GO, or the writer can exit, before our polling loop
+    // observes cancellation. Only after every writer is gone may that exit
+    // be published as cancellation instead of a spurious transfer failure.
+    if folder.join("cancel").exists() {
+        row["phase"] = json!("cancelled");
+        if let Some(fields) = row.as_object_mut() {
+            fields.remove("error");
+            fields.remove("failure");
+        }
+    }
     if row["cloud_month"].as_str().is_some_and(|s| !s.is_empty()) {
         let count = File::open(log_path)
             .and_then(|file| super::traffic::scan(file, 0, None, 0.0, 0.0, true))
