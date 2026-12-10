@@ -36,7 +36,7 @@ fn lock(path:&Path)->Result<File>{
 }
 fn record(path:&Path,value:&Value)->Result<()>{
     write_json(path,value)?;
-    File::open(path)?.sync_all()?;
+    OpenOptions::new().write(true).open(path)?.sync_all()?;
     #[cfg(unix)] File::open(path.parent().context("状态文件缺少目录。")?)?.sync_all()?;
     Ok(())
 }
@@ -73,7 +73,7 @@ pub(crate) fn acquire(app:&Path,state:&Path,version:&str,target:&str)->Result<Ca
         let temp=tempfile::Builder::new().prefix("download-").tempdir_in(&folder)?;
         let archive=temp.path().join("asset.zip");
         download(version,asset,&archive,authenticated)?;
-        File::open(&archive)?.sync_all()?;
+        OpenOptions::new().write(true).open(&archive)?.sync_all()?;
         if path.exists(){fs::remove_file(&path)?;}
         fs::rename(&archive,&path)?;
         pin.unlock()?;

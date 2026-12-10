@@ -23,6 +23,7 @@ pub trait Host {
     fn github_owner(&self, params: &Value) -> Result<Value>;
     fn operate(&self, request: &Value) -> Result<Value>;
     fn owned_storage(&self,request:&Value)->Result<Value>{self.operate(request)}
+    fn update_distributions(&self)->Value{json!([])}
     fn terminal(&self, endpoint: &str, action: &str, id: &str) -> Result<Value>;
     fn snapshots(&self) -> &Snapshots;
     fn manage_peers(&self) -> Vec<Value>;
@@ -79,6 +80,9 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "resource-release" => &["executor","owner","grant","cancel"],
         "rename" => &["name"],
         "update-install" => &["version"],
+        "update-provider-submit" => &["recipient","version","request_id"],
+        "update-provider-status" => &["request_id"],
+        "update-stage-prepare" | "update-stage-install" | "update-stage-status" => &["request"],
         "cloud-capacity" => &["remote", "refresh"],
         "cloud-policy" => &["remote", "policy"],
         "logs" => &["kind"],
@@ -311,6 +315,9 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
         "cloud-catalog" | "cloud-route" | "transfer-prepare" | "transfer-submit" | "transfer-receipt" |
         "resource-reserve" | "resource-confirm" | "resource-release" =>
             h.operate(&json!({"action":format!("storage-{action}"),"params":p})),
+        "update-provider-submit" | "update-provider-status" |
+        "update-stage-prepare" | "update-stage-install" | "update-stage-status" =>
+            h.operate(&json!({"action":action,"params":p})),
         "storage-mkdir" => h.operate(&json!({"action":"storage-mkdir",
             "location":{"source":"local","path":p["parent"],"native_path":true}, "name":p["name"]})),
         "status" => {
@@ -320,7 +327,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             Ok(
                 json!({"name":local["name"],"custom_name":state["custom_name"],"version":local["version"],"platform":local["platform"],"arch":super::arch(),
                 "owner":account_name()?,"running":local["running"],"ssh_enabled":local["ssh_enabled"],"ssh_port":local["ssh_port"],"capabilities":local["capabilities"],
-                "update":super::update::status(h.state()),"updating":updating,"copying":copying,
+                "update":super::update::status(h.state()),"distributions":h.update_distributions(),"updating":updating,"copying":copying,
                 "busy":state["busy"],"resources":h.manage_resources(false)?}),
             )
         }

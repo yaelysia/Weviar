@@ -72,6 +72,7 @@ pub struct Node {
     resource_recovery: AtomicBool,
     dispatch_recovery: AtomicBool,
     cloud_catalogs: cloud_route::Catalogs,
+    distribution_jobs: update_distribution::Jobs,
 }
 fn accepted() -> Value {
     json!({"accepted":true})
@@ -214,6 +215,7 @@ impl Node {
             resource_recovery: false.into(),
             dispatch_recovery: false.into(),
             cloud_catalogs: Default::default(),
+            distribution_jobs: Default::default(),
             #[cfg(windows)]
             owner_pipe_version: 0.into(),
         });
@@ -308,8 +310,10 @@ impl Node {
             caps.push("storage.peer-transfer.v1");
             caps.push("storage.dispatch.v1");
             caps.push("storage.remote-cloud.v1");
+            caps.push("node.update-provider.v1");
             if storage::reservation::server().is_some(){caps.push("storage.resource-lease.v1");}
         }
+        caps.push("node.update-staged.v1");
         let agents = self.agents.value();
         caps.extend(["terminal.command.v1","agent.codex.owned.v1"]);
         caps.push("node.task-access.v1");
@@ -538,7 +542,7 @@ impl Node {
         Ok((if install_only {
             matches!(status["phase"].as_str(), Some("downloading" | "switching"))
         } else {
-            active(&status)
+            active(&status) || self.distribution_jobs.busy()
         }) || active(&manage::job_status(&self.state, "power")?))
     }
     fn idle(&self, l: &mut Lifecycle) -> Result<()> {
@@ -693,6 +697,11 @@ impl Node {
                 transport::authorize_invitation(&self.state,id,str_field(v,"public_key")?,v["shared_admin"]==true)
             }
             "update-catalog" => update::catalog(&self.app),
+            "update-distribute" => self.distribute_request(v),
+            "update-provider-submit" => self.distribute_submit(&v["params"]),
+            "update-distribution-status" => self.distribution_status(str_field(v,"request_id")?),
+            "update-provider-status" => self.distribution_status(str_field(&v["params"],"request_id")?),
+            "update-stage-prepare" | "update-stage-install" | "update-stage-status" => self.receive_update_stage(op,&v["params"]),
             "launcher-register" | "launcher-refresh" => {
                 let mut life=self.lifecycle.lock().unwrap();
                 ensure!(!self.transition(&mut life,false)?, "节点正在更新，请稍后重试。");
@@ -995,6 +1004,7 @@ impl manage::Host for Node {
         Node::operate(self, r)
     }
     fn owned_storage(&self,r:&Value)->Result<Value>{self.storage.operate(self,r)}
+    fn update_distributions(&self)->Value{self.distributions_snapshot()}
     fn terminal(&self, id: &str, a: &str, sid: &str) -> Result<Value> {
         Node::terminal(self, id, a, sid, None)
     }
@@ -1092,6 +1102,7 @@ impl manage::Host for Node {
 }
 mod dispatch;
 mod cloud_route;
+mod update_distribution;
 mod mcp;
 mod workspace_context;
 mod project_agents;
