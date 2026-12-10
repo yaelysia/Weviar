@@ -1,0 +1,94 @@
+# D0：织域存储派单与更新包分发接口设计
+
+基线：master 8073f6c56db9324a268ee688010a2f8af2049aec（0.9.2）。本文件为 D0—D6 施工契约，不表示 D1—D6 已实现。所有节点对等，实际执行账户拥有任务，资源所属账户负责路径占用及云盘账本，网络中转独立。正式入口为 Rust；面板与 MCP 共用业务，不引入中央调度器、全局任务库、凭据共享或自研 SFTP。
+
+## 1. 现有边界及 D0 结论
+
+| 现有代码 | 结论 |
+| --- | --- |
+| storage/copy.rs: identity、check_running、copy_with_limit | 路径规范化及读写重叠规则可复用；任务表只覆盖执行节点，不能直接宣称跨节点互斥。 |
+| storage/locations.rs、project_path.rs、sftp_path.rs、helper.rs | SFTP REALPATH 和原生路径映射、名称编码及权限证明均已有基础；不能把 peer 路径字符串机械改成 local。 |
+| storage/lifetime.rs、transfer.rs、controller.rs、helper.rs | 启动门、进程身份、继承文件租约和远端接收回执可复用；普通 SFTP 子进程不在现有接收回执管理范围内。 |
+| node/manage/mod.rs、node/peers/ssh.rs | 管理操作验证目标节点、运行账户和当前连接代次；请求接收端不能把 recipient/account 误当成发起成员身份。 |
+| node/service/mcp/m1.rs、m2.rs | 当前复制返回发起节点为 owner；远端任务查询、取消、明细已有公共接口。 |
+| storage/cloud.rs、rclone.rs | Rclone 账本按本机远端名称结算；config_key 是本机配置变化探测键，不应直接跨节点公布环境摘要。 |
+| node/update.rs | release/selected/download/unpack/switch 各阶段已存在；可将获取与安装分离，试运行与回滚不重写。 |
+| storage.js、management.js | 存储视图按本地 job.id 跟踪；批量队列在浏览器，实际单节点更新需移入后端。 |
+
+Rclone 固定版本 v1.76.0。上游 backend/sftp/sftp.go 与 ssh_external.go 已核对：默认外部 SSH 用 RequestSubsystem 追加 "-s sftp"；server_command 改为普通 Start，runningSFTP 不置真，不能直接假设连接复用行为不变。cmd/serve/sftp/sftp.go 明确说明 stdio 多实例写入可能损坏数据，要求 transfers=1；不以此替换现有 OpenSSH 后端。优先在复制专用外部 SSH 适配器内保留 Rclone 的 subsystem 调用语义，并将固定的 SFTP 请求转接到目标账户的受管 helper；只对已经证明等价的原生 OpenSSH SFTP 配置启用。相关上游源码：
+- https://github.com/rclone/rclone/blob/v1.76.0/backend/sftp/ssh_external.go
+- https://github.com/rclone/rclone/blob/v1.76.0/backend/sftp/sftp.go
+- https://github.com/rclone/rclone/blob/v1.76.0/cmd/serve/sftp/sftp.go
+
+## 2. 资源及身份契约（D0）
+
+以下名称是新增内部 v1 协议约定，不是本次已公布的能力。沿用现有 JSON 和节点管理接口；严格检查参数、长度、类型，不把请求转换成任意 shell 命令。
+
+- MemberRef: {device, member, incarnation, account}，前三项来自有效名册，account 是实际节点运行/存储访问账户；显示名称不是身份。local 只在接入节点边界使用。连接 generation 是某一节点的本地代次，不进入可跨节点复用的稳定引用。
+- StorageRef: {owner: MemberRef, kind: "filesystem"|"cloud", path, path_kind, remote?, revision?, object_id?}。path_kind 明确 native/现有 SFTP 显示路径/云盘路径，不能混用。保留选择来源的 object_id/path_error 等现有校验。云盘必须含 remote 和所属端不透明 revision；源与目标均重新核对。
+- TaskRef: 兼容 {kind:"transfer",id,owner_device,owner_account}，新派单另外保留 owner_member、owner_incarnation；查询和写操作都验证所属身份，取消另用当前连接。历史引用不能指向重新入域后的另一账户/实例。
+- Submission: {request_id, issued_at, origin: MemberRef, executor: MemberRef, source: StorageRef, destination: StorageRef, directory}。request_id 为 32 位小写十六进制，issued_at 为 UTC Unix 秒；同一次重试保持原字段。执行端按规范化参数比对，防止同 ID 不同请求。管理连接仍核对目标账户，当前成员身份由各相关节点核对；origin 是来源上下文，不作为额外权限授权依据。
+
+路径转换：先保留选择端已核验的真实位置/对象，执行端按自己的 Rclone/SFTP/原生路径解析，重新核对所属账户、成员代次和源类型；必要时复用已有 SFTP 路径及 helper 证明机制。相对路径按原 SSH 账户的真实根解析；不将 home、Windows 驱动器/UNC、编码后的文件名、大小写和符号链接简单拼接。只有等价性成立才改为本机原生读写；不成立则尝试仍能保持原访问语义的执行方式。禁止使用节点账户的原生路径绕过 SSH 限制、已有存储开放范围或路径身份核验。
+
+云盘 revision 由所属端生成及验证，不能返回配置内容、环境变量或原始 config_key；配置不可可靠识别时不派发旧引用。配置发生变化时刷新来源引用，包含凭据正常更新造成的保守失效；任务已受理后的行为保持现有 Rclone 生命周期。额度按所属端现有 remote 账本结算，不跨节点合并。
+
+## 3. 任务选择、受理与重试（D1—D2）
+
+自动选择同机就地、目标拉取、源端推送、发起端兼容执行；第三方只选明确可用且可保留两端语义的节点，不全网测速。云盘必须由其所属账户执行。显式指定执行端失败直接报告。仅明确尚未受理且无副作用的预检失败才允许尝试下一执行端；提交响应丢失/超时保留原 executor 和 request_id，查询原收据，不切换执行端。受理后不自动迁移。
+ 
+建议内部节点操作名 transfer-prepare（只读预检）、transfer-submit、transfer-receipt、resource-reserve/release/cancel/status；正式发布前以实现后的严格参数表为准。准备与受理不是用户审批步骤。发起端在首次提交前持久保存原请求及目标，接收端在启动前持久保存受理记录和 job 关联；同 ID 不同参数拒绝，同 ID 同参数返回原结果。可将新任务 job ID 与 request_id 对应以消除两张记录之间启动歧义，但必须同时绑定提交者及参数，不能从 ID 推断已经启动。
+
+受理回执独立于 12 条详细历史。第一版建议 24 小时可重试窗口，允许 5 分钟时钟偏差；先查询已有收据，再对不存在的 ID 校验请求时间。收据至少保留到接受窗口结束，运行中不清理；无原收据且已过期明确拒绝。禁止客户端更新旧请求 issued_at 复用同一 ID；窗口内保存原请求时间，窗口外只能作为新的用户操作生成新 ID（不保证抵抗故意伪造的受信任账户）。已清理任务明细返回收据及历史已清理，不重新执行。正式 D1 验收覆盖记录写入、Worker 启动门、丢失响应、历史回收各断点；新协议提交不会被旧接口自动重放。
+
+任务引用由发起节点保存，执行端状态唯一权威。offline/unknown/已请求取消不等于 cancelled。面板关闭不终止已受理任务。节点改名不影响引用；重新入域/更换账户不替换旧引用。
+
+## 4. 资源占用和实际数据会话（D1）
+
+原始问题：另一个节点可以在本机读取 A 时远程写 A。只在发起端加锁或远端管理 RPC 创建一个定时锁都不成立。由资源所属节点在自己的状态目录记录资源占用，并与本机复制统一仲裁。按既有 canonical/PathIdentity/overlaps 语义判断，包含真实父目录、符号链接、硬链接和卷大小写；读读共享，任意涉及写的重叠拒绝。写占用覆盖 Rclone 临时 sibling、rename/mkdir 等实际写入范围，避免把目标文件的最终名字当成唯一写入位置；现有 helper 的路径证明临时写入也须纳入。
+
+资源申请按稳定的设备/资源顺序逐个取得，不持有本地生命周期/registry/jobs 锁跨网络调用；非阻塞失败释放本次已获得的未启动占用，避免循环等待。两项任务限制仍归实际执行节点；云盘名额与流量仍归云盘所属账户；资源侧不凭空设为全机两项全局上限。
+
+Reserve 返回不可预测的 grant_id，记录 task、executor 的成员与账户、读写范围、状态。资源节点必须在自己的受管数据会话启动前核对 grant 与现役成员，先持久登记实际会话，再通过原生启动门启动 SFTP/helper；不允许先开始数据写入后补登记。多个分片会话可以共用读 grant，普通 Rclone 可按已有行为建立多会话；不按字节范围重复申请资源。受管 SSH 请求沿用已核验主机密钥、账户与 Pigeons/Iroh 中转。授权是织域存储业务约束，不是对拥有同一 OS 账户的任意命令做沙箱。
+
+重要：管理连接与 SFTP 数据连接不是同一进程。D1 实现必须使真正的 SFTP/接收/本机复制进程持有可恢复的租约和进程身份，而不是由旁路控制请求维持一个时间锁。优先复用 storage/lifetime::Launch 及 native helper 的收据。SFTP 的 stdin/stdout 必须保持二进制透明，租约置于 stderr 或其他实际继承的句柄；不允许打印 JSON 到 SFTP stdout。用受管外部 SSH 适配器只替换复制数据会话的固定 subsystem 参数，不转发任意命令，禁用远程 hash shell。原生 SFTP 服务端路径、SSH 根与权限若无法证明等价（包括 internal-sftp/chroot/ForceCommand 或非标准 Windows 账户），不得直接改为本地路径。不要改 sshd 全局配置，也不要因为一次兼容失败打开更宽的访问范围。D0 夹具验证原生启动门及 OpenSSH SFTP 数据流的可行性；真实跨设备 SSH 和 Windows 管理接收仍由 D1 定向验证。
+
+状态：reserved（未启动）→ active → sealing → released；cancel_requested 可与 active/sealing 同时存在。未启动的保留可以在限时后原子撤销，撤销之后拒绝任何迟到的会话；不得让已经 armed 的租约仅凭超时消失。释放前先 seal 禁止新会话（包括 segmented 重连），待所有已登记会话/本机实际 Worker 结束，再记录释放。断线、控制端重启、撤权不作为终止证据；恢复读取进程租约与回执，必要时资源所属节点可对自身受管会话取消，拒绝后续重连。不要求全域在线查询。资源所属节点本机重启后从持久记录恢复，不能依赖进程内 map。删除完成记录不能重新允许旧 grant。若源端失联且已封闭所有本机数据会话，则本地资源可释放；若无法确定是否仍有进程，显示实际占用与恢复原因。
+
+复制/安装互斥扩展到本机受管远程资源会话及现有 helper：更新准入与新资源占用使用同一生命周期保护，禁止相互穿透；不跨网络持有该锁。普通目录浏览仍使用现有缓存，实际复制读和正文捕获的复制读取才进入资源占用；不要把所有只读查询都变成持久任务。
+
+## 5. 云盘路由及缓存（D3/D5）
+
+新增来源由所属节点返回元数据，显示与稳定键区分；在 list/browse/info/read/summary/capacity/policy/transfer 上复用已有 owner 端实现。正文续页的 snapshot revision 与配置 revision 不混淆，保持原对象/账户身份。不同设备上的同名配置独立，不接收远程凭据。不同节点的云盘间复制暂不支持。源/目标缓存失效从执行端转为实际资源所有者以及发起端引用；其他浏览节点按已有 TTL/变更标识刷新，不广播每秒进度，不要求全域一致缓存。UI 任务键为 owner identity + id，查询只关注本地及已提交/正在查看的所有者；离线显示旧采样而非成功。
+
+## 6. 更新包代下载契约（D4）
+
+内部 PackageRef: {repository:"yaelysia/Weviar",version,target,asset_name,size,digest,provider: MemberRef}。只从固定仓库正式非 draft/prerelease Release 的指定 tag 取得元数据，按目标平台/架构选资产，仍用现有 version_key/selected/release_asset 的版本、名称、大小和 SHA-256 限制。提供端按 version/target/digest 合并下载，写私有缓存临时文件、验证后发布；缓存有界并保留正在分发的资产。提供端不能以客户端任意 URL 或路径代下载。目标端信任现役成员提供的发行元数据，独立检查字节完整性；这不等于独立发行签名，不增加签名体系。
+
+更新请求绑定 provider/recipient/account/member incarnation/目标版本/唯一请求。目标端创建自己控制的 updates 专用暂存区，仅允许受管二进制流入口按请求 ID 接收（固定 helper/现有 SSH，不能通过管理 JSON 填入目标本机任意路径、命令或 base64 ZIP）。限制长度、短读/超长/摘要失败终止；私有暂存先验证再原子发布，安装器重新核对同一个已接收包的 size/digest，并按本机平台/版本验证 archive。禁止降级；版本已到达时报告完成/已是新版。重复接收/安装只查询原状态，不覆盖已验证或正在安装的包。
+
+D0 将 download 末尾的完整性校验提取为内部 verify_archive，保持在线更新行为；用独立本地 ZIP 夹具检查它与现有 unpack 的衔接。D4 实现无需访问 GitHub 的 staged install 入口，将获取结果汇合到既有 unpack、versions slot、switch、verify、rollback、prune；安装调用在目标端，以原运行账户与状态目录启动，不重写 switch。target 验证未通过时保持旧节点。暂存/传输与 install 分阶段：下载提供端并不阻塞所有复制；目标端受理安装时与资源占用/更新互斥，进行中禁止新的相关占用；接收失败不得卡在 switching。所有新 active phase 与 status/lifecycle/前端状态同步更新。实际接收/取消/恢复以进程及状态锁为准，禁止把普通用户复制当作更新内部的安装任务。
+
+单目标分发流程在后端保存状态：preparing/downloading/transferring/verifying/installing/confirmed 或 error/unknown。目标已受理安装后提供方离线不影响试运行及回滚。浏览器只是发起与查询。批量队列第一版仍可使用现有浏览器编排；已受理的单目标流程不依赖浏览器。远端优先更新，仍承担分发的提供方最后更新；不伪造 100% 进度或成功，确认目标运行版本及原节点身份。自更新保持原路径；目标无代下载能力且不能访问 GitHub 时首次升级沿用现有手工正式 ZIP 迁移。
+
+## 7. 混合版本与阶段出口
+
+建议在 node/service.rs 明确公布 storage.dispatch.v1、storage.resource-lease.v1、storage.remote-cloud.v1、node.update-staged.v1（分别在对应功能实现并验证后公布）。现有 storage.peer-transfer.v1 仅代表现有 helper，不等价于这些能力。接收端须识别对应接口；执行端校验相关存储成员能力。旧成员仍可使用当前旧版复制/更新路径，但不能宣称旧 SFTP 写入受到新占用约束；新版严格受管派单不得通过旧路径偷偷绕开同一资源上的已知活跃占用。混合版本中显示实际能力与限制，不自动改变受理过的任务执行端。新版本普通本地/成员复制、helper 加速和云盘复制也须统一资源准入。D0 不公布任何能力或新增可调用业务入口。
+
+| 阶段 | 出口 |
+| --- | --- |
+| D0 | 本文契约；验证原生 gate/实际 SFTP 流、租约和本地 ZIP 完整性到 unpack 的衔接。 |
+| D1 | 真正数据会话租约、读写冲突、持久回执及更新准入；测试进程死亡、重连、旧 grant、路径别名；Windows 特别核对真实账户 SFTP。 |
+| D2 | 普通复制派单及原任务引用，三节点直接拉取、推送、发起端离线与响应丢失。 |
+| D3 | 云盘发现、所有者路由、额度结算、配置代次和既有读取能力。 |
+| D4 | 正式资产分发、无 GitHub 的目标、损坏包及试运行回滚；可与 D1—D3 并行，但安装准入最终共享 D1 约束。 |
+| D5 | 面板、MCP/Skill、缓存、历史与旧节点兼容。 |
+| D6 | 现有三平台 CI、针对性多节点与性能验证、完整审计。 |
+
+## 8. D0 验证证据边界
+
+- 静态复核已完成：上述 Weviar 固定基线与固定发行版 Rclone v1.76.0 相关源码。
+- Linux 隔离进程实验：一个子进程继承实际文件锁后，强制杀死其控制进程，锁仍占用；真实子进程退出才可取得锁。该结果验证 OS 原语，不是 Weviar 多节点运行结果。
+- 新增 tests/test_dispatch_d0.py：使用现有 native __storage-exec 启动门与固定 Rclone、OpenSSH sftp-server，验证外部 SSH 请求、二进制双向复制、链接路径、会话活跃时的继承租约及控制适配器被杀后的释放。复用现有 CI 的发行版 Rclone 步骤，仅在 POSIX 上运行；不伪装为真实 sshd 授权、Windows Job 或整套跨节点协议验证。
+- 新增 node/update.rs 单测：本地暂存合成 ZIP 经共享 verify_archive 与现有 unpack；验证错误摘要/尺寸/版本/平台，保持现有 native slot/rollback 用例。该测试不表示离线分发入口已实现。
+- 本地隔离环境没有 Rust/Rclone/OpenSSH 可执行文件，新增产品组合测试通过已有 GitHub Actions 运行；实际结论以对应提交的运行结果为准。D0 不修改发行版本或真实设备。后续 D1/D4 仍需验证真实 SSH 会话与目标端状态绑定，不把合成验证当实机验收。

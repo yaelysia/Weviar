@@ -159,7 +159,8 @@ jobs:
           if os.name == 'posix':
               os.environ['WEVIA_TEST_PAIRED_RCLONE'] = str(binary_dir / 'rclone')
               subprocess.run([sys.executable, '-B', '-m', 'unittest',
-                              'tests.test_native_http.NativeHttpTest.test_native_node_browses_and_copies_paired_sftp_bytes'], check=True)
+                              'tests.test_native_http.NativeHttpTest.test_native_node_browses_and_copies_paired_sftp_bytes',
+                              'tests.test_dispatch_d0'], check=True)
               if sys.platform.startswith('linux'):
                   subprocess.run([sys.executable, '-B', '-m', 'unittest', '-v',
                                   'tests.test_native_mesh.MeshTransportTest.test_member_storage_pool_copy_and_retirement',

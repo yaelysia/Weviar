@@ -199,6 +199,14 @@ fn download(version: &str, asset: &Value, path: &Path, authenticated: bool) -> R
             &mut File::create(path)?,
         )?;
     }
+    verify_archive(asset, path)
+}
+
+// Shared by direct download and the future member-staged installation path.
+fn verify_archive(asset: &Value, path: &Path) -> Result<()> {
+    let size = asset["size"].as_u64()
+        .filter(|n| (1..=MAX_DOWNLOAD).contains(n))
+        .context("安装包大小无效。")?;
     let mut file = File::open(path)?;
     ensure!(
         file.metadata()?.len() == size,
@@ -614,6 +622,48 @@ mod tests {
         drop(owner);
         assert_eq!(status(state.path())["phase"], "error");
     }
+    #[test]
+    fn staged_archive_uses_the_same_verification_and_unpack_path() -> Result<()> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let tmp = tempfile::tempdir()?;
+        let archive = tmp.path().join("received.zip");
+        let target = arch();
+        let new = "9.8.7";
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let mut zip = zip::ZipWriter::new(File::create(&archive)?);
+        let manifest = json!({"version":new,"node_runtime":"rust"});
+        let entries = [
+            (if cfg!(windows) {"Wevia.exe"}else{"wevia"}.to_owned(), b"fixture".to_vec()),
+            ("app/wevia-release.json".to_owned(), serde_json::to_vec(&manifest)?),
+            ("app/web/nodes.html".to_owned(), b"fixture".to_vec()),
+            (format!("app/terminal-bin/{target}/workbench{suffix}"), b"fixture".to_vec()),
+            (format!("app/terminal-bin/{target}/workbench-terminal{suffix}"), b"fixture".to_vec()),
+        ];
+        for (name, bytes) in entries {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(&bytes)?;
+        }
+        zip.finish()?;
+        let bytes = fs::read(&archive)?;
+        let asset = json!({"size":bytes.len(),"digest":format!("sha256:{:x}",Sha256::digest(&bytes))});
+        verify_archive(&asset, &archive)?;
+        unpack(&archive, &tmp.path().join("valid"), new, &target)?;
+        assert!(unpack(&archive, &tmp.path().join("wrong-version"), "9.8.8", &target).is_err());
+        assert!(unpack(&archive, &tmp.path().join("wrong-platform"), new, "unsupported").is_err());
+        let mut wrong = asset.clone();
+        wrong["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+        assert!(verify_archive(&wrong, &archive).is_err());
+        wrong = asset.clone();
+        wrong["size"] = json!(bytes.len() + 1);
+        assert!(verify_archive(&wrong, &archive).is_err());
+        let mut damaged = bytes;
+        damaged[0] ^= 1;
+        fs::write(&archive, damaged)?;
+        assert!(verify_archive(&asset, &archive).is_err());
+        Ok(())
+    }
+
     #[test]
     fn release_selection_binds_platform_version_and_digest() {
         let config = json!({"version":"0.8.14","archives":{"test":"node-{version}.zip"}});
