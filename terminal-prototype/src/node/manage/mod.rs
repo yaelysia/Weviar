@@ -22,6 +22,8 @@ pub trait Host {
     fn project_agent(&self, _action: &str, _params: &Value) -> Result<Value> { bail!("项目 Agent 不可用") }
     fn github_owner(&self, params: &Value) -> Result<Value>;
     fn operate(&self, request: &Value) -> Result<Value>;
+    fn owned_storage(&self,request:&Value)->Result<Value>{self.operate(request)}
+    fn update_distributions(&self)->Value{json!([])}
     fn terminal(&self, endpoint: &str, action: &str, id: &str) -> Result<Value>;
     fn snapshots(&self) -> &Snapshots;
     fn manage_peers(&self) -> Vec<Value>;
@@ -54,6 +56,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
     let keys: &[&str] = match action {
         "status"
         | "update-check"
+        | "update-provider-catalog"
         | "restart"
         | "resources"
         | "cloud-summary"
@@ -69,12 +72,28 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         | "terminal-list"
         | "terminal-new" => &[],
         "storage-mkdir" => &["parent", "name"],
+        "cloud-catalog" => &["refresh"],
+        "cloud-route" => &["owner","remote","revision","request"],
+        "transfer-prepare" | "transfer-submit" => &["submission"],
+        "transfer-receipt" => &["request_id","origin","executor"],
+        "resource-reserve" if params.get("proof_only").is_some() => &["executor","owner","request_id","scopes","proof_only"],
+        "resource-reserve" => &["executor","owner","request_id","scopes"],
+        "resource-confirm" => &["executor","owner","grant"],
+        "resource-release" => &["executor","owner","grant","cancel"],
         "rename" => &["name"],
         "update-install" => &["version"],
+        "update-provider-submit" => &["recipient","version","request_id"],
+        "update-provider-status" => &["request_id"],
+        "update-stage-prepare" | "update-stage-install" | "update-stage-status" => &["request"],
         "cloud-capacity" => &["remote", "refresh"],
         "cloud-policy" => &["remote", "policy"],
         "logs" => &["kind"],
-        "transfer-log" | "transfer-cancel" => &["job"],
+        // Task identity was added in D5 as an optional extension. Keep the
+        // original exact parameter contract for callers with legacy task
+        // references (including standalone nodes that have never joined).
+        "transfer-log" | "transfer-cancel" | "transfer-get" if params.get("owner").is_some() => &["job","owner"],
+        "transfer-log" | "transfer-cancel" | "transfer-get" => &["job"],
+        "transfer-results" if params.get("owner").is_some() => &["job","offset","owner"],
         "transfer-results" => &["job","offset"],
         "task-management-get" | "task-management-log" => &["category","job"],
         "project-agent-sessions" => &["project_id", "agent"],
@@ -104,6 +123,14 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         _ => bail!("未知节点管理操作。"),
     };
     ensure!(fields(params, keys), "节点管理参数不匹配。");
+    if matches!(action,"transfer-log"|"transfer-cancel"|"transfer-get"|"transfer-results"){
+        if let Some(owner)=params.get("owner"){
+            // A supplied binding is never silently discarded. The owner
+            // runtime checks its actual identity and the stored job receipt.
+            let _:crate::storage::reservation::MemberRef=serde_json::from_value(owner.clone())
+                .context("复制任务所属成员参数无效。")?;
+        }
+    }
     Ok(())
 }
 
@@ -179,6 +206,10 @@ pub fn invoke(
         .filter(|v| v.is_object())
         .unwrap_or(&peer["last_node"]);
     let terminal = action.starts_with("terminal-");
+    if action=="transfer-get" || (matches!(action,"transfer-log"|"transfer-cancel"|"transfer-results") && params.get("owner").is_some()) {
+        ensure!(info["capabilities"].as_array().is_some_and(|items|items.iter().any(|v|v=="storage.task-ref.v1")),
+            "目标节点尚不支持新版复制任务引用，请更新并重新探测。");
+    }
     if matches!(action,"transfer-results"|"transfer-cancel"|"task-management-list"|"task-management-get"|"task-management-log") {
         ensure!(info["capabilities"].as_array().is_some_and(|items|items.iter().any(|v|v=="node.task-access.v1")),
             "目标节点尚不支持 M2 任务访问，请更新并重新探测");
@@ -300,6 +331,13 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             );
             h.terminal("local", action, p["session_id"].as_str().unwrap_or(""))
         }
+        "cloud-catalog" | "cloud-route" | "transfer-prepare" | "transfer-submit" | "transfer-receipt" |
+        "resource-reserve" | "resource-confirm" | "resource-release" =>
+            h.operate(&json!({"action":format!("storage-{action}"),"params":p})),
+        "update-provider-catalog" => h.operate(&json!({"action":"update-catalog"})),
+        "update-provider-submit" | "update-provider-status" |
+        "update-stage-prepare" | "update-stage-install" | "update-stage-status" =>
+            h.operate(&json!({"action":action,"params":p})),
         "storage-mkdir" => h.operate(&json!({"action":"storage-mkdir",
             "location":{"source":"local","path":p["parent"],"native_path":true}, "name":p["name"]})),
         "status" => {
@@ -309,7 +347,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             Ok(
                 json!({"name":local["name"],"custom_name":state["custom_name"],"version":local["version"],"platform":local["platform"],"arch":super::arch(),
                 "owner":account_name()?,"running":local["running"],"ssh_enabled":local["ssh_enabled"],"ssh_port":local["ssh_port"],"capabilities":local["capabilities"],
-                "update":super::update::status(h.state()),"updating":updating,"copying":copying,
+                "update":super::update::status(h.state()),"distributions":h.update_distributions(),"updating":updating,"copying":copying,
                 "busy":state["busy"],"resources":h.manage_resources(false)?}),
             )
         }
@@ -330,10 +368,11 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             tail(&h.state().join(path))
         }
         "transfer-list" => {
-            Ok(json!({"jobs":h.operate(&json!({"action":"storage-status"}))?["jobs"]}))
+            Ok(json!({"jobs":h.owned_storage(&json!({"action":"storage-status"}))?["jobs"]}))
         }
-        "transfer-results" => h.operate(&json!({"action":"storage-results","job":p["job"],"offset":p["offset"]})),
-        "transfer-cancel" => h.operate(&json!({"action":"storage-cancel","job":p["job"]})),
+        "transfer-get" => h.owned_storage(&json!({"action":"storage-transfer-record","job":p["job"],"owner":p["owner"]})),
+        "transfer-results" => h.owned_storage(&json!({"action":"storage-results","job":p["job"],"offset":p["offset"],"owner":p["owner"]})),
+        "transfer-cancel" => h.owned_storage(&json!({"action":"storage-cancel","job":p["job"],"owner":p["owner"]})),
         "task-management-list" => {
             let mut rows=Vec::new();
             for category in ["codex","claude-code","power"] {
@@ -361,6 +400,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
         "transfer-log" => {
             let id = text(p, "job")?;
             ensure!(valid_id(id, 32), "复制任务编号无效。");
+            if !p["owner"].is_null(){h.owned_storage(&json!({"action":"storage-transfer-record","job":id,"owner":p["owner"]}))?;}
             let dir = h.state().join("storage-transfers").join(id);
             ensure!(dir.join("job.json").is_file(), "找不到复制任务。");
             tail(&dir.join("transfer.log"))
@@ -449,7 +489,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             };
             let mut req = p.clone();
             req["action"] = mapped.into();
-            h.operate(&req)
+            if matches!(action,"cloud-summary"|"cloud-capacity"|"cloud-policy"){h.owned_storage(&req)}else{h.operate(&req)}
         }
     }
 }
@@ -579,6 +619,33 @@ mod tests {
         req["recipient"] = "synthetic".into();
         req["account"] = "".into();
         assert!(target_request(&host, &req).is_err());
+    }
+    #[test]
+    fn transfer_arguments_accept_legacy_and_bound_shapes_only() {
+        let id="a".repeat(32);
+        let owner=json!({"device":"b".repeat(64),"account":"fixture","member":"c".repeat(64),"incarnation":"d".repeat(32)});
+        for op in ["transfer-log","transfer-cancel","transfer-get","transfer-results"]{
+            let mut legacy=json!({"job":id});
+            if op=="transfer-results"{legacy["offset"]=json!(0);}
+            arguments(op,&legacy).unwrap();
+            let mut bound=legacy.clone();
+            bound["owner"]=owner.clone();
+            arguments(op,&bound).unwrap();
+            let mut extra=bound.clone();
+            extra["extra"]=json!(true);
+            assert!(arguments(op,&extra).is_err(),"{op} accepted extra fields");
+            let mut missing=bound.clone();
+            missing.as_object_mut().unwrap().remove("job");
+            assert!(arguments(op,&missing).is_err(),"{op} accepted missing job");
+            for bad in [Value::Null,json!("fixture"),json!({"device":"fixture"}),json!({
+                "device":"fixture","account":"fixture","member":"fixture","incarnation":"fixture","extra":true
+            })]{
+                let mut malformed=legacy.clone();
+                malformed["owner"]=bad;
+                assert!(arguments(op,&malformed).is_err(),"{op} accepted malformed owner");
+            }
+        }
+        assert!(arguments("transfer-results",&json!({"job":id})).is_err());
     }
     #[test]
     fn stale_pairing_and_uncertain_remote_writes_never_replay() {

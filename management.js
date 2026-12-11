@@ -6,6 +6,7 @@ const nodeManagement = (() => {
     const $m = id => document.getElementById('management-' + id);
     let target, label, page, generation = 0, pending = false, selectedCloud = '', processQuery = '', monitorTimer;
     let batchRows = [], batchCatalog, snapshotTimer, projectTask, snapshotRead = 0, confirming = false;
+    let batchProvider='direct', singleProvider='direct', singleCatalog=null;
     const retained = new Map();
     const batchSelected = new Set(), batchStatus = new Map();
     const groups = [
@@ -65,7 +66,114 @@ const nodeManagement = (() => {
         if (bindTarget(device.id).connection === device.connection)
             return perform({action:'check', endpoint:device.id});
     }
-    function jobText(job) { return ({idle:'空闲',queued:'已排队',running:'正在执行',waiting_input:'等待交互',unknown:'状态待确认',cancelled:'已取消',complete:'已完成',error:'失败',checking:'检查中',downloading:'下载中',switching:'切换中',available:'有可用更新',up_to_date:'已是最新',no_release:'尚无正式发行'})[job?.phase] || job?.phase || '未知'; }
+    function jobText(job) { return ({idle:'空闲',queued:'已排队',running:'正在执行',waiting_input:'等待交互',unknown:'状态待确认',cancelled:'已取消',complete:'已完成',error:'失败',checking:'检查中',downloading:'下载中',transferring:'传输安装包',verifying:'复核安装包',installing:'目标安装中',switching:'切换中',available:'有可用更新',up_to_date:'已是最新',no_release:'尚无正式发行'})[job?.phase] || job?.phase || '未知'; }
+    // Provider selection never changes the chosen target. Legacy targets
+    // retain their direct updater; a failed member submission is not retried
+    // using a different provider or a different installation method.
+    function supportsUpdate(id, cap) {
+        const peer=id==='local'?snapshot?.local:(findPeer(id)?.result?.node||findPeer(id)?.last_node);
+        return !!peer?.capabilities?.includes(cap);
+    }
+    function providerChoices(exclude) {
+        const rows=[{id:'direct',name:'目标自行下载'}];
+        if(exclude!=='local'&&supportsUpdate('local','node.update-provider.v1'))
+            rows.push({id:'local',name:'当前节点代下载'});
+        for(const p of snapshot?.peers||[]) {
+            if(p.endpoint!==exclude&&supportsUpdate(p.endpoint,'node.update-provider.v1')&&bindTarget(p.endpoint).connection)
+                rows.push({id:p.endpoint,name:peerName(p)+' 代下载'});
+        }
+        return rows;
+    }
+    function providerSelect(choice,exclude,change) {
+        const select=create('select');
+        select.setAttribute('aria-label','安装包来源');
+        for(const p of providerChoices(exclude)){
+            const option=create('option',p.name);option.value=p.id;select.append(option);
+        }
+        select.value=choice;
+        select.addEventListener('change',()=>change(select.value));
+        return select;
+    }
+    function providerCatalog(choice) {
+        return choice==='direct'||choice==='local'
+            ? api({action:'update-catalog'})
+            : callTarget(bindTarget(choice),'update-provider-catalog');
+    }
+    function usesProvider(device,status,provider) {
+        return provider!=='direct'&&device.id!==provider&&
+            !!(status?.capabilities?.includes('node.update-staged.v1')||supportsUpdate(device.id,'node.update-staged.v1'));
+    }
+    function selectedVersion(catalog,status) {
+        if(!catalog?.latest||!status?.version)return null;
+        const arch=status.arch||status.platform+'-'+(status.resources?.arch||'').toLowerCase()
+            .replace(/^amd64$/,'x86_64').replace(/^aarch64$/,'arm64');
+        return catalog.targets.includes(arch)&&status.version.localeCompare(catalog.latest,'en',{numeric:true})<0?catalog.latest:null;
+    }
+    function newUpdateId() {
+        return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
+    }
+    async function memberInstall(device,version,provider,current,progress) {
+        let source=bindTarget(provider);
+        const id=newUpdateId();
+        let uncertain='';
+        try {
+            await api({action:'update-distribute',endpoint:device.id,connection:device.connection,version,
+                provider,provider_connection:source.connection,request_id:id});
+        }catch(e){uncertain=e.message;}
+        progress('等待提供节点确认受理'+(uncertain?' · '+uncertain:''));
+        const deadline=Date.now()+720000;
+        let missing=0;
+        while(current()&&Date.now()<deadline){
+            try{
+                const job=provider==='local'?await api({action:'update-distribution-status',request_id:id}):
+                    await callTarget(source,'update-provider-status',{request_id:id});
+                missing=0;
+                progress(jobText(job)+(job.message?' · '+job.message:''));
+                if(job.phase==='complete')return {complete:true};
+                if(job.phase==='error')return {error:job.message||'安装包分发失败'};
+                if(job.phase==='unknown')return {unknown:true,error:(job.message||'安装结果尚未确认')+' · 原分发任务 '+id};
+            }catch(e){
+                // Only read the original provider receipt after a lost reply.
+                progress('分发状态待确认 · '+e.message);
+                if(device.id==='local'){
+                    await load().catch(()=>{});
+                    const currentSource=bindTarget(provider);
+                    if(currentSource.connection)source=currentSource;
+                }
+                if(uncertain&&++missing>=3)return {unknown:true,error:uncertain+'；请核对原分发任务 '+id};
+            }
+            await new Promise(resolve=>setTimeout(resolve,2000));
+        }
+        return {unknown:true,error:'安装结果尚未确认 · '+id};
+    }
+    async function checkSingleProvider(ticket) {
+        if(singleProvider==='direct')return action('update-check',{},false);
+        setPending(true);message('正在读取提供节点的正式发行信息…');
+        try{
+            const catalog=await providerCatalog(singleProvider);
+            if(ticket!==generation)return;
+            singleCatalog=catalog;
+            message(catalog.latest?'正式发行 '+catalog.latest:'尚无正式发行版');
+            await draw(ticket);
+        }catch(e){if(ticket===generation)message(e.message);}
+        finally{if(ticket===generation)setPending(false);}
+    }
+    async function installSingleProvider(device,version,provider) {
+        const ticket=generation,current=()=>ticket===generation&&dialog.open;
+        setPending(true);
+        try{
+            const result=await memberInstall(device,version,provider,current,text=>{if(current())message(text);});
+            if(!current())return;
+            message(result.complete?'已更新到 '+version:result.error);
+            if(result.complete){
+                singleCatalog=null;
+                // Rebind the management page only after the original task
+                // confirms the running version. The backend verified identity.
+                await Promise.resolve(refreshDevice(device)).catch(()=>{});
+                if(current()){target=bindTarget(device.id);await draw(ticket);}
+            }
+        }finally{if(current())setPending(false);}
+    }
     function watch(op) {
         clearTimeout(monitorTimer);
         const ticket=generation, watched=target, deadline=Date.now()+180000;
@@ -255,18 +363,37 @@ const nodeManagement = (() => {
             const update=s.update||{};
             const blocked=s.copying?'文件复制尚未结束':s.updating?'已有节点操作在执行':s.busy?'接入正在变更':'';
             const restart=control('重启 Weviar',()=>action('restart',{},false),'目标节点服务会重启，连接将短暂中断。');
-            const install=control('安装 '+update.latest,()=>action('update-install',{version:update.latest},false),'目标节点会安装此版本并重启服务。');
-            const check=control('检查更新',()=>action('update-check',{},false));
+            const choices=providerChoices(target.id);
+            if(!choices.some(p=>p.id===singleProvider)||!supportsUpdate(target.id,'node.update-staged.v1')&&singleProvider!=='direct'){
+                singleProvider='direct';singleCatalog=null;
+            }
+            const member=usesProvider(target,s,singleProvider);
+            const next=member?selectedVersion(singleCatalog,s):(update.phase==='available'?update.latest:null);
+            const install=control('安装 '+next,()=>member?installSingleProvider(target,next,singleProvider):action('update-install',{version:next},false),'目标节点会安装此版本并重启服务。');
+            const check=control('检查更新',()=>checkSingleProvider(ticket));
+            const sourcePicker=supportsUpdate(target.id,'node.update-staged.v1')&&choices.length>1
+                ? providerSelect(singleProvider,target.id,value=>{singleProvider=value;singleCatalog=null;draw(ticket).catch(e=>message(e.message));})
+                : null;
             restart.disabled=install.disabled=Boolean(blocked);
             check.disabled=Boolean(s.updating);
             const rows=[row('节点账户',s.owner+' · '+s.platform),
                 row('设备名称',s.name,name,control('保存名称',()=>action('rename',{name:name.querySelector('input').value}))),
                 row('Weviar '+s.version,jobText(update)+(update.message?' · '+update.message:''),
-                    check, ...(update.phase==='available'?[install]:[])),
+                    ...(sourcePicker?[sourcePicker]:[]), check, ...(next?[install]:[])),
                 row('节点服务',[s.running?'接入已启用':'接入未启用',blocked].filter(Boolean).join(' · '),restart),
                 row('资源采样',s.resources?new Date(s.resources.sampled_at*1000).toLocaleString():'等待采样',
                     control('重新采样',()=>action('resources',{},false)),
                     control('查看设备资源',()=>{dialog.close();selectDevice(target.id);}))];
+            for(const job of s.distributions||[]){
+                rows.push(row('分发 '+(job.recipient?.device?.slice(0,8)||'')+' · '+job.version,
+                    jobText(job)+' · '+job.request_id+(job.message?' · '+job.message:''),
+                    ...(job.phase==='unknown'?[control('核实原安装结果',async()=>{
+                        try{
+                            const confirmed=await call('update-provider-status',{request_id:job.request_id});
+                            if(ticket===generation){message(jobText(confirmed)+' · '+(confirmed.message||job.request_id));await draw(ticket);}
+                        }catch(error){if(ticket===generation)message(error.message);}
+                    })]:[])));
+            }
             body.replaceChildren(el('div','panel',...rows));
         } else if(page==='cloud') {
             const data=await call('cloud-summary');if(ticket!==generation)return;
@@ -425,15 +552,12 @@ const nodeManagement = (() => {
     }
     function batchVersion(status) {
         if (!batchCatalog?.latest || !status?.version || status.error || status.updating || status.copying || status.busy) return null;
-        const arch = status.arch || status.platform + '-' + (status.resources?.arch || '').toLowerCase()
-            .replace(/^amd64$/, 'x86_64').replace(/^aarch64$/, 'arm64');
-        return batchCatalog.targets.includes(arch) && status.version.localeCompare(batchCatalog.latest, 'en', {numeric:true}) < 0
-            ? batchCatalog.latest : null;
+        return selectedVersion(batchCatalog,status);
     }
     function batchResult(status) {
         if (status?.error || status?.progress) return status.error || status.progress;
         if (!status) return '正在读取';
-        if (status.updating) return jobText(status.update);
+        if (status.updating) return status.distributions?.some(j=>['queued','downloading','transferring','verifying','installing'].includes(j.phase))?'正在分发安装包':jobText(status.update);
         if (batchVersion(status)) return '有可用更新';
         if (status.copying || status.busy) return '节点有其他操作在进行';
         if (batchCatalog?.latest && status.version.localeCompare(batchCatalog.latest, 'en', {numeric:true}) >= 0) return '已是最新';
@@ -450,8 +574,9 @@ const nodeManagement = (() => {
                 install.disabled=pending||!batchRows.some(t=>batchSelected.has(t.id)&&batchVersion(batchStatus.get(t.id)));
             });
             const status=batchStatus.get(t.id);
+            const method=usesProvider(t,status,batchProvider)?'成员代下载':'自行下载';
             return el('tr','',rowCell(check),rowCell(t.name),rowCell(status?.version||t.version||'未知'),
-                rowCell(batchResult(status)),rowCell(batchVersion(status)||'—'));
+                rowCell(batchResult(status)),rowCell(batchVersion(status)?batchVersion(status)+' · '+method:'—'));
         });
         const install=control('安装所选节点的更新',()=>runBatch('update-install'),'将依次安装所选设备的可用更新，并重启对应的节点服务。');
         install.disabled=pending||!batchRows.some(t=>batchSelected.has(t.id)&&batchVersion(batchStatus.get(t.id)));
@@ -460,9 +585,10 @@ const nodeManagement = (() => {
             else batchRows.forEach(t=>batchSelected.add(t.id));
             drawBatch();
         });
+        const provider=providerSelect(batchProvider,null,value=>{batchProvider=value;batchCatalog=null;drawBatch();});
         $m('body').replaceChildren(
             el('p','quiet',batchCatalog?.latest?'Weviar 最新正式版 '+batchCatalog.latest:'检查更新时统一读取 Weviar 的发行信息。'),
-            el('div','actions',selection,control('检查更新',()=>runBatch('update-check')),install),
+            el('div','actions',provider,selection,control('检查更新',()=>runBatch('update-check')),install),
             el('div','panel table-scroll',makeTable(['选择','节点','当前版本','状态 / 结果','可用版本'],rows)));
     }
     async function runBatch(op) {
@@ -471,7 +597,9 @@ const nodeManagement = (() => {
         if(!rows.length)return;
         const ticket=generation, current=()=>ticket===generation&&dialog.open;
         const local=op==='update-install'&&rows.find(t=>t.id==='local');
-        const queue=rows.filter(t=>t!==local);
+        const provider=batchProvider;
+        const providerTarget=op==='update-install'&&provider!=='direct'&&provider!=='local'&&rows.find(t=>t.id===provider);
+        const queue=rows.filter(t=>t!==local&&t!==providerTarget);
         const timeout=300000;
         let unconfirmed=false;
         setPending(true);drawBatch();
@@ -485,6 +613,16 @@ const nodeManagement = (() => {
             const version=batchVersion(batchStatus.get(target.id));
             if(!version)return;
             let status=batchStatus.get(target.id), accepted=false, rejected, idleReads=0;
+            if(usesProvider(target,status,provider)){
+                const result=await memberInstall(target,version,provider,current,text=>save(target,{...status,progress:text}));
+                if(!current())return;
+                if(result.complete)save(target,{...status,version,progress:'已更新到 '+version});
+                else{
+                    if(result.unknown)unconfirmed=true;
+                    save(target,{...status,error:result.error});
+                }
+                return;
+            }
             try {
                 await callTarget(target,'update-install',{version});
                 accepted=true;
@@ -542,12 +680,22 @@ const nodeManagement = (() => {
             const workers=Promise.all([worker(),worker(),worker()]);
             if(op==='update-check'){
                 batchCatalog=null;
-                try {batchCatalog=await api({action:'update-catalog'});}
+                try {batchCatalog=await providerCatalog(provider);}
                 catch(error){if(current())message(error.message);}
             }
             await workers;
-            if(local&&current()&&!unconfirmed)await install(local);
-            if(current()&&unconfirmed&&local)message('远端安装结果尚未确认，本机尚未开始更新。');
+            // Every consumer, including the controller itself, must finish
+            // before the selected remote package provider updates itself.
+            if(local&&current()&&!unconfirmed){
+                await install(local);
+                if(providerTarget&&current()&&!unconfirmed)await load().catch(()=>{});
+            }
+            if(providerTarget&&current()&&!unconfirmed){
+                const rebound=bindTarget(providerTarget.id);
+                if(rebound.connection)await install({...providerTarget,...rebound});
+                else {unconfirmed=true;save(providerTarget,{...batchStatus.get(providerTarget.id),error:'提供节点连接尚未恢复，请刷新后更新'});}
+            }
+            if(current()&&unconfirmed&&(local||providerTarget))message('远端安装结果尚未确认，提供节点或当前节点尚未开始更新。');
             else if(current()&&(op!=='update-check'||batchCatalog))message('');
         } finally {
             if(current()){setPending(false);drawBatch();}
@@ -557,6 +705,7 @@ const nodeManagement = (() => {
         if(!snapshot)return;
         generation++;confirming=false;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);target=null;label='选中的节点';page='batch';
         batchRows=batchTargets();
+        batchProvider=supportsUpdate('local','node.update-provider.v1')?'local':'direct';
         batchCatalog=null;
         batchSelected.clear();batchStatus.clear();$m('title').textContent='批量节点更新';
         $m('context').textContent='按节点显示可用版本与安装进度。';nav();dialog.showModal();drawBatch();runBatch('status');
@@ -566,6 +715,8 @@ const nodeManagement = (() => {
         const peer = id === 'local' ? null : findPeer(id);
         if (!snapshot || (id !== 'local' && !peer)) return;
         target=bindTarget(id);label=id==='local'?(snapshot.local.name || '本机'):peerName(peer);page=initialPage;
+        singleProvider=id!=='local'&&supportsUpdate(id,'node.update-staged.v1')&&supportsUpdate('local','node.update-provider.v1')?'local':'direct';
+        singleCatalog=null;
         generation++;confirming=false;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);selectedCloud='';processQuery='';
         $m('title').textContent='节点管理 · '+label;$m('context').textContent=id === 'local' ? '本机运行账户' : '管理操作绑定本次设备连接。';
         $m('body').replaceChildren();nav();dialog.showModal();refresh();

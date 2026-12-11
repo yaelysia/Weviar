@@ -103,8 +103,11 @@ else:
 
 
 class MeshNode(NodeFixture):
-    def __init__(self, test, routes, char, *, autostart=True):
+    storage_umask = None  # Membership-only subclasses have no SFTP daemon.
+
+    def __init__(self, test, routes, char, *, autostart=True, storage_umask=None):
         self.prepare(test.addCleanup)
+        self.storage_umask = storage_umask
         self.test = test
         self.endpoint = char * 64
         self.env = {'HOME': str(self.home), 'PATH': str(self.home),
@@ -123,6 +126,10 @@ class MeshNode(NodeFixture):
         # loopback-only daemon with a privileged monitor; sessions run as owner.
         monitor = [] if os.geteuid() == 0 else ['sudo','-n']
         config = self.home / 'sshd.conf'
+        # A sudo/PAM login and the runner's node process can inherit different
+        # umasks. A fixture that expects native-path dispatch must explicitly
+        # configure equivalent file creation policies on both paths.
+        subsystem = 'internal-sftp' if storage_umask is None else f'internal-sftp -u {storage_umask:04o}'
         config.write_text(f"""Port {ssh_port}
 ListenAddress 127.0.0.1
 HostKey {key}
@@ -135,7 +142,7 @@ AuthenticationMethods publickey
 UsePAM yes
 AllowUsers {owner}
 PermitRootLogin prohibit-password
-Subsystem sftp internal-sftp
+Subsystem sftp {subsystem}
 SetEnv HOME={self.home}
 """)
         self.ssh_log = self.home / 'sshd.log'
@@ -241,7 +248,7 @@ sys.exit(ssh.wait())
         wrapper.chmod(0o700)
 
     def restart(self):
-        self.start(**self.env)
+        self.start(process_umask=self.storage_umask, **self.env)
         self.csrf=json.loads(self.await_get('/api/nodes',200))['csrf']
         if (self.state / 'mesh/ledger.json').is_file():
             self.await_get('/api/node-health',200,lambda raw: json.loads(raw).get('mesh_ingress') is True)
@@ -521,7 +528,9 @@ class MeshTransportTest(unittest.TestCase):
                     tool.write_text(f'''#!{sys.executable}
 import os, sys, time
 args = sys.argv[1:]
-if args[0] == 'cat':
+# Only the actual byte-range requests are fault-injected. Path proofs
+# also read short files with cat, but have no range offset.
+if args[0] == 'cat' and any(arg.startswith('--offset=') for arg in args):
     offset = next(arg.split('=', 1)[1] for arg in args if arg.startswith('--offset='))
     with open({str(attempts)!r}, 'a') as log:
         log.write(offset + '\\n')
@@ -597,6 +606,698 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
                 return digest.digest()
 
             self.assertEqual(sha256(original), sha256(destination / original.name))
+
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
+    def test_third_party_copy_is_owned_by_destination_and_retry_keeps_job(self):
+        rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as routes:
+            # This positive test proves dispatch with equivalent native and
+            # SFTP creation modes; mismatched modes must still be rejected.
+            a, b, c = (MeshNode(self, routes, ch, autostart=False, storage_umask=0o022) for ch in 'abc')
+            for node in (a, b, c):
+                (node.home / 'rclone').symlink_to(rclone)
+                (node.home / 'rclone.conf').touch()
+                node.restart()
+            a.op('mesh-create')
+            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            a.op('mesh-accept', code=c.op('mesh-join-request')['code'])
+
+            def ready(node, others):
+                def matches(raw):
+                    view = json.loads(raw)
+                    peers = {p['endpoint']: (p.get('result') or {}).get('node') or {}
+                             for p in view['peers']}
+                    return all('storage.dispatch.v1' in peers.get(other.endpoint, {}).get('capabilities', [])
+                               and 'storage.resource-lease.v1' in peers[other.endpoint].get('capabilities', [])
+                               for other in others)
+                return json.loads(node.await_get('/api/nodes', 200, matches))
+
+            for left, right in ((a, b), (a, c), (c, b), (c, a)):
+                left.ssh_config(right)
+            view = ready(a, (b, c))
+            ready(c, (a, b))
+            locations = {p['id']: p for p in view['storage_devices']}
+            source = b.home / 'dispatch-source.bin'
+            content = bytes(range(256)) * 32
+            source.write_bytes(content)
+            destination = c.home / 'dispatch-target'
+            destination.mkdir()
+            def bound(node, path):
+                p = locations['peer/' + node.endpoint]
+                return {'source': p['id'], 'connection': p['connection'], 'path': str(path)}
+            params = dict(source=bound(b, source), destination=bound(c, destination),
+                          directory=False, request_id='9' * 32, issued_at=int(time.time()))
+            # A different child of the destination is already reserved.
+            # Destination path mapping must not lock the whole parent and
+            # force an otherwise independent copy back through the caller.
+            def ref(node):
+                p=node.profile()
+                return {'device':p['endpoint'],'member':p['member'],
+                        'incarnation':p['incarnation'],'account':p['ssh_user']}
+            reserve={'executor':ref(a),'owner':ref(c)}
+            selected=bound(c,destination)
+            sibling=a.op('node-manage',endpoint=c.endpoint,connection=selected['connection'],
+                         operation='resource-reserve',params={**reserve,'request_id':'a'*32,
+                             'scopes':[{'path':str(destination/'independent.bin'),'write':True}]})['grant']
+            try:
+                reply = a.op('storage-copy', **params)
+                self.assertEqual(reply['owner_device'], c.endpoint, reply)
+            finally:
+                a.op('node-manage',endpoint=c.endpoint,connection=selected['connection'],
+                     operation='resource-release',params={**reserve,'grant':sibling['id'],'cancel':True})
+            self.assertEqual(reply['owner_device'], c.endpoint, reply)
+            self.assertEqual(reply['job'], params['request_id'])
+            self.assertEqual(a.op('storage-copy', **params)['job'], reply['job'])
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                rows = a.op('storage-status')['jobs']
+                row = next((j for j in rows if j['id'] == reply['job']), {})
+                if row.get('phase') in ('complete', 'error', 'cancelled'):
+                    break
+                time.sleep(.25)
+            self.assertEqual(row.get('phase'), 'complete', row)
+            self.assertEqual((destination / source.name).read_bytes(), content)
+            self.assertTrue((c.state / 'storage-transfers' / reply['job'] / 'job.json').is_file())
+            self.assertFalse((a.state / 'storage-transfers' / reply['job']).exists())
+            self.assertFalse((b.state / 'storage-transfers' / reply['job']).exists())
+            self.assertEqual(a.op('storage-copy', **params)['owner_device'], c.endpoint)
+
+            task = reply['task']
+            self.assertEqual(task['owner_member'], c.profile()['member'])
+            self.assertEqual(task['owner_incarnation'], c.profile()['incarnation'])
+            self.assertEqual(a.mcp('get_task', {'task': task})['phase'], 'complete')
+            self.assertIn('error', a.mcp('get_task', {'task': {
+                **task, 'owner_incarnation': '0' * 32}}, error=True))
+            binding = {k: task[k] for k in ('owner_device','owner_account','owner_member','owner_incarnation')}
+            self.assertEqual(a.mcp('get_transfer_results', {**binding, 'job': reply['job']})['task'], task)
+            self.assertIn('error', a.mcp('get_transfer_results', {
+                **binding, 'job': reply['job'], 'owner_incarnation': '0' * 32}, error=True))
+            # Model a durable outbound intent whose first RPC never reached
+            # the executor. Explicit retry must use that same executor.
+            receipt_path = a.state / 'storage-dispatch-out' / (reply['job'] + '.json')
+            intent = json.loads(receipt_path.read_text())
+            retry_target = c.home / 'retry-target'
+            retry_target.mkdir()
+            retry = {**params, 'destination': bound(c, retry_target),
+                     'request_id': '3' * 32, 'issued_at': int(time.time())}
+            intent['request']['request_id'] = retry['request_id']
+            intent['request']['issued_at'] = retry['issued_at']
+            intent['request']['destination'].update(native=str(retry_target.resolve()),
+                wire=str(retry_target.resolve()), name=retry_target.name)
+            intent['request']['selection']['destination']['path'] = str(retry_target)
+            intent['phase'] = 'unknown'
+            intent['result'] = {}
+            retry_path = receipt_path.with_name(retry['request_id'] + '.json')
+            temp = retry_path.with_suffix('.tmp')
+            temp.write_text(json.dumps(intent))
+            temp.replace(retry_path)
+            recovered = a.op('storage-copy', **retry)
+            self.assertEqual(recovered['owner_device'], c.endpoint, recovered)
+            self.assertEqual(recovered['job'], retry['request_id'])
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                result = a.mcp('get_task', {'task': recovered['task']})
+                if result['phase'] in ('complete', 'error', 'cancelled'):
+                    break
+                time.sleep(.25)
+            self.assertEqual(result['phase'], 'complete', result)
+            self.assertEqual((retry_target / source.name).read_bytes(), content)
+            self.assertEqual(a.op('storage-copy', **retry)['job'], recovered['job'])
+
+            # The user may explicitly choose a third member to execute a
+            # copy. Neither endpoint is local to that member.
+            local_source = a.home / 'third-party-source.bin'
+            local_source.write_bytes(content)
+            third_target = b.home / 'third-party-target'
+            third_target.mkdir()
+            local_target = {'source': 'local', 'path': str(third_target)}
+            self.assertEqual(b.mcp('browse_files', {'location': local_target})['entries'], [])
+            explicit = a.mcp('copy_files', {
+                'source': {'source': 'local', 'path': str(local_source)},
+                'destination': bound(b, third_target), 'directory': False,
+                'executor_device': c.endpoint,
+                'executor_connection': locations['peer/' + c.endpoint]['connection'],
+                'request_id': '8' * 32, 'issued_at': int(time.time())})
+            self.assertEqual(explicit['owner_device'], c.endpoint, explicit)
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                result = a.mcp('get_task', {'task': explicit['task']})
+                if result['phase'] in ('complete', 'error', 'cancelled'):
+                    break
+                time.sleep(.25)
+            self.assertEqual(result['phase'], 'complete', result)
+            self.assertEqual((third_target / local_source.name).read_bytes(), content)
+            deadline = time.monotonic() + 20
+            changes = []
+            while time.monotonic() < deadline:
+                changes = b.op('storage-status').get('directory_changes', [])
+                if any(e['destination']['path'] == str(third_target) for e in changes):
+                    break
+                time.sleep(.25)
+            self.assertTrue(any(e['destination']['path'] == str(third_target) for e in changes), changes)
+            self.assertIn(local_source.name, [e['name'] for e in
+                          b.mcp('browse_files', {'location': local_target})['entries']])
+
+            # A real resource-side read reservation must also exclude local
+            # mkdir inside that directory, not just another copy.
+            def member_ref(node):
+                profile = node.profile()
+                return {'device':profile['endpoint'],'member':profile['member'],
+                        'incarnation':profile['incarnation'],'account':profile['ssh_user']}
+            grant_params = {'owner':member_ref(b), 'executor':member_ref(a)}
+            reservation = a.op('node-manage', endpoint=b.endpoint,
+                connection=locations['peer/' + b.endpoint]['connection'],
+                operation='resource-reserve', params={**grant_params,
+                    'request_id':'4'*32, 'scopes':[{'path':str(third_target),'write':False}]})['grant']
+            try:
+                self.assertIn('error', b.mcp('create_directory', {
+                    'location':local_target,'name':'blocked'},error=True))
+                self.assertFalse((third_target/'blocked').exists())
+                b.mcp('create_directory', {'location':{'source':'local','path':str(b.home)},
+                                           'name':'nonoverlapping'})
+                self.assertTrue((b.home/'nonoverlapping').is_dir())
+            finally:
+                a.op('node-manage',endpoint=b.endpoint,
+                    connection=locations['peer/' + b.endpoint]['connection'],
+                    operation='resource-release',params={**grant_params,'grant':reservation['id'],'cancel':True})
+            b.mcp('create_directory', {'location':local_target,'name':'after-release'})
+            self.assertTrue((third_target/'after-release').is_dir())
+
+            # Model bounded history eviction without doing twelve unnecessary
+            # transfers. The original accepted receipt is already durable.
+            shutil.rmtree(c.state / 'storage-transfers' / reply['job'])
+            retained = a.mcp('get_task', {'task': task})
+            self.assertEqual(retained['phase'], 'complete', retained)
+            self.assertTrue(retained['record']['history_pruned'])
+            self.assertEqual(a.op('storage-copy', **params)['job'], reply['job'])
+
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
+    def test_remote_cloud_discovery_reads_dispatch_and_owner_ledger(self):
+        rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as routes:
+            a, b, c = (MeshNode(self, routes, ch, autostart=False, storage_umask=0o022) for ch in 'abc')
+            cloud_b, cloud_c = b.home / 'cloud-root', c.home / 'cloud-root'
+            payload = '跨节点云盘 payload\n' * 256
+            for node, root in ((b, cloud_b), (c, cloud_c)):
+                root.mkdir()
+                (root / 'sample.txt').write_text(payload if node is b else 'another account', encoding='utf-8')
+                (node.home / 'rclone.conf').write_text(f'[drive]\ntype = alias\nremote = {root}\n', encoding='utf-8')
+            (a.home / 'rclone.conf').touch()
+            for node in (a, b, c):
+                (node.home / 'rclone').symlink_to(rclone)
+                node.restart()
+            a.op('mesh-create')
+            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            a.op('mesh-accept', code=c.op('mesh-join-request')['code'])
+            for left, right in ((a, b), (a, c), (b, a)):
+                left.ssh_config(right)
+
+            def ready(node, others):
+                def matches(raw):
+                    peers = {p['endpoint']: (p.get('result') or {}).get('node') or {}
+                             for p in json.loads(raw)['peers']}
+                    return all('storage.remote-cloud.v1' in peers.get(other.endpoint, {}).get('capabilities', [])
+                               and 'storage.resource-lease.v1' in peers[other.endpoint].get('capabilities', [])
+                               for other in others)
+                node.await_get('/api/nodes', 200, matches)
+            ready(a, (b, c))
+            ready(b, (a,))
+            def discover():
+                rows = a.mcp('list_storage_sources', {'refresh': True})['sources']
+                return {r['owner_device']: r for r in rows if r['id'].startswith('cloud/')}
+            sources = discover()
+            self.assertEqual(set(sources), {b.endpoint, c.endpoint}, sources)
+            first, second = sources[b.endpoint], sources[c.endpoint]
+            self.assertEqual(first['remote_name'], 'drive')
+            self.assertEqual(second['remote_name'], 'drive')
+            self.assertNotEqual(first['id'], second['id'])
+            self.assertNotIn(str(cloud_b), json.dumps(first))
+            def location(row, path=''):
+                return {'source': row['id'], 'connection': row['connection'], 'path': path}
+            loc = location(first, 'sample.txt')
+            root = a.mcp('browse_files', {'location': location(first)})
+            self.assertEqual(root['connection'], first['connection'])
+            self.assertIn('sample.txt', [e['name'] for e in root['entries']])
+            other = a.mcp('read_file', {'location': location(second, 'sample.txt')})
+            self.assertEqual(other['text'], 'another account')
+
+            def summary(node):
+                data = node.mcp('call_capability', {'id': 'storage.cloud.summary', 'arguments': {'device': 'local'}})
+                return data['remotes']
+            def owner_row():
+                return next(row for row in summary(b) if row['name'] == 'drive')
+            def usage(direction):
+                return owner_row()['usage'][direction]['bytes']
+            before = usage('download')
+            text = a.mcp('read_file', {'location': loc, 'limit': 17})
+            self.assertEqual(text['text'], payload[:17])
+            self.assertEqual(text['location'], loc)
+            self.assertEqual(text['next_offset'], 17)
+            captured = usage('download')
+            self.assertEqual(captured - before, len(payload.encode('utf-8')))
+            tail = a.mcp('read_file', {'location': loc, 'revision': text['revision'],
+                                       'offset': text['next_offset'], 'limit': 12000})
+            self.assertEqual(text['text'] + tail['text'], payload)
+            self.assertEqual(usage('download'), captured)
+            self.assertEqual(summary(a), [])
+            merged = a.op('storage-cloud-summary', refresh=True)
+            self.assertEqual({row['name'] for row in merged['remotes']}, {first['id'], second['id']})
+            capacity = a.mcp('call_capability', {'id': 'storage.cloud.capacity', 'arguments': {
+                'device': b.endpoint, 'remote': first['id'], 'connection': first['connection'], 'refresh': True}})
+            self.assertEqual(capacity['device'], b.endpoint)
+            self.assertIn('quota', capacity)
+            policy = owner_row()['policy']
+            policy.update(upload_day_limit=64 * 1024 * 1024, download_day_limit=64 * 1024 * 1024)
+            def set_policy(p):
+                return a.mcp('call_capability', {'id': 'storage.cloud.set_policy', 'arguments': {
+                    'device': b.endpoint, 'remote': first['id'], 'connection': first['connection'], 'policy': p}})
+            self.assertTrue(set_policy(policy)['accepted'])
+            self.assertEqual(owner_row()['policy'], policy)
+            self.assertIsNone(summary(c)[0]['policy']['upload_day_limit'])
+            destination = a.home / 'cloud-received'
+            destination.mkdir()
+
+            def copy(src, dst, request_id):
+                params = {'source': src, 'destination': dst, 'directory': False,
+                          'request_id': request_id, 'issued_at': int(time.time())}
+                result = a.mcp('copy_files', params)
+                self.assertEqual(result['owner_device'], b.endpoint, result)
+                self.assertEqual(result['job'], request_id)
+                self.assertEqual(a.mcp('copy_files', params)['job'], request_id)
+                deadline = time.monotonic() + 90
+                row = {}
+                while time.monotonic() < deadline:
+                    row = next((j for j in a.op('storage-status')['jobs'] if j['id'] == request_id), {})
+                    if row.get('phase') in ('complete', 'error', 'cancelled'):
+                        break
+                    time.sleep(.25)
+                self.assertEqual(row.get('phase'), 'complete', row)
+                self.assertTrue((b.state / 'storage-transfers' / request_id / 'job.json').is_file())
+                self.assertFalse((a.state / 'storage-transfers' / request_id).exists())
+                return row
+
+            copy(loc, {'source': 'local', 'path': str(destination)}, '7' * 32)
+            self.assertEqual((destination / 'sample.txt').read_text(encoding='utf-8'), payload)
+            self.assertEqual(usage('download') - captured, len(payload.encode('utf-8')))
+            local_upload = a.home / 'upload.txt'
+            local_upload.write_bytes(b'owner-account-upload' * 1024)
+            uploaded_before = usage('upload')
+            copy({'source': 'local', 'path': str(local_upload)}, location(first), '8' * 32)
+            self.assertEqual((cloud_b / local_upload.name).read_bytes(), local_upload.read_bytes())
+            self.assertFalse((cloud_c / local_upload.name).exists())
+            self.assertEqual(usage('upload') - uploaded_before, local_upload.stat().st_size)
+            self.assertEqual(summary(a), [])
+            self.assertEqual(summary(c)[0]['usage']['upload']['bytes'], 0)
+
+            # A cross-owner copy cannot borrow the other owner's credentials.
+            self.assertIn('不同节点', a.mcp('copy_files', {
+                'source': loc, 'destination': location(second), 'directory': False}, error=True)['error'])
+            # Use an already discovered source after replacing the same-named
+            # owner's config: both read and policy paths must reject it.
+            replacement = b.home / 'replacement-cloud'
+            replacement.mkdir()
+            (replacement / 'sample.txt').write_text('replacement', encoding='utf-8')
+            config = b.home / 'rclone.conf'
+            staged = b.home / 'new-rclone.conf'
+            staged.write_text(f'[drive]\ntype = alias\nremote = {replacement}\n', encoding='utf-8')
+            staged.replace(config)
+            self.assertIn('配置已变化', a.mcp('browse_files', {'location': location(first)}, error=True)['error'])
+            self.assertIn('配置已变化', a.mcp('call_capability', {
+                'id': 'storage.cloud.set_policy', 'arguments': {
+                    'device': b.endpoint, 'remote': first['id'],
+                    'connection': first['connection'], 'policy': policy}}, error=True)['error'])
+            new = discover()[b.endpoint]
+            self.assertNotEqual(new['id'], first['id'])
+            self.assertEqual(a.mcp('read_file', {'location': location(new, 'sample.txt')})['text'], 'replacement')
+
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
+    def test_member_update_uses_one_download_and_offline_install_with_rollback(self):
+        import zipfile
+        rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
+        repository = Path(__file__).resolve().parents[1]
+        manifest = json.loads((repository / 'wevia-release.json').read_text())
+        with tempfile.TemporaryDirectory() as routes:
+            a, b, c = (MeshNode(self, routes, ch, autostart=False) for ch in 'abc')
+            fixture = a.home / 'release-fixture'
+            fixture.mkdir()
+            downloads = fixture / 'downloads.log'
+            permit = fixture / 'permit'
+            # Only the provider has a working release client. The receiver
+            # scripts record accidental attempts to contact GitHub.
+            (a.home / 'gh').write_text(f'#!{sys.executable}\n' + r'''
+import json, sys, shutil, time
+from pathlib import Path
+root=Path(__file__).parent/'release-fixture'
+args=sys.argv[1:]
+if args[0]=='api' and args[1].startswith('repos/yaelysia/Weviar/releases/'):
+    print((root/'release.json').read_text())
+elif args[:2]==['release','download']:
+    with (root/'downloads.log').open('a') as log:
+        log.write(args[2]+'\n')
+    deadline=time.monotonic()+60
+    while not (root/'permit').exists():
+        if time.monotonic()>deadline: sys.exit(3)
+        time.sleep(.05)
+    shutil.copyfile(root/'asset.zip', args[-1])
+else:
+    sys.exit(2)
+''')
+            (a.home / 'gh').chmod(0o700)
+            for node in (b, c):
+                (node.home / 'gh').write_text(f'#!{sys.executable}\n' + r'''
+import sys
+from pathlib import Path
+args=sys.argv[1:]
+if (args and args[0]=='api' and 'repos/yaelysia/Weviar/releases/' in ' '.join(args)) or args[:2]==['release','download']:
+    with (Path(__file__).parent/'unexpected-release.log').open('a') as log:
+        log.write(' '.join(args)+'\n')
+sys.exit(2)
+''')
+                (node.home / 'gh').chmod(0o700)
+                # Fail closed if an updater attempts unauthenticated HTTPS
+                # after its GH command fails. Loopback health stays direct.
+                node.env.update(HTTPS_PROXY='http://127.0.0.1:1',
+                                HTTP_PROXY='http://127.0.0.1:1',
+                                https_proxy='http://127.0.0.1:1',
+                                http_proxy='http://127.0.0.1:1',
+                                NO_PROXY='localhost,127.0.0.1',
+                                no_proxy='localhost,127.0.0.1')
+            for node in (a,b,c):
+                (node.app/'wevia-release.json').write_text(json.dumps({**manifest,'version':'1.2.3'}))
+                (node.home/'rclone').symlink_to(rclone)
+                (node.home/'rclone.conf').touch()
+                node.restart()
+
+            def stop_current(node):
+                # A successful trial or rollback starts a new PID, which is
+                # not the original fixture child. Stop the selected state.
+                pidfile=node.state/'node.pid'
+                if pidfile.is_file():
+                    pid=pidfile.read_text().strip()
+                    (node.state/f'node-stop-{pid}').touch()
+                    deadline=time.monotonic()+15
+                    while pidfile.is_file() and time.monotonic()<deadline:
+                        time.sleep(.05)
+            self.addCleanup(stop_current,b)
+            self.addCleanup(stop_current,c)
+            a.op('mesh-create')
+            a.op('mesh-accept',code=b.op('mesh-join-request')['code'])
+            a.op('mesh-accept',code=c.op('mesh-join-request')['code'])
+            for left,right in ((a,b),(a,c),(b,a)):
+                left.ssh_config(right)
+            def bound(node,other,cap):
+                def ready(raw):
+                    panel=json.loads(raw)
+                    row=next((p for p in panel['peers'] if p['endpoint']==other.endpoint),{})
+                    return cap in ((row.get('result') or {}).get('node') or {}).get('capabilities',[])
+                panel=json.loads(node.await_get('/api/nodes',200,ready))
+                return next(p['connection'] for p in panel['storage_devices'] if p['id']=='peer/'+other.endpoint)
+            conn_b=bound(a,b,'node.update-staged.v1')
+            conn_c=bound(a,c,'node.update-staged.v1')
+            conn_a=bound(b,a,'node.update-provider.v1')
+
+            def release(version,broken=False):
+                archive=fixture/'asset.zip'
+                with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as out:
+                    if broken:
+                        info=zipfile.ZipInfo('wevia')
+                        info.create_system=3
+                        info.external_attr=0o100755<<16
+                        out.writestr(info,b'#!/bin/sh\nexit 1\n')
+                    else:
+                        out.write(a.exe,'wevia')
+                    out.writestr('app/wevia-release.json',json.dumps({**manifest,'version':version}))
+                    out.writestr('app/web/nodes.html','<title>fixture</title>')
+                    for component in ('workbench','workbench-terminal'):
+                        out.writestr('app/terminal-bin/linux-x86_64/'+component,b'fixture component')
+                asset={'name':manifest['archives']['linux-x86_64'].format(version=version),
+                       'size':archive.stat().st_size,
+                       'digest':'sha256:'+hashlib.sha256(archive.read_bytes()).hexdigest()}
+                (fixture/'release.json').write_text(json.dumps({'tag_name':'v'+version,'draft':False,
+                                                                  'prerelease':False,'assets':[asset]}))
+                return {'repository':manifest['repository'],'version':version,'target':'linux-x86_64',**asset}
+            package=release('1.2.4')
+            before={}
+            for node in (b,c):
+                code,raw=node.request('GET','/api/node-health')
+                self.assertEqual(code,200)
+                before[node.endpoint]=json.loads(raw)
+
+            # The receiving node, not the provider, owns the installation
+            # input. Exercise a full-length corrupt scratch file first.
+            def member(node):
+                p=node.profile()
+                return {'device':p['endpoint'],'member':p['member'],'incarnation':p['incarnation'],'account':p['ssh_user']}
+            bad={'id':'4'*32,'provider':member(a),'recipient':member(b),'package':package}
+            prepared=a.op('node-manage',endpoint=b.endpoint,connection=conn_b,
+                          operation='update-stage-prepare',params={'request':bad})
+            self.assertEqual(prepared['phase'],'prepared')
+            scratch=b.state/'updates/incoming'/bad['id']/'upload.zip'
+            with scratch.open('wb') as out:
+                out.truncate(package['size'])
+            code,error=a.action({'action':'node-manage','endpoint':b.endpoint,'connection':conn_b,
+                                 'operation':'update-stage-install','params':{'request':bad}},a.csrf,timeout=45)
+            self.assertNotEqual(code,200,error)
+            self.assertIn('SHA-256',error['error'])
+            self.assertFalse((scratch.parent/'sealed.zip').exists())
+            self.assertEqual(json.loads((b.state/'updates/current.json').read_text())['version'],'1.2.3')
+
+            try:
+                # First target is also the access node. It delegates the
+                # download to another member and has no usable GitHub client.
+                first=b.mcp('call_capability',{'id':'device.update.install','arguments':{
+                    'device':'local','version':'1.2.4','provider_device':a.endpoint,
+                    'provider_connection':conn_a,'request_id':'5'*32}})
+                second=a.op('update-distribute',endpoint=c.endpoint,connection=conn_c,
+                            provider='local',version='1.2.4',request_id='6'*32)
+                self.assertEqual(first['provider']['device'],a.endpoint)
+                self.assertEqual(second['provider']['device'],a.endpoint)
+                self.assertEqual(first['request_id'],'5'*32)
+                self.assertEqual(second['request_id'],'6'*32)
+                again=a.op('update-distribute',endpoint=c.endpoint,connection=conn_c,
+                           provider='local',version='1.2.4',request_id='6'*32)
+                self.assertEqual(again['request_id'],second['request_id'])
+                # Both jobs were accepted, but no browser needs to remain
+                # connected. The provider must not restart during delivery.
+                code,error=a.action({'action':'node-restart'},a.csrf)
+                self.assertNotEqual(code,200,error)
+            finally:
+                permit.touch()
+            def wait_job(id,timeout=200):
+                deadline=time.monotonic()+timeout
+                row={}
+                while time.monotonic()<deadline:
+                    row=a.op('update-distribution-status',request_id=id)
+                    if row.get('phase') in ('complete','error','unknown'):
+                        return row
+                    time.sleep(.25)
+                self.fail(f'update distribution timed out: {row}\n{a.diagnostics()}')
+            for node,id in ((b,'5'*32),(c,'6'*32)):
+                result=wait_job(id)
+                self.assertEqual(result['phase'],'complete',result)
+                code,raw=node.request('GET','/api/node-health')
+                self.assertEqual(code,200)
+                health=json.loads(raw)
+                self.assertEqual(health['version'],'1.2.4')
+                for key in ('state_id','endpoint'):
+                    self.assertEqual(health[key],before[node.endpoint][key])
+                self.assertTrue(health['mesh_ingress'])
+                self.assertFalse((node.home/'unexpected-release.log').exists())
+                self.assertEqual(json.loads((node.state/'updates/current.json').read_text())['version'],'1.2.4')
+                receipt=json.loads((node.state/'updates/incoming'/id/'receipt.json').read_text())
+                self.assertEqual(receipt['phase'],'complete')
+            self.assertEqual(downloads.read_text().splitlines(),['v1.2.4'])
+            # Model the provider's persisted crash window after the receiver
+            # finished but before its terminal confirmation was saved.
+            provider_record = a.state / 'updates/distributions' / ('5' * 32 + '.json')
+            interrupted = json.loads(provider_record.read_text())
+            interrupted['phase'] = 'unknown'
+            pending = provider_record.with_suffix('.tmp')
+            pending.write_text(json.dumps(interrupted))
+            pending.replace(provider_record)
+            recovered = a.op('update-distribution-status', request_id='5' * 32)
+            self.assertEqual(recovered['phase'], 'complete', recovered)
+            self.assertEqual(downloads.read_text().splitlines(), ['v1.2.4'])
+            # A verified but nonstarting newer release must go through the
+            # very same rollback path. Neither receiver may download it.
+            release('1.2.5',broken=True)
+            conn_b=bound(a,b,'node.update-staged.v1')
+            a.op('update-distribute',endpoint=b.endpoint,connection=conn_b,
+                 provider='local',version='1.2.5',request_id='7'*32)
+            result=wait_job('7'*32)
+            self.assertEqual(result['phase'],'error',result)
+            self.assertIn('已恢复旧版',result['message'])
+            code,raw=b.request('GET','/api/node-health')
+            self.assertEqual(code,200)
+            health=json.loads(raw)
+            self.assertEqual(health['version'],'1.2.4')
+            self.assertEqual(health['state_id'],before[b.endpoint]['state_id'])
+            self.assertEqual(health['endpoint'],before[b.endpoint]['endpoint'])
+            self.assertFalse((b.home/'unexpected-release.log').exists())
+            self.assertEqual(downloads.read_text().splitlines(),['v1.2.4','v1.2.5'])
+
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
+    def test_managed_archive_and_forwarded_sftp_keep_owner_leases(self):
+        import base64
+        rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as routes:
+            a,b=(MeshNode(self,routes,ch,autostart=False,storage_umask=0o022) for ch in 'ab')
+            materializing=b.home/'archive-materializing'
+            permit=b.home/'archive-permit'
+            (a.home/'rclone').symlink_to(rclone)
+            wrapper=b.home/'rclone'
+            wrapper.write_text(f'#!{sys.executable}\n' + '\n'.join([
+                'import os,sys,time',
+                'from pathlib import Path',
+                'args=sys.argv[1:]',
+                'if args and args[0] in ("copy","copyto") and any(s.startswith(":archive:") for s in args):',
+                f'    Path({str(materializing)!r}).touch()',
+                '    deadline=time.monotonic()+60',
+                f'    while not Path({str(permit)!r}).exists():',
+                '        if time.monotonic()>deadline: sys.exit(4)',
+                '        time.sleep(.05)',
+                f'os.execv({str(rclone)!r},[{str(rclone)!r},*args])',
+                ''
+            ]))
+            wrapper.chmod(0o700)
+            for node in (a,b):
+                (node.home/'rclone.conf').touch()
+                node.restart()
+            a.op('mesh-create')
+            a.op('mesh-accept',code=b.op('mesh-join-request')['code'])
+            a.ssh_config(b)
+            def ready(raw):
+                peer=next((p for p in json.loads(raw)['peers'] if p['endpoint']==b.endpoint),{})
+                return 'storage.resource-stream.v2' in ((peer.get('result') or {}).get('node') or {}).get('capabilities',[])
+            view=json.loads(a.await_get('/api/nodes',200,ready))
+            device=next(p for p in view['storage_devices'] if p['id']=='peer/'+b.endpoint)
+            connection=device['connection']
+            def bound(path):
+                return {'source':device['id'],'connection':connection,'path':str(path)}
+            def member(node):
+                p=node.profile()
+                return {'device':p['endpoint'],'member':p['member'],'incarnation':p['incarnation'],'account':p['ssh_user']}
+            binding={'owner':member(b),'executor':member(a)}
+            def manage(operation,params):
+                return a.op('node-manage',endpoint=b.endpoint,connection=connection,operation=operation,params=params)
+            def release(id):
+                deadline=time.monotonic()+15
+                while time.monotonic()<deadline:
+                    if manage('resource-release',{**binding,'grant':id,'cancel':True})['released']:
+                        return
+                    time.sleep(.1)
+                self.fail('managed resource session did not release')
+
+            with self.subTest(route='forwarded-sftp'):
+                # Use the production external SSH adapter through a real
+                # direct-tcpip channel, with the target's native SFTP process.
+                # This is the same data route selected for Windows owners.
+                source=b.home/'stream-source.bin'
+                payload=bytes(range(256))*8193
+                source.write_bytes(payload)
+                grant=manage('resource-reserve',{**binding,'request_id':'4'*32,
+                    'scopes':[{'path':str(source),'write':False}]})['grant']
+                try:
+                    confirmed=manage('resource-confirm',{**binding,'grant':grant['id']})
+                    self.assertTrue(confirmed['stream_port'])
+                    # A valid grant number alone cannot activate a session.
+                    sessions=b.state/'storage-reservations'/grant['id']/'sessions'
+                    before=set(sessions.glob('*'))
+                    with socket.create_connection(('127.0.0.1',confirmed['stream_port']),timeout=5) as forged:
+                        forged.settimeout(5)
+                        forged.sendall((grant['id']+'S'+'a'*32).encode('ascii'))
+                        with forged.makefile('rb') as stream:
+                            self.assertEqual(len(stream.read(120)),120)
+                            forged.sendall(b'A'*88)
+                            self.assertEqual(stream.read(1),b'')
+                    self.assertEqual(set(sessions.glob('*')),before)
+                    config=max((a.state/'mesh').glob(f"peer-{b.endpoint}-{b.profile()['incarnation']}-*.conf"),
+                               key=lambda p:p.stat().st_mtime_ns)
+                    ssh=[str(a.home/'ssh'),'-F',str(config),'-T','-o','StrictHostKeyChecking=yes','peer']
+                    data=base64.urlsafe_b64encode(json.dumps({'ssh':ssh,'ticket':confirmed['ticket'],
+                        'stream_port':confirmed['stream_port'],'executor_state':str(a.state),
+                        'owner_member':b.profile()['member']}).encode()).decode().rstrip('=')
+                    external=' '.join('"'+str(arg).replace('"','""')+'"' for arg in (a.exe,'__storage-ssh',data))
+                    env={**{k:v for k,v in os.environ.items() if not k.startswith('RCLONE_')},**a.env,
+                         'RCLONE_CONFIG_STREAM_TYPE':'sftp','RCLONE_CONFIG_STREAM_SSH':external,
+                         'RCLONE_CONFIG_STREAM_SHELL_TYPE':'none','RCLONE_CONFIG_STREAM_DISABLE_HASHCHECK':'true'}
+                    def run(*args):
+                        # Capture to regular files so an accidentally inherited
+                        # grandchild pipe cannot hide the actual exit/error. Keep
+                        # the timeout and fail with both endpoint diagnostics.
+                        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                            process=subprocess.Popen([str(rclone),*args,'--config',os.devnull,
+                                '--retries=1','--low-level-retries=1','--contimeout=8s','--timeout=15s'],
+                                env=env,stdout=out,stderr=err,start_new_session=True)
+                            try:
+                                code=process.wait(timeout=40)
+                            except subprocess.TimeoutExpired:
+                                import signal
+                                os.killpg(process.pid,signal.SIGKILL)
+                                process.wait(timeout=5)
+                                err.seek(0)
+                                self.fail('forwarded SFTP timeout: '+err.read().decode(errors='replace')+
+                                    '\n'+b.diagnostics()+'\n'+b.ssh_log.read_text()[-3000:])
+                            out.seek(0);err.seek(0)
+                            return subprocess.CompletedProcess(args,code,out.read(),err.read())
+                    target=a.home/'stream-received.bin'
+                    result=run('copyto','stream:'+str(source),str(target))
+                    self.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
+                    self.assertEqual(target.read_bytes(),payload)
+                    # A read grant cannot be turned into a write session.
+                    denied=b.home/'unexpected-stream-write.bin'
+                    self.assertNotEqual(run('copyto',str(target),'stream:'+str(denied)).returncode,0)
+                    self.assertFalse(denied.exists())
+                finally:
+                    release(grant['id'])
+                self.assertNotEqual(run('cat','stream:'+str(source)).returncode,0)
+
+            # Explicit source-side execution keeps the archive-eligible
+            # directory route rather than choosing the destination pull.
+            many=a.home/'many-small-files'
+            many.mkdir()
+            for i in range(140):
+                (many/f'{i:03}.txt').write_bytes(f'payload-{i}'.encode())
+            dest=b.home/'archive-target'
+            dest.mkdir()
+            reply=a.op('storage-copy',source={'source':'local','path':str(many)},
+                       destination=bound(dest),directory=True,executor_device='local')
+            job=reply['job']
+            folder=a.state/'storage-transfers'/job
+            deadline=time.monotonic()+60
+            try:
+                while not (materializing.exists() and (folder/'archive.sent').is_file()) and time.monotonic()<deadline:
+                    row=next(j for j in a.op('storage-status')['jobs'] if j['id']==job)
+                    if row['phase']!='running':
+                        writers = [json.loads(p.read_text())['kind'] for p in sorted(folder.glob('writer-*.json'))]
+                        self.fail(f'archive optimizer was not used: {row}\nWriters: {writers}\n'
+                                  + a.diagnostics() + '\n' + b.diagnostics())
+                    time.sleep(.1)
+                self.assertTrue(materializing.exists(), 'actual archive materializer never started')
+                self.assertTrue((folder/'archive.sent').is_file())
+                links=list((b.state/'storage-reservations').glob('*/sessions/*/helper-receipt.json'))
+                self.assertTrue(links,'archive receiver was not registered in the owner grant')
+                actual=dest/many.name
+                self.assertTrue(actual.is_dir())
+                self.assertIn('error',b.mcp('create_directory',{
+                    'location':{'source':'local','path':str(actual)},'name':'conflict'},error=True))
+                self.assertFalse((actual/'conflict').exists())
+            finally:
+                permit.touch()
+            deadline=time.monotonic()+90
+            while time.monotonic()<deadline:
+                row=next(j for j in a.op('storage-status')['jobs'] if j['id']==job)
+                if row['phase']!='running':break
+                time.sleep(.1)
+            self.assertEqual(row['phase'],'complete',row)
+            self.assertEqual({p.name:p.read_bytes() for p in actual.iterdir()},
+                             {p.name:p.read_bytes() for p in many.iterdir()})
+            self.assertFalse(list(dest.glob('.wevia-path-*')))
+            deadline=time.monotonic()+15
+            while time.monotonic()<deadline:
+                if not list((b.state/'storage-reservations').glob('*/grant.json')):break
+                time.sleep(.1)
+            self.assertFalse(list((b.state/'storage-reservations').glob('*/grant.json')))
 
     @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
     def test_member_storage_pool_copy_and_retirement(self):

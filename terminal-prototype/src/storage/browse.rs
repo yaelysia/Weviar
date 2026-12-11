@@ -86,6 +86,18 @@ impl Cache {
     }
     pub fn clear(&self) { self.keys.lock().unwrap().clear(); }
     pub fn forget(&self, source: &str) { self.keys.lock().unwrap().retain(|((s,_,_),_)| s != source); }
+    pub(super) fn invalidate_native(&self,target:&std::path::Path){
+        // Native paths can also have been browsed through a symlink or
+        // different drive spelling. Only compare local cache keys, not
+        // unrelated peer or cloud directories.
+        let Some(parent)=target.parent()else{return;};
+        self.keys.lock().unwrap().retain(|((source,path,_),_)|{
+            if source!="local"{return true;}
+            let Ok(path)=super::copy::canonical(std::path::Path::new(path))else{return true;};
+            !super::copy::overlaps(parent,&path,false).unwrap_or(false)
+                && !super::copy::overlaps(target,&path,true).unwrap_or(false)
+        });
+    }
     pub fn invalidate(&self, row: &Value) {
         let (Some(src), Some(folder), Some(target)) = (
             row["destination"]["source"].as_str(),

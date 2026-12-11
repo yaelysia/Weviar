@@ -139,7 +139,7 @@
   },
   {
     "id": "storage.source.list",
-    "description": "列出当前接入节点可浏览的本地、有连接的设备及 Rclone 存储位置。List storage sources.",
+    "description": "列出当前接入节点可浏览的本地、成员设备及全织域 Rclone 云盘，远端云盘来源含所属节点和不透明配置代次。List storage sources.",
     "keywords": [
       "存储来源",
       "磁盘",
@@ -170,7 +170,7 @@
   },
   {
     "id": "storage.directory.browse",
-    "description": "浏览本地、已配置连接的设备或云盘目录，支持当前目录名称检索、排序及分页；复用现有缓存和 Rclone/SFTP。Browse or search a directory.",
+    "description": "浏览本地、成员设备或云盘目录，支持当前目录名称检索、排序及分页；远端云盘在所属节点复用现有缓存。Browse or search a directory.",
     "keywords": [
       "文件",
       "目录",
@@ -199,7 +199,7 @@
           "properties": {
             "source": {
               "type": "string",
-              "description": "list_storage_sources 返回的 id：local、peer/<节点 ID> 或 remote/<Rclone 名称>。这些位置相对于当前接入节点。"
+              "description": "list_storage_sources 返回的 id：local、peer/<节点 ID>、本机 remote/<名称> 或远端 cloud/...（含成员及配置代次）。原样保留，不自行拼接。"
             },
             "path": {
               "type": "string",
@@ -207,7 +207,7 @@
             },
             "connection": {
               "type": "string",
-              "description": "远端存储返回的连接代次，翻页时原样保留。"
+              "description": "成员设备及远端云盘返回的连接代次，翻页和操作时原样保留。"
             },
             "native_path": {
               "type": "boolean",
@@ -310,7 +310,7 @@
             },
             "connection": {
               "type": "string",
-              "description": "成员设备必须提供 browse_files 返回的当前连接代次。"
+              "description": "成员设备及远端云盘必须提供选定来源的当前 connection。"
             },
             "object_id": {
               "type": "string",
@@ -371,7 +371,7 @@
             },
             "connection": {
               "type": "string",
-              "description": "成员设备必须提供 browse_files 返回的当前连接代次。"
+              "description": "成员设备及远端云盘必须提供选定来源的当前 connection。"
             },
             "object_id": {
               "type": "string",
@@ -445,9 +445,13 @@
           "type": "string",
           "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
         },
+        "connection": {
+          "type": "string",
+          "description": "远端 cloud/... 来源返回的 connection，使用完整来源 ID 时必填。"
+        },
         "remote": {
           "type": "string",
-          "description": "目标节点账户的 Rclone 远端名称（不带冒号或 remote/ 前缀）。"
+          "description": "目标节点账户的 Rclone 远端名称（不带冒号或 remote/ 前缀），或发现的完整 cloud/... 来源 ID（需所属 device 和 connection）。"
         },
         "refresh": {
           "type": "boolean",

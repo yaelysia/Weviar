@@ -35,7 +35,8 @@ async function exerciseExplorer() {
         warm: {value: {quota: {free: 8192}, sampled_at: Date.now()/1000}, ttl_ms: 90000}
     };
     let panelDevices = [source];
-    let managementPeers = [];
+    let managementPeers = [], localCapabilities = [];
+    const distributionJobs = new Map();
     const installed = new Map([['local', '0.8.14'], ['update-peer', '0.8.14'], ['current-peer', '0.8.15']]);
     const installing = new Set();
     const updateTrace = [];
@@ -50,7 +51,7 @@ async function exerciseExplorer() {
         check(url === '/api/nodes', 'Unexpected API URL: ' + url);
         let data;
         if (!options.body) {
-            data = {local: {name: '本机', platform: 'linux'}, local_resources: {sampled_at: Date.now()/1000,
+            data = {local: {name: '本机', platform: 'linux', capabilities:localCapabilities}, local_resources: {sampled_at: Date.now()/1000,
                 cpu: {logical: 8, percent: 25}, memory: {total: 2048, used: 1024, available: 1024}, gpus: [],
                 disks: [{path: '/', total: 4096, used: 1024, available: 3072}]},
                 csrf: 'fixture', peers: managementPeers, directory: [], storage_devices: panelDevices};
@@ -61,6 +62,24 @@ async function exerciseExplorer() {
             calls.push(payload);
             if (action === 'refresh') data = {};
             else if (action === 'update-catalog') data = {latest: '0.8.15', targets: ['linux-x86_64']};
+            else if (action === 'update-distribute') {
+                check(payload.provider === 'local' && payload.endpoint === 'update-peer' &&
+                    payload.connection === 'update-peer' && /^[a-f0-9]{32}$/.test(payload.request_id),
+                    'Member update lost its original target, provider or request identity');
+                check(!distributionJobs.has(payload.request_id), 'Member update submitted twice');
+                distributionJobs.set(payload.request_id,{target:payload.endpoint,version:payload.version,reads:0});
+                updateTrace.push('distribute ' + payload.endpoint);
+                data={accepted:true,request_id:payload.request_id,phase:'queued'};
+            }
+            else if (action === 'update-distribution-status') {
+                const job=distributionJobs.get(payload.request_id);
+                check(job,'Status did not refer to the original provider task');
+                if(++job.reads===1)data={phase:'transferring',message:'安装包传输中'};
+                else {
+                    if(job.reads===2){installed.set(job.target,job.version);updateTrace.push('delivered '+job.target);}
+                    data={phase:'complete'};
+                }
+            }
             else if (action === 'node-manage') {
                 const {endpoint, operation, params} = payload;
                 if (operation === 'update-install') {
@@ -406,6 +425,40 @@ async function exerciseExplorer() {
     await waitFor(() => !jobRow('sample.txt') && !jobRow('docs') && !byId('pasteBtn').disabled,
         'Pruned transfer history blocked submissions after reconnection');
     storageView.setStatusStream(false);
+    // Two independent workers may have the same opaque ID. Detail and
+    // cancellation requests must retain their execution identity.
+    const remoteOwner = {device: 'remote-executor', account: 'bob', member: 'member', incarnation: 'incarnation'};
+    const sameLocal = {...fileJob, name: 'local-same-id', phase: 'complete'};
+    const sameRemote = {...fileJob, name: 'remote-same-id', owner: remoteOwner,
+        owner_device: remoteOwner.device, owner_name: '执行节点'};
+    storageView.receiveStatus({jobs: [sameLocal, sameRemote]});
+    check(jobRow('local-same-id') && jobRow('remote-same-id'), 'Identical IDs on two owners collapsed into one row');
+    const detailBefore = detailReplies.length;
+    textButton(jobRow('remote-same-id'), '文件明细').click();
+    await waitFor(() => detailReplies.length > detailBefore, 'Remote detail request missing');
+    const remoteDetail = calls.filter(c => c.action === 'storage-results').at(-1);
+    check(remoteDetail.task_scope === 'remote' && remoteDetail.owner.incarnation === remoteOwner.incarnation,
+        'Remote details lost task ownership');
+    detailReplies.at(-1)({entries: []});
+    await tick();
+    const cancelBefore = polls.length;
+    textButton(jobRow('remote-same-id'), '取消').click();
+    await waitFor(() => polls.length > cancelBefore, 'Remote cancellation did not refresh state');
+    const remoteCancel = calls.filter(c => c.action === 'storage-cancel').at(-1);
+    check(remoteCancel.task_scope === 'remote' && remoteCancel.owner.device === remoteOwner.device,
+        'Remote cancellation lost execution ownership');
+    polls.at(-1)({jobs: []});
+    await waitFor(() => !jobRow('remote-same-id'), 'Remote task history did not refresh');
+    const change = {id:'lease:test', destination:{source:'local',path:'/work/docs'},
+        target:'/work/docs/current',directory:true};
+    const changeBefore = browseCalls().length;
+    storageView.receiveStatus({jobs:[],directory_changes:[change]});
+    await waitFor(() => browseCalls().length > changeBefore, 'Resource owner change did not invalidate its directory');
+    await tick();
+    const changed = browseCalls().length;
+    storageView.receiveStatus({jobs:[],directory_changes:[change]});
+    await tick();
+    check(browseCalls().length === changed, 'Repeated resource event caused another refresh');
     peer = null;
     panelDevices = [source];
     await load();
@@ -507,6 +560,30 @@ async function exerciseExplorer() {
     await waitFor(() => updateTrace.length === 4, 'Batch did not observe the installation results');
     check(updateTrace.join(',') === 'install update-peer,complete update-peer,install local,complete local',
         'The dashboard restarted its controller before confirming remote installation');
+
+    // Keep the previous legacy branch coverage and exercise the new default
+    // on a mesh where the target can accept staged packages.
+    await waitFor(()=>!document.getElementById('management-refresh').disabled,'Legacy batch did not finish');
+    document.getElementById('management-close').click();
+    installed.set('update-peer','0.8.14');
+    localCapabilities=['node.management.v1','node.update-provider.v1','node.update-staged.v1'];
+    const candidate=managementPeers.find(p=>p.endpoint==='update-peer');
+    candidate.result.node.version='0.8.14';
+    candidate.result.node.capabilities.push('node.update-staged.v1');
+    updateTrace.length=0;
+    await load();
+    document.getElementById('manage-batch').click();
+    await waitFor(()=>!document.getElementById('management-refresh').disabled,'New batch status was not loaded');
+    check(batch.querySelector('[aria-label="安装包来源"]').value==='local','Member download was not selected by default');
+    batch.querySelector('[aria-label="选择 update-peer"]').click();
+    textButton(batch,'检查更新').click();
+    await waitFor(()=>!textButton(batch,installLabel).disabled,'Staged-capable target has no available update');
+    check(batch.textContent.includes('成员代下载'),'Staged update method was not displayed');
+    textButton(batch,installLabel).click();
+    document.getElementById('confirm-accept').click();
+    await waitFor(()=>updateTrace.length===2,'Member update did not reach the provider terminal receipt');
+    check(updateTrace.join(',')==='distribute update-peer,delivered update-peer',
+        'Member update attempted target-side GitHub downloading');
     window.setTimeout = schedule;
 }
 

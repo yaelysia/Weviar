@@ -31,7 +31,7 @@ pub fn install(app: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let path = home.join("storage-helper.sh");
         let text = format!(
-            "#!/bin/sh\nexec {} __storage-helper\n",
+            "#!/bin/sh\nexec {} __storage-helper \"$@\"\n",
             shell_words::quote(&launcher.to_string_lossy())
         );
         if fs::read_to_string(&path).ok().as_deref() != Some(&text) {
@@ -63,7 +63,7 @@ pub(super) fn helper_command(platform: &str) -> String {
     }
 }
 
-fn native_path(raw: &str) -> Result<PathBuf> {
+pub(super) fn native_path(raw: &str) -> Result<PathBuf> {
     ensure!(!raw.is_empty(), "unsupported path");
     #[cfg(windows)]
     let raw = {
@@ -268,13 +268,35 @@ fn permissions(path: &Path) -> Result<(u32, u32, u32)> {
     let info = path.metadata()?;
     Ok((info.uid(), info.gid(), info.mode() & 0o7777))
 }
-fn same_permissions(check: &Path, directory: bool, parent: &Path, name: &str) -> Result<bool> {
-    #[cfg(windows)]
-    {
-        let _ = (check, directory, parent, name);
-        Ok(true)
+#[cfg(windows)]
+pub(super) fn permissions(path:&Path)->Result<String>{
+    use std::{os::windows::ffi::OsStrExt,ptr};
+    use windows_sys::Win32::{Foundation::LocalFree,Security::{
+        OWNER_SECURITY_INFORMATION,GROUP_SECURITY_INFORMATION,DACL_SECURITY_INFORMATION,
+        Authorization::{GetNamedSecurityInfoW,ConvertSecurityDescriptorToStringSecurityDescriptorW,SE_FILE_OBJECT,SDDL_REVISION_1}
+    }};
+    let path:Vec<u16>=path.as_os_str().encode_wide().chain([0]).collect();
+    let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
+    unsafe{
+        let mut descriptor=ptr::null_mut();
+        let mut owner=ptr::null_mut();
+        let mut group=ptr::null_mut();
+        let mut dacl=ptr::null_mut();
+        let result=GetNamedSecurityInfoW(path.as_ptr(),SE_FILE_OBJECT,flags,
+            &mut owner,&mut group,&mut dacl,ptr::null_mut(),&mut descriptor);
+        if result!=0{return Err(io::Error::from_raw_os_error(result as i32).into());}
+        let mut text=ptr::null_mut();
+        let mut len=0;
+        let ok=ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor,SDDL_REVISION_1,flags,&mut text,&mut len);
+        let result=if ok!=0&&!text.is_null(){
+            Ok(String::from_utf16_lossy(std::slice::from_raw_parts(text,len as usize)))
+        }else{Err(io::Error::last_os_error().into())};
+        if !text.is_null(){LocalFree(text.cast());}
+        LocalFree(descriptor.cast());
+        result
     }
-    #[cfg(unix)]
+}
+fn same_permissions(check: &Path, directory: bool, parent: &Path, name: &str) -> Result<bool> {
     {
         let native = parent.join(format!("{name}.native"));
         if directory {
@@ -458,7 +480,52 @@ fn receipt_control(plan: &Value, out: &mut impl Write) -> Result<i32> {
     Ok(0)
 }
 
-pub fn receive(app: &Path) -> Result<i32> {
+pub fn receive(app:&Path)->Result<i32>{
+    receive_inner(app,None)
+}
+pub fn receive_bound(app:&Path,ticket:&str)->Result<i32>{
+    receive_inner(app,Some(super::reservation::decode_ticket(ticket)?))
+}
+
+// Used by the owner-side grant table, including after a helper crashes.
+// The independent legacy receipt remains available for the controller's
+// original status/cancel/ack exchange.
+pub(super) fn managed_receipt_live(nonce:&str,cancel:bool)->Result<bool>{
+    let folder=Receipt::folder(nonce)?;
+    if !folder.try_exists()?{return Ok(false);}
+    if cancel{
+        match fs::File::create(folder.join("cancel")){
+            Ok(_)=>(),
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(false),
+            Err(e)=>return Err(e.into()),
+        }
+    }
+    let lock=match fs::OpenOptions::new().read(true).write(true).open(folder.join("worker.lock")){
+        Ok(f)=>f,
+        Err(e) if e.kind()==io::ErrorKind::NotFound&&!folder.exists()=>return Ok(false),
+        Err(e)=>return Err(e.into()),
+    };
+    match lock.try_lock(){
+        Ok(())=>{
+            let mut row=crate::node::json_file(&folder.join("job.json"))?;
+            let live=super::lifetime::recover(&folder,&mut row)?;
+            if !live&&row["phase"]=="running"{
+                row["phase"]=json!(if cancel{"cancelled"}else{"error"});
+                super::lifetime::persist(&folder.join("job.json"),&row)?;
+            }
+            Ok(live)
+        }
+        Err(std::fs::TryLockError::WouldBlock)=>Ok(true),
+        Err(std::fs::TryLockError::Error(e))=>Err(e.into()),
+    }
+}
+struct ProofScope{state:PathBuf,id:String,nonce:String}
+impl Drop for ProofScope{
+    fn drop(&mut self){
+        if let Ok(table)=super::reservation::Table::open(&self.state){let _=table.clear_helper_proofs(&self.id,&self.nonce);}
+    }
+}
+fn receive_inner(app: &Path,bound:Option<(PathBuf,String)>) -> Result<i32> {
     #[cfg(unix)]
     let stdin = session_input::Input::open()?;
     #[cfg(windows)]
@@ -468,6 +535,7 @@ pub fn receive(app: &Path) -> Result<i32> {
     let plan = line(&mut input, 16384)?;
     let op = plan["op"].as_str().context("invalid transfer request")?;
     if matches!(op, "lifetime-status" | "lifetime-cancel" | "lifetime-ack") {
+        ensure!(bound.is_none(),"归档数据会话不能执行回执管理。");
         return receipt_control(&plan, &mut out);
     }
     let nonce = plan["lifetime_nonce"].as_str().map(str::to_owned).unwrap_or(rclone::token()?);
@@ -494,6 +562,24 @@ pub fn receive(app: &Path) -> Result<i32> {
     } else {
         None
     };
+    // Generate proof names before any temporary write. Exact names, not
+    // entire parent directories, are arbitrated with the other grants/jobs.
+    let marker_dirs=proof_dirs(&plan);
+    let marker_names=marker_dirs.iter().map(|_|Ok(format!(".wevia-path-{}",rclone::token()?))).collect::<Result<Vec<_>>>()?;
+    let proof_scope=if let Some((state,id))=&bound{
+        use super::reservation::{Claim,Table};
+        let mut claims=Vec::new();
+        for (index,(parent,name)) in marker_dirs.iter().zip(&marker_names).enumerate(){
+            let parent=native_path(parent)?;
+            claims.push(Claim::new(&parent.join(name),true)?);
+            if index==0{
+                claims.push(Claim::new(&parent.join(format!("{name}.write")),true)?);
+                claims.push(Claim::new(&parent.join(format!("{name}.native")),true)?);
+            }
+        }
+        Table::open(state)?.attach_helper(state,id,&nonce,source.as_deref(),&target,claims)?;
+        Some(ProofScope{state:state.clone(),id:id.clone(),nonce:nonce.clone()})
+    }else{None};
     let overlap = source
         .as_ref()
         .map(|p| copy::overlaps(&copy::canonical(p)?, &copy::canonical(&target)?, dir))
@@ -539,13 +625,16 @@ pub fn receive(app: &Path) -> Result<i32> {
         }
     }
     let size = {
+        // Dropped after Challenge and marker handles, before materialization.
+        let _scope=proof_scope;
         let mut markers = Vec::new();
         let mut proofs = Vec::new();
-        for path in proof_dirs(&plan) {
+        for (path,name) in marker_dirs.iter().zip(&marker_names) {
             let mut m = tempfile::Builder::new()
-                .prefix(".wevia-path-")
-                .rand_bytes(20)
-                .tempfile_in(native_path(&path)?)?;
+                .prefix(name)
+                .rand_bytes(0)
+                .tempfile_in(native_path(path)?)?;
+            ensure!(m.path().file_name().and_then(|n|n.to_str())==Some(name.as_str()),"归档证明路径已变化。");
             let token = rclone::token()? + &rclone::token()?[..16];
             m.write_all(token.as_bytes())?;
             m.flush()?;
@@ -585,6 +674,7 @@ pub fn receive(app: &Path) -> Result<i32> {
             send(&mut out, &json!({"declined":true}))?;
             return Ok(2);
         }
+        ensure!(!receipt.folder.join("cancel").exists(),"归档接收已取消。");
         receipt.arm()?;
         go["size"].as_u64().unwrap_or(0)
     };
@@ -616,14 +706,14 @@ pub fn receive(app: &Path) -> Result<i32> {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = input.read(&mut [0]);
+        let _ = input.read(&mut [0u8;1]);
         let _ = tx.send(());
     });
     ensure!(
         parent == same_file::Handle::from_path(&folder)? && accepts(&target, dir)?,
         "目标路径已变化，请刷新后重新选择。"
     );
-    if rx.try_recv().is_ok() {
+    if rx.try_recv().is_ok() || receipt.folder.join("cancel").exists() {
         return Ok(1);
     }
     if dir {

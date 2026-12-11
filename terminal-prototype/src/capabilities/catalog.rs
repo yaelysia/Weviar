@@ -518,6 +518,18 @@ mod tests {
         assert!(call("respond_to_task",json!({"task":codex,"connection":"gen","request_id":"question","answers":null})).is_ok());
     }
     #[test]
+    fn transfer_task_binding_fields_are_scoped_to_task_references() {
+        let task=json!({"kind":"transfer","owner_device":"device","owner_account":"fixture",
+            "id":"a".repeat(32),"owner_member":"b".repeat(64),"owner_incarnation":"c".repeat(32)});
+        assert!(call("get_task",json!({"task":task})).is_ok());
+        assert!(call("get_task_output",json!({"task":task,"stream":"results"})).is_ok());
+        assert!(call("cancel_task",json!({"task":task,"connection":"current"})).is_ok());
+        for op in operations().iter().filter(|op|op.id.starts_with("terminal.")){
+            assert!(op.schema["properties"].get("owner_member").is_none(), "{}",op.id);
+            assert!(op.schema["properties"].get("owner_incarnation").is_none(), "{}",op.id);
+        }
+    }
+    #[test]
     fn project_agent_tools_require_selected_identity_and_share_the_canonical_schema() {
         for id in ["project.agent.sessions","agent.claude.project_open"] {
             assert!(find(id).unwrap().required_capabilities.iter().any(|cap|cap==super::super::PROJECT_AGENT_MCP));

@@ -16,6 +16,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zip::ZipArchive;
 
+pub(crate) mod staged;
+
 const REPOSITORY: &str = "yaelysia/Weviar";
 const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 250 * 1024 * 1024;
@@ -199,6 +201,14 @@ fn download(version: &str, asset: &Value, path: &Path, authenticated: bool) -> R
             &mut File::create(path)?,
         )?;
     }
+    verify_archive(asset, path)
+}
+
+// Shared by direct download and the future member-staged installation path.
+fn verify_archive(asset: &Value, path: &Path) -> Result<()> {
+    let size = asset["size"].as_u64()
+        .filter(|n| (1..=MAX_DOWNLOAD).contains(n))
+        .context("安装包大小无效。")?;
     let mut file = File::open(path)?;
     ensure!(
         file.metadata()?.len() == size,
@@ -488,6 +498,33 @@ fn prune(versions: &Path, old: &Path, installed: &Path, snapshot: impl FnOnce() 
     }
 }
 
+// Both direct and member-provided packages reach the same unpack/switch path.
+// The caller holds the updater operation lock and has verified the archive.
+fn install_archive(app:&Path,state:&Path,pid:u32,workbench:bool,archive:&Path,v:&str,target:&str,
+    report:&impl Fn(Value)->Result<()>) -> Result<()> {
+    let folder=&state.join("updates");
+    let versions = folder.join("versions");
+    private_directory(&versions)?;
+    let temp = tempfile::Builder::new()
+        .prefix("install-")
+        .tempdir_in(folder)?;
+    let staging = temp.path().join("node");
+    unpack(archive, &staging, v, target)?;
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let slot = format!(
+        "v{v}-{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let next = versions.join(&slot);
+    fs::rename(&staging, &next)?;
+    report(json!({"phase":"switching","latest":v,"slot":slot}))?;
+    switch(app, state, pid, Some((&next, v, &slot)), workbench)?;
+    report(json!({"phase":"complete","latest":v,"slot":slot}))?;
+    prune(&versions, app, &next, process_commands);
+    Ok(())
+}
+
 pub fn run(
     app: &Path,
     state: &Path,
@@ -500,7 +537,7 @@ pub fn run(
         version_key(expected)?;
     }
     ensure!(
-        matches!(action, "restart" | "check" | "install"),
+        matches!(action, "restart" | "check" | "install" | "install-staged"),
         "未知更新操作。"
     );
     let folder = state.join("updates");
@@ -510,6 +547,9 @@ pub fn run(
         Ok(()) => (),
         Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
         Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    if action=="install-staged"{
+        return staged::run_install(app,state,pid,expected,workbench);
     }
     let report = |value: Value| write_json(&folder.join("status.json"), &value);
     let perform = || -> Result<()> {
@@ -545,27 +585,10 @@ pub fn run(
             return report(json!({"phase":"available","latest":v}));
         }
         report(json!({"phase":"downloading","latest":v}))?;
-        let versions = folder.join("versions");
-        private_directory(&versions)?;
-        let temp = tempfile::Builder::new()
-            .prefix("download-")
-            .tempdir_in(&folder)?;
+        let temp = tempfile::Builder::new().prefix("download-").tempdir_in(&folder)?;
         let archive = temp.path().join("node.zip");
-        let staging = temp.path().join("node");
         download(v, asset, &archive, authenticated)?;
-        unpack(&archive, &staging, v, &target)?;
-        let mut bytes = [0u8; 16];
-        getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let slot = format!(
-            "v{v}-{}",
-            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
-        let next = versions.join(&slot);
-        fs::rename(&staging, &next)?;
-        report(json!({"phase":"switching","latest":v}))?;
-        switch(app, state, pid, Some((&next, v, &slot)), workbench)?;
-        report(json!({"phase":"complete","latest":v}))?;
-        prune(&versions, app, &next, process_commands);
+        install_archive(app,state,pid,workbench,&archive,v,&target,&report)?;
         Ok(())
     };
     if let Err(e) = perform() {
@@ -614,6 +637,48 @@ mod tests {
         drop(owner);
         assert_eq!(status(state.path())["phase"], "error");
     }
+    #[test]
+    fn staged_archive_uses_the_same_verification_and_unpack_path() -> Result<()> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let tmp = tempfile::tempdir()?;
+        let archive = tmp.path().join("received.zip");
+        let target = arch();
+        let new = "9.8.7";
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let mut zip = zip::ZipWriter::new(File::create(&archive)?);
+        let manifest = json!({"version":new,"node_runtime":"rust"});
+        let entries = [
+            (if cfg!(windows) {"Wevia.exe"}else{"wevia"}.to_owned(), b"fixture".to_vec()),
+            ("app/wevia-release.json".to_owned(), serde_json::to_vec(&manifest)?),
+            ("app/web/nodes.html".to_owned(), b"fixture".to_vec()),
+            (format!("app/terminal-bin/{target}/workbench{suffix}"), b"fixture".to_vec()),
+            (format!("app/terminal-bin/{target}/workbench-terminal{suffix}"), b"fixture".to_vec()),
+        ];
+        for (name, bytes) in entries {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(&bytes)?;
+        }
+        zip.finish()?;
+        let bytes = fs::read(&archive)?;
+        let asset = json!({"size":bytes.len(),"digest":format!("sha256:{:x}",Sha256::digest(&bytes))});
+        verify_archive(&asset, &archive)?;
+        unpack(&archive, &tmp.path().join("valid"), new, &target)?;
+        assert!(unpack(&archive, &tmp.path().join("wrong-version"), "9.8.8", &target).is_err());
+        assert!(unpack(&archive, &tmp.path().join("wrong-platform"), new, "unsupported").is_err());
+        let mut wrong = asset.clone();
+        wrong["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+        assert!(verify_archive(&wrong, &archive).is_err());
+        wrong = asset.clone();
+        wrong["size"] = json!(bytes.len() + 1);
+        assert!(verify_archive(&wrong, &archive).is_err());
+        let mut damaged = bytes;
+        damaged[0] ^= 1;
+        fs::write(&archive, damaged)?;
+        assert!(verify_archive(&asset, &archive).is_err());
+        Ok(())
+    }
+
     #[test]
     fn release_selection_binds_platform_version_and_digest() {
         let config = json!({"version":"0.8.14","archives":{"test":"node-{version}.zip"}});
@@ -877,6 +942,8 @@ pub fn spawn(
 ) -> Result<Child> {
     if action == "install" {
         version_key(expected)?;
+    } else if action=="install-staged" {
+        ensure!(staged::valid_id(expected),"安装包暂存编号无效。");
     }
     let folder = state.join("updates");
     private_directory(&folder)?;

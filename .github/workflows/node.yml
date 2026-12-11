@@ -135,6 +135,17 @@ jobs:
           if sys.platform.startswith('linux'):
               checks.append('--browser')
           subprocess.run(checks, check=True)
+      - name: 确认 Windows 原生 SFTP 测试依赖
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $server = Join-Path $env:WINDIR 'System32\OpenSSH\sftp-server.exe'
+          if (!(Test-Path -LiteralPath $server)) {
+            Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop
+          }
+          if (!(Test-Path -LiteralPath $server)) {
+            throw 'Windows OpenSSH Server did not provide sftp-server.exe'
+          }
       - name: 使用发行版 Rclone 验证存储、成员传输和旧连接兼容
         shell: python
         env:
@@ -156,14 +167,22 @@ jobs:
                           'tests.test_storage_metadata', 'tests.test_wevia_storage',
                           'tests.test_node_performance',
                           'tests.test_native_copy_concurrency', 'tests.test_native_mesh.ProjectStoragePathsTest'], check=True)
+          if os.name == 'nt':
+              subprocess.run([sys.executable, '-B', '-m', 'unittest', '-v',
+                              'tests.test_dispatch_d0.WindowsNativeStreamTest'], check=True)
           if os.name == 'posix':
               os.environ['WEVIA_TEST_PAIRED_RCLONE'] = str(binary_dir / 'rclone')
               subprocess.run([sys.executable, '-B', '-m', 'unittest',
-                              'tests.test_native_http.NativeHttpTest.test_native_node_browses_and_copies_paired_sftp_bytes'], check=True)
+                              'tests.test_native_http.NativeHttpTest.test_native_node_browses_and_copies_paired_sftp_bytes',
+                              'tests.test_dispatch_d0'], check=True)
               if sys.platform.startswith('linux'):
                   subprocess.run([sys.executable, '-B', '-m', 'unittest', '-v',
                                   'tests.test_native_mesh.MeshTransportTest.test_member_storage_pool_copy_and_retirement',
-                                  'tests.test_native_mesh.MeshTransportTest.test_segmented_transfer_recovers_through_member_relay'], check=True)
+                                  'tests.test_native_mesh.MeshTransportTest.test_managed_archive_and_forwarded_sftp_keep_owner_leases',
+                                  'tests.test_native_mesh.MeshTransportTest.test_segmented_transfer_recovers_through_member_relay',
+                                  'tests.test_native_mesh.MeshTransportTest.test_third_party_copy_is_owned_by_destination_and_retry_keeps_job',
+                                  'tests.test_native_mesh.MeshTransportTest.test_remote_cloud_discovery_reads_dispatch_and_owner_ledger',
+                                  'tests.test_native_mesh.MeshTransportTest.test_member_update_uses_one_download_and_offline_install_with_rollback'], check=True)
       - name: 保存本次验收包（非正式发布）
         if: success()
         uses: actions/upload-artifact@v7

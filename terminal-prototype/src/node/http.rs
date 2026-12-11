@@ -295,16 +295,23 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
     }
     let github_read = data["operation"] == "github-owner"
         && matches!(data["params"]["operation"].as_str(), Some("receiver_status" | "list" | "get" | "events"));
+    let cloud_read=data["operation"]=="cloud-route"
+        && matches!(data["params"]["request"]["action"].as_str(),Some("storage-browse"|"storage-file-info"|"storage-file-read"|"storage-cloud-capacity"));
     let wake = if path == "/api/node-manage" {
-        !github_read && !matches!(
+        !github_read && !cloud_read && !matches!(
             data["operation"].as_str(),
             Some(
                 "status"
                     | "environment"
                     | "process-list"
                     | "cloud-capacity"
+                    | "cloud-catalog"
+                    | "update-provider-status"
+                    | "update-provider-catalog"
+                    | "update-stage-status"
                     | "agent-info"
                     | "transfer-list"
+                    | "transfer-get"
                     | "transfer-results"
                     | "task-management-list"
                     | "codex-task-list"
@@ -328,6 +335,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
                     | "storage-cloud-summary"
                     | "storage-cloud-capacity"
                     | "update-catalog"
+                    | "update-distribution-status"
             )
         )
     };

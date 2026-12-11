@@ -1,0 +1,437 @@
+//! Controller-side selection and executor-side admission. The controller
+//! publishes exactly one executor before issuing a possibly ambiguous RPC.
+use super::*;
+use crate::storage::{dispatch::Endpoint, dispatch_receipt::{self as receipts, Journal}, reservation::MemberRef};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submission {
+    request_id: String,
+    issued_at: i64,
+    origin: MemberRef,
+    executor: MemberRef,
+    source: Endpoint,
+    destination: Endpoint,
+    directory: bool,
+    selection: Value,
+}
+
+fn selection(v:&Value)->Value{
+    let stable=|location:&Value|{
+        let mut value=location.clone();
+        if let Some(fields)=value.as_object_mut(){fields.remove("connection");}
+        value
+    };
+    let mut selection=json!({"source":stable(&v["source"]),"destination":stable(&v["destination"]),"directory":v["directory"]});
+    if v["executor_device"].is_string(){selection["executor_device"]=v["executor_device"].clone();}
+    selection
+}
+
+fn task(s:&Submission)->Value{
+    json!({"kind":"transfer","id":s.request_id,"owner_device":s.executor.device,"owner_account":s.executor.account,
+        "owner_member":s.executor.member,"owner_incarnation":s.executor.incarnation})
+}
+
+fn terminal_record(v:&Value)->bool{
+    matches!(v["phase"].as_str(),Some("complete"|"error"|"cancelled"))
+}
+
+impl Node {
+    pub(super) fn dispatch_cap(&self,id:&str,cap:&str)->bool{
+        self.peers.pairing(id).is_ok_and(|(_,p)|{
+            let info=p["result"].get("node").filter(|v|v.is_object()).unwrap_or(&p["last_node"]);
+            info["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v==cap))
+        })
+    }
+
+    pub(super) fn dispatch_rpc(&self,owner:&MemberRef,op:&str,params:&Value)->Result<Value>{
+        owner.check(&self.state)?;
+        let (generation,entry)=self.peers.pairing(&owner.device)?;
+        ensure!(entry["ssh_user"]==owner.account,"目标执行账户已变化。");
+        manage::invoke(self,&owner.device,op,params,&json!(generation))
+    }
+
+    // Re-project a stable resource onto the access node's current connection.
+    // A historical path cannot invalidate or act on a replacement enrollment.
+    fn display_location(&self,endpoint:&Endpoint,selection:&Value)->Value{
+        let mut location=selection.clone();
+        let source=location["source"].as_str().unwrap_or("").to_owned();
+        let valid=if source=="local"{
+            MemberRef::local(&self.state).is_ok_and(|m|m==endpoint.owner)
+        }else{
+            endpoint.owner.check(&self.state).is_ok()
+                && self.peers.pairing(&endpoint.owner.device).is_ok_and(|(generation,peer)|{
+                    if peer["ssh_user"]!=endpoint.owner.account{return false;}
+                    location["connection"]=json!(generation);
+                    true
+                })
+        };
+        if !valid{location["unavailable"]=json!(true);}
+        location
+    }
+
+    fn project_dispatch(&self,s:&Submission,record:&mut Value){
+        record["source"]=self.display_location(&s.source,&s.selection["source"]);
+        record["destination"]=self.display_location(&s.destination,&s.selection["destination"]);
+        let parent=s.selection["destination"]["path"].as_str().unwrap_or("");
+        record["target"]=if s.selection["destination"]["source"]=="local"{
+            json!(std::path::Path::new(parent).join(&s.source.name))
+        }else{
+            json!(if parent.is_empty(){s.source.name.clone()}else{format!("{}/{}",parent.trim_end_matches('/'),s.source.name)})
+        };
+        record["directory"]=json!(s.directory);
+    }
+
+    fn invalidate_dispatch(&self,s:&Submission){
+        let mut record=json!({});
+        self.project_dispatch(s,&mut record);
+        if record["destination"]["unavailable"]!=true{self.storage.invalidate(&record);}
+    }
+
+    fn dispatch_result(&self,s:&Submission,row:&Value)->Value{
+        json!({"job":s.request_id,"request_id":s.request_id,"issued_at":s.issued_at,
+            "owner_device":s.executor.device,"owner":s.executor,"task":task(s),
+            "dispatch_phase":row["phase"],"dispatch_error":row["result"]["error"]})
+    }
+
+    pub(super) fn dispatch_copy(&self,v:&Value)->Result<Value>{
+        let local_copy=||self.storage.operate(self,v);
+        let source=v["source"]["source"].as_str().context("无效的来源。")?;
+        let destination=v["destination"]["source"].as_str().context("无效的目标。")?;
+        let physical=|s:&str|s=="local"||s.starts_with("peer/");
+        let remote_cloud=source.starts_with("cloud/")||destination.starts_with("cloud/");
+        let explicit=match v.get("executor_device").filter(|v|!v.is_null()){
+            Some(v)=>Some(v.as_str().filter(|s|!s.is_empty()).context("指定执行节点无效。")?),
+            None=>None,
+        };
+        ensure!(explicit.is_some()||v["executor_connection"].is_null(),"指定执行连接必须绑定执行节点。");
+        if explicit==Some("local"){
+            ensure!(v["executor_connection"].is_null()&&v["request_id"].is_null()&&!remote_cloud,
+                "本机执行不应携带远端派单编号或连接，也不能借用远端云盘凭据。");
+            return local_copy();
+        }
+        if remote_cloud{
+            ensure!((physical(source)||source.starts_with("cloud/"))&&(physical(destination)||destination.starts_with("cloud/")),
+                "不同节点上的云盘之间暂不支持直接复制。");
+        }else if !physical(source)||!physical(destination)||(destination=="local"&&explicit.is_none()){
+            ensure!(explicit.is_none()&&v["request_id"].is_null(),"此复制使用本地执行路径，不支持远端执行节点或派单编号。");
+            return local_copy();
+        }
+        let origin=match MemberRef::local(&self.state){Ok(m)=>m,Err(_)=>{
+            ensure!(!remote_cloud&&explicit.is_none()&&v["request_id"].is_null(),"当前未加入织域，无法提交远端派单。");return local_copy();
+        }};
+        let supplied=v.get("request_id").filter(|v|!v.is_null());
+        let id=match supplied{
+            Some(v)=>v.as_str().filter(|s|receipts::valid_id(s)).context("派单 request_id 无效。")?.to_owned(),
+            None=>storage::rclone::token()?
+        };
+        let issued=if supplied.is_some(){receipts::issued_at(v)?}else{receipts::clock()};
+        if supplied.is_some(){
+            let prior=Journal::open(&self.state,true)?.get(&id)?;
+            if let Some(row)=prior{
+                let s:Submission=serde_json::from_value(row["request"].clone())?;
+                ensure!(s.origin==origin&&s.issued_at==issued&&s.selection==selection(v),"同一派单请求已变更。");
+                // An explicit same-ID retry is allowed on this protocol.
+                // Never re-run selection, refresh its timestamp or replay a
+                // legacy write. The receiver's journal is the start gate.
+                if matches!(row["phase"].as_str(),Some("pending"|"unknown"))
+                    &&receipts::fresh(s.issued_at,receipts::clock())
+                    &&self.dispatch_cap(&s.executor.device,"storage.dispatch.v1"){
+                    return self.submit_dispatch(&s,&row["request"]);
+                }
+                return Ok(self.dispatch_result(&s,&row));
+            }
+        }
+        let peer_ids=[source,destination].into_iter().filter_map(|s|s.strip_prefix("peer/")).collect::<Vec<_>>();
+        // Mixed-version peers stay on the original controller-side path.
+        if !peer_ids.iter().all(|id|self.dispatch_cap(id,"storage.dispatch.v1")){
+            ensure!(!remote_cloud&&explicit.is_none()&&supplied.is_none(),"参与节点缺少远端派单能力；请升级或使用原有本机复制。");
+            return local_copy();
+        }
+        // Resolve cloud ownership before physical path proof/temporary files.
+        // A different-owner cloud-to-cloud copy has no legal executor.
+        let cloud_endpoint=|location:&Value,write:bool|->Result<Option<Endpoint>>{
+            let Some(id)=location["source"].as_str().filter(|s|s.starts_with("cloud/"))else{return Ok(None);};
+            let (reference,owner,_)=self.cloud_binding(id,&location["connection"])?;
+            Ok(Some(Endpoint::cloud(&reference,owner,location,write)?))
+        };
+        let from_cloud=cloud_endpoint(&v["source"],false)?;
+        let to_cloud=cloud_endpoint(&v["destination"],true)?;
+        if let (Some(a),Some(b))=(&from_cloud,&to_cloud){
+            ensure!(a.owner==b.owner,"不同节点上的云盘之间暂不支持直接复制。");
+        }
+        let selected=(||->Result<(Endpoint,Endpoint)>{
+            let from=match from_cloud{Some(ep)=>ep,None=>self.storage.dispatch_endpoint(self,&v["source"],false,&origin)?};
+            let to=match to_cloud{Some(ep)=>ep,None=>self.storage.dispatch_endpoint(self,&v["destination"],true,&origin)?};
+            Ok((from,to))
+        })();
+        let (from,to)=match selected{
+            Ok(pair)=>pair,
+            Err(e) if !remote_cloud&&explicit.is_none()&&supplied.is_none()=>{
+                // Legacy execution still passes the original copy admission,
+                // including all applicable D1 resource/permission checks.
+                let mut result=local_copy().with_context(||format!("原路径不能转换为远端派单：{e}"))?;
+                result["dispatch_fallback"]=json!([e.to_string()]);
+                return Ok(result);
+            }
+            Err(e)=>return Err(e),
+        };
+        let directory=v["directory"].as_bool().context("请选择要复制的文件或目录。")?;
+        let mut failures=Vec::new();
+        // Target pull is preferred, then source push. No network copy is
+        // attempted during preparation and no alternate executor is chosen
+        // once the outbound journal has been published.
+        let chosen=if let Some(device)=explicit{
+            ensure!(device!=origin.device,"指定本机执行请使用 local。");
+            let selected=mesh::active(&self.state)?.iter().find(|p|p.endpoint==device).map(MemberRef::from)
+                .context("指定执行节点不是现役成员。")?;
+            let (generation,peer)=self.peers.pairing(device)?;
+            ensure!(v["executor_connection"]==generation&&peer["ssh_user"]==selected.account,"指定执行节点连接已变化。");
+            ensure!(self.dispatch_cap(device,"storage.explicit-dispatch.v1"),"指定执行节点尚不支持此派单方式。");
+            for ep in [&from,&to]{
+                ensure!(ep.cloud.is_none()||ep.owner==selected,"云盘任务必须在凭据所属节点执行。");
+            }
+            Some(selected)
+        }else{None};
+        let executors=if let Some(executor)=&chosen{vec![executor]}else if from.cloud.is_some(){vec![&from.owner]}else if to.cloud.is_some(){vec![&to.owner]}else{vec![&to.owner,&from.owner]};
+        for executor in executors{
+            if executor==&origin{continue;}
+            let s=Submission{request_id:id.clone(),issued_at:issued,origin:origin.clone(),executor:executor.clone(),
+                source:from.clone(),destination:to.clone(),directory,selection:selection(v)};
+            let envelope=serde_json::to_value(&s)?;
+            let prepare=self.dispatch_rpc(executor,"transfer-prepare",&json!({"submission":envelope}));
+            match prepare{
+                Ok(r) if r["ready"]==true=>(),
+                Ok(r)=>{failures.push(r["error"].as_str().unwrap_or("执行端未就绪。").to_owned());continue;}
+                Err(e)=>{failures.push(e.to_string());continue;}
+            }
+            let (row,new)=Journal::open(&self.state,true)?.begin(&envelope,receipts::clock())?;
+            if !new{return Ok(self.dispatch_result(&s,&row));}
+            return self.submit_dispatch(&s,&envelope);
+        }
+        // The original local-to-remote copy is already a source push; keep
+        // that valid route when the destination cannot pull from this node.
+        ensure!(!remote_cloud&&explicit.is_none()&&supplied.is_none(),"没有可确认的远端执行路线：{}",failures.join("；"));
+        if source=="local"{return local_copy();}
+        // A controller not owning either endpoint can still execute the old
+        // route; D1 supplies grants wherever the owners support them.
+        let mut result=local_copy().with_context(||format!("目标拉取及来源推送均不可用：{}",failures.join("；")))?;
+        result["dispatch_fallback"]=json!(failures);
+        Ok(result)
+    }
+
+    fn submit_dispatch(&self,s:&Submission,envelope:&Value)->Result<Value>{
+        let result=self.dispatch_rpc(&s.executor,"transfer-submit",&json!({"submission":envelope}));
+        let (phase,result)=match result{
+            Ok(reply) if matches!(reply["phase"].as_str(),Some("accepted"|"rejected"))=>{
+                let phase=reply["phase"].as_str().unwrap().to_owned();
+                let mut result=reply["result"].clone();
+                if !result.is_object(){result=json!({});}
+                if reply["record"].is_object(){result["record"]=reply["record"].clone();}
+                (phase,result)
+            }
+            Ok(_)=>("unknown".into(),json!({"error":"执行回执尚未确认。"})),
+            Err(e)=>("unknown".into(),json!({"error":e.to_string()})),
+        };
+        let journal=Journal::open(&self.state,true)?;
+        let current=journal.get(&s.request_id)?.context("派单回执不存在。")?;
+        let row=if terminal_record(&current["result"]["record"])||current["phase"]=="rejected"{
+            current
+        }else if current["phase"]=="accepted"&&phase=="unknown" {
+            current
+        }else{journal.update(&s.request_id,&phase,result)?};
+        drop(journal);
+        if row["phase"]!="rejected"{self.invalidate_dispatch(s);}
+        return Ok(self.dispatch_result(s,&row));
+    }
+
+    fn dispatch_validate(&self,s:&Submission)->Result<Value>{
+        ensure!(receipts::valid_id(&s.request_id),"无效的派单编号。");
+        let local=MemberRef::local(&self.state)?;
+        ensure!(local==s.executor&&(s.source.owner==local||s.destination.owner==local||s.selection["executor_device"]==local.device),"派单与本机执行身份不匹配。");
+        s.origin.check(&self.state)?;
+        for endpoint in [&s.source,&s.destination]{
+            if endpoint.cloud.is_some(){
+                ensure!(endpoint.owner==local,"云盘凭据及流量账本必须留在执行节点。");
+            }
+        }
+        let source=self.storage.dispatch_location(self,&s.source,&local,false)?;
+        let destination=self.storage.dispatch_location(self,&s.destination,&local,true)?;
+        Ok(json!({"action":"storage-copy","source":source,"destination":destination,"directory":s.directory}))
+    }
+
+    fn dispatch_inbound(&self,s:&Submission,row:&Value)->Result<Value>{
+        let record=self.storage.task_snapshot(&s.request_id)?.filter(|j|storage::dispatch::matches_dispatch(j,row));
+        let mut result=row.clone();
+        if let Some(record)=record{
+            result["phase"]=json!("accepted");
+            result["record"]=record;
+        }else if row["result"]["record"].is_object(){
+            result["record"]=row["result"]["record"].clone();
+        }
+        Ok(result)
+    }
+
+    pub(super) fn dispatch_receive(&self,op:&str,p:&Value)->Result<Value>{
+        if op=="storage-transfer-receipt"{
+            let id=receipts::request_id(p)?;
+            let row=Journal::open(&self.state,false)?.get(id)?.context("尚未收到此派单。")?;
+            let s:Submission=serde_json::from_value(row["request"].clone())?;
+            ensure!(s.origin==serde_json::from_value::<MemberRef>(p["origin"].clone())?&&s.executor==serde_json::from_value::<MemberRef>(p["executor"].clone())?&&s.executor==MemberRef::local(&self.state)?,"派单回执身份不匹配。");
+            s.origin.check(&self.state)?;
+            return self.dispatch_inbound(&s,&row);
+        }
+        let s:Submission=serde_json::from_value(p["submission"].clone())?;
+        if op=="storage-transfer-prepare"{
+            self.dispatch_validate(&s)?;
+            return Ok(json!({"ready":true}));
+        }
+        ensure!(op=="storage-transfer-submit","未知派单操作。");
+        // An existing receipt must win over changed paths or pairings. It
+        // never authorizes a second worker after a lost reply.
+        ensure!(s.executor==MemberRef::local(&self.state)?,"执行节点已变化。");
+        s.origin.check(&self.state)?;
+        let journal=Journal::open(&self.state,false)?;
+        if journal.get(&s.request_id)?.is_none(){
+            ensure!(!self.state.join("storage-transfers").join(&s.request_id).exists(),"执行端已有相同编号的其他复制任务。");
+        }
+        let (row,new)=journal.begin(&p["submission"],receipts::clock())?;
+        drop(journal);
+        if !new{return self.dispatch_inbound(&s,&row);}
+        let started=self.dispatch_validate(&s).and_then(|request|self.storage.copy_submitted(self,&request,&s.request_id));
+        let (phase,result)=match started{
+            Ok(v)=>("accepted",v),
+            Err(e)=>("rejected",json!({"error":e.to_string()})),
+        };
+        let journal=Journal::open(&self.state,false)?;
+        let current=journal.get(&s.request_id)?.context("派单回执不存在。")?;
+        // A fast worker can finish before the submission RPC returns.
+        let row=if current["result"]["record"].is_object(){current}else{journal.update(&s.request_id,phase,result)?};
+        drop(journal);
+        self.dispatch_inbound(&s,&row)
+    }
+
+    fn refresh_dispatch_row(&self,row:&Value,reachable:bool)->Result<()>{
+        let s:Submission=serde_json::from_value(row["request"].clone())?;
+        let reply=if reachable{self.dispatch_rpc(&s.executor,"transfer-receipt",&json!({"request_id":s.request_id,"origin":s.origin,"executor":s.executor}))}else{Err(anyhow::anyhow!("执行节点暂不可达。"))};
+        if let Ok(reply)=reply{
+            let mut result=reply["result"].clone();
+            if !result.is_object(){result=json!({});}
+            if reply["record"].is_object(){result["record"]=reply["record"].clone();}
+            // Preserve the last known live record after executor history
+            // eviction; absence alone never proves successful completion.
+            if result["record"].is_null()&&row["result"]["record"].is_object(){
+                result["record"]=row["result"]["record"].clone();
+                result["stale"]=json!(true);
+            }
+            let phase=reply["phase"].as_str().unwrap_or("unknown");
+            let journal=Journal::open(&self.state,true)?;
+            if let Some(current)=journal.get(&s.request_id)?{
+                if !terminal_record(&current["result"]["record"])&&current["phase"]!="rejected"&&(current["phase"]!=phase||current["result"]!=result){
+                    let terminal=terminal_record(&result["record"]);
+                    journal.update(&s.request_id,phase,result)?;
+                    drop(journal);
+                    if terminal{self.invalidate_dispatch(&s);}
+                }
+            }
+        }else{
+            let journal=Journal::open(&self.state,true)?;
+            if let Some(current)=journal.get(&s.request_id)?{
+                if !terminal_record(&current["result"]["record"])&&current["phase"]!="rejected"&&current["result"]["stale"]!=true{
+                    let mut result=current["result"].clone();
+                    if !result.is_object(){result=json!({});}
+                    result["stale"]=json!(true);
+                    let phase=current["phase"].as_str().unwrap_or("unknown");
+                    journal.update(&s.request_id,phase,result)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+    pub(super) fn refresh_dispatches(&self)->Result<()>{
+        let rows=Journal::open(&self.state,true)?.rows()?;
+        let pending=rows.iter().filter(|row|row["phase"]!="rejected"&&!terminal_record(&row["result"]["record"])).collect::<Vec<_>>();
+        let peers=self.peers.storage_peers();
+        for group in pending.chunks(4){
+            thread::scope(|scope|{
+                let work=group.iter().map(|row|{
+                    let owner=&row["request"]["executor"];
+                    let reachable=peers.iter().any(|p|owner["device"]==p.endpoint&&p.status!="offline");
+                    scope.spawn(move||self.refresh_dispatch_row(row,reachable))
+                }).collect::<Vec<_>>();
+                for worker in work {let _=worker.join();}
+            });
+        }
+        let now=receipts::clock();
+        Journal::open(&self.state,true)?.prune(now,|row|row["phase"]!="rejected"&&!terminal_record(&row["result"]["record"]))?;
+        Ok(())
+    }
+
+    pub(super) fn dispatch_view(&self)->Result<Value>{
+        let mut status=self.storage.status()?;
+        if !self.state.join("storage-dispatch-out").is_dir(){return Ok(status);}
+        let jobs=status["jobs"].as_array_mut().context("复制状态格式无效。")?;
+        let mut finished=0;
+        let peers=self.peers.storage_peers();
+        for row in Journal::open(&self.state,true)?.rows()?{
+            let s:Submission=serde_json::from_value(row["request"].clone())?;
+            let mut record=row["result"]["record"].clone();
+            if !record.is_object(){
+                record=json!({"id":s.request_id,"name":s.source.name,"created":s.issued_at,
+                    "directory":s.directory,"phase":if row["phase"]=="rejected"{"error"}else{"running"},
+                    "lifecycle":"dispatch_pending","error":row["result"]["error"]});
+            }
+            if terminal_record(&record){finished+=1;if finished>12{continue;}}
+            self.project_dispatch(&s,&mut record);
+            record["owner_device"]=json!(s.executor.device);
+            record["owner"]=serde_json::to_value(&s.executor)?;
+            record["owner_name"]=json!(peers.iter().find(|p|p.endpoint==s.executor.device).map(|p|p.name.clone()).unwrap_or_else(||s.executor.device.chars().take(8).collect()));
+            record["dispatch_phase"]=row["phase"].clone();
+            if !terminal_record(&record)&&(row["result"]["stale"]==true||row["phase"]=="unknown"||row["phase"]=="pending"){
+                record["lifecycle"]=json!("unknown");
+                record["lifecycle_error"]=json!("远端回执尚未确认，保留任务编号以核实实际执行状态。");
+            }
+            jobs.push(record);
+        }
+        Ok(status)
+    }
+
+    pub(super) fn dispatch_access(&self,op:&str,v:&Value)->Result<Value>{
+        let id=v["job"].as_str().filter(|s|receipts::valid_id(s)).context("复制任务编号无效。")?;
+        if v["task_scope"]=="local"{return self.storage.operate(self,v);}
+        if self.state.join("storage-dispatch-out").is_dir(){
+            let row=Journal::open(&self.state,true)?.get(id)?;
+            if let Some(row)=row{
+                let s:Submission=serde_json::from_value(row["request"].clone())?;
+                ensure!(v["task_scope"]=="remote"||!v["owner"].is_null()||!self.state.join("storage-transfers").join(id).exists(), "同编号存在本机及远端任务，请提供任务所属节点。");
+                if !v["owner"].is_null(){ensure!(v["owner"]==serde_json::to_value(&s.executor)?,"复制任务所属节点已变化。");}
+                let mut params=json!({"job":id});
+                if self.dispatch_cap(&s.executor.device,"storage.task-ref.v1"){params["owner"]=serde_json::to_value(&s.executor)?;}
+                return if op=="storage-cancel"{
+                    self.dispatch_rpc(&s.executor,"transfer-cancel",&params)
+                }else{
+                    params["offset"]=json!(v["offset"].as_u64().unwrap_or(0));
+                    self.dispatch_rpc(&s.executor,"transfer-results",&params)
+                };
+            }
+        }
+        ensure!(v["task_scope"]!="remote","找不到原远端派单记录。");
+        self.storage.operate(self,v)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn selection_does_not_depend_on_pairing_generation(){
+        let mut v=json!({"source":{"source":"peer/a","path":"/a","connection":"old"},"destination":{"source":"peer/b","path":"/b","connection":"old"},"directory":false});
+        let old=selection(&v);
+        v["source"]["connection"]=json!("new");
+        assert_eq!(old,selection(&v));
+        v["source"]["path"]=json!("/another");
+        assert_ne!(old,selection(&v));
+    }
+}

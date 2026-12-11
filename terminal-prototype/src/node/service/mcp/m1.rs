@@ -54,6 +54,8 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
             access(node, action, a.clone())
         }
         "storage.directory.create" => access(node, "storage-mkdir", a.clone()),
+        "device.lifecycle.status" if a["distribution_request_id"].is_string() =>
+            read("update-provider-status",json!({"request_id":a["distribution_request_id"]})),
         "device.lifecycle.status" => read("status", json!({})),
         "device.connection.get" => read("config", json!({})),
         "device.connection.network" => read("network", json!({})),
@@ -64,9 +66,17 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
         "device.connection.disable" => access(node,"disable",json!({})),
         "device.lifecycle.rename" => write("rename",json!({"name":a["name"]})),
         "device.lifecycle.exit" => access(node,"exit-node",json!({})),
+        "device.update.catalog" if a["provider_device"].is_string() =>
+            manage_read(node,&json!({"device":a["provider_device"],"connection":a["provider_connection"]}),"update-provider-catalog",&json!({})),
         "device.update.catalog" => access(node,"update-catalog",json!({})),
         "device.update.check" => read("update-check",json!({})),
-        "device.update.install" => write("update-install",json!({"version":a["version"]})),
+        "device.update.install" if a["provider_device"].is_string() =>
+            access(node,"update-distribute",json!({"endpoint":a["device"],"connection":a["connection"],"version":a["version"],
+                "provider":a["provider_device"],"provider_connection":a["provider_connection"],"request_id":a["request_id"]})),
+        "device.update.install" => {
+            ensure!(a["request_id"].is_null()&&a["provider_connection"].is_null(),"代下载参数需要 provider_device。");
+            write("update-install",json!({"version":a["version"]}))
+        },
         "device.update.restart" => write("restart",json!({})),
         "device.update.launcher_register" => access(node,"launcher-register",json!({"path":a["path"]})),
         "device.update.launcher_refresh" => access(node,"launcher-refresh",json!({})),
@@ -87,27 +97,39 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
         "system.power.wake" => write("power-wake",json!({"mac":a["mac"],"broadcast":a["broadcast"]})),
         "storage.transfer.start" => {
             for location in [&a["source"],&a["destination"]] {
-                if location["source"].as_str().is_some_and(|s|s.starts_with("peer/")) {
+                if location["source"].as_str().is_some_and(|s|s.starts_with("peer/")||s.starts_with("cloud/")) {
                     ensure!(location["connection"].as_str().is_some_and(|s|!s.is_empty()),
-                        "跨设备复制必须保留选定存储来源的 connection");
+                        "跨设备或跨节点云盘复制必须保留选定来源的 connection");
                 }
             }
             let owner=identity(node,&node.local()?);
-            let mut result=access(node,"storage-copy",json!({"source":a["source"],"destination":a["destination"],"directory":a["directory"]}))?;
-            result["owner_device"]=owner.clone().into();
-            result["task"]=json!({"kind":"transfer","id":result["job"],"owner_device":owner,"owner_account":node.owner});
+            let mut request=json!({"source":a["source"],"destination":a["destination"],"directory":a["directory"]});
+            for key in ["request_id","issued_at","executor_device","executor_connection"]{if let Some(value)=a.get(key){request[key]=value.clone();}}
+            let mut result=access(node,"storage-copy",request)?;
+            if result.get("task").is_none(){
+                result["owner_device"]=owner.clone().into();
+                result["task"]=json!({"kind":"transfer","id":result["job"],"owner_device":owner,"owner_account":node.owner});
+                if result["task_owner"].is_object(){
+                    result["task"]["owner_member"]=result["task_owner"]["member"].clone();
+                    result["task"]["owner_incarnation"]=result["task_owner"]["incarnation"].clone();
+                }
+            }
             Ok(result)
         }
-        "storage.transfer.list" | "storage.transfer.log" => {
-            let mut result=if id=="storage.transfer.list" {read("transfer-list",json!({}))?}
-                else {read("transfer-log",json!({"job":a["job"]}))?};
-            let owner=result["device"].clone();
-            result["owner_device"]=owner;
-            if id=="storage.transfer.log" {result["job"]=a["job"].clone();}
+        "storage.transfer.list" => {
+            let mut result=read("transfer-list",json!({}))?;
+            result["owner_device"]=result["device"].clone();
             Ok(result)
         }
-        "storage.transfer.results" | "storage.transfer.cancel" => super::m2::transfer(node,a,id=="storage.transfer.cancel"),
+        "storage.transfer.results" | "storage.transfer.cancel" | "storage.transfer.log" =>
+            super::m2::transfer(node,a,match id{
+                "storage.transfer.results"=>"transfer-results",
+                "storage.transfer.cancel"=>"transfer-cancel",
+                _=>"transfer-log"
+            }),
         "storage.cloud.summary" => read("cloud-summary",json!({})),
+        "storage.cloud.set_policy" if a["remote"].as_str().is_some_and(|s|s.starts_with("cloud/")) =>
+            super::cloud_source_operation(node,a,"storage-cloud-policy"),
         "storage.cloud.set_policy" => write("cloud-policy",json!({"remote":a["remote"],"policy":a["policy"]})),
         _ => bail!("未知原生能力操作"),
     }

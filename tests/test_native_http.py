@@ -40,7 +40,7 @@ class NodeFixture:
             self.port = bound.getsockname()[1]
         self.origin = f'http://127.0.0.1:{self.port}'
 
-    def start(self, **env_overrides):
+    def start(self, *, process_umask=None, **env_overrides):
         env = {
             **{k: v for k, v in os.environ.items() if not k.startswith('RCLONE_')},
             'HOME': str(self.home), 'USERPROFILE': str(self.home),
@@ -59,6 +59,7 @@ class NodeFixture:
             self.child = subprocess.Popen(
                 [self.exe, 'serve', '--state', str(self.state)], cwd=self.home, env=env,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                **({"umask": process_umask} if process_umask is not None else {}),
             )
         child = self.child
         self.cleanup(lambda: self.reap(child))
@@ -924,6 +925,11 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         (records / 'transfer.log').write_text('target result', encoding='utf-8')
         self.assertEqual([row['id'] for row in manage(target_id, 'transfer-list', connection=connection)['jobs']], [job])
         self.assertEqual(manage(target_id, 'transfer-log', {'job': job}, connection)['text'], 'target result')
+        # D5 owner bindings must not make old management clients or tasks
+        # from nodes that never joined the mesh require a MemberRef.
+        self.assertEqual(manage(target_id, 'transfer-get', {'job': job}, connection)['phase'], 'complete')
+        self.assertEqual(manage(target_id, 'transfer-results', {'job': job, 'offset': 0}, connection)['entries'], [])
+        self.assertTrue(manage(target_id, 'transfer-cancel', {'job': job}, connection)['accepted'])
         self.assertEqual(manage('local', 'transfer-list')['jobs'], [])
 
         for node in (self, target):

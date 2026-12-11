@@ -69,6 +69,11 @@ pub struct Node {
     agents: Arc<Cache>,
     claude: Arc<Cache>,
     storage_ready: AtomicBool,
+    resource_recovery: AtomicBool,
+    dispatch_recovery: AtomicBool,
+    dispatch_checked: Mutex<Option<Instant>>,
+    cloud_catalogs: cloud_route::Catalogs,
+    distribution_jobs: update_distribution::Jobs,
 }
 fn accepted() -> Value {
     json!({"accepted":true})
@@ -208,6 +213,11 @@ impl Node {
             agents: Cache::new(json!({})),
             claude: Cache::new(json!({"label":"正在检测 Claude Code","message":"","ready":false})),
             storage_ready: false.into(),
+            resource_recovery: false.into(),
+            dispatch_recovery: false.into(),
+            dispatch_checked: Mutex::new(None),
+            cloud_catalogs: Default::default(),
+            distribution_jobs: Default::default(),
             #[cfg(windows)]
             owner_pipe_version: 0.into(),
         });
@@ -238,7 +248,10 @@ impl Node {
         }
         if storage::rclone::program(&self.app).is_some() {
             match storage::helper::install(&self.app) {
-                Ok(()) => self.storage_ready.store(true, Ordering::Release),
+                Ok(()) => {
+                    if let Err(e)=self.storage.start_resource_stream(){eprintln!("Storage stream: {e}");}
+                    self.storage_ready.store(true, Ordering::Release);
+                },
                 Err(e) => eprintln!("Storage helper: {e}"),
             }
         }
@@ -300,7 +313,20 @@ impl Node {
         }
         if self.storage_ready.load(Ordering::Acquire) {
             caps.push("storage.peer-transfer.v1");
+            caps.push("storage.dispatch.v1");
+            caps.push("storage.path-proof.v1");
+            caps.push("storage.explicit-dispatch.v1");
+            caps.push("storage.remote-cloud.v1");
+            caps.push("node.update-provider.v1");
+            if storage::reservation::server().is_some()
+                &&(!cfg!(windows)||self.storage.resource_stream_port().is_some()){
+                caps.push("storage.resource-lease.v1");
+            }
+            if self.storage.resource_stream_port().is_some(){caps.push("storage.resource-stream.v2");}
         }
+        // Historical task receipts do not depend on Rclone availability.
+        caps.push("storage.task-ref.v1");
+        caps.push("node.update-staged.v1");
         let agents = self.agents.value();
         caps.extend(["terminal.command.v1","agent.codex.owned.v1"]);
         caps.push("node.task-access.v1");
@@ -421,7 +447,7 @@ impl Node {
     pub fn events_panel(&self) -> Result<(Value, bool)> {
         let mut v = self.panel()?;
         v["local_resources"] = self.resources(false);
-        v["storage_status"] = self.storage.status()?;
+        v["storage_status"] = self.dispatch_view()?;
         let mut jobs = json!({});
         for kind in ["claude-code", "codex", "power"] {
             jobs[kind] = manage::job_status(&self.state, kind)?;
@@ -482,7 +508,26 @@ impl Node {
         #[cfg(unix)]
         components::reap_terminal_launchers();
         self.storage.reap();
+        self.distribution_jobs.reap(&self.state);
         self.storage.recover_helpers(self);
+        if self.state.join("storage-resource-out").is_dir() && !self.resource_recovery.swap(true,Ordering::AcqRel){
+            if let Some(node)=self.this.upgrade(){std::thread::spawn(move||{
+                let _=node.storage.release_finished_grants(node.as_ref());
+                node.resource_recovery.store(false,Ordering::Release);
+            });}else{self.resource_recovery.store(false,Ordering::Release);}
+        }
+        let dispatch_due={
+            let mut last=self.dispatch_checked.lock().unwrap();
+            let due=last.is_none_or(|t|t.elapsed()>=Duration::from_secs(2));
+            if due{*last=Some(Instant::now());}
+            due
+        };
+        if dispatch_due && self.state.join("storage-dispatch-out").is_dir() && !self.dispatch_recovery.swap(true,Ordering::AcqRel){
+            if let Some(node)=self.this.upgrade(){std::thread::spawn(move||{
+                let _=node.refresh_dispatches();
+                node.dispatch_recovery.store(false,Ordering::Release);
+            });}else{self.dispatch_recovery.store(false,Ordering::Release);}
+        }
         self.probe(false, false);
         let mesh_result = self.tick_mesh();
         let local=self.local()?;
@@ -516,8 +561,9 @@ impl Node {
         let status = update::status(&self.state);
         Ok((if install_only {
             matches!(status["phase"].as_str(), Some("downloading" | "switching"))
+                || (status["phase"]=="checking"&&status["request_id"].is_string())
         } else {
-            active(&status)
+            active(&status) || self.distribution_jobs.busy()
         }) || active(&manage::job_status(&self.state, "power")?))
     }
     fn idle(&self, l: &mut Lifecycle) -> Result<()> {
@@ -632,6 +678,40 @@ impl Node {
                 self.peers
                     .operate(&json!({"action":"recheck"}), &self.local()?)
             }
+            "storage-sources" => self.cloud_sources(v),
+            "storage-cloud-summary" => self.cloud_summary(v),
+            "storage-browse" | "storage-file-info" | "storage-file-read" |
+            "storage-cloud-capacity" | "storage-cloud-policy" => self.cloud_operation(v),
+            "storage-cloud-catalog" => self.storage.cloud_catalog(self,v["params"]["refresh"]==true),
+            "storage-cloud-route" => self.storage.cloud_owned_operation(self,&v["params"]),
+            "storage-copy" => self.dispatch_copy(v),
+            "storage-status" => self.dispatch_view(),
+            "storage-results" | "storage-cancel" => self.dispatch_access(op,v),
+            "storage-transfer-prepare" | "storage-transfer-submit" | "storage-transfer-receipt" => self.dispatch_receive(op,&v["params"]),
+            "storage-resource-reserve" => {
+                let p=&v["params"];
+                let executor:storage::reservation::MemberRef=serde_json::from_value(p["executor"].clone())?;
+                let scopes:Vec<storage::reservation::WireClaim>=serde_json::from_value(p["scopes"].clone())?;
+                let owner:storage::reservation::MemberRef=serde_json::from_value(p["owner"].clone())?;
+                ensure!(owner==storage::reservation::MemberRef::local(&self.state)?,"资源所属节点已变化。");
+                let proof_only=p.get("proof_only").map(|v|v.as_bool().context("路径证明模式无效。")).transpose()?.unwrap_or(false);
+                runtime::Host::authorize_copy(self,&[],||self.storage.reserve_resource(executor,str_field(p,"request_id")?,scopes,proof_only))
+            }
+            "storage-resource-confirm" | "storage-resource-release" => {
+                let p=&v["params"];
+                let executor:storage::reservation::MemberRef=serde_json::from_value(p["executor"].clone())?;
+                let owner:storage::reservation::MemberRef=serde_json::from_value(p["owner"].clone())?;
+                ensure!(owner==storage::reservation::MemberRef::local(&self.state)?,"资源所属节点已变化。");
+                let table=storage::reservation::Table::open(&self.state)?;
+                let id=str_field(p,"grant")?;
+                if op=="storage-resource-confirm" {
+                    let grant=table.confirm(&self.state,id,&executor)?;
+                    Ok(json!({"grant":grant,"ticket":storage::reservation::ticket(&self.state,id)?,
+                        "stream_port":self.storage.resource_stream_port(),"stream_version":2,"managed_archive":true}))
+                }else{
+                    Ok(json!({"released":table.release(&self.state,id,&executor,p["cancel"]==true,&|g|self.storage.resource_released(g))?}))
+                }
+            }
             op if op.starts_with("storage-") => self.storage.operate(self, v),
             "authorize-peer-key" => {
                 ensure!(mesh::domain(&self.state)?.is_none(), "织域授权由成员名册管理。");
@@ -640,6 +720,11 @@ impl Node {
                 transport::authorize_invitation(&self.state,id,str_field(v,"public_key")?,v["shared_admin"]==true)
             }
             "update-catalog" => update::catalog(&self.app),
+            "update-distribute" => self.distribute_request(v),
+            "update-provider-submit" => self.distribute_submit(&v["params"]),
+            "update-distribution-status" => self.distribution_status(str_field(v,"request_id")?),
+            "update-provider-status" => self.distribution_status(str_field(&v["params"],"request_id")?),
+            "update-stage-prepare" | "update-stage-install" | "update-stage-status" => self.receive_update_stage(op,&v["params"]),
             "launcher-register" | "launcher-refresh" => {
                 let mut life=self.lifecycle.lock().unwrap();
                 ensure!(!self.transition(&mut life,false)?, "节点正在更新，请稍后重试。");
@@ -885,6 +970,25 @@ impl runtime::Host for Node {
         manage::invoke(self, id, "storage-mkdir", &json!({"parent":parent, "name":name}), &json!(connection))?;
         Ok(())
     }
+    fn resource_member(&self)->Result<Option<storage::reservation::MemberRef>>{
+        if mesh::domain(&self.state)?.is_none(){return Ok(None);}
+        Ok(Some(storage::reservation::MemberRef::local(&self.state)?))
+    }
+    fn resource_supported(&self,peer:&runtime::Peer)->Result<bool>{
+        let (generation,entry)=self.peers.pairing(&peer.endpoint)?;
+        ensure!(generation==peer.connection,"设备连接已变化。");
+        let info=entry["result"].get("node").filter(|v|v.is_object()).unwrap_or(&entry["last_node"]);
+        Ok(info["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v=="storage.resource-lease.v1")))
+    }
+    fn resource_path_proof(&self,peer:&runtime::Peer)->Result<bool>{
+        let (generation,entry)=self.peers.pairing(&peer.endpoint)?;
+        ensure!(generation==peer.connection,"设备连接已变化。");
+        let info=entry["result"].get("node").filter(|v|v.is_object()).unwrap_or(&entry["last_node"]);
+        Ok(info["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v=="storage.path-proof.v1")))
+    }
+    fn resource_peer(&self,peer:&runtime::Peer,op:&str,params:&Value)->Result<Value>{
+        manage::invoke(self,&peer.endpoint,op,params,&json!(peer.connection))
+    }
     fn authorize_copy(
         &self,
         bindings: &[(String, String)],
@@ -928,6 +1032,8 @@ impl manage::Host for Node {
     fn operate(&self, r: &Value) -> Result<Value> {
         Node::operate(self, r)
     }
+    fn owned_storage(&self,r:&Value)->Result<Value>{self.storage.operate(self,r)}
+    fn update_distributions(&self)->Value{self.distributions_snapshot()}
     fn terminal(&self, id: &str, a: &str, sid: &str) -> Result<Value> {
         Node::terminal(self, id, a, sid, None)
     }
@@ -1023,6 +1129,9 @@ impl manage::Host for Node {
         manage::start_job(&self.app, &self.state, "power", action)
     }
 }
+mod dispatch;
+mod cloud_route;
+mod update_distribution;
 mod mcp;
 mod workspace_context;
 mod project_agents;
