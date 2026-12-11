@@ -88,6 +88,8 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
     let (source_identity,target_identity)=if source_member.is_some(){(native_identity,regular_identity)}else{(regular_identity,native_identity)};
     let binds=vec![(member.endpoint.clone(),native_loc["connection"].as_str().context("缺少连接代次。")?.to_owned())];
     let cloud_scopes=cloud::scope(&req["source"],&req["destination"]);
+    // Admission holds the host peer/lifecycle locks; read its metadata first.
+    let owner_device=host.device()["endpoint"].clone();
     host.authorize_copy(&binds,|| {
         let _guard=rt.jobs.lock().unwrap();
         ensure!(!rt.closed.load(Ordering::Acquire),"节点正在退出。");
@@ -110,7 +112,7 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         let mut row=json!({"id":id,"name":name,"phase":"running","mode":"native","lifetime_version":1,
             "lifecycle":"active","created":created,"source":req["source"],"destination":req["destination"],
             "directory":directory,"source_identity":source_identity,"target_identity":target_identity,
-            "native_request":request,"owner_device":host.device()["endpoint"]});
+            "native_request":request,"owner_device":owner_device});
         if !cloud_scopes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(clock as i64,0).unwrap().format("%Y-%m").to_string());}
         let plan=json!({"state":rt.state,"member":member,"direction":if source_member.is_some(){"pull"}else{"push"},
             "object":native_loc["object"],"local":regular_loc.path,"argument":regular_loc.argument,
@@ -334,6 +336,45 @@ mod tests {
         let before=fingerprint(&request);request["resume"]=json!(true);assert_eq!(before,fingerprint(&request));
         request["source"]["path"]=json!("/b");assert_ne!(before,fingerprint(&request));
     }
+
+    #[test]
+    fn copy_admission_reads_owner_before_host_lock() -> Result<()> {
+        struct LockedHost { admission: std::sync::Mutex<()>, endpoint: String }
+        impl Host for LockedHost {
+            fn native_control(&self,_:&str,_:&str,_:&str,_:Value)->Result<Value> {
+                Ok(json!({"directory":true}))
+            }
+            fn device(&self)->Value {
+                let _guard=self.admission.try_lock()
+                    .expect("device lookup re-entered copy admission");
+                json!({"endpoint":self.endpoint})
+            }
+            fn peers(&self)->Result<Vec<super::super::runtime::Peer>> {Ok(vec![])}
+            fn ssh(&self,_:&str,_:&str)->Result<Vec<String>> {unreachable!("no transport in admission test")}
+            fn mkdir_on_peer(&self,_:&str,_:&str,_:&str,_:&str)->Result<()> {unreachable!("no transport in admission test")}
+            fn authorize_copy(&self,_:&[(String,String)],start:impl FnOnce()->Result<Value>)->Result<Value> {
+                let _guard=self.admission.lock().unwrap();
+                start()
+            }
+        }
+        let temp=tempfile::tempdir()?;
+        let source=temp.path().join("source.bin");fs::write(&source,b"fixture")?;
+        let target=MemberRef {endpoint:"a".repeat(64),member:"b".repeat(64),incarnation:"c".repeat(32)};
+        let host=LockedHost {admission:std::sync::Mutex::new(()),endpoint:"d".repeat(64)};
+        // No install directory: persist admission, then fail before spawning a worker.
+        let rt=Runtime::new(PathBuf::new(),temp.path().join("state"));
+        let id="1234567890abcdef1234567890abcdef";
+        let request=json!({"request_id":id,"directory":false,
+            "source":{"source":"local","path":source},
+            "destination":{"source":format!("peer/{}",target.endpoint),"connection":"fixture",
+                "object":{"owner":target,"root":"inbox","grant_version":1,"object_id":"root"}}});
+        assert!(start(&rt,&host,&request,None,Some(target)).is_err());
+        let row:Value=serde_json::from_slice(&fs::read(rt.folder().join(id).join("job.json"))?)?;
+        assert_eq!(row["owner_device"],host.endpoint);
+        assert_eq!(row["phase"],"error");
+        Ok(())
+    }
+
     // Opt-in emulator acceptance entry point. The fixture supplies an existing
     // admitted identity and isolated state; no identities or paths are baked in.
     #[test]
