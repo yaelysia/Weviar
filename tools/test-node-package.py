@@ -793,6 +793,7 @@ def verify(package, require_rclone=False, browser=False):
         legacy_content = f'{MANAGED}\n{invocation} devices\n'
         legacy_skill.write_text(legacy_content, encoding='utf-8-sig')
         personal = b'Personal skill with the same name.'
+        (legacy_skill.parent/'personal.md').write_bytes(personal)
         claude_skill.write_bytes(personal)
         codex_refs=codex_skill.parent/'references'
         codex_refs.mkdir(parents=True)
@@ -860,7 +861,11 @@ def verify(package, require_rclone=False, browser=False):
             assert panel['agent_skills'] == ['codex'], panel['agent_skills']
             expected = source_skill.read_text(encoding='utf-8').replace('__WORKBENCH_COMMAND__', invocation)
             assert codex_skill.read_text(encoding='utf-8') == expected
-            assert legacy_skill.read_text(encoding='utf-8-sig') == legacy_content
+            assert not legacy_skill.parent.exists(), 'The retired managed skill is still discoverable.'
+            data_home = root/'ClaudeWorkbench' if windows else root/'.local/share/claude-workbench'
+            retired, = (data_home/'retired-skills').glob('skill-*/previous')
+            assert (retired/'SKILL.md').read_text(encoding='utf-8-sig') == legacy_content
+            assert (retired/'personal.md').read_bytes() == personal
             assert claude_skill.read_bytes() == personal
             assert not (claude_skill.parent/'references').exists()
             for reference in references:
