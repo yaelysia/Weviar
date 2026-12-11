@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true)][string]$AdbPath,
-    [Parameter(Mandatory=$true)][ValidatePattern('^emulator-[0-9]+$')][string]$Serial,
+    [Parameter(Mandatory=$true)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$')][string]$Serial,
     [Parameter(Mandatory=$true)][ValidatePattern('^[A-Za-z0-9_-]{1,64}$')][string]$RequestId,
     [string]$RequestPath,
     [ValidatePattern('^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$')][string]$PackageName = 'org.weviar.android',
@@ -19,7 +19,7 @@ for ($attempt=0; $attempt -lt 12; $attempt++) {
     if ($LASTEXITCODE -eq 0 -and $state -eq 'device') { $ready=$true; break }
     Start-Sleep -Milliseconds 250
 }
-if (-not $ready) { throw 'Selected emulator is unavailable; no request was sent.' }
+if (-not $ready) { throw 'Selected Android device is unavailable; no request was sent.' }
 if (-not $ReadResultOnly) {
     $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $RequestPath).Path)
     if ($bytes.Length -gt 65536) { throw 'Request exceeds 65536 bytes.' }

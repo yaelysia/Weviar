@@ -3,6 +3,10 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+def nativeAbi = providers.gradleProperty('weviarAndroidAbi').getOrElse('x86_64')
+if (!(nativeAbi in ['x86_64', 'arm64-v8a'])) {
+    throw new GradleException('weviarAndroidAbi must be x86_64 or arm64-v8a.')
+}
 def nativeDir = file(providers.gradleProperty('weviarNativeDir')
     .getOrElse('build/generated/weviarCore/jniLibs'))
 def bindingsDir = file(providers.gradleProperty('weviarBindingsDir')
@@ -18,7 +22,7 @@ android {
         targetSdk 36
         versionCode 3
         versionName '0.3.0-a3'
-        ndk { abiFilters 'x86_64' }
+        ndk { abiFilters nativeAbi }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_21
@@ -47,8 +51,8 @@ dependencies {
 
 tasks.register('verifyNativeCore') {
     doLast {
-        if (!new File(nativeDir, 'x86_64/libweviar_core.so').isFile()) {
-            throw new GradleException('Build the Rust core with android/build-native.sh first.')
+        if (!new File(nativeDir, "${nativeAbi}/libweviar_core.so").isFile()) {
+            throw new GradleException("Build the ${nativeAbi} Rust core with android/build-native.sh first.")
         }
         if (fileTree(bindingsDir).matching { include '**/*.kt' }.isEmpty()) {
             throw new GradleException('Generated UniFFI Kotlin bindings are missing.')

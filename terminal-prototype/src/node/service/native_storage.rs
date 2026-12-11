@@ -414,8 +414,8 @@ mod acceptance {
             ensure!(serde_json::to_value(&proof)? == serde_json::to_value(&native_proof)?,
                 "desktop fixture and native host must use the same original roster");
             let active = view.active();
-            ensure!(active.len() == 2 && active.iter().all(|p|
-                p.native_access.is_some() && p.ssh_access.is_none()), "two native-only active fixture members required");
+            ensure!(active.len() >= 2 && active.iter().all(|p|
+                p.native_access.is_some() && p.ssh_access.is_none()), "at least two native-only active fixture members required");
             let local = mesh::current_profile(&state)?.context("fixture local profile required")?;
             ensure!(active.contains(&local), "fixture local profile is not active");
             let owner = MemberRef::from(&local);

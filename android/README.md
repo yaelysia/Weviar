@@ -34,12 +34,13 @@ Android 13+ 的通知权限可以单独拒绝；应用如实显示权限状态�
 
 ## 构建
 
-复用 JDK 21、Gradle 8.13、Android SDK 36 和 Build Tools 35.0.0。最低 API 30，target API 36。Rust 版本按仓库要求固定；当前先构建模拟器使用的 x86_64。Linux 构建机需要 Android NDK 与 `x86_64-linux-android` Rust target。
+复用 JDK 21、Gradle 8.13、Android SDK 36 和 Build Tools 35.0.0。最低 API 30，target API 36。Rust 版本按仓库要求固定；默认构建模拟器使用的 x86_64，也支持 arm64-v8a 设备。Linux 构建机需要 Android NDK，以及所选 ABI 对应的 `x86_64-linux-android` 或 `aarch64-linux-android` Rust target。
 
 ```sh
 export ANDROID_NDK_HOME=/path/to/android-ndk
 # 自定义 Rust 安装同时提供 PATH、CARGO_HOME 和 RUSTUP_HOME。
 sh android/build-native.sh
+# arm64-v8a 设备：WEVIAR_ANDROID_ABI=arm64-v8a sh android/build-native.sh
 ```
 
 输出为 `android/app/build/generated/weviarCore` 下的 `jniLibs` 和 `kotlin`。可用 `WEVIAR_ANDROID_OUT`、`CARGO_TARGET_DIR` 指向工作区内产物及缓存目录，`WEVIAR_ANDROID_PROFILE` 选择 release 或 dev。生成文件不提交 Git。
@@ -50,11 +51,11 @@ sh android/build-native.sh
     -GradleUserHome $GradleCache -Offline
 ```
 
-隔离测试可传 -ApplicationId 指定独立测试包；默认产品包名保持 org.weviar.android。测试命令通过 invoke-probe.ps1 的 -PackageName 选择同一个包，组件类名仍在 org.weviar.android 命名空间。
+arm64-v8a 产物打包时传 `-Abi arm64-v8a`；该参数须与 native 产物一致，默认仍为 x86_64。隔离测试可传 -ApplicationId 指定独立测试包；默认产品包名保持 org.weviar.android。测试命令通过 invoke-probe.ps1 的 -PackageName 选择同一个包，组件类名仍在 org.weviar.android 命名空间。
 
 JNA 默认解析 `net.java.dev.jna:jna:5.15.0@aar`，已有本地 AAR 可传 `-JnaAar`。APK 为 `android/app/build/outputs/apk/debug/app-debug.apk`，包名为 `org.weviar.android`。A1 的 `org.weviar.android.a1` 仅为此前隔离实验包；本阶段无真实用户数据迁移。
 
-## 宿主与模拟器验收
+## 宿主与 Android 设备验收
 
 共享核心的 `examples/native_lab.rs` 是有界 JSON 行宿主，使用同一个核心。状态放在项目内独立目录，不导入真实用户名册。Windows 版本可从手动“节点与发行包验证”工作流的 `weviar-native-lab-windows-x86_64` artifact 获取，或在已有 Rust 环境构建：
 
@@ -64,10 +65,10 @@ cargo build --locked --manifest-path crates/weviar-core/Cargo.toml --features ne
 
 实际申请码接纳与原生 RPC 才构成 A2 验收；手工 proof 夹具不能替代用户入域闭环。局域网与公共中继结果分别记录，公布地址不能替代成功调用。
 
-Debug APK 含受 `android.permission.DUMP` 保护的 `ProbeReceiver`；Release Manifest 不包含该入口。打开本包 MainActivity，或先在可见页面启用持续连接，再提交测试请求。脚本强制选择 `emulator-*`，不会自动选择真机。
+Debug APK 含受 `android.permission.DUMP` 保护的 `ProbeReceiver`；Release Manifest 不包含该入口。打开本包 MainActivity，或先在可见页面启用持续连接，再提交测试请求。脚本必须显式指定 `-Serial`，可选择模拟器或已授权的 ADB 设备，不会自动选择其他设备。
 
 ```powershell
-.\android\invoke-probe.ps1 -AdbPath $AdbPath -Serial $EmulatorSerial `
+.\android\invoke-probe.ps1 -AdbPath $AdbPath -Serial $AndroidSerial `
     -RequestId example-status -RequestPath .\status.json
 ```
 

@@ -6,6 +6,7 @@ param(
     [string]$GradleUserHome,
     [string]$JnaAar,
     [ValidatePattern('^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$')][string]$ApplicationId,
+    [ValidateSet('x86_64','arm64-v8a')][string]$Abi = 'x86_64',
     [switch]$Offline
 )
 $ErrorActionPreference = 'Continue'
@@ -23,7 +24,8 @@ try {
     if ($GradleUserHome) { $env:GRADLE_USER_HOME = $GradleUserHome }
     $arguments = @('--project-dir', $PSScriptRoot, '--no-daemon', '--max-workers=1', '--console=plain',
         "-PweviarNativeDir=$(Join-Path $NativeArtifacts 'jniLibs')",
-        "-PweviarBindingsDir=$(Join-Path $NativeArtifacts 'kotlin')", ':app:assembleDebug')
+        "-PweviarBindingsDir=$(Join-Path $NativeArtifacts 'kotlin')",
+        "-PweviarAndroidAbi=$Abi", ':app:assembleDebug')
     if ($Offline) { $arguments += '--offline' }
     if ($JnaAar) { $arguments += "-PweviarJnaAar=$JnaAar" }
     if ($ApplicationId) { $arguments += "-PweviarApplicationId=$ApplicationId" }
