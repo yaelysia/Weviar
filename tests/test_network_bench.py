@@ -56,7 +56,13 @@ class TestNetworkBench(unittest.TestCase):
                b"Weviar network stage member_auth 100\n"
                b"\x1b[32mINFO\x1b[0m iroh::_events::path::selected: network_path=Ip(private)\n")
         self.assertEqual(bench.diagnostics(log), {"route": "direct", "stages": [
-            {"stage": "pigeons_ensure", "ms": 40.7}, {"stage": "member_auth", "ms": 0.1}]})
+            {"stage": "pigeons_ensure", "ms": 40.7}, {"stage": "member_auth", "ms": 0.1}], "connections": []})
+
+    def test_resident_diagnostics(self):
+        log = (b"Weviar native path relay\nWeviar network connection reused\n"
+               b"Weviar network stage resident_open 840\n")
+        self.assertEqual(bench.diagnostics(log), {"route": "relay", "stages": [
+            {"stage": "resident_open", "ms": 0.84}], "connections": ["reused"]})
 
     def test_summary(self):
         self.assertEqual(bench.summary([3, 1, 2])["median"], 2)

@@ -13,6 +13,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(super) mod broker;
+
 const VERSION: &str = "v0.2.4";
 pub fn ssh_program(name: &str) -> String {
     if cfg!(windows) {
@@ -329,6 +331,7 @@ mod pigeons_cache_tests {
 pub struct Transport {
     state: PathBuf,
     installed: Mutex<Option<(PathBuf, super::FileStamp)>>,
+    native: Option<(PathBuf, String)>,
 }
 
 impl Transport {
@@ -336,8 +339,41 @@ impl Transport {
         Self {
             state: state.to_owned(),
             installed: Mutex::new(None),
+            native: None,
         }
     }
+
+    pub(super) fn for_app(state: &Path, app: &Path) -> Self {
+        let mut transport = Self::new(state);
+        let binary = app.join("tool-bin").join(super::arch())
+            .join(format!("weviar-pigeons{}", std::env::consts::EXE_SUFFIX));
+        if binary.is_file() {
+            if let Ok(version) = super::version(app) {
+                if super::update::version_key(&version).is_ok() && format!("v{version}") != VERSION {
+                    transport.native = Some((binary, version));
+                }
+            }
+        }
+        transport
+    }
+
+    fn native_receiver(&self) -> Result<Option<PathBuf>> {
+        let Some((source, version)) = &self.native else { return Ok(None); };
+        // Older Windows slots recognize a roost in the state directory
+        // named pigeons-v<semver>.exe. Preserve their crash/rollback cleanup
+        // without replacing the upstream Pigeons v0.2.4 binary.
+        if cfg!(windows) {
+            let target = self.state.join(format!("pigeons-v{version}.exe"));
+            let image = fs::read(source)?;
+            if fs::read(&target).ok().as_deref() != Some(image.as_slice()) {
+                atomic(&target, &image, true)?;
+            }
+            Ok(Some(target))
+        } else {
+            Ok(Some(source.clone()))
+        }
+    }
+
     pub fn ensure(&self) -> Result<PathBuf> {
         let mut guard = self.installed.lock().unwrap();
         let base = self
@@ -603,6 +639,7 @@ pub struct Receiver {
     process: Option<Process>,
     endpoint: String,
     gateway_port: Option<u16>,
+    broker: Option<PathBuf>,
 }
 impl Receiver {
     pub fn load(state: &Path) -> Self {
@@ -619,6 +656,7 @@ impl Receiver {
             endpoint: String::new(),
             // An inherited Windows roost has not been bound by this instance.
             gateway_port: None,
+            broker: None,
         }
     }
     pub fn status(&mut self, state: &Path) -> (bool, String) {
@@ -670,19 +708,24 @@ impl Receiver {
             &SocketAddr::from((Ipv4Addr::LOCALHOST, target)),
             Duration::from_secs(3),
         ).context("无法连接本机接入端口。")?;
-        let binary = t.ensure()?;
+        let legacy = t.ensure()?;
         private_directory(&t.state)?;
+        let marker = broker::descriptor_path(&t.state);
+        match fs::remove_file(&marker) {
+            Ok(()) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e.into()),
+        }
+        // Only the member gateway enables the resident transport. The raw
+        // legacy SSH receiver and old/source-only packages remain unchanged.
+        let native = if gateway.is_some() { t.native_receiver()? } else { None };
+        let mut command = Command::new(native.as_ref().unwrap_or(&legacy));
+        command.arg("roost").arg("--ssh-port").arg(target.to_string());
+        if native.is_some() { command.arg("--broker").arg(&marker); }
         let log = File::create(t.state.join("roost.out"))?;
-        let child = quiet(
-            Command::new(binary)
-                .arg("roost")
-                .arg("--ssh-port")
-                .arg(target.to_string()),
-        )
-        .stdin(Stdio::null())
-        .stderr(log.try_clone()?)
-        .stdout(log)
-        .spawn()?;
+        let child = quiet(&mut command)
+            .stdin(Stdio::null()).stderr(log.try_clone()?).stdout(log).spawn()?;
+        self.broker = native.is_some().then_some(marker);
         #[cfg(windows)]
         let pid = child.id();
         self.process = Some(Process::Child(child));
@@ -719,6 +762,7 @@ impl Receiver {
             p.stop()?;
         }
         self.process = None;
+        if let Some(path) = self.broker.take() { let _ = fs::remove_file(path); }
         self.gateway_port = None;
         self.endpoint.clear();
         Ok(())

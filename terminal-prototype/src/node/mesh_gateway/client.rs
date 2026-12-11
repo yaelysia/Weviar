@@ -1,8 +1,9 @@
 use super::{mesh, projects, wire::*, Node};
-use super::super::transport::{quiet, Transport};
+use super::super::transport::{broker, quiet, Transport};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -74,10 +75,52 @@ impl<T:Write> Write for TimedIo<'_,T> {
     fn flush(&mut self)->io::Result<()> {with_io(&self.progress,||self.inner.flush())}
 }
 
+pub(super) enum FlightInput {
+    Pipe(ChildStdin),
+    Socket(TcpStream),
+}
+impl Write for FlightInput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self { Self::Pipe(pipe) => pipe.write(bytes), Self::Socket(socket) => socket.write(bytes) }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self { Self::Pipe(pipe) => pipe.flush(), Self::Socket(socket) => socket.flush() }
+    }
+}
+impl Drop for FlightInput {
+    fn drop(&mut self) {
+        if let Self::Socket(socket) = self { let _ = socket.shutdown(Shutdown::Write); }
+    }
+}
+pub(super) enum FlightOutput {
+    Pipe(ChildStdout),
+    Socket(TcpStream),
+}
+impl Read for FlightOutput {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self { Self::Pipe(pipe) => pipe.read(bytes), Self::Socket(socket) => socket.read(bytes) }
+    }
+}
+enum Link {
+    Child(Mutex<Child>),
+    Socket(TcpStream),
+}
+impl Link {
+    fn abort(&self) {
+        match self {
+            Self::Child(child) => { let _ = child.lock().unwrap().kill(); }
+            Self::Socket(socket) => { let _ = socket.shutdown(Shutdown::Both); }
+        }
+    }
+    fn reap(&self) {
+        if let Self::Child(child) = self { let _ = child.lock().unwrap().wait(); }
+    }
+}
+
 pub(super) struct Flight {
-    pub(super) input: Option<ChildStdin>,
-    pub(super) output: ChildStdout,
-    child: Arc<Mutex<Child>>,
+    pub(super) input: Option<FlightInput>,
+    pub(super) output: FlightOutput,
+    link: Arc<Link>,
     timer: Option<mpsc::Sender<()>>,
     member_watch: Option<mpsc::Sender<()>>,
     idle_watch: Option<IdleWatch>,
@@ -91,6 +134,26 @@ impl Flight {
 
     pub(super) fn connect_for(state: &Path, target: &str, timeout: Duration) -> Result<Self> {
         ensure!(hex(target,64), "织域设备地址无效。");
+        let end = Instant::now() + timeout;
+        let started = Instant::now();
+        if let Some((socket, route, reused)) = broker::open(state, target, end)? {
+            network_stage("resident_open", started);
+            match route {
+                b'D' => eprintln!("Weviar native path direct"),
+                b'R' => eprintln!("Weviar native path relay"),
+                _ => {},
+            }
+            if std::env::var_os("WEVIAR_NETWORK_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                eprintln!("Weviar network connection {}", if reused { "reused" } else { "new" });
+            }
+            let input = FlightInput::Socket(socket.try_clone()?);
+            let output = FlightOutput::Socket(socket.try_clone()?);
+            let link = Arc::new(Link::Socket(socket));
+            let watched = link.clone();
+            let timer = deadline(broker::remaining(end)?, move || watched.abort());
+            return Ok(Self { input: Some(input), output, link, timer: Some(timer),
+                member_watch: None, idle_watch: None, relay: None });
+        }
         let started = Instant::now();
         let binary = Transport::new(state).ensure()?;
         network_stage("pigeons_ensure", started);
@@ -98,23 +161,19 @@ impl Flight {
         let mut child = quiet(Command::new(binary).args(["fly","--stdio",target]))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
         network_stage("pigeons_spawn", started);
-        let input = child.stdin.take();
-        let output = child.stdout.take().context("设备连接缺少输出。")?;
-        let child = Arc::new(Mutex::new(child));
-        let watched = child.clone();
-        let timer=deadline(timeout,move || {
-            let _ = watched.lock().unwrap().kill();
-        });
-        Ok(Self { input, output, child, timer: Some(timer), member_watch: None, idle_watch:None, relay:None })
+        let input = child.stdin.take().map(FlightInput::Pipe);
+        let output = FlightOutput::Pipe(child.stdout.take().context("设备连接缺少输出。")?);
+        let link = Arc::new(Link::Child(Mutex::new(child)));
+        let watched = link.clone();
+        let timer=deadline(end.saturating_duration_since(Instant::now()), move || watched.abort());
+        Ok(Self { input, output, link, timer: Some(timer), member_watch: None, idle_watch:None, relay:None })
     }
 
     fn projects(&mut self, state:&Path, local:&mesh::Profile, target:&mesh::Profile) {
         self.timer.take();
         self.watch_members(state,local,target,None);
-        let child=self.child.clone();
-        self.idle_watch=Some(IdleWatch::new(Duration::from_secs(15),move || {
-            let _=child.lock().unwrap().kill();
-        }));
+        let link=self.link.clone();
+        self.idle_watch=Some(IdleWatch::new(Duration::from_secs(15),move || link.abort()));
     }
 
     pub(super) fn watch_members(&mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile,
@@ -125,13 +184,13 @@ impl Flight {
         self.member_watch = Some(done);
         let (state, local, target) = (state.to_path_buf(), local.clone(), target.clone());
         let relay = relay.cloned();
-        let child = self.child.clone();
+        let link = self.link.clone();
         thread::spawn(move || {
             while stopped.recv_timeout(Duration::from_secs(1)) == Err(mpsc::RecvTimeoutError::Timeout) {
                 let live = mesh::enrollments_active(&state, &local, &target).unwrap_or(false)
                     && relay.as_ref().is_none_or(|p| mesh::enrollments_active(&state, &local, p).unwrap_or(false));
                 if !live {
-                    let _ = child.lock().unwrap().kill();
+                    link.abort();
                     break;
                 }
             }
@@ -156,10 +215,10 @@ impl Flight {
         socket.set_write_timeout(None)?;
         let mut upstream = self.input.take().context("中转连接缺少输入。")?;
         let mut incoming = socket.try_clone()?;
-        let child = self.child.clone();
+        let link = self.link.clone();
         let read = thread::spawn(move || {
             let result = pump(&mut incoming, &mut upstream);
-            let _ = child.lock().unwrap().kill();
+            link.abort();
             result
         });
         let result = pump(&mut self.output, &mut socket);
@@ -199,9 +258,8 @@ impl Drop for Flight {
         self.member_watch.take();
         self.idle_watch.take();
         self.input.take();
-        let mut child = self.child.lock().unwrap();
-        if !matches!(child.try_wait(),Ok(Some(_))) { let _ = child.kill(); }
-        let _ = child.wait();
+        self.link.abort();
+        self.link.reap();
     }
 }
 

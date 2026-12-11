@@ -172,7 +172,7 @@ impl Node {
             message: String::new(),
             generation: 0,
         };
-        let transport = Arc::new(Transport::new(state));
+        let transport = Arc::new(Transport::for_app(state, app));
         let factory = transport.clone();
         let peers = Peers::open(
             state.to_owned(),

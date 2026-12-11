@@ -220,13 +220,23 @@ fn publish_broker(path: &Path, port: u16, secret: &[u8; 32]) -> Result<()> {
 
 async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) -> Result<()> {
     socket.set_nodelay(true)?;
-    let mut header = [0u8; 100];
+    let mut header = [0u8; 104];
     tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut header)).await??;
     let different = header[4..36].iter().zip(secret).fold(0u8, |a, (b, s)| a | (*b ^ s));
     ensure!(&header[..4] == MAGIC && different == 0, "invalid local broker request");
-    let target: EndpointId = std::str::from_utf8(&header[36..])?.parse()?;
+    let target: EndpointId = std::str::from_utf8(&header[36..100])?.parse()?;
     ensure!(target != pool.endpoint.id(), "local broker target is self");
-    let opened = match tokio::time::timeout(DIAL_TIMEOUT, pool.open(EndpointAddr::new(target))).await {
+    let millis = u32::from_be_bytes(header[100..].try_into().unwrap());
+    ensure!(millis > 0, "empty broker deadline");
+    let budget = Duration::from_millis(u64::from(millis)).min(DIAL_TIMEOUT);
+    // A caller with a shorter relay deadline or a closed local connection
+    // must not leave an abandoned network dial running in the broker.
+    let mut early = [0u8; 1];
+    let result = tokio::select! {
+        result = tokio::time::timeout(budget, pool.open(EndpointAddr::new(target))) => result,
+        _ = socket.read(&mut early) => bail!("local broker client closed or sent early bytes"),
+    };
+    let opened = match result {
         Ok(Ok(opened)) => opened,
         _ => {
             let _ = socket.write_all(b"E??").await;
@@ -382,7 +392,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (socket, _) = listener.accept().await.unwrap();
-        let mut request = [0u8; 100];
+        let mut request = [0u8; 104];
         request[..4].copy_from_slice(MAGIC);
         client.write_all(&request).await.unwrap();
         assert!(local_stream(socket, pool.clone(), [1; 32]).await.is_err());

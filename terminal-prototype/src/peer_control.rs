@@ -226,6 +226,11 @@ pub(crate) fn selected_route(line: &[u8]) -> Option<&'static str> {
         line
     };
     let log = String::from_utf8_lossy(raw);
+    match log.trim_end() {
+        "Weviar native path direct" => return Some("direct"),
+        "Weviar native path relay" => return Some("relay"),
+        _ => {},
+    }
     if log.trim_end().strip_prefix("Weviar member relay ").is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Some("member_relay");
     }
