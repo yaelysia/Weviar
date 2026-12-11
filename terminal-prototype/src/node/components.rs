@@ -137,13 +137,15 @@ fn registered_skill(path: &Path, prefix: &str, include_legacy: bool) -> bool {
 
 pub fn install_skill(app: &Path, state: &Path, agent: &str) -> Result<Value> {
     let path = skill(agent)?;
-    install_skill_files(&app.join("skills").join(SKILL_NAME), path.parent().unwrap(), &invocation(state))?;
+    let destination = path.parent().unwrap();
+    let command = invocation(state);
+    install_skill_files(&app.join("skills").join(SKILL_NAME), destination, &command)?;
+    retire_legacy_skill(destination, &data_home()?.join("retired-skills"), &command)?;
     Ok(json!({"accepted":true,"skill":path}))
 }
 
 pub fn install_agent(app: &Path, state: &Path, agent: &str, port: u16) -> Result<Value> {
-    if agent == "claude-code" {
-        let cli = claude_cli().context("执行账户未找到 Claude Code CLI")?;
+    if let Some(cli) = (agent == "claude-code").then(claude_cli).flatten() {
         let runtime = app.join("runtime/python.exe");
         let python = if cfg!(windows) && runtime.is_file() { runtime } else {
             executable(if cfg!(windows) { "python.exe" } else { "python3" }).context("找不到 Claude 组件的 Python 运行时")?
@@ -154,6 +156,26 @@ pub fn install_agent(app: &Path, state: &Path, agent: &str, port: u16) -> Result
         super::update::output(&mut cmd,15,65536).context("无法安装当前账户的 Claude Code MCP")?;
     }
     install_skill(app,state,agent)
+}
+
+fn retire_legacy_skill(destination: &Path, archive: &Path, command: &str) -> Result<()> {
+    let legacy = destination.with_file_name(LEGACY_SKILL_NAME);
+    let entry = legacy.join("SKILL.md");
+    if !fs::symlink_metadata(&legacy).is_ok_and(|m| m.is_dir() && crate::storage::batch::ordinary(&m))
+        || !fs::symlink_metadata(&entry).is_ok_and(|m| m.is_file() && crate::storage::batch::ordinary(&m))
+        || !registered_skill(&entry, &format!("{command} "), false)
+    {
+        return Ok(());
+    }
+    // Preserve user additions while removing this installation from discovery.
+    private_directory(archive)?;
+    ensure!(crate::storage::batch::ordinary(&fs::symlink_metadata(archive)?),
+        "旧 Skill 的存放目录不能是链接。");
+    let retired = tempfile::Builder::new().prefix("skill-").tempdir_in(archive)?;
+    fs::rename(legacy, retired.path().join("previous"))
+        .context("新版 Skill 已安装，无法移出旧托管 Skill，请检查目录权限。")?;
+    let _ = retired.keep();
+    Ok(())
 }
 
 fn install_skill_files(source:&Path,destination:&Path,command:&str)->Result<()> {
@@ -202,8 +224,13 @@ fn install_skill_files(source:&Path,destination:&Path,command:&str)->Result<()> 
         }
     }
     for (path,text) in pending {
-        private_directory(path.parent().unwrap())?;
-        atomic(&path,text.as_bytes(),false)?;
+        let parent = path.parent().unwrap();
+        private_directory(parent).with_context(|| {
+            format!("无法创建 Weviar Skill 目录 {}，请核对节点运行账户的写权限。", parent.display())
+        })?;
+        atomic(&path,text.as_bytes(),false).with_context(|| {
+            format!("无法写入 Weviar Skill 文件 {}，请核对节点运行账户的写权限。", path.display())
+        })?;
     }
     Ok(())
 }
@@ -411,6 +438,28 @@ mod skill_tests {
         fs::create_dir(target.parent().unwrap()).unwrap();
         fs::write(&target, "Personal skill").unwrap();
         assert!(!registered_skill(&target, "fixture ", true));
+    }
+
+    #[test]
+    fn retired_skill_preserves_files_and_requires_the_current_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let skills = temp.path().join("skills");
+        let legacy = skills.join(LEGACY_SKILL_NAME);
+        let destination = skills.join(SKILL_NAME);
+        let archive = temp.path().join("retired-skills");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("SKILL.md"), format!("{MARKER}\nfixture devices\n")).unwrap();
+        fs::write(legacy.join("personal.md"), "user notes").unwrap();
+        retire_legacy_skill(&destination, &archive, "other-node").unwrap();
+        assert!(legacy.is_dir());
+        assert!(!archive.exists());
+
+        retire_legacy_skill(&destination, &archive, "fixture").unwrap();
+        retire_legacy_skill(&destination, &archive, "fixture").unwrap();
+        assert!(!legacy.exists());
+        let retired: Vec<_> = fs::read_dir(archive).unwrap().collect::<std::io::Result<_>>().unwrap();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(fs::read_to_string(retired[0].path().join("previous/personal.md")).unwrap(), "user notes");
     }
 
     #[test]

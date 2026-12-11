@@ -98,6 +98,13 @@ def main():
             return result['id']
         def text(key,message):
             cc.rpc('cc-write',key,message.encode());time.sleep(.4);cc.rpc('cc-write',key,b'\r')
+        def chat(view,message):
+            key=view['terminal']
+            end=time.monotonic()+10
+            while not cc.prompt_ready(cc.rpc('cc-screen',key).get('screen')) and time.monotonic()<end:
+                time.sleep(.1)
+            receipt=cc.operate(pid,dict(action='message',session=view['session'],terminal=key,text=message))
+            assert receipt.get('accepted'), repr(screen(key)[-850:])
         def stop(key):
             if cc.rpc('cc-stop',key).get('ended'):
                 return
@@ -113,13 +120,15 @@ def main():
             assert cc.open_session(pid,sid,False,35,110)['terminal']==key
             wait_for(key,r'shortcuts|for commands|what.*work|Claude Code\s+v')
             assert cc.active_cli(sid), 'Live CLI not recognized'
-            text(key,'WebHistoryFixture')
+            chat(view,'WebHistoryFixture')
             wait_for(key,'Fixture reply')
             transcript=next(config.glob('projects/*/'+sid+'.jsonl'))
             end=time.monotonic()+12
             while time.monotonic()<end and 'Fixture reply' not in transcript.read_text():time.sleep(.15)
             assert 'Fixture reply' in transcript.read_text()
-            activity=Path(view['run'])/'activity.json'
+            history=cc.chat_page(pid,sid)
+            assert {'WebHistoryFixture','Fixture reply'} <= {m['text'] for m in history['messages']}
+            activity=Path(view['run'])/'sessions'/sid/'activity.json'
             end=time.monotonic()+8
             while time.monotonic()<end and wb.read(activity,{}).get('event')!='UserPromptSubmit':
                 time.sleep(.1)
@@ -129,7 +138,7 @@ def main():
                 usage.return_value={'usage':{'five_hour':{'utilization':100,'resets_at':time.time()+15}}}
                 cc.resume_limit(view['route'],view)
                 waiting=wb.read(Path(view['run'])/'waiting.json')
-                assert waiting, {name:wb.read(Path(view['run'])/name) for name in ('activity.json','limit.json','handled.json','input.json')}
+                assert waiting, {name:cc.run_event(view,name) for name in ('activity.json','limit.json')}
                 wb.bridge.save(Path(view['run'])/'waiting.json',{**waiting,'after':time.time()-1})
                 usage.return_value={'usage':{'five_hour':{'utilization':0},'seven_day':{'utilization':20}}}
                 cc.resume_limit(view['route'],view)
@@ -155,6 +164,19 @@ def main():
             assert sid in {x['session_id'] for x in wb.sessions.catalog(pid,True)['sessions']}
             again=cc.open_session(pid,sid,False,35,110);keys.append(again['terminal'])
             wait_for(again['terminal'],'TerminalFollowupFixture')
+            tail=cc.chat_page(pid,sid,after=history['after'],source=history['source'])
+            assert 'TerminalFollowupFixture' in [m['text'] for m in tail['messages']]
+            chat(again,'/model')
+            wait_for(again['terminal'],r'(select|choose).{0,12}model')
+            cc.rpc('cc-write',again['terminal'],b'\x1b')
+            followup='网页继续对话\n保留换行'+'长消息测试'*420
+            chat(again,followup)
+            end=time.monotonic()+12
+            while time.monotonic()<end:
+                rows=cc.chat_page(pid,sid,after=tail['after'],source=tail['source'])['messages']
+                if followup in [m['text'] for m in rows] and rows[-1]['kind']=='assistant':break
+                time.sleep(.2)
+            assert followup in [m['text'] for m in rows] and rows[-1]['kind']=='assistant',rows
             print('Web -> ordinary CLI picker -> web, same session ID and terminal follow-up: OK',flush=True)
             stop(again['terminal'])
             old=str(uuid.uuid4())
@@ -192,7 +214,7 @@ def main():
             wait_for(picker,r'❯\s*Legacy(?:HistoryFixture|SecondQuestion)')
             cc.rpc('cc-write',picker,b'\r')
             wait_for(picker,'Space to preview|LegacyAnswerTwo')
-            if 'Space to preview' in screen(picker):
+            if 'space to preview' in screen(picker).lower():
                 cc.rpc('cc-write',picker,b'\r')
             wait_for(picker,'LegacyAnswerTwo')
             assert cc.active_cli(old)

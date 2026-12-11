@@ -467,7 +467,7 @@ def standalone_path(path):
     return path.startswith('/api/sync-') or path in STANDALONE_PATHS
 
 
-NODE_CC_ASSETS = frozenset(('/assets/cc.js','/assets/cc.css','/assets/xterm.js','/assets/xterm.css',
+NODE_CC_ASSETS = frozenset(('/assets/cc.js','/assets/cc-chat.js','/assets/cc.css','/assets/xterm.js','/assets/xterm.css','/assets/markdown-it.min.js',
                             '/assets/usage-ui.css','/assets/usage-ui.js','/assets/reset-cards.js','/assets/native-commands.zh-CN.js'))
 
 
@@ -553,7 +553,7 @@ class Handler(HTTPHandler):
                 self.send_value(200, page, 'text/html; charset=utf-8')
             elif url.path == '/assets/reset-cards.js':
                 self.send_value(200,(WEB/'reset-cards.js').read_bytes(),'application/javascript')
-            elif wb.NODE_STATE and url.path in ('/assets/cc.js','/assets/cc.css','/assets/xterm.js','/assets/xterm.css'):
+            elif wb.NODE_STATE and url.path in ('/assets/cc.js','/assets/cc-chat.js','/assets/cc.css','/assets/xterm.js','/assets/xterm.css'):
                 name = url.path.rsplit('/',1)[1]
                 source = (WEB / 'vendor' if name.startswith('xterm.') else WEB) / name
                 self.send_value(200, source.read_bytes(), 'text/css' if name.endswith('.css') else 'application/javascript')
@@ -589,6 +589,11 @@ class Handler(HTTPHandler):
                     self.send_value(200,cc_terminal.catalog(project))
                 else:
                     self.send_value(200, sessions.catalog(project,refresh=query.get('refresh',['0'])[0].lower() in ('1','true')))
+            elif wb.NODE_STATE and url.path == '/api/cc-messages':
+                import cc_terminal
+                offsets = {key:int(query[key][0]) for key in ('before','after') if key in query}
+                self.send_value(200,cc_terminal.chat_page(query.get('id',[''])[0],query.get('session',[''])[0],
+                                                          source=query.get('source',[None])[0],**offsets))
             elif wb.NODE_STATE and url.path == '/api/cc-files':
                 import cc_terminal
                 self.send_value(200,cc_terminal.session_files(query.get('id',[''])[0],query.get('session',[''])[0]))

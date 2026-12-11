@@ -81,6 +81,11 @@ pub(super) fn handle(op:&str,id:&str,stream:&mut TcpStream,entries:&Registry)->i
     if !valid_id(id) {return Err(error("Invalid terminal session ID"));}
     let entry=entries.lock().unwrap().get(id).cloned();
     if entry.is_none() && matches!(op, "cc-screen" | "cc-stop") {
+        // Read the second frame before closing, even if the PTY was reaped
+        // while the dashboard was disconnected.
+        if op == "cc-screen" {
+            object(stream)?;
+        }
         return Ok(json!({"ended":true}).to_string());
     }
     let entry=entry.ok_or_else(||error("Session already ended"))?;

@@ -904,9 +904,9 @@ def verify(package, require_rclone=False, browser=False):
             assert 'projects' in projects and 'csrf' not in projects
             verify_project_claude(opener, f'http://127.0.0.1:{component["port"]}', claude_state, root)
             toolset_before=verify_agent_discovery(opener,origin)
-            for name in ('cc.js','cc.css','xterm.js','xterm.css','reset-cards.js','native-commands.zh-CN.js','usage-ui.js'):
+            for name in ('cc.js','cc-chat.js','cc.css','markdown-it.min.js','xterm.js','xterm.css','reset-cards.js','native-commands.zh-CN.js','usage-ui.js'):
                 web_root=app/'app/web'
-                asset=(web_root/'vendor' if name.startswith('xterm.') else web_root)/name
+                asset=(web_root/'vendor' if name.startswith(('xterm.','markdown-it.')) else web_root)/name
                 with opener.open(dashboard + '/assets/'+name, timeout=5) as response:
                     assert response.read()==asset.read_bytes(), f'Packaged Claude asset mismatch: {name}'
             if bundled_rclone:

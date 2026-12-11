@@ -91,8 +91,7 @@ def _transcript_entry(path, modified, size):
                 'last_modified':modified//1_000_000,'has_messages':True}
 
 
-def transcript_sessions(project=None):
-    root = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home()/'.claude')/'projects'
+def _project_directories(project):
     directories = None
     if project is not None:
         directories = {Path(project).resolve()}
@@ -104,6 +103,16 @@ def transcript_sessions(project=None):
                                    if item.startswith(b'worktree '))
             except (OSError,subprocess.SubprocessError):
                 pass
+    return directories
+
+
+def _transcript_root():
+    return Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home()/'.claude')/'projects'
+
+
+def transcript_sessions(project=None):
+    root = _transcript_root()
+    directories = _project_directories(project)
     rows = []
     for path in root.glob('*/*.jsonl'):
         try:
@@ -114,6 +123,21 @@ def transcript_sessions(project=None):
         except (OSError, RuntimeError):
             continue
     return rows
+
+
+def project_transcript(project, identifier):
+    """Locate only the main log owned by this project or one of its worktrees."""
+    identifier = str(uuid.UUID(identifier))
+    for path in _transcript_root().glob('*/' + identifier + '.jsonl'):
+        if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+            continue
+        stat = path.stat()
+        entry = _transcript_entry(path, stat.st_mtime_ns, stat.st_size)
+        if entry:
+            cwd = Path(entry['cwd']).resolve()
+            if cwd == project.resolve() or cwd in _project_directories(project):
+                return path
+    return None
 
 
 def session_workspaces():

@@ -288,8 +288,9 @@ async function exerciseNode() {
 
 async function exerciseClaude() {
     const byId = id => document.getElementById(id);
-    let registered = false, opened, holdWrite, failWrite=false, reads=0;
-    const writes=[];
+    let registered = false, opened, holdWrite, failWrite=false, failOpen=true, reads=0;
+    const writes=[], submissions=[];
+    let menu=false, screenRevision=1;
     window.fetch = async (url, options={}) => {
         const u = new URL(url, 'https://fixture.invalid');
         const body = options.body ? JSON.parse(options.body) : null;
@@ -304,9 +305,22 @@ async function exerciseClaude() {
         } else if (u.pathname === '/api/projects') {
             data = {projects:registered?[{id:'fixture',workspace:'/exec/项目甲',name:'项目甲'}]:[],selected:'fixture'};
         } else if (u.pathname === '/api/sessions') data = {sessions:[]};
-        else if (u.pathname === '/api/cc-open') {opened=body;data={terminal:'fixture-pty',session:body.session};}
+        else if(u.pathname==='/api/cc-messages'){
+            data={source:'fixture',before:0,after:2,messages:[
+                {id:'1',kind:'user',text:'从命令行发来'},
+                {id:'2',kind:'assistant',text:'**原生历史**\n\n<script>alert(1)<\/script>'}
+            ]};
+        }
+        else if (u.pathname === '/api/cc-open') {
+            if(failOpen)throw Error('另一个 Claude 终端');
+            opened=body;data={terminal:'fixture-pty',session:body.session};
+        }
         else if (u.pathname === '/api/cc-terminal' && body.action==='screen') {
-            reads++;data={revision:1,rows:30,cols:100,screen:'Claude Code'};
+            reads++;data={revision:screenRevision,rows:30,cols:100,prompt_ready:!menu,
+                screen:menu?'Select model · Enter to confirm':'Claude Code'};
+        } else if(u.pathname==='/api/cc-terminal' && body.action==='message'){
+            submissions.push(body);
+            data={accepted:true};
         } else if (u.pathname === '/api/cc-terminal' && body.action==='write') {
             writes.push(body);
             if(holdWrite)await holdWrite;
@@ -327,8 +341,28 @@ async function exerciseClaude() {
     byId('choose-folder').click();
     await until(()=>registered && !byId('new-session').disabled,'登记失败');
     byId('new-session').click();
+    await until(()=>byId('error').textContent.includes('另一个 Claude 终端'),'缺少占用提示');
+    if(byId('terminal-status').textContent.includes('正在打开'))throw Error('打开失败后仍在等待');
+    failOpen=false;
+    byId('new-session').click();
     await until(()=>opened && !byId('attach').disabled,'新终端没有启动');
     if(!opened.session || !opened.new || opened.id!=='fixture')throw Error('启动参数错误');
+    await until(()=>byId('messages').querySelector('strong')?.textContent==='原生历史','原生历史没有渲染');
+    if(byId('messages').querySelector('script')||!byId('native-panel').inert)throw Error('历史展示不安全，或默认展开了原生交互');
+    const editor=byId('message-input');
+    editor.value='在本地编辑\n第二行';editor.dispatchEvent(new Event('input'));
+    editor.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true}));
+    editor.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',shiftKey:true}));
+    await Promise.resolve();
+    if(writes.length||submissions.length)throw Error('本地编辑或输入法确认触发终端按键');
+    byId('send-button').click();
+    await until(()=>!editor.value && submissions.length===1,'聊天提交失败');
+    if(submissions[0].text!=='在本地编辑\n第二行'||submissions[0].session!==opened.session)throw Error('提交内容或会话错误');
+    menu=true;screenRevision++;refreshScreen();
+    await until(()=>!byId('native-panel').inert&&byId('translation').textContent.includes('模型选择'),'原生菜单没有中文说明');
+    menu=false;screenRevision++;refreshScreen();
+    await until(()=>byId('native-panel').inert,'菜单结束后没有回到聊天');
+    byId('show-terminal').click();
     let release;
     holdWrite=new Promise(resolve=>{release=resolve});
     term.input('a');

@@ -604,6 +604,18 @@ mod protocol_tests {
     use super::*;
 
     #[test]
+    fn ended_cc_screen_consumes_its_request_body() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        write_frame(&mut client, b"{}").unwrap();
+        write_frame(&mut client, b"next").unwrap();
+        let reply = terminal_rpc::handle("cc-screen", "0123456789abcdef", &mut server, &Registry::default()).unwrap();
+        assert_eq!(reply, r#"{"ended":true}"#);
+        assert_eq!(read_frame(&mut server).unwrap(), b"next");
+    }
+
+    #[test]
     fn ping_negotiates_a_protocol_and_accepts_legacy_clients() {
         for (header, expected) in [("token ping ", "+"), ("token ping  1", "+1")] {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

@@ -24,13 +24,15 @@ function button(text,fn){const b=node('button','',text);b.type='button';b.onclic
 function query(path,params){return path+'?'+new URLSearchParams(params)}
 function terminalApi(target,action,extra={}){return request('/api/cc-terminal',{...target,action,...extra})}
 function resetView(){
+    closeChat();
     selection++;opened=null;revision=null;term.reset();$('empty').hidden=false;$('title').textContent='选择会话';
     $('wait-row').hidden=true;
     $('translation').textContent='';$('terminal-status').textContent='';setControls();
 }
 function setControls(){
-    for(const b of [...document.querySelectorAll('[data-command],[data-key]'),$('mention'),$('attach'),$('session-files'),$('stop')])b.disabled=!opened;
+    for(const b of [...document.querySelectorAll('[data-command],[data-key]'),$('mention'),$('attach'),$('session-files'),$('stop'),$('show-terminal')])b.disabled=!opened;
     $('new-session').disabled=$('settings-open').disabled=!project;
+    updateComposer();
 }
 function saveLocation(sid){
     const next=new URL(location.href);
@@ -40,12 +42,16 @@ function saveLocation(sid){
 }
 async function selectProject(id,save=true){
     resetView();project=id;const p=projects.find(x=>x.id===id);
+    $('project-name').textContent=p?.name||'Claude Code';
+    restoreDraft();
     $('project-path').textContent=p?.workspace||'';$('projects').value=id;setControls();
     if(save)saveLocation(null);await listHistory();
 }
 async function loadProjects(preferred=project,save=true){
     const data=await request('/api/projects');projects=data.projects;
-    $('projects').replaceChildren(...projects.map(p=>new Option(p.name+' — '+p.workspace,p.id)));
+    $('projects').replaceChildren(...projects.map(p=>{
+        const option=new Option(p.name,p.id);option.title=p.workspace;return option;
+    }));
     const chosen=projects.find(p=>p.id===preferred)?.id||data.selected||projects[0]?.id||'';
     await selectProject(chosen,save);renderQuota(data.quota);
 }
@@ -58,7 +64,9 @@ async function listHistory(){
     $('history').replaceChildren(...data.sessions.map(row=>{
         const b=button(row.title||row.session_id,()=>openSession(row.session_id,false,row.title));
         b.title=[row.cwd,row.session_id].filter(Boolean).join('\n');
-        b.setAttribute('aria-current',String(row.session_id===opened?.session));return b;
+        b.setAttribute('aria-current',String(row.session_id===chat?.session));
+        if(row.session_id===chat?.session && row.title)$('title').textContent=row.title;
+        return b;
     }));
 }
 function size(){
@@ -70,14 +78,21 @@ function size(){
 async function openSession(sid,fresh,title){
     if(!project)return;
     resetView();toast('');const seq=selection,id=project;
-    $('terminal-status').textContent='正在打开原生终端…';
-    const data=await request('/api/cc-open',{id,session:sid,new:fresh,...size()});
+    openChat(id,sid,title);
+    chat.newSession=fresh;
+    $('terminal-status').textContent='正在连接 Claude…';
+    let data;
+    try{data=await request('/api/cc-open',{id,session:sid,new:fresh,...size()})}
+    catch(e){
+        if(seq===selection&&id===project){chat.disconnected=true;$('terminal-status').textContent='';toast(e.message);updateComposer()}
+        return;
+    }
     if(seq!==selection||id!==project)return;
     opened={id,session:data.session,terminal:data.terminal};revision=null;
-    $('empty').hidden=true;$('title').textContent=title||'Claude Code';
-    $('terminal-status').textContent=device+' · 在命令行接续前请先退出本终端';setControls();saveLocation(sid);
+    $('terminal-status').textContent='正在就绪…';setControls();saveLocation(sid);
     if(innerWidth<=720)document.body.classList.add('compact');
-    refreshScreen();await resize();term.focus();await listHistory();
+    refreshScreen();await resize();
+    if(seq===selection){$('message-input').focus();run(listHistory)()}
 }
 async function resize(){
     const target=opened;if(!target)return;
@@ -133,7 +148,7 @@ async function flushInput(queue){
         queue.pending.length=0;queue.sending=null;
     }
 }
-term.onData(write);
+term.onData(data=>{if(!$('native-panel').inert)write(data)});
 function helpForScreen(){
     const b=term.buffer.active,lines=[];
     for(let i=Math.max(0,b.length-term.rows);i<b.length;i++)lines.push(b.getLine(i)?.translateToString(true)||'');
@@ -165,10 +180,10 @@ function refreshScreen(delay=0){
 }
 document.addEventListener('visibilitychange',()=>{if(opened)refreshScreen()});
 async function pollScreen(){
-    const target=opened;
+    let target=opened;
     const started=performance.now();
     readingScreen=true;screenRequested=false;nextScreenAt=Infinity;
-    let delay=180;
+    let delay=$('native-panel').inert?480:180;
     try{
         if(target&&!document.hidden){
             const frame=await terminalApi(target,'screen',{revision});
@@ -176,16 +191,20 @@ async function pollScreen(){
                 $('wait-row').hidden=!frame.quota_wait;
                 if(frame.quota_wait)$('wait-status').textContent='等待五小时额度恢复 · '+time(frame.quota_wait*1000)+' 复查';
                 if(frame.session&&frame.session!==target.session){
-                    project=frame.project;opened={...target,id:project,session:frame.session};saveLocation(frame.session);
-                    $('projects').value=project;run(listHistory)();
+                    closeChat();
+                    project=frame.project;opened={...target,id:project,session:frame.session};target=opened;
+                    openChat(project,frame.session,'继续会话');saveLocation(frame.session);
+                    const selected=projects.find(p=>p.id===project);
+                    $('projects').value=project;$('project-name').textContent=selected?.name||'Claude Code';
+                    $('project-path').textContent=selected?.workspace||'';run(listHistory)();
                 }
-                if(frame.ended){resetView();$('terminal-status').textContent='终端已结束，可在历史中继续';await listHistory()}
-                else if(frame.revision!==revision){
+                if(frame.ended){endChat();run(listHistory)()}
+                else if(frame.revision!==revision && typeof frame.screen==='string'){
                     revision=frame.revision;
-                    delay=32;
+                    delay=$('native-panel').inert?200:32;
                     if(term.cols!==frame.cols||term.rows!==frame.rows)term.resize(frame.cols,frame.rows);
-                    term.write(frame.screen,()=>{if(opened===target)$('translation').textContent=helpForScreen()});
-                }
+                    term.write(frame.screen,()=>{if(opened===target)observeFrame(frame)});
+                }else observeFrame(frame);
             }
         }
         if(performance.now()<inputUntil)delay=Math.max(0,32-(performance.now()-started));
@@ -213,33 +232,32 @@ $('choose-folder').onclick=run(async()=>{if(!folder)return;$('choose-folder').di
 $('projects').onchange=run(()=>selectProject($('projects').value));$('refresh').onclick=run(listHistory);
 $('new-session').onclick=run(()=>openSession(crypto.randomUUID(),true,'新会话'));
 $('stop').onclick=run(async()=>{const target=opened;if(!target||!confirm('结束当前 CLI 进程？正在执行的操作会停止，聊天记录会保留。'))return;
-    const result=await terminalApi(target,'stop');if(target===opened){if(result.ended){resetView();await listHistory()}
-        else{$('terminal-status').textContent='请在原生终端完成退出确认，或输入 /exit。';term.focus()}}});
+    const result=await terminalApi(target,'stop');if(target===opened){if(result.ended){endChat();await listHistory()}
+        else showNative('请在原生终端完成退出确认，或输入 /exit。')}});
 $('sidebar-toggle').onclick=()=>document.body.classList.toggle('compact');
+$('sidebar-close').onclick=()=>document.body.classList.add('compact');
 $('cancel-wait').onclick=run(()=>opened&&terminalApi(opened,'cancel-wait'));
 for(const b of document.querySelectorAll('[data-close]'))b.onclick=()=>b.closest('dialog').close();
-// Shortcuts insert native commands. Enter always belongs to the person at the terminal.
 for(const b of document.querySelectorAll('[data-command]')){
-    b.title='在终端插入 /'+b.dataset.command;
-    b.onclick=()=>{term.paste('/'+b.dataset.command);term.focus();$('translation').textContent='已填入 /'+b.dataset.command+'，按回车确认。'};
+    b.title='打开原生 /'+b.dataset.command;
+    b.onclick=run(()=>sendChat('/'+b.dataset.command));
 }
 const keySequences={up:'\x1b[A',down:'\x1b[B',tab:'\t',mode:'\x1b[Z',esc:'\x1b',enter:'\r'};
 for(const b of document.querySelectorAll('[data-key]'))b.onclick=()=>{write(keySequences[b.dataset.key]);term.focus()};
 function commandList(){
     const q=$('command-search').value.toLowerCase();
     $('command-list').replaceChildren(...Object.entries(nativeCommandZh).filter(([name,h])=>(name+h.description).toLowerCase().includes(q))
-        .map(([name,h])=>button('/'+name+'　'+h.description,()=>{if(opened){$('commands').close();term.paste('/'+name+' ');term.focus()}})));
+        .map(([name,h])=>button('/'+name+'　'+h.description,()=>{$('commands').close();insertDraft('/'+name+' ')})));
 }
 $('commands-open').onclick=()=>{commandList();$('commands').showModal();$('command-search').focus()};$('command-search').oninput=commandList;
-$('mention').onclick=()=>{term.paste('@');term.focus()};$('attach').onclick=()=>$('file').click();
+$('mention').onclick=()=>insertDraft('@');$('attach').onclick=()=>$('file').click();
 async function upload(files){
     const target=opened;if(!target)return;
     for(const file of files){
         const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result.split(',')[1]);r.onerror=()=>reject(r.error);r.readAsDataURL(file)});
         const saved=await request('/api/cc-attachment',{...target,name:file.name,data});
-        if(opened!==target)return;term.paste('@'+JSON.stringify(saved.path)+' ');
+        if(opened!==target)return;insertDraft('@'+JSON.stringify(saved.path)+' ');
     }
-    term.focus();
 }
 $('file').onchange=run(e=>{const files=[...e.target.files];e.target.value='';return upload(files)});
 $('session-files').onclick=run(async()=>{const target=opened;if(!target)return;
@@ -248,9 +266,10 @@ $('session-files').onclick=run(async()=>{const target=opened;if(!target)return;
         link.href=query('/api/attachment',{id:target.id,session:target.session,attachment:file.id});link.download=file.name;
         const p=node('p');p.append(link);return p}));
     if(!files.length)$('file-list').textContent='当前会话没有上传的附件';$('files').showModal()});
-$('terminal-pane').ondragover=e=>e.preventDefault();
-$('terminal-pane').ondrop=e=>{e.preventDefault();run(upload)([...e.dataTransfer.files])};
-$('terminal-pane').addEventListener('paste',e=>{if(e.clipboardData.files.length){e.preventDefault();e.stopPropagation();run(upload)([...e.clipboardData.files])}},true);
+const workspace=document.querySelector('.workspace');
+workspace.ondragover=e=>e.preventDefault();
+workspace.ondrop=e=>{e.preventDefault();run(upload)([...e.dataTransfer.files])};
+workspace.addEventListener('paste',e=>{if(e.clipboardData.files.length){e.preventDefault();e.stopPropagation();run(upload)([...e.clipboardData.files])}},true);
 function renderQuota(value){
     const usage=value?.usage||{},display=k=>typeof usage[k]?.utilization==='number'?usage[k].utilization+'%':'—';
     $('quota-status').textContent='五小时额度 '+display('five_hour')+' · 周额度 '+display('seven_day');
@@ -271,7 +290,3 @@ $('save-quota').onclick=run(async()=>{await request('/api/cc-quota-settings',{id
 async function usagePoll(){try{if($('desktop-usage').matches(':popover-open')){current.usage_ledger=await request('/api/token-usage');renderTokenUsage()}}
     catch(e){toast(e.message)}finally{setTimeout(usagePoll,2500)}}
 $('device').textContent='执行设备 · '+device;$('folder-device').textContent='执行设备 · '+device;
-if(innerWidth<=720)document.body.classList.add('compact');setControls();
-run(async()=>{const sid=url.searchParams.get('session'),id=project;await loadProjects(project,false);
-    if(sid&&id===project)await openSession(sid,false,'继续会话')})();
-pollScreen();setTimeout(usagePoll,2500);
