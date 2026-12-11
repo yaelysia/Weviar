@@ -14,5 +14,5 @@ Weviar 把 Windows、Linux 和 macOS 设备连成一个织域。从任一成员�
 
 - [节点使用说明](NODE-README.md) · 安装、入域、终端、存储、项目和升级
 - [Agent 接入](docs/agent.md) · MCP、CLI 和工具发现
-- [开发与发行](AGENTS.md) · 工程边界、构建和验收命令
+- [开发与发行](docs/development.md) · 构建、验收和发版步骤
 - [版本说明](docs/releases/) · 各版本的变更

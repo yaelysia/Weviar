@@ -14,7 +14,7 @@ const pages = [
     [OVERVIEW, '资源总览', 'overview'], [DEVICE, '设备', 'computer'], [PROJECTS, '项目', 'folder'],
     [STORAGE, '存储', 'storage'], [CLOUD, '云盘管理', 'cloud'], [SETTINGS, '本机设置', 'settings']
 ];
-const workKinds = {terminal: 'SSH 终端', sessions: '终端会话', claude: 'Claude Code'};
+const workKinds = {terminal: 'SSH 终端', sessions: '终端会话'};
 const capabilityNames = {'agent.claude-code': 'Claude Code', 'agent.codex': 'Codex'};
 const platform = value => ({windows: 'Windows', linux: 'Linux', darwin: 'macOS'}[value] || '');
 const route = value => ({direct: 'Iroh IP 直连', relay: 'Iroh 公共中继', member_relay: '织域成员中转'}[value] || '未报告');
@@ -58,7 +58,7 @@ function readLayout() {
         for (const row of data.tabs) {
             if (!row || typeof row.kind !== 'string' || !Object.hasOwn(workKinds, row.kind)
                 || typeof row.endpoint !== 'string'
-                || (!endpointPattern.test(row.endpoint) && !(['sessions','claude'].includes(row.kind) && row.endpoint === LOCAL))) continue;
+                || (!endpointPattern.test(row.endpoint) && !(row.kind === 'sessions' && row.endpoint === LOCAL))) continue;
             if (tabs.some(tab => keyFor(tab) === keyFor(row))) continue;
             tabs.push({kind: row.kind, endpoint: row.endpoint, label: String(row.label || '')});
         }
@@ -298,11 +298,10 @@ function canOpenClaude(peer, local = false) {
 
 function claudeLink(peer, local = false) {
     const target = local ? {endpoint:LOCAL,name:snapshot.local.name || '本机'} : peer;
-    const open = button('打开节点控制台', () => {
+    const open = button('打开 Claude Code', () => {
         if (operation) return;
         const tab = window.open('about:blank', '_blank');
         if (tab) tab.opener = null;
-        openTab('claude', target);
         perform({action:'claude-open', endpoint:target.endpoint, connection:target.connection}, result => {
             if (tab && !tab.closed) tab.location.replace(result.url);
             else location.assign(result.url);
@@ -325,7 +324,7 @@ function renderTabs() {
         const group = create('div', '', 'tab-group');
         group.dataset.key = row.key;
         const tab = button(row.label, () => activate(row.key), 'tab');
-        decorateButton(tab, row.icon || (row.key.startsWith('claude:') ? 'code' : 'terminal'));
+        decorateButton(tab, row.icon || 'terminal');
         group.append(tab);
         if (!row.icon) {
             const close = button('×', () => closeTab(row.key), 'close-tab');
@@ -1311,22 +1310,20 @@ function renderWork(tab) {
     }
     $('work-sessions').hidden = true;
     $('work-session-section').hidden = true;
-    $('work-launch-card').hidden = tab.kind !== 'terminal';
+    $('work-launch-card').hidden = false;
     const local = tab.endpoint === LOCAL;
     const peer = findPeer(tab.endpoint);
     const name = local ? snapshot.local.name || '本机' : peer ? peerName(peer) : tab.label || tab.endpoint.slice(0, 12);
     $('work-title').textContent = name + ' · ' + workKinds[tab.kind];
     $('work-crumb').textContent = name + ' › ' + workKinds[tab.kind];
-    updateList('work-icon', tab.kind, () => [consoleIcon(tab.kind === 'claude' ? 'code' : 'terminal')]);
+    updateList('work-icon', tab.kind, () => [consoleIcon('terminal')]);
     $('work-platform').textContent = ['执行设备 ' + name, platform(local ? snapshot.local.platform : peer?.result?.node?.platform)].filter(Boolean).join(' · ');
     badge('work-status', local ? {label:'本机',tone:'good'} : peer ? peerState(peer) : {label: '设备不在列表', tone: 'warn'});
     const key = keyFor(tab);
     const session = terminalResults.get(key);
     let message = '已恢复工作区。重新打开时会新建一个 SSH 连接。';
     if (!peer && !local) message = '当前没有此设备的可用连接。请查看织域成员状态。';
-    else if (tab.kind === 'claude') {
-        message = canOpenClaude(peer,local) ? '使用 ' + name + ' 上的项目目录和 Claude Code 会话。' : '这台设备还没有公布 Claude Code 工作区。';
-    } else if (session?.phase === 'opening') {
+    else if (session?.phase === 'opening') {
         message = '正在请求打开 ' + name + ' 的系统终端…';
     } else if (session?.phase === 'launched') {
         message = '已请求打开本机的系统终端。SSH 是否登录成功，请以终端窗口中的结果为准。';
@@ -1337,20 +1334,16 @@ function renderWork(tab) {
     }
     $('work-message').textContent = message;
     $('work-message').className = 'notice device-message' + (session?.phase === 'failed' ? ' error' : !peer && !local ? ' warn' : '');
-    const command = tab.kind === 'terminal' && peer ? session?.command || peer.result?.ssh_command || '' : '';
-    $('work-command-panel').hidden = tab.kind !== 'terminal';
+    const command = peer ? session?.command || peer.result?.ssh_command || '' : '';
+    $('work-command-panel').hidden = false;
     if ($('work-command').value !== command) $('work-command').value = command;
     $('copy-command').disabled = !command;
     $('work-command-note').textContent = command ? '无法自动打开窗口时，可在本机终端运行此命令。'
         : '尚未取得连接命令，请先探测连接或打开系统终端。';
-    const executable = tab.kind === 'terminal' ? Boolean(peer) : canOpenClaude(peer,local);
+    const executable = Boolean(peer);
     $('work-terminal-open').disabled = !executable || Boolean(operation);
-    if (tab.kind === 'terminal') updateList('work-launch-icon', 'terminal', () => [consoleIcon('terminal')]);
+    updateList('work-launch-icon', 'terminal', () => [consoleIcon('terminal')]);
     updateList('work-actions', [key, peer?.connection, executable, Boolean(operation), Boolean(command)], () => {
-        if (tab.kind === 'claude') {
-            if (!executable) return [];
-            return [claudeLink(peer,local)];
-        }
         const open = toolButton('打开系统终端', 'terminal', () => openTerminal(peer));
         const copy = toolButton('复制连接命令', 'copy', () => $('copy-command').click());
         open.disabled = !executable || Boolean(operation);

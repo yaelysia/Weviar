@@ -473,6 +473,48 @@ fn process_commands() -> Result<Vec<u8>> {
     output(&mut cmd, 8, 32 << 20)
 }
 
+fn process_commands_with_hooks(state: &Path) -> Result<Vec<u8>> {
+    let projects = super::components::claude_state(state)?.join("projects");
+    add_referenced_hook_commands(&projects, process_commands()?)
+}
+
+fn add_referenced_hook_commands(projects: &Path, mut commands: Vec<u8>) -> Result<Vec<u8>> {
+    if !projects.is_dir() {
+        return Ok(commands);
+    }
+    let processes = String::from_utf8_lossy(&commands).to_ascii_lowercase();
+    for project in fs::read_dir(projects)? {
+        let project = project?.path();
+        let mut routes = vec![project.clone()];
+        let sessions = project.join("sessions");
+        if sessions.is_dir() {
+            for route in fs::read_dir(sessions)? {
+                routes.push(route?.path());
+            }
+        }
+        for route in routes {
+            let runs = route.join("terminal-runs");
+            if !runs.is_dir() {
+                continue;
+            }
+            for run in fs::read_dir(runs)? {
+                let run = run?;
+                let name = run.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()) && processes.contains(&name) {
+                    // The CLI references settings.json. The hook interpreter
+                    // and script referenced by that file may still be in an old slot.
+                    let settings = run.path().join("settings.json");
+                    if settings.is_file() {
+                        commands.push(b'\n');
+                        commands.extend(fs::read(settings)?);
+                    }
+                }
+            }
+        }
+    }
+    Ok(commands)
+}
+
 fn prune(versions: &Path, old: &Path, installed: &Path, snapshot: impl FnOnce() -> Result<Vec<u8>>) {
     let Ok(items) = fs::read_dir(versions) else {
         return;
@@ -540,7 +582,7 @@ fn install_archive(app:&Path,state:&Path,pid:u32,workbench:bool,archive:&Path,v:
     report(json!({"phase":"switching","latest":v,"slot":slot}))?;
     switch(app, state, pid, Some((&next, v, &slot)), workbench)?;
     report(json!({"phase":"complete","latest":v,"slot":slot}))?;
-    prune(&versions, app, &next, process_commands);
+    prune(&versions, app, &next, || process_commands_with_hooks(state));
     Ok(())
 }
 
@@ -641,6 +683,28 @@ mod tests {
         prune(versions, &previous_app, &installed, || Ok(command.into_bytes()));
         assert!(old.is_dir() && installed.is_dir() && worker.is_dir());
         assert!(!idle.exists());
+    }
+
+    #[test]
+    fn prune_retains_slot_needed_by_live_claude_hook() {
+        let temp = tempfile::tempdir().unwrap();
+        let versions = temp.path().join("versions");
+        let previous = versions.join(format!("v1.2.3-{:032x}", 1));
+        let current = versions.join(format!("v1.2.4-{:032x}", 2));
+        let hook = versions.join(format!("v1.2.2-{:032x}", 3));
+        for slot in [&previous, &current, &hook] {
+            fs::create_dir_all(slot).unwrap();
+        }
+        let projects = temp.path().join("projects");
+        let run = projects.join("p_example/sessions/v_example/terminal-runs").join("a".repeat(32));
+        fs::create_dir_all(&run).unwrap();
+        let settings = run.join("settings.json");
+        fs::write(&settings, json!({"command":hook.join("app/cc_terminal.py")}).to_string()).unwrap();
+        let process = format!("claude --settings {}",settings.display()).into_bytes();
+        prune(&versions, &previous, &current, || add_referenced_hook_commands(&projects, process));
+        assert!(hook.is_dir());
+        prune(&versions, &previous, &current, || add_referenced_hook_commands(&projects, b"other terminal".to_vec()));
+        assert!(!hook.exists());
     }
 
     #[test]

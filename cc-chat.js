@@ -42,7 +42,7 @@ function closeChat(){
     $('messages').replaceChildren();
     $('pending').hidden=$('earlier').hidden=true;
     $('follow').checked=true;
-    $('send-state').textContent='Enter 发送 · Shift + Enter 换行';
+    $('send-state').textContent='';
 }
 function openChat(id,session,title){
     chat={id,session,seen:new Set(),after:0,before:0,source:null,ready:false,starting:true};
@@ -56,17 +56,18 @@ function endChat(){
     opened=null;
     chat.disconnected=true;
     hideNative(false);setControls();saveLocation(null);
-    $('terminal-status').textContent='已结束';
+    setStatus('已结束');
     $('send-state').textContent='会话历史已保留';
     readChat();
 }
 $('resume-chat').onclick=run(()=>chat&&openSession(chat.session,false,$('title').textContent));
 
 function messageElement(item){
-    if(item.kind==='tool')return node('div','tool-row','使用工具 · '+item.text);
+    if(item.kind==='tool')return node('div','message tool','› '+item.text);
     const assistant=item.kind==='assistant';
     const article=node('article','message '+(assistant?'assistant':'user'));
-    const author=node('div','author',assistant?'Claude':'你');
+    const author=node('div','author');
+    author.append(node('strong','',assistant?'Claude':'你'));
     if(item.at){
         const date=new Date(item.at);
         if(!Number.isNaN(date.getTime())){
@@ -74,7 +75,7 @@ function messageElement(item){
             stamp.title=time(item.at);author.append(stamp);
         }
     }
-    const body=node('div','message-body');
+    const body=node('div','body');
     if(assistant){
         body.innerHTML=markdown.render(item.text||'');
         for(const link of body.querySelectorAll('a')){
@@ -184,7 +185,7 @@ function observeFrame(frame){
         }
         if(!panel.inert)$('translation').textContent=helpForScreen()||'方向键选择 · Enter 确认 · Esc 返回';
     }
-    $('terminal-status').textContent=chat.busy?'Claude 正在处理…':chat.ready?'已连接':panel.inert?'连接中…':'等待操作';
+    setStatus(chat.busy?'Claude 正在处理…':chat.ready?'已连接':panel.inert?'连接中…':'等待操作',chat.busy||chat.ready);
 }
 async function sendChat(command){
     const text=command||editor.value;
@@ -255,7 +256,7 @@ async function sendChat(command){
         if(chat===view)updateComposer();
     }
 }
-$('send-button').onclick=run(()=>sendChat());
+$('message-form').onsubmit=event=>{event.preventDefault();run(()=>sendChat())()};
 
 function hideSuggestions(){
     clearTimeout(suggestionTimer);
@@ -310,13 +311,13 @@ editor.onkeydown=e=>{
 };
 document.addEventListener('pointerdown',e=>{
     if(e.target!==editor&&!$('suggestions').contains(e.target))hideSuggestions();
-    if(innerWidth<=720&&!$('sidebar').contains(e.target)&&e.target!==$('sidebar-toggle'))document.body.classList.add('compact');
 });
-if(innerWidth<=720)document.body.classList.add('compact');
 setControls();
 run(async()=>{
     const sid=url.searchParams.get('session'),id=project;
     await loadProjects(project,false);
+    run(refreshRunning)();
     if(sid&&id===project)await openSession(sid,false,'继续会话');
 })();
+setInterval(()=>{if(!document.hidden)run(refreshRunning)()},10000);
 pollScreen();setTimeout(usagePoll,2500);

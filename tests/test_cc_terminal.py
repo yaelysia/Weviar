@@ -134,6 +134,19 @@ class TerminalReattachment(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'另一个 Claude 终端'):
             self.reopen()
 
+    def test_running_list_uses_the_real_terminal_and_foreground_session(self):
+        with patch.object(cc,'rpc') as rpc:
+            self.assertEqual(cc.running_sessions(),[])
+            home=Path(cc.environment()['WORKBENCH_TERMINAL_HOME'])
+            home.mkdir()
+            (home/'server.info').touch()
+            self.marker(self.pid,self.background,'interactive')
+            rows=cc.running_sessions()
+            self.assertEqual([(row['project'],row['session_id']) for row in rows],[(self.project,self.background)])
+            cc.terminal_entries.return_value=[]
+            self.assertEqual(cc.running_sessions(),[])
+            rpc.assert_not_called()
+
     def test_chat_follows_native_log_across_pages_partial_writes_and_replacement(self):
         import native_features
         store = self.workspace.parent/'native'
