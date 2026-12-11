@@ -315,6 +315,43 @@ async fn rpc_rejects_account_injection_arbitrary_routes_deadlines_and_oversized_
     assert_eq!(calls.load(Ordering::SeqCst), 0, "invalid calls must never enter the platform handler");
 }
 
+#[tokio::test(start_paused = true)]
+async fn cached_rpc_expires_before_idle_timeout_and_rejects_closed_driver() {
+    let fixture = Fixture::new();
+    for remote_closes in [false, true] {
+        let trust = fixture.trust();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(CountingHandler {
+            calls: calls.clone(), started: Arc::new(Notify::new()), block: false });
+        let dispatcher = Arc::new(Dispatcher::new("fixed-account".into(), handler).unwrap());
+        let (client, server) = fixture.pair(trust.clone()).await;
+        let service = tokio::spawn(rpc::serve(server, dispatcher, trust.clone()));
+        let mut client = RpcClient::connect(client, trust).await.unwrap();
+        client.call(RpcRequest::new("first".into(), RpcOperation::DeviceStatus,
+            Duration::from_secs(3))).await.unwrap();
+        assert!(client.is_reusable());
+        if remote_closes {
+            service.abort();
+            timeout(Duration::from_secs(1), async {
+                while client.is_reusable() { tokio::time::sleep(Duration::from_millis(1)).await; }
+            }).await.expect("completed HTTP driver remained reusable");
+        } else {
+            // Retire locally before the peer's 10-second next-header deadline,
+            // including the interval in which its close has not reached us yet.
+            tokio::time::advance(Duration::from_secs(5)).await;
+            assert!(!client.is_reusable());
+            assert!(!service.is_finished(), "peer's idle timeout fired before the reuse window");
+        }
+        let error = client.call(RpcRequest::new("next".into(), RpcOperation::DeviceStatus,
+            Duration::from_secs(3))).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ConnectionClosed);
+        assert_eq!(error.execution, ExecutionState::NotStarted);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        service.abort();
+        let _ = service.await;
+    }
+}
+
 #[tokio::test]
 async fn interrupted_request_retires_connection_without_replay() {
     let fixture = Fixture::new();

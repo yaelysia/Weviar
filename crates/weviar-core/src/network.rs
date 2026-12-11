@@ -381,7 +381,9 @@ impl NativeNode {
                 let cached = {
                     let mut pool = self.inner.connections.lock().await;
                     let cached = pool.get(&key).cloned();
-                    if cached.as_ref().is_some_and(|entry| entry.epoch != lease.epoch || entry.connection.close_reason().is_some()) {
+                    if cached.as_ref().is_some_and(|entry| entry.epoch != lease.epoch
+                        || entry.connection.close_reason().is_some()
+                        || entry.client.try_lock().is_ok_and(|client| !client.is_reusable())) {
                         if let Some(entry) = &cached { entry.connection.close(0u32.into(), b"stale native connection"); }
                         pool.remove(&key);
                         None
@@ -419,6 +421,12 @@ impl NativeNode {
                 // A waiting request may outlive a relay's enrollment. TLS only
                 // knows source/target, so recheck the route before every send.
                 check_call_state(&self.inner, &target, lease.epoch)?;
+                // The connection may expire while another request owns its mutex.
+                // This request has not been sent; retire it without replaying a call.
+                if connection.connection.close_reason().is_some() || !client.is_reusable() {
+                    return Err(RpcError::before(ErrorCode::ConnectionClosed,
+                        "原生连接已结束或超过复用期限，未发送请求。"));
+                }
                 trace.phase("rpc");
                 submitted.store(true, Ordering::Relaxed);
                 let response = client.call(request).await?;
@@ -441,9 +449,10 @@ impl NativeNode {
         }
         // A deadline while waiting for this connection's client mutex must not
         // close another request that already owns it. Only our submitted call
-        // or a revoked route retires the shared connection.
+        // or an unusable/revoked route retires the shared connection.
         if result.as_ref().err().is_some_and(|error|
-            submitted.load(Ordering::Relaxed) || error.code == ErrorCode::MemberRevoked) {
+            submitted.load(Ordering::Relaxed)
+                || matches!(error.code, ErrorCode::MemberRevoked | ErrorCode::ConnectionClosed)) {
             if let Some(entry) = &used {
                 entry.connection.close(0u32.into(), b"native request interrupted");
                 self.runtime.block_on(async {

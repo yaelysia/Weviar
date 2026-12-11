@@ -77,6 +77,9 @@ impl Client {
         let operation: RpcOperation = serde_json::from_value(operation)?;
         let deadline=tokio::time::Instant::now()+Duration::from_secs(30);
         let request = RpcRequest::new(request_id.to_owned(),operation,Duration::from_secs(30));
+        if self.control.as_ref().is_some_and(|(_,client)| !client.is_reusable()) {
+            self.close_control().await;
+        }
         if self.control.is_none() {
             let (child,io)=self.connect(deadline).await?;
             let client=tokio::time::timeout_at(deadline,RpcClient::connect(io,self.trust.clone()))

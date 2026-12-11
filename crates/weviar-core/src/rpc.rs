@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{convert::Infallible, future::Future, io::{self, Write}, pin::Pin,
     sync::{Arc, RwLock}, time::{Duration, SystemTime, UNIX_EPOCH}};
-use tokio::{io::{AsyncRead, AsyncWrite}, task::JoinHandle, time::timeout};
+use tokio::{io::{AsyncRead, AsyncWrite}, task::JoinHandle, time::{timeout, Instant}};
 
 pub const RPC_PROTOCOL: u8 = 1;
 pub const RPC_PATH: &str = "/native/v1/rpc";
@@ -22,6 +22,8 @@ pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+// Reserve half the peer header budget for transport delay and scheduling.
+const CLIENT_REUSE_WINDOW: Duration = Duration::from_secs(READ_TIMEOUT.as_secs() / 2);
 const MAX_CALL_TIME: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -430,6 +432,7 @@ pub struct RpcClient {
     trust: NativeTrust,
     driver: JoinHandle<()>,
     closed: bool,
+    last_request_started: Option<Instant>,
 }
 
 impl RpcClient {
@@ -453,16 +456,24 @@ impl RpcClient {
                 }
             }
         });
-        Ok(Self { sender, session, trust, driver, closed: false })
+        Ok(Self { sender, session, trust, driver, closed: false, last_request_started: None })
     }
 
     pub fn peer(&self) -> &MemberRef { self.session.peer() }
+
+    /// Response transit must not extend a stream beyond the peer's idle timeout.
+    /// A new request may reuse it only within half that budget, measured from
+    /// the previous request's start, and while the HTTP driver remains alive.
+    pub fn is_reusable(&self) -> bool {
+        !self.closed && !self.sender.is_closed() && !self.driver.is_finished()
+            && self.last_request_started.is_none_or(|started| started.elapsed() < CLIENT_REUSE_WINDOW)
+    }
 
     pub async fn call(&mut self, request: RpcRequest) -> std::result::Result<RpcResponse, RpcError> {
         if !self.trust.is_current(&self.session) {
             return Err(RpcError::before(ErrorCode::MemberRevoked, "目标或本机成员已撤权。"));
         }
-        if self.closed {
+        if !self.is_reusable() {
             return Err(RpcError::before(ErrorCode::ConnectionClosed, "原生连接已关闭，未发送请求。"));
         }
         let budget = request.validate()?;
@@ -478,6 +489,7 @@ impl RpcClient {
         impl Drop for InFlight<'_> {
             fn drop(&mut self) { if !self.complete { *self.closed = true; self.driver.abort(); } }
         }
+        self.last_request_started = Some(Instant::now());
         let mut pending = InFlight { closed: &mut self.closed, driver: &self.driver, complete: false };
         let result = timeout(budget, async {
             let response = self.sender.send_request(message).await
