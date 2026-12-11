@@ -71,11 +71,16 @@ pub(crate) fn health(state:&Path,timeout:std::time::Duration)->Result<Value> {
     Ok(serde_json::from_slice(&data)?)
 }
 
-fn read_private(path:&Path)->Result<Value> {
+pub(crate) fn read_private(path:&Path)->Result<Value> {
     private::check_file(path)?;
     let file=fs::File::open(path)?;
     ensure!(file.metadata()?.len()<=64*1024,"控制台定位记录过大。");
     Ok(serde_json::from_reader(file.take(64*1024))?)
+}
+
+#[cfg(windows)]
+pub(crate) fn write_private_record(path: &Path, value: &Value) -> Result<()> {
+    private::write_json(path, value)
 }
 
 pub fn read_descriptor(state:&Path)->Result<Descriptor> {

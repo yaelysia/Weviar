@@ -17,7 +17,7 @@ Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行�
 - 所有节点拥有同一控制面板。Pigeons/Iroh 负责连通，OpenSSH 负责账户授权与主机密钥校验。共享发现只用于定位设备，成员名册用于配置受管访问。本机可从面板或 CLI 生成入域申请码。创建、接纳、退出和退役由面板办理，不在 MCP 增加或映射成员写操作。管理写请求绑定目标及当前连接代次，断线后不自动重放不确定结果。
 - Web 入口沿用 nodes.html/nodes.js/storage.js/management.js。正式节点从 terminal-prototype/src/bin/wevia.rs 进入 node/http.rs，业务编排在 node/service.rs，SSE 共享采样在 node/events.rs。系统接口见 system.rs 和 system/，Python 专项组件按需要使用 ABI 3 动态库。回环账户、进程启动身份与管理连接代次在执行端校验。
 - 成员与接入见 `node/mesh.rs`、`node/mesh_gateway.rs`，SSH 控制连接见 `node/peers.rs`、`peer_control.rs`。发行包内的成员接入优先使用常驻 Iroh 传输（`tools/network-pigeons.rs`），沿用 Pigeons 的节点身份和旧 ALPN，并用独立 ALPN 复用同一目标的多条流；每条流仍由成员网关独立认证、撤权。旧包缺少常驻组件时使用原 Pigeons。常驻组件使用固定上游提交与原锁文件构建，随发行包验证并附许可。旧配对迁入失败时保留原连接，并在成员页显示最近一次失败原因。成员名册缓存保存文件标识与已验证的数据，并及时释放读句柄供 Windows 原子替换。Windows 系统主机公钥探测失败时，复用已有 Git for Windows 的探测器，仍探测本机实际 SSH 监听端口。
-- Windows 的同账户跨会话管理走本机命名管道，管道 DACL 只允许节点账户 SID，远端仍经已授权的 SSH 连接。管道保留目标节点和账户核验。普通回环 TCP 沿用进程账户核验。
+- Windows 的同账户跨会话管理走本机命名管道，管道 DACL 只允许节点账户 SID，远端仍经已授权的 SSH 连接。支持持久转发的节点经 SSH direct-tcpip 和账户私有凭证连接本机回环桥，桥仍核验并使用原命名管道；旧节点沿用一次性 SSH exec。管道保留目标节点和账户核验。普通回环 TCP 沿用进程账户核验。
 - Windows 桌面启动时先核验配置端口的 SSH 主机公钥。服务缺失时引导用户安装 OpenSSH Server，已停止时仅请求启动系统 `sshd`，需要时由 Windows 请求提权。后台启动和在线更新不触发这一步。
 - Windows 共享管理员 SSH 公钥由获批的专用服务维护。首次安装由启动提示或手动命令发起。在线更新仅在已安装的助手需要升级时提示，同一助手版本只提示一次。无可见桌面时可在目标机用同一运行账户的管理员终端执行 `Wevia.exe ssh-grants-install`。更新助手保留原有授权记录，运行中的节点检测到助手就绪后重试迁入。共享授权文件的检查、公钥应用及撤权由助手核验并执行。替换公钥文件前先关闭暂存文件句柄，保留原文件锁和 OpenSSH 所需 ACL。节点、Agent 与终端沿用普通权限。
 - 存储见 `storage/`，Codex 通用工作进程见 `agent/`，安装与更新见 `node/update.rs`。独立工作进程通过原有状态文件交接，启动候选版本时保持旧安装槽可恢复。

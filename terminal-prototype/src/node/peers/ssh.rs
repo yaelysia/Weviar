@@ -124,7 +124,7 @@ impl Peers {
         pairing: &str,
         payload: &Value,
     ) -> Result<(u16, Value)> {
-        let (owner_pipe, unix_relay, port) = {
+        let (owner_pipe, windows_forward, unix_relay, port) = {
             let reg = lock(&self.inner);
             let pair = self.checked(&reg, id, user, pairing)?;
             let node = reported(&pair.entry);
@@ -139,20 +139,48 @@ impl Peers {
             });
             let unix_relay=matches!(node["platform"].as_str(),Some("linux"|"darwin"))
                 && node["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|cap|cap==peer_control::UNIX_MANAGEMENT_RELAY));
-            (pipe, unix_relay, peer_control_port(&pair.entry).unwrap_or(self.port))
+            let windows_forward = pipe == Some(true) && node["capabilities"].as_array()
+                .is_some_and(|caps| caps.iter().any(|cap| cap == peer_control::WINDOWS_MANAGEMENT_FORWARD));
+            (pipe, windows_forward, unix_relay, peer_control_port(&pair.entry).unwrap_or(self.port))
         };
         let body = serde_json::to_vec(payload)?;
         if let Some(native) = owner_pipe {
+            let deadline = Instant::now() + Duration::from_secs(70);
+            if windows_forward {
+                let channel = self.channel(id, user, pairing)?;
+                let make = |remaining: Duration| -> std::io::Result<_> {
+                    let prepare = || -> Result<_> {
+                        let ssh = self.ssh(id, user, pairing)?;
+                        let helper = peer_control::windows_pipe_command(port, true)
+                            .replace("__owner-pipe-relay", "__owner-pipe-info");
+                        let (status, bytes, _) = legacy_until(&ssh,
+                            &["-n", "-T", "-o", "StrictHostKeyChecking=yes", "peer", &helper],
+                            None, deadline.min(Instant::now() + remaining),
+                            || self.checked(&lock(&self.inner), id, user, pairing).is_err())?;
+                        ensure!(status.success(), "Windows 管理转发定位失败。");
+                        self.checked(&lock(&self.inner), id, user, pairing)?;
+                        Ok((ssh, peer_control::WindowsForward::parse(&bytes)?))
+                    };
+                    prepare().map_err(std::io::Error::other)
+                };
+                match channel.request_windows(make, port, &body, probe_remaining(deadline)?) {
+                    Ok(Reply(code, value, _)) => return Ok((code, as_json(&value)?)),
+                    // Descriptor/handshake failure before any management bytes
+                    // permits the original EOF-based route. No uncertain POST replay.
+                    Err(peer_control::Error::Start(_)) => {},
+                    Err(_) => bail!("未收到 Windows 管理结果，请先读取实际状态。"),
+                }
+            }
             // Windows SSH exec may drop subsequent writes while stdin stays
             // open. Deliver one complete request and EOF before reading back.
             let ssh = self.ssh(id, user, pairing)?;
             let command = peer_control::windows_pipe_command(port, native);
             let request = peer_control::windows_management_request(port, &body)?;
-            let (status, response, _) = legacy(
+            let (status, response, _) = legacy_until(
                 &ssh,
                 &["-T", "-o", "StrictHostKeyChecking=yes", "peer", &command],
                 Some(&request),
-                70,
+                deadline,
                 || self.checked(&lock(&self.inner), id, user, pairing).is_err(),
             )?;
             self.checked(&lock(&self.inner), id, user, pairing)?;
