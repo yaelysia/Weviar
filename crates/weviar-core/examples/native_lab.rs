@@ -9,6 +9,9 @@ use weviar_core::{identity::{MemberRef, Profile, SigningIdentity},
     ledger::{Change, Instance, Proof}, network::{CallTarget, NativeNode}, iroh_transport::DialHint,
     rpc::RpcRequest, tls::validate_native_access};
 
+#[path = "native_lab/storage.rs"]
+mod storage_lab;
+
 const LINE_LIMIT: u64 = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -22,6 +25,10 @@ enum Command {
     RefreshMembership,
     Admit { code: String, #[serde(default)] hint: Option<DialHint> },
     Call { target: CallTarget, request: RpcRequest },
+    StorageRegister,
+    StorageSeed { name: String, size: u64 },
+    DataGet { target: CallTarget, request: weviar_core::storage::DataRequest, name: String },
+    DataPut { target: CallTarget, request: weviar_core::storage::DataRequest, name: String },
     InstallRoster { proof: Proof },
     CreateFixture { profiles: Vec<Profile> },
     Retire { member: MemberRef },
@@ -52,6 +59,10 @@ fn handle(node: &NativeNode, directory: &Path, command: Command) -> Result<Value
     match command {
         Command::Start { direct_only } => Ok(serde_json::from_str(&node.start(&json!({"direct_only":direct_only}).to_string())?)?),
         Command::Status => state(node),
+        Command::StorageRegister => storage_lab::register(node,directory,MemberRef::from(&host_profile(node)?)),
+        Command::StorageSeed { name,size } => storage_lab::seed(directory,&name,size),
+        Command::DataGet { target,request,name } => storage_lab::get(node,directory,target,request,&name),
+        Command::DataPut { target,request,name } => storage_lab::put(node,directory,target,request,&name),
         Command::NetworkChanged => Ok(serde_json::from_str(&node.network_changed()?)?),
         Command::RequestJoin => Ok(serde_json::from_str(&node.request_join()?)?),
         Command::CancelJoinRequest => Ok(serde_json::from_str(&node.cancel_join_request()?)?),

@@ -43,6 +43,15 @@ class ProbeReceiver : BroadcastReceiver() {
             val owner = CoreService.instance ?: error("Open Weviar or enable its continuous connection before sending a probe.")
             receipt.writeText(request.toString())
             active.add(id)
+            if (request.optString("op") == "storage_contract") {
+                val pending = goAsync()
+                Thread({
+                    try { save(JSONObject().put("ok", true).put("result", StorageContractProbe.run(context.applicationContext, request.getString("test_id"), if (request.isNull("root_id")) null else request.getString("root_id")))) }
+                    catch (error: Exception) { save(JSONObject().put("ok", false).put("error", error.javaClass.simpleName).put("message", error.message ?: "")) }
+                    finally { active.remove(id); pending.finish() }
+                }, "weviar-storage-contract").start()
+                return
+            }
             // The bound Service owns this work; the receiver does not retain a long broadcast.
             owner.submit(request) { response ->
                 try { save(response) } finally { active.remove(id) }

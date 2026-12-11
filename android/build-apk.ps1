@@ -5,6 +5,7 @@ param(
     [string]$NativeArtifacts = (Join-Path $PSScriptRoot 'app\build\generated\weviarCore'),
     [string]$GradleUserHome,
     [string]$JnaAar,
+    [ValidatePattern('^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$')][string]$ApplicationId,
     [switch]$Offline
 )
 $ErrorActionPreference = 'Continue'
@@ -25,6 +26,7 @@ try {
         "-PweviarBindingsDir=$(Join-Path $NativeArtifacts 'kotlin')", ':app:assembleDebug')
     if ($Offline) { $arguments += '--offline' }
     if ($JnaAar) { $arguments += "-PweviarJnaAar=$JnaAar" }
+    if ($ApplicationId) { $arguments += "-PweviarApplicationId=$ApplicationId" }
     $global:LASTEXITCODE = $null
     & $GradlePath @arguments
     $gradleExitCode = $global:LASTEXITCODE

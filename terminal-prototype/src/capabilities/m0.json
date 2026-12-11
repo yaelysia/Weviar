@@ -188,7 +188,7 @@
       "development"
     ],
     "scope": "access_node",
-    "requires_rclone": true,
+    "requires_rclone": false,
     "direct_tool": "browse_files",
     "read_only": true,
     "schema": {
@@ -203,7 +203,7 @@
             },
             "path": {
               "type": "string",
-              "description": "原样使用该来源的路径。本地必须为绝对路径，云盘根目录可为空。"
+              "description": "文件系统或云盘路径；原生存储使用 object，目录名和对象 ID 不作为路径。原生来源根目录使用空字符串。"
             },
             "connection": {
               "type": "string",
@@ -224,14 +224,74 @@
             "object_id": {
               "type": "string",
               "description": "来源返回的对象标识，若存在原样保留。"
+            },
+            "object": {
+              "type": "object",
+              "properties": {
+                "owner": {
+                  "type": "object",
+                  "properties": {
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "member": {
+                      "type": "string"
+                    },
+                    "incarnation": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "endpoint",
+                    "member",
+                    "incarnation"
+                  ],
+                  "additionalProperties": false
+                },
+                "root": {
+                  "type": "string"
+                },
+                "grant_version": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "object_id": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "owner",
+                "root",
+                "grant_version",
+                "object_id"
+              ],
+              "additionalProperties": false,
+              "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
             }
           },
           "required": [
-            "source",
-            "path"
+            "source"
           ],
           "additionalProperties": false,
-          "description": "实际存储位置，不能将另一节点的本地路径误当作本机路径。"
+          "description": "实际存储位置，不能将另一节点的本地路径误当作本机路径。",
+          "anyOf": [
+            {
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "required": [
+                "object"
+              ]
+            }
+          ]
         },
         "project_directory": {
           "type": "boolean",
@@ -306,7 +366,7 @@
             },
             "path": {
               "type": "string",
-              "description": "browse_files 返回的单个文件的 path，包含文件名。"
+              "description": "文件系统或云盘路径；原生存储使用 object，目录名和对象 ID 不作为路径。原生来源根目录使用空字符串。"
             },
             "connection": {
               "type": "string",
@@ -323,13 +383,73 @@
                 "null"
               ],
               "description": "如果条目标注路径歧义，原样保留。"
+            },
+            "object": {
+              "type": "object",
+              "properties": {
+                "owner": {
+                  "type": "object",
+                  "properties": {
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "member": {
+                      "type": "string"
+                    },
+                    "incarnation": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "endpoint",
+                    "member",
+                    "incarnation"
+                  ],
+                  "additionalProperties": false
+                },
+                "root": {
+                  "type": "string"
+                },
+                "grant_version": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "object_id": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "owner",
+                "root",
+                "grant_version",
+                "object_id"
+              ],
+              "additionalProperties": false,
+              "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
             }
           },
           "required": [
-            "source",
-            "path"
+            "source"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "required": [
+                "object"
+              ]
+            }
+          ]
         }
       },
       "required": [
@@ -367,7 +487,7 @@
             },
             "path": {
               "type": "string",
-              "description": "browse_files 返回的单个文件的 path，包含文件名。"
+              "description": "文件系统或云盘路径；原生存储使用 object，目录名和对象 ID 不作为路径。原生来源根目录使用空字符串。"
             },
             "connection": {
               "type": "string",
@@ -384,13 +504,73 @@
                 "null"
               ],
               "description": "如果条目标注路径歧义，原样保留。"
+            },
+            "object": {
+              "type": "object",
+              "properties": {
+                "owner": {
+                  "type": "object",
+                  "properties": {
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "member": {
+                      "type": "string"
+                    },
+                    "incarnation": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "endpoint",
+                    "member",
+                    "incarnation"
+                  ],
+                  "additionalProperties": false
+                },
+                "root": {
+                  "type": "string"
+                },
+                "grant_version": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "object_id": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "owner",
+                "root",
+                "grant_version",
+                "object_id"
+              ],
+              "additionalProperties": false,
+              "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
             }
           },
           "required": [
-            "source",
-            "path"
+            "source"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "required": [
+                "object"
+              ]
+            }
+          ]
         },
         "offset": {
           "type": "integer",
@@ -464,20 +644,46 @@
   {
     "id": "project.workspace.get",
     "description": "读取当前织域项目的完整目录、实际设备身份、可用状态及访问位置。按执行设备区分本地和远端。",
-    "keywords": ["项目空间", "项目目录", "项目上下文", "workspace", "project directories"],
-    "tags": ["development", "storage"],
+    "keywords": [
+      "项目空间",
+      "项目目录",
+      "项目上下文",
+      "workspace",
+      "project directories"
+    ],
+    "tags": [
+      "development",
+      "storage"
+    ],
     "scope": "access_node",
     "read_only": true,
     "direct_tool": "get_project_workspace",
     "schema": {
       "type": "object",
       "properties": {
-        "project_id": {"type": "string", "minLength": 1, "description": "Weviar 项目 ID，来自 list_projects 或项目上下文。"},
-        "execution_device": {"type": "string", "minLength": 1, "description": "实际执行设备完整 ID，默认 local（MCP 接入节点）。"},
-        "allow_missing": {"type": "boolean", "description": "项目或成员已移除时返回 definition_status=unavailable。"},
-        "directory_id": {"type": "string", "minLength": 1, "description": "该执行设备上选中的主目录登记 ID，省略时读取完整目录集合。"}
+        "project_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Weviar 项目 ID，来自 list_projects 或项目上下文。"
+        },
+        "execution_device": {
+          "type": "string",
+          "minLength": 1,
+          "description": "实际执行设备完整 ID，默认 local（MCP 接入节点）。"
+        },
+        "allow_missing": {
+          "type": "boolean",
+          "description": "项目或成员已移除时返回 definition_status=unavailable。"
+        },
+        "directory_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "该执行设备上选中的主目录登记 ID，省略时读取完整目录集合。"
+        }
       },
-      "required": ["project_id"],
+      "required": [
+        "project_id"
+      ],
       "additionalProperties": false
     }
   },

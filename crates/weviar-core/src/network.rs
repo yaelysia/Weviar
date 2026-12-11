@@ -14,6 +14,7 @@ use tokio::{io::{AsyncReadExt, AsyncWriteExt}, runtime::Runtime, sync::Mutex as 
 
 mod diagnostics;
 mod membership;
+mod storage;
 
 const PROOF_LIMIT: usize = 8 * 1024 * 1024;
 const CONTROL_CONNECTIONS: usize = 8;
@@ -614,8 +615,9 @@ async fn serve_endpoint(inner: Arc<Inner>, endpoint: Endpoint, epoch: u64) {
     while tasks.join_next().await.is_some() {}
 }
 
-async fn connect(inner: Arc<Inner>, lease: &RunLease, target: &CallTarget,
-    trace: &mut diagnostics::Trace) -> Result<CachedConnection>
+async fn connect_authenticated(inner: Arc<Inner>, lease: &RunLease, target: &CallTarget,
+    trace: &mut diagnostics::Trace) -> Result<(iroh::endpoint::Connection,
+        crate::tls::AuthenticatedIo<tokio_rustls::client::TlsStream<iroh_transport::BiStream>>)>
 {
     let local = MemberRef::from(&inner.profile);
     let tls = NativeTls::new(local.clone(), &inner.credentials, inner.trust.clone())?;
@@ -649,6 +651,16 @@ async fn connect(inner: Arc<Inner>, lease: &RunLease, target: &CallTarget,
     tunnel::write_native(&mut stream, &NativeTunnel { version: 1, source: local, target: target.member.clone() }).await?;
     trace.phase("tls_connect");
     let authenticated = tls.connect(stream, &target.member).await?;
+    check_call_state(&inner, target, lease.epoch)?;
+    pending.established = true;
+    Ok((connection, authenticated))
+}
+
+async fn connect(inner: Arc<Inner>, lease: &RunLease, target: &CallTarget,
+    trace: &mut diagnostics::Trace) -> Result<CachedConnection>
+{
+    let (connection, authenticated)=connect_authenticated(inner.clone(),lease,target,trace).await?;
+    let mut pending=PendingConnection {connection:connection.clone(),established:false};
     trace.phase("http_connect");
     let client = RpcClient::connect(authenticated, inner.trust.clone()).await?;
     check_call_state(&inner, target, lease.epoch)?;

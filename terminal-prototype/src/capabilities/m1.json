@@ -1058,7 +1058,7 @@
     ],
     "scope": "access_node",
     "required_capabilities": [],
-    "requires_rclone": true,
+    "requires_rclone": false,
     "direct_tool": "copy_files",
     "read_only": false,
     "destructive": true,
@@ -1074,7 +1074,7 @@
             },
             "path": {
               "type": "string",
-              "description": "原样使用该来源的路径。本地必须为绝对路径，云盘根目录可为空。"
+              "description": "文件系统或云盘路径；原生存储使用 object，目录名和对象 ID 不作为路径。原生来源根目录使用空字符串。"
             },
             "connection": {
               "type": "string",
@@ -1091,14 +1091,74 @@
             "object_id": {
               "type": "string",
               "description": "来源返回的对象标识，若存在原样保留。"
+            },
+            "object": {
+              "type": "object",
+              "properties": {
+                "owner": {
+                  "type": "object",
+                  "properties": {
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "member": {
+                      "type": "string"
+                    },
+                    "incarnation": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "endpoint",
+                    "member",
+                    "incarnation"
+                  ],
+                  "additionalProperties": false
+                },
+                "root": {
+                  "type": "string"
+                },
+                "grant_version": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "object_id": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "owner",
+                "root",
+                "grant_version",
+                "object_id"
+              ],
+              "additionalProperties": false,
+              "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
             }
           },
           "required": [
-            "source",
-            "path"
+            "source"
           ],
           "additionalProperties": false,
-          "description": "选中的文件或目录位置；peer 来源必须保留连接代次及已有对象 ID。"
+          "description": "选中的文件或目录位置；peer 来源必须保留连接代次及已有对象 ID。",
+          "anyOf": [
+            {
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "required": [
+                "object"
+              ]
+            }
+          ]
         },
         "destination": {
           "type": "object",
@@ -1109,7 +1169,7 @@
             },
             "path": {
               "type": "string",
-              "description": "原样使用该来源的路径。本地必须为绝对路径，云盘根目录可为空。"
+              "description": "文件系统或云盘路径；原生存储使用 object，目录名和对象 ID 不作为路径。原生来源根目录使用空字符串。"
             },
             "connection": {
               "type": "string",
@@ -1126,18 +1186,86 @@
             "object_id": {
               "type": "string",
               "description": "来源返回的对象标识，若存在原样保留。"
+            },
+            "object": {
+              "type": "object",
+              "properties": {
+                "owner": {
+                  "type": "object",
+                  "properties": {
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "member": {
+                      "type": "string"
+                    },
+                    "incarnation": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "endpoint",
+                    "member",
+                    "incarnation"
+                  ],
+                  "additionalProperties": false
+                },
+                "root": {
+                  "type": "string"
+                },
+                "grant_version": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "object_id": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "owner",
+                "root",
+                "grant_version",
+                "object_id"
+              ],
+              "additionalProperties": false,
+              "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
             }
           },
           "required": [
-            "source",
-            "path"
+            "source"
           ],
           "additionalProperties": false,
-          "description": "已有目标目录位置，不是目标文件全名；peer 位置必须保留连接代次。"
+          "description": "已有目标目录位置，不是目标文件全名；peer 位置必须保留连接代次。",
+          "anyOf": [
+            {
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "required": [
+                "object"
+              ]
+            }
+          ]
         },
         "directory": {
           "type": "boolean",
           "description": "源项目是否为目录。"
+        },
+        "request_id": {
+          "type": "string",
+          "description": "可选的32位小写十六进制提交ID；调用前保存，查询或恢复原任务时保留。同ID不同请求拒绝。"
+        },
+        "resume": {
+          "type": "boolean",
+          "description": "明确恢复原生文件任务；必须同时提供原 request_id 和相同请求，先查询原任务及接收端收据。默认 false。"
         }
       },
       "required": [
@@ -1798,7 +1926,7 @@
             },
             "path": {
               "type": "string",
-              "description": "所选父目录的存储路径。"
+              "description": "文件系统或云盘路径；原生存储使用 object，目录名和对象 ID 不作为路径。原生来源根目录使用空字符串。"
             },
             "connection": {
               "type": "string",
@@ -1815,22 +1943,326 @@
                 "null"
               ],
               "description": "来源条目标注的路径歧义，若存在原样保留。"
+            },
+            "object": {
+              "type": "object",
+              "properties": {
+                "owner": {
+                  "type": "object",
+                  "properties": {
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "member": {
+                      "type": "string"
+                    },
+                    "incarnation": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "endpoint",
+                    "member",
+                    "incarnation"
+                  ],
+                  "additionalProperties": false
+                },
+                "root": {
+                  "type": "string"
+                },
+                "grant_version": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "object_id": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "owner",
+                "root",
+                "grant_version",
+                "object_id"
+              ],
+              "additionalProperties": false,
+              "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
             }
           },
           "required": [
-            "source",
-            "path"
+            "source"
           ],
-          "additionalProperties": false
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "required": [
+                "object"
+              ]
+            }
+          ]
         },
         "name": {
           "type": "string",
           "description": "单个子目录名称，不能包含路径分隔符或控制字符，Windows 保留名称会被拒绝。"
+        },
+        "request_id": {
+          "type": "string",
+          "description": "原生目录创建的持久请求ID；同ID同参数返回原回执。"
         }
       },
       "required": [
         "location",
         "name"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "content.item.send",
+    "description": "向所选原生成员持久投递文本、链接或文件引用；链接不自动打开。响应丢失时用原请求ID查收据。",
+    "keywords": [
+      "content",
+      "收件",
+      "分享"
+    ],
+    "tags": [
+      "storage",
+      "content"
+    ],
+    "scope": "device",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标完整设备ID；本机为 local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端必须保留当前连接代次。"
+        },
+        "request_id": {
+          "type": "string",
+          "description": "保存后提交的持久请求ID；同ID异参拒绝。"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "text",
+                "link",
+                "files"
+              ]
+            },
+            "text": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "owner": {
+                    "type": "object",
+                    "properties": {
+                      "endpoint": {
+                        "type": "string"
+                      },
+                      "member": {
+                        "type": "string"
+                      },
+                      "incarnation": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "endpoint",
+                      "member",
+                      "incarnation"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "root": {
+                    "type": "string"
+                  },
+                  "grant_version": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "object_id": {
+                    "type": "string"
+                  },
+                  "version": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "owner",
+                  "root",
+                  "grant_version",
+                  "object_id"
+                ],
+                "additionalProperties": false,
+                "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
+              },
+              "minItems": 1,
+              "maxItems": 128
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "device",
+        "item",
+        "request_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "content.inbox.list",
+    "description": "读取所选节点已持久保存的收件内容；接收与已读分别表达。",
+    "keywords": [
+      "content",
+      "收件",
+      "分享"
+    ],
+    "tags": [
+      "storage",
+      "content"
+    ],
+    "scope": "device",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标完整设备ID；本机为 local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端必须保留当前连接代次。"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "content.item.mark_read",
+    "description": "将接收端返回的唯一收件项标记为已读。",
+    "keywords": [
+      "content",
+      "收件",
+      "分享"
+    ],
+    "tags": [
+      "storage",
+      "content"
+    ],
+    "scope": "device",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标完整设备ID；本机为 local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端必须保留当前连接代次。"
+        },
+        "request_id": {
+          "type": "string",
+          "description": "保存后提交的持久请求ID；同ID异参拒绝。"
+        },
+        "item_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "device",
+        "item_id",
+        "request_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "content.item.receipt",
+    "description": "按原发件请求ID查询同一执行端的持久接收收据，不重新投递。",
+    "keywords": [
+      "content",
+      "收件",
+      "分享"
+    ],
+    "tags": [
+      "storage",
+      "content"
+    ],
+    "scope": "device",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "read_only": true,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标完整设备ID；本机为 local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端必须保留当前连接代次。"
+        },
+        "original_request_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "device",
+        "original_request_id"
       ],
       "additionalProperties": false
     }

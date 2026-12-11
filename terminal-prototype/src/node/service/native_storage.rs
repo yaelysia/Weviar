@@ -1,0 +1,483 @@
+//! Fixed-account native storage adapter. Only registered storage/content methods
+//! reach the existing storage runtime; remote callers cannot select an account.
+use super::Node;
+use crate::node::{self,mesh};
+use anyhow::{anyhow,bail,ensure,Context,Result};
+use serde_json::{json,Value};
+use sha2::{Digest,Sha256};
+use std::{fs,path::{Path,PathBuf},sync::{Arc,Weak}};
+use weviar_core::{identity::MemberRef,content::ContentOperation,
+    rpc::{RpcError,ErrorCode},
+    storage::{StorageDispatcher,StorageProvider,StorageContext,StorageOperation,StorageFuture,
+        ObjectRef,ReadRequest,WriteRequest,ReadStream,WriteStream}};
+
+pub(super) struct Provider {node:Weak<Node>}
+fn failure(e:impl std::fmt::Display)->RpcError {RpcError::unknown(ErrorCode::Internal,e.to_string())}
+fn control_failure(error: anyhow::Error) -> RpcError {
+    for cause in error.chain() {
+        if let Some(typed) = cause.downcast_ref::<RpcError>() {
+            return typed.clone();
+        }
+    }
+    failure(error)
+}
+
+fn digest(value:&Value)->Result<String>{Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(value)?)))}
+fn durable(path:&Path,value:&Value)->Result<()> {mesh::durable_replace(path,&serde_json::to_vec(value)?)}
+
+impl Node {
+
+    pub(super) fn native_content_mcp(&self,args:&Value,operation:ContentOperation)->Result<Value>{
+        operation.validate()?;
+        let target=args["device"].as_str().context("缺少目标设备。")?;
+        let id=args["request_id"].as_str().map(str::to_owned).unwrap_or(crate::storage::rclone::token()?);
+        let profile=mesh::current_profile(&self.state)?.context("本机尚未加入织域。")?;
+        let local=MemberRef::from(&profile);
+        if target=="local"||target==local.endpoint {
+            ensure!(args["connection"].is_null(),"本机内容操作不接受远端连接代次。");
+            let context=StorageContext{member:local.clone(),owner_account:self.owner.clone(),request_id:id,
+                deadline_unix_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64+30000};
+            let dispatcher=self.storage_dispatcher(&local)?;
+            return crate::storage::native_client::executor()?.block_on(dispatcher.content(context,operation)).map_err(Into::into)
+        }
+        let connection=args["connection"].as_str().context("远端内容操作需要当前连接代次。")?;
+        let (_,entry)=self.peers.selected_peer(target,Some(&json!(connection)))?;
+        ensure!(!entry["native_access"].is_null(),"目标尚未启用原生内容能力。");
+        let member=MemberRef{endpoint:target.into(),member:entry["mesh_member"].as_str().context("缺少成员身份。")?.into(),
+            incarnation:entry["mesh_incarnation"].as_str().context("缺少成员入域代次。")?.into()};
+        let result=crate::storage::native_client::request(&self.state,member,&id,json!({"method":"content","operation":operation}))?;
+        self.peers.selected_peer(target,Some(&json!(connection)))?;
+        Ok(result)
+    }
+    pub(super) fn storage_dispatcher(&self,local:&MemberRef)->Result<Arc<StorageDispatcher>> {
+        let mut saved=self.native_runtime.storage.lock().map_err(|_|anyhow!("原生存储状态不可用。"))?;
+        if let Some((owner,dispatcher))=saved.as_ref().filter(|(owner,_)|owner==local){
+            let _=owner;return Ok(dispatcher.clone());
+        }
+        if let Some((_,old))=saved.take(){old.changed();}
+        let dispatcher=Arc::new(StorageDispatcher::new(local.clone(),&self.state,
+            Arc::new(Provider{node:self.this.clone()}))?);
+        *saved=Some((local.clone(),dispatcher.clone()));
+        Ok(dispatcher)
+    }
+    fn native_object_folder(&self)->Result<PathBuf>{
+        let path=self.state.join("native-storage/objects");node::private_directory(&path)?;Ok(path)
+    }
+    fn reference_for(&self,location:&Value,version:Option<String>)->Result<ObjectRef>{
+        let profile=mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
+        let owner=MemberRef::from(&profile);
+        let object_id=digest(&json!([owner,location]))?;
+        let path=self.native_object_folder()?.join(format!("{object_id}.json"));
+        if !path.exists(){durable(&path,&json!({"owner":owner,"location":location}))?;}
+        Ok(ObjectRef{owner,root:"desktop".into(),grant_version:1,object_id,version})
+    }
+    fn object_location(&self,reference:&ObjectRef)->Result<Value>{
+        let profile=mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
+        reference.validate_owner(&MemberRef::from(&profile))?;
+        ensure!(reference.root=="desktop"&&reference.grant_version==1
+            && reference.object_id.len()==64&&reference.object_id.bytes().all(|b|b.is_ascii_hexdigit()),
+            "桌面存储对象引用无效。");
+        let entry=node::json_file(&self.native_object_folder()?.join(format!("{}.json",reference.object_id)))?;
+        ensure!(entry["owner"]==json!(reference.owner),"对象所属成员已变化。");
+        Ok(entry["location"].clone())
+    }
+    fn native_entry(&self,location:&Value,mut entry:Value)->Result<Value>{
+        let version=if entry["directory"]==false{Some(digest(&json!([location,entry["size"],entry["modified"]]))?)}else{None};
+        entry["object"]=json!(self.reference_for(location,version.clone())?);
+        entry["version"]=json!(version);
+        // Desktop paths already belong to the existing fixed-account storage
+        // API. They let another desktop resolve a selected object into its
+        // established SSH/Rclone copy route. Android URI values never enter it.
+        if location["source"]=="local" {entry["copy_location"]=location.clone();}
+        entry["capabilities"]=json!({"read":location["source"]=="local","write":false,"seek":location["source"]=="local",
+            "size_known":entry["size"].is_u64(),"atomic_publish":false,"copy_source":true,
+            "copy_destination":entry["directory"]==true&&location["source"]=="local"});
+        entry.as_object_mut().context("条目格式无效。")?.remove("path");
+        Ok(entry)
+    }
+    fn normalize_native_location(&self,location:&Value)->Result<Value>{
+        if location["object"].is_null(){return Ok(location.clone())}
+        let object:ObjectRef=serde_json::from_value(location["object"].clone())?;
+        object.validate()?;
+        let profile=mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
+        if object.owner==MemberRef::from(&profile) {
+            let location=self.object_location(&object)?;
+            if let Some(version)=object.version {
+                let entry=self.storage.native_stat_location(self,&location)?;
+                ensure!(self.native_entry(&location,entry)?["version"]==version,"文件对象版本已变化，请重新选择。");
+            }
+            return Ok(location)
+        }
+        ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==object.owner),
+            "来源对象的成员入域代次已失效。");
+        let (connection,entry)=self.peers.pairing(&object.owner.endpoint)?;
+        if !entry["ssh_user"].is_null() {
+            let stat=crate::storage::native_client::request(&self.state,object.owner.clone(),
+                &crate::storage::rclone::token()?,json!({"method":"storage",
+                    "operation":{"method":"storage.stat","reference":object}}))?;
+            self.peers.selected_peer(&object.owner.endpoint,Some(&json!(connection)))?;
+            let location=&stat["copy_location"];
+            ensure!(location["source"]=="local","请由持有云盘配置的桌面发起这次复制。");
+            let path=location["path"].as_str().filter(|p|!p.is_empty()).context("来源桌面没有返回可复制位置。")?;
+            let mut result=json!({"source":format!("peer/{}",object.owner.endpoint),"connection":connection,"path":path});
+            if !location["object_id"].is_null(){result["object_id"]=location["object_id"].clone();}
+            return Ok(result)
+        }
+        Ok(json!({"source":format!("peer/{}",object.owner.endpoint),"connection":connection,"object":object}))
+    }
+    fn native_storage_control(&self,context:&StorageContext,operation:StorageOperation)->Result<Value>{
+        let (_,_,local)=self.native_context()?;
+        ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==context.member),"调用成员已撤权。");
+        match operation {
+            StorageOperation::Roots=>{
+                let sources=self.storage.operate(self,&json!({"action":"storage-sources"}))?;
+                let mut roots=Vec::new();
+                for source in sources["sources"].as_array().context("来源列表缺失。")? {
+                    if !matches!(source["kind"].as_str(),Some("local"|"remote")){continue}
+                    let paths=source["roots"].as_array().cloned().filter(|v|!v.is_empty())
+                        .unwrap_or_else(||vec![source["path"].clone()]);
+                    for path in paths {
+                        let location=json!({"source":source["id"],"path":path});
+                        roots.push(self.native_entry(&location,json!({"name":format!("{} {}",source["name"].as_str().unwrap_or(""),path.as_str().unwrap_or("")),
+                            "directory":true,"size":null,"modified_ms":null,"mime_type":"vnd.android.document/directory"}))?);
+                    }
+                }
+                Ok(json!({"roots":roots,"owner":local}))
+            },
+            StorageOperation::List{reference,after,limit:_,query,sort,order}=>{
+                let location=self.object_location(&reference)?;
+                let after=after.map(|v|serde_json::from_str::<Value>(&v)).transpose()?;
+                let mut result=self.storage.operate(self,&json!({"action":"storage-browse","location":location,
+                    "after":after,"query":query.unwrap_or_default(),"sort":sort.unwrap_or_else(||"name".into()),"order":order.unwrap_or_else(||"asc".into())}))?;
+                let mut entries=Vec::new();
+                for entry in result["entries"].as_array().context("目录列表缺失。")? {
+                    let child=json!({"source":location["source"],"path":entry["path"],"object_id":entry["object_id"]});
+                    let mut child=child; if child["object_id"].is_null(){child.as_object_mut().unwrap().remove("object_id");}
+                    entries.push(self.native_entry(&child,entry.clone())?);
+                }
+                result["entries"]=json!(entries);
+                if !result["next"].is_null(){result["next"]=json!(serde_json::to_string(&result["next"])?);}
+                result.as_object_mut().unwrap().remove("path");
+                Ok(result)
+            },
+            StorageOperation::Stat{reference}=>{
+                let location=self.object_location(&reference)?;
+                let entry=self.storage.native_stat_location(self,&location)?;
+                let result=self.native_entry(&location,entry)?;
+                if let Some(version)=reference.version{ensure!(result["version"]==version,"文件对象版本已变化。");}
+                Ok(result)
+            },
+            StorageOperation::Mkdir{parent,name}=>{
+                let location=self.object_location(&parent)?;
+                let result=self.storage.operate(self,&json!({"action":"storage-mkdir","location":location,"name":name}))?;
+                let path=result["path"].as_str().or_else(||result["location"]["path"].as_str()).context("目录创建未返回位置。")?;
+                let child=json!({"source":location["source"],"path":path});
+                self.native_entry(&child,json!({"name":name,"directory":true,"size":null,"modified_ms":null,"state":"completed"}))
+            },
+            StorageOperation::Copy{request}=>{
+                let fields=request.as_object().context("复制请求格式无效。")?;
+                ensure!(fields.keys().all(|k|matches!(k.as_str(),"source"|"destination"|"directory"|"request_id"|"resume")),"复制请求包含未登记字段。");
+                ensure!(context.request_id.len()==32&&context.request_id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"复制request_id需为32位小写十六进制。");
+                ensure!(request["request_id"].is_null()||request["request_id"]==context.request_id,"复制提交ID与外层请求不一致。");
+                let source=self.normalize_native_location(&request["source"])?;
+                let destination=self.normalize_native_location(&request["destination"])?;
+                let mut result=self.storage.operate(self,&json!({"action":"storage-copy","source":source,
+                    "destination":destination,"directory":request["directory"],"request_id":context.request_id,"resume":request["resume"]}))?;
+                result["task"]=json!({"kind":"transfer","id":result["job"],"owner_device":local.endpoint,"owner_account":self.owner});
+                Ok(result)
+            },
+            StorageOperation::TaskGet{id}=>{
+                ensure!(id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"任务编号无效。");
+                let result=self.storage.status()?;
+                let job=result["jobs"].as_array().and_then(|rows|rows.iter().find(|row|row["id"]==id)).cloned();
+                Ok(json!({"found":job.is_some(),"job":job,"task":{"kind":"transfer","id":id,"owner_device":local.endpoint,"owner_account":self.owner}}))
+            },
+            StorageOperation::TaskCancel{id}=>self.storage.operate(self,&json!({"action":"storage-cancel","job":id})),
+            StorageOperation::TaskResume{id}=>{
+                let jobs=self.storage.status()?;
+                let row=jobs["jobs"].as_array().and_then(|v|v.iter().find(|row|row["id"]==id)).context("找不到原复制任务。")?;
+                ensure!(row["mode"]=="native","此恢复入口只用于原生文件任务。");
+                let mut request=row["native_request"].clone();
+                request["source"]=self.normalize_native_location(&request["source"])?;
+                request["destination"]=self.normalize_native_location(&request["destination"])?;
+                request["action"]=json!("storage-copy");request["request_id"]=json!(id);request["resume"]=json!(true);
+                let mut result=self.storage.operate(self,&request)?;
+                result["task"]=json!({"kind":"transfer","id":result["job"],"owner_device":local.endpoint,"owner_account":self.owner});
+                Ok(result)
+            },
+            _=>bail!("桌面文件写入由所选桌面复制任务执行，此平台不提供直接文件写入流。")
+        }
+    }
+    fn native_content(&self,context:&StorageContext,operation:ContentOperation)->Result<Value>{
+        let folder=self.state.join("native-content");node::private_directory(&folder)?;
+        let item_id=|id:&str|->Result<PathBuf>{
+            ensure!(!id.is_empty()&&id.len()<=128&&id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')),"内容ID无效。");
+            Ok(folder.join(format!("{}.json",digest(&json!([context.member,id]))?)))
+        };
+        match operation {
+            ContentOperation::Receive{item}=>{
+                let path=item_id(&context.request_id)?;
+                let body=serde_json::to_value(item)?;
+                if path.exists(){
+                    let existing=node::json_file(&path)?;ensure!(existing["item"]==body,"同一内容ID参数不一致。");return Ok(existing)
+                }
+                let row=json!({"item_id":path.file_stem().and_then(|v|v.to_str()).context("内容路径无效。")?,
+                    "request_id":context.request_id,"sender":context.member,"item":body,"received_at_ms":(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64),
+                    "persisted":true,"read":false});
+                durable(&path,&row)?;Ok(row)
+            },
+            ContentOperation::Inbox{limit}=>{
+                let mut rows=Vec::new();
+                for entry in fs::read_dir(&folder)? {
+                    let entry=entry?;if entry.path().extension().is_some_and(|v|v=="json"){rows.push(node::json_file(&entry.path())?);}
+                }
+                rows.sort_by_key(|v|std::cmp::Reverse(v["received_at_ms"].as_i64().unwrap_or(0)));
+                rows.truncate(limit.unwrap_or(50).min(200) as usize);Ok(json!({"items":rows}))
+            },
+            ContentOperation::MarkRead{item_id:id}=>{
+                ensure!(id.len()==64&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"收件项ID无效。");
+                let path=folder.join(format!("{id}.json"));let mut row=node::json_file(&path)?;
+                row["read"]=json!(true);durable(&path,&row)?;Ok(row)
+            },
+            ContentOperation::Receipt{item_id:id}=>{
+                let path=item_id(&id)?;if path.exists(){node::json_file(&path)}else{Ok(json!({"item_id":id,"found":false}))}
+            }
+        }
+    }
+}
+impl StorageProvider for Provider {
+    fn control(&self,context:StorageContext,operation:StorageOperation)->StorageFuture {
+        let node=self.node.clone();
+        Box::pin(async move {tokio::task::spawn_blocking(move || {
+            let node=node.upgrade().ok_or_else(||failure("节点已关闭。"))?;
+            node.native_storage_control(&context,operation).map_err(control_failure)
+        }).await.map_err(failure)?})
+    }
+    fn content(&self,context:StorageContext,operation:ContentOperation)->StorageFuture {
+        let node=self.node.clone();
+        Box::pin(async move {tokio::task::spawn_blocking(move || {
+            let node=node.upgrade().ok_or_else(||failure("节点已关闭。"))?;
+            node.native_content(&context,operation).map_err(failure)
+        }).await.map_err(failure)?})
+    }
+    fn open_read(&self,_context:StorageContext,request:ReadRequest)->StorageFuture<ReadStream>{
+        let node=self.node.clone();
+        Box::pin(async move {
+            let node=node.upgrade().ok_or_else(||failure("节点已关闭。"))?;
+            let location=node.object_location(&request.reference).map_err(failure)?;
+            if location["source"]!="local"{return Err(RpcError::before(ErrorCode::UnsupportedCapability,"云盘文件由所属桌面复制任务读取。"))}
+            let path=PathBuf::from(location["path"].as_str().ok_or_else(||failure("文件路径无效。"))?);
+            let meta=fs::symlink_metadata(&path).map_err(failure)?;
+            if !meta.is_file(){return Err(failure("只接受普通文件。"))}
+            if let Some(version)=&request.reference.version {
+                let entry=node.storage.native_stat_location(node.as_ref(),&location).map_err(failure)?;
+                let actual=node.native_entry(&location,entry).map_err(failure)?;
+                if actual["version"]!=*version{return Err(failure("文件对象版本已变化。"))}
+            }
+            use tokio::io::AsyncSeekExt;
+            let mut file=tokio::fs::File::open(path).await.map_err(failure)?;
+            if request.offset>meta.len(){return Err(failure("读取位置超出文件。"))}
+            file.seek(std::io::SeekFrom::Start(request.offset)).await.map_err(failure)?;
+            let length=request.length.unwrap_or(meta.len()-request.offset).min(meta.len()-request.offset);
+            use tokio::io::AsyncReadExt;
+            Ok(ReadStream{reader:Box::new(file.take(length)),length:Some(length)})
+        })
+    }
+    fn open_write(&self,_context:StorageContext,_request:WriteRequest)->StorageFuture<WriteStream>{
+        Box::pin(async{Err(RpcError::before(ErrorCode::UnsupportedCapability,"请提交到实际执行桌面的复制任务。"))})
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weviar_core::rpc::ExecutionState;
+
+    #[test]
+    fn control_error_preserves_typed_before_and_unknown_boundary() {
+        let expected = RpcError::before(ErrorCode::DeadlineExceeded, "target stat timed out");
+        let wrapped = anyhow::Error::new(expected.clone()).context("copy preflight");
+        let actual = control_failure(wrapped);
+        assert_eq!(actual.code, expected.code);
+        assert_eq!(actual.execution, ExecutionState::NotStarted);
+        assert_eq!(actual.message, expected.message);
+
+        let unknown = control_failure(anyhow!("platform response lost after execution"));
+        assert_eq!(unknown.code, ErrorCode::Internal);
+        assert_eq!(unknown.execution, ExecutionState::Unknown);
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "android-fixture"))]
+mod acceptance {
+    use super::*;
+    use serde::Deserialize;
+    use std::{
+        collections::{BTreeSet, HashSet},
+        fs::OpenOptions,
+        net::TcpListener,
+        os::unix::fs::OpenOptionsExt,
+        sync::atomic::Ordering,
+        thread,
+        time::{Duration, Instant},
+    };
+    use weviar_core::{ledger::Proof, network::NativeNode};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fixture {
+        project_root: PathBuf,
+        state: PathBuf,
+        host_state: PathBuf,
+        app: PathBuf,
+        released_host_pid: u32,
+        duration_seconds: u64,
+        fixture_directory: Option<PathBuf>,
+    }
+
+    struct Session {
+        node: Arc<Node>,
+        native: Option<Arc<NativeNode>>,
+    }
+
+    impl Session {
+        fn stop(&mut self) -> Result<()> {
+            let stopped = self.native.take().map(|native| native.stop()).transpose();
+            self.node.shutdown();
+            stopped?;
+            Ok(())
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            let _ = self.stop();
+        }
+    }
+
+    // Explicit fixture only: the existing signed identity stays on this machine.
+    // Node supplies the actual Provider/Runtime/worker, while NativeNode supplies
+    // the already admitted endpoint. No desktop tick, install or SSH projection.
+    #[test]
+    #[ignore = "requires an isolated Android fixture and the prior host stopped"]
+    fn android_provider_fixture() -> Result<()> {
+        let config = PathBuf::from(std::env::var_os("WEVIAR_ANDROID_PROVIDER_FIXTURE")
+            .context("provider fixture path required")?).canonicalize()?;
+        ensure!(fs::metadata(&config)?.len() <= 64 * 1024, "fixture config is too large");
+        let fixture: Fixture = serde_json::from_reader(fs::File::open(&config)?)?;
+        let root = fixture.project_root.canonicalize()?;
+        let state = fixture.state.canonicalize()?;
+        let host_state = fixture.host_state.canonicalize()?;
+        let app = fixture.app.canonicalize()?;
+        for path in [&config, &state, &host_state, &app] {
+            ensure!(path.starts_with(&root) && path != &root,
+                "fixture files must remain in the project");
+        }
+        let fixture_directory = fixture.fixture_directory.as_ref().map(|p| p.canonicalize()).transpose()?;
+        if let Some(directory) = &fixture_directory {
+            ensure!(directory.is_dir() && directory.starts_with(&root) && directory != &root,
+                "fixture objects must remain in a project directory");
+        }
+        ensure!(state != host_state, "desktop and native state must be separate");
+        ensure!((1..=1800).contains(&fixture.duration_seconds), "fixture duration must be 1..1800 seconds");
+        ensure!(fixture.released_host_pid > 1
+            && !Path::new("/proc").join(fixture.released_host_pid.to_string()).exists(),
+            "the previous native host must be stopped before this fixture");
+        ensure!(host_state.join("identity.json").is_file()
+            && host_state.join("roster.json").is_file(), "existing native identity and roster required");
+        ensure!(state.join("pigeons").is_file(), "the fixture must already contain Pigeons");
+
+        // Validate trial selection before Node::open: a non-trial open installs
+        // account components, so checking node.trial afterwards would be late.
+        let version = node::version(&app)?;
+        let versions = state.join("updates/versions");
+        let relative = app.strip_prefix(&versions).context("fixture app must be in an isolated trial slot")?;
+        let slot = relative.components().next().and_then(|v| v.as_os_str().to_str())
+            .context("fixture trial slot missing")?;
+        ensure!(node::update::valid_slot(slot, &version), "fixture trial slot is invalid");
+        ensure!(node::json_file(&state.join("updates/current.json")).unwrap_or_default()["slot"] != slot,
+            "fixture slot must remain uncommitted");
+
+        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .mode(0o600).open(host_state.join("a3-provider-fixture.lock"))?;
+        lock.try_lock().context("another provider fixture is running")?;
+        let status_path = config.with_extension("status.json");
+        let stop_path = config.with_extension("stop");
+        ensure!(!stop_path.exists(), "remove the previous stop marker before a new fixture run");
+
+        let result = (|| -> Result<()> {
+            let proof: Proof = serde_json::from_reader(fs::File::open(state.join("mesh/ledger.json"))?)?;
+            let native_proof: Proof = serde_json::from_reader(fs::File::open(host_state.join("roster.json"))?)?;
+            let view = proof.verify()?;
+            native_proof.verify()?;
+            ensure!(serde_json::to_value(&proof)? == serde_json::to_value(&native_proof)?,
+                "desktop fixture and native host must use the same original roster");
+            let active = view.active();
+            ensure!(active.len() == 2 && active.iter().all(|p|
+                p.native_access.is_some() && p.ssh_access.is_none()), "two native-only active fixture members required");
+            let local = mesh::current_profile(&state)?.context("fixture local profile required")?;
+            ensure!(active.contains(&local), "fixture local profile is not active");
+            let owner = MemberRef::from(&local);
+            let wanted: Vec<_> = active.into_iter().filter(|p| !p.same_enrollment(&local)).collect();
+            let known: HashSet<_> = view.members.values().map(|p| p.endpoint.clone()).collect();
+
+            // Prevent recover_device from borrowing the account's Pigeons public
+            // identity. All mutable Node files stay below the fixture state.
+            durable(&state.join("device.json"), &json!({"endpoint":local.endpoint,"name":local.name}))?;
+            durable(&status_path, &json!({"phase":"starting","pid":std::process::id(),"owner":owner}))?;
+            let reservation = TcpListener::bind(("127.0.0.1", 0))?;
+            let desktop = Node::open(&app, &state, reservation.local_addr()?.port(), false)?;
+            let mut session = Session {node: desktop.clone(), native: None};
+            ensure!(desktop.trial.load(Ordering::Acquire), "fixture must remain a trial node");
+            desktop.peers.project_members(&wanted, &known, &BTreeSet::new(), false)?;
+            let mut peers = Vec::new();
+            for profile in &wanted {
+                let (connection, _) = desktop.peers.pairing(&profile.endpoint)?;
+                peers.push(json!({"member":MemberRef::from(profile),"connection":connection}));
+            }
+
+            let mut fixture_objects = serde_json::Map::new();
+            if let Some(directory) = &fixture_directory {
+                for (name, relative) in [("source", "source/desktop-to-phone.bin"), ("received", "received")] {
+                    let path = directory.join(relative).canonicalize()?;
+                    ensure!(path.starts_with(directory), "fixture selection escaped its directory");
+                    let location = json!({"source":"local","path":path});
+                    let entry = desktop.storage.native_stat_location(desktop.as_ref(), &location)?;
+                    ensure!(entry["directory"] == (name == "received"), "fixture selection type changed");
+                    let selected = desktop.native_entry(&location, entry)?;
+                    fixture_objects.insert(name.to_owned(), selected["object"].clone());
+                }
+            }
+
+            let native = NativeNode::open(host_state.to_str().context("native state is not UTF-8")?, &local.name)?;
+            session.native = Some(native.clone());
+            let before: Value = serde_json::from_str(&native.status()?)?;
+            let native_profile: mesh::Profile = serde_json::from_value(before["profile"].clone())?;
+            ensure!(native_profile == local && before["membership"] == "active"
+                && before["running"] == false, "original native host identity does not match the fixture");
+            native.set_storage_provider(Arc::new(Provider {node: Arc::downgrade(&desktop)}))?;
+            let live: Value = serde_json::from_str(&native.start("{}")?)?;
+            let started = Instant::now();
+            durable(&status_path, &json!({"phase":"running","pid":std::process::id(),"owner":owner,
+                "peers":peers,"fixture_objects":fixture_objects,"duration_seconds":fixture.duration_seconds,"native":live}))?;
+
+            let reason = loop {
+                if stop_path.exists() {break "requested_stop";}
+                if started.elapsed() >= Duration::from_secs(fixture.duration_seconds) {break "deadline";}
+                thread::sleep(Duration::from_millis(200));
+            };
+            // Closing the listener does not replay or erase accepted transfer
+            // jobs. Their normal TaskRef/cancel/receipt contract remains intact.
+            session.stop()?;
+            let stopped: Value = serde_json::from_str(&native.status()?)?;
+            durable(&status_path, &json!({"phase":"stopped","reason":reason,"pid":std::process::id(),
+                "owner":owner,"peers":peers,"fixture_objects":fixture_objects,"native":stopped,"jobs":desktop.storage.status()?}))?;
+            Ok(())
+        })();
+        if let Err(error) = &result {
+            durable(&status_path, &json!({"phase":"failed","pid":std::process::id(),"error":format!("{error:#}")}))?;
+        }
+        result
+    }
+}

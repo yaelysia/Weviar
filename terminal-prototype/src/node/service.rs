@@ -870,6 +870,29 @@ enum ReceiverAction {
     Switch(u16),
 }
 impl runtime::Host for Node {
+    fn native_member(&self, id: &str, connection: &str) -> Result<Option<mesh::MemberRef>> {
+        let (_, entry) = self.peers.selected_peer(id, Some(&json!(connection)))?;
+        if !entry["ssh_user"].is_null() || entry["native_access"].is_null() { return Ok(None); }
+        let member = mesh::MemberRef { endpoint:id.into(),
+            member:entry["mesh_member"].as_str().context("原生成员缺少身份。")?.into(),
+            incarnation:entry["mesh_incarnation"].as_str().context("原生成员缺少入域代次。")?.into() };
+        ensure!(mesh::active(&self.state)?.iter().any(|p|mesh::MemberRef::from(p)==member),
+            "原生成员已撤权。");
+        Ok(Some(member))
+    }
+    fn native_control(&self,id:&str,connection:&str,request_id:&str,operation:Value)->Result<Value> {
+        let member = runtime::Host::native_member(self,id,connection)?.context("目标不是原生存储成员。")?;
+        let result = crate::storage::native_client::request(&self.state,member.clone(),request_id,operation)?;
+        ensure!(runtime::Host::native_member(self,id,connection)?.as_ref()==Some(&member),
+            "存储连接已变化，写入结果须查询原请求回执。");
+        Ok(result)
+    }
+    fn native_read(&self,id:&str,connection:&str,object:&Value,length:u64)->Result<Vec<u8>> {
+        let member = runtime::Host::native_member(self,id,connection)?.context("目标不是原生存储成员。")?;
+        let result = crate::storage::native_peer::read_bytes(&self.state,member.clone(),object,length)?;
+        ensure!(runtime::Host::native_member(self,id,connection)?.as_ref()==Some(&member),"存储授权已变化。");
+        Ok(result)
+    }
     fn device(&self) -> Value {
         let v = self.device();
         let live = self.lifecycle.lock().unwrap().endpoint.clone();
@@ -1034,6 +1057,7 @@ mod workspace_context;
 mod project_agents;
 mod membership;
 mod native;
+mod native_storage;
 
 impl capabilities::Host for &Node {
     fn native_catalog(&self) -> bool { true }

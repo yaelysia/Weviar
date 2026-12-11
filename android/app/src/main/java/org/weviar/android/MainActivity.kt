@@ -112,6 +112,7 @@ class MainActivity : Activity() {
         cancelJoin = button("取消申请", R.id.join_cancel) { send("cancel_join_request") }
         refresh = button("刷新成员状态", R.id.member_refresh) { send("refresh_membership") }
         devices = text(size = 14f)
+        button("文件与内容", View.NO_ID) { startActivity(Intent(this, StorageActivity::class.java)) }
         text("本机状态", 20f)
         metrics = text(identifier = R.id.device_status)
         text("运行权限", 20f)

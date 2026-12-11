@@ -510,7 +510,80 @@ async function exerciseExplorer() {
     window.setTimeout = schedule;
 }
 
-function browserCheckExplorer(t, narrow = false) {
+
+async function exerciseNativeExplorer() {
+    const byId = id => document.getElementById('storage-' + id);
+    const check = (condition, message) => { if (!condition) throw new Error(message); };
+    const tick = () => new Promise(resolve => setTimeout(resolve, 10));
+    async function waitFor(condition, message) {
+        for (let i = 0; i < 150; i++) { if (condition()) return; await tick(); }
+        throw new Error(message);
+    }
+    const local = {id:'local',kind:'local',name:'本机',path:'/work',status:'online'};
+    const phone = {id:'peer/phone',kind:'native',name:'测试手机',path:'',connection:'generation-1',status:'online',object_storage:true};
+    const owner = {endpoint:'e'.repeat(64),member:'m'.repeat(64),incarnation:'a'.repeat(32)};
+    const object = id => ({owner,root:'grant',grant_version:7,object_id:id,version:null});
+    const root = object('root'), sub = object('sub'), file = object('file');
+    const calls = [];
+    function objectEntry(name, reference, directory) {
+        return {name,object:reference,location:{source:phone.id,connection:phone.connection,object:reference},directory,size:directory?null:5};
+    }
+    window.fetch = async (url, options) => {
+        check(url === '/api/nodes', 'Unexpected API URL');
+        let data;
+        if (!options.body) data = {local:{name:'本机',platform:'linux'},csrf:'fixture',peers:[],directory:[],storage_devices:[local,phone]};
+        else {
+            const p = JSON.parse(options.body); calls.push(p);
+            if (p.action === 'storage-sources') data = {sources:[local,phone],available:true};
+            else if (p.action === 'storage-cloud-summary') data = {remotes:[],capacities:{}};
+            else if (p.action === 'storage-status') data = {jobs:[]};
+            else if (p.action === 'storage-copy') data = {job:'native-copy'};
+            else if (p.action === 'storage-browse') {
+                const location=p.location;
+                if (location.source === phone.id) {
+                    check(location.connection === phone.connection, 'Native generation was lost');
+                    check(!location.object || !Object.hasOwn(location,'path'), 'Object navigation invented a filesystem path');
+                    const entries=!location.object ? [objectEntry('已授权目录',root,true)] :
+                        location.object.object_id==='root' ? [objectEntry('子目录',sub,true),objectEntry('hello.txt',file,false)] :
+                        [objectEntry('inside.txt',object('inside'),false)];
+                    data={object_storage:true,path:null,connection:phone.connection,location,entries,total:entries.length,matched:entries.length,next:null};
+                } else data={path:location.path,parent:'/',breadcrumbs:[],entries:[],total:0,matched:0,next:null};
+            } else throw new Error('Unexpected operation: '+p.action);
+        }
+        return new Response(JSON.stringify(data));
+    };
+    await new Promise(resolve => document.addEventListener('DOMContentLoaded',resolve,{once:true}));
+    await waitFor(() => !document.getElementById('mesh-settings').disabled,'No node snapshot');
+    [...document.getElementById('workspace-tabs').querySelectorAll('button')].find(b=>b.textContent.trim()==='存储').click();
+    const pane=()=>byId('panes').querySelector('.pane');
+    const row=name=>[...pane().querySelectorAll('[role="option"]')].find(e=>e.querySelector('.name').textContent===name);
+    const nav=name=>[...byId('rail').querySelectorAll('button')].find(b=>b.querySelector('.nlabel')?.textContent===name);
+    await waitFor(()=>nav('测试手机'),'Native source is missing');
+    nav('测试手机').click();
+    await waitFor(()=>row('已授权目录'),'Native root catalog did not load');
+    row('已授权目录').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
+    await waitFor(()=>row('hello.txt'),'SAF root did not load');
+    row('子目录').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
+    await waitFor(()=>row('inside.txt'),'Child ObjectRef did not load');
+    pane().querySelector('[aria-label="上一级"]').click();
+    await waitFor(()=>row('hello.txt'),'Object parent navigation failed');
+    pane().querySelector('[aria-label="上一级"]').click();
+    await waitFor(()=>row('已授权目录'),'Native catalog parent navigation failed');
+    row('已授权目录').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
+    await waitFor(()=>row('hello.txt') && !pane().querySelector('.panel-status').textContent.includes('正在刷新'),'Root re-read did not finish');
+    row('hello.txt').click();
+    byId('copyBtn').click();
+    nav('本机').click();
+    await waitFor(()=>!byId('pasteBtn').disabled,'Native clipboard cannot target a local directory');
+    byId('pasteBtn').click();
+    await waitFor(()=>calls.some(c=>c.action==='storage-copy'),'Native copy was not submitted');
+    const copy=calls.find(c=>c.action==='storage-copy');
+    check(JSON.stringify(copy.source.object)===JSON.stringify(file),'Copy lost owner, grant version, or opaque object');
+    check(copy.source.connection===phone.connection && !Object.hasOwn(copy.source,'path'),'Copy lost native connection or fabricated a path');
+    check(copy.destination.source==='local' && copy.destination.path==='/work','Copy changed the selected destination');
+}
+
+function browserCheckExplorer(t, narrow = false, exercise = exerciseExplorer) {
     const browsers = process.env.CHROME_BIN ? [process.env.CHROME_BIN] : ['google-chrome', 'chromium', 'chromium-browser'];
     const chrome = browsers.find(bin => spawnSync(bin, ['--version'], {encoding: 'utf8'}).status === 0);
     assert.ok(chrome, 'Set CHROME_BIN to a Chrome or Chromium executable to run the storage UI regression.');
@@ -520,7 +593,7 @@ function browserCheckExplorer(t, narrow = false) {
     const html = fs.readFileSync(path.join(root, 'nodes.html'), 'utf8').replace(/(href|src)="\/([^"/]+)"/g,
         (_, attr, file) => `${attr}="${pathToFileURL(path.join(root, file)).href}"`);
     const harness = `<script>function report(message) { document.body.textContent = message; if (parent !== window) parent.postMessage(message, '*'); }
-        (${exerciseExplorer.toString()})().then(() => report('EXPLORER_PASS'), error => report('EXPLORER_FAIL ' + error.stack));</script>`;
+        (${exercise.toString()})().then(() => report('EXPLORER_PASS'), error => report('EXPLORER_FAIL ' + error.stack));</script>`;
     let page = path.join(dir, 'index.html');
     fs.writeFileSync(page, html.replace('<head>', '<head>' + harness));
     if (narrow) {
@@ -538,3 +611,5 @@ function browserCheckExplorer(t, narrow = false) {
 }
 test('the storage explorer uses the node API and ignores stale browse and transfer responses', t => browserCheckExplorer(t));
 test('the storage panes, cloud policies and transfer controls fit a 360px viewport', t => browserCheckExplorer(t, true));
+
+test('native storage retains ObjectRef navigation, parent history and copy destinations', t => browserCheckExplorer(t, false, exerciseNativeExplorer));

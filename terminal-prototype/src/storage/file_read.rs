@@ -293,6 +293,45 @@ impl Runtime {
         Ok(result)
     }
 
+
+    pub(super) fn read_native(&self,host:&impl Host,request:&Value,target:&weviar_core::identity::MemberRef)->Result<Value> {
+        let _slot=Slot::acquire(&self.read_cache.slots,4,"文件读取繁忙，请稍后重试。")?;
+        let generation=self.read_cache.generation.load(Ordering::Acquire);
+        let location=&request["location"];
+        let reference:weviar_core::storage::ObjectRef=serde_json::from_value(location["object"].clone())?;
+        reference.validate_owner(target)?;
+        let endpoint=&target.endpoint;
+        let connection=location["connection"].as_str().context("缺少当前连接代次。")?;
+        let stat=|| super::native_peer::control(host,location,&rclone::token()?,
+            json!({"method":"storage.stat","reference":reference}));
+        let metadata=stat()?;
+        ensure!(metadata["directory"]==false,"正文读取需要一个普通文件。");
+        let size=metadata["size"].as_u64().filter(|s|*s<=MAX_BYTES).context("正文读取要求文件大小已知且不超过 1 MiB。")?;
+        ensure!(request["offset"].as_u64().unwrap_or(0)==0 || request["revision"].is_string(),
+            "续读时请保留上一页 revision，或从头读取。");
+        let limit=request["limit"].as_u64().unwrap_or(8000);
+        ensure!(limit>0 && limit<=40000,"正文分页上限为 40000 字符。");
+        let key=Key {source:location["source"].as_str().unwrap_or("").into(),path:reference.object_id.clone(),
+            authority:serde_json::to_string(&(target,&reference.root,reference.grant_version,connection))?};
+        let snapshot=if let Some(revision)=request["revision"].as_str() {
+            let found=self.read_cache.get(&key,revision)?;
+            ensure!(found.metadata==metadata,"文件对象或元数据已变化，请从头读取。");
+            found
+        } else {
+            let bytes=host.native_read(endpoint,connection,&serde_json::to_value(&reference)?,size)?;
+            ensure!(bytes.len() as u64==size && stat()?==metadata,"文件对象或内容长度已变化，请从头读取。");
+            let captured=Arc::new(Snapshot::capture(bytes,metadata,now())?);
+            self.read_cache.insert(key,Arc::clone(&captured),generation)?;
+            captured
+        };
+        ensure!(!self.closed.load(Ordering::Acquire) && self.read_cache.generation.load(Ordering::Acquire)==generation,
+            "来源授权已变化，请从头读取。");
+        let mut result=snapshot.page(request)?;
+        result["location"]=location.clone();
+        result["sampled_at"]=json!(snapshot.sampled_at);
+        result["consistency"]=json!("snapshot");
+        Ok(result)
+    }
     fn read_remote(&self, host: &impl Host, location: &Value) -> Result<Vec<u8>> {
         let stage = tempfile::Builder::new().prefix("storage-read-").tempdir_in(&self.state)?;
         let path = stage.path().to_str().context("本机读取暂存路径无效。")?;

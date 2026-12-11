@@ -1,0 +1,390 @@
+//! Native sequential file worker admitted by the existing storage ledger.
+//! The detached owner retains its lock across control disconnects. Per-file
+//! receipts retain completed files; only an explicit resume retries unfinished work.
+use super::{copy,locations,native_client,native_peer,rclone,runtime::{Host,Runtime,records,now},cloud};
+use anyhow::{ensure,Context,Result};
+use serde_json::{json,Value};
+use sha2::{Digest,Sha256};
+use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},
+    process::{Command,Stdio},sync::atomic::Ordering};
+use weviar_core::identity::MemberRef;
+
+fn token(value:&str)->bool {value.len()==32&&value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
+fn original(req:&Value)->Value {json!({"source":req["source"],"destination":req["destination"],"directory":req["directory"]})}
+fn fingerprint(req:&Value)->Value {
+    let mut value=original(req);
+    // Native object references already bind the member enrollment and grant.
+    // A refreshed local management connection must not change file intent.
+    for field in ["source","destination"] {
+        if value[field]["object"].is_object() {
+            value[field].as_object_mut().unwrap().remove("connection");
+        }
+    }
+    value
+}
+fn key(value:&Value)->Result<String> {Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(value)?)))}
+fn child_name(name:&str)->Result<()> {
+    ensure!(!name.is_empty()&&!matches!(name,"."|"..")&&!name.contains(['/','\\','\0'])
+        && !name.chars().any(char::is_control),"来源名称不能成为一个目标文件名。");
+    if cfg!(windows) { ensure!(!name.contains(['<','>',':','"','|','?','*'])&&!name.ends_with([' ','.']),"来源名称不能直接写入 Windows。"); }
+    Ok(())
+}
+fn native_identity(member:&MemberRef,location:&Value)->Result<(String,String)> {
+    let object:weviar_core::storage::ObjectRef=serde_json::from_value(location["object"].clone())?;
+    object.validate_owner(member)?;
+    Ok((format!("native:{}/{}/{}/{}",member.member,member.incarnation,object.root,object.grant_version),"/".into()))
+}
+
+pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,dest_member:Option<MemberRef>)->Result<Value> {
+    ensure!(source_member.is_some()!=dest_member.is_some(),"请选择手机与实际执行桌面之间的复制。");
+    let directory=req["directory"].as_bool().context("请选择文件或目录。")?;
+    let id=match req["request_id"].as_str() {Some(id)=>{ensure!(token(id),"复制 request_id 必须为32位小写十六进制。");id.to_owned()},None=>rclone::token()?};
+    let folder=rt.folder(); let job=folder.join(&id); let request=original(req);let request_fingerprint=fingerprint(req);
+    let existing=if job.exists() {super::runtime::receipt(&job)?}else{None};
+    if let Some(old)=&existing {
+        ensure!(fingerprint(&old["native_request"])==request_fingerprint,"同一复制请求ID不能用于不同来源或目标。");
+        if req["resume"]!=true || old["phase"]=="running" || old["phase"]=="complete" {
+            return Ok(json!({"job":id,"phase":old["phase"],"replayed":true}));
+        }
+    }
+    let native_loc=if source_member.is_some(){&req["source"]}else{&req["destination"]};
+    let member=source_member.as_ref().or(dest_member.as_ref()).unwrap();
+    // This read-only preflight precedes creating or launching any copy job.
+    let stat=native_peer::control(host,native_loc,&rclone::token()?,json!({"method":"storage.stat","reference":native_loc["object"]}))
+        .map_err(|error| {
+            let code=error.downcast_ref::<weviar_core::rpc::RpcError>().map(|e|e.code)
+                .unwrap_or(weviar_core::rpc::ErrorCode::Internal);
+            weviar_core::rpc::RpcError::before(code,format!("复制尚未受理：{error}"))
+        })?;
+    if source_member.is_some() {
+        ensure!(stat["directory"].as_bool()==Some(directory),"来源类型已变化，请重新选择。");
+    } else { ensure!(stat["directory"]==true,"目标必须是已授权的目录。"); }
+    let regular=if source_member.is_some(){&req["destination"]}else{&req["source"]};
+    let mut env=rclone::Env::new();
+    let remote=regular["source"].as_str().is_some_and(|s|s.starts_with("remote/"));
+    ensure!(regular["source"]=="local" || (dest_member.is_some()&&remote),
+        "请在来源桌面（发送）或接收桌面（接收）提交此原生复制。");
+    let exe=if remote {Some(rt.program()?)}else{None};
+    let names=if let Some(exe)=&exe{rclone::remotes(exe,&env)?}else{vec![]};
+    let regular_loc=locations::resolve(rt,host,regular,&mut env,&names)?;
+    if !remote {ensure!(super::native::plain_local_path(Path::new(&regular_loc.path)),"此本机路径需要名称编码，请选择普通系统路径。");}
+    let source_stat=if source_member.is_some(){stat.clone()}else if let Some(exe)=&exe {
+        let v=rt.rclone_stat(exe,&env,&regular_loc)?;
+        json!({"name":regular_loc.name,"directory":v["IsDir"],"size":v["Size"],"modified":v["ModTime"]})
+    } else {
+        let meta=fs::symlink_metadata(&regular_loc.path)?;
+        ensure!(meta.is_file()||meta.is_dir(),"来源必须是普通文件或目录。");
+        json!({"name":regular_loc.name,"directory":meta.is_dir(),"size":if meta.is_file(){Some(meta.len())}else{None},"modified":modified(&meta)})
+    };
+    ensure!(source_stat["directory"].as_bool()==Some(directory),"来源类型发生变化。");
+    let name=source_stat["name"].as_str().context("来源缺少显示名称。")?;
+    child_name(name)?;
+    if source_member.is_some(){ensure!(Path::new(&regular_loc.path).is_dir(),"接收桌面目标必须是已有目录。");}
+    let native_identity=native_identity(member,native_loc)?;
+    let regular_path=if source_member.is_some(){Path::new(&regular_loc.path).join(name)}else{PathBuf::from(&regular_loc.path)};
+    let regular_identity=if remote {
+        (regular_loc.source.clone(),regular_loc.path.clone())
+    }else {("physical:local".into(),copy::canonical(&regular_path)?.to_string_lossy().into_owned())};
+    let (source_identity,target_identity)=if source_member.is_some(){(native_identity,regular_identity)}else{(regular_identity,native_identity)};
+    let binds=vec![(member.endpoint.clone(),native_loc["connection"].as_str().context("缺少连接代次。")?.to_owned())];
+    let cloud_scopes=cloud::scope(&req["source"],&req["destination"]);
+    host.authorize_copy(&binds,|| {
+        let _guard=rt.jobs.lock().unwrap();
+        ensure!(!rt.closed.load(Ordering::Acquire),"节点正在退出。");
+        crate::node::private_directory(&folder)?;
+        let mut jobs=records(&folder)?;
+        if let Some(current)=jobs.iter().find(|row|row["id"]==id) {
+            ensure!(fingerprint(&current["native_request"])==request_fingerprint,"同一请求ID参数冲突。");
+            if current["phase"]=="running" || current["phase"]=="complete" || req["resume"]!=true {
+                return Ok(json!({"job":id,"phase":current["phase"],"replayed":true}));
+            }
+        }
+        jobs.retain(|row|row["id"]!=id);
+        copy::check_running(&jobs,&cloud_scopes,&source_identity,&target_identity)?;
+        let clock=now();
+        let flags=rt.ledger.lock().unwrap().flags(&cloud_scopes,&jobs,&folder,clock,
+            if directory{None}else{source_stat["size"].as_u64()},&std::env::var("RCLONE_DISABLE").unwrap_or_default(),None)?;
+        crate::node::private_directory(&job)?;
+        if job.join("cancel").exists(){fs::remove_file(job.join("cancel"))?;}
+        let created=existing.as_ref().and_then(|v|v["created"].as_f64()).unwrap_or(clock);
+        let mut row=json!({"id":id,"name":name,"phase":"running","mode":"native","lifetime_version":1,
+            "lifecycle":"active","created":created,"source":req["source"],"destination":req["destination"],
+            "directory":directory,"source_identity":source_identity,"target_identity":target_identity,
+            "native_request":request,"owner_device":host.device()["endpoint"]});
+        if !cloud_scopes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(clock as i64,0).unwrap().format("%Y-%m").to_string());}
+        let plan=json!({"state":rt.state,"member":member,"direction":if source_member.is_some(){"pull"}else{"push"},
+            "object":native_loc["object"],"local":regular_loc.path,"argument":regular_loc.argument,
+            "name":name,"directory":directory,"source_stat":source_stat,"rclone":exe,
+            "cloud_flags":flags,"request_id":id});
+        super::lifetime::persist(&job.join("job.json"),&row)?;
+        let launch=(||->Result<()> {
+            let launcher=rt.app.parent().context("安装目录无效。")?.join(if cfg!(windows){"Wevia.exe"}else{"wevia"});
+            let mut cmd=Command::new(if launcher.is_file(){launcher}else{std::env::current_exe()?});
+            cmd.arg("__storage-transfer").arg(&job).envs(&env).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+            crate::node::detached(&mut cmd);
+            let mut child=cmd.spawn()?;let mut input=child.stdin.take().context("复制工作进程缺少输入。")?;
+            let sent=serde_json::to_writer(&mut input,&json!({"commands":[],"native":plan}));let flushed=input.flush();drop(input);
+            rt.wait_for_transfer(child,row.clone());sent?;flushed?;Ok(())
+        })();
+        if let Err(e)=launch {row["phase"]=json!("error");row["failure"]=json!({"code":"transfer_failed","message":e.to_string()});super::lifetime::persist(&job.join("job.json"),&row)?;return Err(e);}
+        rt.invalidate(&row);
+        Ok(json!({"job":id,"phase":"running","resumed":existing.is_some()}))
+    })
+}
+fn modified(meta:&fs::Metadata)->Value {meta.modified().ok().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).ok()).map(|v|json!(v.as_nanos().to_string())).unwrap_or(Value::Null)}
+fn file_meta(path:&Path)->Result<Value> {
+    let meta=fs::symlink_metadata(path)?;
+    ensure!(meta.is_file(),"文件目标已变化。");
+    Ok(json!({"size":meta.len(),"modified":modified(&meta)}))
+}
+fn log_event(log:&File,object:&str,message:&str,bytes:u64)->Result<()> {
+    let mut out=log;
+    writeln!(out,"{}",json!({"level":"info","object":object,"msg":message,"nativeStats":{"bytes":bytes,"totalBytes":null,"speed":null}}))?;
+    Ok(())
+}
+fn equal_files(a:&Path,b:&Path)->Result<bool> {
+    if fs::metadata(a)?.len()!=fs::metadata(b)?.len(){return Ok(false)}
+    let (mut a,mut b)=(File::open(a)?,File::open(b)?);let (mut ab,mut bb)=([0u8;65536],[0u8;65536]);
+    loop {let n=a.read(&mut ab)?;if n==0{return Ok(true)};b.read_exact(&mut bb[..n])?;if ab[..n]!=bb[..n]{return Ok(false)}}
+}
+fn publish(stage:&Path,target:&Path)->Result<()> {
+    if target.exists() {
+        ensure!(fs::symlink_metadata(target)?.is_file()&&equal_files(stage,target)?,"目标已有不同内容，原文件已保留。");
+        return Ok(());
+    }
+    match fs::hard_link(stage,target) {
+        Ok(())=>Ok(()),
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{ensure!(equal_files(stage,target)?,"目标已有不同内容，原文件已保留。");Ok(())},
+        Err(_)=>{
+            let mut temp=tempfile::Builder::new().prefix(".weviar-").tempfile_in(target.parent().context("目标缺少父目录。")?)?;
+            std::io::copy(&mut File::open(stage)?,temp.as_file_mut())?;temp.as_file_mut().sync_all()?;
+            temp.persist_noclobber(target).map_err(|e|e.error)?;Ok(())
+        }
+    }
+}
+struct Worker<'a> {client:native_client::Client,folder:&'a Path,log:&'a File,id:String,bytes:u64,cancel:PathBuf}
+impl Worker<'_> {
+    fn check(&self)->Result<()> {ensure!(!self.cancel.exists(),"复制已请求取消。");Ok(())}
+    fn receipt_path(&self,key:&str)->PathBuf {self.folder.join("files").join(format!("{key}.json"))}
+    fn save(&self,key:&str,value:&Value)->Result<()> {super::lifetime::persist(&self.receipt_path(key),value)}
+    fn load(&self,key:&str)->Result<Value> {let p=self.receipt_path(key);if p.exists(){crate::node::json_file(&p)}else{Ok(Value::Null)}}
+    async fn control(&mut self,id:&str,operation:Value)->Result<Value> {
+        self.check()?;
+        let request=self.client.control(id,json!({"method":"storage","operation":operation}));
+        tokio::pin!(request);
+        let mut check=tokio::time::interval(std::time::Duration::from_millis(250));
+        loop {tokio::select! {
+            result=&mut request=>return result,
+            _=check.tick()=>ensure!(!self.cancel.exists(),"复制已请求取消。")
+        }}
+    }
+    async fn pull_file(&mut self,entry:&Value,target:&Path)->Result<()> {
+        self.check()?;let refvalue=&entry["object"];
+        let file_key=key(&json!([refvalue,target]))?;let mut receipt=self.load(&file_key)?;
+        if receipt["state"]=="completed" {
+            ensure!(file_meta(target)?==receipt["target"],"已完成目标被改动，未覆盖。");self.bytes+=receipt["bytes"].as_u64().unwrap_or(0);return Ok(());
+        }
+        let stage=self.folder.join("files").join(format!("{file_key}.data"));
+        if receipt["state"]!="staged" {
+            // The staging directory belongs solely to this task. Incomplete
+            // bytes are retransmitted from zero; confirmed destination files remain.
+            let file=OpenOptions::new().write(true).create(true).truncate(true).open(&stage)?;
+            let mut output=tokio::fs::File::from_std(file);
+            let req=native_client::data_request(&rclone::token()?,json!({"method":"read","object":refvalue,"offset":0,"length":entry["size"]}))?;
+            let base=self.bytes;let log=self.log;let label=target.to_string_lossy().into_owned();
+            let mut progress=|bytes|log_event(log,&label,"文件传输中",base+bytes);
+            let data=self.client.download(req,&mut output,Some(&self.cancel),Some(&mut progress)).await?;
+            use tokio::io::AsyncWriteExt;output.flush().await?;output.sync_all().await?;drop(output);
+            ensure!(entry["size"].as_u64().is_none_or(|n|n==data.bytes_transferred),"来源文件长度发生变化。");
+            receipt=json!({"state":"staged","object":refvalue,"bytes":data.bytes_transferred,"target_path":target});
+            self.save(&file_key,&receipt)?;
+        }
+        self.check()?;
+        publish(&stage,target)?;
+        #[cfg(unix)] File::open(target.parent().context("目标缺少父目录。")?)?.sync_all()?;
+        receipt["state"]=json!("completed");receipt["target"]=file_meta(target)?;self.save(&file_key,&receipt)?;
+        self.bytes+=receipt["bytes"].as_u64().unwrap_or(0);log_event(self.log,target.to_string_lossy().as_ref(),"文件已确认完成",self.bytes)?;
+        fs::remove_file(stage)?;Ok(())
+    }
+    async fn pull_tree(&mut self,root:Value,target:PathBuf,directory:bool)->Result<()> {
+        let mut pending=vec![(root,target,directory,0usize)];
+        let mut seen=std::collections::HashSet::new();
+        while let Some((entry,target,directory,depth))=pending.pop() {
+            self.check()?;ensure!(depth<=64,"目录层级超过支持范围。");
+            if !directory {self.pull_file(&entry,&target).await?;continue}
+            if target.exists(){ensure!(fs::symlink_metadata(&target)?.is_dir(),"目标已有同名文件或链接，未覆盖。");}
+            else{fs::create_dir(&target)?;}
+            let identity=serde_json::to_string(&entry["object"])?;ensure!(seen.insert(identity),"目录提供方返回循环引用。");
+            let mut after=Value::Null;let mut cursors=std::collections::HashSet::new();
+            loop {
+                let page=self.control(&rclone::token()?,json!({"method":"storage.list","reference":entry["object"],"after":after,"limit":200})).await?;
+                for child in page["entries"].as_array().context("提供方未返回目录列表。")? {
+                    let name=child["name"].as_str().context("子项名称缺失。")?;child_name(name)?;
+                    pending.push((child.clone(),target.join(name),child["directory"].as_bool().context("子项类型缺失。")?,depth+1));
+                }
+                after=page["next"].clone();if after.is_null(){break}
+                ensure!(cursors.insert(after.to_string()),"提供方返回重复目录游标。");
+            }
+        }Ok(())
+    }
+    async fn push_file(&mut self,path:&Path,parent:&Value)->Result<()> {
+        self.check()?;let meta=file_meta(path)?;let name=path.file_name().and_then(|v|v.to_str()).context("来源文件名无效。")?;child_name(name)?;
+        let file_key=key(&json!([path,parent]))?;let mut saved=self.load(&file_key)?;
+        if !saved.is_null(){ensure!(saved["source"]==meta,"恢复时来源已变化，请新建复制任务。");}
+        if saved["state"]=="completed"{self.bytes+=meta["size"].as_u64().unwrap_or(0);return Ok(())}
+        let mut attempt=saved["attempt"].as_u64().unwrap_or(0);
+        if let Some(intent)=saved["intent_id"].as_str().map(str::to_owned) {
+            let remote=self.control(&rclone::token()?,json!({"method":"storage.receipt","intent_id":intent})).await?;
+            if remote["state"]=="completed" {
+                saved["state"]=json!("completed");saved["object"]=remote["object"].clone();self.save(&file_key,&saved)?;self.bytes+=meta["size"].as_u64().unwrap_or(0);return Ok(());
+            }
+            if remote["stream_receipt"]["state"]=="completed" {
+                let done=self.control(&rclone::token()?,json!({"method":"storage.finish","intent_id":intent,"bytes_written":remote["stream_receipt"]["bytes_transferred"]})).await?;
+                ensure!(done["state"]=="completed","提供方没有确认文件完成。");
+                saved["state"]=json!("completed");saved["object"]=done["object"].clone();self.save(&file_key,&saved)?;self.bytes+=meta["size"].as_u64().unwrap_or(0);return Ok(());
+            }
+            let aborted=self.control(&rclone::token()?,json!({"method":"storage.abort","intent_id":intent})).await?;
+            ensure!(aborted["state"]=="aborted","上次写入尚未确认停止，不能重传。");attempt+=1;
+        }
+        let intent=format!("{}-{}-{attempt}",self.id,&file_key[..16]);
+        saved=json!({"source":meta,"intent_id":intent,"attempt":attempt,"state":"creating"});
+        self.save(&file_key,&saved)?;
+        let created=self.control(&format!("b-{intent}"),json!({"method":"storage.begin_write","parent":parent,
+            "name":name,"size":meta["size"],"intent_id":intent,"mime_type":"application/octet-stream"})).await?;
+        if created["state"]!="completed" {
+            ensure!(created["state"]=="ready","目标创建状态未知，先查询原文件意图。");
+            let file=tokio::fs::File::open(path).await?;
+            let request=native_client::data_request(&format!("w-{intent}"),json!({"method":"write","intent_id":intent,"offset":0,"length":meta["size"]}))?;
+            let base=self.bytes;let log=self.log;let label=path.to_string_lossy().into_owned();
+            let mut progress=|bytes|log_event(log,&label,"文件传输中",base+bytes);
+            let result=self.client.upload(request,Box::new(file),Some(&self.cancel),Some(&mut progress)).await?;
+            ensure!(result.state==weviar_core::storage::DataState::Completed && result.error.is_none(),"写入结果尚未确认完成，请查询原意图回执。");
+            ensure!(result.bytes_transferred==meta["size"].as_u64().unwrap(),"文件传输长度不匹配。");
+            ensure!(file_meta(path)?==meta,"传输期间来源已变化，未确认完成。");
+            let done=self.control(&format!("f-{intent}"),json!({"method":"storage.finish","intent_id":intent,"bytes_written":result.bytes_transferred})).await?;
+            ensure!(done["state"]=="completed","提供方没有确认文件完成。");
+            saved["object"]=done["object"].clone();
+        }else{saved["object"]=created["object"].clone();}
+        saved["state"]=json!("completed");self.save(&file_key,&saved)?;
+        self.bytes+=meta["size"].as_u64().unwrap_or(0);log_event(self.log,path.to_string_lossy().as_ref(),"文件已确认完成",self.bytes)?;Ok(())
+    }
+    async fn push_tree(&mut self,path:PathBuf,parent:Value,directory:bool)->Result<()> {
+        let mut pending=vec![(path,parent,directory,0usize)];
+        while let Some((path,parent,directory,depth))=pending.pop() {
+            self.check()?;ensure!(depth<=64,"目录层级超过支持范围。");
+            if !directory{self.push_file(&path,&parent).await?;continue}
+            let name=path.file_name().and_then(|v|v.to_str()).context("来源目录名无效。")?;child_name(name)?;
+            let id=format!("d-{}-{}",&self.id,&key(&json!([&path,&parent]))?[..16]);
+            let made=self.control(&id,json!({"method":"storage.mkdir","parent":parent,"name":name})).await?;
+            ensure!(made["object"].is_object(),"提供方未返回已创建目录。");
+            for child in fs::read_dir(path)? {
+                let child=child?;let info=child.file_type()?;
+                ensure!(!info.is_symlink()&&(info.is_dir()||info.is_file()),"原生复制不跟随链接或特殊文件。");
+                pending.push((child.path(),made["object"].clone(),info.is_dir(),depth+1));
+            }
+        }Ok(())
+    }
+}
+pub(super) fn run(plan:&Value,folder:&Path,log:&File)->Result<&'static str> {
+    let state=PathBuf::from(plan["state"].as_str().context("缺少任务状态目录。")?);
+    let target:MemberRef=serde_json::from_value(plan["member"].clone())?;
+    let cancel=folder.join("cancel");if cancel.exists(){return Ok("cancelled")}
+    crate::node::private_directory(&folder.join("files"))?;
+    let mut source=PathBuf::from(plan["local"].as_str().context("缺少桌面存储位置。")?);
+    if plan["rclone"].is_string() {
+        let stage=folder.join("cloud-source");crate::node::private_directory(&stage)?;
+        let destination=stage.join(plan["name"].as_str().context("来源名称缺失。")?);
+        let exe=PathBuf::from(plan["rclone"].as_str().unwrap());
+        let flags=plan["cloud_flags"].as_array().context("云盘约束缺失。")?;
+        let mut args=copy::flags(plan["directory"]==true);
+        args.extend(flags.iter().filter_map(Value::as_str));
+        let command=rclone::cli(&exe,if plan["directory"]==true{"copy"}else{"copyto"},
+            &[plan["argument"].as_str().context("缺少云盘来源。")?,destination.to_str().context("暂存路径无效。")?],&args);
+        let phase=super::transfer::run(&[command],folder,log)?;
+        if phase!="complete"{return Ok(phase)}
+        source=destination;
+    }
+    let mut worker=Worker {client:native_client::Client::new(&state,target)?,folder,log,
+        id:plan["request_id"].as_str().context("缺少原请求ID。")?.into(),bytes:0,cancel};
+    native_client::executor()?.block_on(async {
+        let result=if plan["direction"]=="pull" {
+            let root=worker.control(&rclone::token()?,json!({"method":"storage.stat","reference":plan["object"]})).await?;
+            worker.pull_tree(root,source.join(plan["name"].as_str().context("缺少来源名称。")?),plan["directory"]==true).await
+        }else{worker.push_tree(source,plan["object"].clone(),plan["directory"]==true).await};
+        worker.client.close_control().await;result
+    })?;
+    if folder.join("cloud-source").exists(){fs::remove_dir_all(folder.join("cloud-source"))?;}
+    Ok("complete")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn publish_preserves_different_targets_and_recovers_identical_commit() -> Result<()> {
+        let folder=tempfile::tempdir()?;let stage=folder.path().join("stage");let target=folder.path().join("target");
+        fs::write(&stage,b"new")?;fs::write(&target,b"old")?;
+        assert!(publish(&stage,&target).is_err());assert_eq!(fs::read(&target)?,b"old");
+        fs::remove_file(&target)?;publish(&stage,&target)?;publish(&stage,&target)?;
+        assert_eq!(fs::read(&target)?,b"new");Ok(())
+    }
+    #[test]
+    fn resume_identity_excludes_only_resume_flag() {
+        let mut request=json!({"source":{"source":"local","path":"/a"},"destination":{"object":{"object_id":"x"}},"directory":false,"resume":false});
+        let before=fingerprint(&request);request["resume"]=json!(true);assert_eq!(before,fingerprint(&request));
+        request["source"]["path"]=json!("/b");assert_ne!(before,fingerprint(&request));
+    }
+    // Opt-in emulator acceptance entry point. The fixture supplies an existing
+    // admitted identity and isolated state; no identities or paths are baked in.
+    #[test]
+    #[ignore = "requires the Android emulator fixture and built wevia worker"]
+    fn android_executor_fixture() -> Result<()> {
+        use super::super::runtime::Peer;
+        struct FixtureHost { state:PathBuf, target:MemberRef, connection:String, local:MemberRef }
+        impl Host for FixtureHost {
+            fn native_member(&self,id:&str,connection:&str)->Result<Option<MemberRef>> {
+                ensure!(id==self.target.endpoint && connection==self.connection,"fixture connection changed");
+                native_client::Client::new(&self.state,self.target.clone())?;
+                Ok(Some(self.target.clone()))
+            }
+            fn native_control(&self,id:&str,connection:&str,request_id:&str,operation:Value)->Result<Value> {
+                let member=self.native_member(id,connection)?.context("native member missing")?;
+                native_client::request(&self.state,member,request_id,operation)
+            }
+            fn native_read(&self,id:&str,connection:&str,object:&Value,length:u64)->Result<Vec<u8>> {
+                let member=self.native_member(id,connection)?.context("native member missing")?;
+                native_peer::read_bytes(&self.state,member,object,length)
+            }
+            fn device(&self)->Value {json!({"endpoint":self.local.endpoint,"name":"A3 executor fixture","platform":std::env::consts::OS})}
+            fn peers(&self)->Result<Vec<Peer>> {
+                Ok(vec![Peer{endpoint:self.target.endpoint.clone(),name:"Android fixture".into(),
+                    platform:"android".into(),status:"online".into(),connection:self.connection.clone(),can_transfer:true,
+                    mesh_member:Some(self.target.member.clone()),mesh_incarnation:Some(self.target.incarnation.clone())}])
+            }
+            fn ssh(&self,_:&str,_:&str)->Result<Vec<String>> {anyhow::bail!("native fixture does not use SSH")}
+            fn mkdir_on_peer(&self,_:&str,_:&str,_:&str,_:&str)->Result<()> {anyhow::bail!("native fixture does not use SSH")}
+            fn authorize_copy(&self,bindings:&[(String,String)],start:impl FnOnce()->Result<Value>)->Result<Value> {
+                for (id,connection) in bindings {self.native_member(id,connection)?;}
+                start()
+            }
+        }
+        let config=PathBuf::from(std::env::var_os("WEVIAR_ANDROID_EXECUTOR_FIXTURE").context("fixture path required")?);
+        let value:Value=serde_json::from_reader(File::open(&config)?)?;
+        let state=PathBuf::from(value["state"].as_str().context("state required")?);
+        let app=PathBuf::from(value["app"].as_str().context("app required")?);
+        let local=MemberRef::from(&crate::node::mesh::current_profile(&state)?.context("admitted local profile required")?);
+        let host=FixtureHost{state:state.clone(),target:serde_json::from_value(value["target"].clone())?,
+            connection:value["connection"].as_str().context("connection required")?.into(),local};
+        let runtime=Runtime::new(app,state);
+        let result=if value["operation"].is_object() {
+            host.native_control(&host.target.endpoint,&host.connection,
+                value["request_id"].as_str().context("request ID required")?,value["operation"].clone())
+        } else {runtime.operate(&host,&value["request"])};
+        let output=config.with_extension("result.json");
+        match result {
+            Ok(result)=>{super::super::lifetime::persist(&output,&json!({"ok":true,"result":result}))?;Ok(())}
+            Err(error)=>{super::super::lifetime::persist(&output,&json!({"ok":false,"error":format!("{error:#}")}))?;Err(error)}
+        }
+    }
+
+}

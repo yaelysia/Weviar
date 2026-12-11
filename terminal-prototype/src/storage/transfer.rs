@@ -134,6 +134,9 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
         row["lifecycle"] = json!("active");
         super::lifetime::persist(&path, &row)?;
         let mut log = super::lifetime::log_file(&log_path)?;
+        if request["native"].is_object() {
+            return super::native_transfer::run(&request["native"], folder, &log);
+        }
         if request["segments"].is_object() {
             let plan = serde_json::from_value(request["segments"].clone())?;
             return super::segmented::receive(&plan, folder, &log);

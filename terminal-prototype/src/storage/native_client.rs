@@ -1,0 +1,180 @@
+//! Account-owned native sessions for storage workers and the existing node.
+//! Pigeons remains the desktop transport; no second Endpoint or localhost proxy.
+use crate::node::{self, mesh, transport::Transport};
+use anyhow::{anyhow, ensure, Context, Result};
+use serde_json::Value;
+use std::{path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
+use tokio::io::AsyncWrite;
+use weviar_core::{identity::MemberRef, ledger::Proof,
+    rpc::{RpcClient, RpcOperation, RpcRequest, RpcResponse},
+    storage::{DataClient, DataRequest, DataReceipt, BoxReader},
+    tls::{AuthenticatedIo, NativeCredentials, NativeTls, NativeTrust},
+    tunnel::{self, NativeTunnel}};
+
+type Pipe = tokio::io::Join<tokio::process::ChildStdout, tokio::process::ChildStdin>;
+type ProgressCallback<'a> = &'a mut (dyn FnMut(u64) -> Result<()> + Send);
+
+pub(crate) struct Client {
+    state: PathBuf,
+    target: MemberRef,
+    local: MemberRef,
+    tls: NativeTls,
+    trust: NativeTrust,
+    binary: PathBuf,
+    control: Option<(tokio::process::Child, RpcClient)>,
+}
+
+impl Client {
+    pub fn new(state: &Path, target: MemberRef) -> Result<Self> {
+        target.validate()?;
+        let proof: Proof = serde_json::from_value(mesh::export(state)?)?;
+        let view = proof.verify()?;
+        let profile = mesh::current_profile(state)?.context("本机尚未加入织域。")?;
+        let local = MemberRef::from(&profile);
+        ensure!(view.active().iter().any(|p| MemberRef::from(p) == local)
+            && profile.native_access.is_some(), "本机原生接入未启用或已退出。");
+        ensure!(view.active().iter().any(|p| MemberRef::from(p) == target
+            && p.native_access.is_some()), "目标原生成员已失效。");
+        let path = state.join("mesh/native").join(format!("{}-{}.json",local.member,local.incarnation));
+        let credentials: NativeCredentials = serde_json::from_value(node::json_file(&path)?)?;
+        let trust = NativeTrust::from_verified_view(&view)?;
+        let tls = NativeTls::new(local.clone(), &credentials, trust.clone())?;
+        let binary = Transport::new(state).ensure()?;
+        Ok(Self { state:state.into(), target, local, tls, trust, binary, control:None })
+    }
+
+    fn current(&self) -> Result<()> {
+        let proof: Proof = serde_json::from_value(mesh::export(&self.state)?)?;
+        let view = proof.verify()?;
+        self.trust.update_verified_view(&view)?;
+        ensure!(view.active().iter().any(|p|MemberRef::from(p)==self.local)
+            && view.active().iter().any(|p|MemberRef::from(p)==self.target),
+            "传输所属成员或目标成员已撤权。");
+        Ok(())
+    }
+
+    async fn connect(&self) -> Result<(tokio::process::Child, AuthenticatedIo<tokio_rustls::client::TlsStream<Pipe>>)> {
+        self.current()?;
+        let mut command = Command::new(&self.binary);
+        node::transport::quiet(command.args(["fly","--stdio",&self.target.endpoint]))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = tokio::process::Command::from(command).kill_on_drop(true).spawn()?;
+        let input = child.stdin.take().context("原生数据连接缺少输入。")?;
+        let output = child.stdout.take().context("原生数据连接缺少输出。")?;
+        let result = tokio::time::timeout(Duration::from_secs(45), async {
+            let mut stream = tokio::io::join(output,input);
+            tunnel::write_native(&mut stream,&NativeTunnel {version:1,source:self.local.clone(),target:self.target.clone()}).await?;
+            self.tls.connect(stream,&self.target).await
+        }).await.map_err(|_|anyhow!("原生连接建立超时，尚未提交存储请求。")).and_then(|v|v);
+        match result {
+            Ok(io)=>Ok((child,io)),
+            Err(error)=>{ let _=child.start_kill(); let _=child.wait().await; Err(error) }
+        }
+    }
+
+    pub async fn control(&mut self, request_id:&str, operation:Value) -> Result<Value> {
+        self.current()?;
+        let operation: RpcOperation = serde_json::from_value(operation)?;
+        let request = RpcRequest::new(request_id.to_owned(),operation,Duration::from_secs(30));
+        if self.control.is_none() {
+            let (child,io)=self.connect().await?;
+            self.control=Some((child,RpcClient::connect(io,self.trust.clone()).await?));
+        }
+        let outcome=self.control.as_mut().unwrap().1.call(request).await;
+        if outcome.is_err() { self.close_control().await; }
+        self.current()?;
+        match outcome? {
+            RpcResponse::Ok {result,..}=>Ok(result),
+            RpcResponse::Error {error,..}=>Err(error.into())
+        }
+    }
+
+    pub async fn close_control(&mut self) {
+        if let Some((mut child,client))=self.control.take() {
+            drop(client);
+            let _=child.start_kill();
+            let _=tokio::time::timeout(Duration::from_secs(2),child.wait()).await;
+        }
+    }
+
+    async fn data(&mut self,cancel:Option<&Path>) -> Result<(tokio::process::Child,DataClient)> {
+        // A large transfer must not leave a control connection idle past its
+        // header budget. The next control request gets a fresh authenticated pipe.
+        self.close_control().await;
+        if cancel.is_some_and(Path::exists) {return Err(anyhow!("复制已请求取消。"));}
+        let dial=self.connect();tokio::pin!(dial);
+        let mut check=tokio::time::interval(Duration::from_millis(250));
+        let (child,io)=loop {tokio::select! {
+            result=&mut dial=>break result?,
+            _=check.tick()=>{if cancel.is_some_and(Path::exists){return Err(anyhow!("复制已请求取消。"));}}
+        }};
+        Ok((child,DataClient::connect(io,self.trust.clone()).await?))
+    }
+
+    pub async fn download<W:AsyncWrite+Unpin+Send>(&mut self, request:DataRequest,
+        writer:&mut W, cancel:Option<&Path>, mut progress:Option<ProgressCallback<'_>>) -> Result<DataReceipt> {
+        let (mut child,mut client)=self.data(cancel).await?;
+        let counter=client.progress();
+        let result={
+            let call=client.get(request,writer);
+            tokio::pin!(call);
+            let mut check=tokio::time::interval(Duration::from_secs(1));
+            loop { tokio::select! {
+                value=&mut call=>break value.map_err(anyhow::Error::from),
+                _=check.tick()=>{
+                    if cancel.is_some_and(Path::exists) { break Err(anyhow!("复制已请求取消。")); }
+                    if let Err(e)=self.current() { break Err(e); }
+                    if let Some(report)=progress.as_mut() {
+                        if let Err(error)=report(counter.bytes()) {break Err(error);}
+                    }
+                }
+            }}
+        };
+        client.close().await;
+        let _=child.start_kill(); let _=tokio::time::timeout(Duration::from_secs(2),child.wait()).await;
+        result
+    }
+
+    pub async fn upload(&mut self,request:DataRequest,reader:BoxReader,cancel:Option<&Path>,mut progress:Option<ProgressCallback<'_>>) -> Result<DataReceipt> {
+        let (mut child,mut client)=self.data(cancel).await?;
+        let counter=client.progress();
+        let result={
+            let call=client.put(request,reader);
+            tokio::pin!(call);
+            let mut check=tokio::time::interval(Duration::from_secs(1));
+            loop { tokio::select! {
+                value=&mut call=>break value.map_err(anyhow::Error::from),
+                _=check.tick()=>{
+                    if cancel.is_some_and(Path::exists) { break Err(anyhow!("复制已请求取消。")); }
+                    if let Err(e)=self.current() { break Err(e); }
+                    if let Some(report)=progress.as_mut() {
+                        if let Err(error)=report(counter.bytes()) {break Err(error);}
+                    }
+                }
+            }}
+        };
+        client.close().await;
+        let _=child.start_kill(); let _=tokio::time::timeout(Duration::from_secs(2),child.wait()).await;
+        result
+    }
+}
+
+pub(crate) fn executor() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(2)
+        .thread_name("weviar-storage").enable_all().build()?)
+}
+
+pub(crate) fn data_request(request_id:&str,operation:Value) -> Result<DataRequest> {
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
+    Ok(serde_json::from_value(serde_json::json!({"protocol":1,"request_id":request_id,
+        "deadline_unix_ms":now+30*60*1000,"operation":operation}))?)
+}
+
+pub(crate) fn request(state:&Path,target:MemberRef,request_id:&str,operation:Value)->Result<Value> {
+    let mut client=Client::new(state,target)?;
+    executor()?.block_on(async {
+        let result=client.control(request_id,operation).await;
+        client.close_control().await;
+        result
+    })
+}

@@ -1,7 +1,10 @@
 //! Bounded HTTP/1 control RPC on member-authenticated streams.
-//! A1 exposes three read-only operations. There is no URL proxy, account selector,
+//! Registered storage/content operations share the same authenticated dispatcher.
+//! There is no URL proxy, account selector,
 //! shell operation, automatic reconnect, or replay of an uncertain request.
-use crate::{identity::MemberRef, tls::{AuthenticatedIo, AuthenticatedSession, NativeTrust}};
+use crate::{content::ContentOperation, identity::MemberRef,
+    storage::{StorageContext, StorageDispatcher, StorageOperation, data::{self, HttpBody}},
+    tls::{AuthenticatedIo, AuthenticatedSession, NativeTrust}};
 use anyhow::{ensure, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -30,6 +33,10 @@ pub enum RpcOperation {
     ListCapabilities { #[serde(default)] query: Option<String> },
     #[serde(rename = "capabilities.describe")]
     DescribeCapability { id: String },
+    #[serde(rename = "storage")]
+    Storage { operation: StorageOperation },
+    #[serde(rename = "content")]
+    Content { operation: ContentOperation },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -93,6 +100,14 @@ pub enum ErrorCode {
     ConnectionClosed,
     InvalidResponse,
     Internal,
+    PermissionDenied,
+    GrantRevoked,
+    CapabilityUnavailable,
+    Conflict,
+    NotFound,
+    RequestConflict,
+    ResultUnknown,
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -114,12 +129,15 @@ impl RpcError {
     pub fn unknown(code: ErrorCode, message: impl Into<String>) -> Self {
         Self { code, message: message.into(), execution: ExecutionState::Unknown }
     }
-    fn http_status(&self) -> StatusCode {
+    pub(crate) fn http_status(&self) -> StatusCode {
         match self.code {
             ErrorCode::InvalidRequest | ErrorCode::UnsupportedProtocol => StatusCode::BAD_REQUEST,
             ErrorCode::UnsupportedCapability => StatusCode::NOT_FOUND,
             ErrorCode::DeadlineExceeded => StatusCode::REQUEST_TIMEOUT,
-            ErrorCode::MemberRevoked => StatusCode::FORBIDDEN,
+            ErrorCode::MemberRevoked | ErrorCode::PermissionDenied | ErrorCode::GrantRevoked => StatusCode::FORBIDDEN,
+            ErrorCode::Conflict | ErrorCode::RequestConflict => StatusCode::CONFLICT,
+            ErrorCode::NotFound => StatusCode::NOT_FOUND,
+            ErrorCode::CapabilityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -150,7 +168,7 @@ impl RpcResponse {
     pub fn owner_account(&self) -> &str {
         match self { Self::Ok { owner_account, .. } | Self::Error { owner_account, .. } => owner_account }
     }
-    fn failure(request_id: String, owner_account: &str, error: RpcError) -> Self {
+    pub(crate) fn failure(request_id: String, owner_account: &str, error: RpcError) -> Self {
         Self::Error { protocol: RPC_PROTOCOL, request_id, owner_account: owner_account.to_owned(), error }
     }
 }
@@ -163,8 +181,8 @@ pub struct ReadContext {
 
 pub type ReadFuture = Pin<Box<dyn Future<Output = std::result::Result<Value, RpcError>> + Send + 'static>>;
 
-/// Platform implementations sample local state/catalogue only. Storage writes,
-/// shell execution and localhost forwarding are not part of this interface.
+/// The original platform sampling interface stays read-only. Storage/content
+/// are dispatched through the separately registered StorageProvider.
 pub trait ReadOnlyHandler: Send + Sync + 'static {
     fn call(&self, context: ReadContext, operation: RpcOperation) -> ReadFuture;
 }
@@ -184,6 +202,19 @@ impl SnapshotHandler {
     pub fn new(snapshot: ReadOnlySnapshot) -> Self { Self { snapshot: RwLock::new(snapshot) } }
     pub fn update(&self, snapshot: ReadOnlySnapshot) -> Result<()> {
         *self.snapshot.write().map_err(|_| anyhow::anyhow!("本机状态快照不可用。"))? = snapshot;
+        Ok(())
+    }
+
+    pub(crate) fn register_capabilities(&self, entries: Vec<Value>) -> Result<()> {
+        let mut snapshot=self.snapshot.write().map_err(|_|anyhow::anyhow!("本机能力快照不可用。"))?;
+        for entry in entries {
+            if let Some(id)=entry.get("id").and_then(Value::as_str) {
+                snapshot.capabilities.retain(|value|value.get("id").and_then(Value::as_str)!=Some(id));
+            }
+            snapshot.capabilities.push(entry);
+        }
+        let ids:Vec<Value>=snapshot.capabilities.iter().filter_map(|value|value.get("id").cloned()).collect();
+        if let Some(status)=snapshot.device_status.as_object_mut() {status.insert("capabilities".into(),Value::Array(ids));}
         Ok(())
     }
 
@@ -222,6 +253,8 @@ impl ReadOnlyHandler for SnapshotHandler {
                 RpcOperation::DescribeCapability { id } => snapshot.capabilities.into_iter()
                     .find(|value| value.get("id").and_then(Value::as_str) == Some(id.as_str()))
                     .ok_or_else(|| RpcError::before(ErrorCode::UnsupportedCapability, "该能力未登记。")),
+                RpcOperation::Storage { .. } | RpcOperation::Content { .. } =>
+                    Err(RpcError::before(ErrorCode::UnsupportedCapability, "存储能力未登记。")),
             }
         })
     }
@@ -230,16 +263,26 @@ impl ReadOnlyHandler for SnapshotHandler {
 pub struct Dispatcher {
     owner_account: String,
     handler: Arc<dyn ReadOnlyHandler>,
+    storage: RwLock<Option<Arc<StorageDispatcher>>>,
 }
 
 impl Dispatcher {
     pub fn new(owner_account: String, handler: Arc<dyn ReadOnlyHandler>) -> Result<Self> {
         ensure!(!owner_account.is_empty() && owner_account.len() <= 256
             && !owner_account.chars().any(char::is_control), "缺少本机执行账户。");
-        Ok(Self { owner_account, handler })
+        Ok(Self { owner_account, handler, storage: RwLock::new(None) })
     }
 
     pub fn owner_account(&self) -> &str { &self.owner_account }
+
+    pub fn set_storage(&self, storage: Arc<StorageDispatcher>) -> Result<()> {
+        let mut current = self.storage.write().map_err(|_| anyhow::anyhow!("存储能力登记不可用。"))?;
+        if let Some(previous) = current.replace(storage) { previous.changed(); }
+        Ok(())
+    }
+    pub fn storage(&self) -> Option<Arc<StorageDispatcher>> {
+        self.storage.read().ok().and_then(|value| value.clone())
+    }
 
     async fn dispatch(&self, session: &AuthenticatedSession, trust: &NativeTrust,
         request: RpcRequest) -> RpcResponse
@@ -251,7 +294,23 @@ impl Dispatcher {
         }
         let budget = match request.validate() { Ok(budget) => budget, Err(error) => return failure(error) };
         let context = ReadContext { member: session.peer().clone(), owner_account: self.owner_account.clone() };
-        let result = match timeout(budget, self.handler.call(context, request.operation)).await {
+        let storage_context = StorageContext { member: context.member.clone(),
+            owner_account: context.owner_account.clone(), request_id: request.request_id.clone(),
+            deadline_unix_ms: request.deadline_unix_ms };
+        let storage = self.storage();
+        let result = match timeout(budget, async {
+            match request.operation {
+                RpcOperation::Storage { operation } => match storage {
+                    Some(storage) => storage.control(storage_context, operation).await,
+                    None => Err(RpcError::before(ErrorCode::UnsupportedCapability, "存储能力未登记。")),
+                },
+                RpcOperation::Content { operation } => match storage {
+                    Some(storage) => storage.content(storage_context, operation).await,
+                    None => Err(RpcError::before(ErrorCode::UnsupportedCapability, "内容能力未登记。")),
+                },
+                operation => self.handler.call(context, operation).await,
+            }
+        }).await {
             Ok(result) => result,
             Err(_) => Err(RpcError::unknown(ErrorCode::DeadlineExceeded, "请求执行超时，未自动重放。")),
         };
@@ -266,8 +325,11 @@ impl Dispatcher {
     }
 
     async fn http(&self, request: Request<Incoming>, session: &AuthenticatedSession,
-        trust: &NativeTrust) -> Response<Full<Bytes>>
+        trust: &NativeTrust) -> Response<HttpBody>
     {
+        if request.uri().path() == data::DATA_PATH {
+            return data::serve_request(request, session, trust, &self.owner_account, self.storage()).await;
+        }
         let reject = |error| reply(RpcResponse::failure(String::new(), &self.owner_account, error), true);
         if request.method() != Method::POST || request.uri().path_and_query().map(|v| v.as_str()) != Some(RPC_PATH)
             || request.uri().scheme().is_some() || request.uri().authority().is_some() {
@@ -314,7 +376,7 @@ fn serialize_limited(value: &impl Serialize, limit: usize) -> std::result::Resul
     Ok(output.bytes)
 }
 
-fn reply(mut response: RpcResponse, close: bool) -> Response<Full<Bytes>> {
+pub(crate) fn reply(mut response: RpcResponse, close: bool) -> Response<HttpBody> {
     let bytes = match serialize_limited(&response, MAX_RESPONSE_BYTES) {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -328,7 +390,7 @@ fn reply(mut response: RpcResponse, close: bool) -> Response<Full<Bytes>> {
     let mut builder = Response::builder().status(status).header("Content-Type", "application/json")
         .header("Cache-Control", "no-store");
     if close { builder = builder.header("Connection", "close"); }
-    builder.body(Full::new(Bytes::from(bytes))).expect("fixed RPC headers are valid")
+    builder.body(data::full_body(bytes)).expect("fixed RPC headers are valid")
 }
 
 /// Serve one TLS-authenticated stream. Membership changes close affected idle or

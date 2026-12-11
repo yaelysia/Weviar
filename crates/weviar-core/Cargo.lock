@@ -3833,6 +3833,7 @@ dependencies = [
  "hyper-util",
  "iroh",
  "jni 0.21.1",
+ "libc",
  "ndk-context",
  "rcgen",
  "ring",

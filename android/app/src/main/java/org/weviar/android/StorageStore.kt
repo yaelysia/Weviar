@@ -1,0 +1,776 @@
+package org.weviar.android
+
+import android.content.Context
+import android.content.Intent
+import android.database.Cursor
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.util.AtomicFile
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+/** Local provider state. Document URIs and paths never cross the native wire. */
+internal class StorageStore private constructor(private val context: Context) {
+    companion object {
+        @Volatile private var instance: StorageStore? = null
+        fun get(context: Context): StorageStore = instance ?: synchronized(this) {
+            instance ?: StorageStore(context.applicationContext).also { instance = it }
+        }
+        private val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_FLAGS, DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
+        private fun id() = UUID.randomUUID().toString().replace("-", "")
+    }
+
+    class Failure(val code: String, message: String, val execution: String = "not_started") : Exception(message)
+    data class Descriptor(val fd: ParcelFileDescriptor, val offset: Long, val length: Long?)
+    private data class Resolved(val root: JSONObject, val token: String, val locator: String)
+    private data class Page(val parent: String, val generation: Long, val parameters: String, val expires: Long, val total: Int, val entries: List<JSONObject>)
+    private val directory = File(context.noBackupFilesDir, "storage").apply { mkdirs() }
+    private val stateFile = AtomicFile(File(directory, "state.json"))
+    private val resolver = context.contentResolver
+    private val pages = linkedMapOf<String, Page>()
+    private val locatorTokens = mutableMapOf<String, String>()
+    private val state = if (stateFile.baseFile.exists()) {
+        stateFile.openRead().use { JSONObject(it.bufferedReader(Charsets.UTF_8).readText()) }
+    } else JSONObject().put("version", 1).put("roots", JSONObject()).put("objects", JSONObject())
+        .put("intents", JSONObject()).put("inbox", JSONArray()).put("outbox", JSONArray())
+    private val roots get() = state.getJSONObject("roots")
+    private val objects get() = state.getJSONObject("objects")
+    private val intents get() = state.getJSONObject("intents")
+
+    init {
+        require(state.optInt("version") == 1) { "Unsupported storage state" }
+        objects.keys().forEach { key -> objects.getJSONObject(key).let {
+            locatorTokens[it.getString("root") + ":" + it.getString("locator")] = key
+        } }
+        ensureManaged("inbox", "收件文件")
+        ensureManaged("outbox", "待发送文件")
+        File(roots.getJSONObject("outbox").getString("locator")).listFiles()?.filter { it.name.startsWith(".weviar-import-") && it.name.endsWith(".part") }?.forEach { it.delete() }
+        state.getJSONArray("outbox").let { records -> for (index in 0 until records.length()) {
+            val value = records.getJSONObject(index)
+            if (value.optString("state") == "sending") value.put("state", "unknown")
+        } }
+        state.optJSONArray("tasks")?.let { records -> for (index in 0 until records.length()) {
+            val value = records.getJSONObject(index)
+            if (value.optString("state") == "submitting") value.put("state", "unknown")
+        } }
+        intents.keys().forEach { key -> intents.getJSONObject(key).let {
+            if (it.optString("state") in setOf("streaming", "creating", "created")) it.put("state", "unknown")
+        } }
+        save()
+    }
+
+    @Synchronized fun setOwner(profile: JSONObject) {
+        val owner = JSONObject().put("endpoint", profile.getString("endpoint"))
+            .put("member", profile.getString("member")).put("incarnation", profile.getString("incarnation"))
+        val old = state.optJSONObject("owner")
+        if (old != null && !sameMember(old, owner)) {
+            roots.keys().forEach { key -> roots.getJSONObject(key).apply {
+                put("enabled", false); put("grant_version", getLong("grant_version") + 1)
+            } }
+        }
+        state.put("owner", owner)
+        save()
+    }
+
+    private fun ensureManaged(key: String, name: String) {
+        if (roots.has(key)) return
+        val folder = File(directory, key).canonicalFile.apply { mkdirs() }
+        val token = id()
+        roots.put(key, JSONObject().put("id", key).put("name", name).put("kind", "managed")
+            .put("locator", folder.absolutePath).put("root_object", token).put("grant_version", 1)
+            .put("enabled", true).put("read", true).put("write", true))
+        objects.put(token, JSONObject().put("root", key).put("locator", folder.absolutePath))
+        locatorTokens[key + ":" + folder.absolutePath] = token
+    }
+
+    @Synchronized fun grant(tree: Uri, flags: Int): JSONObject {
+        if (!DocumentsContract.isTreeUri(tree)) fail("invalid_request", "请选择一个目录。")
+        val granted = flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        if (granted and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) fail("permission_denied", "目录没有读取授权。")
+        resolver.takePersistableUriPermission(tree, granted)
+        val document = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val metadata = query(document)
+        val existing = roots.keys().asSequence().map { roots.getJSONObject(it) }
+            .firstOrNull { it.optString("kind") == "saf" && it.optString("locator") == tree.toString() }
+        val root = existing ?: JSONObject().put("id", id()).put("root_object", id()).put("grant_version", 0)
+        root.put("name", metadata.getString("name")).put("kind", "saf").put("locator", tree.toString()).put("provider_capabilities", metadata.getJSONObject("capabilities"))
+            .put("read", true).put("write", granted and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
+            .put("enabled", true).put("grant_version", root.getLong("grant_version") + 1)
+        roots.put(root.getString("id"), root)
+        objects.put(root.getString("root_object"), JSONObject().put("root", root.getString("id")).put("locator", document.toString()))
+        locatorTokens[root.getString("id") + ":" + document.toString()] = root.getString("root_object")
+        pages.clear()
+        save()
+        return rootEntry(root)
+    }
+
+    @Synchronized fun setEnabled(rootId: String, enabled: Boolean): JSONObject {
+        val root = roots.optJSONObject(rootId) ?: fail("not_found", "目录授权不存在。")
+        if (root.getBoolean("enabled") != enabled) {
+            root.put("enabled", enabled).put("grant_version", root.getLong("grant_version") + 1)
+            pages.clear(); save()
+        }
+        return rootEntry(root)
+    }
+
+    @Synchronized fun revokeSystemGrant(rootId: String): JSONObject {
+        val root = roots.optJSONObject(rootId) ?: fail("not_found", "目录授权不存在。")
+        if (root.getString("kind") != "saf") fail("invalid_request", "此目录不是系统授权目录。")
+        val tree = Uri.parse(root.getString("locator"))
+        resolver.persistedUriPermissions.firstOrNull { it.uri == tree }?.let { permission ->
+            val flags = (if (permission.isReadPermission) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
+                (if (permission.isWritePermission) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
+            resolver.releasePersistableUriPermission(tree, flags)
+        }
+        root.put("enabled", false).put("grant_version", root.getLong("grant_version") + 1)
+        pages.clear(); save()
+        return rootEntry(root)
+    }
+
+    @Synchronized fun localStatus(): JSONObject = JSONObject()
+        .put("roots", JSONArray(roots.keys().asSequence().map { rootEntry(roots.getJSONObject(it)) }.toList()))
+        .put("inbox", limited(state.getJSONArray("inbox"), 100)).put("outbox", limited(state.getJSONArray("outbox"), 100))
+        .put("tasks", limited(state.optJSONArray("tasks") ?: JSONArray(), 100)).let { JSONObject(it.toString()) }
+
+    @Synchronized fun control(request: JSONObject): JSONObject {
+        val op = request.getJSONObject("operation")
+        val caller = request.getJSONObject("caller")
+        return when (op.getString("method")) {
+            "storage.roots" -> JSONObject().put("roots", JSONArray(roots.keys().asSequence().map {
+                rootEntry(roots.getJSONObject(it))
+            }.toList()))
+            "storage.list" -> list(op)
+            "storage.stat" -> entry(resolve(op.getJSONObject("reference")))
+            "storage.begin_write" -> begin(request, directory = false)
+            "storage.mkdir" -> begin(request, directory = true)
+            "storage.receipt" -> receipt(intent(op.getString("intent_id"), caller))
+            "storage.finish" -> finish(op, caller)
+            "storage.abort" -> abort(op, caller)
+            "content.receive" -> receive(request)
+            "content.receipt" -> contentReceipt(op.getString("item_id"), caller)
+            "content.inbox" -> JSONObject().put("items", copy(limited(state.getJSONArray("inbox"), op.optInt("limit", 100))))
+            "content.mark_read" -> markRead(op.getString("item_id"))
+            else -> fail("unsupported_capability", "该存储操作未提供。")
+        }
+    }
+
+    @Synchronized fun openRead(request: JSONObject): Descriptor {
+        val op = request.getJSONObject("operation")
+        val resolved = resolve(op.getJSONObject("reference"))
+        val meta = entry(resolved)
+        if (meta.getBoolean("directory")) fail("invalid_request", "不能将目录作为文件读取。")
+        if (!meta.getJSONObject("capabilities").optBoolean("read")) fail("unsupported_capability", "该对象未提供原始可读流。")
+        if (op.optLong("offset", 0) != 0L) fail("unsupported_capability", "当前文件传输只支持从文件起点顺序读取。")
+        val fd: ParcelFileDescriptor
+        val offset: Long
+        val length: Long?
+        if (resolved.root.getString("kind") == "saf") {
+            val asset = resolver.openAssetFileDescriptor(Uri.parse(resolved.locator), "r")
+                ?: fail("unavailable", "提供方没有返回可读文件。")
+            try {
+                fd = ParcelFileDescriptor.dup(asset.parcelFileDescriptor.fileDescriptor)
+                offset = asset.startOffset
+                length = asset.declaredLength.takeIf { it >= 0 }
+            } finally { asset.close() }
+        } else {
+            val file = managedFile(resolved)
+            fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            offset = 0
+            length = file.length()
+        }
+        return Descriptor(fd, offset, length)
+    }
+
+    @Synchronized fun openWrite(request: JSONObject): Descriptor {
+        val op = request.getJSONObject("operation")
+        val record = intent(op.getString("intent_id"), request.getJSONObject("caller"))
+        val reference = record.optJSONObject("object") ?: fail("result_unknown", "文件创建结果未知，不能重放。", "unknown")
+        val resolved = resolve(reference, write = true, checkVersion = false)
+        if (record.getString("state") != "ready") fail("invalid_state", "文件没有处于可开始写入的状态。")
+        if (op.optLong("offset", 0) != 0L) fail("unsupported_capability", "未完成的文件需要从头传输。")
+        record.put("state", "streaming"); save()
+        return try {
+            val fd = if (resolved.root.getString("kind") == "saf") {
+                resolver.openFileDescriptor(Uri.parse(resolved.locator), "wt")
+                    ?: fail("unavailable", "提供方没有返回可写文件。")
+            } else ParcelFileDescriptor.open(managedFile(resolved),
+                ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_TRUNCATE)
+            Descriptor(fd, 0, null)
+        } catch (error: Exception) {
+            record.put("state", "unknown"); save(); throw error
+        }
+    }
+
+    private fun begin(request: JSONObject, directory: Boolean): JSONObject {
+        val op = request.getJSONObject("operation")
+        val caller = request.getJSONObject("caller")
+        val intentId = if (directory) request.getString("request_id") else op.getString("intent_id")
+        if (!intentId.matches(Regex("[A-Za-z0-9_-]{1,128}"))) fail("invalid_request", "文件意图编号无效。")
+        val parentRef = op.getJSONObject("parent")
+        val parent = resolve(parentRef, write = true)
+        val name = op.getString("name")
+        validateName(name)
+        if (op.has("size") && !op.isNull("size") && op.getLong("size") < 0) fail("invalid_request", "文件大小无效。")
+        val descriptor = JSONObject().put("caller", caller).put("parent", parentRef).put("name", name)
+            .put("directory", directory).put("size", op.opt("size") ?: JSONObject.NULL)
+            .put("mime_type", if (directory) DocumentsContract.Document.MIME_TYPE_DIR else op.stringOr("mime_type", "application/octet-stream"))
+        intents.optJSONObject(intentId)?.let {
+            if (canonical(it.getJSONObject("request")) != canonical(descriptor)) fail("request_conflict", "此文件意图编号已用于不同参数。")
+            if (directory) {
+                return it.optJSONObject("entry")?.takeIf { _ -> it.getString("state") == "completed" }
+                    ?: fail("result_unknown", "目录创建尚无完成回执。", "unknown")
+            }
+            return receipt(it)
+        }
+        if (!entry(parent).getBoolean("directory")) fail("invalid_request", "目标不是目录。")
+        children(parent).firstOrNull { it.getString("name") == name }?.let {
+            if (directory && it.getBoolean("directory")) { save(); return it }
+            fail("conflict", "目标目录已存在同名对象。")
+        }
+        val record = JSONObject().put("intent_id", intentId).put("state", "creating")
+            .put("request", descriptor).put("created_at_ms", System.currentTimeMillis())
+        intents.put(intentId, record)
+        save() // Do not recreate after a crash across the provider side effect.
+        try {
+            val locator = if (parent.root.getString("kind") == "saf") {
+                val created = DocumentsContract.createDocument(resolver, Uri.parse(parent.locator),
+                    descriptor.getString("mime_type"), name) ?: fail("unavailable", "提供方拒绝创建文件。")
+                created.toString()
+            } else {
+                val created = File(managedFile(parent), name)
+                val success = if (directory) created.mkdir() else created.createNewFile()
+                if (!success) fail("conflict", "目标目录已经存在同名对象。")
+                created.absolutePath
+            }
+            val created = Resolved(parent.root, token(parent.root, locator), locator)
+            record.put("object", reference(created, null)).put("state", "created")
+            save()
+            val metadata = entry(created)
+            if (metadata.getString("name") != name) {
+                deleteCreated(created)
+                record.put("state", "aborted").put("reason", "provider_renamed")
+                save()
+                fail("conflict", "提供方修改了目标名称，本次对象已清理。")
+            }
+            record.put("state", if (directory) "completed" else "ready")
+                .put("object", metadata.getJSONObject("object")).put("entry", metadata)
+            save()
+            return if (directory) metadata else receipt(record)
+        } catch (error: Exception) {
+            if (record.getString("state") == "creating") { record.put("state", "unknown"); save() }
+            throw error
+        }
+    }
+
+    private fun finish(op: JSONObject, caller: JSONObject): JSONObject {
+        val record = intent(op.getString("intent_id"), caller)
+        if (record.getString("state") == "completed") return receipt(record)
+        if (record.getString("state") != "streaming") fail("invalid_state", "文件未完成写入。")
+        val bytes = op.getLong("bytes_written")
+        if (bytes < 0) fail("invalid_request", "写入字节数无效。")
+        val expected = record.getJSONObject("request").opt("size")
+        if (expected is Number && expected.toLong() != bytes) fail("incomplete", "写入长度与请求不一致。")
+        val resolved = resolve(record.getJSONObject("object"), write = true, checkVersion = false)
+        val metadata = entry(resolved)
+        val observed = metadata.opt("size")
+        if (observed is Number && observed.toLong() != bytes) fail("incomplete", "提供方报告的文件长度与已写入字节不一致。")
+        record.put("state", "completed").put("bytes_written", bytes)
+            .put("object", metadata.getJSONObject("object")).put("entry", metadata)
+            .put("completed_at_ms", System.currentTimeMillis())
+        save()
+        return receipt(record)
+    }
+
+    private fun abort(op: JSONObject, caller: JSONObject): JSONObject {
+        val record = intent(op.getString("intent_id"), caller)
+        if (record.getString("state") in setOf("completed", "aborted")) return receipt(record)
+        val obj = record.optJSONObject("object") ?: fail("result_unknown", "创建结果未知，未猜测或删除其他对象。", "unknown")
+        val resolved = resolve(obj, write = true, checkVersion = false)
+        deleteCreated(resolved)
+        record.put("state", "aborted").put("completed_at_ms", System.currentTimeMillis())
+        pages.clear(); save()
+        return receipt(record)
+    }
+
+    private fun intent(id: String, caller: JSONObject): JSONObject {
+        val value = intents.optJSONObject(id) ?: fail("not_found", "文件意图不存在。")
+        if (!sameMember(value.getJSONObject("request").getJSONObject("caller"), caller)) fail("permission_denied", "文件意图属于其他调用成员。")
+        return value
+    }
+
+    private fun receipt(record: JSONObject): JSONObject = JSONObject().put("intent_id", record.getString("intent_id"))
+        .put("state", if (record.getString("state") == "creating") "unknown" else record.getString("state"))
+        .put("object", record.optJSONObject("object") ?: JSONObject.NULL).put("entry", record.optJSONObject("entry") ?: JSONObject.NULL)
+        .put("bytes_written", record.opt("bytes_written") ?: JSONObject.NULL).put("atomic_publish", false)
+
+    private fun deleteCreated(resolved: Resolved) {
+        val success = if (resolved.root.getString("kind") == "saf") DocumentsContract.deleteDocument(resolver, Uri.parse(resolved.locator))
+            else managedFile(resolved).delete()
+        if (!success) fail("cleanup_failed", "本次创建的对象未能删除。", "unknown")
+        objects.remove(resolved.token)
+        locatorTokens.remove(resolved.root.getString("id") + ":" + resolved.locator)
+    }
+
+    private fun list(op: JSONObject): JSONObject {
+        val resolved = resolve(op.getJSONObject("reference"))
+        val key = resolved.root.getString("id") + ":" + resolved.token
+        val limit = op.optInt("limit", 200).coerceIn(1, 500)
+        val query = op.stringOr("query", "").lowercase()
+        val sort = op.stringOr("sort", "name")
+        val order = op.stringOr("order", "asc")
+        if (sort !in setOf("name", "type", "size", "modified") || order !in setOf("asc", "desc") || query.length > 256) {
+            fail("invalid_request", "目录排序或筛选参数无效。")
+        }
+        val parameters = JSONObject().put("query", query).put("sort", sort).put("order", order).toString()
+        val now = System.currentTimeMillis()
+        pages.entries.removeAll { it.value.expires <= now }
+        val after = op.stringOr("after", "")
+        val page: Page
+        val pageId: String
+        val offset: Int
+        if (after.isNotEmpty()) {
+            val split = after.split(':')
+            if (split.size != 2) fail("invalid_request", "分页游标无效。")
+            pageId = split[0]; offset = split[1].toIntOrNull() ?: fail("invalid_request", "分页游标无效。")
+            page = pages[pageId] ?: fail("snapshot_expired", "目录快照已过期，请重新打开目录。")
+            if (page.parent != key || page.generation != resolved.root.getLong("grant_version") || page.parameters != parameters || offset !in 0..page.entries.size) {
+                fail("stale_reference", "分页游标不属于当前目录授权。")
+            }
+        } else {
+            if (pages.size >= 16) pages.remove(pages.keys.first())
+            pageId = id(); offset = 0
+            val comparator = when (sort) {
+                "size" -> compareBy<JSONObject> { it.optLong("size", -1) }
+                "modified" -> compareBy<JSONObject> { it.optLong("modified_ms", -1) }
+                "type" -> compareBy<JSONObject> { !it.getBoolean("directory") }.thenBy { it.optString("mime_type") }
+                else -> compareBy<JSONObject> { it.getString("name").lowercase() }
+            }.thenBy { it.getString("name") }.thenBy { it.getJSONObject("object").getString("object_id") }
+            val all = children(resolved)
+            val entries = all.filter { it.getString("name").lowercase().contains(query) }
+                .sortedWith(if (order == "desc") comparator.reversed() else comparator)
+            page = Page(key, resolved.root.getLong("grant_version"), parameters, now + 120_000, all.size, entries)
+            pages[pageId] = page; save()
+        }
+        val end = minOf(offset + limit, page.entries.size)
+        return JSONObject().put("entries", JSONArray(page.entries.subList(offset, end)))
+            .put("total", page.total).put("matched", page.entries.size)
+            .put("next", if (end < page.entries.size) "$pageId:$end" else JSONObject.NULL)
+    }
+
+    private fun children(parent: Resolved): List<JSONObject> {
+        if (!entry(parent).getBoolean("directory")) fail("invalid_request", "对象不是目录。")
+        val result = mutableListOf<JSONObject>()
+        if (parent.root.getString("kind") == "saf") {
+            val tree = Uri.parse(parent.root.getString("locator"))
+            val childUri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(Uri.parse(parent.locator)))
+            resolver.query(childUri, columns, null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (result.size >= 20_000) fail("payload_too_large", "该目录超过当前单目录快照上限。")
+                    val document = DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(cursor.getColumnIndexOrThrow(columns[0])))
+                    val child = Resolved(parent.root, token(parent.root, document.toString()), document.toString())
+                    result.add(withReference(child, metadata(cursor)))
+                }
+            } ?: fail("unavailable", "提供方没有返回目录内容。")
+        } else {
+            val files = managedFile(parent).listFiles() ?: fail("unavailable", "目录暂时不可读。")
+            if (files.size > 20_000) fail("payload_too_large", "该目录超过当前单目录快照上限。")
+            files.forEach { file ->
+                if (file.canonicalPath == file.absolutePath && !(parent.root.getString("id") == "outbox" && file.name.startsWith(".weviar-import-") && file.name.endsWith(".part"))) {
+                    result.add(entry(Resolved(parent.root, token(parent.root, file.absolutePath), file.absolutePath)))
+                }
+            }
+        }
+        return result
+    }
+
+    private fun rootEntry(root: JSONObject): JSONObject {
+        val granted = granted(root)
+        val resolved = Resolved(root, root.getString("root_object"), objects.getJSONObject(root.getString("root_object")).getString("locator"))
+        return JSONObject().put("object", reference(resolved, null)).put("name", root.getString("name"))
+            .put("directory", true).put("size", JSONObject.NULL).put("version", JSONObject.NULL)
+            .put("granted", granted).put("enabled", root.getBoolean("enabled")).put("system_directory", root.getString("kind") == "saf")
+            .put("capabilities", scopedCapabilities(
+                root.optJSONObject("provider_capabilities") ?: capabilities(true, root.getString("kind") == "managed", root.getString("kind") == "managed"),
+                root, granted))
+    }
+
+    private fun resolve(reference: JSONObject, write: Boolean = false, checkVersion: Boolean = true): Resolved {
+        val owner = state.optJSONObject("owner") ?: fail("unavailable", "节点身份尚未就绪。")
+        if (!sameMember(owner, reference.getJSONObject("owner"))) fail("stale_reference", "文件引用属于其他成员身份。")
+        val root = roots.optJSONObject(reference.getString("root")) ?: fail("not_found", "授权根不存在。")
+        if (reference.getLong("grant_version") != root.getLong("grant_version")) fail("grant_revoked", "目录授权版本已经变化。")
+        if (!root.getBoolean("enabled")) fail("permission_denied", "此目录已停止向织域开放。")
+        if (!granted(root)) fail("grant_revoked", "系统目录授权已经撤回。")
+        if (write && !root.getBoolean("write")) fail("permission_denied", "目录仅获读取授权。")
+        val token = reference.getString("object_id")
+        val stored = objects.optJSONObject(token) ?: fail("not_found", "对象引用不存在。")
+        if (stored.getString("root") != root.getString("id")) fail("invalid_request", "对象不属于所选授权根。")
+        val result = Resolved(root, token, stored.getString("locator"))
+        if (root.getString("kind") == "saf" && token != root.getString("root_object")) {
+            val rootUri = Uri.parse(objects.getJSONObject(root.getString("root_object")).getString("locator"))
+            if (!DocumentsContract.isChildDocument(resolver, rootUri, Uri.parse(result.locator))) {
+                fail("permission_denied", "对象已不在获授权的目录内。")
+            }
+        } else if (root.getString("kind") == "managed") managedFile(result)
+        if (checkVersion && reference.has("version") && !reference.isNull("version")) {
+            val actual = entry(result).stringOr("version", "")
+            if (actual != reference.getString("version")) fail("conflict", "文件已改变，请刷新后重试。")
+        }
+        return result
+    }
+
+    private fun granted(root: JSONObject): Boolean = if (root.getString("kind") == "managed") true else {
+        resolver.persistedUriPermissions.any {
+            it.uri.toString() == root.getString("locator") && it.isReadPermission &&
+                (!root.getBoolean("write") || it.isWritePermission)
+        }
+    }
+
+    private fun entry(resolved: Resolved): JSONObject {
+        val value = if (resolved.root.getString("kind") == "saf") query(Uri.parse(resolved.locator))
+        else {
+            val file = managedFile(resolved)
+            if (!file.exists()) fail("not_found", "文件不存在。")
+            JSONObject().put("name", file.name).put("directory", file.isDirectory)
+                .put("size", if (file.isDirectory) JSONObject.NULL else file.length())
+                .put("modified_ms", file.lastModified().takeIf { it > 0 } ?: JSONObject.NULL).put("mime_type", if (file.isDirectory) DocumentsContract.Document.MIME_TYPE_DIR else "application/octet-stream")
+                .put("capabilities", capabilities(file.isDirectory, true, true))
+                .also { value -> objects.optJSONObject(resolved.token)?.let { stored ->
+                    if (stored.has("display_name")) value.put("name", stored.getString("display_name"))
+                    if (stored.has("mime_type")) value.put("mime_type", stored.getString("mime_type"))
+                } }
+        }
+        return withReference(resolved, value)
+    }
+
+    private fun withReference(resolved: Resolved, value: JSONObject): JSONObject {
+        val version = if (!value.getBoolean("directory") && !value.isNull("size") && !value.isNull("modified_ms"))
+            "meta:" + value.getLong("modified_ms") + ":" + value.getLong("size") else null
+        return value.put("version", version ?: JSONObject.NULL).put("object", reference(resolved, version))
+            .put("capabilities", scopedCapabilities(value.getJSONObject("capabilities"), resolved.root))
+    }
+
+    private fun reference(resolved: Resolved, version: String?): JSONObject = JSONObject()
+        .put("owner", state.optJSONObject("owner") ?: JSONObject.NULL).put("root", resolved.root.getString("id"))
+        .put("grant_version", resolved.root.getLong("grant_version")).put("object_id", resolved.token)
+        .also { if (version != null) it.put("version", version) }
+
+    private fun token(root: JSONObject, locator: String): String {
+        val key = root.getString("id") + ":" + locator
+        locatorTokens[key]?.let { return it }
+        return id().also {
+            objects.put(it, JSONObject().put("root", root.getString("id")).put("locator", locator))
+            locatorTokens[key] = it
+        }
+    }
+
+    private fun managedFile(resolved: Resolved): File {
+        val declared = File(resolved.root.getString("locator")).absoluteFile
+        val root = declared.canonicalFile
+        val file = File(resolved.locator).absoluteFile
+        fun inside(child: File, parent: File) = child == parent || child.path.startsWith(parent.path + File.separator)
+        val base = when {
+            inside(file, declared) -> declared
+            inside(file, root) -> root
+            else -> fail("permission_denied", "对象已离开获授权的目录。")
+        }
+        // Android may alias the app's own root. Only that prefix is canonicalized;
+        // extra symlinks beneath it must not silently change object identity.
+        val expected = File(root, file.relativeTo(base).path).absoluteFile
+        val canonical = file.canonicalFile
+        if (canonical != expected || !inside(canonical, root)) {
+            fail("permission_denied", "对象已离开获授权的目录。")
+        }
+        return canonical
+    }
+
+    private fun query(uri: Uri): JSONObject = resolver.query(uri, columns, null, null, null)?.use {
+        if (!it.moveToFirst()) fail("not_found", "提供方中的对象不存在。")
+        metadata(it)
+    } ?: fail("unavailable", "提供方暂时不可用。")
+
+    private fun metadata(cursor: Cursor): JSONObject {
+        fun string(column: String): String? = cursor.getColumnIndex(column).let { if (it < 0 || cursor.isNull(it)) null else cursor.getString(it) }
+        fun number(column: String): Long? = cursor.getColumnIndex(column).let { if (it < 0 || cursor.isNull(it)) null else cursor.getLong(it).takeIf { n -> n >= 0 } }
+        val directory = string(columns[2]) == DocumentsContract.Document.MIME_TYPE_DIR
+        val flags = number(columns[4]) ?: 0
+        return JSONObject().put("name", string(columns[1]) ?: "").put("directory", directory)
+            .put("size", number(columns[3]) ?: JSONObject.NULL).put("modified_ms", number(columns[5])?.takeIf { it > 0 } ?: JSONObject.NULL)
+            .put("mime_type", string(columns[2]) ?: "application/octet-stream")
+            .put("capabilities", capabilities(directory,
+                flags and (if (directory) DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE else DocumentsContract.Document.FLAG_SUPPORTS_WRITE).toLong() != 0L,
+                flags and DocumentsContract.Document.FLAG_SUPPORTS_DELETE.toLong() != 0L,
+                read = !directory && flags and DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT.toLong() == 0L))
+    }
+
+    private fun scopedCapabilities(value: JSONObject, root: JSONObject, available: Boolean = true): JSONObject {
+        val enabled = available && root.getBoolean("enabled")
+        val read = enabled && root.getBoolean("read")
+        val write = enabled && root.getBoolean("write")
+        return JSONObject(value.toString()).apply {
+            for (name in listOf("read", "list", "copy_source")) put(name, read && value.optBoolean(name))
+            for (name in listOf("write", "mkdir", "copy_destination", "delete_created")) put(name, write && value.optBoolean(name))
+        }
+    }
+
+    private fun capabilities(directory: Boolean, write: Boolean, delete: Boolean, read: Boolean = !directory): JSONObject = JSONObject()
+        .put("read", read).put("list", directory).put("mkdir", directory && write).put("write", write)
+        .put("copy_source", directory || read).put("copy_destination", directory && write)
+        .put("delete_created", delete).put("replace", false).put("rename", false).put("atomic_publish", false).put("seek", false)
+
+    private fun receive(request: JSONObject): JSONObject {
+        val item = request.getJSONObject("operation").getJSONObject("item")
+        validateContent(item)
+        val key = request.getString("request_id")
+        val caller = request.getJSONObject("caller")
+        val inbox = state.getJSONArray("inbox")
+        for (index in 0 until inbox.length()) {
+            val old = inbox.getJSONObject(index)
+            if (old.optString("request_id", old.optString("item_id")) == key && sameMember(old.getJSONObject("sender"), caller)) {
+                if (canonical(old.getJSONObject("content")) != canonical(item)) fail("request_conflict", "此内容编号已用于不同内容。")
+                return JSONObject(old.toString())
+            }
+        }
+        val saved = JSONObject().put("item_id", id()).put("request_id", key).put("sender", caller).put("content", JSONObject(item.toString()))
+            .put("received_at_ms", System.currentTimeMillis()).put("read_at_ms", JSONObject.NULL).put("state", "received")
+        inbox.put(saved); save()
+        return JSONObject(saved.toString())
+    }
+
+    private fun contentReceipt(requestId: String, caller: JSONObject): JSONObject {
+        val inbox = state.getJSONArray("inbox")
+        for (index in 0 until inbox.length()) {
+            val item = inbox.getJSONObject(index)
+            if (item.optString("request_id") == requestId && sameMember(item.getJSONObject("sender"), caller)) {
+                return JSONObject(item.toString())
+            }
+        }
+        fail("not_found", "尚未找到该内容的持久接收回执。")
+    }
+
+    private fun markRead(itemId: String): JSONObject {
+        val inbox = state.getJSONArray("inbox")
+        for (index in 0 until inbox.length()) {
+            val item = inbox.getJSONObject(index)
+            if (item.getString("item_id") == itemId) {
+                item.put("read_at_ms", System.currentTimeMillis()); save()
+                return JSONObject(item.toString())
+            }
+        }
+        fail("not_found", "收件内容不存在。")
+    }
+
+    private fun validateContent(item: JSONObject) {
+        if (item.toString().toByteArray(Charsets.UTF_8).size > 64 * 1024) fail("payload_too_large", "内容超过控制消息上限。")
+        when (item.getString("kind")) {
+            "text" -> if (item.stringOr("text", "").isEmpty() || item.stringOr("text", "").toByteArray(Charsets.UTF_8).size > 48 * 1024) fail("invalid_request", "文本不能为空或超过 48 KiB。")
+            "link" -> {
+                val url = item.stringOr("url", "")
+                if (url.isEmpty() || url.toByteArray(Charsets.UTF_8).size > 8192 || url.any { it.code < 32 }) {
+                    fail("invalid_request", "链接不能为空或包含控制字符，长度最多 8 KiB。")
+                }
+            }
+            "files" -> if ((item.optJSONArray("files")?.length() ?: 0) !in 1..128 || item.stringOr("text", "").toByteArray(Charsets.UTF_8).size > 8192) fail("invalid_request", "文件引用数量或附带文本长度无效。")
+            else -> fail("invalid_request", "内容类型无效。")
+        }
+    }
+
+
+    @Synchronized fun beginShareImport(requestId: String): JSONObject? {
+        require(requestId.matches(Regex("[a-f0-9]{32}"))) { "分享请求编号无效。" }
+        val records = state.getJSONArray("outbox")
+        for (index in 0 until records.length()) if (records.getJSONObject(index).getString("request_id") == requestId) {
+            return JSONObject(records.getJSONObject(index).toString())
+        }
+        val imports = state.optJSONObject("imports") ?: JSONObject().also { state.put("imports", it) }
+        if (imports.has(requestId)) fail("result_unknown", "上次分享导入未确认完成，请重新从来源应用分享。", "unknown")
+        imports.put(requestId, JSONObject().put("state", "importing").put("started_at_ms", System.currentTimeMillis()))
+        save()
+        return null
+    }
+
+    @Synchronized fun discardImported(references: List<JSONObject>) {
+        references.forEach { reference ->
+            val token = reference.optString("object_id")
+            val stored = objects.optJSONObject(token)
+            if (stored?.optString("root") == "outbox") {
+                val file = managedFile(Resolved(roots.getJSONObject("outbox"), token, stored.getString("locator")))
+                if (file.delete()) { objects.remove(token); locatorTokens.remove("outbox:" + stored.getString("locator")) }
+            }
+        }
+        save()
+    }
+
+
+    @Synchronized fun enqueueShare(item: JSONObject, references: List<JSONObject>, requestId: String): JSONObject {
+        if (references.isNotEmpty()) item.put("kind", "files").put("files", JSONArray(references))
+        validateContent(item)
+        val record = JSONObject().put("request_id", requestId).put("content", item).put("created_at_ms", System.currentTimeMillis())
+            .put("state", "pending").put("executor", JSONObject.NULL).put("task", JSONObject.NULL)
+        state.getJSONArray("outbox").put(record); state.optJSONObject("imports")?.remove(requestId); save()
+        return JSONObject(record.toString())
+    }
+
+    fun importShare(uri: Uri, label: String?, mime: String?): JSONObject {
+        val root = synchronized(this) { roots.getJSONObject("outbox") }
+        val folder = File(root.getString("locator")).canonicalFile
+        val name = (label ?: "shared-file").replace(Regex("[\\\\/:\u0000-\u001f]"), "_").take(160).ifEmpty { "shared-file" }
+        val actualMime = resolver.getType(uri)?.takeUnless { '*' in it }
+            ?: mime?.takeUnless { '*' in it || it.isEmpty() } ?: "application/octet-stream"
+        val target = File(folder, id() + "-" + name)
+        val temporary = File(folder, ".weviar-import-" + id() + ".part")
+        try {
+            resolver.openInputStream(uri)?.use { source ->
+                temporary.outputStream().use { output -> source.copyTo(output, 64 * 1024); output.fd.sync() }
+            } ?: fail("unavailable", "分享文件暂时不可读取。")
+            if (!temporary.renameTo(target)) fail("unavailable", "分享文件保存失败。")
+            return synchronized(this) {
+            val objectId = token(root, target.absolutePath)
+            objects.getJSONObject(objectId).put("display_name", name).put("mime_type", actualMime)
+            val result = entry(Resolved(root, objectId, target.absolutePath))
+            result.put("name", name).put("mime_type", actualMime)
+            save()
+            result
+            }
+        } catch (error: Exception) { temporary.delete(); target.delete(); throw error }
+    }
+
+
+    @Synchronized fun authorizationFingerprint(): String = roots.keys().asSequence().sorted().joinToString("|") {
+        val root = roots.getJSONObject(it)
+        it + ":" + root.getLong("grant_version") + ":" + granted(root)
+    }
+
+    @Synchronized fun prepareSend(requestId: String, target: JSONObject): JSONObject {
+        val record = outbox(requestId)
+        if (record.getString("state") != "pending") fail("result_unknown", "此内容已提交，请查询原接收端回执。", "unknown")
+        val selected = record.optJSONObject("executor")
+        if (selected != null && canonical(selected) != canonical(target)) fail("request_conflict", "内容已经绑定原接收端。")
+        val request = JSONObject().put("protocol", 1).put("request_id", requestId)
+            .put("deadline_unix_ms", System.currentTimeMillis() + 30_000)
+            .put("operation", JSONObject().put("method", "content").put("operation",
+                JSONObject().put("method", "content.receive").put("item", record.getJSONObject("content"))))
+        record.put("executor", target).put("request", request).put("state", "sending")
+        save()
+        return JSONObject(record.toString())
+    }
+
+    @Synchronized fun completeSend(requestId: String, response: JSONObject?): JSONObject {
+        val record = outbox(requestId)
+        val wire = response?.optJSONObject("response")
+        record.put("state", if (wire?.optString("status") == "ok") "received"
+            else if (wire?.optJSONObject("error")?.optString("execution") == "not_started") "pending" else "unknown")
+            .put("receipt", wire ?: JSONObject.NULL)
+        save()
+        return JSONObject(record.toString())
+    }
+
+    @Synchronized fun outboxRecord(requestId: String): JSONObject = JSONObject(outbox(requestId).toString())
+
+    @Synchronized fun completeReceiptQuery(requestId: String, response: JSONObject): JSONObject {
+        val record = outbox(requestId)
+        val wire = response.optJSONObject("response")
+        if (wire?.optString("status") == "ok") {
+            record.put("state", "received").put("receipt", wire); save()
+        }
+        return JSONObject(record.toString())
+    }
+
+    private fun outbox(requestId: String): JSONObject {
+        val records = state.getJSONArray("outbox")
+        for (index in 0 until records.length()) {
+            val value = records.getJSONObject(index)
+            if (value.getString("request_id") == requestId) return value
+        }
+        fail("not_found", "待发送内容不存在。")
+    }
+
+    @Synchronized fun prepareCopy(target: JSONObject, request: JSONObject): JSONObject {
+        val requestId = request.getString("request_id")
+        if (!requestId.matches(Regex("[a-f0-9]{32}"))) fail("invalid_request", "复制请求编号无效。")
+        val records = state.optJSONArray("tasks") ?: JSONArray().also { state.put("tasks", it) }
+        if ((0 until records.length()).any { records.getJSONObject(it).getString("request_id") == requestId }) {
+            fail("request_conflict", "复制已提交，请查询原执行端。")
+        }
+        val record = JSONObject().put("request_id", requestId).put("executor", target).put("request", request)
+            .put("state", "submitting").put("created_at_ms", System.currentTimeMillis()).put("task", JSONObject.NULL)
+        records.put(record); save()
+        return JSONObject(record.toString())
+    }
+
+    @Synchronized fun taskRecord(requestId: String): JSONObject = JSONObject(localTask(requestId).toString())
+
+    @Synchronized fun completeCopy(requestId: String, response: JSONObject?): JSONObject {
+        val record = localTask(requestId)
+        val wire = response?.optJSONObject("response")
+        val result = wire?.optJSONObject("result")
+        if (wire?.optString("status") == "ok") {
+            record.put("state", "accepted").put("task", result?.optJSONObject("task") ?: JSONObject.NULL)
+                .put("job", result?.opt("job") ?: JSONObject.NULL)
+        } else record.put("state", if (wire?.optJSONObject("error")?.optString("execution") == "not_started") "not_started" else "unknown")
+        record.put("receipt", wire ?: JSONObject.NULL); save()
+        return JSONObject(record.toString())
+    }
+
+    @Synchronized fun updateTask(requestId: String, response: JSONObject): JSONObject {
+        val record = localTask(requestId)
+        val wire = response.optJSONObject("response")
+        if (wire?.optString("status") == "ok") {
+            val result = wire.optJSONObject("result")
+            record.put("latest", result ?: JSONObject.NULL)
+            val actualTask = result?.optJSONObject("task")
+            if (actualTask != null && (!result.has("found") || result.optBoolean("found"))) {
+                val previous = record.optJSONObject("task")
+                if (previous != null && canonical(previous) != canonical(actualTask)) fail("permission_denied", "执行端返回了不同归属的任务，原任务引用已保留。")
+                record.put("task", actualTask).put("state", "accepted")
+            }
+        }
+        else record.put("query_error", wire?.opt("error") ?: JSONObject.NULL)
+        save()
+        return JSONObject(record.toString())
+    }
+
+    private fun localTask(requestId: String): JSONObject {
+        val records = state.optJSONArray("tasks") ?: JSONArray()
+        for (index in 0 until records.length()) {
+            val record = records.getJSONObject(index)
+            if (record.getString("request_id") == requestId) return record
+        }
+        fail("not_found", "复制记录不存在。")
+    }
+
+    private fun limited(array: JSONArray, limit: Int): JSONArray {
+        val result = JSONArray()
+        for (i in maxOf(0, array.length() - limit.coerceIn(1, 200)) until array.length()) result.put(array.get(i))
+        return result
+    }
+    private fun JSONObject.stringOr(key: String, fallback: String): String = if (isNull(key)) fallback else optString(key, fallback)
+    private fun copy(array: JSONArray) = JSONArray(array.toString())
+    private fun validateName(name: String) {
+        if (name.isBlank() || name.length > 255 || name in setOf(".", "..") || name.any { it == '/' || it == '\\' || it.code < 32 }) {
+            fail("invalid_request", "文件名称无效。")
+        }
+    }
+    private fun sameMember(a: JSONObject, b: JSONObject) = listOf("endpoint", "member", "incarnation").all { a.optString(it) == b.optString(it) && a.optString(it).isNotEmpty() }
+    private fun canonical(value: Any?): String = when (value) {
+        is JSONObject -> value.keys().asSequence().sorted().joinToString(",", "{", "}") { JSONObject.quote(it) + ":" + canonical(value.get(it)) }
+        is JSONArray -> (0 until value.length()).joinToString(",", "[", "]") { canonical(value.get(it)) }
+        null, JSONObject.NULL -> "null"
+        is String -> JSONObject.quote(value)
+        is Boolean, is Number -> value.toString()
+        else -> JSONObject.quote(value.toString())
+    }
+    private fun save() {
+        val output = stateFile.startWrite()
+        try { output.write(state.toString().toByteArray(Charsets.UTF_8)); stateFile.finishWrite(output) }
+        catch (error: Exception) { stateFile.failWrite(output); throw error }
+    }
+    private fun fail(code: String, message: String, execution: String = "not_started"): Nothing = throw Failure(code, message, execution)
+}

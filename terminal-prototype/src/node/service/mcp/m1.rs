@@ -53,6 +53,15 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
             // Node::operate owns persistence and scheduling member synchronization.
             access(node, action, a.clone())
         }
+        "content.item.send" | "content.inbox.list" | "content.item.mark_read" | "content.item.receipt" => {
+            let operation=match id {
+                "content.item.send"=>json!({"method":"content.receive","item":a["item"]}),
+                "content.inbox.list"=>json!({"method":"content.inbox","limit":a["limit"]}),
+                "content.item.mark_read"=>json!({"method":"content.mark_read","item_id":a["item_id"]}),
+                _=>json!({"method":"content.receipt","item_id":a["original_request_id"]}),
+            };
+            node.native_content_mcp(a,serde_json::from_value(operation)?)
+        }
         "storage.directory.create" => access(node, "storage-mkdir", a.clone()),
         "device.lifecycle.status" => read("status", json!({})),
         "device.connection.get" => read("config", json!({})),
@@ -93,7 +102,7 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
                 }
             }
             let owner=identity(node,&node.local()?);
-            let mut result=access(node,"storage-copy",json!({"source":a["source"],"destination":a["destination"],"directory":a["directory"]}))?;
+            let mut result=access(node,"storage-copy",json!({"source":a["source"],"destination":a["destination"],"directory":a["directory"],"request_id":a["request_id"],"resume":a["resume"]}))?;
             result["owner_device"]=owner.clone().into();
             result["task"]=json!({"kind":"transfer","id":result["job"],"owner_device":owner,"owner_account":node.owner});
             Ok(result)

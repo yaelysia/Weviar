@@ -26,6 +26,13 @@ pub struct Peer {
 }
 
 pub trait Host {
+    fn native_member(&self, _endpoint: &str, _connection: &str) -> Result<Option<weviar_core::identity::MemberRef>> { Ok(None) }
+    fn native_control(&self, _endpoint: &str, _connection: &str, _request_id: &str, _operation: Value) -> Result<Value> {
+        bail!("此存储宿主未提供原生成员入口。")
+    }
+    fn native_read(&self, _endpoint: &str, _connection: &str, _object: &Value, _length: u64) -> Result<Vec<u8>> {
+        bail!("此存储宿主未提供原生文件读取。")
+    }
     fn device(&self) -> Value;
     fn peers(&self) -> Result<Vec<Peer>>;
     fn ssh(&self, endpoint: &str, connection: &str) -> Result<Vec<String>>;
@@ -290,6 +297,12 @@ impl Runtime {
             "kind":"local","platform":crate::node::arch().split('-').next(),"status":"online"}),
         ];
         for p in host.peers()? {
+            if host.native_member(&p.endpoint, &p.connection)?.is_some() {
+                sources.push(json!({"id":format!("peer/{}",p.endpoint),"name":p.name,
+                    "path":"","kind":"native","platform":p.platform,"status":p.status,
+                    "connection":p.connection,"roots":[],"shortcuts":[],"object_storage":true}));
+                continue;
+            }
             sources.push(json!({"id":format!("peer/{}",p.endpoint),"name":p.name,"path":"/","kind":"peer",
             "platform":p.platform,"status":p.status,"connection":p.connection,"roots":["/"],"shortcuts":[]}));
         }
@@ -500,7 +513,9 @@ impl Runtime {
                     let Ok(event) = serde_json::from_slice::<Value>(line) else {
                         continue;
                     };
-                    if let Some(stats) = event["stats"].as_object() {
+                    if let Some(stats) = (if row["mode"]=="native" && event["nativeStats"].is_object() {
+                        &event["nativeStats"]
+                    } else { &event["stats"] }).as_object() {
                         row["bytes"] = stats.get("bytes").cloned().unwrap_or(json!(0));
                         row["total"] = stats.get("totalBytes").cloned().unwrap_or(json!(0));
                         row["speed"] = stats.get("speed").cloned().unwrap_or(Value::Null);
@@ -520,6 +535,7 @@ impl Runtime {
 
     pub fn operate(&self, host: &impl Host, request: &Value) -> Result<Value> {
         self.recover_helpers(host);
+        if let Some(result) = super::native_peer::operate(self, host, request)? { return Ok(result); }
         match request["action"].as_str() {
             Some("storage-mkdir") => self.mkdir(host, request),
             Some("storage-browse") => self.browse(host, request),
@@ -532,7 +548,8 @@ impl Runtime {
                 sources[0]["shortcuts"] = json!(locations::shortcuts(&locations::home()?));
                 let Some(exe) = rclone::program(&self.app) else {
                     return Ok(
-                        json!({"available":false,"sources":sources,"warning":"此设备缺少 Rclone，请安装后刷新。"}),
+                        json!({"available":sources.iter().any(|s|s["kind"]=="native"),"sources":sources,
+                            "warning":"此设备缺少 Rclone；云盘与 SSH 存储需安装后使用，原生对象存储不受影响。"}),
                     );
                 };
                 let mut warning = String::new();

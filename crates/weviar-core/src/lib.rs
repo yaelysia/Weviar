@@ -8,6 +8,10 @@ pub mod tunnel;
 pub mod tls;
 #[cfg(feature = "rpc")]
 pub mod rpc;
+#[cfg(feature = "rpc")]
+pub mod storage;
+#[cfg(feature = "rpc")]
+pub mod content;
 #[cfg(feature = "network")]
 pub mod network;
 #[cfg(feature = "network")]

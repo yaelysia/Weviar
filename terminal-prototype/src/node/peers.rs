@@ -704,7 +704,7 @@ impl Peers {
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 {
                     Some(t) if now.signed_duration_since(t).num_seconds() < 120 => {
-                        if entry["result"]["ssh_connected"] == true {
+                        if entry["result"]["ssh_connected"] == true || entry["result"]["native_connected"] == true {
                             "online"
                         } else {
                             "offline"

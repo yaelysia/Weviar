@@ -278,7 +278,7 @@ fn paths_intersect(a: &PathIdentity, b: &PathIdentity) -> Result<bool> {
     Ok(contains_path(a, b, true)? || contains_path(b, a, true)?)
 }
 
-fn check_running(
+pub(super) fn check_running(
     jobs: &[Value],
     remotes: &[(&str, &str)],
     source: &PathIdentity,
@@ -539,6 +539,16 @@ impl Runtime {
     }
 
     pub(super) fn copy_with_limit(&self, host: &impl Host, req: &Value, max_file_bytes: Option<u64>) -> Result<Value> {
+        let requested_id = req["request_id"].as_str().map(str::to_owned);
+        let original_request = json!({"source":req["source"],"destination":req["destination"],"directory":req["directory"]});
+        if let Some(id) = &requested_id {
+            ensure!(id.len()==32 && id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),
+                "复制 request_id 必须为32位小写十六进制。");
+            if let Some(old)=super::runtime::receipt(&self.folder().join(id))? {
+                ensure!(old["original_request"]==original_request,"同一复制请求ID不能用于不同参数。");
+                return Ok(json!({"job":id,"phase":old["phase"],"replayed":true}));
+            }
+        }
         let directory = req["directory"]
             .as_bool()
             .context("请选择要复制的文件或目录。")?;
@@ -784,10 +794,19 @@ impl Runtime {
             let mut commands=vec![rclone::cli(&exe,op,&[&source.argument,&target.argument],&command_flags)];
             if directory{commands.push(rclone::cli(&exe,"mkdir",&[&target.argument],&["--dry-run=false","--use-json-log"]));}
             for row in old{let id=row["id"].as_str().context("复制任务编号无效。")?;fs::remove_dir_all(folder.join(id))?;}
-            let id=rclone::token()?;let job=folder.join(&id);crate::node::private_directory(&job)?;
+            let id=requested_id.clone().unwrap_or(rclone::token()?);
+            let job=folder.join(&id);
+            if requested_id.is_some() {
+                if let Some(old)=super::runtime::receipt(&job)? {
+                    ensure!(old["original_request"]==original_request,"同一复制请求ID不能用于不同参数。");
+                    return Ok(json!({"job":id,"phase":old["phase"],"replayed":true}));
+                }
+            }
+            crate::node::private_directory(&job)?;
             let mut row=json!({"id":id,"name":name,"target":target.path,"phase":"running","lifetime_version":1,"lifecycle":"active","created":now,
                 "source":src,"destination":dst,"directory":directory,
                 "source_identity":source_identity,"target_identity":target_identity});
+            if requested_id.is_some() { row["original_request"] = original_request.clone(); }
             if max_file_bytes.is_some() { row["purpose"] = json!("read"); }
             if segments.is_some() { row["mode"] = json!("segmented"); }
             if let Some(parent) = proof_parent { row["source_proof_parent"] = json!(parent); }

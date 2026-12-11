@@ -20,11 +20,12 @@ struct ContextState {
 pub(super) struct NativeRuntime {
     enable: Mutex<()>,
     context: Mutex<Option<ContextState>>,
+    pub(super) storage: Mutex<Option<(MemberRef, Arc<weviar_core::storage::StorageDispatcher>)>>,
     executor: OnceLock<std::result::Result<tokio::runtime::Runtime, String>>,
 }
 
 impl NativeRuntime {
-    pub fn new() -> Self { Self { enable: Mutex::new(()), context: Mutex::new(None), executor: OnceLock::new() } }
+    pub fn new() -> Self { Self { enable: Mutex::new(()), context: Mutex::new(None), storage: Mutex::new(None), executor: OnceLock::new() } }
     fn executor(&self) -> Result<&tokio::runtime::Runtime> {
         self.executor.get_or_init(|| tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2).thread_name("weviar-native").enable_all().build().map_err(|e|e.to_string()))
@@ -68,7 +69,7 @@ impl Node {
         Ok(json!({"accepted":true,"changed":changed,"protocol":1,"member":member}))
     }
 
-    fn native_context(&self) -> Result<(NativeTls, NativeTrust, MemberRef)> {
+    pub(super) fn native_context(&self) -> Result<(NativeTls, NativeTrust, MemberRef)> {
         let snapshot = mesh::export_snapshot(&self.state)?;
         let mut saved = self.native_runtime.context.lock().map_err(|_|anyhow!("原生运行状态不可用。"))?;
         if let Some(context) = saved.as_ref().filter(|context|context.digest == snapshot.digest && context.issued.elapsed() < Duration::from_secs(24 * 60 * 60)) {
@@ -160,6 +161,7 @@ impl Node {
         ensure!(header.target == local, "原生通道目标身份已变化。");
         ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==header.source), "原生来源已退出织域。");
         let dispatcher = Arc::new(Dispatcher::new(self.owner.clone(), Arc::new(NodeHandler { node: self.this.clone() }))?);
+        dispatcher.set_storage(self.storage_dispatcher(&local)?)?;
         socket.set_read_timeout(None)?;
         socket.set_write_timeout(None)?;
         socket.set_nonblocking(true)?;
@@ -211,6 +213,8 @@ impl ReadOnlyHandler for NodeHandler {
                 return Err(RpcError::before(ErrorCode::MemberRevoked, "调用成员已退役。"));
             }
             match operation {
+                RpcOperation::Storage { .. } | RpcOperation::Content { .. } =>
+                    Err(RpcError::before(ErrorCode::UnsupportedCapability,"存储由登记的专用入口处理。")),
                 RpcOperation::DeviceStatus => node.local().map(|mut status| {
                     status["member"] = json!(local);
                     status["resources"] = node.resources(false);
@@ -237,7 +241,20 @@ impl ReadOnlyHandler for NodeHandler {
 fn capabilities() -> Vec<Value> {
     vec![json!({"id":"device.status","description":"读取所属节点基础状态","read_only":true}),
         json!({"id":"capabilities.list","description":"查询原生入口能力","read_only":true}),
-        json!({"id":"capabilities.describe","description":"读取原生能力说明","read_only":true})]
+        json!({"id":"capabilities.describe","description":"读取原生能力说明","read_only":true}),
+        json!({"id":"storage.roots","description":"读取本机授权存储来源","read_only":true}),
+        json!({"id":"storage.list","description":"浏览原生存储对象","read_only":true}),
+        json!({"id":"storage.stat","description":"查询原生存储对象","read_only":true}),
+        json!({"id":"storage.mkdir","description":"创建所选存储目录","read_only":false}),
+        json!({"id":"storage.request.receipt","description":"查询原生请求受理收据","read_only":true}),
+        json!({"id":"storage.copy","description":"在本机执行持久复制任务","read_only":false}),
+        json!({"id":"storage.task.get","description":"查询本机原任务","read_only":true}),
+        json!({"id":"storage.task.cancel","description":"取消本机原任务","read_only":false}),
+        json!({"id":"storage.task.resume","description":"恢复本机原文件任务","read_only":false}),
+        json!({"id":"content.receive","description":"持久保存收件内容","read_only":false}),
+        json!({"id":"content.inbox","description":"读取已保存收件","read_only":true}),
+        json!({"id":"content.mark_read","description":"标记收件已读","read_only":false}),
+        json!({"id":"content.receipt","description":"查询原内容收据","read_only":true})]
 }
 
 #[cfg(test)]

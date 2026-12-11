@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory=$true)][ValidatePattern('^emulator-[0-9]+$')][string]$Serial,
     [Parameter(Mandatory=$true)][ValidatePattern('^[A-Za-z0-9_-]{1,64}$')][string]$RequestId,
     [string]$RequestPath,
+    [ValidatePattern('^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$')][string]$PackageName = 'org.weviar.android',
     [string]$OutputDirectory = (Join-Path $PSScriptRoot 'build\probe-results'),
     [ValidateRange(1,120)][int]$TimeoutSeconds = 20,
     [switch]$ReadResultOnly
@@ -24,14 +25,14 @@ if (-not $ReadResultOnly) {
     if ($bytes.Length -gt 65536) { throw 'Request exceeds 65536 bytes.' }
     $encoded = [Convert]::ToBase64String($bytes)
     $broadcast = & $AdbPath -s $Serial shell am broadcast `
-        -n 'org.weviar.android/org.weviar.android.ProbeReceiver' `
+        -n "$PackageName/org.weviar.android.ProbeReceiver" `
         -a 'org.weviar.android.PROBE' --es request_id $RequestId --es request_b64 $encoded 2>&1
     if ($LASTEXITCODE -ne 0) { throw 'Broadcast result is uncertain. Read this request ID; do not replay it.' }
 }
 $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
 do {
     # Windows PowerShell may decode adb's UTF-8 through the console code page.
-    $resultBase64 = (& $AdbPath -s $Serial shell run-as org.weviar.android base64 "files/probe-results/$RequestId.json" 2>$null) -join ''
+    $resultBase64 = (& $AdbPath -s $Serial shell run-as $PackageName base64 "files/probe-results/$RequestId.json" 2>$null) -join ''
     if ($LASTEXITCODE -eq 0 -and $resultBase64) {
         try {
             $raw = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($resultBase64))

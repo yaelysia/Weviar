@@ -69,6 +69,9 @@ class CoreService : Service() {
     @Volatile private var lastPlatform = JSONObject()
     @Volatile private var lastNetworkCheck = JSONObject()
     private var lastNotificationText = ""
+    private val store by lazy { StorageStore.get(this) }
+    @Volatile private var lastStorage = JSONObject()
+    private var lastAuthorization = ""
 
     private val timer = object : Runnable {
         override fun run() {
@@ -141,7 +144,15 @@ class CoreService : Service() {
         val name = preferences.getString("name", null) ?: "织域 · ${Build.MODEL}".also {
             preferences.edit().putString("name", it).apply()
         }
-        NativeCore(File(noBackupFilesDir, "native-node").absolutePath, name).also { core = it }
+        val created = NativeCore(File(noBackupFilesDir, "native-node").absolutePath, name)
+        try {
+            store.setOwner(JSONObject(created.status()).getJSONObject("profile"))
+            created.nativeSetStorage(NativeStorageBridge(store))
+            lastStorage = store.localStatus()
+            lastAuthorization = store.authorizationFingerprint()
+            core = created
+            created
+        } catch (error: Exception) { created.destroy(); throw error }
     }
 
     private fun start(options: JSONObject?): JSONObject {
@@ -163,6 +174,12 @@ class CoreService : Service() {
 
     private fun updateSample(networkSnapshot: JSONObject) {
         lastPlatform = PlatformStatus.sample(this, networkSnapshot)
+        val authorization = store.authorizationFingerprint()
+        if (authorization != lastAuthorization) {
+            core?.nativeStorageChanged()
+            lastAuthorization = authorization
+        }
+        lastStorage = store.localStatus()
         core?.let {
             it.nativeUpdatePlatformStatus(lastPlatform.toString())
             lastCore = JSONObject(it.status())
@@ -207,6 +224,88 @@ class CoreService : Service() {
         } catch (_: RejectedExecutionException) { sampling.set(false) }
     }
 
+
+    private fun member(): JSONObject {
+        val profile = JSONObject(open().status()).getJSONObject("profile")
+        return JSONObject().put("endpoint", profile.getString("endpoint")).put("member", profile.getString("member"))
+            .put("incarnation", profile.getString("incarnation"))
+    }
+
+    private fun rpc(target: JSONObject, operation: JSONObject, requestId: String = java.util.UUID.randomUUID().toString().replace("-", "")): JSONObject {
+        val request = JSONObject().put("protocol", 1).put("request_id", requestId)
+            .put("deadline_unix_ms", System.currentTimeMillis() + 30_000).put("operation", operation)
+        return JSONObject((core ?: error("node_not_started")).call(target.toString(), request.toString()))
+    }
+
+    private fun storageQuery(request: JSONObject): JSONObject {
+        val operation = request.getJSONObject("operation")
+        val target = request.optJSONObject("target")
+        return if (target == null) store.control(JSONObject().put("caller", member())
+            .put("request_id", java.util.UUID.randomUUID().toString().replace("-", "")).put("operation", operation))
+        else rpc(target, JSONObject().put("method", if (operation.getString("method").startsWith("content.")) "content" else "storage").put("operation", operation))
+    }
+
+    private fun importShare(request: JSONObject): JSONObject {
+        val importId = request.optString("request_id", java.util.UUID.randomUUID().toString().replace("-", ""))
+        store.beginShareImport(importId)?.let { return it }
+        val text = request.optString("text")
+        val uris = request.optJSONArray("uris") ?: org.json.JSONArray()
+        val references = mutableListOf<JSONObject>()
+        try { for (index in 0 until uris.length()) {
+            val uri = android.net.Uri.parse(uris.getString(index))
+            require(uri.scheme == "content") { "只接受系统分享的内容 URI。" }
+            val name = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst() && !it.isNull(0)) it.getString(0) else null
+            }
+            references.add(store.importShare(uri, name, request.optString("mime_type", "").ifEmpty { null }).getJSONObject("object"))
+        }
+        val parsed = android.net.Uri.parse(text.trim())
+        val item = if (references.isEmpty() && parsed.scheme in setOf("http", "https") && !parsed.host.isNullOrEmpty()) {
+            JSONObject().put("kind", "link").put("url", text.trim())
+        } else JSONObject().put("kind", "text").put("text", text)
+        return store.enqueueShare(item, references, importId)
+        } catch (error: Exception) { store.discardImported(references); throw error }
+    }
+
+    private fun sendContent(request: JSONObject): JSONObject {
+        val id = request.getString("request_id")
+        val record = store.prepareSend(id, request.getJSONObject("target"))
+        return try {
+            val response = JSONObject((core ?: error("node_not_started")).call(record.getJSONObject("executor").toString(), record.getJSONObject("request").toString()))
+            store.completeSend(id, response)
+        } catch (error: Exception) { store.completeSend(id, null); throw error }
+    }
+
+    private fun contentReceipt(request: JSONObject): JSONObject {
+        val id = request.getString("request_id")
+        val record = store.outboxRecord(id)
+        val target = record.optJSONObject("executor") ?: error("该内容尚未提交。")
+        val response = rpc(target, JSONObject().put("method", "content").put("operation",
+            JSONObject().put("method", "content.receipt").put("item_id", id)))
+        return store.completeReceiptQuery(id, response)
+    }
+
+    private fun submitCopy(request: JSONObject): JSONObject {
+        val body = request.getJSONObject("request")
+        val record = store.prepareCopy(request.getJSONObject("target"), body)
+        val id = record.getString("request_id")
+        return try {
+            val response = rpc(record.getJSONObject("executor"), JSONObject().put("method", "storage").put("operation",
+                JSONObject().put("method", "storage.copy").put("request", body)), id)
+            store.completeCopy(id, response)
+        } catch (error: Exception) { store.completeCopy(id, null); throw error }
+    }
+
+    private fun taskAction(request: JSONObject, action: String): JSONObject {
+        val id = request.getString("request_id")
+        val record = store.taskRecord(id)
+        // Native copy IDs are the original 32-hex request IDs, including a lost acceptance response.
+        val response = rpc(record.getJSONObject("executor"), JSONObject().put("method", "storage").put("operation",
+            JSONObject().put("method", "storage.task.$action").put("id", id)))
+        return store.updateTask(id, response)
+    }
+
+
     internal fun submit(request: JSONObject, done: (JSONObject) -> Unit) {
         if (closed.get()) { done(failure("service_stopped")); return }
         val operation = request.optString("op")
@@ -249,6 +348,22 @@ class CoreService : Service() {
                     main.post { publish() }
                     val response = try {
                         val result = when (request.getString("op")) {
+
+                            "storage_status" -> store.localStatus()
+                            "storage_query" -> storageQuery(request)
+                            "storage_grant" -> store.grant(android.net.Uri.parse(request.getString("uri")), request.getInt("flags"))
+                                .also { open().nativeStorageChanged() }
+                            "storage_revoke" -> store.revokeSystemGrant(request.getString("root"))
+                                .also { open().nativeStorageChanged() }
+                            "storage_enabled" -> store.setEnabled(request.getString("root"), request.getBoolean("enabled"))
+                                .also { open().nativeStorageChanged() }
+                            "content_import" -> importShare(request)
+                            "content_send" -> sendContent(request)
+                            "content_receipt" -> contentReceipt(request)
+                            "copy_submit" -> submitCopy(request)
+                            "copy_query" -> taskAction(request, "get")
+                            "copy_cancel" -> taskAction(request, "cancel")
+                            "copy_resume" -> taskAction(request, "resume")
                             "start" -> start(request.optJSONObject("options"))
                             "status" -> core?.let { JSONObject(it.status()) } ?: JSONObject(lastCore.toString())
                             "request_join" -> JSONObject(open().nativeRequestJoin())
@@ -301,7 +416,7 @@ class CoreService : Service() {
         .put("android_runtime", JSONObject().put("phase", if (stopRequested.get()) "stopping" else phase).put("continuous_requested", continuous)
             .put("foreground", foreground).put("busy", busy ?: JSONObject.NULL)
             .put("last_error", lastError ?: JSONObject.NULL).put("network_check", lastNetworkCheck))
-        .put("permissions", PlatformStatus.permissions(this)).put("platform_status", lastPlatform)
+        .put("permissions", PlatformStatus.permissions(this)).put("platform_status", lastPlatform).put("storage", lastStorage)
 
     internal fun observe(listener: (JSONObject) -> Unit) { listeners.add(listener); listener(snapshot()) }
     internal fun removeObserver(listener: (JSONObject) -> Unit) { listeners.remove(listener) }
