@@ -703,6 +703,101 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertFalse((native_home / locator.name).exists())
         self.assertFalse((native_home / f'Wevia management-{self.port}.exe').exists())
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows persistent named-pipe management')
+    def test_windows_forward_relay_authenticates_and_reuses_http_connection(self):
+        import base64
+        import hmac
+        import secrets
+
+        # A local synthetic receiver supplies a deterministic node identity;
+        # no real network access or production account configuration is needed.
+        fixture = Path(__file__).resolve().parent / 'fixtures/native-update-release.rs'
+        subprocess.run(['rustc', str(fixture), '-o', str(self.state / 'pigeons.exe')],
+                       check=True, capture_output=True)
+        (self.state / 'ssh_ed25519').write_text('fixture', encoding='utf-8')
+        (self.state / 'receiver.json').write_text(json.dumps({
+            'enabled': False, 'port': 22, 'member_gateway': True}), encoding='utf-8')
+        (self.state / 'updates/current.json').write_text(
+            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.start(WEVIA_TEST_FIXTURES=str(self.home))
+        capability = 'node.management.windows-forward.v1'
+        info = json.loads(self.await_get('/api/node-info', 200, lambda raw:
+            json.loads(raw)['endpoint'] == 'a' * 64 and capability in json.loads(raw)['capabilities']))
+        script = Path(__file__).resolve().parents[1] / 'terminal-prototype/src/peer_control/owner-pipe-v2.cmd'
+        helper = script.read_text().strip().replace('__PORT__', str(self.port)).replace(
+            '__owner-pipe-relay', '__owner-pipe-info')
+        # Match the production client's descriptor lookup, including the cmd
+        # wrapper and the USERPROFILE-only SSH environment.
+        env = {**os.environ, 'USERPROFILE': str(self.home)}
+        env.pop('LOCALAPPDATA', None)
+        result = subprocess.run(helper, env=env, capture_output=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        descriptor = json.loads(result.stdout)
+        token = base64.urlsafe_b64decode(descriptor['token'] + '=')
+
+        def handshake(valid=True):
+            sock = socket.create_connection(('127.0.0.1', descriptor['port']), timeout=5)
+            try:
+                nonce = secrets.token_bytes(32)
+                sock.sendall(b'WVP1' + nonce)
+                def read_exact(size):
+                    data = bytearray()
+                    while len(data) < size:
+                        chunk = sock.recv(size - len(data))
+                        if not chunk:
+                            raise EOFError('forward handshake closed early')
+                        data.extend(chunk)
+                    return bytes(data)
+                server = read_exact(32)
+                proof = read_exact(32)
+                self.assertTrue(hmac.compare_digest(proof, hmac.digest(
+                    token, b'WVP1S' + nonce + server, 'sha256')))
+                sock.sendall(hmac.digest(token, b'WVP1C' + nonce + server, 'sha256')
+                             if valid else bytes(32))
+                if valid:
+                    self.assertEqual(read_exact(4), b'WVP1')
+                    return sock
+                try:
+                    self.assertEqual(sock.recv(1), b'')
+                except ConnectionResetError:
+                    pass
+                sock.close()
+            except BaseException:
+                sock.close()
+                raise
+
+        handshake(False)
+        conn = HTTPConnection('127.0.0.1', self.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.sock = handshake()
+        original = conn.sock
+        headers = {'Content-Type': 'application/json', 'X-Wevia-Management': '1',
+                   'X-Wevia-Control': '1', 'Connection': 'keep-alive'}
+        def manage(operation, params=None):
+            conn.request('POST', '/api/node-manage', json.dumps({
+                'recipient': info['endpoint'], 'account': info['ssh_account'],
+                'operation': operation, 'params': params or {}}), headers)
+            reply = conn.getresponse()
+            data = json.loads(reply.read())
+            self.assertEqual(reply.status, 200, data)
+            self.assertFalse(reply.will_close)
+            self.assertIs(conn.sock, original)
+            self.assertEqual(data['endpoint'], info['endpoint'])
+            return data['result']
+
+        manage('status')
+        manage('rename', {'name': 'resident fixture'})
+        self.assertEqual(manage('status')['name'], 'resident fixture')
+        conn.request('GET', '/api/node-health', headers={'Connection': 'keep-alive'})
+        denied = conn.getresponse()
+        self.assertEqual(denied.status, 403)
+        denied.read()
+        conn.close()
+        self.reap()
+        locator = self.home / 'AppData/Local/ClaudeWorkbench/console-runtime' / (
+            f'node-management-forward-{self.port}.json')
+        self.assertFalse(locator.exists())
+
     def check_relay_rejection(self, suffix):
         locator = self.home / 'AppData/Local/ClaudeWorkbench' / f'node-management-{self.port}.json'
         locator.parent.mkdir(parents=True, exist_ok=True)

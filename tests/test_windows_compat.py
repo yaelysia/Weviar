@@ -125,7 +125,8 @@ try {
                     compat = trial/'compat'
                     compat.mkdir()
                     for name in ('workbench-node.ps1', 'wevia-mcp.ps1', 'wevia-directory.ps1',
-                                 'wevia-update.ps1', 'wevia-loopback.ps1'):
+                                 'wevia-update.ps1', 'wevia-loopback.ps1',
+                                 'wevia-capabilities.json', 'wevia-mcp-tools.json'):
                         shutil.copyfile(update.ROOT/name, compat/name)
                     (compat/'wevia-release.json').write_text(json.dumps({
                         **update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}))
