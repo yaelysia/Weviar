@@ -31,7 +31,6 @@ impl Server{
     pub(super) fn start(state:&Path)->Result<Self>{
         let listener=TcpListener::bind((Ipv4Addr::LOCALHOST,0))?;
         let port=listener.local_addr()?.port();
-        listener.set_nonblocking(true)?;
         let stop=Arc::new(AtomicBool::new(false));
         let closed=Arc::clone(&stop);
         let state=state.to_owned();
@@ -40,6 +39,9 @@ impl Server{
             while !closed.load(Ordering::Acquire){
                 match listener.accept(){
                     Ok((socket,_))=>{
+                        // Drop wakes the blocking accept without admitting a
+                        // new session after shutdown.
+                        if closed.load(Ordering::Acquire) {break;}
                         if active.fetch_add(1,Ordering::AcqRel)>=SESSIONS{
                             active.fetch_sub(1,Ordering::AcqRel);
                             continue;
@@ -59,7 +61,7 @@ impl Server{
                             }
                         });
                     }
-                    Err(e) if e.kind()==io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(20)),
+                    Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
                     Err(_)=>break,
                 }
             }
@@ -71,6 +73,9 @@ impl Server{
 impl Drop for Server{
     fn drop(&mut self){
         self.stop.store(true,Ordering::Release);
+        // The listener is loopback-only. A local wakeup replaces periodic
+        // polling; if the backlog is full, a queued connection already wakes it.
+        let _ = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST,self.port).into(),Duration::from_secs(1));
         if let Some(accept)=self.accept.take(){let _=accept.join();}
     }
 }
@@ -241,6 +246,16 @@ pub(super) fn client(ssh:&[String],port:u16,id:&str,mode:u8,state:&Path,owner:&s
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn idle_listener_stops_without_polling() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let server = Server::start(temp.path())?;
+        let port = server.port();
+        drop(server);
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        Ok(())
+    }
+
     #[test]
     fn stream_uses_ssh_direct_tcpip_not_remote_exec()->Result<()>{
         let ssh=["ssh","-F","pinned.conf","-T","peer"].map(str::to_owned);

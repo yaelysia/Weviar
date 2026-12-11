@@ -252,9 +252,83 @@ pub(crate) fn member_known_hosts(state: &Path, endpoint: &str, incarnation: &str
     state.join("mesh").join(format!("hosts-{endpoint}-{incarnation}"))
 }
 
+// Keep the verified version across short-lived ProxyCommand processes, not
+// just across calls on one Transport. The marker is scoped to this installed
+// version and to the actual file identity/change stamp.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VerifiedPigeons {
+    name: String,
+    stamp: super::FileStamp,
+}
+
+fn pigeons_stamp(path: &Path) -> Option<super::FileStamp> {
+    super::snapshot_stamp(&File::open(path).ok()?)
+}
+
+fn pigeons_marker(state: &Path) -> PathBuf {
+    state.join(format!("pigeons-verified-{VERSION}.json"))
+}
+
+fn cached_pigeons(state: &Path, binary: &Path, stamp: super::FileStamp) -> bool {
+    let Some(name) = binary.file_name().and_then(|name| name.to_str()) else { return false; };
+    let Ok(file) = File::open(pigeons_marker(state)) else { return false; };
+    let mut bytes = Vec::new();
+    if file.take(4097).read_to_end(&mut bytes).is_err() || bytes.len() > 4096 { return false; }
+    serde_json::from_slice::<VerifiedPigeons>(&bytes).is_ok_and(|v| v.name == name && v.stamp == stamp)
+}
+
+fn remember_pigeons(state: &Path, binary: &Path, stamp: super::FileStamp) {
+    if let Some(name) = binary.file_name().and_then(|name| name.to_str()) {
+        if let Ok(bytes) = serde_json::to_vec(&VerifiedPigeons { name: name.into(), stamp }) {
+            // This is only an optimization; inability to persist the marker
+            // must not prevent a valid connection.
+            let _ = atomic(&pigeons_marker(state), &bytes, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod pigeons_cache_tests {
+    use super::*;
+
+    #[test]
+    fn marker_is_bound_to_file_identity_and_name() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let binary = temp.path().join("pigeons-test");
+        fs::write(&binary, b"original")?;
+        let stamp = pigeons_stamp(&binary).context("file stamp unavailable")?;
+        remember_pigeons(temp.path(), &binary, stamp);
+        assert!(cached_pigeons(temp.path(), &binary, stamp));
+        assert!(!cached_pigeons(temp.path(), &temp.path().join("other"), stamp));
+        atomic(&binary, b"replaced", true)?;
+        let replaced = pigeons_stamp(&binary).context("file stamp unavailable")?;
+        assert!(!cached_pigeons(temp.path(), &binary, replaced));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn separate_transport_instances_do_not_repeat_version_process() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let binary = temp.path().join("pigeons");
+        let counter = temp.path().join("calls");
+        let executable = format!("#!/bin/sh\necho check >> {}\necho 'pigeons {VERSION}'\n",
+            shell_words::quote(&counter.to_string_lossy()));
+        atomic(&binary, executable.as_bytes(), true)?;
+        fs::write(temp.path().join("ssh_ed25519"), b"fixture")?;
+        Transport::new(temp.path()).ensure()?;
+        Transport::new(temp.path()).ensure()?;
+        assert_eq!(fs::read_to_string(&counter)?, "check\n");
+        atomic(&binary, executable.as_bytes(), true)?;
+        Transport::new(temp.path()).ensure()?;
+        assert_eq!(fs::read_to_string(&counter)?, "check\ncheck\n");
+        Ok(())
+    }
+}
+
 pub struct Transport {
     state: PathBuf,
-    installed: Mutex<Option<PathBuf>>,
+    installed: Mutex<Option<(PathBuf, super::FileStamp)>>,
 }
 
 impl Transport {
@@ -275,7 +349,11 @@ impl Transport {
         } else {
             base
         };
-        let cached = guard.as_ref() == Some(&binary) && binary.is_file();
+        let before = pigeons_stamp(&binary);
+        let cached = before.is_some_and(|stamp| {
+            guard.as_ref().is_some_and(|(path, old)| path == &binary && *old == stamp)
+                || cached_pigeons(&self.state, &binary, stamp)
+        });
         if !cached {
             let existing = binary.is_file()
                 && super::update::output(quiet(Command::new(&binary).arg("version")), 5, 65536)
@@ -350,7 +428,20 @@ impl Transport {
                 }
                 atomic(&binary, &image, true)?;
             }
-            *guard = Some(binary.clone());
+            let stamp = pigeons_stamp(&binary);
+            // Existing binaries must still be the file we version-checked.
+            // A freshly installed binary came from the checksum-verified archive.
+            if existing && before.is_some() {
+                ensure!(before == stamp, "Pigeons 在版本检查期间发生变化，请重试。");
+            }
+            if let Some(stamp) = stamp.filter(|_| !existing || before.is_some()) {
+                remember_pigeons(&self.state, &binary, stamp);
+                *guard = Some((binary.clone(), stamp));
+            } else {
+                *guard = None;
+            }
+        } else if let Some(stamp) = before {
+            *guard = Some((binary.clone(), stamp));
         }
         let identity = self.state.join("ssh_ed25519");
         if !identity.is_file() {
