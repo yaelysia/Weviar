@@ -14,6 +14,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const VERSION: &str = "v0.2.4";
+pub const BUNDLED_VERSION: &str = "v0.2.4-weviar.1";
+
+pub fn bundled_filename() -> String {
+    format!("pigeons-{BUNDLED_VERSION}{}", std::env::consts::EXE_SUFFIX)
+}
 pub fn ssh_program(name: &str) -> String {
     if cfg!(windows) {
         PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
@@ -270,7 +275,14 @@ impl Transport {
             .state
             .join(format!("pigeons{}", std::env::consts::EXE_SUFFIX));
         let win = self.state.join(format!("pigeons-{VERSION}.exe"));
-        let mut binary = if cfg!(windows) && win.is_file() {
+        let bundled = self.state.join(bundled_filename());
+        let use_bundled = bundled.is_file();
+        ensure!(use_bundled || std::env::var_os("WEVIAR_RELAY_PROXY").is_none(),
+            "WEVIAR_RELAY_PROXY 需要随包的 Pigeons 修订组件，请使用完整的新版安装包。");
+        let expected = if use_bundled { BUNDLED_VERSION } else { VERSION };
+        let mut binary = if use_bundled {
+            bundled
+        } else if cfg!(windows) && win.is_file() {
             win.clone()
         } else {
             base
@@ -281,8 +293,9 @@ impl Transport {
                 && super::update::output(quiet(Command::new(&binary).arg("version")), 5, 65536)
                     .ok()
                     .is_some_and(|v| {
-                        String::from_utf8_lossy(&v).trim() == format!("pigeons {VERSION}")
+                        String::from_utf8_lossy(&v).trim() == format!("pigeons {expected}")
                     });
+            ensure!(!use_bundled || existing, "随包的 Pigeons 修订组件无效，请重新安装完整节点包。");
             if !existing {
                 let (target, checksum) = match (std::env::consts::OS, std::env::consts::ARCH) {
                     ("windows", _) => (
@@ -726,6 +739,7 @@ mod windows_receiver {
                 }
                 let name = image.file_name()?.to_str()?.to_ascii_lowercase();
                 if name != "pigeons.exe"
+                    && name != super::bundled_filename()
                     && !name
                         .strip_prefix("pigeons-v")
                         .and_then(|s| s.strip_suffix(".exe"))

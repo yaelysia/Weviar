@@ -1,7 +1,7 @@
 //! Pigeons-compatible Iroh 1.5 byte transport. Member admission, NativeTunnel
 //! headers and end-to-end TLS are handled above this layer; no TCP proxy lives
 //! here. Address hints are never reported as observed connection paths.
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use iroh::{endpoint::{presets, Connection, Incoming, LocalTransportAddr, RecvStream,
         SendStream, TransportAddrUsage},
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr, Watcher};
@@ -58,10 +58,25 @@ pub async fn bind(secret: [u8; 32], direct_only: bool) -> Result<Endpoint> {
     let builder = if direct_only {
         Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
     } else {
-        Endpoint::builder(presets::N0)
+        relay_proxy(Endpoint::builder(presets::N0), std::env::var_os("WEVIAR_RELAY_PROXY"))?
     };
     Ok(builder.secret_key(SecretKey::from_bytes(&secret)).alpns(vec![PIGEONS_ALPN.to_vec()])
         .bind().await?)
+}
+
+// Explicit opt-in: generic HTTP_PROXY settings do not change node connectivity.
+// Keep parsing errors independent of the URL, which can contain credentials.
+fn relay_proxy(builder: iroh::endpoint::Builder, value: Option<std::ffi::OsString>)
+    -> Result<iroh::endpoint::Builder>
+{
+    let Some(value) = value else { return Ok(builder); };
+    let invalid = || anyhow!("WEVIAR_RELAY_PROXY 必须是有效的 HTTP(S) 代理 URL。");
+    let value = value.into_string().map_err(|_| invalid())?;
+    let value = value.trim();
+    ensure!(value.split_once("://").is_some_and(|(scheme, _)|
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")),
+        "WEVIAR_RELAY_PROXY 仅支持 HTTP(S) 代理 URL。");
+    Ok(builder.proxy_url(value.parse().map_err(|_| invalid())?))
 }
 
 /// Open exactly one bidirectional stream, matching Pigeons v0.2.4's byte
@@ -258,6 +273,21 @@ pub fn relay_status(endpoint: &Endpoint) -> Value {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn relay_proxy_is_explicit_and_errors_do_not_echo_credentials() {
+        let builder = || Endpoint::builder(presets::Minimal);
+        assert!(relay_proxy(builder(), None).is_ok());
+        for value in ["http://127.0.0.1:8080", "https://user:secret@proxy.invalid:8443"] {
+            assert!(relay_proxy(builder(), Some(value.into())).is_ok());
+        }
+        for value in ["", "socks5://user:secret@proxy.invalid:1080", "https://user:secret@"] {
+            let error = relay_proxy(builder(), Some(value.into())).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("WEVIAR_RELAY_PROXY"));
+            assert!(!message.contains("secret") && !message.contains("user:"));
+        }
+    }
 
     #[test]
     fn relay_observation_excludes_url_credentials_and_query() {

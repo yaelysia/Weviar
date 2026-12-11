@@ -11,6 +11,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ('linux-x86_64', 'windows-x86_64', 'darwin-arm64')
+PIGEONS_REVISION = 'v0.2.4-weviar.1'
 
 
 def version(value):
@@ -61,7 +62,10 @@ def verify_packages(folder, release):
         prefix = f'app/terminal-bin/{target}/'
         required = {'Wevia.exe' if windows else 'wevia', 'app/wevia-release.json',
                     prefix + 'workbench' + suffix, prefix + 'workbench-terminal' + suffix,
-                    prefix + library, f'app/tool-bin/{target}/rclone{suffix}'}
+                    prefix + library, f'app/tool-bin/{target}/rclone{suffix}', 'app/build.json',
+                    f'app/tool-bin/{target}/pigeons-{PIGEONS_REVISION}{suffix}',
+                    f'app/tool-bin/{target}/PIGEONS.md', f'app/tool-bin/{target}/PIGEONS-LICENSE-MIT.txt',
+                    f'app/tool-bin/{target}/PIGEONS-LICENSE-APACHE.txt'}
         with zipfile.ZipFile(path) as archive:
             names = archive.namelist()
             if len(names) != len(set(names)) or not required.issubset(names):
@@ -71,6 +75,10 @@ def verify_packages(folder, release):
                 raise ValueError(f'{name}: incorrect native platform {sorted(platforms)}.')
             if json.loads(archive.read('app/wevia-release.json')) != release:
                 raise ValueError(f'{name}: packaged release metadata differs from the accepted commit.')
+            build = json.loads(archive.read('app/build.json'))
+            if (build.get('platform') != target or build.get('version') != release['version'] or
+                    build.get('components', {}).get('pigeons', {}).get('revision') != PIGEONS_REVISION):
+                raise ValueError(f'{name}: packaged Pigeons build record differs from the accepted component.')
             if any(archive.getinfo(item).file_size == 0 for item in required):
                 raise ValueError(f'{name}: an empty required component was found.')
         with path.open('rb') as package:

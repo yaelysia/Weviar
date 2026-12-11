@@ -8,3 +8,4 @@
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
 android/*.sh text eol=lf
+vendor/pigeons/*.patch text eol=lf -whitespace

@@ -242,6 +242,8 @@ fn launch() -> Result<()> {
             Ok(())
         }
         "terminal" => {
+            let selected = node::active_app(&app, &state);
+            node::components::install_transport(&selected, &state)?;
             let transport = node::transport::Transport::new(&state);
             let args = transport.ssh(
                 opts.peer.as_deref().context("缺少节点 ID。")?,

@@ -139,6 +139,7 @@ fn recover_device(state: &Path) -> Result<()> {
 impl Node {
     pub fn open(app: &Path, state: &Path, port: u16, workbench: bool) -> Result<Arc<Self>> {
         super::private_directory(state)?;
+        components::install_transport(app, state)?;
         let version = super::version(app)?;
         let slot = app
             .strip_prefix(state.join("updates/versions"))

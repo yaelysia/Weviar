@@ -25,6 +25,7 @@ import zipfile
 
 SKILL = Path('weviar/SKILL.md')
 MANAGED = '<!-- Managed by Claude Workbench -->'
+PIGEONS_REVISION = 'v0.2.4-weviar.1'
 
 
 class PageAssets(HTMLParser):
@@ -405,6 +406,17 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
         wevia_process.call('process-stop', control)
 
 
+def verify_installed_pigeons(app, state, environment):
+    build = json.loads((app / 'build.json').read_text(encoding='utf-8'))
+    assert build['components']['pigeons']['revision'] == PIGEONS_REVISION
+    suffix = '.exe' if os.name == 'nt' else ''
+    source = app / 'tool-bin' / build['platform'] / f'pigeons-{PIGEONS_REVISION}{suffix}'
+    installed = state / source.name
+    assert installed.read_bytes() == source.read_bytes(), 'The bundled Pigeons revision was not staged into node state.'
+    reported = subprocess.check_output([str(installed), 'version'], env=environment, timeout=10, text=True).strip()
+    assert reported == f'pigeons {PIGEONS_REVISION}', reported
+
+
 def verify_component_switch(app, state, release, environment, origin, dashboard):
     """Stage two versions of this build, then switch with a live PTY and managed worker."""
     old_app = app / 'app'
@@ -425,6 +437,9 @@ def verify_component_switch(app, state, release, environment, origin, dashboard)
                             env={**environment, 'WEVIA_SESSION_PROGRAM': str(terminal)},
                             capture_output=True, encoding='utf-8', errors='replace')
     assert result.returncode == 0, result.stderr
+    verify_installed_pigeons(staged, state, environment)
+    official = state / ('pigeons-v0.2.4.exe' if os.name == 'nt' else 'pigeons')
+    assert official.read_bytes() == b'official-component-cache-fixture', 'Updating the node overwrote the official component cache.'
     return json.loads(result.stdout)
 
 
@@ -780,6 +795,15 @@ def verify(package, require_rclone=False, browser=False):
                               'libworkbench_terminal_prototype.dylib' if sys.platform == 'darwin' else
                               'libworkbench_terminal_prototype.so')
             assert (app / 'app/terminal-bin' / arch / native_library).is_file(), 'Packaged Rust system library is missing.'
+            build = json.loads((app / 'app/build.json').read_text(encoding='utf-8'))
+            assert (build['platform'], build['version']) == (arch, release['version'])
+            assert build['components']['pigeons']['revision'] == PIGEONS_REVISION
+            assert build['components']['pigeons']['upstream_commit'] == '3a3641cf0c7cd9e99ee059988b8435895ff3f883'
+            tools = app / 'app/tool-bin' / arch
+            pigeons = tools / (f'pigeons-{PIGEONS_REVISION}' + ('.exe' if windows else ''))
+            assert pigeons.is_file() and os.access(pigeons, os.X_OK), 'The Pigeons component is missing or not executable.'
+            for name in ('PIGEONS.md', 'PIGEONS-LICENSE-MIT.txt', 'PIGEONS-LICENSE-APACHE.txt'):
+                assert (tools / name).stat().st_size > 0, f'Missing Pigeons provenance or license: {name}'
             rclone = app / 'app/tool-bin' / arch / ('rclone.exe' if windows else 'rclone')
             bundled_rclone = rclone.is_file() and os.access(rclone, os.X_OK)
             if require_rclone and not bundled_rclone:
@@ -831,14 +855,28 @@ def verify(package, require_rclone=False, browser=False):
         with socket.socket() as available:
             available.bind(('127.0.0.1', component['port']))
         try:
+            # A declared component may not silently fall back to an old download.
+            hidden_pigeons = pigeons.with_name(pigeons.name + '.fixture-hidden')
+            pigeons.rename(hidden_pigeons)
+            try:
+                missing = subprocess.run(command + ['terminal', '--state', str(state),
+                    '--peer', 'a' * 64, '--ssh-user', 'fixture'], env=environment,
+                    capture_output=True, timeout=15)
+                assert missing.returncode != 0 and '缺少声明的 Pigeons'.encode() in missing.stderr, missing.stderr
+            finally:
+                hidden_pigeons.rename(pigeons)
             verify_without_python(app / 'app', command, environment, root, opener, origin, bundled_rclone)
             state.mkdir(exist_ok=True)
+            official = state / ('pigeons-v0.2.4.exe' if windows else 'pigeons')
+            official.write_bytes(b'official-component-cache-fixture')
             (state / 'node.pid').write_text('incomplete')
             subprocess.run(command + ['start', '--state', str(state)], env=environment,
                            capture_output=True, check=True, timeout=45)
             with opener.open(origin + '/api/nodes', timeout=5) as response:
                 panel = json.load(response)
             assert panel['local']['version'] == release['version'], panel['local']['version']
+            verify_installed_pigeons(app / 'app', state, environment)
+            assert official.read_bytes() == b'official-component-cache-fixture'
             deadline = time.monotonic() + 15
             while 'terminal.sessions' not in panel['local']['capabilities']:
                 if time.monotonic() >= deadline:

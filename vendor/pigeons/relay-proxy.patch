@@ -1,0 +1,34 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -385,7 +385,7 @@
+             Ok(())
+         }
+         Cmd::Version => {
+-            println!("pigeons v{}", env!("CARGO_PKG_VERSION"));
++            println!("pigeons v{}-weviar.1", env!("CARGO_PKG_VERSION"));
+             Ok(())
+         }
+         Cmd::Paths => {
+--- a/src/tunnel.rs
++++ b/src/tunnel.rs
+@@ -90,6 +90,20 @@
+             .secret_key(self.secret_key.clone())
+             .relay_mode(RelayMode::Custom(relay_map));
+ 
++        // Weviar's explicit relay egress setting; do not inherit HTTP_PROXY.
++        // Never include the URL (which may contain credentials) in an error.
++        let builder = match env::var_os("WEVIAR_RELAY_PROXY") {
++            None => builder,
++            Some(value) => {
++                let invalid = || anyhow!("WEVIAR_RELAY_PROXY must be a valid HTTP(S) proxy URL");
++                let value = value.into_string().map_err(|_| invalid())?;
++                let value = value.trim();
++                anyhow::ensure!(value.split_once("://").is_some_and(|(scheme, _)|
++                    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")),
++                    "WEVIAR_RELAY_PROXY only supports HTTP(S) proxy URLs");
++                builder.proxy_url(value.parse().map_err(|_| invalid())?)
++            }
++        };
+         let endpoint = builder.bind().await?;
+         tracing::info!("endpoint bound, id={}", endpoint.id());
+ 

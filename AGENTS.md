@@ -20,6 +20,7 @@ Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行�
 - 原生对象存储与内容契约见 `docs/ANDROID_A3.md`。Android URI/document ID 留在平台层，跨节点使用绑定成员、授权版本和对象版本的 ObjectRef；FD 只转交一个所有者。手机复制接入现有桌面工作进程与资源记录，原 TaskRef、进度、取消和文件级恢复归实际执行账户；未知结果不自动重放。普通路径、SSH 与云盘仍用既有存储路由。
 - Android 测试默认使用合成成员和明确选定的模拟器；真机是否可用以当前用户指令为准。已登记上层项目目录覆盖其子目录，不重复登记实验/缓存目录。中间构建产物集中在忽略目录，阶段结束归档关键结果并清理本次临时文件和进程。
 
+- Pigeons 修订组件随节点包交付；固定上游来源和小补丁见 `vendor/pigeons/`，由现有原生构建脚本编译并记录在 `app/build.json`。组件按修订文件名单独安装到状态目录，保留旧官方缓存。`WEVIAR_RELAY_PROXY` 显式配置 Iroh 的 HTTP(S) 出口；源码/旧包未设置此变量时保留原连接路径。
 - 所有节点拥有同一控制面板。Pigeons/Iroh 负责连通，OpenSSH 负责账户授权与主机密钥校验。共享发现只用于定位设备，成员名册用于配置受管访问。本机可从面板或 CLI 生成入域申请码。创建、接纳、退出和退役由面板办理，不在 MCP 增加或映射成员写操作。管理写请求绑定目标及当前连接代次，断线后不自动重放不确定结果。
 - Web 入口沿用 nodes.html/nodes.js/storage.js/management.js。正式节点从 terminal-prototype/src/bin/wevia.rs 进入 node/http.rs，业务编排在 node/service.rs，SSE 共享采样在 node/events.rs。系统接口见 system.rs 和 system/，Python 专项组件按需要使用 ABI 3 动态库。回环账户、进程启动身份与管理连接代次在执行端校验。
 - 成员与接入见 `node/mesh.rs`、`node/mesh_gateway.rs`，SSH 控制连接见 `node/peers.rs`、`peer_control.rs`。旧配对迁入失败时保留原连接，并在成员页显示最近一次失败原因。成员名册缓存保存文件标识与已验证的数据，并及时释放读句柄供 Windows 原子替换。Windows 系统主机公钥探测失败时，复用已有 Git for Windows 的探测器，仍探测本机实际 SSH 监听端口。

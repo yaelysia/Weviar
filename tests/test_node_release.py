@@ -31,11 +31,19 @@ class NativePackageTest(unittest.TestCase):
             for name in ('wevia', 'workbench', 'workbench-terminal'):
                 shutil.copyfile(sys.executable, folder / name)
             shutil.copyfile(sys.executable, folder / release.system_library(ARCH))
+            shutil.copyfile(sys.executable, folder / release.pigeons_name(ARCH))
+            (folder / 'build.json').write_text(json.dumps(release.native_manifest(folder, ARCH, 'fixture')), encoding='utf-8')
             archive = folder / 'node.zip'
             release.build(archive, ARCH, folder)
             with zipfile.ZipFile(archive) as output:
                 self.assertIn('wevia', output.namelist())
                 self.assertIn(f'app/terminal-bin/{ARCH}/workbench', output.namelist())
+                self.assertIn(f'app/tool-bin/{ARCH}/{release.pigeons_name(ARCH)}', output.namelist())
+                self.assertEqual(json.loads(output.read('app/build.json'))['components']['pigeons']['revision'],
+                                 release.PIGEONS_REVISION)
+                for name in release.PIGEONS_FILES:
+                    self.assertEqual(output.read(f'app/tool-bin/{ARCH}/{name}'),
+                                     (release.ROOT / 'vendor/pigeons' / name).read_bytes())
                 self.assertIn('app/wevia_console.py', output.namelist())
                 self.assertNotIn('app/project_sync.py',output.namelist())
                 self.assertNotIn('app/sync_merge.py',output.namelist())
@@ -94,7 +102,7 @@ class NativePackageTest(unittest.TestCase):
     def test_native_artifacts_must_match_revision_version_and_contents(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            for name in (*release.NATIVE, release.system_library('linux-x86_64')):
+            for name in (*release.NATIVE, release.system_library('linux-x86_64'), release.pigeons_name('linux-x86_64')):
                 (folder / name).write_bytes(b'build-1')
             archive = folder / 'build.json'
             first = release.native_manifest(folder, 'linux-x86_64', 'revision-a')

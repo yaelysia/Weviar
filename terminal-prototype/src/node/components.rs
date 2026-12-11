@@ -76,6 +76,38 @@ pub fn install_binary(source: &Path, to: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Stage the release's connectivity component before state-only workers run.
+/// Older packages and source checkouts without a bundle retain the official fallback.
+pub fn install_transport(app: &Path, state: &Path) -> Result<()> {
+    let manifest = match fs::read(app.join("build.json")) {
+        Ok(data) => Some(serde_json::from_slice::<Value>(&data).context("节点包构建记录无效。")?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let required = manifest.as_ref()
+        .and_then(|value| value.get("components"))
+        .and_then(|value| value.get("pigeons"));
+    if let Some(component) = required {
+        ensure!(component["revision"] == super::transport::BUNDLED_VERSION,
+            "节点包声明的 Pigeons 修订与启动器不一致。");
+    }
+    let name = super::transport::bundled_filename();
+    let packaged = app.join("tool-bin").join(arch()).join(&name);
+    let source = if packaged.is_file() {
+        Some(packaged)
+    } else if required.is_none() {
+        let built = app.join("output/terminal").join(arch()).join(&name);
+        built.is_file().then_some(built)
+    } else {
+        None
+    };
+    match source {
+        Some(source) => install_binary(&source, &state.join(name))?,
+        None => ensure!(required.is_none(), "节点包缺少声明的 Pigeons 修订组件。"),
+    }
+    Ok(())
+}
+
 fn cli(state: &Path) -> PathBuf {
     state
         .join("agent-bin")
@@ -209,6 +241,7 @@ fn install_skill_files(source:&Path,destination:&Path,command:&str)->Result<()> 
 }
 
 pub fn install_cli(app: &Path, state: &Path, port: u16) -> Result<()> {
+    install_transport(app, state)?;
     let source = bin(app, "workbench")?;
     let target = cli(state);
     install_binary(&source, &target)?;

@@ -14,6 +14,7 @@ import stat
 import struct
 import sys
 import subprocess
+import tempfile
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 import zipfile
@@ -24,6 +25,10 @@ RELEASE = json.loads((ROOT / 'wevia-release.json').read_text(encoding='utf-8'))
 BINS = ROOT / 'output/terminal'
 VERSION = RELEASE['version']
 NATIVE = ('wevia', 'workbench', 'workbench-terminal')
+PIGEONS_REVISION = 'v0.2.4-weviar.1'
+PIGEONS_COMMIT = '3a3641cf0c7cd9e99ee059988b8435895ff3f883'
+PIGEONS_REPOSITORY = 'https://github.com/n0-computer/pigeons'
+PIGEONS_FILES = ('PIGEONS.md', 'PIGEONS-LICENSE-MIT.txt', 'PIGEONS-LICENSE-APACHE.txt')
 NATIVE_TLS_LICENSES = ('NATIVE-TLS.md', 'rcgen-LICENSE.txt', 'tokio-rustls-LICENSE-MIT.txt',
                        'tokio-rustls-LICENSE-APACHE.txt')
 
@@ -172,6 +177,43 @@ def bundle_rclone(output, arch):
     archive_file(output, license_path, f'app/tool-bin/{arch}/RCLONE-LICENSE.txt')
 
 
+def pigeons_name(arch):
+    return f'pigeons-{PIGEONS_REVISION}' + ('.exe' if arch.startswith('windows-') else '')
+
+
+def build_pigeons(binaries, arch):
+    cache = ROOT / 'output/pigeons'
+    cache.mkdir(parents=True, exist_ok=True)
+    # Fetch a fixed upstream object and retain its lockfile. The source directory
+    # is disposable; Cargo's target cache is shared by subsequent native builds.
+    with tempfile.TemporaryDirectory(prefix='source-', dir=cache) as folder:
+        source = Path(folder)
+        def git(*args):
+            subprocess.run(['git', '-C', str(source), *args], check=True)
+        git('init', '--quiet')
+        git('config', 'core.autocrlf', 'false')
+        git('fetch', '--quiet', '--depth=1', PIGEONS_REPOSITORY, PIGEONS_COMMIT)
+        git('-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', 'FETCH_HEAD')
+        git('apply', str(ROOT / 'vendor/pigeons/relay-proxy.patch'))
+        subprocess.run(['cargo', 'build', '--release', '--locked', '--bin', 'pigeons',
+                        '--manifest-path', str(source / 'Cargo.toml'),
+                        '--target-dir', str(cache / 'target')], check=True)
+        binary = cache / 'target/release' / ('pigeons.exe' if arch.startswith('windows-') else 'pigeons')
+        reported = subprocess.check_output([str(binary), 'version'], text=True, timeout=10).strip()
+        if reported != f'pigeons {PIGEONS_REVISION}':
+            raise ValueError('The built Pigeons component reports an unexpected revision.')
+        shutil.copy2(binary, binaries / pigeons_name(arch))
+
+
+def bundle_pigeons(output, binaries, arch):
+    prefix = f'app/tool-bin/{arch}/'
+    name = pigeons_name(arch)
+    archive_file(output, binaries / name, prefix + name, executable=True)
+    for name in PIGEONS_FILES:
+        archive_file(output, ROOT / 'vendor/pigeons' / name, prefix + name)
+    archive_file(output, binaries / 'build.json', 'app/build.json')
+
+
 def node_dashboard():
     return (ROOT / 'cc.html').read_text(encoding='utf-8')
 
@@ -209,10 +251,12 @@ def application_files():
 def native_manifest(binaries, arch, revision):
     suffix = '.exe' if arch.startswith('windows-') else ''
     hashes = {}
-    for name in [*(name + suffix for name in NATIVE), system_library(arch)]:
+    for name in [*(name + suffix for name in NATIVE), system_library(arch), pigeons_name(arch)]:
         path = binaries / name
         hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return {'commit': revision, 'version': VERSION, 'platform': arch, 'sha256': hashes}
+    return {'commit': revision, 'version': VERSION, 'platform': arch, 'sha256': hashes,
+            'components': {'pigeons': {'revision': PIGEONS_REVISION, 'upstream_commit': PIGEONS_COMMIT,
+                'patch_sha256': hashlib.sha256((ROOT / 'vendor/pigeons/relay-proxy.patch').read_bytes()).hexdigest()}}}
 
 
 def native_build(binaries, arch, revision):
@@ -224,6 +268,7 @@ def native_build(binaries, arch, revision):
     binaries.mkdir(parents=True, exist_ok=True)
     for name in [*(name + suffix for name in NATIVE), system_library(arch)]:
         shutil.copy2(target / 'release' / name, binaries / name)
+    build_pigeons(binaries, arch)
     record = native_manifest(binaries, arch, revision)
     (binaries / 'build.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
 
@@ -242,7 +287,7 @@ def verify_native_build(binaries, arch, revision):
 def build(path, arch, binaries, with_rclone=False):
     windows = arch.startswith('windows-')
     extension = '.exe' if windows else ''
-    for name in [*(name + extension for name in NATIVE), system_library(arch)]:
+    for name in [*(name + extension for name in NATIVE), system_library(arch), pigeons_name(arch)]:
         native = binaries / name
         if not native_binary_matches(native, arch):
             raise ValueError(f'{native} does not match the release target {arch}.')
@@ -274,6 +319,7 @@ def build(path, arch, binaries, with_rclone=False):
                 raise ValueError('Wevia Skill references are missing.')
             for source in [skill/'SKILL.md', *references]:
                 archive_file(output, source, 'app/' + source.relative_to(ROOT).as_posix())
+            bundle_pigeons(output, binaries, arch)
             if with_rclone:
                 bundle_rclone(output, arch)
             if windows:
