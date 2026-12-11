@@ -1,4 +1,5 @@
 //! Rclone CLI and isolated, authenticated read-only RC client pool.
+use crate::agent::transport::ChildGroup;
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine;
 use serde_json::{json, Value};
@@ -6,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -98,17 +99,25 @@ fn base_cmd(program: &Path, env: &Env) -> Command {
 }
 
 pub fn query(program: &Path, env: &Env, op: &str, paths: &[&str], flags: &[&str]) -> Result<File> {
+    query_with_timeout(program, env, op, paths, flags, Duration::from_secs(50))
+}
+
+fn query_with_timeout(
+    program: &Path, env: &Env, op: &str, paths: &[&str], flags: &[&str],
+    timeout: Duration,
+) -> Result<File> {
     let mut out = tempfile::tempfile()?;
     let mut err = tempfile::tempfile()?;
     let args = cli(program, op, paths, flags);
-    let mut process = base_cmd(program, env)
-        .args(&args[1..])
-        .stdout(out.try_clone()?)
-        .stderr(err.try_clone()?)
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(50);
+    let mut process = ChildGroup::spawn(
+        base_cmd(program, env)
+            .args(&args[1..])
+            .stdout(out.try_clone()?)
+            .stderr(err.try_clone()?),
+    )?;
+    let deadline = Instant::now() + timeout;
     loop {
-        if let Some(status) = process.try_wait()? {
+        if let Some(status) = process.wait_for(Duration::ZERO)? {
             if !status.success() {
                 let len = err.seek(SeekFrom::End(0))?;
                 err.seek(SeekFrom::Start(len.saturating_sub(32768)))?;
@@ -124,8 +133,7 @@ pub fn query(program: &Path, env: &Env, op: &str, paths: &[&str], flags: &[&str]
             break;
         }
         if Instant::now() >= deadline {
-            let _ = process.kill();
-            let _ = process.wait();
+            // The owned group also ends SSH and its ProxyCommand on return.
             bail!("读取存储超时，请检查设备连接后重试。");
         }
         thread::sleep(Duration::from_millis(5));
@@ -283,7 +291,7 @@ pub(super) fn listing_path(argument: &str, windows: bool) -> Option<(String, Str
 }
 
 struct Reader {
-    child: Mutex<Child>,
+    child: Mutex<Option<ChildGroup>>,
     ready: Mutex<mpsc::Receiver<u16>>,
     port: OnceLock<Option<u16>>,
     auth: String,
@@ -297,8 +305,8 @@ impl Reader {
             base64::engine::general_purpose::STANDARD.encode(format!("wevia:{password}"))
         );
         let mut cmd = base_cmd(program, env);
-        let mut child = cmd
-            .args([
+        let mut child = ChildGroup::spawn(
+            cmd.args([
                 "rcd",
                 "--rc-addr=127.0.0.1:0",
                 "--rc-user=wevia",
@@ -313,9 +321,9 @@ impl Reader {
             ])
             .env("RCLONE_RC_PASS", password)
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let stderr = child.stderr.take().context("Rclone log missing")?;
+            .stderr(Stdio::piped()),
+        )?;
+        let stderr = child.inner().stderr.take().context("Rclone log missing")?;
         let (send, recv) = mpsc::sync_channel(1);
         thread::spawn(move || {
             let mut send = Some(send);
@@ -340,7 +348,7 @@ impl Reader {
             .timeout(Duration::from_secs(50))
             .build();
         Ok(Self {
-            child: Mutex::new(child),
+            child: Mutex::new(Some(child)),
             ready: Mutex::new(recv),
             port: OnceLock::new(),
             auth,
@@ -351,15 +359,12 @@ impl Reader {
         self.child
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .try_wait()
-            .is_ok_and(|s| s.is_none())
+            .as_mut()
+            .is_some_and(|child| child.wait_for(Duration::ZERO).is_ok_and(|s| s.is_none()))
     }
     fn close(&self) {
-        let mut p = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        if p.try_wait().ok().flatten().is_none() {
-            let _ = p.kill();
-            let _ = p.wait();
-        }
+        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(child);
     }
 }
 impl Drop for Reader {
@@ -678,13 +683,11 @@ mod tests {
         });
         let (send, recv) = mpsc::channel();
         send.send(port).unwrap();
-        let child = Command::new("sh")
-            .args(["-c", "read item"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let child = ChildGroup::spawn(
+            Command::new("sh").args(["-c", "read item"]).stdin(Stdio::piped()),
+        ).unwrap();
         let reader = Arc::new(Reader {
-            child: Mutex::new(child),
+            child: Mutex::new(Some(child)),
             ready: Mutex::new(recv),
             port: OnceLock::new(),
             auth: "fixture".into(),
@@ -713,5 +716,102 @@ mod tests {
         let workers = pool.workers.lock().unwrap();
         assert!(workers.cache.is_empty());
         assert!(workers.failures.contains_key("remote/demo"));
+    }
+
+    // Use the same sh/sleep process-tree fixture as agent::transport. The
+    // middle shell stands in for SSH and its child for the ProxyCommand.
+    #[cfg(unix)]
+    fn process_fixture(mode: &str) -> (tempfile::TempDir, PathBuf, Env) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("rclone-fixture");
+        std::fs::write(&exe, r#"#!/bin/sh
+sh -c 'sleep 30 & echo $! > "$WEVIAR_RCLONE_PROXY"; wait' &
+echo $! > "$WEVIAR_RCLONE_SSH"
+while [ ! -s "$WEVIAR_RCLONE_PROXY" ]; do sleep 0.01; done
+printf fixture-output
+case "$WEVIAR_RCLONE_MODE" in
+    timeout) wait ;;
+    success) exit 0 ;;
+    error) exit 7 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = Env::from([
+            ("WEVIAR_RCLONE_MODE".into(), mode.into()),
+            ("WEVIAR_RCLONE_SSH".into(), dir.path().join("ssh.pid").to_str().unwrap().into()),
+            ("WEVIAR_RCLONE_PROXY".into(), dir.path().join("proxy.pid").to_str().unwrap().into()),
+        ]);
+        (dir, exe, env)
+    }
+
+    #[cfg(unix)]
+    fn fixture_pids(env: &Env) -> Vec<i32> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let pids: Option<Vec<i32>> = ["WEVIAR_RCLONE_SSH", "WEVIAR_RCLONE_PROXY"]
+                .iter()
+                .map(|key| std::fs::read_to_string(&env[*key]).ok()?.trim().parse().ok())
+                .collect();
+            if let Some(pids) = pids { return pids; }
+            assert!(Instant::now() < deadline, "process fixture did not start");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_descendants_stopped(pids: &[i32]) {
+        let running = |pid: i32| {
+            let output = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()])
+                .output().unwrap();
+            let state = String::from_utf8_lossy(&output.stdout);
+            output.status.success() && !state.trim().is_empty() && !state.trim().starts_with('Z')
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while pids.iter().any(|pid| running(*pid)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let remaining: Vec<_> = pids.iter().copied().filter(|pid| running(*pid)).collect();
+        // Keep a deliberately failing regression from leaving its own fixture.
+        for pid in &remaining { unsafe { libc::kill(*pid, libc::SIGKILL); } }
+        assert!(remaining.is_empty(), "Rclone descendants survived cleanup: {remaining:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_cleans_descendants_on_timeout_success_and_error() {
+        for mode in ["timeout", "success", "error"] {
+            let (_dir, exe, env) = process_fixture(mode);
+            let result = query_with_timeout(&exe, &env, "lsjson", &[], &[], Duration::from_secs(1));
+            let pids = fixture_pids(&env);
+            assert_descendants_stopped(&pids);
+            match mode {
+                "timeout" => assert!(result.unwrap_err().to_string().contains("读取存储超时")),
+                "success" => {
+                    let mut text = String::new();
+                    result.unwrap().read_to_string(&mut text).unwrap();
+                    assert_eq!(text, "fixture-output");
+                }
+                _ => assert!(result.is_err()),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reader_close_and_drop_clean_descendants() {
+        for explicit_close in [true, false] {
+            let (_dir, exe, env) = process_fixture("timeout");
+            let reader = Reader::open(&exe, &env).unwrap();
+            let pids = fixture_pids(&env);
+            assert!(reader.alive());
+            if explicit_close {
+                reader.close();
+                assert!(!reader.alive());
+                reader.close();
+            }
+            drop(reader);
+            assert_descendants_stopped(&pids);
+        }
     }
 }
