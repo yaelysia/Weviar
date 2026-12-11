@@ -468,7 +468,7 @@ impl Runtime {
             let (path, ordinary) = sftp_path(loc,arg,child)?;
             let verified = match prepared {
                 Some(value) => value.map(str::to_owned),
-                None if ordinary => ssh.and_then(|args|super::sftp_path::resolve(args,&path)),
+                None if ordinary => ssh.and_then(|args|self.resolve_sftp_path(peer,args,&path)),
                 None => None,
             };
             let resolved = verified.is_some();
@@ -656,7 +656,7 @@ impl Runtime {
                     && source_ssh == dest_ssh && source.source == dest.source {
                     let (a,oa)=sftp_path(&source,&left,if directory {""} else {name})?;
                     let (b,ob)=sftp_path(&dest,&dest.argument,name)?;
-                    (oa && ob).then(||super::sftp_path::resolve_many(source_ssh.as_ref().unwrap(),&[a,b]))
+                    (oa && ob).then(||self.resolve_sftp_paths(source.peer.as_ref().unwrap(),source_ssh.as_ref().unwrap(),&[a,b]))
                 }else{None};
                 let prepared_source = batch.as_ref().map(|v|v[0].clone());
                 let (source_ssh_ref, exe_ref, env_ref, source_ref, left_ref) =

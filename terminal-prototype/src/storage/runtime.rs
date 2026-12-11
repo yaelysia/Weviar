@@ -48,6 +48,7 @@ pub struct Runtime {
     pub state: PathBuf,
     prefix: OnceLock<String>,
     pub(super) pool: rclone::Pool,
+    pub(super) sftp_paths: super::sftp_path::Pool,
     pub(super) browse_cache: Arc<super::browse::Cache>,
     pub(super) read_cache: super::file_read::Cache,
     pub(super) ledger: Mutex<cloud::Ledger>,
@@ -190,6 +191,7 @@ impl Runtime {
             state,
             prefix: OnceLock::new(),
             pool: rclone::Pool::default(),
+            sftp_paths: Default::default(),
             browse_cache: Default::default(),
             read_cache: Default::default(),
             remotes: Mutex::new(None),
@@ -236,6 +238,7 @@ impl Runtime {
             }
         }
         self.pool.reap();
+        self.sftp_paths.reap();
         self.read_cache.reap();
         // A reader waits at most fifteen seconds. Older terminal receipts can
         // be recovered after a timeout or a node restart, after settling bytes.
@@ -303,6 +306,7 @@ impl Runtime {
         self.browse_cache.clear();
         self.cancel_reads(None);
         self.pool.close();
+        self.sftp_paths.close();
     }
     pub fn forget(&self, endpoint: &str) {
         let source = format!("peer/{endpoint}");
@@ -310,6 +314,7 @@ impl Runtime {
         self.browse_cache.forget(&source);
         self.cancel_reads(Some(&source));
         self.pool.forget(&source);
+        self.sftp_paths.forget(endpoint);
     }
     /// A remote writer need not have a job in this node's own transfer
     /// table. Invalidate its actual physical directory after the last

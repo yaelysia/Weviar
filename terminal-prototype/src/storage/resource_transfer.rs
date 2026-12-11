@@ -82,7 +82,7 @@ fn sftp_argv(host:&impl Host,peer:&Peer)->Result<Vec<String>>{
     Ok(argv)
 }
 
-fn prove(rt:&Runtime,loc:&Location,exe:&Path,env:&Env,alias:&str,grant:&Value)->Result<()>{
+pub(super) fn prove(rt:&Runtime,loc:&Location,exe:&Path,env:&Env,alias:&str,grant:&Value)->Result<()>{
     let proofs=grant["proofs"].as_array().context("资源路径证明无效。")?;
     ensure!(proofs.len()<=4,"资源路径证明无效。");
     for p in proofs{

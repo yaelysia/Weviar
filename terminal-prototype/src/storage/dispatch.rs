@@ -157,7 +157,7 @@ impl Runtime {
             let (raw,ordinary)=copy::sftp_path(&loc,&loc.argument,"")?;
             ensure!(ordinary,"此路径不能安全地派发。");
             let ssh=host.ssh(&peer.endpoint,&peer.connection)?;
-            let wire=super::sftp_path::resolve(&ssh,&raw).context("无法确定选定的 SFTP 路径。")?;
+            let wire=self.resolve_sftp_path(peer,&ssh,&raw).context("无法确定选定的 SFTP 路径。")?;
             let alias=loc.argument.split_once(':').context("无效的存储别名。")?.0;
             let proof_id=rclone::token()?;
             let mut params=json!({"executor":origin,"owner":owner,
@@ -172,7 +172,7 @@ impl Runtime {
             let id=grant["id"].as_str().context("资源证明编号无效。")?;
             let proved=(||->Result<String>{
                 ensure!(grant["owner"]==serde_json::to_value(&owner)?&&grant["executor"]==serde_json::to_value(origin)?&&grant["request_id"]==proof_id,"资源证明身份不匹配。");
-                resource_transfer::prove(&exe,&env,alias,grant)?;
+                resource_transfer::prove(self,&loc,&exe,&env,alias,grant)?;
                 let confirmed=host.resource_peer(peer,"resource-confirm",&json!({"executor":origin,"owner":owner,"grant":id}))?;
                 let g=&confirmed["grant"];
                 ensure!(g["id"]==id&&g["confirmed"]==true&&g["claims"]==grant["claims"],"资源证明未确认。");
@@ -224,7 +224,7 @@ impl Runtime {
             let v=json!({"source":format!("peer/{}",peer.endpoint),"path":ep.wire,"connection":peer.connection});
             let loc=locations::resolve(self,host,&v,&mut Env::new(),&[])?;
             let (raw,ordinary)=copy::sftp_path(&loc,&loc.argument,"")?;
-            ensure!(ordinary&&super::sftp_path::resolve(&host.ssh(&peer.endpoint,&peer.connection)?,&raw).as_deref()==Some(ep.wire.as_str()),"执行端看到的物理路径与选定路径不同。");
+            ensure!(ordinary&&self.resolve_sftp_path(peer,&host.ssh(&peer.endpoint,&peer.connection)?,&raw).as_deref()==Some(ep.wire.as_str()),"执行端看到的物理路径与选定路径不同。");
             v
         };
         if !write{if let Some(id)=&ep.object_id{v["object_id"]=id.clone();}}
