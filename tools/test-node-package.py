@@ -835,6 +835,8 @@ def verify(package, require_rclone=False, browser=False, smoke=False):
             if not smoke:
                 verify_without_python(app / 'app', command, environment, root, opener, origin, bundled_rclone)
             state.mkdir(exist_ok=True)
+            if smoke:
+                (state / 'receiver.json').write_text('{"enabled": false}', encoding='utf-8')
             (state / 'node.pid').write_text('incomplete')
             subprocess.run(command + ['start', '--state', str(state)], env=environment,
                            capture_output=True, check=True, timeout=45)
@@ -844,7 +846,7 @@ def verify(package, require_rclone=False, browser=False, smoke=False):
             if smoke:
                 with opener.open(origin + '/api/node-health', timeout=5) as response:
                     health = json.load(response)
-                assert health['version'] == release['version'] and health['endpoint'] and health['state_id'], health
+                assert health['protocol'] == 1 and health['version'] == release['version'] and health['state_id'], health
                 verify_page_assets(opener, origin, app / 'app/web')
                 if bundled_rclone:
                     subprocess.run([str(rclone), 'version'], env=environment, check=True, timeout=10, capture_output=True)
