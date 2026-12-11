@@ -2,6 +2,8 @@ import importlib.util
 from pathlib import Path
 import struct
 import unittest
+from unittest.mock import Mock
+import io
 
 spec = importlib.util.spec_from_file_location(
     "bench_network", Path(__file__).resolve().parents[1] / "tools" / "bench-network.py")
@@ -63,6 +65,17 @@ class TestNetworkBench(unittest.TestCase):
                b"Weviar network stage resident_open 840\n")
         self.assertEqual(bench.diagnostics(log), {"route": "relay", "stages": [
             {"stage": "resident_open", "ms": 0.84}], "connections": ["reused"]})
+
+    def test_teardown_does_not_close_another_threads_reader(self):
+        session = bench.Sftp.__new__(bench.Sftp)
+        session.child = Mock()
+        session.reader = Mock(ident=1)
+        session.stderr = io.BytesIO()
+        session.diagnostics = None
+        session.close()
+        session.reader.join.assert_called_once_with(timeout=2)
+        session.child.stdout.close.assert_not_called()
+        session.child.stdin.close.assert_called_once()
 
     def test_summary(self):
         self.assertEqual(bench.summary([3, 1, 2])["median"], 2)

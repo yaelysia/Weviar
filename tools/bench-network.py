@@ -126,11 +126,12 @@ class Sftp:
 
     def _reader(self):
         try:
-            while True:
-                n = U32.unpack(exact(self.child.stdout, 4))[0]
-                if not 1 <= n <= MIB:
-                    raise ValueError("invalid SFTP packet size")
-                self.responses.put(exact(self.child.stdout, n))
+            with self.child.stdout as output:
+                while True:
+                    n = U32.unpack(exact(output, 4))[0]
+                    if not 1 <= n <= MIB:
+                        raise ValueError("invalid SFTP packet size")
+                    self.responses.put(exact(output, n))
         except (OSError, EOFError, ValueError) as exc:
             self.responses.put(exc)
 
@@ -219,9 +220,12 @@ class Sftp:
                 except subprocess.TimeoutExpired:
                     self.child.kill()
                     self.child.wait()
-                if self.reader is not None:
+                if self.reader is not None and self.reader.ident is not None:
                     self.reader.join(timeout=2)
-                self.child.stdout.close()
+                    # Never close another thread's blocked BufferedReader:
+                    # its own context closes the pipe when the read finishes.
+                else:
+                    self.child.stdout.close()
             self.stderr.seek(0)
             self.diagnostics = diagnostics(self.stderr.read(1024 * 1024))
         finally:

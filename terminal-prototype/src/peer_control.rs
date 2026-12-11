@@ -499,13 +499,37 @@ impl Channel {
             port, route, payload, timeout, false)
     }
 
-    pub(crate) fn request_windows<F>(&self, command: F, port: u16,
-        payload: &[u8], timeout: Duration) -> Result<Reply, Error>
+    pub(crate) fn request_windows<F, G>(&self, command: Option<F>, port: u16,
+        payload: &[u8], timeout: Duration, fallback: G) -> Result<Reply, Error>
     where
         F: Fn(Duration) -> io::Result<(Vec<String>, WindowsForward)>,
+        G: FnOnce(Duration) -> Result<Reply, Error>,
     {
-        self.request_with(|remaining| command(remaining).map(|(argv, info)| (argv, Some(info))),
-            port, "/api/node-manage", Some(payload), timeout, true)
+        validate_payload(Some(payload)).map_err(Error::Start)?;
+        let start = Instant::now();
+        let _active = self.acquire(timeout)?;
+        if let Some(command) = command {
+            match self.request_active(
+                |remaining| command(remaining).map(|(argv, info)| (argv, Some(info))),
+                port, "/api/node-manage", Some(payload), start, timeout, true,
+            ) {
+                // Only failure known to precede application bytes allows the
+                // old route. The management lane remains occupied throughout.
+                Err(Error::Start(_)) => {},
+                result => return result,
+            }
+        }
+        let old = {
+            let mut state = lock(&self.state);
+            if state.closed { return Err(Error::Closed); }
+            state.transport.take()
+        };
+        drop(old);
+        let remaining = timeout.checked_sub(start.elapsed()).filter(|d| !d.is_zero())
+            .ok_or(Error::Timeout)?;
+        let result = fallback(remaining);
+        if lock(&self.state).closed { return Err(Error::Closed); }
+        result
     }
 
     fn request_with<F>(&self, command: F, port: u16, route: &str,
@@ -518,6 +542,15 @@ impl Channel {
         }
         validate_payload(payload).map_err(Error::Start)?;
         let start = Instant::now();
+        let _active = self.acquire(timeout)?;
+        self.request_active(command, port, route, payload, start, timeout, windows_forward)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        lock(&self.state).closed
+    }
+
+    fn acquire(&self, timeout: Duration) -> Result<Active<'_>, Error> {
         let state = lock(&self.state);
         let (mut state, _) = self
             .ready
@@ -530,9 +563,16 @@ impl Channel {
             return Err(Error::Busy);
         }
         state.busy = true;
-        let retry_read = payload.is_none() && state.transport.is_some();
-        drop(state);
-        let _active = Active(self);
+        Ok(Active(self))
+    }
+
+    fn request_active<F>(&self, command: F, port: u16, route: &str,
+        payload: Option<&[u8]>, start: Instant, timeout: Duration, windows_forward: bool)
+        -> Result<Reply, Error>
+    where
+        F: Fn(Duration) -> io::Result<(Vec<String>, Option<WindowsForward>)>,
+    {
+        let retry_read = payload.is_none() && lock(&self.state).transport.is_some();
         let bytes: Arc<[u8]> = Arc::from(request_bytes(port, route, payload, "keep-alive"));
         for attempt in 0..=usize::from(retry_read) {
             if start.elapsed() >= timeout {
@@ -780,16 +820,41 @@ while True:
                 token: [42; FORWARD_TOKEN_BYTES] }))
         };
         for _ in 0..2 {
-            let Reply(code, value, _) = channel.request_windows(&command, 18769,
-                b"{}", Duration::from_secs(5)).unwrap();
+            let Reply(code, value, _) = channel.request_windows(Some(&command), 18769,
+                b"{}", Duration::from_secs(5), |_| panic!("unexpected fallback")).unwrap();
             assert_eq!((code, value.get()), (200, "{}"));
         }
         assert_eq!(starts.get(), 1);
-        assert!(matches!(channel.request_windows(&command, 18769, b"\"lost\"",
-            Duration::from_secs(5)), Err(Error::Disconnected)));
+        assert!(matches!(channel.request_windows(Some(&command), 18769, b"\"lost\"",
+            Duration::from_secs(5), |_| panic!("uncertain write replayed")), Err(Error::Disconnected)));
         assert_eq!(starts.get(), 1, "uncertain write must not start a new connection");
-        channel.request_windows(&command, 18769, b"{}", Duration::from_secs(5)).unwrap();
+        channel.request_windows(Some(&command), 18769, b"{}", Duration::from_secs(5),
+            |_| panic!("unexpected fallback")).unwrap();
         assert_eq!(starts.get(), 2);
+    }
+
+    #[test]
+    fn windows_compatibility_fallback_holds_management_lane() {
+        let channel = Channel::default();
+        let command = |_| -> io::Result<(Vec<String>, WindowsForward)> {
+            Err(io::Error::other("forward unavailable"))
+        };
+        let result = channel.request_windows(Some(command), 18769, b"{}", Duration::from_secs(1), |_| {
+            assert!(matches!(channel.acquire(Duration::from_millis(1)), Err(Error::Busy)));
+            Ok(Reply(200, serde_json::value::to_raw_value(&()).unwrap(), ""))
+        });
+        assert!(matches!(result, Ok(Reply(200, _, _))));
+        assert!(!lock(&channel.state).busy);
+        let pool = Pool::default();
+        let key = ("peer".into(), "user".into(), "generation".into());
+        let channel = pool.channel(key).unwrap();
+        let result = channel.request_windows(
+            None::<fn(Duration) -> io::Result<(Vec<String>, WindowsForward)>>,
+            18769, b"{}", Duration::from_secs(1), |_| {
+                pool.forget(Some("peer"));
+                Ok(Reply(200, serde_json::value::to_raw_value(&()).unwrap(), ""))
+            });
+        assert!(matches!(result, Err(Error::Closed)));
     }
 
     #[test]

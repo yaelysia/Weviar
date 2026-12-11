@@ -146,48 +146,50 @@ impl Peers {
         let body = serde_json::to_vec(payload)?;
         if let Some(native) = owner_pipe {
             let deadline = Instant::now() + Duration::from_secs(70);
-            if windows_forward {
-                let channel = self.channel(id, user, pairing)?;
-                let make = |remaining: Duration| -> std::io::Result<_> {
-                    let prepare = || -> Result<_> {
-                        let ssh = self.ssh(id, user, pairing)?;
-                        let helper = peer_control::windows_pipe_command(port, true)
-                            .replace("__owner-pipe-relay", "__owner-pipe-info");
-                        let (status, bytes, _) = legacy_until(&ssh,
-                            &["-n", "-T", "-o", "StrictHostKeyChecking=yes", "peer", &helper],
-                            None, deadline.min(Instant::now() + remaining),
-                            || self.checked(&lock(&self.inner), id, user, pairing).is_err())?;
-                        ensure!(status.success(), "Windows 管理转发定位失败。");
-                        self.checked(&lock(&self.inner), id, user, pairing)?;
-                        Ok((ssh, peer_control::WindowsForward::parse(&bytes)?))
-                    };
-                    prepare().map_err(std::io::Error::other)
+            let channel = self.channel(id, user, pairing)?;
+            let make = |remaining: Duration| -> std::io::Result<_> {
+                let prepare = || -> Result<_> {
+                    let ssh = self.ssh(id, user, pairing)?;
+                    let helper = peer_control::windows_pipe_command(port, true)
+                        .replace("__owner-pipe-relay", "__owner-pipe-info");
+                    let (status, bytes, _) = legacy_until(&ssh,
+                        &["-n", "-T", "-o", "StrictHostKeyChecking=yes", "peer", &helper],
+                        None, deadline.min(Instant::now() + remaining),
+                        || channel.is_closed() || self.checked(&lock(&self.inner), id, user, pairing).is_err())?;
+                    ensure!(status.success(), "Windows 管理转发定位失败。");
+                    self.checked(&lock(&self.inner), id, user, pairing)?;
+                    Ok((ssh, peer_control::WindowsForward::parse(&bytes)?))
                 };
-                match channel.request_windows(make, port, &body, probe_remaining(deadline)?) {
-                    Ok(Reply(code, value, _)) => return Ok((code, as_json(&value)?)),
-                    // Descriptor/handshake failure before any management bytes
-                    // permits the original EOF-based route. No uncertain POST replay.
-                    Err(peer_control::Error::Start(_)) => {},
-                    Err(_) => bail!("未收到 Windows 管理结果，请先读取实际状态。"),
-                }
-            }
+                prepare().map_err(std::io::Error::other)
+            };
             // Windows SSH exec may drop subsequent writes while stdin stays
             // open. Deliver one complete request and EOF before reading back.
-            let ssh = self.ssh(id, user, pairing)?;
-            let command = peer_control::windows_pipe_command(port, native);
-            let request = peer_control::windows_management_request(port, &body)?;
-            let (status, response, _) = legacy_until(
-                &ssh,
-                &["-T", "-o", "StrictHostKeyChecking=yes", "peer", &command],
-                Some(&request),
-                deadline,
-                || self.checked(&lock(&self.inner), id, user, pairing).is_err(),
-            )?;
-            self.checked(&lock(&self.inner), id, user, pairing)?;
-            ensure!(status.success(), "未收到 Windows 管理结果，请先读取实际状态。");
-            let (code, result) = peer_control::windows_management_reply(&response)
-                .context("Windows 节点未返回完整管理结果，请先读取实际状态。")?;
-            return Ok((code, as_json(&result)?));
+            // Both the persistent and compatibility paths occupy the same
+            // management lane, including a safe pre-request fallback.
+            let fallback = |remaining: Duration| {
+                let execute = || -> Result<Reply> {
+                    let ssh = self.ssh(id, user, pairing)?;
+                    let command = peer_control::windows_pipe_command(port, native);
+                    let request = peer_control::windows_management_request(port, &body)?;
+                    let (status, response, _) = legacy_until(
+                        &ssh,
+                        &["-T", "-o", "StrictHostKeyChecking=yes", "peer", &command],
+                        Some(&request),
+                        deadline.min(Instant::now() + remaining),
+                        || channel.is_closed() || self.checked(&lock(&self.inner), id, user, pairing).is_err(),
+                    )?;
+                    self.checked(&lock(&self.inner), id, user, pairing)?;
+                    ensure!(status.success(), "未收到 Windows 管理结果，请先读取实际状态。");
+                    let (code, result) = peer_control::windows_management_reply(&response)
+                        .context("Windows 节点未返回完整管理结果，请先读取实际状态。")?;
+                    Ok(Reply(code, result, ""))
+                };
+                execute().map_err(|error| peer_control::Error::Start(std::io::Error::other(error)))
+            };
+            let Reply(code, value, _) = channel.request_windows(
+                windows_forward.then_some(make), port, &body, probe_remaining(deadline)?, fallback,
+            ).map_err(|_| anyhow!("未收到 Windows 管理结果，请先读取实际状态。"))?;
+            return Ok((code, as_json(&value)?));
         }
         ensure!(unix_relay,"目标节点尚未提供账户验证管理中继，请升级后重新探测。");
         let channel = self.channel(id, user, pairing)?;

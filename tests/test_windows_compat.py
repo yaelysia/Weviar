@@ -120,6 +120,15 @@ try {
                     old, state = trial/'old', trial/'state 中文'
                     old.mkdir(parents=True)
                     state.mkdir()
+                    # Exercise the real legacy wrapper in a stable installation,
+                    # not against the native Alpha checkout's manifest.
+                    compat = trial/'compat'
+                    compat.mkdir()
+                    for name in ('workbench-node.ps1', 'wevia-mcp.ps1', 'wevia-directory.ps1',
+                                 'wevia-update.ps1', 'wevia-loopback.ps1'):
+                        shutil.copyfile(update.ROOT/name, compat/name)
+                    (compat/'wevia-release.json').write_text(json.dumps({
+                        **update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}))
                     (old/'workbench-node.ps1').write_text(WINDOWS_NODE, encoding='utf-8-sig')
                     shutil.copyfile(update.ROOT/'wevia-update.ps1', old/'wevia-update.ps1')
                     (old/'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}))
@@ -140,7 +149,7 @@ try {
                     script = trial/'migrate.ps1'
                     script.write_text(MIGRATE, encoding='utf-8-sig')
                     environment = {'WEVIA_TEST_ROOT':str(trial), 'WEVIA_TEST_FIXTURES':str(trial),
-                                   'WEVIA_TEST_NATIVE':str(native), 'WEVIA_TEST_COMPAT_NODE':str(update.ROOT/'workbench-node.ps1'),
+                                   'WEVIA_TEST_NATIVE':str(native), 'WEVIA_TEST_COMPAT_NODE':str(compat/'workbench-node.ps1'),
                                    'WEVIA_TEST_FIXTURE':str(fixture), 'WEVIA_TEST_TRIAL_FAILURE':fault,
                                    'WEVIA_TEST_HEALTH_VERSION':'9.0.0',
                                    'WEVIA_TEST_ORIGIN':f'http://127.0.0.1:{port}', 'WEVIA_LOOPBACK_PORT':str(port),

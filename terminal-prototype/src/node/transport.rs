@@ -271,6 +271,16 @@ fn pigeons_marker(state: &Path) -> PathBuf {
     state.join(format!("pigeons-verified-{VERSION}.json"))
 }
 
+// Stable releases predating Alpha support recognize only numeric versions
+// when reclaiming an inherited Windows receiver. Reuse the stable base name
+// across Alpha iterations (the previous process is stopped before replacing it).
+fn receiver_image_name(version: &str) -> Option<String> {
+    super::update::version_key(version).ok()?;
+    let stable = version.split_once("-alpha.").map_or(version, |(base, _)| base);
+    if format!("v{stable}") == VERSION { return None; }
+    Some(format!("pigeons-v{stable}.exe"))
+}
+
 fn cached_pigeons(state: &Path, binary: &Path, stamp: super::FileStamp) -> bool {
     let Some(name) = binary.file_name().and_then(|name| name.to_str()) else { return false; };
     let Ok(file) = File::open(pigeons_marker(state)) else { return false; };
@@ -292,6 +302,16 @@ fn remember_pigeons(state: &Path, binary: &Path, stamp: super::FileStamp) {
 #[cfg(test)]
 mod pigeons_cache_tests {
     use super::*;
+
+    #[test]
+    fn alpha_receiver_image_is_recognizable_by_stable_rollback() {
+        for version in ["0.9.7-alpha.1", "0.9.7-alpha.12", "0.9.7"] {
+            assert_eq!(receiver_image_name(version).as_deref(), Some("pigeons-v0.9.7.exe"));
+        }
+        for version in ["0.2.4", "0.2.4-alpha.1", "bad", "../0.9.7"] {
+            assert!(receiver_image_name(version).is_none());
+        }
+    }
 
     #[test]
     fn marker_is_bound_to_file_identity_and_name() -> Result<()> {
@@ -349,7 +369,7 @@ impl Transport {
             .join(format!("weviar-pigeons{}", std::env::consts::EXE_SUFFIX));
         if binary.is_file() {
             if let Ok(version) = super::version(app) {
-                if super::update::version_key(&version).is_ok() && format!("v{version}") != VERSION {
+                if receiver_image_name(&version).is_some() {
                     transport.native = Some((binary, version));
                 }
             }
@@ -363,7 +383,7 @@ impl Transport {
         // named pigeons-v<semver>.exe. Preserve their crash/rollback cleanup
         // without replacing the upstream Pigeons v0.2.4 binary.
         if cfg!(windows) {
-            let target = self.state.join(format!("pigeons-v{version}.exe"));
+            let target = self.state.join(receiver_image_name(version).context("接入组件版本无效。")?);
             let image = fs::read(source)?;
             if fs::read(&target).ok().as_deref() != Some(image.as_slice()) {
                 atomic(&target, &image, true)?;
