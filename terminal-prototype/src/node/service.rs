@@ -328,6 +328,7 @@ impl Node {
         // Historical task receipts do not depend on Rclone availability.
         caps.push("storage.task-ref.v1");
         caps.push("node.update-staged.v1");
+        caps.push("node.update-alpha.v1");
         let agents = self.agents.value();
         caps.extend(["terminal.command.v1","agent.codex.owned.v1"]);
         #[cfg(windows)]
@@ -722,7 +723,10 @@ impl Node {
                     && id != self.device()["endpoint"].as_str().unwrap_or(""),"这是本机设备。");
                 transport::authorize_invitation(&self.state,id,str_field(v,"public_key")?,v["shared_admin"]==true)
             }
-            "update-catalog" => update::catalog(&self.app),
+            "update-catalog" => {
+                let expected = if v["version"].is_null() { None } else { Some(str_field(v,"version")?) };
+                update::catalog(&self.app, expected)
+            }
             "update-distribute" => self.distribute_request(v),
             "update-provider-submit" => self.distribute_submit(&v["params"]),
             "update-distribution-status" => self.distribution_status(str_field(v,"request_id")?),

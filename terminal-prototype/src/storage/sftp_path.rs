@@ -124,7 +124,8 @@ fn resolve_session(ssh: &[String], paths: &[String]) -> Option<Vec<Option<String
         drop(input);
         let _ = tx.send(result);
     });
-    let result = rx.recv_timeout(Duration::from_secs(5)).ok()?;
+    let timeout = Duration::from_secs(crate::node::mesh_gateway::SSH_PROBE_TIMEOUT_SECS);
+    let result = rx.recv_timeout(timeout).ok()?;
     // Closing stdin ends a healthy SFTP session. ChildGroup terminates a
     // stalled ssh process and its ProxyCommand at the deadline.
     let _ = child.wait_for(Duration::from_millis(250));
@@ -135,12 +136,17 @@ fn resolve_session(ssh: &[String], paths: &[String]) -> Option<Vec<Option<String
 mod tests {
     use super::*;
 
+    fn named(id: u32, path: &str) -> Vec<u8> {
+        let mut packet = vec![104];
+        packet.extend(id.to_be_bytes());
+        packet.extend(1u32.to_be_bytes());
+        packet.extend((path.len() as u32).to_be_bytes());
+        packet.extend(path.as_bytes());
+        packet
+    }
+
     #[test]
     fn batch_accepts_out_of_order_replies_and_resolves_absent_parent_once() {
-        let named=|id:u32,path:&str| {
-            let mut packet=vec![104];packet.extend(id.to_be_bytes());packet.extend(1u32.to_be_bytes());
-            packet.extend((path.len() as u32).to_be_bytes());packet.extend(path.as_bytes());packet
-        };
         let mut output=Vec::new();
         frame(&mut output,&[2,0,0,0,3]).unwrap();
         let mut absent=vec![101];absent.extend(2u32.to_be_bytes());absent.extend(2u32.to_be_bytes());
@@ -156,6 +162,29 @@ mod tests {
         assert_eq!(&reply(&mut packets).unwrap()[1..5],2u32.to_be_bytes());
         assert_eq!(&reply(&mut packets).unwrap()[1..5],3u32.to_be_bytes());
         assert!(packets.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_ssh_start_still_resolves_the_file() -> io::Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let temp = tempfile::tempdir()?;
+        let ssh = temp.path().join("ssh");
+        let mut response = Vec::new();
+        frame(&mut response, &named(1, "/actual/file"))?;
+        fs::write(ssh.with_extension("reply"), response)?;
+        fs::write(&ssh, r#"#!/bin/sh
+dd bs=1 count=9 of=/dev/null 2>/dev/null
+sleep 6
+printf '\000\000\000\005\002\000\000\000\003'
+dd bs=1 count=18 of=/dev/null 2>/dev/null
+cat "$0.reply"
+"#)?;
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+        let args = [ssh.to_string_lossy().into_owned(), "-tt".into(), "peer".into()];
+        assert_eq!(resolve(&args, "/file").as_deref(), Some("/actual/file"));
+        Ok(())
     }
 
     #[test]

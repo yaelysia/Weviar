@@ -22,11 +22,8 @@ const REPOSITORY: &str = "yaelysia/Weviar";
 const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 250 * 1024 * 1024;
 
-pub fn version_key(value: &str) -> Result<[u32; 3]> {
-    let mut parts = value.split('.');
-    let mut out = [0; 3];
-    for part in &mut out {
-        let field = parts.next().context("发布版本号无效。")?;
+pub fn version_key(value: &str) -> Result<[u32; 4]> {
+    fn number(field: &str) -> Result<u32> {
         ensure!(
             !field.is_empty()
                 && field.len() <= 6
@@ -34,9 +31,19 @@ pub fn version_key(value: &str) -> Result<[u32; 3]> {
                 && field.bytes().all(|b| b.is_ascii_digit()),
             "发布版本号无效。"
         );
-        *part = field.parse()?;
+        Ok(field.parse()?)
+    }
+    let (base, alpha) = value.split_once("-alpha.").unwrap_or((value, ""));
+    let mut parts = base.split('.');
+    let mut out = [0, 0, 0, u32::MAX];
+    for part in &mut out[..3] {
+        *part = number(parts.next().context("发布版本号无效。")?)?;
     }
     ensure!(parts.next().is_none(), "发布版本号无效。");
+    if base != value {
+        out[3] = number(alpha)?;
+        ensure!(out[3] > 0, "实验版序号必须大于零。");
+    }
     Ok(out)
 }
 
@@ -114,13 +121,18 @@ fn release(reference: &str) -> Result<Option<(Value, bool)>> {
     Ok(Some((serde_json::from_slice(&data)?, false)))
 }
 
-fn release_version(release: &Value) -> Result<&str> {
+fn release_version<'a>(release: &'a Value, expected: Option<&str>) -> Result<&'a str> {
     let new = release["tag_name"]
         .as_str()
         .and_then(|tag| tag.strip_prefix('v'))
         .context("发布标签无效。")?;
-    ensure!(release["draft"] != true && release["prerelease"] != true, "GitHub 未返回正式发行版。");
-    version_key(new)?;
+    let alpha = version_key(new)?[3] != u32::MAX;
+    ensure!(release["draft"] != true, "所选发行尚未公开。");
+    if let Some(expected) = expected {
+        ensure!(new == expected, "发行包与所选版本不一致，请重新检查。");
+    }
+    ensure!(if alpha { expected.is_some() && release["prerelease"] == true } else { release["prerelease"] != true },
+        "GitHub 发行类型与所选版本不一致。");
     Ok(new)
 }
 
@@ -143,21 +155,28 @@ fn release_asset<'a>(release: &'a Value, config: &Value, target: &str, new: &str
     Ok(asset)
 }
 
-fn selected<'a>(release: &'a Value, config: &Value, target: &str) -> Result<(&'a str, Option<&'a Value>)> {
-    let new = release_version(release)?;
+fn selected<'a>(release: &'a Value, config: &Value, target: &str, expected: Option<&str>) -> Result<(&'a str, Option<&'a Value>)> {
+    let new = release_version(release, expected)?;
     if version_key(new)? <= version_key(config["version"].as_str().context("当前版本无效。")?)? {
         return Ok((new, None));
     }
     Ok((new, Some(release_asset(release, config, target, new)?)))
 }
 
-pub fn catalog(app: &Path) -> Result<Value> {
+pub fn catalog(app: &Path, expected: Option<&str>) -> Result<Value> {
     let config = json_file(&app.join("wevia-release.json"))?;
     ensure!(config["repository"] == REPOSITORY, "发行配置不属于 Weviar。");
-    let Some((release, _)) = release("latest")? else {
+    let reference = if let Some(expected) = expected {
+        version_key(expected)?;
+        format!("tags/v{expected}")
+    } else {
+        "latest".into()
+    };
+    let Some((release, _)) = release(&reference)? else {
+        ensure!(expected.is_none(), "所选发行版不存在或尚未公开。");
         return Ok(json!({"latest":null,"targets":[]}));
     };
-    let version = release_version(&release)?;
+    let version = release_version(&release, expected)?;
     let targets: Vec<_> = config["archives"].as_object().context("发行包配置无效。")?
         .keys()
         .filter(|target| release_asset(&release, &config, target, version).is_ok())
@@ -571,13 +590,12 @@ pub fn run(
         };
         let Some((release, authenticated)) = release(&reference)? else {
             if action == "install" {
-                bail!("该版本的正式发行包已不可用，请重新检查。");
+                bail!("所选发行包已不可用，请重新检查。");
             }
             return report(json!({"phase":"no_release","message":"Weviar 尚无正式发行。"}));
         };
         let target = arch();
-        let (v, asset) = selected(&release, &config, &target)?;
-        ensure!(action != "install" || v == expected, "发行包与所选版本不一致，请重新检查。");
+        let (v, asset) = selected(&release, &config, &target, (action == "install").then_some(expected))?;
         let Some(asset) = asset else {
             return report(json!({"phase":"up_to_date","latest":v}));
         };
@@ -684,15 +702,36 @@ mod tests {
         let config = json!({"version":"0.8.14","archives":{"test":"node-{version}.zip"}});
         let asset = json!({"name":"node-1.0.0.zip","size":1024,"digest":format!("sha256:{}", "0".repeat(64))});
         let mut release = json!({"tag_name":"v1.0.0","assets":[asset]});
-        assert!(selected(&release, &config, "test").unwrap().1.is_some());
-        assert!(selected(&release, &config, "other-platform").is_err());
+        assert!(selected(&release, &config, "test", None).unwrap().1.is_some());
+        assert!(selected(&release, &config, "other-platform", None).is_err());
         release["assets"][0]["size"] = json!(MAX_DOWNLOAD + 1);
-        assert!(selected(&release, &config, "test").is_err());
+        assert!(selected(&release, &config, "test", None).is_err());
         release["assets"][0]["size"] = json!(1024);
         release["assets"][0]["digest"] = json!("invalid");
-        assert!(selected(&release, &config, "test").is_err());
+        assert!(selected(&release, &config, "test", None).is_err());
         assert!(valid_slot(&format!("v1.0.0-{}", "a".repeat(32)), "1.0.0"));
         assert!(!valid_slot("../v1.0.0", "1.0.0"));
+    }
+
+    #[test]
+    fn alpha_requires_an_exact_public_prerelease_and_orders_before_stable() -> Result<()> {
+        let mut release = json!({"tag_name":"v0.9.7-alpha.10","draft":false,"prerelease":true});
+        let alpha = "0.9.7-alpha.10";
+        assert!(release_version(&release, None).is_err());
+        assert!(release_version(&release, Some("0.9.7-alpha.2")).is_err());
+        assert_eq!(release_version(&release, Some(alpha))?, alpha);
+        release["draft"] = json!(true);
+        assert!(release_version(&release, Some(alpha)).is_err());
+        release["draft"] = json!(false);
+        release["prerelease"] = json!(false);
+        assert!(release_version(&release, Some(alpha)).is_err());
+        assert!(version_key("0.9.6")? < version_key("0.9.7-alpha.2")?);
+        assert!(version_key("0.9.7-alpha.2")? < version_key(alpha)?);
+        assert!(version_key(alpha)? < version_key("0.9.7")?);
+        for invalid in ["0.9.7-alpha.0", "0.9.7-alpha.01", "0.9.7-alpha.1/../2", "0.9.7-alpha."] {
+            assert!(version_key(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
     }
 }
 

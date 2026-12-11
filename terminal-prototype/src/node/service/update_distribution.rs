@@ -45,6 +45,14 @@ fn supports(row:&Value,cap:&str)->bool{
     row["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|c|c==cap))
 }
 
+fn disconnected_before_sftp_started(error: &anyhow::Error) -> bool {
+    error.to_string().lines().any(|line| {
+        line.contains("Failed to create file system for")
+            && line.contains("error receiving version packet from server")
+            && line.contains("unexpected EOF")
+    })
+}
+
 impl Node{
     // Entry from the access panel/MCP. Bind the selected recipient and an
     // optional distinct provider to their current controller-side pairings.
@@ -263,10 +271,17 @@ impl Node{
         let config=config.to_str().context("Rclone 暂存配置路径无效。")?;
         let cat=format!("wevia_stage:{directory}/witness");
         let target=format!("wevia_stage:{directory}/upload.zip");
-        let check=|op:&str,paths:&[&str],flags:&[&str],seconds:u64|->Result<Vec<u8>>{
+        let check_binding = || -> Result<()> {
+            recipient.check(&self.state)?;
+            ensure!(self.peers.pairing(&recipient.device).is_ok_and(|(g,p)|g==generation&&p["ssh_user"]==recipient.account),"安装包传输期间连接已变化。");
+            Ok(())
+        };
+        let attempt=|op:&str,paths:&[&str],flags:&[&str],seconds:u64|->Result<Vec<u8>>{
+            ensure!(!self.stopping.load(Ordering::Acquire),"节点正在退出。");
+            check_binding()?;
             let mut out=tempfile::tempfile()?;
             let mut err=tempfile::tempfile()?;
-            let mut opts=vec!["--config",config,"--retries=1","--low-level-retries=1","--local-encoding=None"];
+            let mut opts=vec!["--config",config,"--retries=1","--low-level-retries=1","--local-encoding=None","--log-level=ERROR"];
             opts.extend_from_slice(flags);
             let args=rclone::cli(&exe,op,paths,&opts);
             let mut cmd=Command::new(&exe);
@@ -294,17 +309,24 @@ impl Node{
                     break;
                 }
                 ensure!(Instant::now()<end&&!self.stopping.load(Ordering::Acquire),"安装包传输超时或节点正在退出。");
-                recipient.check(&self.state)?;
-                ensure!(self.peers.pairing(&recipient.device).is_ok_and(|(g,p)|g==generation&&p["ssh_user"]==recipient.account),"安装包传输期间连接已变化。");
+                check_binding()?;
                 ensure!(out.metadata()?.len()<=4096&&err.metadata()?.len()<=1024*1024,"安装包传输响应过大。");
             }
-            ensure!(self.peers.pairing(&recipient.device).is_ok_and(|(g,p)|g==generation&&p["ssh_user"]==recipient.account),"安装包传输期间连接已变化。");
-            recipient.check(&self.state)?;
+            check_binding()?;
             ensure!(out.metadata()?.len()<=4096,"安装包传输响应过大。");
             out.rewind()?;
             let mut bytes=Vec::new();out.read_to_end(&mut bytes)?;Ok(bytes)
         };
-        ensure!(check("cat",&[&cat],&["--count=33"],30)?==witness.as_bytes(),"SFTP 暂存位置与目标节点不一致。");
+        let check = |op, paths: &[&str], flags: &[&str], seconds| {
+            match attempt(op, paths, flags, seconds) {
+                // NewFs has not opened a file when the SFTP version exchange fails.
+                // A disconnect during a write has an uncertain result and is never replayed.
+                Err(error) if disconnected_before_sftp_started(&error) => attempt(op, paths, flags, seconds),
+                result => result,
+            }
+        };
+        let witness_timeout = crate::node::mesh_gateway::SSH_PROBE_TIMEOUT_SECS;
+        ensure!(check("cat",&[&cat],&["--count=33"],witness_timeout)?==witness.as_bytes(),"SFTP 暂存位置与目标节点不一致。");
         check("copyto",&[archive.to_str().context("安装包缓存路径无效。")?,&target],&["--immutable","--ignore-times","--transfers=1"],300)?;
         Ok(())
     }

@@ -590,6 +590,13 @@ if (!$response.closed) { throw 'Disconnected response was not closed' }
 
 class NativeSlotTest(unittest.TestCase):
     def test_native_slots_install_preserve_live_worker_and_restore_prior_pointer(self):
+        self.verify_slot_updates([(NEXT, ''), ('9.0.1', 'identity'), ('9.0.2', 'pid'),
+                                  ('9.0.3', 'legacy'), ('9.0.4', 'ingress')])
+
+    def test_alpha_requires_opt_in_and_can_promote_to_its_stable_version(self):
+        self.verify_slot_updates([(NEXT + '-alpha.1', ''), (NEXT, '')])
+
+    def verify_slot_updates(self, updates):
         suffix = '.exe' if os.name == 'nt' else ''
         native = update.ROOT / 'terminal-prototype/target/release' / ('wevia' + suffix)
         if not native.is_file():
@@ -664,8 +671,8 @@ class NativeSlotTest(unittest.TestCase):
                 # forwarding to a dead listener inherited from the previous slot.
                 (root / 'health-ingress.json').write_text(json.dumps({**before, 'version': '9.0.4',
                                                                       'mesh_ingress': False}))
-                for version, fault in [(NEXT, ''), ('9.0.1', 'identity'), ('9.0.2', 'pid'),
-                                       ('9.0.3', 'legacy'), ('9.0.4', 'ingress')]:
+                alpha = NEXT + '-alpha.1'
+                for version, fault in updates:
                     broken = bool(fault)
                     env['WEVIA_TEST_TRIAL_FAILURE'] = fault
                     archive = root/'fixture.zip'
@@ -681,18 +688,21 @@ class NativeSlotTest(unittest.TestCase):
                             out.write(gh, f'app/terminal-bin/{ARCH}/{file}')
                     asset = {'name': manifest['archives'][ARCH].format(version=version), 'size': archive.stat().st_size,
                              'digest': 'sha256:' + hashlib.sha256(archive.read_bytes()).hexdigest()}
-                    (root/'release.json').write_text(json.dumps({'tag_name': 'v' + version, 'assets': [asset]}))
+                    (root/'release.json').write_text(json.dumps({'tag_name': 'v' + version, 'assets': [asset],
+                                                                 'prerelease': version == alpha, 'draft': False}))
                     pid = (state/'node.pid').read_text().strip()
                     def perform(action):
                         return subprocess.run([str(active), '__update', action, str(state), pid, version],
                                               env=env, timeout=75, capture_output=True)
-                    self.assertEqual(perform('check').returncode, 0)
-                    self.assertEqual(update.status(state)['latest'], version)
+                    self.assertEqual(perform('check').returncode == 0, version != alpha)
+                    if version != alpha:
+                        self.assertEqual(update.status(state)['latest'], version)
                     result = perform('install')
                     self.assertEqual(result.returncode == 0, not broken, update.status(state))
                     self.assertEqual(update.status(state)['phase'], 'error' if broken else 'complete')
                     health = update.health(origin)
-                    self.assertEqual(health['version'], NEXT)
+                    installed = alpha if version == alpha else NEXT
+                    self.assertEqual(health['version'], installed)
                     self.assertEqual(health['state_id'], before['state_id'])
                     self.assertEqual(health['endpoint'], before['endpoint'])
                     self.assertTrue(health['mesh_ingress'])
@@ -700,7 +710,7 @@ class NativeSlotTest(unittest.TestCase):
                     self.assertIsNone(holder.poll())
                     self.assertTrue(kept.is_dir())
                     record = json.loads(pointer.read_text())
-                    self.assertEqual(record['version'], NEXT)
+                    self.assertEqual(record['version'], installed)
                     if fault == 'legacy':
                         self.assertIn('安装包缺少 Rust 节点组件', update.status(state)['message'])
                         self.assertEqual((state/'node.pid').read_text().strip(), pid)

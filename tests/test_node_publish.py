@@ -59,6 +59,15 @@ class PublishPackageTest(unittest.TestCase):
         actual = {line.split('  ')[1]: line.split('  ')[0] for line in lines}
         self.assertEqual(actual, expected)
 
+    def test_alpha_increases_can_promote_to_the_same_stable_version(self):
+        chain = ['0.9.6', '0.9.7-alpha.2', '0.9.7-alpha.10', '0.9.7']
+        for before, after in zip(chain, chain[1:]):
+            self.assertTrue(publish.release_bumped({'version': before}, {'version': after}))
+        self.assertEqual(publish.alpha_checks({'alpha_checks': ['sftp', 'updates']}), ['sftp', 'updates'])
+        for invalid in ([], ['sftp', 'sftp'], ['unknown']):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                publish.alpha_checks({'alpha_checks': invalid})
+
     def test_missing_or_unexpected_assets_are_rejected(self):
         extra = self.packages / 'another-version.zip'
         extra.touch()

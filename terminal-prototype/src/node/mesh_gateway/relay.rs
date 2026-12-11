@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub(super) const MAGIC: [u8; 4] = *b"WVR1";
-const HANDSHAKE: Duration = Duration::from_secs(5);
+const HANDSHAKE: Duration = Duration::from_secs(super::RELAY_HANDSHAKE_SECS);
 const RECENT_RELAY: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]

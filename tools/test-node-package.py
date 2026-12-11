@@ -407,7 +407,7 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
 def verify_component_switch(app, state, release, environment, origin, dashboard):
     """Stage two versions of this build, then switch with a live PTY and managed worker."""
     old_app = app / 'app'
-    major, minor, patch = map(int, release['version'].split('.'))
+    major, minor, patch = map(int, release['version'].partition('-')[0].split('.'))
     version = f'{major}.{minor}.{patch + 1}'
     slot = f'v{version}-' + 'a' * 32
     staged = state / 'updates/versions' / slot / 'app'
@@ -741,7 +741,7 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
     print('Native-only package passed startup, management, PTY, SSE, browsing and copy.', flush=True)
 
 
-def verify(package, require_rclone=False, browser=False):
+def verify(package, require_rclone=False, browser=False, smoke=False):
     windows = os.name == 'nt'
     launcher = 'Wevia.exe' if windows else 'wevia'
     with tempfile.TemporaryDirectory(prefix='wevia-package-check-') as folder, report_package_logs(Path(folder)):
@@ -828,10 +828,12 @@ def verify(package, require_rclone=False, browser=False):
         command = [str(app / launcher)]
         opener = build_opener(ProxyHandler({}))
         component = json.loads((app / 'app/wevia-capabilities.json').read_text(encoding='utf-8'))['agent.claude-code.console']
-        with socket.socket() as available:
-            available.bind(('127.0.0.1', component['port']))
+        if not smoke:
+            with socket.socket() as available:
+                available.bind(('127.0.0.1', component['port']))
         try:
-            verify_without_python(app / 'app', command, environment, root, opener, origin, bundled_rclone)
+            if not smoke:
+                verify_without_python(app / 'app', command, environment, root, opener, origin, bundled_rclone)
             state.mkdir(exist_ok=True)
             (state / 'node.pid').write_text('incomplete')
             subprocess.run(command + ['start', '--state', str(state)], env=environment,
@@ -839,6 +841,15 @@ def verify(package, require_rclone=False, browser=False):
             with opener.open(origin + '/api/nodes', timeout=5) as response:
                 panel = json.load(response)
             assert panel['local']['version'] == release['version'], panel['local']['version']
+            if smoke:
+                with opener.open(origin + '/api/node-health', timeout=5) as response:
+                    health = json.load(response)
+                assert health['version'] == release['version'] and health['endpoint'] and health['state_id'], health
+                verify_page_assets(opener, origin, app / 'app/web')
+                if bundled_rclone:
+                    subprocess.run([str(rclone), 'version'], env=environment, check=True, timeout=10, capture_output=True)
+                print(f'{launcher} {release["version"]} passed package smoke tests.')
+                return
             deadline = time.monotonic() + 15
             while 'terminal.sessions' not in panel['local']['capabilities']:
                 if time.monotonic() >= deadline:
@@ -1068,6 +1079,7 @@ if __name__ == '__main__':
     parser.add_argument('package', type=Path)
     parser.add_argument('--require-rclone', action='store_true', help='Require and exercise the bundled storage component.')
     parser.add_argument('--browser', action='store_true', help='Exercise the packaged UI with host Node.js 24 and Chrome (Linux CI).')
+    parser.add_argument('--smoke', action='store_true', help='Check isolated startup, version, health and packaged page assets only.')
     args = parser.parse_args()
     if os.name == 'nt':
         # A descendant retaining a Windows pipe can keep communicate() blocked
@@ -1075,7 +1087,7 @@ if __name__ == '__main__':
         import faulthandler
         faulthandler.dump_traceback_later(180, repeat=True)
     try:
-        verify(args.package.resolve(), args.require_rclone, args.browser)
+        verify(args.package.resolve(), args.require_rclone, args.browser, args.smoke)
     finally:
         if os.name == 'nt':
             faulthandler.cancel_dump_traceback_later()

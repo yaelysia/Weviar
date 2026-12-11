@@ -184,7 +184,8 @@ pub(super) fn client(ssh:&[String],port:u16,id:&str,mode:u8,state:&Path,owner:&s
         let result=authenticate(&mut input,&mut output,&state,&owner,&id,mode);
         let _=send.send(result.map(|_|(input,output)));
     });
-    let (mut input,mut output)=recv.recv_timeout(Duration::from_secs(35))
+    let timeout = Duration::from_secs(crate::node::mesh_gateway::SSH_CONNECT_TIMEOUT_SECS) + AUTH_TIMEOUT;
+    let (mut input,mut output)=recv.recv_timeout(timeout)
         .context("受管 SSH 数据会话认证超时。")??;
     let (tx,rx)=std::sync::mpsc::channel::<(bool,io::Result<()>)>();
     let incoming=tx.clone();

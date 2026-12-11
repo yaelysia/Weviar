@@ -9,6 +9,7 @@ Weviar 是设备对等、多平台的节点协作软件，逐步将基础运行�
 - 公开仓库 `yaelysia/Weviar` 的 `master` 是开发和发版主线。开发以该分支为基准，通过验证的改动合入该分支。
 - 正式版本从 `master` 上通过验收的提交构建。在 `yaelysia/Weviar` 创建版本标签和 GitHub Release，并核对正式资产的平台、版本和 SHA-256。
 - 正式发版在 `master` 增加 `wevia-release.json` 的稳定版本，并提交对应 `docs/releases/<version>.md`。现有 CI 全部成功后发布本次验收的 Linux x86_64、Windows x86_64、macOS arm64 ZIP 与 `SHA256SUMS`；普通代码提交不发版。发布任务单独取得写权限，标签固定为验收提交，资产上传完整后才公开 Release；同版本正式资产不覆盖，同提交的未发布草稿可重试。
+- 小修可在 `master` 提升到 `X.Y.Z-alpha.N`，提交同名发布说明，并在 `wevia-release.json` 用 `alpha_checks` 选择 `updates`、`sftp` 或 `ui` 中与改动相关的回归组。定向回归与 Linux、Windows、macOS 实际 ZIP 冒烟通过后，直接发布 GitHub Pre-release 和 `SHA256SUMS`。完整回归在后台复用同一批安装包，等待 GitHub 完成事件。后台失败时暂停分发该 Alpha，按影响决定已安装节点是否需要回退。升为 `X.Y.Z` 时移除 `alpha_checks`，进入稳定版验收。
 - 用户要求发版并更新设备时，逐台验证运行中的节点已切换到目标版本且原织域身份仍正常连通。远端节点先更新，控制节点最后更新。目标机无法下载 GitHub 资产时，可通过已有授权连接传送已核验的正式安装包，升级时沿用原运行账户和状态目录。
 - 节点安装目录保留当前运行版本和上一个可回退版本。手动升级也遵循此规则。更早版本仍有进程执行或被启动项引用时，先解除引用再清理。
 
