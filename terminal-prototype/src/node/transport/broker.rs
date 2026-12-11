@@ -80,6 +80,48 @@ mod tests {
     }
 
     #[test]
+    fn same_account_broker_keeps_application_bytes_separate() -> Result<()> {
+        use std::net::{Shutdown, TcpListener};
+        let temp = tempfile::tempdir()?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        std::fs::write(descriptor_path(temp.path()), format!("WVN1 {port} {}\n", "ab".repeat(32)))?;
+        let server = std::thread::spawn(move || -> Result<()> {
+            let (mut socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut request = [0u8; 104];
+            socket.read_exact(&mut request)?;
+            assert_eq!(&request[..4], b"WVN1");
+            assert_eq!(&request[4..36], &[0xab; 32]);
+            assert_eq!(&request[36..100], "a".repeat(64).as_bytes());
+            assert!(u32::from_be_bytes(request[100..].try_into().unwrap()) <= 3000);
+            socket.write_all(b"OD1")?;
+            let mut payload = Vec::new();
+            socket.read_to_end(&mut payload)?;
+            assert_eq!(payload, b"application");
+            socket.write_all(b"response")?;
+            socket.shutdown(Shutdown::Write)?;
+            Ok(())
+        });
+        let result = (|| -> Result<()> {
+            let (mut socket, route, reused) = open(temp.path(), &"a".repeat(64),
+                Instant::now() + Duration::from_secs(3))?.context("broker not available")?;
+            assert_eq!(route, b'D');
+            assert!(reused);
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+            socket.write_all(b"application")?;
+            socket.shutdown(Shutdown::Write)?;
+            let mut reply = Vec::new();
+            socket.read_to_end(&mut reply)?;
+            assert_eq!(reply, b"response");
+            Ok(())
+        })();
+        let server_result = server.join().expect("broker fixture panicked");
+        result?;
+        server_result
+    }
+
+    #[test]
     fn missing_broker_keeps_legacy_path() -> Result<()> {
         let temp = tempfile::tempdir()?;
         assert!(open(temp.path(), &"a".repeat(64), Instant::now() + Duration::from_secs(1))?.is_none());

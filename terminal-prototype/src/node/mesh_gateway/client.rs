@@ -157,6 +157,7 @@ impl Flight {
         let started = Instant::now();
         let binary = Transport::new(state).ensure()?;
         network_stage("pigeons_ensure", started);
+        broker::remaining(end)?;
         let started = Instant::now();
         let mut child = quiet(Command::new(binary).args(["fly","--stdio",target]))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
@@ -218,7 +219,11 @@ impl Flight {
         let link = self.link.clone();
         let read = thread::spawn(move || {
             let result = pump(&mut incoming, &mut upstream);
-            link.abort();
+            // A resident stream can carry a response after the source has
+            // closed its send half. Preserve the old process cancellation
+            // behavior for the legacy adapter.
+            if result.is_err() || matches!(&*link, Link::Child(_)) { link.abort(); }
+            drop(upstream);
             result
         });
         let result = pump(&mut self.output, &mut socket);

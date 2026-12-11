@@ -386,6 +386,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_broker_roundtrip_reports_reuse() {
+        use iroh::address_lookup::memory::MemoryLookup;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (router, server, echo) = fixture(true).await;
+            let lookup = MemoryLookup::from_endpoint_info([server.addr()]);
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled).address_lookup(lookup).bind().await.unwrap();
+            let pool = Arc::new(Pool::new(endpoint.clone()));
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            for reused in [b'0', b'1'] {
+                let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                let (socket, _) = listener.accept().await.unwrap();
+                let task = tokio::spawn(local_stream(socket, pool.clone(), [7; 32]));
+                let mut request = [0u8; 104];
+                request[..4].copy_from_slice(MAGIC);
+                request[4..36].fill(7);
+                request[36..100].copy_from_slice(server.id().to_string().as_bytes());
+                request[100..].copy_from_slice(&5000u32.to_be_bytes());
+                let start = Instant::now();
+                client.write_all(&request).await.unwrap();
+                let mut ack = [0u8; 3];
+                client.read_exact(&mut ack).await.unwrap();
+                assert_eq!(ack[0], b'O');
+                assert_eq!(ack[2], reused);
+                println!("loopback broker reused={} open_us={}", reused == b'1', start.elapsed().as_micros());
+                client.write_all(b"broker payload").await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                assert_eq!(reply, b"broker payload");
+                task.await.unwrap().unwrap();
+            }
+            endpoint.close().await;
+            router.shutdown().await.unwrap();
+            echo.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn invalid_local_token_never_dials() {
         let endpoint = endpoint().await;
         let pool = Arc::new(Pool::new(endpoint.clone()));

@@ -254,10 +254,10 @@ def native_network_build(binaries, suffix):
     options = ['--release', '--locked', '--manifest-path', str(source / 'Cargo.toml'),
                '--target-dir', str(target), '--bin', NETWORK_NATIVE]
     env = {**os.environ, 'CARGO_PROFILE_RELEASE_LTO': 'false',
-           'CARGO_PROFILE_RELEASE_STRIP': 'symbols'}
+           'CARGO_PROFILE_RELEASE_STRIP': 'symbols', 'CARGO_PROFILE_RELEASE_PANIC': 'unwind'}
     # These are real loopback QUIC tests; they never use the production roster
     # or public relays. Build and tests share the same locked release dependencies.
-    subprocess.run(['cargo', 'test', *options], cwd=source, env=env, check=True)
+    subprocess.run(['cargo', 'test', *options, '--', '--nocapture'], cwd=source, env=env, check=True)
     subprocess.run(['cargo', 'build', *options], cwd=source, env=env, check=True)
     name = NETWORK_NATIVE + suffix
     shutil.copy2(target / 'release' / name, binaries / name)
