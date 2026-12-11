@@ -708,6 +708,9 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         import base64
         import hmac
         import secrets
+        from wevia_loopback import account_name
+
+        owner = account_name()
 
         # A local synthetic receiver supplies a deterministic node identity;
         # no real network access or production account configuration is needed.
@@ -775,7 +778,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
                    'X-Wevia-Control': '1', 'Connection': 'keep-alive'}
         def manage(operation, params=None):
             conn.request('POST', '/api/node-manage', json.dumps({
-                'recipient': info['endpoint'], 'account': info['ssh_account'],
+                'recipient': info['endpoint'], 'account': owner,
                 'operation': operation, 'params': params or {}}), headers)
             reply = conn.getresponse()
             data = json.loads(reply.read())
