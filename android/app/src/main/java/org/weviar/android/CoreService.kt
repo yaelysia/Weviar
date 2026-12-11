@@ -20,6 +20,7 @@ import org.weviar.core.NativeCore
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** One node owner: bound while the page is open, started+foreground on explicit opt-in. */
@@ -30,6 +31,8 @@ class CoreService : Service() {
         private const val NOTIFICATION = 1001
         private const val ENABLE = "org.weviar.android.ENABLE_CONTINUOUS"
         private const val STOP = "org.weviar.android.STOP_CONNECTION"
+        // Service generations must finish releasing the prior core before opening another.
+        private val coreWorker = Executors.newSingleThreadExecutor { Thread(it, "weviar-core") }
         @Volatile internal var instance: CoreService? = null
             private set
 
@@ -50,7 +53,7 @@ class CoreService : Service() {
 
     inner class LocalBinder : Binder() { val service get() = this@CoreService }
     private val main = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor { Thread(it, "weviar-core") }
+    private val worker = coreWorker
     private val networkWorker = Executors.newSingleThreadExecutor { Thread(it, "weviar-network") }
     private val closed = AtomicBoolean(false)
     private val sampling = AtomicBoolean(false)
@@ -163,8 +166,28 @@ class CoreService : Service() {
         return result
     }
 
+    private fun drainNetworkWorker() {
+        val pending = try { networkWorker.submit(Runnable {}) }
+            catch (_: RejectedExecutionException) { null }
+        var interrupted = false
+        try {
+            while (true) {
+                try {
+                    if (pending != null) pending.get()
+                    else if (!networkWorker.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)) continue
+                    return
+                } catch (_: InterruptedException) { interrupted = true }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
     private fun release(): JSONObject {
         val current = core ?: return JSONObject(lastCore.toString()).put("running", false)
+        // Stop/closed prevents new borrowers. Drain the last FFI call so destroy
+        // releases its final Rust handle before the next Service can open a core.
+        drainNetworkWorker()
         core = null
         return try {
             current.stop()
@@ -380,6 +403,7 @@ class CoreService : Service() {
                                 finally {
                                     lastCore = JSONObject(lastCore.toString()).put("running", false)
                                     main.post {
+                                        if (closed.get()) return@post
                                         foreground = false
                                         stopForeground(STOP_FOREGROUND_REMOVE)
                                         stopSelf()
@@ -457,14 +481,13 @@ class CoreService : Service() {
     private fun failure(message: String) = JSONObject().put("ok", false).put("error", "operation_failed").put("message", message)
 
     override fun onDestroy() {
-        instance = null
+        if (instance === this) instance = null
         closed.set(true)
         main.removeCallbacks(timer)
         runCatching { network.close() }
         runCatching { unregisterReceiver(systemState) }
         listeners.clear()
-        networkWorker.shutdown()
-        worker.execute { try { release() } finally { worker.shutdown() } }
+        worker.execute { try { release() } finally { networkWorker.shutdown() } }
         super.onDestroy()
     }
 }

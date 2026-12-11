@@ -11,7 +11,7 @@ pub(super) fn member(host:&impl Host,location:&Value)->Result<Option<MemberRef>>
         ensure!(location["object"].is_null(),"本机或云盘位置不接受其他节点的对象引用。");
         return Ok(None);
     };
-    let selected = host.peers()?.into_iter().find(|p|p.endpoint==id).context("本机尚未配置此存储设备。")?;
+    let selected = host.peers()?.into_iter().find(|p|p.endpoint==id).context("本机尚未配置此设备的访问授权。")?;
     let connection=location["connection"].as_str().unwrap_or(&selected.connection);
     let member=host.native_member(id,connection)?;
     if member.is_some(){ensure!(location["connection"].as_str()==Some(selected.connection.as_str()),"原生存储操作需要当前连接代次。");}
