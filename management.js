@@ -94,10 +94,13 @@ const nodeManagement = (() => {
         select.addEventListener('change',()=>change(select.value));
         return select;
     }
-    function providerCatalog(choice) {
+    function providerCatalog(choice, version) {
+        const params=version?{version}:{};
+        if(version&&choice!=='direct'&&!supportsUpdate(choice,'node.update-alpha.v1'))
+            throw Error('提供节点尚不支持实验版在线更新。');
         return choice==='direct'||choice==='local'
-            ? api({action:'update-catalog'})
-            : callTarget(bindTarget(choice),'update-provider-catalog');
+            ? api({action:'update-catalog',...params})
+            : callTarget(bindTarget(choice),'update-provider-catalog',params);
     }
     function usesProvider(device,status,provider) {
         return provider!=='direct'&&device.id!==provider&&
@@ -107,7 +110,22 @@ const nodeManagement = (() => {
         if(!catalog?.latest||!status?.version)return null;
         const arch=status.arch||status.platform+'-'+(status.resources?.arch||'').toLowerCase()
             .replace(/^amd64$/,'x86_64').replace(/^aarch64$/,'arm64');
-        return catalog.targets.includes(arch)&&status.version.localeCompare(catalog.latest,'en',{numeric:true})<0?catalog.latest:null;
+        return catalog.targets.includes(arch)&&compareVersions(status.version,catalog.latest)<0?catalog.latest:null;
+    }
+    function compareVersions(left,right) {
+        const [baseLeft,alphaLeft]=left.split('-alpha.');
+        const [baseRight,alphaRight]=right.split('-alpha.');
+        return baseLeft.localeCompare(baseRight,'en',{numeric:true})||Number(alphaLeft??1000000)-Number(alphaRight??1000000);
+    }
+    function alphaField(value) {
+        const label=field('实验版版本',value?.includes('-alpha.')?value:'');
+        label.querySelector('input').placeholder='0.9.7-alpha.1';
+        return label;
+    }
+    function readAlpha(label) {
+        const version=label.querySelector('input').value.trim().replace(/^v/,'');
+        if(/^(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})\.(?:0|[1-9]\d{0,5})-alpha\.[1-9]\d{0,5}$/.test(version))return version;
+        message('请输入完整实验版版本号，例如 0.9.7-alpha.1。');
     }
     function newUpdateId() {
         return Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
@@ -146,16 +164,21 @@ const nodeManagement = (() => {
         }
         return {unknown:true,error:'安装结果尚未确认 · '+id};
     }
-    async function checkSingleProvider(ticket) {
-        if(singleProvider==='direct')return action('update-check',{},false);
-        setPending(true);message('正在读取提供节点的正式发行信息…');
+    async function checkSingleProvider(ticket, version) {
+        singleCatalog=null;
+        if(singleProvider==='direct'&&!version){
+            await action('update-check',{},false);
+            if(ticket===generation)await draw(ticket);
+            return;
+        }
+        setPending(true);message('正在读取发行信息…');
         try{
-            const catalog=await providerCatalog(singleProvider);
+            const catalog=await providerCatalog(singleProvider,version);
             if(ticket!==generation)return;
             singleCatalog=catalog;
-            message(catalog.latest?'正式发行 '+catalog.latest:'尚无正式发行版');
+            message(catalog.latest?(version?'实验版 ':'稳定版 ')+catalog.latest:'尚无正式发行版');
             await draw(ticket);
-        }catch(e){if(ticket===generation)message(e.message);}
+        }catch(e){if(ticket===generation){message(e.message);await draw(ticket).catch(()=>{});}}
         finally{if(ticket===generation)setPending(false);}
     }
     async function installSingleProvider(device,version,provider) {
@@ -368,9 +391,15 @@ const nodeManagement = (() => {
                 singleProvider='direct';singleCatalog=null;
             }
             const member=usesProvider(target,s,singleProvider);
-            const next=member?selectedVersion(singleCatalog,s):(update.phase==='available'?update.latest:null);
-            const install=control('安装 '+next,()=>member?installSingleProvider(target,next,singleProvider):action('update-install',{version:next},false),'目标节点会安装此版本并重启服务。');
+            const alpha=singleCatalog?.latest?.includes('-alpha.');
+            const next=member||alpha?selectedVersion(singleCatalog,s):(update.phase==='available'?update.latest:null);
+            const install=control((alpha?'安装实验版 ':'安装 ')+next,()=>member?installSingleProvider(target,next,singleProvider):action('update-install',{version:next},false),'目标节点会安装此版本并重启服务。');
             const check=control('检查更新',()=>checkSingleProvider(ticket));
+            const alphaInput=alphaField(singleCatalog?.latest);
+            const alphaCheck=control('检查实验版',()=>{
+                const version=readAlpha(alphaInput);
+                if(version)return checkSingleProvider(ticket,version);
+            });
             const sourcePicker=supportsUpdate(target.id,'node.update-staged.v1')&&choices.length>1
                 ? providerSelect(singleProvider,target.id,value=>{singleProvider=value;singleCatalog=null;draw(ticket).catch(e=>message(e.message));})
                 : null;
@@ -379,7 +408,9 @@ const nodeManagement = (() => {
             const rows=[row('节点账户',s.owner+' · '+s.platform),
                 row('设备名称',s.name,name,control('保存名称',()=>action('rename',{name:name.querySelector('input').value}))),
                 row('Weviar '+s.version,jobText(update)+(update.message?' · '+update.message:''),
-                    ...(sourcePicker?[sourcePicker]:[]), check, ...(next?[install]:[])),
+                    ...(sourcePicker?[sourcePicker]:[]), check, ...(next&&!alpha?[install]:[])),
+                ...(s.capabilities?.includes('node.update-alpha.v1')?[row('实验版更新',alpha?singleCatalog.latest:'按版本检查',
+                    alphaInput,alphaCheck,...(next&&alpha?[install]:[]))]:[]),
                 row('节点服务',[s.running?'接入已启用':'接入未启用',blocked].filter(Boolean).join(' · '),restart),
                 row('资源采样',s.resources?new Date(s.resources.sampled_at*1000).toLocaleString():'等待采样',
                     control('重新采样',()=>action('resources',{},false)),
@@ -552,6 +583,7 @@ const nodeManagement = (() => {
     }
     function batchVersion(status) {
         if (!batchCatalog?.latest || !status?.version || status.error || status.updating || status.copying || status.busy) return null;
+        if (batchCatalog.latest.includes('-alpha.')&&!status.capabilities?.includes('node.update-alpha.v1')) return null;
         return selectedVersion(batchCatalog,status);
     }
     function batchResult(status) {
@@ -560,7 +592,8 @@ const nodeManagement = (() => {
         if (status.updating) return status.distributions?.some(j=>['queued','downloading','transferring','verifying','installing'].includes(j.phase))?'正在分发安装包':jobText(status.update);
         if (batchVersion(status)) return '有可用更新';
         if (status.copying || status.busy) return '节点有其他操作在进行';
-        if (batchCatalog?.latest && status.version.localeCompare(batchCatalog.latest, 'en', {numeric:true}) >= 0) return '已是最新';
+        if (batchCatalog?.latest?.includes('-alpha.')&&!status.capabilities?.includes('node.update-alpha.v1')) return '需先升级到支持实验版的节点';
+        if (batchCatalog?.latest && compareVersions(status.version,batchCatalog.latest) >= 0) return '已是最新';
         if (batchCatalog?.latest) return '此平台暂无安装包';
         if (batchCatalog) return 'Weviar 尚无正式发行';
         return '等待检查更新';
@@ -578,7 +611,8 @@ const nodeManagement = (() => {
             return el('tr','',rowCell(check),rowCell(t.name),rowCell(status?.version||t.version||'未知'),
                 rowCell(batchResult(status)),rowCell(batchVersion(status)?batchVersion(status)+' · '+method:'—'));
         });
-        const install=control('安装所选节点的更新',()=>runBatch('update-install'),'将依次安装所选设备的可用更新，并重启对应的节点服务。');
+        const alpha=batchCatalog?.latest?.includes('-alpha.');
+        const install=control(alpha?'安装实验版 '+batchCatalog.latest:'安装所选节点的更新',()=>runBatch('update-install'),'将依次安装所选设备的可用更新，并重启对应的节点服务。');
         install.disabled=pending||!batchRows.some(t=>batchSelected.has(t.id)&&batchVersion(batchStatus.get(t.id)));
         const selection=control(batchSelected.size===batchRows.length?'取消全选':'全选',()=>{
             if(batchSelected.size===batchRows.length)batchSelected.clear();
@@ -586,12 +620,17 @@ const nodeManagement = (() => {
             drawBatch();
         });
         const provider=providerSelect(batchProvider,null,value=>{batchProvider=value;batchCatalog=null;drawBatch();});
+        const alphaInput=alphaField(batchCatalog?.latest);
+        const alphaCheck=control('检查实验版',()=>{
+            const version=readAlpha(alphaInput);
+            if(version)return runBatch('update-check',version);
+        });
         $m('body').replaceChildren(
-            el('p','quiet',batchCatalog?.latest?'Weviar 最新正式版 '+batchCatalog.latest:'检查更新时统一读取 Weviar 的发行信息。'),
-            el('div','actions',provider,selection,control('检查更新',()=>runBatch('update-check')),install),
+            el('p','quiet',batchCatalog?.latest?(alpha?'Weviar 实验版 ':'Weviar 最新正式版 ')+batchCatalog.latest:'检查更新时统一读取 Weviar 的发行信息。'),
+            el('div','actions',provider,selection,control('检查更新',()=>runBatch('update-check')),alphaInput,alphaCheck,install),
             el('div','panel table-scroll',makeTable(['选择','节点','当前版本','状态 / 结果','可用版本'],rows)));
     }
-    async function runBatch(op) {
+    async function runBatch(op, version) {
         const selected=batchRows.filter(t=>batchSelected.has(t.id));
         const rows=op==='update-install'?selected.filter(t=>batchVersion(batchStatus.get(t.id))):batchRows;
         if(!rows.length)return;
@@ -603,7 +642,7 @@ const nodeManagement = (() => {
         const timeout=300000;
         let unconfirmed=false;
         setPending(true);drawBatch();
-        message(op==='update-install'?'正在安装所选节点…':op==='update-check'?'正在检查 Weviar 的正式发行…':'正在读取节点状态…');
+        message(op==='update-install'?'正在安装所选节点…':op==='update-check'?'正在检查 Weviar 的发行…':'正在读取节点状态…');
         function save(target,status) {
             if(!current())return;
             batchStatus.set(target.id,status);
@@ -680,7 +719,10 @@ const nodeManagement = (() => {
             const workers=Promise.all([worker(),worker(),worker()]);
             if(op==='update-check'){
                 batchCatalog=null;
-                try {batchCatalog=await providerCatalog(provider);}
+                try {
+                    const catalog=await providerCatalog(provider,version);
+                    if(current())batchCatalog=catalog;
+                }
                 catch(error){if(current())message(error.message);}
             }
             await workers;

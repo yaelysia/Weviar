@@ -61,7 +61,7 @@ async function exerciseExplorer() {
             const {action, location} = payload;
             calls.push(payload);
             if (action === 'refresh') data = {};
-            else if (action === 'update-catalog') data = {latest: '0.8.15', targets: ['linux-x86_64']};
+            else if (action === 'update-catalog') data = {latest: payload.version || '0.8.15', targets: ['linux-x86_64']};
             else if (action === 'update-distribute') {
                 check(payload.provider === 'local' && payload.endpoint === 'update-peer' &&
                     payload.connection === 'update-peer' && /^[a-f0-9]{32}$/.test(payload.request_id),
@@ -93,7 +93,9 @@ async function exerciseExplorer() {
                         installed.set(endpoint, '0.8.15');
                         updateTrace.push('complete ' + endpoint);
                     }
-                    data = {version: installed.get(endpoint), arch: 'linux-x86_64', updating: false, update: {}};
+                    const capabilities=endpoint==='local'?localCapabilities:
+                        managementPeers.find(p=>p.endpoint===endpoint)?.result.node.capabilities;
+                    data = {version: installed.get(endpoint), arch: 'linux-x86_64', capabilities, updating: false, update: {}};
                 }
             }
             else if (action === 'storage-sources') data = {sources: [source, ...(peer ? [peer] : []), remote, warmRemote], available,
@@ -584,6 +586,29 @@ async function exerciseExplorer() {
     await waitFor(()=>updateTrace.length===2,'Member update did not reach the provider terminal receipt');
     check(updateTrace.join(',')==='distribute update-peer,delivered update-peer',
         'Member update attempted target-side GitHub downloading');
+
+    await waitFor(()=>!document.getElementById('management-refresh').disabled,'Stable batch did not finish');
+    document.getElementById('management-close').click();
+    localCapabilities.push('node.update-alpha.v1');
+    candidate.result.node.capabilities.push('node.update-alpha.v1');
+    await load();
+    document.getElementById('manage-batch').click();
+    await waitFor(()=>!document.getElementById('management-refresh').disabled,'Alpha batch status was not loaded');
+    const alpha='0.8.16-alpha.2';
+    textButton(batch,'全选').click();
+    batch.querySelector('[aria-label="选择 本机"]').click();
+    batch.querySelector('[aria-label="实验版版本"]').value=alpha;
+    textButton(batch,'检查实验版').click();
+    const alphaButton='安装实验版 '+alpha;
+    await waitFor(()=>[...batch.querySelectorAll('button')].some(b=>b.textContent===alphaButton&&!b.disabled),
+        'Explicit alpha lookup did not identify the compatible target');
+    check(calls.filter(c=>c.action==='update-catalog').at(-1).version===alpha,'Alpha lookup lost its exact version');
+    check(batch.textContent.includes('需先升级到支持实验版的节点'),'Legacy nodes appeared eligible for alpha');
+    textButton(batch,alphaButton).click();
+    document.getElementById('confirm-accept').click();
+    await waitFor(()=>installed.get('update-peer')===alpha,'Alpha never reached the chosen member');
+    check(installed.get('current-peer')==='0.8.15','The alpha was distributed to an incompatible node');
+    await waitFor(()=>!document.getElementById('management-refresh').disabled,'Alpha batch did not finish');
     window.setTimeout = schedule;
 }
 

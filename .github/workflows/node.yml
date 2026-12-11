@@ -14,6 +14,74 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: '1.100.1'
 jobs:
+  release-plan:
+    runs-on: ubuntu-22.04
+    outputs:
+      channel: ${{ steps.release.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        with:
+          python-version: '3.12'
+      - name: 验证主线版本变更
+        id: release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: python -B tools/prepare-node-release.py plan
+  alpha-package:
+    name: 实验版安装包与冒烟（${{ matrix.arch }}）
+    needs: release-plan
+    if: needs.release-plan.outputs.channel == 'alpha'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            arch: linux-x86_64
+          - os: windows-latest
+            arch: windows-x86_64
+          - os: macos-15
+            arch: darwin-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: terminal-prototype -> target
+          shared-key: node-release-${{ matrix.arch }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            output/rclone/*.zip
+            output/rclone/${{ matrix.arch }}/COPYING
+          key: rclone-${{ matrix.arch }}-${{ hashFiles('tools/build-node-release.py') }}
+      - name: 构建实验版并验证实际 ZIP
+        run: python -B tools/prepare-node-release.py smoke --target ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wevia-alpha-${{ matrix.arch }}
+          path: output/distribution/*/wevia-*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: 使用已构建的原生节点运行定向回归
+        if: runner.os == 'Linux'
+        run: python -B tools/prepare-node-release.py regress
   git-compat:
     name: Ubuntu 22.04 Git 2.34.1 派单
     runs-on: ubuntu-22.04
@@ -50,6 +118,8 @@ jobs:
                 tests.test_git_history.GitHistoryCheck.test_context_export_rejects_changed_head_while_creating_bundle
             '
   node:
+    needs: [release-plan, alpha-package]
+    if: ${{ !cancelled() && needs.release-plan.result == 'success' && (needs.alpha-package.result == 'success' || needs.alpha-package.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
@@ -83,11 +153,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: terminal-prototype -> target
-          key: ${{ matrix.arch }}
+          shared-key: node-release-${{ matrix.arch }}
       - name: 编译并测试原生运行时
         run: cargo test --locked --manifest-path terminal-prototype/Cargo.toml
       - name: 构建原生发行组件
+        if: needs.release-plan.outputs.channel != 'alpha'
         run: cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml
+      - uses: actions/download-artifact@v5
+        if: needs.release-plan.outputs.channel == 'alpha'
+        with:
+          name: wevia-alpha-${{ matrix.arch }}
+          path: output/distribution
+      - name: 复用同一实验版的原生组件
+        if: needs.release-plan.outputs.channel == 'alpha'
+        run: python -B tools/prepare-node-release.py restore --target ${{ matrix.arch }}
       - name: 三节点离线入域、真实 SSH 和 SFTP 撤权
         if: runner.os == 'Linux'
         run: python -B -m unittest -v tests.test_native_mesh tests.test_mesh_project_sync
@@ -114,6 +193,7 @@ jobs:
           python -B -m unittest tests.test_runtime_inputs tests.test_connection_recovery tests.test_cli_updates.LocalUpdateCheck
           python -B -m unittest tests.test_session_drafts tests.test_performance.ViewPerformanceCheck
       - name: 复用固定版本的 Rclone 下载资产
+        if: needs.release-plan.outputs.channel != 'alpha'
         uses: actions/cache@v4
         with:
           path: |
@@ -124,11 +204,13 @@ jobs:
         shell: python
         env:
           WEVIA_TARGET: ${{ matrix.arch }}
+          WEVIA_REUSE_PACKAGE: ${{ needs.release-plan.outputs.channel == 'alpha' }}
         run: |
           import json, os, subprocess, sys
           from pathlib import Path
           arch = os.environ['WEVIA_TARGET']
-          subprocess.run([sys.executable, '-B', 'tools/build-node-release.py', '--build-native', '--platform', arch, '--with-rclone'], check=True)
+          if os.environ['WEVIA_REUSE_PACKAGE'] != 'true':
+              subprocess.run([sys.executable, '-B', 'tools/build-node-release.py', '--build-native', '--platform', arch, '--with-rclone'], check=True)
           release = json.loads(Path('wevia-release.json').read_text(encoding='utf-8'))
           package = Path('output/distribution') / release['version'] / release['archives'][arch].format(**release)
           checks = [sys.executable, '-B', 'tools/test-node-package.py', str(package), '--require-rclone']
@@ -184,7 +266,7 @@ jobs:
                                   'tests.test_native_mesh.MeshTransportTest.test_remote_cloud_discovery_reads_dispatch_and_owner_ledger',
                                   'tests.test_native_mesh.MeshTransportTest.test_member_update_uses_one_download_and_offline_install_with_rollback'], check=True)
       - name: 保存本次验收包（非正式发布）
-        if: success()
+        if: success() && needs.release-plan.outputs.channel != 'alpha'
         uses: actions/upload-artifact@v7
         with:
           name: wevia-${{ matrix.arch }}
@@ -192,93 +274,23 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
-  publish:
-    name: 发布已验收的正式版本
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    needs: [node, git-compat]
-    runs-on: ubuntu-22.04
-    timeout-minutes: 10
+  publish-alpha:
+    name: 发布实验版
+    needs: [release-plan, alpha-package]
+    if: needs.release-plan.outputs.channel == 'alpha'
     permissions:
       contents: write
       actions: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: 仅发布本次主线提交增加的版本
-        id: release
-        run: python -B tools/prepare-node-release.py plan
-      - uses: actions/download-artifact@v5
-        if: steps.release.outputs.publish == 'true'
-        with:
-          pattern: wevia-*
-          merge-multiple: true
-          path: output/publish
-      - name: 核对平台与版本并生成正式资产摘要
-        if: steps.release.outputs.publish == 'true'
-        run: python -B tools/prepare-node-release.py assets
-      - name: 上传全部验收资产后发布 GitHub Release
-        if: steps.release.outputs.publish == 'true'
-        uses: actions/github-script@v8
-        with:
-          script: |
-            const fs = require('node:fs');
-            const path = require('node:path');
-            const crypto = require('node:crypto');
-            const {owner, repo} = context.repo;
-            const manifest = JSON.parse(fs.readFileSync('wevia-release.json', 'utf8'));
-            const tag = 'v' + manifest.version;
-            const folder = path.join('output/publish', manifest.version);
-            const files = fs.readdirSync(folder).sort();
-            const notes = fs.readFileSync(`docs/releases/${manifest.version}.md`, 'utf8');
-            let tagObject;
-            try {
-              tagObject = (await github.rest.git.getRef({owner, repo, ref: 'tags/' + tag})).data.object;
-            } catch (error) {
-              if (error.status !== 404) throw error;
-            }
-            if (tagObject && (tagObject.type !== 'commit' || tagObject.sha !== context.sha)) {
-              throw new Error(`${tag} already points to another commit; refusing to move it.`);
-            }
-            const releases = await github.paginate(github.rest.repos.listReleases, {owner, repo, per_page: 100});
-            let release = releases.find(item => item.tag_name === tag);
-            if (release && !release.draft) {
-              if (!tagObject) throw new Error(`${tag} is published without the expected commit tag.`);
-              core.notice(`${tag} is already published; no assets were changed.`);
-              return;
-            }
-            if (release && release.target_commitish !== context.sha) {
-              throw new Error(`${tag} has a draft for another commit; refusing to replace it.`);
-            }
-            if (!tagObject) {
-              await github.rest.git.createRef({owner, repo, ref: 'refs/tags/' + tag, sha: context.sha});
-            }
-            if (!release) {
-              release = (await github.rest.repos.createRelease({owner, repo, tag_name: tag,
-                target_commitish: context.sha, name: 'Weviar ' + tag, body: notes, draft: true, prerelease: false})).data;
-            }
-            // Only this commit's unpublished draft may be resumed after an interrupted upload.
-            const previous = await github.paginate(github.rest.repos.listReleaseAssets,
-              {owner, repo, release_id: release.id, per_page: 100});
-            if (previous.some(asset => !files.includes(asset.name))) {
-              throw new Error(`${tag} contains unexpected draft assets; refusing to replace them.`);
-            }
-            for (const asset of previous) {
-              await github.rest.repos.deleteReleaseAsset({owner, repo, asset_id: asset.id});
-            }
-            for (const name of files) {
-              const data = fs.readFileSync(path.join(folder, name));
-              const asset = (await github.rest.repos.uploadReleaseAsset({owner, repo, release_id: release.id,
-                name, data, headers: {'content-type': name.endsWith('.zip') ? 'application/zip' : 'text/plain'}})).data;
-              const digest = 'sha256:' + crypto.createHash('sha256').update(data).digest('hex');
-              if (asset.size !== data.length || asset.digest !== digest || asset.state !== 'uploaded') {
-                throw new Error(`${name}: GitHub did not confirm the uploaded size and SHA-256.`);
-              }
-            }
-            const published = (await github.rest.repos.updateRelease({owner, repo, release_id: release.id,
-              body: notes, draft: false, prerelease: false, make_latest: 'legacy'})).data;
-            core.notice(`Published ${published.html_url} from ${context.sha}.`);
+    uses: ./.github/workflows/publish-node.yml
+    with:
+      artifact-pattern: wevia-alpha-*
+  publish:
+    name: 发布已验收的正式版本
+    needs: [release-plan, node, git-compat]
+    if: needs.release-plan.outputs.channel == 'stable'
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/publish-node.yml
+    with:
+      artifact-pattern: wevia-*

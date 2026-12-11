@@ -439,16 +439,15 @@ pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, binding:Option<&str>)
 fn ssh_route(state: &Path, local: &mesh::Profile, target: &mesh::Profile, profiles: &[mesh::Profile]) -> Result<(Flight, Reply)> {
     // A cold Iroh path can spend several seconds on address discovery and relay
     // selection before the first authenticated member challenge arrives.
-    const DIRECT_HANDSHAKE: Duration = Duration::from_secs(24);
     let (candidates, recent) = super::relay::candidates(state, local, target, profiles);
-    let mut paths: Vec<_> = candidates.into_iter().take(2).map(Some).collect();
+    let mut paths: Vec<_> = candidates.into_iter().take(super::RELAY_ATTEMPTS).map(Some).collect();
     paths.insert(usize::from(recent), None);
     let mut last_error = None;
     for relay in paths {
         let mut received_challenge = false;
         let flight = match relay {
             Some(relay) => super::relay::open(state, local, relay, target),
-            None => Flight::connect_for(state, &target.endpoint, DIRECT_HANDSHAKE),
+            None => Flight::connect_for(state, &target.endpoint, Duration::from_secs(super::DIRECT_HANDSHAKE_SECS)),
         };
         match flight.and_then(|flight| exchange_on(state, local, target, Traffic::Ssh, flight, &mut received_challenge)) {
             Ok(connection) => {

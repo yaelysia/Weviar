@@ -30,7 +30,7 @@ REPO = RELEASE['repository']
 API = f'repos/{REPO}/releases/latest'
 PORT = int(os.environ.get('WEVIA_LOOPBACK_PORT', '18769'))
 ORIGIN = f'http://127.0.0.1:{PORT}'
-SEMV = re.compile(r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})')
+SEMV = re.compile(r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:-alpha\.([1-9][0-9]{0,5}))?')
 INSTALL = re.compile(r'v[0-9.]+-[0-9a-f]{32}')
 ACTIVE = {'checking', 'downloading', 'switching'}
 
@@ -57,7 +57,8 @@ def version_key(value):
     match = SEMV.fullmatch(value) if isinstance(value, str) else None
     if not match:
         raise ValueError('发布版本号无效。')
-    return tuple(map(int, match.groups()))
+    major, minor, patch, alpha = match.groups()
+    return int(major), int(minor), int(patch), int(alpha) if alpha else 1_000_000
 
 
 def node_entry(root):
@@ -191,6 +192,8 @@ def select(release, installed, arch):
             release.get('draft') or release.get('prerelease')):
         raise ValueError('GitHub 未返回正式发行版。')
     version = tag[1:]
+    if '-alpha.' in version:
+        raise ValueError('GitHub 未返回正式发行版。')
     if version_key(version) <= version_key(installed):
         return version, None
     template = RELEASE['archives'].get(arch)

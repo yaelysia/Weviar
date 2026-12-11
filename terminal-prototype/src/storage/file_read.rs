@@ -300,7 +300,11 @@ impl Runtime {
             "source":location, "directory":false, "destination":{"source":"local","path":path},
         }), Some(MAX_BYTES))?;
         let job = self.job(&copy["job"])?;
-        let completed = match wait_for_copy(&job, Duration::from_secs(15)) {
+        let mut timeout = Duration::from_secs(15);
+        if location["source"].as_str().is_some_and(|source| source.starts_with("peer/")) {
+            timeout += Duration::from_secs(crate::node::mesh_gateway::SSH_CONNECT_TIMEOUT_SECS);
+        }
+        let completed = match wait_for_copy(&job, timeout) {
             Ok(Some(row)) => row,
             result => {
                 let _ = OpenOptions::new().append(true).create(true).open(job.join("cancel"));

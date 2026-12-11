@@ -97,6 +97,13 @@ fn base_cmd(program: &Path, env: &Env) -> Command {
     cmd
 }
 
+fn query_timeout(env: &Env) -> Duration {
+    if env.keys().any(|key| key.starts_with("RCLONE_CONFIG_WEVIA_") && key.ends_with("_SSH")) {
+        return Duration::from_secs(crate::node::mesh_gateway::SSH_PROBE_TIMEOUT_SECS);
+    }
+    Duration::from_secs(50)
+}
+
 pub fn query(program: &Path, env: &Env, op: &str, paths: &[&str], flags: &[&str]) -> Result<File> {
     let mut out = tempfile::tempfile()?;
     let mut err = tempfile::tempfile()?;
@@ -106,7 +113,7 @@ pub fn query(program: &Path, env: &Env, op: &str, paths: &[&str], flags: &[&str]
         .stdout(out.try_clone()?)
         .stderr(err.try_clone()?)
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(50);
+    let deadline = Instant::now() + query_timeout(env);
     loop {
         if let Some(status) = process.try_wait()? {
             if !status.success() {
@@ -337,7 +344,7 @@ impl Reader {
         let http = ureq::AgentBuilder::new()
             .try_proxy_from_env(false)
             .redirects(0)
-            .timeout(Duration::from_secs(50))
+            .timeout(query_timeout(env))
             .build();
         Ok(Self {
             child: Mutex::new(child),

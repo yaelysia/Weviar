@@ -982,9 +982,26 @@ sys.exit(2)
                                 http_proxy='http://127.0.0.1:1',
                                 NO_PROXY='localhost,127.0.0.1',
                                 no_proxy='localhost,127.0.0.1')
+            startup_failure = fixture / 'sftp-startup-failure'
             for node in (a,b,c):
                 (node.app/'wevia-release.json').write_text(json.dumps({**manifest,'version':'1.2.3'}))
-                (node.home/'rclone').symlink_to(rclone)
+                program = node.home / 'rclone'
+                if node is a:
+                    program.write_text(f'#!{sys.executable}\n' + '\n'.join([
+                        'import os, sys',
+                        'args = sys.argv[1:]',
+                        'if args and args[0] == "copyto" and any(arg.startswith("wevia_stage:") for arg in args):',
+                        '    try:',
+                        f'        with open({str(startup_failure)!r}, "x") as marker: marker.write("once")',
+                        '    except FileExistsError: pass',
+                        '    else:',
+                        '        print("CRITICAL: Failed to create file system for destination: error receiving version packet from server: unexpected EOF", file=sys.stderr)',
+                        '        sys.exit(1)',
+                        f'os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])',
+                    ]) + '\n')
+                    program.chmod(0o700)
+                else:
+                    program.symlink_to(rclone)
                 (node.home/'rclone.conf').touch()
                 node.restart()
 
@@ -1015,6 +1032,7 @@ sys.exit(2)
             conn_b=bound(a,b,'node.update-staged.v1')
             conn_c=bound(a,c,'node.update-staged.v1')
             conn_a=bound(b,a,'node.update-provider.v1')
+            alpha='1.2.4-alpha.1'
 
             def release(version,broken=False):
                 archive=fixture/'asset.zip'
@@ -1034,9 +1052,12 @@ sys.exit(2)
                        'size':archive.stat().st_size,
                        'digest':'sha256:'+hashlib.sha256(archive.read_bytes()).hexdigest()}
                 (fixture/'release.json').write_text(json.dumps({'tag_name':'v'+version,'draft':False,
-                                                                  'prerelease':False,'assets':[asset]}))
+                                                                  'prerelease':'-alpha.' in version,'assets':[asset]}))
                 return {'repository':manifest['repository'],'version':version,'target':'linux-x86_64',**asset}
-            package=release('1.2.4')
+            package=release(alpha)
+            catalog=b.op('node-manage',endpoint=a.endpoint,connection=conn_a,
+                         operation='update-provider-catalog',params={'version':alpha})
+            self.assertEqual(catalog,{'latest':alpha,'targets':['linux-x86_64']})
             before={}
             for node in (b,c):
                 code,raw=node.request('GET','/api/node-health')
@@ -1066,16 +1087,16 @@ sys.exit(2)
                 # First target is also the access node. It delegates the
                 # download to another member and has no usable GitHub client.
                 first=b.mcp('call_capability',{'id':'device.update.install','arguments':{
-                    'device':'local','version':'1.2.4','provider_device':a.endpoint,
+                    'device':'local','version':alpha,'provider_device':a.endpoint,
                     'provider_connection':conn_a,'request_id':'5'*32}})
                 second=a.op('update-distribute',endpoint=c.endpoint,connection=conn_c,
-                            provider='local',version='1.2.4',request_id='6'*32)
+                            provider='local',version=alpha,request_id='6'*32)
                 self.assertEqual(first['provider']['device'],a.endpoint)
                 self.assertEqual(second['provider']['device'],a.endpoint)
                 self.assertEqual(first['request_id'],'5'*32)
                 self.assertEqual(second['request_id'],'6'*32)
                 again=a.op('update-distribute',endpoint=c.endpoint,connection=conn_c,
-                           provider='local',version='1.2.4',request_id='6'*32)
+                           provider='local',version=alpha,request_id='6'*32)
                 self.assertEqual(again['request_id'],second['request_id'])
                 # Both jobs were accepted, but no browser needs to remain
                 # connected. The provider must not restart during delivery.
@@ -1098,15 +1119,16 @@ sys.exit(2)
                 code,raw=node.request('GET','/api/node-health')
                 self.assertEqual(code,200)
                 health=json.loads(raw)
-                self.assertEqual(health['version'],'1.2.4')
+                self.assertEqual(health['version'],alpha)
                 for key in ('state_id','endpoint'):
                     self.assertEqual(health[key],before[node.endpoint][key])
                 self.assertTrue(health['mesh_ingress'])
                 self.assertFalse((node.home/'unexpected-release.log').exists())
-                self.assertEqual(json.loads((node.state/'updates/current.json').read_text())['version'],'1.2.4')
+                self.assertEqual(json.loads((node.state/'updates/current.json').read_text())['version'],alpha)
                 receipt=json.loads((node.state/'updates/incoming'/id/'receipt.json').read_text())
                 self.assertEqual(receipt['phase'],'complete')
-            self.assertEqual(downloads.read_text().splitlines(),['v1.2.4'])
+            self.assertTrue(startup_failure.is_file(), 'the first upload must exercise an SFTP startup disconnect')
+            self.assertEqual(downloads.read_text().splitlines(),['v'+alpha])
             # Model the provider's persisted crash window after the receiver
             # finished but before its terminal confirmation was saved.
             provider_record = a.state / 'updates/distributions' / ('5' * 32 + '.json')
@@ -1117,7 +1139,7 @@ sys.exit(2)
             pending.replace(provider_record)
             recovered = a.op('update-distribution-status', request_id='5' * 32)
             self.assertEqual(recovered['phase'], 'complete', recovered)
-            self.assertEqual(downloads.read_text().splitlines(), ['v1.2.4'])
+            self.assertEqual(downloads.read_text().splitlines(), ['v'+alpha])
             # A verified but nonstarting newer release must go through the
             # very same rollback path. Neither receiver may download it.
             release('1.2.5',broken=True)
@@ -1130,11 +1152,11 @@ sys.exit(2)
             code,raw=b.request('GET','/api/node-health')
             self.assertEqual(code,200)
             health=json.loads(raw)
-            self.assertEqual(health['version'],'1.2.4')
+            self.assertEqual(health['version'],alpha)
             self.assertEqual(health['state_id'],before[b.endpoint]['state_id'])
             self.assertEqual(health['endpoint'],before[b.endpoint]['endpoint'])
             self.assertFalse((b.home/'unexpected-release.log').exists())
-            self.assertEqual(downloads.read_text().splitlines(),['v1.2.4','v1.2.5'])
+            self.assertEqual(downloads.read_text().splitlines(),['v'+alpha,'v1.2.5'])
 
     @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
     def test_managed_archive_and_forwarded_sftp_keep_owner_leases(self):
@@ -1391,6 +1413,11 @@ sys.exit(2)
         self.assertTrue(all(d['device_name'] for d in entries.values()))
         files = a.mcp('browse_files', {'location': entries[b.endpoint]['storage_location']})
         self.assertEqual([f['name'] for f in files['entries']], ['remote-file.txt'])
+        selected = files['entries'][0]
+        location = {**remote_location, 'path': selected['path']}
+        location.update({key: selected[key] for key in ('object_id', 'path_error') if key in selected})
+        body = a.mcp('read_file', {'location': location})
+        self.assertEqual((body['text'], body['consistency']), ('fixture', 'snapshot'))
 
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:

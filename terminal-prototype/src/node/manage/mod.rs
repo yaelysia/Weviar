@@ -54,6 +54,7 @@ fn fields(v: &Value, keys: &[&str]) -> bool {
 }
 fn arguments(action: &str, params: &Value) -> Result<()> {
     let keys: &[&str] = match action {
+        "update-provider-catalog" if params.get("version").is_some() => &["version"],
         "status"
         | "update-check"
         | "update-provider-catalog"
@@ -334,7 +335,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
         "cloud-catalog" | "cloud-route" | "transfer-prepare" | "transfer-submit" | "transfer-receipt" |
         "resource-reserve" | "resource-confirm" | "resource-release" =>
             h.operate(&json!({"action":format!("storage-{action}"),"params":p})),
-        "update-provider-catalog" => h.operate(&json!({"action":"update-catalog"})),
+        "update-provider-catalog" => h.operate(&json!({"action":"update-catalog","version":p["version"]})),
         "update-provider-submit" | "update-provider-status" |
         "update-stage-prepare" | "update-stage-install" | "update-stage-status" =>
             h.operate(&json!({"action":action,"params":p})),

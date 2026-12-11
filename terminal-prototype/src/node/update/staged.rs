@@ -53,8 +53,8 @@ pub(crate) fn acquire(app:&Path,state:&Path,version:&str,target:&str)->Result<Ca
     version_key(version)?;
     let config=json_file(&app.join("wevia-release.json"))?;
     ensure!(config["repository"]==REPOSITORY,"发行配置不属于 Weviar。");
-    let (release,authenticated)=release(&format!("tags/v{version}"))?.context("所选正式发行不存在。")?;
-    ensure!(release_version(&release)?==version,"发行包与所选版本不一致。");
+    let (release,authenticated)=release(&format!("tags/v{version}"))?.context("所选发行不存在或尚未公开。")?;
+    release_version(&release,Some(version))?;
     let asset=release_asset(&release,&config,target,version)?;
     let package=Package{repository:REPOSITORY.into(),version:version.into(),target:target.into(),
         name:asset["name"].as_str().context("发行包名称无效。")?.into(),size:asset["size"].as_u64().context("发行包大小无效。")?,

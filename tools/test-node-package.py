@@ -407,7 +407,7 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
 def verify_component_switch(app, state, release, environment, origin, dashboard):
     """Stage two versions of this build, then switch with a live PTY and managed worker."""
     old_app = app / 'app'
-    major, minor, patch = map(int, release['version'].split('.'))
+    major, minor, patch = map(int, release['version'].partition('-')[0].split('.'))
     version = f'{major}.{minor}.{patch + 1}'
     slot = f'v{version}-' + 'a' * 32
     staged = state / 'updates/versions' / slot / 'app'
@@ -741,7 +741,7 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
     print('Native-only package passed startup, management, PTY, SSE, browsing and copy.', flush=True)
 
 
-def verify(package, require_rclone=False, browser=False):
+def verify(package, require_rclone=False, browser=False, smoke=False):
     windows = os.name == 'nt'
     launcher = 'Wevia.exe' if windows else 'wevia'
     with tempfile.TemporaryDirectory(prefix='wevia-package-check-') as folder, report_package_logs(Path(folder)):
@@ -795,6 +795,7 @@ def verify(package, require_rclone=False, browser=False):
         legacy_content = f'{MANAGED}\n{invocation} devices\n'
         legacy_skill.write_text(legacy_content, encoding='utf-8-sig')
         personal = b'Personal skill with the same name.'
+        (legacy_skill.parent/'personal.md').write_bytes(personal)
         claude_skill.write_bytes(personal)
         codex_refs=codex_skill.parent/'references'
         codex_refs.mkdir(parents=True)
@@ -829,17 +830,30 @@ def verify(package, require_rclone=False, browser=False):
         command = [str(app / launcher)]
         opener = build_opener(ProxyHandler({}))
         component = json.loads((app / 'app/wevia-capabilities.json').read_text(encoding='utf-8'))['agent.claude-code.console']
-        with socket.socket() as available:
-            available.bind(('127.0.0.1', component['port']))
+        if not smoke:
+            with socket.socket() as available:
+                available.bind(('127.0.0.1', component['port']))
         try:
-            verify_without_python(app / 'app', command, environment, root, opener, origin, bundled_rclone)
+            if not smoke:
+                verify_without_python(app / 'app', command, environment, root, opener, origin, bundled_rclone)
             state.mkdir(exist_ok=True)
+            if smoke:
+                (state / 'receiver.json').write_text('{"enabled": false}', encoding='utf-8')
             (state / 'node.pid').write_text('incomplete')
             subprocess.run(command + ['start', '--state', str(state)], env=environment,
                            capture_output=True, check=True, timeout=45)
             with opener.open(origin + '/api/nodes', timeout=5) as response:
                 panel = json.load(response)
             assert panel['local']['version'] == release['version'], panel['local']['version']
+            if smoke:
+                with opener.open(origin + '/api/node-health', timeout=5) as response:
+                    health = json.load(response)
+                assert health['protocol'] == 1 and health['version'] == release['version'] and health['state_id'], health
+                verify_page_assets(opener, origin, app / 'app/web')
+                if bundled_rclone:
+                    subprocess.run([str(rclone), 'version'], env=environment, check=True, timeout=10, capture_output=True)
+                print(f'{launcher} {release["version"]} passed package smoke tests.')
+                return
             deadline = time.monotonic() + 15
             while 'terminal.sessions' not in panel['local']['capabilities']:
                 if time.monotonic() >= deadline:
@@ -862,7 +876,11 @@ def verify(package, require_rclone=False, browser=False):
             assert panel['agent_skills'] == ['codex'], panel['agent_skills']
             expected = source_skill.read_text(encoding='utf-8').replace('__WORKBENCH_COMMAND__', invocation)
             assert codex_skill.read_text(encoding='utf-8') == expected
-            assert legacy_skill.read_text(encoding='utf-8-sig') == legacy_content
+            assert not legacy_skill.parent.exists(), 'The retired managed skill is still discoverable.'
+            data_home = root/'ClaudeWorkbench' if windows else root/'.local/share/claude-workbench'
+            retired, = (data_home/'retired-skills').glob('skill-*/previous')
+            assert (retired/'SKILL.md').read_text(encoding='utf-8-sig') == legacy_content
+            assert (retired/'personal.md').read_bytes() == personal
             assert claude_skill.read_bytes() == personal
             assert not (claude_skill.parent/'references').exists()
             for reference in references:
@@ -1065,6 +1083,7 @@ if __name__ == '__main__':
     parser.add_argument('package', type=Path)
     parser.add_argument('--require-rclone', action='store_true', help='Require and exercise the bundled storage component.')
     parser.add_argument('--browser', action='store_true', help='Exercise the packaged UI with host Node.js 24 and Chrome (Linux CI).')
+    parser.add_argument('--smoke', action='store_true', help='Check isolated startup, version, health and packaged page assets only.')
     args = parser.parse_args()
     if os.name == 'nt':
         # A descendant retaining a Windows pipe can keep communicate() blocked
@@ -1072,7 +1091,7 @@ if __name__ == '__main__':
         import faulthandler
         faulthandler.dump_traceback_later(180, repeat=True)
     try:
-        verify(args.package.resolve(), args.require_rclone, args.browser)
+        verify(args.package.resolve(), args.require_rclone, args.browser, args.smoke)
     finally:
         if os.name == 'nt':
             faulthandler.cancel_dump_traceback_later()
