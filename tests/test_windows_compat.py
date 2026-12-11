@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import zipfile
 
-from tests.test_wevia_update import WINDOWS_NODE, available_port
+from tests.test_wevia_update import LEGACY_VERSION, WINDOWS_NODE, available_port
 import wevia_update as update
 from wevia_platform import ARCH
 
@@ -122,7 +122,7 @@ try {
                     state.mkdir()
                     (old/'workbench-node.ps1').write_text(WINDOWS_NODE, encoding='utf-8-sig')
                     shutil.copyfile(update.ROOT/'wevia-update.ps1', old/'wevia-update.ps1')
-                    (old/'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'node_runtime': 'legacy'}))
+                    (old/'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}))
                     shutil.copy2(fixture, state/'pigeons.exe')
                     (state/'ssh_ed25519').write_text('fixture')
                     (state/'receiver.json').write_text(json.dumps({'port':22, 'enabled':False, 'member_gateway':True}))

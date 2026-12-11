@@ -918,10 +918,14 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         capability = target.serve_agent_component()
         source_id, target_id = 'a' * 64, 'b' * 64
         _, manage, connection, connections = self.pair_nodes(target, capability)
+        # Discovery owns one persistent channel; management opens its own
+        # channel once and reuses it for both reads and writes.
+        self.assertEqual(connections.read_text().splitlines(), ['channel'])
         self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'target')
+        self.assertEqual(connections.read_text().splitlines(), ['channel', 'channel'])
         manage(target_id, 'rename', {'name': 'renamed target'}, connection)
         self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'renamed target')
-        self.assertEqual(connections.read_text().splitlines(), ['channel'])
+        self.assertEqual(connections.read_text().splitlines(), ['channel', 'channel'])
         self.assertEqual(manage('local', 'status')['name'], 'source')
 
         job = '1' * 32
