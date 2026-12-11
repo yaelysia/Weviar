@@ -779,6 +779,8 @@ def verify(package, require_rclone=False, browser=False):
                               'libworkbench_terminal_prototype.dylib' if sys.platform == 'darwin' else
                               'libworkbench_terminal_prototype.so')
             assert (app / 'app/terminal-bin' / arch / native_library).is_file(), 'Packaged Rust system library is missing.'
+            network = app / 'app/tool-bin' / arch / ('weviar-pigeons.exe' if windows else 'weviar-pigeons')
+            assert network.is_file() and os.access(network, os.X_OK), 'Packaged resident transport is missing.'
             rclone = app / 'app/tool-bin' / arch / ('rclone.exe' if windows else 'rclone')
             bundled_rclone = rclone.is_file() and os.access(rclone, os.X_OK)
             if require_rclone and not bundled_rclone:

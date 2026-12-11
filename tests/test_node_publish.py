@@ -42,6 +42,7 @@ class PublishPackageTest(unittest.TestCase):
             for executable in ('workbench' + suffix, 'workbench-terminal' + suffix, library):
                 archive.writestr(f'app/terminal-bin/{native_target}/{executable}', b'native fixture')
             archive.writestr(f'app/tool-bin/{native_target}/rclone{suffix}', b'rclone fixture')
+            archive.writestr(f'app/tool-bin/{native_target}/weviar-pigeons{suffix}', b'network fixture')
 
     def test_only_stable_version_increases_are_selected(self):
         for before, after, expected in [('0.8.30', '0.9.0', True), ('0.9.9', '0.9.10', True),
