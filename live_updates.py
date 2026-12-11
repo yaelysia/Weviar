@@ -301,28 +301,33 @@ class ProjectSource:
         value = {**previous, 'id':self.project_id, 'now':wb.now()}
         if time.monotonic() >= self.next_metadata or self.metadata_revision != METADATA_REVISION:
             value.update(session_title=wb.sessions.title(self.project_id),draft=not wb.sessions.has_conversation(self.project_id),
-                         local_changes=wb.local_changes.for_view(self.project_id), updates=updater.status(self.project_id),
+                         updates=updater.status(self.project_id),
                          model_catalog=model_catalog.status(self.project_id))
+            if not wb.NODE_STATE:
+                value["local_changes"] = wb.local_changes.for_view(self.project_id)
             self.next_metadata = time.monotonic() + 1
             self.metadata_revision = METADATA_REVISION
         sources = {
             'state':('state.json', lambda:wb.state(self.project_id)),
             'config':(wb.folder(wb.sessions.project_id(self.project_id))/'config.json', lambda:wb.config(self.project_id)),
             'messages':('messages.jsonl', lambda:session_service.live_messages(self.project_id)),
-            'changes':(wb.folder(wb.sessions.project_id(self.project_id))/'changes.json', lambda:wb.read(wb.folder(wb.sessions.project_id(self.project_id))/'changes.json', [])),
-            'sync':(wb.folder(wb.sessions.project_id(self.project_id))/'sync.json', lambda:wb.sync_merge.current(wb.sessions.project_id(self.project_id))),
-            'sync_task':(wb.folder(wb.sessions.project_id(self.project_id))/'sync-task.json', lambda:wb.read(wb.folder(wb.sessions.project_id(self.project_id))/'sync-task.json')),
-            'cloud_diff':(wb.folder(wb.sessions.project_id(self.project_id))/'cloud-diff.json', lambda:wb.read(wb.folder(wb.sessions.project_id(self.project_id))/'cloud-diff.json',{})),
-            'project_sync':(wb.folder(wb.sessions.project_id(self.project_id))/'project-sync.json',lambda:__import__('project_sync').status(self.project_id)),
             'usage_ledger':(wb.STATE/'usage-ledger.json',lambda:__import__('usage_ledger').cached()),
-            'cache_management':(wb.folder(wb.sessions.project_id(self.project_id))/'cache-management.json',lambda:__import__('cache_manager').status(self.project_id)),
             'activity':('activity-stamp.json', lambda:session_service.session_activity(self.project_id)),
             'context':('context.json', lambda:wb.read(self.base/'context.json')),
             'runtime':('runtime.json', lambda:wb.read(self.base/'runtime.json')),
             'awaiting_cli_ids':('awaiting-cli',lambda:[p.name for p in (self.base/'awaiting-cli').glob('*')]),
             'pending_message_ids':('outbox', lambda:[p.stem for p in (self.base/'outbox').glob('*.json')]),
-            'sync_waiting_message_ids':('outbox',lambda:[p.stem for p in (self.base/'outbox').glob('*.json') if wb.read(p, {}).get('sync_before')]),
         }
+        if not wb.NODE_STATE:
+            sources.update({
+                'changes':(wb.folder(wb.sessions.project_id(self.project_id))/'changes.json', lambda:wb.read(wb.folder(wb.sessions.project_id(self.project_id))/'changes.json', [])),
+                'sync':(wb.folder(wb.sessions.project_id(self.project_id))/'sync.json', lambda:wb.sync_merge.current(wb.sessions.project_id(self.project_id))),
+                'sync_task':(wb.folder(wb.sessions.project_id(self.project_id))/'sync-task.json', lambda:wb.read(wb.folder(wb.sessions.project_id(self.project_id))/'sync-task.json')),
+                'cloud_diff':(wb.folder(wb.sessions.project_id(self.project_id))/'cloud-diff.json', lambda:wb.read(wb.folder(wb.sessions.project_id(self.project_id))/'cloud-diff.json',{})),
+                'project_sync':(wb.folder(wb.sessions.project_id(self.project_id))/'project-sync.json',lambda:__import__('project_sync').status(self.project_id)),
+                'cache_management':(wb.folder(wb.sessions.project_id(self.project_id))/'cache-management.json',lambda:__import__('cache_manager').status(self.project_id)),
+                'sync_waiting_message_ids':('outbox',lambda:[p.stem for p in (self.base/'outbox').glob('*.json') if wb.read(p, {}).get('sync_before')]),
+            })
         for key,(name,load) in sources.items():
             version = file_version(self.base/name)
             if key not in value or self.versions.get(key) != version:
@@ -342,7 +347,7 @@ class ProjectSource:
             value['quota'] = wb.read(wb.STATE/'quota.json')
             self.versions['quota'] = quota_version
         if time.monotonic() >= self.next_jobs or 'jobs' not in value:
-            value['jobs'] = session_service.live_jobs(self.project_id)
+            value['jobs'] = [] if wb.NODE_STATE else session_service.live_jobs(self.project_id)
             value['codex_questions'] = __import__('codex_tasks').questions_for(self.project_id)
             value['github_watches'] = wb.github_watches(self.project_id)
             self.next_jobs = time.monotonic() + 1
@@ -389,7 +394,7 @@ class ProjectView:
             return 'snapshot', value
         patch = {'now':value['now']}
         for key in ('config','changes','local_changes','sync','sync_task','cloud_diff','project_sync','usage_ledger','cache_management','activity','context','runtime','updates','model_catalog','jobs','codex_questions','github_watches','pending_message_ids','awaiting_cli_ids','sync_waiting_message_ids','quota','session_title','draft'):
-            if value[key] != previous.get(key):
+            if key in value and value[key] != previous.get(key):
                 patch[key] = value[key]
         old, new = previous.get('state',{}), value['state']
         same_session = old.get('session_id') == new.get('session_id')

@@ -17,6 +17,23 @@ from tests import test_dashboard as fixtures
 
 
 class AgentConsoleTest(unittest.TestCase):
+    def test_user_mcp_install_uses_official_cli_and_preserves_conflicting_name(self):
+        url=f'http://127.0.0.1:{wevia_update.PORT}/mcp'
+        with tempfile.TemporaryDirectory() as directory, patch.dict(wevia_claude.os.environ,{'CLAUDE_CONFIG_DIR':directory}), \
+                patch.object(wevia_claude,'cli_path',return_value='claude'), patch.object(wevia_claude,'cli_query') as cli:
+            cli.return_value.returncode=0
+            wevia_claude.install_user_mcp()
+            cli.assert_called_once_with('claude',['mcp','add','--scope','user','--transport','http','wevia',url])
+            cli.return_value.returncode=1
+            path=Path(directory)/'.claude.json'
+            for address in (url,'https://example.org/mcp'):
+                path.write_text(wevia_claude.json.dumps({'mcpServers':{'wevia':{'type':'http','url':address}}}))
+                if address==url:
+                    wevia_claude.install_user_mcp()
+                else:
+                    with self.assertRaises(ValueError):
+                        wevia_claude.install_user_mcp()
+
     def test_auth_requires_an_explicit_login_status(self):
         for code, json_text in ((0, '{}'), (0, '{"loggedIn":"true"}'), (1, '{"loggedIn":true}')):
             with self.subTest(code=code, auth=json_text), patch.object(wevia_claude, 'cli_path', return_value='claude'), \
@@ -62,8 +79,7 @@ class AgentConsoleTest(unittest.TestCase):
                    'root':str(wevia_claude.ROOT), 'state':str(Path('unused').resolve()), 'version':wevia_update.VERSION}
         with patch.object(wevia_claude, 'cli_path', return_value='claude'), \
                 patch.object(wevia_claude.getpass, 'getuser', return_value='me'), \
-                patch.object(wevia_claude.capabilities, 'component_json', return_value=current), \
-                patch.object(wevia_claude.capabilities, 'component_ready', return_value=True), \
+                patch('wevia_console.health', return_value=current), \
                 patch.object(wevia_claude.subprocess, 'run', side_effect=[
                     subprocess.CompletedProcess([], 0, '1.0', ''),
                     subprocess.CompletedProcess([], 0, '{"loggedIn":true}', '')]):

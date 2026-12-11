@@ -76,6 +76,9 @@ impl Drop for Server{
 }
 
 fn receive(state:&Path,mut socket:TcpStream,stop:&AtomicBool)->Result<()>{
+    // Accepted sockets can inherit the listener's nonblocking mode on macOS.
+    // Authentication and the stream pumps use blocking I/O with explicit deadlines.
+    socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(AUTH_TIMEOUT))?;
     socket.set_write_timeout(Some(AUTH_TIMEOUT))?;
     socket.set_nodelay(true)?;
@@ -270,7 +273,9 @@ mod tests{
         let server=Server::start(tmp.path())?;
         let mut socket=TcpStream::connect((Ipv4Addr::LOCALHOST,server.port()))?;
         socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-        socket.write_all(format!("{}S{}","0".repeat(32),"a".repeat(32)).as_bytes())?;
+        socket.write_all("0".repeat(32).as_bytes())?;
+        thread::sleep(Duration::from_millis(60));
+        socket.write_all(format!("S{}","a".repeat(32)).as_bytes())?;
         assert_eq!(socket.read(&mut [0u8;1])?,0);
         assert!(!tmp.path().join("storage-reservations").join("0".repeat(32)).exists());
         Ok(())

@@ -463,7 +463,8 @@ impl Transport {
             "状态目录无法表示为 SSH 配置。");
         let identity=identity.replace('%',"%%");
         let known=known.replace('%',"%%");
-        let body=format!("Host peer\n    HostName {endpoint}\n    HostKeyAlias {alias}\n    User {user}\n    ProxyCommand {command}\n    IdentityFile \"{identity}\"\n    UserKnownHostsFile \"{known}\"\n    IdentitiesOnly yes\n    BatchMode yes\n    {policy}\n    ConnectTimeout 22\n    ServerAliveInterval 15\n    ServerAliveCountMax 2\n");
+        let connect_timeout = if target.is_some() { super::mesh_gateway::SSH_CONNECT_TIMEOUT_SECS } else { 22 };
+        let body=format!("Host peer\n    HostName {endpoint}\n    HostKeyAlias {alias}\n    User {user}\n    ProxyCommand {command}\n    IdentityFile \"{identity}\"\n    UserKnownHostsFile \"{known}\"\n    IdentitiesOnly yes\n    BatchMode yes\n    {policy}\n    ConnectTimeout {connect_timeout}\n    ServerAliveInterval 15\n    ServerAliveCountMax 2\n");
         if fs::read(&config).ok().as_deref() != Some(body.as_bytes()) {
             atomic(&config, body.as_bytes(), false)?;
         }

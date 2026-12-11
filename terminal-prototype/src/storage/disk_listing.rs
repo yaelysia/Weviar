@@ -15,7 +15,7 @@ fn error(e: impl std::fmt::Display) -> io::Error { io::Error::other(e.to_string(
 struct Quota;
 impl Quota {
     fn acquire() -> Option<Self> {
-        RESERVED.try_update(Ordering::AcqRel,Ordering::Acquire,|n|
+        RESERVED.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
             (n <= GLOBAL_BYTES - SNAPSHOT_BYTES).then_some(n + SNAPSHOT_BYTES)).ok().map(|_|Self)
     }
 }

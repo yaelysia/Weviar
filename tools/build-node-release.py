@@ -172,15 +172,22 @@ def bundle_rclone(output, arch):
     archive_file(output, license_path, f'app/tool-bin/{arch}/RCLONE-LICENSE.txt')
 
 
+def node_dashboard():
+    return (ROOT / 'cc.html').read_text(encoding='utf-8')
+
+
 def application_files():
     tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT).decode('utf-8').split('\0')
     modules = {name for name in tracked if '/' not in name and name.endswith('.py') and name != 'workbench_node.py'}
+    modules.difference_update({'project_sync.py','sync_merge.py','mutagen_backend.py','sync_tasks.py',
+                               'local_changes.py','cloud_changes.py','cache_manager.py','fixed_data.py','verification.py'})
     selected = {'wevia-release.json', 'wevia-capabilities.json', 'wevia-mcp-tools.json', 'nodes.html', 'dashboard.html'}
     for page in ('nodes.html', 'dashboard.html'):
-        html = (ROOT / page).read_text(encoding='utf-8')
+        html = node_dashboard() if page == 'dashboard.html' else (ROOT / page).read_text(encoding='utf-8')
         selected.update(re.findall(r'(?:src|href)="/(?:assets/)?([\w.-]+\.(?:js|css))"', html))
-    selected.discard('markdown-it.min.js')  # The dashboard serves this from vendor/.
-    pending = ['wevia_update.py', 'dashboard.py', 'wevia_claude.py', 'remote_session.py']
+    selected.difference_update({'markdown-it.min.js','xterm.js','xterm.css'})
+    pending = ['wevia_update.py', 'dashboard.py', 'wevia_claude.py', 'remote_session.py', 'cc_terminal.py',
+               'cc_history_migration.py']
     while pending:
         name = pending.pop()
         if name in selected:
@@ -247,7 +254,10 @@ def build(path, arch, binaries, with_rclone=False):
             archive_file(output, ROOT / 'NODE-README.md', 'README.md')
             for name, source in sorted(files.items()):
                 prefix = 'app/web/' if source.suffix in WEB_TYPES else 'app/'
-                archive_file(output, source, prefix + name)
+                if name == 'dashboard.html':
+                    output.writestr(prefix + name,node_dashboard().encode('utf-8'))
+                else:
+                    archive_file(output, source, prefix + name)
             for name in ('workbench', 'workbench-terminal'):
                 artifact = name + extension
                 archive_file(output, binaries / artifact, f'app/terminal-bin/{arch}/{artifact}', executable=True)
@@ -255,7 +265,7 @@ def build(path, arch, binaries, with_rclone=False):
             archive_file(output, binaries / library, f'app/terminal-bin/{arch}/{library}', executable=True)
             for name in NATIVE_TLS_LICENSES:
                 archive_file(output, ROOT / 'vendor/native-tls' / name, 'app/licenses/' + name)
-            for name in ('markdown-it.min.js', 'markdown-it.LICENSE', 'markdown-it.json'):
+            for name in ('markdown-it.min.js', 'markdown-it.LICENSE', 'markdown-it.json', 'xterm.js','xterm.css','xterm.LICENSE'):
                 archive_file(output, ROOT / 'vendor' / name, 'app/web/vendor/' + name)
             skill = ROOT / 'skills/weviar'
             references = sorted((skill/'references').glob('*.md'))

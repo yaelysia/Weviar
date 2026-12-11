@@ -77,17 +77,17 @@ def view(project, identifier=None):
     identifier = sessions.validate_id(identifier)
     history = initial_history(project, identifier)
     jobs = []
-    for route in sessions.runtimes(project):
+    for route in ([] if w.NODE_STATE else sessions.runtimes(project)):
         jobs.extend({k:v for k,v in row.items() if k!='result'} for row in w.jobs(route)
                     if (row.get('session_id') or original) == identifier)
     return {'id': project, 'route_id': None, 'historical': True, 'config': w.config(project),
             'state': {'phase': 'history', 'session_id': identifier, 'cli_alive': False, 'connected': True},
             'messages': history['messages'], 'jobs': jobs, 'activity': {'tools': [], 'tasks': [], 'context': None},
             'context': None, 'history_page': {k:v for k,v in history.items() if k!='messages'},
-            'pending_message_ids': [], 'changes': w.read(w.folder(project)/'changes.json', []),
+            'pending_message_ids': [], **({} if w.NODE_STATE else {'changes': w.read(w.folder(project)/'changes.json', []),
             'local_changes': w.local_changes.for_view(project),
             'project_sync':__import__('project_sync').status(project),
-            'sync': w.sync_merge.current(project), 'updates': __import__('updater').status(project),
+            'sync': w.sync_merge.current(project)}), 'updates': __import__('updater').status(project),
             'model_catalog':__import__('model_catalog').status(project), 'now': w.now()}
 
 

@@ -54,7 +54,9 @@ async function check() {
     assert.equal(get('devices').children.flatMap(group => group.children.filter(row => row.className.startsWith('device-button'))).length, 2);
     const actions = () => get('capabilities').children.map(row => row.children[1]?.textContent);
     assert.ok(actions().includes('打开终端'));
-    assert.ok(actions().includes('打开同步协作台'));
+    assert.ok(!actions().includes('打开同步协作台'), '退役的协作台不能作为旧设备的回退入口');
+    assert.equal(run('canOpenClaude({endpoint,result:{node:{capabilities:[]}}})'), false);
+    assert.equal(run('canOpenClaude({endpoint,result:{node:{capabilities:["agent.claude-code.console"]}}})'), true);
 
     const gossip = 'b'.repeat(64);
     reply = {...reply, directory: [{id:gossip, name:'仅发现', platform:'linux', capabilities:[]}]};

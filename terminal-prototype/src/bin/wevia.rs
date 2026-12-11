@@ -252,7 +252,7 @@ fn launch() -> Result<()> {
             peers.install_cli_devices()?;
             println!(
                 "{}",
-                node::components::install_skill(&selected, &state, agent)?
+                node::components::install_agent(&selected, &state, agent, node::LocalNode::new()?.port)?
             );
             Ok(())
         }

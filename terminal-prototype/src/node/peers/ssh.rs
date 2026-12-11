@@ -169,7 +169,16 @@ impl Peers {
     }
 
     pub(super) fn probe(&self, id: &str, user: &str, token: &str) -> Result<Value> {
-        let control_port = peer_control_port(&self.checked(&lock(&self.inner), id, user, token)?.entry);
+        let (control_port, timeout) = {
+            let reg = lock(&self.inner);
+            let entry = &self.checked(&reg, id, user, token)?.entry;
+            let timeout = if entry["mesh_member"].is_string() {
+                super::super::mesh_gateway::SSH_PROBE_TIMEOUT_SECS
+            } else {
+                30
+            };
+            (peer_control_port(entry), timeout)
+        };
         let port = control_port.unwrap_or(self.port);
         let fallback_port = control_port.unwrap_or(18769);
         let native = self.ssh(id, user, token)?;
@@ -181,13 +190,13 @@ impl Peers {
             port,
             "/api/node-info",
             None,
-            Duration::from_secs(30),
+            Duration::from_secs(timeout),
         );
         let (status, value, route, shared) = match shared {
             Ok(Reply(status, raw, route)) => (status, as_json(&raw)?, route.to_owned(), true),
             Err(_) => {
                 self.checked(&lock(&self.inner), id, user, token)?;
-                let (status,bytes,err)=legacy(&native,&["-n","-T","peer",&format!("curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:{fallback_port}/api/node-info")],None,30,|| self.checked(&lock(&self.inner),id,user,token).is_err())?;
+                let (status,bytes,err)=legacy(&native,&["-n","-T","peer",&format!("curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:{fallback_port}/api/node-info")],None,timeout,|| self.checked(&lock(&self.inner),id,user,token).is_err())?;
                 ensure!(
                     status.code() != Some(255),
                     "SSH 握手或登录失败，请检查对端接入和公钥授权。"

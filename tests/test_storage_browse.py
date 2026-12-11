@@ -357,7 +357,7 @@ class StorageBrowseTest(unittest.TestCase):
     def test_windows_drive_root_matches_canonical_browse_path(self):
         from types import SimpleNamespace
         fake_windll = SimpleNamespace(kernel32=SimpleNamespace(GetLogicalDrives=lambda: 1 << 2))
-        with patch.object(storage, 'WINDOWS', True), patch.object(storage, 'Path', PureWindowsPath), patch(
+        with patch('wevia_platform.WINDOWS', True), patch.object(storage, 'WINDOWS', True), patch.object(storage, 'Path', PureWindowsPath), patch(
                 'ctypes.windll', fake_windll, create=True):
             roots = storage.mount_points()
             self.assertEqual(roots, [str(PureWindowsPath('C:/'))])

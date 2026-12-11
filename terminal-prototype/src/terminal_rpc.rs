@@ -14,6 +14,36 @@ fn object(stream:&mut TcpStream)->io::Result<Value> {
     serde_json::from_slice(&read_bounded_frame(stream,65536)?).map_err(io::Error::other)
 }
 pub(super) fn handle(op:&str,id:&str,stream:&mut TcpStream,entries:&Registry)->io::Result<String> {
+    if op == "cc-open" {
+        if !valid_id(id) { return Err(error("Invalid Claude session key")); }
+        let args = object(stream)?;
+        let cwd = Path::new(args["cwd"].as_str().unwrap_or(""));
+        let program = Path::new(args["program"].as_str().unwrap_or(""));
+        if !cwd.is_absolute() || !cwd.is_dir() || !program.is_absolute() || !program.is_file() {
+            return Err(error("Invalid Claude executable or working directory"));
+        }
+        let mut registry = entries.lock().unwrap();
+        for (key, entry) in registry.iter() {
+            if entry.claude_key.as_deref() == Some(id) && entry.session.lock().unwrap().try_wait()?.is_none() {
+                return Ok(json!({"id":key,"pid":entry.pid}).to_string());
+            }
+        }
+        let mut cmd = portable_pty::CommandBuilder::new(program);
+        cmd.cwd(cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("CLAUDE_CODE_FORCE_SESSION_PERSISTENCE", "1");
+        for arg in args["argv"].as_array().ok_or_else(||error("Missing Claude arguments"))? {
+            cmd.arg(arg.as_str().ok_or_else(||error("Invalid Claude argument"))?);
+        }
+        let session = Session::start(cmd, size(&args)?).map_err(|err|error(&err.to_string()))?;
+        let key = nonce::<8>()?;
+        let pid = session.process_id().unwrap_or(0);
+        registry.insert(key.clone(),Arc::new(Entry {
+            session:Mutex::new(session),pid,claude_key:Some(id.to_owned()),
+            viewer:Mutex::new(None),agent_input:Mutex::new(None),
+        }));
+        return Ok(json!({"id":key,"pid":pid}).to_string());
+    }
     if op=="agent-new" {
         let args=object(stream)?;
         let mut command=shell();
@@ -27,13 +57,40 @@ pub(super) fn handle(op:&str,id:&str,stream:&mut TcpStream,entries:&Registry)->i
         let id=nonce::<8>()?;
         let pid=session.process_id().unwrap_or(0);
         entries.lock().unwrap().insert(id.clone(),Arc::new(Entry{
-            session:Mutex::new(session),pid,viewer:Mutex::new(None),agent_input:Mutex::new(None),
+            session:Mutex::new(session),pid,claude_key:None,viewer:Mutex::new(None),agent_input:Mutex::new(None),
         }));
         return Ok(json!({"id":id,"pid":pid,"attached":false}).to_string());
     }
     if !valid_id(id) {return Err(error("Invalid terminal session ID"));}
-    let entry=entries.lock().unwrap().get(id).cloned().ok_or_else(||error("Session already ended"))?;
+    let entry=entries.lock().unwrap().get(id).cloned();
+    if entry.is_none() && matches!(op, "cc-screen" | "cc-stop") {
+        return Ok(json!({"ended":true}).to_string());
+    }
+    let entry=entry.ok_or_else(||error("Session already ended"))?;
+    if op.starts_with("cc-") && entry.claude_key.is_none() {return Err(error("Not a Claude terminal"));}
     let result=match op {
+        "cc-screen"=>{
+            let args=object(stream)?;
+            let mut attachment=entry.session.lock().unwrap().attach();
+            let frame=attachment.next_frame(Duration::ZERO).ok_or_else(||error("No terminal frame"))?;
+            let (rows,cols)=frame.screen.size();
+            let screen=(args["revision"].as_u64()!=Some(frame.revision)).then(||frame.screen.state_formatted().to_string());
+            json!({"revision":frame.revision,"screen":screen,
+                   "rows":rows,"cols":cols,"ended":frame.output_closed})
+        }
+        "cc-stop"=>{
+            // Let Claude flush the transcript and run SessionEnd. Do not kill a
+            // process that still needs a native confirmation.
+            let mut session=entry.session.lock().unwrap();
+            session.write(b"\x03")?;
+            thread::sleep(Duration::from_millis(180));
+            if session.try_wait()?.is_none() { session.write(b"\x04")?; }
+            let until=std::time::Instant::now()+Duration::from_millis(1800);
+            while session.try_wait()?.is_none() && std::time::Instant::now()<until {
+                thread::sleep(Duration::from_millis(60));
+            }
+            json!({"ended":session.try_wait()?.is_some()})
+        }
         "agent-read"=>{
             let mut attachment=entry.session.lock().unwrap().attach();
             let frame=attachment.next_frame(Duration::ZERO).ok_or_else(||error("No terminal frame"))?;
@@ -43,7 +100,7 @@ pub(super) fn handle(op:&str,id:&str,stream:&mut TcpStream,entries:&Registry)->i
                 "cursor":{"row":row,"col":col},"output_closed":frame.output_closed,"output_error":frame.output_error,
                 "attached":entry.viewer.lock().unwrap().is_some()})
         }
-        "agent-write"=>{
+        "agent-write" | "cc-write"=>{
             let data=read_bounded_frame(stream,8192)?;
             if data.is_empty(){return Err(error("Empty terminal input"));}
             let mut sender=entry.agent_input.lock().unwrap();
@@ -67,7 +124,7 @@ pub(super) fn handle(op:&str,id:&str,stream:&mut TcpStream,entries:&Registry)->i
                 Err(mpsc::TrySendError::Disconnected(_))=>return Err(error("Terminal input is closed")),
             }
         }
-        "agent-resize"=>{
+        "agent-resize" | "cc-size"=>{
             let args=object(stream)?;
             entry.session.lock().unwrap().resize(size(&args)?).map_err(|e|error(&e.to_string()))?;
             json!({"id":id,"accepted":true,"rows":args["rows"],"cols":args["cols"]})

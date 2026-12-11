@@ -139,7 +139,7 @@ D0 将 download 末尾的完整性校验提取为内部 verify_archive，保持�
 
 ## D6 Windows 与归档补完
 
-- Windows 使用系统 Win32-OpenSSH sftp-server.exe，节点启动回环限定的受管流入口，当前有效资源 grant 的随机编号是数据会话凭证。通过原来绑定成员和主机密钥的 SSH direct-tcpip (-W) 转发，不经过远端 exec 的持续 stdin，不修改 sshd 配置。实际 SFTP 仍由已有 native gate/Job/租约管理；只读 grant 使用 -R。Unix 保留原直接子系统包装入口，转发流也用于受管归档。未安装系统 SFTP 或无法创建流入口的 Windows 节点不公布该能力。
+- Windows 使用系统 Win32-OpenSSH sftp-server.exe，节点启动回环限定的受管流入口。连接通过原来绑定成员和主机密钥的 SSH direct-tcpip (`-W`) 转发，沿用现有的成员签名认证和实际进程租约。只读占用使用 `-R`。支持数据流 v2 的 Unix 节点也由所属节点启动 SFTP 和归档接收器，使二者按同一节点账户的进程环境运行。Unix 保留旧成员的直接子系统路径。未安装系统 SFTP 或无法创建流入口的 Windows 节点不公布该能力。
 - 归档优化仍由旧 Rclone archive/helper/controller 路径完成。将接收器独立 nonce/worker.lock/实际 writer lease 挂接到目标 grant，释放与取消同时检查真实接收进程。临时路径证明按预先生成的精确随机文件名占用，与本机和其他成员任务仲裁；证明结束后回收，实际文件仍受原 grant 保护。没有受管归档能力的旧节点保持已有行为，新节点仅在明确的写入前拒绝时走原 SFTP。Windows 路径证明追加文件所有者及 DACL 比对。
 - 新增 Linux 实际 SSH 转发/SFTP 的二进制数据、只读会话、释放后拒绝旧凭证、真实小文件归档 materializer、写入时资源冲突、归档字节与临时文件回收用例。真实 Windows 跨设备和服务器 ACL 行为以新增针对性测试及对应实机结果为准。
 

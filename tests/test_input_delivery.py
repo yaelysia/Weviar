@@ -167,6 +167,8 @@ class InputDeliveryTest(unittest.TestCase):
         remote.save(self.control/'session.json', old)
         with self.assertRaisesRegex(ValueError, '旧版输入协议'):
             self.dispatch('message', message=self.message)
+        notification = {**self.message, 'origin': 'github_event', 'expected_session_id': SID}
+        self.assertEqual(self.dispatch('message', message=notification), {'queued': False})
         self.assertFalse((self.control/'inbox'/(MID+'.json')).exists())
         remote.save(self.control/'session.json', self.state)
         remote.claim_input(self.control, self.queued(), self.state)

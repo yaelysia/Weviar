@@ -6,13 +6,13 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import bridge
 
 LOCK=threading.Lock()
 PORTS={'direct':16082,'proxy':16081}
-REMOTE=r'''
+BROWSER_WINDOW=r'''
 import ctypes,ctypes.util,json,os,subprocess,time,urllib.request
 from pathlib import Path
 
@@ -104,6 +104,8 @@ def browser_window():
         return reused
     finally:x.XCloseDisplay(connection)
 
+'''
+REMOTE=BROWSER_WINDOW+r'''
 # Keep the vendor viewer unchanged. This entry clears the transient password
 # fragment immediately after noVNC reads it; it never enters an HTTP URL/log.
 web=Path('/usr/share/novnc')
@@ -167,6 +169,43 @@ def tunnel_ready(route):
     bridge.command(['/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
         '-NoLogo','-NoProfile','-NonInteractive','-Command',
         f"$ErrorActionPreference='Stop'; (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:{PORTS[route]}/workbench-vnc.html -TimeoutSec 2).StatusCode"],timeout=6)
+
+
+def node_viewers(state):
+    """Viewer addresses are owned by the execution account, never supplied by a page."""
+    try:
+        config=json.loads((Path(state)/'browser-viewer.json').read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(config,dict):
+        raise ValueError('浏览器入口配置无效')
+    viewers={}
+    for route in PORTS:
+        if route not in config:
+            continue
+        url=config[route]
+        if not isinstance(url,str) or any(ord(c)<33 or c=='\\' for c in url):
+            raise ValueError('浏览器入口地址无效')
+        parts=urlsplit(url)
+        if not parts.hostname or parts.username is not None or parts.password is not None or parts.fragment or not (
+            parts.scheme=='https' or (parts.scheme=='http' and parts.hostname in ('localhost','127.0.0.1','::1'))
+        ):
+            raise ValueError('浏览器入口需要 HTTPS 或本机回环地址')
+        viewers[route]=url
+    return viewers
+
+
+def node_browser(state,route=None):
+    viewers=node_viewers(state)
+    if not viewers or (route is not None and route not in viewers):
+        raise ValueError('执行账户未配置此浏览器入口')
+    with LOCK:
+        bridge.command(['systemctl','start' if route else 'stop','claude-browser.service'],timeout=30)
+        if route is None:
+            return {'message':'VPS 浏览器已关闭'}
+        import sys
+        bridge.command([sys.executable,'-c',BROWSER_WINDOW+'\nbrowser_window()'],timeout=25)
+        return {'url':viewers[route],'message':'已打开 VPS 浏览器，可在官方使用情况页查看或兑换。'}
 
 
 def open_browser(route='direct'):

@@ -20,7 +20,7 @@ from tests.test_native_http import NodeFixture
 
 
 PIGEONS = """
-import os, select, socket, sys, threading
+import os, select, socket, sys, threading, time
 from pathlib import Path
 routes = Path(os.environ['WEVIA_FIXTURE_ROUTES'])
 if sys.argv[1] == 'version':
@@ -52,9 +52,13 @@ elif sys.argv[1] == 'roost':
             connection, _ = listener.accept()
             threading.Thread(target=relay,args=(connection,),daemon=True).start()
 elif sys.argv[1:3] == ['fly','--stdio']:
-    edge = routes / ('block-' + os.environ['WEVIA_FIXTURE_ENDPOINT'][0] + '-' + sys.argv[3][0])
+    route = os.environ['WEVIA_FIXTURE_ENDPOINT'][0] + '-' + sys.argv[3][0]
+    edge = routes / ('block-' + route)
     if edge.exists():
         sys.exit('Connection reset by peer')
+    delay = routes / ('delay-' + route)
+    if delay.exists():
+        time.sleep(float(delay.read_text()))
     with socket.create_connection(('127.0.0.1',int((routes / sys.argv[3]).read_text())), timeout=3) as s:
         s.settimeout(None)
         # Drop an otherwise unmodified application exchange at a selected
@@ -342,6 +346,21 @@ class LegacyPortFixtureTest(unittest.TestCase):
 
 
 class MeshTransportTest(unittest.TestCase):
+    def test_managed_ssh_waits_for_slow_direct_route(self):
+        with tempfile.TemporaryDirectory() as routes:
+            source, destination = (MeshNode(self, routes, member) for member in 'ab')
+            source.op('mesh-create')
+            source.op('mesh-accept', code=destination.op('mesh-join-request')['code'])
+            config = source.ssh_config(destination)
+            (Path(routes) / 'delay-a-b').write_text('8')
+
+            result = subprocess.run(
+                ['ssh', '-F', config, '-T', 'peer', 'printf connected'],
+                capture_output=True, timeout=30, env={**os.environ, **source.env},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+            self.assertEqual(result.stdout, b'connected')
+
     def test_cli_generates_request_for_the_selected_node(self):
         with tempfile.TemporaryDirectory() as routes:
             member, applicant = (MeshNode(self, routes, letter) for letter in 'fa')
@@ -1250,7 +1269,9 @@ sys.exit(2)
                 while not (materializing.exists() and (folder/'archive.sent').is_file()) and time.monotonic()<deadline:
                     row=next(j for j in a.op('storage-status')['jobs'] if j['id']==job)
                     if row['phase']!='running':
-                        self.fail(f'archive optimizer was not used: {row}')
+                        writers = [json.loads(p.read_text())['kind'] for p in sorted(folder.glob('writer-*.json'))]
+                        self.fail(f'archive optimizer was not used: {row}\nWriters: {writers}\n'
+                                  + a.diagnostics() + '\n' + b.diagnostics())
                     time.sleep(.1)
                 self.assertTrue(materializing.exists(), 'actual archive materializer never started')
                 self.assertTrue((folder/'archive.sent').is_file())

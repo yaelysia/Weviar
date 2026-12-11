@@ -6,6 +6,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $taskScript = $PSCommandPath
 $taskRoot = $PSScriptRoot
+if ($Action -ne 'Stop' -and (Test-Path -LiteralPath (Join-Path $taskRoot '.state\weviar-cc-migrated.json'))) {
+    Write-Output 'Claude sessions are now managed by Weviar.'
+    return
+}
 $taskPidFile = Join-Path $taskRoot '.state\service.pid'
 $taskSettings = Join-Path $taskRoot '.state\service.json'
 if ($Action -eq 'Stop' -and (Test-Path -LiteralPath $taskSettings)) {
