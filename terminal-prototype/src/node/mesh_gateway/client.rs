@@ -9,6 +9,14 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration,Instant};
 
+// Opt-in diagnostic output for the local benchmark. Never include addresses,
+// identifiers, roster data or command arguments in these timing records.
+fn network_stage(name: &str, start: Instant) {
+    if std::env::var_os("WEVIAR_NETWORK_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!("Weviar network stage {name} {}", start.elapsed().as_micros());
+    }
+}
+
 fn deadline(timeout:Duration, abort:impl FnOnce()+Send+'static)->mpsc::Sender<()> {
     let (tx,rx)=mpsc::channel();
     thread::spawn(move || {
@@ -83,9 +91,13 @@ impl Flight {
 
     pub(super) fn connect_for(state: &Path, target: &str, timeout: Duration) -> Result<Self> {
         ensure!(hex(target,64), "织域设备地址无效。");
+        let started = Instant::now();
         let binary = Transport::new(state).ensure()?;
+        network_stage("pigeons_ensure", started);
+        let started = Instant::now();
         let mut child = quiet(Command::new(binary).args(["fly","--stdio",target]))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+        network_stage("pigeons_spawn", started);
         let input = child.stdin.take();
         let output = child.stdout.take().context("设备连接缺少输出。")?;
         let child = Arc::new(Mutex::new(child));
@@ -211,6 +223,7 @@ fn exchange_on(
     state: &Path, local: &mesh::Profile, target: &mesh::Profile, traffic: Traffic<'_>,
     mut flight: Flight, received_challenge: &mut bool,
 ) -> Result<(Flight, Reply)> {
+    let preparing = Instant::now();
     let (action, ticket, departing, proof, hash) = match traffic {
         Traffic::Join(ticket, proof) => (Action::Admit,Some(ticket.challenge.clone()),None,Arc::new(proof.clone()),digest(proof)?),
         Traffic::Notice(subject, proof) => (Action::Depart,None,Some(subject.clone()),Arc::new(proof.clone()),digest(proof)?),
@@ -228,10 +241,14 @@ fn exchange_on(
         to:target.endpoint.clone(), target_incarnation:target.incarnation.clone(),
         target_member:(action==Action::Depart).then(||target.member.clone()), nonce:nonce()?,
         digest:hash.clone(), ticket };
+    network_stage("member_prepare", preparing);
+    let challenging = Instant::now();
     let input = flight.input.as_mut().context("设备连接缺少输入。")?;
     input.write_all(MAGIC)?;
     write(input,&hello,HEADER_LIMIT)?;
     let c:Challenge = read(&mut flight.output,HEADER_LIMIT)?;
+    network_stage("member_challenge", challenging);
+    let authenticating = Instant::now();
     *received_challenge = true;
     if let Some(signature) = &c.ended {
         ensure!(action == Action::Depart, "目标成员已退出。");
@@ -257,6 +274,7 @@ fn exchange_on(
     let signed:SignedReply = read(&mut flight.output,PROOF_LIMIT)?;
     let reply=signed.reply;
     mesh::verify(&target.member,&receipt(&hello,&c.nonce,&reply)?,&signed.signature)?;
+    network_stage("member_auth", authenticating);
     if action==Action::Sync {flight.timer.take();}
     ensure!(action != Action::Ssh || reply.applied,"目标尚未应用织域变更。");
     Ok((flight, reply))

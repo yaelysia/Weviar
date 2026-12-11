@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import statistics
 import struct
 import subprocess
@@ -59,7 +60,7 @@ def exact(stream, n):
 
 def route_hint(log):
     route = "unknown"
-    for line in log.decode("utf-8", "replace").splitlines():
+    for line in re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", log.decode("utf-8", "replace")).splitlines():
         if line.startswith("Weviar member relay "):
             route = "member_relay"
         elif route != "member_relay" and "iroh::_events::path::selected:" in line:
@@ -70,6 +71,18 @@ def route_hint(log):
     return route
 
 
+def diagnostics(log):
+    stages = []
+    # Only permit fixed stage names and integer timings in the report.
+    for line in log.decode("utf-8", "replace").splitlines():
+        match = re.fullmatch(
+            r"Weviar network stage (pigeons_ensure|pigeons_spawn|member_prepare|member_challenge|member_auth) ([0-9]{1,15})",
+            line.strip())
+        if match:
+            stages.append({"stage": match[1], "ms": int(match[2]) / 1000})
+    return {"route": route_hint(log), "stages": stages}
+
+
 def ssh_args(ssh, config):
     return [ssh, "-F", str(config), "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes", "-o", "ControlMaster=no",
@@ -77,7 +90,7 @@ def ssh_args(ssh, config):
 
 
 def environment():
-    return dict(os.environ, RUST_LOG=ROUTE_LOG, NO_COLOR="1")
+    return dict(os.environ, RUST_LOG=ROUTE_LOG, NO_COLOR="1", WEVIAR_NETWORK_TRACE="1")
 
 
 class Sftp:
@@ -89,6 +102,7 @@ class Sftp:
         self.stderr = tempfile.TemporaryFile()
         self.child = None
         self.reader = None
+        self.diagnostics = None
         started = time.perf_counter()
         try:
             self.child = subprocess.Popen(argv + ["-s", "peer", "sftp"],
@@ -203,6 +217,8 @@ class Sftp:
                 if self.reader is not None:
                     self.reader.join(timeout=2)
                 self.child.stdout.close()
+            self.stderr.seek(0)
+            self.diagnostics = diagnostics(self.stderr.read(1024 * 1024))
         finally:
             self.stderr.close()
 
@@ -221,7 +237,7 @@ def throughput(n, elapsed):
 def benchmark(args):
     argv = ssh_args(args.ssh, args.config)
     result = {"schema": 1, "ssh_launches": 0, "cold_ssh_ms": [],
-              "cold_routes": [], "errors": []}
+              "cold_routes": [], "cold_diagnostics": [], "errors": []}
     for _ in range(args.samples):
         start = time.perf_counter()
         result["ssh_launches"] += 1
@@ -232,17 +248,25 @@ def benchmark(args):
                 raise RuntimeError("SSH probe failed")
             result["cold_ssh_ms"].append(ms(start))
             result["cold_routes"].append(route_hint(proc.stderr))
+            result["cold_diagnostics"].append(diagnostics(proc.stderr))
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             result["errors"].append({"phase": "cold_ssh", "kind": type(exc).__name__})
+            if isinstance(exc, subprocess.TimeoutExpired) and exc.stderr:
+                result["cold_diagnostics"].append(diagnostics(exc.stderr))
     if result["cold_ssh_ms"]:
         result["cold_ssh_ms"] = summary(result["cold_ssh_ms"])
+    if getattr(args, "cold_only", False):
+        return result
     sessions = []
     handles = []
+    phase = "sftp_open"
+    healthy = False
     try:
         result["ssh_launches"] += 1
         primary = Sftp(argv, args.timeout)
         sessions.append(primary)
         result["sftp_open_ms"] = primary.open_ms
+        phase = "warm_sftp_realpath"
         values = []
         for _ in range(args.rtt_samples):
             start = time.perf_counter()
@@ -250,17 +274,22 @@ def benchmark(args):
             values.append(ms(start))
         result["warm_sftp_realpath_ms"] = summary(values)
         if args.file is not None:
+            phase = "file_open"
             started = time.perf_counter()
             handles.append(primary.open_file(args.file))
             result["file_open_ms"] = ms(started)
+            phase = "warm_4k_read"
             result["warm_4k_read_ms"] = primary.read(handles[0], 4096)
+            phase = "single_stream"
             result["single_stream"] = throughput(args.bytes, primary.read(handles[0], args.bytes))
             if args.streams > 1:
+                phase = "parallel_stream_open"
                 for _ in range(args.streams-1):
                     result["ssh_launches"] += 1
                     session = Sftp(argv, args.timeout)
                     sessions.append(session)
                     handles.append(session.open_file(args.file))
+                phase = "parallel_stream_read"
                 with ThreadPoolExecutor(max_workers=args.streams) as executor:
                     start = time.perf_counter()
                     futures = [executor.submit(s.read, h, args.bytes)
@@ -269,17 +298,21 @@ def benchmark(args):
                         f.result()
                     result["parallel_stream"] = throughput(args.bytes*args.streams, ms(start))
                     result["parallel_stream"]["streams"] = args.streams
+        healthy = True
     except (OSError, EOFError, RuntimeError, ValueError, TimeoutError) as exc:
-        result["errors"].append({"phase": "sftp", "kind": type(exc).__name__})
+        result["errors"].append({"phase": phase, "kind": type(exc).__name__})
     finally:
-        for session, handle in zip(sessions, handles):
-            try:
-                session.close_file(handle)
-            except (OSError, EOFError, RuntimeError, ValueError, TimeoutError):
-                # Failed sessions are terminated below, not reused.
-                pass
+        # Do not issue another potentially blocking RPC on a failed session;
+        # SSH teardown closes its open file handles on the server.
+        if healthy:
+            for session, handle in zip(sessions, handles):
+                try:
+                    session.close_file(handle)
+                except (OSError, EOFError, RuntimeError, ValueError, TimeoutError):
+                    pass
         for session in sessions:
             session.close()
+        result["sftp_diagnostics"] = [session.diagnostics for session in sessions]
     return result
 
 
@@ -288,7 +321,8 @@ def main():
     parser.add_argument("--config", type=Path, required=True,
                         help="existing Weviar-generated OpenSSH config (Host peer)")
     parser.add_argument("--ssh", default="ssh")
-    parser.add_argument("--samples", type=int, default=3)
+    parser.add_argument("--samples", type=int, default=3, help="0 skips cold SSH exec")
+    parser.add_argument("--cold-only", action="store_true", help="skip SFTP measurements")
     parser.add_argument("--rtt-samples", type=int, default=8)
     parser.add_argument("--timeout", type=float, default=45,
                         help="deadline for a cold SSH invocation or one SFTP response")
@@ -297,7 +331,8 @@ def main():
                         help="bytes read per stream (4096 to 64 MiB)")
     parser.add_argument("--streams", type=int, default=2)
     args = parser.parse_args()
-    if (not args.config.is_file() or not 1 <= args.samples <= 10
+    if (not args.config.is_file() or not 0 <= args.samples <= 10
+            or (args.cold_only and (args.samples == 0 or args.file is not None))
             or not 1 <= args.rtt_samples <= 100 or not 1 <= args.streams <= 4
             or not 0.1 <= args.timeout <= 120 or not 4096 <= args.bytes <= 64*MIB):
         parser.error("invalid config or benchmark limits")
