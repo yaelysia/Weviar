@@ -27,7 +27,9 @@ class TestNetworkBench(unittest.TestCase):
         class Fixture(bench.Sftp):
             def __init__(self):
                 self.serial = 0
+                self.window = 2
                 self.pending = []
+                self.max_pending = 0
                 self.short = True
             def request(self, kind, payload):
                 self.assert_kind(kind)
@@ -37,6 +39,7 @@ class TestNetworkBench(unittest.TestCase):
                 at, count = struct.unpack(">QI", fields)
                 self.serial += 1
                 self.pending.append((self.serial, at, count))
+                self.max_pending = max(self.max_pending, len(self.pending))
                 return self.serial
             def assert_kind(self, kind):
                 if kind != 5:
@@ -50,6 +53,7 @@ class TestNetworkBench(unittest.TestCase):
         fixture = Fixture()
         self.assertGreaterEqual(fixture.read(b"fixture", bench.CHUNK * 3 + 7), 0)
         self.assertEqual(fixture.serial, 5)
+        self.assertEqual(fixture.max_pending, fixture.window)
         self.assertEqual(fixture.pending, [])
 
     def test_diagnostics_excludes_untrusted_payloads(self):

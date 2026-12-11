@@ -423,7 +423,12 @@ impl Runtime {
         let Some(id) = self.pooled_id(loc, exe, env)? else {
             return Ok(None);
         };
-        let params = if op == "stat" {
+        let params = if op == "getfile" {
+            let Some(params) = rclone::proof_params(arg, loc.windows_peer()) else {
+                return Ok(None);
+            };
+            params
+        } else if op == "stat" {
             let Some((fs, remote)) = rclone::listing_path(arg, loc.windows_peer()) else {
                 return Ok(None);
             };

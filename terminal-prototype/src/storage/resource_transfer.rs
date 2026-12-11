@@ -82,7 +82,7 @@ fn sftp_argv(host:&impl Host,peer:&Peer)->Result<Vec<String>>{
     Ok(argv)
 }
 
-pub(super) fn prove(exe:&Path,env:&Env,alias:&str,grant:&Value)->Result<()>{
+fn prove(rt:&Runtime,loc:&Location,exe:&Path,env:&Env,alias:&str,grant:&Value)->Result<()>{
     let proofs=grant["proofs"].as_array().context("资源路径证明无效。")?;
     ensure!(proofs.len()<=4,"资源路径证明无效。");
     for p in proofs{
@@ -90,8 +90,20 @@ pub(super) fn prove(exe:&Path,env:&Env,alias:&str,grant:&Value)->Result<()>{
         let token=p["token"].as_str().filter(|v|super::dispatch_receipt::valid_id(v)).context("资源证明编号无效。")?;
         ensure!(wire.rsplit('/').next().is_some_and(|n|n.strip_prefix(".wevia-resource-").is_some_and(super::dispatch_receipt::valid_id)),"资源证明文件无效。");
         let at=format!("{alias}:{wire}");
-        let mut text=String::new();
-        rclone::query(exe,env,"cat",&[&at],&["--count=33","--retries=1"])?.take(33).read_to_string(&mut text)?;
+        // The witness is always read anew through the original Rclone
+        // backend; only the authenticated read-only worker is reused.
+        // Older Rclone versions and unavailable pool workers retain the CLI
+        // path. A returned but incorrect witness is never accepted.
+        let text = match rt.pooled_query(exe,env,loc,&at,"getfile")?
+            .and_then(|reply| reply["result"].as_str().map(str::to_owned)) {
+            Some(text) => text,
+            None => {
+                let mut text=String::new();
+                rclone::query(exe,env,"cat",&[&at],&["--count=33","--retries=1"])?
+                    .take(rclone::PROOF_READ_LIMIT).read_to_string(&mut text)?;
+                text
+            }
+        };
         ensure!(text==token,"无法确认原 SFTP 路径与资源所属节点一致。");
         if p["write"]==true{
             let mut sample=tempfile::NamedTempFile::new()?;
@@ -109,7 +121,7 @@ pub(super) fn acquire<'a,H:Host>(rt:&Runtime,host:&'a H,id:&str,exe:&Path,env:&E
     let executor=if source.0.peer.is_some()||target.0.peer.is_some(){host.resource_member()?}else{None};
     let mut result=Grants {host,state:rt.state.clone(),id:id.into(),executor,held:vec![],arguments:BTreeMap::new(),_guard:None,adopted:false};
     if result.executor.is_none(){ensure!(!required||(source.0.peer.is_none()&&target.0.peer.is_none()),"本机尚未加入织域。");return Ok(result);}
-    let mut groups:BTreeMap<String,(&Peer,String,Vec<WireClaim>)>=BTreeMap::new();
+    let mut groups:BTreeMap<String,(&Location,&Peer,String,Vec<WireClaim>)>=BTreeMap::new();
     for ((loc,verified_wire),write) in [(source,false),(target,true)]{
         let Some(peer)=&loc.peer else{continue};
         if peer.mesh_incarnation.is_none()||!host.resource_supported(peer)?{
@@ -125,7 +137,7 @@ pub(super) fn acquire<'a,H:Host>(rt:&Runtime,host:&'a H,id:&str,exe:&Path,env:&E
         ensure!(ordinary,"此路径暂不支持受管资源占用。");
         let canonical=verified_wire.context("无法验证原 SFTP 路径。")?.to_owned();
         result.arguments.insert(loc.argument.clone(),format!("{alias}:{canonical}"));
-        groups.entry(peer.endpoint.clone()).or_insert_with(||(peer,alias,vec![])).2.push(WireClaim{path:canonical,write});
+        groups.entry(peer.endpoint.clone()).or_insert_with(||(loc,peer,alias,vec![])).3.push(WireClaim{path:canonical,write});
     }
     if !groups.is_empty(){
         let file=result.file();
@@ -135,7 +147,7 @@ pub(super) fn acquire<'a,H:Host>(rt:&Runtime,host:&'a H,id:&str,exe:&Path,env:&E
         result._guard=Some(guard);
         ensure!(!file.try_exists()?,"此复制已有资源占用记录。");
     }
-    for (_, (peer,alias,scopes)) in groups{
+    for (_, (loc,peer,alias,scopes)) in groups{
         let owner=peer_owner(peer,&rt.state)?;
         let executor=result.executor.as_ref().unwrap().clone();
         let reply=host.resource_peer(peer,"resource-reserve",&json!({"executor":executor,"owner":owner,"request_id":id,"scopes":scopes}))?;
@@ -144,7 +156,7 @@ pub(super) fn acquire<'a,H:Host>(rt:&Runtime,host:&'a H,id:&str,exe:&Path,env:&E
         ensure!(grant["executor"]==serde_json::to_value(&executor)? && grant["owner"]==serde_json::to_value(&owner)? && grant["request_id"]==id,"资源占用回执身份不匹配。");
         result.held.push(Held{peer:peer.clone(),owner:owner.clone(),grant:grant_id.clone(),ticket:String::new(),alias:alias.clone(),ssh:vec![],stream_port:None,archive:false});
         result.persist()?;
-        prove(exe,env,&alias,grant)?;
+        prove(rt,loc,exe,env,&alias,grant)?;
         let reply=host.resource_peer(peer,"resource-confirm",&json!({"executor":executor,"owner":owner,"grant":grant_id}))?;
         let ticket=reply["ticket"].as_str().context("缺少受管资源会话凭证。")?.to_owned();
         let held=result.held.last_mut().unwrap();

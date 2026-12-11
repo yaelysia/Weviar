@@ -289,6 +289,18 @@ pub(super) fn listing_path(argument: &str, windows: bool) -> Option<(String, Str
     Some((format!("{alias}:{root}"), rest.into()))
 }
 
+// A valid resource witness is 32 ASCII hex bytes. Read one extra byte
+// to reject longer objects, without letting a changed witness grow the reply.
+pub(super) const PROOF_READ_LIMIT: u64 = 33;
+
+pub(super) fn proof_params(argument: &str, windows: bool) -> Option<Value> {
+    let (fs, remote) = listing_path(argument, windows)?;
+    if remote.is_empty() {
+        return None;
+    }
+    Some(json!({"fs":fs,"remote":remote,"count":PROOF_READ_LIMIT,"maxSize":PROOF_READ_LIMIT}))
+}
+
 struct Reader {
     child: Mutex<Child>,
     ready: Mutex<mpsc::Receiver<u16>>,
@@ -419,9 +431,13 @@ impl Pool {
         params: &Value,
     ) -> Result<Option<Value>> {
         ensure!(
-            matches!(operation, "list" | "about" | "fsinfo" | "stat"),
+            matches!(operation, "list" | "about" | "fsinfo" | "stat" | "getfile"),
             "未知存储读取操作。"
         );
+        ensure!(operation != "getfile" || (
+            params["count"].as_u64() == Some(PROOF_READ_LIMIT)
+            && params["maxSize"].as_u64() == Some(PROOF_READ_LIMIT)
+        ), "资源证明读取上限无效。");
         let reader = {
             let now = Instant::now();
             let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
@@ -596,6 +612,23 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proof_read_uses_bounded_file_operation_and_preserves_backend_root() {
+        assert_eq!(proof_params("member:/folder/.wevia-resource-proof", false),
+            Some(json!({"fs":"member:/","remote":"folder/.wevia-resource-proof","count":33,"maxSize":33})));
+        assert_eq!(proof_params("member:/C:/folder/.wevia-resource-proof", true),
+            Some(json!({"fs":"member:/C:/","remote":"folder/.wevia-resource-proof","count":33,"maxSize":33})));
+        assert!(proof_params("member:/", false).is_none());
+        assert!(proof_params("member://ambiguous", false).is_none());
+        let pool = Pool::default();
+        pool.close();
+        assert!(pool.call("peer/fixture", "binding", Path::new("unused"),
+            &Env::new(), "getfile", &json!({"count":33})).is_err());
+        assert!(pool.call("peer/fixture", "binding", Path::new("unused"),
+            &Env::new(), "getfile", &proof_params("member:/proof", false).unwrap())
+            .unwrap().is_none());
+    }
 
     #[test]
     fn config_key_tracks_file_changes_and_uninspectable_candidates() {
