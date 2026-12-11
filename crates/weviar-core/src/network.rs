@@ -600,9 +600,26 @@ async fn serve_endpoint(inner: Arc<Inner>, endpoint: Endpoint, epoch: u64) {
                         ensure!(header.target == MemberRef::from(&inner.profile), "原生通道目标身份已变化。");
                         let tls = NativeTls::new(MemberRef::from(&inner.profile), &inner.credentials, inner.trust.clone())?;
                         trace.phase("tls_accept");
+                        let outgoing = stream.delivery();
                         let authenticated = tls.accept(stream, &header.source).await?;
+                        let last_receiver = connection.clone();
                         trace.phase("rpc");
-                        rpc::serve(authenticated, inner.dispatcher.clone(), inner.trust.clone()).await
+                        rpc::serve_and_drain(authenticated, inner.dispatcher.clone(), inner.trust.clone(), async move {
+                            match outgoing.await {
+                                Ok(None) => Ok(()),
+                                Ok(Some(code)) => Err(anyhow!("native receiver stopped the response: {code}")),
+                                // Code zero is clean transport termination, including cancellation.
+                                // It is not evidence that the application received its DataReceipt.
+                                Err(_) if matches!(last_receiver.close_reason(),
+                                    Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) if close.error_code == 0u32.into()) => Ok(()),
+                                Err(error) => Err(error.into()),
+                            }
+                        }, async {
+                            let reason = connection.closed().await;
+                            ensure!(matches!(&reason, iroh::endpoint::ConnectionError::ApplicationClosed(close)
+                                if close.error_code == 0u32.into()), "native receiver closed abnormally: {reason}");
+                            Ok(())
+                        }).await
                     }.await;
                     match result {
                         Ok(()) => trace.finish("closed", None),

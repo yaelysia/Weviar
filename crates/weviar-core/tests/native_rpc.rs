@@ -1,5 +1,5 @@
 #![cfg(feature = "rpc")]
-use std::{sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
+use std::{sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::Duration};
 use bytes::Bytes;
 use anyhow::{ensure, Result};
 use http_body_util::{BodyExt, Full};
@@ -313,6 +313,89 @@ async fn rpc_rejects_account_injection_arbitrary_routes_deadlines_and_oversized_
     let response = raw_request(&fixture, handler, rpc::RPC_PATH, vec![b' '; rpc::MAX_REQUEST_BYTES + 1]).await;
     assert!(matches!(response, RpcResponse::Error { error: rpc::RpcError {code:ErrorCode::PayloadTooLarge,..}, .. }));
     assert_eq!(calls.load(Ordering::SeqCst), 0, "invalid calls must never enter the platform handler");
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_response_drain_waits_for_ack_and_receiver_close() {
+    struct ConnectionGuard(Arc<AtomicBool>);
+    impl Drop for ConnectionGuard {
+        fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+    }
+    let fixture = Fixture::new();
+    for finish in ["peer_close", "cancel", "timeout", "revoke_ack", "revoke_close"] {
+        let trust = fixture.trust();
+        let (client, server) = fixture.pair(trust.clone()).await;
+        let closed = Arc::new(AtomicBool::new(false));
+        let guard = ConnectionGuard(closed.clone());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let (ack_seen_tx, ack_seen_rx) = tokio::sync::oneshot::channel();
+        let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
+        let service_trust = trust.clone();
+        let mut service = tokio::spawn(async move {
+            let _connection_owner = guard;
+            rpc::serve_and_drain(server, snapshot_dispatcher(), service_trust, async move {
+                let _ = started_tx.send(());
+                ack_rx.await?;
+                let _ = ack_seen_tx.send(());
+                Ok(())
+            }, async move { peer_rx.await?; Ok(()) }).await
+        });
+        let (stream, _) = client.into_parts();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.unwrap();
+        let driver = tokio::spawn(connection);
+        let call = RpcRequest::new("final-response".into(), RpcOperation::DeviceStatus, Duration::from_secs(30));
+        let request = Request::builder().method(Method::POST).uri(rpc::RPC_PATH)
+            .header("Host", "weviar.native").header("Content-Type", "application/json").header("Connection", "close")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&call).unwrap()))).unwrap();
+        let bytes = sender.send_request(request).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+        assert!(matches!(serde_json::from_slice::<RpcResponse>(&bytes).unwrap(), RpcResponse::Ok { .. }));
+        started_rx.await.unwrap(); // The real HTTP serve completed successfully.
+        assert!(!closed.load(Ordering::SeqCst), "response owner closed before ACK");
+        if finish != "revoke_ack" {
+            if finish == "timeout" { tokio::time::advance(Duration::from_secs(8)).await; }
+            ack_tx.send(()).unwrap();
+            ack_seen_rx.await.unwrap();
+            assert!(!closed.load(Ordering::SeqCst), "ACK alone must not close unread application data");
+        }
+        match finish {
+            "peer_close" => { peer_tx.send(()).unwrap(); service.await.unwrap().unwrap(); }
+            "cancel" => { service.abort(); assert!(service.await.unwrap_err().is_cancelled()); }
+            "revoke_ack" | "revoke_close" => {
+                let retired = fixture.proof.changed(&fixture.member(0),
+                    Change::Remove(Instance::from(&fixture.profiles[0])), &fixture.signer).unwrap();
+                trust.update_verified_view(&retired.verify().unwrap()).unwrap();
+                let error = timeout(Duration::from_millis(1), &mut service).await
+                    .expect("revocation did not interrupt the response drain").unwrap().unwrap_err();
+                assert!(error.to_string().contains("撤权"));
+            }
+            _ => {
+                tokio::time::advance(Duration::from_secs(3)).await;
+                let error = timeout(Duration::from_millis(1), &mut service).await
+                    .expect("drain incorrectly granted a second ten-second budget").unwrap().unwrap_err();
+                assert!(error.is::<tokio::time::error::Elapsed>());
+            }
+        }
+        assert!(closed.load(Ordering::SeqCst));
+        driver.abort(); let _ = driver.await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_http_service_skips_delivery_drain() {
+    let fixture = Fixture::new();
+    let trust = fixture.trust();
+    let (_client, server) = fixture.pair(trust.clone()).await;
+    let retired = fixture.proof.changed(&fixture.member(0),
+        Change::Remove(Instance::from(&fixture.profiles[0])), &fixture.signer).unwrap();
+    trust.update_verified_view(&retired.verify().unwrap()).unwrap();
+    let polled = Arc::new(AtomicBool::new(false));
+    let observed = polled.clone();
+    let result = timeout(Duration::from_secs(1), rpc::serve_and_drain(server, snapshot_dispatcher(), trust,
+        async move { observed.store(true, Ordering::SeqCst); std::future::pending().await },
+        std::future::pending())).await.expect("failed serve entered the delivery wait");
+    assert!(result.is_err());
+    assert!(!polled.load(Ordering::SeqCst));
 }
 
 #[tokio::test(start_paused = true)]

@@ -3,7 +3,7 @@
 //! here. Address hints are never reported as observed connection paths.
 use anyhow::{anyhow, ensure, Context, Result};
 use iroh::{endpoint::{presets, Connection, Incoming, LocalTransportAddr, RecvStream,
-        SendStream, TransportAddrUsage},
+        SendStream, StoppedError, TransportAddrUsage, VarInt},
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -190,6 +190,12 @@ pub async fn accept_stream(connection: &Connection) -> Result<BiStream> {
 pub struct BiStream { send: SendStream, recv: RecvStream }
 
 impl BiStream {
+    /// Capture the owned completion future before TLS/HTTP takes the stream.
+    /// HTTP shutdown queues FIN; it does not wait for acknowledged delivery.
+    pub fn delivery(&self) -> impl std::future::Future<Output=std::result::Result<Option<VarInt>,StoppedError>> + Send + 'static {
+        self.send.stopped()
+    }
+
     /// A one-shot protocol must not close its QUIC connection immediately
     /// after flush: that only queues bytes. Wait for delivery before releasing
     /// the connection; the caller supplies its existing operation deadline.

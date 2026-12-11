@@ -5,7 +5,7 @@
 use crate::{content::ContentOperation, identity::MemberRef,
     storage::{StorageContext, StorageDispatcher, StorageOperation, data::{self, HttpBody}},
     tls::{AuthenticatedIo, AuthenticatedSession, NativeTrust}};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, client::conn::http1::SendRequest, Method, Request, Response, StatusCode};
@@ -422,6 +422,35 @@ where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             }
         }
     }
+}
+
+/// Keep the transport owner alive after a normal final HTTP response. Even an
+/// acknowledged QUIC stream can still be unread by the receiving application;
+/// the last receiver closes the connection. The drain has one shared I/O budget.
+/// Serve errors and task cancellation skip this drain and retain fast teardown.
+pub async fn serve_and_drain<T, A, C>(authenticated: AuthenticatedIo<T>, dispatcher: Arc<Dispatcher>,
+    trust: NativeTrust, outgoing: A, peer_closed: C) -> Result<()>
+where T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    A: Future<Output=Result<()>>, C: Future<Output=Result<()>> {
+    let session = authenticated.session().clone();
+    let mut changes = trust.changes();
+    serve(authenticated, dispatcher, trust.clone()).await?;
+    ensure!(trust.is_current(&session), "原生连接成员已撤权。");
+    timeout(READ_TIMEOUT, async {
+        let delivery = async {
+            outgoing.await?;
+            peer_closed.await
+        };
+        tokio::pin!(delivery);
+        loop {
+            tokio::select! {
+                result = &mut delivery => return result,
+                update = changes.changed() => {
+                    ensure!(update.is_ok() && trust.is_current(&session), "原生连接成员已撤权。");
+                }
+            }
+        }
+    }).await.context("native HTTP response drain timed out")?
 }
 
 /// One serialized HTTP/1 control connection. Transport setup and pools belong

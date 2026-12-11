@@ -139,7 +139,7 @@ internal class StorageStore private constructor(private val context: Context) {
         .put("inbox", limited(state.getJSONArray("inbox"), 100)).put("outbox", limited(state.getJSONArray("outbox"), 100))
         .put("tasks", limited(state.optJSONArray("tasks") ?: JSONArray(), 100)).let { JSONObject(it.toString()) }
 
-    @Synchronized fun control(request: JSONObject): JSONObject {
+    @Synchronized fun control(request: JSONObject, completedStreamVerified: Boolean = false): JSONObject {
         val op = request.getJSONObject("operation")
         val caller = request.getJSONObject("caller")
         return when (op.getString("method")) {
@@ -151,7 +151,7 @@ internal class StorageStore private constructor(private val context: Context) {
             "storage.begin_write" -> begin(request, directory = false)
             "storage.mkdir" -> begin(request, directory = true)
             "storage.receipt" -> receipt(intent(op.getString("intent_id"), caller))
-            "storage.finish" -> finish(op, caller)
+            "storage.finish" -> finish(op, caller, completedStreamVerified)
             "storage.abort" -> abort(op, caller)
             "content.receive" -> receive(request)
             "content.receipt" -> contentReceipt(op.getString("item_id"), caller)
@@ -269,10 +269,13 @@ internal class StorageStore private constructor(private val context: Context) {
         }
     }
 
-    private fun finish(op: JSONObject, caller: JSONObject): JSONObject {
+    private fun finish(op: JSONObject, caller: JSONObject, completedStreamVerified: Boolean): JSONObject {
         val record = intent(op.getString("intent_id"), caller)
-        if (record.getString("state") == "completed") return receipt(record)
-        if (record.getString("state") != "streaming") fail("invalid_state", "文件未完成写入。")
+        val status = record.getString("state")
+        if (status == "completed") return receipt(record)
+        if (status != "streaming" && !(status == "unknown" && completedStreamVerified)) {
+            fail("invalid_state", "文件未完成写入。")
+        }
         val bytes = op.getLong("bytes_written")
         if (bytes < 0) fail("invalid_request", "写入字节数无效。")
         val expected = record.getJSONObject("request").opt("size")

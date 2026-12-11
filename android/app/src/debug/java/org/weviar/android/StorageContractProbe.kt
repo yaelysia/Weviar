@@ -1,6 +1,7 @@
 package org.weviar.android
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.os.ParcelFileDescriptor
 import org.json.JSONArray
 import org.json.JSONObject
@@ -105,5 +106,65 @@ internal object StorageContractProbe {
                 check(ownedDirectory.deleteRecursively()) { "Fixture cleanup failed" }
             }
         }
+    }
+
+    /** Reopen an isolated persisted provider after its stream FD was closed. */
+    fun runRecovery(context: Context, testId: String): JSONObject {
+        require(testId.matches(Regex("[A-Za-z0-9_-]{1,48}")))
+        val directory = File(context.noBackupFilesDir, "storage-recovery-" + testId)
+        check(!directory.exists() && directory.mkdirs()) { "Recovery fixture already exists." }
+        val isolated = object : ContextWrapper(context) {
+            override fun getNoBackupFilesDir(): File = directory
+        }
+        // Debug-only construction keeps the live provider and singleton untouched.
+        val constructor = StorageStore::class.java.getDeclaredConstructor(Context::class.java).apply { isAccessible = true }
+        val caller = StorageStore.get(context).localStatus().getJSONArray("roots")
+            .getJSONObject(0).getJSONObject("object").getJSONObject("owner")
+        fun request(method: String, args: JSONObject = JSONObject()): JSONObject =
+            JSONObject().put("caller", caller).put("request_id", testId + "-" + method.substringAfterLast('.'))
+                .put("operation", args.put("method", method))
+        val assertions = JSONArray()
+        fun expect(code: String, action: () -> Unit) {
+            try { action(); error("Expected failure: $code") }
+            catch (error: StorageStore.Failure) { check(error.code == code) }
+        }
+        try {
+            val original = constructor.newInstance(isolated).also { it.setOwner(caller) }
+            val root = original.localStatus().getJSONArray("roots").getJSONObject(0).getJSONObject("object")
+            val intent = testId + "-write"
+            val payload = byteArrayOf(2, 7, 11, 29)
+            val begun = original.control(request("storage.begin_write", JSONObject().put("parent", root)
+                .put("name", "recovered.bin").put("intent_id", intent).put("size", payload.size)))
+            val obj = JSONObject(begun.getJSONObject("object").toString()).apply { remove("version") }
+            val stream = request("storage.open_write", JSONObject().put("intent_id", intent))
+            ParcelFileDescriptor.AutoCloseOutputStream(original.openWrite(stream).fd).use { it.write(payload) }
+            val before = original.control(request("storage.stat", JSONObject().put("reference", obj)))
+            val reopened = constructor.newInstance(isolated)
+            val receipt = reopened.control(request("storage.receipt", JSONObject().put("intent_id", intent)))
+            check(receipt.getString("state") == "unknown")
+            assertions.put("restart_preserves_unknown")
+            val finish = request("storage.finish", JSONObject().put("intent_id", intent).put("bytes_written", payload.size))
+            expect("invalid_state") { reopened.control(finish) }
+            expect("invalid_state") { reopened.openWrite(stream) }
+            assertions.put("unverified_finish_and_reopen_rejected")
+            val bridge = NativeStorageBridge(reopened)
+            val short = request("storage.finish", JSONObject().put("intent_id", intent).put("bytes_written", payload.size - 1))
+            val rejected = JSONObject(bridge.control(short.toString()))
+            check(!rejected.getBoolean("ok") && rejected.getJSONObject("error").getString("code") == "incomplete")
+            assertions.put("verified_finish_keeps_length_check")
+            val completed = JSONObject(bridge.control(finish.toString()))
+            check(completed.getBoolean("ok"))
+            val result = completed.getJSONObject("result")
+            check(result.getString("state") == "completed" && result.getLong("bytes_written") == payload.size.toLong())
+            check(result.getJSONObject("object").getString("object_id") == obj.getString("object_id"))
+            val after = reopened.control(request("storage.stat", JSONObject().put("reference", obj)))
+            check(before.getString("version") == after.getString("version"))
+            val actual = ParcelFileDescriptor.AutoCloseInputStream(
+                reopened.openRead(request("storage.open_read", JSONObject().put("reference", obj))).fd).use { it.readBytes() }
+            check(actual.contentEquals(payload))
+            assertions.put("verified_recovery_preserves_object_metadata_and_bytes")
+            return JSONObject().put("ok", true).put("not_native_network", true).put("assertions", assertions)
+                .put("bytes", payload.size).put("cleanup", "isolated_fixture_removed")
+        } finally { check(directory.deleteRecursively()) { "Recovery fixture cleanup failed." } }
     }
 }
