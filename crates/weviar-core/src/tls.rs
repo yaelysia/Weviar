@@ -14,7 +14,7 @@ use rustls::{client::Resumption, pki_types::{CertificateDer, PrivateKeyDer,
     ServerConfig};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, RwLock}, time::{Duration, SystemTime}};
-use tokio::{io::{AsyncRead, AsyncWrite}, sync::watch, time::timeout};
+use tokio::{io::{AsyncRead, AsyncWrite}, sync::watch, time::{timeout, timeout_at, Instant}};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const TLS_NAME: &str = "weviar.native";
@@ -257,6 +257,13 @@ impl NativeTls {
     pub async fn connect<T>(&self, io: T, target: &MemberRef)
         -> Result<AuthenticatedIo<tokio_rustls::client::TlsStream<T>>>
     where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+        self.connect_until(io, target, Instant::now() + HANDSHAKE_TIMEOUT).await
+    }
+
+    /// Shares the caller's establishment budget when the IO may still be dialing.
+    pub async fn connect_until<T>(&self, io: T, target: &MemberRef, deadline: Instant)
+        -> Result<AuthenticatedIo<tokio_rustls::client::TlsStream<T>>>
+    where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         let snapshot = self.trust.snapshot()?;
         let local = self.local_entry(&snapshot)?;
         let peer = snapshot.entries.get(target).context("目标原生成员不在现役名册中。")?.clone();
@@ -267,7 +274,7 @@ impl NativeTls {
         config.alpn_protocols = vec![ALPN.to_vec()];
         config.enable_early_data = false;
         config.resumption = Resumption::disabled();
-        let stream = timeout(HANDSHAKE_TIMEOUT, TlsConnector::from(Arc::new(config))
+        let stream = timeout_at(deadline, TlsConnector::from(Arc::new(config))
             .connect(ServerName::try_from(TLS_NAME)?, io)).await.context("原生 TLS 连接超时。")??;
         ensure!(stream.get_ref().1.alpn_protocol() == Some(ALPN), "原生 TLS 应用协议不匹配。");
         let session = AuthenticatedSession { local, peer, revision: snapshot.revision };

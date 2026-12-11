@@ -53,7 +53,7 @@ impl Client {
         Ok(())
     }
 
-    async fn connect(&self) -> Result<(tokio::process::Child, AuthenticatedIo<tokio_rustls::client::TlsStream<Pipe>>)> {
+    async fn connect(&self, deadline:tokio::time::Instant) -> Result<(tokio::process::Child, AuthenticatedIo<tokio_rustls::client::TlsStream<Pipe>>)> {
         self.current()?;
         let mut command = Command::new(&self.binary);
         node::transport::quiet(command.args(["fly","--stdio",&self.target.endpoint]))
@@ -61,10 +61,10 @@ impl Client {
         let mut child = tokio::process::Command::from(command).kill_on_drop(true).spawn()?;
         let input = child.stdin.take().context("原生数据连接缺少输入。")?;
         let output = child.stdout.take().context("原生数据连接缺少输出。")?;
-        let result = tokio::time::timeout(Duration::from_secs(45), async {
+        let result = tokio::time::timeout_at(deadline, async {
             let mut stream = tokio::io::join(output,input);
             tunnel::write_native(&mut stream,&NativeTunnel {version:1,source:self.local.clone(),target:self.target.clone()}).await?;
-            self.tls.connect(stream,&self.target).await
+            self.tls.connect_until(stream,&self.target,deadline).await
         }).await.map_err(|_|anyhow!("原生连接建立超时，尚未提交存储请求。")).and_then(|v|v);
         match result {
             Ok(io)=>Ok((child,io)),
@@ -75,10 +75,13 @@ impl Client {
     pub async fn control(&mut self, request_id:&str, operation:Value) -> Result<Value> {
         self.current()?;
         let operation: RpcOperation = serde_json::from_value(operation)?;
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(30);
         let request = RpcRequest::new(request_id.to_owned(),operation,Duration::from_secs(30));
         if self.control.is_none() {
-            let (child,io)=self.connect().await?;
-            self.control=Some((child,RpcClient::connect(io,self.trust.clone()).await?));
+            let (child,io)=self.connect(deadline).await?;
+            let client=tokio::time::timeout_at(deadline,RpcClient::connect(io,self.trust.clone()))
+                .await.context("原生连接建立超时，尚未提交存储请求。")??;
+            self.control=Some((child,client));
         }
         let outcome=self.control.as_mut().unwrap().1.call(request).await;
         if outcome.is_err() { self.close_control().await; }
@@ -102,13 +105,16 @@ impl Client {
         // header budget. The next control request gets a fresh authenticated pipe.
         self.close_control().await;
         if cancel.is_some_and(Path::exists) {return Err(anyhow!("复制已请求取消。"));}
-        let dial=self.connect();tokio::pin!(dial);
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(45);
+        let dial=self.connect(deadline);tokio::pin!(dial);
         let mut check=tokio::time::interval(Duration::from_millis(250));
         let (child,io)=loop {tokio::select! {
             result=&mut dial=>break result?,
             _=check.tick()=>{if cancel.is_some_and(Path::exists){return Err(anyhow!("复制已请求取消。"));}}
         }};
-        Ok((child,DataClient::connect(io,self.trust.clone()).await?))
+        let client=tokio::time::timeout_at(deadline,DataClient::connect(io,self.trust.clone()))
+            .await.context("原生数据连接建立超时，尚未提交存储请求。")??;
+        Ok((child,client))
     }
 
     pub async fn download<W:AsyncWrite+Unpin+Send>(&mut self, request:DataRequest,

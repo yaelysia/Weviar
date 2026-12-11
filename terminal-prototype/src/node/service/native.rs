@@ -115,16 +115,17 @@ impl Node {
         let binary = self.transport.ensure()?;
         let started = Instant::now();
         let status = self.native_runtime.executor()?.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
             let mut command = Command::new(binary);
             node::transport::quiet(command.args(["fly", "--stdio", &target.endpoint]))
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
             let mut child = tokio::process::Command::from(command).kill_on_drop(true).spawn()?;
             let input = child.stdin.take().context("原生连接缺少输入。")?;
             let output = child.stdout.take().context("原生连接缺少输出。")?;
-            let result = tokio::time::timeout(Duration::from_secs(45), async {
+            let result = tokio::time::timeout_at(deadline, async {
                 let mut stream = tokio::io::join(output, input);
                 tunnel::write_native(&mut stream, &NativeTunnel { version:1, source:local, target:target.clone() }).await?;
-                let authenticated = tls.connect(stream, target).await?;
+                let authenticated = tls.connect_until(stream, target, deadline).await?;
                 let mut client = RpcClient::connect(authenticated, trust).await?;
                 let request = RpcRequest::new(format!("probe-{}", weviar_core::membership::nonce()?),
                     RpcOperation::DeviceStatus, Duration::from_secs(15));

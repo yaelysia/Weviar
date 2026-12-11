@@ -60,6 +60,57 @@ impl Fixture {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn tls_connect_until_waits_for_delayed_stdio_within_call_deadline() {
+    let fixture = Fixture::new();
+    let trust = fixture.trust();
+    let client = fixture.tls(0, trust.clone());
+    let server = fixture.tls(1, trust);
+    let source = fixture.member(0);
+    let target = fixture.member(1);
+    let (left, right) = tokio::io::duplex(256 * 1024);
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(45);
+    let (connected, accepted) = tokio::join!(
+        client.connect_until(left, &target, deadline),
+        async {
+            // The local pipe exists while its stdio transport is still dialing.
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            server.accept(right, &source).await
+        }
+    );
+    assert_eq!(connected.unwrap().session().peer(), &target);
+    assert_eq!(accepted.unwrap().session().peer(), &source);
+    assert!(started.elapsed() >= Duration::from_secs(20));
+    assert!(tokio::time::Instant::now() < deadline);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tls_connect_until_expires_at_original_deadline() {
+    let fixture = Fixture::new();
+    let client = fixture.tls(0, fixture.trust());
+    let target = fixture.member(1);
+    let (left, _unready_transport) = tokio::io::duplex(256 * 1024);
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(30);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let error = client.connect_until(left, &target, deadline).await.err().unwrap();
+    assert!(error.to_string().contains("原生 TLS 连接超时"));
+    assert_eq!(tokio::time::Instant::now(), deadline);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tls_connect_keeps_default_fifteen_second_deadline() {
+    let fixture = Fixture::new();
+    let client = fixture.tls(0, fixture.trust());
+    let target = fixture.member(1);
+    let (left, _unready_transport) = tokio::io::duplex(256 * 1024);
+    let started = tokio::time::Instant::now();
+    let error = client.connect(left, &target).await.err().unwrap();
+    assert!(error.to_string().contains("原生 TLS 连接超时"));
+    assert_eq!(started.elapsed(), Duration::from_secs(15));
+}
+
 fn snapshot_dispatcher() -> Arc<Dispatcher> {
     Arc::new(Dispatcher::new("fixture-account".into(), Arc::new(SnapshotHandler::new(ReadOnlySnapshot {
         device_status: json!({"platform": "synthetic", "sampled_at": 1}),
