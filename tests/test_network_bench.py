@@ -1,0 +1,59 @@
+import importlib.util
+from pathlib import Path
+import struct
+import unittest
+
+spec = importlib.util.spec_from_file_location(
+    "bench_network", Path(__file__).resolve().parents[1] / "tools" / "bench-network.py")
+bench = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bench)
+
+
+class TestNetworkBench(unittest.TestCase):
+    def test_read_string_bounds(self):
+        self.assertEqual(bench.field(bench.string(b"abc") + b"rest"), (b"abc", b"rest"))
+        with self.assertRaises(ValueError):
+            bench.field(struct.pack(">I", 9) + b"x")
+
+    def test_route_hint_does_not_emit_address(self):
+        log = b"iroh::_events::path::selected: network_path=Ip(private)\n"
+        self.assertEqual(bench.route_hint(log), "direct")
+        self.assertEqual(bench.route_hint(log + b"Weviar member relay hidden\n"), "member_relay")
+        self.assertEqual(bench.route_hint(b"unrecognized"), "unknown")
+
+    def test_pipeline_out_of_order_and_short_reads(self):
+        class Fixture(bench.Sftp):
+            def __init__(self):
+                self.serial = 0
+                self.pending = []
+                self.short = True
+            def request(self, kind, payload):
+                self.assert_kind(kind)
+                handle, fields = bench.field(payload)
+                if handle != b"fixture":
+                    raise AssertionError("wrong handle")
+                at, count = struct.unpack(">QI", fields)
+                self.serial += 1
+                self.pending.append((self.serial, at, count))
+                return self.serial
+            def assert_kind(self, kind):
+                if kind != 5:
+                    raise AssertionError("not READ")
+            def response(self):
+                ident, _, count = self.pending.pop()
+                if self.short and count > 1:
+                    count //= 2
+                    self.short = False
+                return 103, ident, bench.string(b"x" * count)
+        fixture = Fixture()
+        self.assertGreaterEqual(fixture.read(b"fixture", bench.CHUNK * 3 + 7), 0)
+        self.assertEqual(fixture.serial, 5)
+        self.assertEqual(fixture.pending, [])
+
+    def test_summary(self):
+        self.assertEqual(bench.summary([3, 1, 2])["median"], 2)
+        self.assertEqual(bench.throughput(bench.MIB, 1000)["mib_per_s"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
