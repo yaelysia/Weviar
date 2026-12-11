@@ -140,7 +140,9 @@ def verify_agent_discovery(opener,origin):
     assert sum(group['total'] for group in first['groups'])==first['total']
     assert sum(group['direct_tools'] for group in first['groups'])==len(tools)-3
     domains={g['domain'] for g in first['groups']}
-    assert domains=={'device','system','terminal','storage','agent','event','task','project'}
+    expected = expected_operation_ids()
+    expected_domains = {identifier.split('.', 1)[0] for identifier in expected}
+    assert domains == expected_domains, (domains - expected_domains, expected_domains - domains)
     matches=list(first['matches'])
     cursor=first['next_cursor']
     while cursor is not None:
@@ -149,7 +151,6 @@ def verify_agent_discovery(opener,origin):
         cursor=page['next_cursor']
     ids = {row['id'] for row in matches}
     assert len(ids)==len(matches)==first['total']
-    expected = expected_operation_ids()
     assert ids == expected, (ids - expected, expected - ids)
     removed = {'device.connection.pair', 'device.connection.unpair', 'device.connection.authorize_key',
                'device.lifecycle.invite', 'device.lifecycle.retire', 'device.lifecycle.replace'}

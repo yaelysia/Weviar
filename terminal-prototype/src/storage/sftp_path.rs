@@ -124,7 +124,12 @@ fn resolve_session(ssh: &[String], paths: &[String]) -> Option<Vec<Option<String
         drop(input);
         let _ = tx.send(result);
     });
-    let result = rx.recv_timeout(Duration::from_secs(5)).ok()?;
+    // This session includes a fresh authenticated SSH connection. Give it the
+    // same bounded handshake budget as the managed transport before resolving
+    // paths; a five-second cap used to kill valid cold relay connections.
+    let result = rx.recv_timeout(Duration::from_secs(
+        crate::node::mesh_gateway::SSH_PROBE_TIMEOUT_SECS,
+    )).ok()?;
     // Closing stdin ends a healthy SFTP session. ChildGroup terminates a
     // stalled ssh process and its ProxyCommand at the deadline.
     let _ = child.wait_for(Duration::from_millis(250));

@@ -22,7 +22,7 @@ use wire::*;
 // Allow the direct Iroh dial and both member-relay attempts to finish before
 // OpenSSH ends the connection. The peer probe also reserves time for its GET.
 pub(super) const SSH_CONNECT_TIMEOUT_SECS: u64 = 40;
-pub(super) const SSH_PROBE_TIMEOUT_SECS: u64 = SSH_CONNECT_TIMEOUT_SECS + 5;
+pub(crate) const SSH_PROBE_TIMEOUT_SECS: u64 = SSH_CONNECT_TIMEOUT_SECS + 5;
 
 struct Stream {
     endpoint: String,
