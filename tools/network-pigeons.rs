@@ -1,0 +1,392 @@
+//! Weviar's resident Pigeons-compatible transport. Built inside the pinned
+//! Pigeons v0.2.4 package so the upstream Iroh dependency graph stays locked.
+//! Every stream is still an independent byte tunnel to the existing Weviar
+//! gateway. Neither QUIC identity nor connection reuse grants member access.
+use anyhow::{bail, ensure, Context, Result};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, SecretKey, TransportAddr,
+    endpoint::{presets, Connection, RecvStream, RelayMode, SendStream},
+    protocol::{AcceptError, ProtocolHandler, Router}};
+use std::{collections::HashMap, io::{self, Write}, net::Ipv4Addr, path::{Path, PathBuf},
+    pin::Pin, sync::Arc, task::{Context as TaskContext, Poll},
+    time::{Duration, Instant}};
+use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::{TcpListener, TcpStream}, sync::{Mutex, Semaphore}};
+
+const LEGACY: &[u8] = b"/pigeons/0";
+const MULTI: &[u8] = b"/weviar/pigeons/1";
+const MAGIC: &[u8; 4] = b"WVN1";
+const MAX_PEERS: usize = 128;
+const MAX_STREAMS: usize = 96;
+const DIAL_TIMEOUT: Duration = Duration::from_secs(23);
+const LEGACY_HINT: Duration = Duration::from_secs(60);
+// Same relay map as Pigeons v0.2.4, not a new paid relay service.
+const RELAYS: [&str; 4] = [
+    "https://ee92s2vncvnx9k0vd.euc1.relay.iroh-svc.com/",
+    "https://ee92s2vncvnx9k0vd.use1.relay.iroh-svc.com/",
+    "https://ee92s2vncvnx9k0vd.usw1.relay.iroh-svc.com/",
+    "https://ee92s2vncvnx9k0vd.aps1.relay.iroh-svc.com/",
+];
+
+#[derive(Default)]
+struct Peer {
+    connection: Option<Connection>,
+    legacy_until: Option<Instant>,
+}
+type Slot = Arc<Mutex<Peer>>;
+struct Pool {
+    endpoint: Endpoint,
+    peers: Mutex<HashMap<EndpointId, (Instant, Slot)>>,
+}
+struct Opened {
+    connection: Connection,
+    stream: BiStream,
+    reused: bool,
+}
+
+impl Pool {
+    fn new(endpoint: Endpoint) -> Self {
+        Self { endpoint, peers: Mutex::new(HashMap::new()) }
+    }
+    async fn slot(&self, target: EndpointId) -> Result<Slot> {
+        let mut peers = self.peers.lock().await;
+        if let Some((at, slot)) = peers.get_mut(&target) {
+            *at = Instant::now();
+            return Ok(slot.clone());
+        }
+        if peers.len() >= MAX_PEERS {
+            // Dropping a cached reference never closes active streams; their
+            // bridge owns a separate Connection clone.
+            let victim = peers.iter().filter(|(_, (_, slot))| Arc::strong_count(slot) == 1)
+                .min_by_key(|(_, (at, _))| *at).map(|(id, _)| *id)
+                .context("all connection slots are busy")?;
+            peers.remove(&victim);
+        }
+        let slot = Arc::new(Mutex::new(Peer::default()));
+        peers.insert(target, (Instant::now(), slot.clone()));
+        Ok(slot)
+    }
+
+    async fn open(&self, address: EndpointAddr) -> Result<Opened> {
+        let slot = self.slot(address.id).await?;
+        // Only same-peer dialing/opening is serialized. The lock is never
+        // held while forwarding an application stream.
+        let mut peer = slot.lock().await;
+        if let Some(connection) = peer.connection.clone() {
+            if connection.close_reason().is_none() {
+                if let Ok((send, recv)) = connection.open_bi().await {
+                    return Ok(Opened { connection, stream: BiStream { send, recv }, reused: true });
+                }
+            }
+            peer.connection = None;
+        }
+        let (connection, multi) = if peer.legacy_until.is_some_and(|at| at > Instant::now()) {
+            (self.endpoint.connect(address.clone(), LEGACY).await?, false)
+        } else {
+            self.negotiate(address.clone()).await?
+        };
+        ensure!(connection.remote_id() == address.id, "transport peer mismatch");
+        let (send, recv) = connection.open_bi().await?;
+        if multi {
+            peer.legacy_until = None;
+            peer.connection = Some(connection.clone());
+        } else {
+            // Do not extend an existing hint on each request. An upgraded
+            // peer becomes eligible for multistream again after this TTL.
+            if !peer.legacy_until.is_some_and(|at| at > Instant::now()) {
+                peer.legacy_until = Some(Instant::now() + LEGACY_HINT);
+            }
+        }
+        Ok(Opened { connection, stream: BiStream { send, recv }, reused: false })
+    }
+
+    async fn negotiate(&self, address: EndpointAddr) -> Result<(Connection, bool)> {
+        // A distinct ALPN is essential: an old roost accepts exactly one
+        // stream and may close a connection with other streams still active.
+        // Start the compatibility attempt after a small delay so unsupported
+        // ALPN or slow address discovery cannot consume two full deadlines.
+        // Neither attempt sends application bytes.
+        let multi = self.endpoint.connect(address.clone(), MULTI);
+        let legacy = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            self.endpoint.connect(address, LEGACY).await
+        };
+        tokio::pin!(multi, legacy);
+        tokio::select! {
+            result = &mut multi => match result {
+                Ok(connection) => Ok((connection, true)),
+                Err(_) => Ok((legacy.await?, false)),
+            },
+            result = &mut legacy => match result {
+                Ok(connection) => Ok((connection, false)),
+                Err(_) => Ok((multi.await?, true)),
+            },
+        }
+    }
+}
+
+struct BiStream { send: SendStream, recv: RecvStream }
+impl AsyncRead for BiStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &mut ReadBuf<'_>)
+        -> Poll<io::Result<()>> {
+        AsyncRead::poll_read(Pin::new(&mut self.recv), cx, buf)
+    }
+}
+impl AsyncWrite for BiStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>, data: &[u8])
+        -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, data)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
+    }
+}
+
+async fn bridge(mut socket: TcpStream, mut stream: BiStream) -> Result<()> {
+    socket.set_nodelay(true)?;
+    // Preserve independent EOF in both directions. A closed stream does not
+    // close the shared QUIC connection or any sibling stream.
+    tokio::io::copy_bidirectional_with_sizes(&mut socket, &mut stream, 32768, 32768).await?;
+    // In the single-stream compatibility case the last Connection can be
+    // dropped immediately after this call. Wait briefly for delivery of FIN
+    // and queued bytes rather than equating flush with delivery.
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.send.stopped()).await;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct Ingress {
+    port: u16,
+    multi: bool,
+    connections: Arc<Semaphore>,
+    streams: Arc<Semaphore>,
+}
+impl ProtocolHandler for Ingress {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let Ok(_connection_slot) = self.connections.clone().try_acquire_owned() else {
+            connection.close(1u32.into(), b"busy");
+            return Ok(());
+        };
+        loop {
+            let Ok((mut send, mut recv)) = connection.accept_bi().await else { break; };
+            let Ok(permit) = self.streams.clone().try_acquire_owned() else {
+                let _ = send.reset(1u32.into());
+                let _ = recv.stop(1u32.into());
+                if !self.multi { break; }
+                continue;
+            };
+            let port = self.port;
+            let task = async move {
+                let _permit = permit;
+                if let Ok(socket) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+                    let _ = bridge(socket, BiStream { send, recv }).await;
+                }
+            };
+            if self.multi {
+                tokio::spawn(task);
+            } else {
+                task.await;
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn route(connection: &Connection) -> u8 {
+    connection.paths().iter().find(|path| path.is_selected())
+        .map_or(b'?', |path| match path.remote_addr() {
+            TransportAddr::Ip(_) => b'D',
+            TransportAddr::Relay(_) => b'R',
+            _ => b'?',
+        })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn publish_broker(path: &Path, port: u16, secret: &[u8; 32]) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("broker parent missing")?)?;
+    // tempfile creates an owner-only file on Unix. The state directory is
+    // the same account-owned trust boundary as the existing SSH identity.
+    writeln!(file, "WVN1 {port} {}", hex(secret))?;
+    file.flush()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) -> Result<()> {
+    socket.set_nodelay(true)?;
+    let mut header = [0u8; 100];
+    tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut header)).await??;
+    let different = header[4..36].iter().zip(secret).fold(0u8, |a, (b, s)| a | (*b ^ s));
+    ensure!(&header[..4] == MAGIC && different == 0, "invalid local broker request");
+    let target: EndpointId = std::str::from_utf8(&header[36..])?.parse()?;
+    ensure!(target != pool.endpoint.id(), "local broker target is self");
+    let opened = match tokio::time::timeout(DIAL_TIMEOUT, pool.open(EndpointAddr::new(target))).await {
+        Ok(Ok(opened)) => opened,
+        _ => {
+            let _ = socket.write_all(b"E??").await;
+            bail!("peer connection failed");
+        }
+    };
+    socket.write_all(&[b'O', route(&opened.connection), if opened.reused { b'1' } else { b'0' }]).await?;
+    // Retain connection ownership until forwarding completes, even if the
+    // cached reference was evicted in the meantime.
+    let _connection = opened.connection;
+    bridge(socket, opened.stream).await
+}
+
+async fn run(port: u16, broker: PathBuf) -> Result<()> {
+    ensure!(port != 0, "invalid gateway port");
+    let ssh_dir = iroh_pigeons::home_ssh_dir()?;
+    let secret = iroh_pigeons::dot_ssh_secret_key(ssh_dir).await?;
+    let relay_map = RelayMap::try_from_iter(RELAYS).context("invalid Pigeons relay map")?;
+    let endpoint = Endpoint::builder(presets::N0).secret_key(secret)
+        .relay_mode(RelayMode::Custom(relay_map)).bind().await?;
+    let connections = Arc::new(Semaphore::new(MAX_PEERS));
+    let streams = Arc::new(Semaphore::new(MAX_STREAMS));
+    let old = Ingress { port, multi: false, connections, streams };
+    let new = Ingress { multi: true, ..old.clone() };
+    let router = Router::builder(endpoint.clone()).accept(LEGACY, old).accept(MULTI, new).spawn();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let token = SecretKey::generate().to_bytes();
+    publish_broker(&broker, listener.local_addr()?.port(), &token)?;
+    // Keep the existing Receiver readiness/identity format.
+    println!("roost is running! id: {}", endpoint.id());
+    io::stdout().flush()?;
+    let pool = Arc::new(Pool::new(endpoint));
+    let local = Arc::new(Semaphore::new(MAX_STREAMS));
+    loop {
+        tokio::select! {
+            result = listener.accept() => {
+                let (socket, _) = result?;
+                let Ok(permit) = local.clone().try_acquire_owned() else { continue; };
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = local_stream(socket, pool, token).await;
+                });
+            }
+            _ = tokio::signal::ctrl_c() => break,
+        }
+    }
+    let _ = std::fs::remove_file(broker);
+    router.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    ensure!(args.len() == 5 && args[0] == "roost" && args[1] == "--ssh-port" &&
+        args[3] == "--broker", "usage: weviar-pigeons roost --ssh-port PORT --broker PATH");
+    run(args[2].to_str().context("invalid port")?.parse()?, PathBuf::from(&args[4])).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn endpoint() -> Endpoint {
+        Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).bind().await.unwrap()
+    }
+
+    // Real QUIC over local UDP. No public network or production identity.
+    async fn fixture(multi: bool) -> (Router, Endpoint, tokio::task::JoinHandle<()>) {
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let echo = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = tcp.accept().await {
+                tokio::spawn(async move {
+                    let mut data = Vec::new();
+                    socket.read_to_end(&mut data).await.unwrap();
+                    socket.write_all(&data).await.unwrap();
+                    socket.shutdown().await.unwrap();
+                });
+            }
+        });
+        let server = endpoint().await;
+        let old = Ingress { port, multi: false,
+            connections: Arc::new(Semaphore::new(MAX_PEERS)),
+            streams: Arc::new(Semaphore::new(MAX_STREAMS)) };
+        let builder = Router::builder(server.clone()).accept(LEGACY, old.clone());
+        let router = if multi {
+            builder.accept(MULTI, Ingress { multi: true, ..old }).spawn()
+        } else { builder.spawn() };
+        (router, server, echo)
+    }
+
+    async fn roundtrip(mut opened: Opened, bytes: &[u8]) {
+        opened.stream.write_all(bytes).await.unwrap();
+        opened.stream.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        opened.stream.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, bytes);
+    }
+
+    #[tokio::test]
+    async fn concurrent_streams_share_connection_and_survive_sibling_close() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (router, server, echo) = fixture(true).await;
+            let client = endpoint().await;
+            let pool = Pool::new(client.clone());
+            let (a, b) = tokio::join!(pool.open(server.addr()), pool.open(server.addr()));
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert_eq!(a.connection.stable_id(), b.connection.stable_id());
+            assert_ne!(a.reused, b.reused);
+            roundtrip(a, b"first").await;
+            roundtrip(b, b"second").await;
+            let third = pool.open(server.addr()).await.unwrap();
+            assert!(third.reused);
+            roundtrip(third, b"third").await;
+            // A closed cached connection is replaced, without replaying bytes.
+            let closed = pool.open(server.addr()).await.unwrap();
+            let old = closed.connection.stable_id();
+            closed.connection.close(0u32.into(), b"test reconnect");
+            drop(closed);
+            let fresh = pool.open(server.addr()).await.unwrap();
+            assert_ne!(fresh.connection.stable_id(), old);
+            assert!(!fresh.reused);
+            roundtrip(fresh, b"fresh").await;
+            client.close().await;
+            router.shutdown().await.unwrap();
+            echo.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_receiver_uses_independent_connections() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (router, server, echo) = fixture(false).await;
+            let client = endpoint().await;
+            let pool = Pool::new(client.clone());
+            let a = pool.open(server.addr()).await.unwrap();
+            let b = pool.open(server.addr()).await.unwrap();
+            assert_ne!(a.connection.stable_id(), b.connection.stable_id());
+            assert!(!a.reused && !b.reused);
+            tokio::join!(roundtrip(a, b"one"), roundtrip(b, b"two"));
+            client.close().await;
+            router.shutdown().await.unwrap();
+            echo.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_local_token_never_dials() {
+        let endpoint = endpoint().await;
+        let pool = Arc::new(Pool::new(endpoint.clone()));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 100];
+        request[..4].copy_from_slice(MAGIC);
+        client.write_all(&request).await.unwrap();
+        assert!(local_stream(socket, pool.clone(), [1; 32]).await.is_err());
+        assert!(pool.peers.lock().await.is_empty());
+        endpoint.close().await;
+    }
+}
