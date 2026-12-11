@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
-use workbench_terminal_prototype::{codex_provider, node};
+use workbench_terminal_prototype::{codex_provider, node, terminal_shell};
 
 const USAGE: &str = "workbench devices | workbench ssh DEVICE [-- REMOTE_COMMAND] | workbench attach DEVICE SESSION_ID";
 
@@ -198,6 +198,14 @@ fn provider_command(peer: &Device<'_>, operation: &str) -> io::Result<String> {
 }
 
 fn run(args: &[String]) -> io::Result<i32> {
+    if let [op, name] = args {
+        if op == "terminal-wsl" {
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            let name = String::from_utf8(STANDARD.decode(name).map_err(io::Error::other)?).map_err(io::Error::other)?;
+            let (program, args) = terminal_shell::wsl_launch(&name, None)?;
+            return Ok(Command::new(program).args(args).status()?.code().unwrap_or(1));
+        }
+    }
     if let [action]=args {
         use workbench_terminal_prototype::console;
         match action.as_str() {

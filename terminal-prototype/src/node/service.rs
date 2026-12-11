@@ -11,6 +11,7 @@ use super::{
 use crate::{
     capabilities,
     storage::{self, runtime},
+    terminal_shell,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -329,6 +330,8 @@ impl Node {
         caps.push("node.update-staged.v1");
         let agents = self.agents.value();
         caps.extend(["terminal.command.v1","agent.codex.owned.v1"]);
+        #[cfg(windows)]
+        caps.push(terminal_shell::WSL_CAPABILITY);
         caps.push("node.task-access.v1");
         if agents["terminal"] == true {
             caps.extend(["terminal.sessions","terminal.background.v1"]);
@@ -796,10 +799,19 @@ impl Node {
                 self.peers.install_devices()?;
                 components::install_agent(&self.app, &self.state, str_field(v, "agent")?, self.port)
             }
-            "terminal-new" if v.get("cwd").is_some() => mcp::invoke(self, "terminal.session.create",
-                &json!({"device":id, "connection":v["connection"], "cwd":v["cwd"]})),
+            "terminal-shells" => mcp::invoke(self, "terminal.shells.list", &json!({"device":id,"connection":v["connection"]})),
+            "terminal-new" if v.get("cwd").is_some() || v.get("wsl_distribution").is_some() => {
+                let mut args = json!({"device":id,"connection":v["connection"]});
+                for key in ["cwd", "wsl_distribution"] {
+                    if let Some(value) = v.get(key) { args[key] = value.clone(); }
+                }
+                mcp::invoke(self, "terminal.session.create", &args)
+            }
+            "terminal" if v.get("wsl_distribution").is_some() => {
+                self.terminal(id, op, "", v.get("connection"), Some(str_field(v, "wsl_distribution")?))
+            }
             "terminal" | "terminal-list" | "terminal-new" | "terminal-attach"
-            | "terminal-close" => self.terminal(id, op, v["session_id"].as_str().unwrap_or(""), v.get("connection")),
+            | "terminal-close" => self.terminal(id, op, v["session_id"].as_str().unwrap_or(""), v.get("connection"), None),
             "enable" | "disable" => {
                 let mut l = self.lifecycle.lock().unwrap();
                 ensure!(
@@ -862,7 +874,7 @@ impl Node {
             &self.version,
         )
     }
-    fn terminal(&self, id: &str, action: &str, sid: &str, expected: Option<&Value>) -> Result<Value> {
+    fn terminal(&self, id: &str, action: &str, sid: &str, expected: Option<&Value>, distribution: Option<&str>) -> Result<Value> {
         let op = action.strip_prefix("terminal-").unwrap_or("");
         if matches!(op, "attach" | "close") {
             ensure!(
@@ -896,10 +908,16 @@ impl Node {
         } else {
             let (token, peer) = self.peers.selected_peer(id, expected)?;
             let user = str_field(&peer, "ssh_user")?;
-            if op.is_empty() {
-                return components::open_terminal(&self.peers.ssh(id, user, &token)?);
-            }
             let node = &peer["result"]["node"];
+            if op.is_empty() {
+                let mut command = self.peers.ssh(id, user, &token)?;
+                if let Some(distribution) = distribution {
+                    ensure!(node["platform"] == "windows" && node["capabilities"].as_array().is_some_and(|caps|
+                        caps.iter().any(|cap| cap == terminal_shell::WSL_CAPABILITY)), "目标设备尚未提供 WSL 终端选择。");
+                    command.push(terminal_shell::ssh_command(distribution)?);
+                }
+                return components::open_terminal(&command);
+            }
             ensure!(
                 node["capabilities"]
                     .as_array()
@@ -1035,7 +1053,7 @@ impl manage::Host for Node {
     fn owned_storage(&self,r:&Value)->Result<Value>{self.storage.operate(self,r)}
     fn update_distributions(&self)->Value{self.distributions_snapshot()}
     fn terminal(&self, id: &str, a: &str, sid: &str) -> Result<Value> {
-        Node::terminal(self, id, a, sid, None)
+        Node::terminal(self, id, a, sid, None, None)
     }
     fn snapshots(&self) -> &manage::Snapshots {
         &self.management

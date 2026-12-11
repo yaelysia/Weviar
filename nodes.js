@@ -47,6 +47,7 @@ const settingCategories = [
 const rendered = new Map();
 const terminalResults = new Map();
 const sessionPanels = new Map();
+let choosingTerminal = false;
 
 function readLayout() {
     const fallback = {selected: '', active: OVERVIEW, tabs: []};
@@ -1405,7 +1406,7 @@ function renderTerminalSessions(tab) {
     }
     updateList('work-actions', [key, Boolean(supported), busy, selected], () => {
         if (!supported) return [];
-        const add = toolButton('新建终端','plus', () => changeTerminalSession(tab, 'new'));
+        const add = toolButton('新建终端','plus', () => newTerminalSession(tab));
         const refresh = toolButton('刷新列表','refresh', () => changeTerminalSession(tab, 'list'));
         const attach = toolButton('接回','terminal', () => { if (selected) changeTerminalSession(tab, 'attach', selected); });
         const close = toolButton('结束','stop', () => { if (selected) endSession(selected); }, 'danger');
@@ -1429,6 +1430,10 @@ function renderTerminalSessions(tab) {
             const row = create('div', '', 'session-row' + (session.id === selected ? ' selected' : ''));
             const name = toolButton('终端 ' + session.id.slice(0,8), 'terminal', () => selectSessionRow(session.id), 'session-name');
             name.title = session.id;
+            if (session.wsl_distribution) {
+                name.title = 'WSL · ' + session.wsl_distribution + ' · ' + session.id;
+                name.append(create('span', ' · WSL ' + session.wsl_distribution));
+            }
             name.setAttribute('aria-pressed', String(session.id === selected));
             const state = create('span', session.attached ? '已连接' : '可接回', 'badge');
             state.dataset.tone = session.attached ? 'good' : 'none';
@@ -1443,12 +1448,19 @@ function renderTerminalSessions(tab) {
         }
         return [...notices, table];
     });
-    if (supported && !current && !busy) queueMicrotask(() => {
-        if (layout.active === key && !operation && !sessionPanels.has(key)) changeTerminalSession(tab, 'list');
+    if (supported && !current && !busy && !choosingTerminal) queueMicrotask(() => {
+        if (layout.active === key && !operation && !choosingTerminal && !sessionPanels.has(key)) changeTerminalSession(tab, 'list');
     });
 }
 
-function changeTerminalSession(tab, action, id, cwd, connection = findPeer(tab.endpoint)?.connection) {
+async function newTerminalSession(tab, cwd, connection = findPeer(tab.endpoint)?.connection) {
+    if (!supportsWslSelection(tab.endpoint)) return changeTerminalSession(tab, 'new', undefined, cwd, connection);
+    const distribution = await chooseTerminal(tab.endpoint, connection, true);
+    if (distribution === null) render();
+    else changeTerminalSession(tab, 'new', undefined, cwd, connection, distribution || undefined);
+}
+
+function changeTerminalSession(tab, action, id, cwd, connection = findPeer(tab.endpoint)?.connection, wsl_distribution) {
     if (operation || exitStatus || !snapshot) return;
     const key = keyFor(tab);
     const state = sessionPanels.get(key) || {};
@@ -1459,7 +1471,7 @@ function changeTerminalSession(tab, action, id, cwd, connection = findPeer(tab.e
     state.message = {list: '正在获取终端会话…', new: '正在新建终端…', attach: '正在打开终端…', close: '正在结束终端…'}[action];
     state.command = '';
     sessionPanels.set(key, state);
-    perform({action: `terminal-${action}`, endpoint: tab.endpoint, session_id: id, cwd, connection}, result => {
+    perform({action: `terminal-${action}`, endpoint: tab.endpoint, session_id: id, cwd, connection, wsl_distribution}, result => {
         if (sessionPanels.get(key) !== state) return;
         state.message = '';
         if (action === 'list') {
@@ -1714,12 +1726,60 @@ async function perform(payload, complete, failed) {
     }
 }
 
-function openTerminal(peer) {
-    if (operation) return;
+function supportsWslSelection(endpoint) {
+    const device = endpoint === LOCAL ? snapshot?.local : findPeer(endpoint)?.result?.node;
+    return device?.capabilities?.includes('terminal.wsl.v1');
+}
+
+async function chooseTerminal(endpoint, connection, persistent) {
+    const dialog = $('terminal-shell-dialog');
+    if (operation || exitStatus || !snapshot || choosingTerminal) return null;
+    if (!supportsWslSelection(endpoint)) return '';
+    choosingTerminal = true;
+    try {
+        let options, failure;
+        await perform({action:'terminal-shells', endpoint, connection}, value => { options = value; }, message => { failure = message; });
+        const stillBound = () => endpoint === LOCAL || findPeer(endpoint)?.connection === connection;
+        if (!stillBound() || (!options && !failure)) return null;
+        if (options && !options.wsl_distributions.length) return '';
+        const select = $('terminal-shell-select');
+        select.replaceChildren(new Option(persistent ? 'Windows PowerShell' : 'Windows SSH 终端', ''));
+        const available = !persistent || options?.persistent_wsl;
+        for (const name of options?.wsl_distributions || []) {
+            const option = new Option('WSL · ' + name, name);
+            option.disabled = !available;
+            select.append(option);
+        }
+        const note = $('terminal-shell-note');
+        note.hidden = available && !failure;
+        note.textContent = failure || '更新目标账户的持久终端服务后可新建 WSL 会话。';
+        return await new Promise(resolve => {
+            const listeners = new AbortController();
+            function finish(event, value) {
+                event.preventDefault();
+                listeners.abort();
+                dialog.close();
+                resolve(value);
+            }
+            dialog.addEventListener('submit', event => {
+                finish(event, event.submitter?.value === 'open' && stillBound() ? select.value : null);
+            }, {signal:listeners.signal});
+            dialog.addEventListener('cancel', event => finish(event, null), {signal:listeners.signal});
+            dialog.showModal();
+        });
+    } finally {
+        choosingTerminal = false;
+    }
+}
+
+async function openTerminal(peer) {
+    const distribution = await chooseTerminal(peer.endpoint, peer.connection, false);
+    if (distribution === null || operation) return;
     const key = openTab('terminal', peer);
     const pending = {phase: 'opening'};
     terminalResults.set(key, pending);
-    perform({action: 'terminal', endpoint: peer.endpoint, connection: peer.connection}, result => {
+    perform({action: 'terminal', endpoint: peer.endpoint, connection: peer.connection,
+        wsl_distribution: distribution || undefined}, result => {
         if (terminalResults.get(key) !== pending) return;
         terminalResults.set(key, {
             phase: result.launched ? 'launched' : 'manual', message: result.message, command: result.ssh_command

@@ -39,27 +39,44 @@ pub(super) fn handle(op:&str,id:&str,stream:&mut TcpStream,entries:&Registry)->i
         let key = nonce::<8>()?;
         let pid = session.process_id().unwrap_or(0);
         registry.insert(key.clone(),Arc::new(Entry {
-            session:Mutex::new(session),pid,claude_key:Some(id.to_owned()),
+            session:Mutex::new(session),pid,claude_key:Some(id.to_owned()),wsl_distribution:None,
             viewer:Mutex::new(None),agent_input:Mutex::new(None),
         }));
         return Ok(json!({"id":key,"pid":pid}).to_string());
     }
-    if op=="agent-new" {
+    if matches!(op, "agent-new" | "agent-new-wsl") {
         let args=object(stream)?;
-        let mut command=shell();
         let cwd = match args.get("cwd").filter(|value| !value.is_null()) {
-            Some(value) => value.as_str().map(Path::new).filter(|p| p.is_absolute() && p.is_dir())
-                .ok_or_else(|| error("Invalid working directory"))?.to_owned(),
-            None => std::env::home_dir().ok_or_else(|| error("Account home directory unavailable"))?,
+            Some(value) => Some(value.as_str().map(Path::new).filter(|p| p.is_absolute() && p.is_dir())
+                .ok_or_else(|| error("Invalid working directory"))?),
+            None => None,
         };
-        command.cwd(cwd);
-        let session=Session::start(command,size(&args)?).map_err(|e|error(&e.to_string()))?;
+        let size = size(&args)?;
+        let distribution = if op == "agent-new-wsl" {
+            Some(args["wsl_distribution"].as_str().ok_or_else(|| error("Missing WSL distribution"))?)
+        } else { None };
+        let command = if let Some(name) = distribution {
+            let (program, args) = workbench_terminal_prototype::terminal_shell::wsl_launch(name, cwd)?;
+            let mut command = portable_pty::CommandBuilder::new(program);
+            command.args(args);
+            command.env("TERM", "xterm-256color");
+            command
+        } else {
+            let mut command = shell();
+            let cwd = cwd.map(Path::to_owned).or_else(std::env::home_dir)
+                .ok_or_else(|| error("Account home directory unavailable"))?;
+            command.cwd(cwd);
+            command
+        };
+        let session=Session::start(command,size).map_err(|e|error(&e.to_string()))?;
         let id=nonce::<8>()?;
         let pid=session.process_id().unwrap_or(0);
         entries.lock().unwrap().insert(id.clone(),Arc::new(Entry{
-            session:Mutex::new(session),pid,claude_key:None,viewer:Mutex::new(None),agent_input:Mutex::new(None),
+            session:Mutex::new(session),pid,claude_key:None,wsl_distribution:distribution.map(str::to_owned),viewer:Mutex::new(None),agent_input:Mutex::new(None),
         }));
-        return Ok(json!({"id":id,"pid":pid,"attached":false}).to_string());
+        let mut receipt = json!({"id":id,"pid":pid,"attached":false});
+        if let Some(name) = distribution { receipt["wsl_distribution"] = json!(name); }
+        return Ok(receipt.to_string());
     }
     if !valid_id(id) {return Err(error("Invalid terminal session ID"));}
     let entry=entries.lock().unwrap().get(id).cloned();

@@ -6,7 +6,8 @@ const time=value=>value?new Date(value).toLocaleString('zh-CN'):'';
 const current={usage_ledger:{}};
 const url=new URL(location.href);
 let project=url.searchParams.get('project')||'', opened=null, selection=0, listing=0, browsing=0;
-let folder=null, revision=null, sending=Promise.resolve(), projects=[];
+let folder=null, revision=null, inputQueue=null, projects=[];
+let screenTimer, nextScreenAt=Infinity, readingScreen=false, screenRequested=false, inputUntil=0;
 const term=new Terminal({cursorBlink:true,scrollback:4000,allowProposedApi:false,fontSize:14,
     fontFamily:'Consolas, "SFMono-Regular", monospace',theme:{background:'#171b21',foreground:'#e2e8f0'}});
 term.open($('terminal'));
@@ -76,7 +77,7 @@ async function openSession(sid,fresh,title){
     $('empty').hidden=true;$('title').textContent=title||'Claude Code';
     $('terminal-status').textContent=device+' · 在命令行接续前请先退出本终端';setControls();saveLocation(sid);
     if(innerWidth<=720)document.body.classList.add('compact');
-    await resize();term.focus();await listHistory();
+    refreshScreen();await resize();term.focus();await listHistory();
 }
 async function resize(){
     const target=opened;if(!target)return;
@@ -87,16 +88,50 @@ async function resize(){
 new ResizeObserver(run(resize)).observe($('terminal'));
 function write(data){
     const target=opened;if(!target||!data)return;
-    // Preserve the order of IME, paste and key events even across a slow device connection.
-    sending=sending.then(async()=>{
+    if(inputQueue?.target!==target)inputQueue={target,pending:[],sending:null,lastKeyAt:-Infinity};
+    const queue=inputQueue;
+    const now=performance.now(),afterPause=now-queue.lastKeyAt>200;
+    queue.lastKeyAt=now;
+    // Batch only text with text, or identical cursor/erase keys produced by
+    // key repeat. Enter, paste boundaries and shortcuts keep their own writes.
+    let group=null;
+    if(!/[\x00-\x1f\x7f-\x9f]/.test(data))group='text';
+    else if(/^(?:[\b\x7f]|\x1b(?:\[|O)[A-D])$/.test(data))group=data;
+    const last=queue.pending.at(-1);
+    const limit=group==='text'?2048:16*data.length;
+    if(group&&last?.group===group&&last.data.length+data.length<=limit)last.data+=data;
+    else{
         let chunk='';
         for(const c of data){
-            if(chunk.length>=1800){if(opened!==target)return;await terminalApi(target,'write',{data:chunk});chunk=''}
+            if(chunk.length+c.length>2048){queue.pending.push({data:chunk,group});chunk=''}
             chunk+=c;
         }
-        if(opened===target&&chunk)await terminalApi(target,'write',{data:chunk});
-    }).catch(e=>{if(opened===target)toast(e.message)});
-    return sending;
+        queue.pending.push({data:chunk,group,afterPause});
+    }
+    if(!queue.sending)queue.sending=flushInput(queue);
+    return queue.sending;
+}
+async function flushInput(queue){
+    try{
+        while(opened===queue.target&&queue.pending.length){
+            const {data,group,afterPause}=queue.pending.shift();
+            const quiet=performance.now()-queue.lastKeyAt>48;
+            const preview=queue.pending.length===0 && (afterPause || quiet || (group && group!=='text'));
+            const delivery=terminalApi(queue.target,'write',{data});
+            if(preview){
+                // Give the native TUI one paint, then read while the write
+                // acknowledgement travels back. Bursts prioritize queued input.
+                inputUntil=performance.now()+200;
+                refreshScreen(24);
+            }else inputUntil=0;
+            await delivery;
+            if(opened===queue.target)refreshScreen();
+        }
+    }catch(e){
+        if(opened===queue.target)toast('输入交付未确认，请核对终端内容。'+e.message);
+    }finally{
+        queue.pending.length=0;queue.sending=null;
+    }
 }
 term.onData(write);
 function helpForScreen(){
@@ -118,8 +153,22 @@ function helpForScreen(){
     if(/shift\+tab to cycle/i.test(text))return 'Shift+Tab 切换权限模式 · / 查看原生命令 · @ 引用执行设备上的文件';
     return '';
 }
+function scheduleScreen(delay){
+    clearTimeout(screenTimer);
+    nextScreenAt=performance.now()+delay;
+    screenTimer=setTimeout(pollScreen,delay);
+}
+function refreshScreen(delay=0){
+    if(document.hidden)return;
+    if(readingScreen){screenRequested=true;return}
+    if(performance.now()+delay<nextScreenAt)scheduleScreen(delay);
+}
+document.addEventListener('visibilitychange',()=>{if(opened)refreshScreen()});
 async function pollScreen(){
     const target=opened;
+    const started=performance.now();
+    readingScreen=true;screenRequested=false;nextScreenAt=Infinity;
+    let delay=180;
     try{
         if(target&&!document.hidden){
             const frame=await terminalApi(target,'screen',{revision});
@@ -133,13 +182,18 @@ async function pollScreen(){
                 if(frame.ended){resetView();$('terminal-status').textContent='终端已结束，可在历史中继续';await listHistory()}
                 else if(frame.revision!==revision){
                     revision=frame.revision;
+                    delay=32;
                     if(term.cols!==frame.cols||term.rows!==frame.rows)term.resize(frame.cols,frame.rows);
                     term.write(frame.screen,()=>{if(opened===target)$('translation').textContent=helpForScreen()});
                 }
             }
         }
+        if(performance.now()<inputUntil)delay=Math.max(0,32-(performance.now()-started));
     }catch(e){if(target&&opened===target)$('terminal-status').textContent=e.message}
-    finally{setTimeout(pollScreen,opened&&!document.hidden?180:650)}
+    finally{
+        readingScreen=false;
+        scheduleScreen(opened&&!document.hidden?(screenRequested?0:delay):650);
+    }
 }
 async function browse(path){
     const seq=++browsing;folder=null;$('choose-folder').disabled=true;$('folder-status').textContent='正在读取…';

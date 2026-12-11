@@ -369,6 +369,14 @@
 <main id="exit-view" class="body" hidden>
   <p id="exit-status" class="notice" role="status"></p>
 </main>
+<dialog id="terminal-shell-dialog" aria-labelledby="terminal-shell-title">
+  <form method="dialog">
+    <h2 id="terminal-shell-title">选择终端</h2>
+    <label for="terminal-shell-select">终端<select id="terminal-shell-select"></select></label>
+    <p id="terminal-shell-note" class="quiet" role="status" hidden></p>
+    <div class="actions"><button value="cancel" formnovalidate>取消</button><button value="open" class="primary">打开</button></div>
+  </form>
+</dialog>
 <dialog id="project-name-dialog" aria-labelledby="project-name-title">
   <form method="dialog">
     <h2 id="project-name-title">重命名项目</h2>

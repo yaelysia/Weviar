@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use portable_pty::CommandBuilder;
 use workbench_terminal_prototype::{Session, Size};
-use workbench_terminal_prototype::terminal_client::{client,home,read_bounded_frame,read_frame,request,write_frame,MAX_FRAME,PROTOCOL};
+use workbench_terminal_prototype::terminal_client::{client,home,read_bounded_frame,read_frame,request,write_frame,MAX_FRAME,PROCESS_START_REJECTED,PROTOCOL};
 #[cfg(unix)]
 use workbench_terminal_prototype::terminal_client::check_directory;
 
@@ -28,6 +28,7 @@ struct Entry {
     session: Mutex<Session>,
     pid: u32,
     claude_key: Option<String>,
+    wsl_distribution: Option<String>,
     viewer: Mutex<Option<Arc<AtomicBool>>>,
     agent_input: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
 }
@@ -221,7 +222,8 @@ fn handle(
         "ping" if protocol.is_some() => PROTOCOL.to_owned(),
         "ping" => String::new(),
         "agent-features" => "1".into(),
-        "agent-new" | "agent-read" | "agent-write" | "agent-resize"
+        "wsl-features" if cfg!(windows) => "1".into(),
+        "agent-new" | "agent-new-wsl" | "agent-read" | "agent-write" | "agent-resize"
         | "cc-open" | "cc-screen" | "cc-write" | "cc-size" | "cc-stop" => {
             terminal_rpc::handle(operation,id,stream,entries)?
         }
@@ -234,14 +236,12 @@ fn handle(
                 .unwrap()
                 .iter()
                 .map(|(id, entry)| {
-                    format!(
-                        "{{\"id\":\"{id}\",\"pid\":{},\"attached\":{}}}",
-                        entry.pid,
-                        entry.viewer.lock().unwrap().is_some()
-                    )
+                    let mut row = serde_json::json!({"id":id,"pid":entry.pid,"attached":entry.viewer.lock().unwrap().is_some()});
+                    if let Some(name) = &entry.wsl_distribution { row["wsl_distribution"] = serde_json::json!(name); }
+                    row
                 })
                 .collect::<Vec<_>>();
-            format!("[{}]", records.join(","))
+            serde_json::to_string(&records).map_err(io::Error::other)?
         }
         "new" => {
             let id = nonce::<8>()?;
@@ -254,6 +254,7 @@ fn handle(
                     session: Mutex::new(session),
                     pid,
                     claude_key: None,
+                    wsl_distribution: None,
                     viewer: Mutex::new(None),
                     agent_input: Mutex::new(None),
                 }),
@@ -327,7 +328,17 @@ fn managed_process(
         return Ok("{\"running\":false,\"started\":false}".into());
     }
 
-    let body = std::str::from_utf8(&body).map_err(io::Error::other)?;
+    let child = spawn_managed_worker(&body)
+        .map_err(|problem| error(&format!("{PROCESS_START_REJECTED}{problem}")))?;
+    let pid = child.id();
+    entries.insert(id.to_owned(), child);
+    Ok(format!(
+        "{{\"running\":true,\"started\":true,\"pid\":{pid}}}"
+    ))
+}
+
+fn spawn_managed_worker(body: &[u8]) -> io::Result<Child> {
+    let body = std::str::from_utf8(body).map_err(io::Error::other)?;
     let mut fields = body.split('\0');
     let cwd = fields
         .next()
@@ -359,18 +370,13 @@ fn managed_process(
         command.env(key, value);
     }
     let log = OpenOptions::new().create(true).append(true).open(log)?;
-    let child = command
+    command
         .args(fields)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
-        .spawn()?;
-    let pid = child.id();
-    entries.insert(id.to_owned(), child);
-    Ok(format!(
-        "{{\"running\":true,\"started\":true,\"pid\":{pid}}}"
-    ))
+        .spawn()
 }
 
 fn view(stream: &mut TcpStream, entry: &Arc<Entry>, closed: Arc<AtomicBool>, negotiated: bool) -> io::Result<()> {

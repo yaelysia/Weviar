@@ -14,6 +14,7 @@ pub(super) struct Target {
     task_access:bool,
     transfer_ref:bool,
     structured_terminal:bool,
+    wsl_terminal:bool,
     project_agent_mcp:bool,
 }
 impl Target {
@@ -104,7 +105,7 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
     let target=if id=="local" || id==own {
         ensure!(args["connection"].is_null(),"本机目标不应携带远端连接代次");
         Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into(),
-            task_access:true,transfer_ref:true,structured_terminal:true,project_agent_mcp:true}
+            task_access:true,transfer_ref:true,structured_terminal:true,wsl_terminal:cfg!(windows),project_agent_mcp:true}
     } else {
         let (generation,peer)=node.peers.pairing(id)?;
         if write || !args["connection"].is_null() {
@@ -115,6 +116,7 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
         let advertises=|name:&str| reported["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v==name));
         Target{id:id.into(),account,connection:Some(generation),platform:reported["platform"].as_str().unwrap_or("").into(),
             task_access:advertises("node.task-access.v1"),transfer_ref:advertises("storage.task-ref.v1"),structured_terminal:advertises("terminal.command.v1"),
+            wsl_terminal:advertises(crate::terminal_shell::WSL_CAPABILITY),
             project_agent_mcp:advertises(crate::capabilities::PROJECT_AGENT_MCP)}
     };
     if let Some(expected)=args["owner_account"].as_str() {
@@ -150,6 +152,7 @@ pub(super) fn wrap(target:&Target,kind:&str,row:Value,category:Option<&str>)->Va
 fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
     let (op,write)=match id {
         "terminal.command.run"=>("run",true),
+        "terminal.shells.list"=>("session-shells",false),
         "terminal.session.list"=>("session-list",false),
         "terminal.session.create"=>("session-create",true),
         "terminal.session.read"=>("session-read",false),
@@ -160,12 +163,17 @@ fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
         _=>bail!("未知终端能力"),
     };
     let target=select(node,a,"device",write)?;
+    if op=="session-create" && a.get("wsl_distribution").is_some() {
+        ensure!(target.wsl_terminal,"目标设备尚未提供 WSL 终端选择。");
+    }
     if !target.local() && a.get("session_id").is_some() {
         ensure!(a["owner_account"].is_string(),"远端已存在的终端须携带原执行账户");
     }
     // A pre-M2 node can advertise sessions without installing terminal-rpc.
     // Select its existing account-bound management path before issuing a write.
     let mut result=match op {
+        "session-shells" if !target.wsl_terminal =>
+            json!({"native":true,"wsl_distributions":[],"persistent_wsl":false}),
         "session-list" if !target.structured_terminal =>
             manage_read(node,&target.args(),"terminal-list",&json!({}))?,
         "session-close" if !target.structured_terminal =>
@@ -325,7 +333,7 @@ mod project_protocol_tests {
     #[test]
     fn project_operations_require_the_new_remote_protocol_without_affecting_task_references() {
         let mut target=Target{id:"remote".into(),account:"owner".into(),connection:Some("generation".into()),
-            platform:"linux".into(),task_access:true,transfer_ref:true,structured_terminal:true,project_agent_mcp:false};
+            platform:"linux".into(),task_access:true,transfer_ref:true,structured_terminal:true,wsl_terminal:false,project_agent_mcp:false};
         assert!(target.require_project_protocol().unwrap_err().to_string().contains("更新目标节点"));
         // Existing owner tasks on older nodes keep their ordinary reference
         // contract; the protocol gate is only in project_management.

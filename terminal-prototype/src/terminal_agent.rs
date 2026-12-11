@@ -189,13 +189,24 @@ fn status_at(dir:&Path)->Result<Value> {
     v["cancel_requested"]=dir.join("cancel").exists().into();
     Ok(v)
 }
-// Existing process-start protocol: exact account environment and no new
-// supervisor. Both command workers and Codex use this payload builder.
+fn process_environment(environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Vec<(String, String)> {
+    environment.into_iter().filter_map(|(key, value)| {
+        let key = key.into_string().ok()?;
+        // Windows includes per-drive working directory entries like =C: in
+        // the environment block. They are not ordinary process variables.
+        if key.is_empty() || key.contains('=') {
+            return None;
+        }
+        Some((key, value.into_string().ok()?))
+    }).collect()
+}
+
+// Both command workers and Codex use the existing process-start protocol.
 pub(crate) fn managed_payload(dir:&Path,worker:&Path,args:&[&str])->Result<String> {
     let mut fields=vec![dir.to_str().context("任务目录无法表示")?.to_owned(),
         dir.join("worker.log").to_str().context("日志目录无法表示")?.to_owned(),
         worker.to_str().context("组件路径无法表示")?.to_owned()];
-    let environment:Vec<_>=env::vars_os().filter_map(|(k,v)|Some((k.into_string().ok()?,v.into_string().ok()?))).collect();
+    let environment=process_environment(env::vars_os());
     ensure!(environment.len()<=512,"执行环境变量过多");
     fields.push(environment.len().to_string());
     for (k,v) in environment {fields.push(k);fields.push(v);}
@@ -235,11 +246,21 @@ fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
     let worker_key:String=bytes.iter().map(|b|format!("{b:02x}")).collect();
     let payload=managed_payload(&dir,&worker,&["command-worker",dir.to_str().context("任务目录无法表示")?])?;
     node::write_json(&request,&spec)?;
-    node::write_json(&record,&json!({"id":id,"phase":"queued","created":now(),"worker_key":worker_key}))?;
+    let mut initial=json!({"id":id,"phase":"queued","created":now(),"worker_key":worker_key});
+    node::write_json(&record,&initial)?;
     let submitted=terminal::request(&terminal::home()?,"process-start",&worker_key,Some(payload.as_bytes()));
+    let rejection=submitted.as_ref().err().and_then(terminal::start_rejection);
+    if let Some(reason)=rejection {
+        initial["phase"]="error".into();
+        initial["finished"]=now().into();
+        initial["success"]=false.into();
+        initial["exit_code"]=Value::Null;
+        initial["message"]=format!("后台命令未启动：{reason}").into();
+        node::write_json(&record,&initial)?;
+    }
     drop(_submission);
     let mut result=status_at(&dir)?;
-    if let Err(e)=submitted {
+    if let Some(e)=submitted.as_ref().err().filter(|_| rejection.is_none()) {
         result["submission_warning"]=format!("未取得后台启动确认：{e}；使用相同任务 ID 查询，不要重新派单").into();
     }
     Ok(result)
@@ -320,12 +341,19 @@ fn output(v:&Value)->Result<Value> {
 }
 fn terminal_op(v:&Value,op:&str)->Result<Value> {
     let directory=terminal::home()?;
-    let id=if matches!(op,"list"|"agent-new") {""}else{string(v,"session_id")?};
-    ensure!(matches!(op,"list"|"agent-new") || hex(id,16),"终端会话 ID 无效");
+    let create = matches!(op,"agent-new"|"agent-new-wsl");
+    let id=if op=="list" || create {""}else{string(v,"session_id")?};
+    ensure!(op=="list" || create || hex(id,16),"终端会话 ID 无效");
     let payload=match op {
-        "agent-new"=>{
+        "agent-new"|"agent-new-wsl"=>{
             cwd(v)?;
-            Some(serde_json::to_vec(&json!({"cwd":v["cwd"],"rows":number(v,"rows",30,1,300)?,"cols":number(v,"cols",100,1,500)?}))?)
+            let mut options=json!({"cwd":v["cwd"],"rows":number(v,"rows",30,1,300)?,"cols":number(v,"cols",100,1,500)?});
+            if op=="agent-new-wsl" {
+                let name=string(v,"wsl_distribution")?;
+                crate::terminal_shell::check_distribution(name)?;
+                options["wsl_distribution"]=json!(name);
+            }
+            Some(serde_json::to_vec(&options)?)
         }
         "agent-write"=>{
             let data=string(v,"input")?.as_bytes();
@@ -335,19 +363,35 @@ fn terminal_op(v:&Value,op:&str)->Result<Value> {
         "agent-resize"=>Some(serde_json::to_vec(&json!({"rows":number(v,"rows",0,1,300)?,"cols":number(v,"cols",0,1,500)?}))?),
         _=>None,
     };
-    let (_,body)=terminal::request(&directory,op,id,payload.as_deref())
-        .context("终端服务操作失败；若正在使用旧版持久服务，请保留已有会话并在空闲时更新终端服务")?;
+    let response=terminal::request(&directory,op,id,payload.as_deref());
+    let (_,body)=if op=="agent-new-wsl" {
+        response.map_err(|error| {
+            if error.to_string()=="Unknown terminal command" {
+                anyhow::anyhow!("当前持久终端服务需要更新才能新建 WSL 会话。")
+            } else {
+                anyhow::anyhow!("新建 WSL 会话失败（{error}）。")
+            }
+        })?
+    } else {
+        response.context("终端服务操作失败；若正在使用旧版持久服务，请保留已有会话并在空闲时更新终端服务")?
+    };
     if op=="close" {return Ok(json!({"accepted":true}));}
     let data:Value=serde_json::from_slice(&body)?;
-    Ok(match op {"list"=>json!({"sessions":data}),"agent-new"=>json!({"session":data}),_=>data})
+    Ok(match op {"list"=>json!({"sessions":data}),"agent-new"|"agent-new-wsl"=>json!({"session":data}),_=>data})
 }
 pub fn execute(v:&Value,worker_path:Option<&Path>)->Result<Value> {
     let op=string(v,"op")?;
     if op.starts_with("codex-") {return crate::agent::owned::execute(v,worker_path);}
     match op {
         "run"=>capture_short(&mut shell(v)?,number(v,"timeout_seconds",15,1,30)?,number(v,"output_limit",32768,1,MAX_OUTPUT)?,||false),
+        "session-shells"=>{
+            let names=crate::terminal_shell::distributions();
+            let persistent_wsl=!names.is_empty() && terminal::home().and_then(|dir|terminal::client(&dir,"wsl-features", ""))
+                .is_ok_and(|(_,body)|body==b"1");
+            Ok(json!({"native":true,"wsl_distributions":names,"persistent_wsl":persistent_wsl}))
+        }
         "session-list"=>terminal_op(v,"list"),
-        "session-create"=>terminal_op(v,"agent-new"),
+        "session-create"=>terminal_op(v,if v.get("wsl_distribution").is_some(){"agent-new-wsl"}else{"agent-new"}),
         "session-read"=>terminal_op(v,"agent-read"),
         "session-write"=>terminal_op(v,"agent-write"),
         "session-resize"=>terminal_op(v,"agent-resize"),
@@ -388,6 +432,13 @@ pub fn cli()->Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_environment_omits_drive_entries_and_keeps_real_values() {
+        let env = [("=C:", r"C:\work"), ("NORMAL", "a=b"), ("EMPTY", "")];
+        let values = process_environment(env.map(|(key, value)| (key.into(), value.into())));
+        assert_eq!(values, [("NORMAL".to_owned(), "a=b".to_owned()), ("EMPTY".to_owned(), String::new())]);
+    }
 
     #[test]
     fn text_pages_preserve_multibyte_boundaries_and_binary_offsets() {

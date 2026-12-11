@@ -12,6 +12,35 @@ fn error(message: &str) -> io::Error {
 }
 pub const PROTOCOL: &str = "1";
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
+pub const PROCESS_START_REJECTED: &str = "Process start rejected: ";
+
+#[derive(Debug)]
+struct ProcessStartRejected(String);
+
+impl std::fmt::Display for ProcessStartRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProcessStartRejected {}
+
+pub(crate) fn start_rejection(error: &io::Error) -> Option<&str> {
+    error.get_ref()?.downcast_ref::<ProcessStartRejected>().map(|error| error.0.as_str())
+}
+
+fn response_error(operation: &str, body: &[u8]) -> io::Error {
+    let text = String::from_utf8_lossy(body);
+    if operation == "process-start" {
+        // Older services return this parser error before creating a Worker.
+        if let Some(reason) = text.strip_prefix(PROCESS_START_REJECTED)
+            .or_else(|| (text == "Invalid process environment key").then_some(text.as_ref()))
+        {
+            return io::Error::other(ProcessStartRejected(reason.to_owned()));
+        }
+    }
+    error(&text)
+}
 pub fn home() -> io::Result<PathBuf> {
     if let Some(path) = env::var_os("WORKBENCH_TERMINAL_HOME") {
         return Ok(path.into());
@@ -176,7 +205,7 @@ fn request_verified(
                 "Incompatible terminal service protocol",
             ))
         }
-        Some((b'-', body)) => Err(error(&String::from_utf8_lossy(body))),
+        Some((b'-', body)) => Err(response_error(operation, body)),
         _ => Err(error("Invalid terminal service response")),
     }
 }
@@ -184,6 +213,17 @@ fn request_verified(
 #[cfg(test)]
 mod account_tests {
     use super::*;
+
+    #[test]
+    fn only_definite_process_start_rejections_are_classified() {
+        let rejected = response_error("process-start", b"Process start rejected: cannot open log");
+        assert_eq!(start_rejection(&rejected), Some("cannot open log"));
+        let legacy = response_error("process-start", b"Invalid process environment key");
+        assert_eq!(start_rejection(&legacy), Some("Invalid process environment key"));
+        let disconnected = response_error("process-start", b"Connection reset");
+        assert_eq!(start_rejection(&disconnected), None);
+    }
+
     #[test]
     fn rejected_terminal_server_receives_no_token_or_request() {
         let directory = tempfile::tempdir().unwrap();

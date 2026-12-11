@@ -147,7 +147,7 @@ const projectView = (() => {
             const peer = target.id === LOCAL ? {endpoint:LOCAL, name:snapshot.local.name} : findPeer(target.id);
             if (!peer) throw Error('终端连接不可用。');
             openTab('sessions', peer);
-            changeTerminalSession({kind:'sessions',endpoint:target.id}, 'new', undefined, dir.path, target.connection);
+            newTerminalSession({kind:'sessions',endpoint:target.id}, dir.path, target.connection);
         } catch (e) { show('project-error', e.message); }
     }
 

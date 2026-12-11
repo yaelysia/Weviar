@@ -80,12 +80,13 @@ async function exerciseNode() {
                 value = {sessions: listMode === 'empty' ? [] : sessions};
             }
             else if (p.action === 'terminal') value = {launched: false, ssh_command: launchCommand};
+            else if (p.action === 'terminal-shells') value = {wsl_distributions:['Ubuntu','Debian'], persistent_wsl:true};
             else if (p.action === 'claude-open') value = {url: 'http://127.0.0.1:18776/'};
             else if (p.action === 'mesh-retire') { check(p.incarnation === 'v1' && p.endpoint === peerId, 'wrong retirement subject'); }
             else if (p.action === 'check') value = {accepted: true};
             else if (p.action === 'exit-node') return new Response(JSON.stringify({error: '正在安装更新'}), {status: 400});
             else if (p.action === 'terminal-new') {
-                const session = {id: secondId, pid: 25001, attached: false};
+                const session = {id: secondId, pid: 25001, attached: false, wsl_distribution:p.wsl_distribution};
                 sessions = [session, ...sessions]; value = {session};
             } else if (p.action === 'terminal-attach') value = {launched: false, ssh_command: 'ssh -F fixture peer attach ' + p.session_id};
             else if (p.action === 'terminal-close') sessions = sessions.filter(s => s.id !== p.session_id);
@@ -258,13 +259,37 @@ async function exerciseNode() {
     confirmAction();
     await until(() => !$id('work-sessions').textContent.includes('25001') && !operation, 'close did not remove the selected session');
     check(calls.some(p => p.action === 'terminal-close' && p.session_id === secondId), 'closed the wrong session');
+    peer.result.node.platform = 'windows';
+    peer.result.node.capabilities = [...caps, 'terminal.wsl.v1'];
+    await load();
+    const shellDialog = $id('terminal-shell-dialog'), shellSelect = $id('terminal-shell-select');
+    clickText($id('work-actions'), '新建终端');
+    await until(() => shellDialog.open, 'WSL choice missing for persistent terminal');
+    check(shellSelect.value === '' && [...shellSelect.options].map(o => o.value).join(',') === ',Ubuntu,Debian', 'terminal picker did not offer native and both WSL choices');
+    shellSelect.value = 'Debian';
+    clickText(shellDialog, '打开');
+    await until(() => !operation && $id('work-sessions').textContent.includes('WSL Debian'), 'new WSL session missing from list');
+    check(calls.some(p => p.action === 'terminal-new' && p.endpoint === peerId && p.wsl_distribution === 'Debian'), 'persistent launch lost chosen distro');
+    device('Server').click();
+    clickText($id('capabilities'), '打开终端');
+    await until(() => shellDialog.open, 'WSL choice missing for SSH terminal');
+    shellSelect.value = 'Ubuntu';
+    clickText(shellDialog, '打开');
+    await until(() => !operation && calls.some(p => p.action === 'terminal' && p.wsl_distribution === 'Ubuntu'), 'SSH launch lost chosen distro');
+    const terminalCount = calls.filter(p => p.action === 'terminal').length;
+    $id('work-terminal-open').click();
+    await until(() => shellDialog.open, 'terminal picker did not reopen');
+    clickText(shellDialog, '打开');
+    await until(() => !operation && calls.filter(p => p.action === 'terminal').length === terminalCount + 1, 'native choice did not open');
+    check(calls.filter(p => p.action === 'terminal').at(-1).wsl_distribution === undefined, 'native choice carried a WSL distro');
     check(nav.getBoundingClientRect().top === topRect.top && nav.getBoundingClientRect().height === topRect.height, 'work view moved the header');
     check(new Set([...document.querySelectorAll('[id]')].map(el=>el.id)).size === document.querySelectorAll('[id]').length, 'duplicate control IDs');
 }
 
 async function exerciseClaude() {
     const byId = id => document.getElementById(id);
-    let registered = false, opened;
+    let registered = false, opened, holdWrite, failWrite=false, reads=0;
+    const writes=[];
     window.fetch = async (url, options={}) => {
         const u = new URL(url, 'https://fixture.invalid');
         const body = options.body ? JSON.parse(options.body) : null;
@@ -280,7 +305,13 @@ async function exerciseClaude() {
             data = {projects:registered?[{id:'fixture',workspace:'/exec/项目甲',name:'项目甲'}]:[],selected:'fixture'};
         } else if (u.pathname === '/api/sessions') data = {sessions:[]};
         else if (u.pathname === '/api/cc-open') {opened=body;data={terminal:'fixture-pty',session:body.session};}
-        else if (u.pathname === '/api/cc-terminal' && body.action==='screen') data={revision:1,rows:30,cols:100,screen:'Claude Code'};
+        else if (u.pathname === '/api/cc-terminal' && body.action==='screen') {
+            reads++;data={revision:1,rows:30,cols:100,screen:'Claude Code'};
+        } else if (u.pathname === '/api/cc-terminal' && body.action==='write') {
+            writes.push(body);
+            if(holdWrite)await holdWrite;
+            if(failWrite)throw Error('fixture connection lost');
+        }
         else if (u.pathname === '/api/cc-files') data=[];
         return {ok:true,json:async()=>data};
     };
@@ -298,6 +329,40 @@ async function exerciseClaude() {
     byId('new-session').click();
     await until(()=>opened && !byId('attach').disabled,'新终端没有启动');
     if(!opened.session || !opened.new || opened.id!=='fixture')throw Error('启动参数错误');
+    let release;
+    holdWrite=new Promise(resolve=>{release=resolve});
+    term.input('a');
+    for(const c of '中文bc')term.input(c);
+    for(let i=0;i<3;i++)term.input('\x7f');
+    term.input('\x1b[D');term.input('\x1b[D');term.input('\x1b[A');term.input('\r');term.input('\r');
+    if(writes.length!==1)throw Error('同一终端并发发送了按键');
+    const previousReads=reads;
+    await until(()=>reads>previousReads,'等待写回执时没有读取远端画面');
+    holdWrite=null;release();
+    const expected=['a','中文bc','\x7f'.repeat(3),'\x1b[D'.repeat(2),'\x1b[A','\r','\r'];
+    await until(()=>writes.length===expected.length,'按键尚未送达');
+    if(JSON.stringify(writes.map(w=>w.data))!==JSON.stringify(expected))throw Error('文字、退格、方向键或回车乱序');
+    const pasted='\x1b[200~'+'字🌿'.repeat(2300)+'\x1b[201~';
+    await write(pasted);
+    const chunks=writes.slice(expected.length).map(w=>w.data);
+    if(chunks.join('')!==pasted || chunks.some(c=>new TextEncoder().encode(c).length>8192
+        || /[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/.test(c)))throw Error('粘贴被拆坏');
+    holdWrite=new Promise(resolve=>{release=resolve});
+    failWrite=true;const count=writes.length;term.input('x');term.input('\r');
+    holdWrite=null;release();
+    await until(()=>byId('error').textContent.includes('输入交付未确认'),'断线未提示');
+    if(writes.length!==count+1)throw Error('交付未知后仍发送回车');
+    failWrite=false;
+    const oldSession=opened.session, beforeSwitch=writes.length;
+    holdWrite=new Promise(resolve=>{release=resolve});
+    const prior=write('r');term.input('\r');
+    byId('new-session').click();
+    await until(()=>opened.session!==oldSession && !byId('attach').disabled,'切换终端未完成');
+    holdWrite=null;release();await prior;
+    await write('p');
+    const switched=writes.slice(beforeSwitch);
+    if(switched.length!==2 || switched[0].session!==oldSession || switched[0].data!=='r'
+        || switched[1].session!==opened.session || switched[1].data!=='p')throw Error('切换会话后仍交付旧按键');
     byId('commands-open').click();
     byId('command-search').value='权限';
     byId('command-search').dispatchEvent(new Event('input'));

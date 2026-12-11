@@ -113,8 +113,35 @@
     }
   },
   {
+    "id": "terminal.shells.list",
+    "description": "查看执行账户可选的交互终端。返回原生终端、实际安装的 WSL 发行版以及持久服务是否支持 WSL。",
+    "keywords": ["终端选择", "WSL", "terminal shells"],
+    "tags": ["development", "remote-execution"],
+    "scope": "device",
+    "required_capabilities": [],
+    "requires_rclone": false,
+    "direct_tool": "list_terminal_shells",
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "可选的当前远端连接代次；本机省略。"
+        }
+      },
+      "required": ["device"],
+      "additionalProperties": false
+    }
+  },
+  {
     "id": "terminal.session.create",
-    "description": "创建持久交互终端，可指定工作目录及初始行列数；后续可通过 UI/CLI 接管。Create persistent terminal.",
+    "description": "创建持久交互终端。可用 list_terminal_shells 查询选择，再指定 WSL 发行版、工作目录及初始行列数。后续可通过 UI/CLI 接管。",
     "keywords": [
       "创建终端",
       "持久终端",
@@ -146,6 +173,12 @@
         "cwd": {
           "type": "string",
           "description": "执行账户可访问的绝对工作目录；默认执行账户主目录。"
+        },
+        "wsl_distribution": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "可选。list_terminal_shells 返回的 WSL 发行版名称。指定后创建原生 Linux 终端，省略 cwd 时从该发行版的 Linux 用户主目录启动。"
         },
         "rows": {
           "type": "integer",

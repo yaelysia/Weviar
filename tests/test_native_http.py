@@ -557,13 +557,19 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
                                     'list_agent_providers', 'get_environment', 'list_processes',
                                     'copy_files', 'list_transfers', 'get_transfer_results',
                                     'cancel_transfer', 'get_transfer_log',
-                                    'run_command', 'list_terminals', 'create_terminal', 'read_terminal',
+                                    'run_command', 'list_terminal_shells', 'list_terminals', 'create_terminal', 'read_terminal',
                                     'write_terminal', 'close_terminal', 'start_background_command',
                                     'list_tasks', 'get_task', 'get_task_output', 'cancel_task',
                                     'delegate_to_codex', 'list_codex_models', 'list_codex_devices', 'respond_to_task',
                                     'list_project_agent_sessions', 'open_project_claude_session',
                                     'send_claude_message', 'get_claude_session', 'respond_to_claude', 'interrupt_claude',
                                     'wait_for_github_event'})
+        self.assertTrue(tools['list_terminal_shells']['annotations']['readOnlyHint'])
+        self.assertIn('wsl_distribution', tools['create_terminal']['inputSchema']['properties'])
+        shells = self.mcp('list_terminal_shells', {'device': 'local'})
+        self.assertTrue(shells['native'])
+        self.assertIsInstance(shells['wsl_distributions'], list)
+        self.assertFalse(shells['persistent_wsl'])  # No terminal service in this fixture.
         listing = self.mcp('list_devices', {'include': ['resources'], 'paired_only': True})
         self.assertEqual(listing['total'], 1)
         local = listing['devices'][0]
