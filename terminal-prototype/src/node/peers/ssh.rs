@@ -109,6 +109,14 @@ impl Peers {
             .map_err(|_| anyhow!("设备连接已变化。"))
     }
 
+    fn probe_channel(&self, id: &str, user: &str, token: &str) -> Result<Arc<Channel>> {
+        let reg = lock(&self.inner);
+        self.verify_binding(id, &self.checked(&reg, id, user, token)?.entry)?;
+        self.pool
+            .probe_channel((id.into(), user.into(), token.into()))
+            .map_err(|_| anyhow!("设备连接已变化。"))
+    }
+
     pub fn control(
         &self,
         id: &str,
@@ -184,7 +192,7 @@ impl Peers {
         let port = control_port.unwrap_or(self.port);
         let fallback_port = control_port.unwrap_or(18769);
         let native = self.ssh(id, user, token)?;
-        let ch = self.channel(id, user, token)?;
+        let ch = self.probe_channel(id, user, token)?;
         let make = || Ok(native.clone());
         // The persistent owner relay starts a Unix executable via SSH. A
         // previously verified Windows node uses the existing read-only GET,

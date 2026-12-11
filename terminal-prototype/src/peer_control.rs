@@ -523,10 +523,16 @@ impl Channel {
 }
 
 pub type Key = (String, String, String);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Lane {
+    Management,
+    Probe,
+}
 #[derive(Default)]
 struct Entries {
     closed: bool,
-    channels: HashMap<Key, Arc<Channel>>,
+    channels: HashMap<(Key, Lane), Arc<Channel>>,
 }
 
 #[derive(Default)]
@@ -535,16 +541,26 @@ pub struct Pool(Mutex<Entries>);
 impl Pool {
     /// Call while the node holds its pairing lock and has checked the generation.
     pub fn channel(&self, key: Key) -> Result<Arc<Channel>, Error> {
+        self.lane(key, Lane::Management)
+    }
+
+    /// Background discovery and directory exchange must not wait behind a
+    /// management operation. Both lanes still share generation invalidation.
+    pub(crate) fn probe_channel(&self, key: Key) -> Result<Arc<Channel>, Error> {
+        self.lane(key, Lane::Probe)
+    }
+
+    fn lane(&self, key: Key, lane: Lane) -> Result<Arc<Channel>, Error> {
         let mut entries = lock(&self.0);
         if entries.closed {
             return Err(Error::Closed);
         }
-        Ok(entries.channels.entry(key).or_default().clone())
+        Ok(entries.channels.entry((key, lane)).or_default().clone())
     }
 
     pub fn forget(&self, endpoint: Option<&str>) {
         let mut jobs = Vec::new();
-        lock(&self.0).channels.retain(|key, channel| {
+        lock(&self.0).channels.retain(|(key, _), channel| {
             !endpoint.is_none_or(|ep| ep == key.0) || !channel.retire(false, &mut jobs)
         });
         // Waiting for the SSH processes happens outside the pool lock.
@@ -575,6 +591,37 @@ impl Drop for Pool {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn probe_and_management_lanes_reuse_independently_and_retire_together() {
+        let pool = Pool::default();
+        let key: Key = ("peer".into(), "owner".into(), "generation".into());
+        let management = pool.channel(key.clone()).unwrap();
+        let probe = pool.probe_channel(key.clone()).unwrap();
+        assert!(Arc::ptr_eq(&management, &pool.channel(key.clone()).unwrap()));
+        assert!(Arc::ptr_eq(&probe, &pool.probe_channel(key.clone()).unwrap()));
+        assert!(!Arc::ptr_eq(&management, &probe));
+        // A long management request occupies only its own lane.
+        lock(&management.state).busy = true;
+        assert!(!lock(&probe.state).busy);
+
+        let other = pool.probe_channel(("other".into(), key.1.clone(), key.2.clone())).unwrap();
+        pool.forget(Some(&key.0));
+        for channel in [&management, &probe] {
+            assert!(matches!(
+                channel.request(|| panic!("retired lane opened SSH"), 18769,
+                    "/api/node-info", None, Duration::from_secs(1)),
+                Err(Error::Closed)
+            ));
+        }
+        assert!(!lock(&other.state).closed);
+        assert!(!Arc::ptr_eq(&management, &pool.channel(key.clone()).unwrap()));
+        assert!(!Arc::ptr_eq(&probe, &pool.probe_channel(key.clone()).unwrap()));
+        pool.close();
+        assert!(matches!(pool.channel(key.clone()), Err(Error::Closed)));
+        assert!(matches!(pool.probe_channel(key), Err(Error::Closed)));
+        assert!(lock(&other.state).closed);
+    }
 
     #[test]
     fn management_frames_use_utf8_body_bytes_and_the_receiver_limit() {
