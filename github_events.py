@@ -3,14 +3,17 @@
 import hashlib
 import hmac
 import json
+import os
 import re
 import sqlite3
+import sys
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 
 
 PREFIX = 'github_'
@@ -492,7 +495,26 @@ class WebhookHandler(BaseHTTPRequestHandler):
             self.reply(503, 'GitHub 事件暂时无法保存，请重投此事件')
 
 
+class WebhookServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # A detached loopback service must not wait on reverse DNS. Use the
+        # same numeric-address binding as the dashboard's LoopbackServer.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def receiver(state, port=PORT):
-    server = ThreadingHTTPServer(('127.0.0.1', port), WebhookHandler)
+    server = WebhookServer(('127.0.0.1', port), WebhookHandler)
     server.github_store = Store(state)
     return server
+
+
+def run_receiver(state, marker, port=PORT):
+    from bridge import save
+    with receiver(state, port) as server:
+        save(marker, {'pid':os.getpid(), 'port':server.server_port})
+        server.serve_forever()
+
+
+if __name__ == '__main__' and len(sys.argv)==5 and sys.argv[1]=='receive':
+    run_receiver(Path(sys.argv[2]),Path(sys.argv[3]),int(sys.argv[4]))

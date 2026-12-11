@@ -196,6 +196,7 @@ async function exerciseNode() {
     await until(() => opened === 'http://127.0.0.1:18776/' && !operation, 'local Claude console did not use returned URL');
     check(calls.filter(p => p.action === 'claude-open').length === 1
         && calls.find(p => p.action === 'claude-open').endpoint === 'local', 'settings launched wrong console');
+    check(!$id('workspace-tabs').querySelector('[data-key="claude:local"]'), 'Claude console created a redundant workspace tab');
     clickText(nav, '本机设置');
     category('织域更新').click();
     check(!$id('wevia-update-install').hidden && $id('wevia-installed-version').textContent.includes('0.8.7'), 'update controls lost');
@@ -291,6 +292,7 @@ async function exerciseClaude() {
     let registered = false, opened, holdWrite, failWrite=false, failOpen=true, reads=0;
     const writes=[], submissions=[];
     let menu=false, screenRevision=1;
+    const existing='12345678-1234-4321-abcd-123456789012';
     window.fetch = async (url, options={}) => {
         const u = new URL(url, 'https://fixture.invalid');
         const body = options.body ? JSON.parse(options.body) : null;
@@ -304,7 +306,11 @@ async function exerciseClaude() {
             registered = true;data = {id:'fixture'};
         } else if (u.pathname === '/api/projects') {
             data = {projects:registered?[{id:'fixture',workspace:'/exec/项目甲',name:'项目甲'}]:[],selected:'fixture'};
-        } else if (u.pathname === '/api/sessions') data = {sessions:[]};
+        } else if (u.pathname === '/api/sessions') data = {sessions:[
+            {session_id:existing,title:'持续监听 GitHub',cwd:'/exec/项目甲'},
+            {session_id:'finished',title:'其他历史会话'}]};
+        else if(u.pathname==='/api/cc-running')data={sessions:[
+            {project:'fixture',session_id:existing,title:'持续监听 GitHub',cwd:'/exec/项目甲',status:'idle'}]};
         else if(u.pathname==='/api/cc-messages'){
             data={source:'fixture',before:0,after:2,messages:[
                 {id:'1',kind:'user',text:'从命令行发来'},
@@ -347,7 +353,15 @@ async function exerciseClaude() {
     byId('new-session').click();
     await until(()=>opened && !byId('attach').disabled,'新终端没有启动');
     if(!opened.session || !opened.new || opened.id!=='fixture')throw Error('启动参数错误');
-    await until(()=>byId('messages').querySelector('strong')?.textContent==='原生历史','原生历史没有渲染');
+    await until(()=>byId('running-sessions').textContent.includes('持续监听 GitHub'),'没有列出运行中的会话');
+    byId('running-sessions').querySelector('button').click();
+    await until(()=>opened.session===existing&&!opened.new&&!byId('attach').disabled,'没有接回运行中的原会话');
+    byId('session-browser').click();
+    const search=byId('session-search');
+    search.value='GitHub';search.dispatchEvent(new Event('input'));
+    if(byId('session-search-results').querySelectorAll('button').length!==1)throw Error('旧版会话历史搜索失效');
+    byId('sessions-dialog').close();
+    await until(()=>byId('messages').querySelector('.body strong')?.textContent==='原生历史','原生历史没有渲染');
     if(byId('messages').querySelector('script')||!byId('native-panel').inert)throw Error('历史展示不安全，或默认展开了原生交互');
     const editor=byId('message-input');
     editor.value='在本地编辑\n第二行';editor.dispatchEvent(new Event('input'));
@@ -401,7 +415,8 @@ async function exerciseClaude() {
     byId('command-search').value='权限';
     byId('command-search').dispatchEvent(new Event('input'));
     if(!byId('command-list').children.length)throw Error('缺少原有中文命令说明');
-    if(!byId('attach').textContent.includes('当前电脑') || !byId('mention').textContent.includes('执行设备'))throw Error('附件来源不明确');
+    if(!byId('attach').title.includes('当前电脑') || !byId('mention').title.includes('执行设备'))throw Error('附件来源不明确');
+    if(!document.querySelector('.work-grid .evidence') || !document.querySelector('link[href$="desktop-ui.css"]'))throw Error('未复用旧版的会话详情和样式');
     const ids=[...document.querySelectorAll('[id]')].map(e=>e.id);
     if(ids.length!==new Set(ids).size)throw Error('重复控件');
 }

@@ -109,6 +109,14 @@ impl Peers {
             .map_err(|_| anyhow!("设备连接已变化。"))
     }
 
+    fn probe_channel(&self, id: &str, user: &str, token: &str) -> Result<Arc<Channel>> {
+        let reg = lock(&self.inner);
+        self.verify_binding(id, &self.checked(&reg, id, user, token)?.entry)?;
+        self.pool
+            .probe_channel((id.into(), user.into(), token.into()))
+            .map_err(|_| anyhow!("设备连接已变化。"))
+    }
+
     pub fn control(
         &self,
         id: &str,
@@ -116,7 +124,7 @@ impl Peers {
         pairing: &str,
         payload: &Value,
     ) -> Result<(u16, Value)> {
-        let (owner_pipe, unix_relay, port) = {
+        let (owner_pipe, windows_forward, unix_relay, port) = {
             let reg = lock(&self.inner);
             let pair = self.checked(&reg, id, user, pairing)?;
             let node = reported(&pair.entry);
@@ -131,27 +139,57 @@ impl Peers {
             });
             let unix_relay=matches!(node["platform"].as_str(),Some("linux"|"darwin"))
                 && node["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|cap|cap==peer_control::UNIX_MANAGEMENT_RELAY));
-            (pipe, unix_relay, peer_control_port(&pair.entry).unwrap_or(self.port))
+            let windows_forward = pipe == Some(true) && node["capabilities"].as_array()
+                .is_some_and(|caps| caps.iter().any(|cap| cap == peer_control::WINDOWS_MANAGEMENT_FORWARD));
+            (pipe, windows_forward, unix_relay, peer_control_port(&pair.entry).unwrap_or(self.port))
         };
         let body = serde_json::to_vec(payload)?;
         if let Some(native) = owner_pipe {
+            let deadline = Instant::now() + Duration::from_secs(70);
+            let channel = self.channel(id, user, pairing)?;
+            let make = |remaining: Duration| -> std::io::Result<_> {
+                let prepare = || -> Result<_> {
+                    let ssh = self.ssh(id, user, pairing)?;
+                    let helper = peer_control::windows_pipe_command(port, true)
+                        .replace("__owner-pipe-relay", "__owner-pipe-info");
+                    let (status, bytes, _) = legacy_until(&ssh,
+                        &["-n", "-T", "-o", "StrictHostKeyChecking=yes", "peer", &helper],
+                        None, deadline.min(Instant::now() + remaining),
+                        || channel.is_closed() || self.checked(&lock(&self.inner), id, user, pairing).is_err())?;
+                    ensure!(status.success(), "Windows 管理转发定位失败。");
+                    self.checked(&lock(&self.inner), id, user, pairing)?;
+                    Ok((ssh, peer_control::WindowsForward::parse(&bytes)?))
+                };
+                prepare().map_err(std::io::Error::other)
+            };
             // Windows SSH exec may drop subsequent writes while stdin stays
             // open. Deliver one complete request and EOF before reading back.
-            let ssh = self.ssh(id, user, pairing)?;
-            let command = peer_control::windows_pipe_command(port, native);
-            let request = peer_control::windows_management_request(port, &body)?;
-            let (status, response, _) = legacy(
-                &ssh,
-                &["-T", "-o", "StrictHostKeyChecking=yes", "peer", &command],
-                Some(&request),
-                70,
-                || self.checked(&lock(&self.inner), id, user, pairing).is_err(),
-            )?;
-            self.checked(&lock(&self.inner), id, user, pairing)?;
-            ensure!(status.success(), "未收到 Windows 管理结果，请先读取实际状态。");
-            let (code, result) = peer_control::windows_management_reply(&response)
-                .context("Windows 节点未返回完整管理结果，请先读取实际状态。")?;
-            return Ok((code, as_json(&result)?));
+            // Both the persistent and compatibility paths occupy the same
+            // management lane, including a safe pre-request fallback.
+            let fallback = |remaining: Duration| {
+                let execute = || -> Result<Reply> {
+                    let ssh = self.ssh(id, user, pairing)?;
+                    let command = peer_control::windows_pipe_command(port, native);
+                    let request = peer_control::windows_management_request(port, &body)?;
+                    let (status, response, _) = legacy_until(
+                        &ssh,
+                        &["-T", "-o", "StrictHostKeyChecking=yes", "peer", &command],
+                        Some(&request),
+                        deadline.min(Instant::now() + remaining),
+                        || channel.is_closed() || self.checked(&lock(&self.inner), id, user, pairing).is_err(),
+                    )?;
+                    self.checked(&lock(&self.inner), id, user, pairing)?;
+                    ensure!(status.success(), "未收到 Windows 管理结果，请先读取实际状态。");
+                    let (code, result) = peer_control::windows_management_reply(&response)
+                        .context("Windows 节点未返回完整管理结果，请先读取实际状态。")?;
+                    Ok(Reply(code, result, ""))
+                };
+                execute().map_err(|error| peer_control::Error::Start(std::io::Error::other(error)))
+            };
+            let Reply(code, value, _) = channel.request_windows(
+                windows_forward.then_some(make), port, &body, probe_remaining(deadline)?, fallback,
+            ).map_err(|_| anyhow!("未收到 Windows 管理结果，请先读取实际状态。"))?;
+            return Ok((code, as_json(&value)?));
         }
         ensure!(unix_relay,"目标节点尚未提供账户验证管理中继，请升级后重新探测。");
         let channel = self.channel(id, user, pairing)?;
@@ -169,7 +207,8 @@ impl Peers {
     }
 
     pub(super) fn probe(&self, id: &str, user: &str, token: &str) -> Result<Value> {
-        let (control_port, timeout) = {
+        let started = Instant::now();
+        let (control_port, timeout, windows) = {
             let reg = lock(&self.inner);
             let entry = &self.checked(&reg, id, user, token)?.entry;
             let timeout = if entry["mesh_member"].is_string() {
@@ -177,26 +216,38 @@ impl Peers {
             } else {
                 30
             };
-            (peer_control_port(entry), timeout)
+            (peer_control_port(entry), timeout, reported(entry)["platform"] == "windows")
         };
+        let deadline = started + Duration::from_secs(timeout);
         let port = control_port.unwrap_or(self.port);
         let fallback_port = control_port.unwrap_or(18769);
         let native = self.ssh(id, user, token)?;
-        let started = Instant::now();
-        let ch = self.channel(id, user, token)?;
+        let ch = self.probe_channel(id, user, token)?;
         let make = || Ok(native.clone());
-        let shared = ch.request(
-            make,
-            port,
-            "/api/node-info",
-            None,
-            Duration::from_secs(timeout),
-        );
+        // The persistent owner relay starts a Unix executable via SSH. A
+        // previously verified Windows node uses the existing read-only GET,
+        // rather than opening a doomed Unix relay before every probe.
+        let shared = if windows {
+            None
+        } else {
+            Some(ch.request(
+                make,
+                port,
+                "/api/node-info",
+                None,
+                probe_remaining(deadline)?,
+            ))
+        };
         let (status, value, route, shared) = match shared {
-            Ok(Reply(status, raw, route)) => (status, as_json(&raw)?, route.to_owned(), true),
-            Err(_) => {
+            Some(Ok(Reply(status, raw, route))) => (status, as_json(&raw)?, route.to_owned(), true),
+            Some(Err(peer_control::Error::Busy | peer_control::Error::Closed)) => {
+                bail!("目标节点控制通道繁忙或已关闭。");
+            }
+            _ => {
                 self.checked(&lock(&self.inner), id, user, token)?;
-                let (status,bytes,err)=legacy(&native,&["-n","-T","peer",&format!("curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:{fallback_port}/api/node-info")],None,timeout,|| self.checked(&lock(&self.inner),id,user,token).is_err())?;
+                // A failed connection and its compatibility fallback share the
+                // original probe deadline; never spend another full timeout.
+                let (status,bytes,err)=legacy_until(&native,&["-n","-T","peer",&format!("curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:{fallback_port}/api/node-info")],None,deadline,|| self.checked(&lock(&self.inner),id,user,token).is_err())?;
                 ensure!(
                     status.code() != Some(255),
                     "SSH 握手或登录失败，请检查对端接入和公钥授权。"
@@ -486,6 +537,12 @@ impl Drop for Process {
     }
 }
 
+fn probe_remaining(deadline: Instant) -> Result<Duration> {
+    deadline.checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .context("等待目标节点响应超时。")
+}
+
 fn legacy(
     argv: &[String],
     tail: &[&str],
@@ -493,6 +550,17 @@ fn legacy(
     seconds: u64,
     stopping: impl Fn() -> bool,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    legacy_until(argv, tail, body, Instant::now() + Duration::from_secs(seconds), stopping)
+}
+
+fn legacy_until(
+    argv: &[String],
+    tail: &[&str],
+    body: Option<&[u8]>,
+    deadline: Instant,
+    stopping: impl Fn() -> bool,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    probe_remaining(deadline)?;
     // Anonymous files keep synchronous SSH I/O from bypassing the deadline.
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -509,8 +577,9 @@ fn legacy(
         cmd.stdin(Stdio::null());
     }
     cmd.stdout(stdout.try_clone()?).stderr(stderr.try_clone()?);
+    probe_remaining(deadline)?;
+    ensure!(!stopping(), "目标节点连接已变化。");
     let mut child = Process::spawn(&mut cmd)?;
-    let deadline = Instant::now() + Duration::from_secs(seconds);
     let status = loop {
         if let Some(status) = child.0.try_wait()? {
             break status;
@@ -524,7 +593,7 @@ fn legacy(
                 && stderr.metadata()?.len() <= 8 * 1024 * 1024,
             "节点响应过大。"
         );
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())));
     };
     fn read(f: &mut File) -> Result<Vec<u8>> {
         ensure!(f.metadata()?.len() <= 8 * 1024 * 1024, "节点响应过大。");
@@ -540,6 +609,34 @@ fn legacy(
 #[cfg(all(test,unix))]
 mod discovery_tests {
     use super::*;
+    #[test]
+    fn expired_probe_budget_does_not_start_legacy_process() {
+        let result = legacy_until(&[], &[], None, Instant::now(), || false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn known_windows_probe_skips_unix_relay() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = "b".repeat(64);
+        let reply = json!({"protocol":1,"endpoint":id,"name":"fixture","platform":"windows",
+            "control_version":1,"capabilities":["node.management.v1",WINDOWS_NATIVE_MANAGEMENT_PIPE]});
+        write_json(&temp.path().join("nodes.json"), &json!([{"endpoint":id,"ssh_user":"fixture"}])).unwrap();
+        let script = temp.path().join("windows-ssh.sh");
+        let log = temp.path().join("calls");
+        fs::write(&script, format!("printf '%s\\n' \"$1\" >> '{}'\ncase \"$1\" in -n) printf '%s\\n' '{}';; *) exit 255;; esac\n",
+            log.display(), reply)).unwrap();
+        let argv = vec!["/bin/sh".into(), script.to_string_lossy().into_owned(), "-tt".into(), "peer".into()];
+        let peers = Peers::open(temp.path().into(), 18769, Arc::new(move |_,_| Ok(argv.clone()))).unwrap();
+        let (token, _) = peers.pairing(&id).unwrap();
+        // Simulate the platform learned from a verified probe.
+        lock(&peers.inner).pairs.get_mut(&id).unwrap().entry["last_node"] = reply.clone();
+        let result = peers.probe(&id, "fixture", &token).unwrap();
+        assert_eq!(result["node"]["platform"], "windows");
+        assert_eq!(result["node"]["control_version"], 1);
+        assert_eq!(fs::read_to_string(log).unwrap(), "-n\n");
+    }
+
     #[test]
     fn cold_readonly_probe_preserves_only_advertised_owner_relay() {
         for relay in [false,true] {

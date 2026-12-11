@@ -114,6 +114,13 @@ fn launch() -> Result<()> {
         return Ok(());
     }
     #[cfg(windows)]
+    if args.first().is_some_and(|v| v == "__owner-pipe-info") {
+        ensure!(args.len() == 2, "管理转发需要一个端口。");
+        let port = args[1].to_str().context("管理端口无效。")?.parse()?;
+        println!("{}", node::owner_pipe_forward_info(port)?);
+        return Ok(());
+    }
+    #[cfg(windows)]
     if args.first().is_some_and(|v| v == "__owner-pipe-relay") {
         ensure!(args.len() == 2, "管理中继需要一个端口。");
         let port = args[1].to_str().context("管理端口无效。")?.parse()?;

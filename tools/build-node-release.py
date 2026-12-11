@@ -14,6 +14,7 @@ import stat
 import struct
 import sys
 import subprocess
+import tempfile
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 import zipfile
@@ -23,7 +24,13 @@ ROOT = Path(__file__).resolve().parents[1]
 RELEASE = json.loads((ROOT / 'wevia-release.json').read_text(encoding='utf-8'))
 BINS = ROOT / 'output/terminal'
 VERSION = RELEASE['version']
-NATIVE = ('wevia', 'workbench', 'workbench-terminal')
+CORE_NATIVE = ('wevia', 'workbench', 'workbench-terminal')
+NETWORK_NATIVE = 'weviar-pigeons'
+NATIVE = (*CORE_NATIVE, NETWORK_NATIVE)
+PIGEONS_TAG = 'v0.2.4'
+PIGEONS_COMMIT = '3a3641cf0c7cd9e99ee059988b8435895ff3f883'
+PIGEONS_SOURCE = 'https://github.com/n0-computer/pigeons.git'
+NETWORK_LICENSES = ('LICENSE-MIT', 'LICENSE-APACHE', 'README.md')
 NATIVE_TLS_LICENSES = ('NATIVE-TLS.md', 'rcgen-LICENSE.txt', 'tokio-rustls-LICENSE-MIT.txt',
                        'tokio-rustls-LICENSE-APACHE.txt')
 
@@ -215,6 +222,47 @@ def native_manifest(binaries, arch, revision):
     return {'commit': revision, 'version': VERSION, 'platform': arch, 'sha256': hashes}
 
 
+def prepare_network_source():
+    """Use the exact upstream package and lockfile, not a moving dependency."""
+    cache = ROOT / 'output/network-pigeons'
+    cache.mkdir(parents=True, exist_ok=True)
+    source = cache / PIGEONS_COMMIT
+    if not source.exists():
+        with tempfile.TemporaryDirectory(prefix='source-', dir=cache) as folder:
+            checkout = Path(folder) / 'checkout'
+            subprocess.run(['git', 'init', '-q', str(checkout)], check=True)
+            subprocess.run(['git', '-C', str(checkout), 'fetch', '--depth=1',
+                            PIGEONS_SOURCE, 'refs/tags/' + PIGEONS_TAG], check=True)
+            subprocess.run(['git', '-C', str(checkout), 'checkout', '--detach', 'FETCH_HEAD'], check=True)
+            actual = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
+            if actual != PIGEONS_COMMIT:
+                raise ValueError('The pinned Pigeons tag does not match its expected commit.')
+            checkout.rename(source)
+    actual = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+    if actual != PIGEONS_COMMIT:
+        raise ValueError('The cached Pigeons checkout does not match the pinned commit.')
+    subprocess.run(['git', '-C', str(source), 'diff', '--exit-code', 'HEAD', '--'], check=True)
+    injected = source / 'src/bin/weviar-pigeons.rs'
+    injected.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / 'tools/network-pigeons.rs', injected)
+    return source
+
+
+def native_network_build(binaries, suffix):
+    source = prepare_network_source()
+    target = ROOT / 'output/network-pigeons-target'
+    options = ['--release', '--locked', '--manifest-path', str(source / 'Cargo.toml'),
+               '--target-dir', str(target), '--bin', NETWORK_NATIVE]
+    env = {**os.environ, 'CARGO_PROFILE_RELEASE_LTO': 'false',
+           'CARGO_PROFILE_RELEASE_STRIP': 'symbols', 'CARGO_PROFILE_RELEASE_PANIC': 'unwind'}
+    # These are real loopback QUIC tests; they never use the production roster
+    # or public relays. Build and tests share the same locked release dependencies.
+    subprocess.run(['cargo', 'test', *options, '--', '--nocapture'], cwd=source, env=env, check=True)
+    subprocess.run(['cargo', 'build', *options], cwd=source, env=env, check=True)
+    name = NETWORK_NATIVE + suffix
+    shutil.copy2(target / 'release' / name, binaries / name)
+
+
 def native_build(binaries, arch, revision):
     suffix = '.exe' if arch.startswith('windows-') else ''
     manifest = ROOT / 'terminal-prototype/Cargo.toml'
@@ -222,8 +270,9 @@ def native_build(binaries, arch, revision):
     subprocess.run(['cargo', 'build', '--bins', '--lib', '--release', '--locked', '--manifest-path', str(manifest),
                     '--target-dir', str(target)], check=True)
     binaries.mkdir(parents=True, exist_ok=True)
-    for name in [*(name + suffix for name in NATIVE), system_library(arch)]:
+    for name in [*(name + suffix for name in CORE_NATIVE), system_library(arch)]:
         shutil.copy2(target / 'release' / name, binaries / name)
+    native_network_build(binaries, suffix)
     record = native_manifest(binaries, arch, revision)
     (binaries / 'build.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
 
@@ -265,6 +314,10 @@ def build(path, arch, binaries, with_rclone=False):
             archive_file(output, binaries / library, f'app/terminal-bin/{arch}/{library}', executable=True)
             for name in NATIVE_TLS_LICENSES:
                 archive_file(output, ROOT / 'vendor/native-tls' / name, 'app/licenses/' + name)
+            network = NETWORK_NATIVE + extension
+            archive_file(output, binaries / network, f'app/tool-bin/{arch}/{network}', executable=True)
+            for name in NETWORK_LICENSES:
+                archive_file(output, ROOT / 'vendor/pigeons' / name, 'app/licenses/pigeons/' + name)
             for name in ('markdown-it.min.js', 'markdown-it.LICENSE', 'markdown-it.json', 'xterm.js','xterm.css','xterm.LICENSE'):
                 archive_file(output, ROOT / 'vendor' / name, 'app/web/vendor/' + name)
             skill = ROOT / 'skills/weviar'

@@ -1,4 +1,4 @@
-"""Select a version bump and verify the current CI run's accepted release packages."""
+"""Plan a node release, validate its packages, or check its public status."""
 import argparse
 import hashlib
 import json
@@ -13,6 +13,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+REPOSITORY = 'yaelysia/Weviar'
 TARGETS = ('linux-x86_64', 'windows-x86_64', 'darwin-arm64')
 ALPHA_CHECKS = ('updates', 'sftp', 'ui')
 
@@ -30,25 +31,35 @@ def release_bumped(before, current):
     return version(current['version']) > version(before['version'])
 
 
+def git_output(*args):
+    return subprocess.check_output(['git', *args], cwd=ROOT, encoding='utf-8').strip()
+
+
+def remote_tag(tag):
+    ref = git_output('ls-remote', '--refs', f'https://github.com/{REPOSITORY}.git', f'refs/tags/{tag}')
+    return ref.partition('\t')[0] or None
+
+
 def plan():
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text(encoding='utf-8'))
     before = event['before']
     if not re.fullmatch('[0-9a-f]{40}', before) or before == '0' * 40:
         raise ValueError('A release requires an existing master commit to compare.')
-    previous = json.loads(subprocess.check_output(
-        ['git', 'show', f'{before}:wevia-release.json'], cwd=ROOT, text=True))
+    previous = json.loads(git_output('show', f'{before}:wevia-release.json'))
     current = json.loads((ROOT / 'wevia-release.json').read_text(encoding='utf-8'))
-    bumped = release_bumped(previous, current)
-    if version(current['version']) < version(previous['version']):
+    current_version = current['version']
+    if version(current_version) < version(previous['version']):
         raise ValueError('A release version cannot go backwards.')
-    if bumped and not (ROOT / 'docs/releases' / f"{current['version']}.md").is_file():
-        raise ValueError('The version bump is missing its docs/releases/<version>.md release notes.')
-    channel = 'alpha' if '-alpha.' in current['version'] else 'stable'
-    if bumped and channel == 'alpha':
+    channel = 'alpha' if '-alpha.' in current_version else 'stable'
+    # A failed gate has no tag. Keep the version on the next master push.
+    publish = release_bumped(previous, current) or (channel == 'alpha' and remote_tag(f'v{current_version}') is None)
+    if publish and not (ROOT / 'docs/releases' / f'{current_version}.md').is_file():
+        raise ValueError('The candidate is missing its docs/releases/<version>.md release notes.')
+    if publish and channel == 'alpha':
         alpha_checks(current)
     with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
-        output.write(f'publish={str(bumped).lower()}\nchannel={channel if bumped else "none"}\n')
-    print(f"Release version: {previous['version']} -> {current['version']}; publish={bumped}")
+        output.write(f'publish={str(publish).lower()}\nchannel={channel if publish else "none"}\n')
+    print(f"Release version: {previous['version']} -> {current_version}; publish={publish}")
 
 
 def alpha_checks(release):
@@ -116,14 +127,19 @@ def regress(release):
         subprocess.run(['node', '--test', '--test-name-pattern', 'storage explorer uses', 'tests/test_storage_ui.cjs'], check=True)
 
 
+def archive_targets(release):
+    expected = {release['archives'][target].format(**release): target for target in TARGETS}
+    if len(expected) != len(TARGETS) or any(Path(name).name != name for name in expected):
+        raise ValueError('Release package names must be distinct filenames.')
+    return expected
+
+
 def verify_packages(folder, release):
     version(release['version'])
     if {path.name for path in folder.iterdir()} != {release['version']} or not (folder / release['version']).is_dir():
         raise ValueError('The artifacts must contain only the accepted version directory.')
     folder = folder / release['version']
-    expected = {release['archives'][target].format(**release): target for target in TARGETS}
-    if len(expected) != len(TARGETS) or any(Path(name).name != name for name in expected):
-        raise ValueError('Release package names must be distinct filenames.')
+    expected = archive_targets(release)
     actual = {path.name for path in folder.iterdir()}
     if actual != set(expected):
         raise ValueError(f'Expected exactly the three accepted packages: {sorted(expected)}; got {sorted(actual)}')
@@ -138,7 +154,7 @@ def verify_packages(folder, release):
         prefix = f'app/terminal-bin/{target}/'
         required = {'Wevia.exe' if windows else 'wevia', 'app/wevia-release.json',
                     prefix + 'workbench' + suffix, prefix + 'workbench-terminal' + suffix,
-                    prefix + library, f'app/tool-bin/{target}/rclone{suffix}'}
+                    prefix + library, f'app/tool-bin/{target}/rclone{suffix}', f'app/tool-bin/{target}/weviar-pigeons{suffix}'}
         with zipfile.ZipFile(path) as archive:
             names = archive.namelist()
             if len(names) != len(set(names)) or not required.issubset(names):
@@ -156,14 +172,81 @@ def verify_packages(folder, release):
     (folder / 'SHA256SUMS').write_text(''.join(checksums), encoding='utf-8')
 
 
+def github(*args, optional=False):
+    result = subprocess.run(['gh', *args], cwd=ROOT, capture_output=True, encoding='utf-8')
+    if result.returncode == 0:
+        return result.stdout
+    if optional and '(HTTP 404)' in result.stderr:
+        return None
+    raise RuntimeError(result.stderr.strip() or f'GitHub CLI exited with code {result.returncode}.')
+
+
+def status(revision):
+    sha = git_output('rev-parse', '--verify', '--end-of-options', f'{revision}^{{commit}}')
+    manifest = json.loads(git_output('show', f'{sha}:wevia-release.json'))
+    version(manifest['version'])
+    if manifest['repository'] != REPOSITORY:
+        raise ValueError('The release configuration does not belong to Weviar.')
+    tag = f"v{manifest['version']}"
+    print(f'{tag}  {sha}')
+    runs = json.loads(github('run', 'list', '--repo', REPOSITORY, '--workflow', 'node.yml',
+                             '--commit', sha, '--branch', 'master', '--event', 'push',
+                             '--limit', '1', '--json', 'databaseId,status,conclusion,url'))
+    if runs:
+        run = runs[0]
+        print(f"Actions {run['conclusion'] or run['status']}  {run['url']}")
+        if run['conclusion'] == 'failure':
+            jobs = json.loads(github('run', 'view', str(run['databaseId']), '--repo', REPOSITORY, '--json', 'jobs'))['jobs']
+            for job in jobs:
+                if job['conclusion'] == 'failure':
+                    failures = [step['name'] for step in job['steps'] if step['conclusion'] == 'failure']
+                    print('失败作业  ' + ' · '.join([job['name'], *failures]))
+    else:
+        print('该提交没有对应的主线推送工作流。')
+    tag_sha = remote_tag(tag)
+    if tag_sha is None:
+        print('标签尚未创建。')
+        return
+    if tag_sha != sha:
+        raise ValueError(f'{tag} 指向 {tag_sha}。请用该提交核对发行。')
+    data = github('api', f'repos/{REPOSITORY}/releases/tags/{tag}', optional=True)
+    release = json.loads(data) if data else None
+    if release is None or release['draft']:
+        print('标签已创建，Release 尚未公开。')
+        return
+    if release['tag_name'] != tag or release['prerelease'] != ('-alpha.' in tag):
+        raise ValueError(f'{tag} 的发行类型或标签不符。')
+
+    packages = archive_targets(manifest)
+    assets = {asset['name']: asset for asset in release['assets']}
+    if set(assets) != {*packages, 'SHA256SUMS'}:
+        raise ValueError(f'{tag} 的发行资产不完整。')
+    checksums = []
+    for name in packages:
+        asset = assets[name]
+        digest = asset.get('digest') or ''
+        if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest) or asset['state'] != 'uploaded' or asset['size'] <= 0:
+            raise ValueError(f'{name} 的 GitHub 资产信息无效。')
+        checksums.append(f'{digest[7:]}  {name}')
+    published = github('release', 'download', tag, '--repo', REPOSITORY,
+                       '--pattern', 'SHA256SUMS', '--output', '-')
+    if sorted(published.splitlines()) != sorted(checksums):
+        raise ValueError('SHA256SUMS 与 GitHub 记录的 ZIP 摘要不一致。')
+    print(f"三个 ZIP 的 SHA-256 已核对  {release['html_url']}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'assets', 'smoke', 'restore', 'regress'))
+    parser.add_argument('action', choices=('plan', 'assets', 'smoke', 'restore', 'regress', 'status'))
     parser.add_argument('--directory', type=Path, default=ROOT / 'output/publish')
     parser.add_argument('--target', choices=TARGETS)
+    parser.add_argument('--revision', default='HEAD', help='Git revision to check with status (default: HEAD).')
     args = parser.parse_args()
     if args.action == 'plan':
         plan()
+        return
+    if args.action == 'status':
+        status(args.revision)
         return
     release = json.loads((ROOT / 'wevia-release.json').read_text(encoding='utf-8'))
     if args.action == 'assets':

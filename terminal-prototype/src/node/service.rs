@@ -172,7 +172,7 @@ impl Node {
             message: String::new(),
             generation: 0,
         };
-        let transport = Arc::new(Transport::new(state));
+        let transport = Arc::new(Transport::for_app(state, app));
         let factory = transport.clone();
         let peers = Peers::open(
             state.to_owned(),
@@ -308,6 +308,7 @@ impl Node {
             let version = self.owner_pipe_version.load(Ordering::Acquire);
             if version >= 1 { caps.push(crate::peer_control::WINDOWS_MANAGEMENT_PIPE); }
             if version >= 2 { caps.push(crate::peer_control::WINDOWS_NATIVE_MANAGEMENT_PIPE); }
+            if version >= 3 { caps.push(crate::peer_control::WINDOWS_MANAGEMENT_FORWARD); }
         }
         if !endpoint.is_empty() && ssh_enabled {
             caps.push("terminal.ssh");

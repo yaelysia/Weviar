@@ -250,6 +250,30 @@ def binding_paths():
             *wb.STATE.glob('projects/*/sessions/*/interactive-terminal.json'))
 
 
+def running_sessions():
+    """Report sessions that can reattach to an existing PTY without launching Claude."""
+    home = Path(environment()['WORKBENCH_TERMINAL_HOME'])
+    if not (home/'server.info').is_file():
+        return []
+    terminals = {entry['id']:entry['pid'] for entry in terminal_entries()}
+    projects = {row['id']:row['workspace'] for row in wb.read(wb.STATE/'projects.json', {}).get('projects',[])}
+    active = {}
+    for path in binding_paths():
+        info = wb.read(path, {})
+        pid = terminals.get(info.get('terminal'))
+        if not pid or info.get('pid',pid) != pid or not info.get('route') or not info.get('session'):
+            continue
+        marker = foreground(pid)
+        sid = marker.get('sessionId') or info['session']
+        project = sessions.project_id(info['route'])
+        if project not in projects:
+            continue
+        route = sessions.runtime(project,sid)
+        active[project,sid] = {'project':project,'session_id':sid,'cwd':marker.get('cwd') or projects[project],
+                               'title':sessions.title(route) if route else sid,'status':marker.get('status')}
+    return list(active.values())
+
+
 def current_binding(info):
     pid = info.get('pid')
     entries = None

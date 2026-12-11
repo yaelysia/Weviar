@@ -113,7 +113,7 @@ def quota():
 
 def github_receiver_status():
     store=github_events.Store(wb.STATE)
-    info={'running':GITHUB_RECEIVER is not None,'host':'127.0.0.1','port':github_events.PORT,
+    info={'running':github_receiver_running(),'host':'127.0.0.1','port':github_events.PORT,
           'config_path':str(store.state/github_events.CONFIG),'repositories':[],'invalid_entries':0}
     try:
         info.update(store.public_configuration())
@@ -124,25 +124,63 @@ def github_receiver_status():
     return info
 
 
+def github_receiver_running():
+    if GITHUB_RECEIVER is not None:
+        return True
+    if not wb.NODE_STATE or not os.environ.get('WEVIA_SESSION_PROGRAM'):
+        return False
+    control=wb.STATE/'github-receiver'
+    marker=wb.read(control/'ready.json',{})
+    if marker.get('port')!=github_events.PORT or not marker.get('pid'):
+        return False
+    import wevia_process
+    try:
+        status=wevia_process.call('process-status',control)
+        return status.get('running') is True and status.get('pid')==marker['pid']
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+def start_managed_github_receiver():
+    import wevia_process
+    control=wb.STATE/'github-receiver'
+    control.mkdir(exist_ok=True,mode=0o700)
+    marker=control/'ready.json'
+    launch=wevia_process.start_command(control,control,control/'receiver.log',
+        [str(ROOT/'github_events.py'),'receive',str(wb.STATE),str(marker),str(github_events.PORT)])
+    deadline=time.monotonic()+3
+    while time.monotonic()<deadline:
+        if github_receiver_running():
+            return
+        status=wevia_process.call('process-status',control)
+        if not status.get('running') or status.get('pid')!=launch.get('pid'):
+            break
+        time.sleep(.05)
+    raise OSError('Webhook 接收进程未就绪，请查看 github-receiver/receiver.log')
+
+
 def ensure_github_receiver():
     global GITHUB_RECEIVER,GITHUB_RECEIVER_ERROR
     with GITHUB_RECEIVER_LOCK:
-        if GITHUB_RECEIVER is None:
+        if not github_receiver_running():
             status=github_receiver_status()
             if not status['repositories']:
                 GITHUB_RECEIVER_ERROR='没有可用的 GitHub Webhook 仓库配置'
             else:
                 try:
-                    server=github_events.receiver(wb.STATE)
-                    thread=threading.Thread(target=server.serve_forever,name='github-webhook-http',daemon=True)
-                    try:
-                        thread.start()
-                    except BaseException:
-                        server.server_close()
-                        raise
-                    GITHUB_RECEIVER=server
+                    if wb.NODE_STATE and os.environ.get('WEVIA_SESSION_PROGRAM'):
+                        start_managed_github_receiver()
+                    else:
+                        server=github_events.receiver(wb.STATE)
+                        thread=threading.Thread(target=server.serve_forever,name='github-webhook-http',daemon=True)
+                        try:
+                            thread.start()
+                        except BaseException:
+                            server.server_close()
+                            raise
+                        GITHUB_RECEIVER=server
                     GITHUB_RECEIVER_ERROR=None
-                except OSError as error:
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                     GITHUB_RECEIVER_ERROR='GitHub Webhook 接收器未启动：'+str(error)
         return github_receiver_status()
 
@@ -156,9 +194,9 @@ def submit_github_watch(route, arguments, *, expected_session=None):
             raise ValueError('原生会话已变化')
         if not state.get('native', {}).get('github_event_watch'):
             raise ValueError('当前 Claude 会话尚未加载 GitHub 监听支持，请空闲后重新续接原会话')
-        if GITHUB_RECEIVER is None and wb.NODE_STATE:
+        if not github_receiver_running() and wb.NODE_STATE:
             ensure_github_receiver()
-        if GITHUB_RECEIVER is None:
+        if not github_receiver_running():
             raise ValueError('GitHub Webhook 接收器未启动，请检查当前执行节点的 Webhook 配置')
 
     return github_events.Store(wb.STATE).submit(route, session, arguments, before_create=check_new_watch)
@@ -467,7 +505,7 @@ def standalone_path(path):
     return path.startswith('/api/sync-') or path in STANDALONE_PATHS
 
 
-NODE_CC_ASSETS = frozenset(('/assets/cc.js','/assets/cc-chat.js','/assets/cc.css','/assets/xterm.js','/assets/xterm.css','/assets/markdown-it.min.js',
+NODE_CC_ASSETS = frozenset(('/assets/cc.js','/assets/cc-chat.js','/assets/cc.css','/assets/desktop-ui.css','/assets/xterm.js','/assets/xterm.css','/assets/markdown-it.min.js',
                             '/assets/usage-ui.css','/assets/usage-ui.js','/assets/reset-cards.js','/assets/native-commands.zh-CN.js'))
 
 
@@ -589,6 +627,9 @@ class Handler(HTTPHandler):
                     self.send_value(200,cc_terminal.catalog(project))
                 else:
                     self.send_value(200, sessions.catalog(project,refresh=query.get('refresh',['0'])[0].lower() in ('1','true')))
+            elif wb.NODE_STATE and url.path == '/api/cc-running':
+                import cc_terminal
+                self.send_value(200,{'sessions':cc_terminal.running_sessions()})
             elif wb.NODE_STATE and url.path == '/api/cc-messages':
                 import cc_terminal
                 offsets = {key:int(query[key][0]) for key in ('before','after') if key in query}

@@ -27,6 +27,74 @@ pub const ROUTES: [&str; 3] = ["/api/node-info", "/api/directory", "/api/node-ma
 pub(crate) const WINDOWS_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v1";
 
 pub(crate) const WINDOWS_NATIVE_MANAGEMENT_PIPE: &str = "node.management.windows-pipe.v2";
+pub(crate) const WINDOWS_MANAGEMENT_FORWARD: &str = "node.management.windows-forward.v1";
+pub(crate) const FORWARD_MAGIC: &[u8; 4] = b"WVP1";
+pub(crate) const FORWARD_TOKEN_BYTES: usize = 32;
+
+pub(crate) struct WindowsForward {
+    pub(crate) port: u16,
+    token: [u8; FORWARD_TOKEN_BYTES],
+}
+
+impl WindowsForward {
+    pub(crate) fn parse(bytes: &[u8]) -> io::Result<Self> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        if bytes.len() > 1024 {
+            return Err(invalid());
+        }
+        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        let port = value["port"].as_u64()
+            .and_then(|n| u16::try_from(n).ok()).filter(|n| *n != 0).ok_or_else(invalid)?;
+        let encoded = value["token"].as_str().filter(|s| s.len() == 43).ok_or_else(invalid)?;
+        let token = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?
+            .try_into().map_err(|_| invalid())?;
+        Ok(Self { port, token })
+    }
+}
+
+// Prove possession in both directions before sending any management bytes.
+// A stale private locator must not let a different process on the old port
+// impersonate the node. The credential itself never travels over the socket.
+pub(crate) fn forward_proof(token: &[u8; FORWARD_TOKEN_BYTES], role: u8,
+    client: &[u8; 32], server: &[u8; 32]) -> [u8; 32] {
+    let mut transcript = [0; 69];
+    transcript[..4].copy_from_slice(FORWARD_MAGIC);
+    transcript[4] = role;
+    transcript[5..37].copy_from_slice(client);
+    transcript[37..].copy_from_slice(server);
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token);
+    ring::hmac::sign(&key, &transcript).as_ref().try_into().unwrap()
+}
+
+pub(crate) fn verify_forward_proof(token: &[u8; FORWARD_TOKEN_BYTES], role: u8,
+    client: &[u8; 32], server: &[u8; 32], proof: &[u8; 32]) -> bool {
+    use subtle::ConstantTimeEq;
+    bool::from(forward_proof(token, role, client, server).ct_eq(proof))
+}
+
+fn forward_handshake(input: &mut impl Write, output: &mut impl Read,
+    token: &[u8; FORWARD_TOKEN_BYTES]) -> io::Result<()> {
+    let mut client = [0; 32];
+    getrandom::getrandom(&mut client).map_err(|e| io::Error::other(e.to_string()))?;
+    input.write_all(FORWARD_MAGIC)?;
+    input.write_all(&client)?;
+    input.flush()?;
+    let mut server = [0; 32];
+    let mut proof = [0; 32];
+    output.read_exact(&mut server)?;
+    output.read_exact(&mut proof)?;
+    if !verify_forward_proof(token, b'S', &client, &server, &proof) {
+        return Err(invalid());
+    }
+    input.write_all(&forward_proof(token, b'C', &client, &server))?;
+    input.flush()?;
+    let mut ack = [0; 4];
+    output.read_exact(&mut ack)?;
+    if &ack != FORWARD_MAGIC {
+        return Err(invalid());
+    }
+    Ok(())
+}
 pub(crate) const UNIX_MANAGEMENT_RELAY: &str = "node.management.unix-relay.v1";
 
 #[cfg(any(windows, test))]
@@ -226,6 +294,11 @@ pub(crate) fn selected_route(line: &[u8]) -> Option<&'static str> {
         line
     };
     let log = String::from_utf8_lossy(raw);
+    match log.trim_end() {
+        "Weviar native path direct" => return Some("direct"),
+        "Weviar native path relay" => return Some("relay"),
+        _ => {},
+    }
     if log.trim_end().strip_prefix("Weviar member relay ").is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Some("member_relay");
     }
@@ -264,10 +337,12 @@ fn route_hints(stderr: impl Read, route: Arc<AtomicU8>) {
 
 struct Work {
     bytes: Arc<[u8]>,
-    done: mpsc::Sender<io::Result<(u16, Box<RawValue>, bool)>>,
+    done: mpsc::Sender<Result<(u16, Box<RawValue>, bool), Error>>,
 }
 
 struct Transport {
+    port: u16,
+    windows_forward: bool,
     child: GroupChild,
     requests: mpsc::Sender<Work>,
     cancel: pipe::Cancellation,
@@ -276,7 +351,7 @@ struct Transport {
 }
 
 impl Transport {
-    fn start(argv: &[String], port: u16) -> io::Result<Self> {
+    fn start(argv: &[String], port: u16, forward: Option<WindowsForward>) -> io::Result<Self> {
         if argv.len() < 3 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -286,8 +361,12 @@ impl Transport {
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..argv.len() - 2]);
         cmd.args(["-o", "StrictHostKeyChecking=yes"]);
-        cmd.args(["-T", "peer", &unix_relay_command(port)])
-            .env("RUST_LOG", PIGEONS_ROUTE_LOG)
+        if let Some(info) = &forward {
+            cmd.args(["-T", "-W", &format!("127.0.0.1:{}", info.port), "peer"]);
+        } else {
+            cmd.args(["-T", "peer", &unix_relay_command(port)]);
+        }
+        cmd.env("RUST_LOG", PIGEONS_ROUTE_LOG)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -301,6 +380,8 @@ impl Transport {
         let (tx, rx) = mpsc::channel::<Work>();
         let route = Arc::new(AtomicU8::new(0));
         let mut transport = Self {
+            port,
+            windows_forward: forward.is_some(),
             child,
             requests: tx,
             route: route.clone(),
@@ -321,8 +402,17 @@ impl Transport {
         let io_thread = thread::Builder::new()
             .name("peer-control-io".into())
             .spawn(move || {
+                let mut handshake = forward.map(|info| info.token);
                 while let Ok(work) = rx.recv() {
-                    let result = exchange(&mut input, &mut output, &work.bytes);
+                    // A rejected forward handshake is known to precede every
+                    // management byte. Once exchange starts, never replay a POST.
+                    let result = (|| {
+                        if let Some(token) = handshake.take() {
+                            forward_handshake(&mut input, &mut output, &token).map_err(Error::Start)?;
+                        }
+                        exchange(&mut input, &mut output, &work.bytes)
+                            .map_err(|_| Error::Disconnected)
+                    })();
                     let finished = !matches!(result, Ok((_, _, false)));
                     if work.done.send(result).is_err() || finished {
                         break;
@@ -405,11 +495,62 @@ impl Channel {
     where
         F: Fn() -> io::Result<Vec<String>>,
     {
+        self.request_with(|_| command().map(|argv| (argv, None)),
+            port, route, payload, timeout, false)
+    }
+
+    pub(crate) fn request_windows<F, G>(&self, command: Option<F>, port: u16,
+        payload: &[u8], timeout: Duration, fallback: G) -> Result<Reply, Error>
+    where
+        F: Fn(Duration) -> io::Result<(Vec<String>, WindowsForward)>,
+        G: FnOnce(Duration) -> Result<Reply, Error>,
+    {
+        validate_payload(Some(payload)).map_err(Error::Start)?;
+        let start = Instant::now();
+        let _active = self.acquire(timeout)?;
+        if let Some(command) = command {
+            match self.request_active(
+                |remaining| command(remaining).map(|(argv, info)| (argv, Some(info))),
+                port, "/api/node-manage", Some(payload), start, timeout, true,
+            ) {
+                // Only failure known to precede application bytes allows the
+                // old route. The management lane remains occupied throughout.
+                Err(Error::Start(_)) => {},
+                result => return result,
+            }
+        }
+        let old = {
+            let mut state = lock(&self.state);
+            if state.closed { return Err(Error::Closed); }
+            state.transport.take()
+        };
+        drop(old);
+        let remaining = timeout.checked_sub(start.elapsed()).filter(|d| !d.is_zero())
+            .ok_or(Error::Timeout)?;
+        let result = fallback(remaining);
+        if lock(&self.state).closed { return Err(Error::Closed); }
+        result
+    }
+
+    fn request_with<F>(&self, command: F, port: u16, route: &str,
+        payload: Option<&[u8]>, timeout: Duration, windows_forward: bool) -> Result<Reply, Error>
+    where
+        F: Fn(Duration) -> io::Result<(Vec<String>, Option<WindowsForward>)>,
+    {
         if !ROUTES.contains(&route) {
             return Err(Error::Route);
         }
         validate_payload(payload).map_err(Error::Start)?;
         let start = Instant::now();
+        let _active = self.acquire(timeout)?;
+        self.request_active(command, port, route, payload, start, timeout, windows_forward)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        lock(&self.state).closed
+    }
+
+    fn acquire(&self, timeout: Duration) -> Result<Active<'_>, Error> {
         let state = lock(&self.state);
         let (mut state, _) = self
             .ready
@@ -422,9 +563,16 @@ impl Channel {
             return Err(Error::Busy);
         }
         state.busy = true;
-        let retry_read = payload.is_none() && state.transport.is_some();
-        drop(state);
-        let _active = Active(self);
+        Ok(Active(self))
+    }
+
+    fn request_active<F>(&self, command: F, port: u16, route: &str,
+        payload: Option<&[u8]>, start: Instant, timeout: Duration, windows_forward: bool)
+        -> Result<Reply, Error>
+    where
+        F: Fn(Duration) -> io::Result<(Vec<String>, Option<WindowsForward>)>,
+    {
+        let retry_read = payload.is_none() && lock(&self.state).transport.is_some();
         let bytes: Arc<[u8]> = Arc::from(request_bytes(port, route, payload, "keep-alive"));
         for attempt in 0..=usize::from(retry_read) {
             if start.elapsed() >= timeout {
@@ -435,14 +583,16 @@ impl Channel {
                 return Err(Error::Closed);
             }
             let needs_start = match &mut state.transport {
-                Some(t) => !matches!(t.child.inner().try_wait(), Ok(None)),
+                Some(t) => t.port != port || t.windows_forward != windows_forward
+                    || !matches!(t.child.inner().try_wait(), Ok(None)),
                 None => true,
             };
             if needs_start {
                 let old = state.transport.take();
                 drop(state);
                 drop(old);
-                let argv = command().map_err(Error::Start)?;
+                let (argv, forward) = command(timeout.saturating_sub(start.elapsed()))
+                    .map_err(Error::Start)?;
                 if start.elapsed() >= timeout {
                     return Err(Error::Timeout);
                 }
@@ -451,7 +601,7 @@ impl Channel {
                     return Err(Error::Closed);
                 }
                 state.transport = Some(
-                    Transport::start(&argv, port)
+                    Transport::start(&argv, port, forward)
                         .map_err(Error::Start)?,
                 );
             }
@@ -496,6 +646,9 @@ impl Channel {
             if matches!(response, Err(mpsc::RecvTimeoutError::Timeout)) {
                 return Err(Error::Timeout);
             }
+            if let Ok(Err(Error::Start(error))) = response {
+                return Err(Error::Start(error));
+            }
             if attempt == usize::from(retry_read) {
                 return Err(Error::Disconnected);
             }
@@ -518,10 +671,16 @@ impl Channel {
 }
 
 pub type Key = (String, String, String);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Lane {
+    Management,
+    Probe,
+}
 #[derive(Default)]
 struct Entries {
     closed: bool,
-    channels: HashMap<Key, Arc<Channel>>,
+    channels: HashMap<(Key, Lane), Arc<Channel>>,
 }
 
 #[derive(Default)]
@@ -530,16 +689,26 @@ pub struct Pool(Mutex<Entries>);
 impl Pool {
     /// Call while the node holds its pairing lock and has checked the generation.
     pub fn channel(&self, key: Key) -> Result<Arc<Channel>, Error> {
+        self.lane(key, Lane::Management)
+    }
+
+    /// Background discovery and directory exchange must not wait behind a
+    /// management operation. Both lanes still share generation invalidation.
+    pub(crate) fn probe_channel(&self, key: Key) -> Result<Arc<Channel>, Error> {
+        self.lane(key, Lane::Probe)
+    }
+
+    fn lane(&self, key: Key, lane: Lane) -> Result<Arc<Channel>, Error> {
         let mut entries = lock(&self.0);
         if entries.closed {
             return Err(Error::Closed);
         }
-        Ok(entries.channels.entry(key).or_default().clone())
+        Ok(entries.channels.entry((key, lane)).or_default().clone())
     }
 
     pub fn forget(&self, endpoint: Option<&str>) {
         let mut jobs = Vec::new();
-        lock(&self.0).channels.retain(|key, channel| {
+        lock(&self.0).channels.retain(|(key, _), channel| {
             !endpoint.is_none_or(|ep| ep == key.0) || !channel.retire(false, &mut jobs)
         });
         // Waiting for the SSH processes happens outside the pool lock.
@@ -570,6 +739,154 @@ impl Drop for Pool {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn forward_descriptor_and_handshake_are_strict_and_bounded() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let token = [42; FORWARD_TOKEN_BYTES];
+        let encoded = URL_SAFE_NO_PAD.encode(token);
+        let bytes = serde_json::to_vec(&serde_json::json!({"port":12345,"token":encoded})).unwrap();
+        let info = WindowsForward::parse(&bytes).unwrap();
+        assert_eq!(info.port, 12345);
+        assert_eq!(info.token, token);
+        for invalid in [
+            serde_json::json!({"port":0,"token":encoded}),
+            serde_json::json!({"port":65536,"token":encoded}),
+            serde_json::json!({"port":12345,"token":"short"}),
+            serde_json::json!({"port":12345,"token":format!("{}!", "a".repeat(42))}),
+        ] {
+            assert!(WindowsForward::parse(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
+        assert!(WindowsForward::parse(&[b' '; 1025]).is_err());
+        let (client, server) = ([1; 32], [2; 32]);
+        let proof = forward_proof(&token, b'S', &client, &server);
+        assert!(verify_forward_proof(&token, b'S', &client, &server, &proof));
+        assert!(!verify_forward_proof(&token, b'C', &client, &server, &proof));
+        assert!(!verify_forward_proof(&token, b'S', &[3; 32], &server, &proof));
+        assert!(!verify_forward_proof(&[41; 32], b'S', &client, &server, &proof));
+        for reply in [&[0u8; 3][..], &[0u8; 64][..]] {
+            let mut wire = Vec::new();
+            assert!(forward_handshake(&mut wire, &mut &reply[..], &token).is_err());
+            assert_eq!(wire.len(), 36); // no client proof or management bytes
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_forward_reuses_transport_and_does_not_replay_a_post() {
+        use std::cell::Cell;
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("ssh.py");
+        std::fs::write(&script, r#"
+import sys, hmac
+assert sys.argv[1:] == ["-o", "StrictHostKeyChecking=yes", "-T", "-W", "127.0.0.1:12345", "peer"]
+source, target = sys.stdin.buffer, sys.stdout.buffer
+assert source.read(4) == b"WVP1"
+client, server = source.read(32), bytes([17])*32
+def proof(role):
+    return hmac.digest(bytes([42])*32, b"WVP1" + role + client + server, "sha256")
+target.write(server + proof(b"S"))
+target.flush()
+assert hmac.compare_digest(source.read(32), proof(b"C"))
+target.write(b"WVP1")
+target.flush()
+while True:
+    first = source.readline()
+    if not first:
+        break
+    assert first == b"POST /api/node-manage HTTP/1.1\r\n"
+    headers = {}
+    while True:
+        line = source.readline()
+        if line == b"\r\n":
+            break
+        if not line:
+            raise SystemExit(1)
+        key, value = line.split(b":", 1)
+        headers[key.lower()] = value.strip()
+    body = source.read(int(headers[b"content-length"]))
+    if body == b'"lost"':
+        # Application bytes reached the target, but the reply was lost.
+        raise SystemExit(0)
+    target.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+    target.flush()
+"#).unwrap();
+        let channel = Channel::default();
+        let starts = Cell::new(0);
+        let command = |_| {
+            starts.set(starts.get() + 1);
+            Ok((vec!["python3".into(), script.to_string_lossy().into_owned(),
+                "-tt".into(), "peer".into()], WindowsForward { port: 12345,
+                token: [42; FORWARD_TOKEN_BYTES] }))
+        };
+        for _ in 0..2 {
+            let Reply(code, value, _) = channel.request_windows(Some(&command), 18769,
+                b"{}", Duration::from_secs(5), |_| panic!("unexpected fallback")).unwrap();
+            assert_eq!((code, value.get()), (200, "{}"));
+        }
+        assert_eq!(starts.get(), 1);
+        assert!(matches!(channel.request_windows(Some(&command), 18769, b"\"lost\"",
+            Duration::from_secs(5), |_| panic!("uncertain write replayed")), Err(Error::Disconnected)));
+        assert_eq!(starts.get(), 1, "uncertain write must not start a new connection");
+        channel.request_windows(Some(&command), 18769, b"{}", Duration::from_secs(5),
+            |_| panic!("unexpected fallback")).unwrap();
+        assert_eq!(starts.get(), 2);
+    }
+
+    #[test]
+    fn windows_compatibility_fallback_holds_management_lane() {
+        let channel = Channel::default();
+        let command = |_| -> io::Result<(Vec<String>, WindowsForward)> {
+            Err(io::Error::other("forward unavailable"))
+        };
+        let result = channel.request_windows(Some(command), 18769, b"{}", Duration::from_secs(1), |_| {
+            assert!(matches!(channel.acquire(Duration::from_millis(1)), Err(Error::Busy)));
+            Ok(Reply(200, serde_json::value::to_raw_value(&()).unwrap(), ""))
+        });
+        assert!(matches!(result, Ok(Reply(200, _, _))));
+        assert!(!lock(&channel.state).busy);
+        let pool = Pool::default();
+        let key = ("peer".into(), "user".into(), "generation".into());
+        let channel = pool.channel(key).unwrap();
+        let result = channel.request_windows(
+            None::<fn(Duration) -> io::Result<(Vec<String>, WindowsForward)>>,
+            18769, b"{}", Duration::from_secs(1), |_| {
+                pool.forget(Some("peer"));
+                Ok(Reply(200, serde_json::value::to_raw_value(&()).unwrap(), ""))
+            });
+        assert!(matches!(result, Err(Error::Closed)));
+    }
+
+    #[test]
+    fn probe_and_management_lanes_reuse_independently_and_retire_together() {
+        let pool = Pool::default();
+        let key: Key = ("peer".into(), "owner".into(), "generation".into());
+        let management = pool.channel(key.clone()).unwrap();
+        let probe = pool.probe_channel(key.clone()).unwrap();
+        assert!(Arc::ptr_eq(&management, &pool.channel(key.clone()).unwrap()));
+        assert!(Arc::ptr_eq(&probe, &pool.probe_channel(key.clone()).unwrap()));
+        assert!(!Arc::ptr_eq(&management, &probe));
+        // A long management request occupies only its own lane.
+        lock(&management.state).busy = true;
+        assert!(!lock(&probe.state).busy);
+
+        let other = pool.probe_channel(("other".into(), key.1.clone(), key.2.clone())).unwrap();
+        pool.forget(Some(&key.0));
+        for channel in [&management, &probe] {
+            assert!(matches!(
+                channel.request(|| panic!("retired lane opened SSH"), 18769,
+                    "/api/node-info", None, Duration::from_secs(1)),
+                Err(Error::Closed)
+            ));
+        }
+        assert!(!lock(&other.state).closed);
+        assert!(!Arc::ptr_eq(&management, &pool.channel(key.clone()).unwrap()));
+        assert!(!Arc::ptr_eq(&probe, &pool.probe_channel(key.clone()).unwrap()));
+        pool.close();
+        assert!(matches!(pool.channel(key.clone()), Err(Error::Closed)));
+        assert!(matches!(pool.probe_channel(key), Err(Error::Closed)));
+        assert!(lock(&other.state).closed);
+    }
 
     #[test]
     fn management_frames_use_utf8_body_bytes_and_the_receiver_limit() {

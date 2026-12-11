@@ -20,7 +20,7 @@ from tests.test_native_http import NodeFixture
 
 
 PIGEONS = """
-import os, select, socket, sys, threading, time
+import os, secrets, select, socket, sys, threading, time
 from pathlib import Path
 routes = Path(os.environ['WEVIA_FIXTURE_ROUTES'])
 if sys.argv[1] == 'version':
@@ -41,6 +41,62 @@ elif sys.argv[1] == 'roost':
                         (upstream if source is client else client).sendall(chunk)
         except OSError:
             pass
+    # Substitute only the resident transport's byte tunnel. The release
+    # binary must still authenticate each member and SSH session independently.
+    # Real QUIC connection/stream reuse is tested by network-pigeons.rs.
+    if '--broker' in sys.argv:
+        broker_path = Path(sys.argv[sys.argv.index('--broker') + 1])
+        secret = secrets.token_bytes(32)
+        broker = socket.socket()
+        broker.bind(('127.0.0.1', 0))
+        broker.listen()
+        broker_path.write_text('WVN1 %d %s\\n' % (broker.getsockname()[1], secret.hex()))
+        def exact(client, n):
+            data = bytearray()
+            while len(data) < n:
+                part = client.recv(n - len(data))
+                if not part: raise EOFError
+                data.extend(part)
+            return bytes(data)
+        def connect_broker(client):
+            try:
+                with client:
+                    client.settimeout(3)
+                    request = exact(client, 104)
+                    if request[:4] != b'WVN1' or request[4:36] != secret:
+                        return
+                    remote = request[36:100].decode('ascii')
+                    if (routes / ('block-' + target[0] + '-' + remote[0])).exists():
+                        client.sendall(b'E??')
+                        return
+                    try:
+                        upstream = socket.create_connection(
+                            ('127.0.0.1', int((routes / remote).read_text())), timeout=3)
+                    except (OSError, ValueError):
+                        client.sendall(b'E??')
+                        return
+                    with upstream:
+                        client.sendall(b'OD0')
+                        client.settimeout(None)
+                        upstream.settimeout(None)
+                        sources = [client, upstream]
+                        while sources:
+                            ready, _, _ = select.select(sources, [], [])
+                            for source in ready:
+                                other = upstream if source is client else client
+                                data = source.recv(32768)
+                                if data:
+                                    other.sendall(data)
+                                else:
+                                    other.shutdown(socket.SHUT_WR)
+                                    sources.remove(source)
+            except (OSError, EOFError, ValueError):
+                pass
+        def accept_broker():
+            while True:
+                client, _ = broker.accept()
+                threading.Thread(target=connect_broker, args=(client,), daemon=True).start()
+        threading.Thread(target=accept_broker, daemon=True).start()
     # Roost owns its live streams. Stopping/rebinding it also interrupts the
     # legacy connection which first asked a peer to switch ingress modes.
     with socket.socket() as listener:
@@ -105,7 +161,7 @@ else:
 class MeshNode(NodeFixture):
     storage_umask = None  # Membership-only subclasses have no SFTP daemon.
 
-    def __init__(self, test, routes, char, *, autostart=True, storage_umask=None):
+    def __init__(self, test, routes, char, *, autostart=True, storage_umask=None, resident=False):
         self.prepare(test.addCleanup)
         self.storage_umask = storage_umask
         self.test = test
@@ -172,6 +228,11 @@ SetEnv HOME={self.home}
         adapter = self.state / 'pigeons'
         adapter.write_text('#!' + sys.executable + '\n' + PIGEONS)
         adapter.chmod(0o700)
+        if resident:
+            binary = self.app / 'tool-bin/linux-x86_64/weviar-pigeons'
+            binary.parent.mkdir(parents=True)
+            shutil.copy2(adapter, binary)
+            self.env['WEVIAR_NETWORK_TRACE'] = '1'
         if autostart:
             self.restart()
 
@@ -298,7 +359,21 @@ sys.exit(ssh.wait())
         self.test.assertIn('设备连接已变化',json.loads(body)['error'])
         return visible
 
-    def ssh_config(self, other):
+    def ssh_config(self, other, *, expect_resident=False):
+        # Acceptance is durable on the introducer before gossip has reached
+        # every other member. Wait for both exact enrollments to be applied on
+        # both endpoints before exercising the successful SSH path. Do not
+        # retry a failed SSH operation or bypass its authorization checks.
+        local, remote = self.profile(), other.profile()
+        expected = {(p['endpoint'], p['member'], p['incarnation']) for p in (local, remote)}
+
+        def applied(view):
+            return (not view.get('unavailable') and not view.get('conflicted')
+                    and expected <= {(p['endpoint'], p['member'], p['incarnation'])
+                                     for p in view.get('members', []) if p.get('applied')})
+
+        self.wait_for_mesh(applied)
+        other.wait_for_mesh(applied)
         # Invoke the actual terminal CLI to generate its pinned config. Its input
         # is a short interactive shell command, never a preinstalled credential.
         import pwd
@@ -309,8 +384,9 @@ sys.exit(ssh.wait())
         self.test.assertEqual(proc.returncode,0,
             (proc.stderr.decode(errors="replace"),proc.stdout.decode(errors="replace"),other.ssh_log.read_text()[-1600:]))
         self.test.assertIn(b'mesh-42',proc.stdout)
+        if expect_resident:
+            self.test.assertIn(b'Weviar network stage resident_open ', proc.stderr)
         import hashlib
-        local,remote=self.profile(),other.profile()
         binding=hashlib.sha256(''.join(p[key] for p in (local,remote)
             for key in ('endpoint','member','incarnation')).encode('ascii')).hexdigest()
         return self.state/'mesh'/f"peer-{other.endpoint}-{remote['incarnation']}-{binding}.conf"
@@ -1510,7 +1586,10 @@ sys.exit(2)
 
     def test_offline_member_catches_up_without_introducer_and_revokes_live_ssh(self):
         with tempfile.TemporaryDirectory() as routes:
-            a,b,c = (MeshNode(self, routes, letter) for letter in 'abc')
+            a,b = (MeshNode(self, routes, letter) for letter in 'ab')
+            # Mixed-version deployment: c uses the new resident transport;
+            # a/b remain on the legacy adapter. Exercise the real Flight path.
+            c = MeshNode(self, routes, 'c', resident=True)
             a.op('mesh-create')
             a.op('mesh-accept',code=b.op('mesh-join-request')['code'])
             b.reap()
@@ -1522,7 +1601,7 @@ sys.exit(2)
             b.wait_for_mesh(lambda v:
                 any(m['endpoint']==c.endpoint and m['incarnation']==old['incarnation'] for m in v['members'])
                 and authorized.exists() and old['public_key'] in authorized.read_text())
-            config=c.ssh_config(b)
+            config=c.ssh_config(b, expect_resident=True)
             self.assertIn('__mesh-proxy',config.read_text())
             self.assertIn('StrictHostKeyChecking yes',config.read_text())
             source=c.home/'source'
@@ -1532,6 +1611,7 @@ sys.exit(2)
             sftp=subprocess.run(['sftp','-F',config,'-b','-','peer'],
                 input=f'put "{source}" "{dest}"\n'.encode(),capture_output=True,env=env,timeout=40)
             self.assertEqual(sftp.returncode,0,sftp.stderr.decode(errors='replace'))
+            self.assertIn(b'Weviar network stage resident_open ', sftp.stderr)
             self.assertEqual(source.read_bytes(),dest.read_bytes())
             b.ssh_config(c)
             self.assertEqual(c.install_cli_index(b),{a.endpoint,b.endpoint})
@@ -1566,7 +1646,7 @@ sys.exit(2)
             self.assertFalse(result.get('authorization_error'),result)
             self.assertIn(new['public_key'],authorized.read_text())
             self.assertNotIn(old['public_key'],authorized.read_text())
-            current_config=c.ssh_config(b)
+            current_config=c.ssh_config(b, expect_resident=True)
             b.ssh_config(c)
             self.assertNotEqual(old_login().returncode,0)
             # Even through the fresh membership proxy the saved, old SSH
