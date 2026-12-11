@@ -7,10 +7,10 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) const MAGIC: [u8; 4] = *b"WVR1";
-const HANDSHAKE: Duration = Duration::from_secs(5);
+pub(super) const HANDSHAKE: Duration = Duration::from_secs(5);
 const RECENT_RELAY: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
@@ -88,7 +88,12 @@ pub(super) fn candidates<'a>(state: &Path, local: &mesh::Profile, target: &mesh:
 }
 
 pub(super) fn open(state: &Path, source: &mesh::Profile, relay: &mesh::Profile, target: &mesh::Profile) -> Result<Flight> {
-    let mut flight = Flight::connect_for(state, &relay.endpoint, HANDSHAKE)?;
+    open_for(state, source, relay, target, HANDSHAKE, None)
+}
+
+pub(super) fn open_for(state: &Path, source: &mesh::Profile, relay: &mesh::Profile, target: &mesh::Profile,
+    timeout: Duration, until: Option<Instant>) -> Result<Flight> {
+    let mut flight = Flight::connect_before(state, &relay.endpoint, timeout.min(HANDSHAKE), until)?;
     let route = Route { source: source.into(), relay: relay.into(), destination: target.into(), nonce: wire::nonce()? };
     let input = flight.input.as_mut().context("中转连接缺少输入。")?;
     input.write_all(&MAGIC)?;
