@@ -419,12 +419,19 @@ fn ssh_route(
         .map(|relay| (Some(relay), super::relay::HANDSHAKE)).collect();
     paths.insert(usize::from(recent), (None, DIRECT_HANDSHAKE));
     let (connection, index) = try_ssh_routes(&paths, deadline, Instant::now, |relay, timeout, until, received_challenge| {
+        let started = Instant::now();
         let flight = match relay {
             Some(relay) if until.is_none() => super::relay::open(state, local, relay, target),
             Some(relay) => super::relay::open_for(state, local, relay, target, timeout, until),
             None => Flight::connect_before(state, &target.endpoint, timeout, until),
         };
-        flight.and_then(|flight| exchange_on(state, local, target, Traffic::Ssh, flight, received_challenge))
+        let result = flight.and_then(|flight| exchange_on(state, local, target, Traffic::Ssh, flight, received_challenge));
+        if let Err(error) = &result {
+            let route = if relay.is_some() { "member-relay" } else { "direct" };
+            eprintln!("Weviar SSH route={route} elapsed_ms={} budget_ms={} cause={error:#}",
+                started.elapsed().as_millis(), timeout.as_millis());
+        }
+        result
     })?;
     if let Some(relay) = paths[index].0 {
         // Keep the existing hint order and lifetime; only failed earlier
