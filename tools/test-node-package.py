@@ -368,6 +368,33 @@ def verify_m2_execution(mcp, root, upgrade):
         mcp('cancel_task', {'task': other})
 
 
+def start_fixture_receiver(webhook):
+    # Exercise the same managed CLI entry as the dashboard, with an isolated
+    # working directory, explicit interpreter, and a dynamically allocated port.
+    import github_events
+    import wevia_process
+
+    marker = webhook / 'ready.json'
+    log = webhook / 'receiver.log'
+    program = Path(sys.executable).resolve(strict=True)
+    receiver = wevia_process.start_command(webhook, webhook, log, [
+        '-B', '-u', '-X', 'utf8', str(Path(github_events.__file__).resolve()),
+        'receive', str(webhook), str(marker), '0'], program=program)
+    deadline = time.monotonic() + 15
+    status = receiver
+    while time.monotonic() < deadline:
+        status = wevia_process.call('process-status', webhook)
+        if not status.get('running') or status.get('pid') != receiver.get('pid'):
+            break
+        if marker.is_file():
+            ready = json.loads(marker.read_text(encoding='utf-8'))
+            if ready.get('pid') == receiver['pid'] and 0 < ready.get('port', 0) <= 65535:
+                return receiver, ready
+        time.sleep(.05)
+    detail = log.read_text(encoding='utf-8', errors='replace')[-4096:] if log.is_file() else '(no receiver log)'
+    raise AssertionError(f'Managed Webhook receiver not ready: {status}; launch={receiver}\n{detail}')
+
+
 def switch_with_running_worker(state_path, version, slot, origin, dashboard):
     # This function runs under the original package interpreter, with the package on its import path.
     import cc_terminal
@@ -405,14 +432,7 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
             'repository_id':321,'secret':secret,'events':['issues']}}),encoding='utf-8')
         store = github_events.Store(webhook)
         watch = store.submit(route,sid,{'repo':'example/repo','event':'issues','mode':'continuous','purpose':'update fixture'})['taskId']
-        marker = webhook/'ready.json'
-        receiver = wevia_process.start_command(control,webhook,webhook/'receiver.log',
-            [str(Path(github_events.__file__).resolve()),'receive',str(webhook),str(marker),'0'])
-        deadline = time.monotonic()+10
-        while not marker.is_file() and time.monotonic()<deadline:
-            time.sleep(.05)
-        ready = json.loads(marker.read_text(encoding='utf-8'))
-        assert ready['pid']==receiver['pid']
+        receiver, ready = start_fixture_receiver(webhook)
         webhook_url = f"http://127.0.0.1:{ready['port']}/github/webhooks/example/repo"
         opener = build_opener(ProxyHandler({}))
         def send_event(number):
@@ -475,11 +495,17 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
         assert any(row['pid']==terminal['pid'] and row['id']==terminal['id'] for row in cc_terminal.terminal_entries())
         return panel
     finally:
-        if terminal:
-            cc_terminal.rpc('cc-stop',terminal['id'])
-        if webhook:
-            wevia_process.call('process-stop',webhook)
-        wevia_process.call('process-stop', control)
+        # A failed terminal reattachment must not leave the independent
+        # receiver/worker alive and contaminate later package checks.
+        try:
+            if terminal:
+                cc_terminal.rpc('cc-stop',terminal['id'])
+        finally:
+            try:
+                if webhook:
+                    wevia_process.call('process-stop',webhook)
+            finally:
+                wevia_process.call('process-stop', control)
 
 
 def verify_component_switch(app, state, release, environment, origin, dashboard):

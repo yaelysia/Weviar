@@ -360,6 +360,20 @@ sys.exit(ssh.wait())
         return visible
 
     def ssh_config(self, other, *, expect_resident=False):
+        # Acceptance is durable on the introducer before gossip has reached
+        # every other member. Wait for both exact enrollments to be applied on
+        # both endpoints before exercising the successful SSH path. Do not
+        # retry a failed SSH operation or bypass its authorization checks.
+        local, remote = self.profile(), other.profile()
+        expected = {(p['endpoint'], p['member'], p['incarnation']) for p in (local, remote)}
+
+        def applied(view):
+            return (not view.get('unavailable') and not view.get('conflicted')
+                    and expected <= {(p['endpoint'], p['member'], p['incarnation'])
+                                     for p in view.get('members', []) if p.get('applied')})
+
+        self.wait_for_mesh(applied)
+        other.wait_for_mesh(applied)
         # Invoke the actual terminal CLI to generate its pinned config. Its input
         # is a short interactive shell command, never a preinstalled credential.
         import pwd
@@ -373,7 +387,6 @@ sys.exit(ssh.wait())
         if expect_resident:
             self.test.assertIn(b'Weviar network stage resident_open ', proc.stderr)
         import hashlib
-        local,remote=self.profile(),other.profile()
         binding=hashlib.sha256(''.join(p[key] for p in (local,remote)
             for key in ('endpoint','member','incarnation')).encode('ascii')).hexdigest()
         return self.state/'mesh'/f"peer-{other.endpoint}-{remote['incarnation']}-{binding}.conf"
