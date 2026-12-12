@@ -541,17 +541,19 @@ impl Runtime {
         Ok(((format!("remote/{name}"), value),None))
     }
     pub(super) fn copy(&self, host: &impl Host, req: &Value) -> Result<Value> {
-        self.copy_with_limit(host, req, None)
+        self.copy_impl(host,req,None,None).map(|(reply, _)| reply)
     }
 
-    pub(super) fn copy_with_limit(&self, host: &impl Host, req: &Value, max_file_bytes: Option<u64>) -> Result<Value> {
-        self.copy_impl(host,req,max_file_bytes,None)
+    pub(super) fn copy_with_limit(&self, host: &impl Host, req: &Value, max_file_bytes: u64)
+        -> Result<(Value, Option<super::transfer::InlineRead>)> {
+        self.copy_impl(host,req,Some(max_file_bytes),None)
     }
     pub(crate) fn copy_submitted(&self,host:&impl Host,req:&Value,id:&str)->Result<Value> {
         ensure!(super::dispatch_receipt::valid_id(id),"派单任务编号无效。");
-        self.copy_impl(host,req,None,Some(id))
+        self.copy_impl(host,req,None,Some(id)).map(|(reply, _)| reply)
     }
-    fn copy_impl(&self, host: &impl Host, req: &Value, max_file_bytes: Option<u64>, forced_id: Option<&str>) -> Result<Value> {
+    fn copy_impl(&self, host: &impl Host, req: &Value, max_file_bytes: Option<u64>, forced_id: Option<&str>)
+        -> Result<(Value, Option<super::transfer::InlineRead>)> {
         let directory = req["directory"]
             .as_bool()
             .context("请选择要复制的文件或目录。")?;
@@ -797,7 +799,17 @@ impl Runtime {
                 local_claims.push(super::reservation::Claim::new(Path::new(&identity.1),write)?);
             }
         }
-        host.authorize_copy(&binds,||{
+        // Only an ordinary member file with a confirmed owner grant can
+        // bypass the staged copy. Cloud/legacy/custom backends are unchanged.
+        let direct_limit = max_file_bytes.filter(|_| !directory && !uses_remote
+            && source.peer.is_some() && grants.managed()
+            && source_identity.0.starts_with("sftp:")
+            && target_identity.0 == "physical:local"
+            && native::standard_local(&exe, &env)
+            && native::plain_local_path(Path::new(&target.path))
+            && rclone::pool_allowed(&env));
+        let mut inline = None;
+        let reply = host.authorize_copy(&binds,||{
             let _jobs=self.jobs.lock().unwrap();
             ensure!(!self.closed.load(Ordering::Acquire),"节点正在退出。");
             if let Some(id)=forced_id{
@@ -857,9 +869,30 @@ impl Runtime {
             if segments.is_some() { row["mode"] = json!("segmented"); }
             if let Some(parent) = proof_parent { row["source_proof_parent"] = json!(parent); }
             if !remotes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(now as i64,0).unwrap().format("%Y-%m").to_string());}
+            // Lock before publishing the running receipt; execute the
+            // read outside the admission/peer locks.
+            let inline_lock = if direct_limit.is_some() {
+                let lock = fs::OpenOptions::new().create_new(true).read(true).write(true)
+                    .open(job.join("worker.lock"))?;
+                lock.lock()?;
+                row["mode"] = json!("bounded-read");
+                Some(lock)
+            } else { None };
             super::lifetime::persist(&job.join("job.json"),&row)?;
             drop(resource_table);
             grants.adopt();
+            if let (Some(limit), Some(lock)) = (direct_limit, inline_lock) {
+                let count = format!("--count={}", limit.saturating_add(1));
+                let mut flags = vec![count.as_str(), "--retries=1", "--low-level-retries=1",
+                    "--dry-run=false", "--use-json-log"];
+                flags.extend(cloud_flags.iter().map(String::as_str));
+                let args = rclone::cli(&exe, "cat", &[&source_arg], &flags);
+                inline = Some(super::transfer::InlineRead {
+                    folder: job, row, lock, args, env,
+                    limit, expected: actual["Size"].as_u64().context("正文大小未知。")?,
+                });
+                return Ok(json!({"job":id,"task_owner":task_owner}));
+            }
             let launch=(||->Result<()>{
                 let launcher=self.app.parent().context("安装目录无效。")?.join(if cfg!(windows){"Wevia.exe"}else{"wevia"});
                 let mut cmd=Command::new(if launcher.is_file(){launcher}else{std::env::current_exe()?});
@@ -876,7 +909,8 @@ impl Runtime {
             if let Err(err)=launch{row["phase"]=json!("error");row["error"]=json!(err.to_string());row["failure"]=json!({"code":"transfer_failed","message":err.to_string()});
                 crate::node::write_json(&job.join("job.json"),&row)?;return Err(err);}
             self.invalidate(&row);Ok(json!({"job":id,"task_owner":task_owner}))
-        })
+        })?;
+        Ok((reply, inline))
     }
 }
 

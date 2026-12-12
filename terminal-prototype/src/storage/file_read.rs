@@ -274,6 +274,8 @@ impl Runtime {
                 bytes = self.read_remote(host, location)?;
             }
             ensure!(bytes.len() as u64 <= MAX_BYTES, "文件超过 1 MiB，无法直接读取正文。");
+            ensure!(source.stat["Size"].as_u64() == Some(bytes.len() as u64),
+                "读取期间来源文件大小已变化，请从头读取。");
             let sampled_at = now();
             let current = self.read_source(host, location, true)?;
             ensure!(current.key == source.key && current.metadata == source.metadata,
@@ -296,13 +298,20 @@ impl Runtime {
     fn read_remote(&self, host: &impl Host, location: &Value) -> Result<Vec<u8>> {
         let stage = tempfile::Builder::new().prefix("storage-read-").tempdir_in(&self.state)?;
         let path = stage.path().to_str().context("本机读取暂存路径无效。")?;
-        let copy = self.copy_with_limit(host, &json!({
+        let (copy, inline) = self.copy_with_limit(host, &json!({
             "source":location, "directory":false, "destination":{"source":"local","path":path},
-        }), Some(MAX_BYTES))?;
+        }), MAX_BYTES)?;
         let job = self.job(&copy["job"])?;
         let mut timeout = Duration::from_secs(15);
         if location["source"].as_str().is_some_and(|source| source.starts_with("peer/")) {
             timeout += Duration::from_secs(crate::node::mesh_gateway::SSH_CONNECT_TIMEOUT_SECS);
+        }
+        if let Some(inline) = inline {
+            // The same admitted job and owner lease protect this capture.
+            // Cleanup/recovery still use the original internal receipt path.
+            let result = inline.run(timeout);
+            self.finish_read(&job)?;
+            return result;
         }
         let completed = match wait_for_copy(&job, timeout) {
             Ok(Some(row)) => row,
