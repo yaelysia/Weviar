@@ -401,6 +401,35 @@ while True:
 """
 
 
+def start_fixture_receiver(webhook, state):
+    # The isolated dashboard and receiver share a database, but the test
+    # configuration stays outside dashboard discovery to avoid the real port.
+    import github_events
+    import wevia_process
+
+    marker = webhook / 'ready.json'
+    log = webhook / 'receiver.log'
+    program = Path(sys.executable).resolve(strict=True)
+    receiver = wevia_process.start_command(Path(github_events.__file__).resolve().parent, webhook, log, [
+        '-B', '-u', '-X', 'utf8', '-c',
+        'import sys, github_events as g; from pathlib import Path; g.CONFIG=sys.argv[1]; '
+        'g.run_receiver(Path(sys.argv[2]),Path(sys.argv[3]),0)',
+        github_events.CONFIG, str(state), str(marker)], program=program)
+    deadline = time.monotonic() + 15
+    status = receiver
+    while time.monotonic() < deadline:
+        status = wevia_process.call('process-status', webhook)
+        if not status.get('running') or status.get('pid') != receiver.get('pid'):
+            break
+        if marker.is_file():
+            ready = json.loads(marker.read_text(encoding='utf-8'))
+            if ready.get('pid') == receiver['pid'] and 0 < ready.get('port', 0) <= 65535:
+                return receiver, ready
+        time.sleep(.05)
+    detail = log.read_text(encoding='utf-8', errors='replace')[-4096:] if log.is_file() else '(no receiver log)'
+    raise AssertionError(f'Managed Webhook receiver not ready: {status}; launch={receiver}\n{detail}')
+
+
 def switch_with_running_worker(state_path, version, slot, origin, dashboard):
     # This function runs under the original package interpreter, with the package on its import path.
     import cc_terminal
@@ -443,15 +472,7 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
         github_events.CONFIG = str(webhook/github_events.CONFIG)
         store = github_events.Store(workbench.STATE)
         watch = store.submit(route,sid,{'repo':'example/repo','event':'issues','mode':'continuous','purpose':'update fixture'})['taskId']
-        marker = webhook/'ready.json'
-        receiver = wevia_process.start_command(Path(github_events.__file__).resolve().parent,webhook,webhook/'receiver.log',
-            ['-c','import sys, github_events as g; from pathlib import Path; g.CONFIG=sys.argv[1]; '
-             'g.run_receiver(Path(sys.argv[2]),Path(sys.argv[3]),0)',github_events.CONFIG,str(workbench.STATE),str(marker)])
-        deadline = time.monotonic()+10
-        while not marker.is_file() and time.monotonic()<deadline:
-            time.sleep(.05)
-        ready = json.loads(marker.read_text(encoding='utf-8'))
-        assert ready['pid']==receiver['pid']
+        receiver, ready = start_fixture_receiver(webhook,workbench.STATE)
         webhook_url = f"http://127.0.0.1:{ready['port']}/github/webhooks/example/repo"
         opener = build_opener(ProxyHandler({}))
         def send_event(number):
@@ -522,11 +543,17 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
         assert [event['issue']['number'] for event in notifications]==list(range(1,delivered+1))
         return panel
     finally:
-        if terminal:
-            cc_terminal.rpc('cc-stop',terminal['id'])
-        if webhook:
-            wevia_process.call('process-stop',webhook)
-        wevia_process.call('process-stop', control)
+        # A failed terminal reattachment must not leave the independent
+        # receiver/worker alive and contaminate later package checks.
+        try:
+            if terminal:
+                cc_terminal.rpc('cc-stop',terminal['id'])
+        finally:
+            try:
+                if webhook:
+                    wevia_process.call('process-stop',webhook)
+            finally:
+                wevia_process.call('process-stop', control)
 
 
 def verify_component_switch(app, state, release, environment, origin, dashboard):
@@ -904,6 +931,8 @@ def verify(package, require_rclone=False, browser=False, smoke=False):
                               'libworkbench_terminal_prototype.dylib' if sys.platform == 'darwin' else
                               'libworkbench_terminal_prototype.so')
             assert (app / 'app/terminal-bin' / arch / native_library).is_file(), 'Packaged Rust system library is missing.'
+            network = app / 'app/tool-bin' / arch / ('weviar-pigeons.exe' if windows else 'weviar-pigeons')
+            assert network.is_file() and os.access(network, os.X_OK), 'Packaged resident transport is missing.'
             rclone = app / 'app/tool-bin' / arch / ('rclone.exe' if windows else 'rclone')
             bundled_rclone = rclone.is_file() and os.access(rclone, os.X_OK)
             if require_rclone and not bundled_rclone:

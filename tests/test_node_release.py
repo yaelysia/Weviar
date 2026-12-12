@@ -28,7 +28,7 @@ class NativePackageTest(unittest.TestCase):
     def test_native_package_then_wrong_architecture(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            for name in ('wevia', 'workbench', 'workbench-terminal'):
+            for name in release.NATIVE:
                 shutil.copyfile(sys.executable, folder / name)
             shutil.copyfile(sys.executable, folder / release.system_library(ARCH))
             archive = folder / 'node.zip'
@@ -36,6 +36,10 @@ class NativePackageTest(unittest.TestCase):
             with zipfile.ZipFile(archive) as output:
                 self.assertIn('wevia', output.namelist())
                 self.assertIn(f'app/terminal-bin/{ARCH}/workbench', output.namelist())
+                self.assertIn(f'app/tool-bin/{ARCH}/{release.NETWORK_NATIVE}', output.namelist())
+                for name in release.NETWORK_LICENSES:
+                    self.assertEqual(output.read('app/licenses/pigeons/' + name),
+                                     (release.ROOT / 'vendor/pigeons' / name).read_bytes())
                 self.assertIn('app/wevia_console.py', output.namelist())
                 self.assertNotIn('app/project_sync.py',output.namelist())
                 self.assertNotIn('app/sync_merge.py',output.namelist())
@@ -63,7 +67,7 @@ class NativePackageTest(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'missing its bundled Rclone'):
                 smoke['verify'](archive, require_rclone=True)
             wrong = 'windows-arm64'
-            for name in ('wevia', 'workbench', 'workbench-terminal'):
+            for name in release.NATIVE:
                 (folder / name).rename(folder / (name + '.exe'))
             with self.assertRaisesRegex(ValueError, wrong):
                 release.build(archive, wrong, folder)

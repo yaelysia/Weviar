@@ -154,7 +154,7 @@ def verify_packages(folder, release):
         prefix = f'app/terminal-bin/{target}/'
         required = {'Wevia.exe' if windows else 'wevia', 'app/wevia-release.json',
                     prefix + 'workbench' + suffix, prefix + 'workbench-terminal' + suffix,
-                    prefix + library, f'app/tool-bin/{target}/rclone{suffix}'}
+                    prefix + library, f'app/tool-bin/{target}/rclone{suffix}', f'app/tool-bin/{target}/weviar-pigeons{suffix}'}
         with zipfile.ZipFile(path) as archive:
             names = archive.namelist()
             if len(names) != len(set(names)) or not required.issubset(names):

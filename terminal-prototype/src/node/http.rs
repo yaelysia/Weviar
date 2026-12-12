@@ -562,8 +562,37 @@ async fn pipe_connections(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut tasks = JoinSet::new();
+    let mut forward = pipe.forward.take();
+    let bridge_slots = Arc::new(Semaphore::new(12));
+    let mut bridges = JoinSet::new();
     let result = loop {
         tokio::select! {
+            accepted = async {
+                match &forward {
+                    Some(bridge) => bridge.listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match accepted {
+                    Ok((socket, _)) => {
+                        if let Ok(slot) = bridge_slots.clone().try_acquire_owned() {
+                            let bridge = forward.as_ref().unwrap();
+                            let (token, name) = (bridge.token, bridge.name.clone());
+                            bridges.spawn(async move {
+                                let _slot = slot;
+                                let _ = super::owner_pipe::Forward::bridge(socket, token, name).await;
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        // Keep the v1/v2 pipe service working if forwarding
+                        // becomes unavailable; the locator dies with its listener.
+                        forward.take();
+                        server.node.owner_pipe_version.store(pipe.version(), Ordering::Release);
+                    }
+                }
+            }
+            _ = bridges.join_next(), if !bridges.is_empty() => (),
             connected = pipe.connect() => {
                 if let Err(ref e) = connected {
                     if e.raw_os_error() != Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32) {
@@ -592,12 +621,16 @@ async fn pipe_connections(
         }
     };
     server.node.owner_pipe_version.store(0, Ordering::Release);
+    drop(forward);
     drop(pipe);
     if let Err(error) = result {
         eprintln!("Windows 节点管理管道已关闭：{error}");
     }
     let _ = timeout(Duration::from_secs(2), async {
+        // Let the underlying pipe flush its accepted response (notably an
+        // exit request) before dropping the TCP bridge.
         while tasks.join_next().await.is_some() {}
+        while bridges.join_next().await.is_some() {}
     }).await;
 }
 
@@ -693,7 +726,7 @@ async fn run(listener: &TcpListener, node: Arc<Node>, marker: &Path) -> Result<(
 }
 
 #[cfg(windows)]
-mod windows_socket {
+pub(super) mod windows_socket {
     use super::*;
     use socket2::{Domain, Protocol, Socket, Type};
     use std::os::windows::io::AsRawSocket;
@@ -704,7 +737,7 @@ mod windows_socket {
         },
     };
 
-    pub(super) fn private(socket: &impl AsRawSocket) -> io::Result<()> {
+    pub(in crate::node) fn private(socket: &impl AsRawSocket) -> io::Result<()> {
         if unsafe { SetHandleInformation(socket.as_raw_socket() as _, HANDLE_FLAG_INHERIT, 0) } == 0
         {
             return Err(io::Error::last_os_error());
@@ -740,7 +773,7 @@ mod windows_socket {
         }
     }
 
-    pub(super) fn listen(port: u16) -> io::Result<std::net::TcpListener> {
+    pub(in crate::node) fn listen(port: u16) -> io::Result<std::net::TcpListener> {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
         let yes = 1i32;
         if unsafe {

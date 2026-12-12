@@ -146,7 +146,7 @@ jobs:
         run: python -B tools/test-ui.py
       - name: 验证发行组装与页面资源检查
         if: runner.os == 'Linux'
-        run: python -B -m unittest -v tests.test_node_release tests.test_node_package_assets tests.test_node_publish
+        run: python -B -m unittest -v tests.test_node_release tests.test_node_package_assets tests.test_node_publish tests.test_network_bench
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}

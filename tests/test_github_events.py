@@ -234,10 +234,14 @@ class GithubEventCheck(unittest.TestCase):
         self.assertEqual(self.result(task)['matched'], 1)
 
     def test_http_ingress_validates_signature_and_repository_before_delivery(self):
-        server = github.receiver(self.state, 0)
+        # The receiver only listens on a numeric loopback address. Startup
+        # must succeed even when hostname resolution is unavailable.
+        with patch('socket.getfqdn', side_effect=AssertionError('unexpected reverse DNS')):
+            server = github.receiver(self.state, 0)
+        self.addCleanup(server.server_close)
+        self.assertEqual(server.server_name, '127.0.0.1')
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         task = self.watch()
 

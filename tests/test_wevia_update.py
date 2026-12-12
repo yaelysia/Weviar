@@ -23,6 +23,9 @@ from wevia_platform import ARCH
 import workbench_node
 
 
+# The Python and PowerShell compatibility updaters belong to stable-only
+# legacy installations. The current checkout may be a native Alpha release.
+LEGACY_VERSION = '0.9.6'
 NEXT = '9.0.0'
 ENDPOINT = 'a' * 64
 NODE = '''
@@ -278,6 +281,7 @@ class WeviaUpdateTest(unittest.TestCase):
     def test_update_uses_same_platform_id_as_node(self):
         self.assertEqual(update.target(), ARCH)
 
+    @patch.object(update, 'VERSION', LEGACY_VERSION)
     def test_invalid_saved_pointer_falls_back_to_running_installation(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
@@ -367,6 +371,7 @@ class WeviaUpdateTest(unittest.TestCase):
                               update.write_json(folder / 'status.json', {'phase': 'available', 'latest': NEXT})):
                 self.assertEqual(update.status(state), {'phase': 'available', 'latest': NEXT})
 
+    @patch.object(update, 'VERSION', LEGACY_VERSION)
     def test_malformed_release_reports_terminal_error(self):
         for release in ([], {'tag_name': 'v' + NEXT, 'assets': None}):
             with self.subTest(release=release), tempfile.TemporaryDirectory() as directory:
@@ -376,9 +381,9 @@ class WeviaUpdateTest(unittest.TestCase):
                 self.assertEqual(update.status(state)['phase'], 'error')
 
     def test_rejects_downgrade_and_missing_platform(self):
-        self.assertEqual(update.select({'tag_name':'v0.6.0'}, update.VERSION, 'linux-x86_64'), ('0.6.0', None))
+        self.assertEqual(update.select({'tag_name':'v0.6.0'}, LEGACY_VERSION, 'linux-x86_64'), ('0.6.0', None))
         with self.assertRaisesRegex(ValueError, '平台'):
-            update.select({'tag_name': f'v{NEXT}', 'assets': []}, update.VERSION, 'darwin-arm64')
+            update.select({'tag_name': f'v{NEXT}', 'assets': []}, LEGACY_VERSION, 'darwin-arm64')
 
     def test_rejects_changed_download_and_zip_traversal(self):
         with tempfile.TemporaryDirectory(prefix='wevia-update-check-') as directory:
@@ -470,6 +475,7 @@ class WeviaUpdateTest(unittest.TestCase):
                     update.recovery_needed(pid_file, before, 101, 202)
 
     @unittest.skipUnless(os.name == 'posix', '原生 POSIX 进程切换')
+    @patch.object(update, 'VERSION', LEGACY_VERSION)
     def test_posix_switch_and_rollback(self):
         for fail in (False, True):
             with self.subTest(fail=fail), tempfile.TemporaryDirectory(prefix='wevia-update-check-') as directory:
@@ -479,7 +485,7 @@ class WeviaUpdateTest(unittest.TestCase):
                 old = root / 'old'
                 old.mkdir()
                 (old / 'workbench_node.py').write_text(NODE)
-                (old / 'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'node_runtime': 'legacy'}))
+                (old / 'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}))
                 port = available_port()
                 health = update.health
                 arch = update.target()
@@ -576,7 +582,7 @@ if (!$response.closed) { throw 'Disconnected response was not closed' }
                 (root / 'state').mkdir()
                 (old / 'workbench-node.ps1').write_text(WINDOWS_NODE, encoding='utf-8-sig')
                 shutil.copyfile(update.ROOT / 'wevia-update.ps1', old / 'wevia-update.ps1')
-                (old / 'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'node_runtime': 'legacy'}))
+                (old / 'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}))
                 _, release = release_fixture(root, 'windows-x86_64', fail)
                 (root / 'release.json').write_text(json.dumps(release))
                 driver = root / 'verify.ps1'
