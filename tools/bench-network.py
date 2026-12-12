@@ -21,6 +21,7 @@ import time
 MIB = 1024 * 1024
 CHUNK = 32 * 1024
 WINDOW = 32
+CREATE_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 U32 = struct.Struct(">I")
 U64 = struct.Struct(">Q")
 ROUTE_LOG = "iroh::_events::path::selected=debug"
@@ -79,7 +80,7 @@ def diagnostics(log):
     # Only permit fixed stage names and integer timings in the report.
     for line in log.decode("utf-8", "replace").splitlines():
         match = re.fullmatch(
-            r"Weviar network stage (pigeons_ensure|pigeons_spawn|member_prepare|member_challenge|member_auth|resident_open) ([0-9]{1,15})",
+            r"Weviar network stage (pigeons_ensure|pigeons_spawn|member_prepare|member_challenge|member_auth|resident_open|route_native|route_member|route_failed) ([0-9]{1,15})",
             line.strip())
         if match:
             stages.append({"stage": match[1], "ms": int(match[2]) / 1000})
@@ -100,8 +101,9 @@ def environment():
 
 class Sftp:
     """Only the read-only SFTP v3 operations needed by the benchmark."""
-    def __init__(self, argv, timeout):
+    def __init__(self, argv, timeout, window=WINDOW):
         self.timeout = timeout
+        self.window = window
         self.responses = queue.Queue()
         self.serial = 0
         self.stderr = tempfile.TemporaryFile()
@@ -112,7 +114,7 @@ class Sftp:
         try:
             self.child = subprocess.Popen(argv + ["-s", "peer", "sftp"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
-                env=environment())
+                env=environment(), creationflags=CREATE_FLAGS)
             self.reader = threading.Thread(target=self._reader, daemon=True)
             self.reader.start()
             self.send(b"\x01" + U32.pack(3))
@@ -186,7 +188,7 @@ class Sftp:
             ident = self.request(5, string(handle) + U64.pack(at) + U32.pack(count))
             pending[ident] = (at, count)
         while offset < size or pending:
-            while offset < size and len(pending) < WINDOW:
+            while offset < size and len(pending) < self.window:
                 count = min(CHUNK, size-offset)
                 submit(offset, count)
                 offset += count
@@ -252,7 +254,8 @@ def benchmark(args):
         result["ssh_launches"] += 1
         try:
             proc = subprocess.run(argv + ["-n", "peer", "echo weviar-bench-ready"],
-                capture_output=True, timeout=args.timeout, env=environment())
+                capture_output=True, timeout=args.timeout, env=environment(),
+                creationflags=CREATE_FLAGS)
             if proc.returncode != 0 or proc.stdout.strip() != b"weviar-bench-ready":
                 raise RuntimeError("SSH probe failed")
             result["cold_ssh_ms"].append(ms(start))
@@ -272,7 +275,7 @@ def benchmark(args):
     healthy = False
     try:
         result["ssh_launches"] += 1
-        primary = Sftp(argv, args.timeout)
+        primary = Sftp(argv, args.timeout, args.window)
         sessions.append(primary)
         result["sftp_open_ms"] = primary.open_ms
         phase = "warm_sftp_realpath"
@@ -295,7 +298,7 @@ def benchmark(args):
                 phase = "parallel_stream_open"
                 for _ in range(args.streams-1):
                     result["ssh_launches"] += 1
-                    session = Sftp(argv, args.timeout)
+                    session = Sftp(argv, args.timeout, args.window)
                     sessions.append(session)
                     handles.append(session.open_file(args.file))
                 phase = "parallel_stream_read"
@@ -339,10 +342,13 @@ def main():
     parser.add_argument("--bytes", type=int, default=8*MIB,
                         help="bytes read per stream (4096 to 64 MiB)")
     parser.add_argument("--streams", type=int, default=2)
+    parser.add_argument("--window", type=int, default=WINDOW,
+                        help="maximum pending SFTP READ requests per stream (1 to 128)")
     args = parser.parse_args()
     if (not args.config.is_file() or not 0 <= args.samples <= 10
             or (args.cold_only and (args.samples == 0 or args.file is not None))
             or not 1 <= args.rtt_samples <= 100 or not 1 <= args.streams <= 4
+            or not 1 <= args.window <= 128
             or not 0.1 <= args.timeout <= 120 or not 4096 <= args.bytes <= 64*MIB):
         parser.error("invalid config or benchmark limits")
     result = benchmark(args)

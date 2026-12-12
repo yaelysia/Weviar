@@ -1,9 +1,14 @@
 //! Resolve a reservation in the same authenticated SFTP filesystem Rclone uses.
 use crate::agent::transport::ChildGroup;
+use super::runtime::{Peer, Runtime};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_SESSIONS: usize = 6;
+const IDLE: Duration = Duration::from_secs(120);
 
 // SFTP v3, as used by OpenSSH. Only INIT and the read-only REALPATH operation.
 fn frame(input: &mut impl Write, payload: &[u8]) -> io::Result<()> {
@@ -42,94 +47,274 @@ fn name(packet: &[u8]) -> Option<Result<String, ()>> {
         _ => None,
     }
 }
-fn canonical_many(input: &mut impl Write, output: &mut impl Read, paths: &[String]) -> Vec<Option<String>> {
-    let mut result=vec![None;paths.len()];
-    let run=(||->Option<()> {
-        frame(input,&[1,0,0,0,3]).ok()?;
-        if reply(output)?.get(..5)? != [2,0,0,0,3] {return None;}
-        // Send all read-only requests before waiting; servers may answer them
-        // out of order. This is one preflight, never a cross-operation cache.
-        for (i,path) in paths.iter().enumerate(){request(input,path,i as u32+1)?;}
-        let mut seen=vec![false;paths.len()];
-        let mut parents=Vec::new();
-        for _ in paths {
-            let packet=reply(output)?;
-            let id=u32::from_be_bytes(packet.get(1..5)?.try_into().ok()?) as usize;
-            if id==0 || id>paths.len() || seen[id-1] {return None;}
-            seen[id-1]=true;
-            match name(&packet) {
-                Some(Ok(path))=>result[id-1]=Some(path),
-                Some(Err(()))=>{
-                    let (parent,child)=match paths[id-1].rsplit_once('/') {
-                        Some(("",name))=>("/",name),Some(pair)=>pair,None=>(".",paths[id-1].as_str())};
-                    if !matches!(child,""|"."|"..") {parents.push((id-1,parent.to_owned(),child.to_owned()));}
-                }
-                None=>{}
-            }
-        }
-        for (i,(_,parent,_)) in parents.iter().enumerate(){request(input,parent,paths.len() as u32+i as u32+1)?;}
-        let mut seen=vec![false;parents.len()];
-        for _ in &parents {
-            let packet=reply(output)?;
-            let id=u32::from_be_bytes(packet.get(1..5)?.try_into().ok()?) as usize;
-            let i=id.checked_sub(paths.len()+1)?;
-            if i>=parents.len() || seen[i] {return None;}
-            seen[i]=true;
-            if let Some(Ok(parent))=name(&packet) {
-                let (target,_,child)=&parents[i];
-                result[*target]=Some(super::locations::join(&parent,child,false));
-            }
-        }
-        Some(())
-    })();
-    let _=run;
-    result
-}
-#[cfg(test)]
-fn canonical(input: &mut impl Write, output: &mut impl Read, path: &str) -> Option<String> {
-    canonical_many(input,output,&[path.into()]).pop().flatten()
+fn initialize(input: &mut impl Write, output: &mut impl Read) -> Option<()> {
+    frame(input, &[1, 0, 0, 0, 3]).ok()?;
+    (reply(output)?.get(..5)? == [2, 0, 0, 0, 3]).then_some(())
 }
 
-pub(super) fn resolve(ssh: &[String], path: &str) -> Option<String> {
-    resolve_many(ssh,&[path.to_owned()]).pop().flatten()
-}
-pub(super) fn resolve_many(ssh: &[String], paths: &[String]) -> Vec<Option<String>> {
-    let fallback=vec![None;paths.len()];
-    if paths.is_empty() || paths.len()>2 || paths.iter().any(|p|p.len()>32768) || ssh.len()<3 || ssh[ssh.len()-2]!="-tt" {return fallback;}
-    resolve_session(ssh,paths).unwrap_or(fallback)
-}
-fn resolve_session(ssh: &[String], paths: &[String]) -> Option<Vec<Option<String>>> {
-    let mut command = Command::new(ssh.first()?);
-    command.args(&ssh[1..ssh.len() - 2]).args([
-        "-T",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-s",
-        ssh.last()?,
-        "sftp",
-    ]);
-    let mut child = ChildGroup::spawn(
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
-    )
-    .ok()?;
-    let mut input = child.inner().stdin.take()?;
-    let mut output = child.inner().stdout.take()?;
-    let paths = paths.to_owned();
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let result = canonical_many(&mut input, &mut output, &paths);
-        drop(input);
-        let _ = tx.send(result);
-    });
-    let timeout = Duration::from_secs(crate::node::mesh_gateway::SSH_PROBE_TIMEOUT_SECS);
-    let result = rx.recv_timeout(timeout).ok()?;
-    // Closing stdin ends a healthy SFTP session. ChildGroup terminates a
-    // stalled ssh process and its ProxyCommand at the deadline.
-    let _ = child.wait_for(Duration::from_millis(250));
+fn canonical_many(input: &mut impl Write, output: &mut impl Read, paths: &[String],
+    serial: &mut u32) -> Option<Vec<Option<String>>> {
+    // IDs are never reused within a session, even after an absent-path
+    // lookup. A partial or desynchronized reply retires the whole session.
+    let first = serial.checked_add(1)?;
+    *serial = serial.checked_add(2 * u32::try_from(paths.len()).ok()?)?;
+    let mut result = vec![None; paths.len()];
+    for (i, path) in paths.iter().enumerate() {
+        request(input, path, first + i as u32)?;
+    }
+    let mut seen = vec![false; paths.len()];
+    let mut parents = Vec::new();
+    for _ in paths {
+        let packet = reply(output)?;
+        let id = u32::from_be_bytes(packet.get(1..5)?.try_into().ok()?);
+        let i = id.checked_sub(first)? as usize;
+        if i >= paths.len() || seen[i] { return None; }
+        seen[i] = true;
+        match name(&packet) {
+            Some(Ok(path)) => result[i] = Some(path),
+            Some(Err(())) => {
+                let (parent, child) = match paths[i].rsplit_once('/') {
+                    Some(("", name)) => ("/", name),
+                    Some(pair) => pair,
+                    None => (".", paths[i].as_str()),
+                };
+                if !matches!(child, "" | "." | "..") {
+                    parents.push((i, parent.to_owned(), child.to_owned()));
+                }
+            }
+            None => {}
+        }
+    }
+    let parent_id = first + paths.len() as u32;
+    for (i, (_, parent, _)) in parents.iter().enumerate() {
+        request(input, parent, parent_id + i as u32)?;
+    }
+    let mut seen = vec![false; parents.len()];
+    for _ in &parents {
+        let packet = reply(output)?;
+        let id = u32::from_be_bytes(packet.get(1..5)?.try_into().ok()?);
+        let i = id.checked_sub(parent_id)? as usize;
+        if i >= parents.len() || seen[i] { return None; }
+        seen[i] = true;
+        if let Some(Ok(parent)) = name(&packet) {
+            let (target, _, child) = &parents[i];
+            result[*target] = Some(super::locations::join(&parent, child, false));
+        }
+    }
     Some(result)
+}
+
+type Paths = Vec<Option<String>>;
+type Request = (Vec<String>, mpsc::SyncSender<Option<Paths>>);
+
+enum Outcome { Complete(Paths), Failed, Busy }
+
+struct Session {
+    child: Mutex<Option<ChildGroup>>,
+    requests: Mutex<mpsc::Sender<Request>>,
+}
+
+impl Session {
+    fn start(ssh: &[String]) -> Option<Self> {
+        let mut command = Command::new(ssh.first()?);
+        command.args(&ssh[1..ssh.len() - 2]).args([
+            "-T", "-o", "StrictHostKeyChecking=yes", "-s", ssh.last()?, "sftp",
+        ]);
+        let mut child = ChildGroup::spawn(command.stdin(Stdio::piped())
+            .stdout(Stdio::piped()).stderr(Stdio::null())).ok()?;
+        let mut input = child.inner().stdin.take()?;
+        let mut output = child.inner().stdout.take()?;
+        let (send, receive) = mpsc::channel::<Request>();
+        std::thread::spawn(move || {
+            if initialize(&mut input, &mut output).is_none() { return; }
+            let mut serial = 0;
+            while let Ok((paths, response)) = receive.recv() {
+                let result = canonical_many(&mut input, &mut output, &paths, &mut serial);
+                let healthy = result.is_some();
+                if response.send(result).is_err() || !healthy { break; }
+            }
+        });
+        Some(Self { child: Mutex::new(Some(child)), requests: Mutex::new(send) })
+    }
+
+    fn close(&self) {
+        // Do not hold the request mutex: retirement must interrupt blocked
+        // SFTP I/O and also terminate the corresponding ProxyCommand.
+        drop(self.child.lock().unwrap().take());
+    }
+
+    fn query(&self, paths: &[String], deadline: Instant) -> Outcome {
+        let Ok(requests) = self.requests.try_lock() else { return Outcome::Busy; };
+        if self.child.lock().unwrap().is_none() || Instant::now() >= deadline {
+            return Outcome::Failed;
+        }
+        let (send, receive) = mpsc::sync_channel(1);
+        if requests.send((paths.to_vec(), send)).is_ok() {
+            if let Ok(Some(result)) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                return Outcome::Complete(result);
+            }
+        }
+        self.close();
+        Outcome::Failed
+    }
+}
+
+fn valid(ssh: &[String], paths: &[String]) -> bool {
+    !paths.is_empty() && paths.len() <= 2 && paths.iter().all(|p| p.len() <= 32768)
+        && ssh.len() >= 3 && ssh[ssh.len() - 2] == "-tt"
+}
+
+fn once(ssh: &[String], paths: &[String], deadline: Instant) -> Paths {
+    if Instant::now() < deadline {
+        if let Some(session) = Session::start(ssh) {
+            if let Outcome::Complete(result) = session.query(paths, deadline) {
+                return result;
+            }
+        }
+    }
+    vec![None; paths.len()]
+}
+
+struct Entry {
+    binding: String,
+    ssh: Vec<String>,
+    used: Instant,
+    session: Arc<Session>,
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    entries: HashMap<String, Entry>,
+}
+
+impl State {
+    fn reap(&mut self) {
+        self.entries.retain(|_, entry| {
+            Arc::strong_count(&entry.session) > 1 || entry.used.elapsed() < IDLE
+        });
+    }
+
+    fn remove(&mut self, endpoint: &str) {
+        if let Some(entry) = self.entries.remove(endpoint) { entry.session.close(); }
+    }
+
+    fn current(&self, endpoint: &str, session: &Arc<Session>) -> bool {
+        !self.closed && self.entries.get(endpoint)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.session, session))
+    }
+
+    fn start(&mut self, endpoint: &str, binding: &str, ssh: &[String]) -> Option<Arc<Session>> {
+        let session = Arc::new(Session::start(ssh)?);
+        self.entries.insert(endpoint.into(), Entry {
+            binding: binding.into(), ssh: ssh.to_vec(), used: Instant::now(),
+            session: Arc::clone(&session),
+        });
+        Some(session)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Pool(Mutex<State>);
+
+impl Pool {
+    pub(super) fn reap(&self) { self.0.lock().unwrap().reap(); }
+
+    pub(super) fn forget(&self, endpoint: &str) {
+        self.0.lock().unwrap().remove(endpoint);
+    }
+
+    pub(super) fn close(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.closed = true;
+        for (_, entry) in state.entries.drain() { entry.session.close(); }
+    }
+
+    fn resolve_many(&self, endpoint: &str, binding: Option<&str>, ssh: &[String], paths: &[String]) -> Paths {
+        let fallback = || vec![None; paths.len()];
+        if !valid(ssh, paths) { return fallback(); }
+        let deadline = Instant::now() + Duration::from_secs(crate::node::mesh_gateway::SSH_PROBE_TIMEOUT_SECS);
+        let mut state = self.0.lock().unwrap();
+        if state.closed { return fallback(); }
+        let Some(binding) = binding else {
+            state.remove(endpoint);
+            drop(state);
+            return once(ssh, paths, deadline);
+        };
+        state.reap();
+        if state.entries.get(endpoint).is_some_and(|e| e.binding != binding || e.ssh != ssh) {
+            state.remove(endpoint);
+        }
+        let session = if let Some(entry) = state.entries.get_mut(endpoint) {
+            entry.used = Instant::now();
+            Arc::clone(&entry.session)
+        } else {
+            if state.entries.len() >= MAX_SESSIONS {
+                let victim = state.entries.iter()
+                    .filter(|(_, e)| Arc::strong_count(&e.session) == 1)
+                    .min_by_key(|(_, e)| e.used).map(|(key, _)| key.clone());
+                if let Some(victim) = victim { state.remove(&victim); }
+                else {
+                    // Do not queue behind unrelated peers or grow the pool.
+                    drop(state);
+                    return once(ssh, paths, deadline);
+                }
+            }
+            let Some(session) = state.start(endpoint, binding, ssh) else { return fallback(); };
+            session
+        };
+        drop(state);
+        let mut active = session;
+        let result = match active.query(paths, deadline) {
+            Outcome::Complete(result) => result,
+            // Concurrent preflights remain independent; their read-only
+            // overflow uses the old one-shot path under the same deadline.
+            Outcome::Busy => once(ssh, paths, deadline),
+            Outcome::Failed => {
+                let mut state = self.0.lock().unwrap();
+                if !state.current(endpoint, &active) { return fallback(); }
+                state.remove(endpoint);
+                if Instant::now() >= deadline { return fallback(); }
+                let Some(replacement) = state.start(endpoint, binding, ssh) else { return fallback(); };
+                active = replacement;
+                drop(state);
+                match active.query(paths, deadline) {
+                    Outcome::Complete(result) => result,
+                    _ => {
+                        let mut state = self.0.lock().unwrap();
+                        if state.current(endpoint, &active) { state.remove(endpoint); }
+                        return fallback();
+                    }
+                }
+            }
+        };
+        // Forget/close or a replacement while the query was in progress
+        // must not publish evidence from the retired binding.
+        let mut state = self.0.lock().unwrap();
+        if !state.current(endpoint, &active) { return fallback(); }
+        state.entries.get_mut(endpoint).unwrap().used = Instant::now();
+        result
+    }
+}
+
+impl Runtime {
+    pub(super) fn resolve_sftp_paths(&self, peer: &Peer, ssh: &[String], paths: &[String]) -> Paths {
+        // A generation and the actual identity/host-pin file stamps are
+        // checked for every reuse. The argv includes the selected account
+        // and current proxy binding. No canonical path is retained here.
+        let binding = self.peer_cache_key(peer, "sftp-realpath");
+        self.sftp_paths.resolve_many(&peer.endpoint, binding.as_deref(), ssh, paths)
+    }
+
+    pub(super) fn resolve_sftp_path(&self, peer: &Peer, ssh: &[String], path: &str) -> Option<String> {
+        self.resolve_sftp_paths(peer, ssh, &[path.to_owned()]).pop().flatten()
+    }
+}
+
+#[cfg(test)]
+fn canonical(input: &mut impl Write, output: &mut impl Read, path: &str) -> Option<String> {
+    initialize(input, output)?;
+    canonical_many(input, output, &[path.into()], &mut 0)?.pop().flatten()
 }
 
 #[cfg(test)]
@@ -154,14 +339,77 @@ mod tests {
         frame(&mut output,&named(1,"/actual/source")).unwrap();
         frame(&mut output,&named(3,"/actual/parent")).unwrap();
         let mut input=Vec::new();
-        assert_eq!(canonical_many(&mut input,&mut output.as_slice(),&["/link/source".into(),"/link/target".into()]),
-            vec![Some("/actual/source".into()),Some("/actual/parent/target".into())]);
+        let mut responses = output.as_slice();
+        initialize(&mut input, &mut responses).unwrap();
+        assert_eq!(canonical_many(&mut input, &mut responses, &["/link/source".into(),"/link/target".into()], &mut 0),
+            Some(vec![Some("/actual/source".into()),Some("/actual/parent/target".into())]));
         let mut packets=input.as_slice();
         assert_eq!(reply(&mut packets).unwrap(),[1,0,0,0,3]);
         assert_eq!(&reply(&mut packets).unwrap()[1..5],1u32.to_be_bytes());
         assert_eq!(&reply(&mut packets).unwrap()[1..5],2u32.to_be_bytes());
         assert_eq!(&reply(&mut packets).unwrap()[1..5],3u32.to_be_bytes());
         assert!(packets.is_empty());
+    }
+
+    #[test]
+    fn repeated_queries_use_fresh_ids_and_discard_partial_protocol_failure() {
+        let mut output = Vec::new();
+        frame(&mut output, &named(1, "/actual/one")).unwrap();
+        frame(&mut output, &named(3, "/actual/two")).unwrap();
+        frame(&mut output, &named(5, "/actual/three")).unwrap();
+        frame(&mut output, &named(5, "/stale/duplicate")).unwrap();
+        let mut output = output.as_slice();
+        let mut input = Vec::new();
+        let mut serial = 0;
+        let path = ["/file".into()];
+        assert_eq!(canonical_many(&mut input, &mut output, &path, &mut serial),
+            Some(vec![Some("/actual/one".into())]));
+        assert_eq!(canonical_many(&mut input, &mut output, &path, &mut serial),
+            Some(vec![Some("/actual/two".into())]));
+        assert_eq!(canonical_many(&mut input, &mut output, &["/a".into(), "/b".into()], &mut serial), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_reuse_refreshes_path_and_reopens_after_retirement_or_eof() -> io::Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir()?;
+        let ssh = temp.path().join("ssh");
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        frame(&mut first, &named(1, "/actual/one"))?;
+        frame(&mut second, &named(3, "/actual/two"))?;
+        fs::write(ssh.with_extension("first"), first)?;
+        fs::write(ssh.with_extension("second"), second)?;
+        fs::write(&ssh, r#"#!/bin/sh
+printf x >> "$0.count"
+dd bs=1 count=9 of=/dev/null 2>/dev/null
+printf '\000\000\000\005\002\000\000\000\003'
+dd bs=1 count=18 of=/dev/null 2>/dev/null
+cat "$0.first"
+dd bs=1 count=18 of=/dev/null 2>/dev/null
+cat "$0.second"
+"#)?;
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+        let args = [ssh.to_string_lossy().into_owned(), "-tt".into(), "peer".into()];
+        let pool = Pool::default();
+        let resolve = |binding| pool.resolve_many("peer", Some(binding), &args, &["/file".into()]);
+        assert_eq!(resolve("generation-a"), vec![Some("/actual/one".into())]);
+        assert_eq!(resolve("generation-a"), vec![Some("/actual/two".into())]);
+        assert_eq!(fs::read(ssh.with_extension("count"))?, b"x");
+        // The fixture exits after its second response. A read-only retry
+        // creates exactly one new authenticated session.
+        assert_eq!(resolve("generation-a"), vec![Some("/actual/one".into())]);
+        assert_eq!(fs::read(ssh.with_extension("count"))?, b"xx");
+        assert_eq!(resolve("generation-b"), vec![Some("/actual/one".into())]);
+        assert_eq!(fs::read(ssh.with_extension("count"))?, b"xxx");
+        pool.forget("peer");
+        assert_eq!(resolve("generation-b"), vec![Some("/actual/one".into())]);
+        assert_eq!(fs::read(ssh.with_extension("count"))?, b"xxxx");
+        pool.close();
+        assert_eq!(resolve("generation-b"), vec![None]);
+        assert_eq!(fs::read(ssh.with_extension("count"))?, b"xxxx");
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -183,7 +431,8 @@ cat "$0.reply"
 "#)?;
         fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
         let args = [ssh.to_string_lossy().into_owned(), "-tt".into(), "peer".into()];
-        assert_eq!(resolve(&args, "/file").as_deref(), Some("/actual/file"));
+        assert_eq!(Pool::default().resolve_many("peer", Some("binding"), &args, &["/file".into()]),
+            vec![Some("/actual/file".into())]);
         Ok(())
     }
 
@@ -198,7 +447,7 @@ cat "$0.reply"
             "-tt".into(),
             "peer".into(),
         ];
-        assert!(resolve(&ssh, "/ordinary").is_none());
+        assert_eq!(Pool::default().resolve_many("peer", Some("binding"), &ssh, &["/ordinary".into()]), vec![None]);
         assert!(reply(&mut u32::MAX.to_be_bytes().as_slice()).is_none());
         assert!(canonical(
             &mut Vec::new(),

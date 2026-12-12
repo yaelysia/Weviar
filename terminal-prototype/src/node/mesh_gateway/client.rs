@@ -1,4 +1,4 @@
-use super::{mesh, projects, wire::*, Node};
+use super::{mesh, projects, routes::{Routes, Window}, wire::*, Node};
 use super::super::transport::{broker, quiet, Transport};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
@@ -125,6 +125,7 @@ pub(super) struct Flight {
     member_watch: Option<mpsc::Sender<()>>,
     idle_watch: Option<IdleWatch>,
     pub(super) relay: Option<mesh::Profile>,
+    native_path: u8,
 }
 
 impl Flight {
@@ -138,11 +139,6 @@ impl Flight {
         let started = Instant::now();
         if let Some((socket, route, reused)) = broker::open(state, target, end)? {
             network_stage("resident_open", started);
-            match route {
-                b'D' => eprintln!("Weviar native path direct"),
-                b'R' => eprintln!("Weviar native path relay"),
-                _ => {},
-            }
             if std::env::var_os("WEVIAR_NETWORK_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
                 eprintln!("Weviar network connection {}", if reused { "reused" } else { "new" });
             }
@@ -152,7 +148,7 @@ impl Flight {
             let watched = link.clone();
             let timer = deadline(broker::remaining(end)?, move || watched.abort());
             return Ok(Self { input: Some(input), output, link, timer: Some(timer),
-                member_watch: None, idle_watch: None, relay: None });
+                member_watch: None, idle_watch: None, relay: None, native_path: route });
         }
         let started = Instant::now();
         let binary = Transport::new(state).ensure()?;
@@ -167,7 +163,7 @@ impl Flight {
         let link = Arc::new(Link::Child(Mutex::new(child)));
         let watched = link.clone();
         let timer=deadline(end.saturating_duration_since(Instant::now()), move || watched.abort());
-        Ok(Self { input, output, link, timer: Some(timer), member_watch: None, idle_watch:None, relay:None })
+        Ok(Self { input, output, link, timer: Some(timer), member_watch: None, idle_watch:None, relay:None, native_path:b'?' })
     }
 
     fn projects(&mut self, state:&Path, local:&mesh::Profile, target:&mesh::Profile) {
@@ -198,16 +194,30 @@ impl Flight {
         });
     }
 
-    fn bridge(mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile) -> Result<()> {
+    fn bridge(mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile, routes: Routes) -> Result<()> {
         self.timer.take();
         let relay = self.relay.take();
         self.watch_members(state, local, target, relay.as_ref());
-        self.copy_stdio()
+        if let Some(hop) = &relay {
+            eprintln!("Weviar member relay {}", hop.endpoint);
+        } else {
+            self.report_native();
+        }
+        self.copy_stdio(routes.download(target, relay.as_ref()))
+    }
+
+    fn report_native(&self) {
+        match self.native_path {
+            b'D' => eprintln!("Weviar native path direct"),
+            b'R' => eprintln!("Weviar native path relay"),
+            _ => {},
+        }
     }
 
     pub(super) fn copy_legacy(mut self) -> Result<()> {
         self.timer.take();
-        self.copy_stdio()
+        self.report_native();
+        self.copy_stdio(None)
     }
 
     pub(super) fn forward(mut self, mut socket: std::net::TcpStream) -> Result<()> {
@@ -218,7 +228,7 @@ impl Flight {
         let mut incoming = socket.try_clone()?;
         let link = self.link.clone();
         let read = thread::spawn(move || {
-            let result = pump(&mut incoming, &mut upstream);
+            let result = pump(&mut incoming, &mut upstream, None);
             // A resident stream can carry a response after the source has
             // closed its send half. Preserve the old process cancellation
             // behavior for the legacy adapter.
@@ -226,7 +236,7 @@ impl Flight {
             drop(upstream);
             result
         });
-        let result = pump(&mut self.output, &mut socket);
+        let result = pump(&mut self.output, &mut socket, None);
         let _ = socket.shutdown(std::net::Shutdown::Both);
         drop(self);
         let _ = read.join();
@@ -234,16 +244,16 @@ impl Flight {
         Ok(())
     }
 
-    fn copy_stdio(mut self) -> Result<()> {
+    fn copy_stdio(mut self, window: Option<Window>) -> Result<()> {
         let mut input = self.input.take().context("SSH 管道已关闭。")?;
         thread::spawn(move || { let _ = io::copy(&mut io::stdin().lock(), &mut input); });
         // StdoutLock is line buffered. SSH key exchange and interactive input
         // include short binary packets with no newline.
-        Ok(pump(&mut self.output, &mut io::stdout().lock())?)
+        Ok(pump(&mut self.output, &mut io::stdout().lock(), window)?)
     }
 }
 
-fn pump(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
+fn pump(input: &mut impl Read, output: &mut impl Write, mut window: Option<Window>) -> io::Result<()> {
     let mut buffer = [0; 32 * 1024];
     loop {
         let count = match input.read(&mut buffer) {
@@ -254,6 +264,7 @@ fn pump(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
         };
         output.write_all(&buffer[..count])?;
         output.flush()?;
+        if window.as_mut().is_some_and(|w| w.observe(count)) { window = None; }
     }
 }
 
@@ -426,24 +437,24 @@ pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, binding:Option<&str>)
     if let Some(binding) = binding {
         ensure!(binding == super::super::transport::ssh_binding(local,target), "织域连接身份已变化。");
     }
-    let (flight,reply) = ssh_route(state,local,target,&profiles)?;
+    let routes = Routes::new(state, local, target);
+    let (flight,reply) = ssh_route(state,local,target,&profiles,&routes)?;
     if let Some(proof) = reply.proof {
         // The resident service alone writes and projects roster changes. This
         // helper can still reject an SSH session using newer retirement data.
         let effective = mesh::preview(state,&proof)?;
         ensure!(effective.iter().any(|p|p.same_enrollment(local)) && effective.iter().any(|p|p.same_enrollment(target)),"本次织域访问授权已失效。");
     }
-    flight.bridge(state,local,target)
+    flight.bridge(state,local,target,routes)
 }
 
-fn ssh_route(state: &Path, local: &mesh::Profile, target: &mesh::Profile, profiles: &[mesh::Profile]) -> Result<(Flight, Reply)> {
+fn ssh_route(state: &Path, local: &mesh::Profile, target: &mesh::Profile, profiles: &[mesh::Profile],
+    routes: &Routes) -> Result<(Flight, Reply)> {
     // A cold Iroh path can spend several seconds on address discovery and relay
     // selection before the first authenticated member challenge arrives.
-    let (candidates, recent) = super::relay::candidates(state, local, target, profiles);
-    let mut paths: Vec<_> = candidates.into_iter().take(super::RELAY_ATTEMPTS).map(Some).collect();
-    paths.insert(usize::from(recent), None);
     let mut last_error = None;
-    for relay in paths {
+    for relay in routes.order(local, target, profiles) {
+        let started = Instant::now();
         let mut received_challenge = false;
         let flight = match relay {
             Some(relay) => super::relay::open(state, local, relay, target),
@@ -451,16 +462,16 @@ fn ssh_route(state: &Path, local: &mesh::Profile, target: &mesh::Profile, profil
         };
         match flight.and_then(|flight| exchange_on(state, local, target, Traffic::Ssh, flight, &mut received_challenge)) {
             Ok(connection) => {
-                if let Some(relay) = relay {
-                    // A short-lived hint avoids spending a direct timeout for every
-                    // range of one download. Once it ages out, recheck the direct path.
-                    if !recent || last_error.is_some() { super::relay::remember(state, target, relay); }
-                    eprintln!("Weviar member relay {}", relay.endpoint);
-                }
+                network_stage(if relay.is_some() { "route_member" } else { "route_native" }, started);
+                routes.record(target, relay, Some(started.elapsed()));
                 return Ok(connection);
             }
             Err(error) if received_challenge => return Err(error),
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                network_stage("route_failed", started);
+                routes.record(target, relay, None);
+                last_error = Some(error);
+            }
         }
     }
     Err(last_error.expect("direct path must be tried")).context("无法直达目标，也未找到可用的织域成员中转。")

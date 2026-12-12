@@ -1,22 +1,36 @@
 //! Detached regular Rclone transfer worker sharing node receipts with older installations.
 use crate::node;
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-pub fn run(commands: &[Vec<String>], folder: &Path, log: &File) -> Result<&'static str> {
+fn local_directory_ready(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && super::copy::canonical(path).is_ok_and(|canonical| canonical == path)
+}
+
+pub fn run(commands: &[Vec<String>], folder: &Path, log: &File,
+    mkdir_if_missing: Option<&Path>) -> Result<&'static str> {
     let marker = folder.join("cancel");
     if marker.exists() {
         return Ok("cancelled");
     }
-    for args in commands {
+    for (index, args) in commands.iter().enumerate() {
         let (program, args) = args.split_first().context("Rclone 命令为空。")?;
         if marker.exists() {
             return Ok("cancelled");
+        }
+        if index == 1 && commands.len() == 2
+            && commands[0].get(1).is_some_and(|v| v == "copy")
+            && args.first().is_some_and(|v| v == "mkdir")
+            && mkdir_if_missing.is_some_and(local_directory_ready) {
+            continue;
         }
         let mut launch = super::lifetime::Launch::new(folder, "copy", program, false)?;
         launch.command().args(args).stderr(log.try_clone()?);
@@ -36,6 +50,106 @@ pub fn run(commands: &[Vec<String>], folder: &Path, log: &File) -> Result<&'stat
         }
     }
     Ok("complete")
+}
+
+// Constructed only by the ordinary copy admission for a bounded internal
+// member read. No public copy request can select this path.
+pub(super) struct InlineRead {
+    pub(super) folder: PathBuf,
+    pub(super) row: Value,
+    pub(super) lock: File,
+    pub(super) args: Vec<String>,
+    pub(super) env: super::rclone::Env,
+    pub(super) limit: u64,
+    pub(super) expected: u64,
+}
+
+fn check_read_size(bytes: &[u8], limit: u64, expected: u64) -> Result<()> {
+    ensure!(bytes.len() as u64 <= limit, "文件超过 1 MiB，无法直接读取正文。");
+    ensure!(bytes.len() as u64 == expected, "读取期间来源文件大小已变化，请从头读取。");
+    Ok(())
+}
+
+fn capture(plan: &InlineRead, timeout: Duration) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let marker = plan.folder.join("cancel");
+    let (program, args) = plan.args.split_first().context("Rclone 命令为空。")?;
+    let log = super::lifetime::log_file(&plan.folder.join("transfer.log"))?;
+    let mut launch = super::lifetime::Launch::new(&plan.folder, "bounded-read", program, false)?;
+    launch.command().args(args).envs(&plan.env)
+        .env("RCLONE_LOG_FILE", "").env("RCLONE_SYSLOG", "false").env("RCLONE_LOG_SYSTEMD", "false")
+        .stdout(Stdio::piped());
+    // The existing durable start gate and inherited writer lease remain.
+    // No detached transfer controller or intermediate body file is needed.
+    let mut writer = launch.spawn(super::lifetime::Lease::Log(&log))?;
+    let output = writer.stdout().context("缺少正文读取管道。")?;
+    let (send, receive) = mpsc::sync_channel(1);
+    let limit = plan.limit;
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = output.take(limit.saturating_add(1)).read_to_end(&mut bytes).map(|_| bytes);
+        let _ = send.send(result);
+    });
+    let mut writer = Some(writer);
+    let result = (|| -> Result<Vec<u8>> {
+        let mut bytes = None;
+        loop {
+            ensure!(!marker.exists(), "织域文件读取已取消。");
+            if bytes.is_none() {
+                match receive.try_recv() {
+                    Ok(result) => {
+                        let result = result?;
+                        ensure!(result.len() as u64 <= plan.limit, "文件超过 1 MiB，无法直接读取正文。");
+                        bytes = Some(result);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => bail!("正文读取管道已中断。"),
+                }
+            }
+            if let Some(child) = writer.as_mut() {
+                if let Some(status) = child.poll()? {
+                    drop(writer.take());
+                    ensure!(status.success(), "{}", failure(&plan.folder.join("transfer.log"))["message"]
+                        .as_str().unwrap_or("织域正文读取失败。"));
+                }
+            }
+            if writer.is_none() && bytes.is_some() {
+                let bytes = bytes.take().unwrap();
+                check_read_size(&bytes, plan.limit, plan.expected)?;
+                ensure!(!marker.exists(), "织域文件读取已取消。");
+                return Ok(bytes);
+            }
+            ensure!(Instant::now() < deadline, "织域文件读取超时，已停止临时传输。");
+            thread::sleep(Duration::from_millis(10));
+        }
+    })();
+    // Close the group before joining the pipe reader on every exit path.
+    drop(writer);
+    reader.join().map_err(|_| anyhow::anyhow!("正文读取线程异常退出。"))?;
+    result
+}
+
+impl InlineRead {
+    pub(super) fn run(mut self, timeout: Duration) -> Result<Vec<u8>> {
+        let path = self.folder.join("job.json");
+        self.row["started"] = json!(true);
+        super::lifetime::persist(&path, &self.row)?;
+        let result = capture(&self, timeout);
+        self.row["phase"] = json!(if self.folder.join("cancel").exists() { "cancelled" }
+            else if result.is_ok() { "complete" } else { "error" });
+        if self.row["phase"] != "cancelled" {
+            if let Err(error) = &result {
+                self.row["failure"] = json!({"code":"transfer_failed","message":error.to_string()});
+                self.row["error"] = json!(error.to_string());
+            }
+        }
+        let active = super::lifetime::recover(&self.folder, &mut self.row)?;
+        super::lifetime::persist(&path, &self.row)?;
+        drop(self.lock);
+        ensure!(!active, "正文读取进程尚未确认停止。");
+        ensure!(self.row["phase"] != "cancelled", "织域文件读取已取消。");
+        result
+    }
 }
 
 fn failure(log: &Path) -> Value {
@@ -150,7 +264,8 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
                 File::create(folder.join("proofs.done"))?;
             }
         }
-        run(&commands, folder, &log)
+        let mkdir_if_missing = request["mkdir_if_missing"].as_str().map(Path::new);
+        run(&commands, folder, &log, mkdir_if_missing)
     })();
     let error = match outcome {
         Ok("error") => Some(failure(&log_path)),
@@ -192,6 +307,34 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn mkdir_is_only_redundant_for_an_existing_canonical_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = super::super::copy::canonical(tmp.path()).unwrap();
+        let target = root.join("target");
+        assert!(!local_directory_ready(&target));
+        std::fs::write(&target, b"file").unwrap();
+        assert!(!local_directory_ready(&target));
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let target = super::super::copy::canonical(&target).unwrap();
+        assert!(local_directory_ready(&target));
+        #[cfg(unix)] {
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            assert!(!local_directory_ready(&alias));
+        }
+    }
+
+    #[test]
+    fn bounded_read_rejects_overflow_and_partial_content() {
+        assert!(check_read_size(b"", 3, 0).is_ok());
+        assert!(check_read_size(b"abc", 3, 3).is_ok());
+        assert!(check_read_size(b"abcd", 3, 3).is_err());
+        assert!(check_read_size(b"ab", 3, 3).is_err());
+        assert!(check_read_size(b"abc", 4, 2).is_err());
+    }
 
     #[test]
     fn fallback_log_preserves_receipts_and_shared_append_cursor() {

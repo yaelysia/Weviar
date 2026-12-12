@@ -499,6 +499,13 @@ impl Transport {
         } else if let Some(stamp) = before {
             *guard = Some((binary.clone(), stamp));
         }
+        Ok(binary)
+    }
+
+    // Account invitations and migration still use this key even when the
+    // packaged receiver supplies the whole network transport.
+    fn ensure_legacy_identity(&self) -> Result<()> {
+        let _guard = self.installed.lock().unwrap();
         let identity = self.state.join("ssh_ed25519");
         if !identity.is_file() {
             super::update::output(
@@ -518,7 +525,7 @@ impl Transport {
                 65536,
             )?;
         }
-        Ok(binary)
+        Ok(())
     }
 
     pub fn ssh(&self, endpoint: &str, user: &str) -> Result<Vec<String>> {
@@ -558,19 +565,12 @@ impl Transport {
                     "目标不属于织域或原有待迁入连接。");
             }
         }
-        let binary = self.ensure()?;
         let native = |p: &Path| {
             if cfg!(windows) {
                 p.to_string_lossy().replace('\\', "/")
             } else {
                 p.to_string_lossy().into_owned()
             }
-        };
-        let cmd = native(&binary);
-        let proxy = if cfg!(windows) {
-            format!("\"{cmd}\"")
-        } else {
-            shell_words::quote(&cmd).into_owned()
         };
         let quote_arg = |path:&str| -> Result<String> {
             ensure!(!path.contains(['\r','\n','"','\0']), "状态目录无法表示为 SSH 配置。");
@@ -594,6 +594,7 @@ impl Transport {
             (config,command, native(&super::mesh::identity_path(&self.state,&local.incarnation)?), native(&known),alias,
                 "StrictHostKeyChecking yes\n    GlobalKnownHostsFile none\n    UpdateHostKeys no")
         } else {
+            self.ensure_legacy_identity()?;
             let route = self.state.join("mesh").join(format!("legacy-route-{endpoint}"));
             let command = if route.try_exists()? {
                 let from = json_file(&route)?;
@@ -601,12 +602,15 @@ impl Transport {
                     b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).context("原连接来源无效。")?;
                 format!("{} __legacy-proxy {} {from} {endpoint}", quote_arg(&native(&std::env::current_exe()?))?,
                     quote_arg(&native(&self.state))?)
-            } else { format!("{proxy} fly --stdio {endpoint}") };
+            } else {
+                let proxy = quote_arg(&native(&self.ensure()?))?;
+                format!("{proxy} fly --stdio {endpoint}")
+            };
             (self.state.join(format!("peer-{endpoint}-{user}.conf")),
                 command,native(&self.state.join("ssh_ed25519")),
                 native(&self.state.join("known_hosts")),format!("pigeons-{endpoint}"),"StrictHostKeyChecking accept-new")
         };
-        ensure!(![&identity,&known,&cmd].iter().any(|s|s.contains(['\r','\n','"'])),
+        ensure!(![&identity,&known].iter().any(|s|s.contains(['\r','\n','"'])),
             "状态目录无法表示为 SSH 配置。");
         let identity=identity.replace('%',"%%");
         let known=known.replace('%',"%%");
@@ -728,18 +732,21 @@ impl Receiver {
             &SocketAddr::from((Ipv4Addr::LOCALHOST, target)),
             Duration::from_secs(3),
         ).context("无法连接本机接入端口。")?;
-        let legacy = t.ensure()?;
         private_directory(&t.state)?;
+        t.ensure_legacy_identity()?;
         let marker = broker::descriptor_path(&t.state);
         match fs::remove_file(&marker) {
             Ok(()) => {},
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
             Err(e) => return Err(e.into()),
         }
-        // Only the member gateway enables the resident transport. The raw
-        // legacy SSH receiver and old/source-only packages remain unchanged.
+        // The packaged gateway can start offline. Only raw SSH and old
+        // packages require the upstream roost; fly is resolved on fallback.
         let native = if gateway.is_some() { t.native_receiver()? } else { None };
-        let mut command = Command::new(native.as_ref().unwrap_or(&legacy));
+        let mut command = match &native {
+            Some(binary) => Command::new(binary),
+            None => Command::new(t.ensure()?),
+        };
         command.arg("roost").arg("--ssh-port").arg(target.to_string());
         if native.is_some() { command.arg("--broker").arg(&marker); }
         let log = File::create(t.state.join("roost.out"))?;

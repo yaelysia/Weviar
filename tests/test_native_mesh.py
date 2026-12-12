@@ -610,7 +610,7 @@ if args[0] == 'cat' and any(arg.startswith('--offset=') for arg in args):
     offset = next(arg.split('=', 1)[1] for arg in args if arg.startswith('--offset='))
     with open({str(attempts)!r}, 'a') as log:
         log.write(offset + '\\n')
-    if offset == '16777216':
+    if offset != '0':
         while not os.path.exists({str(proceed)!r}):
             time.sleep(.03)
 os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
@@ -666,14 +666,24 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             (routes / 'block-b-c').touch()
             try:
                 proceed.touch()
-                wait_for(lambda: attempts.read_text().splitlines().count(str(16 * 1024 * 1024)) > 1)
+                def retried_range():
+                    offsets = attempts.read_text().splitlines()
+                    return any(offset != '0' and offsets.count(offset) > 1 for offset in offsets)
+
+                wait_for(retried_range)
             finally:
                 (routes / 'block-b-c').unlink()
             status = lambda: next(row for row in b.op('storage-status')['jobs'] if row['id'] == job)
             wait_for(lambda: status()['phase'] != 'running')
             self.assertEqual(status()['phase'], 'complete', status())
             self.assertEqual(status()['mode'], 'segmented')
-            self.assertEqual(attempts.read_text().splitlines().count('0'), 1)
+            offsets = attempts.read_text().splitlines()
+            self.assertEqual(offsets.count('0'), 1)
+            self.assertEqual(len(set(offsets)), 3, 'the short tail must share an existing range')
+            # Only a managed range going through the real proxy records
+            # download timing. A directory probe cannot supply this sample.
+            hints = json.loads((b.state / 'mesh' / f'routes-{a.endpoint}.json').read_text())
+            self.assertTrue(any(s.get('window') for s in hints['paths'].values()))
             def sha256(path):
                 digest = hashlib.sha256()
                 with path.open('rb') as file:
@@ -1403,6 +1413,8 @@ sys.exit(2)
         with tempfile.TemporaryDirectory() as routes:
             a, b = (MeshNode(self, routes, ch, autostart=False) for ch in 'ab')
             stat_log = a.home / 'rclone-cli-stat.log'
+            body_log = a.home / 'rclone-bounded-body.log'
+            mkdir_log = a.home / 'rclone-cli-mkdir.log'
             for node in (a, b):
                 program = node.home / 'rclone'
                 if node is a:
@@ -1411,6 +1423,10 @@ sys.exit(2)
                         'args = sys.argv[1:]\n'
                         'if args and args[0] == "lsjson" and "--stat" in args and any(a.startswith("wevia_") for a in args):\n'
                         f'    with Path({str(stat_log)!r}).open("a") as log: log.write("stat\\n")\n'
+                        'if args and args[0] == "cat" and "--count=1048577" in args and any(a.startswith("wevia_") for a in args):\n'
+                        f'    with Path({str(body_log)!r}).open("a") as log: log.write("body\\n")\n'
+                        'if args and args[0] == "mkdir":\n'
+                        f'    with Path({str(mkdir_log)!r}).open("a") as log: log.write("mkdir\\n")\n'
                         f'os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])\n')
                     program.chmod(0o700)
                 else:
@@ -1460,6 +1476,32 @@ sys.exit(2)
             self.assertEqual(stat_log.read_bytes() if stat_log.exists() else b'', before)
             check_project_storage_paths(self, a, bound, folder / 'picker-fixture')
             self.check_project_mcp(a, b, folder, bound)
+            self.assertEqual(body_log.read_text().splitlines(), ['body'],
+                             'managed member body must use the bounded cat route')
+            self.assertFalse(list(a.state.glob('storage-read-*')))
+
+            # A nonempty local destination root is created by the copy
+            # itself; an entirely empty root still requires explicit mkdir.
+            for empty in (False, True):
+                source = b.home / ('empty-root' if empty else 'nonempty-root')
+                source.mkdir()
+                if not empty:
+                    (source / 'file.txt').write_text('payload')
+                before = mkdir_log.read_text().splitlines() if mkdir_log.exists() else []
+                reply = a.op('storage-copy', source={**bound, 'path':str(source)},
+                    destination={'source':'local', 'path':str(dest)}, directory=True)
+                deadline = time.monotonic() + 60
+                while True:
+                    row = next(j for j in a.op('storage-status')['jobs'] if j['id'] == reply['job'])
+                    if row['phase'] != 'running' or time.monotonic() >= deadline:
+                        break
+                    time.sleep(.1)
+                self.assertEqual(row['phase'], 'complete', row)
+                self.assertTrue((dest / source.name).is_dir())
+                after = mkdir_log.read_text().splitlines() if mkdir_log.exists() else []
+                self.assertEqual(len(after) - len(before), int(empty))
+                if not empty:
+                    self.assertEqual((dest / source.name / 'file.txt').read_text(), 'payload')
             a.op('mesh-retire', endpoint=b.endpoint, incarnation=b.profile()['incarnation'], member=b.profile()['member'])
             code, body = a.action({'action':'storage-browse','location':location}, a.csrf)
             self.assertNotEqual(code, 200, body)
@@ -1492,8 +1534,12 @@ sys.exit(2)
         selected = files['entries'][0]
         location = {**remote_location, 'path': selected['path']}
         location.update({key: selected[key] for key in ('object_id', 'path_error') if key in selected})
-        body = a.mcp('read_file', {'location': location})
-        self.assertEqual((body['text'], body['consistency']), ('fixture', 'snapshot'))
+        body = a.mcp('read_file', {'location': location, 'limit': 3})
+        self.assertEqual((body['text'], body['consistency']), ('fix', 'snapshot'))
+        rest = a.mcp('read_file', {'location': location, 'revision': body['revision'],
+                                  'offset': body['next_offset']})
+        self.assertEqual(rest['text'], 'ture')
+        self.assertEqual(rest['sampled_at'], body['sampled_at'])
 
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
@@ -1589,7 +1635,13 @@ sys.exit(2)
             a,b = (MeshNode(self, routes, letter) for letter in 'ab')
             # Mixed-version deployment: c uses the new resident transport;
             # a/b remain on the legacy adapter. Exercise the real Flight path.
-            c = MeshNode(self, routes, 'c', resident=True)
+            c = MeshNode(self, routes, 'c', resident=True, autostart=False)
+            # The packaged receiver already has its own copy of the adapter.
+            # Observe even a version check of the separate legacy executable.
+            legacy_started = c.state / 'legacy-started'
+            (c.state / 'pigeons').write_text(
+                f'#!{sys.executable}\nfrom pathlib import Path\nPath({str(legacy_started)!r}).touch()\n' + PIGEONS)
+            c.restart()
             a.op('mesh-create')
             a.op('mesh-accept',code=b.op('mesh-join-request')['code'])
             b.reap()
@@ -1615,6 +1667,8 @@ sys.exit(2)
             self.assertEqual(source.read_bytes(),dest.read_bytes())
             b.ssh_config(c)
             self.assertEqual(c.install_cli_index(b),{a.endpoint,b.endpoint})
+            self.assertTrue((c.state / 'ssh_ed25519.pub').is_file())
+            self.assertFalse(legacy_started.exists())
             old_config=c.home/'previous.conf'
             shutil.copy2(config,old_config)
             saved_key=c.home/'previous-login'
@@ -1656,6 +1710,12 @@ sys.exit(2)
             probe=old_login()
             self.assertNotEqual(probe.returncode,0)
             self.assertIn(b'Permission denied',probe.stderr)
+
+            # Without the broker, the same pinned member SSH entry must
+            # still work via the on-demand legacy fly adapter.
+            (c.state / 'network-broker-v1').unlink()
+            c.ssh_config(b)
+            self.assertTrue(legacy_started.exists())
 
 
 def check_project_storage_paths(test, node, source, base):

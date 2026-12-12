@@ -124,6 +124,19 @@ impl Peers {
         pairing: &str,
         payload: &Value,
     ) -> Result<(u16, Value)> {
+        let channel = self.channel(id, user, pairing)?;
+        self.control_until(id, user, pairing, payload, &channel, Instant::now() + Duration::from_secs(70))
+    }
+
+    fn control_until(
+        &self,
+        id: &str,
+        user: &str,
+        pairing: &str,
+        payload: &Value,
+        channel: &Channel,
+        deadline: Instant,
+    ) -> Result<(u16, Value)> {
         let (owner_pipe, windows_forward, unix_relay, port) = {
             let reg = lock(&self.inner);
             let pair = self.checked(&reg, id, user, pairing)?;
@@ -145,8 +158,6 @@ impl Peers {
         };
         let body = serde_json::to_vec(payload)?;
         if let Some(native) = owner_pipe {
-            let deadline = Instant::now() + Duration::from_secs(70);
-            let channel = self.channel(id, user, pairing)?;
             let make = |remaining: Duration| -> std::io::Result<_> {
                 let prepare = || -> Result<_> {
                     let ssh = self.ssh(id, user, pairing)?;
@@ -165,7 +176,7 @@ impl Peers {
             // Windows SSH exec may drop subsequent writes while stdin stays
             // open. Deliver one complete request and EOF before reading back.
             // Both the persistent and compatibility paths occupy the same
-            // management lane, including a safe pre-request fallback.
+            // selected lane, including a safe pre-request fallback.
             let fallback = |remaining: Duration| {
                 let execute = || -> Result<Reply> {
                     let ssh = self.ssh(id, user, pairing)?;
@@ -192,7 +203,6 @@ impl Peers {
             return Ok((code, as_json(&value)?));
         }
         ensure!(unix_relay,"目标节点尚未提供账户验证管理中继，请升级后重新探测。");
-        let channel = self.channel(id, user, pairing)?;
         let make = || self.ssh(id, user, pairing).map_err(std::io::Error::other);
         let Reply(status, value, _) = channel
             .request(
@@ -200,7 +210,7 @@ impl Peers {
                 port,
                 "/api/node-manage",
                 Some(&body),
-                Duration::from_secs(70),
+                probe_remaining(deadline)?,
             )
             .map_err(|_| anyhow!("未收到节点管理结果，请先读取实际状态。"))?;
         Ok((status, as_json(&value)?))
@@ -252,12 +262,7 @@ impl Peers {
                     status.code() != Some(255),
                     "SSH 握手或登录失败，请检查对端接入和公钥授权。"
                 );
-                let route = err
-                    .split(|b| *b == b'\n')
-                    .filter_map(crate::peer_control::selected_route)
-                    .next_back()
-                    .unwrap_or("")
-                    .to_owned();
+                let route = crate::peer_control::reported_route(&err).to_owned();
                 (
                     if status.success() { 200 } else { 502 },
                     serde_json::from_slice(&bytes).unwrap_or_default(),
@@ -314,7 +319,7 @@ impl Peers {
                             port,
                             "/api/directory",
                             Some(&outgoing),
-                            Duration::from_secs(30),
+                            Duration::from_secs(30).min(probe_remaining(deadline)?),
                         )
                         .map_err(|_| anyhow!("与目标节点的控制连接已断开。"))?;
                     ensure!(code == 200, "对端未返回有效目录。");
@@ -348,7 +353,10 @@ impl Peers {
                 let mut result = Value::Null;
                 for chunk in ids.chunks(RETIRED_BATCH).chain(std::iter::once(&[][..])).take(ids.len().div_ceil(RETIRED_BATCH).max(1)) {
                     let request = json!({"recipient":id,"account":user,"operation":"directory-retirements","params":{"retired":chunk}});
-                    let (status,reply) = self.control(id,user,token,&request)?;
+                    // Revalidate the binding for every batch without occupying
+                    // the management lane or restarting the probe budget.
+                    let channel = self.probe_channel(id, user, token)?;
+                    let (status,reply) = self.control_until(id, user, token, &request, &channel, deadline)?;
                     ensure!(status == 200 && reply["endpoint"] == id, "目标节点未接受退役目录。");
                     retirement_ids(&reply["result"]["retired"],RETIRED_LIMIT)?;
                     result=reply["result"]["retired"].clone();
@@ -613,6 +621,44 @@ mod discovery_tests {
     fn expired_probe_budget_does_not_start_legacy_process() {
         let result = legacy_until(&[], &[], None, Instant::now(), || false);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn retirement_sync_reuses_the_probe_connection_and_its_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = "b".repeat(64);
+        let info = json!({"protocol":1,"endpoint":id,"name":"fixture","platform":"linux",
+            "capabilities":[peer_control::UNIX_MANAGEMENT_RELAY],"directory_retirement_version":1});
+        write_json(&temp.path().join("nodes.json"), &json!([{"endpoint":id,"ssh_user":"fixture"}])).unwrap();
+        // A new SSH process cannot handle the POST without the preceding GET.
+        let script = temp.path().join("ssh.py");
+        fs::write(&script, r#"
+import json, sys
+src = sys.stdin.buffer
+info = json.loads(sys.argv[1])
+for method, reply in [(b'GET /api/node-info ', info),
+                      (b'POST /api/node-manage ', {'endpoint':info['endpoint'],'result':{'retired':[]}})]:
+    assert src.readline().startswith(method)
+    size = 0
+    for header in iter(src.readline, b'\r\n'):
+        assert header
+        if header.lower().startswith(b'content-length:'):
+            size = int(header.split(b':')[1])
+    if size:
+        assert json.loads(src.read(size))['operation'] == 'directory-retirements'
+    data = json.dumps(reply).encode()
+    sys.stdout.buffer.write(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(data) + data)
+    sys.stdout.buffer.flush()
+"#).unwrap();
+        let argv = vec!["python3".into(), script.to_string_lossy().into_owned(), info.to_string(), "-tt".into(), "peer".into()];
+        let peers = Peers::open(temp.path().into(), 18769, Arc::new(move |_,_| Ok(argv.clone()))).unwrap();
+        let (token, _) = peers.pairing(&id).unwrap();
+        lock(&peers.inner).pairs.get_mut(&id).unwrap().entry["last_node"] = info;
+        let result = peers.probe(&id, "fixture", &token).unwrap();
+        assert_eq!(result["retirements"], json!([]), "{result}");
+        let channel = peers.probe_channel(&id, "fixture", &token).unwrap();
+        let error = peers.control_until(&id, "fixture", &token, &json!({}), &channel, Instant::now()).unwrap_err();
+        assert_eq!(error.to_string(), "等待目标节点响应超时。");
     }
 
     #[test]

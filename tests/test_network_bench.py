@@ -27,7 +27,9 @@ class TestNetworkBench(unittest.TestCase):
         class Fixture(bench.Sftp):
             def __init__(self):
                 self.serial = 0
+                self.window = 2
                 self.pending = []
+                self.max_pending = 0
                 self.short = True
             def request(self, kind, payload):
                 self.assert_kind(kind)
@@ -37,6 +39,7 @@ class TestNetworkBench(unittest.TestCase):
                 at, count = struct.unpack(">QI", fields)
                 self.serial += 1
                 self.pending.append((self.serial, at, count))
+                self.max_pending = max(self.max_pending, len(self.pending))
                 return self.serial
             def assert_kind(self, kind):
                 if kind != 5:
@@ -50,15 +53,17 @@ class TestNetworkBench(unittest.TestCase):
         fixture = Fixture()
         self.assertGreaterEqual(fixture.read(b"fixture", bench.CHUNK * 3 + 7), 0)
         self.assertEqual(fixture.serial, 5)
+        self.assertEqual(fixture.max_pending, fixture.window)
         self.assertEqual(fixture.pending, [])
 
     def test_diagnostics_excludes_untrusted_payloads(self):
         log = (b"Weviar network stage pigeons_ensure 40700\n"
                b"Weviar network stage private-address 42\n"
-               b"Weviar network stage member_auth 100\n"
+               b"Weviar network stage member_auth 100\nWeviar network stage route_native 50000\n"
                b"\x1b[32mINFO\x1b[0m iroh::_events::path::selected: network_path=Ip(private)\n")
         self.assertEqual(bench.diagnostics(log), {"route": "direct", "stages": [
-            {"stage": "pigeons_ensure", "ms": 40.7}, {"stage": "member_auth", "ms": 0.1}], "connections": []})
+            {"stage": "pigeons_ensure", "ms": 40.7}, {"stage": "member_auth", "ms": 0.1},
+            {"stage": "route_native", "ms": 50.0}], "connections": []})
 
     def test_resident_diagnostics(self):
         log = (b"Weviar native path relay\nWeviar network connection reused\n"
