@@ -610,7 +610,7 @@ if args[0] == 'cat' and any(arg.startswith('--offset=') for arg in args):
     offset = next(arg.split('=', 1)[1] for arg in args if arg.startswith('--offset='))
     with open({str(attempts)!r}, 'a') as log:
         log.write(offset + '\\n')
-    if offset == '16777216':
+    if offset != '0':
         while not os.path.exists({str(proceed)!r}):
             time.sleep(.03)
 os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
@@ -666,14 +666,20 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             (routes / 'block-b-c').touch()
             try:
                 proceed.touch()
-                wait_for(lambda: attempts.read_text().splitlines().count(str(16 * 1024 * 1024)) > 1)
+                def retried_range():
+                    offsets = attempts.read_text().splitlines()
+                    return any(offset != '0' and offsets.count(offset) > 1 for offset in offsets)
+
+                wait_for(retried_range)
             finally:
                 (routes / 'block-b-c').unlink()
             status = lambda: next(row for row in b.op('storage-status')['jobs'] if row['id'] == job)
             wait_for(lambda: status()['phase'] != 'running')
             self.assertEqual(status()['phase'], 'complete', status())
             self.assertEqual(status()['mode'], 'segmented')
-            self.assertEqual(attempts.read_text().splitlines().count('0'), 1)
+            offsets = attempts.read_text().splitlines()
+            self.assertEqual(offsets.count('0'), 1)
+            self.assertEqual(len(set(offsets)), 3, 'the short tail must share an existing range')
             def sha256(path):
                 digest = hashlib.sha256()
                 with path.open('rb') as file:

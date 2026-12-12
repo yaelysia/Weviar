@@ -231,9 +231,11 @@ pub fn launch(args: &[OsString]) -> Result<()> {
         Err(command.exec().into())
     }
     #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
         // The launcher was assigned to the worker-owned kill-on-close Job
         // before GO; its child inherits that membership and all three streams.
-        let status = command.status()?;
+        // The launcher's CREATE_NO_WINDOW flag is not inherited by Rclone.
+        let status = command.creation_flags(0x08000000).status()?;
         std::process::exit(status.code().unwrap_or(1));
     }
 }
