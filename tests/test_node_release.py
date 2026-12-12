@@ -47,7 +47,7 @@ class NativePackageTest(unittest.TestCase):
                 self.assertNotIn(b'id="sync-dialog"',output.read('app/web/dashboard.html'))
                 self.assertIn(b'id="terminal-pane"',output.read('app/web/dashboard.html'))
                 self.assertIn(b'id="message-input"',output.read('app/web/dashboard.html'))
-                for name in ('app/cc_terminal.py','app/cc_history_migration.py','app/web/cc.js','app/web/cc-chat.js','app/web/reset-cards.js',
+                for name in ('app/cc_terminal.py','app/cc_hook.py','app/cc_history_migration.py','app/web/cc.js','app/web/cc-chat.js','app/web/reset-cards.js',
                              'app/web/vendor/xterm.js','app/web/vendor/xterm.css','app/web/vendor/xterm.LICENSE'):
                     self.assertIn(name,output.namelist())
                 output.extractall(folder/'unpacked')
