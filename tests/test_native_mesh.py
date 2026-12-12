@@ -1404,6 +1404,7 @@ sys.exit(2)
             a, b = (MeshNode(self, routes, ch, autostart=False) for ch in 'ab')
             stat_log = a.home / 'rclone-cli-stat.log'
             body_log = a.home / 'rclone-bounded-body.log'
+            mkdir_log = a.home / 'rclone-cli-mkdir.log'
             for node in (a, b):
                 program = node.home / 'rclone'
                 if node is a:
@@ -1414,6 +1415,8 @@ sys.exit(2)
                         f'    with Path({str(stat_log)!r}).open("a") as log: log.write("stat\\n")\n'
                         'if args and args[0] == "cat" and "--count=1048577" in args and any(a.startswith("wevia_") for a in args):\n'
                         f'    with Path({str(body_log)!r}).open("a") as log: log.write("body\\n")\n'
+                        'if args and args[0] == "mkdir":\n'
+                        f'    with Path({str(mkdir_log)!r}).open("a") as log: log.write("mkdir\\n")\n'
                         f'os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])\n')
                     program.chmod(0o700)
                 else:
@@ -1466,6 +1469,29 @@ sys.exit(2)
             self.assertEqual(body_log.read_text().splitlines(), ['body'],
                              'managed member body must use the bounded cat route')
             self.assertFalse(list(a.state.glob('storage-read-*')))
+
+            # A nonempty local destination root is created by the copy
+            # itself; an entirely empty root still requires explicit mkdir.
+            for empty in (False, True):
+                source = b.home / ('empty-root' if empty else 'nonempty-root')
+                source.mkdir()
+                if not empty:
+                    (source / 'file.txt').write_text('payload')
+                before = mkdir_log.read_text().splitlines() if mkdir_log.exists() else []
+                reply = a.op('storage-copy', source={**bound, 'path':str(source)},
+                    destination={'source':'local', 'path':str(dest)}, directory=True)
+                deadline = time.monotonic() + 60
+                while True:
+                    row = next(j for j in a.op('storage-status')['jobs'] if j['id'] == reply['job'])
+                    if row['phase'] != 'running' or time.monotonic() >= deadline:
+                        break
+                    time.sleep(.1)
+                self.assertEqual(row['phase'], 'complete', row)
+                self.assertTrue((dest / source.name).is_dir())
+                after = mkdir_log.read_text().splitlines() if mkdir_log.exists() else []
+                self.assertEqual(len(after) - len(before), int(empty))
+                if not empty:
+                    self.assertEqual((dest / source.name / 'file.txt').read_text(), 'payload')
             a.op('mesh-retire', endpoint=b.endpoint, incarnation=b.profile()['incarnation'], member=b.profile()['member'])
             code, body = a.action({'action':'storage-browse','location':location}, a.csrf)
             self.assertNotEqual(code, 200, body)

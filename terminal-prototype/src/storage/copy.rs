@@ -808,6 +808,15 @@ impl Runtime {
             && native::standard_local(&exe, &env)
             && native::plain_local_path(Path::new(&target.path))
             && rclone::pool_allowed(&env));
+        // Rclone copy --create-empty-src-dirs still needs an explicit mkdir
+        // for an entirely empty root. For an ordinary local target that
+        // already exists after a successful copy, that second process is
+        // redundant. Leave remote and custom local paths unchanged.
+        let mkdir_if_missing = (directory && dest.source == "local"
+            && target_identity.0 == "physical:local"
+            && native::standard_local(&exe, &env)
+            && native::plain_local_path(Path::new(&target.path)))
+            .then(|| PathBuf::from(&target_identity.1));
         let mut inline = None;
         let reply = host.authorize_copy(&binds,||{
             let _jobs=self.jobs.lock().unwrap();
@@ -901,7 +910,8 @@ impl Runtime {
                 crate::node::detached(&mut cmd);
                 let mut p=cmd.spawn()?;
                 let mut input=p.stdin.take().context("复制工作进程缺少输入。")?;
-                let request=json!({"commands":commands,"peer":plan,"segments":segments});
+                let request=json!({"commands":commands,"peer":plan,"segments":segments,
+                    "mkdir_if_missing":mkdir_if_missing});
                 let sent=serde_json::to_writer(&mut input,&request);let flush=input.flush();drop(input);
                 self.wait_for_transfer(p,row.clone());
                 sent?;flush?;Ok(())

@@ -10,15 +10,27 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub fn run(commands: &[Vec<String>], folder: &Path, log: &File) -> Result<&'static str> {
+fn local_directory_ready(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && super::copy::canonical(path).is_ok_and(|canonical| canonical == path)
+}
+
+pub fn run(commands: &[Vec<String>], folder: &Path, log: &File,
+    mkdir_if_missing: Option<&Path>) -> Result<&'static str> {
     let marker = folder.join("cancel");
     if marker.exists() {
         return Ok("cancelled");
     }
-    for args in commands {
+    for (index, args) in commands.iter().enumerate() {
         let (program, args) = args.split_first().context("Rclone 命令为空。")?;
         if marker.exists() {
             return Ok("cancelled");
+        }
+        if index == 1 && commands.len() == 2
+            && commands[0].get(1).is_some_and(|v| v == "copy")
+            && args.first().is_some_and(|v| v == "mkdir")
+            && mkdir_if_missing.is_some_and(local_directory_ready) {
+            continue;
         }
         let mut launch = super::lifetime::Launch::new(folder, "copy", program, false)?;
         launch.command().args(args).stderr(log.try_clone()?);
@@ -125,9 +137,11 @@ impl InlineRead {
         let result = capture(&self, timeout);
         self.row["phase"] = json!(if self.folder.join("cancel").exists() { "cancelled" }
             else if result.is_ok() { "complete" } else { "error" });
-        if let Err(error) = &result {
-            self.row["failure"] = json!({"code":"transfer_failed","message":error.to_string()});
-            self.row["error"] = json!(error.to_string());
+        if self.row["phase"] != "cancelled" {
+            if let Err(error) = &result {
+                self.row["failure"] = json!({"code":"transfer_failed","message":error.to_string()});
+                self.row["error"] = json!(error.to_string());
+            }
         }
         let active = super::lifetime::recover(&self.folder, &mut self.row)?;
         super::lifetime::persist(&path, &self.row)?;
@@ -250,7 +264,8 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
                 File::create(folder.join("proofs.done"))?;
             }
         }
-        run(&commands, folder, &log)
+        let mkdir_if_missing = request["mkdir_if_missing"].as_str().map(Path::new);
+        run(&commands, folder, &log, mkdir_if_missing)
     })();
     let error = match outcome {
         Ok("error") => Some(failure(&log_path)),
@@ -292,6 +307,25 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn mkdir_is_only_redundant_for_an_existing_canonical_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = super::super::copy::canonical(tmp.path()).unwrap();
+        let target = root.join("target");
+        assert!(!local_directory_ready(&target));
+        std::fs::write(&target, b"file").unwrap();
+        assert!(!local_directory_ready(&target));
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let target = super::super::copy::canonical(&target).unwrap();
+        assert!(local_directory_ready(&target));
+        #[cfg(unix)] {
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            assert!(!local_directory_ready(&alias));
+        }
+    }
 
     #[test]
     fn bounded_read_rejects_overflow_and_partial_content() {
