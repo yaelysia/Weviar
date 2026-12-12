@@ -351,8 +351,10 @@ impl Node {
         Ok(())
     }
     pub(super) fn refresh_dispatches(&self)->Result<()>{
-        let rows=Journal::open(&self.state,true)?.rows()?;
-        let pending=rows.iter().filter(|row|row["phase"]!="rejected"&&!terminal_record(&row["result"]["record"])).collect::<Vec<_>>();
+        let pending = Journal::open(&self.state, true)?.prune(receipts::clock(), |row| {
+            row["phase"] != "rejected" && !terminal_record(&row["result"]["record"])
+        })?;
+        if pending.is_empty() { return Ok(()); }
         let peers=self.peers.storage_peers();
         for group in pending.chunks(4){
             thread::scope(|scope|{
@@ -364,8 +366,6 @@ impl Node {
                 for worker in work {let _=worker.join();}
             });
         }
-        let now=receipts::clock();
-        Journal::open(&self.state,true)?.prune(now,|row|row["phase"]!="rejected"&&!terminal_record(&row["result"]["record"]))?;
         Ok(())
     }
 
@@ -375,9 +375,12 @@ impl Node {
         let jobs=status["jobs"].as_array_mut().context("复制状态格式无效。")?;
         let mut finished=0;
         let peers=self.peers.storage_peers();
-        for row in Journal::open(&self.state,true)?.rows()?{
-            let s:Submission=serde_json::from_value(row["request"].clone())?;
-            let mut record=row["result"]["record"].clone();
+        let rows = Journal::open(&self.state,true)?.rows()?;
+        for mut row in rows {
+            let request = row.get_mut("request").context("派单回执缺少请求。")?.take();
+            let s: Submission = serde_json::from_value(request)?;
+            let mut record=row.get_mut("result").and_then(|result| result.get_mut("record"))
+                .map(Value::take).unwrap_or_default();
             if !record.is_object(){
                 record=json!({"id":s.request_id,"name":s.source.name,"created":s.issued_at,
                     "directory":s.directory,"phase":if row["phase"]=="rejected"{"error"}else{"running"},

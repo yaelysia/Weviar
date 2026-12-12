@@ -1,5 +1,7 @@
 use super::*;
-use super::super::{cloud, runtime::Peer};
+use super::super::runtime::Peer;
+#[cfg(unix)]
+use super::super::cloud;
 
 fn text_page(bytes: &[u8], request: &Value) -> Result<Value> {
     Snapshot::capture(bytes.to_vec(), Value::Null, 0.0)?.page(request)
@@ -304,7 +306,7 @@ fn remote_pages_share_one_snapshot_preserve_history_and_account_download_once() 
     assert!(args.windows(2).any(|pair| pair == [json!("--max-transfer"),json!("8B")]));
     assert_eq!(fixture.bytes(), 8);
     assert_eq!(runtime.status().unwrap()["jobs"].as_array().unwrap().len(), 12);
-    runtime.reap_reads(Duration::ZERO).unwrap();
+    runtime.reap_transfers(Duration::ZERO).unwrap();
     assert_eq!(records(&runtime.folder()).unwrap().len(), 12);
     assert!(runtime.read_text(&fixture.host, &json!({"location":location})).unwrap_err().to_string().contains("额度"));
     assert_eq!(fixture.downloads().len(), 1);
@@ -318,7 +320,7 @@ fn failed_partial_read_is_settled_before_receipt_cleanup_and_survives_restart() 
     let error = fixture.runtime.read_text(&fixture.host, &json!({"location":fixture.location()})).unwrap_err();
     assert!(error.to_string().contains("fixture download failed"));
     assert_eq!(fixture.bytes(), 3);
-    fixture.runtime.reap_reads(Duration::ZERO).unwrap();
+    fixture.runtime.reap_transfers(Duration::ZERO).unwrap();
     assert!(records(&fixture.runtime.folder()).unwrap().is_empty());
     let mut reopened = cloud::Ledger::new(&fixture.runtime.state);
     let result = reopened.summary(&["fixture".into()], &[], &fixture.runtime.folder(), now()).unwrap();

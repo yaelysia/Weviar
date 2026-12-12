@@ -108,7 +108,7 @@ def project_folders(path=None):
 
 
 def quota():
-    return subscription.query(STATE)
+    return subscription.query(STATE, fresh_after=time.time()) if wb.NODE_STATE else subscription.query(STATE)
 
 
 def github_receiver_status():
@@ -192,8 +192,10 @@ def submit_github_watch(route, arguments, *, expected_session=None):
         state = wb.state(route)
         if state.get('session_id') != session:
             raise ValueError('原生会话已变化')
-        if not state.get('native', {}).get('github_event_watch'):
-            raise ValueError('当前 Claude 会话尚未加载 GitHub 监听支持，请空闲后重新续接原会话')
+        if not (state.get('native') or {}).get('github_event_watch'):
+            import cc_terminal
+            if not wb.NODE_STATE or not cc_terminal.has_interactive_session(route,session):
+                raise ValueError('请先在 Claude Code 控制台打开原会话，再登记 GitHub 监听')
         if not github_receiver_running() and wb.NODE_STATE:
             ensure_github_receiver()
         if not github_receiver_running():
@@ -630,6 +632,10 @@ class Handler(HTTPHandler):
             elif wb.NODE_STATE and url.path == '/api/cc-running':
                 import cc_terminal
                 self.send_value(200,{'sessions':cc_terminal.running_sessions()})
+            elif wb.NODE_STATE and url.path == '/api/cc-notifications':
+                sid = sessions.validate_id(query.get('session',[''])[0])
+                route = sessions.resolve(query.get('id',[''])[0],sid,require=True)
+                self.send_value(200,github_events.Store(wb.STATE).notification_status(route,sid))
             elif wb.NODE_STATE and url.path == '/api/cc-messages':
                 import cc_terminal
                 offsets = {key:int(query[key][0]) for key in ('before','after') if key in query}
@@ -780,8 +786,9 @@ class Handler(HTTPHandler):
             if wb.NODE_STATE and url.path == '/api/cc-open':
                 import cc_terminal
                 result = cc_terminal.open_session(project,value['session'],value.get('new') is True,
-                                                  value.get('rows',32),value.get('cols',100))
+                                                  value.get('rows',32),value.get('cols',100),terminal=value.get('terminal'))
                 result = {k:result[k] for k in ('terminal','session','route')}
+                result['project'] = sessions.project_id(result['route'])
             elif wb.NODE_STATE and url.path == '/api/cc-terminal':
                 import cc_terminal
                 result = cc_terminal.operate(project,value)

@@ -424,9 +424,8 @@ impl Runtime {
                 }
             };
             let n = view.len();
-            let rows = view.page(index, after.as_ref(), consumed, PAGE + 1)?;
-            let references = rows.iter().collect::<Vec<_>>();
-            let page = render(&references, col, &loc, &id, legacy, after.as_ref(), consumed);
+            let rows = view.rows(index, after.as_ref(), consumed, PAGE + 1)?;
+            let page = render(&rows.references(), col, &loc, &id, legacy, after.as_ref(), consumed);
             snapshot.views.push_back((view_key, view));
             (index.len(), n, page)
         };
@@ -448,7 +447,9 @@ impl Runtime {
         } else {
             json!(loc.path)
         };
-        let mut result = json!({"path":loc.path,"parent":parent,"breadcrumbs":crumbs,"entries":page.0,"next":page.1,"total":total,"matched":matched});
+        let mut result = json!({"path":loc.path,"parent":parent,"breadcrumbs":crumbs,"total":total,"matched":matched});
+        result["entries"] = Value::Array(page.0);
+        result["next"] = page.1;
         if let Some(path) = project_path {
             result["native_path"] = json!(path);
         }
@@ -484,7 +485,7 @@ fn render(
                 col.text(a) == col.text(b)
             }
     };
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(rows.len().min(PAGE));
     for e in rows.iter().take(PAGE) {
         let mut item = json!({"name":e.name,"type":e.extension,"size":e.size,"directory":e.directory,
         "modified":e.modified,"path":locations::join(&loc.path,&e.name,loc.source=="local")});

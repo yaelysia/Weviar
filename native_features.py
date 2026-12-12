@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,8 +44,13 @@ def plain(value):
     return dataclasses.asdict(value) if dataclasses.is_dataclass(value) else vars(value)
 
 
+def _transcript_entry(path, info):
+    # An atomic replacement can preserve both size and modification time.
+    return _transcript_metadata(path, info.st_mtime_ns, info.st_size, info.st_dev, info.st_ino)
+
+
 @lru_cache(maxsize=4096)
-def _transcript_entry(path, modified, size):
+def _transcript_metadata(path, modified, size, _device, _inode):
     """Read only native project metadata when the optional SDK is unavailable."""
     identifier = path.stem
     try:
@@ -116,8 +122,7 @@ def transcript_sessions(project=None):
     rows = []
     for path in root.glob('*/*.jsonl'):
         try:
-            stat = path.stat()
-            row = _transcript_entry(path, stat.st_mtime_ns, stat.st_size)
+            row = _transcript_entry(path, path.stat())
             if row and (directories is None or Path(row['cwd']).resolve() in directories):
                 rows.append(dict(row))
         except (OSError, RuntimeError):
@@ -129,11 +134,16 @@ def project_transcript(project, identifier):
     """Locate only the main log owned by this project or one of its worktrees."""
     identifier = str(uuid.UUID(identifier))
     for path in _transcript_root().glob('*/' + identifier + '.jsonl'):
-        if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
             continue
-        stat = path.stat()
-        entry = _transcript_entry(path, stat.st_mtime_ns, stat.st_size)
+        if not stat.S_ISREG(info.st_mode) or path.parent.is_symlink():
+            continue
+        entry = _transcript_entry(path, info)
         if entry:
+            if entry['cwd'] == str(project):
+                return path
             cwd = Path(entry['cwd']).resolve()
             if cwd == project.resolve() or cwd in _project_directories(project):
                 return path

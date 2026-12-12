@@ -4,7 +4,6 @@ from types import SimpleNamespace
 import json
 import os
 import shutil
-import json
 import tempfile
 import socket
 import subprocess
@@ -46,6 +45,9 @@ class NativeSystemTest(unittest.TestCase):
             view = index.view('strasse', 'name', True)
             after = dict(directory=False, value='strasse', folded='strasse', name='Straße', id='3')
             indexed = view.page(after, 0, 2)
+            disk = native_storage.DirectoryIndex.read_disk(self.lib, listing)
+            self.assertIsNotNone(disk)
+            self.assertEqual(disk.view('strasse', 'name', True).page(after, 0, 2), indexed)
             streamed = native_storage.DirectoryStream(self.lib, listing, ('strasse', 'name', 'desc')).page(after, 0, 2)
             self.assertEqual(streamed, {'total': 3, 'matched': 3, 'entries': indexed})
             self.assertEqual([e['size'] for e in indexed], [2, 1])

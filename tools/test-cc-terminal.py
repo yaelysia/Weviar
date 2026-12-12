@@ -120,6 +120,11 @@ def main():
             assert cc.open_session(pid,sid,False,35,110)['terminal']==key
             wait_for(key,r'shortcuts|for commands|what.*work|Claude Code\s+v')
             assert cc.active_cli(sid), 'Live CLI not recognized'
+            # Simulate restart after PTY creation, before persisting the RPC reply.
+            wb.bridge.save(cc.record(view['route']),{k:view[k] for k in ('route','session','run')})
+            row,=cc.running_sessions()
+            assert row['terminal']==key
+            assert cc.open_session(pid,sid,False,35,110,terminal=key)==view
             chat(view,'WebHistoryFixture')
             wait_for(key,'Fixture reply')
             transcript=next(config.glob('projects/*/'+sid+'.jsonl'))
@@ -141,10 +146,37 @@ def main():
                 assert waiting, {name:cc.run_event(view,name) for name in ('activity.json','limit.json')}
                 wb.bridge.save(Path(view['run'])/'waiting.json',{**waiting,'after':time.time()-1})
                 usage.return_value={'usage':{'five_hour':{'utilization':0},'seven_day':{'utilization':20}}}
-                cc.resume_limit(view['route'],view)
-            end=time.monotonic()+8
-            while time.monotonic()<end and wb.DEFAULT_RESUME_PROMPT not in transcript.read_text():time.sleep(.15)
-            assert wb.DEFAULT_RESUME_PROMPT in transcript.read_text(), 'Native terminal did not submit the quota continuation'
+                end=time.monotonic()+12
+                while time.monotonic()<end and wb.DEFAULT_RESUME_PROMPT not in transcript.read_text():
+                    cc.resume_limit(view['route'],view)
+                    time.sleep(.15)
+            assert wb.DEFAULT_RESUME_PROMPT in transcript.read_text(), (
+                cc.bound_foreground(view).get('status'), wb.read(Path(view['run'])/'waiting.json'),
+                repr(cc.rpc('cc-screen',key).get('screen','')[-700:]))
+            cc.resume_limit(view['route'],view)
+            assert wb.read(Path(view['run'])/'handled.json')['id']==waiting['id']
+            # Recreate the dashboard monitor without touching a real Webhook or account.
+            import dashboard
+            import github_events
+            repo='fixture/repo'
+            cfg=dict(repository_id=123,secret='synthetic',events=['issues'])
+            wb.bridge.save(wb.STATE/github_events.CONFIG,{repo:cfg})
+            with patch.object(dashboard,'GITHUB_RECEIVER',object()):
+                task=dashboard.github_owner_operation('watch',dict(id=pid,session=sid,repo=repo,
+                    request_id=uuid.uuid4().hex,event='issues',mode='continuous'))
+            delivery=str(uuid.uuid4())
+            store=github_events.Store(wb.STATE)
+            store.accept(repo,cfg,delivery,'issues',{'action':'opened','issue':{'number':7}})
+            end=time.monotonic()+15
+            while time.monotonic()<end and store.owner_status(task['id'])['pending']:
+                for event in store.native_heads():
+                    cc.offer_native_event(store,event)
+                store=github_events.Store(wb.STATE)
+                time.sleep(.15)
+            assert store.owner_status(task['id'])['delivered']==1,store.owner_status(task['id'])
+            rows=cc.chat_page(pid,sid)['messages']
+            assert sum(m['kind']=='user' and delivery in m['text'] for m in rows)==1
+            print('GitHub event reached the original interactive Claude CLI and was logged exactly once.',flush=True)
             stop(key)
             native=start_cli(['--resume'])
             wait_for(native,'WebHistoryFixture|Space to preview')

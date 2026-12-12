@@ -206,7 +206,7 @@ pub unsafe extern "C" fn wevia_storage_view_page(
     export(|| {
         let boundary: Option<listing::Boundary> =
             serde_json::from_slice(std::ffi::CStr::from_ptr(after).to_bytes())?;
-        (*view).page(&*index, boundary.as_ref(), consumed, limit)
+        (*view).rows(&*index, boundary.as_ref(), consumed, limit)
     })
 }
 

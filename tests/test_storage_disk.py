@@ -12,6 +12,18 @@ import wevia_directory_disk as disk
 
 
 class DiskListingTest(unittest.TestCase):
+    def test_indexed_page_is_one_ordered_range_query(self):
+        entries = (storage.BrowseEntry(f'{i:04}', f'{i:04}', False, '', i, None, '', False)
+                   for i in range(520))
+        index = disk.DiskIndex.read(entries, storage.modification_key)
+        view = index.view('', 'size', True)
+        queries = []
+        for db in (view.db, index.db):
+            db.set_trace_callback(queries.append)
+        self.assertEqual([e['size'] for e in view.page(None, 0, 201)], list(range(519,318,-1)))
+        self.assertEqual(len(queries), 1)
+        self.assertEqual([e['size'] for e in view.page(None, 0, 600)], list(range(519,-1,-1)))
+
     def test_all_sorts_boundaries_duplicates_and_literal_search(self):
         rows = [dict(Name='same' if n<7 else f'{n%19:02}-Straße%.txt', IsDir=n%7==0, Size=n-40,
                      ModTime='2026-12-10T08:00:00.123456789+08:00', ID='id' if n%3 else '') for n in range(85)]

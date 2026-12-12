@@ -73,6 +73,7 @@ pub(super) enum Termination {
     Success = 0,
     Changed = 1,
     Denied = 2,
+    #[cfg(unix)]
     Unsupported = 3,
 }
 

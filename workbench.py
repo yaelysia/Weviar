@@ -960,7 +960,7 @@ def offer_github_event(route):
         return
     seq = event.pop('seq')
     identifier = str(uuid.uuid5(uuid.NAMESPACE_URL, 'workbench-github:' + event['watch_id'] + ':' + event['delivery_id']))
-    text = 'GitHub 事件通知。请按原监听用途处理此事件；它不会登记新的监听。\n' + json.dumps(event, ensure_ascii=False)
+    text = github_events.notification(event)
     message = {'id': identifier, 'text': text, 'at': now(), 'origin': 'github_event', 'message_mode': 'queue',
                'expected_session_id': state_now['session_id']}
     receipt = rpc(route, 'message', message=message)

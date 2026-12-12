@@ -12,6 +12,14 @@ pub(crate) fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Empty journals and lock files survive completed transfers. This is only
+/// a scheduling hint; workers still read and verify receipts under the lock.
+pub(crate) fn has_receipts(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|mut entries| entries.any(|entry| {
+        entry.is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+    }))
+}
+
 pub(crate) fn clock() -> i64 { runtime::now() as i64 }
 
 pub(crate) fn fresh(issued: i64, now: i64) -> bool {
@@ -100,37 +108,68 @@ impl Journal {
         self.prune(now,|row|{
             request_id(&row["request"]).is_ok_and(|id|live.contains(id))
                 || (row["phase"]=="accepted"&&!matches!(row["result"]["record"]["phase"].as_str(),Some("complete"|"error"|"cancelled")))
-        })
+        }).map(drop)
     }
 
-    pub(crate) fn rows(&self) -> Result<Vec<Value>> {
+    fn select(&self, keep: impl Fn(&str, &Value) -> Result<bool>) -> Result<Vec<Value>> {
         let mut rows = Vec::new();
         for child in fs::read_dir(&self.dir)? {
             let child = child?;
             let name = child.file_name();
             let Some(id) = name.to_str().and_then(|s|s.strip_suffix(".json")).filter(|s|valid_id(s)) else {continue};
-            if let Some(row) = self.get(id)? { rows.push(row); }
+            if let Some(row) = self.get(id)? {
+                if keep(id, &row)? { rows.push(row); }
+            }
         }
         rows.sort_by_key(|row|std::cmp::Reverse(row["request"]["issued_at"].as_i64().unwrap_or(0)));
         Ok(rows)
     }
 
-    /// Retain accepted/unknown receipts for live work. Even if a completed
-    /// receipt is pruned, the original immutable timestamp cannot pass begin.
-    pub(crate) fn prune(&self, now: i64, live: impl Fn(&Value)->bool) -> Result<()> {
-        for row in self.rows()? {
+    pub(crate) fn rows(&self) -> Result<Vec<Value>> {
+        self.select(|_, _| Ok(true))
+    }
+
+    /// Collect live work while pruning. Never let an expired intent restart
+    /// a worker, even after removal of its completed receipt.
+    pub(crate) fn prune(&self, now: i64, live: impl Fn(&Value)->bool) -> Result<Vec<Value>> {
+        self.select(|id, row| {
             let req = &row["request"];
-            if issued_at(req)?.saturating_add(WINDOW + SKEW) < now && !live(&row) {
-                fs::remove_file(self.path(request_id(req)?)?)?;
+            if live(row) {
+                return Ok(true);
             }
-        }
-        Ok(())
+            if issued_at(req)?.saturating_add(WINDOW + SKEW) < now {
+                ensure!(request_id(req)? == id, "派单回执编号与文件名不符。");
+                fs::remove_file(self.path(id)?)?;
+            }
+            Ok(false)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_skips_empty_journals_and_only_returns_unresolved_work() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let journal = Journal::open(root.path(), true)?;
+        assert!(!has_receipts(&journal.dir));
+        let now = 1_000_000;
+        let pending = json!({"request_id":"a".repeat(32),"issued_at":now});
+        let rejected = json!({"request_id":"b".repeat(32),"issued_at":now});
+        journal.begin(&pending, now)?;
+        journal.begin(&rejected, now)?;
+        journal.update(request_id(&rejected)?, "rejected", Value::Null)?;
+        assert!(has_receipts(&journal.dir));
+        let live = |row: &Value| row["phase"] == "pending";
+        let rows = journal.prune(now, live)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["request"], pending);
+        assert_eq!(journal.rows()?.len(), 2);
+        assert_eq!(journal.prune(now + WINDOW + SKEW + 1, live)?, rows);
+        assert_eq!(journal.rows()?, rows);
+        Ok(())
+    }
     #[test]
     fn duplicate_intent_does_not_start_another_job_after_history_removal() -> Result<()> {
         let tmp = tempfile::tempdir()?;

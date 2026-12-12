@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -13,6 +14,8 @@ import time
 import uuid
 
 import bridge
+from cc_hook import atomic_write, hook
+import github_events
 import sessions
 import wevia_process
 import workbench as wb
@@ -52,20 +55,54 @@ def catalog(project):
     return {**page,'sessions':list(rows.values())}
 
 
+_LOG_BLOCK = 64 * 1024
+
+
+def _committed_lines(stream, start, end):
+    """Follow a bounded snapshot without buffering the unfinished last line."""
+    stream.seek(start)
+    cursor = start
+    while cursor < end:
+        raw = stream.readline(min(_LOG_BLOCK, end - cursor))
+        if not raw:
+            return
+        cursor += len(raw)
+        if not raw.endswith(b'\n'):
+            continue
+        if cursor - start > len(raw):
+            stream.seek(start)
+            raw = stream.read(cursor - start)
+            if not raw.endswith(b'\n'):
+                return
+        yield start, raw
+        start = cursor
+
+
 def _previous_lines(stream, end):
-    """Read from the tail, preserving byte offsets even for multi-block JSON records."""
-    carry = b''
-    while end:
-        start = max(0, end - 65536)
+    """Split complete records in each block and only re-read a crossing record once."""
+    cursor = end
+    line_end = None
+    while cursor:
+        start = max(0, cursor - _LOG_BLOCK)
         stream.seek(start)
-        block = stream.read(end - start) + carry
-        lines = block.splitlines(keepends=True)
-        carry = lines.pop(0) if start and lines else b''
-        cursor = start + len(block)
+        block = stream.read(cursor - start)
+        cursor = start
+        stop = block.rfind(b'\n') + 1
+        if not stop and start:
+            continue
+        offset = start + stop
+        if line_end is not None:
+            stream.seek(offset)
+            yield offset, stream.read(line_end - offset)
+        elif offset < end:
+            yield offset, None  # Never materialize an uncommitted tail.
+        lines = block[:stop].splitlines(keepends=True)
+        if start:
+            del lines[:1]  # The first line may begin in an earlier block.
         for raw in reversed(lines):
-            cursor -= len(raw)
-            yield cursor, raw
-        end = start
+            offset -= len(raw)
+            yield offset, raw
+        line_end = offset
 
 
 # Native Claude expands a large bracketed paste into a pair of matching
@@ -84,26 +121,68 @@ def _chat_rows(raw, sid, position):
             or not isinstance(row.get('message'),dict)):
         return []
     row['session_id'] = sid
-    row.setdefault('uuid', str(position))
+    if 'uuid' not in row:
+        row['uuid'] = str(position)
     messages = sessions.message_rows([row])
     for item in messages:
         if item['kind']=='user':
+            item['position'] = position
             item['text'] = _PASTED_CONTENT.sub(r'\2',item['text'])
     return messages
 
 
+def transcript(project, sid):
+    import native_features
+    return native_features.project_transcript(Path(wb.config(project)['workspace']),sid)
+
+
+def log_source(stat):
+    return f'{stat.st_dev}.{stat.st_ino}'
+
+
+def input_cursor(info):
+    path = transcript(info['route'], info['session'])
+    if not path:
+        return {'source':None, 'after':0}
+    stat = path.stat()
+    return {'source':log_source(stat), 'after':stat.st_size}
+
+
+def input_confirmed(route, sid, cursor, text, *, notification=False):
+    """Do not mistake old, partial, sidechain or assistant messages for a receipt."""
+    path = transcript(route,sid)
+    if not path:
+        return False
+    with path.open('rb') as stream:
+        stat = os.fstat(stream.fileno())
+        if cursor['source'] is not None and (cursor['source'] != log_source(stat) or stat.st_size < cursor['after']):
+            if not notification:
+                return False
+            # The notification includes both unique IDs, so a replacement
+            # transcript can be checked from its start without confusing turns.
+            cursor['after'] = 0
+        if notification:
+            cursor['source'] = log_source(stat)
+        for start, raw in _committed_lines(stream, cursor['after'], stat.st_size):
+            for item in _chat_rows(raw,sid,start):
+                if item['kind']=='user' and item['text'].strip()==text.strip():
+                    return True
+            if notification:
+                cursor['after'] = start+len(raw)
+    return False
+
+
 def chat_page(project, identifier, *, before=None, after=None, source=None):
     """Page backwards on open, then follow committed lines of the native JSONL."""
-    import native_features
     sid = sessions.validate_id(identifier)
     if before is not None and after is not None:
         raise ValueError('只能选择一个读取方向')
-    path = native_features.project_transcript(Path(wb.config(project)['workspace']),sid)
+    path = transcript(project,sid)
     if not path:
         return {'messages':[], 'before':0, 'after':0, 'source':None}
     with path.open('rb') as stream:
         stat = os.fstat(stream.fileno())
-        generation = f'{stat.st_dev}.{stat.st_ino}'
+        generation = log_source(stat)
         size = stat.st_size
         offset = before if before is not None else after
         if offset is not None and (type(offset) is not int or offset < 0):
@@ -113,19 +192,17 @@ def chat_page(project, identifier, *, before=None, after=None, source=None):
             before = after = None
         messages = []
         if after is not None:
-            stream.seek(after)
             cursor = after
-            while cursor < size and len(messages) < 80:
-                raw = stream.readline(size - cursor)
-                if not raw.endswith(b'\n'):
+            for position, raw in _committed_lines(stream, after, size):
+                messages.extend(_chat_rows(raw,sid,position))
+                cursor = position + len(raw)
+                if len(messages) >= 80:
                     break
-                messages.extend(_chat_rows(raw,sid,cursor))
-                cursor += len(raw)
             return {'messages':messages,'source':generation,'after':cursor}
         end = size if before is None else before
         cursor = end
         for cursor,raw in _previous_lines(stream,end):
-            if not raw.endswith(b'\n'):
+            if raw is None or not raw.endswith(b'\n'):
                 end = cursor
                 continue
             messages[0:0] = _chat_rows(raw,sid,cursor)
@@ -139,29 +216,33 @@ def prompt_ready(screen):
     # arrow in an approval dialog, a partial draft, or a startup banner is not a prompt.
     # vt100 jumps over blank rows with CUP rather than writing newlines.
     positioned = re.sub(r'\x1b\[\d+;\d+H', '\n', screen or '')
+    # Empty new sessions show Claude's dim Try "…" placeholder. Match the
+    # exact styled example before stripping ANSI, never arbitrary dim text.
+    positioned = re.sub(r'❯[ \xa0]+\x1b\[2mTry "[^\r\n\x1b]+"(?=\r?\n|\x1b\[)', '❯', positioned)
     plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', positioned)
     lines = [line.strip() for line in plain.splitlines()]
-    separators = [i for i,line in enumerate(lines) if re.fullmatch(r'[─━]{4,}',line)]
-    if len(separators) < 2:
+    below = next((i for i in range(len(lines)-1, 1, -1) if re.fullmatch(r'[─━]{4,}',lines[i])), None)
+    if below is None:
         return False
-    above, below = separators[-2:]
+    # A named Claude session adds its title inside the upper rule.
+    if lines[below-1] != '❯' or not re.fullmatch(r'[─━]{4,}(?: .+ [─━]+)?',lines[below-2]):
+        return False
     footer = ' '.join(lines[below+1:])
     if re.search(r'enter to (confirm|select|accept)|esc to cancel|do you want to|trust this folder',footer,re.I):
         return False
-    return below == above + 2 and lines[above+1] == '❯' and len(lines)-below <= 6
+    return len(lines)-below <= 6
 
 
-def submit_message(info, text):
+def message_text(text):
     if not isinstance(text,str) or not text.strip() or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]',text):
         raise ValueError('请输入有效消息，终端控制键请使用原生菜单')
     text = text.replace('\r\n','\n').replace('\r','\n')
     if len(text.encode()) > 120000:
         raise ValueError('消息过长，请拆分发送或上传文件')
-    key = info['terminal']
-    frame = rpc('cc-screen',key)
-    if frame.get('ended') or not prompt_ready(frame.get('screen')):
-        return {'accepted':False,'needs_terminal':True}
-    bridge.save(Path(info['run'])/'input.json', {'at':time.time()})
+    return text
+
+
+def paste_message(key, text):
     # Each chunk is a complete paste, so a lost connection cannot leave the
     # terminal inside paste mode. Only the final chunk submits the message.
     for start in range(0,len(text),2000):
@@ -170,7 +251,18 @@ def submit_message(info, text):
         if end >= len(text):
             packet += '\r'
         rpc('cc-write',key,packet.encode())
-    return {'accepted':True}
+
+
+def submit_message(info, text):
+    text = message_text(text)
+    key = info['terminal']
+    frame = rpc('cc-screen',key)
+    if frame.get('ended') or not prompt_ready(frame.get('screen')):
+        return {'accepted':False,'needs_terminal':True}
+    cursor = input_cursor(info)
+    bridge.save(Path(info['run'])/'input.json', {'at':time.time()})
+    paste_message(key,text)
+    return {'accepted':True,'cursor':cursor}
 
 
 def session_files(project, sid):
@@ -186,25 +278,17 @@ def session_files(project, sid):
 
 
 def hook_settings(run):
-    args = [sys.executable, '-B', str(Path(__file__).resolve()), 'hook', str(run)]
+    script = run / 'hook.py'
+    # Claude keeps the command for the lifetime of its process. Store its code
+    # alongside the settings so it keeps working once this app slot is removed.
+    if not script.is_file():
+        atomic_write(script, Path(__file__).with_name('cc_hook.py').read_bytes())
+    args = [sys.executable, '-B', str(script), 'hook', str(run)]
     spec = {'type': 'command', 'command': shlex.join(args)}
     if os.name == 'nt':
         spec.update(shell='powershell', command='& ' + ' '.join("'" + arg.replace("'", "''") + "'" for arg in args))
     return {'hooks': {event: [{'hooks': [spec], **({'matcher':'rate_limit'} if event == 'StopFailure' else {})}]
                       for event in ('SessionStart', 'UserPromptSubmit', 'StopFailure', 'SessionEnd')}}
-
-
-def hook(run, event):
-    sid = sessions.validate_id(event['session_id'])
-    # Background Claude jobs inherit --settings from their parent terminal.
-    # Their quota and lifecycle events belong to their own native session.
-    run = run/'sessions'/sid
-    kind = event.get('hook_event_name')
-    stamp = time.time()
-    if kind in ('SessionStart','UserPromptSubmit','SessionEnd'):
-        bridge.save(run/'activity.json', {'session':sid,'event':kind,'at':stamp,'cwd':event.get('cwd')})
-    elif kind == 'StopFailure' and event.get('error') == 'rate_limit':
-        bridge.save(run/'limit.json', {'session':sid,'at':stamp,'id':uuid.uuid4().hex})
 
 
 def run_event(info, name):
@@ -245,9 +329,60 @@ def marker_is_live(marker):
                             or str(marker['procStart']) == str(stamp))
 
 
+def bound_foreground(info):
+    """Verify the registered PTY, its foreground process and the native session together."""
+    pid = info.get('pid')
+    marker = foreground(pid)
+    if not marker or marker.get('sessionId') != info['session'] or not marker_is_live(marker):
+        return {}
+    if not any(e['id']==info.get('terminal') and e['pid']==pid for e in terminal_entries()):
+        return {}
+    return marker
+
+
+def has_interactive_session(route, sid):
+    info = wb.read(record(route), {})
+    return info.get('route') == route and info.get('session') == sid and bool(bound_foreground(info))
+
+
+def automatic_prompt(info, frame):
+    if frame.get('ended') or not prompt_ready(frame.get('screen')):
+        return False
+    if bound_foreground(info).get('status') != 'idle':
+        return False
+    # A queued key can be acknowledged before Claude repaints its input line.
+    return (time.time() - wb.read(Path(info['run'])/'input.json',{}).get('at',0) >= 1
+            and wb.read(record(info['route']),{}) == info)
+
+
 def binding_paths():
     return (*wb.STATE.glob('projects/*/interactive-terminal.json'),
             *wb.STATE.glob('projects/*/sessions/*/interactive-terminal.json'))
+
+
+def launch_key(run):
+    return hashlib.sha256(os.fsencode(run)).hexdigest()[:16]
+
+
+def registered_terminal(info, entries):
+    # A dashboard can exit after cc-open started Claude but before it saved
+    # the reply. Only the server's exact launch key can recover that intent.
+    key = info.get('terminal')
+    if not key and not info.get('run'):
+        return None
+    for entry in entries:
+        matches = entry['id']==key if key else entry.get('claude_key')==launch_key(info['run'])
+        if matches and entry['pid'] and info.get('pid',entry['pid'])==entry['pid']:
+            return entry
+
+
+def binding_project(info, marker, projects):
+    project = sessions.project_id(info['route'])
+    sid, cwd = marker.get('sessionId'), marker.get('cwd')
+    if sid and sid != info['session'] and cwd and not sessions.runtime(project,sid):
+        target = Path(cwd).resolve()
+        return next((p for p,path in projects.items() if Path(path).resolve()==target),project)
+    return project
 
 
 def running_sessions():
@@ -255,21 +390,23 @@ def running_sessions():
     home = Path(environment()['WORKBENCH_TERMINAL_HOME'])
     if not (home/'server.info').is_file():
         return []
-    terminals = {entry['id']:entry['pid'] for entry in terminal_entries()}
+    terminals = terminal_entries()
     projects = {row['id']:row['workspace'] for row in wb.read(wb.STATE/'projects.json', {}).get('projects',[])}
     active = {}
     for path in binding_paths():
         info = wb.read(path, {})
-        pid = terminals.get(info.get('terminal'))
-        if not pid or info.get('pid',pid) != pid or not info.get('route') or not info.get('session'):
+        entry = registered_terminal(info,terminals)
+        if not entry or not info.get('route') or not info.get('session'):
             continue
-        marker = foreground(pid)
+        marker = foreground(entry['pid'])
+        if marker and not marker_is_live(marker):
+            continue
         sid = marker.get('sessionId') or info['session']
-        project = sessions.project_id(info['route'])
+        project = binding_project(info,marker,projects)
         if project not in projects:
             continue
         route = sessions.runtime(project,sid)
-        active[project,sid] = {'project':project,'session_id':sid,'cwd':marker.get('cwd') or projects[project],
+        active[project,sid] = {'project':project,'session_id':sid,'terminal':entry['id'],'cwd':marker.get('cwd') or projects[project],
                                'title':sessions.title(route) if route else sid,'status':marker.get('status')}
     return list(active.values())
 
@@ -350,18 +487,30 @@ def active_cli(identifier):
     return bool(live_cli_pids(identifier))
 
 
-def recover_binding(project, identifier, pids):
-    terminals = {row['id']:row['pid'] for row in terminal_entries() if row['pid'] in pids}
+def recover_binding(project, identifier, pids, terminal=None):
+    terminals = [row for row in terminal_entries() if row['pid'] in pids and (not terminal or row['id']==terminal)]
     if not terminals:
         return None
     for path in binding_paths():
         info = wb.read(path, {})
-        pid = terminals.get(info.get('terminal'))
-        if not pid or info.get('pid',pid) != pid or foreground(pid).get('sessionId') != identifier:
+        entry = registered_terminal(info,terminals)
+        if not entry:
             continue
-        if not rpc('cc-screen', info['terminal']).get('ended'):
+        marker = foreground(entry['pid'])
+        if marker.get('sessionId') != identifier or not marker_is_live(marker):
+            continue
+        projects = {row['id']:row['workspace'] for row in wb.read(wb.STATE/'projects.json',{}).get('projects',[])}
+        if project not in (sessions.project_id(info['route']), binding_project(info,marker,projects)):
+            continue
+        if not rpc('cc-screen',entry['id']).get('ended'):
+            if not info.get('terminal'):
+                with wb.LOCK:
+                    if wb.read(path,{})!=info:
+                        continue
+                    info = {**info,'terminal':entry['id'],'pid':entry['pid']}
+                    bridge.save(path,info)
             actual = current_binding(info)
-            if actual['session'] == identifier and sessions.project_id(actual['route']) == project:
+            if actual['session'] == identifier:
                 return actual
     return None
 
@@ -375,7 +524,7 @@ def check_managed_writer(state):
             raise ValueError('该会话正在交互终端中使用，请先退出当前终端再交给受管会话')
 
 
-def open_session(project, identifier, fresh, rows, cols, *, continuation=None):
+def open_session(project, identifier, fresh, rows, cols, *, continuation=None, terminal=None):
     import remote_session
     identifier = sessions.validate_id(identifier)
     with wb.session_start_lock('interactive:' + identifier):
@@ -384,16 +533,19 @@ def open_session(project, identifier, fresh, rows, cols, *, continuation=None):
         cwd = Path(wb.config(project)['workspace'])
         if route:
             previous = wb.read(record(route), {})
-            if previous.get('terminal') and not rpc('cc-screen', previous['terminal']).get('ended'):
+            if (previous.get('terminal') and (not terminal or previous['terminal']==terminal)
+                    and not rpc('cc-screen', previous['terminal']).get('ended')):
                 actual = current_binding(previous)
                 if actual['session'] == identifier:
                     return actual
         pids = live_cli_pids(identifier)
         if pids:
-            recovered = recover_binding(project, identifier, pids)
+            recovered = recover_binding(project, identifier, pids, terminal)
             if recovered:
                 return recovered
             raise ValueError('这条会话正在另一个 Claude 终端运行。织域未找到可接回的终端，请在原终端继续。')
+        if terminal:
+            raise ValueError('原终端已结束或切换会话，请刷新列表后从历史继续')
         row = None
         if not fresh:
             listing = sessions.catalog(project, refresh=True)
@@ -422,7 +574,7 @@ def open_session(project, identifier, fresh, rows, cols, *, continuation=None):
         if continuation is not None:
             args.extend(['--',continuation])
         bridge.save(record(route), {'route':route,'session':identifier,'run':str(run)})
-        key = hashlib.sha256(os.fsencode(run)).hexdigest()[:16]
+        key = launch_key(run)
         value = rpc('cc-open', key, {'program':str(cli),'cwd':str(cwd),'argv':prefix+args,'rows':rows,'cols':cols})
         info = {'terminal':value['id'],'pid':value['pid'],'session':identifier,'route':route,'run':str(run)}
         bridge.save(record(route), info)
@@ -448,9 +600,12 @@ def operate(project, value):
             if frame.get('screen') is not None:
                 frame['prompt_ready'] = prompt_ready(frame['screen'])
             return {**frame,'session':actual['session'],'project':sessions.project_id(actual['route']),
-                    'quota_wait':waiting.get('after'),'status':foreground(actual.get('pid')).get('status')}
+                    'quota_wait':waiting.get('after'),'quota_pending':bool(waiting.get('cursor')),
+                    'status':foreground(actual.get('pid')).get('status')}
         if actual['session'] != info['session'] or actual['route'] != route:
             raise ValueError('Claude 已切换会话，请在当前终端中继续')
+        if action == 'review-notification':
+            return review_notification(actual,value)
         if action == 'message':
             return submit_message(actual,value.get('text'))
         if action == 'resize':
@@ -485,63 +640,163 @@ def operate(project, value):
 
 
 def resume_limit(route, info):
-    """Only deliver to the unchanged live terminal after a native rate-limit failure."""
+    """Resume once after all observed quota windows clear, on the original session only."""
     import subscription
     run = Path(info['run'])
     failure = run_event(info, 'limit.json')
     if not failure or wb.read(run/'handled.json', {}).get('id') == failure['id']:
         return
+    waiting = wb.read(run/'waiting.json', {})
+    if waiting.get('id') != failure['id']:
+        waiting = {}
+    def current():
+        return (wb.read(record(route), {}) == info and run_event(info,'limit.json') == failure
+                and wb.read(run/'handled.json', {}).get('id') != failure['id'])
     def still_waiting():
         activity = run_event(info, 'activity.json')
         return (activity.get('session') == failure['session'] == info['session'] and activity['at'] <= failure['at']
                 and wb.read(run/'input.json', {}).get('at', 0) <= failure['at']
-                and wb.read(record(route), {}) == info and wb.config(route)['auto_resume_on_limit'])
+                and wb.config(route)['auto_resume_on_limit'])
     def finish():
         bridge.save(run/'handled.json', {'id':failure['id']})
-    if not still_waiting():
-        finish()
+    lock = wb.session_start_lock('interactive:' + info['session'])
+    if waiting.get('cursor'):
+        if input_confirmed(route,info['session'],waiting['cursor'],waiting['prompt']):
+            with lock:
+                if current():
+                    finish()
         return
-    waiting = wb.read(run/'waiting.json', {})
-    if waiting.get('id') == failure['id'] and time.time() < waiting['after']:
-        return
-    usage = subscription.query(wb.STATE, fresh_after=max(failure['at'],waiting.get('after',0))).get('usage', {})
-    five = usage.get('five_hour', {})
-    if not isinstance(five.get('utilization'), (float, int)):
-        return
-    if waiting.get('id') != failure['id']:
-        if five['utilization'] < 100:
-            finish()
+    with lock:
+        if not current():
             return
-        waiting = {'id':failure['id'], 'after':max(time.time()+30, (wb.reset_seconds(five.get('resets_at')) or 0)+15)}
-        bridge.save(run/'waiting.json', waiting)
-        return
-    if any(isinstance(v,dict) and isinstance(v.get('utilization'),(int,float)) and v['utilization'] >= 100
-           for k,v in usage.items() if k == 'five_hour' or k.startswith('seven_day')):
-        bridge.save(run/'waiting.json', {**waiting, 'after':time.time()+60})
-        return
-    with wb.session_start_lock('interactive:' + info['session']):
         if not still_waiting():
             finish()
             return
-        prompt = wb.config(route)['quota_resume_prompt']
-        if not prompt.strip() or re.search(r'[\x00-\x08\x0b-\x1f\x7f]',prompt):
-            raise ValueError('自动续接提示词含终端控制字符')
-        # Record before delivery so a timeout or service restart cannot replay a prompt.
-        ended = rpc('cc-screen',info['terminal']).get('ended')
-        if ended and active_cli(failure['session']):
+    fresh_after = max(failure['at'],waiting.get('after',0))
+    if waiting and time.time() < waiting['after']:
+        # A reset card can restore quota before the scheduled reset. Reuse a
+        # newer manual refresh without polling the subscription endpoint.
+        refreshed = wb.reset_seconds(wb.read(wb.STATE/'quota.json',{}).get('checked_at'))
+        if not refreshed or refreshed <= waiting.get('checked',failure['at']):
+            return
+        fresh_after = refreshed
+    snapshot = subscription.query(wb.STATE, fresh_after=fresh_after)
+    usage = snapshot.get('usage', {})
+    windows = {k:v for k,v in usage.items() if (k=='five_hour' or k.startswith('seven_day'))
+               and isinstance(v,dict) and type(v.get('utilization')) in (int,float)}
+    blocked = {k for k,v in windows.items() if v['utilization'] >= 100}
+    with lock:
+        if not current():
+            return
+        if not still_waiting():
             finish()
             return
-        if not ended and current_binding(info)['session'] != failure['session']:
+        required = set(waiting.get('windows',['five_hour'])) | blocked
+        if blocked:
+            reset = max(wb.reset_seconds(windows[k].get('resets_at')) or 0 for k in blocked)
+            bridge.save(run/'waiting.json', {'id':failure['id'],'windows':sorted(required),
+                                             'checked':wb.reset_seconds(snapshot.get('checked_at')) or time.time(),
+                                             'after':max(time.time()+30,reset+15)})
+            return
+        if not required.issubset(windows):
+            return
+        if not waiting:
             finish()
             return
-        finish()
-        if ended:
+        prompt = message_text(wb.config(route)['quota_resume_prompt'])
+        frame = rpc('cc-screen',info['terminal'])
+        if frame.get('ended'):
+            if active_cli(failure['session']):
+                finish()
+                return
+        elif not automatic_prompt(info,frame):
+            return
+        cursor = input_cursor(info)
+        if not current() or not still_waiting():
+            return
+        # Persist the attempt first. A lost PTY acknowledgement is not permission to retry.
+        bridge.save(run/'waiting.json',{**waiting,'cursor':cursor,'prompt':prompt})
+        if frame.get('ended'):
             open_session(sessions.project_id(route),failure['session'],False,32,100,continuation=prompt)
         else:
-            rpc('cc-write', info['terminal'], ('\x1b[200~'+prompt+'\x1b[201~\r').encode())
+            paste_message(info['terminal'],prompt)
+
+
+def notification_text(row):
+    event = dict(watch_id=row['watch_id'],purpose=row['purpose'],**json.loads(row['event_data']))
+    return message_text(github_events.notification(event))
+
+
+def notification_ready(info):
+    failure = run_event(info,'limit.json')
+    if failure and wb.read(Path(info['run'])/'handled.json',{}).get('id')!=failure['id']:
+        return False
+    return automatic_prompt(info,rpc('cc-screen',info['terminal']))
+
+
+def review_notification(info, value):
+    route, sid = info['route'],info['session']
+    store = github_events.Store(wb.STATE)
+    row = store.review_entry(route,sid,value.get('sequence'),value.get('attempt'))
+    decision = value.get('decision')
+    if decision not in ('retry','skip','check'):
+        raise ValueError('无效的通知操作')
+    text = notification_text(row)
+    cursor = json.loads(row['native_cursor'])
+    confirmed = input_confirmed(route,sid,cursor,text,notification=True)
+    if confirmed or decision!='retry':
+        if not store.check_native(row,cursor,confirmed=confirmed,skip=decision=='skip'):
+            raise ValueError('通知状态已变化，请刷新后核对')
+        return {'status':'sent' if confirmed else 'skipped' if decision=='skip' else 'review'}
+    if not notification_ready(info):
+        raise ValueError('请等待终端空闲，并确认没有未提交的输入或审批')
+    if not store.begin_native(row['seq'],cursor,retry=row):
+        raise ValueError('通知状态已变化，请刷新后核对')
+    paste_message(info['terminal'],text)
+    return {'status':'unconfirmed'}
+
+
+def offer_native_event(store, row):
+    route, sid = row['route'], row['session']
+    if row['state'] in ('unconfirmed','review'):
+        cursor = json.loads(row['native_cursor'])
+        confirmed = False
+        try:
+            confirmed = input_confirmed(route,sid,cursor,notification_text(row),notification=True)
+        finally:
+            # Trouble reading one log must not keep its queue blocked forever.
+            store.check_native(row,cursor,confirmed=confirmed)
+        return
+    text = notification_text(row)
+    with wb.session_start_lock('interactive:' + sid):
+        info = wb.read(record(route),{})
+        if (info.get('route')!=route or info.get('session')!=sid or not info.get('terminal')
+                or wb.state(route).get('session_id')!=sid):
+            return
+        if not notification_ready(info):
+            return
+        if store.begin_native(row['seq'],input_cursor(info)):
+            paste_message(info['terminal'],text)
 
 
 def monitor():
+    errors = (ValueError, KeyError, OSError, RuntimeError, TypeError, sqlite3.Error, subprocess.SubprocessError)
+    def events():
+        store = github_events.Store(wb.STATE)
+        next_review = 0
+        while True:
+            try:
+                review = time.monotonic() >= next_review
+                if review:
+                    next_review = time.monotonic()+10
+                for row in store.native_heads(include_review=review):
+                    try:
+                        offer_native_event(store,row)
+                    except errors as exc:
+                        print('GitHub 通知：'+str(exc),file=sys.stderr,flush=True)
+            except sqlite3.Error as exc:
+                print('GitHub 监听队列：'+str(exc),file=sys.stderr,flush=True)
+            time.sleep(1)
     def poll():
         while True:
             for path in binding_paths():
@@ -549,10 +804,11 @@ def monitor():
                     info = wb.read(path,{})
                     if info.get('terminal'):
                         resume_limit(info['route'], info)
-                except (ValueError, KeyError, OSError, RuntimeError) as exc:
+                except errors as exc:
                     print('额度续接：'+str(exc),file=sys.stderr,flush=True)
             time.sleep(15)
     threading.Thread(target=poll, name='claude-terminal-quota', daemon=True).start()
+    threading.Thread(target=events, name='claude-terminal-github', daemon=True).start()
 
 
 if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == 'hook':

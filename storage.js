@@ -45,7 +45,8 @@ const storageView = (() => {
     const number = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
     const tabs = [];
     let primary, secondary, active;
-    let sources = [], jobs = [], clipboard = null;
+    let sources = [], jobs = new Map(), clipboard = null;
+    let runningCount = 0, localRunningCount = 0;
     const submittedJobs = new Map(); // stable task key → selected destination
     const seenDirectoryChanges = new Set();
     let started = false, available = false, loadingSources = false, copying = false, drawerOpen = false;
@@ -151,14 +152,12 @@ const storageView = (() => {
     };
     const jobRequest = job => ({job:job.id,task_scope:job.owner_device?'remote':'local',
         ...(ownerOf(job)?{owner:ownerOf(job)}:{})});
-    const runningCount = () => jobs.filter(job => job.phase === 'running').length;
-    const awaitingStatus = () => [...submittedJobs.keys()].some(key => !jobs.some(job => jobKey(job) === key));
-    const localRunningCount = () => jobs.filter(job => job.phase === 'running' && !job.owner_device).length;
+    const awaitingStatus = () => [...submittedJobs.keys()].some(key => !jobs.has(key));
     const busy = (source,destination,executor) => {
         const ids=[source?.source||'',destination?.source||''];
         const remoteCloud=ids.some(id=>id.startsWith('cloud/'));
         const localOnly=ids.some(id=>id.startsWith('remote/'))||(!remoteCloud&&ids[1]==='local')||ids.some(id=>!id);
-        return copying || awaitingStatus() || ((executor ? executor==='local' : localOnly) && localRunningCount() >= 2);
+        return copying || awaitingStatus() || ((executor ? executor==='local' : localOnly) && localRunningCount >= 2);
     };
     const sourceIcon = source => source?.kind === 'remote' ? 'cloud' : 'computer';
     const title = pane => pane.result?.breadcrumbs?.at(-1)?.name || pane.location.path || findSource(pane)?.name || '目录';
@@ -1208,7 +1207,7 @@ const storageView = (() => {
             clip.replaceChildren(...(clipboard ? [icon('copy'), create('span', '已复制：' + clipboard.name),
                 iconButton('x', '清空复制选择', () => { clipboard = null; toolbar(); })] : []));
         }
-        const running = runningCount();
+        const running = runningCount;
         const transfer = ui('transferBtn');
         transfer.setAttribute('aria-expanded', String(drawerOpen));
         const count = ui('runningCount');
@@ -1253,7 +1252,7 @@ const storageView = (() => {
             drawerOpen = true;
             drawDrawer();
             notify(result.dispatch_phase === 'unknown' || result.dispatch_phase === 'pending' ? '派单回执待确认：' + item.name : result.dispatch_phase === 'rejected' ? (result.dispatch_error || '远端未接收任务') : '已开始复制 ' + item.name);
-            if (jobs.some(job => jobKey(job) === key && job.phase !== 'running')) receiveStatus({jobs});
+            if (jobs.has(key) && jobs.get(key).phase !== 'running') receiveStatus({jobs: [...jobs.values()]});
         } catch (error) {
             notify(error.message, 'danger');
         } finally {
@@ -1381,15 +1380,13 @@ const storageView = (() => {
         }
         const {list, slots, close, error, retry, empty} = drawerDom;
         const scroll = list.scrollTop, focused = drawer.contains(document.activeElement) ? document.activeElement : null;
-        setText(slots, '本机并行槽位 ' + localRunningCount() + ' / 2');
+        setText(slots, '本机并行槽位 ' + localRunningCount + ' / 2');
         setText(error, statusError);
         error.hidden = retry.hidden = !statusError;
-        empty.hidden = Boolean(statusError || jobs.length);
-        const ids = new Set(jobs.map(jobKey));
-        for (const [id, row] of drawerRows) if (!ids.has(id)) { row.root.remove(); drawerRows.delete(id); }
+        empty.hidden = Boolean(statusError || jobs.size);
+        for (const [id, row] of drawerRows) if (!jobs.has(id)) { row.root.remove(); drawerRows.delete(id); }
         let index = 1;
-        for (const job of jobs) {
-            const key=jobKey(job);
+        for (const [key, job] of jobs) {
             let row = drawerRows.get(key);
             if (!row) { row = makeJobRow(job); drawerRows.set(key, row); }
             // Progress frames update existing nodes; action focus and expanded
@@ -1482,10 +1479,18 @@ const storageView = (() => {
             while(seenDirectoryChanges.size>128)seenDirectoryChanges.delete(seenDirectoryChanges.values().next().value);
             invalidateDestination(change.destination,change);
         }
+        // Index once by complete execution identity. A delayed frame must not
+        // revive a finished job, even if another owner is running the same ID.
+        const next = new Map();
+        for (const job of data.jobs) {
+            const key = jobKey(job);
+            const old = jobs.get(key);
+            next.set(key, job.phase === 'running' && old && old.phase !== 'running' ? old : job);
+        }
         if (statusStream && !readback) {
             const expected = [...submittedJobs.keys(), ...readbackIds];
             if (detail) expected.push(detail.key);
-            if (expected.some(key => !data.jobs.some(job => jobKey(job) === key))) {
+            if (expected.some(key => !next.has(key))) {
                 // A buffered frame can predate a POST or follow history pruning.
                 // Keep the visible transfers and their details until a fresh read resolves it.
                 if (!needsStatusRead || Date.now() >= nextStatus) {
@@ -1496,20 +1501,22 @@ const storageView = (() => {
             }
             ++statusRequest;
         }
-        readbackIds = readback ? data.jobs.map(jobKey) : [];
+        readbackIds = readback ? [...next.keys()] : [];
         receivedStatus = true;
         const previous = jobs;
-        // An SSE frame sampled before the last HTTP read may still show a finished job as running.
-        jobs = data.jobs.map(job => job.phase === 'running'
-            ? previous.find(old => jobKey(old) === jobKey(job) && old.phase !== 'running') || job : job);
-        const changed = statusError || JSON.stringify(previous) !== JSON.stringify(jobs);
+        jobs = next;
+        const changed = drawerOpen && (statusError || JSON.stringify([...previous.values()]) !== JSON.stringify([...jobs.values()]));
         needsStatusRead = false;
         statusError = '';
-        const finished = jobs.filter(job => job.phase !== 'running' &&
-            (submittedJobs.has(jobKey(job)) || previous.some(old => jobKey(old) === jobKey(job) && old.phase === 'running')
-                || (job.owner_device && !previous.some(old=>jobKey(old)===jobKey(job)))));
-        for (const job of finished) {
-            const key=jobKey(job);
+        runningCount = localRunningCount = 0;
+        for (const [key, job] of jobs) {
+            if (job.phase === 'running') {
+                runningCount++;
+                if (!job.owner_device) localRunningCount++;
+                continue;
+            }
+            const old = previous.get(key);
+            if (!submittedJobs.has(key) && old?.phase !== 'running' && !(job.owner_device && !old)) continue;
             invalidateDestination(job.destination || submittedJobs.get(key), job);
             if (detail?.key === key) loadDetails(job, detail.offset);
             if (submittedJobs.has(key)) {
@@ -1521,20 +1528,19 @@ const storageView = (() => {
         if (readback) {
             // A fresh read after submission can also find that history was pruned
             // while disconnected. A buffered SSE frame can predate the submission.
-            for (const old of previous) {
-                const key=jobKey(old);
-                if (old.phase !== 'running' || jobs.some(job => jobKey(job) === key)) continue;
+            for (const [key, old] of previous) {
+                if (old.phase !== 'running' || jobs.has(key)) continue;
                 invalidateDestination(old.destination || submittedJobs.get(key), old);
                 submittedJobs.delete(key);
             }
             for (const [id, destination] of submittedJobs) {
-                if (jobs.some(job => jobKey(job) === id)) continue;
+                if (jobs.has(id)) continue;
                 invalidateDestination(destination, {directory: true, target: destination.path});
                 submittedJobs.delete(id);
             }
         }
-        if (detail && !jobs.some(job => jobKey(job) === detail.key)) detail = null;
-        if (drawerOpen && changed) drawDrawer();
+        if (detail && !jobs.has(detail.key)) detail = null;
+        if (changed) drawDrawer();
         toolbar();
     }
 
@@ -1549,7 +1555,7 @@ const storageView = (() => {
         } catch (error) {
             if (request === statusRequest) { statusError = error.message; drawDrawer(); }
         } finally {
-            if (request === statusRequest) nextStatus = Date.now() + (needsStatusRead || awaitingStatus() || runningCount() ? 1600 : 8000);
+            if (request === statusRequest) nextStatus = Date.now() + (needsStatusRead || awaitingStatus() || runningCount ? 1600 : 8000);
         }
     }
 
@@ -1628,7 +1634,7 @@ const storageView = (() => {
         receiveStatus,
         async refreshTransferSummary() {
             if (Date.now() >= nextStatus) await refreshStatus();
-            return receivedStatus && !statusError ? jobs : null;
+            return receivedStatus && !statusError ? [...jobs.values()] : null;
         },
         setStatusStream(active) {
             if (statusStream === active) return;

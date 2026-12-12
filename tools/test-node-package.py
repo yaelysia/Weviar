@@ -368,18 +368,53 @@ def verify_m2_execution(mcp, root, upgrade):
         mcp('cancel_task', {'task': other})
 
 
-def start_fixture_receiver(webhook):
-    # Exercise the same managed CLI entry as the dashboard, with an isolated
-    # working directory, explicit interpreter, and a dynamically allocated port.
+CC_FIXTURE = r"""
+import json, os, sys, uuid
+if os.name == 'nt':
+    import ctypes
+    import msvcrt
+    console = ctypes.windll.kernel32
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(0))
+    assert console.SetConsoleMode(handle,0x200)  # ENABLE_VIRTUAL_TERMINAL_INPUT
+    def read():
+        buf, count = ctypes.create_unicode_buffer(1), ctypes.c_uint()
+        assert console.ReadConsoleW(handle,buf,1,ctypes.byref(count),None)
+        return buf[0]
+else:
+    import tty
+    tty.setraw(0)
+    read = lambda: sys.stdin.read(1)
+print('\x1b[?2004h──────────\r\n❯ \r\n──────────\r\n? for shortcuts',flush=True)
+pending = ''
+while True:
+    c = read()
+    if not c or c in '\x03\x04':
+        break
+    pending += c
+    if pending.endswith('\x1b[201~\r'):
+        content = pending.removeprefix('\x1b[200~').removesuffix('\x1b[201~\r')
+        row = dict(type='user',sessionId=sys.argv[1],uuid=str(uuid.uuid4()),cwd=os.getcwd(),
+                   message={'content':content})
+        with open(sys.argv[2],'a',encoding='utf-8') as log:
+            log.write(json.dumps(row)+'\n')
+        pending = ''
+"""
+
+
+def start_fixture_receiver(webhook, state):
+    # The isolated dashboard and receiver share a database, but the test
+    # configuration stays outside dashboard discovery to avoid the real port.
     import github_events
     import wevia_process
 
     marker = webhook / 'ready.json'
     log = webhook / 'receiver.log'
     program = Path(sys.executable).resolve(strict=True)
-    receiver = wevia_process.start_command(webhook, webhook, log, [
-        '-B', '-u', '-X', 'utf8', str(Path(github_events.__file__).resolve()),
-        'receive', str(webhook), str(marker), '0'], program=program)
+    receiver = wevia_process.start_command(Path(github_events.__file__).resolve().parent, webhook, log, [
+        '-B', '-u', '-X', 'utf8', '-c',
+        'import sys, github_events as g; from pathlib import Path; g.CONFIG=sys.argv[1]; '
+        'g.run_receiver(Path(sys.argv[2]),Path(sys.argv[3]),0)',
+        github_events.CONFIG, str(state), str(marker)], program=program)
     deadline = time.monotonic() + 15
     status = receiver
     while time.monotonic() < deadline:
@@ -415,24 +450,29 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
         sid = str(uuid.uuid4())
         route = workbench.sessions.create(project,sid)
         wevia_process.ensure(cc_terminal.environment())
-        terminal = cc_terminal.rpc('cc-open',uuid.uuid4().hex[:16],
-            {'program':sys.executable,'argv':['-c','import time; print("Ready",flush=True); time.sleep(240)'],
-             'cwd':str(control),'rows':24,'cols':80})
+        log = Path(os.environ['CLAUDE_CONFIG_DIR'])/'projects/fixture'/(sid+'.jsonl')
+        log.parent.mkdir(parents=True,exist_ok=True)
         run = workbench.folder(route)/'terminal-runs'/uuid.uuid4().hex
         run.mkdir(parents=True)
+        terminal = cc_terminal.rpc('cc-open',cc_terminal.launch_key(run),
+            {'program':sys.executable,'argv':['-X','utf8','-c',CC_FIXTURE,sid,str(log)],
+             'cwd':str(control),'rows':24,'cols':80})
+        workbench.bridge.save(cc_terminal.marker_dir()/f"{terminal['pid']}.json",
+            dict(pid=terminal['pid'],kind='interactive',sessionId=sid,status='idle',cwd=str(control)))
         workbench.bridge.save(cc_terminal.record(route),{'terminal':terminal['id'],'pid':terminal['pid'],
             'route':route,'session':sid,'run':str(run)})
 
-        # Use a separate test database and a dynamically allocated loopback
-        # port so this cannot touch a user's Webhook or Claude account.
+        # Share the isolated dashboard's database. Keep the fixture config
+        # outside auto-discovery so no real Webhook port is bound.
         webhook = control/'webhook'
         webhook.mkdir()
         secret = 'synthetic-webhook-secret'
         (webhook/github_events.CONFIG).write_text(json.dumps({'example/repo':{
             'repository_id':321,'secret':secret,'events':['issues']}}),encoding='utf-8')
-        store = github_events.Store(webhook)
+        github_events.CONFIG = str(webhook/github_events.CONFIG)
+        store = github_events.Store(workbench.STATE)
         watch = store.submit(route,sid,{'repo':'example/repo','event':'issues','mode':'continuous','purpose':'update fixture'})['taskId']
-        receiver, ready = start_fixture_receiver(webhook)
+        receiver, ready = start_fixture_receiver(webhook,workbench.STATE)
         webhook_url = f"http://127.0.0.1:{ready['port']}/github/webhooks/example/repo"
         opener = build_opener(ProxyHandler({}))
         def send_event(number):
@@ -452,7 +492,7 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
             while not switch.done():
                 delivered += 1
                 send_event(delivered)
-                time.sleep(.25)
+                time.sleep(1)
             switch.result()
         assert delivered > 1, 'The receiver saw no event during the update.'
         delivered += 1
@@ -493,6 +533,14 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
             attached = json.load(response)
         assert (attached['session'],attached['terminal'])==(sid,terminal['id']),attached
         assert any(row['pid']==terminal['pid'] and row['id']==terminal['id'] for row in cc_terminal.terminal_entries())
+        deadline = time.monotonic()+15+3*delivered
+        while time.monotonic()<deadline and store.owner_status(watch)['pending']:
+            time.sleep(.2)
+        assert store.owner_status(watch)['delivered']==delivered,store.owner_status(watch)
+        messages = cc_terminal.chat_page(project,sid)['messages']
+        notifications = [json.loads(item['text'].split('\n',1)[1]) for item in messages]
+        assert all(event['watch_id']==watch for event in notifications)
+        assert [event['issue']['number'] for event in notifications]==list(range(1,delivered+1))
         return panel
     finally:
         # A failed terminal reattachment must not leave the independent
@@ -921,6 +969,7 @@ def verify(package, require_rclone=False, browser=False, smoke=False):
         claude_state = root / 'claude-state'
         environment = {**os.environ, 'HOME': str(root), 'LOCALAPPDATA': str(root), 'USERPROFILE': str(root),
                        'WORKBENCH_TERMINAL_HOME': str(terminal_home), 'WEVIA_LOOPBACK_PORT': str(port),
+                       'CLAUDE_CONFIG_DIR':str(root/'.claude'),
                        'WEVIA_CLAUDE_STATE': str(claude_state), 'WEVIA_CLAUDE_CLI': str(claude)}
         if bundled_rclone:
             environment.update(RCLONE_CONFIG=str(root / 'rclone.conf'), RCLONE_CONFIG_STORAGEFIXTURE_TYPE='alias',

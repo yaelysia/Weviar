@@ -194,7 +194,7 @@ def application_files():
         selected.update(re.findall(r'(?:src|href)="/(?:assets/)?([\w.-]+\.(?:js|css))"', html))
     selected.difference_update({'markdown-it.min.js','xterm.js','xterm.css'})
     pending = ['wevia_update.py', 'dashboard.py', 'wevia_claude.py', 'remote_session.py', 'cc_terminal.py',
-               'cc_history_migration.py']
+               'cc_hook.py', 'cc_history_migration.py']
     while pending:
         name = pending.pop()
         if name in selected:

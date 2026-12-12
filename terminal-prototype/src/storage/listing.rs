@@ -86,16 +86,17 @@ fn entry(row: RcloneEntry) -> Option<Entry> {
     })
 }
 
-pub(super) fn read_entries(reader: impl BufRead) -> impl Iterator<Item = io::Result<Entry>> {
-    let mut lines = reader.lines();
+pub(super) fn read_entries(mut reader: impl BufRead) -> impl Iterator<Item = io::Result<Entry>> {
+    let mut line = String::new();
     let mut pending: Option<Entry> = None;
     std::iter::from_fn(move || loop {
-        let raw = match lines.next() {
-            Some(Ok(line)) => line,
-            Some(Err(error)) => return Some(Err(error)),
-            None => return pending.take().map(Ok),
-        };
-        let raw = raw.trim();
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return pending.take().map(Ok),
+            Err(error) => return Some(Err(error)),
+            Ok(_) => {}
+        }
+        let raw = line.trim();
         if matches!(raw, "" | "[" | "]" | "[]") {
             continue;
         }
@@ -178,13 +179,13 @@ impl MemoryIndex {
     }
 
     pub fn view(&self, query: &str, column: Column, descending: bool) -> io::Result<MemoryView> {
-        let mut rows: Vec<usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.folded.contains(query))
-            .map(|(i, _)| i)
-            .collect();
+        let mut rows: Vec<usize> = if query.is_empty() {
+            (0..self.len()).collect()
+        } else {
+            self.entries.iter().enumerate()
+                .filter_map(|(i, e)| e.folded.contains(query).then_some(i))
+                .collect()
+        };
         if column == Column::Modified
             && rows
                 .iter()
@@ -226,16 +227,18 @@ impl Column {
     }
 
     fn compare(self, x: &Entry, y: &Entry, descending: bool) -> Ordering {
+        if x.directory != y.directory {
+            return y.directory.cmp(&x.directory);
+        }
         let order = match self {
             Self::Size => x.size.cmp(&y.size),
+            Self::Name => Ordering::Equal,
             _ => self.text(x).cmp(self.text(y)),
         }
         .then_with(|| x.folded.cmp(&y.folded))
         .then_with(|| x.name.cmp(&y.name))
         .then_with(|| x.object_id.cmp(&y.object_id));
-        y.directory
-            .cmp(&x.directory)
-            .then(if descending { order.reverse() } else { order })
+        if descending { order.reverse() } else { order }
     }
 
     pub(super) fn compare_boundary(self, e: &Entry, key: &Boundary, descending: bool) -> Ordering {
@@ -399,6 +402,22 @@ pub(super) fn stream_entries(
 /// The opaque C handle retains its ABI while either backend owns its storage.
 pub enum Index { Memory(MemoryIndex), Disk(super::disk_listing::Index) }
 pub enum View { Memory(MemoryView), Disk(super::disk_listing::View) }
+/// HTTP and FFI serialize while the index is live. Only disk pages own rows.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum PageRows<'a> {
+    Memory(Vec<&'a Entry>),
+    Disk(Vec<Entry>),
+}
+
+impl PageRows<'_> {
+    pub(super) fn references(&self) -> std::borrow::Cow<'_, [&Entry]> {
+        match self {
+            Self::Memory(rows) => std::borrow::Cow::Borrowed(rows),
+            Self::Disk(rows) => std::borrow::Cow::Owned(rows.iter().collect()),
+        }
+    }
+}
 impl Index {
     pub fn load(reader: impl BufRead,budget:usize,reserve:impl FnMut(usize)->bool)->io::Result<Option<Self>> {
         Ok(MemoryIndex::load(reader,budget,reserve)?.map(Self::Memory))
@@ -416,11 +435,17 @@ impl Index {
 impl View {
     pub fn len(&self)->usize{match self{Self::Memory(v)=>v.len(),Self::Disk(v)=>v.len()}}
     pub fn is_empty(&self)->bool{self.len()==0}
-    pub fn page(&self,index:&Index,after:Option<&Boundary>,consumed:usize,limit:usize)->io::Result<Vec<Entry>>{
-        match (self,index){
-            (Self::Memory(v),Index::Memory(i))=>Ok(v.page(i,after,consumed,limit).into_iter().cloned().collect()),
-            (Self::Disk(v),Index::Disk(_))=>v.page(after,consumed,limit),
-            _=>Err(io::ErrorKind::InvalidInput.into()),
+    pub(super) fn rows<'a>(&self, index: &'a Index, after: Option<&Boundary>, consumed: usize, limit: usize) -> io::Result<PageRows<'a>> {
+        match (self, index) {
+            (Self::Memory(v), Index::Memory(i)) => Ok(PageRows::Memory(v.page(i, after, consumed, limit))),
+            (Self::Disk(v), Index::Disk(_)) => v.page(after, consumed, limit).map(PageRows::Disk),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
         }
+    }
+    pub fn page(&self, index: &Index, after: Option<&Boundary>, consumed: usize, limit: usize) -> io::Result<Vec<Entry>> {
+        Ok(match self.rows(index, after, consumed, limit)? {
+            PageRows::Memory(rows) => rows.into_iter().cloned().collect(),
+            PageRows::Disk(rows) => rows,
+        })
     }
 }

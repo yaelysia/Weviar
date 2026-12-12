@@ -181,7 +181,7 @@ class GithubEventCheck(unittest.TestCase):
         with closing(sqlite3.connect(self.store.path)) as db, db:
             original = github.SCHEMA.replace(', issue_number INTEGER', '').replace(', expires_at REAL', '')
             original = '\n'.join(line for line in original.splitlines() if 'github_delivery_expiry' not in line)
-            db.executescript(original.replace('user_version=3', 'user_version=1'))
+            db.executescript(original.replace(', native_cursor TEXT','').replace('user_version=4', 'user_version=1'))
             db.execute("INSERT INTO github_deliveries VALUES ('unmatched-before-upgrade')")
             db.execute('''INSERT INTO github_watches VALUES
                         ('github_old','route','session','owner/project',321,'pull_request','[]',42,
@@ -192,6 +192,26 @@ class GithubEventCheck(unittest.TestCase):
             self.assertEqual(self.result('github_old')['pr']['number'], 42)
             self.post('issues', {'action': 'opened', 'issue': {'number': 17}})
             self.assertEqual(self.result(new)['issue']['number'], 17)
+
+    def test_v3_pending_watch_keeps_its_identity_and_cannot_replay_a_native_claim(self):
+        with closing(sqlite3.connect(self.store.path)) as db:
+            db.executescript(github.SCHEMA.replace(', native_cursor TEXT','').replace('user_version=4','user_version=3'))
+            db.execute("""INSERT INTO github_watches VALUES
+                ('github_old','route','session','owner/project',321,'issues','[]',NULL,NULL,
+                 'continuous','',1000,2000,'working',NULL)""")
+            db.execute("INSERT INTO github_deliveries VALUES ('keep',NULL)")
+            db.execute("""INSERT INTO github_matches VALUES (7,'github_old','keep','{}','queued')""")
+            db.commit()
+        head,=self.store.native_heads()
+        self.assertEqual((head['session'],head['watch_id'],head['delivery_id']),('session','github_old','keep'))
+        cursor={'source':'fixture','after':120}
+        self.assertTrue(self.store.begin_native(7,cursor))
+        restarted=github.Store(self.state)
+        self.assertFalse(restarted.begin_native(7,cursor))
+        saved=json.loads(restarted.native_heads()[0]['native_cursor'])
+        self.assertEqual({k:saved[k] for k in cursor},cursor)
+        self.assertIn('started',saved)
+        self.assertIsNone(restarted.claim('route','session'))
 
     def test_unmatched_ids_expire_while_watch_history_survives(self):
         with patch.object(github.time, 'time', return_value=1000):
