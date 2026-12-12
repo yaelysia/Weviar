@@ -225,8 +225,9 @@ impl Runtime {
         table.busy()
     }
     pub fn reap(&self) {
-        // Recovery/cancellation must advance without an open storage panel.
-        let _ = self.status();
+        // Recover workers and settle expired reads in one scan. Progress logs
+        // and the panel JSON are only needed on a status request.
+        let _ = self.reap_transfers(Duration::from_secs(120));
         if self.state.join("storage-dispatch-in").is_dir(){
             let mut last=self.dispatch_pruned.lock().unwrap();
             if last.is_none_or(|t|t.elapsed()>=Duration::from_secs(60)){
@@ -237,9 +238,6 @@ impl Runtime {
         }
         self.pool.reap();
         self.read_cache.reap();
-        // A reader waits at most fifteen seconds. Older terminal receipts can
-        // be recovered after a timeout or a node restart, after settling bytes.
-        let _ = self.reap_reads(Duration::from_secs(120));
         if self.state.join("storage-reservations").is_dir() {if let Ok(table)=super::reservation::Table::open(&self.state){let _=table.reap(&self.state,&|g|self.resource_released(g));}}
     }
     pub fn recover_helpers(&self, host: &impl Host) {
@@ -523,14 +521,13 @@ impl Runtime {
     }
 
     fn project_record(&self,row:&mut Value)->Result<()>{
-        let folder=self.folder();
         if let Some(fields) = row.as_object_mut() {
             fields.remove("source_identity");
             fields.remove("target_identity");
             fields.remove("source_proof_parent");
         }
         if row["phase"] != "running" {return Ok(());}
-        let job = folder.join(row["id"].as_str().unwrap_or(""));
+        let job = self.folder().join(row["id"].as_str().unwrap_or(""));
         if let Ok(mut file) = File::open(job.join("transfer.log")) {
             let len = file.seek(SeekFrom::End(0))?;
             file.seek(SeekFrom::Start(len.saturating_sub(32768)))?;
@@ -574,13 +571,10 @@ impl Runtime {
         Ok(Some(row))
     }
 
-    pub fn status(&self) -> Result<Value> {
-        let folder = self.folder();
-        let mut jobs = records(&folder)?;
-        jobs.retain(|row| row["purpose"] != "read");
+    fn observe_finished(&self, jobs: &[Value]) -> Result<()> {
         let mut finished = self.finished.lock().unwrap();
         let mut current = std::collections::HashSet::new();
-        for row in jobs.iter().filter(|j| j["phase"] != "running") {
+        for row in jobs.iter().filter(|j| j["phase"] != "running" && j["purpose"] != "read") {
             if let Some(id) = row["id"].as_str() {
                 if !finished.contains(id) {
                     self.remember_dispatch_terminal(row)?;
@@ -590,9 +584,26 @@ impl Runtime {
             }
         }
         *finished = current;
-        drop(finished);
+        Ok(())
+    }
+
+    pub(super) fn reap_transfers(&self, read_age: Duration) -> Result<()> {
+        let guard = self.jobs.lock().unwrap();
+        let rows = records(&self.folder())?;
+        let cleanup = self.reap_reads_locked(&rows, read_age);
+        drop(guard);
+        self.observe_finished(&rows)?;
+        cleanup
+    }
+
+    pub fn status(&self) -> Result<Value> {
+        let mut jobs = records(&self.folder())?;
+        jobs.retain(|row| row["purpose"] != "read");
+        self.observe_finished(&jobs)?;
         for row in &mut jobs {self.project_record(row)?;}
-        Ok(json!({"jobs":jobs,"directory_changes":*self.directory_changes.lock().unwrap()}))
+        let mut status = json!({"directory_changes":*self.directory_changes.lock().unwrap()});
+        status["jobs"] = Value::Array(jobs);
+        Ok(status)
     }
 
     pub fn operate(&self, host: &impl Host, request: &Value) -> Result<Value> {
@@ -709,6 +720,36 @@ impl Drop for Slot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_recovery_settles_reads_and_keeps_progress_for_status() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let rt = Runtime::new(temp.path().into(), temp.path().into());
+        let job = |id: char, row: Value| -> Result<PathBuf> {
+            let path = rt.folder().join(id.to_string().repeat(32));
+            fs::create_dir_all(&path)?;
+            fs::write(path.join("job.json"), serde_json::to_vec(&row)?)?;
+            Ok(path)
+        };
+        let read = job('a', json!({"purpose":"read","phase":"complete","created":1}))?;
+        let copy = job('b', json!({"phase":"running","created":now(),"started":true,
+            "lifetime_version":1,"source_identity":"private"}))?;
+        let worker = File::create(copy.join("worker.lock"))?;
+        worker.lock()?;
+        fs::write(copy.join("transfer.log"), b"{\"stats\":{\"bytes\":27,\"totalBytes\":53}}\n")?;
+        rt.reap();
+        assert!(!read.exists());
+        let status = rt.status()?;
+        let jobs = status["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["bytes"], 27);
+        assert!(jobs[0].get("source_identity").is_none());
+        drop(worker);
+        rt.reap();
+        assert_eq!(crate::node::json_file(&copy.join("job.json"))?["failure"]["code"], "interrupted");
+        assert!(rt.finished.lock().unwrap().contains(&"b".repeat(32)));
+        Ok(())
+    }
 
     #[test]
     fn internal_read_does_not_invalidate_cloud_capacity() {

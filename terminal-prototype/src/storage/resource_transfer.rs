@@ -8,8 +8,7 @@ use std::{collections::BTreeMap,fs::{self,File,OpenOptions},io::{Read,Write},pat
 #[derive(Clone)]
 struct Held { peer:Peer, owner:MemberRef, grant:String, ticket:String, alias:String, ssh:Vec<String>, stream_port:Option<u16>, archive:bool }
 
-pub(super) struct Grants<'a,H:Host> {
-    host:&'a H,
+pub(super) struct Grants {
     state:PathBuf,
     id:String,
     executor:Option<MemberRef>,
@@ -18,7 +17,7 @@ pub(super) struct Grants<'a,H:Host> {
     _guard:Option<File>,
     adopted:bool,
 }
-impl<H:Host> Grants<'_,H> {
+impl Grants {
     fn file(&self)->PathBuf {self.state.join("storage-resource-out").join(format!("{}.json",self.id))}
     fn persist(&self)->Result<()> {
         if self.held.is_empty(){return Ok(());}
@@ -57,7 +56,7 @@ impl<H:Host> Grants<'_,H> {
     }
     pub(super) fn adopt(&mut self){self.adopted=true;}
 }
-impl<H:Host> Drop for Grants<'_,H>{
+impl Drop for Grants {
     fn drop(&mut self){
         // If admission failed, no worker started. The recovery pass will
         // seal these grants once this acquisition lock has been released.
@@ -105,9 +104,9 @@ pub(super) fn prove(exe:&Path,env:&Env,alias:&str,grant:&Value)->Result<()>{
     Ok(())
 }
 
-pub(super) fn acquire<'a,H:Host>(rt:&Runtime,host:&'a H,id:&str,exe:&Path,env:&Env,source:(&Location,Option<&str>),target:(&Location,Option<&str>),required:bool)->Result<Grants<'a,H>>{
+pub(super) fn acquire(rt:&Runtime,host:&impl Host,id:&str,exe:&Path,env:&Env,source:(&Location,Option<&str>),target:(&Location,Option<&str>),required:bool)->Result<Grants>{
     let executor=if source.0.peer.is_some()||target.0.peer.is_some(){host.resource_member()?}else{None};
-    let mut result=Grants {host,state:rt.state.clone(),id:id.into(),executor,held:vec![],arguments:BTreeMap::new(),_guard:None,adopted:false};
+    let mut result=Grants {state:rt.state.clone(),id:id.into(),executor,held:vec![],arguments:BTreeMap::new(),_guard:None,adopted:false};
     if result.executor.is_none(){ensure!(!required||(source.0.peer.is_none()&&target.0.peer.is_none()),"本机尚未加入织域。");return Ok(result);}
     let mut groups:BTreeMap<String,(&Peer,String,Vec<WireClaim>)>=BTreeMap::new();
     for ((loc,verified_wire),write) in [(source,false),(target,true)]{

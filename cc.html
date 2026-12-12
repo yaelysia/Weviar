@@ -1,78 +1,147 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="workspace-token" content="__CSRF__"><title>Claude 项目协作台</title>
-<link rel="stylesheet" href="/assets/xterm.css"><link rel="stylesheet" href="/assets/cc.css"><link rel="stylesheet" href="/assets/usage-ui.css">
+<!doctype html><html class="cc-classic" lang="zh-CN" translate="no"><head><meta charset="utf-8"><meta name="google" content="notranslate"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="workspace-token" content="__CSRF__"><title>Claude Code</title>
+<link rel="stylesheet" href="/assets/xterm.css"><link rel="stylesheet" href="/assets/desktop-ui.css"><link rel="stylesheet" href="/assets/cc.css"><link rel="stylesheet" href="/assets/usage-ui.css">
 </head><body>
-<main>
-<aside id="sidebar" aria-label="项目与会话">
-    <div class="brand">Claude <span>Code</span><button id="sidebar-close" aria-label="收起侧栏">×</button></div>
-    <button id="new-session">＋　新建会话</button>
-    <div class="heading"><h2>项目</h2><button id="add-project" title="浏览执行设备的目录">＋ 添加文件夹</button></div>
-    <select id="projects" aria-label="执行设备上的项目"></select>
-    <small id="project-path"></small>
-    <div class="heading"><h2>此项目的会话</h2><button id="refresh" aria-label="刷新会话历史" title="刷新会话历史">↻</button></div>
-    <small id="history-status"></small><div id="history"></div>
-    <button id="settings-open">额度恢复后续接</button>
-    <small id="device"></small>
+<svg hidden aria-hidden="true"><defs>
+<symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 1v22M1 12h22M6.5 2.5l11 19M2.5 6.5l19 11M2.5 17.5l19-11M6.5 21.5l11-19"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M3 10h18"/></symbol>
+<symbol id="i-terminal" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+<symbol id="i-clip" viewBox="0 0 24 24"><path d="m20 11-8.6 8.6a6 6 0 1 1-8.5-8.5l8.3-8.3a4 4 0 1 1 5.7 5.7l-8.3 8.3a2 2 0 0 1-2.8-2.8l7.6-7.6"/></symbol>
+<symbol id="i-device" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+<symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3v.2"/></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7.5 7.5 0 0 1 11.6-2L20 8M4 16l2.3 3a7.5 7.5 0 0 0 11.6-2"/></symbol>
+<symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4.3 18a9 9 0 1 1 15.4 0M12 4v2M4 12h2m12 0h2m-8 4 4-6"/><circle cx="12" cy="14" r="1"/></symbol>
+<symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+<symbol id="i-details" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
+<symbol id="i-settings" viewBox="0 0 24 24"><path d="M9 3h6l.5 2.5 2 1.2L20 6l2 3.5-1.7 2v2L22 16l-2 3.5-2.5-.7-2 1.2L15 22H9l-.5-2-2-1.2-2.5.7L2 16l1.7-2.5v-2L2 9.5 4 6l2.5.7 2-1.2Z"/><circle cx="12" cy="12" r="3"/></symbol>
+</defs></svg>
+
+<aside class="sidebar" id="workspace-sidebar" aria-label="项目与会话">
+ <div class="brand"><svg class="icon spark" aria-hidden="true"><use href="#i-spark"/></svg><span class="brand-wordmark">Claude</span><span class="brand-code">Code</span></div>
+ <button class="sidebar-new" id="new-session"><svg class="icon"><use href="#i-plus"/></svg>新建会话</button>
+ <button class="sidebar-new" id="session-browser"><svg class="icon"><use href="#i-clock"/></svg>会话与历史</button>
+ <div class="sidebar-project">
+  <div class="sidebar-heading"><span>当前项目</span><button class="icon-button" id="add-project" aria-label="添加项目" title="浏览执行设备的目录"><svg class="icon"><use href="#i-plus"/></svg></button></div>
+  <div class="project-picker"><svg class="icon"><use href="#i-folder"/></svg><select class="select project-select" id="projects" aria-label="选择项目文件夹"></select></div>
+  <div class="project-path" id="project-path"></div>
+ </div>
+ <div class="sidebar-sessions">
+  <div class="sidebar-heading" id="running-heading" hidden><span>运行中的会话</span><span id="running-count"></span></div>
+  <div id="running-sessions"></div>
+  <div class="sidebar-heading"><span>项目历史</span><button class="icon-button" id="refresh" aria-label="刷新会话列表" title="刷新会话列表"><svg class="icon"><use href="#i-refresh"/></svg></button></div>
+  <div id="history"></div><p class="sidebar-note" id="history-status" role="status" hidden></p>
+ </div>
+ <div class="sidebar-bottom">
+  <button class="button" id="settings-open"><svg class="icon"><use href="#i-settings"/></svg>项目设置</button>
+  <div class="connection"><svg class="icon"><use href="#i-device"/></svg><span id="device"></span></div>
+ </div>
 </aside>
-<section class="workspace">
-    <header>
-        <button id="sidebar-toggle" aria-label="展开或收起侧栏" title="展开或收起侧栏">☰</button>
-        <strong id="project-name"></strong><span class="divider">/</span><h1 id="title">选择会话</h1>
-        <span class="spacer"></span><span id="terminal-status" role="status"></span>
-        <button id="usage-open" popovertarget="desktop-usage">使用情况</button>
-        <button id="actions-open" popovertarget="actions" aria-label="更多会话操作">•••</button>
-    </header>
-    <div id="actions" popover>
-        <button id="session-files" disabled>会话附件</button>
-        <button data-command="context">上下文</button><button data-command="tasks">后台任务</button>
-        <button data-command="mcp">MCP 服务</button><button data-command="resume">原生历史</button>
-        <button id="stop" disabled>结束终端</button>
+<button class="sidebar-backdrop" id="sidebar-backdrop" aria-label="关闭侧栏"></button>
+
+<main class="main workspace" id="overview">
+ <header class="topbar">
+  <div class="desktop-title">
+   <button class="icon-button" id="sidebar-toggle" aria-label="展开或收起侧栏" aria-controls="workspace-sidebar" aria-expanded="true"><svg class="icon"><use href="#i-sidebar"/></svg></button>
+   <h1 id="project-name"></h1><span class="divider">/</span><span class="session-name" id="title">选择会话</span>
+   <button class="button small" id="resume-chat" hidden>重新连接</button>
+  </div>
+  <div class="top-actions">
+   <span class="header-status" id="terminal-status" role="status"></span>
+   <button class="button" id="show-terminal" aria-controls="native-panel" aria-expanded="false" aria-label="原生交互" title="展开 Claude Code 原生交互" disabled><svg class="icon"><use href="#i-terminal"/></svg><span>原生交互</span></button>
+   <button class="button" id="usage-open" popovertarget="desktop-usage" aria-label="使用情况" title="使用情况"><svg class="icon"><use href="#i-gauge"/></svg><span id="desktop-usage-value">用量</span></button>
+   <button class="icon-button" id="desktop-details" aria-label="展开或收起会话详情" aria-controls="evidence" aria-expanded="false" title="会话详情"><svg class="icon"><use href="#i-details"/></svg></button>
+   <button class="icon-button" id="actions-open" popovertarget="actions" aria-label="更多会话操作" title="更多会话操作">⋯</button>
+  </div>
+ </header>
+ <div class="desktop-menu" id="actions" popover>
+  <button class="button" id="session-files" disabled>会话附件</button>
+  <button class="button" data-command="context">上下文</button>
+  <button class="button" data-command="tasks">后台任务</button>
+  <button class="button" data-command="mcp">MCP 服务</button>
+  <button class="button" data-command="resume">原生历史</button>
+  <hr>
+  <button class="button stop" id="stop" disabled>结束终端</button>
+ </div>
+ <div class="error-banner" id="error" role="alert" hidden></div>
+ <div class="notice quota-notice" id="wait-row" hidden><span id="wait-status"></span><button class="button small" id="cancel-wait">取消本次续接</button></div>
+ <div class="notice quota-notice" id="review-row" hidden><svg class="icon"><use href="#i-alert"/></svg><span id="review-label" role="status"></span><button class="button small" id="review-open">查看通知</button></div>
+ <div class="work-grid">
+  <section class="card output-panel" id="conversation" aria-label="项目对话">
+   <div class="chat" id="chat" tabindex="0" aria-label="会话正文">
+    <button class="button small" id="earlier" hidden>查看更早的消息</button>
+    <div id="messages"></div>
+    <div class="message event" id="pending" role="status" hidden></div>
+    <div class="empty-state" id="empty"><svg class="icon spark"><use href="#i-spark"/></svg><strong id="empty-title">想在这个项目里做些什么？</strong><span id="empty-note"></span></div>
+   </div>
+   <button class="button" id="jump-latest" hidden>↓ 回到最新</button>
+   <section id="native-panel" aria-label="Claude 原生交互" inert>
+    <div class="cc-heading"><strong>Claude Code</strong><span id="translation" aria-live="polite"></span><button class="button small" id="hide-terminal">收起</button></div>
+    <div id="terminal-pane"><div id="terminal"></div></div>
+    <nav id="touch-keys" aria-label="终端按键">
+     <button class="button small" data-key="up">↑</button><button class="button small" data-key="down">↓</button>
+     <button class="button small" data-key="tab">Tab 补全</button><button class="button small" data-key="mode">切换模式</button>
+     <button class="button small" data-key="esc">Esc 返回</button><button class="button small" data-key="enter">回车确认</button>
+    </nav>
+   </section>
+   <form class="composer" id="message-form">
+    <label for="message-input">给当前项目发送指令</label>
+    <div class="slash-input-wrap">
+     <textarea id="message-input" rows="2" placeholder="给 Claude 发消息…"></textarea>
+     <div id="suggestions" role="listbox" hidden></div>
     </div>
-    <div id="wait-row" hidden><span id="wait-status"></span><button id="cancel-wait">取消本次续接</button></div>
-    <div id="error" role="alert" hidden></div>
-    <div class="conversation">
-        <div id="chat" tabindex="0" aria-label="会话正文">
-            <div class="column">
-                <button id="earlier" hidden>查看更早的消息</button>
-                <div id="messages"></div>
-                <div id="pending" role="status" hidden></div>
-                <div id="empty"><span class="spark" aria-hidden="true">✳</span><h2>想在这个项目里做些什么？</h2></div>
-            </div>
-        </div>
-        <section id="native-panel" aria-label="Claude 原生交互" inert>
-            <div class="heading"><strong>Claude Code</strong><span id="translation" aria-live="polite"></span>
-                <button id="hide-terminal">收起</button></div>
-            <div id="terminal-pane"><div id="terminal"></div></div>
-            <nav id="touch-keys" aria-label="终端按键"><button data-key="up">↑</button><button data-key="down">↓</button>
-                <button data-key="tab">Tab 补全</button><button data-key="mode">切换模式</button>
-                <button data-key="esc">Esc 返回</button><button data-key="enter">回车确认</button></nav>
-        </section>
+    <div class="composer-footer">
+     <div class="composer-leading">
+      <button type="button" class="button small" id="attach" aria-label="从当前电脑上传文件" title="从当前电脑上传文件" disabled><svg class="icon"><use href="#i-clip"/></svg><span>本机上传</span></button>
+      <input id="file" type="file" multiple hidden>
+      <button type="button" class="button small" id="mention" aria-label="引用执行设备文件" title="引用执行设备文件" disabled>@<span>项目文件</span></button>
+      <button type="button" class="button small" id="commands-open" aria-label="命令与中文说明" title="命令与中文说明">/<span>命令</span></button>
+      <button type="button" class="model-trigger button small" data-command="permissions">权限 ▾</button>
+     </div>
+     <div class="composer-actions">
+      <div class="composer-models">
+       <button type="button" class="model-trigger button small" data-command="model">模型 ▾</button>
+       <button type="button" class="model-trigger button small" data-command="effort">思考强度 ▾</button>
+      </div>
+      <button class="button primary" id="send-button" aria-label="发送指令" title="发送指令（Enter）" disabled><svg class="icon"><use href="#i-send"/></svg></button>
+     </div>
     </div>
-    <div class="compose-wrap column">
-        <div id="suggestions" role="listbox" hidden></div>
-        <div class="composer">
-            <textarea id="message-input" rows="3" aria-label="给 Claude 的消息" placeholder="继续这个项目…  / 命令  ·  @ 文件"></textarea>
-            <div class="toolbar">
-                <button id="attach" disabled>从当前电脑上传文件</button><input id="file" type="file" multiple hidden>
-                <button id="mention" disabled>@ 执行设备文件</button>
-                <button id="commands-open" title="命令与中文说明">/ 命令</button>
-                <span class="spacer"></span>
-                <button data-command="permissions">权限 ▾</button>
-                <button data-command="model">模型 ▾</button><button data-command="effort">思考强度 ▾</button>
-                <button id="send-button" class="primary" aria-label="发送消息" title="发送消息（Enter）" disabled>↑</button>
-            </div>
-        </div>
-        <footer><span id="send-state" role="status">Enter 发送 · Shift + Enter 换行</span><span class="spacer"></span>
-            <button id="resume-chat" hidden>重新连接</button>
-            <button id="show-terminal" aria-controls="native-panel" aria-expanded="false" disabled>原生交互</button>
-            <label><input type="checkbox" id="follow" checked> 跟随输出</label>
-        </footer>
-    </div>
-</section>
+   </form>
+   <div class="console-footer"><span id="send-state" role="status"></span><span class="key-guide">Enter 发送 · Shift + Enter 换行</span><label><input type="checkbox" id="follow" checked>跟随输出</label></div>
+  </section>
+  <section class="card evidence" id="evidence" aria-label="会话详情">
+   <div class="desktop-rail-heading"><h2>会话详情</h2><button class="icon-button" id="desktop-evidence-close" aria-label="收起会话详情">×</button></div>
+   <div class="evidence-body">
+    <div class="desktop-environment"><div><svg class="icon"><use href="#i-device"/></svg><strong id="desktop-environment-name"></strong></div><p id="desktop-environment-path"></p></div>
+    <div class="metric"><div class="metric-top">会话状态</div><div class="metric-value status" id="detail-status">选择会话</div></div>
+    <div id="github-activity" hidden><span>GitHub 监听</span><strong id="github-summary"></strong></div>
+    <div class="cc-heading"><h3>订阅额度</h3><button class="icon-button" id="detail-refresh-quota" aria-label="刷新订阅额度" title="刷新订阅额度"><svg class="icon"><use href="#i-refresh"/></svg></button></div>
+    <div class="metric"><div class="metric-top">五小时额度已用</div><div class="metric-value" id="detail-five-hour">—</div><div class="quota-track"><div id="detail-five-hour-bar"></div></div><div class="metric-foot" id="detail-five-hour-reset"></div></div>
+    <div class="metric"><div class="metric-top">周额度已用</div><div class="metric-value" id="detail-seven-day">—</div><div class="quota-track"><div id="detail-seven-day-bar"></div></div><div class="metric-foot" id="detail-seven-day-reset"></div></div>
+    <button class="button" popovertarget="desktop-usage" id="usage-details">用量与重置卡 <span aria-hidden="true">›</span></button>
+   </div>
+   <div class="desktop-detail-meta"><span id="detail-session"></span><button class="icon-button" id="copy-session" title="复制会话 ID" aria-label="复制会话 ID" disabled><svg class="icon"><use href="#i-copy"/></svg></button></div>
+  </section>
+ </div>
 </main>
-<dialog id="folders"><div class="heading"><h2>选择项目文件夹</h2><button data-close>关闭</button></div><small id="folder-device"></small><nav id="roots"></nav><div class="heading"><button id="up">上一级</button><strong id="folder-path"></strong></div><div id="children"></div><p id="folder-status" role="status"></p><button class="primary" id="choose-folder">使用此文件夹</button></dialog>
-<dialog id="commands"><div class="heading"><h2>命令与中文说明</h2><button data-close>关闭</button></div><input type="search" id="command-search" placeholder="搜索命令或中文说明"><div id="command-list"></div></dialog>
-<dialog id="files"><div class="heading"><h2>会话附件</h2><button data-close>关闭</button></div><div id="file-list"></div></dialog>
-<dialog id="quota-settings"><div class="heading"><h2>额度恢复后续接</h2><button data-close>关闭</button></div><label><input id="auto-resume" type="checkbox"> 五小时额度恢复后，自动继续原会话</label><label>续接提示词<textarea id="resume-prompt" rows="4"></textarea></label><button id="save-quota">保存</button></dialog>
-<div id="desktop-usage" popover><div class="heading"><h2>使用情况</h2><button popovertarget="desktop-usage" popovertargetaction="hide">关闭</button></div><div id="desktop-usage-content"><p id="quota-status"></p><button id="quota-refresh">刷新订阅额度</button><h3>额度重置卡</h3><div id="reset-cards-list"></div><p id="reset-cards-detail"></p><div class="toolbar"><button id="reset-cards-open">打开 VPS 浏览器</button><button id="reset-cards-proxy">通过代理打开</button><button id="reset-cards-close">关闭浏览器</button></div></div></div>
+<dialog id="notification-dialog" aria-labelledby="notification-title">
+ <div class="cc-heading"><h2 id="notification-title">待核对的 GitHub 通知</h2><button class="button small" data-close>关闭</button></div>
+ <p>以下通知在 60 秒内未能确认。后续事件会继续投递，迟到的回执也会自动核对。补发前请检查会话，避免重复处理。</p>
+ <div id="review-results" role="status"></div>
+ <div id="review-list"></div>
+</dialog>
+<dialog id="sessions-dialog" aria-labelledby="sessions-heading">
+ <div class="cc-heading"><h2 id="sessions-heading">会话与历史</h2><button class="button small" data-close>关闭</button></div>
+ <input type="search" id="session-search" placeholder="搜索此项目的会话" aria-label="搜索此项目的会话">
+ <div id="session-search-results"></div>
+</dialog>
+<dialog id="folders"><div class="cc-heading"><h2>选择项目文件夹</h2><button class="button small" data-close>关闭</button></div><small id="folder-device"></small><nav id="roots"></nav><div class="cc-heading"><button class="button small" id="up">上一级</button><strong id="folder-path"></strong></div><div id="children"></div><p id="folder-status" role="status"></p><button class="primary" id="choose-folder">使用此文件夹</button></dialog>
+<dialog id="commands"><div class="cc-heading"><h2>命令与中文说明</h2><button class="button small" data-close>关闭</button></div><input type="search" id="command-search" placeholder="搜索命令或中文说明"><div id="command-list"></div></dialog>
+<dialog id="files"><div class="cc-heading"><h2>会话附件</h2><button class="button small" data-close>关闭</button></div><div id="file-list"></div></dialog>
+<dialog id="quota-settings"><div class="cc-heading"><h2>额度恢复后续接</h2><button class="button small" data-close>关闭</button></div><label><input id="auto-resume" type="checkbox"> 五小时或周额度恢复后，自动继续原会话</label><label>续接提示词<textarea id="resume-prompt" rows="4"></textarea></label><button class="button small" id="save-quota">保存</button></dialog>
+<div class="desktop-menu usage-panel" id="desktop-usage" popover><div class="cc-heading"><h2>使用情况</h2><button class="button small" popovertarget="desktop-usage" popovertargetaction="hide">关闭</button></div><div id="desktop-usage-content"><p id="quota-status"></p><button class="button small" id="quota-refresh">刷新订阅额度</button><h3>额度重置卡</h3><div id="reset-cards-list"></div><p id="reset-cards-detail"></p><div class="toolbar"><button class="button small" id="reset-cards-open">打开 VPS 浏览器</button><button class="button small" id="reset-cards-proxy">通过代理打开</button><button class="button small" id="reset-cards-close">关闭浏览器</button></div></div></div>
 <script nonce="__CSRF__" src="/assets/xterm.js"></script><script nonce="__CSRF__" src="/assets/native-commands.zh-CN.js"></script><script nonce="__CSRF__" src="/assets/reset-cards.js"></script><script nonce="__CSRF__" src="/assets/markdown-it.min.js"></script><script nonce="__CSRF__" src="/assets/cc.js"></script><script nonce="__CSRF__" src="/assets/cc-chat.js"></script><script nonce="__CSRF__" src="/assets/usage-ui.js"></script></body></html>

@@ -514,7 +514,9 @@ impl Node {
         self.storage.reap();
         self.distribution_jobs.reap(&self.state);
         self.storage.recover_helpers(self);
-        if self.state.join("storage-resource-out").is_dir() && !self.resource_recovery.swap(true,Ordering::AcqRel){
+        if !self.resource_recovery.load(Ordering::Acquire)
+            && storage::dispatch_receipt::has_receipts(&self.state.join("storage-resource-out"))
+            && !self.resource_recovery.swap(true,Ordering::AcqRel){
             if let Some(node)=self.this.upgrade(){std::thread::spawn(move||{
                 let _=node.storage.release_finished_grants(node.as_ref());
                 node.resource_recovery.store(false,Ordering::Release);
@@ -526,7 +528,9 @@ impl Node {
             if due{*last=Some(Instant::now());}
             due
         };
-        if dispatch_due && self.state.join("storage-dispatch-out").is_dir() && !self.dispatch_recovery.swap(true,Ordering::AcqRel){
+        if dispatch_due && !self.dispatch_recovery.load(Ordering::Acquire)
+            && storage::dispatch_receipt::has_receipts(&self.state.join("storage-dispatch-out"))
+            && !self.dispatch_recovery.swap(true,Ordering::AcqRel){
             if let Some(node)=self.this.upgrade(){std::thread::spawn(move||{
                 let _=node.refresh_dispatches();
                 node.dispatch_recovery.store(false,Ordering::Release);

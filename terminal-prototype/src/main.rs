@@ -237,6 +237,7 @@ fn handle(
                 .iter()
                 .map(|(id, entry)| {
                     let mut row = serde_json::json!({"id":id,"pid":entry.pid,"attached":entry.viewer.lock().unwrap().is_some()});
+                    if let Some(key) = &entry.claude_key { row["claude_key"] = serde_json::json!(key); }
                     if let Some(name) = &entry.wsl_distribution { row["wsl_distribution"] = serde_json::json!(name); }
                     row
                 })

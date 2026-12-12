@@ -435,6 +435,9 @@ async function exerciseExplorer() {
         owner_device: remoteOwner.device, owner_name: '执行节点'};
     storageView.receiveStatus({jobs: [sameLocal, sameRemote]});
     check(jobRow('local-same-id') && jobRow('remote-same-id'), 'Identical IDs on two owners collapsed into one row');
+    storageView.receiveStatus({jobs: [sameRemote, {...sameLocal, phase: 'running'}]});
+    check(jobRow('local-same-id').textContent.includes('已完成') && textButton(jobRow('remote-same-id'), '取消'),
+        'A delayed frame revived the local copy or hid a remote worker with the same ID');
     const detailBefore = detailReplies.length;
     textButton(jobRow('remote-same-id'), '文件明细').click();
     await waitFor(() => detailReplies.length > detailBefore, 'Remote detail request missing');

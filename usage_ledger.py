@@ -45,6 +45,32 @@ def periods(now, quota):
     ]
 
 
+def usage_buckets(db, windows, now):
+    """Scan each message once, splitting at period starts and Shanghai midnights."""
+    starts = {start for _, _, start, _ in windows if start <= now}
+    earliest = min(starts)
+    midnight = datetime.fromtimestamp(now, TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    while midnight.timestamp() > earliest:
+        starts.add(midnight.timestamp())
+        midnight -= timedelta(days=1)
+    sums = ', '.join(f'SUM({key}) AS {key}' for key in COUNTERS)
+    end, upper = now, '<='  # Only the newest bucket includes its upper boundary.
+    for start in sorted(starts, reverse=True):
+        source = f'FROM messages WHERE stamp >= ? AND stamp {upper} ?'
+        sql = f'SELECT model, COUNT(*) AS messages, {sums} {source} GROUP BY model'
+        try:
+            groups = db.execute(sql, (start, end)).fetchall()
+        except sqlite3.OperationalError as error:
+            if str(error) != 'integer overflow':
+                raise
+            # Individual counters fit SQLite, but their sum can need a Python int.
+            groups = db.execute(f'SELECT model, 1 AS messages, {", ".join(COUNTERS)} {source}', (start, end))
+        day = datetime.fromtimestamp(start, TZ).strftime('%Y-%m-%d')
+        for row in groups:
+            yield start, day, row
+        end, upper = start, '<'
+
+
 def scan(projects, database, quota=None, now=None):
     """Run on the VPS. Retain counts only; never copy transcript contents."""
     now = time.time() if now is None else now
@@ -69,11 +95,15 @@ def scan(projects, database, quota=None, now=None):
                 if offset:
                     stream.seek(max(0,offset-256))
                     if hashlib.sha256(stream.read(min(offset,256))).hexdigest()!=previous['anchor']:offset=0
+                    elif offset == stat.st_size:
+                        scanned += 1
+                        continue
                 stream.seek(offset)
-                while stream.tell()<stat.st_size:
-                    start=stream.tell();raw=stream.readline()
+                while offset < stat.st_size:
+                    raw = stream.readline(stat.st_size - offset)
                     if not raw.endswith(b'\n'):break  # Retry a partial append on the next scan.
-                    offset=stream.tell();read_bytes+=offset-start
+                    offset += len(raw)
+                    read_bytes += len(raw)
                     try:
                         row=json.loads(raw)
                         if row.get('type')!='assistant':continue
@@ -94,16 +124,21 @@ def scan(projects, database, quota=None, now=None):
                 stream.seek(max(0,offset-256));anchor=hashlib.sha256(stream.read(min(offset,256))).hexdigest()
             db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?)',(str(path),identity,offset,anchor));scanned+=1
         db.commit()
+        db.execute('BEGIN')  # All report windows share a consistent snapshot.
         earliest=db.execute('SELECT MIN(stamp) FROM messages').fetchone()[0]
+        windows = periods(now, quota)
+        buckets = list(usage_buckets(db, windows, now))
         result=[]
-        for key,label,start,end in periods(now,quota):
-            rows=[dict(row) for row in db.execute('SELECT * FROM messages WHERE stamp>=? AND stamp<=?',(start,min(now,end)))]
+        for key,label,start,end in windows:
+            rows=[]
             models={};days={}
-            for row in rows:
+            for stamp,day,row in buckets:
+                if stamp < start:continue
+                rows.append(row)
                 models.setdefault(row['model'],[]).append(row)
-                days.setdefault(datetime.fromtimestamp(row['stamp'],TZ).strftime('%Y-%m-%d'),[]).append(row)
+                days.setdefault(day,[]).append(row)
             result.append({'id':key,'name':label,'start':datetime.fromtimestamp(start,timezone.utc).isoformat(),
-                'end':datetime.fromtimestamp(end,timezone.utc).isoformat(),'messages':len(rows),**totals(rows),
+                'end':datetime.fromtimestamp(end,timezone.utc).isoformat(),'messages':sum(r['messages'] for r in rows),**totals(rows),
                 'models':[{'model':model,**totals(items)} for model,items in sorted(models.items())],
                 'days':[{'day':day,**totals(items)} for day,items in sorted(days.items())],
                 'partial_coverage':earliest is None or earliest>start})

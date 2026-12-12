@@ -6,8 +6,10 @@ use serde_json::{json, Value};
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
+#[cfg(unix)]
+use std::process::Stdio;
 
 pub fn home() -> Result<PathBuf> {
     env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })

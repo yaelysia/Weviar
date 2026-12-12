@@ -4,7 +4,7 @@
  * receipt and write journal are protected by an administrator-only DACL. */
 use super::{apply_file, grant_id, hex64, legacy_entries, read_keys, unlabelled_entries, Grants, LegacyGrants};
 use crate::{node::{self, json_file, mesh, state_id, windows_ssh::{interactive_desktop, ServiceHandle}, write_json}, system};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

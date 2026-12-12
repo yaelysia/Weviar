@@ -287,7 +287,7 @@ fn matches(expected: &Value, actual: &Value) -> bool {
 
 // Recovered processes are no longer waitable children. Signal the OS object,
 // never a bare PID that could be replaced after the birth check.
-fn signal_identity(expected: &Value, force: bool) -> io::Result<()> {
+fn signal_identity(expected: &Value, _force: bool) -> io::Result<()> {
     let pid = expected["pid"].as_u64().and_then(|n|u32::try_from(n).ok()).filter(|n|*n>1).ok_or(io::ErrorKind::InvalidData)?;
     #[cfg(target_os="linux")] {
         use std::os::fd::{FromRawFd,AsRawFd,OwnedFd};
@@ -295,7 +295,7 @@ fn signal_identity(expected: &Value, force: bool) -> io::Result<()> {
         if raw<0 { let e=io::Error::last_os_error(); return if e.raw_os_error()==Some(libc::ESRCH) {Ok(())}else{Err(e)}; }
         let fd=unsafe {OwnedFd::from_raw_fd(raw as i32)};
         if !identity(pid)?.as_ref().is_some_and(|v|matches(expected,v)) {return Ok(());}
-        let result=unsafe {libc::syscall(libc::SYS_pidfd_send_signal,fd.as_raw_fd(),if force {libc::SIGKILL}else{libc::SIGTERM},std::ptr::null::<libc::siginfo_t>(),0u32)};
+        let result=unsafe {libc::syscall(libc::SYS_pidfd_send_signal,fd.as_raw_fd(),if _force {libc::SIGKILL}else{libc::SIGTERM},std::ptr::null::<libc::siginfo_t>(),0u32)};
         if result<0 && io::Error::last_os_error().raw_os_error()!=Some(libc::ESRCH) {return Err(io::Error::last_os_error());}
         Ok(())
     }
@@ -310,7 +310,7 @@ fn signal_identity(expected: &Value, force: bool) -> io::Result<()> {
             if !identity(pid)?.as_ref().is_some_and(|v|matches(expected,v)){return Ok(());}
             let mut audit=[0u32;8];audit[5]=pid;audit[7]=info.version as u32;
             let send:Signal=std::mem::transmute(api);
-            let error=send(audit.as_ptr(),if force{libc::SIGKILL}else{libc::SIGTERM});
+            let error=send(audit.as_ptr(),if _force{libc::SIGKILL}else{libc::SIGTERM});
             if error==0 || error==libc::ESRCH {Ok(())}else{Err(io::Error::from_raw_os_error(error))}
         }
     }

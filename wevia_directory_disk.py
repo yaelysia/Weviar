@@ -56,47 +56,48 @@ def _entry(row):
     return result
 
 
-def _windows_owned(file, *, claim=False):
+def _windows_token_user(kernel, security):
+    import ctypes as ct
+    from ctypes import wintypes as wt
+    kernel.GetCurrentProcess.restype = wt.HANDLE
+    kernel.CloseHandle.argtypes = (wt.HANDLE,)
+    kernel.LocalFree.argtypes = (ct.c_void_p,)
+    security.OpenProcessToken.argtypes = (wt.HANDLE, wt.DWORD, ct.POINTER(wt.HANDLE))
+    security.GetTokenInformation.argtypes = (wt.HANDLE, ct.c_int, ct.c_void_p, wt.DWORD, ct.POINTER(wt.DWORD))
+    token = wt.HANDLE()
+    if not security.OpenProcessToken(kernel.GetCurrentProcess(), 8, ct.byref(token)):
+        raise ct.WinError(ct.get_last_error())
+    try:
+        size = wt.DWORD()
+        security.GetTokenInformation(token, 1, None, 0, ct.byref(size))
+        if not size.value:
+            raise ct.WinError(ct.get_last_error())
+        data = ct.create_string_buffer(size.value)
+        if not security.GetTokenInformation(token, 1, data, size, ct.byref(size)):
+            raise ct.WinError(ct.get_last_error())
+        return data  # TOKEN_USER starts with a SID pointer into this buffer.
+    finally:
+        kernel.CloseHandle(token)
+
+
+def _windows_owned(file):
     import ctypes as ct
     from ctypes import wintypes as wt
     import msvcrt
-    kernel=ct.WinDLL('kernel32',use_last_error=True)
-    security=ct.WinDLL('advapi32',use_last_error=True)
-    kernel.GetCurrentProcess.restype=wt.HANDLE
-    kernel.CloseHandle.argtypes=(wt.HANDLE,)
-    kernel.LocalFree.argtypes=(ct.c_void_p,)
-    security.OpenProcessToken.argtypes=(wt.HANDLE,wt.DWORD,ct.POINTER(wt.HANDLE))
-    security.GetTokenInformation.argtypes=(wt.HANDLE,ct.c_int,ct.c_void_p,wt.DWORD,ct.POINTER(wt.DWORD))
-    security.GetSecurityInfo.argtypes=(wt.HANDLE,wt.DWORD,wt.DWORD,
-        ct.POINTER(ct.c_void_p),ct.c_void_p,ct.c_void_p,ct.c_void_p,ct.POINTER(ct.c_void_p))
-    security.GetSecurityInfo.restype=wt.DWORD
-    security.SetSecurityInfo.argtypes=(wt.HANDLE,wt.DWORD,wt.DWORD,ct.c_void_p,ct.c_void_p,ct.c_void_p,ct.c_void_p)
-    security.SetSecurityInfo.restype=wt.DWORD
-    security.EqualSid.argtypes=(ct.c_void_p,ct.c_void_p)
-    owner,descriptor=ct.c_void_p(),ct.c_void_p()
-    if security.GetSecurityInfo(msvcrt.get_osfhandle(file.fileno()),1,1,ct.byref(owner),None,None,None,ct.byref(descriptor)):
+    kernel = ct.WinDLL('kernel32', use_last_error=True)
+    security = ct.WinDLL('advapi32', use_last_error=True)
+    user = _windows_token_user(kernel, security)
+    security.GetSecurityInfo.argtypes = (wt.HANDLE, wt.DWORD, wt.DWORD, ct.POINTER(ct.c_void_p),
+                                         ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.POINTER(ct.c_void_p))
+    security.GetSecurityInfo.restype = wt.DWORD
+    security.EqualSid.argtypes = (ct.c_void_p, ct.c_void_p)
+    owner, descriptor = ct.c_void_p(), ct.c_void_p()
+    if security.GetSecurityInfo(msvcrt.get_osfhandle(file.fileno()), 1, 1, ct.byref(owner),
+                                None, None, None, ct.byref(descriptor)):
         return False
-    token=wt.HANDLE()
     try:
-        if not security.OpenProcessToken(kernel.GetCurrentProcess(),8,ct.byref(token)):
-            return False
-        size=wt.DWORD()
-        security.GetTokenInformation(token,1,None,0,ct.byref(size))
-        if not size.value:
-            return False
-        data=ct.create_string_buffer(size.value)
-        if not security.GetTokenInformation(token,1,data,size,ct.byref(size)):
-            return False
-        sid=ct.cast(data,ct.POINTER(ct.c_void_p)).contents.value
-        if claim:
-            result=security.SetSecurityInfo(msvcrt.get_osfhandle(file.fileno()),1,1,sid,None,None,None)
-            if result:
-                raise ct.WinError(result)
-            return True
-        return bool(security.EqualSid(owner,sid))
+        return bool(owner and security.EqualSid(owner, ct.c_void_p.from_buffer(user)))
     finally:
-        if token:
-            kernel.CloseHandle(token)
         kernel.LocalFree(descriptor)
 
 
@@ -106,28 +107,44 @@ def _create_owner(path):
     import ctypes as ct
     from ctypes import wintypes as wt
     import msvcrt
-    kernel=ct.WinDLL('kernel32',use_last_error=True)
-    kernel.CreateFileW.argtypes=(wt.LPCWSTR,wt.DWORD,wt.DWORD,ct.c_void_p,wt.DWORD,wt.DWORD,wt.HANDLE)
-    kernel.CreateFileW.restype=wt.HANDLE
-    kernel.CloseHandle.argtypes=(wt.HANDLE,)
-    # WRITE_OWNER lets the creator set the marker to its exact TokenUser SID;
-    # elevated Windows tokens can default ordinary files to Administrators.
-    handle=kernel.CreateFileW(str(path),0xC0080000,7,None,1,0x80,None)
-    if handle==wt.HANDLE(-1).value:
+
+    class SecurityAttributes(ct.Structure):
+        _fields_ = [('length', wt.DWORD), ('descriptor', ct.c_void_p), ('inherit', wt.BOOL)]
+
+    kernel = ct.WinDLL('kernel32', use_last_error=True)
+    security = ct.WinDLL('advapi32', use_last_error=True)
+    user = _windows_token_user(kernel, security)
+    security.ConvertSidToStringSidW.argtypes = (ct.c_void_p, ct.POINTER(wt.LPWSTR))
+    security.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+        wt.LPCWSTR, wt.DWORD, ct.POINTER(ct.c_void_p), ct.POINTER(wt.DWORD))
+    kernel.CreateFileW.argtypes = (wt.LPCWSTR, wt.DWORD, wt.DWORD, ct.POINTER(SecurityAttributes),
+                                   wt.DWORD, wt.DWORD, wt.HANDLE)
+    kernel.CreateFileW.restype = wt.HANDLE
+    # Match the native marker. Changing just the owner after creation can
+    # leave the account unable to reopen a file with an inherited DACL.
+    sid = wt.LPWSTR()
+    if not security.ConvertSidToStringSidW(ct.c_void_p.from_buffer(user), ct.byref(sid)):
         raise ct.WinError(ct.get_last_error())
     try:
-        fd=msvcrt.open_osfhandle(handle,os.O_RDWR|os.O_BINARY)
+        sddl = f'O:{sid.value}D:P(A;;FA;;;{sid.value})'
+    finally:
+        kernel.LocalFree(sid)
+    descriptor = ct.c_void_p()
+    if not security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ct.byref(descriptor), None):
+        raise ct.WinError(ct.get_last_error())
+    try:
+        attrs = SecurityAttributes(ct.sizeof(SecurityAttributes), descriptor, False)
+        handle = kernel.CreateFileW(str(path), 0xC0000000, 7, ct.byref(attrs), 1, 0x80, None)
+        if handle == wt.HANDLE(-1).value:
+            raise ct.WinError(ct.get_last_error())
+    finally:
+        kernel.LocalFree(descriptor)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
     except BaseException:
         kernel.CloseHandle(handle)
         raise
-    file=os.fdopen(fd,'r+b')
-    try:
-        if not _windows_owned(file,claim=True):
-            raise OSError('无法设置目录快照的账户所有者')
-        return file
-    except BaseException:
-        file.close()
-        raise
+    return os.fdopen(fd, 'r+b')
 
 
 def _reap_stale(root):
@@ -185,6 +202,7 @@ class DiskIndex:
                     db.execute('INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?,?,?)', (count, *row, modified, valid))
                     count += 1
             db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')  # One read transaction for the immutable snapshot.
             self = cls()
             self.db, self.directory, self.count = db, directory, count
             self.lock = threading.RLock()
@@ -206,23 +224,24 @@ class DiskIndex:
 
     def view(self, query, sort, descending):
         with self.lock:
-            count, invalid = self.db.execute('''SELECT count(*),COALESCE(SUM(NOT modified_valid),0)
-                FROM entries WHERE instr(folded,?)>0''', (query,)).fetchone()
-            if sort == 'modified' and invalid:
+            if sort == 'modified' and self.db.execute('''SELECT 1 FROM entries
+                    WHERE NOT modified_valid AND instr(folded,?)>0 LIMIT 1''', (query,)).fetchone():
                 raise ValueError('Rclone 返回了无效的目录排序字段。')
-            view = DiskView(self, query, sort, descending, count)
+            view = DiskView(self, query, sort, descending)
             try:
                 view.build()
             except (sqlite3.Error, OSError):
                 # Cache a bounded streaming view over the same immutable base.
                 # No repeated Rclone/SSH enumeration or failed build per page.
-                pass
+                view.count = self.db.execute('SELECT count(*) FROM entries WHERE instr(folded,?)>0',
+                                             (query,)).fetchone()[0] if query else self.count
             return view
 
 
 class DiskView:
-    def __init__(self, index, query, sort, descending, count):
-        self.index, self.query, self.sort, self.descending, self.count = index, query, sort, descending, count
+    def __init__(self, index, query, sort, descending):
+        self.index, self.query, self.sort, self.descending = index, query, sort, descending
+        self.count = 0
         self.db = None
 
     def __len__(self):
@@ -235,23 +254,30 @@ class DiskView:
         os.close(fd)
         path, db = Path(name), None
         try:
-            db = sqlite3.connect(name, check_same_thread=False)
+            db = sqlite3.connect(name, check_same_thread=False, uri=True)
             _configure(db, grant)
+            # Keep sorting and paging inside SQLite. The base is sealed and
+            # owned by this index. Each view uses a bounded read-only cache.
+            source = (folder / 'entries.sqlite').absolute().as_uri() + '?mode=ro'
+            db.execute('ATTACH DATABASE ? AS snapshot', (source,))
+            db.execute('PRAGMA snapshot.cache_size=-512')
+            db.execute('PRAGMA snapshot.mmap_size=0')
             direction = 'DESC' if self.descending else 'ASC'
             order = f'rank ASC,value {direction},folded {direction},name {direction},object_id {direction},seq ASC'
             kind = 'INTEGER' if self.sort == 'size' else 'TEXT'
             db.execute(f'''CREATE TABLE sort_keys(rank INTEGER NOT NULL,value {kind} NOT NULL,folded TEXT NOT NULL,
                 name TEXT NOT NULL,object_id TEXT NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY({order})) WITHOUT ROWID''')
             db.execute('CREATE TABLE positions(pos INTEGER PRIMARY KEY,seq INTEGER NOT NULL)')
-            value = {'name': 'folded', 'type': 'extension', 'size': 'size', 'modified': 'modified_key'}[self.sort]
+            value = {'name': "''", 'type': 'extension', 'size': 'size', 'modified': 'modified_key'}[self.sort]
             with db:
-                rows = self.index.db.execute(f'SELECT NOT directory,{value},folded,name,object_id,seq FROM entries WHERE instr(folded,?)>0', (self.query,))
-                db.executemany('INSERT INTO sort_keys VALUES(?,?,?,?,?,?)', rows)
-                db.execute(f'INSERT INTO positions(seq) SELECT seq FROM sort_keys ORDER BY {order}')
+                db.execute(f'''INSERT INTO sort_keys SELECT NOT directory,{value},folded,name,object_id,seq
+                               FROM snapshot.entries WHERE instr(folded,?)>0''', (self.query,))
+                self.count = db.execute(f'INSERT INTO positions(seq) SELECT seq FROM sort_keys ORDER BY {order}').rowcount
                 db.execute('DROP TABLE sort_keys')
             db.execute('PRAGMA incremental_vacuum').fetchall()
             db.execute('PRAGMA cache_size=-512')
             db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
             self.db = db
             weakref.finalize(self, _drop_view, db, path)
         except BaseException:
@@ -275,9 +301,9 @@ class DiskView:
         value = (left > right) - (left < right)
         return -value if self.descending else value
 
-    def _row(self, position):
-        seq = self.db.execute('SELECT seq FROM positions WHERE pos=?', (position + 1,)).fetchone()[0]
-        return self.index.db.execute(f'SELECT {_FIELDS},modified_key FROM entries WHERE seq=?', (seq,)).fetchone()
+    def _rows(self, start, end):
+        return self.db.execute(f'''SELECT {_FIELDS},modified_key FROM positions JOIN snapshot.entries USING(seq)
+                                   WHERE pos BETWEEN ? AND ? ORDER BY pos''', (start + 1, end))
 
     def page(self, boundary, consumed, limit):
         with self.index.lock:
@@ -287,7 +313,7 @@ class DiskView:
                 low, high = 0, self.count
                 while low < high:
                     middle = low + (high - low) // 2
-                    comparison = self._compare(self._row(middle), boundary)
+                    comparison = self._compare(self._rows(middle, middle + 1).fetchone(), boundary)
                     if comparison < 0 or (upper and comparison == 0):
                         low = middle + 1
                     else:
@@ -297,7 +323,7 @@ class DiskView:
             if boundary is not None:
                 end = bound(True)
                 start = end if not consumed else min(bound(False) + consumed, end)
-            return [_entry(self._row(n)) for n in range(start, min(self.count, start + limit))]
+            return [_entry(row) for row in self._rows(start, min(self.count, start + limit))]
 
     def _stream(self, boundary, consumed, limit):
         def compare(a, b):

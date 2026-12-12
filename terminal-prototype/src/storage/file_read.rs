@@ -311,7 +311,7 @@ impl Runtime {
                 thread::spawn(move || {
                     if !matches!(wait_for_copy(&job, Duration::from_secs(60)), Ok(Some(_))) {
                         // Keep the stage until the worker has actually stopped;
-                        // reap_reads recovers it together with the receipt.
+                        // The background sweep recovers it together with the receipt.
                         let _ = stage.keep();
                     }
                 });
@@ -345,7 +345,7 @@ impl Runtime {
             return Ok(());
         }
         row["id"] = json!(job.file_name().and_then(|s| s.to_str()).context("读取任务编号无效。")?);
-        self.ledger.lock().unwrap().retain(&[row.clone()], &self.folder(), now())?;
+        self.ledger.lock().unwrap().retain(std::slice::from_ref(&row), &self.folder(), now())?;
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(job.join("worker.lock"))?;
         match lock.try_lock() {
             Err(fs::TryLockError::WouldBlock) => return Ok(()),
@@ -366,11 +366,11 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn reap_reads(&self, age: Duration) -> Result<()> {
-        let _jobs = self.jobs.lock().unwrap();
-        for row in records(&self.folder())? {
+    pub(super) fn reap_reads_locked(&self, rows: &[Value], age: Duration) -> Result<()> {
+        let cutoff = now() - age.as_secs_f64();
+        for row in rows {
             if row["purpose"] == "read" && row["phase"] != "running"
-                && row["created"].as_f64().is_some_and(|created| now() - created >= age.as_secs_f64()) {
+                && row["created"].as_f64().is_some_and(|created| created <= cutoff) {
                 self.finish_read_locked(&self.folder().join(row["id"].as_str().context("读取任务编号无效。")?))?;
             }
         }

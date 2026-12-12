@@ -3,8 +3,10 @@
 import hashlib
 import hmac
 import json
+import os
 import re
 import sqlite3
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -17,6 +19,7 @@ PREFIX = 'github_'
 PORT = 18768
 CONFIG = 'github-webhooks.json'
 DATABASE = 'github-events.sqlite'
+NATIVE_CONFIRM_SECONDS = 60
 REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+')
 EVENT = re.compile(r'[a-z][a-z0-9_]*')
 PR_EVENTS = {'pull_request', 'pull_request_review', 'pull_request_review_comment', 'issue_comment'}
@@ -76,16 +79,20 @@ CREATE INDEX IF NOT EXISTS github_watch_event ON github_watches (repository_id, 
 CREATE TABLE IF NOT EXISTS github_matches (
     seq INTEGER PRIMARY KEY, watch_id TEXT NOT NULL REFERENCES github_watches(id),
     delivery_id TEXT NOT NULL REFERENCES github_deliveries(id), event_data TEXT NOT NULL,
-    state TEXT NOT NULL, UNIQUE (watch_id, delivery_id)
+    state TEXT NOT NULL, native_cursor TEXT, UNIQUE (watch_id, delivery_id)
 );
 CREATE INDEX IF NOT EXISTS github_match_queue ON github_matches (state, seq);
-PRAGMA user_version=3;
+PRAGMA user_version=4;
 COMMIT;
 '''
 
 
 def timestamp(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat()
+
+
+def notification(event):
+    return 'GitHub 事件通知。请按原监听用途处理此事件；它不会登记新的监听。\n' + json.dumps(event, ensure_ascii=False)
 
 
 def repository(name):
@@ -146,7 +153,7 @@ class Store:
             version = db.execute('PRAGMA user_version').fetchone()[0]
             if version == 0:
                 db.executescript(SCHEMA)
-            elif version < 3:
+            elif version < 4:
                 with db:
                     db.execute('BEGIN IMMEDIATE')
                     version = db.execute('PRAGMA user_version').fetchone()[0]
@@ -158,7 +165,9 @@ class Store:
                             (SELECT delivery_id FROM github_matches)''', (time.time() + DELIVERY_RETENTION,))
                         db.execute('''CREATE INDEX github_delivery_expiry ON github_deliveries (expires_at)
                             WHERE expires_at IS NOT NULL''')
-                        db.execute('PRAGMA user_version=3')
+                    if version < 4:
+                        db.execute('ALTER TABLE github_matches ADD COLUMN native_cursor TEXT')
+                        db.execute('PRAGMA user_version=4')
             if write:
                 db.execute('BEGIN IMMEDIATE')
             with db:
@@ -250,8 +259,10 @@ class Store:
                     pr_number=row['pr_number'], issue_number=row['issue_number'], mode=row['mode'],
                     purpose=row['purpose'], status=status,
                     deadline=timestamp(row['deadline']), matched=sum(counts.values()), delivered=counts.get('sent', 0),
-                    pending=counts.get('queued', 0) + counts.get('sending', 0),
-                    can_cancel=status == 'working' or bool(counts.get('queued') or counts.get('sending')))
+                    pending=sum(counts.get(k, 0) for k in ('queued','sending','unconfirmed')),
+                    unconfirmed=counts.get('unconfirmed', 0),
+                    needs_review=counts.get('review', 0), skipped=counts.get('skipped', 0),
+                    can_cancel=status == 'working' or any(counts.get(k) for k in ('queued','sending','unconfirmed','review')))
 
     @staticmethod
     def _task(row, *, creation=False, summary=None, result=None):
@@ -302,7 +313,7 @@ class Store:
             db.execute("UPDATE github_watches SET status='cancelled',finished_at=? WHERE id=?",(now,row['id']))
         # A claim survives receiver restarts. Stop retries of unacknowledged
         # sends too, while allowing an already in-flight acknowledgement below.
-        db.execute("UPDATE github_matches SET state='cancelled' WHERE watch_id=? AND state IN ('queued','sending')",
+        db.execute("UPDATE github_matches SET state='cancelled' WHERE watch_id=? AND state IN ('queued','sending','unconfirmed','review')",
                    (row['id'],))
 
     def cancel(self,route,session,task):
@@ -414,14 +425,95 @@ class Store:
             if matched:
                 db.execute('UPDATE github_deliveries SET expires_at=NULL WHERE id=?', (identifier,))
 
+    def native_heads(self, *, include_review=True):
+        """A timed-out notification still needs receipt checks but no longer holds the queue."""
+        if not self.path.exists():
+            return []
+        with self.connection() as db:
+            rows = db.execute('''SELECT m.*, w.route, w.session, w.purpose FROM github_matches m
+                JOIN github_watches w ON w.id=m.watch_id WHERE m.seq IN (
+                    SELECT min(q.seq) FROM github_matches q JOIN github_watches t ON q.watch_id=t.id
+                    WHERE q.state IN ('queued','sending','unconfirmed') GROUP BY t.route,t.session)
+                AND m.state!='sending' OR (m.state='review' AND ?) ''',(include_review,))
+            return [dict(row) for row in rows]
+
+    def begin_native(self, seq, cursor, *, retry=None):
+        # Persist the deadline and attempt identity before writing any bytes.
+        # A stale browser or an overlapping monitor cannot replay this claim.
+        attempt = dict(cursor, started=time.time(), attempt=uuid.uuid4().hex)
+        with self.connection(write=True) as db:
+            if retry:
+                if db.execute("""SELECT 1 FROM github_matches m JOIN github_watches w ON m.watch_id=w.id
+                        WHERE w.route=? AND w.session=? AND m.state IN ('sending','unconfirmed') LIMIT 1""",
+                        (retry['route'],retry['session'])).fetchone():
+                    raise ValueError('另一条通知正在等待确认，请稍后再补发')
+                return db.execute("""UPDATE github_matches SET state='unconfirmed',native_cursor=?
+                    WHERE seq=? AND watch_id=? AND state='review' AND native_cursor=?""",
+                    (json.dumps(attempt),seq,retry['watch_id'],retry['native_cursor'])).rowcount == 1
+            return db.execute("""UPDATE github_matches SET state='unconfirmed',native_cursor=?
+                WHERE seq=? AND state='queued' AND NOT EXISTS (
+                    SELECT 1 FROM github_matches m JOIN github_watches w ON m.watch_id=w.id
+                    JOIN github_watches target ON target.id=github_matches.watch_id
+                    WHERE w.route=target.route AND w.session=target.session AND m.state IN ('sending','unconfirmed')
+                )""", (json.dumps(attempt), seq)).rowcount == 1
+
+    def check_native(self, row, cursor, *, confirmed=False, skip=False):
+        # Older in-flight records have no clock. Give them one full grace period.
+        now = time.time()
+        cursor.setdefault('attempt',uuid.uuid4().hex)
+        cursor.setdefault('started',now)
+        state = row['state']
+        if confirmed:
+            state = 'sent'
+        elif skip and state == 'review':
+            state = 'skipped'
+        elif now >= cursor['started'] + NATIVE_CONFIRM_SECONDS:
+            state = 'review'
+        saved = json.dumps(cursor)
+        if (state,saved) == (row['state'],row['native_cursor']):
+            return True
+        with self.connection(write=True) as db:
+            return db.execute("""UPDATE github_matches SET state=?,native_cursor=?
+                WHERE seq=? AND watch_id=? AND state=? AND native_cursor=?""",
+                (state,saved,row['seq'],row['watch_id'],row['state'],row['native_cursor'])).rowcount == 1
+
+    def review_entry(self, route, session, sequence, attempt):
+        if type(sequence) is int and 0<sequence<2**63 and isinstance(attempt,str) and self.path.exists():
+            with self.connection() as db:
+                entry = db.execute("""SELECT m.*,w.route,w.session,w.purpose FROM github_matches m
+                    JOIN github_watches w ON w.id=m.watch_id
+                    WHERE w.route=? AND w.session=? AND m.seq=? AND m.state='review'""",
+                    (route,session,sequence)).fetchone()
+                if entry and json.loads(entry['native_cursor']).get('attempt') == attempt:
+                    return dict(entry)
+        raise ValueError('通知状态已变化，请刷新后核对')
+
+    def notification_status(self, route, session):
+        if not self.path.exists():
+            return {'reviews':[], 'count':0, 'pending':0, 'listening':0}
+        with self.connection() as db:
+            db.execute('BEGIN')
+            params = (route,session)
+            listening = db.execute("""SELECT count(*) FROM github_watches WHERE route=? AND session=?
+                AND mode='continuous' AND status='working' AND deadline>?""", (*params,time.time())).fetchone()[0]
+            counts = dict(db.execute("""SELECT m.state,count(*) FROM github_matches m
+                JOIN github_watches w ON w.id=m.watch_id WHERE w.route=? AND w.session=?
+                AND m.state IN ('queued','sending','unconfirmed','review') GROUP BY m.state""",params))
+            entries = db.execute("""SELECT m.seq,m.event_data,m.native_cursor,w.purpose FROM github_matches m
+                JOIN github_watches w ON w.id=m.watch_id WHERE w.route=? AND w.session=? AND m.state='review'
+                ORDER BY m.seq LIMIT 30""",params)
+            reviews = [dict(sequence=r['seq'],attempt=json.loads(r['native_cursor'])['attempt'],
+                            purpose=r['purpose'][:500],**json.loads(r['event_data'])) for r in entries]
+            return {'reviews':reviews,'count':counts.pop('review',0),'pending':sum(counts.values()),'listening':listening}
+
     def claim(self, route, session):
         if not self.path.exists():
             return None
         with self.connection(write=True) as db:
-            event = db.execute('''SELECT m.seq, m.event_data, w.id, w.purpose FROM github_matches m
+            event = db.execute('''SELECT m.seq, m.event_data, m.state, w.id, w.purpose FROM github_matches m
                 JOIN github_watches w ON w.id=m.watch_id WHERE w.route=? AND w.session=?
-                AND m.state IN ('queued','sending') ORDER BY m.seq LIMIT 1''', (route, session)).fetchone()
-            if event is None:
+                AND m.state IN ('queued','sending','unconfirmed') ORDER BY m.seq LIMIT 1''', (route, session)).fetchone()
+            if event is None or event['state']=='unconfirmed':
                 return None
             db.execute("UPDATE github_matches SET state='sending' WHERE seq=?", (event['seq'],))
             return dict(seq=event['seq'], watch_id=event['id'], purpose=event['purpose'], **json.loads(event['event_data']))
@@ -496,3 +588,14 @@ def receiver(state, port=PORT):
     server = ThreadingHTTPServer(('127.0.0.1', port), WebhookHandler)
     server.github_store = Store(state)
     return server
+
+
+def run_receiver(state, marker, port=PORT):
+    from bridge import save
+    with receiver(state, port) as server:
+        save(marker, {'pid':os.getpid(), 'port':server.server_port})
+        server.serve_forever()
+
+
+if __name__ == '__main__' and len(sys.argv)==5 and sys.argv[1]=='receive':
+    run_receiver(Path(sys.argv[2]),Path(sys.argv[3]),int(sys.argv[4]))

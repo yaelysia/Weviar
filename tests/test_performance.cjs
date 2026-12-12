@@ -30,6 +30,12 @@ for(const text of cases)for(const size of [1,3,11,41]){
  stream.update('完全重写\n\n**新内容**');assert.equal(stream.blocks.join(''),md.render('完全重写\n\n**新内容**'));
 }
 const stream=new StreamingMarkdown(md);stream.update('第一段\n\n第二段\n\n第三段');const first=stream.blocks[0];const update=stream.update('第一段\n\n第二段\n\n第三段新增');assert.equal(update.retain,1);assert.equal(stream.blocks[0],first);
+assert.deepEqual(stream.update(stream.text),{retain:3,html:[]},'An unchanged delivery must not replace any DOM nodes');
+const codePrefix='`[example]: literal`\n\n[链接][id]\n\n正文\n\n末尾';
+stream.update(codePrefix);
+assert.equal(stream.update(codePrefix+'追加').retain,2,'A literal in a completed block should not trigger a full parse');
+stream.update(codePrefix+'追加\n\n[id]: /late');
+assert.equal(stream.blocks.join(''),md.render(stream.text),'A late definition must still update retained links');
 
 // Exercise the real dispatcher: token-only pushes must not touch unrelated UI.
 const page=fs.readFileSync('dashboard.html','utf8'),calls=[];
