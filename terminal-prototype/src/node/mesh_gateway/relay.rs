@@ -5,13 +5,12 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub(super) const MAGIC: [u8; 4] = *b"WVR1";
 const HANDSHAKE: Duration = Duration::from_secs(super::RELAY_HANDSHAKE_SECS);
-const RECENT_RELAY: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -61,27 +60,6 @@ fn forward_frame(input: &mut impl Read, output: &mut impl Write, limit: usize) -
     ensure!(io::copy(&mut input.take(length), output)? == length, "中转握手消息已断开。");
     output.flush()?;
     Ok(())
-}
-
-fn hint_path(state: &Path, target: &mesh::Profile) -> PathBuf {
-    state.join("mesh").join(format!("relay-{}-{}.json", target.endpoint, target.incarnation))
-}
-
-pub(super) fn remember(state: &Path, target: &mesh::Profile, relay: &mesh::Profile) {
-    let _ = crate::node::write_json(&hint_path(state, target), &serde_json::json!(Member::from(relay)));
-}
-
-pub(super) fn candidates<'a>(state: &Path, local: &mesh::Profile, target: &mesh::Profile,
-    profiles: &'a [mesh::Profile]) -> (Vec<&'a mesh::Profile>, bool) {
-    let path = hint_path(state, target);
-    let hint = crate::node::json_file(&path).ok()
-        .and_then(|record| serde_json::from_value::<Member>(record).ok());
-    let mut candidates: Vec<_> = profiles.iter().filter(|p| p.endpoint != local.endpoint && p.endpoint != target.endpoint).collect();
-    candidates.sort_by_key(|p| !hint.as_ref().is_some_and(|hint| hint.matches(p)));
-    let recent = candidates.first().is_some_and(|p| hint.as_ref().is_some_and(|hint| hint.matches(p)))
-        && std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
-            .and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age < RECENT_RELAY);
-    (candidates, recent)
 }
 
 pub(super) fn open(state: &Path, source: &mesh::Profile, relay: &mesh::Profile, target: &mesh::Profile) -> Result<Flight> {

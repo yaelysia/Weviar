@@ -1631,7 +1631,13 @@ sys.exit(2)
             a,b = (MeshNode(self, routes, letter) for letter in 'ab')
             # Mixed-version deployment: c uses the new resident transport;
             # a/b remain on the legacy adapter. Exercise the real Flight path.
-            c = MeshNode(self, routes, 'c', resident=True)
+            c = MeshNode(self, routes, 'c', resident=True, autostart=False)
+            # The packaged receiver already has its own copy of the adapter.
+            # Observe even a version check of the separate legacy executable.
+            legacy_started = c.state / 'legacy-started'
+            (c.state / 'pigeons').write_text(
+                f'#!{sys.executable}\nfrom pathlib import Path\nPath({str(legacy_started)!r}).touch()\n' + PIGEONS)
+            c.restart()
             a.op('mesh-create')
             a.op('mesh-accept',code=b.op('mesh-join-request')['code'])
             b.reap()
@@ -1657,6 +1663,8 @@ sys.exit(2)
             self.assertEqual(source.read_bytes(),dest.read_bytes())
             b.ssh_config(c)
             self.assertEqual(c.install_cli_index(b),{a.endpoint,b.endpoint})
+            self.assertTrue((c.state / 'ssh_ed25519.pub').is_file())
+            self.assertFalse(legacy_started.exists())
             old_config=c.home/'previous.conf'
             shutil.copy2(config,old_config)
             saved_key=c.home/'previous-login'
@@ -1698,6 +1706,12 @@ sys.exit(2)
             probe=old_login()
             self.assertNotEqual(probe.returncode,0)
             self.assertIn(b'Permission denied',probe.stderr)
+
+            # Without the broker, the same pinned member SSH entry must
+            # still work via the on-demand legacy fly adapter.
+            (c.state / 'network-broker-v1').unlink()
+            c.ssh_config(b)
+            self.assertTrue(legacy_started.exists())
 
 
 def check_project_storage_paths(test, node, source, base):

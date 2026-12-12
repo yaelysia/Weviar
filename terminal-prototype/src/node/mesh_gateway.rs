@@ -13,6 +13,7 @@ use subtle::ConstantTimeEq;
 mod client;
 mod legacy;
 mod relay;
+mod routes;
 pub use legacy::legacy_proxy;
 pub(super) use legacy::prepare_legacy;
 mod wire;

@@ -7,7 +7,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, SecretKey, TransportAdd
     endpoint::{presets, Connection, RecvStream, RelayMode, SendStream},
     protocol::{AcceptError, ProtocolHandler, Router}};
 use std::{collections::HashMap, io::{self, Write}, net::Ipv4Addr, path::{Path, PathBuf},
-    pin::Pin, sync::Arc, task::{Context as TaskContext, Poll},
+    pin::Pin, sync::{Arc, atomic::{AtomicUsize, Ordering}}, task::{Context as TaskContext, Poll},
     time::{Duration, Instant}};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream}, sync::{Mutex, Semaphore}};
@@ -32,10 +32,14 @@ struct Peer {
     connection: Option<Connection>,
     legacy_until: Option<Instant>,
 }
-type Slot = Arc<Mutex<Peer>>;
+#[derive(Default)]
+struct Slot {
+    peer: Mutex<Peer>,
+    failed_dials: AtomicUsize,
+}
 struct Pool {
     endpoint: Endpoint,
-    peers: Mutex<HashMap<EndpointId, (Instant, Slot)>>,
+    peers: Mutex<HashMap<EndpointId, (Instant, Arc<Slot>)>>,
 }
 struct Opened {
     connection: Connection,
@@ -43,11 +47,19 @@ struct Opened {
     reused: bool,
 }
 
+impl Opened {
+    async fn start(connection: Connection, target: EndpointId, reused: bool) -> Result<Self> {
+        ensure!(connection.remote_id() == target, "transport peer mismatch");
+        let (send, recv) = connection.open_bi().await?;
+        Ok(Self { connection, stream: BiStream { send, recv }, reused })
+    }
+}
+
 impl Pool {
     fn new(endpoint: Endpoint) -> Self {
         Self { endpoint, peers: Mutex::new(HashMap::new()) }
     }
-    async fn slot(&self, target: EndpointId) -> Result<Slot> {
+    async fn slot(&self, target: EndpointId) -> Result<Arc<Slot>> {
         let mut peers = self.peers.lock().await;
         if let Some((at, slot)) = peers.get_mut(&target) {
             *at = Instant::now();
@@ -61,42 +73,61 @@ impl Pool {
                 .context("all connection slots are busy")?;
             peers.remove(&victim);
         }
-        let slot = Arc::new(Mutex::new(Peer::default()));
+        let slot = Arc::new(Slot::default());
         peers.insert(target, (Instant::now(), slot.clone()));
         Ok(slot)
     }
 
     async fn open(&self, address: EndpointAddr) -> Result<Opened> {
-        let slot = self.slot(address.id).await?;
-        // Only same-peer dialing/opening is serialized. The lock is never
-        // held while forwarding an application stream.
-        let mut peer = slot.lock().await;
-        if let Some(connection) = peer.connection.clone() {
-            if connection.close_reason().is_none() {
-                if let Ok((send, recv)) = connection.open_bi().await {
-                    return Ok(Opened { connection, stream: BiStream { send, recv }, reused: true });
+        let target = address.id;
+        let slot = self.slot(target).await?;
+        // Only callers already queued for a failed negotiation share that
+        // failure. A later request can retry immediately. A cancelled dial
+        // (e.g. a shorter caller deadline) never publishes a failure.
+        let round = slot.failed_dials.load(Ordering::Acquire);
+        let mut peer = slot.peer.lock().await;
+        loop {
+            ensure!(slot.failed_dials.load(Ordering::Acquire) == round, "shared peer dial failed");
+            if let Some(connection) = peer.connection.clone() {
+                drop(peer);
+                // Waiting for stream credit must not lock out sibling opens.
+                let id = connection.stable_id();
+                if connection.close_reason().is_none() {
+                    if let Ok(opened) = Opened::start(connection, target, true).await {
+                        return Ok(opened);
+                    }
                 }
+                peer = slot.peer.lock().await;
+                // Another caller may have replaced this connection already.
+                if peer.connection.as_ref().is_some_and(|c| c.stable_id() == id) {
+                    peer.connection = None;
+                }
+                continue;
             }
-            peer.connection = None;
+            if peer.legacy_until.is_some_and(|at| at > Instant::now()) {
+                // Each legacy stream needs its own connection. Do not queue
+                // these dials or renew the hint if a dial crosses its expiry.
+                drop(peer);
+                let connection = self.endpoint.connect(address, LEGACY).await?;
+                return Opened::start(connection, target, false).await;
+            }
+            return self.dial(address, &mut peer).await.inspect_err(|_| {
+                slot.failed_dials.fetch_add(1, Ordering::Release);
+            });
         }
-        let (connection, multi) = if peer.legacy_until.is_some_and(|at| at > Instant::now()) {
-            (self.endpoint.connect(address.clone(), LEGACY).await?, false)
-        } else {
-            self.negotiate(address.clone()).await?
-        };
-        ensure!(connection.remote_id() == address.id, "transport peer mismatch");
-        let (send, recv) = connection.open_bi().await?;
+    }
+
+    async fn dial(&self, address: EndpointAddr, peer: &mut Peer) -> Result<Opened> {
+        let target = address.id;
+        let (connection, multi) = self.negotiate(address).await?;
+        let opened = Opened::start(connection, target, false).await?;
         if multi {
             peer.legacy_until = None;
-            peer.connection = Some(connection.clone());
+            peer.connection = Some(opened.connection.clone());
         } else {
-            // Do not extend an existing hint on each request. An upgraded
-            // peer becomes eligible for multistream again after this TTL.
-            if !peer.legacy_until.is_some_and(|at| at > Instant::now()) {
-                peer.legacy_until = Some(Instant::now() + LEGACY_HINT);
-            }
+            peer.legacy_until = Some(Instant::now() + LEGACY_HINT);
         }
-        Ok(Opened { connection, stream: BiStream { send, recv }, reused: false })
+        Ok(opened)
     }
 
     async fn negotiate(&self, address: EndpointAddr) -> Result<(Connection, bool)> {
@@ -358,10 +389,12 @@ mod tests {
             let old = closed.connection.stable_id();
             closed.connection.close(0u32.into(), b"test reconnect");
             drop(closed);
-            let fresh = pool.open(server.addr()).await.unwrap();
+            let (fresh, sibling) = tokio::join!(pool.open(server.addr()), pool.open(server.addr()));
+            let (fresh, sibling) = (fresh.unwrap(), sibling.unwrap());
             assert_ne!(fresh.connection.stable_id(), old);
-            assert!(!fresh.reused);
-            roundtrip(fresh, b"fresh").await;
+            assert_eq!(fresh.connection.stable_id(), sibling.connection.stable_id());
+            assert_ne!(fresh.reused, sibling.reused);
+            tokio::join!(roundtrip(fresh, b"fresh"), roundtrip(sibling, b"sibling"));
             client.close().await;
             router.shutdown().await.unwrap();
             echo.abort();
@@ -375,10 +408,52 @@ mod tests {
             let client = endpoint().await;
             let pool = Pool::new(client.clone());
             let a = pool.open(server.addr()).await.unwrap();
-            let b = pool.open(server.addr()).await.unwrap();
+            let slot = pool.slot(server.id()).await.unwrap();
+            let expiry = slot.peer.lock().await.legacy_until.unwrap();
+            let next = || async {
+                // A sibling's pending legacy handshake must not own the slot.
+                assert!(slot.peer.try_lock().is_ok());
+                pool.open(server.addr()).await.unwrap()
+            };
+            let (b, c) = tokio::join!(next(), next());
+            assert_eq!(slot.peer.lock().await.legacy_until, Some(expiry));
             assert_ne!(a.connection.stable_id(), b.connection.stable_id());
-            assert!(!a.reused && !b.reused);
-            tokio::join!(roundtrip(a, b"one"), roundtrip(b, b"two"));
+            assert_ne!(b.connection.stable_id(), c.connection.stable_id());
+            assert!(!a.reused && !b.reused && !c.reused);
+            tokio::join!(roundtrip(a, b"one"), roundtrip(b, b"two"), roundtrip(c, b"three"));
+            client.close().await;
+            router.shutdown().await.unwrap();
+            echo.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_client_can_dial_a_dual_protocol_receiver() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (router, server, echo) = fixture(true).await;
+            let client = endpoint().await;
+            let connection = client.connect(server.addr(), LEGACY).await.unwrap();
+            roundtrip(Opened::start(connection, server.id(), false).await.unwrap(), b"old client").await;
+            client.close().await;
+            router.shutdown().await.unwrap();
+            echo.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_opens_share_a_failed_dial_but_new_requests_can_retry() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (router, server, echo) = fixture(true).await;
+            let client = endpoint().await;
+            let pool = Pool::new(client.clone());
+            // Minimal endpoints have no discovery service. The first wave
+            // lacks the address; the next caller supplies it explicitly.
+            let missing = EndpointAddr::new(server.id());
+            let (a, b) = tokio::join!(pool.open(missing.clone()), pool.open(missing));
+            assert!(a.is_err() && b.is_err());
+            let slot = pool.slot(server.id()).await.unwrap();
+            assert_eq!(slot.failed_dials.load(Ordering::Acquire), 1);
+            roundtrip(pool.open(server.addr()).await.unwrap(), b"retry").await;
             client.close().await;
             router.shutdown().await.unwrap();
             echo.abort();

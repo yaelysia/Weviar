@@ -240,7 +240,7 @@ function peerState(peer) {
 function peerFacts(peer, includeId = true) {
     return [
         ['SSH 账号', peer.ssh_user],
-        ['连接路径', peer.result ? route(peer.result.route) : '未确认'],
+        ['探测连接路径', peer.result ? route(peer.result.route) : '未确认'],
         ['最近探测', time(peer.last_checked)],
         ['最后连通', time(peer.last_seen)],
         ['节点版本', peer.result?.node?.version],

@@ -126,7 +126,7 @@ fn fetch(plan: &Plan, folder: &Path, out: &mut File, offset: u64, size: u64,
     let count = format!("--count={size}");
     let args = rclone::cli(&plan.program, "cat", &[&plan.source], &[&start, &count, "--retries=1", "--low-level-retries=1"]);
     let mut launch = lifetime::Launch::new(folder, "segment", &plan.program, false)?;
-    launch.command().args(&args[1..]).stdout(Stdio::piped());
+    launch.command().args(&args[1..]).env("WEVIAR_RANGE_DOWNLOAD", "1").stdout(Stdio::piped());
     let mut child = launch.spawn(lifetime::Lease::Stderr)?;
     let data = child.stdout().context("缺少分片读取管道。")?;
     let written = AtomicU64::new(0);

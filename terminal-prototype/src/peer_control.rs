@@ -313,7 +313,22 @@ pub(crate) fn selected_route(line: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn route_hints(stderr: impl Read, route: Arc<AtomicU8>) {
+fn route_name(route: &AtomicU8) -> &'static str {
+    match route.load(Ordering::Relaxed) {
+        1 => "direct",
+        2 => "relay",
+        3 => "member_relay",
+        _ => "",
+    }
+}
+
+pub(crate) fn reported_route(log: &[u8]) -> &'static str {
+    let route = AtomicU8::new(0);
+    route_hints(log, &route);
+    route_name(&route)
+}
+
+fn route_hints(stderr: impl Read, route: &AtomicU8) {
     let mut stream = BufReader::new(stderr);
     let mut line = Vec::new();
     loop {
@@ -422,7 +437,7 @@ impl Transport {
         transport.workers.push(io_thread);
         let stderr_thread = thread::Builder::new()
             .name("peer-control-route".into())
-            .spawn(move || route_hints(stderr, route))?;
+            .spawn(move || route_hints(stderr, &route))?;
         transport.workers.push(stderr_thread);
         Ok(transport)
     }
@@ -632,12 +647,7 @@ impl Channel {
                     drop(state);
                     drop(old);
                 }
-                let selected = match route_hint.load(Ordering::Relaxed) {
-                    1 => "direct",
-                    2 => "relay",
-                    3 => "member_relay",
-                    _ => "",
-                };
+                let selected = route_name(&route_hint);
                 return Ok(Reply(code, value, selected));
             }
             let old = state.transport.take();
@@ -915,13 +925,9 @@ while True:
     #[test]
     fn colored_pigeons_log_reports_the_last_selected_path() {
         let hints = b"iroh::_events::path::selected: network_path=Ip(fixture)\n\x1b[32miroh::_events::path::selected\x1b[0m: network_path\x1b[0m=Relay(fixture)\n";
-        let last = Arc::new(AtomicU8::new(0));
-        route_hints(&hints[..], last.clone());
-        assert_eq!(last.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            hints.split(|b| *b == b'\n').filter_map(selected_route).next_back(),
-            Some("relay")
-        );
+        assert_eq!(reported_route(hints), "relay");
+        let forwarded = format!("Weviar member relay {}\nWeviar native path direct\n", "a".repeat(64));
+        assert_eq!(reported_route(forwarded.as_bytes()), "member_relay");
     }
 
     #[test]
