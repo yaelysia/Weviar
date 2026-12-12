@@ -287,7 +287,12 @@ jobs:
   publish:
     name: 发布已验收的正式版本
     needs: [release-plan, node, git-compat]
-    if: needs.release-plan.outputs.channel == 'stable'
+    # A stable build skips alpha-package, an indirect dependency via node.
+    # Check every required result explicitly instead of inheriting that skip.
+    if: >-
+      ${{ !cancelled() && needs.release-plan.result == 'success' &&
+          needs.release-plan.outputs.channel == 'stable' &&
+          needs.node.result == 'success' && needs.git-compat.result == 'success' }}
     permissions:
       contents: write
       actions: read
