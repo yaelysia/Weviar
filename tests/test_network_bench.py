@@ -59,10 +59,11 @@ class TestNetworkBench(unittest.TestCase):
     def test_diagnostics_excludes_untrusted_payloads(self):
         log = (b"Weviar network stage pigeons_ensure 40700\n"
                b"Weviar network stage private-address 42\n"
-               b"Weviar network stage member_auth 100\n"
+               b"Weviar network stage member_auth 100\nWeviar network stage route_native 50000\n"
                b"\x1b[32mINFO\x1b[0m iroh::_events::path::selected: network_path=Ip(private)\n")
         self.assertEqual(bench.diagnostics(log), {"route": "direct", "stages": [
-            {"stage": "pigeons_ensure", "ms": 40.7}, {"stage": "member_auth", "ms": 0.1}], "connections": []})
+            {"stage": "pigeons_ensure", "ms": 40.7}, {"stage": "member_auth", "ms": 0.1},
+            {"stage": "route_native", "ms": 50.0}], "connections": []})
 
     def test_resident_diagnostics(self):
         log = (b"Weviar native path relay\nWeviar network connection reused\n"

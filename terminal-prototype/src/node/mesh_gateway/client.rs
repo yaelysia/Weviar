@@ -462,11 +462,13 @@ fn ssh_route(state: &Path, local: &mesh::Profile, target: &mesh::Profile, profil
         };
         match flight.and_then(|flight| exchange_on(state, local, target, Traffic::Ssh, flight, &mut received_challenge)) {
             Ok(connection) => {
+                network_stage(if relay.is_some() { "route_member" } else { "route_native" }, started);
                 routes.record(target, relay, Some(started.elapsed()));
                 return Ok(connection);
             }
             Err(error) if received_challenge => return Err(error),
             Err(error) => {
+                network_stage("route_failed", started);
                 routes.record(target, relay, None);
                 last_error = Some(error);
             }

@@ -680,6 +680,10 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             offsets = attempts.read_text().splitlines()
             self.assertEqual(offsets.count('0'), 1)
             self.assertEqual(len(set(offsets)), 3, 'the short tail must share an existing range')
+            # Only a managed range going through the real proxy records
+            # download timing. A directory probe cannot supply this sample.
+            hints = json.loads((b.state / 'mesh' / f'routes-{a.endpoint}.json').read_text())
+            self.assertTrue(any(s.get('window') for s in hints['paths'].values()))
             def sha256(path):
                 digest = hashlib.sha256()
                 with path.open('rb') as file:

@@ -41,6 +41,7 @@ impl Sample {
             self.setup_ms = if self.setup_ms == 0 { ms } else { (self.setup_ms.min(60_000) * 3 + ms) / 4 };
             self.failures = 0;
         } else {
+            self.window = None;
             self.failures = self.failures.saturating_add(1);
         }
     }
@@ -69,7 +70,12 @@ impl Routes {
 
     fn load(&self, time: u64) -> History {
         let mut history = File::open(&self.file).ok()
-            .and_then(|f| serde_json::from_reader::<_, History>(f.take(32 * 1024)).ok())
+            .and_then(|f| {
+                let mut bytes = Vec::new();
+                f.take(32 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+                if bytes.len() > 32 * 1024 { return None; }
+                serde_json::from_slice::<History>(&bytes).ok()
+            })
             .filter(|h| h.binding == self.binding && h.paths.len() <= MAX_PATHS)
             .unwrap_or_else(|| History { binding: self.binding.clone(), ..History::default() });
         history.paths.retain(|_, s| s.at <= time && time - s.at < TTL);
@@ -91,7 +97,15 @@ impl Routes {
                 history.paths.remove(&old.clone());
             }
         }
-        let _ = crate::node::write_json(&self.file, &serde_json::json!(history));
+        // Unlike a durable receipt this hint may be dropped on contention.
+        // Do not stall a live SSH stream retrying a Windows sharing violation.
+        if let Some(parent) = self.file.parent() {
+            if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) {
+                if serde_json::to_writer(&mut tmp, &history).is_ok() {
+                    let _ = tmp.persist(&self.file);
+                }
+            }
+        }
     }
 
     pub fn order<'a>(&self, local: &Profile, target: &Profile, profiles: &'a [Profile])
@@ -125,8 +139,12 @@ impl Routes {
     }
 
     pub fn record(&self, target: &Profile, relay: Option<&Profile>, setup: Option<Duration>) {
+        // The normal first choice needs no hint. Only clear a previous
+        // failure when the target itself becomes reachable again.
+        if relay.is_none() && setup.is_some() && !self.file.exists() { return; }
         let key = relay.map(|p| ssh_binding(target, p)).unwrap_or_else(|| NATIVE.into());
         self.update(&key, |s, time| {
+            if key == NATIVE && setup.is_some() && s.failures == 0 { return false; }
             // Concurrent ranges often open together. A single outage should
             // count once, and there is no need to rewrite identical hints.
             if s.at != 0 && time - s.at < 1_000 && (s.failures == 0) == setup.is_some() {
@@ -138,8 +156,9 @@ impl Routes {
     }
 
     pub fn download(self, target: &Profile, relay: Option<&Profile>) -> Option<Window> {
+        let relay = relay?;
         self.bulk.then(|| Window {
-            routes: self, key: relay.map(|p| ssh_binding(target, p)).unwrap_or_else(|| NATIVE.into()),
+            routes: self, key: ssh_binding(target, relay),
             bytes: 0, start: None,
         })
     }
@@ -194,6 +213,8 @@ mod tests {
         let [local, target, c, d, e] = &members;
         let routes = Routes::new(tmp.path(), local, target);
         let order = || Routes::new(tmp.path(), local, target).order(local, target, &members);
+        routes.record(target, None, Some(Duration::from_millis(15)));
+        assert!(!routes.file.exists());
         assert_eq!(order(), [None, Some(c), Some(d)]);
         for path in order() { routes.record(target, path, None); }
         assert_eq!(order()[0], Some(e));
@@ -225,6 +246,25 @@ mod tests {
         assert_eq!(routes.order(&a, &b, &choices)[0], Some(&c));
         routes.record(&b, Some(&c), None);
         assert_eq!(routes.order(&a, &b, &choices)[0], Some(&d));
+    }
+
+    #[test]
+    fn only_managed_ranges_sample_a_forwarded_download_after_warmup() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("mesh")).unwrap();
+        let [a, b, c] = ['a','b','c'].map(member);
+        let mut routes = Routes::new(tmp.path(), &a, &b);
+        routes.bulk = true;
+        routes.record(&b, Some(&c), Some(Duration::from_millis(50)));
+        let mut window = routes.download(&b, Some(&c)).unwrap();
+        assert!(!window.observe(256 * 1024));
+        assert!(!window.observe(4 * 1024 * 1024 - 1));
+        assert!(window.observe(1));
+        let routes = Routes::new(tmp.path(), &a, &b);
+        let key = ssh_binding(&b, &c);
+        assert!(routes.load(now()).paths[&key].window.is_some());
+        routes.record(&b, Some(&c), None);
+        assert!(routes.load(now()).paths[&key].window.is_none());
     }
 
     #[test]

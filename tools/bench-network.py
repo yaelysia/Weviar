@@ -80,7 +80,7 @@ def diagnostics(log):
     # Only permit fixed stage names and integer timings in the report.
     for line in log.decode("utf-8", "replace").splitlines():
         match = re.fullmatch(
-            r"Weviar network stage (pigeons_ensure|pigeons_spawn|member_prepare|member_challenge|member_auth|resident_open) ([0-9]{1,15})",
+            r"Weviar network stage (pigeons_ensure|pigeons_spawn|member_prepare|member_challenge|member_auth|resident_open|route_native|route_member|route_failed) ([0-9]{1,15})",
             line.strip())
         if match:
             stages.append({"stage": match[1], "ms": int(match[2]) / 1000})
