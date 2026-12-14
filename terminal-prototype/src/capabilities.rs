@@ -441,7 +441,11 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
                     _ => Err("工具名称或参数无效".into()),
                 }
             })();
-            media::result(value, native && catalog::complete_image(params["name"].as_str().unwrap_or(""), args))
+            if native && catalog::android_result(params["name"].as_str().unwrap_or(""), args) {
+                media::android_result(value)
+            } else {
+                media::result(value, native && catalog::complete_image(params["name"].as_str().unwrap_or(""), args))
+            }
         }
         _ => return failure(-32601, "Method not found"),
     };

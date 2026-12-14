@@ -15,6 +15,7 @@ use tokio::{io::{AsyncReadExt, AsyncWriteExt}, runtime::Runtime, sync::Mutex as 
 mod diagnostics;
 mod membership;
 mod storage;
+mod android_control;
 
 const PROOF_LIMIT: usize = 8 * 1024 * 1024;
 const CONTROL_CONNECTIONS: usize = 8;
@@ -354,6 +355,13 @@ impl NativeNode {
             Err(_) => return failed_call("", RpcError::before(ErrorCode::InvalidRequest, "原生请求格式无效。"), None),
         };
         let request_id = request.request_id.clone();
+        // Observation/input can wait for Android callbacks. Close must be able
+        // to reach the same peer while either call still owns its HTTP stream.
+        let independent = matches!(&request.operation, rpc::RpcOperation::Android {
+            operation: crate::android_control::AndroidOperation::Inspect { .. }
+                | crate::android_control::AndroidOperation::Execute { .. }
+                | crate::android_control::AndroidOperation::Close { .. }
+        });
         let budget = match request.validate() {
             Ok(budget) => budget,
             Err(error) => return failed_call(&request_id, error, None),
@@ -378,7 +386,7 @@ impl NativeNode {
             let result = timeout(budget, async {
                 trace.phase("membership_check");
                 check_call_state(&self.inner, &target, lease.epoch)?;
-                let cached = {
+                let cached = if independent { None } else {
                     let mut pool = self.inner.connections.lock().await;
                     let cached = pool.get(&key).cloned();
                     if cached.as_ref().is_some_and(|entry| entry.epoch != lease.epoch
@@ -394,6 +402,9 @@ impl NativeNode {
                     None => {
                         let candidate = Arc::new(connect(self.inner.clone(), &lease, &target, &mut trace).await
                             .map_err(setup_error)?);
+                        if independent {
+                            candidate
+                        } else {
                         let mut pool = self.inner.connections.lock().await;
                         // stop increments the epoch before clearing this pool.
                         // A connection completed by an earlier run cannot be
@@ -412,8 +423,13 @@ impl NativeNode {
                             pool.insert(key.clone(), candidate.clone());
                             candidate
                         }
+                        }
                     }
                 };
+                // Own this one attempt through success, timeout and waiter
+                // cancellation. It never enters or retires the shared pool.
+                let _independent = independent.then(||PendingConnection {
+                    connection:connection.connection.clone(), established:false });
                 used = Some(connection.clone());
                 trace.connection(&connection.connection);
                 trace.phase("waiting_client");
@@ -450,7 +466,7 @@ impl NativeNode {
         // A deadline while waiting for this connection's client mutex must not
         // close another request that already owns it. Only our submitted call
         // or an unusable/revoked route retires the shared connection.
-        if result.as_ref().err().is_some_and(|error|
+        if !independent && result.as_ref().err().is_some_and(|error|
             submitted.load(Ordering::Relaxed)
                 || matches!(error.code, ErrorCode::MemberRevoked | ErrorCode::ConnectionClosed)) {
             if let Some(entry) = &used {
@@ -477,6 +493,7 @@ impl NativeNode {
 
     pub fn stop(&self) -> Result<()> {
         let _guard = self.lifecycle.lock().map_err(|_| anyhow!("核心生命周期不可用。"))?;
+        self.android_control_changed();
         let running = {
             let mut state = self.inner.running.lock().map_err(|_| anyhow!("核心状态不可用。"))?;
             if state.is_some() { self.inner.run_epoch.fetch_add(1, Ordering::AcqRel); }

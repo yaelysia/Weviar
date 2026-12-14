@@ -31,6 +31,7 @@ class CoreService : Service() {
         private const val NOTIFICATION = 1001
         private const val ENABLE = "org.weviar.android.ENABLE_CONTINUOUS"
         private const val STOP = "org.weviar.android.STOP_CONNECTION"
+        private const val STOP_CONTROL = "org.weviar.android.STOP_CONTROL"
         // Service generations must finish releasing the prior core before opening another.
         private val coreWorker = Executors.newSingleThreadExecutor { Thread(it, "weviar-core") }
         @Volatile internal var instance: CoreService? = null
@@ -62,6 +63,8 @@ class CoreService : Service() {
     private lateinit var network: NetworkMonitor
     private val listeners = mutableSetOf<(JSONObject) -> Unit>()
     @Volatile private var core: NativeCore? = null // Owned by worker; network notifications only borrow it.
+    private val controlBorrow = Any()
+    @Volatile private var lastComputerUse = JSONObject()
     private var visible = false
     @Volatile private var foreground = false
     @Volatile private var continuous = false
@@ -84,7 +87,10 @@ class CoreService : Service() {
         }
     }
     private val systemState = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) { sample() }
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) ComputerUse.changed()
+            sample()
+        }
     }
 
     override fun onCreate() {
@@ -116,6 +122,11 @@ class CoreService : Service() {
     override fun onUnbind(intent: Intent): Boolean { visible = false; return true }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == STOP_CONTROL) {
+            ComputerUse.stopLocally(this)
+            if (!foreground) stopSelf(startId)
+            return if (foreground) START_STICKY else START_NOT_STICKY
+        }
         if (intent?.action == STOP) {
             submit(JSONObject().put("op", "stop")) {}
             return START_NOT_STICKY
@@ -151,6 +162,7 @@ class CoreService : Service() {
         try {
             store.setOwner(JSONObject(created.status()).getJSONObject("profile"))
             created.nativeSetStorage(NativeStorageBridge(store))
+            created.nativeSetAndroidControl(NativeAndroidControlBridge(this))
             lastStorage = store.localStatus()
             lastAuthorization = store.authorizationFingerprint()
             core = created
@@ -188,11 +200,13 @@ class CoreService : Service() {
         // Stop/closed prevents new borrowers. Drain the last FFI call so destroy
         // releases its final Rust handle before the next Service can open a core.
         drainNetworkWorker()
-        core = null
-        return try {
-            current.stop()
-            JSONObject(current.status())
-        } finally { current.destroy() }
+        return synchronized(controlBorrow) {
+            core = null
+            try {
+                current.stop()
+                JSONObject(current.status())
+            } finally { current.destroy() }
+        }
     }
 
     private fun updateSample(networkSnapshot: JSONObject) {
@@ -203,7 +217,9 @@ class CoreService : Service() {
             lastAuthorization = authorization
         }
         lastStorage = store.localStatus()
+        lastComputerUse = JSONObject().put("availability", ComputerUse.status(this))
         core?.let {
+            lastComputerUse.put("session", JSONObject(it.nativeAndroidControlStatus()))
             it.nativeUpdatePlatformStatus(lastPlatform.toString())
             lastCore = JSONObject(it.status())
         }
@@ -329,6 +345,14 @@ class CoreService : Service() {
     }
 
 
+    /** Local takeover must not wait behind a network request on the service worker. */
+    internal fun computerUseChanged() {
+        synchronized(controlBorrow) {
+            if (!closed.get()) core?.nativeAndroidControlChanged()
+        }
+        sample()
+    }
+
     internal fun submit(request: JSONObject, done: (JSONObject) -> Unit) {
         if (closed.get()) { done(failure("service_stopped")); return }
         val operation = request.optString("op")
@@ -337,6 +361,7 @@ class CoreService : Service() {
                 done(JSONObject().put("ok", true).put("result", JSONObject().put("accepted", true).put("phase", "stopping")))
                 return
             }
+            ComputerUse.changed()
             // Persist the user's stop before waiting for an already running bounded call.
             continuous = false
             preferences.edit().putBoolean("continuous", false).apply()
@@ -372,6 +397,10 @@ class CoreService : Service() {
                     val response = try {
                         val result = when (request.getString("op")) {
 
+                            "computer_status" -> JSONObject().put("availability", ComputerUse.status(this))
+                                .put("session", core?.let { JSONObject(it.nativeAndroidControlStatus()) } ?: JSONObject().put("active", false))
+                            "computer_enabled" -> ComputerUse.setEnabled(this, request.getBoolean("enabled")).let { ComputerUse.status(this) }
+                            "computer_stop" -> ComputerUse.stopLocally(this).let { ComputerUse.status(this) }
                             "storage_status" -> store.localStatus()
                             "storage_query" -> storageQuery(request)
                             "storage_grant" -> store.grant(android.net.Uri.parse(request.getString("uri")), request.getInt("flags"))
@@ -441,6 +470,7 @@ class CoreService : Service() {
             .put("foreground", foreground).put("busy", busy ?: JSONObject.NULL)
             .put("last_error", lastError ?: JSONObject.NULL).put("network_check", lastNetworkCheck))
         .put("permissions", PlatformStatus.permissions(this)).put("platform_status", lastPlatform).put("storage", lastStorage)
+        .put("computer_use", lastComputerUse)
 
     internal fun observe(listener: (JSONObject) -> Unit) { listeners.add(listener); listener(snapshot()) }
     internal fun removeObserver(listener: (JSONObject) -> Unit) { listeners.remove(listener) }
@@ -473,14 +503,17 @@ class CoreService : Service() {
         val content = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 1, Intent(this, CoreService::class.java).setAction(STOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val stopControl = PendingIntent.getService(this, 2, Intent(this, CoreService::class.java).setAction(STOP_CONTROL), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("织域持续连接").setContentText(text).setContentIntent(content).setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "停止手机控制", stopControl).build())
             .addAction(Notification.Action.Builder(null, "停止连接", stop).build()).build()
     }
 
     private fun failure(message: String) = JSONObject().put("ok", false).put("error", "operation_failed").put("message", message)
 
     override fun onDestroy() {
+        ComputerUse.changed()
         if (instance === this) instance = null
         closed.set(true)
         main.removeCallbacks(timer)

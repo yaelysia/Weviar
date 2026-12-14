@@ -214,8 +214,8 @@ impl ReadOnlyHandler for NodeHandler {
                 return Err(RpcError::before(ErrorCode::MemberRevoked, "调用成员已退役。"));
             }
             match operation {
-                RpcOperation::Storage { .. } | RpcOperation::Content { .. } =>
-                    Err(RpcError::before(ErrorCode::UnsupportedCapability,"存储由登记的专用入口处理。")),
+                RpcOperation::Storage { .. } | RpcOperation::Content { .. } | RpcOperation::Android { .. } =>
+                    Err(RpcError::before(ErrorCode::UnsupportedCapability,"该能力由登记的专用平台入口处理。")),
                 RpcOperation::DeviceStatus => node.local().map(|mut status| {
                     status["member"] = json!(local);
                     status["resources"] = node.resources(false);

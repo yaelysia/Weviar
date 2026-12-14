@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::{network::NativeNode, content::ContentOperation,
+    android_control::{AndroidControlContext, AndroidControlFuture, AndroidControlProvider},
     rpc::{ErrorCode, RpcError, MAX_RESPONSE_BYTES},
     storage::{StorageContext, StorageOperation, StorageProvider, StorageFuture, ReadRequest, WriteRequest, ReadStream, WriteStream}};
 pub use crate::storage::fd::NativeFd;
@@ -82,6 +83,19 @@ impl NativeCore {
         self.node.storage_changed();
     }
 
+    pub fn native_set_android_control(&self, provider: Box<dyn PlatformAndroidControl>) -> Result<(), CoreError> {
+        self.node.set_android_control_provider(Arc::new(ForeignAndroidControl {provider:Arc::from(provider)}))
+            .map_err(Into::into)
+    }
+
+    pub fn native_android_control_changed(&self) {
+        self.node.android_control_changed();
+    }
+
+    pub fn native_android_control_status(&self) -> Result<String, CoreError> {
+        self.node.android_control_status().map_err(Into::into)
+    }
+
     pub fn stop(&self) -> Result<(), CoreError> {
         self.node.stop().map_err(Into::into)
     }
@@ -95,11 +109,53 @@ pub trait PlatformStorage: Send + Sync {
 }
 struct ForeignStorage { provider: Arc<dyn PlatformStorage> }
 
+#[uniffi::export(callback_interface)]
+pub trait PlatformAndroidControl: Send + Sync {
+    fn control(&self, request_json: String) -> String;
+    fn stop(&self);
+}
+struct ForeignAndroidControl { provider: Arc<dyn PlatformAndroidControl> }
+impl AndroidControlProvider for ForeignAndroidControl {
+    fn control(&self, context: AndroidControlContext, operation: Value) -> AndroidControlFuture {
+        let provider = self.provider.clone();
+        let mut request = serde_json::to_value(context).expect("control context serializable");
+        request["operation"] = operation;
+        let request = request.to_string();
+        Box::pin(async move {
+            android_platform_result(tokio::task::spawn_blocking(move || provider.control(request))
+                .await.map_err(platform_error)?)
+        })
+    }
+    fn stop(&self) { self.provider.stop(); }
+}
+
 fn envelope(context: &StorageContext, operation: Value) -> String {
     let mut value = serde_json::to_value(context).expect("storage context serializable");
     value["operation"] = operation;
     serde_json::to_string(&value).expect("storage envelope serializable")
 }
+fn android_platform_result(text: String) -> Result<Value,RpcError> {
+    let result = platform_result(&text);
+    result.map_err(|mut error| {
+        // Android's platform reasons are not storage error names. Preserve the
+        // SDK's before/unknown boundary while mapping its concrete failures.
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            error.code = match value["error"]["code"].as_str().unwrap_or("") {
+                "session_ended" | "interrupted" => ErrorCode::Cancelled,
+                "deadline_exceeded" => ErrorCode::DeadlineExceeded,
+                "stale_observation" | "precondition_failed" | "busy" => ErrorCode::Conflict,
+                "accessibility_not_granted" | "sharing_disabled" | "locked" | "screen_off" |
+                "accessibility_not_connected" | "display_unavailable" | "action_unavailable" =>
+                    ErrorCode::CapabilityUnavailable,
+                "invalid_operation" | "invalid_action" | "invalid_node_ref" |
+                "invalid_coordinate" | "invalid_duration" => ErrorCode::InvalidRequest,
+                _ => error.code,
+            };
+        }
+        error
+    })
+}
+
 fn platform_error(error: impl std::fmt::Display) -> RpcError {
     RpcError::unknown(ErrorCode::Internal, format!("平台存储调用失败：{error}"))
 }
@@ -113,7 +169,8 @@ fn platform_callback_error(error: CoreError) -> RpcError {
         _ => platform_error(detail),
     }
 }
-fn platform_result(text: String) -> Result<Value,RpcError> {
+fn platform_result(text: impl AsRef<str>) -> Result<Value,RpcError> {
+    let text = text.as_ref();
     if text.len()>MAX_RESPONSE_BYTES {
         return Err(RpcError::unknown(ErrorCode::PayloadTooLarge,"平台存储响应超过限制。"));
     }
@@ -191,5 +248,26 @@ mod storage_callback_tests {
         assert_eq!(error.execution,crate::rpc::ExecutionState::Unknown);
         let error=platform_result(json!({"ok":false,"error":{"code":"payload_too_large","message":"bounded"}}).to_string()).unwrap_err();
         assert_eq!(error.code,ErrorCode::PayloadTooLarge);
+    }
+}
+
+#[cfg(test)]
+mod android_callback_tests {
+    use super::*;
+    #[test]
+    fn android_callback_errors_preserve_system_and_execution_states() {
+        for (code, expected, execution) in [
+            ("session_ended", ErrorCode::Cancelled, "not_started"),
+            ("deadline_exceeded", ErrorCode::DeadlineExceeded, "unknown"),
+            ("stale_observation", ErrorCode::Conflict, "not_started"),
+            ("locked", ErrorCode::CapabilityUnavailable, "not_started"),
+        ] {
+            let result=android_platform_result(json!({"ok":false,
+                "error":{"code":code,"message":"synthetic platform reason","execution":execution}}).to_string()).unwrap_err();
+            assert_eq!(result.code,expected);
+            assert_eq!(result.execution,if execution=="unknown" {
+                crate::rpc::ExecutionState::Unknown
+            } else {crate::rpc::ExecutionState::NotStarted});
+        }
     }
 }

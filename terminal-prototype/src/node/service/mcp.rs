@@ -330,6 +330,7 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
         return target.component_action(node, action, &Value::Object(params));
     }
     match id {
+        _ if id.starts_with("android.") => node.android_control(id, args),
         "project.workspace.get" => {
             node.project_context(args["project_id"].as_str().context("缺少项目 ID")?,
                 args["execution_device"].as_str().unwrap_or("local"), args["directory_id"].as_str().unwrap_or(""),

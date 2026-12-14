@@ -317,7 +317,8 @@ mod acceptance {
         collections::{BTreeSet, HashSet},
         fs::OpenOptions,
         net::TcpListener,
-        os::unix::fs::OpenOptionsExt,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+        io::{Read, Write},
         sync::atomic::Ordering,
         thread,
         time::{Duration, Instant},
@@ -334,6 +335,145 @@ mod acceptance {
         released_host_pid: u32,
         duration_seconds: u64,
         fixture_directory: Option<PathBuf>,
+        android_request_directory: Option<PathBuf>,
+    }
+
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AndroidFixtureRequest {
+        id: String,
+        arguments: Value,
+    }
+
+    impl AndroidFixtureRequest {
+        fn validate(&self, ticket: &str) -> Result<()> {
+            ensure!(matches!(self.id.as_str(), "android.control.open" | "android.control.status"
+                | "android.control.close" | "android.screen.inspect" | "android.input.execute"
+                | "android.input.receipt"), "fixture only accepts the six Android operations");
+            ensure!(self.arguments.is_object(), "fixture arguments must be an object");
+            if matches!(self.id.as_str(), "android.control.open" | "android.control.close" | "android.input.execute") {
+                ensure!(self.arguments["request_id"] == ticket,
+                    "mutation request_id must equal its immutable file ticket");
+            }
+            Ok(())
+        }
+    }
+
+    struct AndroidFixtureWorker {
+        ticket: String,
+        close: bool,
+        handle: thread::JoinHandle<Result<()>>,
+    }
+
+    fn android_fixture_claim(directory: &Path, ticket: &str, request: &AndroidFixtureRequest) -> Result<bool> {
+        let path = directory.join(format!("{ticket}.claimed.json"));
+        let mut marker = match OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        marker.write_all(&serde_json::to_vec(&json!({"ticket":ticket,"id":request.id,
+            "request_id":request.arguments["request_id"],"phase":"claimed","execution":"unknown"}))?)?;
+        marker.sync_all()?;
+        fs::File::open(directory)?.sync_all()?;
+        Ok(true)
+    }
+
+    fn android_fixture_poll(directory: &Path, desktop: &Arc<Node>, workers: &mut Vec<AndroidFixtureWorker>) -> Result<()> {
+        for index in (0..workers.len()).rev() {
+            if workers[index].handle.is_finished() {
+                workers.remove(index).handle.join().map_err(|_|anyhow!("Android fixture worker panicked"))??;
+            }
+        }
+        let mut paths = fs::read_dir(directory)?.map(|entry|entry.map(|v|v.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        for path in paths {
+            let Some(ticket) = path.file_name().and_then(|v|v.to_str()).and_then(|v|v.strip_suffix(".request.json")) else {continue};
+            if ticket.is_empty() || ticket.len() > 128
+                || !ticket.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'_'|b'-'))
+                || workers.iter().any(|worker|worker.ticket==ticket) { continue; }
+            let response_path = directory.join(format!("{ticket}.response.json"));
+            if response_path.exists() { continue; }
+            if directory.join(format!("{ticket}.claimed.json")).exists() {
+                // A prior process may have submitted the call. Its original ID is
+                // queryable; the fixture never retries a claimed side effect.
+                durable(&response_path,&json!({"ticket":ticket,"phase":"unknown","execution":"unknown",
+                    "error":"claimed request has no response; query the original receipt or session status"}))?;
+                continue;
+            }
+            let request = (|| -> Result<AndroidFixtureRequest> {
+                ensure!(fs::symlink_metadata(&path)?.is_file(), "fixture request must be a regular file");
+                let mut bytes=Vec::new();
+                fs::File::open(&path)?.take(weviar_core::rpc::MAX_REQUEST_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+                ensure!(bytes.len() <= weviar_core::rpc::MAX_REQUEST_BYTES, "fixture request is too large");
+                let request: AndroidFixtureRequest = serde_json::from_slice(&bytes)?;
+                request.validate(ticket)?;
+                Ok(request)
+            })();
+            let request=match request {
+                Ok(request)=>request,
+                Err(error)=>{
+                    durable(&response_path,&json!({"ticket":ticket,"phase":"completed","execution":"not_started","error":error.to_string()}))?;
+                    continue;
+                }
+            };
+            let close=request.id=="android.control.close";
+            // One ordinary call plus one close call: stopping must not queue
+            // behind a pending input, and this is not an unbounded job runner.
+            if workers.iter().any(|worker|worker.close==close) {continue;}
+            if !android_fixture_claim(directory,ticket,&request)? {continue;}
+            let ticket=ticket.to_owned();
+            let reply_ticket=ticket.clone();
+            let desktop=desktop.clone();
+            let handle=thread::Builder::new().name("android-fixture-control".into()).spawn(move || {
+                let mut host=desktop.as_ref();
+                let response=crate::capabilities::rpc(&mut host,&json!({"jsonrpc":"2.0","id":reply_ticket,
+                    "method":"tools/call","params":{"name":"call_capability","arguments":{
+                        "id":request.id,"arguments":request.arguments}}}),&desktop.version)
+                    .context("fixture MCP response missing")?;
+                durable(&response_path,&json!({"ticket":reply_ticket,"phase":"completed","response":response}))
+            })?;
+            workers.push(AndroidFixtureWorker {ticket,close,handle});
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn android_fixture_claim_is_durable_and_never_replays_an_unknown_call() -> Result<()> {
+        let directory=tempfile::tempdir()?;
+        let request: AndroidFixtureRequest=serde_json::from_value(json!({
+            "id":"android.input.execute","arguments":{"request_id":"original"}
+        }))?;
+        request.validate("original")?;
+        assert!(android_fixture_claim(directory.path(),"original",&request)?);
+        assert!(!android_fixture_claim(directory.path(),"original",&request)?);
+        let marker: Value=serde_json::from_reader(fs::File::open(directory.path().join("original.claimed.json"))?)?;
+        assert_eq!(marker["request_id"],"original");
+        assert_eq!(marker["execution"],"unknown");
+        assert!(!directory.path().join("original.response.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn android_fixture_rejects_general_management_and_changed_mutation_ids() -> Result<()> {
+        for id in ["terminal.command.run","storage.copy","android.future.operation"] {
+            let request: AndroidFixtureRequest=serde_json::from_value(json!({"id":id,"arguments":{}}))?;
+            assert!(request.validate("ticket").is_err());
+        }
+        let request: AndroidFixtureRequest=serde_json::from_value(json!({
+            "id":"android.control.open","arguments":{"request_id":"different"}
+        }))?;
+        assert!(request.validate("ticket").is_err());
+        let query: AndroidFixtureRequest=serde_json::from_value(json!({
+            "id":"android.input.receipt","arguments":{"original_request_id":"original"}
+        }))?;
+        query.validate("new-query-ticket")?;
+        assert!(serde_json::from_value::<AndroidFixtureRequest>(json!({
+            "id":"android.control.status","arguments":{},"owner_account":"other"
+        })).is_err());
+        Ok(())
     }
 
     struct Session {
@@ -378,6 +518,12 @@ mod acceptance {
         if let Some(directory) = &fixture_directory {
             ensure!(directory.is_dir() && directory.starts_with(&root) && directory != &root,
                 "fixture objects must remain in a project directory");
+        }
+        let android_request_directory=fixture.android_request_directory.as_ref().map(|p|p.canonicalize()).transpose()?;
+        if let Some(directory)=&android_request_directory {
+            ensure!(directory.is_dir() && directory.starts_with(&root) && directory != &root
+                && fs::metadata(directory)?.permissions().mode() & 0o077 == 0,
+                "Android requests must use a private project directory");
         }
         ensure!(state != host_state, "desktop and native state must be separate");
         ensure!((1..=1800).contains(&fixture.duration_seconds), "fixture duration must be 1..1800 seconds");
@@ -462,13 +608,20 @@ mod acceptance {
             durable(&status_path, &json!({"phase":"running","pid":std::process::id(),"owner":owner,
                 "peers":peers,"fixture_objects":fixture_objects,"duration_seconds":fixture.duration_seconds,"native":live}))?;
 
+            let mut android_workers=Vec::new();
             let reason = loop {
                 if stop_path.exists() {break "requested_stop";}
                 if started.elapsed() >= Duration::from_secs(fixture.duration_seconds) {break "deadline";}
+                if let Some(directory)=&android_request_directory {
+                    android_fixture_poll(directory,&desktop,&mut android_workers)?;
+                }
                 thread::sleep(Duration::from_millis(200));
             };
             // Closing the listener does not replay or erase accepted transfer
             // jobs. Their normal TaskRef/cancel/receipt contract remains intact.
+            for worker in android_workers {
+                worker.handle.join().map_err(|_|anyhow!("Android fixture worker panicked"))??;
+            }
             session.stop()?;
             let stopped: Value = serde_json::from_str(&native.status()?)?;
             durable(&status_path, &json!({"phase":"stopped","reason":reason,"pid":std::process::id(),

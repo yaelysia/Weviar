@@ -727,13 +727,14 @@ internal class StorageStore private constructor(private val context: Context) {
         val wire = response.optJSONObject("response")
         if (wire?.optString("status") == "ok") {
             val result = wire.optJSONObject("result")
-            record.put("latest", result ?: JSONObject.NULL)
             val actualTask = result?.optJSONObject("task")
             if (actualTask != null && (!result.has("found") || result.optBoolean("found"))) {
                 val previous = record.optJSONObject("task")
                 if (previous != null && canonical(previous) != canonical(actualTask)) fail("permission_denied", "执行端返回了不同归属的任务，原任务引用已保留。")
                 record.put("task", actualTask).put("state", "accepted")
             }
+            record.put("latest", result ?: JSONObject.NULL)
+            record.remove("query_error")
         }
         else record.put("query_error", wire?.opt("error") ?: JSONObject.NULL)
         save()

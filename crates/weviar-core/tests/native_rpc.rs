@@ -593,3 +593,39 @@ async fn signed_member_relay_forwards_end_to_end_tls_but_cannot_impersonate_eith
         }
     }
 }
+
+#[tokio::test]
+async fn android_rpc_uses_authenticated_caller_and_revocation_ends_session() {
+    use weviar_core::android_control::{AndroidControlContext, AndroidControlDispatcher,
+        AndroidControlFuture, AndroidControlProvider, AndroidOperation};
+    struct Provider {seen:std::sync::Mutex<Vec<AndroidControlContext>>,stops:AtomicUsize}
+    impl AndroidControlProvider for Provider {
+        fn control(&self, context:AndroidControlContext, operation:serde_json::Value)->AndroidControlFuture {
+            self.seen.lock().unwrap().push(context);
+            assert_eq!(operation["method"],"status");
+            Box::pin(async {Ok(json!({"supported":true,"granted":true,"enabled":true,"available":true,"locked":false}))})
+        }
+        fn stop(&self) {self.stops.fetch_add(1,Ordering::SeqCst);}
+    }
+    let fixture=Fixture::new();let trust=fixture.trust();let temp=tempfile::tempdir().unwrap();
+    let platform=Arc::new(Provider {seen:std::sync::Mutex::new(Vec::new()),stops:AtomicUsize::new(0)});
+    let control=Arc::new(AndroidControlDispatcher::new(temp.path(),platform.clone()).unwrap());
+    let dispatcher=snapshot_dispatcher();dispatcher.set_android_control(control.clone()).unwrap();
+    let (client,server)=fixture.pair(trust.clone()).await;
+    let service=tokio::spawn(rpc::serve(server,dispatcher,trust.clone()));
+    let mut client=RpcClient::connect(client,trust.clone()).await.unwrap();
+    let response=client.call(RpcRequest::new("android-open".into(),
+        RpcOperation::Android {operation:AndroidOperation::Open},Duration::from_secs(3))).await.unwrap();
+    assert!(matches!(response,RpcResponse::Ok {..}));
+    let seen=platform.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(),1);assert_eq!(seen[0].member,fixture.member(0));
+    assert_eq!(seen[0].owner_account,"fixture-account");assert_eq!(seen[0].request_id,"android-open");
+    assert!(control.local_status().get("session_id").is_none());
+    let proof=fixture.proof.changed(&fixture.member(0),
+        Change::Remove(Instance::from(&fixture.profiles[0])),&fixture.signer).unwrap();
+    trust.update_verified_view(&proof.verify().unwrap()).unwrap();
+    let ended=timeout(Duration::from_secs(2),service).await.unwrap().unwrap().unwrap_err();
+    assert!(ended.to_string().contains("撤权"),"{ended}");
+    assert_eq!(control.local_status()["active"],false);
+    assert_eq!(platform.stops.load(Ordering::SeqCst),1);
+}

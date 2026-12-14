@@ -992,6 +992,15 @@ async function saveCloudPolicy(event){
     }finally{editing.saving=false;if(cloudEditing===editing)submit.disabled=false;}
 }
 
+let androidControlPanel = null;
+function openAndroidControl(peer, source) {
+    if (!androidControlPanel) androidControlPanel = WeviarAndroidControl.create({
+        call: (id, args) => api({action:'android-control',id,arguments:args})
+    });
+    androidControlPanel.open({device:peer.endpoint,connection:peer.connection,
+        member:source?.member,incarnation:source?.incarnation,name:source?.name || peerName(peer)});
+}
+
 function renderDevice() {
     const peer = findPeer(layout.selected);
     const local = snapshot.local;
@@ -1047,7 +1056,8 @@ function renderDevice() {
     const canBrowse = isLocal || Boolean(storage?.connection);
     $('device-terminal').disabled = Boolean(operation) || !(peer || (isLocal && sessions));
     const ssh = source?.capabilities?.includes('terminal.ssh');
-    updateList('capabilities', [layout.selected, peer?.connection, name, offers, nativeConsole, nativeHistory, sessions, codexDelegate, canOperate, ssh, canBrowse, storage?.connection, Boolean(operation)], () => {
+    const phoneControl = (peer?.result?.node || peer?.last_node)?.capabilities?.includes('android.screen.inspect');
+    updateList('capabilities', [layout.selected, peer?.connection, name, offers, nativeConsole, nativeHistory, sessions, codexDelegate, canOperate, ssh, phoneControl, canBrowse, storage?.connection, Boolean(operation)], () => {
         const rows = [];
         if (sessions) {
             const manage = canOperate ? button('管理会话', () => openTab('sessions', peer || {endpoint: LOCAL, name})) : null;
@@ -1059,6 +1069,11 @@ function renderDevice() {
             rows.push(capability('SSH 终端', '在本机打开系统终端，命令在 ' + name + ' 上运行。', open));
         } else if (ssh) {
             rows.push(capability('SSH 终端', '允许已授权的设备连接。'));
+        }
+        if (phoneControl) {
+            const control = button('手机控制', () => openAndroidControl(peer, source));
+            control.disabled = !peer?.connection;
+            rows.push(capability('Android 控制', '观察屏幕和元素，在已开启会话中操作手机。', control));
         }
         if (canBrowse) rows.push(capability('跨设备存储', '浏览目录，跨节点复制文件。', button('浏览', () => openDeviceStorage(layout.selected, undefined, storage?.connection))));
         for (const id of offers) {

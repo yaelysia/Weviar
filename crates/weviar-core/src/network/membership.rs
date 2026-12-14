@@ -188,6 +188,7 @@ fn commit(inner: &Inner, incoming: Proof, first_adoption: bool, sender: Option<&
 async fn applied(inner: &Inner) -> Result<()> {
     let active = inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?.active.clone();
     let local_active = active.contains(&MemberRef::from(&inner.profile));
+    if let Some(control) = inner.dispatcher.android_control() { control.retain_members(&active, local_active); }
     inner.connections.lock().await.retain(|_, entry| {
         let keep = local_active && active.contains(&entry.member)
             && entry.via_member.as_ref().is_none_or(|relay|active.contains(relay));

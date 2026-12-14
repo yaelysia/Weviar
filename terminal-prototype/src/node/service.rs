@@ -620,6 +620,7 @@ impl Node {
         let id = v["endpoint"].as_str().unwrap_or("");
         if op.starts_with("mesh-") { return self.mesh_operation(op,v); }
         match op {
+            "android-control" => self.android_control(str_field(v, "id")?, &v["arguments"]),
             "project-list" => self.project_list(None),
             "project-create" | "project-rename" | "project-remove" | "project-directory-add"
             | "project-directory-update" | "project-directory-remove" => {
@@ -1059,6 +1060,7 @@ mod project_agents;
 mod membership;
 mod native;
 mod native_storage;
+mod native_android;
 
 impl capabilities::Host for &Node {
     fn native_catalog(&self) -> bool { true }

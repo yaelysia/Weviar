@@ -12,6 +12,7 @@
 <link rel="stylesheet" href="/projects.css">
 <script src="/storage.js" defer></script>
 <script src="/projects.js" defer></script>
+<script src="/android-control.js" defer></script>
 <script src="/nodes.js" defer></script>
 <script src="/management.js" defer></script>
 </head>
@@ -443,5 +444,32 @@
   <div class="command-search"><label for="command-query">快捷命令</label><input id="command-query" type="search" role="combobox" aria-expanded="true" aria-controls="command-list" autocomplete="off" placeholder="搜索页面、设备或操作…" autofocus><kbd>Esc</kbd></div>
   <div id="command-list" role="listbox" aria-label="匹配的命令"></div>
 </dialog>
+
+<dialog id="android-control-dialog" aria-labelledby="android-title">
+  <header class="section-head"><h2 id="android-title">手机控制</h2><button id="android-dismiss" type="button">关闭面板</button></header>
+  <p id="android-status" class="notice" role="status">正在查询控制状态。</p>
+  <div class="actions android-toolbar">
+    <button id="android-open" type="button" class="primary">开启控制</button>
+    <button id="android-stop" type="button" class="danger">停止控制</button>
+    <button id="android-query-status" type="button">查询会话</button>
+    <button id="android-refresh" type="button">读取屏幕</button>
+    <button id="android-back" type="button">返回</button>
+    <button id="android-home" type="button">主页</button>
+    <button id="android-recents" type="button">最近任务</button>
+  </div>
+  <p id="android-observation" class="quiet"></p>
+  <div class="android-control-body">
+    <div class="android-picture"><img id="android-image" alt="本次 Android 观察截图" hidden><p id="android-image-note" class="quiet"></p></div>
+    <div class="android-elements">
+      <label for="android-nodes">当前观察中的元素</label><select id="android-nodes" size="12"></select>
+      <div class="actions"><button id="android-click" type="button">点击元素</button><button id="android-long-click" type="button">长按元素</button>
+        <button id="android-forward" type="button">向前滚动</button><button id="android-backward" type="button">向后滚动</button></div>
+      <label for="android-text">设置所选输入框的文字</label><textarea id="android-text" rows="3" maxlength="16384"></textarea>
+      <button id="android-set-text" type="button">输入文字</button>
+    </div>
+  </div>
+  <footer class="android-receipt"><span id="android-last" class="mono">尚无输入回执</span><button id="android-receipt" type="button">查询原回执</button></footer>
+</dialog>
+
 </body>
 </html>

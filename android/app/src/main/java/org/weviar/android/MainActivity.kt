@@ -19,7 +19,6 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.text.format.Formatter
 import android.view.View
-import android.view.WindowInsets
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -112,7 +111,7 @@ class MainActivity : Activity() {
         cancelJoin = button("取消申请", R.id.join_cancel) { send("cancel_join_request") }
         refresh = button("刷新成员状态", R.id.member_refresh) { send("refresh_membership") }
         devices = text(size = 14f)
-        button("文件与内容", View.NO_ID) { startActivity(Intent(this, StorageActivity::class.java)) }
+        button("打开手机控制", View.NO_ID) { startActivity(Intent(this, ComputerUseActivity::class.java)) }
         text("本机状态", 20f)
         metrics = text(identifier = R.id.device_status)
         text("运行权限", 20f)
@@ -122,14 +121,9 @@ class MainActivity : Activity() {
         }
         text("关闭页面后，只有已开启的持续连接会继续运行。系统仍可能限制后台网络；离线会保留成员身份。", 14f)
         errors = text(size = 14f)
-        setContentView(ScrollView(this).apply {
+        AndroidNavigation.setContent(this, "device", ScrollView(this).apply {
             isFillViewport = true
             addView(content)
-            setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                insets
-            }
         })
     }
 

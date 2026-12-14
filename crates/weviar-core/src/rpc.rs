@@ -3,6 +3,7 @@
 //! There is no URL proxy, account selector,
 //! shell operation, automatic reconnect, or replay of an uncertain request.
 use crate::{content::ContentOperation, identity::MemberRef,
+    android_control::{AndroidOperation, AndroidControlContext, AndroidControlDispatcher},
     storage::{StorageContext, StorageDispatcher, StorageOperation, data::{self, HttpBody}},
     tls::{AuthenticatedIo, AuthenticatedSession, NativeTrust}};
 use anyhow::{ensure, Context, Result};
@@ -39,6 +40,8 @@ pub enum RpcOperation {
     Storage { operation: StorageOperation },
     #[serde(rename = "content")]
     Content { operation: ContentOperation },
+    #[serde(rename = "android")]
+    Android { operation: AndroidOperation },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -255,7 +258,7 @@ impl ReadOnlyHandler for SnapshotHandler {
                 RpcOperation::DescribeCapability { id } => snapshot.capabilities.into_iter()
                     .find(|value| value.get("id").and_then(Value::as_str) == Some(id.as_str()))
                     .ok_or_else(|| RpcError::before(ErrorCode::UnsupportedCapability, "该能力未登记。")),
-                RpcOperation::Storage { .. } | RpcOperation::Content { .. } =>
+                RpcOperation::Storage { .. } | RpcOperation::Content { .. } | RpcOperation::Android { .. } =>
                     Err(RpcError::before(ErrorCode::UnsupportedCapability, "存储能力未登记。")),
             }
         })
@@ -266,13 +269,14 @@ pub struct Dispatcher {
     owner_account: String,
     handler: Arc<dyn ReadOnlyHandler>,
     storage: RwLock<Option<Arc<StorageDispatcher>>>,
+    android_control: RwLock<Option<Arc<AndroidControlDispatcher>>>,
 }
 
 impl Dispatcher {
     pub fn new(owner_account: String, handler: Arc<dyn ReadOnlyHandler>) -> Result<Self> {
         ensure!(!owner_account.is_empty() && owner_account.len() <= 256
             && !owner_account.chars().any(char::is_control), "缺少本机执行账户。");
-        Ok(Self { owner_account, handler, storage: RwLock::new(None) })
+        Ok(Self { owner_account, handler, storage: RwLock::new(None), android_control: RwLock::new(None) })
     }
 
     pub fn owner_account(&self) -> &str { &self.owner_account }
@@ -286,12 +290,22 @@ impl Dispatcher {
         self.storage.read().ok().and_then(|value| value.clone())
     }
 
+    pub fn set_android_control(&self, provider: Arc<AndroidControlDispatcher>) -> Result<()> {
+        let mut current = self.android_control.write().map_err(|_| anyhow::anyhow!("控制能力登记不可用。"))?;
+        if let Some(previous) = current.replace(provider) { previous.changed(); }
+        Ok(())
+    }
+    pub fn android_control(&self) -> Option<Arc<AndroidControlDispatcher>> {
+        self.android_control.read().ok().and_then(|value| value.clone())
+    }
+
     async fn dispatch(&self, session: &AuthenticatedSession, trust: &NativeTrust,
         request: RpcRequest) -> RpcResponse
     {
         let request_id = if request.request_id.len() <= 128 { request.request_id.clone() } else { String::new() };
         let failure = |error| RpcResponse::failure(request_id.clone(), &self.owner_account, error);
         if !trust.is_current(session) {
+            if let Some(control) = self.android_control() { control.revoke_member(session.peer()); }
             return failure(RpcError::before(ErrorCode::MemberRevoked, "调用成员已撤权。"));
         }
         let budget = match request.validate() { Ok(budget) => budget, Err(error) => return failure(error) };
@@ -300,6 +314,10 @@ impl Dispatcher {
             owner_account: context.owner_account.clone(), request_id: request.request_id.clone(),
             deadline_unix_ms: request.deadline_unix_ms };
         let storage = self.storage();
+        let android = self.android_control();
+        let android_context = AndroidControlContext { member:context.member.clone(),
+            owner_account:context.owner_account.clone(), request_id:request.request_id.clone(),
+            deadline_unix_ms:request.deadline_unix_ms, control_generation:None };
         let result = match timeout(budget, async {
             match request.operation {
                 RpcOperation::Storage { operation } => match storage {
@@ -310,6 +328,10 @@ impl Dispatcher {
                     Some(storage) => storage.content(storage_context, operation).await,
                     None => Err(RpcError::before(ErrorCode::UnsupportedCapability, "内容能力未登记。")),
                 },
+                RpcOperation::Android { operation } => match android {
+                    Some(control) => control.control(android_context, operation).await,
+                    None => Err(RpcError::before(ErrorCode::UnsupportedCapability, "Android 控制能力未登记。")),
+                },
                 operation => self.handler.call(context, operation).await,
             }
         }).await {
@@ -317,6 +339,7 @@ impl Dispatcher {
             Err(_) => Err(RpcError::unknown(ErrorCode::DeadlineExceeded, "请求执行超时，未自动重放。")),
         };
         if !trust.is_current(session) {
+            if let Some(control) = self.android_control() { control.revoke_member(session.peer()); }
             return failure(RpcError::unknown(ErrorCode::MemberRevoked, "请求期间成员已撤权。"));
         }
         match result {
@@ -404,6 +427,7 @@ where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     ensure!(trust.is_current(&session), "原生连接成员已撤权。");
     let context = session.clone();
     let handler_trust = trust.clone();
+    let android = dispatcher.android_control();
     let service = hyper::service::service_fn(move |request| {
         let dispatcher = dispatcher.clone();
         let context = context.clone();
@@ -416,9 +440,23 @@ where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     tokio::pin!(connection);
     loop {
         tokio::select! {
-            result = &mut connection => return Ok(result?),
+            result = &mut connection => {
+                // The peer's trust watcher may close HTTP before this task
+                // selects its own watch notification. Retire the Android
+                // session on this exit too; an ordinary disconnect keeps it.
+                let current = trust.is_current(&session);
+                if !current {
+                    if let Some(control) = &android { control.revoke_member(session.peer()); }
+                }
+                ensure!(current, "原生连接成员已撤权。");
+                return Ok(result?);
+            }
             update = changes.changed() => {
-                ensure!(update.is_ok() && trust.is_current(&session), "原生连接成员已撤权。");
+                let current = update.is_ok() && trust.is_current(&session);
+                if !current {
+                    if let Some(control) = &android { control.revoke_member(session.peer()); }
+                }
+                ensure!(current, "原生连接成员已撤权。");
             }
         }
     }

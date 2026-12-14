@@ -131,6 +131,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/console-ui.js" => ("console-ui.js", "application/javascript"),
         "/projects.css" => ("projects.css", "text/css"),
         "/nodes.js" => ("nodes.js", "application/javascript"),
+        "/android-control.js" => ("android-control.js", "application/javascript"),
         "/storage.css" => ("storage.css", "text/css"),
         "/resources.css" => ("resources.css", "text/css"),
         "/storage.js" => ("storage.js", "application/javascript"),
@@ -245,7 +246,9 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
             if path != "/api/nodes" {
                 return reject(404, "入口不存在。");
             }
-            SMALL
+            // Android text input is bounded by the native 64 KiB request limit.
+            // Other browser actions retain SMALL after the action is decoded.
+            weviar_core::rpc::MAX_REQUEST_BYTES
         }
     };
     if !media(h) {
@@ -256,6 +259,10 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
         Ok(v) => v,
         Err(e) => return reject(400, e),
     };
+    if path == "/api/nodes" && data["action"] != "android-control"
+        && header(h, "content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) > SMALL {
+        return reject(400, "请求长度无效。");
+    }
     if mcp {
         if !data.is_object() || data["jsonrpc"] != "2.0" {
             return reject(400, "仅接受 JSON-RPC 对象。");
@@ -331,6 +338,8 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
             )
         )
     };
+    let wake = wake && !(data["action"] == "android-control"
+        && matches!(data["id"].as_str(), Some("android.control.status" | "android.screen.inspect" | "android.input.receipt")));
     let target = path == "/api/node-manage";
     let res = blocking(move || {
         if target {
@@ -826,6 +835,7 @@ mod tests {
         assert!(!token(Some("prefix-fixture"), "fixture"));
         assert!(!token(None, "fixture"));
         assert!(asset("/nodes.js").is_some());
+        assert!(asset("/android-control.js").is_some());
         assert!(asset("/../nodes.js").is_none());
         assert!(asset("/nodes.js?other=1").is_none());
     }

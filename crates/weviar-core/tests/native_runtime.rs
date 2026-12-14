@@ -247,3 +247,68 @@ fn stopping_during_tls_setup_keeps_evidence_and_cannot_fill_the_new_pool() {
     runtime.block_on(server).unwrap();
     runtime.block_on(endpoint.close());
 }
+
+#[test]
+fn android_close_reaches_peer_while_input_or_inspect_waits_on_another_stream() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use weviar_core::android_control::{AndroidControlContext, AndroidControlFuture, AndroidControlProvider, AndroidOperation};
+    struct Provider { started:Mutex<mpsc::Sender<String>>, release:Arc<tokio::sync::Notify> }
+    impl AndroidControlProvider for Provider {
+        fn control(&self,_context:AndroidControlContext,operation:Value)->AndroidControlFuture {
+            let method=operation["method"].as_str().unwrap().to_owned();
+            if method=="status" {
+                return Box::pin(async {Ok(json!({"supported":true,"granted":true,"enabled":true,"available":true,"locked":false}))});
+            }
+            self.started.lock().unwrap().send(method.clone()).unwrap();
+            let release=self.release.clone();
+            Box::pin(async move {
+                release.notified().await;
+                Ok(if method=="execute" {json!({"state":"cancelled"})}
+                    else {json!({"observation_id":"fixture","nodes":[],"partial":true})})
+            })
+        }
+        fn stop(&self) { self.release.notify_one(); }
+    }
+    fn android_call(node:&NativeNode,target:&CallTarget,id:&str,op:AndroidOperation,budget:u64)->Value {
+        let request=RpcRequest::new(id.into(),RpcOperation::Android {operation:op},Duration::from_secs(budget));
+        serde_json::from_str(&node.call(&serde_json::to_string(target).unwrap(),
+            &serde_json::to_string(&request).unwrap()).unwrap()).unwrap()
+    }
+    let temp=tempfile::tempdir().unwrap();let left_dir=temp.path().join("left");let right_dir=temp.path().join("right");
+    let left=NativeNode::open(left_dir.to_str().unwrap(),"control caller").unwrap();
+    let right=NativeNode::open(right_dir.to_str().unwrap(),"control platform").unwrap();
+    let local=profile(&left);let remote=profile(&right);let signer=signer(&left_dir);
+    let proof=Proof::create(local.clone(),&signer).unwrap()
+        .changed(&MemberRef::from(&local),Change::Include(remote),&signer).unwrap();
+    let proof=serde_json::to_string(&proof).unwrap();
+    left.install_roster(&proof).unwrap();right.install_roster(&proof).unwrap();
+    let (tx,rx)=mpsc::channel();
+    let release=Arc::new(tokio::sync::Notify::new());
+    right.set_android_control_provider(Arc::new(Provider {started:Mutex::new(tx),release:release.clone()})).unwrap();
+    right.start(r#"{"direct_only":true}"#).unwrap();left.start(r#"{"direct_only":true}"#).unwrap();
+    let target=direct_target(&right);
+    assert_direct_status(&call(&left,&target,"warm-pool"),&target.member);
+    for kind in ["execute","inspect"] {
+        let opened=android_call(&left,&target,&format!("open-{kind}"),AndroidOperation::Open,5);
+        assert_eq!(opened["response"]["status"],"ok","{opened}");
+        let session=opened["response"]["result"]["session_id"].as_str().unwrap().to_owned();
+        let operation=if kind=="execute" {serde_json::from_value(json!({
+            "method":"android.input.execute","session_id":session,"observation_id":"fixture",
+            "actions":[{"kind":"tap","x":1,"y":2}]})).unwrap()}
+            else {AndroidOperation::Inspect {max_nodes:1,max_depth:1,screenshot:true}};
+        let caller=left.clone();let selected=target.clone();let id=format!("waiting-{kind}");
+        let pending=thread::spawn(move||android_call(&caller,&selected,&id,operation,8));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(),kind);
+        let closed=android_call(&left,&target,&format!("close-{kind}"),AndroidOperation::Close {session_id:session},3);
+        // Release even a failing regression so its synthetic request and node
+        // cannot remain blocked after the assertion.
+        if closed["response"]["status"]!="ok" {release.notify_one();}
+        let finished=pending.join().unwrap();
+        assert_eq!(closed["response"]["status"],"ok","close waited behind {kind}: {closed}");
+        assert_eq!(closed["response"]["result"]["state"],"closed");
+        assert_eq!(finished["response"]["status"],"ok","{finished}");
+        if kind=="execute" {assert_eq!(finished["response"]["result"]["state"],"cancelled");}
+        assert_eq!(serde_json::from_str::<Value>(&right.android_control_status().unwrap()).unwrap()["active"],false);
+    }
+    left.stop().unwrap();right.stop().unwrap();
+}

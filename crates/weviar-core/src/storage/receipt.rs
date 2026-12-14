@@ -1,22 +1,14 @@
 //! Durable request claims. A pending claim is deliberately not replayable:
 //! a crash may have crossed the platform side effect before its receipt arrived.
 use super::{data::{DataReceipt, DataState}, identifier, invalid, StorageContext, StorageOperation, StorageProvider};
-use crate::{content::ContentOperation, identity::{self, MemberRef}, rpc::{ErrorCode, RpcError, MAX_RESPONSE_BYTES}};
-use anyhow::{ensure, Context, Result};
+use crate::{content::ContentOperation, identity::MemberRef, rpc::{ErrorCode, RpcError, MAX_RESPONSE_BYTES},
+    request_receipt::{digest, persist, read_record, Record}};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, io::Write, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Record {
-    version: u8,
-    caller: MemberRef,
-    request_id: String,
-    fingerprint: String,
-    response: Option<std::result::Result<Value, RpcError>>,
-}
 #[derive(Serialize, Deserialize)]
 struct IntentIndex { request_id: String, fingerprint: String }
 
@@ -34,44 +26,6 @@ pub struct StorageDispatcher {
 
 fn internal(error: impl std::fmt::Display) -> RpcError {
     RpcError::unknown(ErrorCode::Internal, format!("存储收据不可用：{error}"))
-}
-fn digest(value: &impl Serialize) -> Result<String> {
-    // serde_json's Value map is sorted unless preserve_order is requested by a
-    // consumer. Sort recursively so a consumer feature cannot change dedup.
-    fn canonical(value: Value) -> Value {
-        match value {
-            Value::Object(values) => {
-                let ordered: BTreeMap<_, _> = values.into_iter().map(|(k,v)| (k,canonical(v))).collect();
-                Value::Object(ordered.into_iter().collect())
-            }
-            Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
-            value => value,
-        }
-    }
-    Ok(identity::hex(&Sha256::digest(serde_json::to_vec(&canonical(serde_json::to_value(value)?))?)))
-}
-fn persist(path: &Path, value: &impl Serialize) -> Result<()> {
-    let parent = path.parent().context("收据目录无效。")?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    #[cfg(unix)] {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    serde_json::to_writer(&mut temp, value)?;
-    temp.flush()?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    #[cfg(unix)] fs::File::open(parent)?.sync_all()?;
-    Ok(())
-}
-fn read_record(path: &Path) -> Result<Option<Record>> {
-    if !path.try_exists()? { return Ok(None); }
-    ensure!(fs::metadata(path)?.len() <= (MAX_RESPONSE_BYTES + 16 * 1024) as u64, "收据超过限制。");
-    let bytes = fs::read(path)?;
-    ensure!(bytes.len() <= MAX_RESPONSE_BYTES + 16 * 1024, "收据超过限制。");
-    let record: Record = serde_json::from_slice(&bytes)?;
-    ensure!(record.version == 1, "收据版本不受支持。");
-    Ok(Some(record))
 }
 impl StorageDispatcher {
     pub fn new(local: MemberRef, state_dir: impl AsRef<Path>, provider: Arc<dyn StorageProvider>) -> Result<Self> {
@@ -241,4 +195,37 @@ impl StorageDispatcher {
 pub(crate) struct ActiveWrite { storage: Arc<StorageDispatcher>, key: String }
 impl Drop for ActiveWrite {
     fn drop(&mut self) { if let Ok(mut active) = self.storage.active_writes.lock() { active.remove(&self.key); } }
+}
+
+#[cfg(test)]
+mod shared_journal_tests {
+    use super::*;
+    use crate::storage::{ReadRequest, ReadStream, StorageFuture, WriteRequest, WriteStream};
+    struct UnusedProvider;
+    impl StorageProvider for UnusedProvider {
+        fn control(&self, _: StorageContext, _: StorageOperation) -> StorageFuture { panic!("journal test never calls platform") }
+        fn open_read(&self, _: StorageContext, _: ReadRequest) -> StorageFuture<ReadStream> { panic!("unused") }
+        fn open_write(&self, _: StorageContext, _: WriteRequest) -> StorageFuture<WriteStream> { panic!("unused") }
+    }
+    #[test]
+    fn shared_receipt_primitives_preserve_storage_pending_complete_and_caller_keys() {
+        let temp=tempfile::tempdir().unwrap();
+        let member=MemberRef {endpoint:"11".repeat(32),member:"22".repeat(32),incarnation:"33".repeat(16)};
+        let context=StorageContext {member:member.clone(),owner_account:"fixture".into(),
+            request_id:"original".into(),deadline_unix_ms:1};
+        let storage=StorageDispatcher::new(member.clone(),temp.path(),Arc::new(UnusedProvider)).unwrap();
+        let operation=json!({"storage":{"method":"fixture","nested":{"b":2,"a":1}}});
+        assert!(matches!(storage.claim(&context,&operation).unwrap(),Claim::New));
+        drop(storage);
+        let storage=StorageDispatcher::new(member,temp.path(),Arc::new(UnusedProvider)).unwrap();
+        assert!(matches!(storage.claim(&context,&operation).unwrap(),
+            Claim::Existing(Err(RpcError {code:ErrorCode::ResultUnknown,..}))));
+        assert_eq!(storage.claim(&context,&json!({"changed":true})).err().unwrap().code,ErrorCode::RequestConflict);
+        let completed=json!({"state":"completed","object":"original-object"});
+        storage.complete(&context,Ok(completed.clone())).unwrap();
+        assert!(matches!(storage.claim(&context,&operation).unwrap(),Claim::Existing(Ok(value)) if value==completed));
+        let mut other=context.clone();other.member.incarnation="44".repeat(16);
+        assert!(matches!(storage.claim(&other,&operation).unwrap(),Claim::New));
+        assert!(temp.path().join("native-storage-receipts").is_dir());
+    }
 }
