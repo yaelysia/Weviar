@@ -144,9 +144,11 @@ def main():
         signature = run_sdk(args.apksigner, "verify", "--verbose", "--print-certs", args.apk)
         signer = signer_digest(signature, args.signer_sha256)
         libraries = native_payloads(args.apk, args.abi, args.page_size)
+        digest = hashlib.sha256()
         with args.apk.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        print(json.dumps({"ok": True, "apk": str(args.apk), "sha256": digest,
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        print(json.dumps({"ok": True, "apk": str(args.apk), "sha256": digest.hexdigest(),
                           "metadata": metadata, "signer_sha256": signer,
                           "page_size": args.page_size, "native_libraries": libraries},
                          ensure_ascii=False, indent=2))

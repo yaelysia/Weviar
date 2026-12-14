@@ -98,7 +98,7 @@ export CARGO_BUILD_JOBS=1
 WEVIAR_ANDROID_ABI=arm64-v8a sh android/build-native.sh
 ```
 
-自定义 Rust 安装同时提供 `PATH`、`CARGO_HOME` 和 `RUSTUP_HOME`；须已有对应的 `aarch64-linux-android` 或 `x86_64-linux-android` target。脚本固定 Cargo.lock，输出 `android/app/build/generated/weviarCore` 下的 `jniLibs` 和 `kotlin`。可用 `WEVIAR_ANDROID_OUT`、`CARGO_TARGET_DIR` 指定工作区内产物和缓存目录，`WEVIAR_ANDROID_PROFILE` 选择 release 或 dev。生成文件不提交 Git。
+自定义 Rust 安装同时提供 `PATH`、`CARGO_HOME` 和 `RUSTUP_HOME`；须已有对应的 `aarch64-linux-android` 或 `x86_64-linux-android` target。脚本固定 Cargo.lock，输出 `android/app/build/generated/weviarCore` 下的 `jniLibs` 和 `kotlin`。可用 `WEVIAR_ANDROID_OUT`、`CARGO_TARGET_DIR` 指定工作区内产物和缓存目录，`WEVIAR_ANDROID_PROFILE` 选择 release 或 dev。生成文件不提交 Git。目标原生库构建时将源码、Cargo 依赖和编译缓存路径映射为通用目录，避免 APK 的 Rust 错误位置携带私有构建目录；调用者的 Rust 编译选项保留，宿主绑定生成不使用这些新增映射。
 
 ### Release 签名与升级
 

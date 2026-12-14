@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 manifest="$repo_dir/crates/weviar-core/Cargo.toml"
 ndk_dir=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
 if [ -z "$ndk_dir" ]; then
@@ -41,8 +41,33 @@ case "$profile" in
 esac
 output_dir=${WEVIAR_ANDROID_OUT:-"$repo_dir/android/app/build/generated/weviarCore"}
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$repo_dir/android/build/cargo"}
+# Keep private source/cache directories out of Rust panic locations in the APK.
+# Encoded flags preserve a remap path containing spaces as one rustc argument.
+cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
+mkdir -p "$cargo_home" "$CARGO_TARGET_DIR"
+cargo_home=$(CDPATH= cd -- "$cargo_home" && pwd -P)
+cargo_target_dir=$(CDPATH= cd -- "$CARGO_TARGET_DIR" && pwd -P)
+flag_separator=$(printf '\037')
+if [ "${CARGO_ENCODED_RUSTFLAGS+x}" = x ]; then
+    native_rustflags=$CARGO_ENCODED_RUSTFLAGS
+else
+    native_rustflags=$(
+        # Cargo splits RUSTFLAGS on whitespace; do not expand wildcard tokens.
+        set -f
+        separator=
+        for flag in ${RUSTFLAGS-}; do
+            printf '%s%s' "$separator" "$flag"
+            separator=$flag_separator
+        done
+    )
+fi
+if [ -n "$native_rustflags" ]; then
+    native_rustflags="${native_rustflags}${flag_separator}"
+fi
+native_rustflags="${native_rustflags}--remap-path-prefix=$repo_dir=/weviar/source${flag_separator}--remap-path-prefix=$cargo_home=/weviar/cargo${flag_separator}--remap-path-prefix=$cargo_target_dir=/weviar/target"
+# Scope these flags to the target build; host bindgen keeps the caller's flags.
 # UniFFI 0.31 reads ELF's regular symbol table to generate the Kotlin API.
-CARGO_PROFILE_RELEASE_STRIP=debuginfo "$cargo_bin" build --locked --manifest-path "$manifest" --features ffi \
+CARGO_ENCODED_RUSTFLAGS="$native_rustflags" CARGO_PROFILE_RELEASE_STRIP=debuginfo "$cargo_bin" build --locked --manifest-path "$manifest" --features ffi \
     --profile "$profile" --target "$target"
 library="$CARGO_TARGET_DIR/$target/$artifact_profile/libweviar_core.so"
 mkdir -p "$output_dir/kotlin" "$output_dir/jniLibs/$abi"

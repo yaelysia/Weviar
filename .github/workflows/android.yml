@@ -1,0 +1,129 @@
+name: Android APK 验证
+on:
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'crates/weviar-core/**'
+      - 'tools/check-android-apk.py'
+      - 'tests/test_android_apk.py'
+      - 'tests/test_android_native_build.py'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: android-apk-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  RUSTUP_TOOLCHAIN: '1.100.1'
+  CARGO_BUILD_JOBS: '2'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_TARGET_DIR: ${{ github.workspace }}/crates/weviar-core/target
+  ANDROID_NDK_VERSION: '28.2.13676358'
+  WEVIAR_ANDROID_ABI: 'arm64-v8a'
+  WEVIAR_ANDROID_CI_PACKAGE: 'org.weviar.android.ci'
+jobs:
+  apk:
+    name: ARM64 Release 编译与验包（CI 签名）
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;35.0.0 ndk;28.2.13676358'
+          log-accepted-android-sdk-licenses: false
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/weviar-core -> target
+          key: android-arm64-ndk-r28c
+      - name: 验证 APK 检查器的对齐、签名与组件拒绝路径
+        run: python -B -m unittest -v tests.test_android_apk tests.test_android_native_build
+      - name: 构建 ARM64 核心与 UniFFI Kotlin
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          sh android/build-native.sh
+      - name: 生成仅本次 CI 使用的签名和预期版本
+        shell: python
+        run: |
+          import hashlib, os, re, secrets, subprocess
+          from pathlib import Path
+
+          # This disposable key never uses production secrets or signs a product package.
+          signing = Path(os.environ['RUNNER_TEMP']) / 'weviar-android-ci-signing'
+          signing.mkdir(mode=0o700)
+          password = secrets.token_hex(32)
+          os.environ['WEVIAR_CI_KEY_PASSWORD'] = password
+          keystore = signing / 'ci.p12'
+          subprocess.run([
+              'keytool', '-genkeypair', '-noprompt', '-storetype', 'PKCS12',
+              '-keystore', str(keystore), '-alias', 'weviar-ci',
+              '-storepass:env', 'WEVIAR_CI_KEY_PASSWORD', '-keypass:env', 'WEVIAR_CI_KEY_PASSWORD',
+              '-keyalg', 'RSA', '-keysize', '2048', '-validity', '2', '-dname', 'CN=Weviar CI',
+          ], check=True)
+          certificate = signing / 'ci.der'
+          subprocess.run([
+              'keytool', '-exportcert', '-keystore', str(keystore), '-alias', 'weviar-ci',
+              '-storepass:env', 'WEVIAR_CI_KEY_PASSWORD', '-file', str(certificate),
+          ], check=True)
+          properties = signing / 'signing.properties'
+          properties.write_text(
+              f'storeFile={keystore.as_posix()}\nstorePassword={password}\n'
+              f'keyAlias=weviar-ci\nkeyPassword={password}\n', encoding='utf-8')
+          properties.chmod(0o600)
+          source = Path('android/app/build.gradle').read_text(encoding='utf-8')
+          version_code = re.search(r'(?m)^\s*versionCode\s+(\d+)\s*$', source).group(1)
+          version_name = re.search(r"(?m)^\s*versionName\s+'([^']+)'\s*$", source).group(1)
+          with Path(os.environ['GITHUB_ENV']).open('a', encoding='utf-8') as output:
+              output.write(f'WEVIAR_ANDROID_SIGNING_PROPERTIES={properties}\n')
+              output.write(f'WEVIAR_ANDROID_CI_SIGNER={hashlib.sha256(certificate.read_bytes()).hexdigest()}\n')
+              output.write(f'WEVIAR_ANDROID_VERSION_CODE={version_code}\n')
+              output.write(f'WEVIAR_ANDROID_VERSION_NAME={version_name}\n')
+      - name: 编译不可调试的 CI Release APK
+        run: |
+          gradle --project-dir android --no-daemon --max-workers=1 --console=plain \
+            -PweviarAndroidAbi="$WEVIAR_ANDROID_ABI" \
+            -PweviarApplicationId="$WEVIAR_ANDROID_CI_PACKAGE" :app:assembleRelease
+      - name: 核验签名、版本、Debug 入口缺席与全部原生库 16KB 对齐
+        run: |
+          python -B tools/check-android-apk.py \
+            --apk android/app/build/outputs/apk/release/app-release.apk \
+            --aapt "$ANDROID_HOME/build-tools/35.0.0/aapt" \
+            --apksigner "$ANDROID_HOME/build-tools/35.0.0/apksigner" \
+            --application-id "$WEVIAR_ANDROID_CI_PACKAGE" \
+            --version-code "$WEVIAR_ANDROID_VERSION_CODE" --version-name "$WEVIAR_ANDROID_VERSION_NAME" \
+            --abi "$WEVIAR_ANDROID_ABI" --signer-sha256 "$WEVIAR_ANDROID_CI_SIGNER" \
+            > android/app/build/outputs/apk/release/verification.json
+      - name: 保存 CI 验证包与验包结果（非产品发布）
+        uses: actions/upload-artifact@v4
+        with:
+          name: weviar-android-ci-arm64
+          path: |
+            android/app/build/outputs/apk/release/app-release.apk
+            android/app/build/outputs/apk/release/verification.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: 清理本次临时 CI 签名
+        if: always()
+        shell: python
+        run: |
+          import os, shutil
+          from pathlib import Path
+          signing = Path(os.environ['RUNNER_TEMP']) / 'weviar-android-ci-signing'
+          if signing.exists():
+              shutil.rmtree(signing)
