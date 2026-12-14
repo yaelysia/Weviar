@@ -1,12 +1,13 @@
 """Interactive Claude Code terminals on the execution account."""
 import hashlib
+from dataclasses import dataclass
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -111,19 +112,27 @@ _PASTED_CONTENT = re.compile(
     r'\n\n<pasted_content id="([0-9a-f]+)">\n(.*?)\n</pasted_content id="\1">\n\n',re.S)
 
 
-def _chat_rows(raw, sid, position):
+def _chat_rows(raw, sid, position, inherited=()):
     try:
         row = json.loads(raw)
-    except (ValueError, UnicodeError):
+    except (ValueError, RecursionError):
+        print(f'跳过无法解析的原生记录 {sid[:8]}@{position}',file=sys.stderr)
         return []
     if (not isinstance(row,dict) or row.get('sessionId') != sid or row.get('isSidechain')
             or row.get('isMeta') or row.get('type') not in ('user','assistant')
+            or not isinstance(row.get('uuid',''),str) or row.get('uuid') in inherited
             or not isinstance(row.get('message'),dict)):
         return []
     row['session_id'] = sid
+    content = row['message'].get('content')
+    if not isinstance(content,(str,list)):
+        print(f'跳过无效的消息正文 {sid[:8]}@{position}',file=sys.stderr)
+        return []
     if 'uuid' not in row:
         row['uuid'] = str(position)
     messages = sessions.message_rows([row])
+    if isinstance(content,list) and any(not isinstance(block,dict) for block in content):
+        print(f'跳过无效的消息块 {sid[:8]}@{position}',file=sys.stderr)
     for item in messages:
         if item['kind']=='user':
             item['position'] = position
@@ -140,35 +149,164 @@ def log_source(stat):
     return f'{stat.st_dev}.{stat.st_ino}'
 
 
-def input_cursor(info):
-    path = transcript(info['route'], info['session'])
+@dataclass(frozen=True)
+class LogPart:
+    path: Path
+    sid: str
+    source: str
+    base: int
+    size: int
+    inherited: frozenset
+    start: int = 0
+
+    def check(self, stream):
+        stat = os.fstat(stream.fileno())
+        if log_source(stat)!=self.source.rsplit('/',1)[-1] or stat.st_size<self.start+self.size:
+            raise ValueError('原生记录已更换，请重新读取')
+
+
+class _Links:
+    """Index committed handoffs incrementally. Metadata can grow at either end."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.size = self.modified = self.offset = self.last_message = 0
+        self.children = []
+        self.parents = set()
+
+    def read(self,path,sid,stat):
+        with self.lock:
+            if stat.st_size<self.size or (stat.st_size==self.size and stat.st_mtime_ns!=self.modified):
+                self.offset = self.last_message = 0
+                self.children.clear()
+                self.parents.clear()
+            if self.size!=stat.st_size or self.modified!=stat.st_mtime_ns:
+                with path.open('rb') as stream:
+                    if log_source(os.fstat(stream.fileno()))!=log_source(stat):
+                        raise ValueError('日志已变化，请重新读取')
+                    for start,raw in _committed_lines(stream,self.offset,stat.st_size):
+                        self.offset=start+len(raw)
+                        if b'"continued-in"' not in raw and b'"derived-from"' not in raw and not self.children:
+                            continue
+                        try:
+                            row=json.loads(raw)
+                            if not isinstance(row,dict) or row.get('sessionId')!=sid or row.get('isSidechain'):
+                                continue
+                            if row.get('type')=='continued-in':
+                                self.children.append((self.offset,sessions.validate_id(row.get('continuedInSessionId'))))
+                            elif row.get('type')=='derived-from' and isinstance(row.get('sessions'),list):
+                                self.parents.update(ref['id'] for ref in row['sessions'] if isinstance(ref,dict)
+                                    and ref.get('type')=='claude_code_session' and isinstance(ref.get('id'),str))
+                            elif row.get('type') in ('user','assistant') and not row.get('isMeta'):
+                                self.last_message=self.offset
+                        except (ValueError,RecursionError):
+                            continue
+                self.size,self.modified=stat.st_size,stat.st_mtime_ns
+            return tuple(self.children),frozenset(self.parents),self.last_message
+
+
+@lru_cache(maxsize=128)
+def _links(path, sid, identity):
+    return _Links()
+
+
+@lru_cache(maxsize=12)
+def _message_ids(path, sid, identity, size, modified):
+    # Continuations may include a large subset of the original messages.
+    # Cache only their UUIDs, keyed by the immutable parent snapshot.
+    ids = set()
+    with path.open('rb') as stream:
+        for _,raw in _committed_lines(stream,0,size):
+            if b'"uuid"' not in raw:
+                continue
+            try:
+                row=json.loads(raw)
+            except (ValueError,RecursionError):
+                continue
+            if (isinstance(row,dict) and row.get('sessionId')==sid and not row.get('isSidechain')
+                    and row.get('type') in ('user','assistant') and isinstance(row.get('uuid'),str)):
+                ids.add(row['uuid'])
+    return frozenset(ids)
+
+
+def log_parts(project,sid,*,history_only=False):
+    """Freeze each segment at the handoff line, not the parent's current EOF."""
+    path = transcript(project,sid)
     if not path:
+        return []
+    parts = []
+    visited=set()
+    def append(file,identifier,stat,start,end,inherited):
+        last=parts[-1] if parts else None
+        base=last.base+last.size if last else 0
+        prefix=last.source+'@'+str(last.size)+'/' if last else ''
+        parts.append(LogPart(file,identifier,prefix+log_source(stat),base,end-start,inherited,start))
+    def visit(file,identifier,stat,links,inherited):
+        visited.add(identifier)
+        start=0
+        children,_,last_message=links
+        for end,child in children:
+            if child in visited or len(visited)>=64:
+                continue
+            target=transcript(project,child)
+            if not target or target.parent!=file.parent:
+                continue
+            snapshot=target.stat()
+            linked=_links(target,child,log_source(snapshot)).read(target,child,snapshot)
+            if identifier not in linked[1]:
+                continue
+            append(file,identifier,stat,start,end,inherited)
+            ids=_message_ids(file,identifier,log_source(stat),end,stat.st_mtime_ns)
+            visit(target,child,snapshot,linked,inherited|ids)
+            start=end
+        if not start or last_message>start:
+            append(file,identifier,stat,start,stat.st_size,inherited)
+    stat=path.stat()
+    visit(path,sid,stat,_links(path,sid,log_source(stat)).read(path,sid,stat),frozenset())
+    if not history_only and len(parts)>1:
+        route=sessions.runtime(sessions.project_id(project),sid)
+        info=wb.read(record(route),{}) if route else {}
+        marker=foreground(info.get('pid'))
+        if marker.get('sessionId')==sid and marker.get('parkedJobId') and not _parked_process(marker,parts[-1].sid):
+            return parts[:1]
+    return parts
+
+
+def _forward_rows(parts, after):
+    for part in parts:
+        if part.base+part.size<=after:
+            continue
+        with part.path.open('rb') as stream:
+            part.check(stream)
+            for offset,raw in _committed_lines(stream,part.start+max(0,after-part.base),part.start+part.size):
+                position = part.base+offset-part.start
+                yield position+len(raw), _chat_rows(raw,part.sid,position,part.inherited)
+
+
+def input_cursor(info):
+    parts = log_parts(info['route'],info['session'])
+    if not parts:
         return {'source':None, 'after':0}
-    stat = path.stat()
-    return {'source':log_source(stat), 'after':stat.st_size}
+    last = parts[-1]
+    return {'source':last.source, 'after':last.base+last.size}
 
 
 def input_confirmed(route, sid, cursor, text, *, notification=False):
     """Do not mistake old, partial, sidechain or assistant messages for a receipt."""
-    path = transcript(route,sid)
-    if not path:
+    parts = log_parts(route,sid)
+    if not parts:
         return False
-    with path.open('rb') as stream:
-        stat = os.fstat(stream.fileno())
-        if cursor['source'] is not None and (cursor['source'] != log_source(stat) or stat.st_size < cursor['after']):
-            if not notification:
-                return False
-            # The notification includes both unique IDs, so a replacement
-            # transcript can be checked from its start without confusing turns.
-            cursor['after'] = 0
+    if cursor['source'] is not None and not any(
+            p.source==cursor['source'] and cursor['after']<=p.base+p.size for p in parts):
+        if not notification:
+            return False
+        cursor['after'] = 0
+    if notification:
+        cursor['source'] = parts[-1].source
+    for end,rows in _forward_rows(parts,cursor['after']):
+        if any(item['kind']=='user' and item['text'].strip()==text.strip() for item in rows):
+            return True
         if notification:
-            cursor['source'] = log_source(stat)
-        for start, raw in _committed_lines(stream, cursor['after'], stat.st_size):
-            for item in _chat_rows(raw,sid,start):
-                if item['kind']=='user' and item['text'].strip()==text.strip():
-                    return True
-            if notification:
-                cursor['after'] = start+len(raw)
+            cursor['after'] = end
     return False
 
 
@@ -177,38 +315,44 @@ def chat_page(project, identifier, *, before=None, after=None, source=None):
     sid = sessions.validate_id(identifier)
     if before is not None and after is not None:
         raise ValueError('只能选择一个读取方向')
-    path = transcript(project,sid)
-    if not path:
+    parts = log_parts(project,sid)
+    if not parts:
         return {'messages':[], 'before':0, 'after':0, 'source':None}
-    with path.open('rb') as stream:
-        stat = os.fstat(stream.fileno())
-        generation = log_source(stat)
-        size = stat.st_size
-        offset = before if before is not None else after
-        if offset is not None and (type(offset) is not int or offset < 0):
-            raise ValueError('无效的历史读取位置')
-        reset = offset is not None and (generation != source or offset > size)
-        if reset:
-            before = after = None
-        messages = []
-        if after is not None:
-            cursor = after
-            for position, raw in _committed_lines(stream, after, size):
-                messages.extend(_chat_rows(raw,sid,position))
-                cursor = position + len(raw)
-                if len(messages) >= 80:
-                    break
-            return {'messages':messages,'source':generation,'after':cursor}
-        end = size if before is None else before
-        cursor = end
-        for cursor,raw in _previous_lines(stream,end):
-            if raw is None or not raw.endswith(b'\n'):
-                end = cursor
-                continue
-            messages[0:0] = _chat_rows(raw,sid,cursor)
+    generation = parts[-1].source
+    offset = before if before is not None else after
+    if offset is not None and (type(offset) is not int or offset < 0):
+        raise ValueError('无效的历史读取位置')
+    reset = offset is not None and not any(p.source==source and offset<=p.base+p.size for p in parts)
+    if reset:
+        before = after = None
+    messages = []
+    if after is not None:
+        cursor = after
+        for cursor,rows in _forward_rows(parts,after):
+            messages.extend(rows)
             if len(messages) >= 80:
                 break
-        return {'messages':messages,'before':cursor,'after':end,'source':generation,'reset':reset}
+        return {'messages':messages,'source':generation,'after':cursor}
+    end = parts[-1].base+parts[-1].size if before is None else before
+    cursor = end
+    for part in reversed(parts):
+        if part.base>=end:
+            continue
+        with part.path.open('rb') as stream:
+            part.check(stream)
+            for local,raw in _previous_lines(stream,part.start+min(part.size,end-part.base)):
+                if local<part.start:
+                    break
+                cursor = part.base+local-part.start
+                if raw is None or not raw.endswith(b'\n'):
+                    end = cursor
+                    continue
+                messages[0:0] = _chat_rows(raw,part.sid,cursor,part.inherited)
+                if len(messages) >= 80:
+                    break
+        if len(messages)>=80:
+            break
+    return {'messages':messages,'before':cursor,'after':end,'source':generation,'reset':reset}
 
 
 def prompt_ready(screen):
@@ -242,7 +386,25 @@ def message_text(text):
     return text
 
 
-def paste_message(key, text):
+def write_identity(info):
+    """A PTY can survive /resume and can delegate work to a different process."""
+    from cli_updates import process_stamp
+    marker = bound_foreground(info)
+    task = execution_marker(info, marker)
+    if marker.get('cwd'):
+        import native_features
+        native_features.validated_workspace(wb.config(info['route'])['workspace'],marker['cwd'])
+    pid = info.get('pid')
+    owner = process_stamp(pid)
+    worker = process_stamp(task.get('pid'))
+    if (not owner or not worker or not task.get('sessionId') or not marker.get('cwd')
+            or wb.state(info['route']).get('session_id') != info['session']
+            or wb.read(record(info['route']), {}) != info or foreground(pid) != marker):
+        raise ValueError('无法核对当前终端的会话，请重新接回后再操作')
+    return (pid,owner,marker.get('cwd'),marker.get('parkedJobId'),task['pid'],worker,task['sessionId'])
+
+
+def paste_message(info, text, identity, *, automatic=False):
     # Each chunk is a complete paste, so a lost connection cannot leave the
     # terminal inside paste mode. Only the final chunk submits the message.
     for start in range(0,len(text),2000):
@@ -250,18 +412,35 @@ def paste_message(key, text):
         packet = '\x1b[200~' + text[start:end] + '\x1b[201~'
         if end >= len(text):
             packet += '\r'
-        rpc('cc-write',key,packet.encode())
+        try:
+            if write_identity(info) != identity:
+                raise ValueError('终端执行任务已切换，请重新接回')
+            if automatic and not start and execution_marker(info,foreground(info['pid'])).get('status') != 'idle':
+                raise ValueError('终端已开始处理其他任务')
+        except (RuntimeError,OSError,ValueError,subprocess.SubprocessError):
+            if not start or automatic:
+                raise
+            return False
+        try:
+            rpc('cc-write',info['terminal'],packet.encode())
+        except (RuntimeError,OSError,ValueError,subprocess.SubprocessError):
+            if automatic:
+                raise
+            return False
+    return True
 
 
 def submit_message(info, text):
     text = message_text(text)
+    identity = write_identity(info)
     key = info['terminal']
     frame = rpc('cc-screen',key)
     if frame.get('ended') or not prompt_ready(frame.get('screen')):
         return {'accepted':False,'needs_terminal':True}
     cursor = input_cursor(info)
     bridge.save(Path(info['run'])/'input.json', {'at':time.time()})
-    paste_message(key,text)
+    if not paste_message(info,text,identity):
+        return {'accepted':False,'partial':True,'needs_terminal':True,'cursor':cursor}
     return {'accepted':True,'cursor':cursor}
 
 
@@ -294,19 +473,23 @@ def hook_settings(run):
 def run_event(info, name):
     run = Path(info['run'])
     sid = info['session']
+    marker = foreground(info.get('pid'))
+    if marker.get('parkedJobId') and marker.get('sessionId')==sid:
+        sid = execution_marker(info,marker).get('sessionId')
+        if not sid:
+            return {}
     event = wb.read(run/'sessions'/sid/name, {}) or wb.read(run/name, {})
     return event if event.get('session') == sid else {}
 
 
 def terminal_entries():
-    # The list operation also exists on already running 0.9.4 PTY servers.
+    # Use the authenticated socket directly on the hot input path. The list
+    # operation also exists on older, still running PTY servers.
     env = environment()
     try:
-        result = subprocess.run([env['WEVIA_SESSION_PROGRAM'], 'list'], env=env, capture_output=True,
-                                check=True, timeout=8, **wevia_process.BACKGROUND)
-    except subprocess.SubprocessError as exc:
+        return wevia_process.keyed_call(env,'list','')
+    except (RuntimeError,subprocess.SubprocessError) as exc:
         raise RuntimeError('无法核验运行中的终端，请稍后重试') from exc
-    return json.loads(result.stdout)
 
 
 def marker_dir():
@@ -340,15 +523,39 @@ def bound_foreground(info):
     return marker
 
 
+def execution_marker(info, marker):
+    """Read the parked job's state without transferring ownership of the PTY."""
+    job = marker.get('parkedJobId')
+    if not job:
+        return marker
+    if marker.get('sessionId')!=info['session'] or not marker_is_live(marker):
+        return {}
+    parts = log_parts(info['route'],info['session'],history_only=True)
+    if len(parts)<2:
+        return {}
+    return _parked_process(marker,parts[-1].sid)
+
+
+def _parked_process(marker,sid):
+    job=marker.get('parkedJobId')
+    for path in marker_dir().glob('*.json'):
+        other = wb.read(path,{})
+        if (isinstance(other,dict) and other.get('kind')=='bg' and other.get('jobId')==job
+                and other.get('sessionId')==sid and other.get('cwd')==marker.get('cwd')
+                and path.stem==str(other.get('pid')) and marker_is_live(other)):
+            return other
+    return {}
+
+
 def has_interactive_session(route, sid):
     info = wb.read(record(route), {})
     return info.get('route') == route and info.get('session') == sid and bool(bound_foreground(info))
 
 
 def automatic_prompt(info, frame):
-    if frame.get('ended') or not prompt_ready(frame.get('screen')):
+    if frame.get('ended') or not prompt_ready(frame.get('screen')) or 'esc to interrupt' in frame['screen'].lower():
         return False
-    if bound_foreground(info).get('status') != 'idle':
+    if execution_marker(info,bound_foreground(info)).get('status') != 'idle':
         return False
     # A queued key can be acknowledged before Claude repaints its input line.
     return (time.time() - wb.read(Path(info['run'])/'input.json',{}).get('at',0) >= 1
@@ -407,7 +614,7 @@ def running_sessions():
             continue
         route = sessions.runtime(project,sid)
         active[project,sid] = {'project':project,'session_id':sid,'terminal':entry['id'],'cwd':marker.get('cwd') or projects[project],
-                               'title':sessions.title(route) if route else sid,'status':marker.get('status')}
+                               'title':sessions.title(route) if route else sid,'status':execution_marker(info,marker).get('status')}
     return list(active.values())
 
 
@@ -438,6 +645,10 @@ def current_binding(info):
                 project = wb.register(str(cwd), select=False)['id']
                 target = sessions.runtime(project,sid) or sessions.create(project,sid,fresh=False)
         binding = {**info,'session':sid,'route':target,'pid':pid}
+        if sid!=info['session']:
+            binding.pop('cwd',None)
+            if marker.get('cwd') and marker['cwd']!=wb.config(target)['workspace']:
+                binding['cwd']=marker['cwd']
         existing = wb.read(record(target), {})
         if existing != binding:
             if wb.read(record(info['route']), {}) != info:
@@ -524,6 +735,22 @@ def check_managed_writer(state):
             raise ValueError('该会话正在交互终端中使用，请先退出当前终端再交给受管会话')
 
 
+def parked_binding(project, identifier, pids, terminal):
+    for path in binding_paths():
+        info = wb.read(path,{})
+        if (not info.get('terminal') or not info.get('route') or not info.get('session')
+                or terminal and info['terminal']!=terminal or sessions.project_id(info['route'])!=project):
+            continue
+        marker = foreground(info.get('pid'))
+        if not marker.get('parkedJobId') or marker.get('sessionId')!=info['session']:
+            continue
+        task = execution_marker(info,marker)
+        if (task.get('sessionId')==identifier and task.get('pid') in pids
+                and not rpc('cc-screen',info['terminal']).get('ended')):
+            write_identity(info)
+            return info
+
+
 def open_session(project, identifier, fresh, rows, cols, *, continuation=None, terminal=None):
     import remote_session
     identifier = sessions.validate_id(identifier)
@@ -540,7 +767,8 @@ def open_session(project, identifier, fresh, rows, cols, *, continuation=None, t
                     return actual
         pids = live_cli_pids(identifier)
         if pids:
-            recovered = recover_binding(project, identifier, pids, terminal)
+            recovered = (recover_binding(project, identifier, pids, terminal)
+                         or parked_binding(project,identifier,pids,terminal))
             if recovered:
                 return recovered
             raise ValueError('这条会话正在另一个 Claude 终端运行。织域未找到可接回的终端，请在原终端继续。')
@@ -548,12 +776,16 @@ def open_session(project, identifier, fresh, rows, cols, *, continuation=None, t
             raise ValueError('原终端已结束或切换会话，请刷新列表后从历史继续')
         row = None
         if not fresh:
+            if any(part.sid!=identifier and active_cli(part.sid)
+                   for part in log_parts(project,identifier,history_only=True)):
+                raise ValueError('这条会话仍有后台续接任务在运行，无法重复启动，请从原终端接回')
             listing = sessions.catalog(project, refresh=True)
             row = next((r for r in listing['sessions'] if r['session_id'] == identifier), None)
             if not route and not row:
                 raise ValueError('当前项目找不到所选会话，请刷新历史')
-            if row and row.get('cwd') and Path(row['cwd']).is_dir():
-                cwd = Path(row['cwd'])
+            if row and row.get('cwd'):
+                import native_features
+                cwd = native_features.validated_workspace(cwd,row['cwd'])
         if route:
             state = wb.state(route)
             control = remote_session.session_paths({'root':state['remote_root'], 'control_id':state.get('control_id')})[2]
@@ -573,10 +805,13 @@ def open_session(project, identifier, fresh, rows, cols, *, continuation=None, t
         args = ['--session-id' if fresh else '--resume', identifier, '--settings', str(run/'settings.json')]
         if continuation is not None:
             args.extend(['--',continuation])
-        bridge.save(record(route), {'route':route,'session':identifier,'run':str(run)})
+        intent = {'route':route,'session':identifier,'run':str(run)}
+        if cwd != Path(wb.config(project)['workspace']):
+            intent['cwd'] = str(cwd)
+        bridge.save(record(route), intent)
         key = launch_key(run)
         value = rpc('cc-open', key, {'program':str(cli),'cwd':str(cwd),'argv':prefix+args,'rows':rows,'cols':cols})
-        info = {'terminal':value['id'],'pid':value['pid'],'session':identifier,'route':route,'run':str(run)}
+        info = {**intent,'terminal':value['id'],'pid':value['pid']}
         bridge.save(record(route), info)
         return info
 
@@ -586,22 +821,33 @@ def operate(project, value):
     with wb.session_start_lock('interactive:' + wb.state(route)['session_id']):
         info = wb.read(record(route), {})
         key = value.get('terminal')
-        if not key or key != info.get('terminal'):
-            raise ValueError('终端已更换，请重新打开这条会话')
         action = value.get('action')
+        if not key or key != info.get('terminal'):
+            # Only a screen read may rediscover a binding after a lost /resume response.
+            matches = [item for path in binding_paths() if (item:=wb.read(path,{})).get('terminal')==key
+                       and item.get('route') and path==record(item['route'])] if key and action=='screen' else []
+            if len(matches)!=1 or not bound_foreground(matches[0]) or (
+                    wb.state(matches[0]['route']).get('session_id')!=matches[0]['session']):
+                if action=='screen':
+                    return {'binding_lost':True}
+                raise ValueError('终端已更换，请重新打开这条会话')
+            info = matches[0]
         actual = current_binding(info)
         if action == 'screen':
             run = Path(info['run'])
             waiting = wb.read(run/'waiting.json', {})
+            handled=wb.read(run/'handled.json',{})
+            review=bool(handled.get('review') and handled.get('id')==waiting.get('id'))
             if waiting and (waiting.get('id') != run_event(actual,'limit.json').get('id')
-                            or waiting.get('id') == wb.read(run/'handled.json',{}).get('id')):
+                            or waiting.get('id') == handled.get('id') and not review):
                 waiting = {}
             frame = rpc('cc-screen', key, {'revision':value.get('revision')})
             if frame.get('screen') is not None:
                 frame['prompt_ready'] = prompt_ready(frame['screen'])
             return {**frame,'session':actual['session'],'project':sessions.project_id(actual['route']),
                     'quota_wait':waiting.get('after'),'quota_pending':bool(waiting.get('cursor')),
-                    'status':foreground(actual.get('pid')).get('status')}
+                    'quota_id':waiting.get('id'),'quota_review':bool(waiting and review),
+                    'status':execution_marker(actual,foreground(actual.get('pid'))).get('status')}
         if actual['session'] != info['session'] or actual['route'] != route:
             raise ValueError('Claude 已切换会话，请在当前终端中继续')
         if action == 'review-notification':
@@ -612,6 +858,7 @@ def operate(project, value):
             return rpc('cc-size', key, {'rows':value.get('rows'),'cols':value.get('cols')})
         if action == 'attachment':
             import attachments
+            write_identity(actual)
             name = value.get('name')
             if (not isinstance(name,str) or not name or Path(name).name != name or
                     os.name == 'nt' and (':' in name or Path(name).is_reserved() or name.endswith((' ','.')))):
@@ -625,16 +872,19 @@ def operate(project, value):
         if action == 'cancel-wait':
             run = Path(info['run'])
             failure = run_event(info, 'limit.json')
-            if failure:
-                bridge.save(run/'handled.json', {'id':failure['id']})
+            if (not failure or value.get('failure_id')!=failure['id']
+                    or wb.read(run/'waiting.json',{}).get('id')!=failure['id']):
+                raise ValueError('额度等待已变化，请刷新后核对')
+            bridge.save(run/'handled.json', {'id':failure['id']})
             return {'cancelled':True}
         if action in ('write','stop'):
+            data = value.get('data')
+            if action=='write' and (not isinstance(data,str) or not 0<len(data.encode())<=8192):
+                raise ValueError('终端输入长度无效')
+            write_identity(actual)
             bridge.save(Path(info['run'])/'input.json', {'at':time.time()})
             if action == 'stop':
                 return rpc('cc-stop', key)
-            data = value.get('data')
-            if not isinstance(data, str) or not 0 < len(data.encode()) <= 8192:
-                raise ValueError('终端输入长度无效')
             return rpc('cc-write', key, data.encode())
         raise ValueError('未知终端操作')
 
@@ -654,17 +904,27 @@ def resume_limit(route, info):
                 and wb.read(run/'handled.json', {}).get('id') != failure['id'])
     def still_waiting():
         activity = run_event(info, 'activity.json')
-        return (activity.get('session') == failure['session'] == info['session'] and activity['at'] <= failure['at']
+        return (activity.get('session') == failure['session'] and activity['at'] <= failure['at']
                 and wb.read(run/'input.json', {}).get('at', 0) <= failure['at']
                 and wb.config(route)['auto_resume_on_limit'])
     def finish():
         bridge.save(run/'handled.json', {'id':failure['id']})
     lock = wb.session_start_lock('interactive:' + info['session'])
     if waiting.get('cursor'):
-        if input_confirmed(route,info['session'],waiting['cursor'],waiting['prompt']):
-            with lock:
-                if current():
+        attempted=waiting.get('attempted_at') or (run/'waiting.json').stat().st_mtime
+        with lock:
+            if not current():
+                return
+            if (wb.read(run/'input.json',{}).get('at',0)>failure['at']
+                    or not wb.config(route)['auto_resume_on_limit']):
+                finish()
+                return
+            try:
+                if input_confirmed(route,info['session'],waiting['cursor'],waiting['prompt']):
                     finish()
+            finally:
+                if current() and time.time()>=attempted+github_events.NATIVE_CONFIRM_SECONDS:
+                    bridge.save(run/'handled.json', {'id':failure['id'],'review':True})
         return
     with lock:
         if not current():
@@ -706,20 +966,22 @@ def resume_limit(route, info):
         prompt = message_text(wb.config(route)['quota_resume_prompt'])
         frame = rpc('cc-screen',info['terminal'])
         if frame.get('ended'):
-            if active_cli(failure['session']):
+            if failure['session']!=info['session'] or active_cli(failure['session']):
                 finish()
                 return
         elif not automatic_prompt(info,frame):
             return
+        else:
+            identity=write_identity(info)
         cursor = input_cursor(info)
         if not current() or not still_waiting():
             return
         # Persist the attempt first. A lost PTY acknowledgement is not permission to retry.
-        bridge.save(run/'waiting.json',{**waiting,'cursor':cursor,'prompt':prompt})
+        bridge.save(run/'waiting.json',{**waiting,'cursor':cursor,'prompt':prompt,'attempted_at':time.time()})
         if frame.get('ended'):
             open_session(sessions.project_id(route),failure['session'],False,32,100,continuation=prompt)
         else:
-            paste_message(info['terminal'],prompt)
+            paste_message(info,prompt,identity,automatic=True)
 
 
 def notification_text(row):
@@ -741,33 +1003,74 @@ def review_notification(info, value):
     decision = value.get('decision')
     if decision not in ('retry','skip','check'):
         raise ValueError('无效的通知操作')
-    text = notification_text(row)
     cursor = json.loads(row['native_cursor'])
-    confirmed = input_confirmed(route,sid,cursor,text,notification=True)
+    try:
+        text = notification_text(row)
+    except ValueError:
+        if decision!='skip':
+            raise
+        text = None
+    confirmed = bool(text and input_confirmed(route,sid,cursor,text,notification=True))
     if confirmed or decision!='retry':
         if not store.check_native(row,cursor,confirmed=confirmed,skip=decision=='skip'):
             raise ValueError('通知状态已变化，请刷新后核对')
         return {'status':'sent' if confirmed else 'skipped' if decision=='skip' else 'review'}
     if not notification_ready(info):
         raise ValueError('请等待终端空闲，并确认没有未提交的输入或审批')
-    if not store.begin_native(row['seq'],cursor,retry=row):
+    identity = write_identity(info)
+    cursor.pop('reason',None)
+    attempt=store.begin_native(row['seq'],cursor,retry=row)
+    if not attempt:
         raise ValueError('通知状态已变化，请刷新后核对')
-    paste_message(info['terminal'],text)
+    # The previous receipt can arrive while checking the prompt or claiming
+    # this retry. Complete only this precise claim if that happened.
+    claimed={**row,'native_cursor':json.dumps(attempt),'state':'unconfirmed'}
+    if input_confirmed(route,sid,attempt,text,notification=True):
+        if not store.check_native(claimed,attempt,confirmed=True):
+            raise ValueError('通知状态已变化，请刷新后核对')
+        return {'status':'sent'}
+    paste_message(info,text,identity,automatic=True)
     return {'status':'unconfirmed'}
 
 
 def offer_native_event(store, row):
     route, sid = row['route'], row['session']
+    cursor = json.loads(row['native_cursor']) if row['native_cursor'] else {'source':None,'after':0}
+    if row['state']=='sending':
+        # A previous managed writer may have stopped between claim and receipt.
+        import remote_session
+        with wb.session_start_lock('interactive:' + sid):
+            if not has_interactive_session(route,sid):
+                return
+            state=wb.state(route)
+            if state.get('session_id')!=sid:
+                return
+            control=remote_session.session_paths({'root':state['remote_root'],'control_id':state.get('control_id')})[2]
+            if remote_session.alive(control):
+                return
+            key=github_events.message_id(row)
+            confirmed=False
+            try:
+                receipt=wb.rpc(route,'message_status',ids=[key])['messages'].get(key,{})
+                confirmed=receipt.get('delivery_state')=='confirmed' and receipt.get('session_id')==sid
+                if not confirmed:
+                    confirmed=input_confirmed(route,sid,cursor,notification_text(row),notification=True)
+            finally:
+                store.check_native(row,cursor,confirmed=confirmed,reason='原受管会话投递未确认，请先核对记录')
+        return
+    try:
+        text = notification_text(row)
+    except ValueError as exc:
+        store.check_native(row,cursor,reason=str(exc))
+        return
     if row['state'] in ('unconfirmed','review'):
-        cursor = json.loads(row['native_cursor'])
         confirmed = False
         try:
-            confirmed = input_confirmed(route,sid,cursor,notification_text(row),notification=True)
+            confirmed = input_confirmed(route,sid,cursor,text,notification=True)
         finally:
             # Trouble reading one log must not keep its queue blocked forever.
             store.check_native(row,cursor,confirmed=confirmed)
         return
-    text = notification_text(row)
     with wb.session_start_lock('interactive:' + sid):
         info = wb.read(record(route),{})
         if (info.get('route')!=route or info.get('session')!=sid or not info.get('terminal')
@@ -775,12 +1078,12 @@ def offer_native_event(store, row):
             return
         if not notification_ready(info):
             return
+        identity=write_identity(info)
         if store.begin_native(row['seq'],input_cursor(info)):
-            paste_message(info['terminal'],text)
+            paste_message(info,text,identity,automatic=True)
 
 
 def monitor():
-    errors = (ValueError, KeyError, OSError, RuntimeError, TypeError, sqlite3.Error, subprocess.SubprocessError)
     def events():
         store = github_events.Store(wb.STATE)
         next_review = 0
@@ -792,20 +1095,25 @@ def monitor():
                 for row in store.native_heads(include_review=review):
                     try:
                         offer_native_event(store,row)
-                    except errors as exc:
-                        print('GitHub 通知：'+str(exc),file=sys.stderr,flush=True)
-            except sqlite3.Error as exc:
-                print('GitHub 监听队列：'+str(exc),file=sys.stderr,flush=True)
+                    except Exception as exc:
+                        print(f"GitHub 通知 #{row.get('seq')}：{type(exc).__name__}",file=sys.stderr,flush=True)
+            except Exception as exc:
+                print('GitHub 监听队列：'+type(exc).__name__,file=sys.stderr,flush=True)
             time.sleep(1)
     def poll():
         while True:
-            for path in binding_paths():
+            try:
+                paths=binding_paths()
+            except Exception as exc:
+                print('额度续接列表：'+type(exc).__name__,file=sys.stderr,flush=True)
+                paths=()
+            for path in paths:
                 try:
                     info = wb.read(path,{})
                     if info.get('terminal'):
                         resume_limit(info['route'], info)
-                except errors as exc:
-                    print('额度续接：'+str(exc),file=sys.stderr,flush=True)
+                except Exception as exc:
+                    print(f'额度续接 {path.parent.name}：{type(exc).__name__}',file=sys.stderr,flush=True)
             time.sleep(15)
     threading.Thread(target=poll, name='claude-terminal-quota', daemon=True).start()
     threading.Thread(target=events, name='claude-terminal-github', daemon=True).start()

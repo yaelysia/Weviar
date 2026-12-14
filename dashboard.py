@@ -797,7 +797,10 @@ class Handler(HTTPHandler):
                 result = cc_terminal.operate(project,{**value,'action':'attachment'})
             elif wb.NODE_STATE and url.path == '/api/cc-quota-settings':
                 with wb.LOCK:
-                    settings = wb.config(project)
+                    snapshot = wb.settings_snapshot(project)
+                    if value.get('revision') != snapshot['revision']:
+                        raise ValueError('项目设置已变化，请重新打开后核对')
+                    settings = snapshot['config']
                     for key in ('auto_resume_on_limit','quota_resume_prompt'):
                         settings[key] = value[key]
                     wb.save_config(project,settings)

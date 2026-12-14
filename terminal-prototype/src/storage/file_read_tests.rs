@@ -95,6 +95,51 @@ fn snapshot_budget_counts_utf16_expansion() {
     assert!(entries.iter().map(|(_, snapshot, _)| snapshot.text.len()).sum::<usize>() <= CACHE_BYTES);
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a local WSL temporary directory and a packaged Wevia worker"]
+fn wsl_storage_owner_browses_and_copies_both_directions() -> Result<()> {
+    let temp=tempfile::tempdir()?;
+    let wsl=tempfile::tempdir_in(std::env::var("WEVIA_TEST_WSL_TEMP")?)?;
+    let runtime=Runtime::new(PathBuf::from(std::env::var("WEVIA_TEST_APP")?),temp.path().join("state"));
+    let host=TestHost::default();
+    let local=temp.path().join("local");
+    fs::create_dir(&local)?;
+    fs::write(wsl.path().join("样本.txt"),"from WSL")?;
+    fs::write(local.join("fixture.txt"),"to WSL")?;
+    let location=|path:&Path|json!({"source":"local","path":path,"native_path":true});
+    let before=rclone::stamp(wsl.path())?;
+    let page=runtime.operate(&host,&json!({"action":"storage-browse","location":location(wsl.path()),"project_directory":true}))
+        .with_context(||format!("WSL directory stamp {before} -> {:?}",rclone::stamp(wsl.path())))?;
+    assert_eq!(page["native_path"],json!(wsl.path()));
+    assert_eq!(page["entries"][0]["name"],"样本.txt");
+    let file=location(&wsl.path().join("样本.txt"));
+    let first=runtime.operate(&host,&json!({"action":"storage-file-read","location":file,"limit":4}))?;
+    let next=json!({"action":"storage-file-read","location":file,"offset":first["next_offset"],"revision":first["revision"]});
+    assert_eq!(first["text"],"from");
+    assert_eq!(runtime.operate(&host,&next)?["text"]," WSL");
+    for (src,dest,expected) in [(wsl.path().join("样本.txt"),local.as_path(),"from WSL"),
+                               (local.join("fixture.txt"),wsl.path(),"to WSL")] {
+        let job=runtime.operate(&host,&json!({"action":"storage-copy","source":location(&src),
+            "destination":location(dest),"directory":false}))?;
+        let end=std::time::Instant::now()+std::time::Duration::from_secs(30);
+        loop {
+            let status=runtime.status()?;
+            let row=status["jobs"].as_array().unwrap().iter().find(|r|r["id"]==job["job"]).unwrap();
+            if row["phase"]!="running" {
+                assert_eq!(row["phase"],"complete","{row}");
+                break;
+            }
+            assert!(std::time::Instant::now()<end,"{row}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(fs::read_to_string(dest.join(src.file_name().unwrap()))?,expected);
+    }
+    fs::write(wsl.path().join("样本.txt"),"different")?;
+    assert!(runtime.operate(&host,&next).is_err());
+    Ok(())
+}
+
 #[test]
 fn local_read_and_info_work_without_rclone() {
     if std::env::var_os("WEVIA_TEST_READ_NO_RCLONE").is_none() {

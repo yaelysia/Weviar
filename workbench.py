@@ -959,7 +959,7 @@ def offer_github_event(route):
     if not event:
         return
     seq = event.pop('seq')
-    identifier = str(uuid.uuid5(uuid.NAMESPACE_URL, 'workbench-github:' + event['watch_id'] + ':' + event['delivery_id']))
+    identifier = github_events.message_id(event)
     text = github_events.notification(event)
     message = {'id': identifier, 'text': text, 'at': now(), 'origin': 'github_event', 'message_mode': 'queue',
                'expected_session_id': state_now['session_id']}

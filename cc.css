@@ -1,6 +1,7 @@
 /* The workbench layout and typography are shared with the classic desktop. */
 .cc-classic .output-panel{position:relative;display:grid;grid-template-rows:minmax(0,1fr) auto auto;grid-template-columns:minmax(0,1fr)}
 .cc-classic .chat{grid-area:1/1;overflow-anchor:none}
+.cc-classic .render-fallback{white-space:pre-wrap;overflow-wrap:anywhere}
 .cc-classic .composer{grid-area:2/1}
 .cc-classic .console-footer{grid-area:3/1}
 .cc-classic .chat:focus:not(:focus-visible){outline:0}

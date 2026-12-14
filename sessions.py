@@ -265,18 +265,24 @@ def fork(project, identifier, message_id=None, title=None):
 def message_rows(records):
     rows = []
     for record in records:
-        role, content = record.get('type'), record.get('message', {}).get('content', [])
+        if not isinstance(record,dict) or not isinstance(record.get('message'),dict):
+            continue
+        role, content = record.get('type'), record['message'].get('content', [])
         native_id = record.get('uuid')
         common = {'native_uuid': native_id, 'session_id': record.get('session_id'), 'at': record.get('timestamp'), 'historical': True}
         if isinstance(content, str):
             content = [{'type': 'text', 'text': content}]
+        if not isinstance(content,list):
+            continue
         for index, block in enumerate(content):
+            if not isinstance(block,dict):
+                continue
             identifier = str(native_id) + ':' + str(index)
-            if block.get('type') == 'text':
+            if block.get('type') == 'text' and isinstance(block.get('text'),str):
                 rows.append({'id': identifier, 'kind': role, 'text': block.get('text', ''), **common})
-            elif block.get('type') == 'tool_use':
+            elif block.get('type') == 'tool_use' and isinstance(block.get('id'),str) and isinstance(block.get('name',''),str):
                 rows.append({'id': identifier, 'kind': 'tool', 'text': block.get('name', ''), 'tool_use_id': block['id'], **common})
-            elif block.get('type') == 'image':
+            elif block.get('type') == 'image' and isinstance(block.get('source'),dict):
                 rows.append({'id': identifier, 'kind': role, 'text': '', 'native_images': [block.get('source', {})], **common})
     return rows
 

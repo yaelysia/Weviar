@@ -38,6 +38,7 @@ class InteractiveConsole(unittest.TestCase):
             with patch.object(cc,'record',return_value=record),patch.object(wb,'config',return_value={
                     'auto_resume_on_limit':True,'quota_resume_prompt':'继续'}),patch.object(cc,'rpc',return_value={'screen':'─────\n❯\n─────'}) as rpc, \
                     patch.object(cc,'bound_foreground',return_value={'status':'idle'}),patch.object(cc,'transcript',return_value=None), \
+                    patch.object(cc,'write_identity',return_value=('original',)),patch.object(cc,'foreground',return_value={'status':'idle'}), \
                     patch.object(subscription,'query') as usage,patch.object(cc.time,'time',return_value=10):
                 usage.return_value={'usage':{'five_hour':{'utilization':100,'resets_at':25}}}
                 wb.bridge.save(run/'limit.json',{'session':'original','at':2,'id':'first'})
@@ -146,6 +147,217 @@ class TerminalReattachment(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'另一个 Claude 终端'):
             self.reopen()
 
+    def command(self,action,**values):
+        return cc.operate(self.project,dict(action=action,session=self.foreground,terminal=self.terminal,**values))
+
+    def test_lost_switch_response_can_rediscover_but_never_forward_writes(self):
+        self.reopen()
+        self.marker(self.pid,self.background,'interactive')
+        with patch.object(cc,'rpc',side_effect=self.screen):
+            self.command('screen')  # first response lost
+            self.assertEqual(self.command('screen')['session'],self.background)
+            with self.assertRaisesRegex(ValueError,'终端已更换'):
+                self.command('write',data='\r')
+
+    def test_switch_between_prompt_and_paste_or_missing_marker_never_writes(self):
+        self.reopen()
+        def switch(action,key):
+            self.assertEqual(action,'cc-screen')
+            self.marker(self.pid,self.background,'interactive')
+            return {'screen':'─────\n❯\n─────'}
+        with patch.object(cc,'rpc',side_effect=switch) as rpc:
+            with self.assertRaises(ValueError):
+                self.command('message',text='原会话')
+            (self.markers/f'{self.pid}.json').unlink()
+            for op in ('write','message','stop'):
+                with self.assertRaises(ValueError):
+                    self.command(op,data='\r',text='不能提交')
+            rpc.assert_called_once()
+
+    def test_partial_paste_never_sends_a_final_enter_after_identity_change(self):
+        self.reopen()
+        writes=[]
+        def send(action,key,data=None):
+            if action=='cc-screen':
+                return {'screen':'─────\n❯\n─────'}
+            writes.append(data)
+            self.marker(self.pid,self.background,'interactive')
+        with patch.object(cc,'rpc',side_effect=send):
+            result=self.command('message',text='字'*3000)
+        self.assertTrue(result['partial'])
+        self.assertFalse(result['accepted'])
+        self.assertEqual(len(writes),1)
+        self.assertNotIn(b'\r',writes[0])
+
+    def test_queue_failure_during_second_packet_does_not_retry(self):
+        self.reopen()
+        with patch.object(cc,'rpc',side_effect=[{'screen':'─────\n❯\n─────'}, {}, RuntimeError('queue full')]) as rpc:
+            result=self.command('message',text='x'*5000)
+        self.assertTrue(result['partial'])
+        self.assertFalse(result['accepted'])
+        self.assertEqual([c.args[0] for c in rpc.call_args_list],['cc-screen','cc-write','cc-write'])
+        self.assertFalse(any(c.args[2].endswith(b'\r') for c in rpc.call_args_list[1:]))
+
+    def test_unrelated_workspace_or_changed_process_cannot_receive_native_key(self):
+        self.reopen()
+        with patch.object(cc,'rpc') as rpc:
+            self.marker(self.pid,self.foreground,'interactive',cwd=self.workspace.parent)
+            with self.assertRaises(ValueError):
+                self.command('write',data='\r')
+            self.marker(self.pid,self.foreground,'interactive')
+            with patch('cli_updates.process_stamp',return_value=None),self.assertRaises(ValueError):
+                self.command('write',data='x')
+            rpc.assert_not_called()
+
+    def test_worktree_file_suggestions_share_the_verified_launch_directory(self):
+        import native_runtime
+        tree=self.workspace.parent/'other'
+        tree.mkdir()
+        for root,name in [(self.workspace,'main'),(tree,'branch')]:
+            (root/(name+'.txt')).touch()
+            (root/'same.txt').touch()
+        (self.markers/f'{self.pid}.json').unlink()
+        row={'session_id':self.foreground,'cwd':str(tree)}
+        def launch(op,key,data=None):
+            if op=='cc-screen':
+                return {'ended':True}
+            self.assertEqual(data['cwd'],str(tree))
+            return dict(id=self.terminal,pid=self.pid)
+        with patch.dict(cc.os.environ,{'WEVIA_CLAUDE_STATE':str(wb.STATE)}), \
+                patch.object(cc,'rpc',side_effect=launch),patch.object(cc.sessions,'catalog',return_value={'sessions':[row]}), \
+                patch.object(cc,'cli_command',return_value=(Path('/synthetic'),[])), \
+                patch('native_features._project_directories',return_value={tree,self.workspace}):
+            cc.open_session(self.project,self.foreground,False,30,100)
+            self.assertCountEqual(native_runtime.file_suggestions(self.route,'')['files'],['branch.txt','same.txt'])
+            self.marker(self.pid,self.foreground,'interactive')
+            self.assertCountEqual(native_runtime.file_suggestions(self.route,'')['files'],['main.txt','same.txt'])
+            self.marker(self.pid,self.foreground,'interactive',cwd=tree.parent)
+            with self.assertRaisesRegex(ValueError,'工作树'):
+                native_runtime.file_suggestions(self.route,'')
+
+    def park_session(self, *, linked=True, other_cwd=None):
+        old=self.log/(self.foreground+'.jsonl')
+        new=self.log/(self.background+'.jsonl')
+        previous=json.loads(old.read_bytes().splitlines()[-1])
+        with old.open('ab') as output:
+            output.write((json.dumps(dict(type='continued-in',sessionId=self.foreground,
+                continuedInSessionId=self.background))+'\n').encode())
+        identity=dict(sessionId=self.background,cwd=str(other_cwd or self.workspace))
+        with new.open('w',encoding='utf-8') as output:
+            if linked:
+                output.write(json.dumps(dict(type='derived-from',**identity,sessions=[
+                    dict(type='claude_code_session',via='resume',id=self.foreground)]))+'\n')
+            output.write(json.dumps({**previous,**identity})+'\n')
+        for pid,key in [(self.pid,'parkedJobId'),(302,'jobId')]:
+            path=self.markers/f'{pid}.json'
+            wb.bridge.save(path,{**wb.read(path),key:self.background[:8],'status':'busy' if pid==302 else 'idle'})
+        return new
+
+    def test_parked_child_opens_original_terminal_and_blocks_duplicate_after_foreground_exit(self):
+        info=self.reopen()
+        self.append_native('原记录')
+        self.park_session()
+        with patch.object(cc,'rpc',side_effect=self.screen):
+            self.assertEqual(cc.open_session(self.project,self.background,False,30,100),info)
+        (self.markers/f'{self.pid}.json').unlink()
+        with patch.object(cc,'rpc',return_value={'ended':True}) as rpc, self.assertRaisesRegex(ValueError,'后台续接'):
+            cc.open_session(self.project,self.foreground,False,30,100)
+        rpc.assert_called_once_with('cc-screen',self.terminal)
+
+    def test_handoff_survives_large_metadata_then_switches_back_in_order(self):
+        info=self.reopen()
+        self.append_native('前台')
+        child=self.park_session()
+        child.write_bytes((json.dumps({'padding':'a'*1100000})+'\n').encode()+child.read_bytes())
+        before=cc.input_cursor(info)
+        self.append_native('改名',type='custom-title',customTitle='x'*150000)
+        self.assertEqual(before,cc.input_cursor(info))
+        with child.open('ab') as out:
+            out.write((json.dumps(dict(sessionId=self.background,type='user',uuid=str(uuid.uuid4()),
+                message={'content':'后台'}))+'\n').encode())
+        self.assertTrue(cc.input_confirmed(self.route,self.foreground,before,'后台'))
+        self.assertEqual(cc.chat_page(self.project,self.foreground,**before)['messages'][0]['text'],'后台')
+        cursor=cc.input_cursor(info)
+        self.marker(302,self.background,'bg')
+        self.assertEqual(len(cc.log_parts(self.project,self.foreground)),1)
+        self.marker(self.pid,self.foreground,'interactive')
+        self.append_native('返回')
+        self.assertTrue(cc.input_confirmed(self.route,self.foreground,cursor,'返回'))
+        self.assertEqual([m['text'] for m in cc.chat_page(self.project,self.foreground)['messages']],['前台','后台','返回'])
+
+    def test_parked_session_keeps_binding_and_confirms_only_new_messages_across_logs(self):
+        info=self.reopen()
+        self.append_native('与之前完全相同')
+        before=cc.input_cursor(info)
+        self.park_session()
+        def append(text,kind='user'):
+            with (self.log/(self.background+'.jsonl')).open('ab') as stream:
+                stream.write((json.dumps(dict(type=kind,sessionId=self.background,cwd=str(self.workspace),
+                                    uuid=str(uuid.uuid4()),message={'content':text}))+'\n').encode())
+        def tail(cursor):
+            return cc.chat_page(self.project,self.foreground,**cursor)
+        self.assertEqual(tail(before)['messages'],[])
+        self.assertFalse(cc.input_confirmed(self.route,self.foreground,before,'与之前完全相同'))
+        append('与之前完全相同')
+        append('已处理','assistant')
+        self.assertTrue(cc.input_confirmed(self.route,self.foreground,before,'与之前完全相同'))
+        after=cc.input_cursor(info)
+        self.assertTrue(after['source'].startswith(before['source']+'@'))
+        self.assertEqual([m['text'] for m in tail(before)['messages']],['与之前完全相同','已处理'])
+        self.assertEqual([m['text'] for m in tail({})['messages']],['与之前完全相同','与之前完全相同','已处理'])
+        self.assertEqual(tail(after)['messages'],[])
+        self.assertFalse(cc.input_confirmed(self.route,self.foreground,after,'与之前完全相同'))
+        cc.hook(self.run,dict(hook_event_name='UserPromptSubmit',session_id=self.background))
+        self.assertEqual(cc.run_event(info,'activity.json')['session'],self.background)
+        frame={'screen':'─────\n❯\n─────'}
+        with patch.object(cc,'rpc',return_value=frame):
+            result=cc.operate(self.project,dict(action='screen',terminal=self.terminal,session=self.foreground))
+            self.assertEqual((result['session'],result['status']),(self.foreground,'busy'))
+            self.assertFalse(cc.automatic_prompt(info,frame))
+        self.assertEqual(wb.read(cc.record(self.route)),info)
+        self.assertFalse(cc.record(self.other).exists())
+
+    def test_parked_log_pagination_crosses_handoff_and_skips_inherited_history(self):
+        for i in range(95):self.append_native(str(i))
+        new=self.park_session()
+        with new.open('ab') as stream:
+            for i in range(95,185):
+                stream.write((json.dumps(dict(type='user',sessionId=self.background,cwd=str(self.workspace),
+                            uuid=str(uuid.uuid4()),message={'content':str(i)}))+'\n').encode())
+        page=cc.chat_page(self.project,self.foreground)
+        messages=page['messages']
+        while page['before']:
+            page=cc.chat_page(self.project,self.foreground,before=page['before'],source=page['source'])
+            messages=page['messages']+messages
+        self.assertEqual([m['text'] for m in messages],list(map(str,range(185))))
+
+    def test_github_acknowledgement_can_arrive_in_the_parked_log(self):
+        store=self.delivery_fixture()
+        self.append_native('现有对话')
+        self.tick(100)
+        new=self.park_session()
+        self.tick(110)
+        self.assertEqual(store.owner_status(self.watch)['unconfirmed'],1)
+        with new.open('ab') as stream:
+            stream.write((json.dumps(dict(type='user',sessionId=self.background,cwd=str(self.workspace),
+                    uuid=str(uuid.uuid4()),message={'content':self.sent[0]}))+'\n').encode())
+        self.tick(120)
+        self.tick(180)
+        self.assertEqual(store.owner_status(self.watch)['delivered'],1)
+        self.assertEqual(len(self.sent),1)
+
+    def test_unrelated_job_cannot_supply_status_or_messages_via_one_sided_link(self):
+        info=self.reopen()
+        self.append_native('原始消息')
+        for linked,cwd in [(False,None),(True,self.log)]:
+            new=self.park_session(linked=linked,other_cwd=cwd)
+            with new.open('a',encoding='utf-8') as stream:
+                stream.write(json.dumps(dict(type='user',sessionId=self.background,cwd=str(cwd or self.workspace),
+                    uuid=str(uuid.uuid4()),message={'content':'不应显示'}))+'\n')
+            page=cc.chat_page(self.project,self.foreground)
+            self.assertEqual([m['text'] for m in page['messages']],['原始消息'])
+            self.assertEqual(cc.execution_marker(info,cc.foreground(self.pid)),{})
+
     def test_first_click_after_native_directory_switch_follows_actual_project(self):
         self.reopen()
         home=Path(cc.environment()['WORKBENCH_TERMINAL_HOME'])
@@ -221,7 +433,7 @@ class TerminalReattachment(unittest.TestCase):
         wb.bridge.save(self.run/'limit.json',{'session':self.foreground,'at':2,'id':'limited'})
         wb.bridge.save(self.run/'waiting.json',{'id':'limited','after':3})
         def cancel(*args,**kwargs):
-            cc.operate(self.project,dict(action='cancel-wait',session=self.foreground,terminal=self.terminal))
+            cc.operate(self.project,dict(action='cancel-wait',session=self.foreground,terminal=self.terminal,failure_id='limited'))
             return {'usage':{'five_hour':{'utilization':0}}}
         with patch.object(subscription,'query',side_effect=cancel),patch.object(cc,'rpc') as rpc:
             cc.resume_limit(self.route,info)
@@ -320,6 +532,101 @@ class TerminalReattachment(unittest.TestCase):
     def review(self, entry, decision):
         return cc.operate(self.project,dict(action='review-notification',session=self.foreground,
             terminal=self.terminal,sequence=entry['sequence'],attempt=entry['attempt'],decision=decision))['status']
+
+    def test_quota_attempt_no_receipt_unblocks_and_stale_cancel_cannot_cancel_next(self):
+        store=self.delivery_fixture(2)
+        info=wb.read(cc.record(self.route))
+        wb.bridge.save(self.run/'limit.json',dict(id='first',session=self.foreground,at=1))
+        wb.bridge.save(self.run/'waiting.json',dict(id='first',after=2,prompt='继续',cursor=cc.input_cursor(info),attempted_at=3))
+        self.tick(50)
+        self.assertEqual(self.sent,[])
+        with patch.object(cc.time,'time',return_value=65):
+            cc.resume_limit(self.route,info)
+        frame=self.command('screen')
+        self.assertTrue(frame['quota_review'])
+        self.tick(66)
+        self.assertEqual(len(self.sent),1)
+        self.append_native(self.sent[0])
+        self.tick(67)
+        wb.bridge.save(self.run/'limit.json',dict(id='second',session=self.foreground,at=68))
+        wb.bridge.save(self.run/'waiting.json',dict(id='second',after=69,prompt='继续',cursor=cc.input_cursor(info),attempted_at=69))
+        with self.assertRaisesRegex(ValueError,'已变化'):
+            self.command('cancel-wait',failure_id=frame['quota_id'])
+        self.assertEqual(self.command('screen')['quota_id'],'second')
+        wb.bridge.save(self.run/'input.json',{'at':70})
+        with patch.object(cc.time,'time',return_value=71):
+            cc.resume_limit(self.route,info)
+        self.tick(72)
+        self.assertEqual(len(self.sent),2)
+        self.assertEqual(store.owner_status(self.watch)['delivered'],1)
+
+    def test_malformed_log_does_not_hide_receipt_and_retry_rechecks_before_writing(self):
+        store=self.delivery_fixture(2)
+        self.tick(100)
+        self.append_native('',message={'content':[None]})
+        self.append_native(self.sent[0])
+        with patch('sys.stderr') as err:
+            self.tick(101)
+            self.assertIn(self.foreground[:8],str(err.write.call_args_list))
+        self.tick(102)
+        self.tick(170)
+        review,=store.notification_status(self.route,self.foreground)['reviews']
+        def arrival(info):
+            self.append_native(self.sent[1])
+            return True
+        with patch.object(cc,'notification_ready',side_effect=arrival):
+            self.assertEqual(self.review(review,'retry'),'sent')
+        self.assertEqual(len(self.sent),2)
+        self.assertEqual(store.owner_status(self.watch)['delivered'],2)
+
+    def test_managed_claim_requires_original_receipt_and_does_not_replay(self):
+        store=self.delivery_fixture(3)
+        with patch('remote_session.session_paths',return_value=(None,None,self.run)), \
+                patch('remote_session.alive',return_value=False),patch.object(wb,'rpc') as rpc:
+            for i in range(2):
+                event=store.claim(self.route,self.foreground)
+                key=github_events.message_id(event)
+                receipt={'delivery_state':'confirmed','session_id':self.foreground if not i else self.background}
+                rpc.return_value={'messages':{key:receipt}}
+                self.tick(100+i)
+                rpc.assert_called_with(self.route,'message_status',ids=[key])
+        self.assertEqual(self.sent,[])
+        self.assertEqual(store.owner_status(self.watch)['delivered'],1)
+        self.assertEqual(store.notification_status(self.route,self.foreground)['count'],1)
+        self.tick(103)
+        self.assertEqual(len(self.sent),1)
+        self.assertEqual(json.loads(self.sent[0].split('\n',1)[1])['issue']['number'],3)
+
+    def test_monitor_continues_past_an_unexpected_row_failure(self):
+        callbacks={}
+        def thread(target,name,daemon):
+            callbacks[name]=target
+            return unittest.mock.Mock()
+        with patch.object(cc.threading,'Thread',side_effect=thread):
+            cc.monitor()
+        class EndPoll(BaseException):
+            pass
+        with patch.object(github_events.Store,'native_heads',return_value=[{'seq':1},{'seq':2}]), \
+                patch.object(cc,'offer_native_event',side_effect=[AttributeError('private'),None]) as offer, \
+                patch.object(cc.time,'sleep',side_effect=EndPoll),patch('sys.stderr') as err, self.assertRaises(EndPoll):
+            callbacks['claude-terminal-github']()
+        self.assertEqual(offer.call_args.args[1]['seq'],2)
+        self.assertIn('#1',str(err.write.call_args_list))
+        self.assertNotIn('private',str(err.write.call_args_list))
+
+    def test_oversize_legacy_watch_can_be_skipped_and_expiry_remains_visible(self):
+        store=self.delivery_fixture()
+        with self.assertRaisesRegex(ValueError,'过长'):
+            store.submit(self.route,self.foreground,dict(repo='example/project',event='issues',purpose='字'*50000))
+        with store.connection(write=True) as db:
+            db.execute('UPDATE github_watches SET purpose=?,deadline=1 WHERE id=?',('字'*50000,self.watch))
+        self.tick(101)
+        status=store.notification_status(self.route,self.foreground)
+        self.assertTrue(status['expired_at'])
+        self.assertEqual(status['pending'],0)
+        self.assertIn('过长',status['reviews'][0]['reason'])
+        self.assertEqual(self.review(status['reviews'][0],'skip'),'skipped')
+        self.assertEqual(self.sent,[])
 
     def test_timeout_frees_next_event_and_late_receipt_clears_review_without_replay(self):
         store=self.delivery_fixture(2)
@@ -453,6 +760,7 @@ class TerminalReattachment(unittest.TestCase):
         self.assertEqual(cc.chat_page(self.project, self.foreground)['messages'], [])
 
     def test_chat_submits_one_paste_only_at_an_empty_native_prompt(self):
+        self.info=self.reopen()
         frame={'screen':'提示\x1b[9;1H─────\r\n❯\xa0\x1b[7m \r\n─────\x1b[12;3H? for shortcuts'}
         with patch.object(cc,'rpc',return_value=frame) as rpc:
             self.assertTrue(cc.submit_message(self.info,'你好\n第二行')['accepted'])

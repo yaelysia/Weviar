@@ -62,14 +62,15 @@ def _transcript_metadata(path, modified, size, _device, _inode):
         for raw in stream:
             try:
                 item = json.loads(raw)
-            except (ValueError, UnicodeError):
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(item, dict) or item.get('sessionId') != identifier or item.get('isSidechain'):
                 continue
-            if isinstance(item.get('cwd'),str) and Path(item['cwd']).is_absolute():
+            if isinstance(item.get('cwd'),str) and '\0' not in item['cwd'] and Path(item['cwd']).is_absolute():
                 cwd = cwd or item['cwd']
             if item.get('type') == 'custom-title':
-                title = item.get('customTitle')
+                if isinstance(item.get('customTitle'),str):
+                    title = item['customTitle']
             if prompt is None and item.get('type') == 'user' and not item.get('isMeta'):
                 message = item.get('message')
                 content = message.get('content') if isinstance(message,dict) else None
@@ -88,10 +89,11 @@ def _transcript_metadata(path, modified, size, _device, _inode):
                 continue
             try:
                 item = json.loads(raw)
-            except (ValueError, UnicodeError):
+            except (ValueError, RecursionError):
                 continue
             if isinstance(item,dict) and item.get('type') == 'custom-title' and item.get('sessionId') == identifier:
-                title = item.get('customTitle')
+                if isinstance(item.get('customTitle'),str):
+                    title = item['customTitle']
     if cwd and prompt is not None:
         return {'session_id':identifier,'cwd':cwd,'first_prompt':prompt,'custom_title':title,
                 'last_modified':modified//1_000_000,'has_messages':True}
@@ -110,6 +112,15 @@ def _project_directories(project):
             except (OSError,subprocess.SubprocessError):
                 pass
     return directories
+
+
+def validated_workspace(project, cwd):
+    target=Path(cwd)
+    if target.is_absolute() and target.is_dir():
+        resolved=target.resolve()
+        if resolved==Path(project).resolve() or resolved in _project_directories(project):
+            return resolved
+    raise ValueError('会话目录已不可用或不属于当前项目，请重新核对工作树')
 
 
 def _transcript_root():

@@ -92,6 +92,10 @@ def timestamp(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat()
 
 
+def message_id(event):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, 'workbench-github:' + event['watch_id'] + ':' + event['delivery_id']))
+
+
 def notification(event):
     return 'GitHub 事件通知。请按原监听用途处理此事件；它不会登记新的监听。\n' + json.dumps(event, ensure_ascii=False)
 
@@ -229,6 +233,8 @@ class Store:
                 if actual + (round(prior['deadline']-prior['created_at']),) != expected:
                     raise ValueError('同一 request_id 已用于不同的监听请求')
             else:
+                if len(json.dumps(purpose,ensure_ascii=False).encode())>120000:
+                    raise ValueError('监听用途过长，请简要描述')
                 if before_create is not None:
                     before_create()
                 entry = self.config(repo)
@@ -435,7 +441,7 @@ class Store:
                 JOIN github_watches w ON w.id=m.watch_id WHERE m.seq IN (
                     SELECT min(q.seq) FROM github_matches q JOIN github_watches t ON q.watch_id=t.id
                     WHERE q.state IN ('queued','sending','unconfirmed') GROUP BY t.route,t.session)
-                AND m.state!='sending' OR (m.state='review' AND ?) ''',(include_review,))
+                OR (m.state='review' AND ?) ''',(include_review,))
             return [dict(row) for row in rows]
 
     def begin_native(self, seq, cursor, *, retry=None):
@@ -448,17 +454,19 @@ class Store:
                         WHERE w.route=? AND w.session=? AND m.state IN ('sending','unconfirmed') LIMIT 1""",
                         (retry['route'],retry['session'])).fetchone():
                     raise ValueError('另一条通知正在等待确认，请稍后再补发')
-                return db.execute("""UPDATE github_matches SET state='unconfirmed',native_cursor=?
+                changed=db.execute("""UPDATE github_matches SET state='unconfirmed',native_cursor=?
                     WHERE seq=? AND watch_id=? AND state='review' AND native_cursor=?""",
                     (json.dumps(attempt),seq,retry['watch_id'],retry['native_cursor'])).rowcount == 1
-            return db.execute("""UPDATE github_matches SET state='unconfirmed',native_cursor=?
-                WHERE seq=? AND state='queued' AND NOT EXISTS (
-                    SELECT 1 FROM github_matches m JOIN github_watches w ON m.watch_id=w.id
-                    JOIN github_watches target ON target.id=github_matches.watch_id
-                    WHERE w.route=target.route AND w.session=target.session AND m.state IN ('sending','unconfirmed')
-                )""", (json.dumps(attempt), seq)).rowcount == 1
+            else:
+                changed=db.execute("""UPDATE github_matches SET state='unconfirmed',native_cursor=?
+                    WHERE seq=? AND state='queued' AND NOT EXISTS (
+                        SELECT 1 FROM github_matches m JOIN github_watches w ON m.watch_id=w.id
+                        JOIN github_watches target ON target.id=github_matches.watch_id
+                        WHERE w.route=target.route AND w.session=target.session AND m.state IN ('sending','unconfirmed')
+                    )""", (json.dumps(attempt), seq)).rowcount == 1
+            return attempt if changed else None
 
-    def check_native(self, row, cursor, *, confirmed=False, skip=False):
+    def check_native(self, row, cursor, *, confirmed=False, skip=False, reason=None):
         # Older in-flight records have no clock. Give them one full grace period.
         now = time.time()
         cursor.setdefault('attempt',uuid.uuid4().hex)
@@ -468,14 +476,16 @@ class Store:
             state = 'sent'
         elif skip and state == 'review':
             state = 'skipped'
-        elif now >= cursor['started'] + NATIVE_CONFIRM_SECONDS:
+        elif reason or now >= cursor['started'] + NATIVE_CONFIRM_SECONDS:
             state = 'review'
+            if reason:
+                cursor['reason']=reason
         saved = json.dumps(cursor)
         if (state,saved) == (row['state'],row['native_cursor']):
             return True
         with self.connection(write=True) as db:
             return db.execute("""UPDATE github_matches SET state=?,native_cursor=?
-                WHERE seq=? AND watch_id=? AND state=? AND native_cursor=?""",
+                WHERE seq=? AND watch_id=? AND state=? AND native_cursor IS ?""",
                 (state,saved,row['seq'],row['watch_id'],row['state'],row['native_cursor'])).rowcount == 1
 
     def review_entry(self, route, session, sequence, attempt):
@@ -495,17 +505,23 @@ class Store:
         with self.connection() as db:
             db.execute('BEGIN')
             params = (route,session)
-            listening = db.execute("""SELECT count(*) FROM github_watches WHERE route=? AND session=?
-                AND mode='continuous' AND status='working' AND deadline>?""", (*params,time.time())).fetchone()[0]
+            now=time.time()
+            listening, expired = db.execute("""SELECT count(CASE WHEN deadline>? THEN 1 END),
+                max(CASE WHEN deadline<=? THEN deadline END) FROM github_watches WHERE route=? AND session=?
+                AND mode='continuous' AND status='working'""", (now,now,*params)).fetchone()
             counts = dict(db.execute("""SELECT m.state,count(*) FROM github_matches m
                 JOIN github_watches w ON w.id=m.watch_id WHERE w.route=? AND w.session=?
                 AND m.state IN ('queued','sending','unconfirmed','review') GROUP BY m.state""",params))
             entries = db.execute("""SELECT m.seq,m.event_data,m.native_cursor,w.purpose FROM github_matches m
                 JOIN github_watches w ON w.id=m.watch_id WHERE w.route=? AND w.session=? AND m.state='review'
                 ORDER BY m.seq LIMIT 30""",params)
-            reviews = [dict(sequence=r['seq'],attempt=json.loads(r['native_cursor'])['attempt'],
-                            purpose=r['purpose'][:500],**json.loads(r['event_data'])) for r in entries]
-            return {'reviews':reviews,'count':counts.pop('review',0),'pending':sum(counts.values()),'listening':listening}
+            reviews = []
+            for row in entries:
+                cursor=json.loads(row['native_cursor'])
+                reviews.append(dict(sequence=row['seq'],attempt=cursor['attempt'],reason=cursor.get('reason'),
+                            purpose=row['purpose'][:500],**json.loads(row['event_data'])))
+            return {'reviews':reviews,'count':counts.pop('review',0),'pending':sum(counts.values()),'listening':listening,
+                    'expired_at':timestamp(expired) if expired else None}
 
     def claim(self, route, session):
         if not self.path.exists():

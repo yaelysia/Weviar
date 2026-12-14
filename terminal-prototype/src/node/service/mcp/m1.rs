@@ -165,6 +165,30 @@ mod tests {
         profile
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a local WSL temporary directory"]
+    fn wsl_storage_owner_requires_active_project_registration() -> Result<()> {
+        use crate::node::service::wsl_storage::check_path;
+        let state=tempfile::tempdir()?;
+        let local=member(state.path(),1);
+        mesh::create(state.path(),&local)?;
+        let tmp=tempfile::tempdir_in(std::env::var("WEVIA_TEST_WSL_TEMP")?)?;
+        let root=tmp.path().join("项目");
+        std::fs::create_dir(&root)?;
+        let file=root.join("source.txt");
+        std::fs::write(&file,"fixture")?;
+        let path=file.to_str().unwrap();
+        assert!(check_path(state.path(),path).is_err());
+        let (project,_)=projects::edit(state.path(),"project-create",&json!({"name":"fixture",
+            "device_id":local.endpoint,"member":local.member,"incarnation":local.incarnation,"path":root}))?;
+        check_path(state.path(),path)?;
+        assert!(check_path(state.path(),tmp.path().to_str().unwrap()).is_err());
+        projects::edit(state.path(),"project-remove",&json!({"project_id":project["project_id"]}))?;
+        assert!(check_path(state.path(),path).is_err());
+        Ok(())
+    }
+
     #[test]
     fn mcp_project_guards_preserve_offline_registration_and_reject_reenrollment() {
         let (a, b, replacement) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

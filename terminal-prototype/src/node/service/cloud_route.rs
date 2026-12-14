@@ -172,6 +172,9 @@ impl Node {
     pub(super) fn cloud_operation(&self,v:&Value)->Result<Value>{
         let action=v["action"].as_str().context("云盘操作无效。")?;
         let location=matches!(action,"storage-browse"|"storage-file-info"|"storage-file-read");
+        if location && wsl_storage::peer_path(&v["location"]) {
+            return self.wsl_read(v);
+        }
         let selector=if location{&v["location"]["source"]}else{&v["remote"]};
         let Some(id)=selector.as_str().filter(|s|s.starts_with("cloud/"))else{return self.storage.operate(self,v);};
         let connection=if location{&v["location"]["connection"]}else{&v["connection"]};

@@ -188,10 +188,13 @@ pub fn stamp(path: &Path) -> std::io::Result<String> {
         use std::os::windows::fs::MetadataExt;
         let mut hash = DefaultHasher::new();
         same_file::Handle::from_path(path)?.hash(&mut hash);
+        // On WSL the synthesized creation time can change on first open or
+        // enumeration. Retain the file ID, write time, length and attributes.
+        let wsl=path.to_str().and_then(super::dispatch::wsl_share).is_some();
         Ok(format!(
             "{}:{}:{}:{}:{}",
             hash.finish(),
-            m.creation_time(),
+            if wsl {0} else {m.creation_time()},
             m.last_write_time(),
             m.file_size(),
             m.file_attributes()

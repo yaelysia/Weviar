@@ -11,12 +11,6 @@ function draftKey(){
 }
 function rememberDraft(){
     if(!project||!composerLoaded)return;
-    // While a write is in flight the editor may already contain the next
-    // draft. Preserve the first message before replacing its only copy.
-    if(chat?.attempt && editor.value!==chat.attempt.text&&!chat.pending.includes(chat.attempt)){
-        chat.pending.push(chat.attempt);
-        savePending(chat);
-    }
     try{
         if(editor.value)sessionStorage.setItem(draftKey(),editor.value);
         else sessionStorage.removeItem(draftKey());
@@ -30,10 +24,75 @@ function restoreDraft(){
 }
 function savePending(view){
     try{
+        if(view.pending.length&&view.claimed.size)sessionStorage.setItem(view.pendingKey+':used',JSON.stringify([...view.claimed]));
+        else sessionStorage.removeItem(view.pendingKey+':used');
         if(view.pending.length)sessionStorage.setItem(view.pendingKey,JSON.stringify(view.pending));
         else sessionStorage.removeItem(view.pendingKey);
         return true;
     }catch{return false}
+}
+function readPending(pendingKey){
+    let pending=[],claimed=new Set();
+    try{
+        const saved=JSON.parse(sessionStorage.getItem(pendingKey)||'[]');
+        if(Array.isArray(saved))pending=saved.filter(entry=>typeof entry?.text==='string');
+        claimed=new Set(JSON.parse(sessionStorage.getItem(pendingKey+':used')||'[]'));
+    }catch{}
+    return {pendingKey,pending,claimed};
+}
+function draftScope(){
+    return {format:'cc-draft-1',device,project,session:chat?.session||null};
+}
+function importDraft(data){
+    if(!project||connecting||chat?.sending||!data||Object.entries(draftScope()).some(([k,v])=>data[k]!==v))
+        throw Error('请在原设备、项目和会话中导入对应的草稿');
+    if(typeof data.text!=='string'||!Array.isArray(data.pending)||!Array.isArray(data.used)||
+        data.pending.some(p=>typeof p?.text!=='string'||(p.cursor&&
+            (!(p.cursor.source===null||typeof p.cursor.source==='string')||!Number.isSafeInteger(p.cursor.after)||p.cursor.after<0)))||
+        data.used.some(id=>typeof id!=='string')||(!chat&&data.pending.length))throw Error('草稿文件格式无效');
+    if(editor.value&&data.text&&editor.value!==data.text)throw Error('输入框已有其他草稿，请先导出或清空后再导入');
+    if(chat){
+        for(const p of data.pending){
+            if(!chat.pending.some(e=>p.id?e.id===p.id:JSON.stringify(e)===JSON.stringify(p)))chat.pending.push(p);
+        }
+        for(const id of data.used)chat.claimed.add(id);
+        if(!savePending(chat))throw Error('本机存储空间不足，请保留导出的文件');
+        renderPending(chat);
+        if(chat.after)run(()=>checkEarlierReceipts(chat,chat.after))();
+    }
+    if(data.text)editor.value=data.text;
+    rememberDraft();updateComposer();
+    $('send-state').textContent='已导入本机草稿，未发送。请核对原生记录。';
+}
+$('draft-export').onclick=run(()=>{
+    if(!editor.value&&!chat?.pending.length)throw Error('当前没有可导出的草稿');
+    const payload={...draftScope(),text:editor.value,pending:chat?.pending||[],used:[...(chat?.claimed||[])]};
+    const link=node('a');
+    link.href=URL.createObjectURL(new Blob([JSON.stringify(payload)],{type:'application/json'}));
+    link.download='Claude-'+(chat?.session||project)+'-草稿.json';
+    link.click();setTimeout(()=>URL.revokeObjectURL(link.href),10000);
+});
+$('draft-import').onclick=()=>$('draft-file').click();
+$('draft-file').onchange=run(async e=>{
+    const file=e.target.files[0],seq=selection;
+    e.target.value='';
+    if(!file)return;
+    const data=JSON.parse(await file.text());
+    if(seq===selection)importDraft(data);
+});
+function finishAttempt(view,entry,response){
+    // The request belongs to this session even after the tab has switched views.
+    const owner=chat?.pendingKey===view.pendingKey?chat:readPending(view.pendingKey);
+    const index=owner.pending.findIndex(p=>p.id===entry.id);
+    if(index<0)return false;
+    if(response.accepted)owner.pending[index].cursor=response.cursor;
+    else if(owner===view&&editor.value===entry.text&&!response.partial)owner.pending.splice(index,1);
+    const saved=savePending(owner);
+    if(owner===chat&&owner!==view){
+        renderPending(owner);
+        if(response.accepted&&owner.after)run(()=>checkEarlierReceipts(owner,owner.after))();
+    }
+    return saved;
 }
 function renderPending(view){
     const box=$('pending');
@@ -54,19 +113,39 @@ function renderPending(view){
     }));
 }
 function confirmPending(view,item,source){
-    if(item.kind!=='user'||!Number.isInteger(item.position))return;
+    const receipt=item.native_uuid||item.id;
+    if(item.kind!=='user'||!receipt||view.claimed.has(receipt)||!Number.isInteger(item.position))return;
     const index=view.pending.findIndex(({cursor,text})=>cursor&&
-        (cursor.source===null||cursor.source===source)&&item.position>=cursor.after&&item.text.trim()===text.trim());
+        (cursor.source===null||cursor.source===source||source?.startsWith(cursor.source+'@'))&&
+        item.position>=cursor.after&&item.text.trim()===text.trim());
     if(index<0)return;
+    view.claimed.add(receipt);
     view.pending.splice(index,1);
     savePending(view);renderPending(view);
     $('send-state').textContent='已在原生会话中确认';
 }
+async function checkEarlierReceipts(view,before){
+    // A reload starts at the tail. Check the missing interval without
+    // rendering older pages or submitting anything to the terminal.
+    const entries=view.pending.filter(e=>e.cursor&&e.cursor.after<before);
+    if(!entries.length)return;
+    let {source,after}=entries.reduce((a,b)=>a.cursor.after<b.cursor.after?a:b).cursor;
+    source=source||view.source;
+    if(!source)return;
+    while(chat===view&&after<before&&entries.some(e=>view.pending.includes(e))){
+        const page=await request(query('/api/cc-messages',{id:view.id,session:view.session,source,after}));
+        if(chat!==view||page.reset||!page.source||page.after<=after)return;
+        for(const item of page.messages){
+            if(item.kind==='user'&&item.position<before)confirmPending(view,item,page.source);
+        }
+        source=page.source;after=page.after;
+    }
+}
 function updateComposer(){
-    editor.disabled=!project;
+    editor.disabled=!project||connecting;
     editor.style.height='auto';
     editor.style.height=editor.scrollHeight+'px';
-    $('send-button').disabled=!project||!editor.value.trim()||Boolean(chat&&(!opened||chat.sending));
+    $('send-button').disabled=editor.disabled||!editor.value.trim()||Boolean(chat&&(!opened||chat.sending));
     $('resume-chat').hidden=!chat?.disconnected;
 }
 function insertDraft(text,start=editor.selectionStart,end=editor.selectionEnd){
@@ -90,13 +169,8 @@ function closeChat(){
 }
 function openChat(id,session,title){
     const pendingKey='cc:pending:'+id+':'+session;
-    let pending=[];
-    try{
-        const saved=JSON.parse(sessionStorage.getItem(pendingKey)||'[]');
-        if(Array.isArray(saved))pending=saved.filter(entry=>typeof entry?.text==='string');
-    }catch{}
     chat={id,session,seen:new Set(),after:0,before:0,source:null,ready:false,starting:true,
-        pendingKey,pending,arrivals:[]};
+        ...readPending(pendingKey),arrivals:[]};
     $('title').textContent=title||'Claude Code';
     $('empty').hidden=true;
     restoreDraft();
@@ -196,16 +270,16 @@ async function readChat(older=false){
         if(chat!==view)return;
         const list=$('messages'), previousHeight=chatBox.scrollHeight, top=chatBox.scrollTop;
         if(page.reset){list.replaceChildren();view.seen.clear()}
-        const fragment=document.createDocumentFragment();
+        const fragment=document.createDocumentFragment(),rendered=new Map();
         for(const item of page.messages){
-            if(view.seen.has(item.id))continue;
-            view.seen.add(item.id);
-            if(item.kind==='tool')appendTool(fragment,item);
-            else fragment.append(messageElement(item));
-            if(item.kind==='user'){
-                if(view.sending)view.arrivals.push([item,page.source]);
-                confirmPending(view,item,page.source);
+            if(view.seen.has(item.id)||rendered.has(item.id))continue;
+            try{
+                if(item.kind==='tool')appendTool(fragment,item);
+                else fragment.append(messageElement(item));
+            }catch{
+                fragment.append(node('div','message render-fallback',item.text||'这条消息无法显示'));
             }
+            rendered.set(item.id,item);
         }
         const changed=fragment.childElementCount>0;
         if(older&&!page.reset)list.prepend(fragment);
@@ -219,8 +293,16 @@ async function readChat(older=false){
             }
             list.append(fragment);
         }
+        for(const item of rendered.values()){
+            view.seen.add(item.id);
+            if(item.kind==='user'){
+                if(view.sending)view.arrivals.push([item,page.source]);
+                confirmPending(view,item,page.source);
+            }
+        }
         if(!older||page.reset)view.after=page.after;
         if(page.before!==undefined)view.before=page.before;
+        const checkEarlier=(!view.source||page.reset)&&view.pending.length&&page.before;
         view.source=page.source;
         $('earlier').hidden=!view.before;
         $('empty').hidden=Boolean(list.childElementCount||view.pending.length);
@@ -229,6 +311,11 @@ async function readChat(older=false){
         if(changed&&!older&&view.newSession){
             view.newSession=false;
             run(listHistory)();
+        }
+        if(checkEarlier)view.checkBefore=page.before;
+        if(view.checkBefore){
+            await checkEarlierReceipts(view,view.checkBefore);
+            view.checkBefore=0;
         }
     }catch(e){
         if(chat===view)$('send-state').textContent='读取会话记录失败，正在重试 · '+e.message;
@@ -272,6 +359,7 @@ $('hide-terminal').onclick=()=>hideNative();
 function observeFrame(frame){
     if(!chat||!opened)return;
     chat.busy=frame.status==='busy';
+    if(frame.status||frame.prompt_ready!==undefined)chat.observed=true;
     if(frame.prompt_ready!==undefined){
         const wasReady=chat.ready;
         chat.ready=frame.prompt_ready;
@@ -288,11 +376,11 @@ function observeFrame(frame){
         }
         if(!panel.inert)$('translation').textContent=helpForScreen()||'方向键选择 · Enter 确认 · Esc 返回';
     }
-    setStatus(chat.busy?'Claude 正在处理…':chat.ready?'已连接':panel.inert?'连接中…':'等待操作',chat.busy||chat.ready);
+    setStatus(chat.busy?'Claude 正在处理…':chat.ready?'已连接':chat.observed?'等待操作':'连接中…',chat.busy||chat.ready);
 }
 async function sendChat(command){
     const text=command||editor.value;
-    if(!project||!text.trim()||chat?.sending)return;
+    if(!project||connecting||!text.trim()||chat?.sending)return;
     hideSuggestions();toast('');
     if(!chat){
         const id=project;
@@ -317,7 +405,7 @@ async function sendChat(command){
             await new Promise(resolve=>setTimeout(resolve,60));
         }
         if(inputQueue?.target===target)await inputQueue.sending;
-        if(target!==opened)return;
+        if(target!==opened||connecting)return;
         if(!command&&editor.value!==text){
             $('send-state').textContent='草稿有改动，请确认后发送';
             return;
@@ -326,13 +414,17 @@ async function sendChat(command){
             $('send-state').textContent='请先完成原生交互，再发送草稿';
             return;
         }
-        const normalMessage=!command&&!text.trimStart().startsWith('/');
-        if(normalMessage)view.attempt={text};
+        const slash=/^\/([\w:-]+)(?:\s|$)/.exec(text.trimStart());
+        const normalMessage=!command&&!(slash&&Object.hasOwn(nativeCommandZh,slash[1]));
+        const entry=normalMessage?{id:crypto.randomUUID(),text}:null;
+        if(entry){view.pending.push(entry);savePending(view)}
         const response=await terminalApi(target,'message',{text});
+        const saved=entry&&finishAttempt(view,entry,response);
         if(target!==opened)return;
         if(!response.accepted){
-            $('send-state').textContent='草稿已保留，请先完成原生交互';
-            showNative('请先核对终端里的提示或已有输入。',true);
+            const hint=response.partial?'可能已部分输入，请核对原生输入框，勿直接重发或按回车。':'请先核对终端里的提示或已有输入。';
+            $('send-state').textContent='草稿已保留，'+hint;
+            showNative(hint,true);
             return;
         }
         if(!normalMessage){
@@ -341,11 +433,6 @@ async function sendChat(command){
             view.automatic=true;
             $('send-state').textContent='已交给 Claude Code';
         }else{
-            const entry=view.attempt;
-            view.attempt=null;
-            entry.cursor=response.cursor;
-            if(!view.pending.includes(entry))view.pending.push(entry);
-            const saved=savePending(view);
             if(saved&&editor.value===text){editor.value='';rememberDraft()}
             $('send-state').textContent=saved?'已送入终端，等待原生会话确认':'浏览器无法保存，请保留草稿并核对原生记录';
             renderPending(view);$('empty').hidden=true;
@@ -357,10 +444,10 @@ async function sendChat(command){
         refreshScreen();readChat();
     }catch(e){
         if(target===opened){
-            $('send-state').textContent='交付未确认，已保留草稿，请核对后再发送 · '+e.message;
+            $('send-state').textContent='交付未确认，可能已部分输入。请核对原生终端，勿直接重发 · '+e.message;
         }
     }finally{
-        view.attempt=null;view.sending=false;view.arrivals=[];
+        view.sending=false;view.arrivals=[];
         if(chat===view){renderPending(view);updateComposer()}
     }
 }
