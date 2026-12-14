@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{convert::Infallible, future::Future, io::{self, Write}, pin::Pin,
     sync::{Arc, RwLock}, time::{Duration, SystemTime, UNIX_EPOCH}};
-use tokio::{io::{AsyncRead, AsyncWrite}, task::JoinHandle, time::{timeout, Instant}};
+use tokio::{io::{AsyncRead, AsyncWrite}, task::JoinHandle, time::{timeout, timeout_at, Instant}};
 
 pub const RPC_PROTOCOL: u8 = 1;
 pub const RPC_PATH: &str = "/native/v1/rpc";
@@ -536,6 +536,20 @@ impl RpcClient {
             && self.last_request_started.is_none_or(|started| started.elapsed() < CLIENT_REUSE_WINDOW)
     }
 
+    /// A completed response can precede the HTTP driver's next dispatch permit.
+    /// Waiting for that permit does not submit or replay a request.
+    pub async fn ready(&mut self) -> std::result::Result<(), RpcError> {
+        self.sender.ready().await
+            .map_err(|_| RpcError::before(ErrorCode::ConnectionClosed, "原生连接已关闭，未发送请求。"))?;
+        if !self.trust.is_current(&self.session) {
+            return Err(RpcError::before(ErrorCode::MemberRevoked, "目标或本机成员已撤权。"));
+        }
+        if !self.is_reusable() {
+            return Err(RpcError::before(ErrorCode::ConnectionClosed, "原生连接已关闭，未发送请求。"));
+        }
+        Ok(())
+    }
+
     pub async fn call(&mut self, request: RpcRequest) -> std::result::Result<RpcResponse, RpcError> {
         if !self.trust.is_current(&self.session) {
             return Err(RpcError::before(ErrorCode::MemberRevoked, "目标或本机成员已撤权。"));
@@ -544,12 +558,15 @@ impl RpcClient {
             return Err(RpcError::before(ErrorCode::ConnectionClosed, "原生连接已关闭，未发送请求。"));
         }
         let budget = request.validate()?;
+        let deadline = Instant::now() + budget;
         let bytes = serialize_limited(&request, MAX_REQUEST_BYTES)
             .map_err(|_| RpcError::before(ErrorCode::PayloadTooLarge, "请求超过原生控制面大小限制。"))?;
         let message = Request::builder().method(Method::POST).uri(RPC_PATH)
             .header("Host", "weviar.native").header("Content-Type", "application/json")
             .body(Full::new(Bytes::from(bytes)))
             .map_err(|_| RpcError::before(ErrorCode::InvalidRequest, "无法构造原生请求。"))?;
+        timeout_at(deadline, self.ready()).await
+            .map_err(|_| RpcError::before(ErrorCode::DeadlineExceeded, "原生调用在提交前等待连接就绪超时。"))??;
         // Dropping a call future also retires the connection. The next call must
         // not reuse a stream whose previous request/response is uncertain.
         struct InFlight<'a> { closed: &'a mut bool, driver: &'a JoinHandle<()>, complete: bool }
@@ -558,7 +575,7 @@ impl RpcClient {
         }
         self.last_request_started = Some(Instant::now());
         let mut pending = InFlight { closed: &mut self.closed, driver: &self.driver, complete: false };
-        let result = timeout(budget, async {
+        let result = timeout_at(deadline, async {
             let response = self.sender.send_request(message).await
                 .map_err(|_| RpcError::unknown(ErrorCode::ConnectionClosed, "原生连接中断，未自动重放请求。"))?;
             let bytes = Limited::new(response.into_body(), MAX_RESPONSE_BYTES).collect().await
@@ -579,3 +596,7 @@ impl RpcClient {
 }
 
 impl Drop for RpcClient { fn drop(&mut self) { self.driver.abort(); } }
+
+
+#[cfg(test)]
+mod tests;

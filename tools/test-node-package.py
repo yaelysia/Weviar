@@ -114,8 +114,8 @@ def mcp_call(opener, origin, name, args=None):
 def expected_operation_ids():
     root = Path(__file__).resolve().parents[1]
     catalogs = root / 'terminal-prototype/src/capabilities'
-    ids = {row['id'] for index in range(5)
-           for row in json.loads((catalogs / f'm{index}.json').read_text(encoding='utf-8'))}
+    ids = {row['id'] for name in ('m0', 'm1', 'm2', 'm3', 'm4', 'android')
+           for row in json.loads((catalogs / f'{name}.json').read_text(encoding='utf-8'))}
     manifest = json.loads((root / 'wevia-capabilities.json').read_text(encoding='utf-8'))
     aliases = {'new_session': 'create', 'resume_session': 'resume', 'session_state': 'state'}
     ids.update('agent.claude.' + aliases.get(action, action)

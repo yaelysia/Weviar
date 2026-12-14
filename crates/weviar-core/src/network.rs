@@ -443,6 +443,9 @@ impl NativeNode {
                     return Err(RpcError::before(ErrorCode::ConnectionClosed,
                         "原生连接已结束或超过复用期限，未发送请求。"));
                 }
+                // Readiness is still pre-submission and shares the outer
+                // request deadline; a timeout here must remain not_started.
+                client.ready().await?;
                 trace.phase("rpc");
                 submitted.store(true, Ordering::Relaxed);
                 let response = client.call(request).await?;
