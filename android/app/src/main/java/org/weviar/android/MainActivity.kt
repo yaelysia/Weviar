@@ -2,6 +2,7 @@ package org.weviar.android
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -45,6 +46,7 @@ class MainActivity : Activity() {
     private lateinit var start: Button
     private lateinit var stop: Button
     private lateinit var continuous: Button
+    private var backgroundHelp: Button? = null
     private lateinit var requestJoin: Button
     private lateinit var cancelJoin: Button
     private lateinit var copyJoin: Button
@@ -89,6 +91,16 @@ class MainActivity : Activity() {
                     requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
                 }
             } catch (error: Exception) { errors.text = error.message ?: "无法开启持续连接。" }
+        }
+        if (Build.BRAND.equals("HONOR", ignoreCase = true)) {
+            backgroundHelp = button("熄屏后连不上？", View.NO_ID) {
+                AlertDialog.Builder(this)
+                    .setTitle("检查荣耀后台设置")
+                    .setMessage("在系统设置中搜索「应用启动管理」，找到织域，关闭自动管理，允许后台活动。按需开启自启动。后台运行可能增加耗电。\n\n若清理任务时停止了织域，请重新打开应用。可在最近任务中锁定织域，避免误清理。")
+                    .setPositiveButton("打开系统设置") { _, _ -> startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                    .setNegativeButton("关闭", null)
+                    .show()
+            }.apply { visibility = View.GONE }
         }
         stop = button("停止连接", R.id.node_stop) { send("stop") }
         text("加入织域", 20f)
@@ -168,6 +180,7 @@ class MainActivity : Activity() {
         stop.isEnabled = service != null && (running || foreground) && !stopping
         continuous.isEnabled = service != null && !foreground && !stopping
         continuous.text = if (foreground) "持续连接已开启" else "开启持续连接"
+        backgroundHelp?.visibility = if (foreground && !stopping) View.VISIBLE else View.GONE
         requestJoin.isEnabled = running && !working && !stopping && member in setOf("never_joined", "pending")
         requestJoin.text = if (member == "pending") "重新生成申请码（旧码失效）" else "生成申请码"
         cancelJoin.isEnabled = running && !working && !stopping && member == "pending"
