@@ -40,6 +40,7 @@ class TasksActivity : Activity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        UiKit.applyTheme(this)
         super.onCreate(savedInstanceState)
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(18), dp(20), dp(24)) }
         text(body, "任务与内容", 24f)

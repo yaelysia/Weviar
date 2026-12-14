@@ -1,0 +1,28 @@
+<resources>
+    <style name="WeviarTheme.Light" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#1d5fd6</item>
+        <item name="android:windowBackground">#f5f7fb</item>
+        <item name="android:colorBackground">#f5f7fb</item>
+        <item name="android:colorControlHighlight">#241d5fd6</item>
+        <item name="android:textColorPrimary">#131b26</item>
+        <item name="android:textColorSecondary">#475569</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
+    </style>
+    <style name="WeviarTheme.Dark" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#78aeff</item>
+        <item name="android:windowBackground">#111720</item>
+        <item name="android:colorBackground">#111720</item>
+        <item name="android:colorControlHighlight">#3278aeff</item>
+        <item name="android:textColorPrimary">#e8eef7</item>
+        <item name="android:textColorSecondary">#a8b5c8</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
+    </style>
+</resources>

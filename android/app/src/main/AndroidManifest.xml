@@ -8,9 +8,11 @@
     <application
         android:name=".WeviarApplication"
         android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
         android:label="织域"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        android:theme="@style/WeviarTheme.Light">
         <activity android:name=".TasksActivity" android:exported="false" />
+        <activity android:name=".TransfersActivity" android:exported="false" />
         <activity android:name=".SettingsActivity" android:exported="false" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
