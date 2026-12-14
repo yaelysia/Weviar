@@ -135,6 +135,15 @@ def archive_targets(release):
     return expected
 
 
+def android_package(release):
+    if 'android_sha256' not in release:
+        return None
+    digest = release['android_sha256']
+    if not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ValueError('Invalid Android APK SHA-256.')
+    return f"weviar-android-{release['version']}-arm64-v8a.apk"
+
+
 def verify_packages(folder, release):
     version(release['version'])
     if {path.name for path in folder.iterdir()} != {release['version']} or not (folder / release['version']).is_dir():
@@ -177,6 +186,9 @@ def verify_packages(folder, release):
         with path.open('rb') as package:
             digest = hashlib.file_digest(package, 'sha256').hexdigest()
         checksums.append(f'{digest}  {name}\n')
+    apk = android_package(release)
+    if apk:
+        checksums.append(f"{release['android_sha256']}  {apk}\n")
     (folder / 'SHA256SUMS').write_text(''.join(checksums), encoding='utf-8')
 
 
@@ -225,7 +237,10 @@ def status(revision):
     if release['tag_name'] != tag or release['prerelease'] != ('-alpha.' in tag):
         raise ValueError(f'{tag} 的发行类型或标签不符。')
 
-    packages = archive_targets(manifest)
+    packages = set(archive_targets(manifest))
+    apk = android_package(manifest)
+    if apk:
+        packages.add(apk)
     assets = {asset['name']: asset for asset in release['assets']}
     if set(assets) != {*packages, 'SHA256SUMS'}:
         raise ValueError(f'{tag} 的发行资产不完整。')
@@ -235,12 +250,14 @@ def status(revision):
         digest = asset.get('digest') or ''
         if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest) or asset['state'] != 'uploaded' or asset['size'] <= 0:
             raise ValueError(f'{name} 的 GitHub 资产信息无效。')
+        if name == apk and digest[7:] != manifest['android_sha256']:
+            raise ValueError(f'{name} 与发行提交记录的 APK 摘要不一致。')
         checksums.append(f'{digest[7:]}  {name}')
     published = github('release', 'download', tag, '--repo', REPOSITORY,
                        '--pattern', 'SHA256SUMS', '--output', '-')
     if sorted(published.splitlines()) != sorted(checksums):
-        raise ValueError('SHA256SUMS 与 GitHub 记录的 ZIP 摘要不一致。')
-    print(f"三个 ZIP 的 SHA-256 已核对  {release['html_url']}")
+        raise ValueError('SHA256SUMS 与 GitHub 记录的安装包摘要不一致。')
+    print(f"{len(packages)} 个安装包的 SHA-256 已核对  {release['html_url']}")
 
 
 def main():

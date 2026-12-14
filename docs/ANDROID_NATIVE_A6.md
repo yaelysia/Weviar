@@ -2,7 +2,7 @@
 
 2026-12-14 补验中，Android 17 产品首次入域、两台手机的四页操作和 Wi-Fi 与蜂窝往返均通过。原始一小时观察只有 1/7 次认证查询成功。调整荣耀启动管理后，拔线熄屏的两轮短时复验分别为 3/3 和 4/4，长期后台仍待验证。A4、A5 与修复已归入基线提交 `5833da2`。原候选对应代码提交 [703272f](https://github.com/yaelysia/Weviar/commit/703272ffa14c2beb35c75d7f6b3a0526b4a45a84)。
 
-当前已完成最终候选构建、同包 Release 升级、新的 32 KiB 双向复制及两条自动 CI 验证。分支尚未合入主线，APK 尚未公开发布，A6 尚未全部验收通过。本记录区分历史证据、较早 A6 候选上的观察和最终 APK 的实际结果。
+本文保留候选阶段的构建、真机和 CI 结果。主线 [1.0.0 正式版](https://github.com/yaelysia/Weviar/releases/tag/v1.0.0) 使用相同产品签名，安装版本号升至 7，包含后续 PR 审计修复和荣耀后台设置说明。下载后请按发行页的 `SHA256SUMS` 校验。下列候选包摘要和真机数据仅对应各自的测试版本。
 
 ## 候选范围
 
@@ -37,7 +37,7 @@ A6 沿用已验收的四页 Android SDK 界面、共享 Rust 核心和现有桌�
 | 最终候选目标业务 | 最终 Debug03 与整合后的桌面 Provider、传输工作进程完成 32 KiB 桌面→手机→桌面复制；两个任务均为 complete，回传字节与原始内容一致。一次传输开始前中断的任务通过原 ID 恢复完成，此次属于中断恢复 |
 | 桌面兼容与 CI | [Android APK CI](https://github.com/yaelysia/Weviar/actions/runs/49197465815) 与 [节点及发行包 CI](https://github.com/yaelysia/Weviar/actions/runs/49197465957) 均全部成功；Windows、Linux、macOS 的 ZIP 验包、存储/Rclone 与成员兼容回归，以及原生核心和 Git 兼容验证均通过。CI 验证的实际 PR 测试合并提交为 `2eaf5cc`（主线 `9f865fef` + 本轮代码 `703272f`） |
 | 产品包首次安装 | Android 14 首次安装启动通过。Android 17 上通过产品界面申请并加入隔离织域，完成四页操作及认证查询 |
-| APK 交付 | 最终产品 APK 已归档；文件名、字节数、APK 摘要与签名证书见下节。尚无公开下载资产，尚未公开发版或合入主线 |
+| APK 交付 | 候选产品 APK 已归档，文件名、字节数、APK 摘要与签名证书见下节 |
 
 网络恢复以新的认证业务成功为准；网络回调、公布中继地址或 Endpoint 已启动只说明各自所在层的状态。副作用结果不明时查询原请求、原任务或原回执，不重新派发来代替恢复验证。
 
@@ -47,7 +47,7 @@ Android 14 测试手机无 SIM，蜂窝切换改在 Android 17 真机上验证�
 
 ## 最终候选资产
 
-以下是已构建、已验包的产品资产，尚未公开发布。下载链接在实际公开交付后补入，隔离验收包不列为产品下载。
+以下是已构建、已验包的候选资产。隔离验收包不列为产品下载。
 
 | 项目 | 值 |
 | --- | --- |
@@ -148,8 +148,8 @@ Android APK、真机验收与此前两条成功 CI 仍对应 `703272f`，后续 
 
 最终同包 Release 升级、新的 32 KiB 双向复制、产品包首次安装启动及两条自动 CI 的成功结果均已记录。本轮唯一合成 Provider 已正常停止，退出码为 0；本轮新建的空白产品安装已清理，原验收 Release 及其数据保留，并按用户既有持续连接偏好运行。
 
-分支 `178ff59` 的 [Android APK 验证](https://github.com/yaelysia/Weviar/actions/runs/49201877360) 和 [节点与发行包验证](https://github.com/yaelysia/Weviar/actions/runs/49201877366) 已通过，未触发发布。与产品候选相比，后续提交只涉及验收记录和 Windows 终端。
+分支 `178ff59` 的 [Android APK 验证](https://github.com/yaelysia/Weviar/actions/runs/49201877360) 和 [节点与发行包验证](https://github.com/yaelysia/Weviar/actions/runs/49201877366) 已通过，未触发发布。
 
-候选资产仍在私有归档中，尚未公开发行或合入主线。API 30 真机、16 KiB 页设备、持续熄屏的长期可达性和受控功耗对照尚缺证据。
+候选资产保留在私有归档中。API 30 真机、16 KiB 页设备、持续熄屏的长期可达性和受控功耗对照尚缺证据。
 
 此前详细结果见 [A2](ANDROID_A2.md)、[A3](ANDROID_A3.md)、[A4](ANDROID_NATIVE_A4.md) 和 [A5](ANDROID_NATIVE_A5.md)。

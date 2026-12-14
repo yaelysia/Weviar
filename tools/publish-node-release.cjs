@@ -30,6 +30,23 @@ module.exports = async ({github, context, core}) => {
   if (release && release.target_commitish !== context.sha) {
     throw new Error(`${tag} has a draft for another commit; refusing to replace it.`);
   }
+  // The product signer stays offline. Only accept its pinned APK from this commit's draft.
+  const apk = `weviar-android-${manifest.version}-arm64-v8a.apk`;
+  const previous = release ? await github.paginate(github.rest.repos.listReleaseAssets,
+    {owner, repo, release_id: release.id, per_page: 100}) : [];
+  let uploads = previous;
+  if (Object.hasOwn(manifest, 'android_sha256')) {
+    const matches = previous.filter(asset => asset.name === apk);
+    const hash = manifest.android_sha256;
+    if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash) || matches.length !== 1 ||
+        matches[0].state !== 'uploaded' || !(matches[0].size > 0) || matches[0].digest !== 'sha256:' + hash) {
+      throw new Error(`${apk}: stage the verified product APK in this commit's draft before publishing.`);
+    }
+    uploads = previous.filter(asset => asset.name !== apk);
+  }
+  if (uploads.some(asset => !files.includes(asset.name))) {
+    throw new Error(`${tag} contains unexpected draft assets; refusing to replace them.`);
+  }
   if (!tagObject) {
     await github.rest.git.createRef({owner, repo, ref: 'refs/tags/' + tag, sha: context.sha});
   }
@@ -38,12 +55,7 @@ module.exports = async ({github, context, core}) => {
       target_commitish: context.sha, name: 'Weviar ' + tag, body: notes, draft: true, prerelease: alpha})).data;
   }
   // Only this commit's unpublished draft may be resumed after an interrupted upload.
-  const previous = await github.paginate(github.rest.repos.listReleaseAssets,
-    {owner, repo, release_id: release.id, per_page: 100});
-  if (previous.some(asset => !files.includes(asset.name))) {
-    throw new Error(`${tag} contains unexpected draft assets; refusing to replace them.`);
-  }
-  for (const asset of previous) {
+  for (const asset of uploads) {
     await github.rest.repos.deleteReleaseAsset({owner, repo, asset_id: asset.id});
   }
   for (const name of files) {

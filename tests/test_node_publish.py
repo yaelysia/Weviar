@@ -65,6 +65,17 @@ class PublishPackageTest(unittest.TestCase):
         actual = {line.split('  ')[1]: line.split('  ')[0] for line in lines}
         self.assertEqual(actual, expected)
 
+    def test_signed_android_draft_is_in_the_same_checksum_file(self):
+        self.release['android_sha256'] = 'ab' * 32
+        for target in publish.TARGETS:
+            self.package(target)
+        publish.verify_packages(self.folder, self.release)
+        lines = (self.packages / 'SHA256SUMS').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertIn('ab' * 32 + '  weviar-android-0.9.0-arm64-v8a.apk', lines)
+        with self.assertRaisesRegex(ValueError, 'Invalid Android'):
+            publish.android_package({'android_sha256': 'missing'})
+
     def test_alpha_increases_can_promote_to_the_same_stable_version(self):
         chain = ['0.9.6', '0.9.7-alpha.2', '0.9.7-alpha.10', '0.9.7']
         for before, after in zip(chain, chain[1:]):

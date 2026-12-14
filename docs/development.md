@@ -9,13 +9,15 @@
 3. 小修可发 `X.Y.Z-alpha.N`。在发行配置里用 `alpha_checks` 选与改动匹配的 `updates`、`sftp` 或 `ui`。定向回归及三个实际 ZIP 的冒烟通过后发布 GitHub Pre-release，完整回归在后台复用本次 ZIP。后台失败时暂停分发，按影响决定已安装节点是否需要回退。转为稳定版时移除 `alpha_checks`。
 4. 检查失败且尚未创建标签和 Release 时，修好后保持原 Alpha 版本号推送 `master`。`plan` 会重新走快发验收。若已有标签且发布步骤失败，从原提交的 Actions 运行重试失败作业，复用该提交的未发布草稿。
 
+同时发布 Android 时，用产品签名离线构建并按 [Android 验包步骤](../android/README.md) 核对 APK。将 SHA-256 小写摘要填入 `wevia-release.json` 的 `android_sha256`。推送后，在发布作业开始前创建指向该提交完整 SHA 的同名 GitHub Release 草稿，上传 `weviar-android-<version>-arm64-v8a.apk`。发布作业核对 GitHub 返回的 APK 摘要并保留原文件，四个安装包共用 `SHA256SUMS`。若缺少 APK，补齐同一草稿后重试失败作业。只发桌面版时移除该字段。
+
 发布后用一条命令核对实际状态。
 
 ```text
 python -B tools/prepare-node-release.py status --revision <提交或标签>
 ```
 
-`--revision` 默认是 `HEAD`。脚本先解析完整 SHA，再查询该提交在 `master` 的推送工作流。工作流失败时列出失败作业和步骤。脚本核对标签指向、发行类型和资产列表，并用 GitHub 的三个 ZIP 摘要比对发布的 `SHA256SUMS`。命令需要 `git` 和已登录的 `gh`，执行一次只读查询并只获取校验文件。它区分还未打标签、标签已存在但 Release 尚未公开和正式资产已核对三种结果。
+`--revision` 默认是 `HEAD`。脚本查询该提交在 `master` 的推送工作流，失败时列出失败作业和步骤。脚本核对标签指向、发行类型、资产列表及 `SHA256SUMS`，并将 Android 包摘要与发行提交比对。命令需要 `git` 和已登录的 `gh`，只下载校验文件。
 
 已配置 GitHub 完成事件时等对应运行的通知。当前入口收不到事件时，给工作流留足执行时间，再运行上述命令核对。Alpha 已公开即可交付，后台完整回归的结果单独跟进。
 

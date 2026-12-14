@@ -2,7 +2,7 @@
 
 Android 手机作为具有独立身份的织域成员，可查看设备、开放指定目录、收发内容、提交和查询文件任务，并在用户开放后提供屏幕观察与输入。手机不需要 Root、SSH Server、ADB 或端侧 Agent。桌面面板和现有 MCP/Skill 使用同一条成员认证业务链路。
 
-首个产品候选为 `0.1.0-rc.1`（versionCode `6`），交付 `arm64-v8a` APK。最低安装配置为 Android 11 / API 30，目标 API 36。Android 14 和 17 真机均已验证四页操作，Android 17 上还验证了产品首次入域和 Wi-Fi 与蜂窝往返。最低版本和 16 KiB 页设备仍待实测。候选资产和各项验证范围见 [A6 发行验收](../docs/ANDROID_NATIVE_A6.md)。
+[下载 Android 1.0.0 正式版](https://github.com/yaelysia/Weviar/releases/download/v1.0.0/weviar-android-1.0.0-arm64-v8a.apk)（versionCode `7`，`arm64-v8a`）。最低安装配置为 Android 11 / API 30，目标 API 36。候选阶段在 Android 14 和 17 真机均已验证四页操作，Android 17 上还验证了产品首次入域和 Wi-Fi 与蜂窝往返。最低版本和 16 KiB 页设备仍待实测。具体范围见 [A6 发行验收](../docs/ANDROID_NATIVE_A6.md)。
 
 ## 安装并加入织域
 
@@ -91,7 +91,7 @@ Android 13 及以上的通知授权单独显示；拒绝通知不等于前台服
 
 ## 构建
 
-复用 JDK 21、Gradle 8.13、Android SDK 36、Build Tools 35.0.0 与既有 NDK/Cargo 缓存。最低 API 30，target API 36；最低版本声明与已完成的真机验收分别记录。当前首个产品候选为 `0.1.0-rc.1`、versionCode `6`。正式设备包选择 `arm64-v8a`；`x86_64` 保留为开发模拟器目标。
+复用 JDK 21、Gradle 8.13、Android SDK 36、Build Tools 35.0.0 与既有 NDK/Cargo 缓存。最低 API 30，target API 36。正式设备包选择 `arm64-v8a`，`x86_64` 保留为开发模拟器目标。
 
 先在 Linux 构建共享库，使用与 APK 相同的 ABI：
 
@@ -150,7 +150,7 @@ python -B tools/check-android-apk.py \
   --apk android/app/build/outputs/apk/release/app-release.apk \
   --aapt "$ANDROID_HOME/build-tools/35.0.0/aapt" \
   --apksigner "$ANDROID_HOME/build-tools/35.0.0/apksigner" \
-  --application-id org.weviar.android --version-code 6 --version-name 0.1.0-rc.1 \
+  --application-id org.weviar.android --version-code 7 --version-name 1.0.0 \
   --abi arm64-v8a --signer-sha256 "$EXPECTED_SIGNER_SHA256"
 ```
 
