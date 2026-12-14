@@ -24,6 +24,52 @@ spec.loader.exec_module(release)
 
 
 class NativePackageTest(unittest.TestCase):
+    def test_pigeons_cli_reuses_pinned_local_source_without_changing_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            upstream = root / 'cached-upstream'
+            upstream.mkdir()
+            subprocess.run(['git', 'init', '--quiet', str(upstream)], check=True)
+            (upstream / 'version.txt').write_text('original\n', encoding='utf-8')
+            subprocess.run(['git', '-C', str(upstream), 'add', '.'], check=True)
+            subprocess.run(['git', '-C', str(upstream), '-c', 'user.name=Fixture',
+                            '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture'], check=True)
+            revision = subprocess.check_output(['git', '-C', str(upstream), 'rev-parse', 'HEAD'], text=True).strip()
+            patch_dir = root / 'vendor/pigeons'
+            patch_dir.mkdir(parents=True)
+            (patch_dir / 'relay-proxy.patch').write_text(
+                '--- a/version.txt\n+++ b/version.txt\n@@ -1 +1 @@\n-original\n+patched\n', encoding='utf-8')
+            binaries = root / 'binaries'
+            binaries.mkdir()
+            binary = root / 'output/network-pigeons-target/release/pigeons'
+            real_run, real_output = subprocess.run, subprocess.check_output
+            commands = []
+
+            def run(command, **kwargs):
+                commands.append(command)
+                if command[0] == 'cargo':
+                    source = Path(command[command.index('--manifest-path') + 1]).parent
+                    self.assertEqual((source / 'version.txt').read_text(), 'patched\n')
+                    binary.parent.mkdir(parents=True)
+                    binary.write_bytes(b'synthetic CLI')
+                    return subprocess.CompletedProcess(command, 0)
+                return real_run(command, **kwargs)
+
+            def output(command, **kwargs):
+                if command == [str(binary), 'version']:
+                    return f'pigeons {release.PIGEONS_REVISION}\n'
+                return real_output(command, **kwargs)
+
+            with patch.object(release, 'ROOT', root), patch.object(release, 'PIGEONS_COMMIT', revision), \
+                    patch.object(release, 'prepare_network_source', return_value=upstream), \
+                    patch.object(subprocess, 'run', side_effect=run), \
+                    patch.object(subprocess, 'check_output', side_effect=output):
+                release.build_pigeons(binaries, 'linux-x86_64')
+            self.assertFalse(any('fetch' in command for command in commands))
+            self.assertEqual((upstream / 'version.txt').read_text(), 'original\n')
+            self.assertEqual((binaries / release.pigeons_name('linux-x86_64')).read_bytes(), b'synthetic CLI')
+            self.assertEqual(list((root / 'output/pigeons').iterdir()), [])
+
     @unittest.skipUnless(ARCH.startswith(('linux-', 'darwin-')), 'POSIX 构建主机')
     def test_native_package_then_wrong_architecture(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -31,11 +77,19 @@ class NativePackageTest(unittest.TestCase):
             for name in release.NATIVE:
                 shutil.copyfile(sys.executable, folder / name)
             shutil.copyfile(sys.executable, folder / release.system_library(ARCH))
+            shutil.copyfile(sys.executable, folder / release.pigeons_name(ARCH))
+            (folder / 'build.json').write_text(json.dumps(release.native_manifest(folder, ARCH, 'fixture')), encoding='utf-8')
             archive = folder / 'node.zip'
             release.build(archive, ARCH, folder)
             with zipfile.ZipFile(archive) as output:
                 self.assertIn('wevia', output.namelist())
                 self.assertIn(f'app/terminal-bin/{ARCH}/workbench', output.namelist())
+                self.assertIn(f'app/tool-bin/{ARCH}/{release.pigeons_name(ARCH)}', output.namelist())
+                self.assertEqual(json.loads(output.read('app/build.json'))['components']['pigeons']['revision'],
+                                 release.PIGEONS_REVISION)
+                for name in release.PIGEONS_FILES:
+                    self.assertEqual(output.read(f'app/tool-bin/{ARCH}/{name}'),
+                                     (release.ROOT / 'vendor/pigeons' / name).read_bytes())
                 self.assertIn(f'app/tool-bin/{ARCH}/{release.NETWORK_NATIVE}', output.namelist())
                 for name in release.NETWORK_LICENSES:
                     self.assertEqual(output.read('app/licenses/pigeons/' + name),
@@ -99,7 +153,7 @@ class NativePackageTest(unittest.TestCase):
     def test_native_artifacts_must_match_revision_version_and_contents(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            for name in (*release.NATIVE, release.system_library('linux-x86_64')):
+            for name in (*release.NATIVE, release.system_library('linux-x86_64'), release.pigeons_name('linux-x86_64')):
                 (folder / name).write_bytes(b'build-1')
             archive = folder / 'build.json'
             first = release.native_manifest(folder, 'linux-x86_64', 'revision-a')

@@ -53,6 +53,15 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
             // Node::operate owns persistence and scheduling member synchronization.
             access(node, action, a.clone())
         }
+        "content.item.send" | "content.inbox.list" | "content.item.mark_read" | "content.item.receipt" => {
+            let operation=match id {
+                "content.item.send"=>json!({"method":"content.receive","item":a["item"]}),
+                "content.inbox.list"=>json!({"method":"content.inbox","limit":a["limit"]}),
+                "content.item.mark_read"=>json!({"method":"content.mark_read","item_id":a["item_id"]}),
+                _=>json!({"method":"content.receipt","item_id":a["original_request_id"]}),
+            };
+            node.native_content_mcp(a,serde_json::from_value(operation)?)
+        }
         "storage.directory.create" => access(node, "storage-mkdir", a.clone()),
         "device.lifecycle.status" if a["distribution_request_id"].is_string() =>
             read("update-provider-status",json!({"request_id":a["distribution_request_id"]})),
@@ -104,7 +113,7 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
             }
             let owner=identity(node,&node.local()?);
             let mut request=json!({"source":a["source"],"destination":a["destination"],"directory":a["directory"]});
-            for key in ["request_id","issued_at","executor_device","executor_connection"]{if let Some(value)=a.get(key){request[key]=value.clone();}}
+            for key in ["request_id","issued_at","executor_device","executor_connection","resume"]{if let Some(value)=a.get(key){request[key]=value.clone();}}
             let mut result=access(node,"storage-copy",request)?;
             if result.get("task").is_none(){
                 result["owner_device"]=owner.clone().into();
@@ -148,8 +157,9 @@ mod tests {
         let key = format!("ssh-ed25519 {}", STANDARD.encode(bytes));
         let profile = mesh::Profile {
             endpoint: format!("{seed:02x}").repeat(32), member: mesh::local_member(state).unwrap(),
-            incarnation: format!("{seed:02x}").repeat(16), ssh_user: "fixture".into(), control_port: 18769,
-            public_key: key.clone(), host_keys: vec![key], name: "fixture".into(),
+            incarnation: format!("{seed:02x}").repeat(16),
+            ssh_access:Some(mesh::SshAccess {user: "fixture".into(), control_port: 18769,
+                public_key: key.clone(), host_keys: vec![key]}), native_access:None, name: "fixture".into(),
         };
         write_json(&state.join("mesh/profile.json"), &json!(profile)).unwrap();
         profile

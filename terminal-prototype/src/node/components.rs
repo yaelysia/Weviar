@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     env, fs,
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -69,15 +70,63 @@ pub fn user_executable(name: &str) -> Option<PathBuf> {
 }
 
 pub fn install_binary(source: &Path, to: &Path) -> Result<()> {
+    // Launch paths recheck installed components. Compare in bounded chunks so
+    // an unchanged transport does not allocate two full executable images.
+    if executable(to.to_str().unwrap_or_default()).is_some()
+        && binary_matches(source, to).unwrap_or(false) {
+        return Ok(());
+    }
     let data = fs::read(source)?;
-    if executable(to.to_str().unwrap_or_default()).is_none()
-        || fs::read(to).ok().as_deref() != Some(&data)
-    {
-        private_directory(to.parent().context("安装目录缺失。")?)?;
-        atomic(to, &data, true)?;
+    private_directory(to.parent().context("安装目录缺失。")?)?;
+    atomic(to, &data, true)?;
+    Ok(())
+}
+
+fn binary_matches(source: &Path, target: &Path) -> std::io::Result<bool> {
+    let mut source = fs::File::open(source)?;
+    let mut target = fs::File::open(target)?;
+    if source.metadata()?.len() != target.metadata()?.len() { return Ok(false); }
+    let mut left = [0u8; 64 * 1024];
+    let mut right = [0u8; 64 * 1024];
+    loop {
+        let count = source.read(&mut left)?;
+        if count == 0 { return Ok(target.read(&mut right[..1])? == 0); }
+        target.read_exact(&mut right[..count])?;
+        if left[..count] != right[..count] { return Ok(false); }
+    }
+}
+/// Stage the release's connectivity component before state-only workers run.
+/// Older packages and source checkouts without a bundle retain the official fallback.
+pub fn install_transport(app: &Path, state: &Path) -> Result<()> {
+    let manifest = match fs::read(app.join("build.json")) {
+        Ok(data) => Some(serde_json::from_slice::<Value>(&data).context("节点包构建记录无效。")?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let required = manifest.as_ref()
+        .and_then(|value| value.get("components"))
+        .and_then(|value| value.get("pigeons"));
+    if let Some(component) = required {
+        ensure!(component["revision"] == super::transport::BUNDLED_VERSION,
+            "节点包声明的 Pigeons 修订与启动器不一致。");
+    }
+    let name = super::transport::bundled_filename();
+    let packaged = app.join("tool-bin").join(arch()).join(&name);
+    let source = if packaged.is_file() {
+        Some(packaged)
+    } else if required.is_none() {
+        let built = app.join("output/terminal").join(arch()).join(&name);
+        built.is_file().then_some(built)
+    } else {
+        None
+    };
+    match source {
+        Some(source) => install_binary(&source, &state.join(name))?,
+        None => ensure!(required.is_none(), "节点包缺少声明的 Pigeons 修订组件。"),
     }
     Ok(())
 }
+
 fn cli(state: &Path) -> PathBuf {
     state
         .join("agent-bin")
@@ -238,6 +287,7 @@ fn install_skill_files(source:&Path,destination:&Path,command:&str)->Result<()> 
 }
 
 pub fn install_cli(app: &Path, state: &Path, port: u16) -> Result<()> {
+    install_transport(app, state)?;
     let source = bin(app, "workbench")?;
     let target = cli(state);
     install_binary(&source, &target)?;
@@ -424,6 +474,28 @@ mod launcher_tests {
 #[cfg(test)]
 mod skill_tests {
     use super::*;
+
+    #[test]
+    fn binary_install_reuses_identical_files_and_checks_content_beyond_first_chunk() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("installed");
+        let mut bytes = vec![7u8; 70_000];
+        fs::write(&source, &bytes).unwrap();
+        install_binary(&source, &target).unwrap();
+        let existing = same_file::Handle::from_path(&target).unwrap();
+        install_binary(&source, &target).unwrap();
+        assert_eq!(existing, same_file::Handle::from_path(&target).unwrap(),
+            "unchanged executable must keep its original file");
+        drop(existing);
+        bytes[69_999] = 8;
+        fs::write(&source, &bytes).unwrap();
+        install_binary(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        fs::write(&source, b"shorter").unwrap();
+        install_binary(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"shorter");
+    }
 
     #[test]
     fn legacy_skill_triggers_install_only_when_bound_to_this_node() {

@@ -26,6 +26,13 @@ pub struct Peer {
 }
 
 pub trait Host {
+    fn native_member(&self, _endpoint: &str, _connection: &str) -> Result<Option<weviar_core::identity::MemberRef>> { Ok(None) }
+    fn native_control(&self, _endpoint: &str, _connection: &str, _request_id: &str, _operation: Value) -> Result<Value> {
+        bail!("此存储宿主未提供原生成员入口。")
+    }
+    fn native_read(&self, _endpoint: &str, _connection: &str, _object: &Value, _length: u64) -> Result<Vec<u8>> {
+        bail!("此存储宿主未提供原生文件读取。")
+    }
     fn device(&self) -> Value;
     fn peers(&self) -> Result<Vec<Peer>>;
     fn ssh(&self, endpoint: &str, connection: &str) -> Result<Vec<String>>;
@@ -213,6 +220,35 @@ impl Runtime {
     pub(super) fn folder(&self) -> PathBuf {
         self.state.join("storage-transfers")
     }
+
+    // Stable request results outlive the bounded detailed transfer history.
+    // Unfinished native jobs retain their directory and per-file resume data.
+    pub(super) fn task_record(&self,id:&str)->Result<Option<Value>> {
+        if let Some(row)=record_at(&self.folder(),id)? {return Ok(Some(row));}
+        let path=self.state.join("storage-transfer-receipts").join(format!("{id}.json"));
+        if !path.try_exists()? {return Ok(None);}
+        let row=crate::node::json_file(&path)?;
+        ensure!(row["id"]==id && matches!(row["phase"].as_str(),Some("complete"|"cancelled"|"error")),
+            "原复制任务回执无效。");
+        Ok(Some(row))
+    }
+
+    pub(super) fn remove_history(&self,old:&[Value])->Result<()> {
+        for row in old {
+            let id=row["id"].as_str().filter(|id|valid_id(id)).context("复制任务编号无效。")?;
+            ensure!(row["phase"]!="running" && (row["mode"]!="native" || row["phase"]=="complete"),
+                "未完成原生任务仍需保留恢复数据。");
+            if row["mode"]=="native" || row["original_request"].is_object() {
+                let folder=self.state.join("storage-transfer-receipts");
+                crate::node::private_directory(&folder)?;
+                let mut saved=row.clone();saved["history_pruned"]=json!(true);
+                super::lifetime::persist(&folder.join(format!("{id}.json")),&saved)?;
+            }
+            self.remember_dispatch_terminal(row)?;
+            fs::remove_dir_all(self.folder().join(id))?;
+        }
+        Ok(())
+    }
     pub(super) fn alias_prefix(&self) -> Result<&str> {
         if self.prefix.get().is_none() {
             let _ = self.prefix.set(rclone::token()?);
@@ -350,6 +386,12 @@ impl Runtime {
             "kind":"local","platform":crate::node::arch().split('-').next(),"status":"online"}),
         ];
         for p in host.peers()? {
+            if host.native_member(&p.endpoint, &p.connection)?.is_some() {
+                sources.push(json!({"id":format!("peer/{}",p.endpoint),"name":p.name,
+                    "path":"","kind":"native","platform":p.platform,"status":p.status,
+                    "connection":p.connection,"roots":[],"shortcuts":[],"object_storage":true}));
+                continue;
+            }
             sources.push(json!({"id":format!("peer/{}",p.endpoint),"name":p.name,"path":"/","kind":"peer",
             "platform":p.platform,"status":p.status,"connection":p.connection,"roots":["/"],"shortcuts":[]}));
         }
@@ -542,7 +584,9 @@ impl Runtime {
                 let Ok(event) = serde_json::from_slice::<Value>(line) else {
                     continue;
                 };
-                if let Some(stats) = event["stats"].as_object() {
+                if let Some(stats) = (if row["mode"] == "native" && event["nativeStats"].is_object() {
+                    &event["nativeStats"]
+                } else { &event["stats"] }).as_object() {
                     row["bytes"] = stats.get("bytes").cloned().unwrap_or(json!(0));
                     row["total"] = stats.get("totalBytes").cloned().unwrap_or(json!(0));
                     row["speed"] = stats.get("speed").cloned().unwrap_or(Value::Null);
@@ -562,7 +606,7 @@ impl Runtime {
     /// A task-specific lookup should not parse every transfer log or be
     /// blocked by an unrelated damaged historical receipt.
     pub(crate) fn task_snapshot(&self,id:&str)->Result<Option<Value>>{
-        let Some(mut row)=record_at(&self.folder(),id)? else{return Ok(None);};
+        let Some(mut row)=self.task_record(id)? else{return Ok(None);};
         if row["purpose"]=="read"{return Ok(None);}
         if row["phase"]!="running"{
             let mut finished=self.finished.lock().unwrap();
@@ -613,6 +657,7 @@ impl Runtime {
 
     pub fn operate(&self, host: &impl Host, request: &Value) -> Result<Value> {
         self.recover_helpers(host);
+        if let Some(result) = super::native_peer::operate(self, host, request)? { return Ok(result); }
         match request["action"].as_str() {
             Some("storage-mkdir") => self.mkdir(host, request),
             Some("storage-browse") => self.browse(host, request),
@@ -625,7 +670,8 @@ impl Runtime {
                 sources[0]["shortcuts"] = json!(locations::shortcuts(&locations::home()?));
                 let Some(exe) = rclone::program(&self.app) else {
                     return Ok(
-                        json!({"available":false,"sources":sources,"warning":"此设备缺少 Rclone，请安装后刷新。"}),
+                        json!({"available":sources.iter().any(|s|s["kind"]=="native"),"sources":sources,
+                            "warning":"此设备缺少 Rclone；云盘与 SSH 存储需安装后使用，原生对象存储不受影响。"}),
                     );
                 };
                 let mut warning = String::new();
@@ -725,6 +771,35 @@ impl Drop for Slot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_task_lookup_is_scoped_and_ignores_unrelated_receipts() -> Result<()> {
+        let first=tempfile::tempdir()?;
+        let other=tempfile::tempdir()?;
+        let runtime=Runtime::new(first.path().into(),first.path().into());
+        let other_runtime=Runtime::new(other.path().into(),other.path().into());
+        let id="a".repeat(32);
+        let job=runtime.folder().join(&id);
+        fs::create_dir_all(&job)?;
+        let request=json!({"source":{"source":"local","path":"/fixture"},
+            "destination":{"object":{"object_id":"original"}}});
+        fs::write(job.join("job.json"),serde_json::to_vec(&json!({"phase":"cancelled","mode":"native",
+            "native_request":request,"source_identity":"private","created":1,
+            "task_owner":{"device":"original-device","account":"original-account"}}))?)?;
+        let damaged=runtime.folder().join("b".repeat(32));
+        fs::create_dir_all(&damaged)?;
+        fs::write(damaged.join("job.json"),b"{")?;
+        fs::create_dir(damaged.join("worker.lock"))?;
+        assert!(records(&runtime.folder()).is_err());
+        let selected=runtime.task_snapshot(&id)?.unwrap();
+        assert_eq!(selected["id"],id);
+        assert_eq!(selected["native_request"],request);
+        assert_eq!(selected["task_owner"]["account"],"original-account");
+        assert!(selected.get("source_identity").is_none());
+        assert!(other_runtime.task_snapshot(&id)?.is_none());
+        assert!(runtime.task_snapshot("../outside").is_err());
+        Ok(())
+    }
 
     #[test]
     fn background_recovery_settles_reads_and_keeps_progress_for_status() -> Result<()> {

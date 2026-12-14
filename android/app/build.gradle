@@ -1,0 +1,114 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+def nativeAbi = providers.gradleProperty('weviarAndroidAbi').getOrElse('x86_64')
+if (!(nativeAbi in ['x86_64', 'arm64-v8a'])) {
+    throw new GradleException('weviarAndroidAbi must be x86_64 or arm64-v8a.')
+}
+def nativeDir = file(providers.gradleProperty('weviarNativeDir')
+    .getOrElse('build/generated/weviarCore/jniLibs'))
+def bindingsDir = file(providers.gradleProperty('weviarBindingsDir')
+    .getOrElse('build/generated/weviarCore/kotlin'))
+
+// The properties file and keystore stay outside version control. Release never
+// falls back to the SDK's disposable debug signer.
+def signingPath = providers.gradleProperty('weviarSigningProperties')
+    .orElse(providers.environmentVariable('WEVIAR_ANDROID_SIGNING_PROPERTIES')).orNull
+def releaseSigningFile = signingPath ? file(signingPath) : null
+def releaseSigning = new Properties()
+def signingStoreFile = null
+if (releaseSigningFile != null) {
+    if (!releaseSigningFile.isFile()) {
+        throw new GradleException('weviarSigningProperties must point to an existing private properties file.')
+    }
+    releaseSigningFile.withInputStream { releaseSigning.load(it) }
+    ['storeFile', 'storePassword', 'keyAlias', 'keyPassword'].each { key ->
+        if (!releaseSigning.getProperty(key)) {
+            throw new GradleException("The private signing properties file is missing ${key}.")
+        }
+    }
+    signingStoreFile = new File(releaseSigning.getProperty('storeFile'))
+    if (!signingStoreFile.isAbsolute()) {
+        signingStoreFile = new File(releaseSigningFile.parentFile, releaseSigning.getProperty('storeFile'))
+    }
+    if (!signingStoreFile.isFile()) {
+        throw new GradleException('The configured release keystore does not exist.')
+    }
+}
+
+android {
+    namespace 'org.weviar.android'
+    compileSdk 36
+    buildToolsVersion '35.0.0'
+    defaultConfig {
+        applicationId providers.gradleProperty('weviarApplicationId').getOrElse('org.weviar.android')
+        minSdk 30
+        targetSdk 36
+        versionCode 6
+        versionName '0.1.0-rc.1'
+        ndk { abiFilters nativeAbi }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+    kotlinOptions { jvmTarget = '21' }
+    sourceSets.main {
+        java.srcDir bindingsDir
+        jniLibs.srcDir nativeDir
+    }
+    signingConfigs {
+        if (releaseSigningFile != null) {
+            release {
+                storeFile signingStoreFile
+                storePassword releaseSigning.getProperty('storePassword')
+                keyAlias releaseSigning.getProperty('keyAlias')
+                keyPassword releaseSigning.getProperty('keyPassword')
+            }
+        }
+    }
+    buildTypes {
+        debug { debuggable true; minifyEnabled false }
+        release {
+            debuggable false
+            minifyEnabled false
+            if (releaseSigningFile != null) { signingConfig signingConfigs.release }
+        }
+    }
+}
+
+dependencies {
+    compileOnly 'androidx.annotation:annotation:1.9.1'
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.3.21'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
+    if (providers.gradleProperty('weviarJnaAar').isPresent()) {
+        implementation files(file(providers.gradleProperty('weviarJnaAar').get()))
+    } else {
+        implementation 'net.java.dev.jna:jna:5.15.0@aar'
+    }
+}
+
+tasks.register('verifyNativeCore') {
+    doLast {
+        if (!new File(nativeDir, "${nativeAbi}/libweviar_core.so").isFile()) {
+            throw new GradleException("Build the ${nativeAbi} Rust core with android/build-native.sh first.")
+        }
+        if (fileTree(bindingsDir).matching { include '**/*.kt' }.isEmpty()) {
+            throw new GradleException('Generated UniFFI Kotlin bindings are missing.')
+        }
+    }
+}
+tasks.named('preBuild').configure { dependsOn 'verifyNativeCore' }
+
+tasks.register('verifyReleaseSigning') {
+    doLast {
+        if (releaseSigningFile == null) {
+            throw new GradleException('Release requires -PweviarSigningProperties or WEVIAR_ANDROID_SIGNING_PROPERTIES.')
+        }
+    }
+}
+tasks.configureEach {
+    if (name == 'preReleaseBuild') { dependsOn 'verifyReleaseSigning' }
+}

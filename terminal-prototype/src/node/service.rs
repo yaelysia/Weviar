@@ -62,6 +62,7 @@ pub struct Node {
     transport: Arc<Transport>,
     peers: Arc<Peers>,
     pub(super) gateway: Arc<Gateway>,
+    native_runtime: native::NativeRuntime,
     fabric: membership::Runtime,
     mesh_mode: AtomicBool,
     storage: runtime::Runtime,
@@ -144,6 +145,7 @@ fn recover_device(state: &Path) -> Result<()> {
 impl Node {
     pub fn open(app: &Path, state: &Path, port: u16, workbench: bool) -> Result<Arc<Self>> {
         super::private_directory(state)?;
+        components::install_transport(app, state)?;
         let version = super::version(app)?;
         let slot = app
             .strip_prefix(state.join("updates/versions"))
@@ -204,6 +206,7 @@ impl Node {
             lifecycle: Mutex::new(life),
             receiver: Mutex::new(receiver),
             gateway: gateway.clone(),
+            native_runtime: native::NativeRuntime::new(),
             fabric: membership::Runtime::new(),
             mesh_mode: mesh_mode.into(),
             transport,
@@ -223,6 +226,10 @@ impl Node {
             owner_pipe_version: 0.into(),
         });
         gateway.attach(Arc::downgrade(&node));
+        let weak = Arc::downgrade(&node);
+        node.peers.set_native_probe(Arc::new(move |target| {
+            weak.upgrade().context("节点已关闭。")?.probe_native_member(target)
+        }))?;
         if !trial {
             node.restore_mesh()?;
             node.install();
@@ -669,6 +676,7 @@ impl Node {
         let id = v["endpoint"].as_str().unwrap_or("");
         if op.starts_with("mesh-") { return self.mesh_operation(op,v); }
         match op {
+            "android-control" => self.android_control(str_field(v, "id")?, &v["arguments"]),
             "project-list" => self.project_list(None),
             "project-create" | "project-rename" | "project-remove" | "project-directory-add"
             | "project-directory-update" | "project-directory-remove" => {
@@ -978,6 +986,36 @@ enum ReceiverAction {
     Switch(u16),
 }
 impl runtime::Host for Node {
+    fn native_member(&self, id: &str, connection: &str) -> Result<Option<mesh::MemberRef>> {
+        let (_, entry) = self.peers.selected_peer(id, Some(&json!(connection)))?;
+        if !entry["ssh_user"].is_null() || entry["native_access"].is_null() { return Ok(None); }
+        let member = mesh::MemberRef { endpoint:id.into(),
+            member:entry["mesh_member"].as_str().context("原生成员缺少身份。")?.into(),
+            incarnation:entry["mesh_incarnation"].as_str().context("原生成员缺少入域代次。")?.into() };
+        ensure!(mesh::active(&self.state)?.iter().any(|p|mesh::MemberRef::from(p)==member),
+            "原生成员已撤权。");
+        Ok(Some(member))
+    }
+    fn native_control(&self,id:&str,connection:&str,request_id:&str,operation:Value)->Result<Value> {
+        use weviar_core::rpc::{ErrorCode,RpcError};
+        let member = runtime::Host::native_member(self,id,connection)
+            .and_then(|member|member.context("目标不是已授权的原生成员。"))
+            .map_err(|error|crate::storage::native_client::before_submit(ErrorCode::MemberRevoked,error))?;
+        let result = crate::storage::native_client::request(&self.state,member.clone(),request_id,operation)?;
+        let current=runtime::Host::native_member(self,id,connection)
+            .map_err(|error|RpcError::unknown(ErrorCode::MemberRevoked,error.to_string()))?;
+        if current.as_ref()!=Some(&member) {
+            return Err(RpcError::unknown(ErrorCode::MemberRevoked,
+                "原生连接已变化，执行结果须查询原请求回执。").into());
+        }
+        Ok(result)
+    }
+    fn native_read(&self,id:&str,connection:&str,object:&Value,length:u64)->Result<Vec<u8>> {
+        let member = runtime::Host::native_member(self,id,connection)?.context("目标不是原生存储成员。")?;
+        let result = crate::storage::native_peer::read_bytes(&self.state,member.clone(),object,length)?;
+        ensure!(runtime::Host::native_member(self,id,connection)?.as_ref()==Some(&member),"存储授权已变化。");
+        Ok(result)
+    }
     fn device(&self) -> Value {
         let v = self.device();
         let live = self.lifecycle.lock().unwrap().endpoint.clone();
@@ -1166,6 +1204,9 @@ mod mcp;
 mod workspace_context;
 mod project_agents;
 mod membership;
+mod native;
+mod native_storage;
+mod native_android;
 
 impl capabilities::Host for &Node {
     fn native_catalog(&self) -> bool { true }

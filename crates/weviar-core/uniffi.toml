@@ -1,0 +1,4 @@
+[bindings.kotlin]
+package_name = "org.weviar.core"
+cdylib_name = "weviar_core"
+android = true

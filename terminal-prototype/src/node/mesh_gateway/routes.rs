@@ -113,7 +113,7 @@ impl Routes {
         let time = now();
         let history = self.load(time);
         let mut relays: Vec<_> = profiles.iter()
-            .filter(|p| p.endpoint != local.endpoint && p.endpoint != target.endpoint)
+            .filter(|p| p.ssh_access.is_some() && p.endpoint != local.endpoint && p.endpoint != target.endpoint)
             .map(|p| (p, history.paths.get(&ssh_binding(target, p)))).collect();
         // Untried members precede failed ones. A stable roster must not cause
         // the same two unavailable peers to monopolise every fallback.
@@ -200,9 +200,24 @@ mod tests {
     fn member(id: char) -> Profile {
         Profile {
             endpoint: id.to_string().repeat(64), member: id.to_string().repeat(64),
-            incarnation: id.to_string().repeat(32), ssh_user: "fixture".into(),
-            control_port: 18769, public_key: String::new(), host_keys: vec![], name: id.to_string(),
+            incarnation: id.to_string().repeat(32), name: id.to_string(),
+            ssh_access: Some(weviar_core::identity::SshAccess {
+                user: "fixture".into(), control_port: 18769, public_key: String::new(), host_keys: vec![],
+            }), native_access: None,
         }
+    }
+
+    #[test]
+    fn native_only_members_are_not_selected_as_ssh_relays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [local, target, mut phone, relay] = ['a', 'b', 'c', 'd'].map(member);
+        phone.ssh_access = None;
+        phone.native_access = Some(weviar_core::identity::NativeAccess {
+            protocol: 1, ca_der: "route-only-fixture".into(),
+        });
+        let profiles = [phone, relay.clone()];
+        let routes = Routes::new(tmp.path(), &local, &target);
+        assert_eq!(routes.order(&local, &target, &profiles), [None, Some(&profiles[1])]);
     }
 
     #[test]

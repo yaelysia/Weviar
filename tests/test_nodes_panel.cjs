@@ -58,6 +58,39 @@ async function check() {
     assert.equal(run('canOpenClaude({endpoint,result:{node:{capabilities:[]}}})'), false);
     assert.equal(run('canOpenClaude({endpoint,result:{node:{capabilities:["agent.claude-code.console"]}}})'), true);
 
+    // Open from a real capability row. A protected image must leave the tree usable.
+    const beforePhone = reply, beforeFetch = fetchNodes;
+    vm.runInContext(fs.readFileSync('android-control.js', 'utf8'), context);
+    get('android-control-dialog').showModal = function () { this.open = true; };
+    get('android-control-dialog').close = function () { this.open = false; };
+    get('android-image').removeAttribute = function (name) { delete this[name]; };
+    reply = {...reply, peers:[{endpoint, connection:'phone', result:{node:{capabilities:['android.screen.inspect']}}}]};
+    await run('load()');
+    const phoneCalls = [];
+    fetchNodes = async (_, options) => {
+        const cmd = JSON.parse(options.body);
+        phoneCalls.push([cmd.action,cmd.id,cmd.arguments.device,cmd.arguments.connection]);
+        return {ok:true,json:async () => cmd.id === 'android.control.status' ? {platform:{available:true}}
+            : {partial:true, image_error:'screenshot_secure_window',nodes:[{node_ref:'one',text:'合成元素'}]}};
+    };
+    get('capabilities').children[actions().indexOf('手机控制')].children[1].onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    get('android-refresh').onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(phoneCalls, ['android.control.status','android.screen.inspect'].map(id => ['android-control', id, endpoint, 'phone']));
+    assert.equal(get('android-image').hidden, true);
+    assert.match(get('android-image-note').textContent, /系统禁止/);
+    assert.equal(get('android-nodes').children[0].textContent, '合成元素');
+    const nodeOptions = get('android-nodes').children;
+    const nodeReplacements = get('android-nodes').replacements;
+    get('android-nodes').value = 'one';
+    get('android-nodes').onchange();
+    assert.equal(get('android-nodes').children, nodeOptions, 'Selecting an element must reuse its current observation DOM');
+    assert.equal(get('android-nodes').replacements, nodeReplacements, 'A control-state render must not rebuild the element list');
+    get('android-dismiss').onclick();
+    reply = beforePhone;
+    fetchNodes = beforeFetch;
+
     const gossip = 'b'.repeat(64);
     reply = {...reply, directory: [{id:gossip, name:'仅发现', platform:'linux', capabilities:[]}]};
     await run('load()');
@@ -221,6 +254,73 @@ async function check() {
     await run('load()');
     assert.equal(get('mesh-code').value,'');
     assert.equal(get('mesh-enroll').hidden,true);
+    // Native admission is an explicit local action; displayed success comes from the refreshed roster.
+    const beforeNative = reply, membershipFetch = fetchNodes, originalConfirm = context.WeviarUI.confirm;
+    const localMember = {endpoint:'b'.repeat(64), member:'c'.repeat(64), incarnation:'native-enrollment',
+        name:'本机',local:true,native:false};
+    const nativePanel = native => ({...beforeNative, mesh:{...beforeNative.mesh,
+        members:[{...localMember,native}, ...beforeNative.mesh.members]}});
+    reply = nativePanel(false);
+    await run('load()');
+    for (const id of ['mesh-native-panel','mesh-native-status','mesh-native-enable'])
+        assert.ok(fs.readFileSync('nodes.html','utf8').includes('id="' + id + '"'), id);
+    assert.equal(get('mesh-native-panel').hidden,false);
+    assert.equal(get('mesh-native-enable').disabled,false);
+    assert.match(get('mesh-native-status').textContent,/尚未启用/);
+    const nativeWrites = [];
+    let failNative = false;
+    fetchNodes = async (_url, options) => {
+        if (!options.body) return {ok:true,json:async () => reply};
+        nativeWrites.push(JSON.parse(options.body));
+        if (failNative) return {ok:false,status:409,json:async () => ({error:'请先更新授权助手。'})};
+        reply = nativePanel(true);
+        return {ok:true,json:async () => ({accepted:true})};
+    };
+    context.WeviarUI.confirm = async () => false;
+    await get('mesh-native-enable').onclick();
+    assert.equal(nativeWrites.length,0);
+    context.WeviarUI.confirm = async request => {
+        assert.match(request.impact,/v2/);
+        assert.match(request.impact,/授权助手/);
+        return true;
+    };
+    await get('mesh-native-enable').onclick();
+    assert.deepEqual(nativeWrites,[{action:'mesh-native-enable'}]);
+    assert.equal(get('mesh-native-enable').hidden,true);
+    assert.match(get('mesh-native-status').textContent,/已启用/);
+    await get('mesh-native-enable').onclick();
+    assert.equal(nativeWrites.length,1,'already enabled must not write again');
+    reply = nativePanel(false);
+    await run('load()');
+    failNative = true;
+    await get('mesh-native-enable').onclick();
+    assert.match(toasts.at(-1)[0],/请先更新授权助手/);
+    assert.equal(toasts.at(-1)[1],'danger');
+    assert.match(get('mesh-native-status').textContent,/尚未启用/);
+    assert.equal(nativeWrites.length,2,'failed action is not replayed');
+    context.WeviarUI.confirm = async () => {
+        reply = nativePanel(false);
+        reply.mesh.members[0].incarnation = 'different-enrollment';
+        await run('load()');
+        return true;
+    };
+    await get('mesh-native-enable').onclick();
+    assert.equal(nativeWrites.length,2,'do not enable a different enrollment after confirmation');
+    reply = nativePanel(undefined);
+    await run('load()');
+    assert.equal(get('mesh-native-enable').disabled,true);
+    await get('mesh-native-enable').onclick();
+    assert.equal(nativeWrites.length,2,'unknown native state is not evidence of support');
+    reply = {...beforeNative,mesh:{domain:null,members:[]}};
+    await run('load()');
+    assert.equal(get('mesh-native-panel').hidden,true);
+    await get('mesh-native-enable').onclick();
+    assert.equal(nativeWrites.length,2);
+    context.WeviarUI.confirm = originalConfirm;
+    fetchNodes = membershipFetch;
+    reply = beforeNative;
+    await run('load()');
+
     const managementTabs = get('management-tabs'), dialog = get('management-dialog');
     managementTabs.querySelectorAll = () => managementTabs.children;
     dialog.showModal = () => { dialog.open = true; };

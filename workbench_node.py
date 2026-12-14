@@ -83,6 +83,7 @@ ASSETS = {
     '/console-ui.js': ('console-ui.js', 'application/javascript'),
     '/projects.css': ('projects.css', 'text/css'),
     '/nodes.js': ('nodes.js', 'application/javascript'),
+    '/android-control.js': ('android-control.js', 'application/javascript'),
     '/storage.css': ('storage.css', 'text/css'),
     '/resources.css': ('resources.css', 'text/css'),
     '/storage.js': ('storage.js', 'application/javascript'),

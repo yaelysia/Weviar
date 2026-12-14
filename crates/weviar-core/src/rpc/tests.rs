@@ -1,0 +1,130 @@
+use super::*;
+use crate::{identity::{Profile, SigningIdentity}, ledger::{Change, Proof},
+    tls::{NativeCredentials, NativeTls}};
+use serde_json::json;
+use std::{sync::atomic::{AtomicUsize, Ordering}, task::Poll};
+use tokio::io::DuplexStream;
+
+type ServerIo = AuthenticatedIo<tokio_rustls::server::TlsStream<DuplexStream>>;
+
+async fn client_pair() -> (RpcClient, ServerIo, NativeTrust) {
+    let members = [1u8, 2].map(|id| {
+        let signer = SigningIdentity::generate().unwrap();
+        let credentials = NativeCredentials::generate().unwrap();
+        let member = MemberRef { endpoint: format!("{id:02x}").repeat(32),
+            member: signer.member(), incarnation: format!("{id:02x}").repeat(16) };
+        let profile = Profile::native(member, "readiness fixture".into(),
+            credentials.native_access().unwrap()).unwrap();
+        (profile, credentials, signer)
+    });
+    let proof = Proof::create(members[0].0.clone(), &members[0].2).unwrap()
+        .changed(&MemberRef::from(&members[0].0), Change::Include(members[1].0.clone()), &members[0].2).unwrap();
+    let trust = NativeTrust::from_verified_view(&proof.verify().unwrap()).unwrap();
+    let source = MemberRef::from(&members[0].0);
+    let target = MemberRef::from(&members[1].0);
+    let client = NativeTls::new(source.clone(), &members[0].1, trust.clone()).unwrap();
+    let server = NativeTls::new(target.clone(), &members[1].1, trust.clone()).unwrap();
+    let (left, right) = tokio::io::duplex(256 * 1024);
+    let (left, right) = tokio::join!(client.connect(left, &target), server.accept(right, &source));
+    (RpcClient::connect(left.unwrap(), trust.clone()).await.unwrap(), right.unwrap(), trust)
+}
+
+fn request(id: &str) -> RpcRequest {
+    RpcRequest::new(id.into(), RpcOperation::DeviceStatus, Duration::from_secs(3))
+}
+
+fn wire(request: &RpcRequest) -> Request<Full<Bytes>> {
+    Request::builder().method(Method::POST).uri(RPC_PATH)
+        .header("Host", "weviar.native").header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from(serde_json::to_vec(request).unwrap()))).unwrap()
+}
+
+struct Counting { calls: Arc<AtomicUsize>, block_second: bool }
+impl ReadOnlyHandler for Counting {
+    fn call(&self, _: ReadContext, _: RpcOperation) -> ReadFuture {
+        let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let block = self.block_second && count == 2;
+        Box::pin(async move {
+            if block { std::future::pending::<()>().await; }
+            Ok(json!({"count":count}))
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reused_rpc_waits_for_dispatcher_readiness_without_replay() {
+    let (mut client, server, trust) = client_pair().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let dispatcher = Arc::new(Dispatcher::new("fixture".into(),
+        Arc::new(Counting { calls: calls.clone(), block_second: false })).unwrap());
+    let service = tokio::spawn(serve(server, dispatcher, trust));
+    // Consume Hyper's dispatch permit without polling its driver. The next
+    // call must await readiness, not convert this live state into a close.
+    let first = client.sender.send_request(wire(&request("first")));
+    assert!(!client.sender.is_ready());
+    let next = client.call(request("next"));
+    tokio::pin!(next);
+    assert!(std::future::poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await.is_pending());
+    let (first, next) = tokio::join!(async {
+        first.await.unwrap().into_body().collect().await.unwrap().to_bytes()
+    }, &mut next);
+    assert_eq!(serde_json::from_slice::<RpcResponse>(&first).unwrap().request_id(), "first");
+    assert_eq!(next.unwrap().request_id(), "next");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    service.abort();
+    let _ = service.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_failure_or_timeout_does_not_submit() {
+    for close in [false, true] {
+        let (mut client, _server, _trust) = client_pair().await;
+        // Keep the first response receiver alive while no server consumes it.
+        let _first = client.sender.send_request(wire(&request("first")));
+        assert!(!client.sender.is_ready());
+        let abort = client.driver.abort_handle();
+        let request = request("not-submitted");
+        let budget = request.validate().unwrap();
+        let started = Instant::now();
+        let next = client.call(request);
+        tokio::pin!(next);
+        assert!(std::future::poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await.is_pending());
+        if close { abort.abort(); }
+        let error = next.await.unwrap_err();
+        assert_eq!(error.execution, ExecutionState::NotStarted);
+        assert_eq!(error.code, if close { ErrorCode::ConnectionClosed } else { ErrorCode::DeadlineExceeded });
+        if !close { assert!(started.elapsed() <= budget, "readiness exceeded the original budget"); }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_wait_keeps_original_call_deadline() {
+    let (mut client, server, trust) = client_pair().await;
+    let first = client.sender.send_request(wire(&request("first")));
+    assert!(!client.sender.is_ready());
+    let request = request("next");
+    let budget = request.validate().unwrap();
+    let started = Instant::now();
+    let next = client.call(request);
+    tokio::pin!(next);
+    assert!(std::future::poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await.is_pending());
+    // Advance the controlled clock while readiness is blocked, then let the
+    // first response drain. Sending must not restore the time already spent.
+    let waited = Duration::from_secs(2);
+    tokio::time::advance(waited).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let dispatcher = Arc::new(Dispatcher::new("fixture".into(),
+        Arc::new(Counting { calls: calls.clone(), block_second: true })).unwrap());
+    let service = tokio::spawn(serve(server, dispatcher, trust));
+    let (_, result) = tokio::join!(async {
+        first.await.unwrap().into_body().collect().await.unwrap()
+    }, &mut next);
+    let error = result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::DeadlineExceeded);
+    assert_eq!(error.execution, ExecutionState::Unknown);
+    assert!(started.elapsed() >= waited);
+    assert!(started.elapsed() <= budget, "sending restarted the original deadline");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    service.abort();
+    let _ = service.await;
+}

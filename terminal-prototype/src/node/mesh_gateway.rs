@@ -2,7 +2,6 @@
 //! endpoint. Pigeons' temporary dialer identity is never an access decision.
 use super::{mesh, projects, service::Node};
 use anyhow::{bail, ensure, Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashMap, io::{self,Read,Write}, net::{Ipv4Addr,Shutdown,TcpListener,TcpStream},
@@ -11,6 +10,7 @@ use std::{collections::HashMap, io::{self,Read,Write}, net::{Ipv4Addr,Shutdown,T
 use subtle::ConstantTimeEq;
 
 mod client;
+mod native;
 mod legacy;
 mod relay;
 mod routes;
@@ -27,6 +27,7 @@ const RELAY_HANDSHAKE_SECS: u64 = 10;
 const RELAY_ATTEMPTS: usize = 2;
 pub(crate) const SSH_CONNECT_TIMEOUT_SECS: u64 =
     DIRECT_HANDSHAKE_SECS + RELAY_ATTEMPTS as u64 * RELAY_HANDSHAKE_SECS + 5;
+pub(crate) const RAW_SSH_DEADLINE_ENV: &str = "WEVIAR_RAW_SSH_DEADLINE_UNIX_MS";
 pub(crate) const SSH_PROBE_TIMEOUT_SECS: u64 = SSH_CONNECT_TIMEOUT_SECS + 5;
 
 struct Stream {
@@ -36,6 +37,7 @@ struct Stream {
     socket: TcpStream,
     sshd: Option<TcpStream>,
     member_relay: bool,
+    native: bool,
 }
 
 impl Stream {
@@ -152,7 +154,7 @@ impl Gateway {
     fn project_stream(&self, socket: &TcpStream, local: &mesh::Profile, peer: &mesh::Profile)
         -> Result<Option<ProjectStream<'_>>> {
         let mut streams = self.streams.lock().unwrap();
-        let mut transfers = streams.values().filter(|s| s.sshd.is_none() && !s.member_relay);
+        let mut transfers = streams.values().filter(|s| s.sshd.is_none() && !s.member_relay && !s.native);
         if transfers.clone().any(|s| s.member == peer.member) || transfers.by_ref().take(2).count() == 2 {
             return Ok(None);
         }
@@ -160,16 +162,15 @@ impl Gateway {
             "项目同步成员已退役。");
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         streams.insert(id, Stream { endpoint:peer.endpoint.clone(), member:peer.member.clone(),
-            incarnation:peer.incarnation.clone(), socket:socket.try_clone()?, sshd:None, member_relay:false });
+            incarnation:peer.incarnation.clone(), socket:socket.try_clone()?, sshd:None, member_relay:false, native:false });
         Ok(Some(ProjectStream { gateway:self, id }))
     }
 
     pub fn request_code(&self, node:&Node) -> Result<Value> {
         let p = node.mesh_profile()?;
         let ticket = Ticket { profile:p, challenge:nonce()? };
-        let data = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&ticket)?);
-        let result = json!({"code":format!("wevia-join-v1.{data}"),"profile":ticket.profile,"expires_in":600});
-        let application=Application {ticket,expires:now()?+600,reserved_domain:None};
+        let result = json!({"code":ticket.encode()?,"profile":ticket.profile,"expires_in":JOIN_LIFETIME_SECS});
+        let application=Application {ticket,expires:now()?+JOIN_LIFETIME_SECS,reserved_domain:None};
         let mut stored=self.ticket.lock().unwrap();
         ensure!(mesh::current_profile(&self.state)?.as_ref()==Some(&application.ticket.profile),"本机入域资料已变化。");
         ensure!(!mesh::active(&self.state)?.iter().any(|r|r.member == application.ticket.profile.member),"本机已经加入织域。");
@@ -179,11 +180,16 @@ impl Gateway {
     }
 
     pub fn admit(&self, node:&Node, code:&str) -> Result<Value> {
-        let encoded = code.trim().strip_prefix("wevia-join-v1.").context("申请码格式不正确。")?;
-        ensure!(encoded.len() <= HEADER_LIMIT, "申请码过长。");
-        let ticket:Ticket = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?;
-        ticket.profile.validate()?;
-        ensure!(hex(&ticket.challenge,64), "申请码无效。");
+        let ticket = Ticket::decode(code)?;
+        if let Some(access) = &ticket.profile.native_access {
+            weviar_core::tls::validate_native_access(access)?;
+            #[cfg(windows)] {
+                use super::mesh_keys::windows_grants;
+                if windows_grants::binding(&self.state)?.is_some() {
+                    ensure!(windows_grants::current_binding(&self.state)?, "{}", windows_grants::UPDATE_REQUIRED);
+                }
+            }
+        }
         let local = mesh::current_profile(&self.state)?.context("请先创建或加入织域。")?;
         let members=mesh::active(&self.state)?;
         ensure!(members.iter().any(|p|p.same_enrollment(&local)), "本机成员身份已失效。");
@@ -194,7 +200,7 @@ impl Gateway {
             let _=node.apply_mesh();
             return Ok(json!({"accepted":true,"already_member":true,"profile":enrolled,
                 "authorization_error":(!node.mesh_access_applied(&enrolled.endpoint,&enrolled.member,&enrolled.incarnation))
-                    .then_some("本机 SSH 授权尚待应用。")}));
+                    .then_some("本机成员授权尚待应用。")}));
         }
         let result = client::join(&self.state,&local,&ticket);
         // A lost response can follow a durably committed admission on either side.
@@ -202,9 +208,9 @@ impl Gateway {
         let projection = node.apply_mesh();
         let remote_applied=result?;
         let error=if !node.mesh_access_applied(&ticket.profile.endpoint,&ticket.profile.member,&ticket.profile.incarnation) {
-            Some(projection.err().map_or_else(||"本机 SSH 授权尚待应用。".to_owned(),|e|e.to_string()))
+            Some(projection.err().map_or_else(||"本机成员授权尚待应用。".to_owned(),|e|e.to_string()))
         } else {
-            (!remote_applied).then(||"对端已加入，SSH 授权尚待应用。".to_owned())
+            (!remote_applied).then(||"对端已加入，成员授权尚待应用。".to_owned())
         };
         Ok(json!({"accepted":true,"profile":ticket.profile,"authorization_error":error}))
     }
@@ -259,6 +265,10 @@ impl Gateway {
         socket.set_write_timeout(Some(Duration::from_secs(15)))?;
         let mut prefix = [0;4];
         socket.read_exact(&mut prefix)?;
+        if prefix == weviar_core::tunnel::NATIVE_MAGIC {
+            ensure!(!node.trial.load(Ordering::Acquire), "节点正在切换。");
+            return self.serve_native(node, socket);
+        }
         if prefix == relay::MAGIC {
             ensure!(!node.trial.load(Ordering::Acquire), "节点正在切换。");
             return self.serve_relay(socket);
@@ -277,7 +287,7 @@ impl Gateway {
                 let mut streams=self.streams.lock().unwrap();
                 ensure!(!self.closed.load(Ordering::Acquire) && node.mesh_ssh_port()==Some(port) && node.mesh_legacy_allowed(),"旧连接已停止。");
                 streams.insert(id,Stream{endpoint:String::new(),member:String::new(),incarnation:String::new(),
-                    socket:socket.try_clone()?,sshd:Some(service.try_clone()?),member_relay:false});
+                    socket:socket.try_clone()?,sshd:Some(service.try_clone()?),member_relay:false, native:false});
             }
             let result=bridge(socket,service);
             self.streams.lock().unwrap().remove(&id);
@@ -470,7 +480,7 @@ impl Gateway {
             let now = mesh::active(&self.state)?;
             ensure!(!self.closed.load(Ordering::Acquire) && node.mesh_ssh_port()==Some(port) && now.iter().any(|p|p.same_enrollment(&local)) && now.iter().any(matches),
                 "成员已退役。");
-            live.insert(id,Stream { endpoint:h.from.clone(),member:h.member.clone(),incarnation:h.incarnation.clone(),socket:socket.try_clone()?,sshd:Some(service.try_clone()?),member_relay:false });
+            live.insert(id,Stream { endpoint:h.from.clone(),member:h.member.clone(),incarnation:h.incarnation.clone(),socket:socket.try_clone()?,sshd:Some(service.try_clone()?),member_relay:false, native:false });
         }
         let result = respond(&mut socket,reply);
         drop(verification);
@@ -524,7 +534,7 @@ mod project_stream_tests {
         let (mut accepted, _) = listener.accept().unwrap();
         gateway.streams.lock().unwrap().insert(1, Stream {
             endpoint:identity.0, member:identity.1, incarnation:identity.2,
-            socket:accepted.try_clone().unwrap(), sshd:None, member_relay:false,
+            socket:accepted.try_clone().unwrap(), sshd:None, member_relay:false, native:false,
         });
         gateway.disconnect_ssh();
         accepted.write_all(b"p").unwrap();

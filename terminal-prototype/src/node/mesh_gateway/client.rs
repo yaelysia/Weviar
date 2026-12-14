@@ -19,9 +19,13 @@ fn network_stage(name: &str, start: Instant) {
 }
 
 fn deadline(timeout:Duration, abort:impl FnOnce()+Send+'static)->mpsc::Sender<()> {
+    deadline_before(timeout,None,abort)
+}
+fn deadline_before(timeout:Duration, until:Option<Instant>, abort:impl FnOnce()+Send+'static)->mpsc::Sender<()> {
     let (tx,rx)=mpsc::channel();
     thread::spawn(move || {
-        if rx.recv_timeout(timeout)==Err(mpsc::RecvTimeoutError::Timeout) {abort();}
+        let remaining=until.map_or(timeout,|until|until.saturating_duration_since(Instant::now()));
+        if rx.recv_timeout(remaining)==Err(mpsc::RecvTimeoutError::Timeout) {abort();}
     });
     tx
 }
@@ -134,8 +138,13 @@ impl Flight {
     }
 
     pub(super) fn connect_for(state: &Path, target: &str, timeout: Duration) -> Result<Self> {
+        Self::connect_before(state, target, timeout, None)
+    }
+
+    pub(super) fn connect_before(state: &Path, target: &str, timeout: Duration, until: Option<Instant>) -> Result<Self> {
         ensure!(hex(target,64), "织域设备地址无效。");
-        let end = Instant::now() + timeout;
+        let maximum = Instant::now() + timeout;
+        let end = until.map_or(maximum, |until| until.min(maximum));
         let started = Instant::now();
         if let Some((socket, route, reused)) = broker::open(state, target, end)? {
             network_stage("resident_open", started);
@@ -429,6 +438,7 @@ pub(super) fn sync(node:&Node, local:&mesh::Profile, target:&mesh::Profile) -> R
 }
 
 pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, binding:Option<&str>) -> Result<()> {
+    let deadline = raw_ssh_deadline()?;
     let profiles = mesh::active(state)?;
     let member = mesh::local_member(state)?;
     let local = profiles.iter().find(|p|p.member == member).context("本机已退出织域。")?;
@@ -438,7 +448,7 @@ pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, binding:Option<&str>)
         ensure!(binding == super::super::transport::ssh_binding(local,target), "织域连接身份已变化。");
     }
     let routes = Routes::new(state, local, target);
-    let (flight,reply) = ssh_route(state,local,target,&profiles,&routes)?;
+    let (flight,reply) = ssh_route(state,local,target,&profiles,&routes,deadline)?;
     if let Some(proof) = reply.proof {
         // The resident service alone writes and projects roster changes. This
         // helper can still reject an SSH session using newer retirement data.
@@ -448,39 +458,176 @@ pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, binding:Option<&str>)
     flight.bridge(state,local,target,routes)
 }
 
-fn ssh_route(state: &Path, local: &mesh::Profile, target: &mesh::Profile, profiles: &[mesh::Profile],
-    routes: &Routes) -> Result<(Flight, Reply)> {
-    // A cold Iroh path can spend several seconds on address discovery and relay
-    // selection before the first authenticated member challenge arrives.
+// Raw commands carry their caller's deadline through OpenSSH to this
+// ProxyCommand only. Other callers keep the existing per-route budgets.
+fn raw_ssh_deadline() -> Result<Option<Instant>> {
+    let value = match std::env::var(super::RAW_SSH_DEADLINE_ENV) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(error) => return Err(error).context("原生 SSH 连接期限无效。"),
+    };
+    let until: u128 = value.parse().context("原生 SSH 连接期限无效。")?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+    // This private hint can only shorten a raw command's <=30-second window.
+    let remaining = until.saturating_sub(now).min(30_000) as u64;
+    Ok(Some(Instant::now() + Duration::from_millis(remaining)))
+}
+
+fn try_ssh_routes<R, T>(
+    paths: &[(R, Duration)], deadline: Option<Instant>,
+    mut now: impl FnMut() -> Instant,
+    mut connect: impl FnMut(&R, Duration, Option<Instant>, &mut bool) -> Result<T>,
+) -> Result<(T, usize)> {
     let mut last_error = None;
-    for relay in routes.order(local, target, profiles) {
-        let started = Instant::now();
+    for (index, (route, maximum)) in paths.iter().enumerate() {
+        let started = now();
+        let timeout = if let Some(deadline) = deadline {
+            let remaining = deadline.checked_duration_since(started)
+                .filter(|time| !time.is_zero()).context("原生 SSH 连接期限已耗尽。")?;
+            let weight: f64 = paths[index..].iter().map(|(_, limit)| limit.as_secs_f64()).sum();
+            // Preserve the existing relative budgets while reserving a real
+            // share for every later route. Fast attempts return immediately.
+            (*maximum).min(remaining.mul_f64(maximum.as_secs_f64() / weight))
+        } else { *maximum };
+        let until = deadline.map(|_| started + timeout);
         let mut received_challenge = false;
-        let flight = match relay {
-            Some(relay) => super::relay::open(state, local, relay, target),
-            None => Flight::connect_for(state, &target.endpoint, Duration::from_secs(super::DIRECT_HANDSHAKE_SECS)),
-        };
-        match flight.and_then(|flight| exchange_on(state, local, target, Traffic::Ssh, flight, &mut received_challenge)) {
-            Ok(connection) => {
-                network_stage(if relay.is_some() { "route_member" } else { "route_native" }, started);
-                routes.record(target, relay, Some(started.elapsed()));
-                return Ok(connection);
-            }
+        match connect(route, timeout, until, &mut received_challenge) {
+            Ok(connection) => return Ok((connection, index)),
             Err(error) if received_challenge => return Err(error),
-            Err(error) => {
-                network_stage("route_failed", started);
-                routes.record(target, relay, None);
-                last_error = Some(error);
-            }
+            Err(error) => last_error = Some(error),
         }
     }
-    Err(last_error.expect("direct path must be tried")).context("无法直达目标，也未找到可用的织域成员中转。")
+    Err(last_error.expect("direct path must be tried"))
+        .context("无法直达目标，也未找到可用的织域成员中转。")
+}
+
+fn ssh_route(
+    state: &Path, local: &mesh::Profile, target: &mesh::Profile,
+    profiles: &[mesh::Profile], routes: &Routes, deadline: Option<Instant>,
+) -> Result<(Flight, Reply)> {
+    let paths: Vec<_> = routes.order(local, target, profiles).into_iter().map(|relay| {
+        let seconds = if relay.is_some() { super::RELAY_HANDSHAKE_SECS } else { super::DIRECT_HANDSHAKE_SECS };
+        (relay, Duration::from_secs(seconds))
+    }).collect();
+    let (connection, _) = try_ssh_routes(&paths, deadline, Instant::now, |relay, timeout, until, challenged| {
+        let started = Instant::now();
+        let flight = match relay {
+            Some(relay) => super::relay::open_for(state, local, relay, target, timeout, until),
+            None => Flight::connect_before(state, &target.endpoint, timeout, until),
+        };
+        let result = flight.and_then(|flight| exchange_on(state, local, target, Traffic::Ssh, flight, challenged));
+        match &result {
+            Ok(_) => {
+                network_stage(if relay.is_some() { "route_member" } else { "route_native" }, started);
+                routes.record(target, *relay, Some(started.elapsed()));
+            }
+            Err(error) => {
+                network_stage("route_failed", started);
+                if !*challenged { routes.record(target, *relay, None); }
+                let route = if relay.is_some() { "member-relay" } else { "direct" };
+                eprintln!("Weviar SSH route={route} elapsed_ms={} budget_ms={} cause={error:#}",
+                    started.elapsed().as_millis(), timeout.as_millis());
+            }
+        }
+        result
+    })?;
+    Ok(connection)
 }
 
 pub(super) fn deliver_leave(state:&Path,local:&mesh::Profile,target:&mesh::Profile,_domain:&str,proof:&Value)->Result<()> {
     let (_,reply) = exchange(state,local,target,Traffic::Notice(local,proof))?;
     ensure!(reply.applied,"退出记录已送达，目标尚未完成本机撤权。");
     Ok(())
+}
+
+#[cfg(test)]
+mod route_budget_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn pending_direct_can_fall_back_within_raw_budget() {
+        let clock = Cell::new(Instant::now());
+        let end = clock.get() + Duration::from_secs(4);
+        let paths = [("direct", Duration::from_secs(9)), ("relay", Duration::from_secs(3))];
+        let mut attempted = Vec::new();
+        let (_, index) = try_ssh_routes(&paths, Some(end), || clock.get(), |route, timeout, until, _| {
+            attempted.push(*route);
+            let until = until.unwrap();
+            assert_eq!(until, clock.get() + timeout);
+            if *route == "direct" {
+                assert_eq!(timeout, Duration::from_secs(3));
+                // Component checks consume the same absolute attempt deadline.
+                clock.set(clock.get() + Duration::from_secs(1));
+                assert_eq!(until.duration_since(clock.get()), Duration::from_secs(2));
+                clock.set(until);
+                Err(anyhow::anyhow!("route did not answer"))
+            } else {
+                assert_eq!(timeout, Duration::from_secs(1));
+                assert_eq!(until, end);
+                Ok(())
+            }
+        }).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(attempted, ["direct", "relay"]);
+        assert!(clock.get() < end);
+    }
+
+    #[test]
+    fn retries_do_not_restart_or_multiply_the_total_budget() {
+        let clock = Cell::new(Instant::now());
+        let total = Duration::from_secs(4);
+        let end = clock.get() + total;
+        let paths = [(0, Duration::from_secs(6)), (1, Duration::from_secs(3)), (2, Duration::from_secs(3))];
+        let mut allotted = Vec::new();
+        let result: Result<((), usize)> = try_ssh_routes(&paths, Some(end), || clock.get(), |_, timeout, until, _| {
+            allotted.push(timeout);
+            assert_eq!(until, Some(clock.get() + timeout));
+            clock.set(until.unwrap());
+            Err(anyhow::anyhow!("route did not answer"))
+        });
+        assert!(result.is_err());
+        assert_eq!(allotted, [Duration::from_secs(2), Duration::from_secs(1), Duration::from_secs(1)]);
+        assert_eq!(allotted.iter().copied().sum::<Duration>(), total);
+        assert_eq!(clock.get(), end);
+    }
+
+    #[test]
+    fn quick_direct_returns_without_waiting_and_default_budget_is_unchanged() {
+        let paths = [(0, Duration::from_secs(24)), (1, Duration::from_secs(5))];
+        for limited in [false, true] {
+            let started = Instant::now();
+            let clock = Cell::new(started);
+            let deadline = limited.then_some(started + Duration::from_secs(5));
+            let mut calls = 0;
+            let (_, index) = try_ssh_routes(&paths, deadline, || clock.get(), |_, timeout, until, _| {
+                calls += 1;
+                if limited {
+                    assert!(until.unwrap() <= deadline.unwrap());
+                } else {
+                    assert_eq!(timeout, Duration::from_secs(24));
+                    assert_eq!(until, None);
+                }
+                Ok(())
+            }).unwrap();
+            assert_eq!((index, calls), (0, 1));
+            assert_eq!(clock.get(), started);
+        }
+    }
+
+    #[test]
+    fn a_member_challenge_error_does_not_try_another_route() {
+        let paths = [(0, Duration::from_secs(24)), (1, Duration::from_secs(5))];
+        let now = Instant::now();
+        let mut calls = 0;
+        let result: Result<((), usize)> = try_ssh_routes(&paths, Some(now + Duration::from_secs(1)), || now, |_, _, _, challenged| {
+            calls += 1;
+            *challenged = true;
+            Err(anyhow::anyhow!("invalid member signature"))
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(result.unwrap_err().to_string(), "invalid member signature");
+    }
 }
 
 #[cfg(test)]

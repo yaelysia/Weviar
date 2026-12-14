@@ -42,6 +42,11 @@ class PublishPackageTest(unittest.TestCase):
             for executable in ('workbench' + suffix, 'workbench-terminal' + suffix, library):
                 archive.writestr(f'app/terminal-bin/{native_target}/{executable}', b'native fixture')
             archive.writestr(f'app/tool-bin/{native_target}/rclone{suffix}', b'rclone fixture')
+            archive.writestr(f'app/tool-bin/{native_target}/pigeons-{publish.PIGEONS_REVISION}{suffix}', b'pigeons fixture')
+            for name in ('PIGEONS.md', 'PIGEONS-LICENSE-MIT.txt', 'PIGEONS-LICENSE-APACHE.txt'):
+                archive.writestr(f'app/tool-bin/{native_target}/{name}', b'upstream license or source fixture')
+            archive.writestr('app/build.json', json.dumps({'platform': native_target,
+                'version': self.release['version'], 'components': {'pigeons': {'revision': publish.PIGEONS_REVISION}}}))
             archive.writestr(f'app/tool-bin/{native_target}/weviar-pigeons{suffix}', b'network fixture')
 
     def test_only_stable_version_increases_are_selected(self):

@@ -286,8 +286,23 @@ async fn run(port: u16, broker: PathBuf) -> Result<()> {
     let ssh_dir = iroh_pigeons::home_ssh_dir()?;
     let secret = iroh_pigeons::dot_ssh_secret_key(ssh_dir).await?;
     let relay_map = RelayMap::try_from_iter(RELAYS).context("invalid Pigeons relay map")?;
-    let endpoint = Endpoint::builder(presets::N0).secret_key(secret)
-        .relay_mode(RelayMode::Custom(relay_map)).bind().await?;
+    let builder = Endpoint::builder(presets::N0).secret_key(secret)
+        .relay_mode(RelayMode::Custom(relay_map));
+    // Match the legacy transport's explicit exit setting, without leaking
+    // a proxy URL that may include credentials or inheriting HTTP_PROXY.
+    let builder = match std::env::var_os("WEVIAR_RELAY_PROXY") {
+        None => builder,
+        Some(value) => {
+            let invalid = || anyhow::anyhow!("WEVIAR_RELAY_PROXY must be a valid HTTP(S) proxy URL");
+            let value = value.into_string().map_err(|_| invalid())?;
+            let value = value.trim();
+            ensure!(value.split_once("://").is_some_and(|(scheme, _)|
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")),
+                "WEVIAR_RELAY_PROXY only supports HTTP(S) proxy URLs");
+            builder.proxy_url(value.parse().map_err(|_| invalid())?)
+        }
+    };
+    let endpoint = builder.bind().await?;
     let connections = Arc::new(Semaphore::new(MAX_PEERS));
     let streams = Arc::new(Semaphore::new(MAX_STREAMS));
     let old = Ingress { port, multi: false, connections, streams };

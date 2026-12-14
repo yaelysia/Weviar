@@ -107,6 +107,15 @@ impl Node {
             None=>None,
         };
         ensure!(explicit.is_some()||v["executor_connection"].is_null(),"指定执行连接必须绑定执行节点。");
+        let native = storage::native_peer::member(self, &v["source"])?.is_some()
+            || storage::native_peer::member(self, &v["destination"])?.is_some();
+        if native {
+            ensure!(explicit.is_none() || explicit == Some("local"),
+                "原生文件任务由当前桌面执行，请在所选执行端提交。");
+            ensure!(v["executor_connection"].is_null() && v["issued_at"].is_null(),
+                "原生文件任务保留原 request_id，不使用远端路径派单编号。");
+            return local_copy();
+        }
         if explicit==Some("local"){
             ensure!(!wsl,"远端 WSL 路径只能在所属 Windows 节点上执行复制。");
             ensure!(v["executor_connection"].is_null()&&v["request_id"].is_null()&&!remote_cloud,

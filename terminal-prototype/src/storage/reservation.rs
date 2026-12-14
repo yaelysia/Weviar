@@ -25,7 +25,7 @@ pub struct MemberRef {
 }
 impl From<&mesh::Profile> for MemberRef {
     fn from(p: &mesh::Profile) -> Self {
-        Self {device:p.endpoint.clone(),member:p.member.clone(),incarnation:p.incarnation.clone(),account:p.ssh_user.clone()}
+        Self {device:p.endpoint.clone(),member:p.member.clone(),incarnation:p.incarnation.clone(),account:p.ssh_access.as_ref().map(|ssh|ssh.user.clone()).unwrap_or_default()}
     }
 }
 impl MemberRef {
@@ -36,7 +36,7 @@ impl MemberRef {
         Ok(reference)
     }
     pub(crate) fn check(&self, state: &Path) -> Result<()> {
-        ensure!(mesh::active(state)?.iter().any(|p| Self::from(p) == *self), "织域成员身份或账户已变化。");
+        ensure!(!self.account.is_empty() && mesh::active(state)?.iter().any(|p| p.ssh_access.is_some() && Self::from(p) == *self), "织域成员身份或账户已变化。");
         Ok(())
     }
 }

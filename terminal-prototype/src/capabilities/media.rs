@@ -39,6 +39,31 @@ pub(super) fn result(value: Result<Value, String>, complete_image: bool) -> Valu
     })
 }
 
+
+pub(super) fn android_result(value: Result<Value, String>) -> Value {
+    let mut data = match value { Ok(data) => data, Err(error) => return result(Err(error), false) };
+    let mut images = Vec::new();
+    // These are the declared Android observation shapes, not arbitrary nested media.
+    for path in ["/image", "/observation/image", "/result/observation/image"] {
+        let Some(payload) = data.pointer_mut(path).filter(|v| v.get("data").is_some()) else { continue };
+        let rendered = image(payload);
+        if let Some(object) = payload.as_object_mut() { object.remove("data"); }
+        match rendered {
+            Ok(block) => images.push(block),
+            Err(message) => {
+                // An unavailable or invalid screenshot must not discard a usable tree.
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert("available".into(), false.into());
+                    object.insert("error".into(), message.into());
+                }
+            }
+        }
+    }
+    let mut content = vec![json!({"type":"text","text":data.to_string()})];
+    content.extend(images);
+    json!({"content":content,"isError":data["status"]=="error","structuredContent":data})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,4 +141,66 @@ mod tests {
             assert_eq!(response["result"]["structuredContent"], png());
         }
     }
+
+    #[test]
+    fn android_observations_keep_metadata_without_duplicate_image_data() {
+        let mut picture = png();
+        picture["width"] = 20.into();
+        picture["height"] = 30.into();
+        picture["image_to_screen"] = json!([2,0,0,2,0,0]);
+        let sample = json!({"observation_id":"obs","nodes":[{"node_ref":"node"}],"image":picture});
+        for value in [sample.clone(), json!({"state":"system_completed","observation":sample.clone()}),
+            json!({"state":"completed","result":{"state":"system_completed","observation":sample.clone()}})] {
+            let encoded = picture["data"].as_str().unwrap();
+            let rendered = android_result(Ok(value));
+            assert_eq!(rendered["isError"], false);
+            assert_eq!(rendered["content"].as_array().unwrap().len(), 2);
+            assert_eq!(rendered["content"][1]["type"], "image");
+            assert_eq!(rendered["content"][1]["data"], encoded);
+            assert!(!rendered["structuredContent"].to_string().contains(encoded));
+            assert!(!rendered["content"][0]["text"].as_str().unwrap().contains(encoded));
+            assert!(rendered["structuredContent"].to_string().contains("image_to_screen"));
+            assert!(rendered["content"][0]["text"].as_str().unwrap().contains("node_ref"));
+        }
+    }
+
+    #[test]
+    fn android_unavailable_images_keep_the_tree_and_execution_errors_keep_ids() {
+        for image in [Value::Null, json!({"available":false,"reason":"secure_window"}), json!({"data":"invalid"})] {
+            let rendered = android_result(Ok(json!({"observation_id":"obs","nodes":[{"node_ref":"node"}],"image":image})));
+            assert_eq!(rendered["isError"], false);
+            assert_eq!(rendered["content"].as_array().unwrap().len(), 1);
+            assert_eq!(rendered["structuredContent"]["nodes"][0]["node_ref"], "node");
+            assert!(rendered["structuredContent"]["image"].get("data").is_none());
+        }
+        let rendered = android_result(Ok(json!({"status":"error","request_id":"original","state":"unknown",
+            "error":{"code":"connection_closed","execution":"unknown"}})));
+        assert_eq!(rendered["isError"], true);
+        assert_eq!(rendered["structuredContent"]["request_id"], "original");
+        assert_eq!(rendered["structuredContent"]["state"], "unknown");
+    }
+
+
+    #[test]
+    fn android_rpc_uses_declared_mixed_result_instead_of_component_routing() {
+        struct Host;
+        impl super::super::Host for Host {
+            fn devices(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn native_catalog(&self) -> bool { true }
+            fn component(&mut self, _: &Value, _: &str) -> Result<super::super::Component, String> {
+                Err("Android must not use a component route".into())
+            }
+            fn native_operation(&mut self, id: &str, _: &Value) -> Result<Value, String> {
+                assert_eq!(id, "android.screen.inspect");
+                Ok(json!({"observation_id":"obs","image":png(),"nodes":[]}))
+            }
+        }
+        let response = super::super::rpc(&mut Host, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"call_capability","arguments":{"id":"android.screen.inspect","arguments":{
+                "device":"phone","connection":"generation","screenshot":true}}}}), "fixture").unwrap();
+        assert_eq!(response["result"]["content"][1]["type"], "image");
+        assert_eq!(response["result"]["structuredContent"]["observation_id"], "obs");
+        assert!(response["result"]["structuredContent"]["image"].get("data").is_none());
+    }
+
 }

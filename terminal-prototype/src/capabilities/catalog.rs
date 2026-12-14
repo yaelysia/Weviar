@@ -25,6 +25,8 @@ struct Operation {
     schema: Value,
     #[serde(default)]
     component: Option<Value>,
+    #[serde(default)]
+    result_format: Option<String>,
 }
 impl Operation {
     fn domain(&self) -> &str {
@@ -47,6 +49,7 @@ impl Operation {
         if let Some(name) = &self.direct_tool {
             row["direct_tool"] = json!(name);
         }
+        if let Some(format) = &self.result_format { row["result_format"] = format.clone().into(); }
         if schema {
             row["inputSchema"] = self.schema.clone();
         }
@@ -110,6 +113,7 @@ fn operations() -> &'static [Operation] {
         ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m2.json")).expect("M2 capability catalog"));
         ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m3.json")).expect("M3 capability catalog"));
         ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m4.json")).expect("M4 capability catalog"));
+        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("android.json")).expect("Android capability catalog"));
         // The pre-existing Claude manifest remains the source of its exact
         // parameters and component routes. Canonical IDs are aliases, not new
         // implementations or a second manifest.
@@ -145,7 +149,7 @@ fn operations() -> &'static [Operation] {
                 tags: vec!["development".into(), "agent".into()],
                 scope: "device".into(), required_capabilities: caps,
                 requires_rclone: false, direct_tool: direct.map(str::to_owned),
-                read_only: a["method"] == "GET", destructive: a["method"] != "GET", component: Some(a.clone()),
+                read_only: a["method"] == "GET", destructive: a["method"] != "GET", component: Some(a.clone()), result_format: None,
                 schema: json!({"type":"object","properties":props,"required":req,"additionalProperties":false}),
             });
         }
@@ -218,6 +222,9 @@ fn kind(v: &Value, k: &str) -> bool {
 }
 fn validate(v: &Value, s: &Value, path: &str) -> Result<(), String> {
     let fail = || format!("参数 {path} 不符合能力定义");
+    if let Some(choices) = s["anyOf"].as_array() {
+        if !choices.iter().any(|choice| validate(v, choice, path).is_ok()) { return Err(fail()); }
+    }
     if let Some(k) = s["type"].as_str() {
         if !kind(v,k) { return Err(fail()); }
     } else if let Some(ks) = s["type"].as_array() {
@@ -366,6 +373,10 @@ pub(crate) fn component_action(id: &str) -> Option<(&'static Value, bool)> {
     let op = find(id).ok()?;
     Some((op.component.as_ref()?, !op.read_only))
 }
+pub(super) fn android_result(name: &str, args: &Value) -> bool {
+    name == "call_capability" && args["id"].as_str().and_then(|id| find(id).ok())
+        .is_some_and(|op| op.result_format.as_deref() == Some("android"))
+}
 pub(super) fn complete_image(name: &str, args: &Value) -> bool {
     let op = if name == "call_capability" {
         args["id"].as_str().and_then(|id| find(id).ok())
@@ -511,6 +522,34 @@ mod tests {
         assert!(call("call_capability",json!({"id":"storage.cloud.set_policy","arguments":{"device":"local","remote":"fixture","policy":{"upload_limit":0}}})).is_err());
     }
     #[test]
+    fn native_objects_and_content_use_existing_tools_and_discovered_operations() {
+        let object=json!({"owner":{"endpoint":"a".repeat(64),"member":"b".repeat(64),"incarnation":"c".repeat(32)},
+            "root":"grant","grant_version":7,"object_id":"opaque","version":null});
+        let location=json!({"source":format!("peer/{}","a".repeat(64)),"connection":"selected","object":object});
+        let browse=json!({"location":location});
+        assert_eq!(call("browse_files",browse.clone()).unwrap(),
+            call("call_capability",json!({"id":"storage.directory.browse","arguments":browse})).unwrap());
+        let copy=json!({"source":location,"destination":{"source":"local","path":"/receive"},"directory":false,"request_id":"d".repeat(32)});
+        assert!(call("copy_files",copy).is_ok());
+        for field in ["owner","root","grant_version","object_id"] {
+            let mut invalid=browse.clone();
+            invalid["location"]["object"].as_object_mut().unwrap().remove(field);
+            assert!(call("browse_files",invalid).is_err(),"{field}");
+        }
+        let descriptions=call("list_capabilities",json!({"domain":"content","limit":20,"detail":"schema"})).unwrap();
+        assert_eq!(descriptions["total"],4);
+        for id in ["content.item.send","content.inbox.list","content.item.mark_read","content.item.receipt"] {
+            assert!(find(id).unwrap().direct_tool.is_none(),"content stays in the discovered catalog");
+        }
+        let send=json!({"id":"content.item.send","arguments":{"device":"local","request_id":"e".repeat(32),
+            "item":{"kind":"text","text":"fixture"}}});
+        assert!(call("call_capability",send.clone()).is_ok());
+        assert!(mutates(&json!({"method":"tools/call","params":{"name":"call_capability","arguments":send}})));
+        assert!(call("call_capability",json!({"id":"content.item.send","arguments":{"device":"local","item":{"kind":"text","text":"missing receipt ID"}}})).is_err());
+        assert!(call("call_capability",json!({"id":"content.item.receipt","arguments":{"device":"local","original_request_id":"e".repeat(32)}})).is_ok());
+    }
+
+    #[test]
     fn m2_task_reference_does_not_depend_on_pairing_generation() {
         let task=json!({"kind":"command","owner_device":"device","owner_account":"fixture","id":"a".repeat(32)});
         assert!(call("get_task",json!({"task":task})).is_ok());
@@ -648,4 +687,32 @@ mod tests {
         assert_eq!(old["mcp_capabilities"],json!([CLAUDE]));
         assert!(old["devices"].is_array());
     }
+
+    #[test]
+    fn android_operations_use_discovery_and_keep_strict_input_contracts() {
+        let ids = ["android.control.open","android.control.status","android.control.close",
+            "android.screen.inspect","android.input.execute","android.input.receipt"];
+        for id in ids {
+            let op = find(id).unwrap();
+            assert!(op.direct_tool.is_none());
+            assert!(op.component.is_none());
+            assert_eq!(op.result_format.as_deref(), Some("android"));
+            assert!(android_result("call_capability", &json!({"id":id})));
+            assert!(!complete_image("call_capability", &json!({"id":id})));
+        }
+        let mut args=json!({"device":"phone","connection":"generation","request_id":"original",
+            "session_id":"session","observation_id":"obs","actions":[{"kind":"click","node_ref":"node"}]});
+        assert!(call("call_capability",json!({"id":"android.input.execute","arguments":args})).is_ok());
+        args["actions"][0]=json!({"kind":"tap","node_ref":"node"});
+        assert!(call("call_capability",json!({"id":"android.input.execute","arguments":args})).is_err());
+        assert!(call("call_capability",json!({"id":"android.control.open",
+            "arguments":{"device":"phone","connection":"generation"}})).is_err());
+        assert!(call("call_capability",json!({"id":"android.input.receipt",
+            "arguments":{"device":"phone","connection":"generation","original_request_id":"original"}})).is_ok());
+        assert!(mutates(&json!({"method":"tools/call","params":{"name":"call_capability",
+            "arguments":{"id":"android.input.execute"}}})));
+        assert!(!mutates(&json!({"method":"tools/call","params":{"name":"call_capability",
+            "arguments":{"id":"android.input.receipt"}}})));
+    }
+
 }

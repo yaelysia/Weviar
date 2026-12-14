@@ -39,7 +39,7 @@ impl Record {
         let name = v["name"].as_str()?;
         let platform = v["platform"].as_str()?;
         if !identifier(id)
-            || !matches!(platform, "linux" | "windows" | "darwin")
+            || !matches!(platform, "linux" | "windows" | "darwin" | "android")
             || revision > MAX_REV
             || name.chars().any(|c| c < ' ' || c == '\x7f')
             || name.trim().chars().count() > 80
@@ -273,5 +273,21 @@ impl Directory {
         } else {
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod native_platform_tests {
+    use super::*;
+    #[test]
+    fn android_is_a_supported_directory_platform() {
+        let id = "ab".repeat(32);
+        let value = serde_json::json!({"name":"Synthetic phone","platform":"android","capabilities":["device.status"]});
+        let record = Record::parse(&value, &id, 1).unwrap();
+        assert_eq!(record.platform, "android");
+        assert_eq!(record.capabilities, vec!["device.status"]);
+        let mut unknown = value;
+        unknown["platform"] = "made-up-platform".into();
+        assert!(Record::parse(&unknown, &id, 1).is_none());
     }
 }

@@ -18,10 +18,18 @@ Weviar 是多平台、设备对等的节点协作软件。基础运行时逐步�
 - 验证范围随实际风险确定。复用已有 CI 结果和产物，避免重复构建和全量回归。等待 CI 优先用 GitHub 完成事件。用户要求只改说明时，只核对文档差异。
 - 只把实际反复做过、输入与结果明确的步骤收进现有脚本或 CI。稳定约束写在这里，具体操作放到对应文档，单次排查留本地记录。
 
+## Android 原生节点
+
+- Android 原生节点方案见 `docs/ANDROID_NATIVE_PLAN.md`。共享成员/名册与原生认证在 `crates/weviar-core`；Android 平台层在 `android/`。原生成员不伪造 SSH 账号，桌面保留原 SSH 路径。v1 历史签名序列化保持原样；启用 v2 原生资料前，参与同步的节点及 Windows SSH 授权助手都须支持 v2，不在普通启动时自动升级名册。
+- 原生入口使用成员绑定的标准 mTLS 和受限 NativeTunnel。执行账户由所属节点固定，远端不能指定账户或代理任意 localhost 管理接口。MCP 继续通过现有能力目录接入，不新增成员写操作或独立 Android MCP 服务。
+- 原生对象存储与内容契约见 `docs/ANDROID_A3.md`。Android URI/document ID 留在平台层，跨节点使用绑定成员、授权版本和对象版本的 ObjectRef；FD 只转交一个所有者。手机复制接入现有桌面工作进程与资源记录，原 TaskRef、进度、取消和文件级恢复归实际执行账户；未知结果不自动重放。普通路径、SSH 与云盘仍用既有存储路由。
+- Android 测试默认使用合成成员和明确选定的模拟器；真机是否可用以当前用户指令为准。已登记上层项目目录覆盖其子目录，不重复登记实验/缓存目录。中间构建产物集中在忽略目录，阶段结束归档关键结果并清理本次临时文件和进程。
+
 ## 索引
 
 - [开发、验证与发布](docs/development.md)
 - [节点设计与实现入口](docs/node-design.md)
+- [Android 原生节点施工方案](docs/ANDROID_NATIVE_PLAN.md)
 - [网络性能与测量](docs/network-performance.md)
 - [节点安装与使用](NODE-README.md)
 - [Agent 接入与能力发现](docs/agent.md)

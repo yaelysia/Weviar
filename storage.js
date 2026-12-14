@@ -130,10 +130,10 @@ const storageView = (() => {
         window.WeviarUI.toast(message, tone);
     }
 
-    const samePath = (a, b) => a && b && a.source === b.source && a.path === b.path && !!a.native_path === !!b.native_path;
+    const samePath = (a, b) => a && b && a.source === b.source && a.path === b.path && JSON.stringify(a.object || null) === JSON.stringify(b.object || null) && !!a.native_path === !!b.native_path;
     const same = (a, b) => samePath(a, b) && a.connection === b.connection;
     const findSource = pane => sources.find(item => item.id === pane?.location.source);
-    const boundSource = source => source?.kind === 'peer' || source?.id.startsWith('cloud/');
+    const boundSource = source => source?.kind === 'peer' || source?.kind === 'native' || source?.id.startsWith('cloud/');
     const defaultLocation = source => ({source: source.id, path: source.path,
         ...(boundSource(source) ? {connection: source.connection} : {})});
     const validLocation = (location, project = false) => {
@@ -144,6 +144,7 @@ const storageView = (() => {
     const other = () => active === secondary ? primary : secondary;
     const ready = pane => Boolean(available && pane?.result && !pane.loading && !pane.error && validLocation(pane.location)
         && !(findSource(pane)?.id.startsWith('cloud/') && findSource(pane)?.status==='offline'));
+    const copyDestination = pane => ready(pane) && (!pane.result.object_storage || !!pane.location.object);
     const ownerOf = job => job.owner_device ? job.owner : job.task_owner;
     const jobKey = job => {
         const owner=ownerOf(job);
@@ -160,7 +161,14 @@ const storageView = (() => {
         return copying || awaitingStatus() || ((executor ? executor==='local' : localOnly) && localRunningCount >= 2);
     };
     const sourceIcon = source => source?.kind === 'remote' ? 'cloud' : 'computer';
-    const title = pane => pane.result?.breadcrumbs?.at(-1)?.name || pane.location.path || findSource(pane)?.name || '目录';
+    const entryLocation = (pane, entry) => entry.object
+        ? {source:pane.location.source, connection:pane.location.connection, object:entry.object}
+        : {...pane.location, path:entry.path, ...(entry.object_id ? {object_id:entry.object_id} : {})};
+    const canonicalLocation = (location, result) => result.object_storage ? {...result.location} : {...location, path:result.path};
+    const parentLocation = pane => pane.result?.object_storage
+        ? (pane.location.object ? pane.nativeParents.get(JSON.stringify(pane.location.object)) || defaultLocation(findSource(pane)) : null)
+        : (pane.result && pane.result.parent !== pane.location.path ? {...pane.location, path:pane.result.parent} : null);
+    const title = pane => (pane.location.object && pane.nativeNames?.get(JSON.stringify(pane.location.object))) || pane.result?.breadcrumbs?.at(-1)?.name || pane.location.path || findSource(pane)?.name || '目录';
 
     function listingPayload(location, query = '', sort = 'name', order = 'asc', after = null) {
         return {action: 'storage-browse', location: {...location}, after, query, sort, order};
@@ -168,7 +176,7 @@ const storageView = (() => {
 
     function listingKey(payload) {
         const {location, after, query, sort, order} = payload;
-        return JSON.stringify([location.source, location.path, !!location.native_path, location.connection || '', query, sort, order, after, !!payload.project_directory]);
+        return JSON.stringify([location.source, location.path, location.object || null, !!location.native_path, location.connection || '', query, sort, order, after, !!payload.project_directory]);
     }
 
     function forgetPage(key) {
@@ -262,9 +270,9 @@ const storageView = (() => {
         entry.request = api({...payload, ...(refresh ? {refresh: true} : {})}).then(result => {
             if (!validLocation(location, project) || (location.connection && result.connection !== location.connection))
                 throw new Error('存储连接已变更，请重新浏览并选择文件。');
-            if (typeof result.path !== 'string' || !Array.isArray(result.entries))
+            if ((!result.object_storage && typeof result.path !== 'string') || !Array.isArray(result.entries))
                 throw new Error('目录响应无效。');
-            const canonical = {...location, path:result.path};
+            const canonical = canonicalLocation(location, result);
             delete canonical.native_path;
             // Invalidated replies must not become a fresh verification in
             // either view, even when their connection token is still valid.
@@ -378,7 +386,7 @@ const storageView = (() => {
     function makePane(location) {
         return {location, history: [location], index: 0, view: 'list', sort: 'name', order: 'asc',
             query: '', selected: null, result: null, loading: false, error: '', request: 0,
-            timer: null, cursors: [null], dom: null, invalid: false, inflight: 0, requested: 0, disposed: false, refreshLocation: null};
+            timer: null, cursors: [null], dom: null, invalid: false, inflight: 0, requested: 0, disposed: false, refreshLocation: null, nativeParents: new Map(), nativeNames: new Map()};
     }
 
     function clearSelection(pane) {
@@ -453,12 +461,12 @@ const storageView = (() => {
             if (!unchanged) {
                 const selected = pane.selected;
                 const matching = selected && !selected.path_error ? result.entries.filter(entry =>
-                    entry.path === selected.path && entry.object_id === selected.object_id &&
+                    entry.path === selected.path && entry.object_id === selected.object_id && JSON.stringify(entry.object || null) === JSON.stringify(selected.object || null) &&
                     entry.directory === selected.directory && !entry.path_error) : [];
                 pane.selected = matching.length === 1 ? matching[0] : null;
                 pane.result = result;
             }
-            pane.location = {...location, path: result.path};
+            pane.location = canonicalLocation(location, result);
             delete pane.location.native_path;
             pane.history[pane.index] = pane.location;
         } catch (error) {
@@ -474,7 +482,7 @@ const storageView = (() => {
                 pane.loading = false;
                 if (visible(pane)) {
                     if (unchanged && pane.dom) {
-                        pane.dom.up.disabled = pane.result.parent === pane.location.path;
+                        pane.dom.up.disabled = !parentLocation(pane);
                         drawSelection(pane); toolbar();
                     } else {
                         const scroll = pane.dom?.area.scrollTop || 0;
@@ -631,14 +639,14 @@ const storageView = (() => {
     function annotateDevices(list, panel) {
         return list.map(source => {
             if (source.kind === 'remote') return source;
-            const peer = source.kind === 'peer' ? panel?.peers?.find(p => 'peer/' + p.endpoint === source.id) : null;
+            const peer = source.id.startsWith('peer/') ? panel?.peers?.find(p => 'peer/' + p.endpoint === source.id) : null;
             const sample = source.kind === 'local' ? panel?.local_resources : peer?.result?.resources || peer?.last_resources;
             const windows = (source.platform || (source.kind === 'local' ? panel?.local?.platform : peer?.result?.node?.platform)) === 'windows';
             const stale = !sample || !Number.isFinite(sample.sampled_at) ||
                 Math.abs(Date.now() / 1000 - sample.sampled_at) > 60 ||
-                (source.kind === 'peer' && (!peer?.result?.resources || !fresh(peer)));
+                (source.id.startsWith('peer/') && (!peer?.result?.resources || !fresh(peer)));
             const volumes = (sample?.disks || []).map(d => {
-                const path = source.kind === 'peer' && windows ? '/' + d.path.replace(/\\/g, '/').replace(/^\/+/, '') : d.path;
+                const path = source.id.startsWith('peer/') && windows ? '/' + d.path.replace(/\\/g, '/').replace(/^\/+/, '') : d.path;
                 return {...d, display: d.path, path};
             });
             const baseRoots = source.baseRoots || source.roots || [];
@@ -896,12 +904,21 @@ const storageView = (() => {
 
     function openEntry(pane, entry) {
         if (entry.directory && !entry.path_error) {
-            if (derivedNavigation(pane)) navigate(pane, {...pane.location, path: entry.path});
+            if (derivedNavigation(pane)) {
+                if (entry.object) {
+                    if (pane.nativeParents.size > 128) pane.nativeParents.delete(pane.nativeParents.keys().next().value);
+                    pane.nativeParents.set(JSON.stringify(entry.object), {...pane.location});
+                    if (pane.nativeNames.size > 128) pane.nativeNames.delete(pane.nativeNames.keys().next().value);
+                    pane.nativeNames.set(JSON.stringify(entry.object), entry.name);
+                }
+                navigate(pane, entryLocation(pane, entry));
+            }
         }
         else select(pane, entry);
     }
 
     function editAddress(pane) {
+        if (findSource(pane)?.object_storage) return;
         const {address} = pane.dom;
         if (address.querySelector('input')) return;
         const input = create('input');
@@ -937,7 +954,9 @@ const storageView = (() => {
             crumbs.append(icon('chev'), control);
         }
         if (!pane.result && pane.location.path) crumbs.append(create('span', pane.location.path, 'crumb'));
-        address.replaceChildren(glyph(sourceIcon(source)), crumbs, iconButton('edit', '编辑路径', () => editAddress(pane), 'edit'));
+        if (pane.location.object) crumbs.append(icon('chev'), create('span', title(pane), 'crumb'));
+        address.replaceChildren(glyph(sourceIcon(source)), crumbs,
+            ...(source?.object_storage ? [] : [iconButton('edit', '编辑路径', () => editAddress(pane), 'edit')]));
         crumbs.scrollLeft = crumbs.scrollWidth;
     }
 
@@ -955,7 +974,7 @@ const storageView = (() => {
         const back = iconButton('back', '后退', () => step(pane, -1));
         const forward = iconButton('forward', '前进', () => step(pane, 1));
         const up = iconButton('up', '上一级', () => {
-            if (pane.result && derivedNavigation(pane)) navigate(pane, {...pane.location, path: pane.result.parent});
+            if (pane.result && derivedNavigation(pane) && parentLocation(pane)) navigate(pane, parentLocation(pane));
         });
         back.disabled = pane.index === 0;
         forward.hidden = forward.disabled = pane.index === pane.history.length - 1;
@@ -1068,7 +1087,7 @@ const storageView = (() => {
                 const [image, kind] = fileKind(entry);
                 const row = create('div', '', detailed ? 'filerow' : 'filecard');
                 row.tabIndex = 0;
-                row.dataset.path = entry.path;
+                row.dataset.path = entry.path || JSON.stringify(entry.object || null);
                 row.setAttribute('role', 'option');
                 row.title = entry.path_error || entry.name + (entry.modified ? '\n修改时间 ' + entry.modified : '');
                 const name = create('span', entry.name, 'name');
@@ -1081,7 +1100,7 @@ const storageView = (() => {
                 row.addEventListener('click', () => select(pane, entry));
                 row.addEventListener('dblclick', () => openEntry(pane, entry));
                 if (entry.directory && !entry.path_error && derivedNavigation(pane))
-                    hintWarm(row, {...pane.location, path: entry.path});
+                    hintWarm(row, entryLocation(pane, entry));
                 row.addEventListener('keydown', event => {
                     if (event.key === 'Enter' || event.key === ' ') {
                         event.preventDefault();
@@ -1095,7 +1114,7 @@ const storageView = (() => {
                     menu(row, [
                         {icon: 'folder', text: '打开', disabled: !entry.directory || !!entry.path_error || !derivedNavigation(pane), run: () => openEntry(pane, entry)},
                         {icon: 'copy', text: '复制', disabled: !!entry.path_error || !ready(pane), run: copySelection},
-                        {icon: 'arrow', text: '复制到另一栏', disabled: !!entry.path_error || !ready(pane) || !ready(other()) || busy(pane.location,other()?.location), run: directCopy},
+                        {icon: 'arrow', text: '复制到另一栏', disabled: !!entry.path_error || !ready(pane) || !copyDestination(other()) || busy(pane.location,other()?.location), run: directCopy},
                         ...(canChooseExecutor(selectedPayload(),other())?[{icon:'computer',text:'指定执行节点并复制',disabled:copying||awaitingStatus(),run:()=>chooseExecutor(row,selectedPayload(),other(),{left:event.clientX,top:event.clientY})}]:[])
                     ], {left: event.clientX, top: event.clientY});
                 });
@@ -1130,7 +1149,7 @@ const storageView = (() => {
     function drawPane(pane) {
         const dom = pane.dom;
         if (!dom) return;
-        dom.up.disabled = !pane.result || !derivedNavigation(pane) || pane.result.parent === pane.location.path;
+        dom.up.disabled = !pane.result || !derivedNavigation(pane) || !parentLocation(pane);
         dom.input.placeholder = '筛选…';
         dom.input.title = '筛选 ' + title(pane);
         if (!dom.address.querySelector('input')) drawAddress(pane);
@@ -1184,12 +1203,12 @@ const storageView = (() => {
     function toolbar() {
         const canCopy = ready(active) && active.selected && !active.selected.path_error;
         ui('copyBtn').disabled = !canCopy;
-        ui('pasteBtn').disabled = !clipboard || !validLocation(clipboard.source) || !ready(active) || busy(clipboard?.source,active?.location);
+        ui('pasteBtn').disabled = !clipboard || !validLocation(clipboard.source) || !copyDestination(active) || busy(clipboard?.source,active?.location);
         ui('crossCopy').hidden = !secondary || !active?.selected;
         const toLeft = active === secondary;
         ui('crossCopy').classList.toggle('to-left', toLeft);
         setLabel(ui('crossCopy'), 'arrow', toLeft ? '复制到左栏' : '复制到右栏');
-        ui('crossCopy').disabled = !canCopy || !ready(other()) || busy(active?.location,other()?.location);
+        ui('crossCopy').disabled = !canCopy || !copyDestination(other()) || busy(active?.location,other()?.location);
         ui('sortBtn').disabled = !active;
         ui('viewBtn').disabled = !active;
         ui('splitBtn').disabled = !primary;
@@ -1226,8 +1245,8 @@ const storageView = (() => {
 
     function selectedPayload() {
         if (!ready(active) || !active.selected || active.selected.path_error) return null;
-        const {name, path, directory, object_id} = active.selected;
-        return {name, directory, source: {...active.location, path, ...(object_id ? {object_id} : {})}};
+        const {name, directory} = active.selected;
+        return {name, directory, source: entryLocation(active, active.selected)};
     }
 
     function copySelection() {
@@ -1239,7 +1258,7 @@ const storageView = (() => {
     }
 
     async function startCopy(item, pane, execution = {}) {
-        if (!item || !validLocation(item.source) || !ready(pane) || busy(item.source,pane?.location,execution.executor_device)) return;
+        if (!item || !validLocation(item.source) || !copyDestination(pane) || busy(item.source,pane?.location,execution.executor_device)) return;
         const destination = {...pane.location};
         copying = true;
         ++statusRequest;
@@ -1264,7 +1283,9 @@ const storageView = (() => {
 
     function directCopy() { return startCopy(selectedPayload(), other()); }
     function canChooseExecutor(item,pane) {
-        if(!snapshot?.local?.capabilities?.includes('storage.explicit-dispatch.v1')||!item||!ready(pane)||!validLocation(item.source))return false;
+        if(!snapshot?.local?.capabilities?.includes('storage.explicit-dispatch.v1')||!item||!copyDestination(pane)||!validLocation(item.source))return false;
+        if (item.source.object || pane.location.object || [item.source.source, pane.location.source]
+            .some(id => sources.find(source => source.id === id)?.object_storage)) return false;
         return [item.source.source,pane.location.source].every(id=>id==='local'||id.startsWith('peer/'));
     }
     function chooseExecutor(anchor,item,pane,position) {
@@ -1449,6 +1470,9 @@ const storageView = (() => {
         const affected = location => {
             if (location.source !== destination.source ||
                 (destination.connection && location.connection !== destination.connection)) return false;
+            if (destination.object) return !!location.object &&
+                JSON.stringify(location.object.owner) === JSON.stringify(destination.object.owner) &&
+                location.object.root === destination.object.root;
             const current = normalize(location.path);
             return current === folder || (target !== null &&
                 (target === '/' || current === target || current.startsWith(target + '/')));

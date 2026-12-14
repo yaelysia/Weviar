@@ -1,0 +1,585 @@
+[
+  {
+    "id": "android.control.open",
+    "description": "开启单一远程控制会话。先在手机开放控制并取得系统无障碍授权；已有他人会话不会被抢占。",
+    "keywords": [
+      "Android",
+      "手机",
+      "Computer Use",
+      "屏幕",
+      "控制",
+      "截图"
+    ],
+    "tags": [
+      "android",
+      "computer_use"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "android.control.open"
+    ],
+    "direct_tool": null,
+    "read_only": false,
+    "destructive": false,
+    "result_format": "android",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标Android成员的完整设备ID，不支持local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "get_device_status返回的当前连接代次。"
+        },
+        "request_id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "调用前保存的稳定请求编号。同编号异参拒绝；断线后查询原回执，不换编号重发。"
+        }
+      },
+      "required": [
+        "device",
+        "connection",
+        "request_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "android.control.status",
+    "description": "查询控制会话及手机supported/granted/enabled/available状态；只向当前调用成员返回自有会话令牌。",
+    "keywords": [
+      "Android",
+      "手机",
+      "Computer Use",
+      "屏幕",
+      "控制",
+      "截图"
+    ],
+    "tags": [
+      "android",
+      "computer_use"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "android.control.status"
+    ],
+    "direct_tool": null,
+    "read_only": true,
+    "destructive": false,
+    "result_format": "android",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标Android成员的完整设备ID，不支持local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "get_device_status返回的当前连接代次。"
+        }
+      },
+      "required": [
+        "device",
+        "connection"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "android.control.close",
+    "description": "关闭指定会话并丢弃未执行输入；系统当前手势按平台能力尽力终止。",
+    "keywords": [
+      "Android",
+      "手机",
+      "Computer Use",
+      "屏幕",
+      "控制",
+      "截图"
+    ],
+    "tags": [
+      "android",
+      "computer_use"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "android.control.close"
+    ],
+    "direct_tool": null,
+    "read_only": false,
+    "destructive": false,
+    "result_format": "android",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标Android成员的完整设备ID，不支持local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "get_device_status返回的当前连接代次。"
+        },
+        "request_id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "调用前保存的稳定请求编号。同编号异参拒绝；断线后查询原回执，不换编号重发。"
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "device",
+        "connection",
+        "request_id",
+        "session_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "android.screen.inspect",
+    "description": "读取有界结构树、窗口、方向和观察编号，可附截图ImageContent。树与截图非原子快照；执行前保留完整observation_id。",
+    "keywords": [
+      "Android",
+      "手机",
+      "Computer Use",
+      "屏幕",
+      "控制",
+      "截图"
+    ],
+    "tags": [
+      "android",
+      "computer_use"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "android.screen.inspect"
+    ],
+    "direct_tool": null,
+    "read_only": true,
+    "destructive": false,
+    "result_format": "android",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标Android成员的完整设备ID，不支持local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "get_device_status返回的当前连接代次。"
+        },
+        "max_nodes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 24
+        },
+        "screenshot": {
+          "type": "boolean",
+          "description": "可选截图；无图时仍返回结构树和原因。"
+        }
+      },
+      "required": [
+        "device",
+        "connection"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "android.input.execute",
+    "description": "在已开启会话执行有界短序列。元素绑定原观察；坐标为屏幕像素。系统完成与业务达成分别判断，结果未知时查询原编号。",
+    "keywords": [
+      "Android",
+      "手机",
+      "Computer Use",
+      "屏幕",
+      "控制",
+      "截图"
+    ],
+    "tags": [
+      "android",
+      "computer_use"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "android.input.execute"
+    ],
+    "direct_tool": null,
+    "read_only": false,
+    "destructive": false,
+    "result_format": "android",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标Android成员的完整设备ID，不支持local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "get_device_status返回的当前连接代次。"
+        },
+        "request_id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "调用前保存的稳定请求编号。同编号异参拒绝；断线后查询原回执，不换编号重发。"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "observation_id": {
+          "type": "string"
+        },
+        "precondition": {
+          "type": "object",
+          "properties": {
+            "current_package": {
+              "type": "string"
+            },
+            "rotation": {
+              "type": "integer",
+              "enum": [
+                0,
+                90,
+                180,
+                270
+              ]
+            }
+          },
+          "required": [
+            "current_package",
+            "rotation"
+          ],
+          "additionalProperties": false
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "click"
+                    ]
+                  },
+                  "node_ref": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node_ref"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "long_click"
+                    ]
+                  },
+                  "node_ref": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node_ref"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "scroll"
+                    ]
+                  },
+                  "node_ref": {
+                    "type": "string"
+                  },
+                  "direction": {
+                    "type": "string",
+                    "enum": [
+                      "forward",
+                      "backward"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node_ref",
+                  "direction"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "set_text"
+                    ]
+                  },
+                  "node_ref": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 16384
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node_ref",
+                  "text"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "tap"
+                    ]
+                  },
+                  "x": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 32767
+                  },
+                  "y": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 32767
+                  }
+                },
+                "required": [
+                  "kind",
+                  "x",
+                  "y"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "long_press"
+                    ]
+                  },
+                  "x": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 32767
+                  },
+                  "y": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 32767
+                  },
+                  "duration_ms": {
+                    "type": "integer",
+                    "minimum": 200,
+                    "maximum": 2000
+                  }
+                },
+                "required": [
+                  "kind",
+                  "x",
+                  "y"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "swipe"
+                    ]
+                  },
+                  "from_x": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 32767
+                  },
+                  "from_y": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 32767
+                  },
+                  "to_x": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 32767
+                  },
+                  "to_y": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 32767
+                  },
+                  "duration_ms": {
+                    "type": "integer",
+                    "minimum": 50,
+                    "maximum": 2000
+                  }
+                },
+                "required": [
+                  "kind",
+                  "from_x",
+                  "from_y",
+                  "to_x",
+                  "to_y",
+                  "duration_ms"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "navigate"
+                    ]
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "back",
+                      "home",
+                      "recents"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "action"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 16
+        },
+        "observe_after": {
+          "type": "object",
+          "properties": {
+            "max_nodes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            },
+            "max_depth": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 24
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "可选截图；无图时仍返回结构树和原因。"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "device",
+        "connection",
+        "request_id",
+        "session_id",
+        "actions"
+      ],
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "observation_id"
+          ]
+        },
+        {
+          "required": [
+            "precondition"
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "android.input.receipt",
+    "description": "按原request_id读取持久输入回执；查询不会重新执行动作，也不会恢复已失效会话。",
+    "keywords": [
+      "Android",
+      "手机",
+      "Computer Use",
+      "屏幕",
+      "控制",
+      "截图"
+    ],
+    "tags": [
+      "android",
+      "computer_use"
+    ],
+    "scope": "device",
+    "required_capabilities": [
+      "android.input.receipt"
+    ],
+    "direct_tool": null,
+    "read_only": true,
+    "destructive": false,
+    "result_format": "android",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "目标Android成员的完整设备ID，不支持local。"
+        },
+        "connection": {
+          "type": "string",
+          "description": "get_device_status返回的当前连接代次。"
+        },
+        "original_request_id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "调用前保存的稳定请求编号。同编号异参拒绝；断线后查询原回执，不换编号重发。"
+        }
+      },
+      "required": [
+        "device",
+        "connection",
+        "original_request_id"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

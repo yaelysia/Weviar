@@ -1,6 +1,6 @@
 ---
 name: weviar
-description: 使用 Weviar（Wevia、织域）的 MCP 和 CLI 操作成员设备。涉及跨设备项目、远端终端和命令、Agent 会话与任务、文件或云盘传输、GitHub 事件监听时使用。
+description: 使用 Weviar（Wevia、织域）的 MCP 和 CLI 操作成员设备。涉及 Android 手机控制、手机存储与内容、跨设备项目、远端终端和命令、Agent 会话与任务、文件或云盘传输、GitHub 事件监听时使用。
 ---
 
 <!-- Managed by Claude Workbench -->
@@ -25,6 +25,7 @@ description: 使用 Weviar（Wevia、织域）的 MCP 和 CLI 操作成员设备
 | 任务 | 参考 |
 | --- | --- |
 | 设备选择、硬件/环境、连接、维护与更新 | [devices.md](references/devices.md) |
+| Android 手机状态、Computer Use、存储与内容收发 | [android.md](references/android.md) |
 | 项目登记、主目录选择、首次启动或恢复项目 Agent | [projects.md](references/projects.md) |
 | 运行命令、持久终端、后台任务、断线接回 | [terminal.md](references/terminal.md) |
 | 目录、正文快照、复制、传输、云盘容量及策略 | [storage.md](references/storage.md) |

@@ -1,0 +1,4 @@
+<resources>
+    <string name="computer_use_service_name">织域手机控制</string>
+    <string name="computer_use_description">在您开放控制后，允许已加入织域的设备观察界面、点击、输入和发送手势。可在应用页面、连接通知或无障碍按钮中停止。锁屏或撤回权限会结束控制会话。</string>
+</resources>

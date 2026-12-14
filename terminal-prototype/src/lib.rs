@@ -186,7 +186,34 @@ impl Session {
         self.child.process_id()
     }
 
+    #[cfg(windows)]
+    fn wait_for_child_exit(&self, timeout: u32) -> std::io::Result<bool> {
+        use windows_sys::Win32::{
+            Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::WaitForSingleObject,
+        };
+
+        let handle = self
+            .child
+            .as_raw_handle()
+            .ok_or_else(|| std::io::Error::other("PTY child has no process handle"))?;
+        match unsafe { WaitForSingleObject(handle, timeout) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            WAIT_FAILED => Err(std::io::Error::last_os_error()),
+            result => Err(std::io::Error::other(format!(
+                "unexpected child wait result: {result}"
+            ))),
+        }
+    }
+
     pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        // portable-pty polls GetExitCodeProcess on Windows. An exit code alone
+        // must not close ConPTY while the process still owns console resources.
+        #[cfg(windows)]
+        if !self.wait_for_child_exit(0)? {
+            return Ok(None);
+        }
         let status = self.child.try_wait()?;
         if status.is_some() {
             // ConPTY keeps its output pipe open until the host closes the PTY.
@@ -198,6 +225,8 @@ impl Session {
     pub fn terminate(&mut self) -> std::io::Result<()> {
         if self.try_wait()?.is_none() {
             self.child.kill()?;
+            #[cfg(windows)]
+            self.wait_for_child_exit(windows_sys::Win32::System::Threading::INFINITE)?;
             self.child.wait()?;
         }
         drop(self.master.take());
@@ -229,7 +258,13 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) && self.child.kill().is_ok() {
+        #[cfg(windows)]
+        let status = self.try_wait();
+        #[cfg(not(windows))]
+        let status = self.child.try_wait();
+        if !matches!(status, Ok(Some(_))) && self.child.kill().is_ok() {
+            #[cfg(windows)]
+            let _ = self.wait_for_child_exit(windows_sys::Win32::System::Threading::INFINITE);
             let _ = self.child.wait();
         }
     }
@@ -254,3 +289,122 @@ pub mod terminal_agent;
 
 #[doc(hidden)]
 pub mod codex_provider;
+
+#[cfg(all(test, windows))]
+mod windows_lifecycle_tests {
+    use super::*;
+    use portable_pty::ChildKiller;
+    use std::{
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    #[derive(Clone, Debug)]
+    struct EarlyExit {
+        event: Arc<OwnedHandle>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl ChildKiller for EarlyExit {
+        fn kill(&mut self) -> std::io::Result<()> {
+            if unsafe { SetEvent(self.event.as_raw_handle()) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(self.clone())
+        }
+    }
+
+    impl Child for EarlyExit {
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(ExitStatus::with_exit_code(0)))
+        }
+
+        fn wait(&mut self) -> std::io::Result<ExitStatus> {
+            Ok(self.try_wait()?.unwrap())
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+
+        fn as_raw_handle(&self) -> Option<RawHandle> {
+            Some(self.event.as_raw_handle())
+        }
+    }
+
+    struct TrackedMaster(Arc<AtomicBool>);
+
+    impl Drop for TrackedMaster {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl MasterPty for TrackedMaster {
+        fn resize(&self, _: PtySize) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn get_size(&self) -> anyhow::Result<PtySize> {
+            Ok(Size::new(24, 80).unwrap().pty_size())
+        }
+
+        fn try_clone_reader(&self) -> anyhow::Result<Box<dyn Read + Send>> {
+            Ok(Box::new(std::io::empty()))
+        }
+
+        fn take_writer(&self) -> anyhow::Result<Box<dyn Write + Send>> {
+            Ok(Box::new(std::io::sink()))
+        }
+    }
+
+    #[test]
+    fn early_exit_code_does_not_close_pty_before_process_is_signaled() {
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!raw.is_null(), "{}", std::io::Error::last_os_error());
+        let event = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) });
+        let reads = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicBool::new(false));
+        let size = Size::new(24, 80).unwrap();
+        let mut session = Session {
+            master: Some(Box::new(TrackedMaster(closed.clone()))),
+            input: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+            child: Box::new(EarlyExit {
+                event: event.clone(),
+                reads: reads.clone(),
+            }),
+            shared: Arc::new(SharedDisplay {
+                display: Mutex::new(Display {
+                    parser: vt100::Parser::new_with_callbacks(
+                        size.rows,
+                        size.cols,
+                        0,
+                        TerminalReplies::default(),
+                    ),
+                    revision: 0,
+                    output_closed: false,
+                    output_error: None,
+                }),
+                updated: Condvar::new(),
+            }),
+        };
+
+        // The child advertises exit code 0, but its kernel object is not done.
+        assert!(session.try_wait().unwrap().is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(session.master.is_some());
+        assert!(!closed.load(Ordering::SeqCst));
+
+        assert_ne!(unsafe { SetEvent(event.as_raw_handle()) }, 0);
+        assert!(session.try_wait().unwrap().unwrap().success());
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(session.master.is_none());
+        assert!(closed.load(Ordering::SeqCst));
+    }
+}

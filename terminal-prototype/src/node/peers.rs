@@ -13,7 +13,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -21,6 +21,7 @@ mod ssh;
 mod telemetry;
 pub use telemetry::valid_resources;
 pub type SshFactory = Arc<dyn Fn(&str, &str) -> Result<Vec<String>> + Send + Sync>;
+pub(crate) type NativeProbe = Arc<dyn Fn(&weviar_core::identity::MemberRef) -> Result<Value> + Send + Sync>;
 
 #[derive(Clone)]
 struct Pair {
@@ -51,6 +52,7 @@ pub struct Peers {
     state: PathBuf,
     port: u16,
     ssh: SshFactory,
+    native_probe: OnceLock<NativeProbe>,
     inner: Mutex<Registry>,
     pool: Pool,
     tunnels: Mutex<ssh::Tunnels>,
@@ -120,7 +122,13 @@ fn load(path: &Path, default: Value) -> Result<Value> {
 
 fn validated_entry(mut entry: Value) -> Option<(String, Value)> {
     let id = entry["endpoint"].as_str()?.to_string();
-    if !endpoint(&id) || !account(entry["ssh_user"].as_str()?) {
+    let ssh = entry["ssh_user"].as_str().is_some_and(account);
+    let native = serde_json::from_value::<weviar_core::identity::NativeAccess>(entry["native_access"].clone())
+        .is_ok_and(|access| access.validate().is_ok())
+        && (weviar_core::identity::MemberRef { endpoint:id.clone(),
+            member:entry["mesh_member"].as_str().unwrap_or("").into(),
+            incarnation:entry["mesh_incarnation"].as_str().unwrap_or("").into() }).validate().is_ok();
+    if !endpoint(&id) || !(ssh || native) {
         return None;
     }
     let empty = Value::from("");
@@ -450,6 +458,7 @@ impl Peers {
             state,
             port,
             ssh,
+            native_probe: OnceLock::new(),
             inner: Mutex::new(Registry {
                 suspended: false,
                 pairs,
@@ -475,6 +484,11 @@ impl Peers {
             stopped: false.into(),
             probes_done: Condvar::new(),
         }))
+    }
+
+    pub(crate) fn set_native_probe(&self, probe: NativeProbe) -> Result<()> {
+        ensure!(self.native_probe.set(probe).is_ok(), "原生设备探测器已配置。");
+        Ok(())
     }
 
     pub fn rename(&self, value: &Value) -> Result<()> {
@@ -506,10 +520,11 @@ impl Peers {
         let mut rows = registry.pairs.clone();
         rows.retain(|id, _| pending.contains(id));
         for member in members {
+            let Some(ssh) = &member.ssh_access else { continue; };
             let record = registry.dir.get(&member.endpoint);
             let entry = json!({
                 "name": record.map(|r|r.name.as_str()).unwrap_or(&member.name),
-                "ssh_user": member.ssh_user,
+                "ssh_user": ssh.user,
                 "last_node": record
             });
             rows.insert(member.endpoint, Pair { entry, generation:String::new() });
@@ -554,10 +569,16 @@ impl Peers {
         }
         for member in members {
             let id = &member.endpoint;
+            let ssh = member.ssh_access.as_ref();
+            let user = json!(ssh.map(|s|&s.user));
+            let host_keys = json!(ssh.map(|s|&s.host_keys));
+            let public_key = json!(ssh.map(|s|&s.public_key));
+            let control_port = json!(ssh.map(|s|s.control_port));
             if let Some(old) = reg.pairs.get_mut(id) {
                 if old.entry["mesh_incarnation"] == member.incarnation.as_str() && old.entry["mesh_member"] == member.member.as_str()
-                    && old.entry["ssh_user"] == member.ssh_user.as_str() && old.entry["host_keys"] == json!(member.host_keys)
-                    && old.entry["mesh_key"] == member.public_key.as_str() && old.entry["control_port"] == member.control_port {
+                    && old.entry["ssh_user"] == user && old.entry["host_keys"] == host_keys
+                    && old.entry["mesh_key"] == public_key && old.entry["control_port"] == control_port
+                    && old.entry["native_access"] == json!(member.native_access) {
                     if old.entry["name"] != member.name.as_str() {
                         old.entry["name"] = json!(member.name);
                         reg.dirty_pairs = true;
@@ -567,8 +588,9 @@ impl Peers {
                 self.remove_projected(&mut reg, id);
             }
             reg.pairs.insert(id.clone(), Pair { generation: random_key()?, entry: json!({
-                "endpoint":id,"name":member.name,"ssh_user":member.ssh_user,"mesh_incarnation":member.incarnation,"mesh_member":member.member,
-                "host_keys":member.host_keys,"mesh_key":member.public_key,"control_port":member.control_port,"result":null,"last_checked":null,"error":""
+                "endpoint":id,"name":member.name,"ssh_user":user,"mesh_incarnation":member.incarnation,"mesh_member":member.member,
+                "host_keys":host_keys,"mesh_key":public_key,"control_port":control_port,"native_access":member.native_access,
+                "result":null,"last_checked":null,"error":""
             }) });
             reg.dirty_pairs = true;
             self.enqueue(&mut reg,id,true);
@@ -645,8 +667,10 @@ impl Peers {
             let local = super::mesh::current_profile(&self.state)?.context("本机缺少成员身份。")?;
             ensure!(members.contains(&local) && members.iter().any(|m|
                 m.endpoint == id && m.incarnation == incarnation && entry["mesh_member"] == m.member.as_str()
-                && entry["ssh_user"] == m.ssh_user.as_str() && entry["mesh_key"] == m.public_key.as_str()
-                && entry["control_port"] == m.control_port), "织域成员连接身份已变化。");
+                && entry["ssh_user"] == json!(m.ssh_access.as_ref().map(|s|&s.user))
+                && entry["mesh_key"] == json!(m.ssh_access.as_ref().map(|s|&s.public_key))
+                && entry["control_port"] == json!(m.ssh_access.as_ref().map(|s|s.control_port))
+                && entry["native_access"] == json!(m.native_access)), "织域成员连接身份已变化。");
         } else if let Some((_, pending)) = cli_members(&self.state)? {
             ensure!(pending.contains(id), "织域成员连接身份已变化。");
         }
@@ -680,7 +704,7 @@ impl Peers {
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 {
                     Some(t) if now.signed_duration_since(t).num_seconds() < 120 => {
-                        if entry["result"]["ssh_connected"] == true {
+                        if entry["result"]["ssh_connected"] == true || entry["result"]["native_connected"] == true {
                             "online"
                         } else {
                             "offline"
@@ -715,8 +739,11 @@ impl Peers {
             let entry=&p.entry;
             let result=&entry["result"];
             let name=result["node"]["name"].as_str().filter(|s|!s.is_empty()).or_else(||entry["name"].as_str().filter(|s|!s.is_empty())).unwrap_or(&id[..12]);
+            let online = if result["unavailable"] == "local_native_disabled" { Value::Null }
+                else { json!(result["node"].is_object()) };
             json!({"endpoint":id,"name":name,"remark":entry["name"],"ssh_user":entry["ssh_user"],"connection":p.generation,
-                "checked":entry["last_checked"],"online":result["node"].is_object(),"route":result["route"],"elapsed_ms":result["elapsed_ms"],
+                "checked":entry["last_checked"],"online":online,"unavailable":result["unavailable"],"message":result["message"],
+                "route":result["route"],"elapsed_ms":result["elapsed_ms"],
                 "checking":r.active.contains(id),"directory_retired":r.retired.contains(id),"error":entry["error"].as_str().unwrap_or("")})
         }).collect()
     }
@@ -795,6 +822,10 @@ impl Peers {
     }
 
     fn enqueue(&self, reg: &mut Registry, id: &str, queue: bool) {
+        // Native-only members use the same cache and connection generation,
+        // with mTLS instead of inventing an SSH login account.
+        if reg.pairs.get(id).is_some_and(|p|p.entry["ssh_user"].as_str().is_none())
+            && self.native_probe.get().is_none() { return; }
         if !reg.suspended && !reg.active.contains(id)
             && !reg.pending.iter().any(|s| s == id)
             && (queue || reg.active.len() + reg.pending.len() < 4)
@@ -812,14 +843,15 @@ impl Peers {
                 continue;
             };
             let generation = pair.generation.clone();
-            let user = pair.entry["ssh_user"].as_str().unwrap().to_owned();
+            let user = pair.entry["ssh_user"].as_str().map(str::to_owned);
             let worker = self.clone();
             let target = id.clone();
             reg.active.insert(id.clone());
             if let Err(e) = thread::Builder::new()
                 .name("node-peer-probe".into())
                 .spawn(move || {
-                    let found = worker.probe(&target, &user, &generation);
+                    let found = if let Some(user) = user { worker.probe(&target, &user, &generation) }
+                        else { worker.probe_native(&target, &generation) };
                     worker.finish_probe(&target, &generation, found);
                 })
             {
@@ -828,6 +860,26 @@ impl Peers {
                 reg.dirty_pairs = true;
             }
         }
+    }
+
+    fn probe_native(&self, id: &str, generation: &str) -> Result<Value> {
+        let checked = || -> Result<weviar_core::identity::MemberRef> {
+            let reg = lock(&self.inner);
+            ensure!(!reg.suspended, "织域访问已暂停。");
+            let pair = reg.pairs.get(id).context("成员连接已移除。")?;
+            ensure!(pair.generation == generation, "设备连接已变化。");
+            self.verify_binding(id, &pair.entry)?;
+            ensure!(pair.entry["native_access"].is_object(), "成员未开放原生接入。");
+            let member = weviar_core::identity::MemberRef { endpoint:id.to_owned(),
+                member:pair.entry["mesh_member"].as_str().context("成员身份缺失。")?.into(),
+                incarnation:pair.entry["mesh_incarnation"].as_str().context("成员代次缺失。")?.into() };
+            member.validate()?;
+            Ok(member)
+        };
+        let member = checked()?;
+        let result = self.native_probe.get().context("原生设备探测器尚未就绪。")?(&member)?;
+        ensure!(checked()? == member, "设备成员身份已变化。");
+        Ok(result)
     }
 
     fn finish_probe(self: &Arc<Self>, id: &str, generation: &str, found: Result<Value>) {
@@ -868,9 +920,11 @@ impl Peers {
             let entry = &mut reg.pairs[id].entry;
             match outcome {
                 Ok(p) => {
+                    if p["unavailable"] != "local_native_disabled" {
+                        entry["last_seen"] = checked.into();
+                    }
                     entry["result"] = p;
                     entry["error"] = "".into();
-                    entry["last_seen"] = checked.into();
                 }
                 Err(e) => {
                     entry["result"] = Value::Null;
@@ -934,7 +988,7 @@ impl Peers {
                 } else {
                     let gen = random_key()?;
                     if let Some(old) = r.pairs.get(id) {
-                        self.revoke(id, old.entry["ssh_user"].as_str().unwrap())?;
+                        if let Some(user) = old.entry["ssh_user"].as_str() { self.revoke(id, user)?; }
                     }
                     r.pairs.insert(
                         id.into(),
@@ -996,7 +1050,7 @@ impl Peers {
                 r.next = Instant::now();
 
                 if let Some(old) = old {
-                    if let Err(error) = self.revoke(id, old.entry["ssh_user"].as_str().unwrap()) {
+                    if let Err(error) = old.entry["ssh_user"].as_str().map(|user| self.revoke(id,user)).transpose() {
                         eprintln!("设备已退役，清理 SSH 连接配置失败：{error}");
                     }
                 }
@@ -1010,7 +1064,7 @@ impl Peers {
             Some("forget") => {
                 ensure!(!r.active.contains(id), "此节点正在探测。");
                 let old = r.pairs.get(id).context("节点不存在。")?;
-                self.revoke(id, old.entry["ssh_user"].as_str().unwrap())?;
+                if let Some(user) = old.entry["ssh_user"].as_str() { self.revoke(id, user)?; }
                 r.pending.retain(|s| s != id);
                 r.pairs.shift_remove(id);
                 r.dirty_pairs = true;
@@ -1135,6 +1189,36 @@ mod tests {
         peers.tick(&local).unwrap();
         let queued: Vec<_> = lock(&peers.inner).pending.iter().cloned().collect();
         assert_eq!(queued, vec![legacy, reachable]);
+    }
+
+    #[test]
+    fn locally_disabled_native_probe_preserves_last_seen_and_cached_phone() {
+        let temporary = tempfile::tempdir().unwrap();
+        let seen = "b".repeat(64);
+        let unseen = "c".repeat(64);
+        let old_stamp = "2026-01-02T03:04:05Z";
+        let cached = json!({"endpoint":seen,"name":"synthetic phone","platform":"android",
+            "capabilities":["device.status"],"battery":{"percent":42}});
+        write_json(&temporary.path().join("nodes.json"), &json!([
+            {"endpoint":seen,"ssh_user":"fixture","last_seen":old_stamp,"last_node":cached},
+            {"endpoint":unseen,"ssh_user":"fixture"}
+        ])).unwrap();
+        let peers = Peers::open(temporary.path().into(), 18769, Arc::new(|_, _|bail!("unexpected probe"))).unwrap();
+        let before = peers.pairing(&seen).unwrap().1["last_node"].clone();
+        for id in [&seen, &unseen] {
+            let (generation, _) = peers.pairing(id).unwrap();
+            peers.finish_probe(id, &generation, Ok(json!({"unavailable":"local_native_disabled",
+                "native_connected":null,"node":null,"message":"本机尚未启用原生接入。","route":"native"})));
+        }
+        let row = peers.pairing(&seen).unwrap().1;
+        assert_eq!(row["last_seen"], old_stamp);
+        assert_eq!(row["last_node"], before);
+        assert_eq!(row["result"]["unavailable"], "local_native_disabled");
+        assert!(row["last_checked"].is_string());
+        assert!(peers.peer_rows().iter().all(|row|row["online"].is_null()
+            && row["unavailable"] == "local_native_disabled"));
+        assert!(peers.pairing(&unseen).unwrap().1["last_seen"].is_null());
+        peers.close();
     }
 
     #[test]
