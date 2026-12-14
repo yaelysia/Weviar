@@ -82,6 +82,14 @@ A6 沿用已验收的四页 Android SDK 界面、共享 Rust 核心和现有桌�
 
 修复在标记请求已提交之前等待发送器就绪，并重新核验连接与成员授权；就绪等待与后续发送、响应共用原始绝对期限。提交前的关闭或等待超时返回 `not_started`，已经提交后的不确定结果继续保留 `unknown`。没有增加请求重放。三个确定性回归分别覆盖复用时等待且不重放、提交前失败或超时、等待不重置原期限，均已在本轮 CI 通过。修复见 [703272f](https://github.com/yaelysia/Weviar/commit/703272ffa14c2beb35c75d7f6b3a0526b4a45a84)。
 
+### Windows 终端生命周期收尾
+
+后续 Windows CI 的终端退出失败促使检查发现：旧路径仅读取子进程退出码，关闭 ConPTY 前未确认内核进程对象完成。本次 Windows 修复在退出检查、terminate 和 Drop 中先以 `WaitForSingleObject(handle, 0)` 确认对象已 signaled，再读取退出码并关闭 ConPTY；新增受控事件与提前返回成功的假 Child 用例，覆盖未 signaled 时保留 PTY、signaled 后进入终态，保留原 reattach 成功断言且不增加重试。
+
+实现参考 [portable-pty 的退出码判定](https://github.com/wezterm/wezterm/blob/main/pty/src/win/mod.rs)、[微软关于合法 259 退出码、管道关闭顺序与 signaled 检查的说明](https://github.com/dotnet/runtime/blob/main/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/ProcessManager.Windows.cs)及 [ClosePseudoConsole 的客户端关闭事件文档](https://github.com/MicrosoftDocs/Console-Docs/blob/main/docs/closepseudoconsole.md)；此次 `0xC000013A` 的完整异常时序尚未复盘，修复结论限于消除上述生命周期缺口。
+
+Android APK、真机验收与此前两条成功 CI 仍对应 `703272f`，后续 PR 额外包含上述 Windows 专用修复，Android 产物无需重编。新增用例与最新修改的实际验证状态统一见 [PR #28 检查页](https://github.com/yaelysia/Weviar/pull/28/checks)。
+
 ### APK 中的私有构建路径
 
 初次检查发现 Rust 错误位置保留了构建机的绝对源码和依赖路径。原生构建现在将源码、实际 Cargo 目录及目标缓存路径映射为通用目录，保留调用者的 `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS`，并只对目标 native 构建应用新增映射。含空格路径、已有 flags 及宿主绑定生成的作用域均有小型脚本回归；最终产品产物的本轮私有路径检查命中数为 0。
