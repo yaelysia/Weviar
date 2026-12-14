@@ -1163,6 +1163,32 @@ function memberProjectSync(state) {
     return text;
 }
 
+function localNativeMember(mesh = snapshot?.mesh) {
+    return mesh?.members?.find(member => member.local === true);
+}
+
+function canEnableNative(mesh = snapshot?.mesh) {
+    return Boolean(mesh?.domain && !mesh.conflicted && !mesh.unavailable && !operation
+        && localNativeMember(mesh)?.native === false);
+}
+
+async function enableNativeMember() {
+    if (!canEnableNative()) return;
+    const domain = snapshot.mesh.domain;
+    const member = localNativeMember();
+    if (!await WeviarUI.confirm({title: '启用手机接入', description: '在当前织域中启用本机与 Android 手机的原生通信？',
+        impact: '本机成员资料将升级为 v2，保留原成员身份。请先将参与同步的桌面节点及 Windows SSH 授权助手更新到支持手机接入的版本。',
+        confirmLabel: '启用手机接入'})) return;
+    const current = localNativeMember();
+    if (!canEnableNative() || snapshot.mesh.domain !== domain
+        || ['endpoint', 'member', 'incarnation'].some(key => current?.[key] !== member[key])) return;
+    return perform({action:'mesh-native-enable'}, () => {
+        const enabled = snapshot.mesh?.domain === domain && localNativeMember()?.native === true;
+        show('operation-message', enabled ? '本机已启用手机接入，可以接纳手机生成的申请码。'
+            : '启用请求已返回，请刷新并核对本机手机接入状态。');
+    });
+}
+
 function renderMembers() {
     const mesh = snapshot.mesh || {};
     const joined = Boolean(mesh.domain);
@@ -1175,6 +1201,12 @@ function renderMembers() {
     $('mesh-accept-form').hidden = $('mesh-leave').hidden = !joined || Boolean(mesh.conflicted || mesh.unavailable);
     for (const id of ['mesh-create','mesh-request','mesh-leave']) $(id).disabled = locked;
     $('mesh-accept').disabled = locked || !previewApplication();
+    const native = localNativeMember(mesh)?.native;
+    $('mesh-native-panel').hidden = !joined || Boolean(mesh.conflicted || mesh.unavailable);
+    $('mesh-native-status').textContent = native === true ? '本机已启用手机接入。'
+        : native === false ? '本机尚未启用手机接入。' : '尚未取得本机手机接入状态，请刷新或更新节点。';
+    $('mesh-native-enable').hidden = native === true;
+    $('mesh-native-enable').disabled = !canEnableNative(mesh);
     if (joined) {
         $('mesh-request-result').hidden = true;
         $('mesh-code').value = '';
@@ -1767,6 +1799,7 @@ $('device-settings').addEventListener('click', () => { settingCategory = 'ssh'; 
 $('back-device').addEventListener('click', () => activate(DEVICE));
 $('mesh-settings').addEventListener('click', () => { settingCategory = 'members'; activate(SETTINGS); });
 $('mesh-create').addEventListener('click', () => perform({action:'mesh-create'}));
+$('mesh-native-enable').addEventListener('click', enableNativeMember);
 $('mesh-request').addEventListener('click', () => perform({action:'mesh-join-request'}, reply => {
     if (snapshot.mesh?.domain) return;
     $('mesh-code').value = reply.code;

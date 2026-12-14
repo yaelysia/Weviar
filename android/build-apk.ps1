@@ -7,12 +7,21 @@ param(
     [string]$JnaAar,
     [ValidatePattern('^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$')][string]$ApplicationId,
     [ValidateSet('x86_64','arm64-v8a')][string]$Abi = 'x86_64',
+    [ValidateSet('Debug','Release')][string]$BuildType = 'Debug',
+    [string]$SigningProperties,
     [switch]$Offline
 )
 $ErrorActionPreference = 'Continue'
 if (-not (Test-Path -LiteralPath $GradlePath -PathType Leaf)) {
     throw 'GradlePath does not point to an existing file.'
 }
+if ($BuildType -eq 'Release') {
+    if (-not $SigningProperties) { $SigningProperties = $env:WEVIAR_ANDROID_SIGNING_PROPERTIES }
+    if (-not $SigningProperties -or -not (Test-Path -LiteralPath $SigningProperties -PathType Leaf)) {
+        throw 'Release requires an existing private SigningProperties file.'
+    }
+}
+if ($SigningProperties) { $SigningProperties = (Resolve-Path -LiteralPath $SigningProperties).ProviderPath }
 $previous = @{}
 foreach ($key in @('JAVA_HOME', 'ANDROID_HOME', 'ANDROID_SDK_ROOT', 'GRADLE_USER_HOME')) {
     $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
@@ -25,10 +34,11 @@ try {
     $arguments = @('--project-dir', $PSScriptRoot, '--no-daemon', '--max-workers=1', '--console=plain',
         "-PweviarNativeDir=$(Join-Path $NativeArtifacts 'jniLibs')",
         "-PweviarBindingsDir=$(Join-Path $NativeArtifacts 'kotlin')",
-        "-PweviarAndroidAbi=$Abi", ':app:assembleDebug')
+        "-PweviarAndroidAbi=$Abi", ":app:assemble$BuildType")
     if ($Offline) { $arguments += '--offline' }
     if ($JnaAar) { $arguments += "-PweviarJnaAar=$JnaAar" }
     if ($ApplicationId) { $arguments += "-PweviarApplicationId=$ApplicationId" }
+    if ($SigningProperties) { $arguments += "-PweviarSigningProperties=$SigningProperties" }
     $global:LASTEXITCODE = $null
     & $GradlePath @arguments
     $gradleExitCode = $global:LASTEXITCODE

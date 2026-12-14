@@ -263,6 +263,11 @@
             <div class="setting-row"><div class="grow"><strong>创建新织域</strong><p>本机将成为第一个成员。</p></div>
               <button id="mesh-create" type="button">创建织域</button></div>
           </div>
+          <div id="mesh-native-panel" class="panel setting-row" hidden>
+            <div class="grow"><strong>手机接入</strong><p id="mesh-native-status" role="status"></p>
+              <p>接纳手机前，请先将参与同步的桌面节点及 Windows SSH 授权助手更新到支持手机接入的版本。</p></div>
+            <button id="mesh-native-enable" type="button" disabled>启用手机接入</button>
+          </div>
           <form id="mesh-accept-form" class="panel key-panel" hidden>
             <label for="mesh-application"><strong>接纳新设备</strong></label>
             <textarea id="mesh-application" rows="3" spellcheck="false" autocomplete="off" required placeholder="粘贴新设备生成的申请码"></textarea>

@@ -12,6 +12,32 @@ def nativeDir = file(providers.gradleProperty('weviarNativeDir')
 def bindingsDir = file(providers.gradleProperty('weviarBindingsDir')
     .getOrElse('build/generated/weviarCore/kotlin'))
 
+// The properties file and keystore stay outside version control. Release never
+// falls back to the SDK's disposable debug signer.
+def signingPath = providers.gradleProperty('weviarSigningProperties')
+    .orElse(providers.environmentVariable('WEVIAR_ANDROID_SIGNING_PROPERTIES')).orNull
+def releaseSigningFile = signingPath ? file(signingPath) : null
+def releaseSigning = new Properties()
+def signingStoreFile = null
+if (releaseSigningFile != null) {
+    if (!releaseSigningFile.isFile()) {
+        throw new GradleException('weviarSigningProperties must point to an existing private properties file.')
+    }
+    releaseSigningFile.withInputStream { releaseSigning.load(it) }
+    ['storeFile', 'storePassword', 'keyAlias', 'keyPassword'].each { key ->
+        if (!releaseSigning.getProperty(key)) {
+            throw new GradleException("The private signing properties file is missing ${key}.")
+        }
+    }
+    signingStoreFile = new File(releaseSigning.getProperty('storeFile'))
+    if (!signingStoreFile.isAbsolute()) {
+        signingStoreFile = new File(releaseSigningFile.parentFile, releaseSigning.getProperty('storeFile'))
+    }
+    if (!signingStoreFile.isFile()) {
+        throw new GradleException('The configured release keystore does not exist.')
+    }
+}
+
 android {
     namespace 'org.weviar.android'
     compileSdk 36
@@ -20,8 +46,8 @@ android {
         applicationId providers.gradleProperty('weviarApplicationId').getOrElse('org.weviar.android')
         minSdk 30
         targetSdk 36
-        versionCode 5
-        versionName '0.5.0-a5'
+        versionCode 6
+        versionName '0.1.0-rc.1'
         ndk { abiFilters nativeAbi }
     }
     compileOptions {
@@ -33,8 +59,23 @@ android {
         java.srcDir bindingsDir
         jniLibs.srcDir nativeDir
     }
+    signingConfigs {
+        if (releaseSigningFile != null) {
+            release {
+                storeFile signingStoreFile
+                storePassword releaseSigning.getProperty('storePassword')
+                keyAlias releaseSigning.getProperty('keyAlias')
+                keyPassword releaseSigning.getProperty('keyPassword')
+            }
+        }
+    }
     buildTypes {
         debug { debuggable true; minifyEnabled false }
+        release {
+            debuggable false
+            minifyEnabled false
+            if (releaseSigningFile != null) { signingConfig signingConfigs.release }
+        }
     }
 }
 
@@ -60,3 +101,14 @@ tasks.register('verifyNativeCore') {
     }
 }
 tasks.named('preBuild').configure { dependsOn 'verifyNativeCore' }
+
+tasks.register('verifyReleaseSigning') {
+    doLast {
+        if (releaseSigningFile == null) {
+            throw new GradleException('Release requires -PweviarSigningProperties or WEVIAR_ANDROID_SIGNING_PROPERTIES.')
+        }
+    }
+}
+tasks.configureEach {
+    if (name == 'preReleaseBuild') { dependsOn 'verifyReleaseSigning' }
+}

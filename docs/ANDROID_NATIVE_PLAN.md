@@ -31,7 +31,7 @@ A0 未完成正式成员入域、原生 mTLS、成员中转业务认证、Rust F
 | 层 | 职责与采用组件 |
 | --- | --- |
 | 共享 Rust 核心 | 成员资料和名册验证、原生认证、请求模型、Iroh 连接、受限数据通道；复用 Serde、Tokio、Rustls、Hyper |
-| Android 平台层 | Kotlin、系统授权、Service、SAF、设备指标、AccessibilityService；正式产品 UI 使用 Compose |
+| Android 平台层 | Kotlin、系统授权、Service、SAF、设备指标、AccessibilityService；A5 四页沿用 Android SDK 原生控件并已通过用户验收，A6 保留这一实现 |
 | Android 绑定 | 成熟 UniFFI Kotlin/JNA；仅 Android Context 初始化等平台边界使用少量 JNI |
 | 桌面原生入口 | 版本化入口、固定运行账户、登记能力 dispatcher；复用现有业务，不转发任意本机管理 URL |
 | 存储与任务 | 桌面保留既有 Rclone、派单、任务所有者和资源占用；新增 native 顺序流 worker |
@@ -148,6 +148,8 @@ A3 的对象存储、文件意图、实际执行端任务和内容收件契约�
 A4 的观察、输入、控制会话、原请求回执和本地接管实现，以及当前验证结果见 [Android A4](ANDROID_NATIVE_A4.md)。
 
 A5 的手机四页、桌面控制入口与 Android Skill 整合见 [Android A5](ANDROID_NATIVE_A5.md)。
+
+A5 已由用户完成验收并修复发现的问题。A6 的候选版本、实际覆盖范围、发行检查与用户操作入口见 [Android A6](ANDROID_NATIVE_A6.md)。
 
 ### A1 定向验收
 
