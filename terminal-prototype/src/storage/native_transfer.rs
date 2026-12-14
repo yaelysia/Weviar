@@ -86,6 +86,12 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         (regular_loc.source.clone(),regular_loc.path.clone())
     }else {("physical:local".into(),copy::canonical(&regular_path)?.to_string_lossy().into_owned())};
     let (source_identity,target_identity)=if source_member.is_some(){(native_identity,regular_identity)}else{(regular_identity,native_identity)};
+    let mut local_claims=Vec::new();
+    for (identity,write) in [(&source_identity,false),(&target_identity,true)] {
+        if identity.0=="physical:local" {
+            local_claims.push(super::reservation::Claim::new(Path::new(&identity.1),write)?);
+        }
+    }
     let binds=vec![(member.endpoint.clone(),native_loc["connection"].as_str().context("缺少连接代次。")?.to_owned())];
     let cloud_scopes=cloud::scope(&req["source"],&req["destination"]);
     // Admission holds the host peer/lifecycle locks; read its metadata first.
@@ -103,6 +109,15 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         }
         jobs.retain(|row|row["id"]!=id);
         copy::check_running(&jobs,&cloud_scopes,&source_identity,&target_identity)?;
+        // Match ordinary copy and reserve_resource: jobs before admission.
+        // Keep the shared path lock until this native job is published.
+        let resource_table=if !local_claims.is_empty() && rt.state.join("storage-reservations").is_dir(){
+            Some(super::reservation::Table::open(&rt.state)?)
+        }else{None};
+        if let Some(table)=&resource_table{
+            table.reap(&rt.state,&|g|rt.resource_released(g))?;
+            table.check(&local_claims,None)?;
+        }
         let clock=now();
         let flags=rt.ledger.lock().unwrap().flags(&cloud_scopes,&jobs,&folder,clock,
             if directory{None}else{source_stat["size"].as_u64()},&std::env::var("RCLONE_DISABLE").unwrap_or_default(),None)?;
@@ -119,6 +134,7 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
             "name":name,"directory":directory,"source_stat":source_stat,"rclone":exe,
             "cloud_flags":flags,"request_id":id});
         super::lifetime::persist(&job.join("job.json"),&row)?;
+        drop(resource_table);
         let launch=(||->Result<()> {
             let launcher=rt.app.parent().context("安装目录无效。")?.join(if cfg!(windows){"Wevia.exe"}else{"wevia"});
             let mut cmd=Command::new(if launcher.is_file(){launcher}else{std::env::current_exe()?});
@@ -302,7 +318,7 @@ pub(super) fn run(plan:&Value,folder:&Path,log:&File)->Result<&'static str> {
         args.extend(flags.iter().filter_map(Value::as_str));
         let command=rclone::cli(&exe,if plan["directory"]==true{"copy"}else{"copyto"},
             &[plan["argument"].as_str().context("缺少云盘来源。")?,destination.to_str().context("暂存路径无效。")?],&args);
-        let phase=super::transfer::run(&[command],folder,log)?;
+        let phase=super::transfer::run(&[command],folder,log,None)?;
         if phase!="complete"{return Ok(phase)}
         source=destination;
     }
@@ -372,6 +388,91 @@ mod tests {
         let row:Value=serde_json::from_slice(&fs::read(rt.folder().join(id).join("job.json"))?)?;
         assert_eq!(row["owner_device"],host.endpoint);
         assert_eq!(row["phase"],"error");
+        Ok(())
+    }
+
+    struct ReservationHost { stat:Value }
+    impl Host for ReservationHost {
+        fn native_control(&self,_:&str,_:&str,_:&str,_:Value)->Result<Value> {Ok(self.stat.clone())}
+        fn device(&self)->Value {json!({"endpoint":"d".repeat(64)})}
+        fn peers(&self)->Result<Vec<super::super::runtime::Peer>> {Ok(vec![])}
+        fn ssh(&self,_:&str,_:&str)->Result<Vec<String>> {unreachable!("native admission does not use SSH")}
+        fn mkdir_on_peer(&self,_:&str,_:&str,_:&str,_:&str)->Result<()> {unreachable!("native admission does not use SSH")}
+        fn authorize_copy(&self,_:&[(String,String)],start:impl FnOnce()->Result<Value>)->Result<Value> {start()}
+    }
+    fn reserved_local_path(state:&Path,path:&Path,write:bool)->Result<PathBuf> {
+        use base64::{Engine,engine::general_purpose::STANDARD};
+        use weviar_core::{identity::{Profile,SigningIdentity,SshAccess},ledger::Proof};
+        let signer=SigningIdentity::generate()?;
+        let mut key=Vec::new();
+        for field in [b"ssh-ed25519".as_slice(),&[1;32]] {
+            key.extend_from_slice(&(field.len() as u32).to_be_bytes());key.extend_from_slice(field);
+        }
+        let key=format!("ssh-ed25519 {}",STANDARD.encode(key));
+        let profile=Profile {endpoint:"d".repeat(64),member:signer.member(),incarnation:"a".repeat(32),
+            name:"reservation fixture".into(),ssh_access:Some(SshAccess {user:"fixture".into(),
+                public_key:key.clone(),host_keys:vec![key],control_port:49101}),native_access:None};
+        let owner=super::super::reservation::MemberRef::from(&profile);
+        let mesh=state.join("mesh");crate::node::private_directory(&mesh)?;
+        super::super::lifetime::persist(&mesh.join("ledger.json"),&serde_json::to_value(Proof::create(profile,&signer)?)?)?;
+        let _table=super::super::reservation::Table::open(state)?;
+        let id="e".repeat(32);
+        let folder=state.join("storage-reservations").join(&id);
+        crate::node::private_directory(&folder)?;
+        let claim=super::super::reservation::Claim::new(path,write)?;
+        // The owner retains a valid grant even without an executing local job.
+        let receipt=folder.join("grant.json");
+        super::super::lifetime::persist(&receipt,&json!({
+            "id":id,"request_id":"b".repeat(32),"executor":owner,"owner":owner,
+            "claims":[claim],"created":now(),"phase":"reserved"}))?;
+        Ok(receipt)
+    }
+    fn reserved_native_location(member:&MemberRef)->Value {
+        json!({"source":format!("peer/{}",member.endpoint),"connection":"fixture",
+            "object":{"owner":member,"root":"inbox","grant_version":1,"object_id":"root"}})
+    }
+
+    #[test]
+    fn native_pull_admission_rejects_reserved_local_target() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let destination=temp.path().join("destination");fs::create_dir(&destination)?;
+        let target=destination.join("source.bin");fs::write(&target,b"reserved")?;
+        let rt=Runtime::new(PathBuf::new(),temp.path().join("state"));
+        let reserved=reserved_local_path(&rt.state,&target,true)?;
+        let member=MemberRef {endpoint:"a".repeat(64),member:"b".repeat(64),incarnation:"c".repeat(32)};
+        let host=ReservationHost {stat:json!({"name":"source.bin","directory":false,"size":7})};
+        let id="1234567890abcdef1234567890abcdef";
+        let request=json!({"request_id":id,"directory":false,
+            "source":reserved_native_location(&member),"destination":{"source":"local","path":destination}});
+        let error=start(&rt,&host,&request,Some(member),None).unwrap_err().to_string();
+        assert!(error.contains("路径与其他织域传输占用重叠"),"{error}");
+        assert!(!rt.folder().join(id).join("job.json").exists());
+        assert!(reserved.is_file());
+        assert_eq!(fs::read(&target)?,b"reserved");
+        Ok(())
+    }
+
+    #[test]
+    fn native_push_admission_allows_shared_reads_and_separate_writes() -> Result<()> {
+        for shared_read in [true,false] {
+            let temp=tempfile::tempdir()?;
+            let source=temp.path().join("source.bin");fs::write(&source,b"fixture")?;
+            let separate=temp.path().join("separate.bin");fs::write(&separate,b"other")?;
+            // No install directory: admitted requests persist, then stop before spawning.
+            let rt=Runtime::new(PathBuf::new(),temp.path().join("state"));
+            let reserved=reserved_local_path(&rt.state,if shared_read{&source}else{&separate},!shared_read)?;
+            let member=MemberRef {endpoint:"a".repeat(64),member:"b".repeat(64),incarnation:"c".repeat(32)};
+            let host=ReservationHost {stat:json!({"directory":true})};
+            let id="1234567890abcdef1234567890abcdef";
+            let request=json!({"request_id":id,"directory":false,
+                "source":{"source":"local","path":source},"destination":reserved_native_location(&member)});
+            let error=start(&rt,&host,&request,None,Some(member)).unwrap_err().to_string();
+            assert!(error.contains("安装目录无效"),"{error}");
+            let row:Value=serde_json::from_slice(&fs::read(rt.folder().join(id).join("job.json"))?)?;
+            assert_eq!(row["phase"],"error");
+            assert!(reserved.is_file());
+            assert_eq!(row["source_identity"],json!(["physical:local",copy::canonical(&source)?]));
+        }
         Ok(())
     }
 
