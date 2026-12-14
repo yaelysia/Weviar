@@ -1,0 +1,45 @@
+# 开发、验证与发布
+
+长期目标和必须遵守的边界见 [AGENTS.md](../AGENTS.md)。本页记录已经用过的操作和遇到的失败条件。
+
+## 本地合并与发版
+
+1. 若用户指定本地合并，先核对工作区已有改动，在本地合入 PR 并确认结果包含应发布的两边修改。版本配置与发布说明在合并后的 `master` 提交。
+2. 稳定版更新 `wevia-release.json`，提交同名 `docs/releases/<version>.md`。完整 CI 通过后，发布当次验收的 Linux x86_64、Windows x86_64、macOS arm64 ZIP 和 `SHA256SUMS`。发布任务单独取得写权限。
+3. 小修可发 `X.Y.Z-alpha.N`。在发行配置里用 `alpha_checks` 选与改动匹配的 `updates`、`sftp` 或 `ui`。定向回归及三个实际 ZIP 的冒烟通过后发布 GitHub Pre-release，完整回归在后台复用本次 ZIP。后台失败时暂停分发，按影响决定已安装节点是否需要回退。转为稳定版时移除 `alpha_checks`。
+4. 检查失败且尚未创建标签和 Release 时，修好后保持原 Alpha 版本号推送 `master`。`plan` 会重新走快发验收。若已有标签且发布步骤失败，从原提交的 Actions 运行重试失败作业，复用该提交的未发布草稿。
+
+发布后用一条命令核对实际状态。
+
+```text
+python -B tools/prepare-node-release.py status --revision <提交或标签>
+```
+
+`--revision` 默认是 `HEAD`。脚本先解析完整 SHA，再查询该提交在 `master` 的推送工作流。工作流失败时列出失败作业和步骤。脚本核对标签指向、发行类型和资产列表，并用 GitHub 的三个 ZIP 摘要比对发布的 `SHA256SUMS`。命令需要 `git` 和已登录的 `gh`，执行一次只读查询并只获取校验文件。它区分还未打标签、标签已存在但 Release 尚未公开和正式资产已核对三种结果。
+
+已配置 GitHub 完成事件时等对应运行的通知。当前入口收不到事件时，给工作流留足执行时间，再运行上述命令核对。Alpha 已公开即可交付，后台完整回归的结果单独跟进。
+
+## 选择验证入口
+
+先锁定需要验证的行为和能观察到的结果，再选择入口。测试只覆盖能回答该问题的路径。仅改说明时核对文档差异。同一目标的编译和回归已有 CI 证据时，复用结果。确实需要在本机或 WSL 运行重任务时，避免重负载任务重叠，并确认隔离进程在结束后退出。
+
+| 要查的问题 | 已有入口 |
+| --- | --- |
+| 原生运行时特定行为 | `cargo test --locked --manifest-path terminal-prototype/Cargo.toml <过滤条件>` |
+| 原生系统接入 | `python -B -m unittest -v tests.test_native_system`，复用对应的动态库及隔离子进程 |
+| 节点能力、管理、性能 | 按问题选 `tests.test_wevia_capabilities`、`tests.test_wevia_manage` 或 `tests.test_node_performance` 中的用例 |
+| 存储浏览、元数据、读写 | 按问题选 `tests.test_storage_browse`、`tests.test_storage_metadata`、`tests.test_wevia_storage` 或 `tests.test_native_http` 中的用例 |
+| 名册、项目同步、项目 Agent | `node::mesh::tests`、`tests.test_native_mesh`、`tests.test_project_agents_mcp`，项目 Agent 使用合成 App Server |
+| 界面 | 从仓库根运行对应的 `tests/test_*.cjs`。需要完整界面回归时使用 `python -B tools/test-ui.py`。浏览器用例需要 Chrome/Chromium |
+| 手头已有的发行 ZIP | `python -B tools/test-node-package.py <ZIP> --smoke --require-rclone`。修改冒烟脚本的判断时，可用这个入口直接复现 |
+| 实际发行包的完整验收 | 用 `python -B tools/build-node-release.py --build-native --with-rclone` 构建。`tools/test-node-package.py` 验证启动、页面资源、资源采样、存储、终端和更新，Linux CI 用 `--browser` 验证实际 HTTP 页面 |
+
+实际 ZIP 的冒烟验证隔离节点能启动，健康接口返回匹配的版本、协议和状态标识，页面响应与包内文件一致。首次启动尚未入域时织域端点允许为空。完整包验收复用此次构建及 ZIP。Rust 测试和 release 构建分别核对退出码，release 构建可用 `cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml`。依赖可用后运行真实 SSH、发行版 Rclone 和原生库相关用例，缺依赖导致的跳过要如实记录。
+
+CI 固定 Rust 1.100.1。节点主矩阵使用 Python 3.12，Linux 前端使用 Node 24，旧 Git 容器使用发行版 Python。缓存复用依赖和已校验的 Rclone，发行包仍绑定验收提交。同一 PR 的新提交取消旧运行。仅修改根 `README.md`、`AGENTS.md` 或 `docs/` 的普通说明时跳过自动工作流。`NODE-README.md`、Skills、发行配置和代码变动保留三平台验证，手动验收运行完整流程。
+
+## 设备、Skill 与重复操作
+
+- 用户要求更新设备时，先更新远端，再更新当前控制节点。逐台核对运行版本和原织域身份。目标无法下载 GitHub 资产时，用已有授权连接传送已核验的包，沿用原账户和状态目录。保留当前和上一安装槽，清理更早版本前先解除正在运行的进程和启动项引用。
+- Skill 更名时同时核对随包文件、引用指南和目标执行账户实际发现的名称。新版本安装后，将旧托管副本移出发现目录并保留用户维护的内容。安装报拒绝访问时，先核对执行账户和失败路径的权限。
+- 自动化从实际反复做过的步骤提取。发布状态和校验和核对已归入 `tools/prepare-node-release.py`。计划、构建冒烟、定向回归、资产校验和正式上传继续走现有脚本及 CI。后续遇到同一个机械步骤反复手动执行时，把明确的输入、输出和失败条件收到已有入口。仍需判断的步骤留在相应流程里，单次日志和部署记录留在本地。

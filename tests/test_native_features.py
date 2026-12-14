@@ -50,7 +50,7 @@ class NativeProjectDiscoveryTest(unittest.TestCase):
                 self.assertEqual([row['workspace'] for row in rows], [str(manual), str(workspace)])
                 self.assertEqual(wb.read(state / 'projects.json')['selected'], selected)
                 project = rows[1]['id']
-                self.assertFalse(wb.config(project)['automatic_sync'])
+                self.assertNotIn('automatic_sync', wb.config(project))
                 self.assertEqual(wb.projects(), rows)
                 self.assertEqual(sessions.catalog(project)['sessions'][0]['session_id'], identifier)
                 self.assertEqual(sessions.history(project, identifier, 0)['messages'][0]['native_uuid'], message.uuid)
@@ -246,10 +246,14 @@ class NativeCheck(unittest.TestCase):
     def test_http_session_views_and_messages_are_isolated(self):
         route=sessions.create(self.project);sid=wb.state(route)['session_id']
         wb.append(self.project,'assistant','原会话内容')
-        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-        base='http://127.0.0.1:'+str(server.server_address[1]);headers={'X-Workspace-Token':ui.CSRF,'Origin':base}
+        server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
+        server.console_credential = 'fixture-console-credential'
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        host = '127.0.0.1:' + str(server.server_address[1])
+        base = 'http://' + host
+        headers = {'X-Wevia-Console':server.console_credential,'X-Workspace-Token':ui.CSRF,'Origin':'https://' + host}
         try:
-            with urlopen(base+'/api/project?id='+self.project+'&session='+sid) as response:value=json.load(response)
+            with urlopen(Request(base+'/api/project?id='+self.project+'&session='+sid, headers=headers)) as response:value=json.load(response)
             self.assertEqual(value['id'],self.project);self.assertEqual(value['route_id'],route);self.assertEqual(value['messages'],[])
             with patch.object(wb,'ensure_watch'):
                 with urlopen(Request(base+'/api/message',data=json.dumps({'id':self.project,'session':sid,'text':'仅发送到新会话'}).encode(),headers=headers)) as response:sent=json.load(response)

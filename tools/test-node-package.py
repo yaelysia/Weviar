@@ -1,5 +1,8 @@
 """Start a distribution through its native entry point on an isolated loopback port."""
 import argparse
+import hashlib
+import hmac
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 from html.parser import HTMLParser
@@ -17,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
@@ -366,20 +370,135 @@ def verify_m2_execution(mcp, root, upgrade):
         mcp('cancel_task', {'task': other})
 
 
+CC_FIXTURE = r"""
+import json, os, sys, uuid
+if os.name == 'nt':
+    import ctypes
+    import msvcrt
+    console = ctypes.windll.kernel32
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(0))
+    assert console.SetConsoleMode(handle,0x200)  # ENABLE_VIRTUAL_TERMINAL_INPUT
+    def read():
+        buf, count = ctypes.create_unicode_buffer(1), ctypes.c_uint()
+        assert console.ReadConsoleW(handle,buf,1,ctypes.byref(count),None)
+        return buf[0]
+else:
+    import tty
+    tty.setraw(0)
+    read = lambda: sys.stdin.read(1)
+print('\x1b[?2004h──────────\r\n❯ \r\n──────────\r\n? for shortcuts',flush=True)
+pending = ''
+while True:
+    c = read()
+    if not c or c in '\x03\x04':
+        break
+    pending += c
+    if pending.endswith('\x1b[201~\r'):
+        content = pending.removeprefix('\x1b[200~').removesuffix('\x1b[201~\r')
+        row = dict(type='user',sessionId=sys.argv[1],uuid=str(uuid.uuid4()),cwd=os.getcwd(),
+                   message={'content':content})
+        with open(sys.argv[2],'a',encoding='utf-8') as log:
+            log.write(json.dumps(row)+'\n')
+        pending = ''
+"""
+
+
+def start_fixture_receiver(webhook, state):
+    # The isolated dashboard and receiver share a database, but the test
+    # configuration stays outside dashboard discovery to avoid the real port.
+    import github_events
+    import wevia_process
+
+    marker = webhook / 'ready.json'
+    log = webhook / 'receiver.log'
+    program = Path(sys.executable).resolve(strict=True)
+    receiver = wevia_process.start_command(Path(github_events.__file__).resolve().parent, webhook, log, [
+        '-B', '-u', '-X', 'utf8', '-c',
+        'import sys, github_events as g; from pathlib import Path; g.CONFIG=sys.argv[1]; '
+        'g.run_receiver(Path(sys.argv[2]),Path(sys.argv[3]),0)',
+        github_events.CONFIG, str(state), str(marker)], program=program)
+    deadline = time.monotonic() + 15
+    status = receiver
+    while time.monotonic() < deadline:
+        status = wevia_process.call('process-status', webhook)
+        if not status.get('running') or status.get('pid') != receiver.get('pid'):
+            break
+        if marker.is_file():
+            ready = json.loads(marker.read_text(encoding='utf-8'))
+            if ready.get('pid') == receiver['pid'] and 0 < ready.get('port', 0) <= 65535:
+                return receiver, ready
+        time.sleep(.05)
+    detail = log.read_text(encoding='utf-8', errors='replace')[-4096:] if log.is_file() else '(no receiver log)'
+    raise AssertionError(f'Managed Webhook receiver not ready: {status}; launch={receiver}\n{detail}')
+
+
 def switch_with_running_worker(state_path, version, slot, origin, dashboard):
     # This function runs under the original package interpreter, with the package on its import path.
+    import cc_terminal
+    import github_events
     import wevia_process
     import wevia_update
+    import workbench
 
     state = Path(state_path)
     candidate = state / 'updates/versions' / slot
     control = state / 'test-worker'
     control.mkdir()
     worker = wevia_process.start_command(control, control, control / 'worker.log', ['-c', 'import time; time.sleep(240)'])
+    terminal = webhook = None
     try:
         assert worker['started']
-        wevia_update.switch(state, int((state / 'node.pid').read_text()), candidate, version, slot)
+        project = workbench.register(str(control))['id']
+        sid = str(uuid.uuid4())
+        route = workbench.sessions.create(project,sid)
+        wevia_process.ensure(cc_terminal.environment())
+        log = Path(os.environ['CLAUDE_CONFIG_DIR'])/'projects/fixture'/(sid+'.jsonl')
+        log.parent.mkdir(parents=True,exist_ok=True)
+        run = workbench.folder(route)/'terminal-runs'/uuid.uuid4().hex
+        run.mkdir(parents=True)
+        terminal = cc_terminal.rpc('cc-open',cc_terminal.launch_key(run),
+            {'program':sys.executable,'argv':['-X','utf8','-c',CC_FIXTURE,sid,str(log)],
+             'cwd':str(control),'rows':24,'cols':80})
+        workbench.bridge.save(cc_terminal.marker_dir()/f"{terminal['pid']}.json",
+            dict(pid=terminal['pid'],kind='interactive',sessionId=sid,status='idle',cwd=str(control)))
+        workbench.bridge.save(cc_terminal.record(route),{'terminal':terminal['id'],'pid':terminal['pid'],
+            'route':route,'session':sid,'run':str(run)})
+
+        # Share the isolated dashboard's database. Keep the fixture config
+        # outside auto-discovery so no real Webhook port is bound.
+        webhook = control/'webhook'
+        webhook.mkdir()
+        secret = 'synthetic-webhook-secret'
+        (webhook/github_events.CONFIG).write_text(json.dumps({'example/repo':{
+            'repository_id':321,'secret':secret,'events':['issues']}}),encoding='utf-8')
+        github_events.CONFIG = str(webhook/github_events.CONFIG)
+        store = github_events.Store(workbench.STATE)
+        watch = store.submit(route,sid,{'repo':'example/repo','event':'issues','mode':'continuous','purpose':'update fixture'})['taskId']
+        receiver, ready = start_fixture_receiver(webhook,workbench.STATE)
+        webhook_url = f"http://127.0.0.1:{ready['port']}/github/webhooks/example/repo"
         opener = build_opener(ProxyHandler({}))
+        def send_event(number):
+            body = json.dumps({'action':'opened','issue':{'number':number},
+                               'repository':{'id':321,'full_name':'example/repo'}}).encode()
+            signature = hmac.new(secret.encode(),body,hashlib.sha256).hexdigest()
+            request = Request(webhook_url,data=body,headers={'Content-Type':'application/json',
+                'X-GitHub-Delivery':str(uuid.uuid4()),'X-GitHub-Event':'issues',
+                'X-Hub-Signature-256':'sha256='+signature})
+            with opener.open(request,timeout=5) as response:
+                assert response.status==204
+        send_event(1)
+        delivered = 1
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            switch = executor.submit(wevia_update.switch, state, int((state / 'node.pid').read_text()),
+                                     candidate, version, slot)
+            while not switch.done():
+                delivered += 1
+                send_event(delivered)
+                time.sleep(1)
+            switch.result()
+        assert delivered > 1, 'The receiver saw no event during the update.'
+        delivered += 1
+        send_event(delivered)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             try:
@@ -401,9 +520,42 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
         assert (health['version'], Path(health['root']).resolve()) == (version, (candidate / 'app').resolve()), health
         status = wevia_process.call('process-status', control)
         assert status['running'] and status['pid'] == worker['pid'], status
+        listener = wevia_process.call('process-status',webhook)
+        assert listener['running'] and listener['pid']==receiver['pid']
+        watch_status = store.owner_status(watch)
+        assert (watch_status['matched'], watch_status['session_id']) == (delivered, sid), watch_status
+        with opener.open(dashboard+'/api/cc-running',timeout=8) as response:
+            running = json.load(response)['sessions']
+        assert any(row['session_id']==sid and row['project']==project for row in running), running
+        with opener.open(dashboard+'/api/projects',timeout=8) as response:
+            csrf = json.load(response)['csrf']
+        request = Request(dashboard+'/api/cc-open',data=json.dumps({'id':project,'session':sid,'new':False}).encode(),
+                          headers={'Content-Type':'application/json','Origin':dashboard,'X-Workspace-Token':csrf})
+        with opener.open(request,timeout=8) as response:
+            attached = json.load(response)
+        assert (attached['session'],attached['terminal'])==(sid,terminal['id']),attached
+        assert any(row['pid']==terminal['pid'] and row['id']==terminal['id'] for row in cc_terminal.terminal_entries())
+        deadline = time.monotonic()+15+3*delivered
+        while time.monotonic()<deadline and store.owner_status(watch)['pending']:
+            time.sleep(.2)
+        assert store.owner_status(watch)['delivered']==delivered,store.owner_status(watch)
+        messages = cc_terminal.chat_page(project,sid)['messages']
+        notifications = [json.loads(item['text'].split('\n',1)[1]) for item in messages]
+        assert all(event['watch_id']==watch for event in notifications)
+        assert [event['issue']['number'] for event in notifications]==list(range(1,delivered+1))
         return panel
     finally:
-        wevia_process.call('process-stop', control)
+        # A failed terminal reattachment must not leave the independent
+        # receiver/worker alive and contaminate later package checks.
+        try:
+            if terminal:
+                cc_terminal.rpc('cc-stop',terminal['id'])
+        finally:
+            try:
+                if webhook:
+                    wevia_process.call('process-stop',webhook)
+            finally:
+                wevia_process.call('process-stop', control)
 
 
 def verify_installed_pigeons(app, state, environment):
@@ -420,7 +572,7 @@ def verify_installed_pigeons(app, state, environment):
 def verify_component_switch(app, state, release, environment, origin, dashboard):
     """Stage two versions of this build, then switch with a live PTY and managed worker."""
     old_app = app / 'app'
-    major, minor, patch = map(int, release['version'].split('.'))
+    major, minor, patch = map(int, release['version'].partition('-')[0].split('.'))
     version = f'{major}.{minor}.{patch + 1}'
     slot = f'v{version}-' + 'a' * 32
     staged = state / 'updates/versions' / slot / 'app'
@@ -757,7 +909,7 @@ def verify_without_python(app, command, environment, root, opener, origin, bundl
     print('Native-only package passed startup, management, PTY, SSE, browsing and copy.', flush=True)
 
 
-def verify(package, require_rclone=False, browser=False):
+def verify(package, require_rclone=False, browser=False, smoke=False):
     windows = os.name == 'nt'
     launcher = 'Wevia.exe' if windows else 'wevia'
     with tempfile.TemporaryDirectory(prefix='wevia-package-check-') as folder, report_package_logs(Path(folder)):
@@ -804,6 +956,8 @@ def verify(package, require_rclone=False, browser=False):
             assert pigeons.is_file() and os.access(pigeons, os.X_OK), 'The Pigeons component is missing or not executable.'
             for name in ('PIGEONS.md', 'PIGEONS-LICENSE-MIT.txt', 'PIGEONS-LICENSE-APACHE.txt'):
                 assert (tools / name).stat().st_size > 0, f'Missing Pigeons provenance or license: {name}'
+            network = app / 'app/tool-bin' / arch / ('weviar-pigeons.exe' if windows else 'weviar-pigeons')
+            assert network.is_file() and os.access(network, os.X_OK), 'Packaged resident transport is missing.'
             rclone = app / 'app/tool-bin' / arch / ('rclone.exe' if windows else 'rclone')
             bundled_rclone = rclone.is_file() and os.access(rclone, os.X_OK)
             if require_rclone and not bundled_rclone:
@@ -818,6 +972,7 @@ def verify(package, require_rclone=False, browser=False):
         legacy_content = f'{MANAGED}\n{invocation} devices\n'
         legacy_skill.write_text(legacy_content, encoding='utf-8-sig')
         personal = b'Personal skill with the same name.'
+        (legacy_skill.parent/'personal.md').write_bytes(personal)
         claude_skill.write_bytes(personal)
         codex_refs=codex_skill.parent/'references'
         codex_refs.mkdir(parents=True)
@@ -839,6 +994,7 @@ def verify(package, require_rclone=False, browser=False):
         claude_state = root / 'claude-state'
         environment = {**os.environ, 'HOME': str(root), 'LOCALAPPDATA': str(root), 'USERPROFILE': str(root),
                        'WORKBENCH_TERMINAL_HOME': str(terminal_home), 'WEVIA_LOOPBACK_PORT': str(port),
+                       'CLAUDE_CONFIG_DIR':str(root/'.claude'),
                        'WEVIA_CLAUDE_STATE': str(claude_state), 'WEVIA_CLAUDE_CLI': str(claude)}
         if bundled_rclone:
             environment.update(RCLONE_CONFIG=str(root / 'rclone.conf'), RCLONE_CONFIG_STORAGEFIXTURE_TYPE='alias',
@@ -852,8 +1008,9 @@ def verify(package, require_rclone=False, browser=False):
         command = [str(app / launcher)]
         opener = build_opener(ProxyHandler({}))
         component = json.loads((app / 'app/wevia-capabilities.json').read_text(encoding='utf-8'))['agent.claude-code.console']
-        with socket.socket() as available:
-            available.bind(('127.0.0.1', component['port']))
+        if not smoke:
+            with socket.socket() as available:
+                available.bind(('127.0.0.1', component['port']))
         try:
             # A declared component may not silently fall back to an old download.
             hidden_pigeons = pigeons.with_name(pigeons.name + '.fixture-hidden')
@@ -865,8 +1022,11 @@ def verify(package, require_rclone=False, browser=False):
                 assert missing.returncode != 0 and '缺少声明的 Pigeons'.encode() in missing.stderr, missing.stderr
             finally:
                 hidden_pigeons.rename(pigeons)
-            verify_without_python(app / 'app', command, environment, root, opener, origin, bundled_rclone)
+            if not smoke:
+                verify_without_python(app / 'app', command, environment, root, opener, origin, bundled_rclone)
             state.mkdir(exist_ok=True)
+            if smoke:
+                (state / 'receiver.json').write_text('{"enabled": false}', encoding='utf-8')
             official = state / ('pigeons-v0.2.4.exe' if windows else 'pigeons')
             official.write_bytes(b'official-component-cache-fixture')
             (state / 'node.pid').write_text('incomplete')
@@ -877,6 +1037,15 @@ def verify(package, require_rclone=False, browser=False):
             assert panel['local']['version'] == release['version'], panel['local']['version']
             verify_installed_pigeons(app / 'app', state, environment)
             assert official.read_bytes() == b'official-component-cache-fixture'
+            if smoke:
+                with opener.open(origin + '/api/node-health', timeout=5) as response:
+                    health = json.load(response)
+                assert health['protocol'] == 1 and health['version'] == release['version'] and health['state_id'], health
+                verify_page_assets(opener, origin, app / 'app/web')
+                if bundled_rclone:
+                    subprocess.run([str(rclone), 'version'], env=environment, check=True, timeout=10, capture_output=True)
+                print(f'{launcher} {release["version"]} passed package smoke tests.')
+                return
             deadline = time.monotonic() + 15
             while 'terminal.sessions' not in panel['local']['capabilities']:
                 if time.monotonic() >= deadline:
@@ -899,7 +1068,11 @@ def verify(package, require_rclone=False, browser=False):
             assert panel['agent_skills'] == ['codex'], panel['agent_skills']
             expected = source_skill.read_text(encoding='utf-8').replace('__WORKBENCH_COMMAND__', invocation)
             assert codex_skill.read_text(encoding='utf-8') == expected
-            assert legacy_skill.read_text(encoding='utf-8-sig') == legacy_content
+            assert not legacy_skill.parent.exists(), 'The retired managed skill is still discoverable.'
+            data_home = root/'ClaudeWorkbench' if windows else root/'.local/share/claude-workbench'
+            retired, = (data_home/'retired-skills').glob('skill-*/previous')
+            assert (retired/'SKILL.md').read_text(encoding='utf-8-sig') == legacy_content
+            assert (retired/'personal.md').read_bytes() == personal
             assert claude_skill.read_bytes() == personal
             assert not (claude_skill.parent/'references').exists()
             for reference in references:
@@ -943,9 +1116,9 @@ def verify(package, require_rclone=False, browser=False):
             assert 'projects' in projects and 'csrf' not in projects
             verify_project_claude(opener, f'http://127.0.0.1:{component["port"]}', claude_state, root)
             toolset_before=verify_agent_discovery(opener,origin)
-            for name in ('cc.js','cc.css','xterm.js','xterm.css','reset-cards.js','native-commands.zh-CN.js','usage-ui.js'):
+            for name in ('cc.js','cc-chat.js','cc.css','desktop-ui.css','markdown-it.min.js','xterm.js','xterm.css','reset-cards.js','native-commands.zh-CN.js','usage-ui.js'):
                 web_root=app/'app/web'
-                asset=(web_root/'vendor' if name.startswith('xterm.') else web_root)/name
+                asset=(web_root/'vendor' if name.startswith(('xterm.','markdown-it.')) else web_root)/name
                 with opener.open(dashboard + '/assets/'+name, timeout=5) as response:
                     assert response.read()==asset.read_bytes(), f'Packaged Claude asset mismatch: {name}'
             if bundled_rclone:
@@ -1074,14 +1247,15 @@ def verify(package, require_rclone=False, browser=False):
                     else:
                         if stopped.returncode == 0:
                             dashboard_pid.unlink(missing_ok=True)
-                for pid_file in (dashboard_pid, claude_state / 'managed-sessions/server.pid', terminal_home / 'server.pid'):
+                service_homes = (terminal_home, claude_state / 'managed-sessions', claude_state / 'interactive-terminals')
+                for pid_file in (dashboard_pid, *(home / 'server.pid' for home in service_homes)):
                     if pid_file.is_file():
                         try:
                             os.kill(int(pid_file.read_text()), signal.SIGTERM)
                         except OSError as error:
                             if not isinstance(error, ProcessLookupError) and getattr(error, 'winerror', None) != 87:
                                 raise
-                for info in (terminal_home / 'server.info', claude_state / 'managed-sessions/server.info'):
+                for info in (home / 'server.info' for home in service_homes):
                     if info.is_file():
                         service_port = int(info.read_text().split()[0])
                         deadline = time.monotonic() + 5
@@ -1102,6 +1276,7 @@ if __name__ == '__main__':
     parser.add_argument('package', type=Path)
     parser.add_argument('--require-rclone', action='store_true', help='Require and exercise the bundled storage component.')
     parser.add_argument('--browser', action='store_true', help='Exercise the packaged UI with host Node.js 24 and Chrome (Linux CI).')
+    parser.add_argument('--smoke', action='store_true', help='Check isolated startup, version, health and packaged page assets only.')
     args = parser.parse_args()
     if os.name == 'nt':
         # A descendant retaining a Windows pipe can keep communicate() blocked
@@ -1109,7 +1284,7 @@ if __name__ == '__main__':
         import faulthandler
         faulthandler.dump_traceback_later(180, repeat=True)
     try:
-        verify(args.package.resolve(), args.require_rclone, args.browser)
+        verify(args.package.resolve(), args.require_rclone, args.browser, args.smoke)
     finally:
         if os.name == 'nt':
             faulthandler.cancel_dump_traceback_later()

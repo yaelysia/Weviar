@@ -385,7 +385,7 @@ fn admit_source_proof(
     Ok(true)
 }
 
-fn sftp_path(loc: &Location, arg: &str, child: &str) -> Result<(String,bool)> {
+pub(super) fn sftp_path(loc: &Location, arg: &str, child: &str) -> Result<(String,bool)> {
     let peer=loc.peer.as_ref().context("缺少设备存储身份。")?;
     let (_,root)=arg.split_once(':').context("无效的对端存储路径。")?;
     let path=if child.is_empty(){root.into()}else{locations::join(root,child,false)};
@@ -423,7 +423,12 @@ impl Runtime {
         let Some(id) = self.pooled_id(loc, exe, env)? else {
             return Ok(None);
         };
-        let params = if op == "stat" {
+        let params = if op == "getfile" {
+            let Some(params) = rclone::proof_params(arg, loc.windows_peer()) else {
+                return Ok(None);
+            };
+            params
+        } else if op == "stat" {
             let Some((fs, remote)) = rclone::listing_path(arg, loc.windows_peer()) else {
                 return Ok(None);
             };
@@ -455,29 +460,30 @@ impl Runtime {
         arg: &str,
         child: &str,
         endpoint: &str,
-    ) -> Result<PathIdentity> {
+    ) -> Result<(PathIdentity,Option<String>)> {
         if loc.source == "local" {
-            return local_identity(exe, Path::new(arg).join(child), "local");
+            return Ok((local_identity(exe, Path::new(arg).join(child), "local")?,None));
         }
         if let Some(peer) = &loc.peer {
             let (path, ordinary) = sftp_path(loc,arg,child)?;
             let verified = match prepared {
                 Some(value) => value.map(str::to_owned),
-                None if ordinary => ssh.and_then(|args|super::sftp_path::resolve(args,&path)),
+                None if ordinary => ssh.and_then(|args|self.resolve_sftp_path(peer,args,&path)),
                 None => None,
             };
             let resolved = verified.is_some();
+            let wire=verified.clone();
             let mut path = verified.unwrap_or(path);
             if peer.endpoint == endpoint {
                 #[cfg(windows)]
                 let path = backend_root(&path);
                 if resolved {
-                    return physical_identity(&PathBuf::from(path));
+                    return Ok((physical_identity(&PathBuf::from(path))?,wire));
                 }
-                return Ok((
+                return Ok(((
                     "unverified:local".into(),
                     PathBuf::from(path).to_string_lossy().into(),
-                ));
+                ),None));
             }
             if peer.platform == "windows" {
                 path = caseless::default_case_fold_str(&path);
@@ -493,7 +499,7 @@ impl Runtime {
             } else {
                 loc.source.clone()
             };
-            return Ok((location, path));
+            return Ok(((location, path),wire));
         }
         let info = self.pooled_query(exe, env, loc, arg, "fsinfo")?;
         let info = match info.filter(|v| {
@@ -518,7 +524,7 @@ impl Runtime {
             #[cfg(windows)]
             let path = backend_root(path);
             let path = Path::new(&path).join(child);
-            return local_identity(exe, path, name);
+            return Ok((local_identity(exe, path, name)?,None));
         }
         let mut value = if child.is_empty() {
             path.into()
@@ -532,21 +538,30 @@ impl Runtime {
         {
             value = caseless::default_case_fold_str(&value);
         }
-        Ok((format!("remote/{name}"), value))
+        Ok(((format!("remote/{name}"), value),None))
     }
     pub(super) fn copy(&self, host: &impl Host, req: &Value) -> Result<Value> {
-        self.copy_with_limit(host, req, None)
+        self.copy_impl(host,req,None,None).map(|(reply, _)| reply)
     }
 
-    pub(super) fn copy_with_limit(&self, host: &impl Host, req: &Value, max_file_bytes: Option<u64>) -> Result<Value> {
-        let requested_id = req["request_id"].as_str().map(str::to_owned);
+    pub(super) fn copy_with_limit(&self, host: &impl Host, req: &Value, max_file_bytes: u64)
+        -> Result<(Value, Option<super::transfer::InlineRead>)> {
+        self.copy_impl(host,req,Some(max_file_bytes),None)
+    }
+    pub(crate) fn copy_submitted(&self,host:&impl Host,req:&Value,id:&str)->Result<Value> {
+        ensure!(super::dispatch_receipt::valid_id(id),"派单任务编号无效。");
+        self.copy_impl(host,req,None,Some(id)).map(|(reply, _)| reply)
+    }
+    fn copy_impl(&self, host: &impl Host, req: &Value, max_file_bytes: Option<u64>, forced_id: Option<&str>)
+        -> Result<(Value, Option<super::transfer::InlineRead>)> {
+        let requested_id = if forced_id.is_none() { req["request_id"].as_str().map(str::to_owned) } else { None };
         let original_request = json!({"source":req["source"],"destination":req["destination"],"directory":req["directory"]});
         if let Some(id) = &requested_id {
             ensure!(id.len()==32 && id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),
                 "复制 request_id 必须为32位小写十六进制。");
             if let Some(old)=super::runtime::receipt(&self.folder().join(id))? {
                 ensure!(old["original_request"]==original_request,"同一复制请求ID不能用于不同参数。");
-                return Ok(json!({"job":id,"phase":old["phase"],"replayed":true}));
+                return Ok((json!({"job":id,"phase":old["phase"],"replayed":true}), None));
             }
         }
         let directory = req["directory"]
@@ -564,6 +579,14 @@ impl Runtime {
         } else {
             None
         };
+        for location in [&req["source"],&req["destination"]] {
+            if location["source"].as_str().is_some_and(|s|s.starts_with("remote/")) {
+                if let Some(revision)=location.get("cloud_revision"){
+                    let key=self.check_cloud_revision(&exe,revision.as_str().context("云盘配置代次无效。")?)?;
+                    ensure!(config.as_ref()==Some(&key),"云盘配置已变化，请重新选择。");
+                }
+            }
+        }
         let names = if uses_remote {
             rclone::remotes(&exe, &env)?
         } else {
@@ -638,14 +661,14 @@ impl Runtime {
         } else {
             ssh_for(&dest)?
         };
-        let (actual, source_identity, target_identity) =
+        let (actual, (source_identity,source_wire), (target_identity,target_wire)) =
             std::thread::scope(|scope| -> Result<_> {
                 let stat = scope.spawn(stat);
                 let batch = if source.peer.is_some() && dest.peer.is_some() && source_ssh.is_some()
                     && source_ssh == dest_ssh && source.source == dest.source {
                     let (a,oa)=sftp_path(&source,&left,if directory {""} else {name})?;
                     let (b,ob)=sftp_path(&dest,&dest.argument,name)?;
-                    (oa && ob).then(||super::sftp_path::resolve_many(source_ssh.as_ref().unwrap(),&[a,b]))
+                    (oa && ob).then(||self.resolve_sftp_paths(source.peer.as_ref().unwrap(),source_ssh.as_ref().unwrap(),&[a,b]))
                 }else{None};
                 let prepared_source = batch.as_ref().map(|v|v[0].clone());
                 let (source_ssh_ref, exe_ref, env_ref, source_ref, left_ref) =
@@ -767,13 +790,72 @@ impl Runtime {
         }
         let op = if directory { "copy" } else { "copyto" };
         let folder = self.folder();
-        host.authorize_copy(&binds,||{
+        let id=match forced_id {Some(v)=>v.to_owned(),None=>requested_id.clone().unwrap_or(rclone::token()?)};
+        let task_owner=host.resource_member().ok().flatten();
+        let mut grants=super::resource_transfer::acquire(self,host,&id,&exe,&env,
+            (&source,source_wire.as_deref()),(&target,target_wire.as_deref()),forced_id.is_some())?;
+        let source_arg=grants.argument(&source);
+        let target_arg=grants.argument(&target);
+        if grants.managed() {
+            grants.configure(&mut env)?;
+            if let Some(ref mut segment)=segments {segment.source=source_arg.clone();}
+            // The archive receiver participates in the same owner grant
+            // when supported; otherwise retain the guarded SFTP fallback.
+            grants.configure_archive(&mut plan,&source_arg,&target_arg)?;
+        }
+        let mut local_claims=Vec::new();
+        for (identity,write) in [(&source_identity,false),(&target_identity,true)] {
+            if identity.0=="physical:local" {
+                local_claims.push(super::reservation::Claim::new(Path::new(&identity.1),write)?);
+            }
+        }
+        // Only an ordinary member file with a confirmed owner grant can
+        // bypass the staged copy. Cloud/legacy/custom backends are unchanged.
+        let direct_limit = max_file_bytes.filter(|_| !directory && !uses_remote
+            && source.peer.is_some() && grants.managed()
+            && source_identity.0.starts_with("sftp:")
+            && target_identity.0 == "physical:local"
+            && native::standard_local(&exe, &env)
+            && native::plain_local_path(Path::new(&target.path))
+            && rclone::pool_allowed(&env));
+        // Rclone copy --create-empty-src-dirs still needs an explicit mkdir
+        // for an entirely empty root. For an ordinary local target that
+        // already exists after a successful copy, that second process is
+        // redundant. Leave remote and custom local paths unchanged.
+        let mkdir_if_missing = (directory && dest.source == "local"
+            && target_identity.0 == "physical:local"
+            && native::standard_local(&exe, &env)
+            && native::plain_local_path(Path::new(&target.path)))
+            .then(|| PathBuf::from(&target_identity.1));
+        let mut inline = None;
+        let reply = host.authorize_copy(&binds,||{
             let _jobs=self.jobs.lock().unwrap();
             ensure!(!self.closed.load(Ordering::Acquire),"节点正在退出。");
+            if let Some(id)=forced_id{
+                // Inbound receipt pruning shares this admission lock. Do
+                // not publish a worker whose old request expired during
+                // preflight and whose durable start gate was removed.
+                let journal=super::dispatch_receipt::Journal::open(&self.state,false)?;
+                let row=journal.get(id)?.context("原派单受理回执已过期。")?;
+                ensure!(row["phase"]=="pending","原派单已受理或结束。");
+            }
             if config.is_some() {ensure!(rclone::config_key(&exe,&Env::new())==config,"云盘配置已变化，请重新浏览并选择文件。");}
             crate::node::private_directory(&folder)?;let jobs=records(&folder)?;
             let remotes = cloud::scope(&src, &dst);
             check_running(&jobs, &remotes, &source_identity, &target_identity)?;
+            // Keep the account-local admission lock until job publication.
+            // The independently launched archive helper can add proof
+            // claims without taking this node process's jobs mutex.
+            let resource_table=if self.state.join("storage-reservations").is_dir(){
+                Some(super::reservation::Table::open(&self.state)?)
+            }else{None};
+            if let Some(table)=&resource_table{
+                table.reap(&self.state,&|g|self.resource_released(g))?;
+                if table.busy()? {
+                    ensure!(![&source_identity,&target_identity].iter().any(|i|i.0=="unverified:local"),"无法验证本机资源占用路径。");
+                    table.check(&local_claims,None)?;
+                }
+            }
             let mut proof_parent = source_proof_parent(&plan, &source_identity);
             for job in jobs.iter().filter(|row| row["phase"] == "running") {
                 if !admit_source_proof(job, &folder, &source_identity, directory, proof_parent.as_ref())? {
@@ -791,10 +873,9 @@ impl Runtime {
                 &std::env::var("RCLONE_DISABLE").unwrap_or_default(),max_file_bytes)?;drop(ledger);
             let mut command_flags=flags(directory);
             command_flags.extend(cloud_flags.iter().map(String::as_str));
-            let mut commands=vec![rclone::cli(&exe,op,&[&source.argument,&target.argument],&command_flags)];
-            if directory{commands.push(rclone::cli(&exe,"mkdir",&[&target.argument],&["--dry-run=false","--use-json-log"]));}
-            for row in old{let id=row["id"].as_str().context("复制任务编号无效。")?;fs::remove_dir_all(folder.join(id))?;}
-            let id=requested_id.clone().unwrap_or(rclone::token()?);
+            let mut commands=vec![rclone::cli(&exe,op,&[&source_arg,&target_arg],&command_flags)];
+            if directory{commands.push(rclone::cli(&exe,"mkdir",&[&target_arg],&["--dry-run=false","--use-json-log"]));}
+            for row in old{self.remember_dispatch_terminal(&row)?;let id=row["id"].as_str().context("复制任务编号无效。")?;fs::remove_dir_all(folder.join(id))?;}
             let job=folder.join(&id);
             if requested_id.is_some() {
                 if let Some(old)=super::runtime::receipt(&job)? {
@@ -802,16 +883,42 @@ impl Runtime {
                     return Ok(json!({"job":id,"phase":old["phase"],"replayed":true}));
                 }
             }
+            ensure!(!job.try_exists()?,"复制任务编号已存在。");
             crate::node::private_directory(&job)?;
             let mut row=json!({"id":id,"name":name,"target":target.path,"phase":"running","lifetime_version":1,"lifecycle":"active","created":now,
                 "source":src,"destination":dst,"directory":directory,
                 "source_identity":source_identity,"target_identity":target_identity});
             if requested_id.is_some() { row["original_request"] = original_request.clone(); }
+            if let Some(owner)=&task_owner {row["task_owner"]=serde_json::to_value(owner)?;}
+            if forced_id.is_some(){row["dispatch_request_id"]=json!(id);}
             if max_file_bytes.is_some() { row["purpose"] = json!("read"); }
             if segments.is_some() { row["mode"] = json!("segmented"); }
             if let Some(parent) = proof_parent { row["source_proof_parent"] = json!(parent); }
             if !remotes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(now as i64,0).unwrap().format("%Y-%m").to_string());}
-            crate::node::write_json(&job.join("job.json"),&row)?;
+            // Lock before publishing the running receipt; execute the
+            // read outside the admission/peer locks.
+            let inline_lock = if direct_limit.is_some() {
+                let lock = fs::OpenOptions::new().create_new(true).read(true).write(true)
+                    .open(job.join("worker.lock"))?;
+                lock.lock()?;
+                row["mode"] = json!("bounded-read");
+                Some(lock)
+            } else { None };
+            super::lifetime::persist(&job.join("job.json"),&row)?;
+            drop(resource_table);
+            grants.adopt();
+            if let (Some(limit), Some(lock)) = (direct_limit, inline_lock) {
+                let count = format!("--count={}", limit.saturating_add(1));
+                let mut flags = vec![count.as_str(), "--retries=1", "--low-level-retries=1",
+                    "--dry-run=false", "--use-json-log"];
+                flags.extend(cloud_flags.iter().map(String::as_str));
+                let args = rclone::cli(&exe, "cat", &[&source_arg], &flags);
+                inline = Some(super::transfer::InlineRead {
+                    folder: job, row, lock, args, env,
+                    limit, expected: actual["Size"].as_u64().context("正文大小未知。")?,
+                });
+                return Ok(json!({"job":id,"task_owner":task_owner}));
+            }
             let launch=(||->Result<()>{
                 let launcher=self.app.parent().context("安装目录无效。")?.join(if cfg!(windows){"Wevia.exe"}else{"wevia"});
                 let mut cmd=Command::new(if launcher.is_file(){launcher}else{std::env::current_exe()?});
@@ -820,15 +927,17 @@ impl Runtime {
                 crate::node::detached(&mut cmd);
                 let mut p=cmd.spawn()?;
                 let mut input=p.stdin.take().context("复制工作进程缺少输入。")?;
-                let request=json!({"commands":commands,"peer":plan,"segments":segments});
+                let request=json!({"commands":commands,"peer":plan,"segments":segments,
+                    "mkdir_if_missing":mkdir_if_missing});
                 let sent=serde_json::to_writer(&mut input,&request);let flush=input.flush();drop(input);
                 self.wait_for_transfer(p,row.clone());
                 sent?;flush?;Ok(())
             })();
             if let Err(err)=launch{row["phase"]=json!("error");row["error"]=json!(err.to_string());row["failure"]=json!({"code":"transfer_failed","message":err.to_string()});
                 crate::node::write_json(&job.join("job.json"),&row)?;return Err(err);}
-            self.invalidate(&row);Ok(json!({"job":id}))
-        })
+            self.invalidate(&row);Ok(json!({"job":id,"task_owner":task_owner}))
+        })?;
+        Ok((reply, inline))
     }
 }
 

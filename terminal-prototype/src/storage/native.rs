@@ -305,7 +305,16 @@ pub(super) fn source_stat(
     })
 }
 
-fn row(name: &str, info: &Metadata, directory_stat: bool) -> io::Result<Option<Value>> {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct LocalRow<'a> {
+    name: &'a str,
+    is_dir: bool,
+    size: i64,
+    mod_time: String,
+}
+
+fn row<'a>(name: &'a str, info: &Metadata, directory_stat: bool) -> io::Result<Option<LocalRow<'a>>> {
     if info.is_symlink()
         || (info.is_dir() && !batch::ordinary(info))
         || !(info.is_file() || info.is_dir())
@@ -320,10 +329,12 @@ fn row(name: &str, info: &Metadata, directory_stat: bool) -> io::Result<Option<V
     } else {
         info.len() as i64
     };
-    Ok(Some(
-        json!({"Name":name, "IsDir":info.is_dir(), "Size":size,
-        "ModTime":time.to_rfc3339_opts(SecondsFormat::Nanos, false)}),
-    ))
+    Ok(Some(LocalRow {
+        name,
+        is_dir: info.is_dir(),
+        size,
+        mod_time: time.to_rfc3339_opts(SecondsFormat::Nanos, false),
+    }))
 }
 
 pub(super) fn stat(path: &Path) -> Result<Value, ReadError> {
@@ -333,7 +344,8 @@ pub(super) fn stat(path: &Path) -> Result<Value, ReadError> {
         .and_then(|n| n.to_str())
         .ok_or_else(changed)?;
     let info = fs::symlink_metadata(path).map_err(|err| path_error(path, err))?;
-    row(name, &info, true)?.ok_or_else(changed)
+    let item = row(name, &info, true)?.ok_or_else(changed)?;
+    Ok(serde_json::to_value(item).map_err(io::Error::from)?)
 }
 
 pub(super) fn listing(path: &Path, budget: usize) -> Result<File, ReadError> {
@@ -341,45 +353,27 @@ pub(super) fn listing(path: &Path, budget: usize) -> Result<File, ReadError> {
         return Err(ReadError::UseRclone);
     }
     let entries = fs::read_dir(path).map_err(|err| path_error(path, err))?;
-    list_names(
-        path,
-        entries.map(|item| item.map(|entry| entry.file_name())),
-        budget,
-    )
+    // DirEntry already carries the file metadata on Windows. The directory
+    // index handles all user-visible sorting, including folded names.
+    list_entries(entries.map(|item| item.map(|e| (e.file_name(), e.metadata()))), budget)
 }
 
-fn list_names(
-    path: &Path,
-    entries: impl Iterator<Item = io::Result<std::ffi::OsString>>,
+fn list_entries(
+    entries: impl Iterator<Item = io::Result<(std::ffi::OsString, io::Result<Metadata>)>>,
     budget: usize,
 ) -> Result<File, ReadError> {
-    let mut names = Vec::new();
-    let mut bytes = 0usize;
-    for item in entries {
-        let Ok(name) = item?.into_string() else {
-            continue;
-        };
-        if !plain_name(&name) {
-            return Err(ReadError::UseRclone);
-        }
-        bytes += name.capacity();
-        let slot = std::mem::size_of::<String>();
-        let available = budget.saturating_sub(bytes) / slot;
-        if available <= names.len() || available < names.capacity() {
-            return Err(ReadError::UseRclone);
-        }
-        if names.len() == names.capacity() {
-            let grow = names.len().clamp(8, 2048).min(available - names.len());
-            names.reserve_exact(grow);
-        }
-        names.push(name);
-    }
-    names.sort_unstable();
     let mut file = tempfile::tempfile()?;
     {
         let mut writer = BufWriter::new(&mut file);
-        for name in names {
-            let info = match fs::symlink_metadata(path.join(&name)) {
+        let mut bytes = 0usize;
+        for item in entries {
+            let (name, metadata) = item?;
+            let Ok(name) = name.into_string() else { continue };
+            bytes = bytes.saturating_add(name.len() + std::mem::size_of::<String>());
+            if bytes > budget || !plain_name(&name) {
+                return Err(ReadError::UseRclone);
+            }
+            let info = match metadata {
                 Ok(info) => info,
                 Err(e)
                     if matches!(
@@ -414,6 +408,27 @@ mod tests {
     }
 
     #[test]
+    fn native_listing_preserves_stat_fields_and_directory_first_order() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("A-测试.txt");
+        fs::write(&file, "abc")?;
+        fs::create_dir(temp.path().join("z"))?;
+        let stat = stat(&file).unwrap();
+        let data = listing(temp.path(), usize::MAX).unwrap();
+        let index = listing::Index::load(BufReader::new(data), usize::MAX, |_| true)?.unwrap();
+        let view = index.view("", listing::Column::Name, false)?;
+        let page = view.rows(&index, None, 0, 2)?;
+        let rows = page.references();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].directory && rows[0].name == "z");
+        assert_eq!(rows[1].name, "A-测试.txt");
+        assert_eq!(rows[1].size, 3);
+        assert_eq!(rows[1].modified.as_deref(), stat["ModTime"].as_str());
+        assert_eq!(serde_json::to_value(&page)?, serde_json::to_value(view.page(&index, None, 0, 2)?)?);
+        Ok(())
+    }
+
+    #[test]
     fn root_errors_are_reported_and_interrupted_listings_fall_back() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("file");
@@ -425,9 +440,8 @@ mod tests {
             io::ErrorKind::PermissionDenied.into()
         )))
         .is_err());
-        let interrupted = [Ok("file".into()), Err(io::ErrorKind::Interrupted.into())];
-        assert!(select(None, || list_names(
-            temp.path(),
+        let interrupted = [Ok(("file".into(), fs::symlink_metadata(&path))), Err(io::ErrorKind::Interrupted.into())];
+        assert!(select(None, || list_entries(
             interrupted.into_iter(),
             usize::MAX
         ))?
@@ -435,13 +449,12 @@ mod tests {
         // The opened directory can be replaced by a file during the scan.
         // Its children then fail with ENOTDIR; publishing an empty view is wrong.
         #[cfg(unix)]
-        assert!(select(None, || list_names(
-            &path,
-            [Ok("child".into())].into_iter(),
+        assert!(select(None, || list_entries(
+            [Ok(("child".into(), fs::symlink_metadata(path.join("child"))))].into_iter(),
             usize::MAX
         ))?
         .is_none());
-        // A directory too large to sort in memory can still use Rclone's streaming pager.
+        // Over-budget native scans still fall back to Rclone's streaming pager.
         assert!(select(None, || listing(temp.path(), 1))?.is_none());
         Ok(())
     }

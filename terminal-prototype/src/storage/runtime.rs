@@ -37,6 +37,10 @@ pub trait Host {
     fn peers(&self) -> Result<Vec<Peer>>;
     fn ssh(&self, endpoint: &str, connection: &str) -> Result<Vec<String>>;
     fn mkdir_on_peer(&self, id: &str, connection: &str, parent: &str, name: &str) -> Result<()>;
+    fn resource_supported(&self,_peer:&Peer)->Result<bool>{Ok(false)}
+    fn resource_path_proof(&self,_peer:&Peer)->Result<bool>{Ok(false)}
+    fn resource_peer(&self,_peer:&Peer,_op:&str,_params:&Value)->Result<Value>{bail!("目标不支持受管资源占用。")}
+    fn resource_member(&self)->Result<Option<super::reservation::MemberRef>>{Ok(None)}
     fn authorize_copy(
         &self,
         bindings: &[(String, String)],
@@ -51,18 +55,23 @@ pub struct Runtime {
     pub state: PathBuf,
     prefix: OnceLock<String>,
     pub(super) pool: rclone::Pool,
+    pub(super) sftp_paths: super::sftp_path::Pool,
     pub(super) browse_cache: Arc<super::browse::Cache>,
     pub(super) read_cache: super::file_read::Cache,
     pub(super) ledger: Mutex<cloud::Ledger>,
     remotes: Mutex<Option<(String, Instant, Vec<String>)>>,
+    pub(super) cloud_revision: Mutex<Option<(String,String)>>,
     capacities: Arc<Capacities>,
     capacity_slots: AtomicUsize,
     finished: Mutex<std::collections::HashSet<String>>,
+    directory_changes: Mutex<std::collections::VecDeque<Value>>,
+    dispatch_pruned: Mutex<Option<Instant>>,
     helper_recovery: Arc<AtomicBool>,
     helper_checked: Mutex<Option<Instant>>,
     helper_cursor: AtomicUsize,
     pub(super) jobs: Mutex<()>,
     pub(super) closed: AtomicBool,
+    resource_stream: Mutex<Option<super::resource_stream::Server>>,
 }
 
 pub(super) fn now() -> f64 {
@@ -138,6 +147,25 @@ pub(super) fn receipt(folder: &Path) -> Result<Option<Value>> {
     }
 }
 
+fn record_at(folder:&Path,id:&str)->Result<Option<Value>>{
+    ensure!(valid_id(id),"复制任务编号无效。");
+    let Some(mut row) = receipt(&folder.join(id))? else { return Ok(None); };
+    if row["phase"] == "error" && row.get("failure").is_none() {
+        let message = row["error"].as_str().unwrap_or("Rclone 执行失败。");
+        let code = match message {
+            "目标已有同名文件，原文件已保留。可改用其他目标目录。" => "conflict",
+            "无法确认 SSH 主机密钥。请在设备页核对目标设备和配对后再重试。"
+            | "无法确认 SSH 主机密钥。请在设备页核对目标设备的连接身份后重试。" => "host_key",
+            "此 Rclone 版本缺少复制所需的临时写入支持。请使用节点随包的 Rclone 或升级 PATH 中的版本。" => "unsupported_version",
+            "复制进程已中断。已写入的文件保留，可查看文件明细。" => "interrupted",
+            _ => "transfer_failed",
+        };
+        row["failure"] = json!({"code":code,"message":message});
+    }
+    row["id"] = json!(id);
+    Ok(Some(row))
+}
+
 pub(super) fn records(folder: &Path) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let children = match fs::read_dir(folder) {
@@ -151,21 +179,7 @@ pub(super) fn records(folder: &Path) -> Result<Vec<Value>> {
         if !valid_id(&id) {
             continue;
         }
-        let Some(mut row) = receipt(&child.path())? else { continue };
-        if row["phase"] == "error" && row.get("failure").is_none() {
-            let message = row["error"].as_str().unwrap_or("Rclone 执行失败。");
-            let code = match message {
-                "目标已有同名文件，原文件已保留。可改用其他目标目录。" => "conflict",
-                "无法确认 SSH 主机密钥。请在设备页核对目标设备和配对后再重试。"
-                | "无法确认 SSH 主机密钥。请在设备页核对目标设备的连接身份后重试。" => "host_key",
-                "此 Rclone 版本缺少复制所需的临时写入支持。请使用节点随包的 Rclone 或升级 PATH 中的版本。" => "unsupported_version",
-                "复制进程已中断。已写入的文件保留，可查看文件明细。" => "interrupted",
-                _ => "transfer_failed",
-            };
-            row["failure"] = json!({"code":code,"message":message});
-        }
-        row["id"] = json!(id);
-        rows.push(row);
+        if let Some(row)=record_at(folder,&id)?{rows.push(row);}
     }
     rows.sort_by(|a, b| {
         b["created"]
@@ -184,17 +198,22 @@ impl Runtime {
             state,
             prefix: OnceLock::new(),
             pool: rclone::Pool::default(),
+            sftp_paths: Default::default(),
             browse_cache: Default::default(),
             read_cache: Default::default(),
             remotes: Mutex::new(None),
+            cloud_revision: Mutex::new(None),
             capacities: Arc::default(),
             capacity_slots: AtomicUsize::new(0),
             finished: Mutex::new(Default::default()),
+            directory_changes: Mutex::new(Default::default()),
+            dispatch_pruned: Mutex::new(None),
             helper_recovery: Arc::default(),
             helper_checked: Mutex::new(None),
             helper_cursor: AtomicUsize::new(0),
             jobs: Mutex::new(()),
             closed: AtomicBool::new(false),
+            resource_stream: Mutex::new(None),
         }
     }
 
@@ -208,18 +227,28 @@ impl Runtime {
         Ok(self.prefix.get().unwrap())
     }
     pub fn copying(&self) -> Result<bool> {
-        Ok(records(&self.folder())?
-            .iter()
-            .any(|j| j["phase"] == "running"))
+        if records(&self.folder())?.iter().any(|j|j["phase"]=="running"){return Ok(true);}
+        if !self.state.join("storage-reservations").is_dir(){return Ok(false);}
+        let table=super::reservation::Table::open(&self.state)?;
+        table.reap(&self.state,&|g|self.resource_released(g))?;
+        table.busy()
     }
     pub fn reap(&self) {
-        // Recovery/cancellation must advance without an open storage panel.
-        let _ = self.status();
+        // Recover workers and settle expired reads in one scan. Progress logs
+        // and the panel JSON are only needed on a status request.
+        let _ = self.reap_transfers(Duration::from_secs(120));
+        if self.state.join("storage-dispatch-in").is_dir(){
+            let mut last=self.dispatch_pruned.lock().unwrap();
+            if last.is_none_or(|t|t.elapsed()>=Duration::from_secs(60)){
+                *last=Some(Instant::now());
+                drop(last);
+                let _=self.prune_dispatch_inbound();
+            }
+        }
         self.pool.reap();
+        self.sftp_paths.reap();
         self.read_cache.reap();
-        // A reader waits at most fifteen seconds. Older terminal receipts can
-        // be recovered after a timeout or a node restart, after settling bytes.
-        let _ = self.reap_reads(Duration::from_secs(120));
+        if self.state.join("storage-reservations").is_dir() {if let Ok(table)=super::reservation::Table::open(&self.state){let _=table.reap(&self.state,&|g|self.resource_released(g));}}
     }
     pub fn recover_helpers(&self, host: &impl Host) {
         if self.closed.load(Ordering::Acquire) || self.helper_recovery.load(Ordering::Acquire) { return; }
@@ -265,12 +294,24 @@ impl Runtime {
         });
     }
 
+    pub(crate) fn start_resource_stream(&self)->Result<()>{
+        let mut stream=self.resource_stream.lock().unwrap();
+        if stream.is_none()&&super::reservation::server().is_some(){
+            *stream=Some(super::resource_stream::Server::start(&self.state)?);
+        }
+        Ok(())
+    }
+    pub(crate) fn resource_stream_port(&self)->Option<u16>{
+        self.resource_stream.lock().unwrap().as_ref().map(|s|s.port())
+    }
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.resource_stream.lock().unwrap().take();
         self.read_cache.clear();
         self.browse_cache.clear();
         self.cancel_reads(None);
         self.pool.close();
+        self.sftp_paths.close();
     }
     pub fn forget(&self, endpoint: &str) {
         let source = format!("peer/{endpoint}");
@@ -278,8 +319,27 @@ impl Runtime {
         self.browse_cache.forget(&source);
         self.cancel_reads(Some(&source));
         self.pool.forget(&source);
+        self.sftp_paths.forget(endpoint);
     }
-    pub(super) fn invalidate(&self, row: &Value) {
+    /// A remote writer need not have a job in this node's own transfer
+    /// table. Invalidate its actual physical directory after the last
+    /// managed session ends, then publish a small idempotent UI notification.
+    pub(crate) fn resource_released(&self,grant:&super::reservation::Grant){
+        if !grant.used{return;}
+        for (i,claim) in grant.claims.iter().enumerate().filter(|(_,c)|c.write){
+            self.browse_cache.invalidate_native(&claim.path);
+            let Some(parent)=claim.path.parent()else{continue;};
+            let event=json!({"id":format!("{}:{i}",grant.id),
+                "destination":{"source":"local","path":parent},"target":claim.path,"directory":true});
+            let mut changes=self.directory_changes.lock().unwrap();
+            if !changes.iter().any(|v|v["id"]==event["id"]){
+                changes.push_back(event);
+                while changes.len()>32{changes.pop_front();}
+            }
+        }
+    }
+
+    pub(crate) fn invalidate(&self, row: &Value) {
         invalidate(&self.browse_cache, &self.capacities, row)
     }
     pub(super) fn wait_for_transfer(&self, mut child: std::process::Child, row: Value) {
@@ -478,59 +538,92 @@ impl Runtime {
         Ok(json!({"entries":rows,"next":null}))
     }
 
-    pub fn status(&self) -> Result<Value> {
-        let folder = self.folder();
-        let mut jobs = records(&folder)?;
-        jobs.retain(|row| row["purpose"] != "read");
+    fn project_record(&self,row:&mut Value)->Result<()>{
+        if let Some(fields) = row.as_object_mut() {
+            fields.remove("source_identity");
+            fields.remove("target_identity");
+            fields.remove("source_proof_parent");
+        }
+        if row["phase"] != "running" {return Ok(());}
+        let job = self.folder().join(row["id"].as_str().unwrap_or(""));
+        if let Ok(mut file) = File::open(job.join("transfer.log")) {
+            let len = file.seek(SeekFrom::End(0))?;
+            file.seek(SeekFrom::Start(len.saturating_sub(32768)))?;
+            let mut bytes = Vec::new();
+            file.take(32768).read_to_end(&mut bytes)?;
+            for line in bytes.rsplit(|&b| b == b'\n') {
+                let Ok(event) = serde_json::from_slice::<Value>(line) else {
+                    continue;
+                };
+                if let Some(stats) = (if row["mode"] == "native" && event["nativeStats"].is_object() {
+                    &event["nativeStats"]
+                } else { &event["stats"] }).as_object() {
+                    row["bytes"] = stats.get("bytes").cloned().unwrap_or(json!(0));
+                    row["total"] = stats.get("totalBytes").cloned().unwrap_or(json!(0));
+                    row["speed"] = stats.get("speed").cloned().unwrap_or(Value::Null);
+                    if matches!(event["weviaStage"].as_str(), Some("upload" | "materialize")) {
+                        row["stage"] = event["weviaStage"].clone();
+                    }
+                    break;
+                }
+            }
+        }
+        if job.join("archive.sent").is_file() {
+            row["stage"] = json!("materialize");
+        }
+        Ok(())
+    }
+
+    /// A task-specific lookup should not parse every transfer log or be
+    /// blocked by an unrelated damaged historical receipt.
+    pub(crate) fn task_snapshot(&self,id:&str)->Result<Option<Value>>{
+        let Some(mut row)=record_at(&self.folder(),id)? else{return Ok(None);};
+        if row["purpose"]=="read"{return Ok(None);}
+        if row["phase"]!="running"{
+            let mut finished=self.finished.lock().unwrap();
+            if !finished.contains(id){
+                self.remember_dispatch_terminal(&row)?;
+                self.invalidate(&row);
+                finished.insert(id.to_owned());
+            }
+        }
+        self.project_record(&mut row)?;
+        Ok(Some(row))
+    }
+
+    fn observe_finished(&self, jobs: &[Value]) -> Result<()> {
         let mut finished = self.finished.lock().unwrap();
         let mut current = std::collections::HashSet::new();
-        for row in jobs.iter().filter(|j| j["phase"] != "running") {
+        for row in jobs.iter().filter(|j| j["phase"] != "running" && j["purpose"] != "read") {
             if let Some(id) = row["id"].as_str() {
                 if !finished.contains(id) {
+                    self.remember_dispatch_terminal(row)?;
                     self.invalidate(row);
                 }
                 current.insert(id.to_owned());
             }
         }
         *finished = current;
-        drop(finished);
-        for row in &mut jobs {
-            if let Some(fields) = row.as_object_mut() {
-                fields.remove("source_identity");
-                fields.remove("target_identity");
-                fields.remove("source_proof_parent");
-            }
-            if row["phase"] != "running" {
-                continue;
-            }
-            let job = folder.join(row["id"].as_str().unwrap_or(""));
-            if let Ok(mut file) = File::open(job.join("transfer.log")) {
-                let len = file.seek(SeekFrom::End(0))?;
-                file.seek(SeekFrom::Start(len.saturating_sub(32768)))?;
-                let mut bytes = Vec::new();
-                file.take(32768).read_to_end(&mut bytes)?;
-                for line in bytes.rsplit(|&b| b == b'\n') {
-                    let Ok(event) = serde_json::from_slice::<Value>(line) else {
-                        continue;
-                    };
-                    if let Some(stats) = (if row["mode"]=="native" && event["nativeStats"].is_object() {
-                        &event["nativeStats"]
-                    } else { &event["stats"] }).as_object() {
-                        row["bytes"] = stats.get("bytes").cloned().unwrap_or(json!(0));
-                        row["total"] = stats.get("totalBytes").cloned().unwrap_or(json!(0));
-                        row["speed"] = stats.get("speed").cloned().unwrap_or(Value::Null);
-                        if matches!(event["weviaStage"].as_str(), Some("upload" | "materialize")) {
-                            row["stage"] = event["weviaStage"].clone();
-                        }
-                        break;
-                    }
-                }
-            }
-            if job.join("archive.sent").is_file() {
-                row["stage"] = json!("materialize");
-            }
-        }
-        Ok(json!({"jobs":jobs}))
+        Ok(())
+    }
+
+    pub(super) fn reap_transfers(&self, read_age: Duration) -> Result<()> {
+        let guard = self.jobs.lock().unwrap();
+        let rows = records(&self.folder())?;
+        let cleanup = self.reap_reads_locked(&rows, read_age);
+        drop(guard);
+        self.observe_finished(&rows)?;
+        cleanup
+    }
+
+    pub fn status(&self) -> Result<Value> {
+        let mut jobs = records(&self.folder())?;
+        jobs.retain(|row| row["purpose"] != "read");
+        self.observe_finished(&jobs)?;
+        for row in &mut jobs {self.project_record(row)?;}
+        let mut status = json!({"directory_changes":*self.directory_changes.lock().unwrap()});
+        status["jobs"] = Value::Array(jobs);
+        Ok(status)
     }
 
     pub fn operate(&self, host: &impl Host, request: &Value) -> Result<Value> {
@@ -586,6 +679,9 @@ impl Runtime {
                     self.remotes(&exe, false)?.iter().any(|n| n == name),
                     "找不到这个 Rclone 云盘。"
                 );
+                if let Some(revision)=request["cloud_revision"].as_str() {
+                    self.check_cloud_revision(&exe,revision)?;
+                }
                 if op == "storage-cloud-policy" {
                     self.ledger.lock().unwrap().save(name, &request["policy"])?;
                     Ok(json!({"accepted":true}))
@@ -598,8 +694,10 @@ impl Runtime {
                 }
             }
             Some("storage-status") => self.status(),
-            Some("storage-results") => self.results(request),
+            Some("storage-transfer-record") => self.transfer_record(request),
+            Some("storage-results") => {self.verify_transfer_owner(request)?;self.results(request)},
             Some("storage-cancel") => {
+                self.verify_transfer_owner(request)?;
                 let job = self.job(&request["job"])?;
                 if receipt(&job)?.context("找不到复制任务。")?["phase"] == "running" {
                     OpenOptions::new()
@@ -644,6 +742,36 @@ impl Drop for Slot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_recovery_settles_reads_and_keeps_progress_for_status() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let rt = Runtime::new(temp.path().into(), temp.path().into());
+        let job = |id: char, row: Value| -> Result<PathBuf> {
+            let path = rt.folder().join(id.to_string().repeat(32));
+            fs::create_dir_all(&path)?;
+            fs::write(path.join("job.json"), serde_json::to_vec(&row)?)?;
+            Ok(path)
+        };
+        let read = job('a', json!({"purpose":"read","phase":"complete","created":1}))?;
+        let copy = job('b', json!({"phase":"running","created":now(),"started":true,
+            "lifetime_version":1,"source_identity":"private"}))?;
+        let worker = File::create(copy.join("worker.lock"))?;
+        worker.lock()?;
+        fs::write(copy.join("transfer.log"), b"{\"stats\":{\"bytes\":27,\"totalBytes\":53}}\n")?;
+        rt.reap();
+        assert!(!read.exists());
+        let status = rt.status()?;
+        let jobs = status["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["bytes"], 27);
+        assert!(jobs[0].get("source_identity").is_none());
+        drop(worker);
+        rt.reap();
+        assert_eq!(crate::node::json_file(&copy.join("job.json"))?["failure"]["code"], "interrupted");
+        assert!(rt.finished.lock().unwrap().contains(&"b".repeat(32)));
+        Ok(())
+    }
 
     #[test]
     fn internal_read_does_not_invalidate_cloud_capacity() {

@@ -47,6 +47,7 @@ class PublishPackageTest(unittest.TestCase):
                 archive.writestr(f'app/tool-bin/{native_target}/{name}', b'upstream license or source fixture')
             archive.writestr('app/build.json', json.dumps({'platform': native_target,
                 'version': self.release['version'], 'components': {'pigeons': {'revision': publish.PIGEONS_REVISION}}}))
+            archive.writestr(f'app/tool-bin/{native_target}/weviar-pigeons{suffix}', b'network fixture')
 
     def test_only_stable_version_increases_are_selected(self):
         for before, after, expected in [('0.8.30', '0.9.0', True), ('0.9.9', '0.9.10', True),
@@ -63,6 +64,15 @@ class PublishPackageTest(unittest.TestCase):
         lines = (self.packages / 'SHA256SUMS').read_text(encoding='utf-8').splitlines()
         actual = {line.split('  ')[1]: line.split('  ')[0] for line in lines}
         self.assertEqual(actual, expected)
+
+    def test_alpha_increases_can_promote_to_the_same_stable_version(self):
+        chain = ['0.9.6', '0.9.7-alpha.2', '0.9.7-alpha.10', '0.9.7']
+        for before, after in zip(chain, chain[1:]):
+            self.assertTrue(publish.release_bumped({'version': before}, {'version': after}))
+        self.assertEqual(publish.alpha_checks({'alpha_checks': ['sftp', 'updates']}), ['sftp', 'updates'])
+        for invalid in ([], ['sftp', 'sftp'], ['unknown']):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                publish.alpha_checks({'alpha_checks': invalid})
 
     def test_missing_or_unexpected_assets_are_rejected(self):
         extra = self.packages / 'another-version.zip'

@@ -5,7 +5,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::json;
 use std::{fs, io::{self, Read, Write}, mem, os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf}, ptr, time::{Duration, Instant}};
-use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions}};
+use crate::peer_control::{self, FORWARD_MAGIC, FORWARD_TOKEN_BYTES};
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::{
@@ -153,9 +155,104 @@ pub fn relay(port: u16) -> Result<()> {
     Ok(())
 }
 
+fn forward_path(port: u16) -> Result<PathBuf> {
+    ensure!(port != 0, "管理端口无效。");
+    Ok(crate::console::runtime()?.join(format!("node-management-forward-{port}.json")))
+}
+
+/// This descriptor is obtainable only from the serving account's private
+/// runtime via the existing strictly authenticated SSH helper.
+pub fn forward_info(port: u16) -> Result<serde_json::Value> {
+    let value = crate::console::read_private(&forward_path(port)?)?;
+    peer_control::WindowsForward::parse(&serde_json::to_vec(&value)?)?;
+    Ok(value)
+}
+
+pub(super) struct Forward {
+    pub(super) listener: TcpListener,
+    pub(super) token: [u8; FORWARD_TOKEN_BYTES],
+    pub(super) name: String,
+    locator: PathBuf,
+}
+
+impl Forward {
+    fn bind(port: u16, name: &str) -> Result<Self> {
+        let listener = super::http::windows_socket::listen(0)?;
+        listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(listener)?;
+        let mut token = [0; FORWARD_TOKEN_BYTES];
+        getrandom::getrandom(&mut token).map_err(|e| anyhow!("{e}"))?;
+        let locator = forward_path(port)?;
+        crate::console::write_private_record(&locator, &json!({
+            "port": listener.local_addr()?.port(),
+            "token": URL_SAFE_NO_PAD.encode(token)
+        }))?;
+        Ok(Self { listener, token, name: name.to_owned(), locator })
+    }
+
+    pub(super) async fn bridge(mut socket: TcpStream, token: [u8; FORWARD_TOKEN_BYTES],
+        name: String) -> Result<()> {
+        use windows_sys::Win32::{
+            Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY},
+            Storage::FileSystem::SECURITY_IDENTIFICATION,
+        };
+        use tokio::time::{sleep, timeout};
+        super::http::windows_socket::private(&socket)?;
+        socket.set_nodelay(true)?;
+        timeout(Duration::from_secs(5), async {
+            let mut magic = [0; 4];
+            let mut client = [0; 32];
+            let mut server = [0; 32];
+            socket.read_exact(&mut magic).await?;
+            ensure!(&magic == FORWARD_MAGIC, "管理转发协议无效。");
+            socket.read_exact(&mut client).await?;
+            getrandom::getrandom(&mut server).map_err(|e| anyhow!("{e}"))?;
+            socket.write_all(&server).await?;
+            socket.write_all(&peer_control::forward_proof(&token, b'S', &client, &server)).await?;
+            let mut proof = [0; 32];
+            socket.read_exact(&mut proof).await?;
+            ensure!(peer_control::verify_forward_proof(&token, b'C', &client, &server, &proof),
+                "管理转发认证失败。");
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+        // The loopback listener is not a management endpoint on its own.
+        // Keep the existing account SID DACL and verify the actual pipe owner.
+        let mut pipe = timeout(Duration::from_secs(5), async {
+            loop {
+                match ClientOptions::new().security_qos_flags(SECURITY_IDENTIFICATION).open(&name) {
+                    Ok(pipe) => return Ok(pipe),
+                    Err(e) if e.raw_os_error().is_some_and(|n|
+                        matches!(n as u32, ERROR_PIPE_BUSY | ERROR_FILE_NOT_FOUND)) => {
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }).await??;
+        ensure!(crate::system::handle_owned_by_current_user(&pipe)?, "管理管道所有者不匹配。");
+        timeout(Duration::from_secs(5), socket.write_all(FORWARD_MAGIC)).await??;
+        // The original bounded HTTP/1 parser and route restriction remain at
+        // the real named-pipe endpoint. No additional request protocol.
+        let (mut input, mut output) = socket.split();
+        let (mut pipe_input, mut pipe_output) = tokio::io::split(&mut pipe);
+        tokio::select! {
+            result = tokio::io::copy(&mut input, &mut pipe_output) => { result?; }
+            result = tokio::io::copy(&mut pipe_input, &mut output) => { result?; }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.locator);
+    }
+}
+
 pub(super) struct Listener {
     locator: PathBuf,
     binding: Option<Binding>,
+    pub(super) forward: Option<Forward>,
     name: String,
     sid: String,
     server: NamedPipeServer,
@@ -181,11 +278,20 @@ impl Listener {
                 None
             }
         };
-        Ok(Self { locator, binding, name, sid, server })
+        let forward = if binding.is_some() {
+            match Forward::bind(port, &name) {
+                Ok(forward) => Some(forward),
+                Err(e) => {
+                    eprintln!("Windows 管理转发不可用：{e}");
+                    None
+                }
+            }
+        } else { None };
+        Ok(Self { locator, binding, forward, name, sid, server })
     }
 
     pub(super) fn version(&self) -> u8 {
-        if self.binding.is_some() { 2 } else { 1 }
+        if self.forward.is_some() { 3 } else if self.binding.is_some() { 2 } else { 1 }
     }
 
     pub(super) async fn connect(&self) -> io::Result<()> {
@@ -201,5 +307,65 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.locator);
+    }
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn forward_preserves_pipe_owner_and_reuses_one_connection() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut random = [0; 16];
+            getrandom::getrandom(&mut random).unwrap();
+            let name = format!(r"\\.\pipe\wevia-test-{}", URL_SAFE_NO_PAD.encode(random));
+            let sid = crate::system::current_user_sid().unwrap();
+            let mut pipe = instance(&name, &sid, true).unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let token = [7; FORWARD_TOKEN_BYTES];
+            let bridge = tokio::spawn(Forward::bridge(socket, token, name));
+            let nonce = [1; 32];
+            client.write_all(FORWARD_MAGIC).await.unwrap();
+            client.write_all(&nonce).await.unwrap();
+            let mut server = [0; 32];
+            let mut proof = [0; 32];
+            client.read_exact(&mut server).await.unwrap();
+            client.read_exact(&mut proof).await.unwrap();
+            assert!(peer_control::verify_forward_proof(&token, b'S', &nonce, &server, &proof));
+            client.write_all(&peer_control::forward_proof(&token, b'C', &nonce, &server)).await.unwrap();
+            pipe.connect().await.unwrap();
+            let mut ack = [0; 4];
+            client.read_exact(&mut ack).await.unwrap();
+            assert_eq!(&ack, FORWARD_MAGIC);
+            for (request, reply) in [(b"one", b"ONE"), (b"two", b"TWO")] {
+                client.write_all(request).await.unwrap();
+                let mut received = [0; 3];
+                pipe.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, request);
+                pipe.write_all(reply).await.unwrap();
+                client.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, reply);
+            }
+            drop(client);
+            bridge.await.unwrap().unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_forward_token_is_rejected_before_pipe_access() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let bridge = tokio::spawn(Forward::bridge(socket, [7; FORWARD_TOKEN_BYTES],
+            "no-such-test-pipe".into()));
+        client.write_all(FORWARD_MAGIC).await.unwrap();
+        client.write_all(&[1; 32]).await.unwrap();
+        let mut challenge = [0; 64];
+        client.read_exact(&mut challenge).await.unwrap();
+        client.write_all(&[0; 32]).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(2), bridge).await.unwrap().unwrap().is_err());
     }
 }

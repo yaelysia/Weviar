@@ -63,6 +63,8 @@ class NodePerformanceTest(unittest.TestCase):
         self.stack.callback(self.node.panel_events.close)
 
     def test_probe_directory_and_authorized_management_share_one_ssh_channel(self):
+        # Legacy Python compatibility adapter: this is not the native N3 pool.
+        # The Rust two-lane contract is tested in test_native_http and peer_control.rs.
         peer = wb.Node(self.root / 'peer', restore=False)
         self.stack.callback(peer.executor.shutdown)
         self.stack.callback(peer.peer_control.close)

@@ -22,7 +22,7 @@ fn drive(s: &str) -> Option<(char, &str)> {
     }
 }
 
-fn posix_normal(path: &str) -> String {
+pub(super) fn posix_normal(path: &str) -> String {
     let absolute = path.starts_with('/');
     let slash = if path.starts_with("//") && !path.starts_with("///") {
         "//"
@@ -188,6 +188,9 @@ fn resolve_path(
     let alias = match kind {
         "remote" if rclone::valid_remote(key) => {
             ensure!(names.iter().any(|n| n == key), "找不到这个 Rclone 远端。");
+            if let Some(revision)=v.get("cloud_revision") {
+                rt.check_cloud_revision(&rt.program()?,revision.as_str().context("云盘配置代次无效。")?)?;
+            }
             key.to_owned()
         }
         "peer"

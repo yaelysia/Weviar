@@ -248,6 +248,7 @@ pub mod peer_directory;
 pub mod capabilities;
 
 pub mod terminal_client;
+pub mod terminal_shell;
 
 pub mod terminal_agent;
 

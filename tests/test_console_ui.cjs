@@ -80,12 +80,13 @@ async function exerciseNode() {
                 value = {sessions: listMode === 'empty' ? [] : sessions};
             }
             else if (p.action === 'terminal') value = {launched: false, ssh_command: launchCommand};
+            else if (p.action === 'terminal-shells') value = {wsl_distributions:['Ubuntu','Debian'], persistent_wsl:true};
             else if (p.action === 'claude-open') value = {url: 'http://127.0.0.1:18776/'};
             else if (p.action === 'mesh-retire') { check(p.incarnation === 'v1' && p.endpoint === peerId, 'wrong retirement subject'); }
             else if (p.action === 'check') value = {accepted: true};
             else if (p.action === 'exit-node') return new Response(JSON.stringify({error: '正在安装更新'}), {status: 400});
             else if (p.action === 'terminal-new') {
-                const session = {id: secondId, pid: 25001, attached: false};
+                const session = {id: secondId, pid: 25001, attached: false, wsl_distribution:p.wsl_distribution};
                 sessions = [session, ...sessions]; value = {session};
             } else if (p.action === 'terminal-attach') value = {launched: false, ssh_command: 'ssh -F fixture peer attach ' + p.session_id};
             else if (p.action === 'terminal-close') sessions = sessions.filter(s => s.id !== p.session_id);
@@ -195,6 +196,7 @@ async function exerciseNode() {
     await until(() => opened === 'http://127.0.0.1:18776/' && !operation, 'local Claude console did not use returned URL');
     check(calls.filter(p => p.action === 'claude-open').length === 1
         && calls.find(p => p.action === 'claude-open').endpoint === 'local', 'settings launched wrong console');
+    check(!$id('workspace-tabs').querySelector('[data-key="claude:local"]'), 'Claude console created a redundant workspace tab');
     clickText(nav, '本机设置');
     category('织域更新').click();
     check(!$id('wevia-update-install').hidden && $id('wevia-installed-version').textContent.includes('0.8.7'), 'update controls lost');
@@ -258,13 +260,82 @@ async function exerciseNode() {
     confirmAction();
     await until(() => !$id('work-sessions').textContent.includes('25001') && !operation, 'close did not remove the selected session');
     check(calls.some(p => p.action === 'terminal-close' && p.session_id === secondId), 'closed the wrong session');
+    peer.result.node.platform = 'windows';
+    peer.result.node.capabilities = [...caps, 'terminal.wsl.v1'];
+    await load();
+    const shellDialog = $id('terminal-shell-dialog'), shellSelect = $id('terminal-shell-select');
+    clickText($id('work-actions'), '新建终端');
+    await until(() => shellDialog.open, 'WSL choice missing for persistent terminal');
+    check(shellSelect.value === '' && [...shellSelect.options].map(o => o.value).join(',') === ',Ubuntu,Debian', 'terminal picker did not offer native and both WSL choices');
+    shellSelect.value = 'Debian';
+    clickText(shellDialog, '打开');
+    await until(() => !operation && $id('work-sessions').textContent.includes('WSL Debian'), 'new WSL session missing from list');
+    check(calls.some(p => p.action === 'terminal-new' && p.endpoint === peerId && p.wsl_distribution === 'Debian'), 'persistent launch lost chosen distro');
+    device('Server').click();
+    clickText($id('capabilities'), '打开终端');
+    await until(() => shellDialog.open, 'WSL choice missing for SSH terminal');
+    shellSelect.value = 'Ubuntu';
+    clickText(shellDialog, '打开');
+    await until(() => !operation && calls.some(p => p.action === 'terminal' && p.wsl_distribution === 'Ubuntu'), 'SSH launch lost chosen distro');
+    const terminalCount = calls.filter(p => p.action === 'terminal').length;
+    $id('work-terminal-open').click();
+    await until(() => shellDialog.open, 'terminal picker did not reopen');
+    clickText(shellDialog, '打开');
+    await until(() => !operation && calls.filter(p => p.action === 'terminal').length === terminalCount + 1, 'native choice did not open');
+    check(calls.filter(p => p.action === 'terminal').at(-1).wsl_distribution === undefined, 'native choice carried a WSL distro');
     check(nav.getBoundingClientRect().top === topRect.top && nav.getBoundingClientRect().height === topRect.height, 'work view moved the header');
     check(new Set([...document.querySelectorAll('[id]')].map(el=>el.id)).size === document.querySelectorAll('[id]').length, 'duplicate control IDs');
 }
 
+async function exerciseClaudeReload(){
+    const restored=sessionStorage.getItem('reload-check');
+    let sends=0;
+    window.fetch=async (url,options={})=>{
+        const body=options.body?JSON.parse(options.body):{};
+        const path=new URL(url,'https://fixture.invalid').pathname;
+        let data={};
+        if(path==='/api/projects')data={projects:[{id:'active',name:'检查',workspace:'/fixture'}],selected:'active'};
+        if(path==='/api/sessions'||path==='/api/cc-running')data={sessions:[]};
+        if(path==='/api/cc-open')data={session:body.session,terminal:'pinned'};
+        if(path==='/api/cc-messages')data={messages:[],source:null,before:0,after:0};
+        if(body.action==='screen')data={rows:30,cols:100,revision:1,screen:'',prompt_ready:true};
+        if(body.action==='message'){
+            sends++;
+            data={accepted:true,cursor:{source:null,after:0}};
+        }
+        return {ok:true,json:async()=>data};
+    };
+    await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
+    async function until(check){
+        for(let n=0;n<120;n++){if(check())return;await new Promise(resolve=>setTimeout(resolve,10))}
+        throw Error('刷新会话等待超时');
+    }
+    if(!restored){
+        await until(()=>!$('new-session').disabled);
+        $('new-session').click();
+        await until(()=>chat?.ready);
+        editor.value='被 Hook 拦住的消息';editor.dispatchEvent(new Event('input'));
+        await sendChat();
+        if(sends!==1||editor.value)throw Error('合成提交失败');
+        editor.value='接着写的新草稿';editor.dispatchEvent(new Event('input'));
+        sessionStorage.setItem('reload-check',chat.session);
+        location.reload();
+        await new Promise(()=>{});
+    }
+    await until(()=>chat?.ready);
+    if(chat.session!==restored||sends||editor.value!=='接着写的新草稿'||$('pending').hidden||
+        !$('pending').textContent.includes('被 Hook 拦住的消息'))throw Error('刷新丢失待确认消息、覆盖新草稿或自动重发');
+}
+
 async function exerciseClaude() {
     const byId = id => document.getElementById(id);
-    let registered = false, opened;
+    let registered = false, opened, holdWrite, failWrite=false, failOpen=true, reads=0;
+    const writes=[], submissions=[];
+    let menu=false, screenRevision=1, confirmed=false, moved=false;
+    const existing='12345678-1234-4321-abcd-123456789012';
+    const missed={event:'issues',repo:'test/repo',issue:{number:8},action:'opened',sequence:7,
+        attempt:'try-one',delivery_id:'test-delivery',purpose:'测试通知'};
+    let reviews=[missed],reviewCalls=[];
     window.fetch = async (url, options={}) => {
         const u = new URL(url, 'https://fixture.invalid');
         const body = options.body ? JSON.parse(options.body) : null;
@@ -278,9 +349,44 @@ async function exerciseClaude() {
             registered = true;data = {id:'fixture'};
         } else if (u.pathname === '/api/projects') {
             data = {projects:registered?[{id:'fixture',workspace:'/exec/项目甲',name:'项目甲'}]:[],selected:'fixture'};
-        } else if (u.pathname === '/api/sessions') data = {sessions:[]};
-        else if (u.pathname === '/api/cc-open') {opened=body;data={terminal:'fixture-pty',session:body.session};}
-        else if (u.pathname === '/api/cc-terminal' && body.action==='screen') data={revision:1,rows:30,cols:100,screen:'Claude Code'};
+            if(moved)data.projects.push({id:'new-path',workspace:'/exec/项目乙',name:'项目乙'});
+        } else if (u.pathname === '/api/sessions') data = {sessions:[
+            {session_id:existing,title:'持续监听 GitHub',cwd:'/exec/项目甲'},
+            {session_id:'finished',title:'其他历史会话'}]};
+        else if(u.pathname==='/api/cc-running')data={sessions:[
+            {project:moved?'new-path':'fixture',session_id:existing,terminal:'fixture-pty',title:'持续监听 GitHub',cwd:'/exec/项目甲',status:'idle'}]};
+        else if(u.pathname==='/api/cc-notifications'){
+            const rows=u.searchParams.get('session')===existing?reviews:[];
+            data={listening:2,count:rows.length,pending:0,reviews:rows};
+        }
+        else if(u.pathname==='/api/cc-terminal' && body.action==='review-notification'){
+            reviewCalls.push(body);
+            if(body.decision==='retry')reviews=[];
+            data={status:reviews.length?'review':'unconfirmed'};
+        }
+        else if(u.pathname==='/api/cc-messages'){
+            data={source:'fixture',before:0,after:2,messages:[
+                {id:'1',kind:'user',text:'在本地编辑\n第二行',position:0},
+                {id:'2',kind:'assistant',text:'**原生历史**\n\n<script>alert(1)<\/script>\n\n~~~sh\npwd\n~~~'},
+                {id:'tool1',kind:'tool',text:'Read'},{id:'tool2',kind:'tool',text:'Bash'}
+            ]};
+            if(confirmed)data.messages.push({id:'3',kind:'user',text:'在本地编辑\n第二行',position:2});
+        }
+        else if (u.pathname === '/api/cc-open') {
+            if(failOpen)throw Error('另一个 Claude 终端');
+            opened=body;data={terminal:'fixture-pty',session:body.session,project:moved?'new-path':body.id};
+        }
+        else if (u.pathname === '/api/cc-terminal' && body.action==='screen') {
+            reads++;data={revision:screenRevision,rows:30,cols:100,prompt_ready:!menu,
+                screen:menu?'Select model · Enter to confirm':'Claude Code'};
+        } else if(u.pathname==='/api/cc-terminal' && body.action==='message'){
+            submissions.push(body);
+            data={accepted:true,cursor:{source:'fixture',after:2}};
+        } else if (u.pathname === '/api/cc-terminal' && body.action==='write') {
+            writes.push(body);
+            if(holdWrite)await holdWrite;
+            if(failWrite)throw Error('fixture connection lost');
+        }
         else if (u.pathname === '/api/cc-files') data=[];
         return {ok:true,json:async()=>data};
     };
@@ -296,13 +402,123 @@ async function exerciseClaude() {
     byId('choose-folder').click();
     await until(()=>registered && !byId('new-session').disabled,'登记失败');
     byId('new-session').click();
+    await until(()=>byId('error').textContent.includes('另一个 Claude 终端'),'缺少占用提示');
+    if(byId('terminal-status').textContent.includes('正在打开'))throw Error('打开失败后仍在等待');
+    failOpen=false;
+    byId('new-session').click();
     await until(()=>opened && !byId('attach').disabled,'新终端没有启动');
     if(!opened.session || !opened.new || opened.id!=='fixture')throw Error('启动参数错误');
+    await until(()=>byId('running-sessions').textContent.includes('持续监听 GitHub'),'没有列出运行中的会话');
+    byId('running-sessions').querySelector('button').click();
+    await until(()=>opened.session===existing&&!opened.new&&!byId('attach').disabled,'没有接回运行中的原会话');
+    await until(()=>!byId('review-row').hidden,'遗漏待核对通知');
+    if(byId('history').textContent.includes('持续监听 GitHub'))throw Error('运行中的会话在侧栏重复出现');
+    byId('review-open').click();
+    const reviewList=byId('review-list');
+    if(!reviewList.textContent.includes('test/repo · Issue #8'))throw Error('无法识别待核对的事件');
+    const reviewBtn=label=>[...reviewList.querySelectorAll('button')].find(b=>b.textContent===label);
+    reviewBtn('重新核对').click();
+    await until(()=>byId('review-results').textContent.includes('暂时没有')&&!reviewBtn('补发一次').disabled,'未重新核对回执');
+    window.confirm=()=>false;
+    reviewBtn('补发一次').click();
+    await Promise.resolve();
+    if(reviewCalls.length!==1)throw Error('未确认就补发');
+    window.confirm=()=>true;
+    reviewBtn('补发一次').click();
+    await until(()=>byId('review-row').hidden,'已处理通知仍然显示');
+    const retry=reviewCalls[1];
+    if(retry.decision!=='retry'||retry.attempt!=='try-one'||retry.sequence!==7||retry.session!==existing||
+        retry.terminal!=='fixture-pty'||retry.id!=='fixture')throw Error('补发请求没有锁定原事件和会话');
+    byId('notification-dialog').close();
+    byId('session-browser').click();
+    const search=byId('session-search');
+    search.value='GitHub';search.dispatchEvent(new Event('input'));
+    if(byId('session-search-results').querySelectorAll('button').length!==1)throw Error('旧版会话历史搜索失效');
+    byId('sessions-dialog').close();
+    await until(()=>byId('messages').querySelector('.body strong')?.textContent==='原生历史','原生历史没有渲染');
+    if(byId('messages').querySelector('script')||!byId('native-panel').inert)throw Error('历史展示不安全，或默认展开了原生交互');
+    if(!byId('messages').querySelector('.code-block .copy-button')||
+        byId('messages').querySelectorAll('details.tool-group .tool').length!==2)throw Error('缺少复制代码或工具明细');
+    if(byId('message-form').getBoundingClientRect().right>innerWidth||
+        byId('send-button').getBoundingClientRect().bottom>innerHeight)throw Error('发送区域溢出');
+    const editor=byId('message-input');
+    editor.value='在本地编辑\n第二行';editor.dispatchEvent(new Event('input'));
+    editor.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true}));
+    editor.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',shiftKey:true}));
+    await Promise.resolve();
+    if(writes.length||submissions.length)throw Error('本地编辑或输入法确认触发终端按键');
+    byId('send-button').click();
+    await until(()=>!editor.value && submissions.length===1,'聊天提交失败');
+    if(submissions[0].text!=='在本地编辑\n第二行'||submissions[0].session!==opened.session)throw Error('提交内容或会话错误');
+    if(byId('pending').hidden || !sessionStorage.getItem('cc:pending:fixture:'+existing))throw Error('入队就清掉了待确认草稿');
+    editor.value='另一条新草稿';editor.dispatchEvent(new Event('input'));
+    byId('new-session').click();
+    await until(()=>opened.session!==existing&&!byId('attach').disabled,'未切换到新会话');
+    if(editor.value||!byId('pending').hidden)throw Error('其他会话看到了待确认消息');
+    byId('running-sessions').querySelector('button').click();
+    await until(()=>opened.session===existing&&!byId('attach').disabled&&byId('messages').childElementCount,'未能重新接回');
+    if(editor.value!=='另一条新草稿'||byId('pending').hidden||submissions.length!==1)throw Error('旧同文消息误认回执，覆盖草稿或发生重发');
+    editor.value='';editor.dispatchEvent(new Event('input'));
+    byId('pending').querySelector('button').click();
+    await until(()=>editor.value===submissions[0].text,'Hook 未确认的消息无法取回');
+    if(submissions.length!==1)throw Error('取回自动重发');
+    byId('send-button').click();
+    await until(()=>!editor.value&&submissions.length===2,'取回草稿未能再次提交');
+    confirmed=true;
+    await readChat();
+    await until(()=>byId('pending').hidden,'新日志没有确认消息');
+    if(sessionStorage.getItem('cc:pending:fixture:'+existing))throw Error('确认后的待投递记录未清除');
+    menu=true;screenRevision++;refreshScreen();
+    await until(()=>!byId('native-panel').inert&&byId('translation').textContent.includes('模型选择'),'原生菜单没有中文说明');
+    if(byId('native-panel').getBoundingClientRect().bottom>byId('message-form').getBoundingClientRect().top)throw Error('原生菜单覆盖输入框');
+    menu=false;screenRevision++;refreshScreen();
+    await until(()=>byId('native-panel').inert,'菜单结束后没有回到聊天');
+    byId('show-terminal').click();
+    let release;
+    holdWrite=new Promise(resolve=>{release=resolve});
+    term.input('a');
+    for(const c of '中文bc')term.input(c);
+    for(let i=0;i<3;i++)term.input('\x7f');
+    term.input('\x1b[D');term.input('\x1b[D');term.input('\x1b[A');term.input('\r');term.input('\r');
+    if(writes.length!==1)throw Error('同一终端并发发送了按键');
+    const previousReads=reads;
+    await until(()=>reads>previousReads,'等待写回执时没有读取远端画面');
+    holdWrite=null;release();
+    const expected=['a','中文bc','\x7f'.repeat(3),'\x1b[D'.repeat(2),'\x1b[A','\r','\r'];
+    await until(()=>writes.length===expected.length,'按键尚未送达');
+    if(JSON.stringify(writes.map(w=>w.data))!==JSON.stringify(expected))throw Error('文字、退格、方向键或回车乱序');
+    const pasted='\x1b[200~'+'字🌿'.repeat(2300)+'\x1b[201~';
+    await write(pasted);
+    const chunks=writes.slice(expected.length).map(w=>w.data);
+    if(chunks.join('')!==pasted || chunks.some(c=>new TextEncoder().encode(c).length>8192
+        || /[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/.test(c)))throw Error('粘贴被拆坏');
+    holdWrite=new Promise(resolve=>{release=resolve});
+    failWrite=true;const count=writes.length;term.input('x');term.input('\r');
+    holdWrite=null;release();
+    await until(()=>byId('error').textContent.includes('输入交付未确认'),'断线未提示');
+    if(writes.length!==count+1)throw Error('交付未知后仍发送回车');
+    failWrite=false;
+    const oldSession=opened.session, beforeSwitch=writes.length;
+    holdWrite=new Promise(resolve=>{release=resolve});
+    const prior=write('r');term.input('\r');
+    byId('new-session').click();
+    await until(()=>opened.session!==oldSession && !byId('attach').disabled,'切换终端未完成');
+    holdWrite=null;release();await prior;
+    await write('p');
+    const switched=writes.slice(beforeSwitch);
+    if(switched.length!==2 || switched[0].session!==oldSession || switched[0].data!=='r'
+        || switched[1].session!==opened.session || switched[1].data!=='p')throw Error('切换会话后仍交付旧按键');
+    moved=true;
+    byId('running-sessions').querySelector('button').click();
+    await until(()=>byId('projects').value==='new-path'&&!byId('attach').disabled,'跨目录接回未加载新项目');
+    if(opened.terminal!=='fixture-pty'||!byId('project-path').textContent.includes('项目乙')||
+        new URL(location.href).searchParams.get('project')!=='new-path')throw Error('接回后仍绑定旧目录');
     byId('commands-open').click();
     byId('command-search').value='权限';
     byId('command-search').dispatchEvent(new Event('input'));
     if(!byId('command-list').children.length)throw Error('缺少原有中文命令说明');
-    if(!byId('attach').textContent.includes('当前电脑') || !byId('mention').textContent.includes('执行设备'))throw Error('附件来源不明确');
+    if(!byId('attach').title.includes('当前电脑') || !byId('mention').title.includes('执行设备'))throw Error('附件来源不明确');
+    if(!document.querySelector('.work-grid .evidence') || !document.querySelector('link[href$="desktop-ui.css"]'))throw Error('未复用旧版的会话详情和样式');
     const ids=[...document.querySelectorAll('[id]')].map(e=>e.id);
     if(ids.length!==new Set(ids).size)throw Error('重复控件');
 }
@@ -529,6 +745,8 @@ function browserCheck(t, file, exercise, claude = false, narrow = false) {
 }
 test('unified node workspace keeps existing operations and selected terminal identity', t=>browserCheck(t,'nodes.html',exerciseNode));
 test('Claude terminal uses the execution device folder picker and Chinese controls', t=>browserCheck(t,'cc.html',exerciseClaude,true));
+test('Claude terminal notification recovery and controls fit a narrow viewport', t=>browserCheck(t,'cc.html',exerciseClaude,true,true));
+test('Claude refresh preserves both the unconfirmed prompt and next draft without replay', t=>browserCheck(t,'cc.html',exerciseClaudeReload,true));
 test('unified node tables and operations fit a 360px viewport with the rail open', t=>browserCheck(t,'nodes.html',exerciseNode,false,true));
 
 test('remote management keeps the selected device and routes batch updates independently', t=>browserCheck(t,'nodes.html',exerciseManagement));

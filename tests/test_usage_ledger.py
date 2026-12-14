@@ -63,6 +63,30 @@ class UsageLedgerCheck(unittest.TestCase):
         value=self.scan();self.assertEqual(value['files'],1);self.assertEqual(value['invalid_lines'],1)
         self.assertEqual(self.period(value)['total_tokens'],1);self.assertTrue(self.period(value)['partial_coverage'])
 
+    def test_overlapping_periods_count_midnight_once_and_preserve_model_totals(self):
+        self.now = ledger.timestamp('2026-11-08T16:00:00Z')  # Monday midnight in Shanghai
+        self.quota['usage']['seven_day']['resets_at'] = '2026-11-15T16:00:00Z'
+        other = self.row('second', '2026-11-08T16:00:00Z', output_tokens=7)
+        other['message']['model'] = 'another'
+        self.write(self.row('oldest','2026-11-01T16:00:00Z',input_tokens=11),
+                   self.row('sunday','2026-11-08T15:59:59.999999Z',input_tokens=3),
+                   self.row('monday','2026-11-08T16:00:00Z',input_tokens=5), other,
+                   self.row('future','2026-11-08T16:00:00.000001Z',input_tokens=100))
+        value = self.scan()
+        for key in ('cycle','week','today'):
+            period = self.period(value, key)
+            self.assertEqual((period['messages'], period['total_tokens']), (2,12))
+            self.assertEqual([(m['model'],m['total_tokens']) for m in period['models']],
+                             [('another',7), ('fixture-model',5)])
+        week = self.period(value, 'seven_days')
+        self.assertEqual([(d['day'],d['total_tokens']) for d in week['days']],
+                         [('2026-11-02',11), ('2026-11-08',3), ('2026-11-09',12)])
+
+    def test_sum_larger_than_sqlite_integer_keeps_exact_counts(self):
+        self.write(self.row('one', input_tokens=2**62), self.row('two', input_tokens=2**62+1))
+        period = self.period(self.scan())
+        self.assertEqual((period['messages'], period['total_tokens']), (2, 2**63+1))
+
     def test_refresh_is_async_and_keeps_last_report_on_transport_failure(self):
         import threading
         from tests import test_dashboard as fixtures
