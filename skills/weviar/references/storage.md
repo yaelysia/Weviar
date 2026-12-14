@@ -11,6 +11,10 @@
 
 `create_directory(location,name)` 在本机或成员设备的已有目录下新建一个子目录。它不支持云盘、不递归创建，也不覆盖已有项。名称只传单个目录名。`browse_files(...,project_directory=true)` 可确认当前目录的原生路径，用于项目登记，见 [projects.md](projects.md)。
 
+### Windows 上的 WSL 项目
+
+从项目上下文取已登记的 WSL 目录的 `storage_location`，保留 `source`、`connection` 和 `native_path`，直接传给 `browse_files`。浏览子目录和读取文件用返回的路径。跨设备复制时，`copy_files` 自动选择 WSL 所属 Windows 节点执行，沿用原有任务回执和已有文件保护。不要将 UNC 路径改写成盘符路径或 Linux 绝对路径。所属端需公布 `storage.wsl-project.v1` 并能访问另一端。不同 Windows 节点各自持有的 WSL 目录之间暂不支持直接复制。
+
 ## 正文快照
 
 `get_file_info(location)` 查询单个文件的大小和修改时间。`read_file(location)` 读取最大 1 MiB 的 UTF-8 或带 BOM 的 UTF-16 文本。用条目返回的 `path` 构造文件位置，保留已有的 `object_id`、`path_error` 和远端 `connection`。普通本机路径直接读取，不依赖 Rclone；云盘、远端和特殊路径处理仍使用既有存储通道。

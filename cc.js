@@ -6,6 +6,7 @@ const time=value=>value?new Date(value).toLocaleString('zh-CN'):'';
 const current={usage_ledger:{}};
 const url=new URL(location.href);
 let project=url.searchParams.get('project')||'', opened=null, selection=0, listing=0, browsing=0;
+let connecting=false, settingsTarget=null;
 let folder=null, revision=null, inputQueue=null, projects=[];
 let screenTimer, nextScreenAt=Infinity, readingScreen=false, screenRequested=false, inputUntil=0;
 let historyRows=[], activeRows=[];
@@ -41,6 +42,9 @@ $('copy-session').onclick=()=>copyValue($('copy-session'),chat?.session);
 function query(path,params){return path+'?'+new URLSearchParams(params)}
 function terminalApi(target,action,extra={}){return request('/api/cc-terminal',{...target,action,...extra})}
 function resetView(){
+    connecting=false;
+    settingsTarget=null;
+    $('quota-settings').close();
     closeChat();
     selection++;opened=null;revision=null;term.reset();$('empty').hidden=false;$('title').textContent='选择会话';
     $('wait-row').hidden=true;
@@ -53,9 +57,10 @@ function setStatus(text,working=false){
     $('detail-status').dataset.working=String(working);
 }
 function setControls(){
-    for(const b of [...document.querySelectorAll('[data-command],[data-key]'),$('mention'),$('attach'),$('session-files'),$('stop'),$('show-terminal')])b.disabled=!opened;
+    for(const b of [...document.querySelectorAll('[data-command],[data-key]'),$('mention'),$('attach'),$('session-files'),$('stop'),$('show-terminal')])b.disabled=!opened||connecting;
     $('new-session').disabled=$('settings-open').disabled=$('session-browser').disabled=!project;
     $('copy-session').disabled=!chat?.session;
+    $('draft-export').disabled=$('draft-import').disabled=!project||connecting;
     $('empty-title').textContent=!project?'选择项目文件夹':chat?'开始对话':'想在这个项目里做些什么？';
     $('empty-note').textContent=!project?'在侧栏添加执行设备上的文件夹':chat?'输入消息开始，或按 / 查看命令':'直接发送消息新建会话，或从侧栏接回已有会话';
     updateComposer();
@@ -67,6 +72,11 @@ function saveLocation(sid){
     history.replaceState(null,'',next);
 }
 function showProject(id){
+    if(project!==id){
+        listing++;
+        historyRows=[];
+        renderHistory('');
+    }
     project=id;const p=projects.find(x=>x.id===id);
     $('project-name').textContent=p?.name||'Claude Code';
     $('project-path').textContent=p?.workspace||'';$('projects').value=id;setControls();
@@ -94,6 +104,7 @@ async function loadProjects(preferred=project,save=true){
 async function followSession(id,sid,title,seq){
     if(!projects.some(p=>p.id===id))await refreshProjects();
     if(seq!==selection)return;
+    if(project!==id){settingsTarget=null;$('quota-settings').close()}
     closeChat();showProject(id);openChat(id,sid,title);
     showSessionId(sid);
     saveLocation(sid);
@@ -186,6 +197,7 @@ function reviewItem(target,entry){
     const box=node('section','review-item');
     box.append(node('strong','',eventLabel(entry)),node('time','',time(entry.received_at)));
     if(entry.purpose)box.append(node('p','',entry.purpose));
+    if(entry.reason)box.append(node('p','',entry.reason));
     box.append(node('code','','事件 ID · '+entry.delivery_id));
     const controls=node('div','review-controls');
     const act=async decision=>{
@@ -217,8 +229,9 @@ async function refreshNotifications(){
     try{
         const state=await request(query('/api/cc-notifications',{id:target.id,session:target.session}));
         if(target!==opened||seq!==noticeRequest||!Array.isArray(state.reviews))return;
-        $('github-activity').hidden=!state.listening&&!state.pending&&!state.count;
+        $('github-activity').hidden=!state.listening&&!state.pending&&!state.count&&!state.expired_at;
         $('github-summary').textContent=[state.listening+' 条生效',state.pending?state.pending+' 条投递中':'',
+            state.expired_at&&!state.listening?'已到期 · '+time(state.expired_at):'',
             state.count?state.count+' 条待核对':''].filter(Boolean).join(' · ');
         $('review-row').hidden=!state.count;
         $('review-label').textContent=state.count+' 条 GitHub 通知待核对，后续事件继续投递';
@@ -249,23 +262,25 @@ async function openSession(sid,fresh,title,running=null){
     const id=running?.project||project;
     if(!id)return;
     resetView();toast('');const seq=selection;
-    if(!running){openChat(id,sid,title);chat.newSession=fresh}
-    else restoreDraft();
+    connecting=true;
+    if(id!==project)showProject(id);
+    openChat(id,sid,title);chat.newSession=fresh;setControls();
     setStatus('正在连接 Claude…');
     let data;
     try{
         data=await request('/api/cc-open',{id,session:sid,new:fresh,terminal:running?.terminal,...size()});
         if(seq!==selection)return;
-        if(running||data.project&&data.project!==id)await followSession(data.project||id,data.session,title,seq);
+        if(data.project&&data.project!==id||data.session!==sid)await followSession(data.project||id,data.session,title,seq);
     }
     catch(e){
-        if(seq===selection){if(chat)chat.disconnected=true;setStatus('');toast(e.message);updateComposer()}
+        if(seq===selection){connecting=false;if(chat)chat.disconnected=true;setStatus('接回失败');toast(e.message);setControls()}
         return;
     }
     if(seq!==selection)return;
+    connecting=false;
     opened={id:project,session:data.session,terminal:data.terminal};revision=null;
-    setStatus('正在就绪…');setControls();saveLocation(sid);closeSidebar();
-    showSessionId(sid);
+    setStatus('正在就绪…');setControls();saveLocation(data.session);closeSidebar();
+    showSessionId(data.session);
     refreshNotifications();
     refreshScreen();await resize();
     if(seq===selection){$('message-input').focus();run(listHistory)();run(refreshRunning)()}
@@ -278,7 +293,7 @@ async function resize(){
 }
 new ResizeObserver(run(resize)).observe($('terminal'));
 function write(data){
-    const target=opened;if(!target||!data)return;
+    const target=opened;if(!target||!data||connecting)return;
     if(inputQueue?.target!==target)inputQueue={target,pending:[],sending:null,lastKeyAt:-Infinity};
     const queue=inputQueue;
     const now=performance.now(),afterPause=now-queue.lastKeyAt>200;
@@ -304,7 +319,7 @@ function write(data){
 }
 async function flushInput(queue){
     try{
-        while(opened===queue.target&&queue.pending.length){
+        while(!connecting&&opened===queue.target&&queue.pending.length){
             const {data,group,afterPause}=queue.pending.shift();
             const quiet=performance.now()-queue.lastKeyAt>48;
             const preview=queue.pending.length===0 && (afterPause || quiet || (group && group!=='text'));
@@ -364,17 +379,29 @@ async function pollScreen(){
         if(target&&!document.hidden){
             const frame=await terminalApi(target,'screen',{revision});
             if(opened===target){
+                if(frame.binding_lost){
+                    endChat();
+                    setStatus('需要重新接回');
+                    $('send-state').textContent='无法确认终端归属，草稿已保留。请从运行中的会话重新接回。';
+                    run(refreshRunning)();
+                    return;
+                }
                 $('wait-row').hidden=!frame.quota_wait;
                 if(frame.quota_wait)$('wait-status').textContent=frame.quota_pending?'续接已尝试，等待原生会话确认':
                     frame.quota_wait*1000>Date.now()?'等待额度恢复 · '+time(frame.quota_wait*1000)+' 复查':'正在复查额度，等待终端空闲';
                 $('cancel-wait').textContent=frame.quota_pending?'停止等待确认':'取消本次续接';
-                if(frame.session&&frame.session!==target.session){
+                target.waitId=frame.quota_id;
+                if(frame.quota_review)$('wait-status').textContent='续接未确认，请核对原生记录。后续通知可继续投递。';
+                if(frame.quota_review)$('cancel-wait').textContent='知道了';
+                if(frame.session&&(frame.session!==target.session||frame.project!==target.id)){
+                    connecting=true;setControls();
                     await followSession(frame.project,frame.session,'继续会话',selection);
                     if(opened!==target)return;
                     opened={...target,id:project,session:frame.session};target=opened;
+                    connecting=false;setControls();
                     revision=null;
                     run(listHistory)();run(refreshRunning)();refreshNotifications();
-                }
+                }else if(connecting){connecting=false;setControls()}
                 if(frame.ended){endChat();run(listHistory)();run(refreshRunning)()}
                 else if(frame.revision!==revision && typeof frame.screen==='string'){
                     revision=frame.revision;
@@ -438,7 +465,11 @@ showDetails(innerWidth>=1300);
 $('actions').addEventListener('click',event=>{
     if(event.target.closest('button'))$('actions').hidePopover();
 });
-$('cancel-wait').onclick=run(()=>opened&&terminalApi(opened,'cancel-wait'));
+$('cancel-wait').onclick=run(async()=>{
+    const target=opened;
+    if(target?.waitId)await terminalApi(target,'cancel-wait',{failure_id:target.waitId});
+    refreshScreen();
+});
 for(const b of document.querySelectorAll('[data-close]'))b.onclick=()=>b.closest('dialog').close();
 for(const b of document.querySelectorAll('[data-command]')){
     b.title='打开原生 /'+b.dataset.command;
@@ -454,9 +485,11 @@ function commandList(){
 $('commands-open').onclick=()=>{commandList();$('commands').showModal();$('command-search').focus()};$('command-search').oninput=commandList;
 $('mention').onclick=()=>insertDraft('@');$('attach').onclick=()=>$('file').click();
 async function upload(files){
-    const target=opened;if(!target)return;
+    const target=opened;
+    if(!target){if(files.length)toast('请先打开会话，再上传或粘贴文件');return}
     for(const file of files){
         const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result.split(',')[1]);r.onerror=()=>reject(r.error);r.readAsDataURL(file)});
+        if(opened!==target)return;
         const saved=await request('/api/cc-attachment',{...target,name:file.name,data});
         if(opened!==target)return;insertDraft('@'+JSON.stringify(saved.path)+' ');
     }
@@ -499,9 +532,19 @@ for(const [id,route] of [['reset-cards-open','direct'],['reset-cards-proxy','pro
         try{const v=await request(route?'/api/reset-cards-browser':'/api/reset-cards-browser-close',{route});if(tab)tab.location.replace(v.url)}
         catch(e){tab?.close();throw e}});
 }
-$('settings-open').onclick=run(async()=>{const c=(await request(query('/api/settings',{id:project}))).config;
+$('settings-open').onclick=run(async()=>{
+    const id=project,seq=selection;
+    const {config:c,revision}=await request(query('/api/settings',{id}));
+    if(id!==project||seq!==selection)return;
+    settingsTarget={id,revision};
     $('auto-resume').checked=c.auto_resume_on_limit;$('resume-prompt').value=c.quota_resume_prompt;$('quota-settings').showModal()});
-$('save-quota').onclick=run(async()=>{await request('/api/cc-quota-settings',{id:project,auto_resume_on_limit:$('auto-resume').checked,quota_resume_prompt:$('resume-prompt').value});$('quota-settings').close()});
+$('save-quota').onclick=run(async()=>{
+    const target=settingsTarget;
+    if(!target||target.id!==project||!$('quota-settings').open)return;
+    try{
+        await request('/api/cc-quota-settings',{...target,auto_resume_on_limit:$('auto-resume').checked,quota_resume_prompt:$('resume-prompt').value});
+    }finally{if(settingsTarget===target)$('quota-settings').close()}
+});
 async function usagePoll(){try{if($('desktop-usage').matches(':popover-open')){current.usage_ledger=await request('/api/token-usage');renderTokenUsage()}}
     catch(e){toast(e.message)}finally{setTimeout(usagePoll,2500)}}
 $('device').textContent='执行设备 · '+device;$('folder-device').textContent='执行设备 · '+device;

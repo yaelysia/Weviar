@@ -1103,6 +1103,10 @@
               "type": "string",
               "description": "原样使用该来源的路径。本地必须为绝对路径，云盘根目录可为空。"
             },
+            "native_path": {
+              "type": "boolean",
+              "description": "使用项目登记返回的系统原生路径时保留此标记。远端 WSL 目录由所属 Windows 节点执行复制。"
+            },
             "connection": {
               "type": "string",
               "description": "成员设备及远端云盘返回的连接代次，翻页和操作时原样保留。"
@@ -1137,6 +1141,10 @@
             "path": {
               "type": "string",
               "description": "原样使用该来源的路径。本地必须为绝对路径，云盘根目录可为空。"
+            },
+            "native_path": {
+              "type": "boolean",
+              "description": "使用项目登记返回的系统原生路径时保留此标记。远端 WSL 目录由所属 Windows 节点执行复制。"
             },
             "connection": {
               "type": "string",

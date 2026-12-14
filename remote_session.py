@@ -1002,6 +1002,11 @@ def dispatch(x):
             return {'applied':{key:item for key,item in value.get('applied',{}).items() if key in ('model','effort')}}
         return value
     if op == 'project_files':
+        if 'cwd' in x:
+            if not os.environ.get('WEVIA_CLAUDE_STATE'):
+                raise ValueError('当前执行端不支持工作树选择')
+            import native_features
+            project=native_features.validated_workspace(project,x['cwd'])
         git = subprocess.run(['git', 'ls-files', '-co', '--exclude-standard', '-z'], cwd=project, capture_output=True)
         if git.returncode == 0:
             found = {p for p in git.stdout.decode('utf-8', errors='replace').split('\0') if p and (project / p).is_file()}

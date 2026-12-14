@@ -17,6 +17,7 @@ pub mod listing;
 pub mod lifetime;
 mod locations;
 mod mkdir;
+pub(crate) use mkdir::child_name;
 mod native;
 mod path_names;
 mod project_path;

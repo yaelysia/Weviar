@@ -401,6 +401,15 @@ fn enrolled(state: &Path) -> Result<(mesh::Profile, Vec<mesh::Profile>)> {
     Ok((local, active))
 }
 
+pub(super) fn local_directories(state: &Path) -> Result<Vec<String>> {
+    let _guard = mesh::lock(state)?;
+    let (local, _) = enrolled(state)?;
+    let catalog = Catalog::load(state, &local)?;
+    Ok(catalog.table.projects.values().filter(|p| p.name.value.is_some())
+        .flat_map(|p| p.directories.values()).filter_map(|d| d.value.as_ref())
+        .filter(|d| d.matches(&local)).map(|d| d.path.clone()).collect())
+}
+
 pub(super) fn edit(state: &Path, action: &str, v: &Value) -> Result<(Value, bool)> {
     let _guard = mesh::lock(state)?;
     let (local, active) = enrolled(state)?;

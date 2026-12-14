@@ -75,6 +75,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "storage-mkdir" => &["parent", "name"],
         "cloud-catalog" => &["refresh"],
         "cloud-route" => &["owner","remote","revision","request"],
+        "wsl-read" => &["owner","request"],
         "transfer-prepare" | "transfer-submit" => &["submission"],
         "transfer-receipt" => &["request_id","origin","executor"],
         "resource-reserve" if params.get("proof_only").is_some() => &["executor","owner","request_id","scopes","proof_only"],
@@ -332,7 +333,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             );
             h.terminal("local", action, p["session_id"].as_str().unwrap_or(""))
         }
-        "cloud-catalog" | "cloud-route" | "transfer-prepare" | "transfer-submit" | "transfer-receipt" |
+        "cloud-catalog" | "cloud-route" | "wsl-read" | "transfer-prepare" | "transfer-submit" | "transfer-receipt" |
         "resource-reserve" | "resource-confirm" | "resource-release" =>
             h.operate(&json!({"action":format!("storage-{action}"),"params":p})),
         "update-provider-catalog" => h.operate(&json!({"action":"update-catalog","version":p["version"]})),

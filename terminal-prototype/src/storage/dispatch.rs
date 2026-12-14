@@ -16,6 +16,8 @@ pub(crate) struct Endpoint {
     pub object_id: Option<Value>,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub cloud: Option<CloudEndpoint>,
+    #[serde(default, skip_serializing_if="std::ops::Not::not")]
+    pub wsl: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -34,8 +36,16 @@ impl Endpoint {
         let name=wire.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_owned();
         ensure!(write||!matches!(name.as_str(),""|"."|".."),"请选择云盘内的文件或目录。");
         Ok(Self{owner,native:String::new(),wire,name,object_id:v.get("object_id").filter(|v|!v.is_null()).cloned(),
-            cloud:Some(CloudEndpoint{remote:reference.remote.clone(),revision:reference.revision.clone()})})
+            cloud:Some(CloudEndpoint{remote:reference.remote.clone(),revision:reference.revision.clone()}),wsl:false})
     }
+}
+
+pub(crate) fn wsl_share(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let unc = path.strip_prefix("//?/UNC/").or_else(|| path.strip_prefix("//"))?;
+    let (server, tail) = unc.split_once('/')?;
+    (server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$"))
+        .then(|| tail.trim_end_matches('/').to_owned())
 }
 
 fn wire_path(path:&Path)->Result<String>{
@@ -192,14 +202,22 @@ impl Runtime {
         if !write{
             ensure!(!loc.name.is_empty()&&wire.trim_end_matches('/').rsplit('/').next()==Some(loc.name.as_str()),"选定名称与物理路径不同，请使用原有复制方式。");
         }
-        Ok(Endpoint{owner,native,wire,name:loc.name,object_id:v.get("object_id").filter(|v|!v.is_null()).cloned(),cloud:None})
+        Ok(Endpoint{owner,native,wire,name:loc.name,object_id:v.get("object_id").filter(|v|!v.is_null()).cloned(),cloud:None,wsl:false})
     }
 
     /// Rebind only to the current incarnation and pairing on this executor.
     /// The executor subsequently acquires its own resource grants in copy_impl.
     pub(crate) fn dispatch_location(&self,host:&impl Host,ep:&Endpoint,local:&MemberRef,write:bool)->Result<Value>{
         ep.owner.check(&self.state)?;
-        let mut v=if let Some(cloud)=&ep.cloud{
+        let mut v=if ep.wsl {
+            ensure!(ep.owner==*local && ep.cloud.is_none() && ep.wire.is_empty(),"WSL 路径只能由所属节点执行。");
+            let path=Path::new(&ep.native);
+            ensure!(native::plain_local_path(path) && native::standard_local(&self.program()?,&Env::new()),
+                "此 WSL 路径的名称编码不能安全地用于复制。");
+            ensure!(if write{path.is_dir()}else{path.exists() && path.file_name().and_then(|s|s.to_str())==Some(ep.name.as_str())},
+                "WSL 目录或文件已变化，请重新选择。");
+            json!({"source":"local","path":ep.native,"native_path":true})
+        }else if let Some(cloud)=&ep.cloud{
             ensure!(ep.owner==*local&&ep.native.is_empty(),"云盘任务必须由配置所属节点执行。");
             let exe=self.program()?;
             self.check_cloud_revision(&exe,&cloud.revision)?;

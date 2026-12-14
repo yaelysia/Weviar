@@ -487,6 +487,11 @@ mod tests {
     fn m1_direct_and_generic_use_the_same_validation_and_annotations() {
         let args=json!({"source":{"source":"local","path":"/a"},"destination":{"source":"local","path":"/b"},"directory":false});
         let direct=call("copy_files",args.clone()).unwrap();
+        let registered=json!({"source":"peer/fixture","path":r"\\wsl.localhost\Demo\home\项目","native_path":true,"connection":"fixture"});
+        assert!(call("browse_files",json!({"location":registered})).is_ok());
+        for (src,dst) in [(&registered,&args["destination"]),(&args["source"],&registered)] {
+            assert!(call("copy_files",json!({"source":src,"destination":dst,"directory":true})).is_ok());
+        }
         assert_eq!(direct,call("call_capability",json!({"id":"storage.transfer.start","arguments":args})).unwrap());
         let def=call("describe_capability",json!({"id":"storage.transfer.start"})).unwrap();
         assert_eq!(def["operations"][0]["annotations"]["readOnlyHint"],false);

@@ -319,6 +319,7 @@ impl Node {
             caps.push("storage.path-proof.v1");
             caps.push("storage.explicit-dispatch.v1");
             caps.push("storage.remote-cloud.v1");
+            if cfg!(windows) { caps.push(wsl_storage::CAPABILITY); }
             caps.push("node.update-provider.v1");
             if storage::reservation::server().is_some()
                 &&(!cfg!(windows)||self.storage.resource_stream_port().is_some()){
@@ -693,6 +694,7 @@ impl Node {
             "storage-cloud-capacity" | "storage-cloud-policy" => self.cloud_operation(v),
             "storage-cloud-catalog" => self.storage.cloud_catalog(self,v["params"]["refresh"]==true),
             "storage-cloud-route" => self.storage.cloud_owned_operation(self,&v["params"]),
+            "storage-wsl-read" => self.wsl_owned_read(&v["params"]),
             "storage-copy" => self.dispatch_copy(v),
             "storage-status" => self.dispatch_view(),
             "storage-results" | "storage-cancel" => self.dispatch_access(op,v),
@@ -1158,6 +1160,7 @@ impl manage::Host for Node {
 }
 mod dispatch;
 mod cloud_route;
+mod wsl_storage;
 mod update_distribution;
 mod mcp;
 mod workspace_context;

@@ -11,7 +11,7 @@ use std::{
     path::{Component, Path},
 };
 
-fn child_name(name: &str, windows: bool) -> Result<&str> {
+pub(crate) fn child_name(name: &str, windows: bool) -> Result<&str> {
     let valid_windows = !windows
         || (!name.ends_with([' ', '.'])
             && !name.contains(['<', '>', ':', '"', '|', '?', '*', '\\'])

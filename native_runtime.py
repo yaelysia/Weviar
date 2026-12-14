@@ -183,11 +183,24 @@ def file_suggestions(route, query):
     w = wb()
     import sessions
     project = sessions.project_id(route)
+    options = {}
     path = w.folder(project) / 'file-suggestions.json'
+    if w.NODE_STATE:
+        import cc_terminal, native_features
+        info = w.read(cc_terminal.record(route),{})
+        if info.get('terminal'):
+            marker=cc_terminal.foreground(info.get('pid'))
+            if (info.get('route')!=route or info.get('session')!=w.state(route).get('session_id')
+                    or marker and marker.get('sessionId')!=info['session']):
+                raise ValueError('会话已切换，请重新接回后选择文件')
+            root = w.config(project)['workspace']
+            cwd = native_features.validated_workspace(root,marker.get('cwd') or info.get('cwd') or root)
+            options['cwd']=str(cwd)
+            path=w.folder(route)/'file-suggestions.json'
     data = w.read(path, {})
-    if time.time() - data.get('checked_at', 0) > 30:
-        value = w.rpc(project, 'project_files')
-        data = {'checked_at': time.time(), 'files': value['files']}
+    if time.time() - data.get('checked_at', 0) > 30 or data.get('cwd')!=options.get('cwd'):
+        value = w.rpc(project, 'project_files',**options)
+        data = {'checked_at': time.time(), 'files': value['files'],**options}
         w.bridge.save(path, data)
     needle = query.casefold()
     found = [p for p in data['files'] if needle in p.casefold()]

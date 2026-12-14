@@ -862,6 +862,11 @@ impl Runtime {
             let cloud_flags=ledger.flags(&remotes,&jobs,&folder,now,if directory{None}else{actual["Size"].as_u64()},
                 &std::env::var("RCLONE_DISABLE").unwrap_or_default(),max_file_bytes)?;drop(ledger);
             let mut command_flags=flags(directory);
+            // WSL's UNC provider can expose the allocation unit as the file
+            // length. Keep Rclone's actual length and checksum verification.
+            if cfg!(windows) && dest.source=="local" && super::dispatch::wsl_share(&dest.path).is_some() {
+                command_flags.push("--local-no-preallocate");
+            }
             command_flags.extend(cloud_flags.iter().map(String::as_str));
             let mut commands=vec![rclone::cli(&exe,op,&[&source_arg,&target_arg],&command_flags)];
             if directory{commands.push(rclone::cli(&exe,"mkdir",&[&target_arg],&["--dry-run=false","--use-json-log"]));}
