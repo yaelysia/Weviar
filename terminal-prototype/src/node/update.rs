@@ -16,15 +16,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zip::ZipArchive;
 
+pub(crate) mod staged;
+
 const REPOSITORY: &str = "yaelysia/Weviar";
 const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 250 * 1024 * 1024;
 
-pub fn version_key(value: &str) -> Result<[u32; 3]> {
-    let mut parts = value.split('.');
-    let mut out = [0; 3];
-    for part in &mut out {
-        let field = parts.next().context("发布版本号无效。")?;
+pub fn version_key(value: &str) -> Result<[u32; 4]> {
+    fn number(field: &str) -> Result<u32> {
         ensure!(
             !field.is_empty()
                 && field.len() <= 6
@@ -32,9 +31,19 @@ pub fn version_key(value: &str) -> Result<[u32; 3]> {
                 && field.bytes().all(|b| b.is_ascii_digit()),
             "发布版本号无效。"
         );
-        *part = field.parse()?;
+        Ok(field.parse()?)
+    }
+    let (base, alpha) = value.split_once("-alpha.").unwrap_or((value, ""));
+    let mut parts = base.split('.');
+    let mut out = [0, 0, 0, u32::MAX];
+    for part in &mut out[..3] {
+        *part = number(parts.next().context("发布版本号无效。")?)?;
     }
     ensure!(parts.next().is_none(), "发布版本号无效。");
+    if base != value {
+        out[3] = number(alpha)?;
+        ensure!(out[3] > 0, "实验版序号必须大于零。");
+    }
     Ok(out)
 }
 
@@ -112,13 +121,18 @@ fn release(reference: &str) -> Result<Option<(Value, bool)>> {
     Ok(Some((serde_json::from_slice(&data)?, false)))
 }
 
-fn release_version(release: &Value) -> Result<&str> {
+fn release_version<'a>(release: &'a Value, expected: Option<&str>) -> Result<&'a str> {
     let new = release["tag_name"]
         .as_str()
         .and_then(|tag| tag.strip_prefix('v'))
         .context("发布标签无效。")?;
-    ensure!(release["draft"] != true && release["prerelease"] != true, "GitHub 未返回正式发行版。");
-    version_key(new)?;
+    let alpha = version_key(new)?[3] != u32::MAX;
+    ensure!(release["draft"] != true, "所选发行尚未公开。");
+    if let Some(expected) = expected {
+        ensure!(new == expected, "发行包与所选版本不一致，请重新检查。");
+    }
+    ensure!(if alpha { expected.is_some() && release["prerelease"] == true } else { release["prerelease"] != true },
+        "GitHub 发行类型与所选版本不一致。");
     Ok(new)
 }
 
@@ -141,21 +155,28 @@ fn release_asset<'a>(release: &'a Value, config: &Value, target: &str, new: &str
     Ok(asset)
 }
 
-fn selected<'a>(release: &'a Value, config: &Value, target: &str) -> Result<(&'a str, Option<&'a Value>)> {
-    let new = release_version(release)?;
+fn selected<'a>(release: &'a Value, config: &Value, target: &str, expected: Option<&str>) -> Result<(&'a str, Option<&'a Value>)> {
+    let new = release_version(release, expected)?;
     if version_key(new)? <= version_key(config["version"].as_str().context("当前版本无效。")?)? {
         return Ok((new, None));
     }
     Ok((new, Some(release_asset(release, config, target, new)?)))
 }
 
-pub fn catalog(app: &Path) -> Result<Value> {
+pub fn catalog(app: &Path, expected: Option<&str>) -> Result<Value> {
     let config = json_file(&app.join("wevia-release.json"))?;
     ensure!(config["repository"] == REPOSITORY, "发行配置不属于 Weviar。");
-    let Some((release, _)) = release("latest")? else {
+    let reference = if let Some(expected) = expected {
+        version_key(expected)?;
+        format!("tags/v{expected}")
+    } else {
+        "latest".into()
+    };
+    let Some((release, _)) = release(&reference)? else {
+        ensure!(expected.is_none(), "所选发行版不存在或尚未公开。");
         return Ok(json!({"latest":null,"targets":[]}));
     };
-    let version = release_version(&release)?;
+    let version = release_version(&release, expected)?;
     let targets: Vec<_> = config["archives"].as_object().context("发行包配置无效。")?
         .keys()
         .filter(|target| release_asset(&release, &config, target, version).is_ok())
@@ -199,6 +220,14 @@ fn download(version: &str, asset: &Value, path: &Path, authenticated: bool) -> R
             &mut File::create(path)?,
         )?;
     }
+    verify_archive(asset, path)
+}
+
+// Shared by direct download and the future member-staged installation path.
+fn verify_archive(asset: &Value, path: &Path) -> Result<()> {
+    let size = asset["size"].as_u64()
+        .filter(|n| (1..=MAX_DOWNLOAD).contains(n))
+        .context("安装包大小无效。")?;
     let mut file = File::open(path)?;
     ensure!(
         file.metadata()?.len() == size,
@@ -444,6 +473,48 @@ fn process_commands() -> Result<Vec<u8>> {
     output(&mut cmd, 8, 32 << 20)
 }
 
+fn process_commands_with_hooks(state: &Path) -> Result<Vec<u8>> {
+    let projects = super::components::claude_state(state)?.join("projects");
+    add_referenced_hook_commands(&projects, process_commands()?)
+}
+
+fn add_referenced_hook_commands(projects: &Path, mut commands: Vec<u8>) -> Result<Vec<u8>> {
+    if !projects.is_dir() {
+        return Ok(commands);
+    }
+    let processes = String::from_utf8_lossy(&commands).to_ascii_lowercase();
+    for project in fs::read_dir(projects)? {
+        let project = project?.path();
+        let mut routes = vec![project.clone()];
+        let sessions = project.join("sessions");
+        if sessions.is_dir() {
+            for route in fs::read_dir(sessions)? {
+                routes.push(route?.path());
+            }
+        }
+        for route in routes {
+            let runs = route.join("terminal-runs");
+            if !runs.is_dir() {
+                continue;
+            }
+            for run in fs::read_dir(runs)? {
+                let run = run?;
+                let name = run.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()) && processes.contains(&name) {
+                    // The CLI references settings.json. The hook interpreter
+                    // and script referenced by that file may still be in an old slot.
+                    let settings = run.path().join("settings.json");
+                    if settings.is_file() {
+                        commands.push(b'\n');
+                        commands.extend(fs::read(settings)?);
+                    }
+                }
+            }
+        }
+    }
+    Ok(commands)
+}
+
 fn prune(versions: &Path, old: &Path, installed: &Path, snapshot: impl FnOnce() -> Result<Vec<u8>>) {
     let Ok(items) = fs::read_dir(versions) else {
         return;
@@ -488,6 +559,33 @@ fn prune(versions: &Path, old: &Path, installed: &Path, snapshot: impl FnOnce() 
     }
 }
 
+// Both direct and member-provided packages reach the same unpack/switch path.
+// The caller holds the updater operation lock and has verified the archive.
+fn install_archive(app:&Path,state:&Path,pid:u32,workbench:bool,archive:&Path,v:&str,target:&str,
+    report:&impl Fn(Value)->Result<()>) -> Result<()> {
+    let folder=&state.join("updates");
+    let versions = folder.join("versions");
+    private_directory(&versions)?;
+    let temp = tempfile::Builder::new()
+        .prefix("install-")
+        .tempdir_in(folder)?;
+    let staging = temp.path().join("node");
+    unpack(archive, &staging, v, target)?;
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let slot = format!(
+        "v{v}-{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let next = versions.join(&slot);
+    fs::rename(&staging, &next)?;
+    report(json!({"phase":"switching","latest":v,"slot":slot}))?;
+    switch(app, state, pid, Some((&next, v, &slot)), workbench)?;
+    report(json!({"phase":"complete","latest":v,"slot":slot}))?;
+    prune(&versions, app, &next, || process_commands_with_hooks(state));
+    Ok(())
+}
+
 pub fn run(
     app: &Path,
     state: &Path,
@@ -500,7 +598,7 @@ pub fn run(
         version_key(expected)?;
     }
     ensure!(
-        matches!(action, "restart" | "check" | "install"),
+        matches!(action, "restart" | "check" | "install" | "install-staged"),
         "未知更新操作。"
     );
     let folder = state.join("updates");
@@ -510,6 +608,9 @@ pub fn run(
         Ok(()) => (),
         Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
         Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    if action=="install-staged"{
+        return staged::run_install(app,state,pid,expected,workbench);
     }
     let report = |value: Value| write_json(&folder.join("status.json"), &value);
     let perform = || -> Result<()> {
@@ -531,13 +632,12 @@ pub fn run(
         };
         let Some((release, authenticated)) = release(&reference)? else {
             if action == "install" {
-                bail!("该版本的正式发行包已不可用，请重新检查。");
+                bail!("所选发行包已不可用，请重新检查。");
             }
             return report(json!({"phase":"no_release","message":"Weviar 尚无正式发行。"}));
         };
         let target = arch();
-        let (v, asset) = selected(&release, &config, &target)?;
-        ensure!(action != "install" || v == expected, "发行包与所选版本不一致，请重新检查。");
+        let (v, asset) = selected(&release, &config, &target, (action == "install").then_some(expected))?;
         let Some(asset) = asset else {
             return report(json!({"phase":"up_to_date","latest":v}));
         };
@@ -545,27 +645,10 @@ pub fn run(
             return report(json!({"phase":"available","latest":v}));
         }
         report(json!({"phase":"downloading","latest":v}))?;
-        let versions = folder.join("versions");
-        private_directory(&versions)?;
-        let temp = tempfile::Builder::new()
-            .prefix("download-")
-            .tempdir_in(&folder)?;
+        let temp = tempfile::Builder::new().prefix("download-").tempdir_in(&folder)?;
         let archive = temp.path().join("node.zip");
-        let staging = temp.path().join("node");
         download(v, asset, &archive, authenticated)?;
-        unpack(&archive, &staging, v, &target)?;
-        let mut bytes = [0u8; 16];
-        getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let slot = format!(
-            "v{v}-{}",
-            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
-        let next = versions.join(&slot);
-        fs::rename(&staging, &next)?;
-        report(json!({"phase":"switching","latest":v}))?;
-        switch(app, state, pid, Some((&next, v, &slot)), workbench)?;
-        report(json!({"phase":"complete","latest":v}))?;
-        prune(&versions, app, &next, process_commands);
+        install_archive(app,state,pid,workbench,&archive,v,&target,&report)?;
         Ok(())
     };
     if let Err(e) = perform() {
@@ -603,6 +686,28 @@ mod tests {
     }
 
     #[test]
+    fn prune_retains_slot_needed_by_live_claude_hook() {
+        let temp = tempfile::tempdir().unwrap();
+        let versions = temp.path().join("versions");
+        let previous = versions.join(format!("v1.2.3-{:032x}", 1));
+        let current = versions.join(format!("v1.2.4-{:032x}", 2));
+        let hook = versions.join(format!("v1.2.2-{:032x}", 3));
+        for slot in [&previous, &current, &hook] {
+            fs::create_dir_all(slot).unwrap();
+        }
+        let projects = temp.path().join("projects");
+        let run = projects.join("p_example/sessions/v_example/terminal-runs").join("a".repeat(32));
+        fs::create_dir_all(&run).unwrap();
+        let settings = run.join("settings.json");
+        fs::write(&settings, json!({"command":hook.join("app/cc_terminal.py")}).to_string()).unwrap();
+        let process = format!("claude --settings {}",settings.display()).into_bytes();
+        prune(&versions, &previous, &current, || add_referenced_hook_commands(&projects, process));
+        assert!(hook.is_dir());
+        prune(&versions, &previous, &current, || add_referenced_hook_commands(&projects, b"other terminal".to_vec()));
+        assert!(!hook.exists());
+    }
+
+    #[test]
     fn interrupted_update_is_recognized_only_after_the_owner_releases_the_lock() {
         let state = tempfile::tempdir().unwrap();
         let updates = state.path().join("updates");
@@ -615,19 +720,82 @@ mod tests {
         assert_eq!(status(state.path())["phase"], "error");
     }
     #[test]
+    fn staged_archive_uses_the_same_verification_and_unpack_path() -> Result<()> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let tmp = tempfile::tempdir()?;
+        let archive = tmp.path().join("received.zip");
+        let target = arch();
+        let new = "9.8.7";
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let mut zip = zip::ZipWriter::new(File::create(&archive)?);
+        let manifest = json!({"version":new,"node_runtime":"rust"});
+        let entries = [
+            (if cfg!(windows) {"Wevia.exe"}else{"wevia"}.to_owned(), b"fixture".to_vec()),
+            ("app/wevia-release.json".to_owned(), serde_json::to_vec(&manifest)?),
+            ("app/web/nodes.html".to_owned(), b"fixture".to_vec()),
+            (format!("app/terminal-bin/{target}/workbench{suffix}"), b"fixture".to_vec()),
+            (format!("app/terminal-bin/{target}/workbench-terminal{suffix}"), b"fixture".to_vec()),
+        ];
+        for (name, bytes) in entries {
+            zip.start_file(name, SimpleFileOptions::default())?;
+            zip.write_all(&bytes)?;
+        }
+        zip.finish()?;
+        let bytes = fs::read(&archive)?;
+        let asset = json!({"size":bytes.len(),"digest":format!("sha256:{:x}",Sha256::digest(&bytes))});
+        verify_archive(&asset, &archive)?;
+        unpack(&archive, &tmp.path().join("valid"), new, &target)?;
+        assert!(unpack(&archive, &tmp.path().join("wrong-version"), "9.8.8", &target).is_err());
+        assert!(unpack(&archive, &tmp.path().join("wrong-platform"), new, "unsupported").is_err());
+        let mut wrong = asset.clone();
+        wrong["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+        assert!(verify_archive(&wrong, &archive).is_err());
+        wrong = asset.clone();
+        wrong["size"] = json!(bytes.len() + 1);
+        assert!(verify_archive(&wrong, &archive).is_err());
+        let mut damaged = bytes;
+        damaged[0] ^= 1;
+        fs::write(&archive, damaged)?;
+        assert!(verify_archive(&asset, &archive).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn release_selection_binds_platform_version_and_digest() {
         let config = json!({"version":"0.8.14","archives":{"test":"node-{version}.zip"}});
         let asset = json!({"name":"node-1.0.0.zip","size":1024,"digest":format!("sha256:{}", "0".repeat(64))});
         let mut release = json!({"tag_name":"v1.0.0","assets":[asset]});
-        assert!(selected(&release, &config, "test").unwrap().1.is_some());
-        assert!(selected(&release, &config, "other-platform").is_err());
+        assert!(selected(&release, &config, "test", None).unwrap().1.is_some());
+        assert!(selected(&release, &config, "other-platform", None).is_err());
         release["assets"][0]["size"] = json!(MAX_DOWNLOAD + 1);
-        assert!(selected(&release, &config, "test").is_err());
+        assert!(selected(&release, &config, "test", None).is_err());
         release["assets"][0]["size"] = json!(1024);
         release["assets"][0]["digest"] = json!("invalid");
-        assert!(selected(&release, &config, "test").is_err());
+        assert!(selected(&release, &config, "test", None).is_err());
         assert!(valid_slot(&format!("v1.0.0-{}", "a".repeat(32)), "1.0.0"));
         assert!(!valid_slot("../v1.0.0", "1.0.0"));
+    }
+
+    #[test]
+    fn alpha_requires_an_exact_public_prerelease_and_orders_before_stable() -> Result<()> {
+        let mut release = json!({"tag_name":"v0.9.7-alpha.10","draft":false,"prerelease":true});
+        let alpha = "0.9.7-alpha.10";
+        assert!(release_version(&release, None).is_err());
+        assert!(release_version(&release, Some("0.9.7-alpha.2")).is_err());
+        assert_eq!(release_version(&release, Some(alpha))?, alpha);
+        release["draft"] = json!(true);
+        assert!(release_version(&release, Some(alpha)).is_err());
+        release["draft"] = json!(false);
+        release["prerelease"] = json!(false);
+        assert!(release_version(&release, Some(alpha)).is_err());
+        assert!(version_key("0.9.6")? < version_key("0.9.7-alpha.2")?);
+        assert!(version_key("0.9.7-alpha.2")? < version_key(alpha)?);
+        assert!(version_key(alpha)? < version_key("0.9.7")?);
+        for invalid in ["0.9.7-alpha.0", "0.9.7-alpha.01", "0.9.7-alpha.1/../2", "0.9.7-alpha."] {
+            assert!(version_key(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
     }
 }
 
@@ -877,6 +1045,8 @@ pub fn spawn(
 ) -> Result<Child> {
     if action == "install" {
         version_key(expected)?;
+    } else if action=="install-staged" {
+        ensure!(staged::valid_id(expected),"安装包暂存编号无效。");
     }
     let folder = state.join("updates");
     private_directory(&folder)?;

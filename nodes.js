@@ -14,7 +14,7 @@ const pages = [
     [OVERVIEW, '资源总览', 'overview'], [DEVICE, '设备', 'computer'], [PROJECTS, '项目', 'folder'],
     [STORAGE, '存储', 'storage'], [CLOUD, '云盘管理', 'cloud'], [SETTINGS, '本机设置', 'settings']
 ];
-const workKinds = {terminal: 'SSH 终端', sessions: '终端会话', claude: 'Claude Code'};
+const workKinds = {terminal: 'SSH 终端', sessions: '终端会话'};
 const capabilityNames = {'agent.claude-code': 'Claude Code', 'agent.codex': 'Codex'};
 const platform = value => ({windows: 'Windows', linux: 'Linux', darwin: 'macOS'}[value] || '');
 const route = value => ({direct: 'Iroh IP 直连', relay: 'Iroh 公共中继', member_relay: '织域成员中转'}[value] || '未报告');
@@ -47,6 +47,7 @@ const settingCategories = [
 const rendered = new Map();
 const terminalResults = new Map();
 const sessionPanels = new Map();
+let choosingTerminal = false;
 
 function readLayout() {
     const fallback = {selected: '', active: OVERVIEW, tabs: []};
@@ -57,7 +58,7 @@ function readLayout() {
         for (const row of data.tabs) {
             if (!row || typeof row.kind !== 'string' || !Object.hasOwn(workKinds, row.kind)
                 || typeof row.endpoint !== 'string'
-                || (!endpointPattern.test(row.endpoint) && !(['sessions','claude'].includes(row.kind) && row.endpoint === LOCAL))) continue;
+                || (!endpointPattern.test(row.endpoint) && !(row.kind === 'sessions' && row.endpoint === LOCAL))) continue;
             if (tabs.some(tab => keyFor(tab) === keyFor(row))) continue;
             tabs.push({kind: row.kind, endpoint: row.endpoint, label: String(row.label || '')});
         }
@@ -239,7 +240,7 @@ function peerState(peer) {
 function peerFacts(peer, includeId = true) {
     return [
         ['SSH 账号', peer.ssh_user],
-        ['连接路径', peer.result ? route(peer.result.route) : '未确认'],
+        ['探测连接路径', peer.result ? route(peer.result.route) : '未确认'],
         ['最近探测', time(peer.last_checked)],
         ['最后连通', time(peer.last_seen)],
         ['节点版本', peer.result?.node?.version],
@@ -297,11 +298,10 @@ function canOpenClaude(peer, local = false) {
 
 function claudeLink(peer, local = false) {
     const target = local ? {endpoint:LOCAL,name:snapshot.local.name || '本机'} : peer;
-    const open = button('打开节点控制台', () => {
+    const open = button('打开 Claude Code', () => {
         if (operation) return;
         const tab = window.open('about:blank', '_blank');
         if (tab) tab.opener = null;
-        openTab('claude', target);
         perform({action:'claude-open', endpoint:target.endpoint, connection:target.connection}, result => {
             if (tab && !tab.closed) tab.location.replace(result.url);
             else location.assign(result.url);
@@ -324,7 +324,7 @@ function renderTabs() {
         const group = create('div', '', 'tab-group');
         group.dataset.key = row.key;
         const tab = button(row.label, () => activate(row.key), 'tab');
-        decorateButton(tab, row.icon || (row.key.startsWith('claude:') ? 'code' : 'terminal'));
+        decorateButton(tab, row.icon || 'terminal');
         group.append(tab);
         if (!row.icon) {
             const close = button('×', () => closeTab(row.key), 'close-tab');
@@ -597,7 +597,7 @@ function capacityCell(q, warning, stale){
     return root;
 }
 function cloudName(c){
-    return el('div','cloud-name',el('strong','',c.name),small(quotaPressure(c)?'额度接近上限':c.usage.upload.running||c.usage.download.running?'传输中':'Rclone 远端',quotaPressure(c)?'limit-text':''));
+    return el('div','cloud-name',el('strong','',cloudLabel(c)),small(c.stale?'所属节点离线 / 上次统计':quotaPressure(c)?'额度接近上限':c.usage.upload.running||c.usage.download.running?'传输中':'Rclone 远端',quotaPressure(c)?'limit-text':''));
 }
 function publishCloud() {
     if (!cloudData) return;
@@ -607,7 +607,7 @@ function publishCloud() {
         return {...remote, quota: capacity?.quota || {}, capacity_warning: capacity?.warning,
             capacity_sampled_at: capacity?.sampled_at,
             capacity_stale: Boolean(capacity?.sampled_at && Object.keys(capacity.quota || {}).length &&
-                (capacity.stale || Date.now() >= cached.expires))};
+                (remote.stale || capacity.stale || Date.now() >= cached.expires))};
     });
     storageView.setCloudRows(cloudData.remotes);
     if (layout.active === CLOUD) drawCloud();
@@ -617,21 +617,22 @@ function publishCloud() {
 async function refreshCloudCapacities(force = false) {
     if (cloudCapacityLoading) { cloudCapacityRefresh ||= force; return; }
     if (!cloudData) return;
-    const names = cloudData.remotes.map(row => row.name).filter(name =>
+    const names = cloudData.remotes.filter(row=>!row.stale).map(row => row.name).filter(name =>
         force || !cloudCapacities.has(name) || Date.now() >= cloudCapacities.get(name).expires);
     if (!names.length) return;
     cloudCapacityLoading = true;
     const worker = async () => {
         while (names.length) {
             const name = names.shift();
-            if (!cloudData.remotes.some(row => row.name === name)) continue;
+            const selected=cloudData.remotes.find(row => row.name === name && !row.stale);
+            if (!selected) continue;
             let value;
             try {
-                value = await api({action: 'storage-cloud-capacity', remote: name, refresh: force});
+                value = await api({action: 'storage-cloud-capacity', remote: name, connection:selected.connection, refresh: force});
             } catch (error) {
                 value = {...cloudCapacities.get(name)?.value, warning: error.message, stale: true};
             }
-            if (!cloudData.remotes.some(row => row.name === name)) continue;
+            if (!cloudData.remotes.some(row => row.name === name && row.connection === selected.connection && !row.stale)) continue;
             cloudCapacities.set(name, {value, expires: Date.now() + (value.warning ? 30000 : 120000),
                 receivedAt: performance.now()});
             publishCloud();
@@ -656,7 +657,7 @@ function refreshCloud(force = false) {
     cloudRequest = (async () => {
         try {
             const startedAt = performance.now();
-            const data = await api({action: 'storage-cloud-summary'});
+            const data = await api({action: 'storage-cloud-summary', refresh: force});
             if (!Array.isArray(data.remotes)) throw new Error('云盘统计响应无效。');
             cloudData = data;
             const names = new Set(data.remotes.map(row => row.name));
@@ -698,14 +699,17 @@ function transferSummary() {
     const jobs = panelLive ? snapshot.storage_status?.jobs : overviewFallbackJobs;
     if (!Array.isArray(jobs)) return ['— / 2', '等待传输状态'];
     const running = jobs.filter(job => job.phase === 'running');
-    const speed = running.length && running.every(job => Number.isFinite(job.speed))
-        ? speedText(running.reduce((total, job) => total + job.speed, 0)) : '';
-    return [running.length + ' / 2', speed || (running.length ? '传输进行中' : '本机传输槽位空闲')];
+    const local=running.filter(job=>!job.owner_device);
+    const remote=running.length-local.length;
+    const speed = local.length && local.every(job => Number.isFinite(job.speed)&&job.lifecycle!=='unknown')
+        ? speedText(local.reduce((total, job) => total + job.speed, 0)) : '';
+    return [local.length + ' / 2', [speed || (local.length ? '本机传输进行中' : '本机传输槽位空闲'),
+        remote?'远端任务 '+remote+' 项':''].filter(Boolean).join(' · ')];
 }
 
 function drawOverviewTransfers() {
     const values = transferSummary();
-    updateList('overview-transfers', values, () => [small('活跃传输槽位'), el('strong','summary-value',values[0]), small(values[1])]);
+    updateList('overview-transfers', values, () => [small('本机传输槽位'), el('strong','summary-value',values[0]), small(values[1])]);
 }
 
 const overviewRows = new Map();
@@ -804,15 +808,15 @@ function drawOverviewClouds() {
     $('overview-cloud-count').textContent = rows ? String(rows.length) : '—';
     if (cloudError || !rows?.length) {
         updateList('overview-clouds', [cloudError, rows?.length], () => [el('p','missing-info quiet',
-            cloudError || (rows ? '本机未配置 Rclone 云盘。' : '正在读取云盘信息…'))]);
+            cloudError || (rows ? (cloudData.warning || '织域未发现 Rclone 云盘。') : '正在读取云盘信息…'))]);
         return;
     }
     updateList('overview-clouds', rows, () => [makeTable(['云盘','可用空间','今日上传 / 限额','今日下载 / 限额','状态'], rows.map(c => {
         const warning = quotaPressure(c);
-        const name = button(c.name,() => {cloudSelected = c.name; activate(CLOUD);},'text-button node-name');
+        const name = button(cloudLabel(c),() => {cloudSelected = c.name; activate(CLOUD);},'text-button node-name');
         return el('tr','',rowCell(el('div','cloud-name',name,small('Rclone · ' + c.policy.zone))),
             rowCell(capacityCell(c.quota,c.capacity_warning,c.capacity_stale)),rowCell(quotaCell(c,'upload','day')),
-            rowCell(quotaCell(c,'download','day')), rowCell(statusText(warning ? '接近上限' : c.capacity_warning ? '容量未确认' : '正常',warning || c.capacity_warning ? 'warn' : 'good')));
+            rowCell(quotaCell(c,'download','day')), rowCell(statusText(c.stale?'上次统计':warning ? '接近上限' : c.capacity_warning ? '容量未确认' : '正常',c.stale||warning || c.capacity_warning ? 'warn' : 'good')));
     }), 'data-table overview-cloud-table')]);
 }
 function renderCloud() {
@@ -833,7 +837,7 @@ function cloudPeriodCell(cloud, period) {
 }
 
 function drawCloud() {
-    show('cloud-page-error', cloudError ? (cloudData ? '读取失败，显示上次结果：' : '') + cloudError : '');
+    show('cloud-page-error', cloudError ? (cloudData ? '读取失败，显示上次结果：' : '') + cloudError : cloudData?.warning || '');
     if (!cloudData) {
         rendered.delete('cloud-table');
         $('cloud-table').replaceChildren(el('p', 'missing-info quiet', cloudError || '正在读取云盘…'));
@@ -844,16 +848,16 @@ function drawCloud() {
     const near = rows.filter(quotaPressure);
     $('cloud-count').textContent = String(rows.length);
     updateList('cloud-summary', rows, () => [
-        summaryItem('已配置云盘', String(rows.length), '本机 Rclone 远端'),
+        summaryItem('已发现云盘', String(rows.length), '织域 Rclone 远端'),
         summaryItem('今日上传载荷', resourceBytes(today('upload')), '当前速率 ' + speedText(totalSpeed(rows, 'upload'))),
         summaryItem('今日下载载荷', resourceBytes(today('download')), '当前速率 ' + speedText(totalSpeed(rows, 'download'))),
         summaryItem('额度预警', near.length + ' 项', near.length ? '日 / 月额度已用达 90%' : '各盘额度正常', near.length ? 'limit-text' : '')
     ]);
     // Cloud identities and actions stay mounted while capacity and traffic change.
     updateList('cloud-table', rows.map(cloud => cloud.name), () => {
-        if (!rows.length) return [el('p', 'missing-info quiet', '本机未配置 Rclone 云盘。')];
+        if (!rows.length) return [el('p', 'missing-info quiet', '织域未发现 Rclone 云盘。')];
         const tableRows = rows.map(cloud => {
-            const choose = button(cloud.name, () => selectCloud(cloud.name), 'node-name text-button');
+            const choose = button(cloudLabel(cloud), () => selectCloud(cloud.name), 'node-name text-button');
             const identity = el('div', 'cloud-name', choose, small('', 'cloud-state'));
             const actions = el('div', 'cloud-row-actions',
                 button('设置限额', () => editCloudPolicy(cloud.name)),
@@ -871,7 +875,7 @@ function drawCloud() {
     for (const row of $('cloud-table').querySelectorAll('tr[data-remote]')) {
         const cloud = byName.get(row.dataset.remote), warning = quotaPressure(cloud);
         const state = row.querySelector('.cloud-state');
-        const label = warning ? '额度接近上限' : cloud.usage.upload.running || cloud.usage.download.running ? '传输中' : '已配置';
+        const label = cloud.stale?'所属节点离线 / 上次统计':warning ? '额度接近上限' : cloud.usage.upload.running || cloud.usage.download.running ? '传输中' : '已配置';
         if (state.textContent !== label) state.textContent = label;
         state.classList.toggle('limit-text', warning);
         updateCloudPart(row.children[1], [cloud.quota, cloud.capacity_warning, cloud.capacity_stale],
@@ -898,10 +902,12 @@ function selectCloud(name) {
 
 function openCloudStorage(name) {
     activate(STORAGE);
-    storageView.openLocation('remote/' + name, '');
+    const row=cloudData?.remotes.find(c=>c.name===name);
+    storageView.openLocation(row?.source_id || 'remote/' + name, '', row?.connection);
 }
 
 function formatLimit(value, rate = false) { return value == null ? '不限' : resourceBytes(value) + (rate ? '/s' : ''); }
+function cloudLabel(cloud) { return cloud.label || cloud.name; }
 function speedText(value) { return Number.isFinite(value) ? resourceBytes(value) + '/s' : '未知'; }
 function totalSpeed(rows, direction) {
     const speeds = rows.map(cloud => cloud.usage[direction].speed);
@@ -914,7 +920,7 @@ function cloudLimitContent(cloud) {
         rowCell(quotaCell(cloud, direction, 'month')), rowCell(el('div', 'quota-cell',
             el('strong', '', speedText(cloud.usage[direction].speed)), small('上限 ' + formatLimit(cloud.policy[direction + '_rate'], true))))));
     const content = [el('div', 'heading',
-        el('h3', '', cloud.name + ' · 限额明细'), small(cloud.policy.zone + ' · ' + cloud.policy.reset)),
+        el('h3', '', cloudLabel(cloud) + ' · 限额明细'), small(cloud.policy.zone + ' · ' + cloud.policy.reset)),
         makeTable(['方向', '日额度', '月额度', '当前 / 限速'], limitRows, 'data-table limits-table')];
     if (cloud.usage.upload.uncertain || cloud.usage.download.uncertain)
         content.push(el('p', 'reset-caption quiet', '统计含未完整记录的传输，额度为估计值。'));
@@ -962,7 +968,8 @@ function cloudDetail() {
 }
 function editCloudPolicy(name){
     const c=cloudData?.remotes.find(c=>c.name===name);if(!c)return;
-    cloudEditing={remote:name,saving:false};$('cloud-policy-title').textContent=name+' · 传输限制';$('cloud-policy-note').textContent='当前节点 · 仅修改此云盘的传输限制；保存后用于新增任务。';
+    if(c.stale){WeviarUI.toast('云盘所属节点暂不可用，请刷新后重试。','warn');return;}
+    cloudEditing={remote:name,connection:c.connection,saving:false};$('cloud-policy-title').textContent=cloudLabel(c)+' · 传输限制';$('cloud-policy-note').textContent=(c.owner_name||'当前节点')+' · 仅修改所属节点此云盘的传输限制；保存后用于新增任务。';
     const fields=el('div','policy-matrix');fields.append(el('div','policy-label'),el('strong','','上传'),el('strong','','下载'));
     for(const [suffix,label,factor] of [['_day_limit','日额度 (GiB)',2**30],['_limit','月额度 (GiB)',2**30],['_rate','限速 (MiB/s)',2**20]]){
         fields.append(el('span','policy-label',label));
@@ -983,7 +990,7 @@ async function saveCloudPolicy(event){
     }
     const submit=form.querySelector('[type=submit]');submit.disabled=true;editing.saving=true;
     try{
-        await api({action:'storage-cloud-policy',remote:editing.remote,policy});
+        await api({action:'storage-cloud-policy',remote:editing.remote,connection:editing.connection,policy});
         if(cloudEditing===editing)$('cloud-policy-dialog').close();
         cloudFetched=0;await refreshCloud(true);
     }catch(e){
@@ -1350,22 +1357,20 @@ function renderWork(tab) {
     }
     $('work-sessions').hidden = true;
     $('work-session-section').hidden = true;
-    $('work-launch-card').hidden = tab.kind !== 'terminal';
+    $('work-launch-card').hidden = false;
     const local = tab.endpoint === LOCAL;
     const peer = findPeer(tab.endpoint);
     const name = local ? snapshot.local.name || '本机' : peer ? peerName(peer) : tab.label || tab.endpoint.slice(0, 12);
     $('work-title').textContent = name + ' · ' + workKinds[tab.kind];
     $('work-crumb').textContent = name + ' › ' + workKinds[tab.kind];
-    updateList('work-icon', tab.kind, () => [consoleIcon(tab.kind === 'claude' ? 'code' : 'terminal')]);
+    updateList('work-icon', tab.kind, () => [consoleIcon('terminal')]);
     $('work-platform').textContent = ['执行设备 ' + name, platform(local ? snapshot.local.platform : peer?.result?.node?.platform)].filter(Boolean).join(' · ');
     badge('work-status', local ? {label:'本机',tone:'good'} : peer ? peerState(peer) : {label: '设备不在列表', tone: 'warn'});
     const key = keyFor(tab);
     const session = terminalResults.get(key);
     let message = '已恢复工作区。重新打开时会新建一个 SSH 连接。';
     if (!peer && !local) message = '当前没有此设备的可用连接。请查看织域成员状态。';
-    else if (tab.kind === 'claude') {
-        message = canOpenClaude(peer,local) ? '使用 ' + name + ' 上的项目目录和 Claude Code 会话。' : '这台设备还没有公布 Claude Code 工作区。';
-    } else if (session?.phase === 'opening') {
+    else if (session?.phase === 'opening') {
         message = '正在请求打开 ' + name + ' 的系统终端…';
     } else if (session?.phase === 'launched') {
         message = '已请求打开本机的系统终端。SSH 是否登录成功，请以终端窗口中的结果为准。';
@@ -1376,20 +1381,16 @@ function renderWork(tab) {
     }
     $('work-message').textContent = message;
     $('work-message').className = 'notice device-message' + (session?.phase === 'failed' ? ' error' : !peer && !local ? ' warn' : '');
-    const command = tab.kind === 'terminal' && peer ? session?.command || peer.result?.ssh_command || '' : '';
-    $('work-command-panel').hidden = tab.kind !== 'terminal';
+    const command = peer ? session?.command || peer.result?.ssh_command || '' : '';
+    $('work-command-panel').hidden = false;
     if ($('work-command').value !== command) $('work-command').value = command;
     $('copy-command').disabled = !command;
     $('work-command-note').textContent = command ? '无法自动打开窗口时，可在本机终端运行此命令。'
         : '尚未取得连接命令，请先探测连接或打开系统终端。';
-    const executable = tab.kind === 'terminal' ? Boolean(peer) : canOpenClaude(peer,local);
+    const executable = Boolean(peer);
     $('work-terminal-open').disabled = !executable || Boolean(operation);
-    if (tab.kind === 'terminal') updateList('work-launch-icon', 'terminal', () => [consoleIcon('terminal')]);
+    updateList('work-launch-icon', 'terminal', () => [consoleIcon('terminal')]);
     updateList('work-actions', [key, peer?.connection, executable, Boolean(operation), Boolean(command)], () => {
-        if (tab.kind === 'claude') {
-            if (!executable) return [];
-            return [claudeLink(peer,local)];
-        }
         const open = toolButton('打开系统终端', 'terminal', () => openTerminal(peer));
         const copy = toolButton('复制连接命令', 'copy', () => $('copy-command').click());
         open.disabled = !executable || Boolean(operation);
@@ -1445,7 +1446,7 @@ function renderTerminalSessions(tab) {
     }
     updateList('work-actions', [key, Boolean(supported), busy, selected], () => {
         if (!supported) return [];
-        const add = toolButton('新建终端','plus', () => changeTerminalSession(tab, 'new'));
+        const add = toolButton('新建终端','plus', () => newTerminalSession(tab));
         const refresh = toolButton('刷新列表','refresh', () => changeTerminalSession(tab, 'list'));
         const attach = toolButton('接回','terminal', () => { if (selected) changeTerminalSession(tab, 'attach', selected); });
         const close = toolButton('结束','stop', () => { if (selected) endSession(selected); }, 'danger');
@@ -1469,6 +1470,10 @@ function renderTerminalSessions(tab) {
             const row = create('div', '', 'session-row' + (session.id === selected ? ' selected' : ''));
             const name = toolButton('终端 ' + session.id.slice(0,8), 'terminal', () => selectSessionRow(session.id), 'session-name');
             name.title = session.id;
+            if (session.wsl_distribution) {
+                name.title = 'WSL · ' + session.wsl_distribution + ' · ' + session.id;
+                name.append(create('span', ' · WSL ' + session.wsl_distribution));
+            }
             name.setAttribute('aria-pressed', String(session.id === selected));
             const state = create('span', session.attached ? '已连接' : '可接回', 'badge');
             state.dataset.tone = session.attached ? 'good' : 'none';
@@ -1483,12 +1488,19 @@ function renderTerminalSessions(tab) {
         }
         return [...notices, table];
     });
-    if (supported && !current && !busy) queueMicrotask(() => {
-        if (layout.active === key && !operation && !sessionPanels.has(key)) changeTerminalSession(tab, 'list');
+    if (supported && !current && !busy && !choosingTerminal) queueMicrotask(() => {
+        if (layout.active === key && !operation && !choosingTerminal && !sessionPanels.has(key)) changeTerminalSession(tab, 'list');
     });
 }
 
-function changeTerminalSession(tab, action, id, cwd, connection = findPeer(tab.endpoint)?.connection) {
+async function newTerminalSession(tab, cwd, connection = findPeer(tab.endpoint)?.connection) {
+    if (!supportsWslSelection(tab.endpoint)) return changeTerminalSession(tab, 'new', undefined, cwd, connection);
+    const distribution = await chooseTerminal(tab.endpoint, connection, true);
+    if (distribution === null) render();
+    else changeTerminalSession(tab, 'new', undefined, cwd, connection, distribution || undefined);
+}
+
+function changeTerminalSession(tab, action, id, cwd, connection = findPeer(tab.endpoint)?.connection, wsl_distribution) {
     if (operation || exitStatus || !snapshot) return;
     const key = keyFor(tab);
     const state = sessionPanels.get(key) || {};
@@ -1499,7 +1511,7 @@ function changeTerminalSession(tab, action, id, cwd, connection = findPeer(tab.e
     state.message = {list: '正在获取终端会话…', new: '正在新建终端…', attach: '正在打开终端…', close: '正在结束终端…'}[action];
     state.command = '';
     sessionPanels.set(key, state);
-    perform({action: `terminal-${action}`, endpoint: tab.endpoint, session_id: id, cwd, connection}, result => {
+    perform({action: `terminal-${action}`, endpoint: tab.endpoint, session_id: id, cwd, connection, wsl_distribution}, result => {
         if (sessionPanels.get(key) !== state) return;
         state.message = '';
         if (action === 'list') {
@@ -1754,12 +1766,60 @@ async function perform(payload, complete, failed) {
     }
 }
 
-function openTerminal(peer) {
-    if (operation) return;
+function supportsWslSelection(endpoint) {
+    const device = endpoint === LOCAL ? snapshot?.local : findPeer(endpoint)?.result?.node;
+    return device?.capabilities?.includes('terminal.wsl.v1');
+}
+
+async function chooseTerminal(endpoint, connection, persistent) {
+    const dialog = $('terminal-shell-dialog');
+    if (operation || exitStatus || !snapshot || choosingTerminal) return null;
+    if (!supportsWslSelection(endpoint)) return '';
+    choosingTerminal = true;
+    try {
+        let options, failure;
+        await perform({action:'terminal-shells', endpoint, connection}, value => { options = value; }, message => { failure = message; });
+        const stillBound = () => endpoint === LOCAL || findPeer(endpoint)?.connection === connection;
+        if (!stillBound() || (!options && !failure)) return null;
+        if (options && !options.wsl_distributions.length) return '';
+        const select = $('terminal-shell-select');
+        select.replaceChildren(new Option(persistent ? 'Windows PowerShell' : 'Windows SSH 终端', ''));
+        const available = !persistent || options?.persistent_wsl;
+        for (const name of options?.wsl_distributions || []) {
+            const option = new Option('WSL · ' + name, name);
+            option.disabled = !available;
+            select.append(option);
+        }
+        const note = $('terminal-shell-note');
+        note.hidden = available && !failure;
+        note.textContent = failure || '更新目标账户的持久终端服务后可新建 WSL 会话。';
+        return await new Promise(resolve => {
+            const listeners = new AbortController();
+            function finish(event, value) {
+                event.preventDefault();
+                listeners.abort();
+                dialog.close();
+                resolve(value);
+            }
+            dialog.addEventListener('submit', event => {
+                finish(event, event.submitter?.value === 'open' && stillBound() ? select.value : null);
+            }, {signal:listeners.signal});
+            dialog.addEventListener('cancel', event => finish(event, null), {signal:listeners.signal});
+            dialog.showModal();
+        });
+    } finally {
+        choosingTerminal = false;
+    }
+}
+
+async function openTerminal(peer) {
+    const distribution = await chooseTerminal(peer.endpoint, peer.connection, false);
+    if (distribution === null || operation) return;
     const key = openTab('terminal', peer);
     const pending = {phase: 'opening'};
     terminalResults.set(key, pending);
-    perform({action: 'terminal', endpoint: peer.endpoint, connection: peer.connection}, result => {
+    perform({action: 'terminal', endpoint: peer.endpoint, connection: peer.connection,
+        wsl_distribution: distribution || undefined}, result => {
         if (terminalResults.get(key) !== pending) return;
         terminalResults.set(key, {
             phase: result.launched ? 'launched' : 'manual', message: result.message, command: result.ssh_command

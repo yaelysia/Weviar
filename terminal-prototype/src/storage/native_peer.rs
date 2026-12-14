@@ -6,7 +6,7 @@ use serde_json::{json,Value};
 use std::{path::Path,pin::Pin,task::{Context as TaskContext,Poll},io};
 use weviar_core::{identity::MemberRef,storage::ObjectRef};
 
-pub(super) fn member(host:&impl Host,location:&Value)->Result<Option<MemberRef>> {
+pub(crate) fn member(host:&impl Host,location:&Value)->Result<Option<MemberRef>> {
     let Some(id)=location["source"].as_str().and_then(|s|s.strip_prefix("peer/")) else {
         ensure!(location["object"].is_null(),"本机或云盘位置不接受其他节点的对象引用。");
         return Ok(None);

@@ -28,7 +28,7 @@ class NativePackageTest(unittest.TestCase):
     def test_native_package_then_wrong_architecture(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            for name in ('wevia', 'workbench', 'workbench-terminal'):
+            for name in release.NATIVE:
                 shutil.copyfile(sys.executable, folder / name)
             shutil.copyfile(sys.executable, folder / release.system_library(ARCH))
             shutil.copyfile(sys.executable, folder / release.pigeons_name(ARCH))
@@ -44,13 +44,18 @@ class NativePackageTest(unittest.TestCase):
                 for name in release.PIGEONS_FILES:
                     self.assertEqual(output.read(f'app/tool-bin/{ARCH}/{name}'),
                                      (release.ROOT / 'vendor/pigeons' / name).read_bytes())
+                self.assertIn(f'app/tool-bin/{ARCH}/{release.NETWORK_NATIVE}', output.namelist())
+                for name in release.NETWORK_LICENSES:
+                    self.assertEqual(output.read('app/licenses/pigeons/' + name),
+                                     (release.ROOT / 'vendor/pigeons' / name).read_bytes())
                 self.assertIn('app/wevia_console.py', output.namelist())
                 self.assertNotIn('app/project_sync.py',output.namelist())
                 self.assertNotIn('app/sync_merge.py',output.namelist())
                 self.assertNotIn('app/web/sync-editor.js',output.namelist())
                 self.assertNotIn(b'id="sync-dialog"',output.read('app/web/dashboard.html'))
                 self.assertIn(b'id="terminal-pane"',output.read('app/web/dashboard.html'))
-                for name in ('app/cc_terminal.py','app/cc_history_migration.py','app/web/cc.js','app/web/reset-cards.js',
+                self.assertIn(b'id="message-input"',output.read('app/web/dashboard.html'))
+                for name in ('app/cc_terminal.py','app/cc_hook.py','app/cc_history_migration.py','app/web/cc.js','app/web/cc-chat.js','app/web/reset-cards.js',
                              'app/web/vendor/xterm.js','app/web/vendor/xterm.css','app/web/vendor/xterm.LICENSE'):
                     self.assertIn(name,output.namelist())
                 output.extractall(folder/'unpacked')
@@ -70,7 +75,7 @@ class NativePackageTest(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, 'missing its bundled Rclone'):
                 smoke['verify'](archive, require_rclone=True)
             wrong = 'windows-arm64'
-            for name in ('wevia', 'workbench', 'workbench-terminal'):
+            for name in release.NATIVE:
                 (folder / name).rename(folder / (name + '.exe'))
             with self.assertRaisesRegex(ValueError, wrong):
                 release.build(archive, wrong, folder)

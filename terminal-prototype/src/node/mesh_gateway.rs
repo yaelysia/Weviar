@@ -13,6 +13,7 @@ mod client;
 mod native;
 mod legacy;
 mod relay;
+mod routes;
 pub use legacy::legacy_proxy;
 pub(super) use legacy::prepare_legacy;
 mod wire;
@@ -21,7 +22,11 @@ use wire::*;
 
 // Allow the direct Iroh dial and both member-relay attempts to finish before
 // OpenSSH ends the connection. The peer probe also reserves time for its GET.
-pub(super) const SSH_CONNECT_TIMEOUT_SECS: u64 = 40;
+const DIRECT_HANDSHAKE_SECS: u64 = 30;
+const RELAY_HANDSHAKE_SECS: u64 = 10;
+const RELAY_ATTEMPTS: usize = 2;
+pub(crate) const SSH_CONNECT_TIMEOUT_SECS: u64 =
+    DIRECT_HANDSHAKE_SECS + RELAY_ATTEMPTS as u64 * RELAY_HANDSHAKE_SECS + 5;
 pub(crate) const RAW_SSH_DEADLINE_ENV: &str = "WEVIAR_RAW_SSH_DEADLINE_UNIX_MS";
 pub(crate) const SSH_PROBE_TIMEOUT_SECS: u64 = SSH_CONNECT_TIMEOUT_SECS + 5;
 

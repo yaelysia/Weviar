@@ -1,5 +1,5 @@
 /* Keep the standalone workbench on its original desktop layout. */
-@scope (html:not(:has(> body.wevia-node-claude))) {
+@scope (html.cc-classic, html:not(:has(> body.wevia-node-claude))) {
   .desktop-global-header, .desktop-global-tools, #desktop-side-device { display: none; }
   /* Conversation-first desktop workspace. Existing native controls keep their IDs. */
   :scope{--bg:#faf9f5;--panel:#fffefa;--sidebar:#efeee8;--ink:#292821;--muted:#828078;--line:#e5e3db;--blue:#a75b40;--soft:#eee8de;--green:#4d8060;--red:#b34f49;--radius:10px;--rail-width:350px;--sidebar-width:244px}
@@ -24,7 +24,7 @@
   .reset-cards{border-top:1px solid var(--line);margin-top:14px;padding-top:12px}.reset-cards h3{margin:0 0 9px}.reset-card-row{padding:7px 0;font-size:12px}.reset-cards-actions{display:flex;flex-wrap:wrap;gap:7px}.reset-cards .hint{white-space:normal;font-size:11px;line-height:1.7}.reset-cards-actions .button{margin:0!important}
 }
 
-@scope (html:has(> body.wevia-node-claude)) {
+@scope (html:not(.cc-classic):has(> body.wevia-node-claude)) {
   /* Conversation-first desktop workspace. Existing native controls keep their IDs. */
   :scope{--bg:var(--wevia-surface);--panel:var(--wevia-surface);--sidebar:var(--wevia-rail);--ink:var(--wevia-ink);--muted:var(--wevia-dim);--line:var(--wevia-line);--blue:var(--wevia-blue);--soft:var(--wevia-selected);--green:var(--wevia-green);--red:var(--wevia-red);--radius:10px;--rail-width:286px;--sidebar-width:var(--wevia-rail-width)}
   *{box-sizing:border-box}html,body{height:100%;margin:0;overflow:hidden}body{background:var(--bg);color:var(--ink);font:13px/1.6 var(--wevia-font)}button,input,textarea,select{font:inherit}button{cursor:pointer}button:disabled{cursor:default;opacity:.45}button,a,summary,select{-webkit-tap-highlight-color:transparent}button:focus-visible,a:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--wevia-focus);outline-offset:2px}a{color:var(--blue);text-decoration:none}[hidden],.hidden{display:none!important}svg.icon{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}button svg{pointer-events:none}.sr-only{position:absolute!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px!important;overflow:hidden!important;clip:rect(0,0,0,0)!important;white-space:nowrap!important;border:0!important}

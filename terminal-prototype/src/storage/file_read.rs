@@ -274,6 +274,8 @@ impl Runtime {
                 bytes = self.read_remote(host, location)?;
             }
             ensure!(bytes.len() as u64 <= MAX_BYTES, "文件超过 1 MiB，无法直接读取正文。");
+            ensure!(source.stat["Size"].as_u64() == Some(bytes.len() as u64),
+                "读取期间来源文件大小已变化，请从头读取。");
             let sampled_at = now();
             let current = self.read_source(host, location, true)?;
             ensure!(current.key == source.key && current.metadata == source.metadata,
@@ -335,18 +337,29 @@ impl Runtime {
     fn read_remote(&self, host: &impl Host, location: &Value) -> Result<Vec<u8>> {
         let stage = tempfile::Builder::new().prefix("storage-read-").tempdir_in(&self.state)?;
         let path = stage.path().to_str().context("本机读取暂存路径无效。")?;
-        let copy = self.copy_with_limit(host, &json!({
+        let (copy, inline) = self.copy_with_limit(host, &json!({
             "source":location, "directory":false, "destination":{"source":"local","path":path},
-        }), Some(MAX_BYTES))?;
+        }), MAX_BYTES)?;
         let job = self.job(&copy["job"])?;
-        let completed = match wait_for_copy(&job, Duration::from_secs(15)) {
+        let mut timeout = Duration::from_secs(15);
+        if location["source"].as_str().is_some_and(|source| source.starts_with("peer/")) {
+            timeout += Duration::from_secs(crate::node::mesh_gateway::SSH_CONNECT_TIMEOUT_SECS);
+        }
+        if let Some(inline) = inline {
+            // The same admitted job and owner lease protect this capture.
+            // Cleanup/recovery still use the original internal receipt path.
+            let result = inline.run(timeout);
+            self.finish_read(&job)?;
+            return result;
+        }
+        let completed = match wait_for_copy(&job, timeout) {
             Ok(Some(row)) => row,
             result => {
                 let _ = OpenOptions::new().append(true).create(true).open(job.join("cancel"));
                 thread::spawn(move || {
                     if !matches!(wait_for_copy(&job, Duration::from_secs(60)), Ok(Some(_))) {
                         // Keep the stage until the worker has actually stopped;
-                        // reap_reads recovers it together with the receipt.
+                        // The background sweep recovers it together with the receipt.
                         let _ = stage.keep();
                     }
                 });
@@ -380,7 +393,7 @@ impl Runtime {
             return Ok(());
         }
         row["id"] = json!(job.file_name().and_then(|s| s.to_str()).context("读取任务编号无效。")?);
-        self.ledger.lock().unwrap().retain(&[row.clone()], &self.folder(), now())?;
+        self.ledger.lock().unwrap().retain(std::slice::from_ref(&row), &self.folder(), now())?;
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(job.join("worker.lock"))?;
         match lock.try_lock() {
             Err(fs::TryLockError::WouldBlock) => return Ok(()),
@@ -401,11 +414,11 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn reap_reads(&self, age: Duration) -> Result<()> {
-        let _jobs = self.jobs.lock().unwrap();
-        for row in records(&self.folder())? {
+    pub(super) fn reap_reads_locked(&self, rows: &[Value], age: Duration) -> Result<()> {
+        let cutoff = now() - age.as_secs_f64();
+        for row in rows {
             if row["purpose"] == "read" && row["phase"] != "running"
-                && row["created"].as_f64().is_some_and(|created| now() - created >= age.as_secs_f64()) {
+                && row["created"].as_f64().is_some_and(|created| created <= cutoff) {
                 self.finish_read_locked(&self.folder().join(row["id"].as_str().context("读取任务编号无效。")?))?;
             }
         }

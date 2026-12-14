@@ -81,8 +81,23 @@ impl Runtime {
             location["connection"] = json!(peer.connection);
         } else {
             ensure!(local, "请选择设备上的目录。");
-            fs::create_dir(Path::new(&native_parent).join(name))
-                .with_context(|| format!("无法新建文件夹 {path}"))?;
+            let child=Path::new(&native_parent).join(name);
+            let claim=super::reservation::Claim::new(&child,true)?;
+            host.authorize_copy(&[],||{
+                let _jobs=self.jobs.lock().unwrap();
+                let jobs=super::runtime::records(&self.folder())?;
+                super::reservation::Table::check_jobs(std::slice::from_ref(&claim),&jobs)?;
+                let table=if self.state.join("storage-reservations").is_dir(){
+                    Some(super::reservation::Table::open(&self.state)?)
+                }else{None};
+                if let Some(table)=&table{
+                    table.reap(&self.state,&|g|self.resource_released(g))?;
+                    table.check(std::slice::from_ref(&claim),None)?;
+                }
+                fs::create_dir(&child).with_context(|| format!("无法新建文件夹 {path}"))?;
+                Ok(json!({"accepted":true}))
+            })?;
+            self.browse_cache.invalidate_native(&child);
         }
         self.browse_cache.invalidate(
             &json!({"destination":{"source":parent.source, "path":parent.path}, "target":path}),

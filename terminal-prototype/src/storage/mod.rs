@@ -4,6 +4,12 @@ mod browse;
 pub mod cloud;
 mod controller;
 mod copy;
+pub(crate) mod dispatch_receipt;
+pub(crate) mod dispatch;
+pub(crate) mod remote_cloud;
+pub mod reservation;
+mod resource_stream;
+mod resource_transfer;
 mod disk_listing;
 mod file_read;
 pub mod helper;
@@ -203,7 +209,7 @@ pub unsafe extern "C" fn wevia_storage_view_page(
     export(|| {
         let boundary: Option<listing::Boundary> =
             serde_json::from_slice(std::ffi::CStr::from_ptr(after).to_bytes())?;
-        (*view).page(&*index, boundary.as_ref(), consumed, limit)
+        (*view).rows(&*index, boundary.as_ref(), consumed, limit)
     })
 }
 

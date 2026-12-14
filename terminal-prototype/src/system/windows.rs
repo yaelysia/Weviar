@@ -292,8 +292,7 @@ pub(crate) fn current_user_sid() -> io::Result<String> {
     }
 }
 
-pub(crate) fn handle_owned_by_current_user(file: &std::fs::File) -> io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
+pub(crate) fn handle_owned_by_current_user(file: &impl std::os::windows::io::AsRawHandle) -> io::Result<bool> {
     use windows_sys::Win32::{Foundation::LocalFree, Security::{
         Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT}, EqualSid, OWNER_SECURITY_INFORMATION, TOKEN_USER,
     }, System::Threading::GetCurrentProcess};

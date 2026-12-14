@@ -40,7 +40,7 @@ class NodeFixture:
             self.port = bound.getsockname()[1]
         self.origin = f'http://127.0.0.1:{self.port}'
 
-    def start(self, **env_overrides):
+    def start(self, *, process_umask=None, **env_overrides):
         env = {
             **{k: v for k, v in os.environ.items() if not k.startswith('RCLONE_')},
             'HOME': str(self.home), 'USERPROFILE': str(self.home),
@@ -59,6 +59,7 @@ class NodeFixture:
             self.child = subprocess.Popen(
                 [self.exe, 'serve', '--state', str(self.state)], cwd=self.home, env=env,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                **({"umask": process_umask} if process_umask is not None else {}),
             )
         child = self.child
         self.cleanup(lambda: self.reap(child))
@@ -556,13 +557,19 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
                                     'list_agent_providers', 'get_environment', 'list_processes',
                                     'copy_files', 'list_transfers', 'get_transfer_results',
                                     'cancel_transfer', 'get_transfer_log',
-                                    'run_command', 'list_terminals', 'create_terminal', 'read_terminal',
+                                    'run_command', 'list_terminal_shells', 'list_terminals', 'create_terminal', 'read_terminal',
                                     'write_terminal', 'close_terminal', 'start_background_command',
                                     'list_tasks', 'get_task', 'get_task_output', 'cancel_task',
                                     'delegate_to_codex', 'list_codex_models', 'list_codex_devices', 'respond_to_task',
                                     'list_project_agent_sessions', 'open_project_claude_session',
                                     'send_claude_message', 'get_claude_session', 'respond_to_claude', 'interrupt_claude',
                                     'wait_for_github_event'})
+        self.assertTrue(tools['list_terminal_shells']['annotations']['readOnlyHint'])
+        self.assertIn('wsl_distribution', tools['create_terminal']['inputSchema']['properties'])
+        shells = self.mcp('list_terminal_shells', {'device': 'local'})
+        self.assertTrue(shells['native'])
+        self.assertIsInstance(shells['wsl_distributions'], list)
+        self.assertFalse(shells['persistent_wsl'])  # No terminal service in this fixture.
         listing = self.mcp('list_devices', {'include': ['resources'], 'paired_only': True})
         self.assertEqual(listing['total'], 1)
         local = listing['devices'][0]
@@ -695,6 +702,104 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         native_home = self.home / 'AppData/Local/ClaudeWorkbench'
         self.assertFalse((native_home / locator.name).exists())
         self.assertFalse((native_home / f'Wevia management-{self.port}.exe').exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows persistent named-pipe management')
+    def test_windows_forward_relay_authenticates_and_reuses_http_connection(self):
+        import base64
+        import hmac
+        import secrets
+        from wevia_loopback import account_name
+
+        owner = account_name()
+
+        # A local synthetic receiver supplies a deterministic node identity;
+        # no real network access or production account configuration is needed.
+        fixture = Path(__file__).resolve().parent / 'fixtures/native-update-release.rs'
+        subprocess.run(['rustc', str(fixture), '-o', str(self.state / 'pigeons.exe')],
+                       check=True, capture_output=True)
+        (self.state / 'ssh_ed25519').write_text('fixture', encoding='utf-8')
+        (self.state / 'receiver.json').write_text(json.dumps({
+            'enabled': False, 'port': 22, 'member_gateway': True}), encoding='utf-8')
+        (self.state / 'updates/current.json').write_text(
+            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.start(WEVIA_TEST_FIXTURES=str(self.home))
+        capability = 'node.management.windows-forward.v1'
+        info = json.loads(self.await_get('/api/node-info', 200, lambda raw:
+            json.loads(raw)['endpoint'] == 'a' * 64 and capability in json.loads(raw)['capabilities']))
+        script = Path(__file__).resolve().parents[1] / 'terminal-prototype/src/peer_control/owner-pipe-v2.cmd'
+        helper = script.read_text().strip().replace('__PORT__', str(self.port)).replace(
+            '__owner-pipe-relay', '__owner-pipe-info')
+        # Match the production client's descriptor lookup, including the cmd
+        # wrapper and the USERPROFILE-only SSH environment.
+        env = {**os.environ, 'USERPROFILE': str(self.home)}
+        env.pop('LOCALAPPDATA', None)
+        result = subprocess.run(helper, env=env, capture_output=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        descriptor = json.loads(result.stdout)
+        token = base64.urlsafe_b64decode(descriptor['token'] + '=')
+
+        def handshake(valid=True):
+            sock = socket.create_connection(('127.0.0.1', descriptor['port']), timeout=5)
+            try:
+                nonce = secrets.token_bytes(32)
+                sock.sendall(b'WVP1' + nonce)
+                def read_exact(size):
+                    data = bytearray()
+                    while len(data) < size:
+                        chunk = sock.recv(size - len(data))
+                        if not chunk:
+                            raise EOFError('forward handshake closed early')
+                        data.extend(chunk)
+                    return bytes(data)
+                server = read_exact(32)
+                proof = read_exact(32)
+                self.assertTrue(hmac.compare_digest(proof, hmac.digest(
+                    token, b'WVP1S' + nonce + server, 'sha256')))
+                sock.sendall(hmac.digest(token, b'WVP1C' + nonce + server, 'sha256')
+                             if valid else bytes(32))
+                if valid:
+                    self.assertEqual(read_exact(4), b'WVP1')
+                    return sock
+                try:
+                    self.assertEqual(sock.recv(1), b'')
+                except ConnectionResetError:
+                    pass
+                sock.close()
+            except BaseException:
+                sock.close()
+                raise
+
+        handshake(False)
+        conn = HTTPConnection('127.0.0.1', self.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.sock = handshake()
+        original = conn.sock
+        headers = {'Content-Type': 'application/json', 'X-Wevia-Management': '1',
+                   'X-Wevia-Control': '1', 'Connection': 'keep-alive'}
+        def manage(operation, params=None):
+            conn.request('POST', '/api/node-manage', json.dumps({
+                'recipient': info['endpoint'], 'account': owner,
+                'operation': operation, 'params': params or {}}), headers)
+            reply = conn.getresponse()
+            data = json.loads(reply.read())
+            self.assertEqual(reply.status, 200, data)
+            self.assertFalse(reply.will_close)
+            self.assertIs(conn.sock, original)
+            self.assertEqual(data['endpoint'], info['endpoint'])
+            return data['result']
+
+        manage('status')
+        manage('rename', {'name': 'resident fixture'})
+        self.assertEqual(manage('status')['name'], 'resident fixture')
+        conn.request('GET', '/api/node-health', headers={'Connection': 'keep-alive'})
+        denied = conn.getresponse()
+        self.assertEqual(denied.status, 403)
+        denied.read()
+        conn.close()
+        self.reap()
+        locator = self.home / 'AppData/Local/ClaudeWorkbench/console-runtime' / (
+            f'node-management-forward-{self.port}.json')
+        self.assertFalse(locator.exists())
 
     def check_relay_rejection(self, suffix):
         locator = self.home / 'AppData/Local/ClaudeWorkbench' / f'node-management-{self.port}.json'
@@ -911,10 +1016,14 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         capability = target.serve_agent_component()
         source_id, target_id = 'a' * 64, 'b' * 64
         _, manage, connection, connections = self.pair_nodes(target, capability)
+        # Discovery owns one persistent channel; management opens its own
+        # channel once and reuses it for both reads and writes.
+        self.assertEqual(connections.read_text().splitlines(), ['channel'])
         self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'target')
+        self.assertEqual(connections.read_text().splitlines(), ['channel', 'channel'])
         manage(target_id, 'rename', {'name': 'renamed target'}, connection)
         self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'renamed target')
-        self.assertEqual(connections.read_text().splitlines(), ['channel'])
+        self.assertEqual(connections.read_text().splitlines(), ['channel', 'channel'])
         self.assertEqual(manage('local', 'status')['name'], 'source')
 
         job = '1' * 32
@@ -924,6 +1033,11 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         (records / 'transfer.log').write_text('target result', encoding='utf-8')
         self.assertEqual([row['id'] for row in manage(target_id, 'transfer-list', connection=connection)['jobs']], [job])
         self.assertEqual(manage(target_id, 'transfer-log', {'job': job}, connection)['text'], 'target result')
+        # D5 owner bindings must not make old management clients or tasks
+        # from nodes that never joined the mesh require a MemberRef.
+        self.assertEqual(manage(target_id, 'transfer-get', {'job': job}, connection)['phase'], 'complete')
+        self.assertEqual(manage(target_id, 'transfer-results', {'job': job, 'offset': 0}, connection)['entries'], [])
+        self.assertTrue(manage(target_id, 'transfer-cancel', {'job': job}, connection)['accepted'])
         self.assertEqual(manage('local', 'transfer-list')['jobs'], [])
 
         for node in (self, target):

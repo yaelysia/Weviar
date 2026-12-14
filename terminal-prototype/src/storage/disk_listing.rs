@@ -28,7 +28,6 @@ struct Base {
     directory: tempfile::TempDir,
     _quota: Quota,
     count: usize,
-    builds: Mutex<()>,
 }
 #[derive(Clone)]
 pub struct Index(Arc<Base>);
@@ -162,21 +161,32 @@ impl Index {
                 count+=1;
             }
         }
-        db.execute_batch("COMMIT; PRAGMA query_only=ON;").map_err(error)?;
-        Ok(Some(Self(Arc::new(Base {db:Mutex::new(db),_owner:owner,directory,_quota:quota,count,builds:Mutex::new(())}))))
+        // The snapshot is private and immutable. Keep one read transaction
+        // until close so each lookup does not reopen the SQLite read lock.
+        db.execute_batch("COMMIT; PRAGMA query_only=ON; BEGIN;").map_err(error)?;
+        Ok(Some(Self(Arc::new(Base {db:Mutex::new(db),_owner:owner,directory,_quota:quota,count}))))
     }
     pub fn len(&self)->usize{self.0.count}
     pub fn view(&self, query:&str, column:Column, descending:bool)->io::Result<View>{
-        let _building=self.0.builds.lock().unwrap();
+        // The base connection mutex also serializes disk quota allocation.
         let db=self.0.db.lock().unwrap();
-        let (count,invalid):(usize,usize)=db.query_row("SELECT count(*),COALESCE(SUM(NOT modified_valid),0) FROM entries WHERE instr(folded,?)>0",[query],|r|Ok((r.get(0)?,r.get(1)?))).map_err(error)?;
-        if column==Column::Modified && invalid!=0 {return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid modification timestamp"));}
+        if column == Column::Modified && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE NOT modified_valid AND instr(folded,?)>0)",
+            [query], |r| r.get::<_, bool>(0),
+        ).map_err(error)? {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid modification timestamp"));
+        }
         // Failed view builds retain the immutable base and use bounded streaming
         // over it. The caller caches this view too, avoiding repeat build work.
-        let ordered=self.build_view(&db,query,column,descending).ok();
+        let (ordered, count) = match self.build_view(&db, query, column, descending) {
+            Ok((ordered, count)) => (Some(ordered), count),
+            Err(_) if query.is_empty() => (None, self.len()),
+            Err(_) => (None, db.query_row("SELECT count(*) FROM entries WHERE instr(folded,?)>0",
+                [query], |r| r.get(0)).map_err(error)?),
+        };
         Ok(View{ordered,base:self.clone(),query:query.into(),column,descending,count})
     }
-    fn build_view(&self, base:&Connection, query:&str, column:Column, descending:bool)->io::Result<Ordered>{
+    fn build_view(&self, base:&Connection, query:&str, column:Column, descending:bool)->io::Result<(Ordered, usize)>{
         let used=std::fs::read_dir(self.0.directory.path())?.try_fold(0usize,|n,e| {
             Ok::<_,io::Error>(n.saturating_add(e?.metadata()?.len().try_into().unwrap_or(usize::MAX)))
         })?;
@@ -190,17 +200,18 @@ impl Index {
         db.execute_batch(&format!("CREATE TABLE sort_keys(rank INTEGER NOT NULL,value {kind} NOT NULL,folded TEXT NOT NULL,name TEXT NOT NULL,object_id TEXT NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY({fields})) WITHOUT ROWID;
             CREATE TABLE positions(pos INTEGER PRIMARY KEY,seq INTEGER NOT NULL); BEGIN;")).map_err(error)?;
         {
-            let value=match column{Column::Name=>"folded",Column::Type=>"extension",Column::Size=>"size",Column::Modified=>"modified_key"};
+            // Folded name is already the next key, so don't store it twice.
+            let value=match column{Column::Name=>"''",Column::Type=>"extension",Column::Size=>"size",Column::Modified=>"modified_key"};
             let mut source=base.prepare(&format!("SELECT NOT directory,{value},folded,name,object_id,seq FROM entries WHERE instr(folded,?)>0")).map_err(error)?;
             let mut rows=source.query([query]).map_err(error)?;
             let mut insert=db.prepare("INSERT INTO sort_keys VALUES(?,?,?,?,?,?)").map_err(error)?;
             while let Some(row)=rows.next().map_err(error)? {
-                let values=(0..6).map(|n|row.get::<_,rusqlite::types::Value>(n)).collect::<rusqlite::Result<Vec<_>>>().map_err(error)?;
-                insert.execute(rusqlite::params_from_iter(values)).map_err(error)?;
+                let field = |i: usize| row.get_ref(i).map(rusqlite::types::ToSqlOutput::Borrowed).map_err(error);
+                insert.execute(params![field(0)?, field(1)?, field(2)?, field(3)?, field(4)?, field(5)?]).map_err(error)?;
             }
         }
-        db.execute_batch(&format!("INSERT INTO positions(seq) SELECT seq FROM sort_keys ORDER BY {fields};
-            DROP TABLE sort_keys; COMMIT;")).map_err(error)?;
+        let count = db.execute(&format!("INSERT INTO positions(seq) SELECT seq FROM sort_keys ORDER BY {fields}"), []).map_err(error)?;
+        db.execute_batch("DROP TABLE sort_keys; COMMIT;").map_err(error)?;
         {
             // incremental_vacuum yields a row per step. execute_batch only
             // steps once, so drain it before publishing or freelist pages stay.
@@ -208,11 +219,8 @@ impl Index {
             let mut steps=vacuum.query([]).map_err(error)?;
             while steps.next().map_err(error)?.is_some() {}
         }
-        db.execute_batch("PRAGMA cache_size=-512; PRAGMA query_only=ON;").map_err(error)?;
-        Ok(Ordered{db:Mutex::new(db),_file:file})
-    }
-    fn entry(db:&Connection,seq:i64)->io::Result<Entry>{
-        db.prepare_cached(&format!("SELECT {FIELDS} FROM entries WHERE seq=?")).map_err(error)?.query_row([seq],row_entry).map_err(error)
+        db.execute_batch("PRAGMA cache_size=-512; PRAGMA query_only=ON; BEGIN;").map_err(error)?;
+        Ok((Ordered{db:Mutex::new(db),_file:file}, count))
     }
 }
 impl View {
@@ -225,16 +233,17 @@ impl View {
             return Ok(listing::stream_entries(entries,&self.query,self.column,self.descending,after,consumed,limit)?.entries);
         };
         let view=ordered.db.lock().unwrap();
-        let at=|position:usize|->io::Result<Entry>{
-            let seq=view.prepare_cached("SELECT seq FROM positions WHERE pos=?").map_err(error)?
-                .query_row([position as i64 + 1],|r|r.get::<_,i64>(0)).map_err(error)?;
-            Index::entry(&base,seq)
-        };
-        let bound=|key:&Boundary,upper:bool|->io::Result<usize>{
+        let mut positions = view.prepare_cached(
+            "SELECT seq FROM positions WHERE pos BETWEEN ? AND ? ORDER BY pos"
+        ).map_err(error)?;
+        let mut entry = base.prepare_cached(&format!("SELECT {FIELDS} FROM entries WHERE seq=?")).map_err(error)?;
+        let mut bound=|key:&Boundary,upper:bool|->io::Result<usize>{
             let(mut low,mut high)=(0,self.count);
             while low<high {
                 let middle=low+(high-low)/2;
-                let compare=self.column.compare_boundary(&at(middle)?,key,self.descending);
+                let seq = positions.query_row([middle + 1; 2], |r| r.get::<_, i64>(0)).map_err(error)?;
+                let row = entry.query_row([seq], row_entry).map_err(error)?;
+                let compare=self.column.compare_boundary(&row,key,self.descending);
                 if compare==Cmp::Less || (upper && compare==Cmp::Equal) {low=middle+1;}else{high=middle;}
             }
             Ok(low)
@@ -243,7 +252,11 @@ impl View {
             let end=bound(key,true)?;
             if consumed==0{end}else{bound(key,false)?.saturating_add(consumed).min(end)}
         }else{0};
-        (start..self.count.min(start.saturating_add(limit))).map(at).collect()
+        let end = self.count.min(start.saturating_add(limit));
+        let rows = positions.query_map([start + 1, end], |r| {
+            entry.query_row([r.get::<_, i64>(0)?], row_entry)
+        }).map_err(error)?;
+        rows.map(|r| r.map_err(error)).collect()
     }
 }
 
@@ -273,6 +286,7 @@ mod tests {
             for descending in [false,true] {
                 for query in ["","ss","same","%"] {
                     let a=memory.view(query,column,descending).unwrap();let b=disk.view(query,column,descending).unwrap();
+                    assert!(b.ordered.is_some(), "small fixture should use indexed pages");
                     assert_eq!(a.len(),b.len());
                     let expected=a.page(&memory,None,0,100).unwrap();
                     let actual=b.page(None,0,100).unwrap();

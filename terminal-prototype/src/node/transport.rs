@@ -13,6 +13,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(super) mod broker;
+
 const VERSION: &str = "v0.2.4";
 pub const BUNDLED_VERSION: &str = "v0.2.4-weviar.1";
 
@@ -257,9 +259,104 @@ pub(crate) fn member_known_hosts(state: &Path, endpoint: &str, incarnation: &str
     state.join("mesh").join(format!("hosts-{endpoint}-{incarnation}"))
 }
 
+// Keep the verified version across short-lived ProxyCommand processes, not
+// just across calls on one Transport. The marker is scoped to this installed
+// version and to the actual file identity/change stamp.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VerifiedPigeons {
+    name: String,
+    stamp: super::FileStamp,
+}
+
+fn pigeons_stamp(path: &Path) -> Option<super::FileStamp> {
+    super::snapshot_stamp(&File::open(path).ok()?)
+}
+
+fn pigeons_marker(state: &Path) -> PathBuf {
+    state.join(format!("pigeons-verified-{VERSION}.json"))
+}
+
+// Stable releases predating Alpha support recognize only numeric versions
+// when reclaiming an inherited Windows receiver. Reuse the stable base name
+// across Alpha iterations (the previous process is stopped before replacing it).
+fn receiver_image_name(version: &str) -> Option<String> {
+    super::update::version_key(version).ok()?;
+    let stable = version.split_once("-alpha.").map_or(version, |(base, _)| base);
+    if format!("v{stable}") == VERSION { return None; }
+    Some(format!("pigeons-v{stable}.exe"))
+}
+
+fn cached_pigeons(state: &Path, binary: &Path, stamp: super::FileStamp) -> bool {
+    let Some(name) = binary.file_name().and_then(|name| name.to_str()) else { return false; };
+    let Ok(file) = File::open(pigeons_marker(state)) else { return false; };
+    let mut bytes = Vec::new();
+    if file.take(4097).read_to_end(&mut bytes).is_err() || bytes.len() > 4096 { return false; }
+    serde_json::from_slice::<VerifiedPigeons>(&bytes).is_ok_and(|v| v.name == name && v.stamp == stamp)
+}
+
+fn remember_pigeons(state: &Path, binary: &Path, stamp: super::FileStamp) {
+    if let Some(name) = binary.file_name().and_then(|name| name.to_str()) {
+        if let Ok(bytes) = serde_json::to_vec(&VerifiedPigeons { name: name.into(), stamp }) {
+            // This is only an optimization; inability to persist the marker
+            // must not prevent a valid connection.
+            let _ = atomic(&pigeons_marker(state), &bytes, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod pigeons_cache_tests {
+    use super::*;
+
+    #[test]
+    fn alpha_receiver_image_is_recognizable_by_stable_rollback() {
+        for version in ["0.9.7-alpha.1", "0.9.7-alpha.12", "0.9.7"] {
+            assert_eq!(receiver_image_name(version).as_deref(), Some("pigeons-v0.9.7.exe"));
+        }
+        for version in ["0.2.4", "0.2.4-alpha.1", "bad", "../0.9.7"] {
+            assert!(receiver_image_name(version).is_none());
+        }
+    }
+
+    #[test]
+    fn marker_is_bound_to_file_identity_and_name() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let binary = temp.path().join("pigeons-test");
+        fs::write(&binary, b"original")?;
+        let stamp = pigeons_stamp(&binary).context("file stamp unavailable")?;
+        remember_pigeons(temp.path(), &binary, stamp);
+        assert!(cached_pigeons(temp.path(), &binary, stamp));
+        assert!(!cached_pigeons(temp.path(), &temp.path().join("other"), stamp));
+        atomic(&binary, b"replaced", true)?;
+        let replaced = pigeons_stamp(&binary).context("file stamp unavailable")?;
+        assert!(!cached_pigeons(temp.path(), &binary, replaced));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn separate_transport_instances_do_not_repeat_version_process() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let binary = temp.path().join("pigeons");
+        let counter = temp.path().join("calls");
+        let executable = format!("#!/bin/sh\necho check >> {}\necho 'pigeons {VERSION}'\n",
+            shell_words::quote(&counter.to_string_lossy()));
+        atomic(&binary, executable.as_bytes(), true)?;
+        fs::write(temp.path().join("ssh_ed25519"), b"fixture")?;
+        Transport::new(temp.path()).ensure()?;
+        Transport::new(temp.path()).ensure()?;
+        assert_eq!(fs::read_to_string(&counter)?, "check\n");
+        atomic(&binary, executable.as_bytes(), true)?;
+        Transport::new(temp.path()).ensure()?;
+        assert_eq!(fs::read_to_string(&counter)?, "check\ncheck\n");
+        Ok(())
+    }
+}
+
 pub struct Transport {
     state: PathBuf,
-    installed: Mutex<Option<PathBuf>>,
+    installed: Mutex<Option<(PathBuf, super::FileStamp)>>,
+    native: Option<(PathBuf, String)>,
 }
 
 impl Transport {
@@ -267,8 +364,41 @@ impl Transport {
         Self {
             state: state.to_owned(),
             installed: Mutex::new(None),
+            native: None,
         }
     }
+
+    pub(super) fn for_app(state: &Path, app: &Path) -> Self {
+        let mut transport = Self::new(state);
+        let binary = app.join("tool-bin").join(super::arch())
+            .join(format!("weviar-pigeons{}", std::env::consts::EXE_SUFFIX));
+        if binary.is_file() {
+            if let Ok(version) = super::version(app) {
+                if receiver_image_name(&version).is_some() {
+                    transport.native = Some((binary, version));
+                }
+            }
+        }
+        transport
+    }
+
+    fn native_receiver(&self) -> Result<Option<PathBuf>> {
+        let Some((source, version)) = &self.native else { return Ok(None); };
+        // Older Windows slots recognize a roost in the state directory
+        // named pigeons-v<semver>.exe. Preserve their crash/rollback cleanup
+        // without replacing the upstream Pigeons v0.2.4 binary.
+        if cfg!(windows) {
+            let target = self.state.join(receiver_image_name(version).context("接入组件版本无效。")?);
+            let image = fs::read(source)?;
+            if fs::read(&target).ok().as_deref() != Some(image.as_slice()) {
+                atomic(&target, &image, true)?;
+            }
+            Ok(Some(target))
+        } else {
+            Ok(Some(source.clone()))
+        }
+    }
+
     pub fn ensure(&self) -> Result<PathBuf> {
         let mut guard = self.installed.lock().unwrap();
         let base = self
@@ -287,7 +417,11 @@ impl Transport {
         } else {
             base
         };
-        let cached = guard.as_ref() == Some(&binary) && binary.is_file();
+        let before = pigeons_stamp(&binary);
+        let cached = before.is_some_and(|stamp| {
+            guard.as_ref().is_some_and(|(path, old)| path == &binary && *old == stamp)
+                || cached_pigeons(&self.state, &binary, stamp)
+        });
         if !cached {
             let existing = binary.is_file()
                 && super::update::output(quiet(Command::new(&binary).arg("version")), 5, 65536)
@@ -363,8 +497,28 @@ impl Transport {
                 }
                 atomic(&binary, &image, true)?;
             }
-            *guard = Some(binary.clone());
+            let stamp = pigeons_stamp(&binary);
+            // Existing binaries must still be the file we version-checked.
+            // A freshly installed binary came from the checksum-verified archive.
+            if existing && before.is_some() {
+                ensure!(before == stamp, "Pigeons 在版本检查期间发生变化，请重试。");
+            }
+            if let Some(stamp) = stamp.filter(|_| !existing || before.is_some()) {
+                remember_pigeons(&self.state, &binary, stamp);
+                *guard = Some((binary.clone(), stamp));
+            } else {
+                *guard = None;
+            }
+        } else if let Some(stamp) = before {
+            *guard = Some((binary.clone(), stamp));
         }
+        Ok(binary)
+    }
+
+    // Account invitations and migration still use this key even when the
+    // packaged receiver supplies the whole network transport.
+    fn ensure_legacy_identity(&self) -> Result<()> {
+        let _guard = self.installed.lock().unwrap();
         let identity = self.state.join("ssh_ed25519");
         if !identity.is_file() {
             super::update::output(
@@ -384,7 +538,7 @@ impl Transport {
                 65536,
             )?;
         }
-        Ok(binary)
+        Ok(())
     }
 
     pub fn ssh(&self, endpoint: &str, user: &str) -> Result<Vec<String>> {
@@ -424,19 +578,12 @@ impl Transport {
                     "目标不属于织域或原有待迁入连接。");
             }
         }
-        let binary = self.ensure()?;
         let native = |p: &Path| {
             if cfg!(windows) {
                 p.to_string_lossy().replace('\\', "/")
             } else {
                 p.to_string_lossy().into_owned()
             }
-        };
-        let cmd = native(&binary);
-        let proxy = if cfg!(windows) {
-            format!("\"{cmd}\"")
-        } else {
-            shell_words::quote(&cmd).into_owned()
         };
         let quote_arg = |path:&str| -> Result<String> {
             ensure!(!path.contains(['\r','\n','"','\0']), "状态目录无法表示为 SSH 配置。");
@@ -462,6 +609,7 @@ impl Transport {
             (config,command, native(&super::mesh::identity_path(&self.state,&local.incarnation)?), native(&known),alias,
                 "StrictHostKeyChecking yes\n    GlobalKnownHostsFile none\n    UpdateHostKeys no")
         } else {
+            self.ensure_legacy_identity()?;
             let route = self.state.join("mesh").join(format!("legacy-route-{endpoint}"));
             let command = if route.try_exists()? {
                 let from = json_file(&route)?;
@@ -469,12 +617,15 @@ impl Transport {
                     b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).context("原连接来源无效。")?;
                 format!("{} __legacy-proxy {} {from} {endpoint}", quote_arg(&native(&std::env::current_exe()?))?,
                     quote_arg(&native(&self.state))?)
-            } else { format!("{proxy} fly --stdio {endpoint}") };
+            } else {
+                let proxy = quote_arg(&native(&self.ensure()?))?;
+                format!("{proxy} fly --stdio {endpoint}")
+            };
             (self.state.join(format!("peer-{endpoint}-{user}.conf")),
                 command,native(&self.state.join("ssh_ed25519")),
                 native(&self.state.join("known_hosts")),format!("pigeons-{endpoint}"),"StrictHostKeyChecking accept-new")
         };
-        ensure!(![&identity,&known,&cmd].iter().any(|s|s.contains(['\r','\n','"'])),
+        ensure!(![&identity,&known].iter().any(|s|s.contains(['\r','\n','"'])),
             "状态目录无法表示为 SSH 配置。");
         let identity=identity.replace('%',"%%");
         let known=known.replace('%',"%%");
@@ -527,6 +678,7 @@ pub struct Receiver {
     process: Option<Process>,
     endpoint: String,
     gateway_port: Option<u16>,
+    broker: Option<PathBuf>,
 }
 impl Receiver {
     pub fn load(state: &Path) -> Self {
@@ -543,6 +695,7 @@ impl Receiver {
             endpoint: String::new(),
             // An inherited Windows roost has not been bound by this instance.
             gateway_port: None,
+            broker: None,
         }
     }
     pub fn status(&mut self, state: &Path) -> (bool, String) {
@@ -594,19 +747,27 @@ impl Receiver {
             &SocketAddr::from((Ipv4Addr::LOCALHOST, target)),
             Duration::from_secs(3),
         ).context("无法连接本机接入端口。")?;
-        let binary = t.ensure()?;
         private_directory(&t.state)?;
+        t.ensure_legacy_identity()?;
+        let marker = broker::descriptor_path(&t.state);
+        match fs::remove_file(&marker) {
+            Ok(()) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e.into()),
+        }
+        // The packaged gateway can start offline. Only raw SSH and old
+        // packages require the upstream roost; fly is resolved on fallback.
+        let native = if gateway.is_some() { t.native_receiver()? } else { None };
+        let mut command = match &native {
+            Some(binary) => Command::new(binary),
+            None => Command::new(t.ensure()?),
+        };
+        command.arg("roost").arg("--ssh-port").arg(target.to_string());
+        if native.is_some() { command.arg("--broker").arg(&marker); }
         let log = File::create(t.state.join("roost.out"))?;
-        let child = quiet(
-            Command::new(binary)
-                .arg("roost")
-                .arg("--ssh-port")
-                .arg(target.to_string()),
-        )
-        .stdin(Stdio::null())
-        .stderr(log.try_clone()?)
-        .stdout(log)
-        .spawn()?;
+        let child = quiet(&mut command)
+            .stdin(Stdio::null()).stderr(log.try_clone()?).stdout(log).spawn()?;
+        self.broker = native.is_some().then_some(marker);
         #[cfg(windows)]
         let pid = child.id();
         self.process = Some(Process::Child(child));
@@ -643,6 +804,7 @@ impl Receiver {
             p.stop()?;
         }
         self.process = None;
+        if let Some(path) = self.broker.take() { let _ = fs::remove_file(path); }
         self.gateway_port = None;
         self.endpoint.clear();
         Ok(())
