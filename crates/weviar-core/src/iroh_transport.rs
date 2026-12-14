@@ -242,7 +242,7 @@ pub fn paths(connection: &Connection) -> Value {
     Value::Array(snapshot.iter().map(|path| {
         let (kind, remote_addr) = match path.remote_addr() {
             TransportAddr::Ip(address) => ("direct", address.to_string()),
-            TransportAddr::Relay(url) => ("relay", url.to_string()),
+            TransportAddr::Relay(url) => ("relay", public_relay_url(url)),
             address => ("other", format!("{address:?}")),
         };
         json!({"selected": path.is_selected(), "kind": kind,
@@ -256,7 +256,7 @@ pub fn paths(connection: &Connection) -> Value {
 pub fn address(endpoint: &Endpoint) -> Value {
     let address = endpoint.addr();
     let direct_addrs: Vec<_> = address.ip_addrs().map(ToString::to_string).collect();
-    let relay_url = address.relay_urls().next().map(ToString::to_string);
+    let relay_url = address.relay_urls().next().map(public_relay_url);
     json!({"endpoint_id": address.id.to_string(), "direct_addrs": direct_addrs,
         "relay_url": relay_url, "observed_at_unix_ms": observed_at()})
 }
@@ -269,7 +269,7 @@ pub fn relay_status(endpoint: &Endpoint) -> Value {
     let entries: Vec<_> = snapshot.iter().map(|status| {
         let last_error = status.last_error().map(|error|
             error.to_string().chars().take(1024).collect::<String>());
-        json!({"url":status.url().to_string(), "connected":status.is_connected(),
+        json!({"url":public_relay_url(&status.url()), "connected":status.is_connected(),
             "last_error":last_error, "auth_denied_reason":status.auth_denied_reason()})
     }).collect();
     json!({"connected":snapshot.iter().any(|status| status.is_connected()),

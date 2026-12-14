@@ -124,8 +124,10 @@ impl StorageDispatcher {
         }
         if let StorageOperation::Finish { intent_id, bytes_written } = &operation {
             let stream = self.stream_receipt(&context.member, intent_id)?;
-            let receipt: DataReceipt = serde_json::from_value(stream)
-                .map_err(|_| invalid("文件流尚无可确认的完成回执。"))?;
+            let receipt: DataReceipt = match serde_json::from_value(stream) {
+                Ok(receipt) => receipt,
+                Err(_) => return self.complete(&context, Err(invalid("文件流尚无可确认的完成回执。"))),
+            };
             if receipt.state != DataState::Completed || receipt.bytes_transferred != *bytes_written {
                 return self.complete(&context, Err(RpcError::unknown(ErrorCode::ResultUnknown,
                     "文件流尚未确认完成或字节数不一致；请查询原收据。")));

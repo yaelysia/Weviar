@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     env, fs,
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -69,14 +70,30 @@ pub fn user_executable(name: &str) -> Option<PathBuf> {
 }
 
 pub fn install_binary(source: &Path, to: &Path) -> Result<()> {
-    let data = fs::read(source)?;
-    if executable(to.to_str().unwrap_or_default()).is_none()
-        || fs::read(to).ok().as_deref() != Some(&data)
-    {
-        private_directory(to.parent().context("安装目录缺失。")?)?;
-        atomic(to, &data, true)?;
+    // Launch paths recheck installed components. Compare in bounded chunks so
+    // an unchanged transport does not allocate two full executable images.
+    if executable(to.to_str().unwrap_or_default()).is_some()
+        && binary_matches(source, to).unwrap_or(false) {
+        return Ok(());
     }
+    let data = fs::read(source)?;
+    private_directory(to.parent().context("安装目录缺失。")?)?;
+    atomic(to, &data, true)?;
     Ok(())
+}
+
+fn binary_matches(source: &Path, target: &Path) -> std::io::Result<bool> {
+    let mut source = fs::File::open(source)?;
+    let mut target = fs::File::open(target)?;
+    if source.metadata()?.len() != target.metadata()?.len() { return Ok(false); }
+    let mut left = [0u8; 64 * 1024];
+    let mut right = [0u8; 64 * 1024];
+    loop {
+        let count = source.read(&mut left)?;
+        if count == 0 { return Ok(target.read(&mut right[..1])? == 0); }
+        target.read_exact(&mut right[..count])?;
+        if left[..count] != right[..count] { return Ok(false); }
+    }
 }
 /// Stage the release's connectivity component before state-only workers run.
 /// Older packages and source checkouts without a bundle retain the official fallback.
@@ -457,6 +474,28 @@ mod launcher_tests {
 #[cfg(test)]
 mod skill_tests {
     use super::*;
+
+    #[test]
+    fn binary_install_reuses_identical_files_and_checks_content_beyond_first_chunk() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("installed");
+        let mut bytes = vec![7u8; 70_000];
+        fs::write(&source, &bytes).unwrap();
+        install_binary(&source, &target).unwrap();
+        let existing = same_file::Handle::from_path(&target).unwrap();
+        install_binary(&source, &target).unwrap();
+        assert_eq!(existing, same_file::Handle::from_path(&target).unwrap(),
+            "unchanged executable must keep its original file");
+        drop(existing);
+        bytes[69_999] = 8;
+        fs::write(&source, &bytes).unwrap();
+        install_binary(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        fs::write(&source, b"shorter").unwrap();
+        install_binary(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"shorter");
+    }
 
     #[test]
     fn legacy_skill_triggers_install_only_when_bound_to_this_node() {

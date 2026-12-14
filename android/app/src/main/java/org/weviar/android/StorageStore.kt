@@ -15,6 +15,7 @@ import java.util.UUID
 /** Local provider state. Document URIs and paths never cross the native wire. */
 internal class StorageStore private constructor(private val context: Context) {
     companion object {
+        private const val MAX_PAGE_ENTRIES = 20_000
         @Volatile private var instance: StorageStore? = null
         fun get(context: Context): StorageStore = instance ?: synchronized(this) {
             instance ?: StorageStore(context.applicationContext).also { instance = it }
@@ -36,6 +37,8 @@ internal class StorageStore private constructor(private val context: Context) {
     private val resolver = context.contentResolver
     private val pages = linkedMapOf<String, Page>()
     private val locatorTokens = mutableMapOf<String, String>()
+    @Volatile var revision = 0L
+        private set
     private val state = if (stateFile.baseFile.exists()) {
         stateFile.openRead().use { JSONObject(it.bufferedReader(Charsets.UTF_8).readText()) }
     } else JSONObject().put("version", 1).put("roots", JSONObject()).put("objects", JSONObject())
@@ -230,7 +233,7 @@ internal class StorageStore private constructor(private val context: Context) {
             return receipt(it)
         }
         if (!entry(parent).getBoolean("directory")) fail("invalid_request", "目标不是目录。")
-        children(parent).firstOrNull { it.getString("name") == name }?.let {
+        children(parent, name).firstOrNull()?.let {
             if (directory && it.getBoolean("directory")) { save(); return it }
             fail("conflict", "目标目录已存在同名对象。")
         }
@@ -347,7 +350,6 @@ internal class StorageStore private constructor(private val context: Context) {
                 fail("stale_reference", "分页游标不属于当前目录授权。")
             }
         } else {
-            if (pages.size >= 16) pages.remove(pages.keys.first())
             pageId = id(); offset = 0
             val comparator = when (sort) {
                 "size" -> compareBy<JSONObject> { it.optLong("size", -1) }
@@ -355,11 +357,19 @@ internal class StorageStore private constructor(private val context: Context) {
                 "type" -> compareBy<JSONObject> { !it.getBoolean("directory") }.thenBy { it.optString("mime_type") }
                 else -> compareBy<JSONObject> { it.getString("name").lowercase() }
             }.thenBy { it.getString("name") }.thenBy { it.getJSONObject("object").getString("object_id") }
+            val knownObjects = objects.length()
             val all = children(resolved)
             val entries = all.filter { it.getString("name").lowercase().contains(query) }
                 .sortedWith(if (order == "desc") comparator.reversed() else comparator)
             page = Page(key, resolved.root.getLong("grant_version"), parameters, now + 120_000, all.size, entries)
-            pages[pageId] = page; save()
+            var cachedEntries = pages.values.sumOf { it.entries.size }
+            while (pages.isNotEmpty() && (pages.size >= 16 || cachedEntries + entries.size > MAX_PAGE_ENTRIES)) {
+                cachedEntries -= pages.remove(pages.keys.first())!!.entries.size
+            }
+            pages[pageId] = page
+            // A new in-memory page does not change durable state. Persist only
+            // newly issued ObjectRefs; repeated browsing must not rewrite history.
+            if (objects.length() != knownObjects) save()
         }
         val end = minOf(offset + limit, page.entries.size)
         return JSONObject().put("entries", JSONArray(page.entries.subList(offset, end)))
@@ -367,7 +377,7 @@ internal class StorageStore private constructor(private val context: Context) {
             .put("next", if (end < page.entries.size) "$pageId:$end" else JSONObject.NULL)
     }
 
-    private fun children(parent: Resolved): List<JSONObject> {
+    private fun children(parent: Resolved, name: String? = null): List<JSONObject> {
         if (!entry(parent).getBoolean("directory")) fail("invalid_request", "对象不是目录。")
         val result = mutableListOf<JSONObject>()
         if (parent.root.getString("kind") == "saf") {
@@ -375,18 +385,25 @@ internal class StorageStore private constructor(private val context: Context) {
             val childUri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(Uri.parse(parent.locator)))
             resolver.query(childUri, columns, null, null, null)?.use { cursor ->
                 while (cursor.moveToNext()) {
-                    if (result.size >= 20_000) fail("payload_too_large", "该目录超过当前单目录快照上限。")
+                    if (name != null && cursor.getString(cursor.getColumnIndexOrThrow(columns[1])) != name) continue
+                    if (result.size >= MAX_PAGE_ENTRIES) fail("payload_too_large", "该目录超过当前单目录快照上限。")
                     val document = DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(cursor.getColumnIndexOrThrow(columns[0])))
                     val child = Resolved(parent.root, token(parent.root, document.toString()), document.toString())
                     result.add(withReference(child, metadata(cursor)))
+                    if (name != null) break
                 }
             } ?: fail("unavailable", "提供方没有返回目录内容。")
         } else {
             val files = managedFile(parent).listFiles() ?: fail("unavailable", "目录暂时不可读。")
-            if (files.size > 20_000) fail("payload_too_large", "该目录超过当前单目录快照上限。")
-            files.forEach { file ->
+            if (name == null && files.size > MAX_PAGE_ENTRIES) fail("payload_too_large", "该目录超过当前单目录快照上限。")
+            for (file in files) {
+                if (name != null) {
+                    val stored = locatorTokens[parent.root.getString("id") + ":" + file.absolutePath]?.let { objects.optJSONObject(it) }
+                    if ((stored?.optString("display_name", file.name) ?: file.name) != name) continue
+                }
                 if (file.canonicalPath == file.absolutePath && !(parent.root.getString("id") == "outbox" && file.name.startsWith(".weviar-import-") && file.name.endsWith(".part"))) {
                     result.add(entry(Resolved(parent.root, token(parent.root, file.absolutePath), file.absolutePath)))
+                    if (name != null) break
                 }
             }
         }
@@ -621,20 +638,37 @@ internal class StorageStore private constructor(private val context: Context) {
         return JSONObject(record.toString())
     }
 
-    fun importShare(uri: Uri, label: String?, mime: String?): JSONObject {
+    fun importShare(uri: Uri, label: String?, mime: String?, cancelled: () -> Boolean = { false }): JSONObject {
+        fun checkCancelled() { if (cancelled()) fail("cancelled", "分享导入已取消。") }
         val root = synchronized(this) { roots.getJSONObject("outbox") }
         val folder = File(root.getString("locator")).canonicalFile
         val name = (label ?: "shared-file").replace(Regex("[\\\\/:\u0000-\u001f]"), "_").take(160).ifEmpty { "shared-file" }
         val actualMime = resolver.getType(uri)?.takeUnless { '*' in it }
             ?: mime?.takeUnless { '*' in it || it.isEmpty() } ?: "application/octet-stream"
-        val target = File(folder, id() + "-" + name)
+        // Display names can already consume the provider's entire filename byte
+        // limit. Keep the managed filename opaque instead of prepending an ID.
+        val target = File(folder, id())
         val temporary = File(folder, ".weviar-import-" + id() + ".part")
         try {
+            checkCancelled()
             resolver.openInputStream(uri)?.use { source ->
-                temporary.outputStream().use { output -> source.copyTo(output, 64 * 1024); output.fd.sync() }
+                temporary.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        checkCancelled()
+                        val count = source.read(buffer)
+                        if (count < 0) break
+                        checkCancelled()
+                        output.write(buffer, 0, count)
+                    }
+                    checkCancelled()
+                    output.fd.sync()
+                }
             } ?: fail("unavailable", "分享文件暂时不可读取。")
+            checkCancelled()
             if (!temporary.renameTo(target)) fail("unavailable", "分享文件保存失败。")
             return synchronized(this) {
+            checkCancelled()
             val objectId = token(root, target.absolutePath)
             objects.getJSONObject(objectId).put("display_name", name).put("mime_type", actualMime)
             val result = entry(Resolved(root, objectId, target.absolutePath))
@@ -773,7 +807,7 @@ internal class StorageStore private constructor(private val context: Context) {
     }
     private fun save() {
         val output = stateFile.startWrite()
-        try { output.write(state.toString().toByteArray(Charsets.UTF_8)); stateFile.finishWrite(output) }
+        try { output.write(state.toString().toByteArray(Charsets.UTF_8)); stateFile.finishWrite(output); revision++ }
         catch (error: Exception) { stateFile.failWrite(output); throw error }
     }
     private fun fail(code: String, message: String, execution: String = "not_started"): Nothing = throw Failure(code, message, execution)

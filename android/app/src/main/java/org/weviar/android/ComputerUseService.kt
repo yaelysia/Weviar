@@ -24,7 +24,9 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Public Android SDK only; references never retain an AccessibilityNodeInfo. */
@@ -36,6 +38,12 @@ class ComputerUseService : AccessibilityService() {
     }
     private val main = Handler(Looper.getMainLooper())
     private val images = Executors.newSingleThreadExecutor { Thread(it, "weviar-screen") }
+    private val imageCallbacks = Executor { callback ->
+        try { images.execute(callback) }
+        catch (_: RejectedExecutionException) { callback.run() }
+    }
+    @Volatile private var destroyed = false
+    private val screenshotTimeouts = mutableSetOf<Runnable>()
     private val observations = LinkedHashMap<String, Observation>()
     private var events = 0L
     @Volatile private var active: Work? = null
@@ -68,6 +76,8 @@ class ComputerUseService : AccessibilityService() {
         var submitted = false
         var inputState: String? = null
         var gesture: GestureDescription? = null
+        var deadline: Runnable? = null
+        var gestureDeadline: Runnable? = null
     }
 
     private val stopButton = object : AccessibilityButtonController.AccessibilityButtonCallback() {
@@ -88,11 +98,13 @@ class ComputerUseService : AccessibilityService() {
         observations.clear()
     }
     override fun onDestroy() {
+        destroyed = true
         stopPending()
         if (instance === this) instance = null
         ComputerUse.changed()
         accessibilityButtonController.unregisterAccessibilityButtonCallback(stopButton)
         observations.clear()
+        screenshotTimeouts.toList().forEach { it.run() }
         images.shutdown()
         super.onDestroy()
     }
@@ -140,6 +152,7 @@ class ComputerUseService : AccessibilityService() {
     }
 
     private fun checkAvailable() {
+        if (destroyed || instance !== this) throw Failure("accessibility_not_connected", "无障碍服务连接已结束。")
         val status = ComputerUse.status(this)
         if (!status.getBoolean("available")) throw Failure(status.getString("reason"), "手机控制当前不可用。")
     }
@@ -306,12 +319,14 @@ class ComputerUseService : AccessibilityService() {
         val work = Work(request, valid, done, observed, op.optJSONObject("precondition"))
         active = work
         val remaining = (request.getLong("deadline_unix_ms") - System.currentTimeMillis()).coerceIn(1, 30_000)
-        main.postDelayed({
+        val deadline = Runnable {
             if (active === work) {
                 work.cancelled.set(true)
                 finish(work, if (work.submitted) "unknown" else "not_started", "deadline_exceeded", "未在期限内取得系统结果。")
             }
-        }, remaining)
+        }
+        work.deadline = deadline
+        main.postDelayed(deadline, remaining)
         next(work)
     }
 
@@ -457,6 +472,8 @@ class ComputerUseService : AccessibilityService() {
         val accepted = dispatchGesture(description, object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription) {
                 if (active !== work || work.gesture !== description) return
+                work.gestureDeadline?.let(main::removeCallbacks)
+                work.gestureDeadline = null
                 work.gesture = null
                 work.results.put(JSONObject().put("index", work.index).put("kind", kind)
                     .put("state", "system_completed").put("system_accepted", true))
@@ -476,12 +493,24 @@ class ComputerUseService : AccessibilityService() {
             work.results.put(JSONObject().put("index", work.index).put("kind", kind)
                 .put("state", "not_started").put("system_accepted", false))
             finish(work, "failed", "gesture_rejected", "Android 未接受手势。")
-        } else main.postDelayed({
-            if (active === work && work.gesture === description) {
-                work.cancelled.set(true)
-                finish(work, "unknown", "gesture_callback_missing", "没有收到系统手势回调；请重新观察实际界面。")
+        } else {
+            val deadline = Runnable {
+                if (active === work && work.gesture === description) {
+                    work.cancelled.set(true)
+                    finish(work, "unknown", "gesture_callback_missing", "没有收到系统手势回调；请重新观察实际界面。")
+                }
             }
-        }, duration + 2000)
+            work.gestureDeadline = deadline
+            main.postDelayed(deadline, duration + 2000)
+        }
+    }
+
+    private fun release(work: Work) {
+        active = null
+        work.deadline?.let(main::removeCallbacks)
+        work.gestureDeadline?.let(main::removeCallbacks)
+        work.deadline = null
+        work.gestureDeadline = null
     }
 
     private fun result(work: Work, state: String): JSONObject = JSONObject().put("state", state)
@@ -489,7 +518,7 @@ class ComputerUseService : AccessibilityService() {
         .put("remaining_actions_discarded", work.index < work.actions.length())
     private fun finish(work: Work, state: String, code: String, message: String) {
         if (active !== work) return
-        active = null
+        release(work)
         observations.remove(work.observed?.id)
         val known = work.inputState ?: if (work.index >= work.actions.length() && work.results.length() == work.actions.length()) {
             if ((0 until work.results.length()).all { work.results.getJSONObject(it).optString("state") == "system_completed" })
@@ -505,27 +534,27 @@ class ComputerUseService : AccessibilityService() {
         val value = result(work, state)
         val options = work.request.getJSONObject("operation").optJSONObject("observe_after")
         if (work.cancelled.get() || !work.valid()) {
-            active = null
+            release(work)
             value.put("control_ended", true)
             if (options != null) value.put("observation_error", "session_ended")
             work.finish(JSONObject().put("ok", true).put("result", value))
             return
         }
         if (options == null) {
-            active = null
+            release(work)
             work.finish(JSONObject().put("ok", true).put("result", value))
             return
         }
         try {
             inspect(work.request, options) { observed ->
                 if (active !== work) return@inspect
-                active = null
+                release(work)
                 if (observed.optBoolean("ok")) value.put("observation", observed.getJSONObject("result"))
                 else value.put("observation_error", observed.opt("error"))
                 work.finish(JSONObject().put("ok", true).put("result", value))
             }
         } catch (error: Exception) {
-            active = null
+            release(work)
             value.put("observation_error", error.message ?: error.javaClass.simpleName)
             work.finish(JSONObject().put("ok", true).put("result", value))
         }
@@ -545,10 +574,12 @@ class ComputerUseService : AccessibilityService() {
         val area = if (windowOnly) frame.windowBounds!! else Rect(0, 0,
             frame.display.getInt("width"), frame.display.getInt("height"))
         val completed = AtomicBoolean(false)
+        var timeout: Runnable? = null
         val finishImage: (JSONObject?, String?) -> Unit = { image, reason ->
             main.post {
                 if (completed.compareAndSet(false, true)) {
-                    val available = ComputerUse.status(this).optBoolean("available")
+                    timeout?.let { main.removeCallbacks(it); screenshotTimeouts.remove(it) }
+                    val available = !destroyed && instance === this && ComputerUse.status(this).optBoolean("available")
                     if (!available) {
                         value.put("image", JSONObject.NULL).put("partial", true).put("image_error", "control_unavailable")
                     } else {
@@ -570,9 +601,19 @@ class ComputerUseService : AccessibilityService() {
             }
         }
         val remaining = (request.getLong("deadline_unix_ms") - System.currentTimeMillis()).coerceIn(1, 30_000)
-        main.postDelayed({ finishImage(null, "screenshot_timeout") }, remaining)
+        val deadline = Runnable { finishImage(null, "screenshot_timeout") }
+        timeout = deadline
+        screenshotTimeouts.add(deadline)
+        main.postDelayed(deadline, remaining)
         val callback = object : TakeScreenshotCallback {
             override fun onSuccess(result: ScreenshotResult) {
+                // Android can deliver this after timeout or service destruction.
+                // Always close its buffer, without copying/encoding dead results.
+                if (completed.get() || destroyed || System.currentTimeMillis() >= request.getLong("deadline_unix_ms")) {
+                    result.hardwareBuffer.close()
+                    finishImage(null, "screenshot_timeout")
+                    return
+                }
                 var original: Bitmap? = null
                 var scaled: Bitmap? = null
                 try {
@@ -583,6 +624,7 @@ class ComputerUseService : AccessibilityService() {
                         try { hardware.copy(Bitmap.Config.ARGB_8888, false) ?: error("无法复制截图像素。") }
                         finally { hardware.recycle() }
                     } finally { buffer.close() }
+                    if (completed.get() || destroyed) return
                     // A floating window can be captured at its unscaled surface size.
                     // Allow uniform downscaling with one pixel of rounding on each axis.
                     val w = original.width.toLong()
@@ -637,8 +679,8 @@ class ComputerUseService : AccessibilityService() {
         }
         try {
             checkAvailable()
-            if (windowOnly) takeScreenshotOfWindow(frame.activeWindow, images, callback)
-            else takeScreenshot(Display.DEFAULT_DISPLAY, images, callback)
+            if (windowOnly) takeScreenshotOfWindow(frame.activeWindow, imageCallbacks, callback)
+            else takeScreenshot(Display.DEFAULT_DISPLAY, imageCallbacks, callback)
         } catch (error: Exception) { finishImage(null, "screenshot_unavailable") }
     }
 }

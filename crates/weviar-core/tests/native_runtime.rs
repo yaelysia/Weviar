@@ -106,6 +106,38 @@ fn direct_native_nodes_survive_identity_reload_and_apply_retirement() {
 }
 
 #[test]
+fn control_pool_reclaims_idle_connections_when_calling_more_than_eight_members() {
+    let temporary = tempfile::tempdir().unwrap();
+    let host_dir = temporary.path().join("host");
+    let host = NativeNode::open(host_dir.to_str().unwrap(), "pool host").unwrap();
+    let owner = profile(&host);
+    let identity = signer(&host_dir);
+    let peers: Vec<_> = (0..9).map(|index| NativeNode::open(
+        temporary.path().join(format!("peer-{index}")).to_str().unwrap(),
+        &format!("pool peer {index}")).unwrap()).collect();
+    let mut proof = Proof::create(owner.clone(), &identity).unwrap();
+    for peer in &peers {
+        proof = proof.changed(&MemberRef::from(&owner), Change::Include(profile(peer)), &identity).unwrap();
+    }
+    let encoded = serde_json::to_string(&proof).unwrap();
+    host.install_roster(&encoded).unwrap();
+    host.start(r#"{"direct_only":true}"#).unwrap();
+    let mut targets = Vec::new();
+    for (index, peer) in peers.iter().enumerate() {
+        peer.install_roster(&encoded).unwrap();
+        peer.start(r#"{"direct_only":true}"#).unwrap();
+        let target = direct_target(peer);
+        assert_direct_status(&call(&host,&target,&format!("pool-{index}")),&target.member);
+        targets.push(target);
+    }
+    let state: Value = serde_json::from_str(&host.status().unwrap()).unwrap();
+    assert!(state["connections"].as_array().unwrap().len() <= 8);
+    assert_direct_status(&call(&host,&targets[0],"return-to-evicted-member"),&targets[0].member);
+    host.stop().unwrap();
+    for peer in peers { peer.stop().unwrap(); }
+}
+
+#[test]
 fn network_notifications_keep_identity_and_platform_updates_stay_bounded() {
     let temporary = tempfile::tempdir().unwrap();
     let left_dir = temporary.path().join("left");

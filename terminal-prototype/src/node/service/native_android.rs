@@ -40,23 +40,24 @@ fn prepare(id: &str, args: &Value) -> Result<(String, String, String, AndroidOpe
 impl Node {
     pub(super) fn android_control(&self, id: &str, args: &Value) -> Result<Value> {
         let (device, connection, request_id, operation) = prepare(id, args)?;
-        // Validate local selection before a potentially side-effecting request.
-        Host::native_member(self, &device, &connection)?
-            .context("目标不是已授权的原生成员。")?;
-        match Host::native_control(self, &device, &connection, &request_id,
-            json!({"method":"android","operation":operation})) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                let typed = error.chain().find_map(|cause| cause.downcast_ref::<RpcError>());
-                let (state, failure) = if let Some(typed) = typed {
-                    let failure = serde_json::to_value(typed)?;
-                    (failure["execution"].clone(), failure)
-                } else {
-                    (json!("unknown"), json!({"code":"connection_closed","execution":"unknown","message":error.to_string()}))
-                };
-                // Preserve the query key and execution state across UI/MCP errors.
-                Ok(json!({"status":"error","request_id":request_id,"state":state,"error":failure}))
-            }
+        control_result(&request_id, Host::native_control(self, &device, &connection, &request_id,
+            json!({"method":"android","operation":operation})))
+    }
+}
+
+fn control_result(request_id:&str, result:Result<Value>)->Result<Value> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let typed = error.chain().find_map(|cause| cause.downcast_ref::<RpcError>());
+            let (state, failure) = if let Some(typed) = typed {
+                let failure = serde_json::to_value(typed)?;
+                (failure["execution"].clone(), failure)
+            } else {
+                (json!("unknown"), json!({"code":"connection_closed","execution":"unknown","message":error.to_string()}))
+            };
+            // Preserve the query key and execution state across UI/MCP errors.
+            Ok(json!({"status":"error","request_id":request_id,"state":state,"error":failure}))
         }
     }
 }
@@ -80,5 +81,24 @@ mod tests {
         assert!(prepare("android.future.exec", &args).is_err());
         assert!(prepare("android.control.status", &json!({"device":"local","connection":"x"})).is_err());
         assert!(prepare("android.control.status", &json!({"device":"a".repeat(64)})).is_err());
+    }
+
+    #[test]
+    fn android_errors_keep_request_identity_and_the_submission_boundary() {
+        use weviar_core::rpc::ErrorCode;
+        let before=crate::storage::native_client::before_submit(ErrorCode::ConnectionClosed,
+            anyhow::anyhow!("synthetic dial failure"));
+        let result=control_result("original-request",Err(before)).unwrap();
+        assert_eq!(result["request_id"],"original-request");
+        assert_eq!(result["state"],"not_started");
+        assert_eq!(result["error"]["code"],"connection_closed");
+
+        let unknown=RpcError::unknown(ErrorCode::DeadlineExceeded,"synthetic response timeout");
+        let result=control_result("original-request",Err(anyhow::Error::from(unknown).context("relay closed"))).unwrap();
+        assert_eq!(result["request_id"],"original-request");
+        assert_eq!(result["state"],"unknown");
+        assert_eq!(result["error"]["code"],"deadline_exceeded");
+        let untyped=control_result("original-request",Err(anyhow::anyhow!("unclassified outcome"))).unwrap();
+        assert_eq!(untyped["state"],"unknown");
     }
 }

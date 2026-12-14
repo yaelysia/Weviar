@@ -416,7 +416,7 @@ impl NativeNode {
                         if let Some(existing) = pool.get(&key) {
                             candidate.connection.close(0u32.into(), b"duplicate native connection");
                             existing.clone()
-                        } else if pool.len() >= CONTROL_CONNECTIONS {
+                        } else if pool.len() >= CONTROL_CONNECTIONS && !evict_idle_connection(&mut pool) {
                             candidate.connection.close(0u32.into(), b"native connection limit");
                             return Err(RpcError::before(ErrorCode::ConnectionClosed, "原生控制连接已达到上限。"));
                         } else {
@@ -531,6 +531,22 @@ fn connection_state(connection: &CachedConnection) -> Value {
     let last_success = connection.last_success_ms.load(Ordering::Relaxed);
     json!({"via_member":connection.via_member,"run_epoch":connection.epoch,"paths":iroh_transport::paths(&connection.connection),
         "last_success_ms":if last_success == 0 {None} else {Some(last_success)}})
+}
+
+/// The bound limits retained idle connections, not the set of members a node
+/// can ever call. A cloned entry belongs to an active or waiting request and
+/// cannot be retired to make room for another member.
+fn evict_idle_connection(pool: &mut BTreeMap<String, Arc<CachedConnection>>) -> bool {
+    let oldest = pool.iter().filter(|(_, entry)| Arc::strong_count(entry) == 1)
+        .filter_map(|(key, entry)| {
+            let client = entry.client.try_lock().ok()?;
+            let stale = entry.connection.close_reason().is_some() || !client.is_reusable();
+            Some((key.clone(), (!stale, entry.last_success_ms.load(Ordering::Relaxed))))
+        }).min_by_key(|(_, age)| *age).map(|(key, _)| key);
+    if let Some(entry) = oldest.and_then(|key| pool.remove(&key)) {
+        entry.connection.close(0u32.into(), b"idle native connection evicted");
+        true
+    } else { false }
 }
 
 fn running_lease(inner: &Inner) -> Result<Option<RunLease>> {

@@ -81,6 +81,12 @@ async function check() {
     assert.equal(get('android-image').hidden, true);
     assert.match(get('android-image-note').textContent, /系统禁止/);
     assert.equal(get('android-nodes').children[0].textContent, '合成元素');
+    const nodeOptions = get('android-nodes').children;
+    const nodeReplacements = get('android-nodes').replacements;
+    get('android-nodes').value = 'one';
+    get('android-nodes').onchange();
+    assert.equal(get('android-nodes').children, nodeOptions, 'Selecting an element must reuse its current observation DOM');
+    assert.equal(get('android-nodes').replacements, nodeReplacements, 'A control-state render must not rebuild the element list');
     get('android-dismiss').onclick();
     reply = beforePhone;
     fetchNodes = beforeFetch;

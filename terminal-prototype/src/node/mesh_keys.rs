@@ -7,6 +7,19 @@ pub(super) mod windows_grants;
 const PROJECTION_REVISION: u32 = 2;
 #[cfg(any(windows, test))]
 fn projection_reader_current(revision: u32) -> bool { revision >= PROJECTION_REVISION }
+#[cfg(any(windows, test))]
+fn projection_reader_guard(state: &Path, revision: u32, projects: bool) -> Result<Option<fs::File>> {
+    ensure!(revision >= 1, "SSH 公钥授权助手版本过旧。");
+    if projection_reader_current(revision) || !projects { return Ok(None); }
+    // Revision 1 can still maintain an unchanged v1 fabric. Hold the existing
+    // roster writer lock until its job finishes: a concurrent v2 publication
+    // must not turn an empty projection into the old helper's corrupt-roster
+    // cleanup path and remove previously authorized keys.
+    let guard = super::mesh::lock(state)?;
+    let snapshot = super::mesh::export_snapshot(state)?;
+    ensure!(snapshot.value["version"] == 1, "SSH 公钥授权助手不支持此版本成员名册。");
+    Ok(Some(guard))
+}
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{Read, Seek, Write}, path::{Path, PathBuf}};
@@ -387,6 +400,52 @@ mod tests {
         assert!(!projection_reader_current(1));
         assert!(projection_reader_current(2));
         assert!(projection_reader_current(3));
+    }
+
+    #[test]
+    fn old_helper_projects_v1_but_preserves_grants_when_the_roster_becomes_v2() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use weviar_core::{identity::{MemberRef, SigningIdentity, SshAccess}, ledger::{Change, Proof}, tls::NativeCredentials};
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        private_directory(&state.join("mesh")).unwrap();
+        let signer = SigningIdentity::from_seed(&[71; 32]).unwrap();
+        let mut raw = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
+        raw.extend([72; 32]);
+        let key = format!("ssh-ed25519 {}", STANDARD.encode(raw));
+        let local = Profile { endpoint:"73".repeat(32), member:signer.member(), incarnation:"74".repeat(16),
+            name:"projection fixture".into(), native_access:None,
+            ssh_access:Some(SshAccess {user:"fixture".into(), public_key:key.clone(), host_keys:vec![key.clone()], control_port:18769}) };
+        let proof = Proof::create(local.clone(), &signer).unwrap();
+        let ledger = state.join("mesh/ledger.json");
+        super::super::mesh::durable_replace(&ledger, &serde_json::to_vec(&proof).unwrap()).unwrap();
+        let keys = state.join("keys");
+        let receipt = state.join("ssh-projected");
+        let manual = b"restrict ssh-ed25519 manual-fixture\n";
+        fs::write(&keys, manual).unwrap();
+        let project = |revision, wanted: &Grants| -> Result<_> {
+            let _guard = projection_reader_guard(state, revision, true)?;
+            if revision == 1 {
+                let writer = fs::OpenOptions::new().read(true).write(true).open(state.join("mesh/writer.lock"))?;
+                assert!(writer.try_lock().is_err(), "v1 projection must prevent concurrent roster upgrades");
+            }
+            apply_file(state, &receipt, &keys, false, wanted, &LegacyGrants::new())
+        };
+        assert!(project(0, &Grants::new()).is_err());
+        project(1, &Grants::from([("fixture".into(), key)])).unwrap();
+        let before_keys = fs::read(&keys).unwrap();
+        let before_receipt = fs::read(&receipt).unwrap();
+        assert!(before_keys.len() > manual.len());
+        let access = NativeCredentials::generate().unwrap().native_access().unwrap();
+        let upgraded = proof.changed(&MemberRef::from(&local), Change::NativeAccess(access), &signer).unwrap();
+        super::super::mesh::durable_replace(&ledger, &serde_json::to_vec(&upgraded).unwrap()).unwrap();
+        assert!(project(1, &Grants::new()).is_err());
+        assert_eq!(fs::read(&keys).unwrap(), before_keys);
+        assert_eq!(fs::read(&receipt).unwrap(), before_receipt);
+        // A read-only file check needs no roster reader; v2 mutation still
+        // requires the updated helper, even when the desired grants are empty.
+        assert!(projection_reader_guard(state, 1, false).is_ok());
+        assert!(projection_reader_guard(state, 2, true).is_ok());
     }
 
     #[test]

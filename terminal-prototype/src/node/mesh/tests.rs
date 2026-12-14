@@ -38,6 +38,7 @@ fn wire_snapshot_preserves_v1_digest_and_shares_the_encoded_value() {
     });
     let first = &copies[0];
     assert!(copies.iter().all(|next| Arc::ptr_eq(&first.value, &next.value)));
+    assert!(copies.iter().all(|next| Arc::ptr_eq(&first.view, &next.view)));
     assert_eq!(*first.value, old_value);
     assert_eq!(first.digest, hash(&serde_json::to_vec(&old_value).unwrap()));
     let history = history_of(&snapshot);
@@ -60,6 +61,13 @@ fn cached_roster_allows_atomic_replacement_and_reads_the_new_proof() {
     let roster = active(a.path()).unwrap();
     assert_eq!(roster.len(), 2);
     assert!(roster.contains(&pa) && roster.contains(&pb));
+    let before=export_snapshot(a.path()).unwrap();
+    retire(a.path(),&pb.endpoint,&pb.incarnation).unwrap();
+    let after=export_snapshot(a.path()).unwrap();
+    assert_ne!(before.digest,after.digest);
+    assert!(!Arc::ptr_eq(&before.view,&after.view));
+    assert!(before.view.active().contains(&pb));
+    assert!(!after.view.active().contains(&pb));
 }
 
 #[test]

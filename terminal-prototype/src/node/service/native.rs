@@ -5,7 +5,7 @@ use crate::node::{self, mesh};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{net::TcpStream, path::PathBuf, process::{Command, Stdio}, sync::{Arc, Mutex, OnceLock, Weak}, time::{Duration, Instant}};
-use weviar_core::{identity::MemberRef, ledger::Proof,
+use weviar_core::{identity::MemberRef,
     rpc::{self, Dispatcher, ErrorCode, ReadContext, ReadFuture, ReadOnlyHandler, RpcClient, RpcError, RpcOperation, RpcRequest, RpcResponse},
     tls::{validate_native_access, NativeCredentials, NativeTls, NativeTrust}, tunnel::{self, NativeTunnel}};
 
@@ -70,13 +70,12 @@ impl Node {
     }
 
     pub(super) fn native_context(&self) -> Result<(NativeTls, NativeTrust, MemberRef)> {
-        let snapshot = mesh::export_snapshot(&self.state)?;
         let mut saved = self.native_runtime.context.lock().map_err(|_|anyhow!("原生运行状态不可用。"))?;
+        let snapshot = mesh::export_snapshot(&self.state)?;
         if let Some(context) = saved.as_ref().filter(|context|context.digest == snapshot.digest && context.issued.elapsed() < Duration::from_secs(24 * 60 * 60)) {
             return Ok((context.tls.clone(), context.trust.clone(), context.local.clone()));
         }
-        let proof: Proof = serde_json::from_value((*snapshot.value).clone())?;
-        let view = proof.verify()?;
+        let view = &snapshot.view;
         // Update the same trust object before checking our own enrollment, so
         // a removal also wakes and closes existing authenticated connections.
         if let Some(context) = saved.as_mut() { context.trust.update_verified_view(&view)?; }

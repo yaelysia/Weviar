@@ -13,7 +13,7 @@ use rustls::{client::Resumption, pki_types::{CertificateDer, PrivateKeyDer,
     NoServerSessionStorage, WebPkiClientVerifier}, ClientConfig, RootCertStore,
     ServerConfig};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, RwLock}, time::{Duration, SystemTime}};
+use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, Mutex, RwLock}, time::{Duration, SystemTime}};
 use tokio::{io::{AsyncRead, AsyncWrite}, sync::watch, time::{timeout, timeout_at, Instant}};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -30,6 +30,10 @@ pub struct NativeCredentials {
     version: u8,
     ca_der: String,
     ca_key_pem: String,
+    // A credentials instance belongs to one persistent member CA. Clones share
+    // only its in-memory leaf; serialization never exports this cache.
+    #[serde(skip)]
+    runtime: Arc<Mutex<Option<Arc<RuntimeIdentity>>>>,
 }
 
 impl NativeCredentials {
@@ -43,7 +47,8 @@ impl NativeCredentials {
         params.not_before = (now - Duration::from_secs(300)).into();
         params.not_after = (now + Duration::from_secs(10 * 365 * 24 * 60 * 60)).into();
         let ca = params.self_signed(&key)?;
-        Ok(Self { version: 1, ca_der: STANDARD.encode(ca.der()), ca_key_pem: key.serialize_pem() })
+        Ok(Self { version: 1, ca_der: STANDARD.encode(ca.der()), ca_key_pem: key.serialize_pem(),
+            runtime: Arc::default() })
     }
 
     pub fn native_access(&self) -> Result<NativeAccess> {
@@ -53,8 +58,13 @@ impl NativeCredentials {
         Ok(access)
     }
 
-    fn runtime_identity(&self) -> Result<RuntimeIdentity> {
+    fn runtime_identity(&self) -> Result<Arc<RuntimeIdentity>> {
         let access = self.native_access()?;
+        let mut runtime = self.runtime.lock().map_err(|_|anyhow!("原生运行时凭据不可用。"))?;
+        let now = SystemTime::now();
+        if let Some(identity) = runtime.as_ref().filter(|identity|now < identity.renew_at) {
+            return Ok(identity.clone());
+        }
         ensure!(self.ca_key_pem.len() <= 16 * 1024, "原生 CA 私钥大小无效。");
         let ca_der = STANDARD.decode(access.ca_der)?;
         let issuer = Issuer::from_ca_cert_der(
@@ -66,15 +76,17 @@ impl NativeCredentials {
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth];
         params.use_authority_key_identifier_extension = true;
-        let now = SystemTime::now();
         params.not_before = (now - Duration::from_secs(300)).into();
         params.not_after = (now + Duration::from_secs(7 * 24 * 60 * 60)).into();
         let leaf = params.signed_by(&key, &issuer)?;
         // This also detects a persisted CA certificate/private-key mismatch.
         client_verifier(std::iter::once(ca_der.as_slice()))?
             .verify_client_cert(leaf.der(), &[], UnixTime::now())?;
-        Ok(RuntimeIdentity { chain: vec![leaf.der().clone()],
-            key: PrivatePkcs8KeyDer::from(key.serialize_der()).into(), ca_der: ca_der.into() })
+        let identity = Arc::new(RuntimeIdentity { chain: vec![leaf.der().clone()],
+            key: PrivatePkcs8KeyDer::from(key.serialize_der()).into(), ca_der: ca_der.into(),
+            renew_at: now + Duration::from_secs(6 * 24 * 60 * 60) });
+        *runtime = Some(identity.clone());
+        Ok(identity)
     }
 }
 
@@ -82,6 +94,7 @@ struct RuntimeIdentity {
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     ca_der: Arc<[u8]>,
+    renew_at: SystemTime,
 }
 
 /// Admission/publication uses the same certificate policy before signing a
@@ -232,25 +245,25 @@ impl<T> AuthenticatedIo<T> {
 #[derive(Clone)]
 pub struct NativeTls {
     local: MemberRef,
-    identity: Arc<RuntimeIdentity>,
+    credentials: NativeCredentials,
     trust: NativeTrust,
 }
 
 impl NativeTls {
     pub fn new(local: MemberRef, credentials: &NativeCredentials, trust: NativeTrust) -> Result<Self> {
         local.validate()?;
-        let identity = Arc::new(credentials.runtime_identity()?);
+        let identity = credentials.runtime_identity()?;
         let snapshot = trust.snapshot()?;
         let current = snapshot.entries.get(&local).context("本机原生成员不在现役名册中。")?;
         ensure!(current.ca_der == identity.ca_der, "本机私有 CA 与已签名成员资料不匹配。");
-        Ok(Self { local, identity, trust })
+        Ok(Self { local, credentials: credentials.clone(), trust })
     }
 
     pub fn trust(&self) -> &NativeTrust { &self.trust }
 
-    fn local_entry(&self, snapshot: &TrustSnapshot) -> Result<TrustEntry> {
+    fn local_entry(&self, snapshot: &TrustSnapshot, identity: &RuntimeIdentity) -> Result<TrustEntry> {
         let local = snapshot.entries.get(&self.local).context("本机成员已撤权。")?;
-        ensure!(local.ca_der == self.identity.ca_der, "本机原生凭据已失效。");
+        ensure!(local.ca_der == identity.ca_der, "本机原生凭据已失效。");
         Ok(local.clone())
     }
 
@@ -265,12 +278,13 @@ impl NativeTls {
         -> Result<AuthenticatedIo<tokio_rustls::client::TlsStream<T>>>
     where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         let snapshot = self.trust.snapshot()?;
-        let local = self.local_entry(&snapshot)?;
+        let identity = self.credentials.runtime_identity()?;
+        let local = self.local_entry(&snapshot, &identity)?;
         let peer = snapshot.entries.get(target).context("目标原生成员不在现役名册中。")?.clone();
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(peer.ca_der.to_vec()))?;
         let mut config = ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions()?
-            .with_root_certificates(roots).with_client_auth_cert(self.identity.chain.clone(), self.identity.key.clone_key())?;
+            .with_root_certificates(roots).with_client_auth_cert(identity.chain.clone(), identity.key.clone_key())?;
         config.alpn_protocols = vec![ALPN.to_vec()];
         config.enable_early_data = false;
         config.resumption = Resumption::disabled();
@@ -286,10 +300,11 @@ impl NativeTls {
         -> Result<AuthenticatedIo<tokio_rustls::server::TlsStream<T>>>
     where T: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         let snapshot = self.trust.snapshot()?;
-        let local = self.local_entry(&snapshot)?;
+        let identity = self.credentials.runtime_identity()?;
+        let local = self.local_entry(&snapshot, &identity)?;
         let verifier = client_verifier(snapshot.entries.values().map(|entry| entry.ca_der.as_ref()))?;
         let mut config = ServerConfig::builder_with_provider(provider()).with_safe_default_protocol_versions()?
-            .with_client_cert_verifier(verifier).with_single_cert(self.identity.chain.clone(), self.identity.key.clone_key())?;
+            .with_client_cert_verifier(verifier).with_single_cert(identity.chain.clone(), identity.key.clone_key())?;
         config.alpn_protocols = vec![ALPN.to_vec()];
         config.max_early_data_size = 0;
         config.send_tls13_tickets = 0;
@@ -310,5 +325,35 @@ impl NativeTls {
         let session = AuthenticatedSession { local, peer: matches[0].clone(), revision: snapshot.revision };
         ensure!(self.trust.is_current(&session), "TLS 建连期间成员身份已撤权。");
         Ok(AuthenticatedIo { io: stream, session })
+    }
+}
+
+#[cfg(test)]
+mod runtime_identity_tests {
+    use super::*;
+
+    #[test]
+    fn leaf_cache_is_private_shared_by_clones_and_renews_before_expiry() {
+        let credentials = NativeCredentials::generate().unwrap();
+        let first = credentials.runtime_identity().unwrap();
+        let cloned = credentials.clone();
+        assert!(Arc::ptr_eq(&first, &cloned.runtime_identity().unwrap()));
+        let encoded = serde_json::to_value(&credentials).unwrap();
+        assert_eq!(encoded.as_object().unwrap().len(), 3);
+        assert!(encoded.get("runtime").is_none());
+        let restored: NativeCredentials = serde_json::from_value(encoded).unwrap();
+        let reloaded = restored.runtime_identity().unwrap();
+        assert_eq!(reloaded.ca_der, first.ca_der);
+        assert_ne!(reloaded.chain, first.chain);
+
+        *credentials.runtime.lock().unwrap() = Some(Arc::new(RuntimeIdentity {
+            chain:first.chain.clone(), key:first.key.clone_key(), ca_der:first.ca_der.clone(),
+            renew_at:SystemTime::UNIX_EPOCH,
+        }));
+        let renewed = cloned.runtime_identity().unwrap();
+        assert_eq!(renewed.ca_der, first.ca_der, "leaf renewal must keep the enrolled CA");
+        assert_ne!(renewed.chain, first.chain);
+        assert!(Arc::ptr_eq(&renewed, &credentials.runtime_identity().unwrap()));
+        assert_ne!(NativeCredentials::generate().unwrap().runtime_identity().unwrap().ca_der, first.ca_der);
     }
 }

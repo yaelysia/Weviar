@@ -32,7 +32,6 @@ PIGEONS_COMMIT = '3a3641cf0c7cd9e99ee059988b8435895ff3f883'
 PIGEONS_SOURCE = 'https://github.com/n0-computer/pigeons.git'
 NETWORK_LICENSES = ('LICENSE-MIT', 'LICENSE-APACHE', 'README.md')
 PIGEONS_REVISION = 'v0.2.4-weviar.1'
-PIGEONS_REPOSITORY = 'https://github.com/n0-computer/pigeons'
 PIGEONS_FILES = ('PIGEONS.md', 'PIGEONS-LICENSE-MIT.txt', 'PIGEONS-LICENSE-APACHE.txt')
 NATIVE_TLS_LICENSES = ('NATIVE-TLS.md', 'rcgen-LICENSE.txt', 'tokio-rustls-LICENSE-MIT.txt',
                        'tokio-rustls-LICENSE-APACHE.txt')
@@ -187,18 +186,19 @@ def pigeons_name(arch):
 
 
 def build_pigeons(binaries, arch):
+    upstream = prepare_network_source()
     cache = ROOT / 'output/pigeons'
     cache.mkdir(parents=True, exist_ok=True)
-    # Fetch a fixed upstream object and retain its lockfile. The source directory
-    # is disposable; Cargo's target cache is shared by subsequent native builds.
+    # Reuse the already verified upstream checkout. Apply the CLI-only patch in
+    # a disposable local clone without downloading the same revision again.
     with tempfile.TemporaryDirectory(prefix='source-', dir=cache) as folder:
         source = Path(folder)
+        subprocess.run(['git', 'clone', '--quiet', '--shared', '--no-checkout',
+                        '--', str(upstream), str(source)], check=True)
         def git(*args):
             subprocess.run(['git', '-C', str(source), *args], check=True)
-        git('init', '--quiet')
         git('config', 'core.autocrlf', 'false')
-        git('fetch', '--quiet', '--depth=1', PIGEONS_REPOSITORY, PIGEONS_COMMIT)
-        git('-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', 'FETCH_HEAD')
+        git('-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', PIGEONS_COMMIT)
         git('apply', str(ROOT / 'vendor/pigeons/relay-proxy.patch'))
         # Both transports use the same pinned upstream graph. Reuse the
         # resident build's dependency artifacts with the same release profile.

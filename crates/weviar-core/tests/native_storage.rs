@@ -200,6 +200,29 @@ async fn durable_mutation_receipts_reject_changed_params_and_do_not_replay_unkno
 }
 
 #[tokio::test]
+async fn rejected_finish_remains_not_started_in_its_durable_receipt() {
+    let fixture=Fixture::new();let temp=tempfile::tempdir().unwrap();
+    let provider=Provider::new(temp.path().to_owned(),fixture.member(1));
+    let storage=Arc::new(StorageDispatcher::new(fixture.member(1),temp.path(),Arc::new(provider.clone())).unwrap());
+    let context=provider.context(fixture.member(0),"finish-before-stream");
+    let operation=StorageOperation::Finish {intent_id:"never-streamed".into(),bytes_written:0};
+    let error=storage.control(context.clone(),operation.clone()).await.unwrap_err();
+    assert_eq!(error.code,ErrorCode::InvalidRequest);
+    assert_eq!(error.execution,rpc::ExecutionState::NotStarted);
+    assert_eq!(provider.0.calls.load(Ordering::SeqCst),0);
+    drop(storage);
+    let storage=Arc::new(StorageDispatcher::new(fixture.member(1),temp.path(),Arc::new(provider.clone())).unwrap());
+    let repeated=storage.control(context,operation).await.unwrap_err();
+    assert_eq!(repeated.code,ErrorCode::InvalidRequest);
+    assert_eq!(repeated.execution,rpc::ExecutionState::NotStarted);
+    let receipt=storage.control(provider.context(fixture.member(0),"query-rejected-finish"),
+        StorageOperation::RequestReceipt {request_id:"finish-before-stream".into()}).await.unwrap();
+    assert_eq!(receipt["state"],"completed");
+    assert_eq!(receipt["error"]["execution"],"not_started");
+    assert_eq!(provider.0.calls.load(Ordering::SeqCst),0);
+}
+
+#[tokio::test]
 async fn sequential_bodies_known_and_unknown_sizes_finish_with_durable_file_receipts() {
     let fixture=Fixture::new();let temp=tempfile::tempdir().unwrap();let trust=fixture.trust();
     let provider=Provider::new(temp.path().to_owned(),fixture.member(1));

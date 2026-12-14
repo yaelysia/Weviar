@@ -188,14 +188,12 @@ impl Node {
             },
             StorageOperation::TaskGet{id}=>{
                 ensure!(id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"任务编号无效。");
-                let result=self.storage.status()?;
-                let job=result["jobs"].as_array().and_then(|rows|rows.iter().find(|row|row["id"]==id)).cloned();
+                let job=self.storage.task_snapshot(&id)?;
                 Ok(json!({"found":job.is_some(),"job":job,"task":{"kind":"transfer","id":id,"owner_device":local.endpoint,"owner_account":self.owner}}))
             },
             StorageOperation::TaskCancel{id}=>self.storage.operate(self,&json!({"action":"storage-cancel","job":id})),
             StorageOperation::TaskResume{id}=>{
-                let jobs=self.storage.status()?;
-                let row=jobs["jobs"].as_array().and_then(|v|v.iter().find(|row|row["id"]==id)).context("找不到原复制任务。")?;
+                let row=self.storage.task_snapshot(&id)?.context("找不到原复制任务。")?;
                 ensure!(row["mode"]=="native","此恢复入口只用于原生文件任务。");
                 let mut request=row["native_request"].clone();
                 request["source"]=self.normalize_native_location(&request["source"])?;

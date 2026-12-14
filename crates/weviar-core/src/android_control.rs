@@ -252,7 +252,23 @@ impl AndroidControlDispatcher {
         let response = if serde_json::to_vec(&response).map_err(internal)?.len() > MAX_RESPONSE_BYTES - 4096 {
             Err(RpcError::unknown(ErrorCode::PayloadTooLarge, "输入回执超过控制面大小限制。"))
         } else { response };
-        record.response = Some(response.clone());
+        let mut saved = response.clone();
+        if let Ok(result) = &mut saved {
+            if let Some(observation) = result.get_mut("observation").and_then(Value::as_object_mut) {
+                if let Some(image) = observation.get_mut("image").and_then(Value::as_object_mut) {
+                    if image.remove("data").is_some() {
+                        image.insert("available".into(), false.into());
+                        image.insert("reason".into(), "not_retained".into());
+                        observation.insert("partial".into(), true.into());
+                        observation.insert("image_error".into(), "screenshot_not_retained".into());
+                    }
+                }
+            }
+        }
+        // The live reply still includes its requested screenshot. The durable
+        // execution receipt keeps metadata without growing by an image on each
+        // click; callers obtain current pixels with a fresh inspect request.
+        record.response = Some(saved);
         persist(&path, &record).map_err(internal)?;
         response
     }
@@ -406,7 +422,7 @@ mod tests {
     #[derive(Default)]
     struct Platform {
         calls: AtomicUsize, stops: AtomicUsize, generation: AtomicU64,
-        pause_input: AtomicBool, pause_status: AtomicBool,
+        pause_input: AtomicBool, pause_status: AtomicBool, screenshot: AtomicBool,
         entered: Notify, release: Notify,
     }
     struct Provider(Arc<Platform>);
@@ -426,9 +442,16 @@ mod tests {
                         state.calls.fetch_add(1, Ordering::SeqCst);
                         state.entered.notify_one();
                         if state.pause_input.load(Ordering::SeqCst) { state.release.notified().await; }
-                        Ok(json!({"state":if context.control_generation == Some(state.generation.load(Ordering::SeqCst)) {
+                        let mut result = json!({"state":if context.control_generation == Some(state.generation.load(Ordering::SeqCst)) {
                             "system_completed"
-                        } else { "cancelled" }}))
+                        } else { "cancelled" }});
+                        if state.screenshot.load(Ordering::SeqCst) {
+                            result["observation"] = json!({"observation_id":"fixture-picture","partial":false,
+                                "nodes":[{"node_ref":"fixture-node"}],
+                                "image":{"data":"synthetic-image-data".repeat(16*1024),"width":100,"height":80,
+                                    "media_type":"image/png","image_to_screen":[1,0,0,1,0,0]}});
+                        }
+                        Ok(result)
                     }
                     "inspect" => Ok(json!({"observation_id":"fixture-observation","nodes":[]})),
                     _ => panic!("unexpected platform operation"),
@@ -506,6 +529,29 @@ mod tests {
         assert_eq!(control.local_status()["active"],false);
         assert_eq!(platform.stops.load(Ordering::SeqCst),1);
         assert_eq!(control.control(context(1,"stale"),execute(&session)).await.unwrap_err().code,ErrorCode::Conflict);
+    }
+
+    #[tokio::test]
+    async fn input_receipts_keep_results_without_persisting_each_screenshot() {
+        let temp=tempfile::tempdir().unwrap();let platform=Arc::new(Platform::default());
+        platform.screenshot.store(true,Ordering::SeqCst);
+        let control=dispatcher(temp.path(),&platform);let session=open(&control).await;
+        let result=control.control(context(1,"pictured-input"),execute(&session)).await.unwrap();
+        assert!(result["observation"]["image"]["data"].as_str().unwrap().len()>100_000);
+        assert_eq!(result["observation"]["partial"],false);
+        let receipt=control.receipt(&caller(1),"pictured-input").unwrap();
+        assert_eq!(receipt["result"]["state"],"system_completed");
+        assert_eq!(receipt["result"]["session_id"],session);
+        assert_eq!(receipt["result"]["observation"]["nodes"],result["observation"]["nodes"]);
+        assert!(receipt["result"]["observation"]["image"].get("data").is_none());
+        assert_eq!(receipt["result"]["observation"]["image"]["width"],100);
+        assert_eq!(receipt["result"]["observation"]["image_error"],"screenshot_not_retained");
+        assert!(fs::metadata(control.record_path(&caller(1),"pictured-input").unwrap()).unwrap().len()<4096);
+        assert_eq!(control.control(context(1,"pictured-input"),execute(&session)).await.unwrap(),receipt["result"]);
+        assert_eq!(platform.calls.load(Ordering::SeqCst),1);
+        drop(control);
+        let restored=dispatcher(temp.path(),&Arc::new(Platform::default()));
+        assert_eq!(restored.receipt(&caller(1),"pictured-input").unwrap(),receipt);
     }
 
     #[tokio::test]

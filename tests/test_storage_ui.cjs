@@ -636,7 +636,7 @@ async function exerciseNativeExplorer() {
     window.fetch = async (url, options) => {
         check(url === '/api/nodes', 'Unexpected API URL');
         let data;
-        if (!options.body) data = {local:{name:'本机',platform:'linux'},csrf:'fixture',peers:[],directory:[],storage_devices:[local,phone]};
+        if (!options.body) data = {local:{name:'本机',platform:'linux',capabilities:['storage.explicit-dispatch.v1']},csrf:'fixture',peers:[],directory:[],storage_devices:[local,phone]};
         else {
             const p = JSON.parse(options.body); calls.push(p);
             if (p.action === 'storage-sources') data = {sources:[local,phone],available:true};
@@ -678,8 +678,17 @@ async function exerciseNativeExplorer() {
     await waitFor(()=>row('hello.txt') && !pane().querySelector('.panel-status').textContent.includes('正在刷新'),'Root re-read did not finish');
     row('hello.txt').click();
     byId('copyBtn').click();
+    nav('测试手机').click();
+    await waitFor(()=>row('已授权目录') && !pane().querySelector('.panel-status').textContent.includes('正在刷新'),'Native catalog did not reopen');
+    check(byId('pasteBtn').disabled,'The grant catalog must not be offered as a writable directory');
+    pane().dispatchEvent(new KeyboardEvent('keydown',{key:'v',ctrlKey:true,bubbles:true}));
+    await tick();
+    check(!calls.some(c=>c.action==='storage-copy'),'Keyboard paste submitted a copy without a destination ObjectRef');
     nav('本机').click();
     await waitFor(()=>!byId('pasteBtn').disabled,'Native clipboard cannot target a local directory');
+    const executorMenu = new MouseEvent('contextmenu',{bubbles:true,cancelable:true});
+    byId('pasteBtn').dispatchEvent(executorMenu);
+    check(!executorMenu.defaultPrevented,'Native transfers must not offer unsupported remote executors');
     byId('pasteBtn').click();
     await waitFor(()=>calls.some(c=>c.action==='storage-copy'),'Native copy was not submitted');
     const copy=calls.find(c=>c.action==='storage-copy');

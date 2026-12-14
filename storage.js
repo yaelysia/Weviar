@@ -144,6 +144,7 @@ const storageView = (() => {
     const other = () => active === secondary ? primary : secondary;
     const ready = pane => Boolean(available && pane?.result && !pane.loading && !pane.error && validLocation(pane.location)
         && !(findSource(pane)?.id.startsWith('cloud/') && findSource(pane)?.status==='offline'));
+    const copyDestination = pane => ready(pane) && (!pane.result.object_storage || !!pane.location.object);
     const ownerOf = job => job.owner_device ? job.owner : job.task_owner;
     const jobKey = job => {
         const owner=ownerOf(job);
@@ -1113,7 +1114,7 @@ const storageView = (() => {
                     menu(row, [
                         {icon: 'folder', text: '打开', disabled: !entry.directory || !!entry.path_error || !derivedNavigation(pane), run: () => openEntry(pane, entry)},
                         {icon: 'copy', text: '复制', disabled: !!entry.path_error || !ready(pane), run: copySelection},
-                        {icon: 'arrow', text: '复制到另一栏', disabled: !!entry.path_error || !ready(pane) || !ready(other()) || busy(pane.location,other()?.location), run: directCopy},
+                        {icon: 'arrow', text: '复制到另一栏', disabled: !!entry.path_error || !ready(pane) || !copyDestination(other()) || busy(pane.location,other()?.location), run: directCopy},
                         ...(canChooseExecutor(selectedPayload(),other())?[{icon:'computer',text:'指定执行节点并复制',disabled:copying||awaitingStatus(),run:()=>chooseExecutor(row,selectedPayload(),other(),{left:event.clientX,top:event.clientY})}]:[])
                     ], {left: event.clientX, top: event.clientY});
                 });
@@ -1202,12 +1203,12 @@ const storageView = (() => {
     function toolbar() {
         const canCopy = ready(active) && active.selected && !active.selected.path_error;
         ui('copyBtn').disabled = !canCopy;
-        ui('pasteBtn').disabled = !clipboard || !validLocation(clipboard.source) || !ready(active) || busy(clipboard?.source,active?.location);
+        ui('pasteBtn').disabled = !clipboard || !validLocation(clipboard.source) || !copyDestination(active) || busy(clipboard?.source,active?.location);
         ui('crossCopy').hidden = !secondary || !active?.selected;
         const toLeft = active === secondary;
         ui('crossCopy').classList.toggle('to-left', toLeft);
         setLabel(ui('crossCopy'), 'arrow', toLeft ? '复制到左栏' : '复制到右栏');
-        ui('crossCopy').disabled = !canCopy || !ready(other()) || busy(active?.location,other()?.location);
+        ui('crossCopy').disabled = !canCopy || !copyDestination(other()) || busy(active?.location,other()?.location);
         ui('sortBtn').disabled = !active;
         ui('viewBtn').disabled = !active;
         ui('splitBtn').disabled = !primary;
@@ -1257,7 +1258,7 @@ const storageView = (() => {
     }
 
     async function startCopy(item, pane, execution = {}) {
-        if (!item || !validLocation(item.source) || !ready(pane) || busy(item.source,pane?.location,execution.executor_device)) return;
+        if (!item || !validLocation(item.source) || !copyDestination(pane) || busy(item.source,pane?.location,execution.executor_device)) return;
         const destination = {...pane.location};
         copying = true;
         ++statusRequest;
@@ -1282,7 +1283,9 @@ const storageView = (() => {
 
     function directCopy() { return startCopy(selectedPayload(), other()); }
     function canChooseExecutor(item,pane) {
-        if(!snapshot?.local?.capabilities?.includes('storage.explicit-dispatch.v1')||!item||!ready(pane)||!validLocation(item.source))return false;
+        if(!snapshot?.local?.capabilities?.includes('storage.explicit-dispatch.v1')||!item||!copyDestination(pane)||!validLocation(item.source))return false;
+        if (item.source.object || pane.location.object || [item.source.source, pane.location.source]
+            .some(id => sources.find(source => source.id === id)?.object_storage)) return false;
         return [item.source.source,pane.location.source].every(id=>id==='local'||id.startsWith('peer/'));
     }
     function chooseExecutor(anchor,item,pane,position) {

@@ -203,7 +203,10 @@ class StorageActivity : Activity() {
         }
         val request = JSONObject().put("request_id", newId()).put("source", location(source))
             .put("destination", location(destination)).put("directory", source.directory)
-        submit(JSONObject().put("op", "copy_submit").put("target", executor).put("request", request)) {
+        val candidates = listOfNotNull(source.target, destination.target)
+            .distinctBy { it.getJSONObject("member").toString() }
+        submit(JSONObject().put("op", "copy_submit").put("target", executor).put("request", request)
+            .put("execution_candidates", JSONArray(candidates))) {
             status.text = if (it.optString("state") == "accepted") "复制已交给所选桌面执行，可在任务中查看和取消。"
                 else "复制提交状态：" + it.optString("state") + "。请查询原执行端。"
         }
@@ -232,11 +235,16 @@ class StorageActivity : Activity() {
         }
         share.clipData?.let { clip -> for (index in 0 until clip.itemCount) clip.getItemAt(index).uri?.let { uris.add(it.toString()) } }
         if (uris.size > 32) { status.text = "一次最多分享 32 个文件。"; return }
-        submit(JSONObject().put("op", "content_import").put("request_id", shareId)
+        val importingId = shareId
+        submit(JSONObject().put("op", "content_import").put("request_id", importingId)
             .put("text", share.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() ?: "")
             .put("mime_type", share.type ?: "").put("uris", JSONArray(uris.toList()))) {
-            shareImported = true
-            status.text = "分享内容已保存，请在任务页选择接收设备。"
+            // A second SEND intent can arrive while the first import is running.
+            // Its pending input must not be marked as already imported by this reply.
+            if (shareId == importingId) {
+                shareImported = true
+                status.text = "分享内容已保存，请在任务页选择接收设备。"
+            }
         }
     }
 

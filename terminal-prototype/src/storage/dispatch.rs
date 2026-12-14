@@ -71,11 +71,8 @@ impl Runtime {
         let owner:MemberRef=serde_json::from_value(request["owner"].clone())?;
         ensure!(owner==MemberRef::local(&self.state)?,"复制任务所属成员身份已变化。");
         let id=request["job"].as_str().filter(|s|super::dispatch_receipt::valid_id(s)).context("复制任务编号无效。")?;
-        let job=self.folder().join(id).join("job.json");
         let receipt=self.inbound_receipt(id)?;
-        let actual=if job.is_file(){
-            let mut row=crate::node::json_file(&job)?;
-            row["id"]=json!(id);
+        let actual=if let Some(row)=self.task_record(id)?{
             if row["task_owner"].is_object(){row["task_owner"].clone()}
             else{receipt.as_ref().filter(|r|matches_dispatch(&row,r)).map(|r|r["request"]["executor"].clone()).unwrap_or(Value::Null)}
         }else{receipt.as_ref().map(|r|r["request"]["executor"].clone()).unwrap_or(Value::Null)};
@@ -250,5 +247,38 @@ mod dispatch_identity_tests{
         assert!(matches_dispatch(&legacy,&receipt));
         assert!(!matches_dispatch(&unrelated,&receipt));
         assert!(!matches_dispatch(&json!({}),&json!({})));
+    }
+
+    #[test]
+    fn archived_direct_copy_keeps_original_task_owner_checks() -> Result<()> {
+        use crate::node::{self,mesh};
+        use base64::{Engine,engine::general_purpose::STANDARD};
+        let state=tempfile::tempdir()?;
+        let runtime=Runtime::new(state.path().into(),state.path().into());
+        let mut key=b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();key.extend([1;32]);
+        let key=format!("ssh-ed25519 {}",STANDARD.encode(key));
+        let profile=mesh::Profile {endpoint:"a".repeat(64),member:mesh::local_member(state.path())?,
+            incarnation:"b".repeat(32),name:"synthetic owner".into(),native_access:None,
+            ssh_access:Some(mesh::SshAccess {user:"fixture".into(),control_port:49101,
+                public_key:key.clone(),host_keys:vec![key]})};
+        node::write_json(&state.path().join("mesh/profile.json"),&json!(profile))?;
+        mesh::create(state.path(),&profile)?;
+        let owner=MemberRef::local(state.path())?;
+        let id="c".repeat(32);
+        let row=json!({"id":id,"phase":"complete","task_owner":owner,
+            "original_request":{"source":{"source":"local","path":"/synthetic"}}});
+        let path=runtime.folder().join(&id);node::private_directory(&path)?;
+        super::super::lifetime::persist(&path.join("job.json"),&row)?;
+        runtime.remove_history(&[row])?;
+        let request=json!({"job":id,"owner":owner});
+        let result=runtime.transfer_record(&request)?;
+        assert_eq!(result["phase"],"complete");
+        assert_eq!(result["task_owner"],json!(owner));
+        assert_eq!(result["history_pruned"],true);
+        let mut other=request.clone();other["owner"]["incarnation"]=json!("d".repeat(32));
+        assert!(runtime.transfer_record(&other).is_err());
+        mesh::retire(state.path(),&profile.endpoint,&profile.incarnation)?;
+        assert!(runtime.transfer_record(&request).is_err());
+        Ok(())
     }
 }

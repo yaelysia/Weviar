@@ -131,10 +131,69 @@ internal object StorageContractProbe {
         try {
             val original = constructor.newInstance(isolated).also { it.setOwner(caller) }
             val root = original.localStatus().getJSONArray("roots").getJSONObject(0).getJSONObject("object")
+            val persisted = File(directory, "storage/state.json")
+            val managed = File(directory, "storage/" + root.getString("root"))
+            repeat(32) { File(managed, "unrelated-$it.txt").writeText("fixture") }
+            val knownObjects = JSONObject(persisted.readText()).getJSONObject("objects").length()
             val intent = testId + "-write"
             val payload = byteArrayOf(2, 7, 11, 29)
             val begun = original.control(request("storage.begin_write", JSONObject().put("parent", root)
                 .put("name", "recovered.bin").put("intent_id", intent).put("size", payload.size)))
+            check(JSONObject(persisted.readText()).getJSONObject("objects").length() == knownObjects + 1) {
+                "Creating one file must not issue persistent references for unrelated directory entries."
+            }
+            assertions.put("creation_does_not_materialize_unrelated_objects")
+            original.control(request("storage.list", JSONObject().put("reference", root)))
+            val revision = original.revision
+            check(persisted.setLastModified(1_000L))
+            original.control(request("storage.list", JSONObject().put("reference", root)))
+            check(original.revision == revision && persisted.lastModified() == 1_000L) {
+                "Reopening an unchanged directory must not rewrite the storage history."
+            }
+            assertions.put("unchanged_directory_does_not_rewrite_state")
+
+            val shared = File(directory, "shared-source.txt").apply { writeText("unicode share") }
+            val displayName = "测".repeat(80) + ".txt"
+            val imported = original.importShare(android.net.Uri.fromFile(shared), displayName, "text/plain")
+            check(imported.getString("name") == displayName)
+            val importedBytes = ParcelFileDescriptor.AutoCloseInputStream(original.openRead(request("storage.open_read",
+                JSONObject().put("reference", imported.getJSONObject("object")))).fd).use { it.readBytes() }
+            check(importedBytes.contentEquals(shared.readBytes()))
+            original.discardImported(listOf(imported.getJSONObject("object")))
+            assertions.put("long_unicode_share_name_preserves_content")
+            val beforeCancelledImport = File(directory, "storage/outbox").list()!!.toSet()
+            shared.writeBytes(ByteArray(256 * 1024) { 7 })
+            var cancellationChecks = 0
+            expect("cancelled") {
+                original.importShare(android.net.Uri.fromFile(shared), "cancelled.bin", "application/octet-stream") {
+                    ++cancellationChecks >= 4
+                }
+            }
+            check(File(directory, "storage/outbox").list()!!.toSet() == beforeCancelledImport)
+            assertions.put("cancelled_share_import_removes_partial_file")
+
+            val phone = JSONObject().put("member", JSONObject(caller.toString()).put("endpoint", "phone"))
+            val desktop = JSONObject().put("member", JSONObject(caller.toString()).put("endpoint", "desktop"))
+            val candidates = listOf(phone, desktop)
+            var described = 0
+            val executor = CoreService.copyExecutor(candidates) { candidate ->
+                described++
+                val response = if (candidate === phone) JSONObject().put("status", "error")
+                    .put("error", JSONObject().put("code", "unsupported_capability"))
+                else JSONObject().put("status", "ok").put("result", JSONObject().put("id", "storage.copy"))
+                JSONObject().put("response", response)
+            }
+            check(executor === desktop && described == 2)
+            described = 0
+            try {
+                CoreService.copyExecutor(candidates) {
+                    described++
+                    JSONObject().put("response", JSONObject().put("status", "error")
+                        .put("error", JSONObject().put("code", "connection_closed").put("message", "fixture offline")))
+                }
+                error("An uncertain capability query must not choose another executor.")
+            } catch (error: IllegalStateException) { check(error.message == "fixture offline" && described == 1) }
+            assertions.put("copy_executor_uses_declared_capability_before_binding")
             val obj = JSONObject(begun.getJSONObject("object").toString()).apply { remove("version") }
             val stream = request("storage.open_write", JSONObject().put("intent_id", intent))
             ParcelFileDescriptor.AutoCloseOutputStream(original.openWrite(stream).fd).use { it.write(payload) }

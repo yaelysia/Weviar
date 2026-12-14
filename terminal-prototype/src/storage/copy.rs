@@ -559,9 +559,8 @@ impl Runtime {
         if let Some(id) = &requested_id {
             ensure!(id.len()==32 && id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),
                 "复制 request_id 必须为32位小写十六进制。");
-            if let Some(old)=super::runtime::receipt(&self.folder().join(id))? {
-                ensure!(old["original_request"]==original_request,"同一复制请求ID不能用于不同参数。");
-                return Ok((json!({"job":id,"phase":old["phase"],"replayed":true}), None));
+            if let Some(reply)=self.replay_copy(id,&original_request)? {
+                return Ok((reply, None));
             }
         }
         let directory = req["directory"]
@@ -792,8 +791,18 @@ impl Runtime {
         let folder = self.folder();
         let id=match forced_id {Some(v)=>v.to_owned(),None=>requested_id.clone().unwrap_or(rclone::token()?)};
         let task_owner=host.resource_member().ok().flatten();
-        let mut grants=super::resource_transfer::acquire(self,host,&id,&exe,&env,
-            (&source,source_wire.as_deref()),(&target,target_wire.as_deref()),forced_id.is_some())?;
+        let mut grants=match super::resource_transfer::acquire(self,host,&id,&exe,&env,
+            (&source,source_wire.as_deref()),(&target,target_wire.as_deref()),forced_id.is_some()) {
+            Ok(grants)=>grants,
+            Err(error)=>{
+                // Another submission may have published this same ID while
+                // we waited for its owner-resource acquisition lock.
+                if requested_id.is_some() {
+                    if let Some(reply)=self.replay_copy(&id,&original_request)? {return Ok((reply,None));}
+                }
+                return Err(error);
+            }
+        };
         let source_arg=grants.argument(&source);
         let target_arg=grants.argument(&target);
         if grants.managed() {
@@ -831,6 +840,9 @@ impl Runtime {
         let reply = host.authorize_copy(&binds,||{
             let _jobs=self.jobs.lock().unwrap();
             ensure!(!self.closed.load(Ordering::Acquire),"节点正在退出。");
+            if requested_id.is_some() {
+                if let Some(reply)=self.replay_copy(&id,&original_request)? {return Ok(reply);}
+            }
             if let Some(id)=forced_id{
                 // Inbound receipt pruning shares this admission lock. Do
                 // not publish a worker whose old request expired during
@@ -875,14 +887,8 @@ impl Runtime {
             command_flags.extend(cloud_flags.iter().map(String::as_str));
             let mut commands=vec![rclone::cli(&exe,op,&[&source_arg,&target_arg],&command_flags)];
             if directory{commands.push(rclone::cli(&exe,"mkdir",&[&target_arg],&["--dry-run=false","--use-json-log"]));}
-            for row in old{self.remember_dispatch_terminal(&row)?;let id=row["id"].as_str().context("复制任务编号无效。")?;fs::remove_dir_all(folder.join(id))?;}
+            self.remove_history(&old)?;
             let job=folder.join(&id);
-            if requested_id.is_some() {
-                if let Some(old)=super::runtime::receipt(&job)? {
-                    ensure!(old["original_request"]==original_request,"同一复制请求ID不能用于不同参数。");
-                    return Ok(json!({"job":id,"phase":old["phase"],"replayed":true}));
-                }
-            }
             ensure!(!job.try_exists()?,"复制任务编号已存在。");
             crate::node::private_directory(&job)?;
             let mut row=json!({"id":id,"name":name,"target":target.path,"phase":"running","lifetime_version":1,"lifecycle":"active","created":now,
@@ -939,14 +945,21 @@ impl Runtime {
         })?;
         Ok((reply, inline))
     }
+
+    fn replay_copy(&self,id:&str,request:&Value)->Result<Option<Value>> {
+        let Some(old)=self.task_record(id)? else{return Ok(None);};
+        ensure!(old["original_request"]==*request,"同一复制请求ID不能用于不同参数。");
+        Ok(Some(json!({"job":id,"phase":old["phase"],"replayed":true,"task_owner":old["task_owner"]})))
+    }
 }
 
-fn history_to_remove(jobs: &[Value], reading: bool) -> Vec<Value> {
+pub(super) fn history_to_remove(jobs: &[Value], reading: bool) -> Vec<Value> {
     if reading {
         return Vec::new();
     }
     let running = jobs.iter().filter(|row| row["purpose"] != "read" && row["phase"] == "running").count();
-    jobs.iter().filter(|row| row["purpose"] != "read" && row["phase"] != "running")
+    jobs.iter().filter(|row| row["purpose"] != "read" && row["phase"] != "running"
+        && (row["mode"]!="native" || row["phase"]=="complete"))
         .skip(11usize.saturating_sub(running)).cloned().collect()
 }
 
@@ -961,6 +974,62 @@ mod tests {
         jobs.push(json!({"id":"old-read","purpose":"read","phase":"error"}));
         assert!(history_to_remove(&jobs, true).is_empty());
         assert_eq!(history_to_remove(&jobs, false), [json!({"id":11,"phase":"complete"})]);
+    }
+
+    #[test]
+    fn native_resume_data_survives_other_transfer_history_pruning() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let runtime=Runtime::new(temp.path().into(),temp.path().into());
+        let mut jobs:Vec<Value>=(0..12).map(|id|json!({"id":format!("{id:032x}"),"phase":"complete"})).collect();
+        for (id,phase) in [(12,"error"),(13,"cancelled"),(14,"complete")] {
+            jobs.push(json!({"id":format!("{id:032x}"),"mode":"native","phase":phase,
+                "native_request":{"source":{"source":"local","path":"/synthetic"}},"created":0}));
+        }
+        for row in &jobs {
+            let path=runtime.folder().join(row["id"].as_str().unwrap());
+            crate::node::private_directory(&path.join("files"))?;
+            super::super::lifetime::persist(&path.join("job.json"),row)?;
+            fs::write(path.join("files/confirmed.json"),b"synthetic per-file receipt")?;
+        }
+        let old=history_to_remove(&jobs,false);
+        assert_eq!(old.iter().map(|row|row["id"].clone()).collect::<Vec<_>>(),
+            vec![json!(format!("{:032x}",11)),json!(format!("{:032x}",14))]);
+        runtime.remove_history(&old)?;
+        for id in [12,13] {
+            assert_eq!(fs::read(runtime.folder().join(format!("{id:032x}")).join("files/confirmed.json"))?,
+                b"synthetic per-file receipt");
+        }
+        let completed=format!("{:032x}",14);
+        assert!(!runtime.folder().join(&completed).exists());
+        let row=runtime.task_snapshot(&completed)?.unwrap();
+        assert_eq!(row["phase"],"complete");
+        assert_eq!(row["history_pruned"],true);
+        assert_eq!(row["native_request"],jobs.last().unwrap()["native_request"]);
+        Ok(())
+    }
+
+    #[test]
+    fn original_request_and_owner_survive_detailed_history_cleanup() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let runtime=Runtime::new(temp.path().into(),temp.path().into());
+        let id="a".repeat(32);
+        let request=json!({"source":{"source":"local","path":"/source"},
+            "destination":{"source":"local","path":"/destination"},"directory":false});
+        let owner=json!({"device":"original-owner","account":"original-account"});
+        let row=json!({"id":id,"phase":"complete","original_request":request,"task_owner":owner});
+        let path=runtime.folder().join(&id);
+        crate::node::private_directory(&path)?;
+        super::super::lifetime::persist(&path.join("job.json"),&row)?;
+        let before=runtime.replay_copy(&id,&request)?.unwrap();
+        runtime.remove_history(&[row])?;
+        assert!(!path.exists());
+        let after=runtime.replay_copy(&id,&request)?.unwrap();
+        assert_eq!(after,before);
+        assert_eq!(after["task_owner"],owner);
+        let mut changed=request;changed["destination"]["path"]=json!("/another");
+        assert!(runtime.replay_copy(&id,&changed).is_err());
+        assert!(runtime.task_record("../../another-account").is_err());
+        Ok(())
     }
 
     #[test]

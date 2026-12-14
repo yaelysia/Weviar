@@ -2,7 +2,7 @@
 /* The installed service has one fixed operation: project this node's signed
  * roster into the OpenSSH administrators file. Its binary, enrollment binding,
  * receipt and write journal are protected by an administrator-only DACL. */
-use super::{apply_file, grant_id, hex64, legacy_entries, read_keys, unlabelled_entries, Grants, LegacyGrants, PROJECTION_REVISION, projection_reader_current};
+use super::{apply_file, grant_id, hex64, legacy_entries, read_keys, unlabelled_entries, Grants, LegacyGrants, PROJECTION_REVISION, projection_reader_current, projection_reader_guard};
 use crate::{node::{self, json_file, mesh, state_id, windows_ssh::{interactive_desktop, ServiceHandle}, write_json}, system};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -440,7 +440,7 @@ fn validate_result(value: &Value) -> Result<BTreeSet<String>> {
 
 fn run(state: &Path, wanted: Option<Grants>, migrated: LegacyGrants) -> Result<BTreeSet<String>> {
     let record = binding(state)?.context("织域 SSH 授权助手尚未安装。")?;
-    ensure!(projection_reader_current(record.revision), "{UPDATE_REQUIRED}");
+    let _roster = projection_reader_guard(state, record.revision, wanted.is_some()).context(UPDATE_REQUIRED)?;
     let work = state.join("mesh");
     node::private_directory(&work)?;
     let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)

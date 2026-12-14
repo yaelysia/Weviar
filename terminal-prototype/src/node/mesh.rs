@@ -262,13 +262,14 @@ pub fn profile(state: &Path, endpoint: &str, account: &str, name: &str, ssh_port
 
 struct Snapshot {
     proof: Proof,
-    view: View,
+    view: Arc<View>,
     wire: OnceLock<Result<WireSnapshot, String>>,
     history: OnceLock<Vec<Profile>>,
 }
 #[derive(Clone)]
-pub(super) struct WireSnapshot {
+pub(crate) struct WireSnapshot {
     pub value: Arc<Value>,
+    pub view: Arc<View>,
     pub digest: String,
 }
 impl Snapshot {
@@ -279,7 +280,7 @@ impl Snapshot {
             let value = serde_json::to_value(&self.proof).map_err(|e| e.to_string())?;
             let mut hasher = Sha256::new();
             serde_json::to_writer(&mut hasher, &value).map_err(|e| e.to_string())?;
-            Ok(WireSnapshot {value: Arc::new(value), digest:hex(&hasher.finalize())})
+            Ok(WireSnapshot {value: Arc::new(value), view:Arc::clone(&self.view), digest:hex(&hasher.finalize())})
         }).as_ref().cloned().map_err(|error| anyhow!("{error}"))
     }
 }
@@ -304,7 +305,7 @@ fn verified_view(proof:&Proof)->Result<View> {
 }
 
 fn checked(proof: Proof) -> Result<Snapshot> {
-    let view=verified_view(&proof)?;
+    let view=Arc::new(verified_view(&proof)?);
     Ok(Snapshot {proof,view,wire:OnceLock::new(),history:OnceLock::new()})
 }
 
@@ -430,7 +431,7 @@ pub(super) fn export_for_snapshot(state:&Path,local:&Profile,endpoint:&str,membe
 pub fn export_for(state:&Path,local:&Profile,endpoint:&str,member:&str,incarnation:&str)->Result<Value> {
     Ok((*export_for_snapshot(state,local,endpoint,member,incarnation)?.value).clone())
 }
-pub(super) fn export_snapshot(state:&Path) -> Result<WireSnapshot> {
+pub(crate) fn export_snapshot(state:&Path) -> Result<WireSnapshot> {
     load(state)?.context("本机尚未加入织域。")?.wire()
 }
 pub fn export(state:&Path) -> Result<Value> {

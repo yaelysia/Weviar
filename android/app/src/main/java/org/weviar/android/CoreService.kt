@@ -50,6 +50,21 @@ class CoreService : Service() {
                 enableContinuous(context)
             }
         }
+
+        internal fun copyExecutor(candidates: List<JSONObject>, describe: (JSONObject) -> JSONObject): JSONObject {
+            for (candidate in candidates) {
+                val response = describe(candidate).optJSONObject("response") ?: error("执行端能力响应不完整。")
+                if (response.optString("status") == "ok") {
+                    check(response.optJSONObject("result")?.optString("id") == "storage.copy") { "执行端返回了不同能力。" }
+                    return candidate
+                }
+                val failure = response.optJSONObject("error")
+                if (failure?.optString("code") != "unsupported_capability") {
+                    error(failure?.optString("message") ?: "无法确认所选执行端的复制能力。")
+                }
+            }
+            error("来源和目标都未提供复制执行能力，请选择一个桌面成员作为来源或目标。")
+        }
     }
 
     inner class LocalBinder : Binder() { val service get() = this@CoreService }
@@ -78,6 +93,7 @@ class CoreService : Service() {
     private val store by lazy { StorageStore.get(this) }
     @Volatile private var lastStorage = JSONObject()
     private var lastAuthorization = ""
+    private var lastStorageRevision = -1L
 
     private val timer = object : Runnable {
         override fun run() {
@@ -163,8 +179,9 @@ class CoreService : Service() {
             store.setOwner(JSONObject(created.status()).getJSONObject("profile"))
             created.nativeSetStorage(NativeStorageBridge(store))
             created.nativeSetAndroidControl(NativeAndroidControlBridge(this))
-            lastStorage = store.localStatus()
             lastAuthorization = store.authorizationFingerprint()
+            lastStorageRevision = store.revision
+            lastStorage = store.localStatus()
             core = created
             created
         } catch (error: Exception) { created.destroy(); throw error }
@@ -200,29 +217,39 @@ class CoreService : Service() {
         // Stop/closed prevents new borrowers. Drain the last FFI call so destroy
         // releases its final Rust handle before the next Service can open a core.
         drainNetworkWorker()
-        return synchronized(controlBorrow) {
+        synchronized(controlBorrow) {
             core = null
-            try {
-                current.stop()
-                JSONObject(current.status())
-            } finally { current.destroy() }
         }
+        // Detaching under the borrow lock is enough: no new local takeover can
+        // borrow this handle. Endpoint shutdown must not hold up the main thread.
+        return try {
+            current.stop()
+            JSONObject(current.status())
+        } finally { current.destroy() }
     }
 
     private fun updateSample(networkSnapshot: JSONObject) {
         lastPlatform = PlatformStatus.sample(this, networkSnapshot)
         val authorization = store.authorizationFingerprint()
-        if (authorization != lastAuthorization) {
+        val authorizationChanged = authorization != lastAuthorization
+        if (authorizationChanged) {
             core?.nativeStorageChanged()
             lastAuthorization = authorization
         }
-        lastStorage = store.localStatus()
-        lastComputerUse = JSONObject().put("availability", ComputerUse.status(this))
+        // Content and task histories are unchanged in most periodic samples.
+        // Read the revision first so a concurrent save cannot be missed.
+        val storageRevision = store.revision
+        if (authorizationChanged || storageRevision != lastStorageRevision) {
+            lastStorage = store.localStatus()
+            lastStorageRevision = storageRevision
+        }
+        val computerUse = JSONObject().put("availability", ComputerUse.status(this))
         core?.let {
-            lastComputerUse.put("session", JSONObject(it.nativeAndroidControlStatus()))
+            computerUse.put("session", JSONObject(it.nativeAndroidControlStatus()))
             it.nativeUpdatePlatformStatus(lastPlatform.toString())
             lastCore = JSONObject(it.status())
         }
+        lastComputerUse = computerUse
     }
 
     private fun notifyNetworkChange() {
@@ -296,8 +323,11 @@ class CoreService : Service() {
             val name = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
                 if (it.moveToFirst() && !it.isNull(0)) it.getString(0) else null
             }
-            references.add(store.importShare(uri, name, request.optString("mime_type", "").ifEmpty { null }).getJSONObject("object"))
+            references.add(store.importShare(uri, name, request.optString("mime_type", "").ifEmpty { null }) {
+                closed.get() || stopRequested.get()
+            }.getJSONObject("object"))
         }
+        check(!closed.get() && !stopRequested.get()) { "分享导入已取消。" }
         val parsed = android.net.Uri.parse(text.trim())
         val item = if (references.isEmpty() && parsed.scheme in setOf("http", "https") && !parsed.host.isNullOrEmpty()) {
             JSONObject().put("kind", "link").put("url", text.trim())
@@ -325,8 +355,21 @@ class CoreService : Service() {
     }
 
     private fun submitCopy(request: JSONObject): JSONObject {
-        val body = request.getJSONObject("request")
-        val record = store.prepareCopy(request.getJSONObject("target"), body)
+        val body = JSONObject(request.getJSONObject("request").toString())
+        val candidates = request.optJSONArray("execution_candidates")
+        val target = if (candidates == null) request.getJSONObject("target") else copyExecutor(
+            (0 until candidates.length()).map { candidates.getJSONObject(it) },
+        ) { candidate -> rpc(candidate, JSONObject().put("method", "capabilities.describe").put("id", "storage.copy")) }
+        if (candidates != null) {
+            val endpoint = target.getJSONObject("member").getString("endpoint")
+            for (side in listOf("source", "destination")) {
+                val location = body.getJSONObject(side)
+                val owner = location.getJSONObject("object").getJSONObject("owner").getString("endpoint")
+                location.put("source", if (owner == endpoint) "local" else "peer/$owner")
+            }
+        }
+        check(!closed.get() && !stopRequested.get()) { "连接正在停止，复制尚未提交。" }
+        val record = store.prepareCopy(target, body)
         val id = record.getString("request_id")
         return try {
             val response = rpc(record.getJSONObject("executor"), JSONObject().put("method", "storage").put("operation",
@@ -347,6 +390,7 @@ class CoreService : Service() {
 
     /** Local takeover must not wait behind a network request on the service worker. */
     internal fun computerUseChanged() {
+        if (closed.get()) return
         synchronized(controlBorrow) {
             if (!closed.get()) core?.nativeAndroidControlChanged()
         }

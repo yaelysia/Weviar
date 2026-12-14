@@ -995,10 +995,17 @@ impl runtime::Host for Node {
         Ok(Some(member))
     }
     fn native_control(&self,id:&str,connection:&str,request_id:&str,operation:Value)->Result<Value> {
-        let member = runtime::Host::native_member(self,id,connection)?.context("目标不是原生存储成员。")?;
+        use weviar_core::rpc::{ErrorCode,RpcError};
+        let member = runtime::Host::native_member(self,id,connection)
+            .and_then(|member|member.context("目标不是已授权的原生成员。"))
+            .map_err(|error|crate::storage::native_client::before_submit(ErrorCode::MemberRevoked,error))?;
         let result = crate::storage::native_client::request(&self.state,member.clone(),request_id,operation)?;
-        ensure!(runtime::Host::native_member(self,id,connection)?.as_ref()==Some(&member),
-            "存储连接已变化，写入结果须查询原请求回执。");
+        let current=runtime::Host::native_member(self,id,connection)
+            .map_err(|error|RpcError::unknown(ErrorCode::MemberRevoked,error.to_string()))?;
+        if current.as_ref()!=Some(&member) {
+            return Err(RpcError::unknown(ErrorCode::MemberRevoked,
+                "原生连接已变化，执行结果须查询原请求回执。").into());
+        }
         Ok(result)
     }
     fn native_read(&self,id:&str,connection:&str,object:&Value,length:u64)->Result<Vec<u8>> {

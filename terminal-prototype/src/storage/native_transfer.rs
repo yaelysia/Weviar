@@ -40,7 +40,7 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
     let directory=req["directory"].as_bool().context("请选择文件或目录。")?;
     let id=match req["request_id"].as_str() {Some(id)=>{ensure!(token(id),"复制 request_id 必须为32位小写十六进制。");id.to_owned()},None=>rclone::token()?};
     let folder=rt.folder(); let job=folder.join(&id); let request=original(req);let request_fingerprint=fingerprint(req);
-    let existing=if job.exists() {super::runtime::receipt(&job)?}else{None};
+    let existing=rt.task_record(&id)?;
     if let Some(old)=&existing {
         ensure!(fingerprint(&old["native_request"])==request_fingerprint,"同一复制请求ID不能用于不同来源或目标。");
         if req["resume"]!=true || old["phase"]=="running" || old["phase"]=="complete" {
@@ -100,13 +100,13 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         let _guard=rt.jobs.lock().unwrap();
         ensure!(!rt.closed.load(Ordering::Acquire),"节点正在退出。");
         crate::node::private_directory(&folder)?;
-        let mut jobs=records(&folder)?;
-        if let Some(current)=jobs.iter().find(|row|row["id"]==id) {
+        if let Some(current)=rt.task_record(&id)? {
             ensure!(fingerprint(&current["native_request"])==request_fingerprint,"同一请求ID参数冲突。");
             if current["phase"]=="running" || current["phase"]=="complete" || req["resume"]!=true {
                 return Ok(json!({"job":id,"phase":current["phase"],"replayed":true}));
             }
         }
+        let mut jobs=records(&folder)?;
         jobs.retain(|row|row["id"]!=id);
         copy::check_running(&jobs,&cloud_scopes,&source_identity,&target_identity)?;
         // Match ordinary copy and reserve_resource: jobs before admission.
@@ -119,8 +119,13 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
             table.check(&local_claims,None)?;
         }
         let clock=now();
-        let flags=rt.ledger.lock().unwrap().flags(&cloud_scopes,&jobs,&folder,clock,
+        let old=copy::history_to_remove(&jobs,false);
+        let mut ledger=rt.ledger.lock().unwrap();
+        ledger.retain(&old,&folder,clock)?;
+        let flags=ledger.flags(&cloud_scopes,&jobs,&folder,clock,
             if directory{None}else{source_stat["size"].as_u64()},&std::env::var("RCLONE_DISABLE").unwrap_or_default(),None)?;
+        drop(ledger);
+        rt.remove_history(&old)?;
         crate::node::private_directory(&job)?;
         if job.join("cancel").exists(){fs::remove_file(job.join("cancel"))?;}
         let created=existing.as_ref().and_then(|v|v["created"].as_f64()).unwrap_or(clock);
@@ -180,6 +185,23 @@ fn publish(stage:&Path,target:&Path)->Result<()> {
         }
     }
 }
+
+fn completed_target(reference:&Value,entry:&Value,bytes:u64)->Result<()> {
+    use weviar_core::storage::ObjectRef;
+    let expected:ObjectRef=serde_json::from_value(reference.clone())?;
+    expected.validate()?;
+    let current:ObjectRef=serde_json::from_value(entry["object"].clone())?;
+    current.validate_owner(&expected.owner)?;
+    ensure!(current.root==expected.root && current.grant_version==expected.grant_version
+        && current.object_id==expected.object_id
+        && expected.version.as_ref().is_none_or(|version|current.version.as_ref()==Some(version)),
+        "已完成目标的对象或版本已变化，未覆盖。");
+    ensure!(entry["directory"]==false
+        && (entry["size"].is_null() || entry["size"].as_u64()==Some(bytes)),
+        "已完成目标的类型或长度已变化，未覆盖。");
+    Ok(())
+}
+
 struct Worker<'a> {client:native_client::Client,folder:&'a Path,log:&'a File,id:String,bytes:u64,cancel:PathBuf}
 impl Worker<'_> {
     fn check(&self)->Result<()> {ensure!(!self.cancel.exists(),"复制已请求取消。");Ok(())}
@@ -195,6 +217,10 @@ impl Worker<'_> {
             result=&mut request=>return result,
             _=check.tick()=>ensure!(!self.cancel.exists(),"复制已请求取消。")
         }}
+    }
+    async fn verify_completed(&mut self,reference:&Value,bytes:u64)->Result<()> {
+        let current=self.control(&rclone::token()?,json!({"method":"storage.stat","reference":reference})).await?;
+        completed_target(reference,&current,bytes)
     }
     async fn pull_file(&mut self,entry:&Value,target:&Path)->Result<()> {
         self.check()?;let refvalue=&entry["object"];
@@ -249,14 +275,19 @@ impl Worker<'_> {
         self.check()?;let meta=file_meta(path)?;let name=path.file_name().and_then(|v|v.to_str()).context("来源文件名无效。")?;child_name(name)?;
         let file_key=key(&json!([path,parent]))?;let mut saved=self.load(&file_key)?;
         if !saved.is_null(){ensure!(saved["source"]==meta,"恢复时来源已变化，请新建复制任务。");}
-        if saved["state"]=="completed"{self.bytes+=meta["size"].as_u64().unwrap_or(0);return Ok(())}
+        if saved["state"]=="completed"{
+            self.verify_completed(&saved["object"],meta["size"].as_u64().unwrap()).await?;
+            self.bytes+=meta["size"].as_u64().unwrap();return Ok(())
+        }
         let mut attempt=saved["attempt"].as_u64().unwrap_or(0);
         if let Some(intent)=saved["intent_id"].as_str().map(str::to_owned) {
             let remote=self.control(&rclone::token()?,json!({"method":"storage.receipt","intent_id":intent})).await?;
             if remote["state"]=="completed" {
+                self.verify_completed(&remote["object"],meta["size"].as_u64().unwrap()).await?;
                 saved["state"]=json!("completed");saved["object"]=remote["object"].clone();self.save(&file_key,&saved)?;self.bytes+=meta["size"].as_u64().unwrap_or(0);return Ok(());
             }
             if remote["stream_receipt"]["state"]=="completed" {
+                ensure!(remote["stream_receipt"]["bytes_transferred"]==meta["size"],"上次写入流长度与来源不符，未确认完成。");
                 let done=self.control(&rclone::token()?,json!({"method":"storage.finish","intent_id":intent,"bytes_written":remote["stream_receipt"]["bytes_transferred"]})).await?;
                 ensure!(done["state"]=="completed","提供方没有确认文件完成。");
                 saved["state"]=json!("completed");saved["object"]=done["object"].clone();self.save(&file_key,&saved)?;self.bytes+=meta["size"].as_u64().unwrap_or(0);return Ok(());
@@ -282,7 +313,10 @@ impl Worker<'_> {
             let done=self.control(&format!("f-{intent}"),json!({"method":"storage.finish","intent_id":intent,"bytes_written":result.bytes_transferred})).await?;
             ensure!(done["state"]=="completed","提供方没有确认文件完成。");
             saved["object"]=done["object"].clone();
-        }else{saved["object"]=created["object"].clone();}
+        }else{
+            self.verify_completed(&created["object"],meta["size"].as_u64().unwrap()).await?;
+            saved["object"]=created["object"].clone();
+        }
         saved["state"]=json!("completed");self.save(&file_key,&saved)?;
         self.bytes+=meta["size"].as_u64().unwrap_or(0);log_event(self.log,path.to_string_lossy().as_ref(),"文件已确认完成",self.bytes)?;Ok(())
     }
@@ -351,6 +385,26 @@ mod tests {
         let mut request=json!({"source":{"source":"local","path":"/a"},"destination":{"object":{"object_id":"x"}},"directory":false,"resume":false});
         let before=fingerprint(&request);request["resume"]=json!(true);assert_eq!(before,fingerprint(&request));
         request["source"]["path"]=json!("/b");assert_ne!(before,fingerprint(&request));
+    }
+
+    #[test]
+    fn resumed_upload_requires_the_same_completed_target() {
+        let reference=json!({"owner":{"endpoint":"a".repeat(64),"member":"b".repeat(64),"incarnation":"c".repeat(32)},
+            "root":"documents","grant_version":1,"object_id":"original","version":"original-version"});
+        let entry=json!({"object":reference,"directory":false,"size":7});
+        assert!(completed_target(&reference,&entry,7).is_ok());
+        for changed in [
+            json!({"object":reference,"directory":false,"size":8}),
+            json!({"object":reference,"directory":true,"size":7}),
+            json!({"directory":false,"size":7}),
+        ] { assert!(completed_target(&reference,&changed,7).is_err()); }
+        for field in ["object_id","version","root"] {
+            let mut changed=entry.clone();changed["object"][field]=json!("replaced");
+            assert!(completed_target(&reference,&changed,7).is_err());
+        }
+        let mut changed=entry;
+        changed["object"]["grant_version"]=json!(2);
+        assert!(completed_target(&reference,&changed,7).is_err());
     }
 
     #[test]

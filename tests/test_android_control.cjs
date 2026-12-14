@@ -94,6 +94,18 @@ async function check() {
     assert.equal(reads.session,null,'a status sampled before stop must not restore the closed session');
     assert.equal(reads.observation,null,'an observation sampled before stop must not restore actionable elements');
 
+    const olderStatus = deferred(), newerStatus = deferred();
+    let statusCalls = 0;
+    const orderedStatus = new Controller(() => ++statusCalls === 1 ? olderStatus.promise : newerStatus.promise);
+    orderedStatus.select(target);
+    const firstStatus = orderedStatus.status(), secondStatus = orderedStatus.status();
+    newerStatus.resolve({active:false,owned:false,platform:{available:false,reason:'locked'}});
+    await secondStatus;
+    olderStatus.resolve({active:true,owned:true,session_id:'ended-session',platform:{available:true}});
+    await firstStatus;
+    assert.equal(orderedStatus.session,null,'an older status reply must not revive a session ended on the phone');
+    assert.equal(orderedStatus.platform.reason,'locked');
+
     const receiptReply = deferred();
     const receipts = new Controller(async operation => {
         if(operation==='android.input.receipt') return receiptReply.promise;

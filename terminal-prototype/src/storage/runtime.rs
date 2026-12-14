@@ -220,6 +220,35 @@ impl Runtime {
     pub(super) fn folder(&self) -> PathBuf {
         self.state.join("storage-transfers")
     }
+
+    // Stable request results outlive the bounded detailed transfer history.
+    // Unfinished native jobs retain their directory and per-file resume data.
+    pub(super) fn task_record(&self,id:&str)->Result<Option<Value>> {
+        if let Some(row)=record_at(&self.folder(),id)? {return Ok(Some(row));}
+        let path=self.state.join("storage-transfer-receipts").join(format!("{id}.json"));
+        if !path.try_exists()? {return Ok(None);}
+        let row=crate::node::json_file(&path)?;
+        ensure!(row["id"]==id && matches!(row["phase"].as_str(),Some("complete"|"cancelled"|"error")),
+            "原复制任务回执无效。");
+        Ok(Some(row))
+    }
+
+    pub(super) fn remove_history(&self,old:&[Value])->Result<()> {
+        for row in old {
+            let id=row["id"].as_str().filter(|id|valid_id(id)).context("复制任务编号无效。")?;
+            ensure!(row["phase"]!="running" && (row["mode"]!="native" || row["phase"]=="complete"),
+                "未完成原生任务仍需保留恢复数据。");
+            if row["mode"]=="native" || row["original_request"].is_object() {
+                let folder=self.state.join("storage-transfer-receipts");
+                crate::node::private_directory(&folder)?;
+                let mut saved=row.clone();saved["history_pruned"]=json!(true);
+                super::lifetime::persist(&folder.join(format!("{id}.json")),&saved)?;
+            }
+            self.remember_dispatch_terminal(row)?;
+            fs::remove_dir_all(self.folder().join(id))?;
+        }
+        Ok(())
+    }
     pub(super) fn alias_prefix(&self) -> Result<&str> {
         if self.prefix.get().is_none() {
             let _ = self.prefix.set(rclone::token()?);
@@ -577,7 +606,7 @@ impl Runtime {
     /// A task-specific lookup should not parse every transfer log or be
     /// blocked by an unrelated damaged historical receipt.
     pub(crate) fn task_snapshot(&self,id:&str)->Result<Option<Value>>{
-        let Some(mut row)=record_at(&self.folder(),id)? else{return Ok(None);};
+        let Some(mut row)=self.task_record(id)? else{return Ok(None);};
         if row["purpose"]=="read"{return Ok(None);}
         if row["phase"]!="running"{
             let mut finished=self.finished.lock().unwrap();
@@ -742,6 +771,35 @@ impl Drop for Slot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_task_lookup_is_scoped_and_ignores_unrelated_receipts() -> Result<()> {
+        let first=tempfile::tempdir()?;
+        let other=tempfile::tempdir()?;
+        let runtime=Runtime::new(first.path().into(),first.path().into());
+        let other_runtime=Runtime::new(other.path().into(),other.path().into());
+        let id="a".repeat(32);
+        let job=runtime.folder().join(&id);
+        fs::create_dir_all(&job)?;
+        let request=json!({"source":{"source":"local","path":"/fixture"},
+            "destination":{"object":{"object_id":"original"}}});
+        fs::write(job.join("job.json"),serde_json::to_vec(&json!({"phase":"cancelled","mode":"native",
+            "native_request":request,"source_identity":"private","created":1,
+            "task_owner":{"device":"original-device","account":"original-account"}}))?)?;
+        let damaged=runtime.folder().join("b".repeat(32));
+        fs::create_dir_all(&damaged)?;
+        fs::write(damaged.join("job.json"),b"{")?;
+        fs::create_dir(damaged.join("worker.lock"))?;
+        assert!(records(&runtime.folder()).is_err());
+        let selected=runtime.task_snapshot(&id)?.unwrap();
+        assert_eq!(selected["id"],id);
+        assert_eq!(selected["native_request"],request);
+        assert_eq!(selected["task_owner"]["account"],"original-account");
+        assert!(selected.get("source_identity").is_none());
+        assert!(other_runtime.task_snapshot(&id)?.is_none());
+        assert!(runtime.task_snapshot("../outside").is_err());
+        Ok(())
+    }
 
     #[test]
     fn background_recovery_settles_reads_and_keeps_progress_for_status() -> Result<()> {

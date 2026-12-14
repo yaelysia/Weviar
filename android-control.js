@@ -33,6 +33,7 @@
             this.changed = options.changed || (() => {});
             this.epoch = 0;
             this.sessionEpoch = 0;
+            this.statusRequest = 0;
             this.opening = false;
             this.busy = false;
             this.closing = false;
@@ -70,8 +71,9 @@
         async status() {
             if (this.opening || this.closing) throw new Error('请等待会话开关操作结束。');
             const sessionEpoch = this.sessionEpoch;
+            const request = ++this.statusRequest;
             const value = await this.invoke('android.control.status');
-            if (sessionEpoch !== this.sessionEpoch) return value;
+            if (sessionEpoch !== this.sessionEpoch || request !== this.statusRequest) return value;
             if (value.status === 'error') throw new Error(value.error?.message || '控制状态查询失败。');
             const session = value.active && value.owned ? value.session_id : null;
             if (session !== this.session) this.observation = null;
@@ -163,6 +165,7 @@
         const dialog = doc.getElementById('android-control-dialog');
         const get = name => doc.getElementById('android-' + name);
         let selected = '';
+        let renderedObservation;
         const model = new Controller(options.call, {storage: options.storage || root.sessionStorage, changed: render});
         const labels = {submitting:'正在提交',not_started:'未执行',submitted:'已提交系统',system_completed:'系统已完成',
             cancelled:'系统已取消',failed:'执行失败',unknown:'结果未知',not_found:'未找到回执',completed:'回执已完成'};
@@ -185,28 +188,34 @@
                 ? [observation.observation_id, '方向 ' + observation.display?.rotation + '°',
                     observation.unstable ? '画面变化中' : '', observation.partial ? '部分结果' : '', observation.truncated ? '树已截断' : ''].filter(Boolean).join(' · ')
                 : '先读取屏幕，再执行输入。';
+            const changedObservation = renderedObservation !== observation;
             const picture = get('image'), image = observation?.image;
-            if (image?.data && /^image\/(png|jpeg|webp|gif)$/.test(image.media_type)) {
-                const src = 'data:' + image.media_type + ';base64,' + image.data;
-                if (picture.src !== src) picture.src = src;
-                picture.hidden = false;
-            } else {
-                picture.removeAttribute('src'); picture.hidden = true;
+            if (changedObservation) {
+                if (image?.data && /^image\/(png|jpeg|webp|gif)$/.test(image.media_type)) {
+                    const src = 'data:' + image.media_type + ';base64,' + image.data;
+                    if (picture.src !== src) picture.src = src;
+                    picture.hidden = false;
+                } else {
+                    picture.removeAttribute('src'); picture.hidden = true;
+                }
             }
             get('image-note').textContent = image?.data ? '点击截图会按本次图像坐标变换发送屏幕点击。'
                 : observation ? (reasons[observation.image_error] || observation.image_error || '当前没有可用截图。') + ' 可使用返回的结构化元素。' : '';
             const select = get('nodes'), previous = selected;
             const nodes = observation?.nodes || [];
-            select.replaceChildren();
-            for (const node of nodes) {
-                const option = doc.createElement('option');
-                option.value = node.node_ref;
-                option.textContent = [node.text || node.content_description || node.description || node.view_id || node.class_name || '元素',
-                    node.clickable ? '可点击' : '', node.editable ? '可输入' : ''].filter(Boolean).join(' · ').slice(0, 220);
-                select.append(option);
+            if (changedObservation) {
+                select.replaceChildren();
+                for (const node of nodes) {
+                    const option = doc.createElement('option');
+                    option.value = node.node_ref;
+                    option.textContent = [node.text || node.content_description || node.description || node.view_id || node.class_name || '元素',
+                        node.clickable ? '可点击' : '', node.editable ? '可输入' : ''].filter(Boolean).join(' · ').slice(0, 220);
+                    select.append(option);
+                }
+                selected = nodes.some(node => node.node_ref === previous) ? previous : (nodes[0]?.node_ref || '');
+                select.value = selected;
+                renderedObservation = observation;
             }
-            selected = nodes.some(node => node.node_ref === previous) ? previous : (nodes[0]?.node_ref || '');
-            select.value = selected;
             for (const name of ['click','long-click','forward','backward','set-text']) {
                 get(name).disabled = !has || !selected || model.busy || model.closing;
             }

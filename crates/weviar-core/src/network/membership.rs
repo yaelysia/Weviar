@@ -459,10 +459,26 @@ pub(super) async fn refresh(inner: Arc<Inner>) -> Result<()> {
     refresh_on(inner, &endpoint, true).await
 }
 
+fn next_sync_delay(inner: &Inner) -> Result<Duration> {
+    let roster = inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?;
+    let idle = Duration::from_secs(120);
+    let local = MemberRef::from(&inner.profile);
+    if !roster.active.contains(&local) { return Ok(idle); }
+    let schedule = inner.membership.schedule.lock().map_err(|_|anyhow!("同步计划不可用。"))?;
+    let now = unix_ms();
+    Ok(roster.active.iter().filter(|member| *member != &local)
+        .map(|member| Duration::from_millis(schedule.get(member).map_or(0, |attempt|
+            attempt.due_ms.saturating_sub(now))))
+        .min().unwrap_or(idle).min(idle))
+}
+
 pub(super) async fn run(inner: Arc<Inner>, endpoint: Endpoint) {
     loop {
+        // Sleep until useful work is due. Admission, roster and OS network
+        // changes keep their immediate Notify wakeup even while idle.
+        let delay = next_sync_delay(&inner).unwrap_or(Duration::from_secs(2));
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            _ = tokio::time::sleep(delay) => {}
             _ = inner.membership.notify.notified() => {}
         }
         // The owning endpoint lifecycle aborts this worker before closing Iroh.
@@ -526,6 +542,23 @@ mod tests {
         let proof = Proof::create(node.inner.profile.clone(), &node.inner.identity).unwrap();
         node.install_roster(&serde_json::to_string(&proof).unwrap()).unwrap();
         proof
+    }
+
+    #[test]
+    fn membership_worker_waits_for_due_peers_and_network_change_wakes_it() {
+        let temporary = tempfile::tempdir().unwrap();
+        let host = NativeNode::open(temporary.path().join("host").to_str().unwrap(), "idle host").unwrap();
+        let peer = NativeNode::open(temporary.path().join("peer").to_str().unwrap(), "idle peer").unwrap();
+        assert_eq!(next_sync_delay(&host.inner).unwrap(),Duration::from_secs(120));
+        let proof = create(&host).changed(&MemberRef::from(&host.inner.profile),
+            Change::Include(peer.inner.profile.clone()),&host.inner.identity).unwrap();
+        host.install_roster(&serde_json::to_string(&proof).unwrap()).unwrap();
+        assert_eq!(next_sync_delay(&host.inner).unwrap(),Duration::ZERO);
+        host.inner.membership.schedule.lock().unwrap().insert(MemberRef::from(&peer.inner.profile),
+            Attempt {due_ms:unix_ms()+120_000,failures:0});
+        assert!(next_sync_delay(&host.inner).unwrap() > Duration::from_secs(60));
+        network_changed(&host.inner).unwrap();
+        assert_eq!(next_sync_delay(&host.inner).unwrap(),Duration::ZERO);
     }
 
     #[test]

@@ -94,11 +94,11 @@ jobs:
               output.write(f'WEVIAR_ANDROID_CI_SIGNER={hashlib.sha256(certificate.read_bytes()).hexdigest()}\n')
               output.write(f'WEVIAR_ANDROID_VERSION_CODE={version_code}\n')
               output.write(f'WEVIAR_ANDROID_VERSION_NAME={version_name}\n')
-      - name: 编译不可调试的 CI Release APK
+      - name: 编译 CI Release APK 与 Debug 验收探针
         run: |
           gradle --project-dir android --no-daemon --max-workers=1 --console=plain \
             -PweviarAndroidAbi="$WEVIAR_ANDROID_ABI" \
-            -PweviarApplicationId="$WEVIAR_ANDROID_CI_PACKAGE" :app:assembleRelease
+            -PweviarApplicationId="$WEVIAR_ANDROID_CI_PACKAGE" :app:assembleRelease :app:compileDebugKotlin
       - name: 核验签名、版本、Debug 入口缺席与全部原生库 16KB 对齐
         run: |
           python -B tools/check-android-apk.py \
