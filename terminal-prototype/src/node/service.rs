@@ -450,10 +450,15 @@ impl Node {
             let life = self.lifecycle.lock().unwrap();
             (life.busy, life.message.clone())
         };
+        let launcher = update::launcher_status(&self.state, &self.app);
+        #[cfg(windows)]
+        let autostart = self.login_entry().status(&launcher);
+        #[cfg(not(windows))]
+        let autostart = Value::Null;
         Ok(
             json!({"local":local,"peers":peers,"directory":directory,"directory_self":owner,"csrf":self.csrf,"state_id":self.state_id,
             "busy":busy,"storage_devices":devices,"message":message,"agent_skills":components::managed_skills(&self.state),
-            "custom_name":device["name"].as_str().unwrap_or(""),"claude_discovery":discovery,"update":update::status(&self.state),"launcher_update":update::launcher_status(&self.state,&self.app),
+            "custom_name":device["name"].as_str().unwrap_or(""),"claude_discovery":discovery,"update":update::status(&self.state),"launcher_update":launcher,"autostart":autostart,
             "mesh":self.mesh_panel(),"can_exit":true,"workbench_endpoint":bound}),
         )
     }
@@ -747,6 +752,20 @@ impl Node {
             "update-distribution-status" => self.distribution_status(str_field(v,"request_id")?),
             "update-provider-status" => self.distribution_status(str_field(&v["params"],"request_id")?),
             "update-stage-prepare" | "update-stage-install" | "update-stage-status" => self.receive_update_stage(op,&v["params"]),
+            #[cfg(windows)]
+            "set-autostart" => {
+                ensure!(v.as_object().is_some_and(|data|data.len()==2), "自动启动只适用于本机。");
+                let enabled = v["enabled"].as_bool().context("请选择是否自动启动。")?;
+                let mut life = self.lifecycle.lock().unwrap();
+                ensure!(!self.exit.load(Ordering::Acquire) && !self.trial.load(Ordering::Acquire)
+                    && !self.transition(&mut life, false)?, "节点正在更新或退出，请稍后重试。");
+                let launcher = update::launcher_status(&self.state, &self.app);
+                if enabled {
+                    update::check_registered_launcher(&self.state, &self.app)?;
+                }
+                self.login_entry().set(&launcher, enabled)?;
+                Ok(accepted())
+            }
             "launcher-register" | "launcher-refresh" => {
                 let mut life=self.lifecycle.lock().unwrap();
                 ensure!(!self.transition(&mut life,false)?, "节点正在更新，请稍后重试。");
@@ -1197,6 +1216,8 @@ impl manage::Host for Node {
     }
 }
 mod dispatch;
+#[cfg(windows)]
+mod autostart;
 mod cloud_route;
 mod wsl_storage;
 mod update_distribution;

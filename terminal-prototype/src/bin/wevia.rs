@@ -20,6 +20,9 @@ struct Options {
     workbench: bool,
     #[arg(long)]
     open: bool,
+    #[cfg(windows)]
+    #[arg(long, value_parser=clap::value_parser!(u16).range(1..))]
+    loopback_port: Option<u16>,
     #[arg(long)]
     ssh_port: Option<u16>,
     #[arg(long, value_parser=["agent.claude-code","agent.codex"])]
@@ -210,6 +213,13 @@ fn launch() -> Result<()> {
         args.extend(["start".into(), "--open".into()]);
     }
     let opts = Options::parse_from(std::iter::once(program.clone().into_os_string()).chain(args));
+    #[cfg(windows)]
+    if let Some(port) = opts.loopback_port {
+        ensure!(opts.action == "start", "--loopback-port 仅用于启动节点。");
+        // Keep the login launcher's port in the environment inherited by
+        // the node and its existing update/restart path.
+        env::set_var("WEVIA_LOOPBACK_PORT", port.to_string());
+    }
     ensure!(
         !opts.claude || matches!(opts.action.as_str(), "start" | "serve"),
         "--claude 仅用于启动节点。"

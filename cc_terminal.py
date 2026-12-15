@@ -1,4 +1,6 @@
 """Interactive Claude Code terminals on the execution account."""
+from __future__ import annotations
+
 import hashlib
 from dataclasses import dataclass
 from functools import lru_cache
@@ -386,6 +388,17 @@ def message_text(text):
     return text
 
 
+@dataclass(frozen=True)
+class WriteIdentity:
+    pid: int
+    owner_start: str
+    cwd: str
+    parked_job: str | None
+    worker_pid: int
+    worker_start: str
+    task_session: str
+
+
 def write_identity(info):
     """A PTY can survive /resume and can delegate work to a different process."""
     from cli_updates import process_stamp
@@ -401,7 +414,7 @@ def write_identity(info):
             or wb.state(info['route']).get('session_id') != info['session']
             or wb.read(record(info['route']), {}) != info or foreground(pid) != marker):
         raise ValueError('无法核对当前终端的会话，请重新接回后再操作')
-    return (pid,owner,marker.get('cwd'),marker.get('parkedJobId'),task['pid'],worker,task['sessionId'])
+    return WriteIdentity(pid,owner,marker['cwd'],marker.get('parkedJobId'),task['pid'],worker,task['sessionId'])
 
 
 def paste_message(info, text, identity, *, automatic=False):
@@ -545,11 +558,6 @@ def _parked_process(marker,sid):
                 and path.stem==str(other.get('pid')) and marker_is_live(other)):
             return other
     return {}
-
-
-def has_interactive_session(route, sid):
-    info = wb.read(record(route), {})
-    return info.get('route') == route and info.get('session') == sid and bool(bound_foreground(info))
 
 
 def automatic_prompt(info, frame):
@@ -996,10 +1004,54 @@ def notification_ready(info):
     return automatic_prompt(info,rpc('cc-screen',info['terminal']))
 
 
+def notification_binding(route, sid):
+    """Keep the watch on its original ID, even when a parent PTY hosts it."""
+    if wb.state(route).get('session_id')!=sid:
+        return None
+    info=wb.read(record(route),{})
+    if (info.get('route')==route and info.get('session')==sid and info.get('terminal')
+            and foreground(info.get('pid')).get('sessionId')==sid):
+        return info
+    pids=live_cli_pids(sid)
+    if pids:
+        return parked_binding(sessions.project_id(route),sid,pids,None)
+
+
+def linked_watch(info, task_id=None):
+    """The UI and queue may span two IDs only for a verified, active handoff."""
+    if not task_id and foreground(info.get('pid')).get('parkedJobId'):
+        task_id=execution_marker(info,bound_foreground(info)).get('sessionId')
+    if task_id and task_id!=info['session']:
+        route=sessions.runtime(sessions.project_id(info['route']),task_id)
+        if route:
+            return route,task_id
+    return None,None
+
+
+def notification_status(route,sid):
+    info=wb.read(record(route),{})
+    linked=(None,None)
+    if info.get('route')==route and info.get('session')==sid:
+        linked=linked_watch(info)
+    return github_events.Store(wb.STATE).notification_status(route,sid,linked=linked)
+
+
+def delivery_peer(info, identity, route, sid):
+    # Claims are serialized across the two queues sharing this one prompt.
+    parent=info['route'],info['session']
+    child=linked_watch(info,identity.task_session)
+    if (route,sid)==parent:
+        return child
+    if (route,sid)!=child:
+        raise ValueError('GitHub 通知所绑定的后台会话已变化，请重新核对')
+    return parent
+
+
 def review_notification(info, value):
-    route, sid = info['route'],info['session']
     store = github_events.Store(wb.STATE)
-    row = store.review_entry(route,sid,value.get('sequence'),value.get('attempt'))
+    row = store.review_entry(info['route'],info['session'],value.get('sequence'),value.get('attempt'),
+                             linked=linked_watch(info))
+    route, sid = row['route'],row['session']
     decision = value.get('decision')
     if decision not in ('retry','skip','check'):
         raise ValueError('无效的通知操作')
@@ -1019,7 +1071,7 @@ def review_notification(info, value):
         raise ValueError('请等待终端空闲，并确认没有未提交的输入或审批')
     identity = write_identity(info)
     cursor.pop('reason',None)
-    attempt=store.begin_native(row['seq'],cursor,retry=row)
+    attempt=store.begin_native(row['seq'],cursor,retry=row,linked=delivery_peer(info,identity,route,sid))
     if not attempt:
         raise ValueError('通知状态已变化，请刷新后核对')
     # The previous receipt can arrive while checking the prompt or claiming
@@ -1039,9 +1091,11 @@ def offer_native_event(store, row):
     if row['state']=='sending':
         # A previous managed writer may have stopped between claim and receipt.
         import remote_session
-        with wb.session_start_lock('interactive:' + sid):
-            if not has_interactive_session(route,sid):
-                return
+        info=notification_binding(route,sid)
+        if not info:
+            return
+        with wb.session_start_lock('interactive:' + info['session']):
+            delivery_peer(info,write_identity(info),route,sid)
             state=wb.state(route)
             if state.get('session_id')!=sid:
                 return
@@ -1071,15 +1125,15 @@ def offer_native_event(store, row):
             # Trouble reading one log must not keep its queue blocked forever.
             store.check_native(row,cursor,confirmed=confirmed)
         return
-    with wb.session_start_lock('interactive:' + sid):
-        info = wb.read(record(route),{})
-        if (info.get('route')!=route or info.get('session')!=sid or not info.get('terminal')
-                or wb.state(route).get('session_id')!=sid):
-            return
+    info=notification_binding(route,sid)
+    if not info:
+        return
+    with wb.session_start_lock('interactive:' + info['session']):
         if not notification_ready(info):
             return
         identity=write_identity(info)
-        if store.begin_native(row['seq'],input_cursor(info)):
+        linked=delivery_peer(info,identity,route,sid)
+        if store.begin_native(row['seq'],input_cursor(row),linked=linked):
             paste_message(info,text,identity,automatic=True)
 
 

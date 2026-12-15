@@ -910,10 +910,15 @@ fn registered_app(state: &Path) -> Option<PathBuf> {
     root_app(&super::launcher(&app).ok()?,state).ok()
 }
 
-fn sync_launcher(app: &Path, state: &Path) -> Result<()> {
+pub(super) fn check_registered_launcher(state: &Path, app: &Path) -> Result<PathBuf> {
     let root=registered_app(state).context("请在织域更新设置中登记原安装目录的启动器。")?;
     ensure!(dunce::canonicalize(super::active_app(&root,state))? == dunce::canonicalize(app)?,
         "当前安装槽不是此启动器所选的正式版本。");
+    Ok(root)
+}
+
+fn sync_launcher(app: &Path, state: &Path) -> Result<()> {
+    let root=check_registered_launcher(state,app)?;
     let source=super::launcher(app)?;
     let target=super::launcher(&root)?;
     if source==target {return Ok(());}

@@ -192,10 +192,10 @@ def submit_github_watch(route, arguments, *, expected_session=None):
         state = wb.state(route)
         if state.get('session_id') != session:
             raise ValueError('原生会话已变化')
-        if not (state.get('native') or {}).get('github_event_watch'):
-            import cc_terminal
-            if not wb.NODE_STATE or not cc_terminal.has_interactive_session(route,session):
-                raise ValueError('请先在 Claude Code 控制台打开原会话，再登记 GitHub 监听')
+        # The node owns the durable queue. PTY availability matters only
+        # when delivering a continuous notification, not when subscribing.
+        if not wb.NODE_STATE and not (state.get('native') or {}).get('github_event_watch'):
+            raise ValueError('当前受管会话不支持 GitHub 事件监听')
         if not github_receiver_running() and wb.NODE_STATE:
             ensure_github_receiver()
         if not github_receiver_running():
@@ -222,9 +222,19 @@ def github_owner_operation(operation, arguments):
         return {'accepted': True, 'record': store.owner_cancel(arguments.get('task_id'))}
     if operation == 'watch':
         session = arguments.get('session')
-        if not isinstance(session, str) or not session or not isinstance(arguments.get('request_id'), str):
+        request_id = arguments.get('request_id')
+        if not isinstance(session,str) or not isinstance(request_id,str) or not re.fullmatch('[a-f0-9]{32}',request_id):
             raise ValueError('请选择原生会话并提供监听提交 ID')
-        route = sessions.resolve(arguments.get('id'), session, require=True)
+        session = sessions.validate_id(session)
+        project = arguments.get('id')
+        route = sessions.resolve(project, session)
+        if not route:
+            # A terminal-only session may never have had a dashboard route.
+            # Verify the native log in this account and project before indexing it.
+            if (not wb.NODE_STATE or sessions.project_id(project)!=project
+                    or not native_features.project_transcript(Path(wb.config(project)['workspace']),session)):
+                raise ValueError('当前项目找不到该原生会话，请核对项目和会话 ID')
+            route = sessions.create(project,session,fresh=False)
         params = {k: v for k, v in arguments.items() if k not in ('id', 'session')}
         task = submit_github_watch(route, params, expected_session=session)
         return store.owner_status(task['taskId'])
@@ -633,9 +643,10 @@ class Handler(HTTPHandler):
                 import cc_terminal
                 self.send_value(200,{'sessions':cc_terminal.running_sessions()})
             elif wb.NODE_STATE and url.path == '/api/cc-notifications':
+                import cc_terminal
                 sid = sessions.validate_id(query.get('session',[''])[0])
                 route = sessions.resolve(query.get('id',[''])[0],sid,require=True)
-                self.send_value(200,github_events.Store(wb.STATE).notification_status(route,sid))
+                self.send_value(200,cc_terminal.notification_status(route,sid))
             elif wb.NODE_STATE and url.path == '/api/cc-messages':
                 import cc_terminal
                 offsets = {key:int(query[key][0]) for key in ('before','after') if key in query}

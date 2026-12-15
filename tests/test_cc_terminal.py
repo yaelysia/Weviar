@@ -462,8 +462,8 @@ class TerminalReattachment(unittest.TestCase):
                   repo='test/repo',event='issues',mode='continuous')
         with patch.object(dashboard,'GITHUB_RECEIVER',object()):
             task=dashboard.github_owner_operation('watch',args)['id']
-            with self.assertRaisesRegex(ValueError,'打开原会话'):
-                dashboard.github_owner_operation('watch',{**args,'session':self.background,'request_id':'a'*32})
+            with self.assertRaisesRegex(ValueError,'当前项目找不到'):
+                dashboard.github_owner_operation('watch',{**args,'session':str(uuid.uuid4()),'request_id':'a'*32})
         store=github_events.Store(wb.STATE)
         for index in [1,2]:
             store.accept('test/repo',cfg,str(uuid.uuid4()),'issues',{'action':'opened','issue':{'number':index}})
@@ -504,6 +504,137 @@ class TerminalReattachment(unittest.TestCase):
             cc.offer_native_event(store,stale)
             self.assertEqual(len(writes),1)
             self.assertEqual(json.loads(writes[0].split('\n',1)[1])['issue']['number'],1)
+
+    def test_cli_only_history_can_subscribe_without_a_console_or_running_terminal(self):
+        sid=str(uuid.uuid4())
+        log=self.log/(sid+'.jsonl')
+        row=dict(type='user',sessionId=sid,uuid=str(uuid.uuid4()),cwd=str(self.workspace),message={'content':'来自命令行'})
+        original=(json.dumps(row)+'\n').encode()
+        log.write_bytes(original)
+        cfg={'repository_id':321,'events':['issues'],'secret':'fixture'}
+        wb.bridge.save(wb.STATE/github_events.CONFIG,{'example/project':cfg})
+        args=dict(id=self.project,session=sid,request_id='1'*32,repo='example/project',event='issues',mode='continuous')
+        store=github_events.Store(wb.STATE)
+        other=self.workspace.parent/'different'
+        other.mkdir()
+        wrong=wb.register(str(other))['id']
+        with patch.object(dashboard,'GITHUB_RECEIVER',object()),patch.object(cc,'rpc') as rpc, \
+                patch.object(wb,'start_remote') as start:
+            with self.assertRaisesRegex(ValueError,'当前项目找不到'):
+                dashboard.github_owner_operation('watch',{**args,'id':wrong})
+            self.assertIsNone(cc.sessions.runtime(wrong,sid))
+            self.assertIsNone(cc.sessions.runtime(self.project,sid))
+            task=dashboard.github_owner_operation('watch',args)
+            self.assertEqual(task['session_id'],sid)
+            self.assertEqual(dashboard.github_owner_operation('watch',args)['id'],task['id'])
+            self.assertEqual(store.owner_list()['total'],1)
+            route=cc.sessions.runtime(self.project,sid)
+            self.assertEqual(wb.state(route)['phase'],'stopped')
+            self.assertFalse(cc.record(route).exists())
+            store.accept('example/project',cfg,str(uuid.uuid4()),'issues',{'action':'opened'})
+            self.tick(100)
+            self.assertEqual(store.owner_status(task['id'])['pending'],1)
+            self.assertEqual(log.read_bytes(),original)
+            start.assert_not_called()
+            rpc.assert_not_called()
+        self.marker(self.pid,sid,'interactive')
+        wb.bridge.save(cc.record(route),{**self.info,'route':route,'session':sid,'pid':self.pid})
+        with patch.object(cc,'rpc',return_value={'screen':'─────\n❯\n─────'}) as rpc:
+            self.tick(102)
+            self.tick(103)
+            self.assertEqual(sum(c.args[0]=='cc-write' for c in rpc.call_args_list),1)
+
+    def test_parked_watch_uses_only_verified_parent_and_confirms_on_child_log(self):
+        store=self.delivery_fixture(0)
+        self.append_native('前台')
+        child=self.park_session()
+        args=dict(id=self.project,session=self.background,request_id='2'*32,repo='example/project',event='issues',mode='continuous')
+        with patch.object(dashboard,'GITHUB_RECEIVER',object()):
+            task=dashboard.github_owner_operation('watch',args)
+        self.assertEqual((task['route_id'],task['session_id']),(self.other,self.background))
+        self.assertEqual(cc.notification_status(self.route,self.foreground)['listening'],2)
+        store.owner_cancel(self.watch)
+        cfg=store.config(args['repo'])
+        store.accept(args['repo'],cfg,str(uuid.uuid4()),'issues',{'action':'opened'})
+        self.tick(100)  # busy child
+        marker=self.markers/'302.json'
+        idle={**wb.read(marker),'status':'idle'}
+        wb.bridge.save(marker,{**idle,'jobId':'unrelated'})
+        self.tick(102)
+        self.assertEqual(self.sent,[])
+        self.assertEqual(cc.notification_status(self.route,self.foreground)['listening'],0)
+        wb.bridge.save(marker,idle)
+        # Claude can return to the foreground between lookup and submission.
+        parent=self.markers/f'{self.pid}.json'
+        parked=wb.read(parent)
+        def switch_before_claim(info):
+            self.marker(self.pid,self.foreground,'interactive')
+            return True
+        with patch.object(cc,'notification_ready',side_effect=switch_before_claim),self.assertRaisesRegex(ValueError,'后台会话已变化'):
+            self.tick(103)
+        self.assertEqual(self.sent,[])
+        self.assertEqual(store.owner_status(task['id'])['unconfirmed'],0)
+        wb.bridge.save(parent,parked)
+        self.tick(103)
+        self.assertEqual(len(self.sent),1)
+        self.assertFalse(cc.record(self.other).exists())
+        self.assertEqual(wb.read(cc.record(self.route))['session'],self.foreground)
+        with child.open('ab') as stream:
+            stream.write((json.dumps(dict(type='user',sessionId=self.background,cwd=str(self.workspace),
+                uuid=str(uuid.uuid4()),message={'content':self.sent[0]}))+'\n').encode())
+        self.tick(104)
+        self.assertEqual(store.owner_status(task['id'])['delivered'],1)
+        self.assertEqual(len(self.sent),1)
+
+    def test_two_watch_ids_share_one_pty_and_review_stays_on_original_watch(self):
+        store=self.delivery_fixture(0)
+        self.append_native('前台')
+        self.park_session()
+        marker=self.markers/'302.json'
+        wb.bridge.save(marker,{**wb.read(marker),'status':'idle'})
+        repo='example/project'
+        child=store.submit(self.other,self.background,dict(repo=repo,event='issues',mode='continuous'))['taskId']
+        store.accept(repo,store.config(repo),str(uuid.uuid4()),'issues',{'action':'opened'})
+        self.tick(100)
+        self.assertEqual(len(self.sent),1)
+        self.tick(161)
+        self.tick(162)
+        self.assertEqual(len(self.sent),2)
+        self.tick(224)
+        status=cc.notification_status(self.route,self.foreground)
+        self.assertEqual(status['count'],2)
+        entry,=store.notification_status(self.other,self.background)['reviews']
+        self.assertIn(entry,status['reviews'])
+        self.assertEqual(self.review(entry,'skip'),'skipped')
+        self.assertEqual(store.owner_status(child)['skipped'],1)
+        self.assertEqual(store.owner_status(self.watch)['needs_review'],1)
+
+    def test_stopped_registered_session_keeps_watch_and_receipts_when_parked_later(self):
+        store=self.delivery_fixture(0)
+        store.owner_cancel(self.watch)
+        (self.markers/'302.json').unlink()
+        repo='example/project'
+        args=dict(id=self.project,session=self.background,request_id='4'*32,repo=repo,event='issues',mode='continuous')
+        with patch.object(dashboard,'GITHUB_RECEIVER',object()):
+            task=dashboard.github_owner_operation('watch',args)
+        store.accept(repo,store.config(repo),str(uuid.uuid4()),'issues',{'action':'opened'})
+        self.tick(100)
+        self.assertEqual(store.owner_status(task['id'])['pending'],1)
+        event=store.claim(self.other,self.background)
+        self.append_native('前台')
+        self.marker(302,self.background,'bg')
+        self.park_session()
+        with patch.object(dashboard,'GITHUB_RECEIVER',None),patch.object(dashboard,'ensure_github_receiver') as start:
+            self.assertEqual(dashboard.github_owner_operation('watch',args)['id'],task['id'])
+            start.assert_not_called()
+        key=github_events.message_id(event)
+        with patch('remote_session.session_paths',return_value=(None,None,self.run)), \
+                patch('remote_session.alive',return_value=False),patch.object(wb,'rpc') as rpc:
+            rpc.return_value={'messages':{key:{'delivery_state':'confirmed','session_id':self.background}}}
+            self.tick(105)
+            rpc.assert_called_once_with(self.other,'message_status',ids=[key])
+        self.assertEqual(store.owner_status(task['id'])['delivered'],1)
+        self.assertEqual(self.sent,[])
 
     def delivery_fixture(self, count=1):
         self.reopen()

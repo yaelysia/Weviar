@@ -323,6 +323,21 @@ button:active:not(:disabled) { transform:scale(.985) }
 #settings-view .panel + .panel { margin-top:12px }
 #settings-view .capability-section { margin-top:18px }
 #settings-view .setting-row,#settings-view .capability { min-height:66px }
+#setting-startup #local-service { margin-top:12px }
+#setting-startup .section-label { display:none }
+#autostart-toggle { width:40px; min-height:22px; height:22px; padding:2px; border-radius:12px;
+  justify-content:flex-start; background:var(--surface-subtle); border-color:var(--dim) }
+#autostart-toggle::before { content:""; width:16px; height:16px; border-radius:50%; background:var(--dim) }
+#autostart-toggle[aria-checked=true] { background:var(--accent); border-color:var(--accent) }
+#autostart-toggle[aria-checked=true]::before { background:var(--accent-ink); transform:translateX(18px) }
+#autostart-toggle:hover:not(:disabled) { box-shadow:0 0 0 3px var(--hover) }
+#autostart-message { color:var(--error); overflow-wrap:anywhere }
+@media (prefers-reduced-motion:no-preference) {
+  #autostart-toggle::before { transition:transform var(--dur-fast) var(--ease-out) }
+}
+@media (forced-colors:active) {
+  #autostart-toggle::before { background:ButtonText !important }
+}
 #settings-view .key-panel { background:var(--surface) }
 #settings-view #mesh-domain { margin-bottom:12px }
 #settings-view #mesh-leave { margin-top:14px }

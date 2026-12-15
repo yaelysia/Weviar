@@ -92,7 +92,8 @@ class NodeDispatchTest(unittest.TestCase):
         config={'repository_id':321,'secret':'fixture-signing-key','events':['issues']}
         (wb.STATE/github.CONFIG).write_text(json.dumps({'owner/project':config}),encoding='utf-8')
         session=wb.state(self.route)['session_id']
-        wb.update_state(self.route,native={'github_event_watch':True},phase='idle',cli_alive=True)
+        # Register on the owner endpoint without a browser, running CLI or PTY.
+        wb.update_state(self.route,native={},phase='stopped',cli_alive=False)
         receiver=github.receiver(wb.STATE,0)
         self.addCleanup(receiver.server_close)
         thread=threading.Thread(target=receiver.serve_forever,daemon=True)
@@ -138,6 +139,7 @@ class NodeDispatchTest(unittest.TestCase):
             self.assertEqual(deliver('bad-key'),401)
             self.assertEqual(deliver(config['secret']),204)
             self.assertEqual(deliver(config['secret']),204)
+            self.assertEqual(wb.state(self.route)['phase'],'stopped')
             row=owner('get',{'task_id':row['id']})
             self.assertEqual((row['phase'],row['outcome'],row['matched']),('complete','matched',1))
             page=owner('events',{'task_id':row['id']})

@@ -75,7 +75,7 @@
   },
   {
     "id": "event.github.watch",
-    "description": "在目标执行账户的实际 Claude 原生会话登记 GitHub Webhook 监听；once 返回下一条匹配事件，continuous 在指定窗口内逐条投递给原会话。使用 list_tasks/get_task/get_task_output/cancel_task 跟进；登记成功仅开始等待。Register durable GitHub watch.",
+    "description": "为目标项目的 Claude 原生会话登记 GitHub Webhook 监听，无需打开控制台。once 返回下一条匹配事件，continuous 在指定窗口内逐条通知原会话。没有可投递终端时事件排队，不自动启动 Claude。使用 list_tasks/get_task/get_task_output/cancel_task 跟进。Register durable GitHub watch.",
     "keywords": [
       "GitHub 监听",
       "PR 评论",
@@ -112,7 +112,7 @@
         },
         "session": {
           "type": "string",
-          "description": "目标项目实际已管理的原生会话 ID，来自 list_claude_sessions。"
+          "description": "目标项目的完整原生会话 ID，可从 list_claude_sessions 获取。会话已停止或在后台续接也可登记。"
         },
         "request_id": {
           "type": "string",

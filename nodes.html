@@ -202,6 +202,21 @@
           <div class="grow"><div class="page-crumb">本机设置 · <span id="settings-crumb"></span></div><h2 id="settings-title">本机设置</h2><p id="settings-description" class="kicker"></p></div>
           <span id="settings-status" class="badge" hidden></span>
         </header>
+        <section class="capability-section settings-panel" id="setting-startup" hidden aria-labelledby="startup-title">
+          <h3 id="startup-title">启动与服务</h3>
+          <div class="panel setting-row">
+            <div class="grow">
+              <strong id="autostart-label">登录 Windows 时自动启动织域</strong>
+              <p id="autostart-description">仅对当前账户生效。登录后在后台启动本机节点，不自动打开浏览器。</p>
+              <p id="autostart-message" role="status" hidden></p>
+            </div>
+            <div class="actions">
+              <span id="autostart-state" class="quiet" aria-live="polite"></span>
+              <button id="autostart-toggle" type="button" role="switch" aria-checked="false"
+                      aria-labelledby="autostart-label" aria-describedby="autostart-description autostart-message" disabled></button>
+            </div>
+          </div>
+        </section>
         <section class="capability-section settings-panel" id="setting-updates" hidden aria-labelledby="updates-title">
           <h3 id="updates-title">织域更新</h3>
           <div class="capability">

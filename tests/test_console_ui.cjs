@@ -34,6 +34,7 @@ async function exerciseNode() {
     let sessions = [{id: sessionId, pid: 24831, attached: false}];
     let listMode = 'deferred', finishFirstList, copied, opened, launchCommand = '';
     let failReads = false, holdRead = false, rejectRead, eventStream;
+    let rejectLoginChange = false;
     window.EventSource = class {
         constructor() { this.handlers = {}; eventStream = this; }
         addEventListener(name, handler) { this.handlers[name] = handler; }
@@ -84,6 +85,11 @@ async function exerciseNode() {
             else if (p.action === 'claude-open') value = {url: 'http://127.0.0.1:18776/'};
             else if (p.action === 'mesh-retire') { check(p.incarnation === 'v1' && p.endpoint === peerId, 'wrong retirement subject'); }
             else if (p.action === 'check') value = {accepted: true};
+            else if (p.action === 'set-autostart') {
+                check(Object.keys(p).length === 2 && typeof p.enabled === 'boolean', 'unexpected startup parameters');
+                if (rejectLoginChange) return new Response(JSON.stringify({error:'启动项未保存'}), {status:400});
+                panel.autostart = {enabled:p.enabled};
+            }
             else if (p.action === 'exit-node') return new Response(JSON.stringify({error: '正在安装更新'}), {status: 400});
             else if (p.action === 'terminal-new') {
                 const session = {id: secondId, pid: 25001, attached: false, wsl_distribution:p.wsl_distribution};
@@ -198,6 +204,34 @@ async function exerciseNode() {
         && calls.find(p => p.action === 'claude-open').endpoint === 'local', 'settings launched wrong console');
     check(!$id('workspace-tabs').querySelector('[data-key="claude:local"]'), 'Claude console created a redundant workspace tab');
     clickText(nav, '本机设置');
+    check(!category('启动与服务'), 'older node presented an unsupported startup toggle');
+    panel.autostart = {enabled:false};
+    eventStream.send('patch', {autostart:panel.autostart});
+    category('启动与服务').click();
+    const toggle = $id('autostart-toggle');
+    check(toggle.offsetWidth > 0 && !toggle.disabled && toggle.getAttribute('aria-checked') === 'false', 'missing login switch');
+    check(toggle.getBoundingClientRect().right <= innerWidth && $id('setting-startup').contains($id('local-service')),
+        'startup switch clipped or service actions split');
+    toggle.click();toggle.click();
+    await until(()=>!operation && toggle.getAttribute('aria-checked') === 'true','enable did not persist');
+    check(calls.filter(p=>p.action==='set-autostart').length===1, 'repeat click toggled twice');
+    category('设备名称').click();await load();category('启动与服务').click();
+    check($id('autostart-state').textContent==='已开启','server state lost on refresh');
+    rejectLoginChange=true;
+    toggle.click();
+    await until(()=>!operation && $id('toast-stack').textContent.includes('启动项未保存'),'startup write failure not shown');
+    check(toggle.getAttribute('aria-checked')==='true','failed write showed false success');
+    rejectLoginChange=false;
+    panel.autostart = {enabled:true,message:'请登记原启动器'};
+    eventStream.send('patch',{autostart:panel.autostart});
+    check(!toggle.disabled && !$id('autostart-message').hidden,'stale entry cannot be disabled');
+    toggle.click();
+    await until(()=>!operation && toggle.getAttribute('aria-checked')==='false','login switch did not turn off');
+    check(!calls.some(p=>p.action==='exit-node'),'disabling startup stopped current node');
+    eventStream.send('patch',{autostart:{enabled:false,message:'请登记原启动器'}});
+    check(toggle.disabled,'unregistered launcher enabled');
+    panel.autostart=null;
+    eventStream.send('patch',{autostart:null});
     category('织域更新').click();
     check(!$id('wevia-update-install').hidden && $id('wevia-installed-version').textContent.includes('0.8.7'), 'update controls lost');
     check(!$id('local-service').hidden && $id('local-service').textContent.includes('独立持久会话')

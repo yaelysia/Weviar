@@ -44,6 +44,7 @@ const settingCategories = [
     ['claude','Claude Code','code','检测本机执行账户的 Claude Code 和登录状态。'],
     ['updates','织域更新','refresh','检查并安装此设备的织域更新。'],
 ];
+const startupCategory = ['startup','启动与服务','power','管理当前 Windows 账户的启动偏好和本机节点服务。'];
 const rendered = new Map();
 const terminalResults = new Map();
 const sessionPanels = new Map();
@@ -406,8 +407,12 @@ function capability(title, description, action) {
 }
 
 function renderSettingNavigation() {
-    updateList('settings-nav', settingCategories, () => [
-        ['本机', settingCategories.slice(0,2)],
+    const hasStartup = !!snapshot.autostart;
+    const local = settingCategories.slice(0,2);
+    if (hasStartup) local.push(startupCategory);
+    else if (settingCategory === 'startup') settingCategory = 'updates';
+    updateList('settings-nav', [settingCategories,hasStartup], () => [
+        ['本机', local],
         ['设备与 Agent', settingCategories.slice(2,5)],
         ['维护', settingCategories.slice(5)],
     ].map(([label, items]) => {
@@ -426,12 +431,16 @@ function renderSettingNavigation() {
             if (control.dataset.category) control.setAttribute('aria-pressed', String(control.dataset.category === settingCategory));
         }
     }
-    const [, title, icon, description] = settingCategories.find(([key]) => key === settingCategory);
+    const categories = [...settingCategories, startupCategory];
+    const [, title, icon, description] = categories.find(([key]) => key === settingCategory);
     $('settings-title').textContent = title;
     $('settings-crumb').textContent = title;
     $('settings-description').textContent = description;
     updateList('settings-icon', icon, () => [consoleIcon(icon)]);
-    for (const [key] of settingCategories) $('setting-' + key).hidden = key !== settingCategory;
+    for (const [key] of categories) $('setting-' + key).hidden = key !== settingCategory;
+    // Older nodes and platforms without a login setting keep their original service controls.
+    const parent = $(hasStartup ? 'setting-startup' : 'setting-updates');
+    if ($('local-service').parentNode !== parent) parent.insertBefore($('local-service'),parent.querySelector('.notice'));
 }
 
 function resourceBytes(value) {
@@ -1312,6 +1321,17 @@ function renderUpdates() {
     $('launcher-status').textContent = (launcher.message || launcherMessage[launcher.phase] || '旧版节点不支持此状态。') + (launcher.path ? ' · ' + launcher.path : '');
     $('launcher-register').disabled = !snapshot.launcher_update || !!operation || active || launcher.phase === 'pending';
     $('launcher-refresh').disabled = !!operation || active || !['registered','error'].includes(launcher.phase);
+    const startup = snapshot.autostart;
+    if (startup) {
+        const toggle = $('autostart-toggle');
+        const enabled = startup.enabled === true;
+        toggle.setAttribute('aria-checked', String(enabled));
+        toggle.disabled = !!operation || active || launcher.phase === 'pending' || !!startup.error ||
+            (!enabled && !!startup.message);
+        $('autostart-state').textContent = operation === 'set-autostart' ? '正在保存…'
+            : startup.error ? '状态未知' : enabled ? '已开启' : '已关闭';
+        show('autostart-message', startup.error || startup.message);
+    }
 }
 
 function showAgentDialog() {
@@ -1701,7 +1721,8 @@ function applySnapshot(value, changes = value) {
     renderConnection();
     if (changes.management_jobs) document.dispatchEvent(new Event('wevia-management-jobs'));
     if (changes.mesh || changes.local || changes.peers || changes.directory || changes.storage_devices || changes.update || changes.busy !== undefined ||
-            changes.claude_discovery || changes.agent_skills || changes.custom_name !== undefined || changes.message !== undefined) {
+            changes.claude_discovery || changes.agent_skills || changes.custom_name !== undefined || changes.message !== undefined ||
+            changes.autostart !== undefined || changes.launcher_update) {
         render();
     } else if (!changes.local_resources && changes.storage_status && layout.active === OVERVIEW) {
         drawOverviewTransfers();
@@ -1757,7 +1778,7 @@ async function perform(payload, complete, failed) {
         await load();
         complete?.(value);
     } catch (error) {
-        if (error.status === 403) await load();
+        if (error.status === 403 || payload.action === 'set-autostart') await load();
         if (failed) failed(error.message);
         else show('operation-message', error.message, 'danger');
     } finally {
@@ -1897,6 +1918,12 @@ $('launcher-register').addEventListener('click', () => {
     if (path?.trim()) perform({action:'launcher-register',path:path.trim()});
 });
 $('launcher-refresh').addEventListener('click', () => perform({action:'launcher-refresh'}));
+$('autostart-toggle').addEventListener('click', () => {
+    const enabled = !snapshot.autostart.enabled;
+    perform({action:'set-autostart',enabled}, () => {
+        show('operation-message', enabled ? '下次登录 Windows 时将自动启动织域。' : '已关闭自动启动，本机节点继续运行。');
+    });
+});
 $('wevia-update-check').addEventListener('click', () => perform({action:'update-check'}, () => { nextRead = 0; }));
 $('wevia-update-install').addEventListener('click', () => {
     const version = snapshot.update?.latest;
