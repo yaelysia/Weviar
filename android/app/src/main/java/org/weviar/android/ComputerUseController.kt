@@ -21,7 +21,7 @@ internal object ComputerUse {
     fun status(context: Context): JSONObject {
         val enabled = sharing(context)
         val manager = context.getSystemService(AccessibilityManager::class.java)
-        val granted = manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).any {
+        val bound = manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).any {
             it.resolveInfo.serviceInfo.packageName == context.packageName &&
                 it.resolveInfo.serviceInfo.name == ComputerUseService::class.java.name
         }
@@ -29,6 +29,15 @@ internal object ComputerUse {
         val locked = keyguard.isKeyguardLocked || keyguard.isDeviceLocked
         val interactive = context.getSystemService(PowerManager::class.java).isInteractive
         val connected = ComputerUseService.instance != null
+        // The enabled-service API may be empty while Android rebinds a replaced
+        // package. The configured component is only a grant hint, never a session.
+        val component = android.content.ComponentName(context, ComputerUseService::class.java)
+        val configured = runCatching {
+            android.provider.Settings.Secure.getString(context.contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+                ?.split(':')?.any { android.content.ComponentName.unflattenFromString(it) == component }
+        }.getOrNull()
+        val granted = configured ?: (bound || connected)
         val reason = when {
             !granted -> "accessibility_not_granted"
             !enabled -> "sharing_disabled"
@@ -54,7 +63,6 @@ internal object ComputerUse {
     fun setEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit().putBoolean("enabled", enabled).apply()
         changed()
-        ComputerUseService.instance?.updateEventSubscription()
     }
 
     /** A local stop also pauses sharing so a remote caller cannot immediately reopen. */

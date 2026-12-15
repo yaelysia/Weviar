@@ -13,6 +13,8 @@
 <script src="/storage.js" defer></script>
 <script src="/projects.js" defer></script>
 <script src="/android-control.js" defer></script>
+<link rel="stylesheet" href="/messages.css">
+<script src="/messages.js" defer></script>
 <script src="/nodes.js" defer></script>
 <script src="/management.js" defer></script>
 </head>
@@ -55,6 +57,7 @@
           <button id="retire-member" type="button" disabled>退役成员</button>
           <button id="device-settings" type="button">连接设置</button>
         </div>
+        <div id="messages-tools" class="tool-group" hidden><button id="messages-refresh" type="button">刷新消息</button></div>
         <div id="project-tools" class="tool-group" hidden>
           <button id="project-refresh" type="button">刷新项目</button>
         </div>
@@ -72,6 +75,7 @@
         <aside class="sidebar" aria-label="导航栏">
           <nav id="devices" class="devices" aria-label="设备"></nav>
           <nav id="settings-nav" class="devices" aria-label="设置分类" hidden></nav>
+          <nav id="messages-nav" class="devices" aria-label="消息会话" hidden></nav>
           <nav id="project-nav" aria-label="项目列表" hidden>
             <div class="project-rail-head">
               <button id="project-create" type="button" class="primary" disabled>＋ 新建项目</button>
@@ -83,6 +87,25 @@
           <p id="rail-note" class="rail-note"></p>
         </aside>
         <div class="workspace-pages">
+
+      <section id="messages-view" aria-label="消息" hidden>
+        <header class="msg-head"><h2 id="messages-title">消息</h2><span id="messages-subtitle"></span></header>
+        <div id="messages-warning" role="status"></div>
+        <div id="messages-feed" role="log" aria-label="最近消息"></div>
+        <div id="messages-notice" role="status"></div>
+        <form id="messages-compose">
+          <div id="messages-files"></div>
+          <textarea id="messages-input" rows="3" aria-label="输入消息" placeholder="输入文字或链接，Ctrl + Enter 发送"></textarea>
+          <div class="msg-actions"><button id="messages-attach" type="button">＋ 添加文件</button>
+            <span id="messages-size" aria-live="polite"></span>
+            <button type="submit" class="primary" id="messages-send">发送</button></div>
+        </form>
+        <dialog id="messages-picker" aria-label="选择本机文件">
+          <div class="msg-actions"><strong>选择本机文件</strong><button type="button" id="messages-close">关闭</button></div>
+          <div id="messages-roots" aria-label="本机位置"></div>
+          <p id="messages-path"></p><div id="messages-entries"></div>
+        </dialog>
+      </section>
 
       <section id="project-view" aria-labelledby="project-title" hidden>
         <div class="page-scroll"><div class="page-content wide project-content">

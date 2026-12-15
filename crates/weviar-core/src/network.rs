@@ -3,7 +3,7 @@
 //! can alter native trust. Android stores this directory under noBackupFilesDir.
 use crate::{identity::{self, MemberRef, Profile, SigningIdentity}, iroh_transport::{self, DialHint},
     ledger::{Proof, View}, rpc::{self, Dispatcher, ErrorCode, ReadOnlySnapshot, RpcClient, RpcError, RpcRequest, SnapshotHandler},
-    tls::{NativeCredentials, NativeTls, NativeTrust}, tunnel::{self, NativeTunnel, RelayChallenge, RelayRoute}};
+    tls::{NativeCredentials, NativeTls, NativeTrust}, tunnel::{self, NativeTunnel}};
 use anyhow::{anyhow, ensure, Context, Result};
 use iroh::Endpoint;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::{Path, PathBuf
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, runtime::Runtime, sync::Mutex as AsyncMutex, task::{JoinHandle, JoinSet}, time::timeout};
 
 mod diagnostics;
+mod links;
 mod membership;
 mod storage;
 mod android_control;
@@ -54,6 +55,7 @@ pub struct CallTarget {
 }
 
 struct CachedConnection {
+    network: u64,
     epoch: u64,
     connection: iroh::endpoint::Connection,
     member: MemberRef,
@@ -72,6 +74,8 @@ struct Running {
 
 #[derive(Clone)]
 struct RunLease {
+    direct_only: bool,
+    network: u64,
     epoch: u64,
     endpoint: Endpoint,
 }
@@ -100,6 +104,7 @@ struct Inner {
     network_change_count: AtomicU64,
     last_network_change_ms: AtomicU64,
     diagnostics: Arc<diagnostics::Diagnostics>,
+    links: links::Links,
     connections: AsyncMutex<BTreeMap<String, Arc<CachedConnection>>>,
 }
 
@@ -207,6 +212,7 @@ impl NativeNode {
             running: Mutex::new(None), run_epoch: AtomicU64::new(0),
             network_change_count: AtomicU64::new(0), last_network_change_ms: AtomicU64::new(0),
             diagnostics: Arc::new(diagnostics::Diagnostics::default()),
+            links: links::Links::default(),
             connections: AsyncMutex::new(BTreeMap::new()),
         }) }))
     }
@@ -311,6 +317,7 @@ impl NativeNode {
             }
         }
         let status = self.inner.handler.merge_device_status(fields.clone())?;
+        membership::platform_changed(&self.inner, &status);
         Ok(json!({"updated":true,"device_status":status}).to_string())
     }
 
@@ -386,46 +393,57 @@ impl NativeNode {
             let result = timeout(budget, async {
                 trace.phase("membership_check");
                 check_call_state(&self.inner, &target, lease.epoch)?;
+                let slot = self.inner.links.slot(lease.epoch, &target, false, &key).map_err(setup_error)?;
+                // Inspect, input and stop get their own streams, never queue behind HTTP.
+                let gate = if independent { None } else {
+                    trace.phase("waiting_dial");
+                    let guard = slot.acquire().await.map_err(setup_error)?;
+                    check_call_state(&self.inner, &target, lease.epoch)?;
+                    Some(guard)
+                };
                 let cached = if independent { None } else {
                     let mut pool = self.inner.connections.lock().await;
                     let cached = pool.get(&key).cloned();
-                    if cached.as_ref().is_some_and(|entry| entry.epoch != lease.epoch
+                    if cached.as_ref().is_some_and(|entry| entry.epoch != lease.epoch || entry.network != lease.network
                         || entry.connection.close_reason().is_some()
                         || entry.client.try_lock().is_ok_and(|client| !client.is_reusable())) {
-                        if let Some(entry) = &cached { entry.connection.close(0u32.into(), b"stale native connection"); }
+                        if let Some(entry) = &cached { links::close_legacy(&entry.connection); }
                         pool.remove(&key);
                         None
                     } else { cached }
                 };
                 let connection = match cached {
-                    Some(connection) => connection,
+                    Some(connection) => { trace.phase("rpc_reused"); connection },
                     None => {
-                        let candidate = Arc::new(connect(self.inner.clone(), &lease, &target, &mut trace).await
-                            .map_err(setup_error)?);
+                        let candidate = Arc::new(connect(self.inner.clone(), &lease, &target, &slot, &mut trace).await
+                            .inspect_err(|_| { if !independent { slot.failed(); } }).map_err(setup_error)?);
                         if independent {
                             candidate
                         } else {
-                        let mut pool = self.inner.connections.lock().await;
-                        // stop increments the epoch before clearing this pool.
-                        // A connection completed by an earlier run cannot be
-                        // inserted after that clear or used by a later run.
-                        if let Err(error) = check_call_state(&self.inner, &target, lease.epoch) {
-                            candidate.connection.close(0u32.into(), b"native runtime changed");
-                            return Err(error);
-                        }
-                        if let Some(existing) = pool.get(&key) {
-                            candidate.connection.close(0u32.into(), b"duplicate native connection");
-                            existing.clone()
-                        } else if pool.len() >= CONTROL_CONNECTIONS && !evict_idle_connection(&mut pool) {
-                            candidate.connection.close(0u32.into(), b"native connection limit");
-                            return Err(RpcError::before(ErrorCode::ConnectionClosed, "原生控制连接已达到上限。"));
-                        } else {
-                            pool.insert(key.clone(), candidate.clone());
-                            candidate
-                        }
+                            let mut pool = self.inner.connections.lock().await;
+                            // stop increments the epoch before clearing this pool.
+                            // A connection completed by an earlier run cannot be
+                            // inserted after that clear or used by a later run.
+                            if let Err(error) = check_route(&self.inner, &target, lease.epoch, candidate.via_member.as_ref()) {
+                                candidate.connection.close(0u32.into(), b"native runtime changed");
+                                return Err(error);
+                            }
+                            if self.inner.network_change_count.load(Ordering::Acquire) != lease.network {
+                                candidate
+                            } else if let Some(existing) = pool.get(&key) {
+                                links::close_legacy(&candidate.connection);
+                                existing.clone()
+                            } else if pool.len() >= CONTROL_CONNECTIONS && !evict_idle_connection(&mut pool) {
+                                links::close_legacy(&candidate.connection);
+                                return Err(RpcError::before(ErrorCode::ConnectionClosed, "原生控制连接已达到上限。"));
+                            } else {
+                                pool.insert(key.clone(), candidate.clone());
+                                candidate
+                            }
                         }
                     }
                 };
+                drop(gate);
                 // Own this one attempt through success, timeout and waiter
                 // cancellation. It never enters or retires the shared pool.
                 let _independent = independent.then(||PendingConnection {
@@ -436,7 +454,7 @@ impl NativeNode {
                 let mut client = connection.client.lock().await;
                 // A waiting request may outlive a relay's enrollment. TLS only
                 // knows source/target, so recheck the route before every send.
-                check_call_state(&self.inner, &target, lease.epoch)?;
+                check_route(&self.inner, &target, lease.epoch, connection.via_member.as_ref())?;
                 // The connection may expire while another request owns its mutex.
                 // This request has not been sent; retire it without replaying a call.
                 if connection.connection.close_reason().is_some() || !client.is_reusable() {
@@ -449,7 +467,7 @@ impl NativeNode {
                 trace.phase("rpc");
                 submitted.store(true, Ordering::Relaxed);
                 let response = client.call(request).await?;
-                if let Err(error) = check_call_state(&self.inner, &target, lease.epoch) {
+                if let Err(error) = check_route(&self.inner, &target, lease.epoch, connection.via_member.as_ref()) {
                     return Err(RpcError::unknown(error.code, error.message));
                 }
                 connection.last_success_ms.store(unix_ms(), Ordering::Relaxed);
@@ -473,7 +491,7 @@ impl NativeNode {
             submitted.load(Ordering::Relaxed)
                 || matches!(error.code, ErrorCode::MemberRevoked | ErrorCode::ConnectionClosed)) {
             if let Some(entry) = &used {
-                entry.connection.close(0u32.into(), b"native request interrupted");
+                links::close_legacy(&entry.connection);
                 self.runtime.block_on(async {
                     let mut pool = self.inner.connections.lock().await;
                     if pool.get(&key).is_some_and(|current| Arc::ptr_eq(current, entry)) { pool.remove(&key); }
@@ -507,6 +525,7 @@ impl NativeNode {
             for entry in pool.values() { entry.connection.close(0u32.into(), b"native node stopped"); }
             pool.clear();
             drop(pool);
+            self.inner.links.retain(&BTreeSet::new());
             if let Some(active) = running {
                 active.membership_worker.abort();
                 let _ = active.membership_worker.await;
@@ -529,7 +548,7 @@ fn failed_call(request_id: &str, error: RpcError, transport: Option<Value>) -> R
 
 fn connection_state(connection: &CachedConnection) -> Value {
     let last_success = connection.last_success_ms.load(Ordering::Relaxed);
-    json!({"via_member":connection.via_member,"run_epoch":connection.epoch,"paths":iroh_transport::paths(&connection.connection),
+    json!({"multiplexed":connection.connection.alpn()==iroh_transport::MULTI_ALPN,"via_member":connection.via_member,"run_epoch":connection.epoch,"paths":iroh_transport::paths(&connection.connection),
         "last_success_ms":if last_success == 0 {None} else {Some(last_success)}})
 }
 
@@ -544,14 +563,15 @@ fn evict_idle_connection(pool: &mut BTreeMap<String, Arc<CachedConnection>>) -> 
             Some((key.clone(), (!stale, entry.last_success_ms.load(Ordering::Relaxed))))
         }).min_by_key(|(_, age)| *age).map(|(key, _)| key);
     if let Some(entry) = oldest.and_then(|key| pool.remove(&key)) {
-        entry.connection.close(0u32.into(), b"idle native connection evicted");
+        links::close_legacy(&entry.connection);
         true
     } else { false }
 }
 
 fn running_lease(inner: &Inner) -> Result<Option<RunLease>> {
     Ok(inner.running.lock().map_err(|_| anyhow!("核心状态不可用。"))?.as_ref()
-        .map(|running| RunLease { epoch: running.epoch, endpoint: running.endpoint.clone() }))
+        .map(|running| RunLease { epoch: running.epoch, endpoint: running.endpoint.clone(),
+            direct_only: running.direct_only, network:inner.network_change_count.load(Ordering::Acquire) }))
 }
 
 fn epoch_is_current(inner: &Inner, epoch: u64) -> bool {
@@ -563,6 +583,18 @@ fn check_call_state(inner: &Inner, target: &CallTarget, epoch: u64) -> std::resu
         return Err(RpcError::before(ErrorCode::ConnectionClosed, "原生运行实例已停止或重新启动。"));
     }
     check_call_members(inner, target)
+}
+
+fn check_route(inner:&Inner, target:&CallTarget, epoch:u64, via:Option<&MemberRef>)
+    -> std::result::Result<(),RpcError> {
+    check_call_state(inner,target,epoch)?;
+    if let Some(peer) = via {
+        let roster = inner.roster.lock().map_err(|_|RpcError::before(ErrorCode::Internal,"名册不可用。"))?;
+        if !roster.active.contains(peer) {
+            return Err(RpcError::before(ErrorCode::MemberRevoked,"原生中转成员已失效。"));
+        }
+    }
+    Ok(())
 }
 
 fn check_call_members(inner: &Inner, target: &CallTarget) -> std::result::Result<(), RpcError> {
@@ -581,8 +613,8 @@ fn setup_error(error: anyhow::Error) -> RpcError {
     RpcError::before(code, format!("原生连接建立失败，尚未提交请求：{error:#}"))
 }
 
-/// Setup cancellation must close the owned QUIC connection as well as its
-/// stream. Diagnostic snapshots may temporarily retain a Connection clone.
+/// A legacy request owns its transport. A multi-stream request only owns its
+/// stream, even when setup fails or the request is cancelled.
 struct PendingConnection {
     connection: iroh::endpoint::Connection,
     established: bool,
@@ -590,11 +622,12 @@ struct PendingConnection {
 
 impl Drop for PendingConnection {
     fn drop(&mut self) {
-        if !self.established { self.connection.close(0u32.into(), b"native setup ended"); }
+        if !self.established { links::close_legacy(&self.connection); }
     }
 }
 
 async fn serve_endpoint(inner: Arc<Inner>, endpoint: Endpoint, epoch: u64) {
+    let streams = Arc::new(tokio::sync::Semaphore::new(64));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -602,6 +635,7 @@ async fn serve_endpoint(inner: Arc<Inner>, endpoint: Endpoint, epoch: u64) {
                 let Some(incoming) = incoming else { break; };
                 if tasks.len() >= 32 { drop(incoming); continue; }
                 let inner = inner.clone();
+                let streams = streams.clone();
                 tasks.spawn(async move {
                     let mut trace = inner.diagnostics.begin(epoch, "inbound", None);
                     let result: Result<()> = async {
@@ -610,52 +644,15 @@ async fn serve_endpoint(inner: Arc<Inner>, endpoint: Endpoint, epoch: u64) {
                         let connection = timeout(Duration::from_secs(15), incoming).await
                             .context("Iroh 入站握手超时。")??;
                         trace.connection(&connection);
+                        if connection.alpn() == iroh_transport::MULTI_ALPN {
+                            trace.phase("multi_accept");
+                            return serve_multi(inner, epoch, connection, streams).await;
+                        }
                         let _owned = PendingConnection { connection: connection.clone(), established: false };
                         trace.phase("stream_accept");
-                        let mut stream = timeout(Duration::from_secs(15), iroh_transport::accept_stream(&connection)).await
+                        let stream = timeout(Duration::from_secs(15), iroh_transport::accept_stream(&connection)).await
                             .context("等待原生数据流超时。")??;
-                        trace.phase("protocol_header");
-                        let mut magic = [0u8; 4];
-                        timeout(Duration::from_secs(10), stream.read_exact(&mut magic)).await
-                            .context("读取原生协议前缀超时。")??;
-                        if &magic == crate::membership::MAGIC {
-                            trace.phase("membership");
-                            return timeout(Duration::from_secs(30), async {
-                                membership::serve(inner.clone(), &mut stream).await?;
-                                trace.phase("membership_delivery");
-                                stream.finish_delivery().await
-                            }).await.context("成员握手或响应交付超时。")?;
-                        }
-                        ensure!(magic == tunnel::NATIVE_MAGIC, "原生入口协议不受支持。");
-                        trace.phase("native_header");
-                        let header: NativeTunnel = timeout(Duration::from_secs(10),
-                            tunnel::read_frame(&mut stream, tunnel::HEADER_LIMIT)).await
-                            .context("读取原生通道头超时。")??;
-                        header.validate()?;
-                        ensure!(epoch_is_current(&inner, epoch), "原生运行实例已变化。");
-                        ensure!(header.target == MemberRef::from(&inner.profile), "原生通道目标身份已变化。");
-                        let tls = NativeTls::new(MemberRef::from(&inner.profile), &inner.credentials, inner.trust.clone())?;
-                        trace.phase("tls_accept");
-                        let outgoing = stream.delivery();
-                        let authenticated = tls.accept(stream, &header.source).await?;
-                        let last_receiver = connection.clone();
-                        trace.phase("rpc");
-                        rpc::serve_and_drain(authenticated, inner.dispatcher.clone(), inner.trust.clone(), async move {
-                            match outgoing.await {
-                                Ok(None) => Ok(()),
-                                Ok(Some(code)) => Err(anyhow!("native receiver stopped the response: {code}")),
-                                // Code zero is clean transport termination, including cancellation.
-                                // It is not evidence that the application received its DataReceipt.
-                                Err(_) if matches!(last_receiver.close_reason(),
-                                    Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) if close.error_code == 0u32.into()) => Ok(()),
-                                Err(error) => Err(error.into()),
-                            }
-                        }, async {
-                            let reason = connection.closed().await;
-                            ensure!(matches!(&reason, iroh::endpoint::ConnectionError::ApplicationClosed(close)
-                                if close.error_code == 0u32.into()), "native receiver closed abnormally: {reason}");
-                            Ok(())
-                        }).await
+                        serve_stream(inner, epoch, connection, stream, &mut trace, false).await
                     }.await;
                     match result {
                         Ok(()) => trace.finish("closed", None),
@@ -677,9 +674,95 @@ async fn serve_endpoint(inner: Arc<Inner>, endpoint: Endpoint, epoch: u64) {
     while tasks.join_next().await.is_some() {}
 }
 
+async fn serve_multi(inner: Arc<Inner>, epoch: u64, connection: iroh::endpoint::Connection,
+    permits: Arc<tokio::sync::Semaphore>) -> Result<()>
+{
+    let mut streams = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            Some(_) = streams.join_next(), if !streams.is_empty() => {}
+            _ = tokio::time::sleep(Duration::from_secs(30)), if streams.is_empty() => {
+                connection.close(0u32.into(), b"idle native transport");
+                break;
+            }
+            next = iroh_transport::accept_stream(&connection) => {
+                let Ok(stream) = next else { break };
+                // Dropping only the refused stream preserves other transfers.
+                if streams.len() >= 12 { continue; }
+                let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
+                let inner = inner.clone();
+                let connection = connection.clone();
+                streams.spawn(async move {
+                    let _permit = permit;
+                    let mut trace = inner.diagnostics.begin(epoch, "inbound_stream", None);
+                    trace.connection(&connection);
+                    match serve_stream(inner, epoch, connection, stream, &mut trace, true).await {
+                        Ok(()) => trace.finish("closed", None),
+                        Err(e) => trace.finish(if e.is::<tokio::time::error::Elapsed>() { "timeout" } else { "failed" },
+                            Some(&format!("{e:#}"))),
+                    }
+                });
+            }
+        }
+    }
+    while streams.join_next().await.is_some() {}
+    Ok(())
+}
+
+async fn serve_stream(inner: Arc<Inner>, epoch: u64, connection: iroh::endpoint::Connection,
+    mut stream: iroh_transport::BiStream, trace: &mut diagnostics::Trace, multiplexed: bool) -> Result<()>
+{
+    trace.phase("protocol_header");
+    let mut magic = [0u8; 4];
+    timeout(Duration::from_secs(10), stream.read_exact(&mut magic)).await
+        .context("读取原生协议前缀超时。")??;
+    if &magic == crate::membership::MAGIC {
+        trace.phase("membership");
+        return timeout(Duration::from_secs(30), async {
+            membership::serve(inner.clone(), &mut stream).await?;
+            trace.phase("membership_delivery");
+            stream.finish_delivery().await
+        }).await.context("成员握手或响应交付超时。")?;
+    }
+    ensure!(magic == tunnel::NATIVE_MAGIC, "原生入口协议不受支持。");
+    trace.phase("native_header");
+    let header: NativeTunnel = timeout(Duration::from_secs(10),
+        tunnel::read_frame(&mut stream, tunnel::HEADER_LIMIT)).await
+        .context("读取原生通道头超时。")??;
+    header.validate()?;
+    ensure!(epoch_is_current(&inner, epoch), "原生运行实例已变化。");
+    ensure!(header.target == MemberRef::from(&inner.profile), "原生通道目标身份已变化。");
+    let tls = NativeTls::new(MemberRef::from(&inner.profile), &inner.credentials, inner.trust.clone())?;
+    trace.phase("tls_accept");
+    let outgoing = stream.delivery();
+    let authenticated = tls.accept(stream, &header.source).await?;
+    let last_receiver = connection.clone();
+    trace.phase("rpc");
+    rpc::serve_and_drain(authenticated, inner.dispatcher.clone(), inner.trust.clone(), async move {
+        match outgoing.await {
+            Ok(None) => Ok(()),
+            Ok(Some(code)) => Err(anyhow!("native receiver stopped the response: {code}")),
+            // Code zero is clean transport termination, including cancellation.
+            // It is not evidence that the application received its DataReceipt.
+            Err(_) if matches!(last_receiver.close_reason(),
+                Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) if close.error_code == 0u32.into()) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }, async {
+        // The peer owns an entire legacy connection, but only one stream
+        // on a multiplexed transport. Wait for stream delivery in both cases.
+        if multiplexed { return Ok(()); }
+        let reason = connection.closed().await;
+        ensure!(matches!(&reason, iroh::endpoint::ConnectionError::ApplicationClosed(close)
+            if close.error_code == 0u32.into()), "native receiver closed abnormally: {reason}");
+        Ok(())
+    }).await
+}
+
 async fn connect_authenticated(inner: Arc<Inner>, lease: &RunLease, target: &CallTarget,
-    trace: &mut diagnostics::Trace) -> Result<(iroh::endpoint::Connection,
-        crate::tls::AuthenticatedIo<tokio_rustls::client::TlsStream<iroh_transport::BiStream>>)>
+    slot: &links::Slot, trace: &mut diagnostics::Trace) -> Result<(iroh::endpoint::Connection,
+        crate::tls::AuthenticatedIo<tokio_rustls::client::TlsStream<iroh_transport::BiStream>>, Option<MemberRef>)>
 {
     let local = MemberRef::from(&inner.profile);
     let tls = NativeTls::new(local.clone(), &inner.credentials, inner.trust.clone())?;
@@ -689,44 +772,56 @@ async fn connect_authenticated(inner: Arc<Inner>, lease: &RunLease, target: &Cal
     } else {
         DialHint { endpoint: target.member.endpoint.clone(), direct_addresses: target.direct_addresses.clone(), relay_url: target.relay_url.clone() }
     };
-    let connection = iroh_transport::dial_observed(&lease.endpoint, &hint, |observation|trace.dial(observation)).await?;
+    let (connection, via) = if let Some(link) = slot.reuse(lease.network) {
+        trace.phase("quic_reused");
+        link
+    } else {
+        // Explicit hints, pinned relay routes and LAN-only labs never expand
+        // the caller's candidate set. Ordinary product calls have no hints.
+        let alternatives = if !lease.direct_only && target.via_member.is_none()
+            && hint.direct_addresses.is_empty() && hint.relay_url.is_none() {
+            let profiles = inner.roster.lock().map_err(|_| anyhow!("名册不可用。"))?.view.active();
+            tunnel::relay_candidates(&profiles,&local,&target.member,(unix_ms()/30000) as usize)
+        } else { vec![] };
+        let primary = iroh_transport::dial_protocol(&lease.endpoint,&hint,true,|event|trace.dial(event));
+        let (connection, relay) = tunnel::open_path(primary,&alternatives,async |peer| {
+            check_route(&inner,target,lease.epoch,Some(peer))?;
+            let hop = DialHint { endpoint:peer.endpoint.clone(), direct_addresses:vec![],relay_url:None };
+            iroh_transport::dial_protocol(&lease.endpoint,&hop,true,|_|{}).await
+        }).await?;
+        (connection,relay.or_else(||target.via_member.as_ref().map(|r|r.member.clone())))
+    };
     let mut pending = PendingConnection { connection: connection.clone(), established: false };
     trace.connection(&connection);
-    check_call_state(&inner, target, lease.epoch)?;
+    check_route(&inner,target,lease.epoch,via.as_ref())?;
     trace.phase("stream_open");
     let mut stream = iroh_transport::open_stream(&connection).await?;
-    if let Some(relay) = &target.via_member {
+    if let Some(relay) = &via {
         trace.phase("member_relay");
-        let route = RelayRoute { source: local.clone(), relay: relay.member.clone(), destination: target.member.clone(),
-            nonce: identity::hex(&random::<32>()?) };
-        route.validate()?;
-        stream.write_all(&tunnel::RELAY_MAGIC).await?;
-        tunnel::write_frame(&mut stream, &route, tunnel::HEADER_LIMIT).await?;
-        let challenge: RelayChallenge = tunnel::read_frame(&mut stream, tunnel::HEADER_LIMIT).await?;
-        ensure!(identity::hex_id(&challenge.nonce, 64), "中转挑战无效。");
-        identity::verify(&relay.member.member, &tunnel::relay_transcript("relay", &route, &challenge.nonce)?, &challenge.signature)?;
-        let signature = inner.identity.sign(&tunnel::relay_transcript("source", &route, &challenge.nonce)?);
-        tunnel::write_frame(&mut stream, &signature, tunnel::HEADER_LIMIT).await?;
-        ensure!(tunnel::read_frame::<bool, _>(&mut stream, 16).await?, "成员未受理原生中转。");
+        tunnel::authenticate_relay(&mut stream,&local,relay,&target.member,|message|{
+            check_route(&inner,target,lease.epoch,Some(relay))?;
+            Ok(inner.identity.sign(message))
+        }).await?;
     }
     trace.phase("native_header");
     tunnel::write_native(&mut stream, &NativeTunnel { version: 1, source: local, target: target.member.clone() }).await?;
     trace.phase("tls_connect");
     let authenticated = tls.connect(stream, &target.member).await?;
-    check_call_state(&inner, target, lease.epoch)?;
+    check_route(&inner,target,lease.epoch,via.as_ref())?;
+    slot.remember(&connection,via.clone(),lease.network);
     pending.established = true;
-    Ok((connection, authenticated))
+    Ok((connection, authenticated, via))
 }
 
 async fn connect(inner: Arc<Inner>, lease: &RunLease, target: &CallTarget,
-    trace: &mut diagnostics::Trace) -> Result<CachedConnection>
+    slot: &links::Slot, trace: &mut diagnostics::Trace) -> Result<CachedConnection>
 {
-    let (connection, authenticated)=connect_authenticated(inner.clone(),lease,target,trace).await?;
+    let (connection, authenticated, via_member)=connect_authenticated(inner.clone(),lease,target,slot,trace).await?;
     let mut pending=PendingConnection {connection:connection.clone(),established:false};
     trace.phase("http_connect");
     let client = RpcClient::connect(authenticated, inner.trust.clone()).await?;
-    check_call_state(&inner, target, lease.epoch)?;
+    check_route(&inner,target,lease.epoch,via_member.as_ref())?;
     pending.established = true;
-    Ok(CachedConnection { epoch: lease.epoch, connection, member: target.member.clone(), client: AsyncMutex::new(client),
-        via_member: target.via_member.as_ref().map(|r|r.member.clone()), last_success_ms: AtomicU64::new(0) })
+    Ok(CachedConnection { network:lease.network, epoch: lease.epoch, connection, member: target.member.clone(), client: AsyncMutex::new(client),
+        via_member, last_success_ms: AtomicU64::new(0) })
 }

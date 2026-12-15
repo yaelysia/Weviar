@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub(super) mod broker;
+pub(crate) mod broker;
 
 const VERSION: &str = "v0.2.4";
 pub const BUNDLED_VERSION: &str = "v0.2.4-weviar.1";

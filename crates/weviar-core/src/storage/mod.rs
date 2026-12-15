@@ -60,6 +60,9 @@ fn name_valid(name: &str) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", deny_unknown_fields)]
 pub enum StorageOperation {
+    /// Desktop provider only. No arbitrary URL, path or installation action.
+    #[serde(rename = "storage.android_release")]
+    AndroidRelease { #[serde(default)] download: bool },
     #[serde(rename = "storage.roots")]
     Roots,
     #[serde(rename = "storage.list")]
@@ -130,7 +133,7 @@ impl StorageOperation {
             Self::Copy { request } => {
                 if !request.is_object() { return Err(invalid("复制请求必须为对象。")); }
             }
-            Self::Roots => {}
+            Self::Roots | Self::AndroidRelease { .. } => {}
         }
         Ok(())
     }

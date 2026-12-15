@@ -51,6 +51,11 @@ class ExchangeProvider : ContentProvider() {
             require(file.isFile)
             return Source(file, "IMG_" + path[1].take(8) + ".jpg", "image/jpeg", true)
         }
+        if (path[0] == "update") {
+            val file = AndroidUpdater.apk(ctx)
+            require(file.isFile)
+            return Source(file, "Weviar.apk", "application/vnd.android.package-archive", false)
+        }
         require(path[0] == "file")
         val (file, meta) = StorageStore.get(ctx).attachment(path[1])
         val name = meta.getString("display_name")

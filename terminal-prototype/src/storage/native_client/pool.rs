@@ -1,0 +1,435 @@
+//! Per-node short-read sessions. Only the read lane queues behind HTTP/1.
+//! Writes, screen inspection, close and probes always get independent streams.
+use super::*;
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
+use tokio::sync::{watch, Mutex as AsyncMutex};
+use weviar_core::android_control::AndroidOperation;
+
+pub(crate) struct Timing {
+    start: Instant,
+    last: Instant,
+    phase: &'static str,
+    info: Value,
+}
+
+impl Timing {
+    pub(crate) fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            start: now,
+            last: now,
+            phase: "validate",
+            info: json!({"rpc_reused":false}),
+        }
+    }
+    pub(super) fn stage(&mut self, next: &'static str) {
+        self.info["stages_us"][self.phase] = json!(self.last.elapsed().as_micros());
+        self.phase = next;
+        self.last = Instant::now();
+    }
+    pub(super) fn path(&mut self, route: u8, reused: bool) {
+        self.info["route"] = json!(match route {
+            b'D' => "direct",
+            b'R' => "relay",
+            _ => "unknown",
+        });
+        self.info["quic_reused"] = json!(reused);
+    }
+    pub(super) fn member_relay(&mut self, used: bool) {
+        self.info["member_relay"] = json!(used);
+    }
+    pub(super) fn reused(&mut self) {
+        self.info["rpc_reused"] = json!(true);
+    }
+    pub(crate) fn finish(mut self, result: &Result<Value>) -> Value {
+        if let Err(error) = result {
+            self.info["failed_at"] = json!(self.phase);
+            if let Some(e) = error.downcast_ref::<RpcError>() {
+                self.info["execution"] = json!(e.execution);
+                self.info["error_code"] = json!(e.code);
+            }
+        }
+        self.stage("end");
+        self.info["total_us"] = json!(self.start.elapsed().as_micros());
+        self.info["ok"] = json!(result.is_ok());
+        self.info["submission"] = json!(if result.is_ok() {
+            "confirmed"
+        } else if self.info["execution"] == "unknown" {
+            "unknown"
+        } else if self.info["execution"] == "not_started"
+            || self.info["stages_us"].get("rpc").is_none()
+        {
+            "not_started"
+        } else {
+            "unknown"
+        });
+        self.info
+    }
+}
+
+type Key = (MemberRef, MemberRef, String);
+#[derive(Default)]
+pub(crate) struct Sessions(Mutex<BTreeMap<Key, Arc<Slot>>>);
+
+struct Slot {
+    idle: AsyncMutex<Option<Client>>,
+    retired: watch::Sender<bool>,
+    failures: AtomicU64,
+    expiry: Mutex<Option<tokio::time::Instant>>,
+}
+
+fn short_read(op: &RpcOperation) -> bool {
+    match op {
+        RpcOperation::Storage { operation } => !operation.is_mutation(),
+        RpcOperation::Content { operation } => !operation.is_mutation(),
+        RpcOperation::Android { operation } => matches!(
+            operation,
+            AndroidOperation::Status | AndroidOperation::Receipt { .. }
+        ),
+        RpcOperation::DeviceStatus => false,
+        RpcOperation::ListCapabilities { .. } | RpcOperation::DescribeCapability { .. } => true,
+    }
+}
+
+impl Sessions {
+    pub(crate) fn forget(&self, endpoint: Option<&str>) {
+        self.0.lock().unwrap().retain(|(_, peer, _), slot| {
+            if endpoint.is_some_and(|id| peer.endpoint != id) {
+                return true;
+            }
+            slot.retired.send_replace(true);
+            false
+        });
+    }
+
+    fn slot(&self, key: Key) -> Result<Arc<Slot>> {
+        let mut slots = self.0.lock().unwrap();
+        if let Some(slot) = slots.get(&key) {
+            return Ok(slot.clone());
+        }
+        if slots.len() >= 16 {
+            let idle = slots
+                .iter()
+                .find(|(_, s)| Arc::strong_count(s) == 1)
+                .map(|(k, _)| k.clone())
+                .context("原生请求并发成员已达上限。")?;
+            slots.remove(&idle);
+        }
+        let slot = Arc::new(Slot {
+            idle: AsyncMutex::new(None),
+            retired: watch::channel(false).0,
+            failures: AtomicU64::new(0),
+            expiry: Mutex::new(None),
+        });
+        slots.insert(key, slot.clone());
+        Ok(slot)
+    }
+
+    pub(crate) fn request(
+        &self,
+        state: &Path,
+        target: &MemberRef,
+        generation: &str,
+        id: &str,
+        operation: Value,
+        trace: &mut Timing,
+        verify: impl Fn() -> Result<()>,
+    ) -> Result<Value> {
+        let op: RpcOperation = serde_json::from_value(operation)
+            .map_err(|e| before_submit(ErrorCode::InvalidRequest, e.into()))?;
+        let seconds = if matches!(op, RpcOperation::DeviceStatus) {
+            45
+        } else {
+            30
+        };
+        let deadline = tokio::time::Instant::from_std(trace.start + Duration::from_secs(seconds));
+        let profile = mesh::current_profile(state)
+            .and_then(|p| p.context("本机尚未加入织域。"))
+            .map_err(|e| before_submit(ErrorCode::MemberRevoked, e))?;
+        let local = MemberRef::from(&profile);
+        let slot = self
+            .slot((local.clone(), target.clone(), generation.to_owned()))
+            .map_err(|e| before_submit(ErrorCode::CapabilityUnavailable, e))?;
+        let round = slot.failures.load(Ordering::Acquire);
+        let mut retired = slot.retired.subscribe();
+        executor()?.block_on(async {
+            trace.stage("queue");
+            let mut lane = if short_read(&op) {
+                let guard = tokio::time::timeout_at(deadline, slot.idle.lock())
+                    .await
+                    .map_err(|_| {
+                        RpcError::before(ErrorCode::DeadlineExceeded, "原生请求排队超时。")
+                    })?;
+                if slot.failures.load(Ordering::Acquire) != round {
+                    return Err(RpcError::before(
+                        ErrorCode::ConnectionClosed,
+                        "本轮原生连接建立失败。",
+                    )
+                    .into());
+                }
+                Some(guard)
+            } else {
+                None
+            };
+            trace.stage("prepare");
+            verify().map_err(|e| before_submit(ErrorCode::MemberRevoked, e))?;
+            if *retired.borrow() {
+                return Err(RpcError::before(ErrorCode::MemberRevoked, "连接已失效。").into());
+            }
+            let mut client = match lane.as_mut().and_then(|guard| guard.take()) {
+                Some(client) => client,
+                None => Client::new(state, target.clone())
+                    .map_err(|e| before_submit(ErrorCode::CapabilityUnavailable, e))?,
+            };
+            if client.local != local {
+                return Err(RpcError::before(ErrorCode::MemberRevoked, "本机成员已变化。").into());
+            }
+            let result = {
+                let future = client.control_until(id, op, deadline, trace);
+                tokio::pin!(future);
+                loop {
+                    tokio::select! {
+                        value = &mut future => break Some(value),
+                        _ = retired.changed() => break None,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) =>
+                            if verify().is_err() { break None; }
+                    }
+                }
+            };
+            let Some(result) = result else {
+                let fail = if trace.phase == "rpc" {
+                    RpcError::unknown
+                } else {
+                    RpcError::before
+                };
+                return Err(fail(ErrorCode::MemberRevoked, "原生请求所属连接已失效。").into());
+            };
+            if result.is_err() {
+                if lane.is_some()
+                    && matches!(
+                        trace.phase,
+                        "broker" | "spawn" | "member_relay" | "native_header" | "tls" | "http"
+                    )
+                {
+                    slot.failures.fetch_add(1, Ordering::Release);
+                }
+                return result;
+            }
+            trace.stage("check");
+            verify().map_err(|e| RpcError::unknown(ErrorCode::MemberRevoked, e.to_string()))?;
+            trace.stage("cleanup");
+            if let Some(mut guard) = lane {
+                if client
+                    .control
+                    .as_ref()
+                    .is_some_and(|(_, rpc)| rpc.is_reusable())
+                {
+                    *guard = Some(client);
+                    slot.expire();
+                    return result;
+                }
+            }
+            client.close_control().await;
+            result
+        })
+    }
+}
+
+impl Slot {
+    // One timer per idle lane even when a directory produces a burst of reads.
+    // A busy lane already owns the client and reschedules on success.
+    fn expire(self: &Arc<Self>) {
+        let mut due = tokio::time::Instant::now() + Duration::from_secs(5);
+        if self.expiry.lock().unwrap().replace(due).is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep_until(due).await;
+                let Some(slot) = weak.upgrade() else { return };
+                let mut expiry = slot.expiry.lock().unwrap();
+                if let Some(next) = *expiry {
+                    if next > tokio::time::Instant::now() {
+                        due = next;
+                        continue;
+                    }
+                }
+                *expiry = None;
+                if let Ok(mut guard) = slot.idle.try_lock() {
+                    *guard = None;
+                }
+                return;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use weviar_core::rpc::{self, Dispatcher, ReadOnlySnapshot, SnapshotHandler};
+
+    #[test]
+    fn broker_reads_reuse_tls_and_generation_retirement_discards_the_session() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let peer = tempfile::tempdir()?;
+        let local_keys = NativeCredentials::generate()?;
+        let remote_keys = NativeCredentials::generate()?;
+        let profile = |dir: &Path, byte: &str, keys: &NativeCredentials| -> Result<mesh::Profile> {
+            Ok(mesh::Profile {
+                endpoint: byte.repeat(64),
+                member: mesh::local_member(dir)?,
+                incarnation: byte.repeat(32),
+                name: "fixture".into(),
+                ssh_access: None,
+                native_access: Some(keys.native_access()?),
+            })
+        };
+        let state = state.path();
+        let local = profile(state, "a", &local_keys)?;
+        let remote = profile(peer.path(), "b", &remote_keys)?;
+        node::write_json(&state.join("mesh/profile.json"), &json!(local))?;
+        std::fs::create_dir_all(state.join("mesh/native"))?;
+        node::write_json(
+            &state
+                .join("mesh/native")
+                .join(format!("{}-{}.json", local.member, local.incarnation)),
+            &json!(local_keys),
+        )?;
+        mesh::create(state, &local)?;
+        mesh::admit(state, &remote)?;
+        let trust = NativeTrust::from_verified_view(&mesh::export_snapshot(state)?.view)?;
+        let source = MemberRef::from(&local);
+        let target = MemberRef::from(&remote);
+        let tls = NativeTls::new(target.clone(), &remote_keys, trust.clone())?;
+        let runtime = executor()?;
+        let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let port = listener.local_addr()?.port();
+        std::fs::write(
+            state.join("network-broker-v1"),
+            format!("WVN1 {port} {}", "ad".repeat(32)),
+        )?;
+        let (accepted, wait) = std::sync::mpsc::channel();
+        let server = runtime.spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut header = [0; 104];
+            socket.read_exact(&mut header).await?;
+            ensure!(
+                &header[..4] == b"WVN1" && &header[36..100] == remote.endpoint.as_bytes(),
+                "wrong target"
+            );
+            socket.write_all(b"OD1").await?;
+            let mut magic = [0; 4];
+            socket.read_exact(&mut magic).await?;
+            ensure!(magic == tunnel::NATIVE_MAGIC, "missing native header");
+            let header: NativeTunnel =
+                tunnel::read_frame(&mut socket, tunnel::HEADER_LIMIT).await?;
+            header.validate()?;
+            ensure!(
+                header.source == source && header.target == MemberRef::from(&remote),
+                "wrong binding"
+            );
+            let stream = tls.accept(socket, &source).await?;
+            let handler = SnapshotHandler::new(ReadOnlySnapshot {
+                device_status: json!({"platform":"fixture"}),
+                capabilities: vec![json!({"id":"device.status"})],
+            });
+            let dispatcher = Arc::new(Dispatcher::new("fixture".into(), Arc::new(handler))?);
+            // The next request after local retirement must dial again.
+            let task = tokio::spawn(rpc::serve(stream, dispatcher, trust));
+            let (mut next, _) = listener.accept().await?;
+            next.read_exact(&mut [0; 104]).await?;
+            next.write_all(b"E00").await?;
+            let (mut stalled, _) = listener.accept().await?;
+            stalled.read_exact(&mut [0; 104]).await?;
+            accepted.send(())?;
+            // Retirement must close the socket without waiting for an ACK.
+            assert_eq!(stalled.read(&mut [0; 1]).await?, 0);
+            let _ = task.await;
+            Ok::<_, anyhow::Error>(())
+        });
+        let pool = Sessions::default();
+        let read = |id: &str, generation: &str| {
+            let mut trace = Timing::new();
+            let result = pool.request(
+                state,
+                &target,
+                generation,
+                id,
+                json!({"method":"capabilities.list"}),
+                &mut trace,
+                || Ok(()),
+            );
+            let info = trace.finish(&result);
+            (result, info)
+        };
+        let barrier = std::sync::Barrier::new(4);
+        let attempts = std::thread::scope(|scope| {
+            let barrier = &barrier;
+            let handles = ["a", "b", "c", "d"].map(|id| {
+                scope.spawn(move || {
+                    barrier.wait();
+                    read(id, "one")
+                })
+            });
+            handles.map(|job| job.join().unwrap())
+        });
+        let mut traces = Vec::new();
+        for (response, trace) in attempts {
+            response?;
+            traces.push(trace);
+        }
+        assert_eq!(traces.iter().filter(|t| t["rpc_reused"] == true).count(), 3);
+        let start = traces.iter().find(|t| t["rpc_reused"] == false).unwrap();
+        assert_eq!(start["route"], "direct");
+        assert_eq!(start["quic_reused"], true);
+        assert!(start["stages_us"]["tls"].is_number());
+        let (second, warm) = read("second", "one");
+        second?;
+        assert_eq!(warm["rpc_reused"], true);
+        assert!(warm["stages_us"].get("broker").is_none());
+        pool.forget(Some(&target.endpoint));
+        let (third, failed) = read("third", "two");
+        assert!(third.is_err());
+        assert_eq!(failed["failed_at"], "broker");
+        assert_eq!(failed["execution"], "not_started");
+        assert_eq!(failed["submission"], "not_started");
+        assert!(!failed.to_string().contains(&target.endpoint));
+        std::thread::scope(|scope| {
+            let stalled = scope.spawn(|| read("fourth", "two"));
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            pool.forget(Some(&target.endpoint));
+            let (result, trace) = stalled.join().unwrap();
+            assert!(result.is_err());
+            assert_eq!(trace["submission"], "not_started");
+            assert_eq!(trace["failed_at"], "broker");
+            assert_eq!(trace["error_code"], "member_revoked");
+        });
+        runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(3), server).await })???;
+        Ok(())
+    }
+
+    #[test]
+    fn only_short_reads_queue_on_the_shared_rpc_client() {
+        assert!(!short_read(&RpcOperation::DeviceStatus));
+        assert!(!short_read(&RpcOperation::Android {
+            operation: AndroidOperation::Close {
+                session_id: "x".into()
+            }
+        }));
+        assert!(short_read(&RpcOperation::Android {
+            operation: AndroidOperation::Status
+        }));
+    }
+}

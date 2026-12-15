@@ -175,6 +175,9 @@ internal object StorageContractProbe {
             val itemId = saved.getString("item_id")
             check(original.control(receive).getString("item_id") == itemId)
             check(original.localStatus().getInt("unread") == 1)
+            val wrong = JSONObject(saved.toString())
+            wrong.getJSONObject("sender").put("incarnation", "other")
+            expect("not_found") { original.completeReceiptQuery(sendId, reply(wrong)) }
             check(original.completeReceiptQuery(sendId, reply(saved)).getString("state") == "received")
             for (index in 0..1) {
                 val batch = original.beginAttachments(itemId)
@@ -189,7 +192,12 @@ internal object StorageContractProbe {
             }
             val received = original.control(request("content.receipt", JSONObject().put("item_id", sendId)))
             check(received.getString("attachment_state") == "complete" && !received.has("attachments"))
-            original.control(request("content.mark_read", JSONObject().put("item_id", itemId)))
+            val read = original.control(request("content.mark_read", JSONObject().put("item_id", itemId)))
+            original.completeReceiptQuery(sendId, reply(read))
+            val late = original.completeReceiptQuery(sendId, reply(saved)).getJSONObject("receipt").getJSONObject("result")
+            check(late.getString("attachment_state") == "complete" && !late.isNull("read_at_ms"))
+            expect("request_conflict") { original.completeReceiptQuery(sendId, reply(JSONObject(read.toString()).put("item_id", "another"))) }
+            assertions.put("receipt_sender_item_and_late_reply")
             val mailbox = original.localStatus()
             check(mailbox.getInt("unread") == 0)
             val attachments = mailbox.getJSONArray("inbox").getJSONObject(0).getJSONArray("attachments")

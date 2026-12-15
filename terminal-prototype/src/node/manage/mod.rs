@@ -19,6 +19,7 @@ pub trait Host {
     fn app(&self) -> &Path;
     fn local(&self) -> Result<Value>;
     fn manage_state(&self) -> Value;
+    fn management_confirmed(&self, _id: &str, _generation: &str, _timing: Value) {}
     fn project_agent(&self, _action: &str, _params: &Value) -> Result<Value> { bail!("项目 Agent 不可用") }
     fn github_owner(&self, params: &Value) -> Result<Value>;
     fn operate(&self, request: &Value) -> Result<Value>;
@@ -37,7 +38,7 @@ pub trait Host {
         account: &str,
         pairing: &Value,
         payload: &Value,
-    ) -> Result<(u16, Value)>;
+    ) -> Result<(u16, Value, Value)>;
     fn manage_ssh(&self, id: &str, account: &str, pairing: &Value) -> Result<Vec<String>>;
     fn manage_pair(&self, action: &str, params: &Value) -> Result<Value>;
     fn manage_port(&self, port: u16) -> Result<Value>;
@@ -229,11 +230,17 @@ pub fn invoke(
     let account = text(&peer, "ssh_user")?;
     let req = json!({"recipient":id,"account":account,"operation":action,"params":params});
     if info["control_version"] == 1 {
-        let (code, reply) = h
+        let started = std::time::Instant::now();
+        let (code, reply, mut timing) = h
             .manage_control(id, account, pairing, &req)
             .context("未收到节点管理结果，请先读取实际状态。")?;
         if code != 403 {
-            return response(id, reply);
+            let value = response(id, reply)?;
+            if let Some(generation) = current.as_str() {
+                timing["total_us"] = json!(started.elapsed().as_micros());
+                h.management_confirmed(id, generation, timing);
+            }
+            return Ok(value);
         }
     }
     let ssh = h.manage_ssh(id, account, pairing)?;
@@ -561,13 +568,13 @@ mod tests {
             account: &str,
             _: &Value,
             req: &Value,
-        ) -> Result<(u16, Value)> {
+        ) -> Result<(u16, Value, Value)> {
             self.control.set(self.control.get() + 1);
             ensure!(
                 req["recipient"] == id && req["account"] == account && !self.lose.get(),
                 "connection lost"
             );
-            Ok((200, json!({"endpoint":id,"result":{"accepted":true}})))
+            Ok((200, json!({"endpoint":id,"result":{"accepted":true}}), json!({})))
         }
         fn manage_ssh(&self, _: &str, _: &str, _: &Value) -> Result<Vec<String>> {
             panic!("must not replay over SSH")

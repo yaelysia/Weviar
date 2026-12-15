@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use zip::ZipArchive;
 
 pub(crate) mod staged;
+pub(crate) mod android;
 
 const REPOSITORY: &str = "yaelysia/Weviar";
 const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;

@@ -70,6 +70,11 @@ impl StorageProvider for Provider {
         Box::pin(async move {
             files.calls.fetch_add(1,Ordering::SeqCst);
             match operation {
+                StorageOperation::AndroidRelease { download:true } => {
+                    let mut package = Provider(files.clone()).object("apk");
+                    package.version = Some("fixture-v1".into());
+                    Ok(json!({"version":"1.2.3","object":package}))
+                }
                 StorageOperation::Mkdir {parent,name}=>{
                     Self::grant(&files,&parent)?;
                     fs::create_dir(files.directory.join(&name)).map_err(|e|RpcError::before(ErrorCode::Conflict,e.to_string()))?;
@@ -370,4 +375,42 @@ async fn upload_receipt_for_another_file_intent_is_rejected() {
     assert_eq!(error.code,ErrorCode::InvalidResponse);
     assert_eq!(error.execution,weviar_core::rpc::ExecutionState::Unknown);
     client.close().await;let _=timeout(Duration::from_secs(2),server).await.unwrap();
+}
+
+#[tokio::test]
+async fn apk_delivery_uses_authenticated_storage_and_a_versioned_object() {
+    use rpc::{RpcClient, RpcOperation, RpcRequest, RpcResponse};
+    let fixture = Fixture::new();
+    let temp = tempfile::tempdir().unwrap();
+    let trust = fixture.trust();
+    let provider = Provider::new(temp.path().to_owned(), fixture.member(1));
+    let body = vec![33; 132 * 1024 + 7];
+    fs::write(temp.path().join("app.apk"), &body).unwrap();
+    provider.0.intents.lock().unwrap().insert("apk".into(), Intent {
+        caller:fixture.member(0), name:"app.apk".into(), state:"complete", unknown_length:false
+    });
+    let storage = Arc::new(StorageDispatcher::new(fixture.member(1),temp.path(),Arc::new(provider)).unwrap());
+    let (client,server) = fixture.pair(trust.clone()).await;
+    let service = tokio::spawn(rpc::serve(server,dispatcher(storage.clone()),trust.clone()));
+    let mut control = RpcClient::connect(client,trust.clone()).await.unwrap();
+    let operation = serde_json::from_value::<RpcOperation>(json!({
+        "method":"storage","operation":{"method":"storage.android_release","download":true}
+    })).unwrap();
+    let result = control.call(RpcRequest::new("catalog".into(),operation,Duration::from_secs(5))).await.unwrap();
+    let RpcResponse::Ok {result,..} = result else { panic!("catalog rejected"); };
+    let object: ObjectRef = serde_json::from_value(result["object"].clone()).unwrap();
+    assert_eq!(object.owner, fixture.member(1));
+    assert_eq!(object.version.as_deref(), Some("fixture-v1"));
+    drop(control);
+    settle(service).await;
+    let (mut reader,service) = data_client(&fixture,storage,trust).await;
+    let request = DataRequest::new("apk-download".into(),DataOperation::Read {
+        object, offset:0, length:Some(body.len() as u64)
+    },Duration::from_secs(5));
+    let mut received = Vec::new();
+    let result = reader.get(request,&mut received).await.unwrap();
+    assert_eq!(result.state,DataState::Completed);
+    assert_eq!(received,body);
+    reader.close().await;
+    settle(service).await;
 }

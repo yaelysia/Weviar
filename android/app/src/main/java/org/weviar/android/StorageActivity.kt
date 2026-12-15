@@ -42,6 +42,7 @@ class StorageActivity : Activity() {
     private lateinit var breadcrumb: TextView
     private lateinit var upButton: View
     private lateinit var currentDestination: Button
+    private lateinit var shareFolder: Button
     private lateinit var entryCount: TextView
     private lateinit var loadMore: Button
     private lateinit var browseTab: Button
@@ -162,6 +163,8 @@ class StorageActivity : Activity() {
             status.text = "已选择目标目录。"
         }
         browseBody.addView(currentDestination)
+        shareFolder = ui.button("向织域开放手机文件夹") { addFolder() }
+        browseBody.addView(shareFolder)
         browseBody.addView(ui.row().apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(ui.sectionTitle("文件与目录"), weighted())
@@ -177,13 +180,16 @@ class StorageActivity : Activity() {
         })
     }
 
+    private fun addFolder() {
+        if (!ready()) return
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION), 300)
+    }
+
     private fun buildGrants() {
-        grantsBody.addView(ui.button("添加系统目录", primary = true) {
-            if (!ready()) return@button
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                    or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION), 300)
-        })
+        grantsBody.addView(ui.text("选择的文件夹及其子目录将向织域成员开放。建议新建专用文件夹，避免分享无关文件。", 14f, ui.colors.secondary))
+        grantsBody.addView(ui.button("添加系统目录", primary = true) { addFolder() })
         grantsBody.addView(ui.sectionTitle("本机授权目录"))
         roots = ui.card(0)
         grantsBody.addView(roots)
@@ -380,6 +386,7 @@ class StorageActivity : Activity() {
         breadcrumb.text = if (unavailableEndpoint != null) "请选择浏览设备" else (parents.map { it.label } + currentLabel)
             .filter { it.isNotEmpty() }.joinToString("  ›  ").ifBlank { "可访问目录" }
         breadcrumb.contentDescription = "当前目录：${breadcrumb.text}"
+        shareFolder.visibility = if (currentTarget == null && currentReference == null && unavailableEndpoint == null) View.VISIBLE else View.GONE
         upButton.visibility = if (currentReference == null || unavailableEndpoint != null) View.GONE else View.VISIBLE
         currentDestination.visibility = if (currentReference == null || unavailableEndpoint != null) View.GONE else View.VISIBLE
         currentDestination.isEnabled = !busy && canDestination(currentCapabilities)

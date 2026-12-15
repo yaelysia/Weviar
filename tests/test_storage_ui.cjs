@@ -625,7 +625,7 @@ async function exerciseNativeExplorer() {
         throw new Error(message);
     }
     const local = {id:'local',kind:'local',name:'本机',path:'/work',status:'online'};
-    const phone = {id:'peer/phone',kind:'native',name:'测试手机',path:'',connection:'generation-1',status:'online',object_storage:true};
+    const phone = {id:'peer/phone',kind:'native',platform:'android',name:'测试手机',path:'',connection:'generation-1',status:'online',object_storage:true};
     const owner = {endpoint:'e'.repeat(64),member:'m'.repeat(64),incarnation:'a'.repeat(32)};
     const object = id => ({owner,root:'grant',grant_version:7,object_id:id,version:null});
     const root = object('root'), sub = object('sub'), file = object('file');
@@ -636,7 +636,7 @@ async function exerciseNativeExplorer() {
     window.fetch = async (url, options) => {
         check(url === '/api/nodes', 'Unexpected API URL');
         let data;
-        if (!options.body) data = {local:{name:'本机',platform:'linux',capabilities:['storage.explicit-dispatch.v1']},csrf:'fixture',peers:[],directory:[],storage_devices:[local,phone]};
+        if (!options.body) data = {local:{name:'本机',platform:'linux',capabilities:['storage.explicit-dispatch.v1']},csrf:'fixture',peers:[{endpoint:'phone',last_resources:{disks:[{path:'/data',name:'内部数据分区',total:100,available:80}]}}],directory:[],storage_devices:[local,phone]};
         else {
             const p = JSON.parse(options.body); calls.push(p);
             if (p.action === 'storage-sources') data = {sources:[local,phone],available:true};
@@ -664,10 +664,16 @@ async function exerciseNativeExplorer() {
     const row=name=>[...pane().querySelectorAll('[role="option"]')].find(e=>e.querySelector('.name').textContent===name);
     const nav=name=>[...byId('rail').querySelectorAll('button')].find(b=>b.querySelector('.nlabel')?.textContent===name);
     await waitFor(()=>nav('测试手机'),'Native source is missing');
+    check(!byId('rail').textContent.includes('/data'), 'Android capacity leaked into folder navigation');
+    storageView.openLocation(phone.id, '/data', phone.connection);
+    await waitFor(()=>row('已授权目录'),'Disk shortcut must open the authorized root catalog');
+    check(pane().querySelector('.phone-folders')?.textContent.includes('开放手机文件夹'),'Missing phone authorization guidance');
+    check(!calls.some(p => p.location?.path === '/data'), 'Sent a filesystem path to Android');
     nav('测试手机').click();
     await waitFor(()=>row('已授权目录'),'Native root catalog did not load');
     row('已授权目录').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
     await waitFor(()=>row('hello.txt'),'SAF root did not load');
+    check(!pane().querySelector('.phone-folders'),'Authorization hint leaked into a folder');
     row('子目录').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
     await waitFor(()=>row('inside.txt'),'Child ObjectRef did not load');
     pane().querySelector('[aria-label="上一级"]').click();
@@ -678,6 +684,11 @@ async function exerciseNativeExplorer() {
     await waitFor(()=>row('hello.txt') && !pane().querySelector('.panel-status').textContent.includes('正在刷新'),'Root re-read did not finish');
     row('hello.txt').click();
     byId('copyBtn').click();
+    check(!byId('rail').textContent.includes('/data'), 'Android capacity leaked into folder navigation');
+    storageView.openLocation(phone.id, '/data', phone.connection);
+    await waitFor(()=>row('已授权目录'),'Disk shortcut must open the authorized root catalog');
+    check(pane().querySelector('.phone-folders')?.textContent.includes('开放手机文件夹'),'Missing phone authorization guidance');
+    check(!calls.some(p => p.location?.path === '/data'), 'Sent a filesystem path to Android');
     nav('测试手机').click();
     await waitFor(()=>row('已授权目录') && !pane().querySelector('.panel-status').textContent.includes('正在刷新'),'Native catalog did not reopen');
     check(byId('pasteBtn').disabled,'The grant catalog must not be offered as a writable directory');
@@ -699,7 +710,8 @@ async function exerciseNativeExplorer() {
 
 function browserCheckExplorer(t, narrow = false, exercise = exerciseExplorer) {
     const browsers = process.env.CHROME_BIN ? [process.env.CHROME_BIN] : ['google-chrome', 'chromium', 'chromium-browser'];
-    const chrome = browsers.find(bin => spawnSync(bin, ['--version'], {encoding: 'utf8'}).status === 0);
+    const chrome = browsers.find(bin => process.platform === 'win32' && path.isAbsolute(bin)
+        ? fs.existsSync(bin) : spawnSync(bin, ['--version'], {encoding: 'utf8'}).status === 0);
     assert.ok(chrome, 'Set CHROME_BIN to a Chrome or Chromium executable to run the storage UI regression.');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wevia-storage-ui-'));
     t.after(() => fs.rmSync(dir, {recursive: true, force: true}));

@@ -53,7 +53,7 @@ impl Node {
         ensure!(!entry["native_access"].is_null(),"目标尚未启用原生内容能力。");
         let member=MemberRef{endpoint:target.into(),member:entry["mesh_member"].as_str().context("缺少成员身份。")?.into(),
             incarnation:entry["mesh_incarnation"].as_str().context("缺少成员入域代次。")?.into()};
-        let result=crate::storage::native_client::request(&self.state,member,&id,json!({"method":"content","operation":operation}))?;
+        let result=self.peers.native_request(&member,connection,&id,json!({"method":"content","operation":operation}))?;
         self.peers.selected_peer(target,Some(&json!(connection)))?;
         Ok(result)
     }
@@ -89,7 +89,7 @@ impl Node {
         ensure!(entry["owner"]==json!(reference.owner),"对象所属成员已变化。");
         Ok(entry["location"].clone())
     }
-    fn native_entry(&self,location:&Value,mut entry:Value)->Result<Value>{
+    pub(super) fn native_entry(&self,location:&Value,mut entry:Value)->Result<Value>{
         let version=if entry["directory"]==false{Some(digest(&json!([location,entry["size"],entry["modified"]]))?)}else{None};
         entry["object"]=json!(self.reference_for(location,version.clone())?);
         entry["version"]=json!(version);
@@ -120,7 +120,7 @@ impl Node {
             "来源对象的成员入域代次已失效。");
         let (connection,entry)=self.peers.pairing(&object.owner.endpoint)?;
         if !entry["ssh_user"].is_null() {
-            let stat=crate::storage::native_client::request(&self.state,object.owner.clone(),
+            let stat=self.peers.native_request(&object.owner,&connection,
                 &crate::storage::rclone::token()?,json!({"method":"storage",
                     "operation":{"method":"storage.stat","reference":object}}))?;
             self.peers.selected_peer(&object.owner.endpoint,Some(&json!(connection)))?;
@@ -137,6 +137,16 @@ impl Node {
         let (_,_,local)=self.native_context()?;
         ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==context.member),"调用成员已撤权。");
         match operation {
+            StorageOperation::AndroidRelease { download } => {
+                let (mut info, path) = self.native_runtime.apk.query(&self.state, download)?;
+                if let Some(path) = path {
+                    let location = json!({"source":"local","path":path});
+                    let meta = self.storage.native_stat_location(self, &location)?;
+                    ensure!(meta["size"] == info["size"], "安装包缓存大小变化。");
+                    info["object"] = self.native_entry(&location, meta)?["object"].clone();
+                }
+                Ok(info)
+            }
             StorageOperation::Roots=>{
                 let sources=self.storage.operate(self,&json!({"action":"storage-sources"}))?;
                 let mut roots=Vec::new();
@@ -214,14 +224,19 @@ impl Node {
             _=>bail!("桌面文件写入由所选桌面复制任务执行，此平台不提供直接文件写入流。")
         }
     }
-    fn content_status(&self, mut row: Value) -> Result<Value> {
+    pub(super) fn content_status(&self, mut row: Value) -> Result<Value> {
         if let Some(ids) = row["attachment_tasks"].as_array() {
             let mut phases = Vec::new();
             for id in ids {
                 let task = self.storage.task_snapshot(id.as_str().context("附件任务编号无效。")?)?;
                 phases.push(task.as_ref().and_then(|v| v["phase"].as_str()).unwrap_or("unknown").to_owned());
             }
-            row["attachment_state"] = json!(attachment_state(&phases));
+            // The receiver journals all task IDs before launching preflights.
+            // A receipt may arrive before even the first task is registered.
+            let age = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?
+                .as_millis().saturating_sub(row["received_at_ms"].as_u64().unwrap_or(0) as u128);
+            let pending = phases.iter().any(|p| p == "unknown") && age < 60_000;
+            row["attachment_state"] = json!(if pending { "pending" } else { attachment_state(&phases) });
         }
         Ok(row)
     }
@@ -256,13 +271,15 @@ impl Node {
                 if path.exists(){
                     let existing=node::json_file(&path)?;ensure!(existing["item"]==body,"同一内容ID参数不一致。");return Ok(existing)
                 }
+                let local = mesh::current_profile(&self.state)?.context("本机成员身份不可用。")?;
+                let recipient = MemberRef::from(&local);
                 let mut row=json!({"item_id":path.file_stem().and_then(|v|v.to_str()).context("内容路径无效。")?,
-                    "request_id":context.request_id,"sender":context.member,"item":body,"received_at_ms":(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64),
+                    "request_id":context.request_id,"sender":context.member,"recipient":recipient,"item":body,"received_at_ms":(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64),
                     "persisted":true,"read":false});
                 if let Some(files) = body["files"].as_array() {
                     let refs: Vec<ObjectRef> = serde_json::from_value(json!(files))?;
                     if refs.iter().all(|r| r.owner == context.member && r.version.is_some())
-                        && context.member != self.native_context()?.2 {
+                        && context.member != recipient {
                         let ids = (0..files.len()).map(|_| crate::storage::rclone::token()).collect::<Result<Vec<_>>>()?;
                         row["attachment_tasks"] = json!(ids);
                         row["attachment_state"] = json!("pending");
@@ -276,7 +293,8 @@ impl Node {
                     let entry=entry?;if entry.path().extension().is_some_and(|v|v=="json"){rows.push(node::json_file(&entry.path())?);}
                 }
                 rows.sort_by_key(|v|std::cmp::Reverse(v["received_at_ms"].as_i64().unwrap_or(0)));
-                rows.truncate(limit.unwrap_or(50).min(200) as usize);let items = rows.into_iter().map(|row| self.content_status(row)).collect::<Result<Vec<_>>>()?;
+                rows.truncate(limit.unwrap_or(50).min(200) as usize);
+                let items = rows.into_iter().map(|row| self.content_status(row)).collect::<Result<Vec<_>>>()?;
                 Ok(json!({"items":items}))
             },
             ContentOperation::MarkRead{item_id:id}=>{

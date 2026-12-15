@@ -625,6 +625,8 @@ function Handle($context) {
             'GET /console-ui.js' { $asset = 'console-ui.js'; $type = 'application/javascript' }
             'GET /projects.css' { $asset = 'projects.css'; $type = 'text/css' }
             'GET /resources.css' { $asset = 'resources.css'; $type = 'text/css' }
+            'GET /messages.js' { $asset = 'messages.js'; $type = 'application/javascript' }
+            'GET /messages.css' { $asset = 'messages.css'; $type = 'text/css' }
             'GET /management.js' { $asset = 'management.js'; $type = 'application/javascript' }
             'GET /nodes.js' { $asset = 'nodes.js'; $type = 'application/javascript' }
             'GET /storage.css' { $asset = 'storage.css'; $type = 'text/css' }

@@ -45,7 +45,7 @@ class CoreService : Service() {
             context.startForegroundService(Intent(context, CoreService::class.java).setAction(ENABLE))
         }
 
-        /** Called only from a visible Activity after the user opens the app. */
+        /** Only restore the explicitly opted-in foreground connection. */
         fun restoreContinuous(context: Context) {
             if (instance?.foreground != true && instance?.stopRequested?.get() != true &&
                 context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).getBoolean("continuous", false)) {
@@ -142,6 +142,10 @@ class CoreService : Service() {
         if (visible && !closed.get() && !main.hasCallbacks(storageUpdate)) main.postDelayed(storageUpdate, 250)
     }
 
+    // Some OEMs freeze networking in standby without switching the default
+    // network. Re-evaluate routes once on return, even if the IP is unchanged.
+    private var screenOffSince: Long? = null
+    private var lastRouteCheck = -60000L
     private val systemState = object : BroadcastReceiver() {
         private var battery: List<Any>? = null
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -155,7 +159,17 @@ class CoreService : Service() {
                     if (next == battery) return
                     battery = next
                 }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT, PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val power = getSystemService(PowerManager::class.java)
+                    val woke = power.isInteractive && screenOffSince?.let { now - it >= 60000 } == true
+                    val idleExit = intent.action == PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED && !power.isDeviceIdleMode
+                    if (power.isInteractive) screenOffSince = null
+                    if ((woke || idleExit) && now - lastRouteCheck >= 30000 && phase == "running")
+                        notifyNetworkChange()
+                }
                 Intent.ACTION_SCREEN_OFF -> {
+                    screenOffSince = android.os.SystemClock.elapsedRealtime()
                     main.removeCallbacks(liveCheck)
                     ComputerUse.changed() // Invalidates input and requests the screen update.
                     return
@@ -181,6 +195,7 @@ class CoreService : Service() {
             addAction(Intent.ACTION_BATTERY_CHANGED)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
             addAction(Intent.ACTION_USER_PRESENT)
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(systemState, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -189,6 +204,8 @@ class CoreService : Service() {
 
     override fun onBind(intent: Intent): IBinder {
         visible = true
+        // A share intent or a restored secondary page can bypass MainActivity.
+        runCatching { restoreContinuous(this) }.onFailure { lastError = "持续连接暂未恢复，请在设备页重试。" }
         submit(JSONObject().put("op", "start")) {}
         return LocalBinder()
     }
@@ -218,7 +235,7 @@ class CoreService : Service() {
                 return START_STICKY
             } catch (error: Exception) {
                 continuous = false
-                preferences.edit().putBoolean("continuous", false).apply()
+                // A transient foreground-start restriction must not erase consent.
                 lastError = error.message ?: error.javaClass.simpleName
                 phase = "error"
                 publish()
@@ -283,7 +300,7 @@ class CoreService : Service() {
         return try {
             current.stop()
             JSONObject(current.status())
-        } finally { receiver.drain(); current.destroy() }
+        } finally { receiver.drain(); synchronized(updateBorrow) { current.destroy() } }
     }
 
     private fun updateSample(networkSnapshot: JSONObject, refreshResources: Boolean = false) {
@@ -313,7 +330,9 @@ class CoreService : Service() {
     }
 
     private fun notifyNetworkChange() {
+        if (!network.canCheckRoute()) return
         val current = core ?: return
+        lastRouteCheck = android.os.SystemClock.elapsedRealtime()
         if (closed.get() || stopRequested.get()) return
         try {
             networkWorker.execute {
@@ -369,6 +388,27 @@ class CoreService : Service() {
         return JSONObject((core ?: error("node_not_started")).call(target.toString(), request.toString()))
     }
 
+    internal fun androidRelease(member: JSONObject, download: Boolean): JSONObject {
+        val op = JSONObject().put("method", "storage.android_release").put("download", download)
+        val reply = rpc(JSONObject().put("member", member), JSONObject().put("method","storage")
+            .put("operation",op)).getJSONObject("response")
+        check(reply.getString("status") == "ok")
+        return reply.getJSONObject("result")
+    }
+
+    private val updateBorrow = Any()
+    internal fun receiveUpdate(sender: String, ref: JSONObject, stream: java.io.FileOutputStream, size: Long) {
+        synchronized(updateBorrow) {
+            val node = requireNotNull(core)
+            check(!closed.get() && !stopRequested.get())
+            val id = java.util.UUID.randomUUID().toString().replace("-", "")
+            val fd = android.os.ParcelFileDescriptor.dup(stream.fd).detachFd()
+            val count = node.nativeReceiveAttachment(sender, ref.toString(), id,
+                org.weviar.core.NativeFd(fd, 0uL, size.toULong()))
+            check(count.toLong() == size)
+        }
+    }
+
     private fun storageQuery(request: JSONObject): JSONObject {
         val operation = request.getJSONObject("operation")
         val target = request.optJSONObject("target")
@@ -379,40 +419,61 @@ class CoreService : Service() {
 
     private fun importShare(request: JSONObject): JSONObject {
         val importId = request.optString("request_id", java.util.UUID.randomUUID().toString().replace("-", ""))
-        store.beginShareImport(importId)?.let { return it }
         val text = request.optString("text")
         val uris = request.optJSONArray("uris") ?: org.json.JSONArray()
-        require(uris.length() <= 128) { "一次最多选择 128 个文件。" }
+        val link = uris.length() == 0 && !request.optBoolean("plain_text") && ExchangePolicy.isWebLink(text.trim())
+        ExchangePolicy.inputError(text, uris.length(), link)?.let { error(it) }
+        store.beginShareImport(importId)?.let { return it }
         val references = mutableListOf<JSONObject>()
-        try { for (index in 0 until uris.length()) {
-            val uri = android.net.Uri.parse(uris.getString(index))
-            require(uri.scheme == "content") { "只接受系统分享的内容 URI。" }
-            val name = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                if (it.moveToFirst() && !it.isNull(0)) it.getString(0) else null
+        val imported = try {
+            for (index in 0 until uris.length()) {
+                val uri = android.net.Uri.parse(uris.getString(index))
+                require(uri.scheme == "content") { "只接受系统分享的内容 URI。" }
+                val name = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                    if (it.moveToFirst() && !it.isNull(0)) it.getString(0) else null
+                }
+                references.add(store.importShare(uri, name, request.optString("mime_type", "").ifEmpty { null }) {
+                    closed.get() || stopRequested.get()
+                }.getJSONObject("object"))
             }
-            references.add(store.importShare(uri, name, request.optString("mime_type", "").ifEmpty { null }) {
-                closed.get() || stopRequested.get()
-            }.getJSONObject("object"))
-        }
-        check(!closed.get() && !stopRequested.get()) { "分享导入已取消。" }
-        val parsed = android.net.Uri.parse(text.trim())
-        val item = if (!request.optBoolean("plain_text") && references.isEmpty() && parsed.scheme in setOf("http", "https") && !parsed.host.isNullOrEmpty()) {
-            JSONObject().put("kind", "link").put("url", text.trim())
-        } else JSONObject().put("kind", "text").put("text", text)
-        return store.enqueueShare(item, references, importId)
+            check(!closed.get() && !stopRequested.get()) { "分享导入已取消。" }
+            val item = if (link) {
+                JSONObject().put("kind", "link").put("url", text.trim())
+            } else JSONObject().put("kind", "text").put("text", text)
+            store.enqueueShare(item, references, importId)
         } catch (error: Exception) { store.discardImported(references, importId); throw error }
         finally {
             for (index in 0 until uris.length()) ExchangeProvider.clearCapture(this, android.net.Uri.parse(uris.optString(index)))
         }
+        // Only the first successful import may dispatch. Reopening an old request
+        // returns its stored row. Never discard a durable draft on a send failure.
+        val target = request.optJSONObject("target") ?: return imported
+        return sendContent(importId, target)
     }
 
-    private fun sendContent(request: JSONObject): JSONObject {
-        val id = request.getString("request_id")
-        val record = store.prepareSend(id, request.getJSONObject("target"))
-        return try {
-            val response = JSONObject((core ?: error("node_not_started")).call(record.getJSONObject("executor").toString(), record.getJSONObject("request").toString()))
-            store.completeSend(id, response)
-        } catch (error: Exception) { store.completeSend(id, null); throw error }
+    private fun sendContent(id: String, target: JSONObject): JSONObject {
+        if (closed.get() || stopRequested.get() || core == null) return store.outboxRecord(id)
+        val record = store.prepareSend(id, target)
+        val response = try {
+            JSONObject(requireNotNull(core).call(record.getJSONObject("executor").toString(), record.getJSONObject("request").toString()))
+        } catch (_: Exception) { null }
+        return store.completeSend(id, response)
+    }
+
+    // A slow receipt should not block user input, stop, or other service commands.
+    private val receipts = Executors.newSingleThreadExecutor { Thread(it, "weviar-receipts") }
+    internal fun refreshMessageReceipt(id: String, done: () -> Unit) {
+        try {
+            receipts.execute {
+                try {
+                    if (visible && !closed.get() && !stopRequested.get()) {
+                        contentReceipt(JSONObject().put("request_id", id))
+                    }
+                } catch (_: Exception) {
+                    // Keep the original ID and state. A failed read is not a resend.
+                } finally { main.post { done() } }
+            }
+        } catch (_: RejectedExecutionException) { done() }
     }
 
     private fun contentReceipt(request: JSONObject): JSONObject {
@@ -499,6 +560,10 @@ class CoreService : Service() {
         // NetworkCallback and UI state are main-thread confined; copy before queueing.
         main.post {
             if (closed.get()) { done(failure("service_stopped")); return@post }
+            if (operation == "network_changed" && !network.canCheckRoute()) {
+                done(failure("网络暂不可用，恢复后会自动重检。"))
+                return@post
+            }
             val observed = network.snapshot()
             try {
                 worker.execute {
@@ -528,7 +593,7 @@ class CoreService : Service() {
                                 JSONObject()
                             }
                             "content_import" -> importShare(request)
-                            "content_send" -> sendContent(request)
+                            "content_send" -> sendContent(request.getString("request_id"), request.getJSONObject("target"))
                             "content_receipt" -> contentReceipt(request)
                             "copy_submit" -> submitCopy(request)
                             "copy_query" -> taskAction(request, "get")
@@ -612,7 +677,9 @@ class CoreService : Service() {
         if (foreground) {
             val networkState = lastPlatform.optJSONObject("network")
             val text = when {
-                lastError != null -> "连接需要处理，打开织域查看。"
+                phase == "error" -> "连接需要处理，打开织域查看。"
+                networkState?.optBoolean("blocked") == true -> "系统已限制联网，请检查后台网络权限。"
+                networkState?.optBoolean("suspended") == true -> "网络已暂停，恢复后自动重新连接。"
                 networkState?.optBoolean("available") == false -> "等待网络，成员身份已保留。"
                 lastCore.optJSONObject("admission")?.optString("state") == "retired" -> "本机已退役，业务访问已停止。"
                 lastCore.optString("membership") == "active" -> "节点运行中，可接收已授权成员的请求。"
@@ -646,6 +713,7 @@ class CoreService : Service() {
         ComputerUse.changed()
         if (instance === this) instance = null
         closed.set(true)
+        receipts.shutdown()
         main.removeCallbacks(liveCheck)
         main.removeCallbacks(storageUpdate)
         runCatching { network.close() }

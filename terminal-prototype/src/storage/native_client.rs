@@ -4,14 +4,27 @@ use crate::node::{self, mesh, transport::Transport};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::Value;
 use std::{path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Mutex, OnceLock}, time::Duration};
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncRead, AsyncWrite};
 use weviar_core::{identity::MemberRef,
     rpc::{ErrorCode, RpcClient, RpcError, RpcOperation, RpcRequest, RpcResponse},
     storage::{DataClient, DataRequest, DataReceipt, BoxReader},
     tls::{AuthenticatedIo, NativeCredentials, NativeTls, NativeTrust},
     tunnel::{self, NativeTunnel}};
 
-type Pipe = tokio::io::Join<tokio::process::ChildStdout, tokio::process::ChildStdin>;
+mod pool;
+pub(crate) use pool::{Sessions, Timing};
+
+trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
+type Pipe = Box<dyn Duplex>;
+type Child = Option<tokio::process::Child>;
+
+async fn reap(child: Child) {
+    if let Some(mut process) = child {
+        let _ = process.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), process.wait()).await;
+    }
+}
 type ProgressCallback<'a> = &'a mut (dyn FnMut(u64) -> Result<()> + Send);
 
 pub(crate) struct Client {
@@ -20,9 +33,9 @@ pub(crate) struct Client {
     local: MemberRef,
     tls: NativeTls,
     trust: NativeTrust,
-    binary: PathBuf,
     roster_digest: Mutex<String>,
-    control: Option<(tokio::process::Child, RpcClient)>,
+    via: Option<MemberRef>,
+    control: Option<(Child, RpcClient)>,
 }
 
 impl Client {
@@ -39,14 +52,16 @@ impl Client {
         let credentials = credentials(state, &local)?;
         let trust = NativeTrust::from_verified_view(&view)?;
         let tls = NativeTls::new(local.clone(), &credentials, trust.clone())?;
-        let binary = Transport::new(state).ensure()?;
-        Ok(Self { state:state.into(), target, local, tls, trust, binary,
-            roster_digest:Mutex::new(snapshot.digest), control:None })
+        Ok(Self { state:state.into(), target, local, tls, trust,
+            via:None, roster_digest:Mutex::new(snapshot.digest), control:None })
     }
 
     fn current(&self) -> Result<()> {
         let mut digest = self.roster_digest.lock().map_err(|_|anyhow!("原生名册状态不可用。"))?;
         let snapshot = mesh::export_snapshot(&self.state)?;
+        if let Some(via) = &self.via {
+            ensure!(snapshot.view.active().iter().any(|p|MemberRef::from(p)==*via),"原生中转成员已失效。");
+        }
         if *digest == snapshot.digest { return Ok(()); }
         let view = &snapshot.view;
         self.trust.update_verified_view(&view)?;
@@ -57,51 +72,94 @@ impl Client {
         Ok(())
     }
 
-    async fn connect(&self, deadline:tokio::time::Instant) -> Result<(tokio::process::Child, AuthenticatedIo<tokio_rustls::client::TlsStream<Pipe>>)> {
+    async fn connect(&mut self, deadline: tokio::time::Instant, trace: &mut Timing)
+        -> Result<(Child, AuthenticatedIo<tokio_rustls::client::TlsStream<Pipe>>)> {
+        self.via = None;
         self.current().map_err(|e|before_submit(ErrorCode::MemberRevoked,e))?;
-        let mut command = Command::new(&self.binary);
-        node::transport::quiet(command.args(["fly","--stdio",&self.target.endpoint]))
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let mut child = tokio::process::Command::from(command).kill_on_drop(true).spawn()?;
-        let input = child.stdin.take().context("原生数据连接缺少输入。")?;
-        let output = child.stdout.take().context("原生数据连接缺少输出。")?;
+        let rotation = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()/30;
+        let alternatives = tunnel::relay_candidates(&mesh::active(&self.state)?,&self.local,&self.target,rotation as usize);
+        trace.stage("broker");
+        let primary = node::transport::broker::open_native(&self.state, &self.target.endpoint, deadline);
+        let (broker, via) = tokio::time::timeout_at(deadline,tunnel::open_path(primary,&alternatives,async |peer| {
+            ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==*peer),
+                "中转成员已失效。");
+            let stream = node::transport::broker::open_native(&self.state,&peer.endpoint,deadline).await?;
+            ensure!(stream.is_some(),"本机常驻端点已关闭。");
+            Ok(stream)
+        })).await.map_err(|_|RpcError::before(ErrorCode::DeadlineExceeded,"原生通道拨号超时。"))??;
+        self.via = via;
+        let (child, mut stream): (Child, Pipe) = if let Some((socket, route, reused)) = broker {
+            trace.path(route, reused);
+            (None, Box::new(socket))
+        } else {
+            // Compatibility only when no usable account-local broker was found.
+            trace.stage("spawn");
+            let state = self.state.clone();
+            let binary = tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(move ||
+                Transport::new(&state).ensure())).await???;
+            let mut command = Command::new(binary);
+            node::transport::quiet(command.args(["fly","--stdio",&self.target.endpoint]))
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut child = tokio::process::Command::from(command).kill_on_drop(true).spawn()?;
+            let input = child.stdin.take().context("原生数据连接缺少输入。")?;
+            let output = child.stdout.take().context("原生数据连接缺少输出。")?;
+            (Some(child), Box::new(tokio::io::join(output,input)))
+        };
         let result = tokio::time::timeout_at(deadline, async {
-            let mut stream = tokio::io::join(output,input);
+            if let Some(via) = self.via.as_ref() {
+                trace.stage("member_relay");
+                tunnel::authenticate_relay(&mut stream,&self.local,via,&self.target,|data| {
+                    self.current()?;
+                    mesh::sign(&self.state,data)
+                }).await?;
+                self.current()?;
+            }
+            trace.stage("native_header");
             tunnel::write_native(&mut stream,&NativeTunnel {version:1,source:self.local.clone(),target:self.target.clone()}).await?;
+            trace.stage("tls");
             self.tls.connect_until(stream,&self.target,deadline).await
         }).await.map_err(|_|RpcError::before(ErrorCode::DeadlineExceeded,
             "原生连接建立超时，尚未提交存储请求。").into()).and_then(|v|v);
         match result {
             Ok(io)=>Ok((child,io)),
-            Err(error)=>{ let _=child.start_kill(); let _=child.wait().await; Err(error) }
+            Err(error)=>{ reap(child).await; Err(error) }
         }
     }
 
     pub async fn control(&mut self, request_id:&str, operation:Value) -> Result<Value> {
-        self.current().map_err(|e|before_submit(ErrorCode::MemberRevoked,e))?;
-        let operation: RpcOperation = serde_json::from_value(operation)
+        let op = serde_json::from_value(operation)
             .map_err(|e|before_submit(ErrorCode::InvalidRequest,e.into()))?;
-        let deadline=tokio::time::Instant::now()+Duration::from_secs(30);
-        let request = RpcRequest::new(request_id.to_owned(),operation,Duration::from_secs(30));
+        self.control_until(request_id, op, tokio::time::Instant::now()+Duration::from_secs(30),
+            &mut Timing::new()).await
+    }
+
+    async fn control_until(&mut self, id: &str, op: RpcOperation, deadline: tokio::time::Instant,
+        trace: &mut Timing) -> Result<Value> {
+        self.current().map_err(|e|before_submit(ErrorCode::MemberRevoked,e))?;
         if self.control.as_ref().is_some_and(|(_,client)| !client.is_reusable()) {
             self.close_control().await;
         }
         if self.control.is_none() {
-            let (mut child,io)=self.connect(deadline).await
+            let (child,io)=self.connect(deadline, trace).await
                 .map_err(|e|before_submit(ErrorCode::ConnectionClosed,e))?;
+            trace.stage("http");
             let client=tokio::time::timeout_at(deadline,RpcClient::connect(io,self.trust.clone()))
                 .await.map_err(|_|before_submit(ErrorCode::DeadlineExceeded,anyhow!("原生连接建立超时，尚未提交存储请求。")))
                 .and_then(|v|v.map_err(|e|before_submit(ErrorCode::ConnectionClosed,e)));
-            let client=match client {
-                Ok(client)=>client,
-                Err(error)=>{
-                    let _=child.start_kill();
-                    let _=tokio::time::timeout(Duration::from_secs(2),child.wait()).await;
-                    return Err(error);
-                }
-            };
-            self.control=Some((child,client));
-        }
+            match client {
+                Ok(client)=>self.control=Some((child,client)),
+                Err(error)=>{ reap(child).await; return Err(error); }
+            }
+        } else { trace.reused(); }
+        trace.member_relay(self.via.is_some());
+        self.current().map_err(|e|before_submit(ErrorCode::MemberRevoked,e))?;
+        trace.stage("ready");
+        tokio::time::timeout_at(deadline,self.control.as_mut().unwrap().1.ready()).await
+            .map_err(|_|RpcError::before(ErrorCode::DeadlineExceeded,"原生连接尚未就绪，请求已过期。"))??;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() { return Err(RpcError::before(ErrorCode::DeadlineExceeded,"原生请求已过期。").into()); }
+        let request = RpcRequest::new(id.to_owned(), op, remaining.min(Duration::from_secs(30)));
+        trace.stage("rpc");
         let outcome=self.control.as_mut().unwrap().1.call(request).await;
         if outcome.is_err() { self.close_control().await; }
         match outcome? {
@@ -114,25 +172,25 @@ impl Client {
     }
 
     pub async fn close_control(&mut self) {
-        if let Some((mut child,client))=self.control.take() {
+        if let Some((child,client))=self.control.take() {
             drop(client);
-            let _=child.start_kill();
-            let _=tokio::time::timeout(Duration::from_secs(2),child.wait()).await;
+            reap(child).await;
         }
     }
 
-    async fn data(&mut self,cancel:Option<&Path>) -> Result<(tokio::process::Child,DataClient)> {
-        // A large transfer must not leave a control connection idle past its
-        // header budget. The next control request gets a fresh authenticated pipe.
+    async fn data(&mut self,cancel:Option<&Path>) -> Result<(Child,DataClient)> {
         self.close_control().await;
         if cancel.is_some_and(Path::exists) {return Err(anyhow!("复制已请求取消。"));}
         let deadline=tokio::time::Instant::now()+Duration::from_secs(45);
-        let dial=self.connect(deadline);tokio::pin!(dial);
+        let mut trace = Timing::new();
+        let (child,io) = {
+        let dial=self.connect(deadline, &mut trace);tokio::pin!(dial);
         let mut check=tokio::time::interval(Duration::from_millis(250));
-        let (child,io)=loop {tokio::select! {
+        loop {tokio::select! {
             result=&mut dial=>break result?,
             _=check.tick()=>{if cancel.is_some_and(Path::exists){return Err(anyhow!("复制已请求取消。"));}}
-        }};
+        }}
+        };
         let client=tokio::time::timeout_at(deadline,DataClient::connect(io,self.trust.clone()))
             .await.context("原生数据连接建立超时，尚未提交存储请求。")??;
         Ok((child,client))
@@ -140,7 +198,7 @@ impl Client {
 
     pub async fn download<W:AsyncWrite+Unpin+Send>(&mut self, request:DataRequest,
         writer:&mut W, cancel:Option<&Path>, mut progress:Option<ProgressCallback<'_>>) -> Result<DataReceipt> {
-        let (mut child,mut client)=self.data(cancel).await?;
+        let (child,mut client)=self.data(cancel).await?;
         let counter=client.progress();
         let result={
             let call=client.get(request,writer);
@@ -158,12 +216,12 @@ impl Client {
             }}
         };
         client.close().await;
-        let _=child.start_kill(); let _=tokio::time::timeout(Duration::from_secs(2),child.wait()).await;
+        reap(child).await;
         result
     }
 
     pub async fn upload(&mut self,request:DataRequest,reader:BoxReader,cancel:Option<&Path>,mut progress:Option<ProgressCallback<'_>>) -> Result<DataReceipt> {
-        let (mut child,mut client)=self.data(cancel).await?;
+        let (child,mut client)=self.data(cancel).await?;
         let counter=client.progress();
         let result={
             let call=client.put(request,reader);
@@ -181,7 +239,7 @@ impl Client {
             }}
         };
         client.close().await;
-        let _=child.start_kill(); let _=tokio::time::timeout(Duration::from_secs(2),child.wait()).await;
+        reap(child).await;
         result
     }
 }
@@ -224,6 +282,7 @@ pub(crate) fn data_request(request_id:&str,operation:Value) -> Result<DataReques
         "deadline_unix_ms":now+30*60*1000,"operation":operation}))?)
 }
 
+#[cfg(test)]
 pub(crate) fn request(state:&Path,target:MemberRef,request_id:&str,operation:Value)->Result<Value> {
     let mut client=Client::new(state,target).map_err(|e|before_submit(ErrorCode::CapabilityUnavailable,e))?;
     executor().map_err(|e|before_submit(ErrorCode::Internal,e))?.block_on(async {
@@ -253,8 +312,8 @@ mod tests {
         let trust=NativeTrust::from_verified_view(&snapshot.view)?;
         let changes=trust.changes();
         let client=Client {state:state.into(),target:local.clone(),local:local.clone(),
-            tls:NativeTls::new(local,&credentials,trust.clone())?,trust,binary:PathBuf::new(),
-            roster_digest:Mutex::new(snapshot.digest.clone()),control:None};
+            tls:NativeTls::new(local,&credentials,trust.clone())?,trust,
+            via:None, roster_digest:Mutex::new(snapshot.digest.clone()),control:None};
         client.current()?;
         client.current()?;
         assert!(!changes.has_changed()?);

@@ -227,8 +227,8 @@ impl Node {
         });
         gateway.attach(Arc::downgrade(&node));
         let weak = Arc::downgrade(&node);
-        node.peers.set_native_probe(Arc::new(move |target| {
-            weak.upgrade().context("节点已关闭。")?.probe_native_member(target)
+        node.peers.set_native_probe(Arc::new(move |target,generation| {
+            weak.upgrade().context("节点已关闭。")?.probe_native_member(target,generation)
         }))?;
         if !trial {
             node.restore_mesh()?;
@@ -681,6 +681,8 @@ impl Node {
         let id = v["endpoint"].as_str().unwrap_or("");
         if op.starts_with("mesh-") { return self.mesh_operation(op,v); }
         match op {
+            "messages-list" | "messages-send" | "messages-read" | "messages-receipt" =>
+                self.messages(op, v),
             "android-control" => self.android_control(str_field(v, "id")?, &v["arguments"]),
             "project-list" => self.project_list(None),
             "project-create" | "project-rename" | "project-remove" | "project-directory-add"
@@ -1020,7 +1022,7 @@ impl runtime::Host for Node {
         let member = runtime::Host::native_member(self,id,connection)
             .and_then(|member|member.context("目标不是已授权的原生成员。"))
             .map_err(|error|crate::storage::native_client::before_submit(ErrorCode::MemberRevoked,error))?;
-        let result = crate::storage::native_client::request(&self.state,member.clone(),request_id,operation)?;
+        let result = self.peers.native_request(&member,connection,request_id,operation)?;
         let current=runtime::Host::native_member(self,id,connection)
             .map_err(|error|RpcError::unknown(ErrorCode::MemberRevoked,error.to_string()))?;
         if current.as_ref()!=Some(&member) {
@@ -1109,6 +1111,9 @@ impl manage::Host for Node {
         capabilities::owner_component_post(&base, "/api/github-owner", "X-Wevia-Github-Owner",
             &token, params, Duration::from_secs(35)).map_err(anyhow::Error::msg)
     }
+    fn management_confirmed(&self, id: &str, generation: &str, timing: Value) {
+        self.peers.confirmed(id, generation, "management", timing);
+    }
     fn manage_state(&self) -> Value {
         let device = self.device();
         let life = self.lifecycle.lock().unwrap();
@@ -1142,7 +1147,7 @@ impl manage::Host for Node {
     fn manage_peer(&self, id: &str) -> Result<Option<(Value, Value)>> {
         Ok(self.peers.pairing(id).ok().map(|(t, p)| (p, json!(t))))
     }
-    fn manage_control(&self, id: &str, user: &str, t: &Value, p: &Value) -> Result<(u16, Value)> {
+    fn manage_control(&self, id: &str, user: &str, t: &Value, p: &Value) -> Result<(u16, Value, Value)> {
         self.peers
             .control(id, user, t.as_str().context("设备连接标识无效。")?, p)
     }
@@ -1227,6 +1232,7 @@ mod project_agents;
 mod membership;
 mod native;
 mod native_storage;
+mod messages;
 mod native_android;
 
 impl capabilities::Host for &Node {

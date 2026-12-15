@@ -20,7 +20,7 @@ internal class NetworkMonitor(context: Context, private val handler: Handler, pr
     private var registered = false
     private var revision = 0L
     private data class Route(val handle: Long?, val transports: List<String>, val valid: Boolean?,
-        val blocked: Boolean, val iface: String?, val addresses: Set<android.net.LinkAddress>?,
+        val blocked: Boolean, val suspended: Boolean, val iface: String?, val addresses: Set<android.net.LinkAddress>?,
         val dns: List<java.net.InetAddress>?, val routes: Set<android.net.RouteInfo>?)
     private data class State(val route: Route, val unmetered: Boolean?, val internet: Boolean?, val blocked: Boolean?)
     private var delivered: State? = null
@@ -38,6 +38,7 @@ internal class NetworkMonitor(context: Context, private val handler: Handler, pr
         // Signal-strength/bandwidth fluctuations need not trigger route re-detection.
         val route = Route(current?.networkHandle, transports(),
             capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED), blocked == true,
+            capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED) == false,
             links?.interfaceName, links?.linkAddresses?.toSet(), links?.dnsServers, links?.routes?.toSet())
         val next = State(route, capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
             capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET), blocked)
@@ -98,11 +99,14 @@ internal class NetworkMonitor(context: Context, private val handler: Handler, pr
         .filter { capabilities?.hasTransport(it.first) == true }.map { it.second }
 
     // Called on the same main Handler as all network callbacks; workers receive a copy.
+    fun canCheckRoute(): Boolean = canRecheckNetwork(registered, current != null, blocked, pending?.route?.suspended)
+
     fun snapshot(): JSONObject = JSONObject().put("supported", registered)
         .put("available", current != null).put("capabilities_known", capabilities != null)
         .put("validated", capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ?: JSONObject.NULL)
         .put("internet_capability", capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ?: JSONObject.NULL)
         .put("metered", capabilities?.let { !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) } ?: JSONObject.NULL)
+        .put("suspended", capabilities?.let { !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED) } ?: JSONObject.NULL)
         .put("blocked", blocked ?: JSONObject.NULL).put("transports", JSONArray(transports()))
         .put("revision", revision).put("sampled_at_ms", System.currentTimeMillis())
 }

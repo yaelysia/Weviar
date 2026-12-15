@@ -126,7 +126,7 @@ impl Peers {
         user: &str,
         pairing: &str,
         payload: &Value,
-    ) -> Result<(u16, Value)> {
+    ) -> Result<(u16, Value, Value)> {
         let channel = self.channel(id, user, pairing)?;
         self.control_until(id, user, pairing, payload, &channel, Instant::now() + Duration::from_secs(70))
     }
@@ -139,7 +139,7 @@ impl Peers {
         payload: &Value,
         channel: &Channel,
         deadline: Instant,
-    ) -> Result<(u16, Value)> {
+    ) -> Result<(u16, Value, Value)> {
         let (owner_pipe, windows_forward, unix_relay, port) = {
             let reg = lock(&self.inner);
             let pair = self.checked(&reg, id, user, pairing)?;
@@ -196,18 +196,18 @@ impl Peers {
                     ensure!(status.success(), "未收到 Windows 管理结果，请先读取实际状态。");
                     let (code, result) = peer_control::windows_management_reply(&response)
                         .context("Windows 节点未返回完整管理结果，请先读取实际状态。")?;
-                    Ok(Reply(code, result, ""))
+                    Ok(Reply(code, result, "", Default::default()))
                 };
                 execute().map_err(|error| peer_control::Error::Start(std::io::Error::other(error)))
             };
-            let Reply(code, value, _) = channel.request_windows(
+            let Reply(code, value, route, timing) = channel.request_windows(
                 windows_forward.then_some(make), port, &body, probe_remaining(deadline)?, fallback,
             ).map_err(|_| anyhow!("未收到 Windows 管理结果，请先读取实际状态。"))?;
-            return Ok((code, as_json(&value)?));
+            return Ok((code, as_json(&value)?,json!({"route":route,"ssh":timing})));
         }
         ensure!(unix_relay,"目标节点尚未提供账户验证管理中继，请升级后重新探测。");
         let make = || self.ssh(id, user, pairing).map_err(std::io::Error::other);
-        let Reply(status, value, _) = channel
+        let Reply(status, value, route, timing) = channel
             .request(
                 make,
                 port,
@@ -216,7 +216,7 @@ impl Peers {
                 probe_remaining(deadline)?,
             )
             .map_err(|_| anyhow!("未收到节点管理结果，请先读取实际状态。"))?;
-        Ok((status, as_json(&value)?))
+        Ok((status, as_json(&value)?,json!({"route":route,"ssh":timing})))
     }
 
     pub(super) fn probe(&self, id: &str, user: &str, token: &str) -> Result<Value> {
@@ -252,7 +252,7 @@ impl Peers {
             ))
         };
         let (status, value, route, shared) = match shared {
-            Some(Ok(Reply(status, raw, route))) => (status, as_json(&raw)?, route.to_owned(), true),
+            Some(Ok(Reply(status, raw, route, _))) => (status, as_json(&raw)?, route.to_owned(), true),
             Some(Err(peer_control::Error::Busy | peer_control::Error::Closed)) => {
                 bail!("目标节点控制通道繁忙或已关闭。");
             }
@@ -316,7 +316,7 @@ impl Peers {
                     serde_json::to_vec(&json!({"recipient":id,"devices":rows}))?
                 };
                 let data = {
-                    let Reply(code, body, _) = ch
+                    let Reply(code, body, _, _) = ch
                         .request(
                             make,
                             port,
@@ -359,7 +359,7 @@ impl Peers {
                     // Revalidate the binding for every batch without occupying
                     // the management lane or restarting the probe budget.
                     let channel = self.probe_channel(id, user, token)?;
-                    let (status,reply) = self.control_until(id, user, token, &request, &channel, deadline)?;
+                    let (status,reply,_) = self.control_until(id, user, token, &request, &channel, deadline)?;
                     ensure!(status == 200 && reply["endpoint"] == id, "目标节点未接受退役目录。");
                     retirement_ids(&reply["result"]["retired"],RETIRED_LIMIT)?;
                     result=reply["result"]["retired"].clone();

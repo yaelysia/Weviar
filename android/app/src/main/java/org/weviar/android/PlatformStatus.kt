@@ -101,6 +101,8 @@ internal object PlatformStatus {
         val channel = manager.getNotificationChannel(CoreService.CHANNEL)
         return JSONObject().put("notifications_granted", granted)
             .put("notifications_enabled", manager.areNotificationsEnabled())
+            .put("message_channel_enabled", manager.getNotificationChannel(StorageNotices.MESSAGES)?.importance?.let { it != NotificationManager.IMPORTANCE_NONE } == true)
+            .put("transfer_channel_enabled", manager.getNotificationChannel(StorageNotices.TRANSFERS)?.importance?.let { it != NotificationManager.IMPORTANCE_NONE } == true)
             .put("connection_channel_enabled", channel?.let { it.importance != NotificationManager.IMPORTANCE_NONE } ?: JSONObject.NULL)
             .put("battery_optimization_exempt", context.getSystemService(PowerManager::class.java)
                 .isIgnoringBatteryOptimizations(context.packageName))

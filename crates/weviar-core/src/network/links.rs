@@ -1,0 +1,155 @@
+//! QUIC transport is reusable only after negotiating the multi-stream ALPN.
+//! Every new stream still authenticates the original member and target.
+use super::*;
+use iroh::endpoint::Connection;
+
+#[derive(Default)]
+pub(super) struct Links {
+    slots: Mutex<BTreeMap<(u64, bool, String), Arc<Slot>>>,
+}
+
+pub(super) struct Slot {
+    member: MemberRef,
+    relay: Option<MemberRef>,
+    gate: AsyncMutex<()>,
+    failures: AtomicU64,
+    link: Mutex<Option<(Connection, Option<MemberRef>, u64)>>,
+    used: AtomicU64,
+}
+
+impl Links {
+    pub(super) fn slot(
+        &self,
+        epoch: u64,
+        target: &CallTarget,
+        data: bool,
+        key: &str,
+    ) -> Result<Arc<Slot>> {
+        let mut slots = self
+            .slots
+            .lock()
+            .map_err(|_| anyhow!("原生连接表不可用。"))?;
+        let key = (epoch, data, key.to_owned());
+        if let Some(slot) = slots.get(&key) {
+            slot.used.store(unix_ms(), Ordering::Relaxed);
+            return Ok(slot.clone());
+        }
+        if slots.len() >= CONTROL_CONNECTIONS * 2 {
+            // Only drop our cache reference; streams may still own the connection.
+            let idle = slots
+                .iter()
+                .filter(|(_, slot)| Arc::strong_count(slot) == 1)
+                .min_by_key(|(_, slot)| slot.used.load(Ordering::Relaxed))
+                .map(|(key, _)| key.clone())
+                .context("原生拨号并发已达上限。")?;
+            slots.remove(&idle);
+        }
+        let slot = Arc::new(Slot {
+            member: target.member.clone(),
+            relay: target.via_member.as_ref().map(|r| r.member.clone()),
+            gate: AsyncMutex::new(()),
+            failures: AtomicU64::new(0),
+            link: Mutex::new(None),
+            used: AtomicU64::new(unix_ms()),
+        });
+        slots.insert(key, slot.clone());
+        Ok(slot)
+    }
+
+    pub(super) fn retain(&self, active: &BTreeSet<MemberRef>) {
+        self.slots.lock().unwrap().retain(|_, slot| {
+            let keep = active.contains(&slot.member)
+                && slot.relay.as_ref().is_none_or(|r| active.contains(r));
+            let mut cached = slot.link.lock().unwrap();
+            if !keep
+                || cached
+                    .as_ref()
+                    .is_some_and(|(_, via, _)| via.as_ref().is_some_and(|r| !active.contains(r)))
+            {
+                if let Some((link, _, _)) = cached.take() {
+                    link.close(0u32.into(), b"route invalidated");
+                }
+            }
+            keep
+        });
+    }
+}
+
+impl Slot {
+    // Only waiters in the same failed round share the failure. Cancellation of
+    // the leader drops its guard without poisoning requests with longer budgets.
+    pub(super) async fn acquire(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let round = self.failures.load(Ordering::Acquire);
+        let guard = self.gate.lock().await;
+        ensure!(
+            self.failures.load(Ordering::Acquire) == round,
+            "本轮原生连接建立失败，未提交请求。"
+        );
+        Ok(guard)
+    }
+
+    pub(super) fn failed(&self) {
+        self.failures.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn reuse(&self, network: u64) -> Option<(Connection, Option<MemberRef>)> {
+        self.link
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(c, _, generation)| *generation == network && c.close_reason().is_none())
+            .map(|(c, via, _)| (c.clone(), via.clone()))
+    }
+
+    pub(super) fn remember(&self, connection: &Connection, via: Option<MemberRef>, network: u64) {
+        if connection.alpn() == iroh_transport::MULTI_ALPN {
+            let mut link = self.link.lock().unwrap();
+            if link.as_ref().is_none_or(|(old, _, generation)| {
+                *generation < network || (*generation == network && old.close_reason().is_some())
+            }) {
+                *link = Some((connection.clone(), via, network));
+            }
+        }
+    }
+}
+
+pub(super) fn close_legacy(connection: &Connection) {
+    if connection.alpn() != iroh_transport::MULTI_ALPN {
+        connection.close(0u32.into(), b"single-stream native call ended");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_round_releases_waiters_and_cancellation_does_not_poison_next_dial() {
+        let member = MemberRef {
+            endpoint: "a".repeat(64),
+            member: "b".repeat(64),
+            incarnation: "c".repeat(32),
+        };
+        let slot = Slot {
+            member,
+            relay: None,
+            gate: AsyncMutex::new(()),
+            failures: AtomicU64::new(0),
+            link: Mutex::new(None),
+            used: AtomicU64::new(0),
+        };
+        let leader = slot.acquire().await.unwrap();
+        let waiter = slot.acquire();
+        tokio::pin!(waiter);
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("waiter skipped the current dial"),
+            _ = tokio::task::yield_now() => {}
+        }
+        slot.failed();
+        drop(leader);
+        assert!(waiter.await.is_err());
+        drop(slot.acquire().await.unwrap());
+        assert!(slot.acquire().await.is_ok());
+    }
+}

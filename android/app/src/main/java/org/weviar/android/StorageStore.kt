@@ -17,6 +17,7 @@ internal class StorageStore private constructor(private val context: Context) {
     companion object {
         private const val MAX_PAGE_ENTRIES = 20_000
         @Volatile private var instance: StorageStore? = null
+        @Volatile internal var onEvent: ((StorageEvent, String) -> Unit)? = null
         fun get(context: Context): StorageStore = instance ?: synchronized(this) {
             instance ?: StorageStore(context.applicationContext).also { instance = it }
         }
@@ -81,7 +82,8 @@ internal class StorageStore private constructor(private val context: Context) {
         val owner = JSONObject().put("endpoint", profile.getString("endpoint"))
             .put("member", profile.getString("member")).put("incarnation", profile.getString("incarnation"))
         val old = state.optJSONObject("owner")
-        if (old != null && !sameMember(old, owner)) {
+        if (old != null && sameMember(old, owner)) return
+        if (old != null) {
             roots.keys().forEach { key -> roots.getJSONObject(key).apply {
                 put("enabled", false); put("grant_version", getLong("grant_version") + 1)
             } }
@@ -302,6 +304,7 @@ internal class StorageStore private constructor(private val context: Context) {
             .put("object", metadata.getJSONObject("object")).put("entry", metadata)
             .put("completed_at_ms", System.currentTimeMillis())
         save()
+        onEvent?.invoke(StorageEvent.FILE, record.getString("intent_id"))
         return receipt(record)
     }
 
@@ -626,11 +629,17 @@ internal class StorageStore private constructor(private val context: Context) {
             row.put("attachment_state", "interrupted")
             throw error
         }
+        if (row.optString("attachment_state") == "complete" && row.isNull("read_at_ms"))
+            onEvent?.invoke(StorageEvent.SAVED, itemId)
     }
 
     @Synchronized fun interruptAttachments(itemId: String) {
         val row = incoming(itemId)
-        if (row.optString("attachment_state") in setOf("pending", "receiving")) { row.put("attachment_state", "interrupted"); save() }
+        if (row.optString("attachment_state") in setOf("pending", "receiving")) {
+            row.put("attachment_state", "interrupted")
+            save()
+            if (row.isNull("read_at_ms")) onEvent?.invoke(StorageEvent.INTERRUPTED, itemId)
+        }
     }
 
     private fun receive(request: JSONObject): JSONObject {
@@ -649,7 +658,10 @@ internal class StorageStore private constructor(private val context: Context) {
         val saved = JSONObject().put("item_id", id()).put("request_id", key).put("sender", caller).put("content", JSONObject(item.toString()))
             .put("received_at_ms", System.currentTimeMillis()).put("read_at_ms", JSONObject.NULL).put("state", "received")
         if (item.optString("kind") == "files") saved.put("attachment_state", "pending")
-        inbox.put(saved); save()
+        inbox.put(saved)
+        try { save() } catch (error: Exception) { inbox.remove(inbox.length() - 1); throw error }
+        onEvent?.invoke(if (saved.has("attachment_state")) StorageEvent.ATTACHMENTS else StorageEvent.MESSAGE,
+            saved.getString("item_id"))
         return JSONObject(saved.toString())
     }
 
@@ -669,7 +681,11 @@ internal class StorageStore private constructor(private val context: Context) {
         for (index in 0 until inbox.length()) {
             val item = inbox.getJSONObject(index)
             if (item.getString("item_id") == itemId) {
-                item.put("read_at_ms", System.currentTimeMillis()); save()
+                if (item.isNull("read_at_ms")) {
+                    item.put("read_at_ms", System.currentTimeMillis())
+                    try { save() } catch (error: Exception) { item.put("read_at_ms", JSONObject.NULL); throw error }
+                    onEvent?.invoke(StorageEvent.READ, itemId)
+                }
                 return JSONObject(item.toString())
             }
         }
@@ -724,7 +740,13 @@ internal class StorageStore private constructor(private val context: Context) {
         validateContent(item)
         val record = JSONObject().put("request_id", requestId).put("content", item).put("created_at_ms", System.currentTimeMillis())
             .put("state", "pending").put("executor", JSONObject.NULL).put("task", JSONObject.NULL)
-        state.getJSONArray("outbox").put(record); state.optJSONObject("imports")?.remove(requestId); save()
+        val outbox = state.getJSONArray("outbox")
+        outbox.put(record)
+        state.optJSONObject("imports")?.remove(requestId)
+        try { save() } catch (error: Exception) {
+            outbox.remove(outbox.length() - 1)
+            throw error
+        }
         return JSONObject(record.toString())
     }
 
@@ -786,6 +808,7 @@ internal class StorageStore private constructor(private val context: Context) {
             .put("operation", JSONObject().put("method", "content").put("operation",
                 JSONObject().put("method", "content.receive").put("item", record.getJSONObject("content"))))
         record.put("executor", target).put("request", request).put("state", "sending")
+            .put("sent_at_ms", System.currentTimeMillis())
         save()
         return JSONObject(record.toString())
     }
@@ -805,6 +828,8 @@ internal class StorageStore private constructor(private val context: Context) {
     private fun confirmedReceipt(wire: JSONObject?, requestId: String): Boolean {
         if (wire?.optString("status") != "ok") return false
         val result = wire.optJSONObject("result") ?: return false
+        val sender = result.optJSONObject("sender") ?: return false
+        if (!sameMember(sender, state.getJSONObject("owner"))) return false
         return ExchangePolicy.confirms(requestId, result.optBoolean("found", true), result.optString("request_id"),
             if (result.isNull("item_id")) "" else result.optString("item_id"),
             result.optBoolean("persisted") || result.optString("state") == "received")
@@ -813,9 +838,22 @@ internal class StorageStore private constructor(private val context: Context) {
     @Synchronized fun completeReceiptQuery(requestId: String, response: JSONObject): JSONObject {
         val record = outbox(requestId)
         val wire = response.optJSONObject("response")
-        if (confirmedReceipt(wire, requestId)) {
-            record.put("state", "received").put("receipt", wire); save()
-        } else fail("not_found", "没有查到匹配的原回执，未重新发送。", "unknown")
+        if (!confirmedReceipt(wire, requestId))
+            fail("not_found", "没有查到匹配的原回执，未重新发送。", "unknown")
+        val result = requireNotNull(wire).getJSONObject("result")
+        val previous = record.optJSONObject("receipt")?.optJSONObject("result")
+        if (previous != null && record.optString("state") == "received") {
+            if (previous.optString("item_id") != result.getString("item_id"))
+                fail("request_conflict", "回执所属消息已变化。", "unknown")
+            // A manual check and a scheduled query may return in reverse order.
+            if (previous.optBoolean("read")) result.put("read", true)
+            if (!previous.isNull("read_at_ms")) result.put("read_at_ms", previous.getLong("read_at_ms"))
+            if (previous.optString("attachment_state") == "complete") result.put("attachment_state", "complete")
+        }
+        if (record.optString("state") != "received" || previous?.toString() != result.toString()) {
+            record.put("state", "received").put("receipt", wire)
+            save()
+        }
         return JSONObject(record.toString())
     }
 
@@ -845,6 +883,7 @@ internal class StorageStore private constructor(private val context: Context) {
 
     @Synchronized fun completeCopy(requestId: String, response: JSONObject?): JSONObject {
         val record = localTask(requestId)
+        val before = transferPhase(record)
         val wire = response?.optJSONObject("response")
         val result = wire?.optJSONObject("result")
         if (wire?.optString("status") == "ok") {
@@ -852,11 +891,13 @@ internal class StorageStore private constructor(private val context: Context) {
                 .put("job", result?.opt("job") ?: JSONObject.NULL)
         } else record.put("state", if (wire?.optJSONObject("error")?.optString("execution") == "not_started") "not_started" else "unknown")
         record.put("receipt", wire ?: JSONObject.NULL); save()
+        taskEvent(before, transferPhase(record))?.let { onEvent?.invoke(it, requestId) }
         return JSONObject(record.toString())
     }
 
     @Synchronized fun updateTask(requestId: String, response: JSONObject): JSONObject {
         val record = localTask(requestId)
+        val before = transferPhase(record)
         val wire = response.optJSONObject("response")
         if (wire?.optString("status") == "ok") {
             val result = wire.optJSONObject("result")
@@ -871,6 +912,7 @@ internal class StorageStore private constructor(private val context: Context) {
         }
         else record.put("query_error", wire?.opt("error") ?: JSONObject.NULL)
         save()
+        taskEvent(before, transferPhase(record))?.let { onEvent?.invoke(it, requestId) }
         return JSONObject(record.toString())
     }
 

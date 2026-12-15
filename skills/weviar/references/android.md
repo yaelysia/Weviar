@@ -41,7 +41,7 @@
 ## 3. 文件浏览与复制
 
 1. 使用 `list_storage_sources` 发现手机的本机授权根和远端成员来源。
-2. 用 `browse_files` 浏览目录。手机 SAF 对象使用返回的完整 `ObjectRef`；不要自行拼接 URI、document ID、root 或 grant version。
+2. 手机来源含 `object_storage: true` 时，使用该来源的 `id`、`connection` 和空路径浏览授权根。进入子目录直接复用条目的完整 `location`（包含 `object`）。若客户端的 `browse_files` 只接受路径，使用 `call_capability(id="storage.directory.browse", arguments={location: entry.location})`。不要把容量采样中的 `/data` 当成目录，也不要从显示名拼接 URI 或对象引用。目录被撤回或重新开放后，重新读取授权根。
 3. 通过 `copy_files` 创建复制任务。远端任务使用实际返回的 TaskRef、owner 和 executor；UI/Agent 不假定任务由发起节点执行。
 4. 使用 `get_task`、`get_transfer_results` 和 `get_transfer_log` 查询实际执行端状态。取消使用 `cancel_task`，accepted 仅表示请求受理。
 5. 结果未知时查询原任务，不生成新 request_id，不自动改派其他节点。明确恢复已取消或失败的原生任务时，检查 `storage.transfer.start` 的 Schema，使用原复制参数、原 `request_id` 和 `resume=true`。

@@ -119,21 +119,23 @@ internal class ExchangeSystem(private val activity: Activity, private val notify
         intent.clipData?.let { clip ->
             for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(files::add)
         }
-        val text = if (pick) "" else intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
+        val text = if (pick) "" else intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            ?: intent.clipData?.let { clip ->
+                (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).text?.toString() }.joinToString("\n")
+            }.orEmpty()
         if (files.size > 128 || files.any { it.scheme != "content" || it.authority == activity.packageName + ".exchange" }) {
             notify("请选择不超过 128 个可读取的系统文件")
             return null
         }
-        if (files.isEmpty() && text.isBlank()) { notify("没有可导入的内容"); return null }
+        ExchangePolicy.inputError(text, files.size, files.isEmpty() && ExchangePolicy.isWebLink(text.trim()))?.let {
+            notify(it)
+            return null
+        }
         return ExchangeInput(text, files.map { it.toString() }, intent.type.orEmpty())
     }
 
-    fun isLink(text: String): Boolean {
-        val uri = Uri.parse(text)
-        return uri.scheme in setOf("http", "https") && !uri.host.isNullOrBlank() && text.none { it.isWhitespace() || it.isISOControl() }
-    }
     fun browse(text: String) {
-        if (isLink(text)) launch(Intent(Intent.ACTION_VIEW, Uri.parse(text)).addCategory(Intent.CATEGORY_BROWSABLE))
+        if (ExchangePolicy.isWebLink(text)) launch(Intent(Intent.ACTION_VIEW, Uri.parse(text)).addCategory(Intent.CATEGORY_BROWSABLE))
         else notify("仅支持打开 HTTP 或 HTTPS 链接")
     }
     fun copy(text: String) {

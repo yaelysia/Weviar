@@ -35,8 +35,7 @@ pub(in crate::node) fn remaining(deadline: Instant) -> Result<Duration> {
         .context("织域连接已超时。")
 }
 
-pub(in crate::node) fn open(state: &Path, target: &str, deadline: Instant)
-    -> Result<Option<(TcpStream, u8, bool)>> {
+fn begin(state: &Path, target: &str, deadline: Instant) -> Result<Option<TcpStream>> {
     let Some((port, token)) = descriptor(state) else { return Ok(None); };
     ensure!(target.len() == 64 && target.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "织域设备地址无效。");
@@ -53,16 +52,43 @@ pub(in crate::node) fn open(state: &Path, target: &str, deadline: Instant)
     header[36..100].copy_from_slice(target.as_bytes());
     let millis = remaining(deadline)?.as_millis().clamp(1, u32::MAX as u128) as u32;
     header[100..].copy_from_slice(&millis.to_be_bytes());
-    if stream.write_all(&header).is_err() { return Ok(None); }
-    stream.set_read_timeout(Some(remaining(deadline)?))?;
-    let mut ack = [0u8; 3];
-    stream.read_exact(&mut ack).context("常驻网络端点未完成连接。")?;
+    stream.write_all(&header).context("常驻网络端点未受理连接。")?;
+    stream.set_write_timeout(None)?;
+    Ok(Some(stream))
+}
+
+fn accepted(ack: [u8; 3]) -> Result<(u8, bool)> {
     if ack[0] == b'E' { bail!("常驻网络端点无法连接目标。"); }
     ensure!(ack[0] == b'O' && matches!(ack[1], b'D' | b'R' | b'?') && matches!(ack[2], b'0' | b'1'),
         "常驻网络端点响应无效。");
+    Ok((ack[1], ack[2] == b'1'))
+}
+
+pub(in crate::node) fn open(state: &Path, target: &str, deadline: Instant)
+    -> Result<Option<(TcpStream, u8, bool)>> {
+    let Some(mut stream) = begin(state, target, deadline)? else { return Ok(None) };
+    stream.set_read_timeout(Some(remaining(deadline)?))?;
+    let mut ack = [0u8; 3];
+    stream.read_exact(&mut ack).context("常驻网络端点未完成连接。")?;
+    let (path, reused) = accepted(ack)?;
     stream.set_read_timeout(None)?;
-    stream.set_write_timeout(None)?;
-    Ok(Some((stream, ack[1], ack[2] == b'1')))
+    Ok(Some((stream, path, reused)))
+}
+
+/// Only local file, socket ownership and header setup run on a blocking thread.
+/// Dropping the async ACK wait closes the socket and cancels the broker dial.
+pub(crate) async fn open_native(state: &Path, target: &str, deadline: tokio::time::Instant)
+    -> Result<Option<(tokio::net::TcpStream, u8, bool)>> {
+    use tokio::io::AsyncReadExt;
+    let (state, target) = (state.to_owned(), target.to_owned());
+    let start = tokio::task::spawn_blocking(move || begin(&state, &target, deadline.into_std()));
+    let Some(stream) = tokio::time::timeout_at(deadline, start).await??? else { return Ok(None) };
+    stream.set_nonblocking(true)?;
+    let mut stream = tokio::net::TcpStream::from_std(stream)?;
+    let mut ack = [0u8; 3];
+    tokio::time::timeout_at(deadline, stream.read_exact(&mut ack)).await??;
+    let (path, reused) = accepted(ack)?;
+    Ok(Some((stream, path, reused)))
 }
 
 #[cfg(test)]

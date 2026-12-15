@@ -18,7 +18,7 @@ internal object AndroidNavigation {
     private val pages = listOf(
         Page("device", "设备", MainActivity::class.java),
         Page("storage", "存储", StorageActivity::class.java),
-        Page("exchange", "收发", ExchangeActivity::class.java),
+        Page("exchange", "消息", ExchangeActivity::class.java),
         Page("settings", "设置", SettingsActivity::class.java),
     )
 
@@ -79,7 +79,7 @@ internal object AndroidNavigation {
         val badge = activity.window.decorView.findViewWithTag<android.widget.TextView>("exchange-unread") ?: return
         badge.visibility = if (count > 0) View.VISIBLE else View.GONE
         badge.text = if (count > 99) "99+" else count.toString()
-        ((badge.parent as View).parent as View).contentDescription = if (count > 0) "收发，$count 条未读" else "收发"
+        ((badge.parent as View).parent as View).contentDescription = if (count > 0) "消息，$count 条未读" else "消息"
     }
 
     fun setDetailContent(activity: Activity, content: View) {

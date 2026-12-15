@@ -92,3 +92,155 @@ pub async fn read_native<R: AsyncRead + Unpin>(io: &mut R) -> Result<NativeTunne
     header.validate()?;
     Ok(header)
 }
+
+/// Race transport establishment only. The caller sends exactly one signed
+/// challenge / TLS handshake and never passes a business operation here.
+pub async fn open_path<T>(
+    primary: impl std::future::Future<Output=Result<T>>,
+    alternatives: &[MemberRef],
+    dial: impl AsyncFn(&MemberRef) -> Result<T>,
+) -> Result<(T,Option<MemberRef>)> {
+    use std::time::Duration;
+    use tokio::time::{sleep,timeout};
+    if alternatives.is_empty() { return Ok((primary.await?,None)); }
+    tokio::pin!(primary);
+    let mut failure = None;
+    tokio::select! {
+        biased;
+        result = &mut primary => match result {
+            Ok(stream) => return Ok((stream,None)),
+            Err(error) => failure = Some(error),
+        },
+        _ = sleep(Duration::from_secs(3)) => {}
+    }
+    for relay in alternatives.iter().take(2) {
+        let alternate = timeout(Duration::from_secs(8),dial(relay));
+        tokio::pin!(alternate);
+        let result = tokio::select! {
+            biased;
+            result = &mut primary, if failure.is_none() => match result {
+                Ok(stream) => return Ok((stream,None)),
+                Err(error) => { failure = Some(error); alternate.await }
+            },
+            result = &mut alternate => result,
+        };
+        if let Ok(Ok(stream)) = result { return Ok((stream,Some(relay.clone()))); }
+    }
+    match failure {
+        Some(error) => Err(error.context("目标及备用成员均未能建立连接")),
+        None => Ok((primary.await?,None)),
+    }
+}
+
+/// Only currently enrolled desktops can forward WVR1. Never let a fixed pair
+/// of unreachable members monopolise every retry.
+pub fn relay_candidates(profiles:&[crate::identity::Profile], local:&MemberRef, target:&MemberRef,
+    rotation:usize) -> Vec<MemberRef> {
+    let mut peers:Vec<_> = profiles.iter().filter(|p| p.ssh_access.is_some()
+        && p.native_access.is_some() && p.endpoint != local.endpoint && p.endpoint != target.endpoint)
+        .map(MemberRef::from).collect();
+    let count = peers.len();
+    if count > 1 { peers.rotate_left(rotation % count); }
+    peers.truncate(2);
+    peers
+}
+
+pub async fn authenticate_relay<S:AsyncRead+AsyncWrite+Unpin>(
+    stream:&mut S, source:&MemberRef, relay:&MemberRef, destination:&MemberRef,
+    sign:impl FnOnce(&[u8])->Result<String>,
+) -> Result<()> {
+    let route = RelayRoute { source:source.clone(), relay:relay.clone(), destination:destination.clone(),
+        nonce:crate::membership::nonce()? };
+    route.validate()?;
+    stream.write_all(&RELAY_MAGIC).await?;
+    write_frame(stream,&route,HEADER_LIMIT).await?;
+    let challenge:RelayChallenge = read_frame(stream,HEADER_LIMIT).await?;
+    ensure!(hex_id(&challenge.nonce,64),"中转挑战无效。");
+    crate::identity::verify(&relay.member,&relay_transcript("relay",&route,&challenge.nonce)?,&challenge.signature)?;
+    let transcript = relay_transcript("source",&route,&challenge.nonce)?;
+    let signature = sign(&transcript)?;
+    crate::identity::verify(&source.member,&transcript,&signature)?;
+    write_frame(stream,&signature,HEADER_LIMIT).await?;
+    ensure!(read_frame::<bool,_>(stream,16).await?,"成员未受理原生中转。");
+    Ok(())
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use crate::identity::SigningIdentity;
+    use std::time::Duration;
+
+    fn member(id:u8,key:&SigningIdentity)->MemberRef {
+        MemberRef { endpoint:format!("{id:02x}").repeat(32),
+            incarnation:format!("{id:02x}").repeat(16),member:key.member() }
+    }
+
+    #[tokio::test(start_paused=true)]
+    async fn fast_primary_avoids_extra_dials_and_slow_primary_can_still_win() {
+        let relay=member(1,&SigningIdentity::generate().unwrap());
+        let peers=std::slice::from_ref(&relay);
+        let primary=async { Ok(1) };
+        assert_eq!(open_path(primary,peers,async |_|panic!("unexpected dial")).await.unwrap(),(1,None));
+        let primary=async { tokio::time::sleep(Duration::from_secs(4)).await; Ok(2) };
+        let result=open_path(primary,peers,async |_| {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(3)
+        }).await.unwrap();
+        assert_eq!(result,(2,None));
+        let start=tokio::time::Instant::now();
+        let result=open_path(std::future::pending(),peers,async |_|Ok(4)).await.unwrap();
+        assert_eq!(result,(4,Some(relay)));
+        assert_eq!(start.elapsed(),Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused=true)]
+    async fn failed_target_and_stalled_first_member_do_not_consume_the_whole_budget() {
+        let key=SigningIdentity::generate().unwrap();
+        let peers=[member(1,&key),member(2,&key)];
+        let start=tokio::time::Instant::now();
+        let (stream,via)=open_path(async {anyhow::bail!("unavailable")},&peers,async |peer|{
+            if peer==&peers[0] { std::future::pending::<()>().await; }
+            Ok(7)
+        }).await.unwrap();
+        assert_eq!((stream,via),(7,Some(peers[1].clone())));
+        assert_eq!(start.elapsed(),Duration::from_secs(8));
+    }
+
+    #[tokio::test]
+    async fn relay_validates_both_members_before_native_bytes() -> Result<()> {
+        let a=SigningIdentity::generate()?;
+        let b=SigningIdentity::generate()?;
+        let destination=member(3,&SigningIdentity::generate()?);
+        for bad in [false,true] {
+            let (mut client, mut server)=tokio::io::duplex(4096);
+            let peer=async {
+                let mut magic=[0;4];
+                server.read_exact(&mut magic).await?;
+                assert_eq!(magic,RELAY_MAGIC);
+                let route:RelayRoute=read_frame(&mut server,HEADER_LIMIT).await?;
+                assert_eq!(route.destination,destination);
+                let nonce=crate::membership::nonce()?;
+                let key=if bad {&a} else {&b};
+                let signature=key.sign(&relay_transcript("relay",&route,&nonce)?);
+                write_frame(&mut server,&RelayChallenge{nonce:nonce.clone(),signature},HEADER_LIMIT).await?;
+                if !bad {
+                    let signature:String=read_frame(&mut server,HEADER_LIMIT).await?;
+                    crate::identity::verify(&a.member(),&relay_transcript("source",&route,&nonce)?,&signature)?;
+                    write_frame(&mut server,&true,16).await?;
+                }
+                Ok::<_,anyhow::Error>(())
+            };
+            let source=member(1,&a);
+            let relay=member(2,&b);
+            let call=authenticate_relay(&mut client,&source,&relay,&destination,|msg|{
+                assert!(!bad);
+                Ok(a.sign(msg))
+            });
+            let (result,checked)=tokio::join!(call,peer);
+            checked?;
+            assert_eq!(result.is_err(),bad);
+        }
+        Ok(())
+    }
+}

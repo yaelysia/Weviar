@@ -12,5 +12,19 @@ class WeviarApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         NativeBootstrap.initialize(applicationContext)
+        val notices = StorageNotices(applicationContext)
+        runCatching { notices.register() }
+        StorageStore.onEvent = notices::enqueue
+    }
+}
+
+/** Do not touch the system accessibility grant or the user's local stop switch. */
+class PackageUpdatedReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: android.content.Intent) {
+        if (intent.action == android.content.Intent.ACTION_MY_PACKAGE_REPLACED) {
+            AndroidUpdater.apk(context).delete()
+            runCatching { CoreService.restoreContinuous(context) }
+            // If the OEM blocks background start, the next visible bind retries.
+        }
     }
 }

@@ -184,10 +184,10 @@ class ComputerUseActivity : Activity() {
         permission.subtitle.text = when {
             !granted -> "在系统中启用「织域手机控制」"
             connected -> "系统授权已生效，服务已连接"
-            else -> "已授权，等待无障碍服务连接"
+            else -> "已授权，等待系统重新绑定服务。长时间未连接时请检查系统限制。"
         }
         screenState.subtitle.text = "${if (state.optBoolean("interactive")) "亮屏" else "屏幕已关闭"} · ${if (state.optBoolean("locked")) "已锁定" else "未锁定"}"
-        serviceState.subtitle.text = if (connected) "服务已连接" else if (granted) "已授权，等待连接" else "尚未获得系统授权"
+        serviceState.subtitle.text = if (connected) "服务已连接" else if (granted) "已授权，等待系统连接" else "尚未获得系统授权"
         sessionState.subtitle.text = when {
             active -> sessionDescription(session!!, snapshot) + if (busy) " · 正在执行操作" else ""
             busy -> "已暂停 · 等待当前系统操作结束"

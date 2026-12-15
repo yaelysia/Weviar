@@ -134,7 +134,7 @@ const storageView = (() => {
     const same = (a, b) => samePath(a, b) && a.connection === b.connection;
     const findSource = pane => sources.find(item => item.id === pane?.location.source);
     const boundSource = source => source?.kind === 'peer' || source?.kind === 'native' || source?.id.startsWith('cloud/');
-    const defaultLocation = source => ({source: source.id, path: source.path,
+    const defaultLocation = source => ({source: source.id, path: source.object_storage ? '' : source.path,
         ...(boundSource(source) ? {connection: source.connection} : {})});
     const validLocation = (location, project = false) => {
         const source = (project ? deviceSnapshot : sources)?.find(item => item.id === location?.source);
@@ -638,6 +638,8 @@ const storageView = (() => {
 
     function annotateDevices(list, panel) {
         return list.map(source => {
+            // Android capacity rows describe a partition, never an authorized root.
+            if (source.object_storage) return {...source, path:'', volumes:[], baseRoots:[], roots:[], shortcuts:[]};
             if (source.kind === 'remote') return source;
             const peer = source.id.startsWith('peer/') ? panel?.peers?.find(p => 'peer/' + p.endpoint === source.id) : null;
             const sample = source.kind === 'local' ? panel?.local_resources : peer?.result?.resources || peer?.last_resources;
@@ -813,7 +815,7 @@ const storageView = (() => {
             rail.append(head);
         }
         function nav(source, path, label, image, child = false, hint = '', expand = false) {
-            const location = {...defaultLocation(source), path};
+            const location = source.object_storage ? defaultLocation(source) : {...defaultLocation(source), path};
             const row = button('', () => {
                 if (window.matchMedia('(max-width: 700px)').matches) setRailOpen(false);
                 navigate(active, location);
@@ -855,7 +857,7 @@ const storageView = (() => {
         rail.append(create('div', '', 'navdivider'));
         heading('设备与磁盘卷', true);
         for (const source of sources.filter(item => item.kind !== 'remote')) {
-            const roots = source.roots || [];
+            const roots = source.object_storage ? [] : source.roots || [];
             if(!initializedRoots && source.kind==='peer' && active?.location.source!==source.id)collapsedRoots.add(source.id);
             nav(source, source.path, source.name, 'computer', false,
                 source.kind === 'local' ? '当前设备' : statusLabels[source.status], roots.length > 0);
@@ -1059,6 +1061,13 @@ const storageView = (() => {
     function drawFiles(pane) {
         const {area} = pane.dom;
         area.replaceChildren();
+        if (pane.result?.object_storage && !pane.location.object && !pane.query &&
+            !pane.error && findSource(pane)?.platform === 'android') {
+            const shared = pane.result.entries.some(row => row.system_directory && row.enabled && row.granted);
+            area.append(create('div', shared
+                ? '仅显示手机已开放的目录。可在手机「织域 → 存储 → 开放目录」管理授权。'
+                : '想访问手机里的其他文件？在手机「织域 → 存储」点「向织域开放手机文件夹」，选好后在这里刷新。', 'phone-folders'));
+        }
         if (!pane.result?.entries.length) {
             const box = create('div', '', 'empty');
             const message = pane.loading ? '正在读取目录…' : pane.error || (pane.query ? '没有匹配的项目' : '此文件夹为空');
@@ -1646,6 +1655,10 @@ const storageView = (() => {
         if(!loadedSources||!active){pendingLocation={source:id,path,connection,nativePath};return;}
         const source=sources.find(s=>s.id===id);if(!source){notify('该存储位置当前不可用。','warn');return;}
         if(connection && source.connection!==connection){notify('此设备连接已变更，请重新选择目录。','warn');return;}
+        if (source.object_storage) {
+            navigate(active, defaultLocation(source));
+            return;
+        }
         let target=path;
         if(!nativePath && target!=null && source.kind==='peer' && source.platform==='windows'){
             target=String(target).replace(/\\/g,'/');if(/^[a-z]:/i.test(target))target='/'+target;

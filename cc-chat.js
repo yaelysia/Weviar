@@ -410,7 +410,7 @@ async function sendChat(command){
             $('send-state').textContent='草稿有改动，请确认后发送';
             return;
         }
-        if(!panel.inert){
+        if(!panel.inert&&!view.ready){
             $('send-state').textContent='请先完成原生交互，再发送草稿';
             return;
         }
@@ -433,6 +433,7 @@ async function sendChat(command){
             view.automatic=true;
             $('send-state').textContent='已交给 Claude Code';
         }else{
+            if(!panel.inert)hideNative(false);
             if(saved&&editor.value===text){editor.value='';rememberDraft()}
             $('send-state').textContent=saved?'已送入终端，等待原生会话确认':'浏览器无法保存，请保留草稿并核对原生记录';
             renderPending(view);$('empty').hidden=true;

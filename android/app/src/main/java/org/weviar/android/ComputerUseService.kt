@@ -47,6 +47,7 @@ class ComputerUseService : AccessibilityService() {
     private val screenshotTimeouts = mutableSetOf<Runnable>()
     private val observations = LinkedHashMap<String, Observation>()
     private var events = 0L
+    private val eventDemand = ControlEventDemand(::updateEventSubscription)
     @Volatile private var active: Work? = null
     private data class Target(val window: Int, val path: List<Int>, val signature: String)
     private data class BackgroundWindow(val bounds: Rect, val behindActive: Boolean)
@@ -86,17 +87,17 @@ class ComputerUseService : AccessibilityService() {
     }
 
     override fun onServiceConnected() {
+        super.onServiceConnected()
         instance = this
-        updateEventSubscription()
+        eventDemand.stop(reconnected = true)
         accessibilityButtonController.registerAccessibilityButtonCallback(stopButton, main)
         ComputerUse.changed()
     }
 
-    // The OS grant can outlive local sharing. Stop requesting window data while paused.
-    internal fun updateEventSubscription() {
-        if (Looper.myLooper() != main.looper) { main.post { updateEventSubscription() }; return }
+    // Neither a grant nor an idle control session needs a stream of UI changes.
+    private fun updateEventSubscription(requested: Boolean) {
         if (destroyed || instance !== this) return
-        val enabled = ComputerUse.sharing(this)
+        val enabled = requested && ComputerUse.sharing(this)
         val info = serviceInfo ?: return
         val windows = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
         info.flags = if (enabled) info.flags or windows else info.flags and windows.inv()
@@ -114,6 +115,15 @@ class ComputerUseService : AccessibilityService() {
         super.onConfigurationChanged(newConfig)
         observations.clear()
     }
+    override fun onUnbind(intent: android.content.Intent): Boolean {
+        if (instance === this) {
+            instance = null
+            stopPending()
+            observations.clear()
+            ComputerUse.changed()
+        }
+        return super.onUnbind(intent)
+    }
     override fun onDestroy() {
         destroyed = true
         stopPending()
@@ -129,6 +139,7 @@ class ComputerUseService : AccessibilityService() {
     internal fun stopPending() {
         active?.cancelled?.set(true)
         main.post {
+            eventDemand.stop()
             observations.clear()
             active?.let {
                 // Android exposes no cancellation token. Keep the actual callback
@@ -151,10 +162,20 @@ class ComputerUseService : AccessibilityService() {
 
     internal fun handle(request: JSONObject, valid: () -> Boolean, done: (JSONObject) -> Unit) {
         val delivered = AtomicBoolean(false)
-        val once: (JSONObject) -> Unit = { result -> if (delivered.compareAndSet(false, true)) done(result) }
+        val token = Any()
+        val once: (JSONObject) -> Unit = { result ->
+            if (delivered.compareAndSet(false, true)) {
+                try {
+                    eventDemand.finish(token)
+                } finally {
+                    done(result)
+                }
+            }
+        }
         main.post {
             try {
                 checkRequest(request, valid)
+                eventDemand.begin(token)
                 when (request.getJSONObject("operation").getString("method")) {
                     "inspect" -> inspect(request, request.getJSONObject("operation"), once)
                     "execute" -> execute(request, valid, once)

@@ -127,6 +127,7 @@
 #storage-view .current-volume .stale { color: var(--warn) }
 #storage-view .quota-shortcut { padding: 2px 6px; margin-left: auto; font-size: 12px; color: var(--selected-ink) }
 #storage-view .filearea { flex: 1; min-height: 0; position: relative; overflow: auto }
+#storage-view .phone-folders { margin: 10px 12px 4px; color: var(--ink-muted); font-size: 12px; line-height: 1.6 }
 #storage-view .filetable { padding: 0 6px 10px }
 #storage-view :is(.table-head,.filerow) { display: grid; align-items: center; gap: 8px; padding: 0 10px; grid-template-columns: minmax(100px,1fr) minmax(64px,110px) minmax(56px,82px) minmax(85px,160px) }
 #storage-view .table-head { height: 34px; position: sticky; top: 0; z-index: 2; background: var(--surface); color: var(--ink-muted); border-bottom: 1px solid var(--line); font-size: 12px }

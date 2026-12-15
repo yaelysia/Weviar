@@ -105,6 +105,14 @@ async function exerciseNode() {
     await until(() => !$id('mesh-settings').disabled, 'node snapshot not rendered');
     const nav = $id('workspace-tabs');
     check(!$id('overview-view').hidden && $id('device-view').hidden, 'overview is not a separate initial workspace');
+    const proof = {...peer, last_checked:'2000-01-01T00:00:00Z', result:null,
+        confirmed_at:new Date().toISOString(), confirmed_via:'messages', last_resources:{sampled_at:1}};
+    eventStream.send('snapshot', {...panel, peers:[proof]});
+    check($id('overview-view').textContent.includes('消息可用'), '近期认证成功被旧探测覆盖');
+    const deviceRow = [...$id('overview-view').querySelectorAll('tr')].find(row => row.textContent.includes('消息可用'));
+    check(deviceRow?.classList.contains('stale-row') && !deviceRow.textContent.includes('直连'), '过期资源或路径被当成当前采样');
+    eventStream.send('snapshot', {...panel, peers:[{...proof,confirmed_at:'2000-01-01T00:00:00Z'}]});
+    check(!$id('overview-view').textContent.includes('消息可用'), '过期业务响应仍被当成在线');
     eventStream.send('snapshot', panel);
     failReads = true;
     await load();
@@ -611,8 +619,15 @@ async function exerciseClaude() {
     menu=true;screenRevision++;refreshScreen();
     await until(()=>!byId('native-panel').inert&&byId('translation').textContent.includes('模型选择'),'原生菜单没有中文说明');
     if(byId('native-panel').getBoundingClientRect().bottom>byId('message-form').getBoundingClientRect().top)throw Error('原生菜单覆盖输入框');
+    editor.value='菜单结束后再发';editor.dispatchEvent(new Event('input'));
+    await sendChat();
+    if(submissions.length!==2||!editor.value)throw Error('菜单未结束时提交了消息');
     menu=false;screenRevision++;refreshScreen();
     await until(()=>byId('native-panel').inert,'菜单结束后没有回到聊天');
+    byId('show-terminal').click();
+    await sendChat();
+    if(submissions.length!==3||submissions[2].text!=='菜单结束后再发'||!byId('native-panel').inert)
+        throw Error('仅展开原生面板时，空闲提示符仍阻止聊天发送');
     byId('show-terminal').click();
     let release;
     holdWrite=new Promise(resolve=>{release=resolve});
@@ -859,7 +874,8 @@ async function exerciseManagement() {
 
 function browserCheck(t, file, exercise, claude = false, narrow = false) {
     const bins = process.env.CHROME_BIN ? [process.env.CHROME_BIN] : ['google-chrome','chromium','chromium-browser'];
-    const chrome = bins.find(bin => spawnSync(bin,['--version'],{encoding:'utf8'}).status === 0);
+    const chrome = bins.find(bin => process.platform === 'win32' && path.isAbsolute(bin)
+        ? fs.existsSync(bin) : spawnSync(bin,['--version'],{encoding:'utf8'}).status === 0);
     assert.ok(chrome, 'Chrome or Chromium required');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(),'wevia-console-ui-'));
     t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
@@ -1351,3 +1367,86 @@ async function exerciseConsoleFeedback() {
     check(!error.isConnected, '后台产生的错误通知没有在展示后正常消失');
 }
 test('公共确认、命令面板及通知在窄屏、叠层和后台恢复时保持可用', t=>browserCheck(t,'nodes.html',exerciseConsoleFeedback,false,true));
+
+async function exerciseMessages() {
+    const ui = name => document.getElementById('messages-' + name);
+    const tick = ms => new Promise(r=>setTimeout(r, ms));
+    const check = (condition, title) => { if (!condition) throw Error(title); };
+    const peer = {endpoint:'a'.repeat(64),member:'fixture',incarnation:'v1'};
+    const owner = {endpoint:'desk',member:'desktop',incarnation:'v1'};
+    const other = {...peer,endpoint:'b'.repeat(64)};
+    const fixture = {enabled:true,owner,skipped:1,peers:[{name:'测试手机',id:peer.endpoint,connection:'one',member:peer,phone:true},
+        {name:'备用机',id:other.endpoint,connection:'two',member:other,phone:true}],
+        messages:[{id:'in',peer,read:false,time:Date.now(),item:{kind:'text',text:'<b>hello</b>'},incoming:true,delivery:'received'}]};
+    let sends=0, queries=0, sent, delayPicker = false, releasePicker;
+    window.EventSource = class {addEventListener(){} close(){}};
+    window.fetch = async (_,options={}) => {
+        const p = JSON.parse(options.body || '{}');
+        let result = {};
+        if (!p.action) result = {local:{name:'Desk',platform:'linux',capabilities:[]},csrf:'fixture',peers:[],directory:[]};
+        if (p.action === 'messages-list') result=fixture;
+        if (p.action === 'messages-read') fixture.messages[0].read=true;
+        if (p.action === 'storage-sources') {
+            if (delayPicker) await new Promise(resolve => { releasePicker = resolve; });
+            result={sources:[{id:'local',path:'/fixtures',kind:'local',roots:['/','/fixtures']}]};
+        }
+        if (p.action === 'storage-browse') result={path:'/fixtures',entries:[{name:'photo.png',path:'/fixtures/photo.png'}]};
+        if (p.action === 'messages-send') {
+            sends++;sent=p;
+            if (sends > 1) throw new Error('synthetic timeout');
+            fixture.messages.push({id:p.request_id,peer,incoming:false,item:{kind:'files',text:p.text,files:[{}]},
+                files:[{name:'photo.png'}],time:Date.now(),attachment:'pending',delivery:'received'});
+        }
+        if (p.action === 'messages-receipt') {
+            check(p.request_id===sent.request_id && p.connection==='one','Wrong receipt binding');
+            queries++;
+            fixture.messages[1].attachment='complete';
+            fixture.messages[1].read=true;
+        }
+        return new Response(JSON.stringify(result),{status:200});
+    };
+    for(let i=0;i<80 && !document.querySelector('[data-key="messages"] button');i++)await tick(20);
+    document.querySelector('[data-key="messages"] button').click();
+    await tick(100);
+    check(ui('warning').textContent.includes('1 条') && ui('send').disabled,'Missing skipped record or empty-send guard');
+    const select = name => [...ui('nav').querySelectorAll('button')].find(b=>b.textContent.includes(name)).click();
+    const type = value => {ui('input').value=value;ui('input').dispatchEvent(new Event('input'));};
+    type('草稿');
+    delayPicker = true;
+    ui('attach').click();
+    await tick(80);
+    select('备用机');
+    releasePicker();
+    await tick(80);
+    check(!ui('picker').open && !ui('input').value,'Delayed picker or draft reached a different peer');
+    delayPicker = false;
+    select('测试手机');
+    check(ui('input').value==='草稿','Lost per-member draft');
+    check(ui('feed').textContent.includes('<b>hello</b>') && !ui('feed').querySelector('b'),'Text must not inject markup');
+    [...ui('feed').querySelectorAll('button')].find(b=>b.textContent==='标为已读').click();
+    await tick(80);
+    check(ui('feed').textContent.includes('已读'),'Missing read confirmation');
+    ui('attach').click();await tick(80);
+    check(ui('roots').children.length===2,'Missing local drive picker');
+    ui('entries').querySelector('button').click();
+    type('测'.repeat(2800));
+    check(ui('send').disabled && ui('size').textContent.includes('8 KiB'),'Ignored UTF-8 attachment caption limit');
+    type('fixture');
+    ui('send').click();await tick(100);
+    check(sent.owner.incarnation === owner.incarnation,'Lost local ownership');
+    check(sent.device===peer.endpoint && sent.files[0].path==='/fixtures/photo.png' && sent.text==='fixture','Wrong recipient or file');
+    check(ui('feed').textContent.includes('准备接收'),'Premature file delivery');
+    await tick(5000);
+    check(sends===1 && queries===1 && ui('feed').textContent.includes('对端已保存 · 已读'),'Missing automatic receipt or duplicate send');
+    type('测试超时');
+    ui('send').click();await tick(100);
+    const firstAttempt=sent.request_id;
+    ui('send').click();await tick(100);
+    check(sends===3 && sent.request_id===firstAttempt,'Retry created a duplicate journal slot');
+    fixture.owner={...owner,incarnation:'v2'};
+    ui('refresh').click();await tick(100);
+    check(!ui('input').value,'Draft leaked across local memberships');
+    check(document.documentElement.scrollWidth<=innerWidth+1,'Messages overflowed viewport');
+}
+test('消息页绑定设备并自动查询原文件回执，不重发',t=>browserCheck(t,'nodes.html',exerciseMessages));
+test('消息页在窄屏保留可用的会话与发送操作',t=>browserCheck(t,'nodes.html',exerciseMessages,false,true));

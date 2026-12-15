@@ -317,7 +317,10 @@ class MainActivity : Activity() {
         val connected = service != null
         val networkLabel = when {
             network == null -> "网络状态读取中"
+            !network.optBoolean("supported", true) -> "系统网络状态不可用"
             !network.optBoolean("available") -> "等待默认网络"
+            network.optBoolean("blocked") -> "系统已限制后台联网"
+            network.optBoolean("suspended") -> "网络已暂停，等待恢复"
             network.isNull("validated") -> "网络可用，互联网状态读取中"
             network.optBoolean("validated") -> "网络可用"
             else -> "网络可用，互联网尚未验证"

@@ -4,10 +4,10 @@ use super::Node;
 use crate::node::{self, mesh};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::{net::TcpStream, path::PathBuf, process::{Command, Stdio}, sync::{Arc, Mutex, OnceLock, Weak}, time::{Duration, Instant}};
+use std::{net::TcpStream, path::PathBuf, sync::{Arc, Mutex, OnceLock, Weak}, time::{Duration, Instant}};
 use weviar_core::{identity::MemberRef,
-    rpc::{self, Dispatcher, ErrorCode, ReadContext, ReadFuture, ReadOnlyHandler, RpcClient, RpcError, RpcOperation, RpcRequest, RpcResponse},
-    tls::{validate_native_access, NativeCredentials, NativeTls, NativeTrust}, tunnel::{self, NativeTunnel}};
+    rpc::{self, Dispatcher, ErrorCode, ReadContext, ReadFuture, ReadOnlyHandler, RpcError, RpcOperation},
+    tls::{validate_native_access, NativeCredentials, NativeTls, NativeTrust}, tunnel::NativeTunnel};
 
 struct ContextState {
     digest: String,
@@ -18,14 +18,16 @@ struct ContextState {
 }
 
 pub(super) struct NativeRuntime {
+    pub(super) apk: node::update::android::Provider,
     enable: Mutex<()>,
     context: Mutex<Option<ContextState>>,
+    pub(super) message_commit: Mutex<()>,
     pub(super) storage: Mutex<Option<(MemberRef, Arc<weviar_core::storage::StorageDispatcher>)>>,
     executor: OnceLock<std::result::Result<tokio::runtime::Runtime, String>>,
 }
 
 impl NativeRuntime {
-    pub fn new() -> Self { Self { enable: Mutex::new(()), context: Mutex::new(None), storage: Mutex::new(None), executor: OnceLock::new() } }
+    pub fn new() -> Self { Self { message_commit: Mutex::new(()), apk: Default::default(), enable: Mutex::new(()), context: Mutex::new(None), storage: Mutex::new(None), executor: OnceLock::new() } }
     fn executor(&self) -> Result<&tokio::runtime::Runtime> {
         self.executor.get_or_init(|| tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2).thread_name("weviar-native").enable_all().build().map_err(|e|e.to_string()))
@@ -100,7 +102,7 @@ impl Node {
 
     /// Device discovery is a read-only native operation under this node's
     /// existing OS account. Pigeons still owns the desktop transport.
-    pub(crate) fn probe_native_member(&self, target: &MemberRef) -> Result<Value> {
+    pub(crate) fn probe_native_member(&self, target: &MemberRef, generation:&str) -> Result<Value> {
         target.validate()?;
         ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p) == *target
             && p.native_access.is_some()), "目标原生成员已失效。");
@@ -110,48 +112,9 @@ impl Node {
             return Ok(json!({"unavailable":"local_native_disabled","native_connected":null,
                 "node":null,"message":"本机尚未启用原生接入。","route":"native"}));
         }
-        let (tls, trust, local) = self.native_context()?;
-        let binary = self.transport.ensure()?;
         let started = Instant::now();
-        let status = self.native_runtime.executor()?.block_on(async {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-            let mut command = Command::new(binary);
-            node::transport::quiet(command.args(["fly", "--stdio", &target.endpoint]))
-                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-            let mut child = tokio::process::Command::from(command).kill_on_drop(true).spawn()?;
-            let input = child.stdin.take().context("原生连接缺少输入。")?;
-            let output = child.stdout.take().context("原生连接缺少输出。")?;
-            let result = tokio::time::timeout_at(deadline, async {
-                let mut stream = tokio::io::join(output, input);
-                tunnel::write_native(&mut stream, &NativeTunnel { version:1, source:local, target:target.clone() }).await?;
-                let authenticated = tls.connect_until(stream, target, deadline).await?;
-                let mut client = RpcClient::connect(authenticated, trust).await?;
-                let request = RpcRequest::new(format!("probe-{}", weviar_core::membership::nonce()?),
-                    RpcOperation::DeviceStatus, Duration::from_secs(15));
-                match client.call(request).await? {
-                    RpcResponse::Ok { result, .. } => Ok::<_, anyhow::Error>(result),
-                    RpcResponse::Error { error, .. } => Err(error.into()),
-                }
-            });
-            tokio::pin!(result);
-            let mut refresh = tokio::time::interval(Duration::from_secs(1));
-            let value = loop {
-                tokio::select! {
-                    result = &mut result => break result.map_err(|_|anyhow!("原生设备状态探测超时。")).and_then(|value|value),
-                    _ = refresh.tick() => {
-                        if let Err(error) = self.native_context().and_then(|_| {
-                            ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p) == *target), "目标成员已退役。");
-                            Ok(())
-                        }) { break Err(error); }
-                    }
-                }
-            };
-            // This child serves one bounded read. Reap it after success as well
-            // as failure; cancelled futures also retain kill_on_drop.
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            value
-        })?;
+        let status = self.peers.native_request(target, generation,
+            &format!("probe-{}", weviar_core::membership::nonce()?),json!({"method":"device.status"}))?;
         native_probe_result(target, status, started.elapsed())
     }
 
@@ -242,6 +205,7 @@ fn capabilities() -> Vec<Value> {
     vec![json!({"id":"device.status","description":"读取所属节点基础状态","read_only":true}),
         json!({"id":"capabilities.list","description":"查询原生入口能力","read_only":true}),
         json!({"id":"capabilities.describe","description":"读取原生能力说明","read_only":true}),
+        json!({"id":"storage.android_release","description":"为手机提供官方稳定版 APK","read_only":true}),
         json!({"id":"storage.roots","description":"读取本机授权存储来源","read_only":true}),
         json!({"id":"storage.list","description":"浏览原生存储对象","read_only":true}),
         json!({"id":"storage.stat","description":"查询原生存储对象","read_only":true}),

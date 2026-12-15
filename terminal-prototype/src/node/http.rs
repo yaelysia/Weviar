@@ -135,6 +135,8 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/storage.css" => ("storage.css", "text/css"),
         "/resources.css" => ("resources.css", "text/css"),
         "/storage.js" => ("storage.js", "application/javascript"),
+        "/messages.js" => ("messages.js", "application/javascript"),
+        "/messages.css" => ("messages.css", "text/css"),
         "/management.js" => ("management.js", "application/javascript"),
         _ => return None,
     })
@@ -259,7 +261,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
         Ok(v) => v,
         Err(e) => return reject(400, e),
     };
-    if path == "/api/nodes" && data["action"] != "android-control"
+    if path == "/api/nodes" && data["action"] != "android-control" && data["action"] != "messages-send"
         && header(h, "content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) > SMALL {
         return reject(400, "请求长度无效。");
     }
@@ -342,6 +344,8 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
                     | "storage-sources"
                     | "storage-cloud-summary"
                     | "storage-cloud-capacity"
+                    | "messages-list"
+                    | "messages-receipt"
                     | "update-catalog"
                     | "update-distribution-status"
             )

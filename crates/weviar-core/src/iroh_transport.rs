@@ -11,6 +11,7 @@ use std::{io, net::SocketAddr, pin::Pin, task::{Context as TaskContext, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+pub const MULTI_ALPN: &[u8] = b"/weviar/pigeons/1";
 pub const PIGEONS_ALPN: &[u8] = b"/pigeons/0";
 
 const DIAGNOSTIC_ADDRESS_LIMIT: usize = 16;
@@ -60,7 +61,7 @@ pub async fn bind(secret: [u8; 32], direct_only: bool) -> Result<Endpoint> {
     } else {
         relay_proxy(Endpoint::builder(presets::N0), std::env::var_os("WEVIAR_RELAY_PROXY"))?
     };
-    Ok(builder.secret_key(SecretKey::from_bytes(&secret)).alpns(vec![PIGEONS_ALPN.to_vec()])
+    Ok(builder.secret_key(SecretKey::from_bytes(&secret)).alpns(vec![MULTI_ALPN.to_vec(), PIGEONS_ALPN.to_vec()])
         .bind().await?)
 }
 
@@ -94,8 +95,14 @@ pub async fn dial(endpoint: &Endpoint, hint: &DialHint) -> Result<Connection> {
 }
 
 pub(crate) async fn dial_observed<F>(endpoint: &Endpoint, hint: &DialHint,
-    mut observe: F) -> Result<Connection>
+    observe: F) -> Result<Connection>
 where F: FnMut(DialObservation)
+{
+    dial_protocol(endpoint, hint, false, observe).await
+}
+
+pub(crate) async fn dial_protocol(endpoint: &Endpoint, hint: &DialHint, multi: bool,
+    mut observe: impl FnMut(DialObservation)) -> Result<Connection>
 {
     let address = hint.endpoint_addr()?;
     let expected = address.id;
@@ -108,7 +115,12 @@ where F: FnMut(DialObservation)
     // Connecting handle. Awaiting that handle performs the QUIC handshake.
     // A stalled lookup must not be reported as a completed network handshake.
     observe(DialObservation::Phase("address_resolve"));
-    let connecting = endpoint.connect_with_opts(address, PIGEONS_ALPN, Default::default()).await?;
+    // Membership remains single-stream. For native RPC, negotiate both
+    // protocols in one handshake; the receiver selects the first match.
+    let (protocol, options) = if multi {
+        (MULTI_ALPN, iroh::endpoint::ConnectOptions::new().with_additional_alpns(vec![PIGEONS_ALPN.to_vec()]))
+    } else { (PIGEONS_ALPN, Default::default()) };
+    let connecting = endpoint.connect_with_opts(address, protocol, options).await?;
     observe(DialObservation::Phase("iroh_handshake"));
     observe(DialObservation::KnownAddresses(
         known_addresses(endpoint, expected, "before_handshake").await));
@@ -279,6 +291,24 @@ pub fn relay_status(endpoint: &Endpoint) -> Value {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_alpn_negotiates_legacy_in_both_directions() -> Result<()> {
+        let old = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+            .alpns(vec![PIGEONS_ALPN.to_vec()]).bind().await?;
+        let new = bind([77; 32], true).await?;
+        for (sender, receiver, offer_multi) in [(&new,&old,true),(&old,&new,false)] {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let hint = DialHint { endpoint: receiver.id().to_string(), relay_url: None,
+                    direct_addresses: receiver.addr().ip_addrs().map(ToString::to_string).collect() };
+                let accept = async { receiver.accept().await.unwrap().await.unwrap() };
+                let (client,server) = tokio::join!(dial_protocol(sender,&hint,offer_multi,|_|{}),accept);
+                assert_eq!(client.unwrap().alpn(), PIGEONS_ALPN);
+                assert_eq!(server.alpn(), PIGEONS_ALPN);
+            }).await?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn relay_proxy_is_explicit_and_errors_do_not_echo_credentials() {

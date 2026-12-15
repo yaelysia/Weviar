@@ -111,7 +111,8 @@ fn peer_rows(local_id: &str, mesh: &Value, peers: Vec<Value>, mut directory: BTr
         let checked = peer["last_checked"].as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok());
         let fresh = checked.is_some_and(|t| (0..120).contains(&now.signed_duration_since(t).num_seconds()));
         let unavailable = peer["result"]["unavailable"] == "local_native_disabled";
-        let state = if !fresh || unavailable { "unknown" } else if current.is_object() { "online" }
+        let state = if peer["confirmed_via"].is_string() { "online" }
+            else if !fresh || unavailable { "unknown" } else if current.is_object() { "online" }
             else if peer["result"]["ssh_connected"] == true { "ssh_only" } else { "offline" };
         let (caps, source) = if current["capabilities"].is_array() {
             (&current["capabilities"], if fresh {"verified_probe"} else {"last_probe"})
@@ -140,6 +141,9 @@ fn peer_rows(local_id: &str, mesh: &Value, peers: Vec<Value>, mut directory: BTr
             "capabilities":if caps.is_array(){caps.clone()}else{json!([])},
             "capability_source":source,
             "resources":resources});
+        for field in ["channels", "confirmed_at", "confirmed_via", "last_native_attempt"] {
+            if !peer[field].is_null() { row[field] = peer[field].clone(); }
+        }
         if unavailable { row["probe_unavailable"] = "local_native_disabled".into(); }
         // Native device samples remain tied to this accepted enrollment and
         // the existing last-probe timestamps. Never expose arbitrary RPC data.
@@ -230,6 +234,15 @@ mod tests {
         assert_eq!(rows[0]["membership"],"active");
         assert_eq!(rows[0]["connection_state"],"offline");
         assert_eq!(rows[0]["sampled_at_ms"],1000);
+        peer["confirmed_via"] = json!("control");
+        peer["confirmed_at"] = json!(Utc::now().to_rfc3339());
+        let verified = peer_rows("local", &mesh, vec![peer.clone()], BTreeMap::new());
+        assert_eq!(verified[0]["connection_state"],"online");
+        assert_eq!(verified[0]["confirmed_via"],"control");
+        assert_eq!(verified[0]["capability_source"],"last_probe");
+        assert_eq!(verified[0]["sampled_at_ms"],1000);
+        peer["confirmed_via"] = Value::Null;
+        peer["confirmed_at"] = Value::Null;
         peer["result"] = json!({"unavailable":"local_native_disabled","message":"Native access is not enabled locally"});
         let rows = peer_rows("local", &mesh, vec![peer.clone()], BTreeMap::new());
         assert_eq!(rows[0]["connection_state"],"unknown");

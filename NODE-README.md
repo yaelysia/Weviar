@@ -35,7 +35,17 @@ Android 原生节点使用独立 APK。先将参与同步的桌面节点及已�
 
 手机提供设备、存储、任务、设置四页。存储通过系统目录选择器授权，再由手机决定是否向织域开放；文件任务仍归实际执行设备。手机控制另外要求用户授予系统无障碍权限、开启应用内开放，并保持手机解锁；可随时在手机本地停止。
 
-从 [1.1.0 正式版](https://github.com/yaelysia/Weviar/releases/tag/v1.1.0) 下载 ARM64 APK，安装与升级方式见 [Android 使用说明](https://github.com/yaelysia/Weviar/blob/master/android/README.md)。实际验证范围见 [A6 记录](https://github.com/yaelysia/Weviar/blob/master/docs/ANDROID_NATIVE_A6.md)。普通桌面 ZIP 的更新入口不会安装手机 APK。
+从 [1.1.1 正式版](https://github.com/yaelysia/Weviar/releases/tag/v1.1.1) 下载 ARM64 APK，安装与升级方式见 [Android 使用说明](https://github.com/yaelysia/Weviar/blob/master/android/README.md)。实际验证范围见 [A6 记录](https://github.com/yaelysia/Weviar/blob/master/docs/ANDROID_NATIVE_A6.md)。普通桌面 ZIP 的更新入口不会安装手机 APK。
+
+### 消息和手机文件
+
+打开「消息」，选择启用了原生接入的设备，可以发送文本、链接和本机文件。收到的附件可点「打开目录」或「复制位置」。消息送达与文件保存分别显示。页面可见时自动查询待确认的原回执，查询不会重发。批量目录复制及传输任务仍在「存储」管理。
+
+切换会话时，各设备的输入和附件分开保留在当前页面。文件选择器只能向打开它的会话添加附件。本机入域身份变更后，刷新将清空旧草稿。发送提示超时时，先查看对应记录，结果未知时点「查回执」。页面显示部分记录无法读取时，原始文件仍在本机，排查时请保留节点数据目录。
+
+从「存储」点击手机名称，先进入手机授权目录列表，再选择已开放的目录。设备资源页的内部数据分区容量仅供参考。需要访问其他文件夹时，在手机「存储」点「向织域开放手机文件夹」，授权后在电脑端刷新。
+
+手机的「设置 → 应用更新」可以自动选择来源，也可指定已启用手机接入且支持 APK 代下载的电脑。电脑在本机按发行摘要缓存官方 ARM64 安装包，只通过已认证的成员通道提供文件。是否安装由手机端确认。旧版本没有这个入口时需要先手动升级。
 
 ## 创建与加入织域
 

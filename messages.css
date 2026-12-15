@@ -1,0 +1,52 @@
+/* Device conversations share the node panel's light and dark theme tokens. */
+#messages-nav { display:flex; flex-direction:column; min-height:0; gap:4px; overflow:auto }
+#messages-nav .msg-peer { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 8px;
+  text-align:left; min-height:62px; padding:10px; background:transparent; border:0; color:var(--ink) }
+#messages-nav .msg-peer:is(:hover,[aria-pressed=true]) { background:var(--selected); color:var(--selected-ink) }
+.msg-peer strong,.msg-peer small { grid-column:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.msg-peer small,#messages-subtitle,.msg-meta,.msg-empty,#messages-path { color:var(--dim) }
+.msg-unread { grid-column:2; grid-row:1/3; align-self:center; border-radius:20px; color:white;
+  font-size:12px; background:var(--accent); padding:2px 7px }
+#messages-view { padding:0 clamp(10px,3vw,44px) 16px }
+#messages-view>*:not(dialog) { box-sizing:border-box; width:min(100%,1000px); margin-inline:auto }
+.msg-head { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 12px; padding:20px 0 14px; border-bottom:1px solid var(--line) }
+.msg-head h2 { font-size:18px; margin:0; overflow-wrap:anywhere }
+#messages-subtitle { font-size:12px }
+#messages-feed { flex:1; min-height:0; overflow-y:auto; padding:18px 5px; scrollbar-gutter:stable both-edges }
+.msg-row { display:flex; flex-direction:column; align-items:flex-start; gap:5px; margin-bottom:18px }
+.msg-row.mine { align-items:flex-end }
+.msg-bubble { color:var(--ink); background:var(--surface); border:1px solid var(--line); border-radius:4px 16px 16px;
+  max-width:min(85%,680px); padding:10px 15px; line-height:1.65; overflow-wrap:anywhere; user-select:text }
+.mine .msg-bubble { background:var(--selected); color:var(--selected-ink); border-color:transparent; border-radius:16px 4px 16px 16px }
+.msg-bubble p { margin:0; white-space:pre-wrap }
+.msg-bubble a { color:var(--accent); text-decoration:underline }
+.msg-meta,.msg-file,.msg-actions,#messages-files { display:flex; align-items:center; gap:6px 10px; flex-wrap:wrap }
+.msg-meta { font-size:12px }
+.msg-meta button,.msg-file button { min-height:24px; height:auto; padding:2px 4px; color:var(--accent); font-size:12px; background:transparent; border:0 }
+.msg-actions { justify-content:space-between }
+#messages-compose { padding:12px; border:1px solid var(--line); background:var(--surface); border-radius:14px }
+#messages-compose:focus-within { border-color:var(--accent) }
+#messages-input { width:100%; box-sizing:border-box; border:0; outline:0; resize:vertical; max-height:26vh; background:transparent;
+  font:inherit; color:var(--ink); padding:6px 3px; line-height:1.55; box-shadow:none }
+#messages-files { max-height:80px; overflow:auto }
+#messages-files button { text-overflow:ellipsis; max-width:100%; overflow:hidden; white-space:nowrap }
+#messages-warning:not(:empty),#messages-size:not(:empty) { font-size:12px; color:var(--ink-muted); overflow-wrap:anywhere }
+#messages-warning:not(:empty) { padding-top:8px }
+#messages-notice:not(:empty) { margin-block:6px; color:var(--dim); font-size:13px; overflow-wrap:anywhere }
+#messages-picker { width:min(86vw,580px); color:var(--ink); background:var(--surface); border:1px solid var(--line);
+  border-radius:14px; padding:16px }
+#messages-roots { display:flex; overflow:auto; gap:5px; padding-top:10px }
+#messages-roots button { flex:none }
+#messages-path { overflow-wrap:anywhere; font-size:12px }
+#messages-entries { max-height:55vh; display:flex; flex-direction:column; overflow:auto; gap:4px }
+#messages-entries button { flex:none; text-align:left; justify-content:flex-start; overflow-wrap:anywhere; white-space:normal; height:auto; padding:8px }
+.msg-empty { text-align:center; margin:clamp(28px,15vh,140px) auto; font-size:13px }
+.msg-empty strong { color:var(--ink); font-size:17px }
+@media (max-width:620px) {
+  #messages-compose { padding:6px }
+  #messages-input { max-height:95px }
+  .msg-bubble { max-width:95%; padding:8px }
+  #messages-feed { scrollbar-gutter:auto }
+  .msg-actions { gap:5px }
+  .msg-actions button { font-size:12px; padding-inline:7px }
+}

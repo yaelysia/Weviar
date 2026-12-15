@@ -190,6 +190,9 @@ fn network_notifications_keep_identity_and_platform_updates_stay_bounded() {
     let after = call(&left, &target, "after-network-notification");
     assert_direct_status(&after, &target.member);
     assert_eq!(after["transport"]["run_epoch"], epoch);
+    let steps=after["transport"]["attempt"]["steps"].as_array().unwrap();
+    assert!(steps.iter().any(|s|s["phase"]=="iroh_handshake"));
+    assert!(!steps.iter().any(|s|s["phase"]=="rpc_reused" || s["phase"]=="quic_reused"));
     assert_eq!(after["transport"]["attempt"]["status"], "ok");
     left.stop().unwrap();
     right.stop().unwrap();
@@ -338,9 +341,100 @@ fn android_close_reaches_peer_while_input_or_inspect_waits_on_another_stream() {
         let finished=pending.join().unwrap();
         assert_eq!(closed["response"]["status"],"ok","close waited behind {kind}: {closed}");
         assert_eq!(closed["response"]["result"]["state"],"closed");
+        for value in [&closed,&finished] {
+            assert!(value["transport"]["attempt"]["steps"].as_array().unwrap().iter()
+                .any(|step| step["phase"]=="quic_reused"), "{value}");
+        }
         assert_eq!(finished["response"]["status"],"ok","{finished}");
         if kind=="execute" {assert_eq!(finished["response"]["result"]["state"],"cancelled");}
         assert_eq!(serde_json::from_str::<Value>(&right.android_control_status().unwrap()).unwrap()["active"],false);
     }
     left.stop().unwrap();right.stop().unwrap();
+}
+
+fn direct_pair(dir: &tempfile::TempDir) -> (std::sync::Arc<NativeNode>, std::sync::Arc<NativeNode>, CallTarget) {
+    let state = dir.path().join("sender");
+    let left = NativeNode::open(state.to_str().unwrap(), "sender").unwrap();
+    let right = NativeNode::open(dir.path().join("receiver").to_str().unwrap(), "receiver").unwrap();
+    let owner = profile(&left);
+    let proof = Proof::create(owner.clone(), &signer(&state)).unwrap()
+        .changed(&MemberRef::from(&owner), Change::Include(profile(&right)), &signer(&state)).unwrap();
+    let encoded = serde_json::to_string(&proof).unwrap();
+    for node in [&left,&right] {
+        node.install_roster(&encoded).unwrap();
+        node.start(r#"{"direct_only":true}"#).unwrap();
+    }
+    let target = direct_target(&right);
+    (left,right,target)
+}
+
+#[test]
+fn simultaneous_cold_reads_share_one_handshake_and_expired_http_uses_a_new_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (left,_right,target) = direct_pair(&dir);
+    let round = std::sync::Barrier::new(4);
+    let read = |i| {
+        round.wait();
+        call(&left,&target,&format!("burst-{i}"))
+    };
+    let results = std::thread::scope(|scope| {
+        let jobs:Vec<_> = (0..4).map(|i|scope.spawn(move ||read(i))).collect();
+        jobs.into_iter().map(|h|h.join().unwrap()).collect::<Vec<_>>()
+    });
+    let has = |v:&Value,phase:&str| v["transport"]["attempt"]["steps"].as_array().unwrap()
+        .iter().any(|s|s["phase"]==phase);
+    for v in &results {
+        assert_direct_status(v,&target.member);
+        assert_eq!(v["transport"]["multiplexed"],true);
+    }
+    assert_eq!(results.iter().filter(|v|has(v,"iroh_handshake")).count(),1);
+    assert_eq!(results.iter().filter(|v|has(v,"rpc_reused")).count(),3);
+    std::thread::sleep(Duration::from_millis(5100));
+    let next = call(&left,&target,"new-stream");
+    assert_direct_status(&next,&target.member);
+    assert!(has(&next,"quic_reused") && has(&next,"tls_connect"));
+    assert!(!has(&next,"iroh_handshake"));
+}
+
+#[allow(dead_code)]
+#[path = "../examples/native_lab/storage.rs"]
+mod files;
+
+#[test]
+fn blocked_file_consumer_allows_another_file_and_control_and_drops_only_its_stream() {
+    use tokio::io::AsyncReadExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (left,right,target) = direct_pair(&dir);
+    let root = files::register(&right,dir.path(),target.member.clone()).unwrap();
+    let seed = files::seed(dir.path(),"fixture",512*1024).unwrap();
+    let mut object = root["root"].clone();
+    object["object_id"] = seed["object_id"].clone();
+    let request = |id:&str| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        serde_json::from_value(json!({"protocol":1,"request_id":id,"deadline_unix_ms":now.as_millis()+10000,
+            "operation":{"method":"read","object":object,"offset":0,"length":seed["size"]}})).unwrap()
+    };
+    let (writer,mut reader) = tokio::io::duplex(1);
+    thread::scope(|scope| {
+        let blocked = scope.spawn(||left.data_get(target.clone(),request("blocked"),Box::new(writer)));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5),reader.read_u8()).await.unwrap().unwrap();
+        });
+        let other = files::get(&left,dir.path(),target.clone(),request("sibling"),"second").unwrap();
+        assert_eq!(other["sha256"],seed["sha256"]);
+        let status = call(&left,&target,"parallel-status");
+        assert_direct_status(&status,&target.member);
+        assert!(!blocked.is_finished());
+        drop(reader);
+        assert!(blocked.join().unwrap().is_err());
+    });
+    let after = files::get(&left,dir.path(),target,request("after"),"third").unwrap();
+    assert_eq!(after["sha256"],seed["sha256"]);
+    let state:Value = serde_json::from_str(&left.status().unwrap()).unwrap();
+    for id in ["sibling","after"] {
+        let record = state["connection_diagnostics"].as_array().unwrap().iter()
+            .find(|record|record["request_id"]==id).unwrap();
+        assert!(record["steps"].as_array().unwrap().iter().any(|step|step["phase"]=="quic_reused"));
+    }
 }

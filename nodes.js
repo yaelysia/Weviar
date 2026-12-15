@@ -5,6 +5,7 @@ const STORE = 'workbench.console.v1';
 const DEVICE = 'devices';
 const SETTINGS = 'settings';
 const STORAGE = 'storage';
+const MESSAGES = 'messages';
 const PROJECTS = 'projects';
 const LOCAL = 'local';
 const OVERVIEW = 'overview';
@@ -12,7 +13,7 @@ const CLOUD = 'cloud';
 const endpointPattern = /^[a-f0-9]{64}$/i;
 const pages = [
     [OVERVIEW, '资源总览', 'overview'], [DEVICE, '设备', 'computer'], [PROJECTS, '项目', 'folder'],
-    [STORAGE, '存储', 'storage'], [CLOUD, '云盘管理', 'cloud'], [SETTINGS, '本机设置', 'settings']
+    [STORAGE, '存储', 'storage'], [MESSAGES, '消息', 'message'], [CLOUD, '云盘管理', 'cloud'], [SETTINGS, '本机设置', 'settings']
 ];
 const workKinds = {terminal: 'SSH 终端', sessions: '终端会话'};
 const capabilityNames = {'agent.claude-code': 'Claude Code', 'agent.codex': 'Codex'};
@@ -20,7 +21,13 @@ const platform = value => ({windows: 'Windows', linux: 'Linux', darwin: 'macOS'}
 const route = value => ({direct: 'Iroh IP 直连', relay: 'Iroh 公共中继', member_relay: '织域成员中转'}[value] || '未报告');
 const time = value => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '尚未记录';
 const resourceNumber = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
-const fresh = peer => Date.now() - Date.parse(peer.last_checked) < 120000;
+const recent = stamp => {
+    const age = Date.now() - Date.parse(stamp);
+    return age >= 0 && age < 120000;
+};
+const fresh = peer => recent(peer.last_checked);
+const channelNames = {management:'管理', storage:'存储', messages:'消息', control:'手机控制', probe:'探测'};
+const confirmed = peer => recent(peer?.confirmed_at) && channelNames[peer?.confirmed_via];
 const keyFor = tab => tab.kind + ':' + tab.endpoint;
 
 let snapshot;
@@ -65,7 +72,7 @@ function readLayout() {
         }
         return {
             selected: typeof data.selected === 'string' ? data.selected : '',
-            active: [SETTINGS, STORAGE, PROJECTS, OVERVIEW, CLOUD, DEVICE].includes(data.active) || tabs.some(tab => keyFor(tab) === data.active) ? data.active : DEVICE,
+            active: [SETTINGS, STORAGE, MESSAGES, PROJECTS, OVERVIEW, CLOUD, DEVICE].includes(data.active) || tabs.some(tab => keyFor(tab) === data.active) ? data.active : DEVICE,
             tabs
         };
     } catch {
@@ -112,6 +119,7 @@ function button(label, callback, className = '') {
 
 // Fixed local SVG paths only. Names, paths and all server strings use textContent.
 const consoleIcons = {
+    message:'<path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 2-2Z"/><path d="M8 9h8M8 13h5"/>',
     overview: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
     cloud: '<path d="M6.5 19a4.5 4.5 0 0 1-.4-8.98A6 6 0 0 1 17.6 8.3 4 4 0 0 1 18 19Z"/>',
     storage: '<ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6c0 4 16 4 16 0v-6M4 11.5v6c0 4 16 4 16 0v-6"/>',
@@ -228,14 +236,42 @@ function peerName(peer) {
 }
 
 function peerState(peer) {
-    if (peer.checking) return {label: '正在探测', tone: 'warn', hint: '正在核对 SSH 登录和对端节点服务。'};
+    const channel = confirmed(peer);
+    if (channel && (!fresh(peer) || !peer.result?.node)) {
+        return {label: channel + '可用', tone: 'good', hint: time(peer.confirmed_at) + ' 已收到' + channel + '响应，资源仍按上次采样显示。'};
+    }
+    if (peer.checking && !(fresh(peer) && peer.result?.node)) return {label:'正在探测', tone:'warn', hint:'正在核对设备连接。'};
     if (!peer.last_checked) return {label: '尚未探测', tone: 'none', hint: '可以探测连接，也可以直接尝试打开终端。'};
     if (!fresh(peer)) return {label: '状态待更新', tone: 'warn', hint: '上次探测结果已过期。重新探测可确认设备当前状态。'};
     if (peer.result?.node) return {label: '在线', tone: 'good', hint: peer.result.message || ''};
+    if (peer.result?.unavailable === 'local_native_disabled') return {label:'本机未启用接入',tone:'warn',hint:peer.result.message};
+    if (!peer.ssh_user && peer.native_access) return {label:'原生连接失败',tone:'error',hint:'请检查手机网络、持续连接与系统后台活动设置。'};
     if (peer.result?.ssh_connected) {
         return {label: '仅 SSH 可达', tone: 'warn', hint: peer.result.message || 'SSH 可以登录，尚未读到对端的节点信息。'};
     }
     return {label: '连接失败', tone: 'error', hint: '最近一次 SSH 探测失败。请核对对端接入状态、SSH 账号和公钥授权，再探测或重试。'};
+}
+
+function nativeFacts(trace) {
+    if (!trace || !Number.isFinite(trace.total_us)) return [];
+    const phases = {validate:'校验',queue:'排队',prepare:'准备',broker:'常驻端点',spawn:'独立拨号',member_relay:'中转验证',
+        native_header:'通道头',tls:'认证',http:'建流',ready:'等待就绪',rpc:'请求',check:'复核',cleanup:'清理'};
+    const summary = [channelNames[trace.lane], (trace.total_us / 1000).toFixed(1) + ' ms',
+        trace.rpc_reused ? '复用 RPC' : trace.quic_reused ? '复用 QUIC' : '',
+        trace.member_relay ? '成员中转' : trace.route === 'direct' ? '直连' : trace.route === 'relay' ? '中继' : '',
+        trace.failed_at ? (phases[trace.failed_at] || '请求') + '失败' : '成功'].filter(Boolean);
+    const steps = Object.entries(phases).filter(([key]) => Number.isFinite(trace.stages_us?.[key]))
+        .map(([key, label]) => label + ' ' + (trace.stages_us[key] / 1000).toFixed(1));
+    return [['最近原生请求', summary.join(' · ')], ['分段耗时 (ms)', steps.join(' / ')]];
+}
+
+function managementFacts(trace) {
+    const ssh = trace?.ssh;
+    if (!ssh || !Number.isFinite(trace.total_us)) return [];
+    const ms = value => (value / 1000).toFixed(1) + ' ms';
+    const method = ssh.fallback ? '兼容通道' : ssh.reused ? '复用 SSH' : '新建 SSH';
+    return [['最近管理请求', [method, trace.route && route(trace.route), ms(trace.total_us)].filter(Boolean).join(' · ')],
+        ['管理分段耗时', '排队 ' + ms(ssh.queue_us) + ' / 准备 ' + ms(ssh.setup_us) + ' / 收发 ' + ms(ssh.exchange_us)]];
 }
 
 function peerFacts(peer, includeId = true) {
@@ -243,7 +279,10 @@ function peerFacts(peer, includeId = true) {
         ['SSH 账号', peer.ssh_user],
         ['探测连接路径', peer.result ? route(peer.result.route) : '未确认'],
         ['最近探测', time(peer.last_checked)],
-        ['最后连通', time(peer.last_seen)],
+        ['探测最后连通', time(peer.last_seen)],
+        ...(confirmed(peer) ? [['最近业务响应', confirmed(peer) + ' · ' + time(peer.confirmed_at)]] : []),
+        ...managementFacts(peer.channels?.management?.timing),
+        ...nativeFacts(peer.last_native_attempt),
         ['节点版本', peer.result?.node?.version],
         ...(includeId ? [['设备 ID', peer.endpoint, true]] : [])
     ];
@@ -474,12 +513,13 @@ function resourceRows() {
         if (device.local || device.id === (snapshot.directory_self || snapshot.local.endpoint)) continue;
         const peer = peers.get(device.id);
         const sample = peer?.result?.resources || peer?.last_resources;
-        const online = Boolean(peer && fresh(peer) && peer.result?.node);
+        const sampled = Boolean(peer && fresh(peer) && peer.result?.node);
+        const online = sampled || Boolean(confirmed(peer));
         const state = peer ? peerState(peer) : {label:'待授权', tone:'warn'};
-        const routeType = online ? peer.result.route : null;
-        rows.push({id:device.id, name:device.name, sample, stale:!online || !peer.result.resources || staleResource(sample),
+        const routeType = sampled ? peer.result.route : null;
+        rows.push({id:device.id, name:device.name, sample, stale:!sampled || !peer.result.resources || staleResource(sample),
             online, route:routeType, label:online && routeType ? route(routeType) : state.label, tone:routeType === 'relay' ? 'warn' : state.tone,
-            platform:device.platform, offline:state.tone === 'error', issue:peer?.error || peer?.result?.message || state.hint,
+            platform:device.platform, offline:state.tone === 'error', issue:online ? state.hint : peer?.error || peer?.result?.message || state.hint,
             manageable:connected.has('peer/' + device.id) && (peer?.result?.node || peer?.last_node)?.capabilities?.includes('node.management.v1')});
     }
     return rows;
@@ -561,7 +601,8 @@ function renderResources() {
     updateList('device-disks', [layout.selected, source?.connection, s?.disks], () => {
         if (!s?.disks?.length) return [el('p','missing-info quiet','未取得磁盘信息。')];
         const rows = s.disks.map(d => {
-            const browse = button('浏览', () => openDeviceStorage(selected, d.path, source?.connection), 'text-button');
+            const browse = button(source?.object_storage ? '授权目录' : '浏览',
+                () => openDeviceStorage(selected, source?.object_storage ? undefined : d.path, source?.connection), 'text-button');
             browse.disabled = !canBrowse;
             return el('tr','', rowCell(el('div','volume-title', el('strong','',d.path), small(d.name === d.path ? '' : d.name || ''))),
                 rowCell(d.filesystem || '未上报'), rowCell(amountPair(d.available, d.total)),
@@ -755,8 +796,9 @@ function drawOverviewDevices(rows) {
         view.cells[1].colSpan = stale ? 4 : 1;
         for (let index = 2; index <= 4; index++) view.cells[index].hidden = stale;
         if (stale) {
-            update(1, ['stale',row.offline,s?.sampled_at], () => {
+            update(1, ['stale',row.offline,row.online,row.platform,s?.sampled_at], () => {
                 const stamp = Number.isFinite(s?.sampled_at) ? '上次采样 ' + new Date(s.sampled_at*1000).toLocaleString() + '。' : '';
+                if (row.platform === 'android' && row.online) return stamp + '手机在线，资源快照可在手机设备页手动刷新。';
                 return stamp + (row.offline ? '节点离线，恢复连接后自动刷新。' : '等待最新资源采样。');
             });
             continue;
@@ -1573,13 +1615,14 @@ function renderConnection() {
     $('summary').dataset.tone = connectionError ? 'error' : snapshot ? 'good' : 'none';
     let summary = connectionError ? '本机节点连接中断' : '正在读取节点…';
     if (!connectionError && snapshot) {
-        const online = snapshot.peers.filter(peer => fresh(peer) && peer.result?.node).length;
+        const online = snapshot.peers.filter(peer => confirmed(peer) || (fresh(peer) && peer.result?.node)).length;
         summary = snapshot.mesh?.domain ? '已连接织域 · ' + (online + 1) + ' 台设备在线' : '本机在线 · 尚未加入织域';
     }
     if ($('summary').textContent !== summary) $('summary').textContent = summary;
     show('api-error', connectionError);
 }
 
+let messagePage;
 function render() {
     if (exitStatus) {
         $('workspace-tabs').hidden = $('btn-open-cmd').hidden = true;
@@ -1602,7 +1645,13 @@ function render() {
     const projects = layout.active === PROJECTS;
     const settings = layout.active === SETTINGS;
     const overview = layout.active === OVERVIEW, cloud = layout.active === CLOUD;
-    const full = overview || cloud;
+    const messages = layout.active === MESSAGES;
+    const full = overview || cloud || messages;
+    $('messages-view').hidden = $('messages-nav').hidden = $('messages-tools').hidden = !messages;
+    if (typeof createMessages === 'function' && (messages || messagePage)) {
+        messagePage ||= createMessages(api, folder => openDeviceStorage(LOCAL, folder, null, true));
+        messagePage.visible(messages);
+    }
     $('node-toolbar').hidden = $('workspace-content').hidden = storage;
     $('node-footer').hidden = false;
     $('device-tools').hidden = storage || projects || settings || full || !!tab;
@@ -1610,7 +1659,7 @@ function render() {
     $('cloud-tools').hidden = !cloud;
     $('settings-tools').hidden = !settings;
     $('work-actions').hidden = !tab;
-    $('devices').hidden = settings || projects;
+    $('devices').hidden = settings || projects || messages;
     $('project-tools').hidden = $('project-nav').hidden = $('project-view').hidden = !projects;
     $('settings-nav').hidden = !settings;
     $('workspace-content').className = 'workspace-content' + (railClosed ? ' rail-closed' : '');
@@ -1619,8 +1668,8 @@ function render() {
     $('node-details-toggle').hidden = storage || projects || settings || full || !!tab;
     $('node-details-toggle').setAttribute('aria-pressed', String(deviceDetails));
     $('rail-note').textContent = settings ? '设置仅对当前节点生效。' : projects ? '' : '成员身份由当前织域名册核验。';
-    $('rail-note').hidden = projects;
-    $('footer-context').textContent = tab ? workKinds[tab.kind] : settings ? '当前设备 ' + (local.name || '本机') : projects ? projectView.context() : storage ? '存储 · 文件浏览器' : overview ? '资源总览' : cloud ? '云盘管理' : '设备';
+    $('rail-note').hidden = projects || messages;
+    $('footer-context').textContent = tab ? workKinds[tab.kind] : settings ? '当前设备 ' + (local.name || '本机') : projects ? projectView.context() : storage ? '存储 · 文件浏览器' : messages ? '消息 · 设备会话' : overview ? '资源总览' : cloud ? '云盘管理' : '设备';
     $('footer-version').textContent = local.version ? 'Weviar ' + local.version : '';
     $('mesh-settings').disabled = false;
     $('refresh').disabled = Boolean(operation);
@@ -1637,7 +1686,7 @@ function render() {
     else if (projects) projectView.show();
     else if (overview) renderOverview();
     else if (cloud) renderCloud();
-    else renderDevice();
+    else if (!messages) renderDevice();
 }
 
 async function api(payload) {

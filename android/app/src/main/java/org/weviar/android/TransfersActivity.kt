@@ -387,13 +387,3 @@ class TransfersActivity : Activity() {
         super.onStop()
     }
 }
-
-internal fun transferPhase(record: JSONObject): String {
-    val latest = record.optJSONObject("latest")
-    return when {
-        latest?.optBoolean("found", true) == false -> "missing"
-        latest?.optBoolean("accepted") == true -> "cancelling"
-        else -> (latest?.optJSONObject("job") ?: latest)?.optString("phase")?.takeIf { it.isNotBlank() }
-            ?: record.optString("state", "unknown")
-    }
-}

@@ -357,14 +357,40 @@ def chat_page(project, identifier, *, before=None, after=None, source=None):
     return {'messages':messages,'before':cursor,'after':end,'source':generation,'reset':reset}
 
 
+_CUP = re.compile(r'\x1b\[(?:(\d{1,3});(\d{1,3}))?H')
+_DIM_HINT = re.compile(
+    r'❯[ \xa0]\x1b\[2m((?:[^\r\n\x1b]|\x1b\[\d*C)+)(?:\x1b\[(?:0|22)?m)?(?=\r?\n|\x1b\[\d+;\d+H)')
+_CURSOR_TAIL = re.compile(r'(?:\x1b(?:[=>]|\[[\d;?]*[mhl]))*\Z')
+
+
+def _without_prompt_hint(screen):
+    """Recognize Claude's unaccepted inline completion in a vt100 full frame."""
+    start = screen.rfind('❯')
+    if start < 0 or not (hint := _DIM_HINT.match(screen,start)):
+        return screen
+    # vt100 paints the footer, then restores the real cursor before the
+    # style and input-mode resets. An empty prompt parks it just after "❯ ".
+    cursor = next((m for m in _CUP.finditer(screen,hint.end())
+                   if _CURSOR_TAIL.fullmatch(screen,m.end())),None)
+    if cursor is None:
+        # Older frames without a cursor report only support the literal example.
+        if not re.fullmatch(r'Try "[^"]+"',hint[1]):
+            return screen
+    else:
+        row, offset = 1, 0
+        for move in _CUP.finditer(screen,0,start):
+            row, offset = int(move[1] or 1), move.end()
+        row += screen.count('\n',offset,start)
+        if cursor[1]!=str(row) or cursor[2]!='3':
+            return screen
+    return screen[:start]+'❯'+screen[hint.end():]
+
+
 def prompt_ready(screen):
     # Confirm an empty input line between Claude's two separators. A selection
     # arrow in an approval dialog, a partial draft, or a startup banner is not a prompt.
     # vt100 jumps over blank rows with CUP rather than writing newlines.
-    positioned = re.sub(r'\x1b\[\d+;\d+H', '\n', screen or '')
-    # Empty new sessions show Claude's dim Try "…" placeholder. Match the
-    # exact styled example before stripping ANSI, never arbitrary dim text.
-    positioned = re.sub(r'❯[ \xa0]+\x1b\[2mTry "[^\r\n\x1b]+"(?=\r?\n|\x1b\[)', '❯', positioned)
+    positioned = _CUP.sub('\n', _without_prompt_hint(screen or ''))
     plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', positioned)
     lines = [line.strip() for line in plain.splitlines()]
     below = next((i for i in range(len(lines)-1, 1, -1) if re.fullmatch(r'[─━]{4,}',lines[i])), None)

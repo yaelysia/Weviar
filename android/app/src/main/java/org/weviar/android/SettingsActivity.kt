@@ -25,11 +25,14 @@ class SettingsActivity : Activity() {
     private lateinit var error: TextView
     private lateinit var continuous: UiRow
     private lateinit var connectionAction: UiRow
+    private lateinit var diagnostics: UiRow
+    private var updateReport: ((ConnectionReport) -> Unit)? = null
     private lateinit var notifications: UiRow
     private lateinit var battery: UiRow
     private lateinit var accessibility: UiRow
     private lateinit var control: UiRow
     private lateinit var directories: UiRow
+    private lateinit var updates: UpdatePanel
     private lateinit var appearance: UiRow
     private val observer: (JSONObject) -> Unit = { render(it) }
     private val connection = object : ServiceConnection {
@@ -81,6 +84,9 @@ class SettingsActivity : Activity() {
         connectionAction = ui.actionRow("连接节点", "启动本机节点服务", "activity") { toggleConnection() }
         connectionCard.addView(connectionAction.view)
         connectionCard.addView(ui.divider())
+        diagnostics = ui.actionRow("连接诊断", "查看本机网络和同步状态", "refresh") { showDiagnostics() }
+        connectionCard.addView(diagnostics.view)
+        connectionCard.addView(ui.divider())
         connectionCard.addView(ui.actionRow("后台连接帮助", "通知、电池优化与系统限制", "info") { showBackgroundHelp() }.view)
         body.addView(connectionCard)
 
@@ -118,6 +124,9 @@ class SettingsActivity : Activity() {
         appearance = ui.actionRow("明暗主题", themeLabel(UiKit.themeMode(this)), "palette") { showAppearance() }
         app.addView(appearance.view)
         app.addView(ui.divider())
+        updates = UpdatePanel(this, ui) { service }
+        app.addView(updates.row)
+        app.addView(ui.divider())
         app.addView(ui.actionRow("关于织域", versionLabel(), "info") { showAbout() }.view)
         body.addView(app)
         AndroidNavigation.setContent(this, "settings", screen.root)
@@ -141,6 +150,9 @@ class SettingsActivity : Activity() {
             else -> "读取成员状态…"
         }
         summary.text = "$membership · $mode"
+        val report = ConnectionReport.from(value)
+        diagnostics.subtitle.text = report.hint
+        updateReport?.invoke(report)
         val requested = runtime.optBoolean("continuous_requested")
         continuous.subtitle.text = when {
             requested && phase == "running" && runtime.optBoolean("foreground") -> "后台连接已开启"
@@ -181,11 +193,10 @@ class SettingsActivity : Activity() {
         val enabled = p.optBoolean("notifications_enabled")
         notifications.value.text = if (!granted) "未授权" else if (enabled) "已开启" else "已关闭"
         notifications.value.setTextColor(if (granted && enabled) ui.colors.good else ui.colors.warning)
-        notifications.subtitle.text = when {
-            p.isNull("connection_channel_enabled") -> "连接通知频道尚未创建"
-            p.optBoolean("connection_channel_enabled") -> "连接通知频道已开启"
-            else -> "连接通知频道已关闭"
-        }
+        notifications.subtitle.text = if (!granted || !enabled) "点按允许新消息、附件和传输结果提醒" else
+            listOf("连接" to "connection", "消息" to "message", "传输" to "transfer").joinToString(" · ") { (label, key) ->
+                label + if (p.optBoolean("${key}_channel_enabled")) "开" else "关"
+            }
         battery.subtitle.text = if (p.optBoolean("battery_optimization_exempt")) "已获系统豁免" else "遵循系统电池优化"
         accessibility.value.text = if (c.optBoolean("granted")) "已授权" else "未授权"
         accessibility.value.setTextColor(if (c.optBoolean("granted")) ui.colors.good else ui.colors.warning)
@@ -280,9 +291,52 @@ class SettingsActivity : Activity() {
     private fun openNotificationSettings() = openSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
         .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
 
+    private fun showDiagnostics() {
+        val content = ui.column()
+        val hint = ui.text("", 15f, bold = true)
+        val details = ui.text("", 14f, ui.colors.secondary).apply { setTextIsSelectable(true) }
+        val result = ui.text("", 13f, ui.colors.secondary).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        var pending = false
+        val retry = ui.button("重新检查网络", primary = true) {
+            val owner = service ?: return@button
+            if (pending) return@button
+            pending = true
+            result.text = "正在检查网络…"
+            updateReport?.invoke(ConnectionReport.from(latest))
+            owner.submit(JSONObject().put("op", "network_changed")) { reply ->
+                runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
+                    pending = false
+                    result.text = if (reply.optBoolean("ok") && reply.optJSONObject("result")?.optBoolean("submitted") == true)
+                        "已请求重新检查连接。成员同步结果可能稍后更新。"
+                    else "未能提交网络重检，请确认连接和网络状态。"
+                    updateReport?.invoke(ConnectionReport.from(latest))
+                }
+            }
+        }
+        val version = versionLabel()
+        updateReport = { report ->
+            hint.text = report.hint
+            details.text = version + "\n" + report.summary
+            retry.isEnabled = !pending && service != null && report.canRecheck
+        }
+        updateReport?.invoke(ConnectionReport.from(latest))
+        content.addView(hint)
+        content.addView(ui.spacer())
+        content.addView(details)
+        content.addView(ui.spacer())
+        content.addView(retry)
+        content.addView(result)
+        content.addView(ui.button("刷新本机状态") { refresh() })
+        ui.sheet("连接诊断", content).setOnDismissListener { updateReport = null }
+        refresh()
+    }
+
     private fun showBackgroundHelp() {
         val content = ui.column()
-        content.addView(ui.text("开启持续连接后，可从连接通知查看运行状态。系统仍可能限制后台网络，可按实际需要检查通知、电池优化和应用后台设置。", 15f, ui.colors.secondary))
+        content.addView(ui.text("开启持续连接后，可从通知查看运行状态。荣耀手机可在「应用启动管理」允许织域后台活动。升级后若系统阻止自动启动，打开一次织域即可恢复之前开启的持续连接。", 15f, ui.colors.secondary))
         content.addView(ui.spacer())
         content.addView(ui.button("电池优化设置") { openSettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) })
         content.addView(ui.spacer(8))
@@ -334,6 +388,7 @@ class SettingsActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        updates.attach()
         bound = bindService(Intent(this, CoreService::class.java), connection, Context.BIND_AUTO_CREATE)
     }
 
@@ -347,6 +402,7 @@ class SettingsActivity : Activity() {
     }
 
     override fun onStop() {
+        updates.detach()
         service?.removeObserver(observer)
         if (bound) unbindService(connection)
         bound = false

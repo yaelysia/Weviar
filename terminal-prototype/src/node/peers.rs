@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
@@ -21,13 +21,47 @@ mod ssh;
 mod telemetry;
 pub use telemetry::valid_resources;
 pub type SshFactory = Arc<dyn Fn(&str, &str) -> Result<Vec<String>> + Send + Sync>;
-pub(crate) type NativeProbe = Arc<dyn Fn(&weviar_core::identity::MemberRef) -> Result<Value> + Send + Sync>;
+pub(crate) type NativeProbe = Arc<dyn Fn(&weviar_core::identity::MemberRef, &str) -> Result<Value> + Send + Sync>;
 
 #[derive(Clone)]
 struct Pair {
+    // Never serialized into directory, authorization, or restored after restart.
+    last_native: Option<Value>,
+    evidence: BTreeMap<&'static str, Evidence>,
     entry: Value,
     generation: String,
 }
+const LIVE_FOR: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+struct Evidence {
+    at: Instant,
+    stamp: String,
+    timing: Value,
+}
+
+impl Pair {
+    fn recent(&self) -> Option<(&'static str, &Evidence)> {
+        self.evidence.iter().filter(|(_, e)| e.at.elapsed() < LIVE_FOR)
+            .max_by_key(|(_, e)| e.at).map(|(lane, e)| (*lane, e))
+    }
+
+    fn report(&self, row: &mut Value) {
+        for key in ["confirmed_at","confirmed_via","channels","last_native_attempt"] {
+            row.as_object_mut().unwrap().remove(key);
+        }
+        if let Some(last) = &self.last_native { row["last_native_attempt"] = last.clone(); }
+        if let Some((lane, evidence)) = self.recent() {
+            row["confirmed_at"] = json!(evidence.stamp);
+            row["confirmed_via"] = json!(lane);
+        }
+        for (lane, evidence) in &self.evidence {
+            row["channels"][*lane] = json!({"last_success":evidence.stamp,
+                "recent":evidence.at.elapsed() < LIVE_FOR,"timing":evidence.timing});
+        }
+    }
+}
+
 struct Registry {
     suspended: bool,
     pairs: IndexMap<String, Pair>,
@@ -53,6 +87,7 @@ pub struct Peers {
     port: u16,
     ssh: SshFactory,
     native_probe: OnceLock<NativeProbe>,
+    native_sessions: crate::storage::native_client::Sessions,
     inner: Mutex<Registry>,
     pool: Pool,
     tunnels: Mutex<ssh::Tunnels>,
@@ -429,6 +464,7 @@ impl Peers {
                 pairs.insert(
                     id,
                     Pair {
+                        last_native: None, evidence: Default::default(),
                         entry,
                         generation: random_key()?,
                     },
@@ -459,6 +495,7 @@ impl Peers {
             port,
             ssh,
             native_probe: OnceLock::new(),
+            native_sessions: Default::default(),
             inner: Mutex::new(Registry {
                 suspended: false,
                 pairs,
@@ -527,7 +564,7 @@ impl Peers {
                 "ssh_user": ssh.user,
                 "last_node": record
             });
-            rows.insert(member.endpoint, Pair { entry, generation:String::new() });
+            rows.insert(member.endpoint, Pair { last_native: None, evidence: Default::default(), entry, generation:String::new() });
         }
         Registry::write_device_rows(&self.state, &rows)
     }
@@ -539,6 +576,7 @@ impl Peers {
             .iter()
             .map(|(id, p)| {
                 let mut v = p.entry.clone();
+                p.report(&mut v);
                 v["checking"] = reg.active.contains(id).into();
                 v["connection"] = p.generation.clone().into();
                 v["directory_retired"] = reg.retired.contains(id).into();
@@ -555,6 +593,8 @@ impl Peers {
         if reg.suspended {
             for p in reg.pairs.values_mut() {
                 p.generation = random_key()?;
+                p.evidence.clear();
+                p.last_native = None;
             }
             reg.suspended = false;
             reg.dirty_pairs = true;
@@ -587,7 +627,7 @@ impl Peers {
                 }
                 self.remove_projected(&mut reg, id);
             }
-            reg.pairs.insert(id.clone(), Pair { generation: random_key()?, entry: json!({
+            reg.pairs.insert(id.clone(), Pair { last_native: None, evidence: Default::default(), generation: random_key()?, entry: json!({
                 "endpoint":id,"name":member.name,"ssh_user":user,"mesh_incarnation":member.incarnation,"mesh_member":member.member,
                 "host_keys":host_keys,"mesh_key":public_key,"control_port":control_port,"native_access":member.native_access,
                 "result":null,"last_checked":null,"error":""
@@ -615,6 +655,7 @@ impl Peers {
     fn remove_projected(&self, reg: &mut Registry, id: &str) {
         let Some(old) = reg.pairs.shift_remove(id) else { return; };
         self.pool.forget(Some(id));
+        self.native_sessions.forget(Some(id));
         lock(&self.tunnels).forget(Some(id));
         if old.entry["mesh_incarnation"].is_null() {
             if let Some(user) = old.entry["ssh_user"].as_str() {
@@ -635,9 +676,58 @@ impl Peers {
         reg.pairs.retain(|_, p| p.entry["mesh_incarnation"].is_null());
         reg.check_member_files = true;
         self.pool.forget(None);
+        self.native_sessions.forget(None);
         lock(&self.tunnels).forget(None);
         if let Err(error) = reg.write_devices(&self.state) {
             eprintln!("暂停成员访问后更新设备索引失败：{error}");
+        }
+    }
+
+    // A fresh business response proves only its lane. It cannot update the
+    // resource timestamp or grant access. A late failed probe leaves it intact.
+    pub(crate) fn native_request(self:&Arc<Self>, target:&weviar_core::identity::MemberRef,
+        generation:&str, request_id:&str, operation:Value) -> Result<Value> {
+        let id = &target.endpoint;
+        let lane = match operation["method"].as_str() {
+            Some("android") => "control",
+            Some("storage") => "storage",
+            Some("content") => "messages",
+            _ => "probe",
+        };
+        let mut trace = crate::storage::native_client::Timing::new();
+        let result = self.native_sessions.request(&self.state, target, generation, request_id, operation,
+            &mut trace, || {
+                ensure!(!self.stopped.load(Ordering::Acquire), "节点已关闭。");
+                let (current, entry) = self.pairing(id)?;
+                ensure!(current == generation && entry["mesh_member"] == target.member
+                    && entry["mesh_incarnation"] == target.incarnation, "原生成员或连接已变化。");
+                self.verify_binding(id, &entry)
+            });
+        let mut timing = trace.finish(&result);
+        timing["lane"] = json!(lane);
+        timing["at"] = json!(stamp());
+        {
+            let mut reg = lock(&self.inner);
+            if !reg.suspended && !self.stopped.load(Ordering::Acquire) {
+                if let Some(pair) = reg.pairs.get_mut(id).filter(|p|p.generation == generation) {
+                    pair.last_native = Some(timing.clone());
+                }
+            }
+        }
+        if result.is_ok() && lane != "probe" { self.confirmed(id,generation,lane,timing); }
+        result
+    }
+
+    pub(crate) fn confirmed(self: &Arc<Self>, id: &str, generation: &str, lane: &'static str, timing: Value) {
+        let mut reg = lock(&self.inner);
+        if reg.suspended || self.stopped.load(Ordering::Acquire) { return; }
+        let Some(pair) = reg.pairs.get_mut(id).filter(|p| p.generation == generation) else { return };
+        let retry = (pair.entry["result"]["node"].is_null() || stale(&pair.entry, 90))
+            && pair.recent().is_none_or(|(_, last)| last.at.elapsed() > Duration::from_secs(20));
+        pair.evidence.insert(lane, Evidence { at: Instant::now(), stamp: stamp(), timing });
+        if retry {
+            self.enqueue(&mut reg, id, true);
+            self.pump(&mut reg);
         }
     }
 
@@ -699,11 +789,13 @@ impl Peers {
                     .or_else(|| info["name"].as_str().filter(|s| !s.is_empty()))
                     .or_else(|| entry["name"].as_str().filter(|s| !s.is_empty()))
                     .unwrap_or(&id[..12]);
-                let status = match entry["last_checked"]
+                let status = if pair.recent().is_some() { "online" }
+                else if entry["result"]["unavailable"] == "local_native_disabled" { "unknown" }
+                else { match entry["last_checked"]
                     .as_str()
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 {
-                    Some(t) if now.signed_duration_since(t).num_seconds() < 120 => {
+                    Some(t) if (0..120).contains(&now.signed_duration_since(t).num_seconds()) => {
                         if entry["result"]["ssh_connected"] == true || entry["result"]["native_connected"] == true {
                             "online"
                         } else {
@@ -711,7 +803,7 @@ impl Peers {
                         }
                     }
                     _ => "unknown",
-                };
+                } };
                 crate::storage::runtime::Peer {
                     endpoint: id.clone(),
                     name: name.into(),
@@ -739,12 +831,15 @@ impl Peers {
             let entry=&p.entry;
             let result=&entry["result"];
             let name=result["node"]["name"].as_str().filter(|s|!s.is_empty()).or_else(||entry["name"].as_str().filter(|s|!s.is_empty())).unwrap_or(&id[..12]);
-            let online = if result["unavailable"] == "local_native_disabled" { Value::Null }
+            let online = if p.recent().is_some() { json!(true) }
+                else if result["unavailable"] == "local_native_disabled" || stale(entry,120) { Value::Null }
                 else { json!(result["node"].is_object()) };
-            json!({"endpoint":id,"name":name,"remark":entry["name"],"ssh_user":entry["ssh_user"],"connection":p.generation,
+            let mut row = json!({"endpoint":id,"name":name,"remark":entry["name"],"ssh_user":entry["ssh_user"],"connection":p.generation,
                 "checked":entry["last_checked"],"online":online,"unavailable":result["unavailable"],"message":result["message"],
                 "route":result["route"],"elapsed_ms":result["elapsed_ms"],
-                "checking":r.active.contains(id),"directory_retired":r.retired.contains(id),"error":entry["error"].as_str().unwrap_or("")})
+                "checking":r.active.contains(id),"directory_retired":r.retired.contains(id),"error":entry["error"].as_str().unwrap_or("")});
+            p.report(&mut row);
+            row
         }).collect()
     }
 
@@ -798,13 +893,7 @@ impl Peers {
             let mut ids: Vec<_> = reg
                 .pairs
                 .iter()
-                .filter(|(_, p)| {
-                    // Refresh reachable members between roster syncs. Failed
-                    // member connections are retried through membership sync.
-                    let entry = &p.entry;
-                    (entry["mesh_incarnation"].is_null() || entry["result"]["node"].is_object())
-                        && stale(entry, 20)
-                })
+                .filter(|(_, p)| probe_due(&p.entry))
                 .map(|(id, p)| {
                     (
                         p.entry["last_checked"].as_str().unwrap_or("").to_owned(),
@@ -877,7 +966,7 @@ impl Peers {
             Ok(member)
         };
         let member = checked()?;
-        let result = self.native_probe.get().context("原生设备探测器尚未就绪。")?(&member)?;
+        let result = self.native_probe.get().context("原生设备探测器尚未就绪。")?(&member, generation)?;
         ensure!(checked()? == member, "设备成员身份已变化。");
         Ok(result)
     }
@@ -993,6 +1082,7 @@ impl Peers {
                     r.pairs.insert(
                         id.into(),
                         Pair {
+                            last_native: None, evidence: Default::default(),
                             generation: gen,
                             entry: json!({"endpoint":id,"ssh_user":user,"name":remark,
                         "result":null,"last_checked":null,"last_seen":null,"error":""}),
@@ -1089,6 +1179,7 @@ impl Peers {
 
     fn revoke(&self, id: &str, user: &str) -> Result<()> {
         self.pool.forget(Some(id));
+        self.native_sessions.forget(Some(id));
         lock(&self.tunnels).forget(Some(id));
         match fs::remove_file(self.state.join(format!("peer-{id}-{user}.conf"))) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -1098,6 +1189,7 @@ impl Peers {
     pub fn close(&self) {
         self.stopped.store(true, Ordering::Release);
         self.pool.close();
+        self.native_sessions.forget(None);
         lock(&self.tunnels).forget(None);
         // Wait until interrupted legacy SSH children and their proxies have
         // been reaped before the calling node process exits.
@@ -1108,6 +1200,20 @@ impl Peers {
             eprintln!("退出时保存设备状态失败：{error}");
         }
     }
+}
+
+// A native-only phone does not run the SSH roster sync that retries desktop
+// failures. Keep its recovery independent from resource sampling and UI visits.
+fn probe_due(entry: &Value) -> bool {
+    let result = &entry["result"];
+    if entry["mesh_incarnation"].is_null() { return stale(entry, 20); }
+    if !entry["ssh_user"].is_null() { return result["node"].is_object() && stale(entry, 20); }
+    if result["unavailable"] == "local_native_disabled" { return false; }
+    // Keep the period below the 120s freshness limit, including tick rounding.
+    let seconds = if !result["node"].is_object() { 60 }
+        else if result["node"]["screen"]["interactive"] == false { 80 }
+        else { 40 };
+    stale(entry, seconds)
 }
 
 pub(super) fn stale(row: &Value, seconds: i64) -> bool {
@@ -1189,6 +1295,63 @@ mod tests {
         peers.tick(&local).unwrap();
         let queued: Vec<_> = lock(&peers.inner).pending.iter().cloned().collect();
         assert_eq!(queued, vec![legacy, reachable]);
+    }
+
+    #[test]
+    fn native_probe_spacing_tracks_display_without_affecting_ssh() {
+        let mut row = json!({"mesh_incarnation":"phone","last_checked":(now()-chrono::TimeDelta::seconds(50)).to_rfc3339(),
+            "result":{"node":{"screen":{"interactive":false}}}});
+        assert!(!probe_due(&row));
+        row["result"]["node"]["screen"]["interactive"] = json!(true);
+        assert!(probe_due(&row));
+        row["last_checked"] = json!((now()-chrono::TimeDelta::seconds(25)).to_rfc3339());
+        assert!(!probe_due(&row));
+        row["ssh_user"] = json!("desktop");
+        assert!(probe_due(&row));
+        row["ssh_user"] = Value::Null;
+        row["result"]["node"]["screen"]["interactive"] = json!(false);
+        row["last_checked"] = json!((now()-chrono::TimeDelta::seconds(81)).to_rfc3339());
+        assert!(probe_due(&row));
+    }
+
+    #[test]
+    fn failed_native_probe_recovers_without_ssh_or_foreground_refresh() {
+        let mut entry = json!({"mesh_incarnation":"active","last_checked":stamp(),"error":"tls handshake eof"});
+        assert!(!probe_due(&entry));
+        entry["last_checked"] = json!((now()-chrono::TimeDelta::seconds(55)).to_rfc3339());
+        assert!(!probe_due(&entry));
+        entry["last_checked"] = json!((now()-chrono::TimeDelta::seconds(65)).to_rfc3339());
+        assert!(probe_due(&entry));
+        entry["ssh_user"] = json!("desktop");
+        assert!(!probe_due(&entry));
+        entry["ssh_user"] = Value::Null;
+        entry["result"] = json!({"unavailable":"local_native_disabled"});
+        assert!(!probe_due(&entry));
+    }
+
+    #[test]
+    fn business_success_survives_a_late_failed_probe_without_refreshing_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "e".repeat(64);
+        let path = dir.path().join("nodes.json");
+        let resources = json!({"sampled_at":1});
+        write_json(&path, &json!([{"endpoint":id,"ssh_user":"fixture","last_resources":resources}])).unwrap();
+        let peers = Peers::open(dir.path().into(),18769,Arc::new(|_,_|bail!("unexpected probe"))).unwrap();
+        let (generation, before) = peers.pairing(&id).unwrap();
+        lock(&peers.inner).active.insert(id.clone());
+        peers.confirmed(&id,"stale","control",json!({}));
+        assert!(peers.panel()[0].get("confirmed_at").is_none());
+        peers.confirmed(&id,&generation,"management",json!({"total_ms":11}));
+        assert_eq!(peers.pairing(&id).unwrap().1,before);
+        peers.finish_probe(&id,&generation,Err(anyhow!("late probe")));
+        assert_eq!(peers.panel()[0]["confirmed_via"],"management");
+        assert_eq!(peers.peer_rows()[0]["online"],true);
+        assert_eq!(peers.panel()[0]["last_resources"],before["last_resources"]);
+        lock(&peers.inner).pairs.get_mut(&id).unwrap().evidence.get_mut("management").unwrap().at -= LIVE_FOR;
+        assert!(peers.panel()[0].get("confirmed_via").is_none());
+        assert_eq!(peers.peer_rows()[0]["online"],false);
+        peers.close();
+        assert!(!std::fs::read_to_string(path).unwrap().contains("total_ms"));
     }
 
     #[test]

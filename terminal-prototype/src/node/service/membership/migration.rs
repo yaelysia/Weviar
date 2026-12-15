@@ -91,7 +91,7 @@ impl Node {
 
     fn legacy_rpc(&self, id: &str, user: &str, token: &str, op: &str, params: Value) -> Result<Value> {
         let req = json!({"recipient":id,"account":user,"operation":op,"params":params});
-        let (status, result) = self.peers.control(id, user, token, &req)?;
+        let (status, result, _) = self.peers.control(id, user, token, &req)?;
         if status != 200 {
             bail!("{}", result["error"].as_str().unwrap_or("目标账户尚未接受织域迁入。"));
         }

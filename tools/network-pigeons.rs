@@ -131,27 +131,13 @@ impl Pool {
     }
 
     async fn negotiate(&self, address: EndpointAddr) -> Result<(Connection, bool)> {
-        // A distinct ALPN is essential: an old roost accepts exactly one
-        // stream and may close a connection with other streams still active.
-        // Start the compatibility attempt after a small delay so unsupported
-        // ALPN or slow address discovery cannot consume two full deadlines.
-        // Neither attempt sends application bytes.
-        let multi = self.endpoint.connect(address.clone(), MULTI);
-        let legacy = async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            self.endpoint.connect(address, LEGACY).await
-        };
-        tokio::pin!(multi, legacy);
-        tokio::select! {
-            result = &mut multi => match result {
-                Ok(connection) => Ok((connection, true)),
-                Err(_) => Ok((legacy.await?, false)),
-            },
-            result = &mut legacy => match result {
-                Ok(connection) => Ok((connection, false)),
-                Err(_) => Ok((multi.await?, true)),
-            },
-        }
+        // Offer both protocols in a single Iroh handshake. A slow path must
+        // not spin up a second dial or accidentally cache a legacy-only hint.
+        let opts = iroh::endpoint::ConnectOptions::new()
+            .with_additional_alpns(vec![LEGACY.to_vec()]);
+        let connection = self.endpoint.connect_with_opts(address, MULTI, opts).await?.await?;
+        let multi = connection.alpn() == MULTI;
+        Ok((connection, multi))
     }
 }
 
@@ -307,7 +293,7 @@ async fn run(port: u16, broker: PathBuf) -> Result<()> {
     let streams = Arc::new(Semaphore::new(MAX_STREAMS));
     let old = Ingress { port, multi: false, connections, streams };
     let new = Ingress { multi: true, ..old.clone() };
-    let router = Router::builder(endpoint.clone()).accept(LEGACY, old).accept(MULTI, new).spawn();
+    let router = Router::builder(endpoint.clone()).accept(MULTI, new).accept(LEGACY, old).spawn();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let token = SecretKey::generate().to_bytes();
     publish_broker(&broker, listener.local_addr()?.port(), &token)?;
@@ -369,10 +355,10 @@ mod tests {
         let old = Ingress { port, multi: false,
             connections: Arc::new(Semaphore::new(MAX_PEERS)),
             streams: Arc::new(Semaphore::new(MAX_STREAMS)) };
-        let builder = Router::builder(server.clone()).accept(LEGACY, old.clone());
+        let builder = Router::builder(server.clone());
         let router = if multi {
-            builder.accept(MULTI, Ingress { multi: true, ..old }).spawn()
-        } else { builder.spawn() };
+            builder.accept(MULTI, Ingress { multi: true, ..old.clone() }).accept(LEGACY,old).spawn()
+        } else { builder.accept(LEGACY,old).spawn() };
         (router, server, echo)
     }
 

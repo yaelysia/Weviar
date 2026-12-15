@@ -143,7 +143,18 @@ pub enum Error {
 }
 
 #[derive(Serialize, Debug)]
-pub struct Reply(pub u16, pub Box<RawValue>, pub &'static str);
+pub struct Reply(pub u16, pub Box<RawValue>, pub &'static str, #[serde(skip)] pub Timing);
+
+// Keep the three-field FFI wire response unchanged. SSH authentication can
+// continue after spawn, so transport setup is never reported as network RTT.
+#[derive(Debug, Default, Serialize)]
+pub struct Timing {
+    queue_us: u64,
+    setup_us: u64,
+    exchange_us: u64,
+    pub reused: bool,
+    fallback: bool,
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
@@ -523,6 +534,7 @@ impl Channel {
         validate_payload(Some(payload)).map_err(Error::Start)?;
         let start = Instant::now();
         let _active = self.acquire(timeout)?;
+        let queued = start.elapsed();
         if let Some(command) = command {
             match self.request_active(
                 |remaining| command(remaining).map(|(argv, info)| (argv, Some(info))),
@@ -542,7 +554,16 @@ impl Channel {
         drop(old);
         let remaining = timeout.checked_sub(start.elapsed()).filter(|d| !d.is_zero())
             .ok_or(Error::Timeout)?;
-        let result = fallback(remaining);
+        let setup = start.elapsed();
+        let result = fallback(remaining).map(|mut reply| {
+            reply.3 = Timing {
+                queue_us: queued.as_micros() as u64,
+                setup_us: setup.saturating_sub(queued).as_micros() as u64,
+                exchange_us: start.elapsed().saturating_sub(setup).as_micros() as u64,
+                reused:false, fallback:true,
+            };
+            reply
+        });
         if lock(&self.state).closed { return Err(Error::Closed); }
         result
     }
@@ -587,6 +608,7 @@ impl Channel {
     where
         F: Fn(Duration) -> io::Result<(Vec<String>, Option<WindowsForward>)>,
     {
+        let queued = start.elapsed();
         let retry_read = payload.is_none() && lock(&self.state).transport.is_some();
         let bytes: Arc<[u8]> = Arc::from(request_bytes(port, route, payload, "keep-alive"));
         for attempt in 0..=usize::from(retry_read) {
@@ -620,6 +642,7 @@ impl Channel {
                         .map_err(Error::Start)?,
                 );
             }
+            let setup = start.elapsed();
             let transport = state.transport.as_ref().unwrap();
             let route_hint = transport.route.clone();
             let (done, rx) = mpsc::channel();
@@ -648,7 +671,12 @@ impl Channel {
                     drop(old);
                 }
                 let selected = route_name(&route_hint);
-                return Ok(Reply(code, value, selected));
+                return Ok(Reply(code, value, selected, Timing {
+                    queue_us: queued.as_micros() as u64,
+                    setup_us: setup.saturating_sub(queued).as_micros() as u64,
+                    exchange_us: start.elapsed().saturating_sub(setup).as_micros() as u64,
+                    reused:!needs_start, fallback:false,
+                }));
             }
             let old = state.transport.take();
             drop(state);
@@ -829,9 +857,12 @@ while True:
                 "-tt".into(), "peer".into()], WindowsForward { port: 12345,
                 token: [42; FORWARD_TOKEN_BYTES] }))
         };
-        for _ in 0..2 {
-            let Reply(code, value, _) = channel.request_windows(Some(&command), 18769,
+        for index in 0..2 {
+            let reply = channel.request_windows(Some(&command), 18769,
                 b"{}", Duration::from_secs(5), |_| panic!("unexpected fallback")).unwrap();
+            assert_eq!(serde_json::to_value(&reply).unwrap().as_array().unwrap().len(),3);
+            let Reply(code, value, _, timing) = reply;
+            assert_eq!(timing.reused, index > 0);
             assert_eq!((code, value.get()), (200, "{}"));
         }
         assert_eq!(starts.get(), 1);
@@ -851,9 +882,9 @@ while True:
         };
         let result = channel.request_windows(Some(command), 18769, b"{}", Duration::from_secs(1), |_| {
             assert!(matches!(channel.acquire(Duration::from_millis(1)), Err(Error::Busy)));
-            Ok(Reply(200, serde_json::value::to_raw_value(&()).unwrap(), ""))
+            Ok(Reply(200, serde_json::value::to_raw_value(&()).unwrap(), "", Timing::default()))
         });
-        assert!(matches!(result, Ok(Reply(200, _, _))));
+        assert!(matches!(result, Ok(Reply(200, _, _, _))));
         assert!(!lock(&channel.state).busy);
         let pool = Pool::default();
         let key = ("peer".into(), "user".into(), "generation".into());
@@ -862,7 +893,7 @@ while True:
             None::<fn(Duration) -> io::Result<(Vec<String>, WindowsForward)>>,
             18769, b"{}", Duration::from_secs(1), |_| {
                 pool.forget(Some("peer"));
-                Ok(Reply(200, serde_json::value::to_raw_value(&()).unwrap(), ""))
+                Ok(Reply(200, serde_json::value::to_raw_value(&()).unwrap(), "", Timing::default()))
             });
         assert!(matches!(result, Err(Error::Closed)));
     }

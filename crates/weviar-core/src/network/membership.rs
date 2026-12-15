@@ -8,6 +8,7 @@ use iroh::Endpoint;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
+use std::sync::atomic::{AtomicBool, Ordering};
 use subtle::ConstantTimeEq;
 use tokio::{io::{AsyncRead, AsyncWrite, AsyncWriteExt}, sync::{Mutex as AsyncMutex, Notify, Semaphore}, time::timeout};
 
@@ -19,6 +20,45 @@ struct Application { ticket: Ticket, expires_at_ms: u64 }
 struct Attempt { due_ms: u64, failures: u32 }
 
 const SYNC_INTERVAL_MS: u64 = 120_000;
+// Match the desktop sync cadence in standby. An inbound signed, matching
+// roster already defers our return exchange. Do not defer a changed roster.
+const STANDBY_INTERVAL_MS: u64 = 180_000;
+
+fn sync_interval(inner: &Inner) -> u64 {
+    if inner.membership.standby.load(Ordering::Relaxed) { STANDBY_INTERVAL_MS }
+    else { SYNC_INTERVAL_MS }
+}
+
+fn retry_interval(failures: u32, standby: bool) -> u64 {
+    let backoff = 2u64.pow(failures.min(7));
+    if standby { (4_000 * backoff).min(240_000) } else { 1_000 * backoff }
+}
+
+pub(super) fn platform_changed(inner: &Inner, status: &Value) {
+    let network = &status["network"];
+    // Missing telemetry and unvalidated LANs are not evidence of disconnection.
+    let unavailable = network["supported"] == true &&
+        (network["available"] == false || network["blocked"] == true || network["suspended"] == true);
+    let standby = status["screen"]["interactive"] == false;
+    let m = &inner.membership;
+    let changed = m.unavailable.swap(unavailable, Ordering::Relaxed) != unavailable;
+    // Swap under the same lock as sync completion, so a new timer cannot
+    // inherit both the new interval and the adjustment for an older timer.
+    let Ok(mut schedule) = m.schedule.lock() else { return; };
+    let screen_changed = m.standby.swap(standby, Ordering::Relaxed) != standby;
+    if screen_changed {
+        // Keep the original successful sync as the anchor across screen changes.
+        // Never defer forced updates, overdue calls, or retries.
+        let extra = STANDBY_INTERVAL_MS - SYNC_INTERVAL_MS;
+        let now = unix_ms();
+        for attempt in schedule.values_mut().filter(|a| a.due_ms > now && a.failures == 0) {
+            attempt.due_ms = if standby { attempt.due_ms.saturating_add(extra) }
+                else { attempt.due_ms.saturating_sub(extra) };
+        }
+    }
+    drop(schedule);
+    if changed || screen_changed { m.notify.notify_one(); }
+}
 
 pub(super) struct Membership {
     path: PathBuf,
@@ -27,6 +67,8 @@ pub(super) struct Membership {
     schedule: Mutex<BTreeMap<MemberRef, Attempt>>,
     last_sync: Mutex<Value>,
     notify: Notify,
+    standby: AtomicBool,
+    unavailable: AtomicBool,
     verifying: Semaphore,
 }
 
@@ -38,6 +80,7 @@ impl Membership {
         } else { None };
         Ok(Self { path, pending: Mutex::new(pending), syncing: AsyncMutex::new(()),
             schedule: Mutex::new(BTreeMap::new()), last_sync: Mutex::new(Value::Null), notify: Notify::new(),
+            standby: AtomicBool::new(false), unavailable: AtomicBool::new(false),
             verifying: Semaphore::new(8) })
     }
 }
@@ -191,6 +234,7 @@ async fn applied(inner: &Inner) -> Result<()> {
     let active = inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?.active.clone();
     let local_active = active.contains(&MemberRef::from(&inner.profile));
     if let Some(control) = inner.dispatcher.android_control() { control.retain_members(&active, local_active); }
+    if local_active { inner.links.retain(&active); } else { inner.links.retain(&BTreeSet::new()); }
     inner.connections.lock().await.retain(|_, entry| {
         let keep = local_active && active.contains(&entry.member)
             && entry.via_member.as_ref().is_none_or(|relay|active.contains(relay));
@@ -324,7 +368,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
     if matched {
         let mut schedule = inner.membership.schedule.lock().map_err(|_|anyhow!("同步计划不可用。"))?;
         if let Some(attempt) = schedule.get_mut(&sender).filter(|a| a.due_ms != 0 && a.failures == 0) {
-            attempt.due_ms = unix_ms() + SYNC_INTERVAL_MS;
+            attempt.due_ms = unix_ms() + sync_interval(&inner);
             inner.membership.notify.notify_one();
         }
     }
@@ -439,6 +483,7 @@ pub(super) fn network_changed(inner: &Inner) -> Result<()> {
 
 async fn refresh_on(inner: Arc<Inner>, endpoint: &Endpoint, forced: bool) -> Result<()> {
     let _syncing = inner.membership.syncing.lock().await;
+    if !forced && inner.membership.unavailable.load(Ordering::Relaxed) { return Ok(()); }
     let targets = {
         let roster = inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?;
         if !roster.active.contains(&MemberRef::from(&inner.profile)) { return Ok(()); }
@@ -460,8 +505,14 @@ async fn refresh_on(inner: Arc<Inner>, endpoint: &Endpoint, forced: bool) -> Res
     let member = MemberRef::from(&target);
     let mut schedule = inner.membership.schedule.lock().map_err(|_|anyhow!("同步计划不可用。"))?;
     let attempt = schedule.entry(member.clone()).or_default();
-    if result.is_ok() { attempt.failures = 0; attempt.due_ms = unix_ms() + SYNC_INTERVAL_MS; }
-    else { attempt.failures = attempt.failures.saturating_add(1); attempt.due_ms = unix_ms() + (2u64.pow(attempt.failures.min(7)) * 1000).min(240_000); }
+    if result.is_ok() {
+        attempt.failures = 0;
+        attempt.due_ms = unix_ms() + sync_interval(&inner);
+    } else {
+        attempt.failures = attempt.failures.saturating_add(1);
+        let standby = inner.membership.standby.load(Ordering::Relaxed);
+        attempt.due_ms = unix_ms() + retry_interval(attempt.failures, standby);
+    }
     *inner.membership.last_sync.lock().map_err(|_|anyhow!("同步状态不可用。"))? = json!({
         "member":member,"sampled_at_ms":unix_ms(),"ok":result.is_ok(),"error":result.as_ref().err().map(|e|format!("{e:#}"))});
     result
@@ -474,6 +525,7 @@ pub(super) async fn refresh(inner: Arc<Inner>) -> Result<()> {
 }
 
 fn next_sync_delay(inner: &Inner) -> Result<Option<Duration>> {
+    if inner.membership.unavailable.load(Ordering::Relaxed) { return Ok(None); }
     let roster = inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?;
     let local = MemberRef::from(&inner.profile);
     if !roster.active.contains(&local) { return Ok(None); }
@@ -573,7 +625,28 @@ mod tests {
         host.inner.membership.schedule.lock().unwrap().insert(MemberRef::from(&peer.inner.profile),
             Attempt {due_ms:unix_ms()+120_000,failures:0});
         assert!(next_sync_delay(&host.inner).unwrap().unwrap() > Duration::from_secs(60));
+        for _ in 0..2 {
+            host.update_platform_status(r#"{"screen":{"interactive":false}}"#).unwrap();
+            let delay = next_sync_delay(&host.inner).unwrap().unwrap().as_secs();
+            assert!((170..=180).contains(&delay));
+            host.update_platform_status(r#"{"screen":{"interactive":true}}"#).unwrap();
+            let delay = next_sync_delay(&host.inner).unwrap().unwrap().as_secs();
+            assert!((110..=120).contains(&delay));
+        }
+        for reason in [json!({"blocked":true}),json!({"suspended":true}),json!({"available":false})] {
+            let mut network = reason;
+            network["supported"] = json!(true);
+            host.update_platform_status(&json!({"screen":{"interactive":false},"network":network}).to_string()).unwrap();
+            assert_eq!(next_sync_delay(&host.inner).unwrap(), None);
+        }
+        assert_eq!(retry_interval(1,false),2_000);
+        assert_eq!(sync_interval(&host.inner), 180_000);
+        assert_eq!(retry_interval(1,true),8_000);
+        assert_eq!(retry_interval(99,true),240_000);
         network_changed(&host.inner).unwrap();
+        assert_eq!(next_sync_delay(&host.inner).unwrap(),None);
+        host.update_platform_status(r#"{"screen":{"interactive":true},"network":{"supported":true,"available":true,"validated":false}}"#).unwrap();
+        assert_eq!(sync_interval(&host.inner),120_000);
         assert_eq!(next_sync_delay(&host.inner).unwrap(),Some(Duration::ZERO));
     }
 

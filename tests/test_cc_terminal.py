@@ -890,6 +890,45 @@ class TerminalReattachment(unittest.TestCase):
         other.replace(path)
         self.assertEqual(cc.chat_page(self.project, self.foreground)['messages'], [])
 
+    def test_inline_suggestion_at_empty_cursor_allows_chat_and_idle_github_delivery(self):
+        store=self.delivery_fixture(1)
+        # Full frame from a named session: absolute jumps, a dim suggestion,
+        # an MCP footer and the final cursor restore before input-mode flags.
+        frame={'screen':('先前的回复\x1b[18;41H✔ done\r\n\x1b[38;5;244m──────── 示例 ─\r\n'
+                         '\x1b[m❯\xa0\x1b[2m继续\r\n\x1b[38;5;244;22m──────────────'
+                         '\x1b[22;3H\x1b[38;5;220m⏵⏵ auto mode on · 3 MCP tasks'
+                         '\x1b[20;3H\x1b[m\x1b>\x1b[?1l\x1b[?2004h\x1b[?1003h\x1b[?1006h')}
+        original=cc.rpc
+        def rpc(action,key,data=None):
+            if action=='cc-screen':
+                return dict(frame)
+            return original(action,key,data)
+        with patch.object(cc,'rpc',side_effect=rpc):
+            self.assertTrue(self.command('screen')['prompt_ready'])
+            with patch.object(cc.time,'time',return_value=100):
+                self.assertTrue(self.command('message',text='我自己输入的文字')['accepted'])
+            self.assertEqual(self.sent,['我自己输入的文字'])
+            self.tick(102)
+            self.assertEqual(len(self.sent),2)
+            self.assertIn(self.watch,self.sent[1])
+            self.assertEqual(store.owner_status(self.watch)['unconfirmed'],1)
+
+    def test_inline_suggestion_requires_the_input_start_and_no_draft_or_approval(self):
+        info=self.reopen()
+        template='\x1b[6;1H─────\r\n❯ {}\r\n─────\x1b[10;1H{}\x1b[{}H\x1b[m'
+        hint='\x1b[2m下一步'
+        self.assertTrue(cc.prompt_ready(template.format('\x1b[2mnext step','','7;3')))
+        for text,footer,cursor in [
+            (hint,'','7;5'),(hint,'','6;3'),(hint,'Enter to confirm','7;3'),
+            (hint,'Esc to cancel','7;3'),('真实草稿','','7;3'),
+            ('已输入'+hint,'','7;3'),(hint+'\x1b[22m已有内容','','7;3'),
+        ]:
+            frame={'screen':template.format(text,footer,cursor)}
+            with self.subTest(text=text,footer=footer,cursor=cursor),patch.object(cc,'rpc',return_value=frame) as rpc:
+                self.assertFalse(cc.automatic_prompt(info,frame))
+                self.assertFalse(self.command('message',text='保留草稿')['accepted'])
+                rpc.assert_called_once_with('cc-screen',self.terminal)
+
     def test_chat_submits_one_paste_only_at_an_empty_native_prompt(self):
         self.info=self.reopen()
         frame={'screen':'提示\x1b[9;1H─────\r\n❯\xa0\x1b[7m \r\n─────\x1b[12;3H? for shortcuts'}

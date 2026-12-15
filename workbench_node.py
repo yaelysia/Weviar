@@ -87,6 +87,8 @@ ASSETS = {
     '/storage.css': ('storage.css', 'text/css'),
     '/resources.css': ('resources.css', 'text/css'),
     '/storage.js': ('storage.js', 'application/javascript'),
+    '/messages.js': ('messages.js', 'application/javascript'),
+    '/messages.css': ('messages.css', 'text/css'),
     '/management.js': ('management.js', 'application/javascript'),
 }
 
