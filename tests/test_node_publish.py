@@ -1,10 +1,11 @@
-"""Only a version increase and the complete accepted package set may be released."""
+"""Release eligibility and full package verification."""
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 
@@ -15,6 +16,19 @@ spec.loader.exec_module(publish)
 
 
 class PublishPackageTest(unittest.TestCase):
+    def test_stable_retry_requires_an_exact_request_and_no_existing_tag(self):
+        stable = {"version": "1.1.1"}
+        event = {"head_commit": {"message": "修复验收\n\nRelease-Retry: v1.1.1"}}
+        with patch.object(publish, "remote_tag", return_value=None) as lookup:
+            self.assertFalse(publish.should_publish(stable, stable, {}))
+            old = {"version": "1.1.0"}
+            self.assertFalse(publish.should_publish(old, old, event))
+            lookup.assert_not_called()
+            self.assertTrue(publish.should_publish(stable, stable, event))
+            lookup.assert_called_once_with("v1.1.1")
+            lookup.return_value = "a" * 40
+            self.assertFalse(publish.should_publish(stable, stable, event))
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

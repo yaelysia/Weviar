@@ -41,6 +41,20 @@ def remote_tag(tag):
     return ref.partition('\t')[0] or None
 
 
+def should_publish(previous, current, event):
+    if release_bumped(previous, current):
+        return True
+    if previous["version"] != current["version"]:
+        return False
+    tag = "v" + current["version"]
+    message = (event.get("head_commit") or {}).get("message", "")
+    # Keep normal stable pushes validation-only. A failed, untagged candidate
+    # can run the same full release gate again on an explicit retry commit.
+    if "-alpha." not in tag and f"Release-Retry: {tag}" not in message.splitlines():
+        return False
+    return remote_tag(tag) is None
+
+
 def plan():
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text(encoding='utf-8'))
     before = event['before']
@@ -52,8 +66,7 @@ def plan():
     if version(current_version) < version(previous['version']):
         raise ValueError('A release version cannot go backwards.')
     channel = 'alpha' if '-alpha.' in current_version else 'stable'
-    # A failed gate has no tag. Keep the version on the next master push.
-    publish = release_bumped(previous, current) or (channel == 'alpha' and remote_tag(f'v{current_version}') is None)
+    publish = should_publish(previous, current, event)
     if publish and not (ROOT / 'docs/releases' / f'{current_version}.md').is_file():
         raise ValueError('The candidate is missing its docs/releases/<version>.md release notes.')
     if publish and channel == 'alpha':

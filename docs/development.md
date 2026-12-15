@@ -7,7 +7,7 @@
 1. 若用户指定本地合并，先核对工作区已有改动，在本地合入 PR 并确认结果包含应发布的两边修改。版本配置与发布说明在合并后的 `master` 提交。
 2. 稳定版更新 `wevia-release.json`，提交同名 `docs/releases/<version>.md`。完整 CI 通过后，发布当次验收的 Linux x86_64、Windows x86_64、macOS arm64 ZIP 和 `SHA256SUMS`。发布任务单独取得写权限。
 3. 小修可发 `X.Y.Z-alpha.N`。在发行配置里用 `alpha_checks` 选与改动匹配的 `updates`、`sftp` 或 `ui`。定向回归及三个实际 ZIP 的冒烟通过后发布 GitHub Pre-release，完整回归在后台复用本次 ZIP。后台失败时暂停分发，按影响决定已安装节点是否需要回退。转为稳定版时移除 `alpha_checks`。
-4. 检查失败且尚未创建标签和 Release 时，修好后保持原 Alpha 版本号推送 `master`。`plan` 会重新走快发验收。若已有标签且发布步骤失败，从原提交的 Actions 运行重试失败作业，复用该提交的未发布草稿。
+4. 检查失败且尚未创建标签和 Release 时，修好后保持原 Alpha 版本号推送 `master`。`plan` 会重新走快发验收。正式版验收失败且没有标签时，可在修复提交末尾单独加一行 `Release-Retry: vX.Y.Z`，与当前正式版本精确匹配后重走完整发布流程。若有尚未公开的 Android 草稿，核对源码与摘要后将草稿目标切到修复提交。若已有标签且发布步骤失败，从原提交的 Actions 运行重试失败作业，复用该提交的未发布草稿。
 
 同时发布 Android 时，用产品签名离线构建并按 [Android 验包步骤](../android/README.md) 核对 APK。将 SHA-256 小写摘要填入 `wevia-release.json` 的 `android_sha256`。推送后，在发布作业开始前创建指向该提交完整 SHA 的同名 GitHub Release 草稿，上传 `weviar-android-<version>-arm64-v8a.apk`。发布作业核对 GitHub 返回的 APK 摘要并保留原文件，四个安装包共用 `SHA256SUMS`。若缺少 APK，补齐同一草稿后重试失败作业。只发桌面版时移除该字段。
 

@@ -29,7 +29,9 @@ test('storage keeps original executor, transfer IDs and incomplete states in its
   assert.match(android('StorageActivity'), /TransfersActivity::class/);
   for (const op of ['copy_query', 'copy_cancel', 'copy_resume']) assert.ok(tasks.includes(op), op);
   assert.match(tasks, /已受理，尚未确认/);
-  assert.match(tasks, /optBoolean\("found", true\) == false -> "missing"/);
+  assert.match(tasks, /transferPhase\(record\)/);
+  assert.match(tasks, /"missing" -> "原执行端未找到该任务，未重新提交。"/);
+  assert.match(android('StorageEvent'), /optBoolean\("found", true\) == false -> "missing"/);
   assert.match(tasks, /"cancelled", "error"/);
   assert.match(tasks, /optJSONObject\("executor"\)\?\.optJSONObject\("member"\)/);
   assert.match(tasks, /结果未知/);
