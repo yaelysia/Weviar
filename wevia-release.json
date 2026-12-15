@@ -1,6 +1,6 @@
 {
-  "version": "1.0.0",
-  "android_sha256": "f9b021f7be4da755445be969f39e1f197a70bd0da0d44d4c924bb31e747ce5f6",
+  "version": "1.1.0",
+  "android_sha256": "ebf77182dbe9ccbee0e93b658e4cbcb9c2d6b034d9dea9027b9b136b96a46e9c",
   "node_runtime": "rust",
   "repository": "yaelysia/Weviar",
   "archives": {

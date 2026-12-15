@@ -35,7 +35,7 @@ Android 原生节点使用独立 APK。先将参与同步的桌面节点及已�
 
 手机提供设备、存储、任务、设置四页。存储通过系统目录选择器授权，再由手机决定是否向织域开放；文件任务仍归实际执行设备。手机控制另外要求用户授予系统无障碍权限、开启应用内开放，并保持手机解锁；可随时在手机本地停止。
 
-从 [1.0.0 正式版](https://github.com/yaelysia/Weviar/releases/tag/v1.0.0) 下载 ARM64 APK，安装与升级方式见 [Android 使用说明](https://github.com/yaelysia/Weviar/blob/master/android/README.md)。实际验证范围见 [A6 记录](https://github.com/yaelysia/Weviar/blob/master/docs/ANDROID_NATIVE_A6.md)。普通桌面 ZIP 的更新入口不会安装手机 APK。
+从 [1.1.0 正式版](https://github.com/yaelysia/Weviar/releases/tag/v1.1.0) 下载 ARM64 APK，安装与升级方式见 [Android 使用说明](https://github.com/yaelysia/Weviar/blob/master/android/README.md)。实际验证范围见 [A6 记录](https://github.com/yaelysia/Weviar/blob/master/docs/ANDROID_NATIVE_A6.md)。普通桌面 ZIP 的更新入口不会安装手机 APK。
 
 ## 创建与加入织域
 
