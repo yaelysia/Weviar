@@ -2,6 +2,7 @@ package org.weviar.android
 
 import android.accessibilityservice.AccessibilityButtonController
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -86,8 +87,24 @@ class ComputerUseService : AccessibilityService() {
 
     override fun onServiceConnected() {
         instance = this
+        updateEventSubscription()
         accessibilityButtonController.registerAccessibilityButtonCallback(stopButton, main)
         ComputerUse.changed()
+    }
+
+    // The OS grant can outlive local sharing. Stop requesting window data while paused.
+    internal fun updateEventSubscription() {
+        if (Looper.myLooper() != main.looper) { main.post { updateEventSubscription() }; return }
+        if (destroyed || instance !== this) return
+        val enabled = ComputerUse.sharing(this)
+        val info = serviceInfo ?: return
+        val windows = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        info.flags = if (enabled) info.flags or windows else info.flags and windows.inv()
+        info.eventTypes = if (!enabled) 0 else AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED or AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or AccessibilityEvent.TYPE_VIEW_SCROLLED
+        serviceInfo = info
+        if (Build.VERSION.SDK_INT >= 33) setCacheEnabled(enabled)
     }
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event != null) events++

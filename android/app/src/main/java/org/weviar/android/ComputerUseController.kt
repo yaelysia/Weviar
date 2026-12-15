@@ -15,8 +15,11 @@ import java.util.concurrent.atomic.AtomicReference
 /** System permission, local sharing preference and live availability are independent. */
 internal object ComputerUse {
     private const val PREFERENCES = "computer-use"
+    fun sharing(context: Context): Boolean =
+        context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).getBoolean("enabled", false)
+
     fun status(context: Context): JSONObject {
-        val enabled = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).getBoolean("enabled", false)
+        val enabled = sharing(context)
         val manager = context.getSystemService(AccessibilityManager::class.java)
         val granted = manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).any {
             it.resolveInfo.serviceInfo.packageName == context.packageName &&
@@ -51,6 +54,7 @@ internal object ComputerUse {
     fun setEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit().putBoolean("enabled", enabled).apply()
         changed()
+        ComputerUseService.instance?.updateEventSubscription()
     }
 
     /** A local stop also pauses sharing so a remote caller cannot immediately reopen. */

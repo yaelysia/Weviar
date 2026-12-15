@@ -25,6 +25,14 @@ fn control_failure(error: anyhow::Error) -> RpcError {
 fn digest(value:&Value)->Result<String>{Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(value)?)))}
 fn durable(path:&Path,value:&Value)->Result<()> {mesh::durable_replace(path,&serde_json::to_vec(value)?)}
 
+// Keep the original transfer IDs with the message. Querying a receipt never
+// starts a job, including after a crash between journaling and submission.
+fn attachment_state(phases: &[String]) -> &'static str {
+    if !phases.is_empty() && phases.iter().all(|p| p == "complete") { "complete" }
+    else if phases.iter().any(|p| p == "running") { "receiving" }
+    else { "interrupted" }
+}
+
 impl Node {
 
     pub(super) fn native_content_mcp(&self,args:&Value,operation:ContentOperation)->Result<Value>{
@@ -206,6 +214,35 @@ impl Node {
             _=>bail!("桌面文件写入由所选桌面复制任务执行，此平台不提供直接文件写入流。")
         }
     }
+    fn content_status(&self, mut row: Value) -> Result<Value> {
+        if let Some(ids) = row["attachment_tasks"].as_array() {
+            let mut phases = Vec::new();
+            for id in ids {
+                let task = self.storage.task_snapshot(id.as_str().context("附件任务编号无效。")?)?;
+                phases.push(task.as_ref().and_then(|v| v["phase"].as_str()).unwrap_or("unknown").to_owned());
+            }
+            row["attachment_state"] = json!(attachment_state(&phases));
+        }
+        Ok(row)
+    }
+
+    fn receive_files(&self, mut context: StorageContext, row: &Value) -> Result<()> {
+        let folder = self.state.join("native-content/files").join(row["item_id"].as_str().context("缺少收件编号。")?);
+        for (index, id) in row["attachment_tasks"].as_array().context("缺少附件任务。")?.iter().enumerate() {
+            context.request_id = id.as_str().context("附件任务编号无效。")?.to_owned();
+            let dest = folder.join(index.to_string());
+            node::private_directory(&dest)?;
+            let request = json!({
+                "source":{"object":row["item"]["files"][index]},
+                "destination":{"source":"local","path":dest},
+                "directory":false
+            });
+            // Each position has an independent receipt, even with duplicate filenames.
+            let _ = self.native_storage_control(&context, StorageOperation::Copy { request });
+        }
+        Ok(())
+    }
+
     fn native_content(&self,context:&StorageContext,operation:ContentOperation)->Result<Value>{
         let folder=self.state.join("native-content");node::private_directory(&folder)?;
         let item_id=|id:&str|->Result<PathBuf>{
@@ -219,9 +256,18 @@ impl Node {
                 if path.exists(){
                     let existing=node::json_file(&path)?;ensure!(existing["item"]==body,"同一内容ID参数不一致。");return Ok(existing)
                 }
-                let row=json!({"item_id":path.file_stem().and_then(|v|v.to_str()).context("内容路径无效。")?,
+                let mut row=json!({"item_id":path.file_stem().and_then(|v|v.to_str()).context("内容路径无效。")?,
                     "request_id":context.request_id,"sender":context.member,"item":body,"received_at_ms":(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64),
                     "persisted":true,"read":false});
+                if let Some(files) = body["files"].as_array() {
+                    let refs: Vec<ObjectRef> = serde_json::from_value(json!(files))?;
+                    if refs.iter().all(|r| r.owner == context.member && r.version.is_some())
+                        && context.member != self.native_context()?.2 {
+                        let ids = (0..files.len()).map(|_| crate::storage::rclone::token()).collect::<Result<Vec<_>>>()?;
+                        row["attachment_tasks"] = json!(ids);
+                        row["attachment_state"] = json!("pending");
+                    }
+                }
                 durable(&path,&row)?;Ok(row)
             },
             ContentOperation::Inbox{limit}=>{
@@ -230,7 +276,8 @@ impl Node {
                     let entry=entry?;if entry.path().extension().is_some_and(|v|v=="json"){rows.push(node::json_file(&entry.path())?);}
                 }
                 rows.sort_by_key(|v|std::cmp::Reverse(v["received_at_ms"].as_i64().unwrap_or(0)));
-                rows.truncate(limit.unwrap_or(50).min(200) as usize);Ok(json!({"items":rows}))
+                rows.truncate(limit.unwrap_or(50).min(200) as usize);let items = rows.into_iter().map(|row| self.content_status(row)).collect::<Result<Vec<_>>>()?;
+                Ok(json!({"items":items}))
             },
             ContentOperation::MarkRead{item_id:id}=>{
                 ensure!(id.len()==64&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"收件项ID无效。");
@@ -238,7 +285,7 @@ impl Node {
                 row["read"]=json!(true);durable(&path,&row)?;Ok(row)
             },
             ContentOperation::Receipt{item_id:id}=>{
-                let path=item_id(&id)?;if path.exists(){node::json_file(&path)}else{Ok(json!({"item_id":id,"found":false}))}
+                let path=item_id(&id)?;if path.exists(){self.content_status(node::json_file(&path)?)}else{Ok(json!({"item_id":id,"found":false}))}
             }
         }
     }
@@ -255,7 +302,13 @@ impl StorageProvider for Provider {
         let node=self.node.clone();
         Box::pin(async move {tokio::task::spawn_blocking(move || {
             let node=node.upgrade().ok_or_else(||failure("节点已关闭。"))?;
-            node.native_content(&context,operation).map_err(failure)
+            let receive = matches!(operation, ContentOperation::Receive { .. });
+            let row = node.native_content(&context,operation).map_err(failure)?;
+            if receive && row["attachment_tasks"].is_array() {
+                let message = row.clone();
+                tokio::task::spawn_blocking(move || node.receive_files(context, &message));
+            }
+            Ok(row)
         }).await.map_err(failure)?})
     }
     fn open_read(&self,_context:StorageContext,request:ReadRequest)->StorageFuture<ReadStream>{
@@ -630,5 +683,20 @@ mod acceptance {
             durable(&status_path, &json!({"phase":"failed","pid":std::process::id(),"error":format!("{error:#}")}))?;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod exchange_tests {
+    use super::attachment_state;
+
+    #[test]
+    fn all_original_transfers_must_finish_before_claiming_delivery() {
+        for phase in ["error", "cancelled", "unknown"] {
+            assert_eq!(attachment_state(&["complete".into(), phase.into()]), "interrupted");
+        }
+        assert_eq!(attachment_state(&[]), "interrupted");
+        assert_eq!(attachment_state(&["running".into(), "complete".into()]), "receiving");
+        assert_eq!(attachment_state(&["complete".into(), "complete".into()]), "complete");
     }
 }

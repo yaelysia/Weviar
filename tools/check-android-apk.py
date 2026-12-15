@@ -80,11 +80,13 @@ def apk_metadata(badging, manifest):
     minimum = re.search(r"^sdkVersion:'(\d+)'", badging, re.MULTILINE)
     target = re.search(r"^targetSdkVersion:'(\d+)'", badging, re.MULTILINE)
     native = re.search(r"^native-code:\s*(.+)$", badging, re.MULTILINE)
+    launcher = re.search(r"^launchable-activity:.*$", badging, re.MULTILINE)
     require(package and minimum and target and native, "aapt did not report complete APK metadata.")
     return {
         "application_id": package[1], "version_code": int(package[2]), "version_name": package[3],
         "min_sdk": int(minimum[1]), "target_sdk": int(target[1]),
         "abis": re.findall(r"'([^']+)'", native[1]),
+        "launcher": launcher[0].strip() if launcher else "",
         "debuggable": bool(re.search(r"^application-debuggable\s*$", badging, re.MULTILINE)),
         "debug_components": [name for name in DEBUG_COMPONENTS
                              if name in manifest or ('"' + name.removeprefix("org.weviar.android") + '"') in manifest],
@@ -100,6 +102,9 @@ def check_metadata(actual, application_id, version_code, version_name, abi,
         require(actual[key] == value, f"{key}: expected {value!r}, got {actual[key]!r}.")
     if not debuggable:
         require(not actual["debug_components"], "Release APK still contains Debug manifest components.")
+        require(re.search(r"\blabel='[^']*[^'\s][^']*'", actual["launcher"]) and
+                re.search(r"\bicon='res/[^']+'", actual["launcher"]),
+                "Release APK needs a launcher label and icon.")
 
 
 def signer_digest(output, expected):

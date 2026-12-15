@@ -54,10 +54,18 @@ internal class StorageStore private constructor(private val context: Context) {
         } }
         ensureManaged("inbox", "收件文件")
         ensureManaged("outbox", "待发送文件")
+        directory.listFiles()?.filter { it.name.matches(Regex("receive-[a-f0-9]{32}[.]part")) }?.forEach { it.delete() }
+        val inbox = state.getJSONArray("inbox")
+        for (i in 0 until inbox.length()) {
+            val item = inbox.getJSONObject(i)
+            if (item.optString("attachment_state") in setOf("pending", "receiving")) item.put("attachment_state", "interrupted")
+        }
         File(roots.getJSONObject("outbox").getString("locator")).listFiles()?.filter { it.name.startsWith(".weviar-import-") && it.name.endsWith(".part") }?.forEach { it.delete() }
         state.getJSONArray("outbox").let { records -> for (index in 0 until records.length()) {
             val value = records.getJSONObject(index)
-            if (value.optString("state") == "sending") value.put("state", "unknown")
+            if (value.optString("state") == "sending" ||
+                value.optString("state") == "received" && value.optJSONObject("receipt")
+                    ?.optJSONObject("result")?.optBoolean("found", true) == false) value.put("state", "unknown")
         } }
         state.optJSONArray("tasks")?.let { records -> for (index in 0 until records.length()) {
             val value = records.getJSONObject(index)
@@ -139,7 +147,10 @@ internal class StorageStore private constructor(private val context: Context) {
 
     @Synchronized fun localStatus(): JSONObject = JSONObject()
         .put("roots", JSONArray(roots.keys().asSequence().map { rootEntry(roots.getJSONObject(it)) }.toList()))
-        .put("inbox", limited(state.getJSONArray("inbox"), 100)).put("outbox", limited(state.getJSONArray("outbox"), 100))
+        .put("inbox", localMessages("inbox")).put("outbox", localMessages("outbox"))
+        .put("unread", state.getJSONArray("inbox").let { rows ->
+            (0 until rows.length()).count { rows.getJSONObject(it).isNull("read_at_ms") }
+        })
         .put("tasks", limited(state.optJSONArray("tasks") ?: JSONArray(), 100)).let { JSONObject(it.toString()) }
 
     @Synchronized fun control(request: JSONObject, completedStreamVerified: Boolean = false): JSONObject {
@@ -545,6 +556,83 @@ internal class StorageStore private constructor(private val context: Context) {
         .put("copy_source", directory || read).put("copy_destination", directory && write)
         .put("delete_created", delete).put("replace", false).put("rename", false).put("atomic_publish", false).put("seek", false)
 
+    // Display metadata and private file handles never travel in content.receive/receipt.
+    private fun localMessages(box: String): JSONArray {
+        val rows = copy(limited(state.getJSONArray(box), 100))
+        for (i in 0 until rows.length()) {
+            val row = rows.getJSONObject(i)
+            val files = if (box == "inbox") state.optJSONObject("received_files")?.optJSONArray(row.getString("item_id"))
+                else row.getJSONObject("content").optJSONArray("files")
+            if (files == null) continue
+            val attachments = JSONArray()
+            for (j in 0 until files.length()) {
+                val token = files.getJSONObject(j).getString("object_id")
+                val meta = objects.optJSONObject(token) ?: continue
+                attachments.put(JSONObject().put("token", token).put("name", meta.optString("display_name", "文件"))
+                    .put("mime", meta.optString("mime_type", "application/octet-stream")).put("size", meta.optLong("bytes", -1)))
+            }
+            row.put("attachments", attachments)
+        }
+        return rows
+    }
+
+    @Synchronized fun attachment(token: String): Pair<File, JSONObject> {
+        val meta = objects.getJSONObject(token)
+        val root = roots.getJSONObject(meta.getString("root"))
+        require(root.getString("id") in setOf("inbox", "outbox") && meta.has("display_name"))
+        val file = managedFile(Resolved(root, token, meta.getString("locator")))
+        require(file.isFile)
+        return file to JSONObject(meta.toString())
+    }
+
+    private fun incoming(itemId: String): JSONObject {
+        val rows = state.getJSONArray("inbox")
+        return (0 until rows.length()).map { rows.getJSONObject(it) }.first { it.getString("item_id") == itemId }
+    }
+
+    @Synchronized fun beginAttachments(itemId: String): JSONObject {
+        val row = incoming(itemId)
+        val files = row.getJSONObject("content").getJSONArray("files")
+        val sender = row.getJSONObject("sender")
+        require((0 until files.length()).all { sameMember(files.getJSONObject(it).getJSONObject("owner"), sender) })
+        check(row.optString("attachment_state") !in setOf("receiving", "complete"))
+        check(roots.getJSONObject("inbox").getBoolean("enabled")) { "收件文件目录已关闭。" }
+        val saved = state.optJSONObject("received_files")?.optJSONArray(itemId)?.length() ?: 0
+        row.put("attachment_state", "receiving")
+        save()
+        return JSONObject(row.toString()).put("saved", saved).put("inbox_grant", roots.getJSONObject("inbox").getLong("grant_version"))
+    }
+
+    @Synchronized fun publishAttachment(itemId: String, index: Int, file: File, meta: JSONObject) {
+        val row = incoming(itemId)
+        val root = roots.getJSONObject("inbox")
+        check(root.getLong("grant_version") == meta.getLong("inbox_grant"))
+        check(root.getBoolean("enabled") && row.optString("attachment_state") == "receiving")
+        val map = state.optJSONObject("received_files") ?: JSONObject().also { state.put("received_files", it) }
+        val list = map.optJSONArray(itemId) ?: JSONArray().also { map.put(itemId, it) }
+        require(list.length() == index)
+        val target = File(root.getString("locator"), id())
+        check(file.renameTo(target))
+        val token = token(root, target.absolutePath)
+        objects.getJSONObject(token).put("display_name", meta.getString("name")).put("bytes", target.length())
+            .put("mime_type", meta.optString("mime_type", "application/octet-stream"))
+        list.put(entry(Resolved(root, token, target.absolutePath)).getJSONObject("object"))
+        if (list.length() == row.getJSONObject("content").getJSONArray("files").length()) row.put("attachment_state", "complete")
+        try { save() } catch (error: Exception) {
+            list.remove(index)
+            objects.remove(token)
+            locatorTokens.remove("inbox:" + target.absolutePath)
+            target.delete()
+            row.put("attachment_state", "interrupted")
+            throw error
+        }
+    }
+
+    @Synchronized fun interruptAttachments(itemId: String) {
+        val row = incoming(itemId)
+        if (row.optString("attachment_state") in setOf("pending", "receiving")) { row.put("attachment_state", "interrupted"); save() }
+    }
+
     private fun receive(request: JSONObject): JSONObject {
         val item = request.getJSONObject("operation").getJSONObject("item")
         validateContent(item)
@@ -560,6 +648,7 @@ internal class StorageStore private constructor(private val context: Context) {
         }
         val saved = JSONObject().put("item_id", id()).put("request_id", key).put("sender", caller).put("content", JSONObject(item.toString()))
             .put("received_at_ms", System.currentTimeMillis()).put("read_at_ms", JSONObject.NULL).put("state", "received")
+        if (item.optString("kind") == "files") saved.put("attachment_state", "pending")
         inbox.put(saved); save()
         return JSONObject(saved.toString())
     }
@@ -616,7 +705,8 @@ internal class StorageStore private constructor(private val context: Context) {
         return null
     }
 
-    @Synchronized fun discardImported(references: List<JSONObject>) {
+    @Synchronized fun discardImported(references: List<JSONObject>, requestId: String? = null) {
+        if (requestId != null) state.optJSONObject("imports")?.remove(requestId)
         references.forEach { reference ->
             val token = reference.optString("object_id")
             val stored = objects.optJSONObject(token)
@@ -643,8 +733,7 @@ internal class StorageStore private constructor(private val context: Context) {
         val root = synchronized(this) { roots.getJSONObject("outbox") }
         val folder = File(root.getString("locator")).canonicalFile
         val name = (label ?: "shared-file").replace(Regex("[\\\\/:\u0000-\u001f]"), "_").take(160).ifEmpty { "shared-file" }
-        val actualMime = resolver.getType(uri)?.takeUnless { '*' in it }
-            ?: mime?.takeUnless { '*' in it || it.isEmpty() } ?: "application/octet-stream"
+        val actualMime = ExchangeProvider.mime(name, resolver.getType(uri)?.takeUnless { '*' in it } ?: mime.orEmpty())
         // Display names can already consume the provider's entire filename byte
         // limit. Keep the managed filename opaque instead of prepending an ID.
         val target = File(folder, id())
@@ -666,11 +755,13 @@ internal class StorageStore private constructor(private val context: Context) {
                 }
             } ?: fail("unavailable", "分享文件暂时不可读取。")
             checkCancelled()
+            if (uri.authority == context.packageName + ".exchange" && temporary.length() == 0L)
+                fail("unavailable", "相机没有返回照片。")
             if (!temporary.renameTo(target)) fail("unavailable", "分享文件保存失败。")
             return synchronized(this) {
             checkCancelled()
             val objectId = token(root, target.absolutePath)
-            objects.getJSONObject(objectId).put("display_name", name).put("mime_type", actualMime)
+            objects.getJSONObject(objectId).put("display_name", name).put("mime_type", actualMime).put("bytes", target.length())
             val result = entry(Resolved(root, objectId, target.absolutePath))
             result.put("name", name).put("mime_type", actualMime)
             save()
@@ -702,7 +793,7 @@ internal class StorageStore private constructor(private val context: Context) {
     @Synchronized fun completeSend(requestId: String, response: JSONObject?): JSONObject {
         val record = outbox(requestId)
         val wire = response?.optJSONObject("response")
-        record.put("state", if (wire?.optString("status") == "ok") "received"
+        record.put("state", if (confirmedReceipt(wire, requestId)) "received"
             else if (wire?.optJSONObject("error")?.optString("execution") == "not_started") "pending" else "unknown")
             .put("receipt", wire ?: JSONObject.NULL)
         save()
@@ -711,12 +802,20 @@ internal class StorageStore private constructor(private val context: Context) {
 
     @Synchronized fun outboxRecord(requestId: String): JSONObject = JSONObject(outbox(requestId).toString())
 
+    private fun confirmedReceipt(wire: JSONObject?, requestId: String): Boolean {
+        if (wire?.optString("status") != "ok") return false
+        val result = wire.optJSONObject("result") ?: return false
+        return ExchangePolicy.confirms(requestId, result.optBoolean("found", true), result.optString("request_id"),
+            if (result.isNull("item_id")) "" else result.optString("item_id"),
+            result.optBoolean("persisted") || result.optString("state") == "received")
+    }
+
     @Synchronized fun completeReceiptQuery(requestId: String, response: JSONObject): JSONObject {
         val record = outbox(requestId)
         val wire = response.optJSONObject("response")
-        if (wire?.optString("status") == "ok") {
+        if (confirmedReceipt(wire, requestId)) {
             record.put("state", "received").put("receipt", wire); save()
-        }
+        } else fail("not_found", "没有查到匹配的原回执，未重新发送。", "unknown")
         return JSONObject(record.toString())
     }
 
@@ -809,6 +908,7 @@ internal class StorageStore private constructor(private val context: Context) {
         val output = stateFile.startWrite()
         try { output.write(state.toString().toByteArray(Charsets.UTF_8)); stateFile.finishWrite(output); revision++ }
         catch (error: Exception) { stateFile.failWrite(output); throw error }
+        CoreService.instance?.storageChanged()
     }
     private fun fail(code: String, message: String, execution: String = "not_started"): Nothing = throw Failure(code, message, execution)
 }

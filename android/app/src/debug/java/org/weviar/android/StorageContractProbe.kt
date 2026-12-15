@@ -159,6 +159,47 @@ internal object StorageContractProbe {
             val importedBytes = ParcelFileDescriptor.AutoCloseInputStream(original.openRead(request("storage.open_read",
                 JSONObject().put("reference", imported.getJSONObject("object")))).fd).use { it.readBytes() }
             check(importedBytes.contentEquals(shared.readBytes()))
+            // Exercise the real store with two attachments. A missing receipt,
+            // a partial download or a restart must never look like completion.
+            val ref = imported.getJSONObject("object")
+            val sendId = java.util.UUID.randomUUID().toString().replace("-", "")
+            original.enqueueShare(JSONObject().put("kind", "text").put("text", "fixture"), listOf(ref, ref), sendId)
+            val envelope = original.prepareSend(sendId, JSONObject().put("member", caller))
+            original.completeSend(sendId, null)
+            fun reply(row: JSONObject) = JSONObject().put("response", JSONObject().put("status", "ok").put("result", row))
+            expect("not_found") { original.completeReceiptQuery(sendId, reply(JSONObject().put("found", false))) }
+            check(original.outboxRecord(sendId).getString("state") == "unknown")
+            val receive = JSONObject().put("caller", caller).put("request_id", sendId)
+                .put("operation", envelope.getJSONObject("request").getJSONObject("operation").getJSONObject("operation"))
+            val saved = original.control(receive)
+            val itemId = saved.getString("item_id")
+            check(original.control(receive).getString("item_id") == itemId)
+            check(original.localStatus().getInt("unread") == 1)
+            check(original.completeReceiptQuery(sendId, reply(saved)).getString("state") == "received")
+            for (index in 0..1) {
+                val batch = original.beginAttachments(itemId)
+                check(batch.getInt("saved") == index)
+                val stage = File(directory, "stage").also { shared.copyTo(it) }
+                original.publishAttachment(itemId, index, stage, JSONObject().put("name", "hello.txt")
+                    .put("mime_type", "text/plain").put("inbox_grant", batch.getLong("inbox_grant")))
+                if (index == 0) {
+                    original.interruptAttachments(itemId)
+                    check(original.localStatus().getJSONArray("inbox").getJSONObject(0).getString("attachment_state") == "interrupted")
+                }
+            }
+            val received = original.control(request("content.receipt", JSONObject().put("item_id", sendId)))
+            check(received.getString("attachment_state") == "complete" && !received.has("attachments"))
+            original.control(request("content.mark_read", JSONObject().put("item_id", itemId)))
+            val mailbox = original.localStatus()
+            check(mailbox.getInt("unread") == 0)
+            val attachments = mailbox.getJSONArray("inbox").getJSONObject(0).getJSONArray("attachments")
+            check(attachments.length() == 2)
+            for (index in 0..1) {
+                val file = original.attachment(attachments.getJSONObject(index).getString("token")).first
+                check(file.readBytes().contentEquals(shared.readBytes()))
+            }
+            check(ExchangeProvider.mime("test.mp3", "application/octet-stream") == "audio/mpeg")
+            assertions.put("exchange_receipt_miss_duplicate_resume_bytes_read_mime")
             original.discardImported(listOf(imported.getJSONObject("object")))
             assertions.put("long_unicode_share_name_preserves_content")
             val beforeCancelledImport = File(directory, "storage/outbox").list()!!.toSet()

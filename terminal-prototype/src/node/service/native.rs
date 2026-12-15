@@ -264,12 +264,24 @@ mod tests {
     #[test]
     fn native_probe_preserves_android_samples_and_binds_the_member() {
         let target = MemberRef { endpoint:"a".repeat(64), member:"b".repeat(64), incarnation:"c".repeat(32) };
+        let mut capabilities = vec![json!("device.status"), json!("capabilities.list"), json!("capabilities.describe")];
+        for entry in weviar_core::storage::capability_entries().into_iter()
+            .chain(weviar_core::android_control::capability_entries()) {
+            capabilities.push(entry["id"].clone());
+        }
         let sample = json!({"endpoint":target.endpoint,"member":target,"name":"synthetic phone","platform":"android",
-            "capabilities":["device.status"],"device":{"model":"synthetic model","version":"0.1.0"},
+            "capabilities":capabilities,"device":{"model":"synthetic model","version":"0.1.0"},
             "battery":{"percent":42},"screen":{"interactive":true},"sampled_at_ms":12345,
             "unsupported":{"cpu_usage":"not_supported"},"resources":{}});
         let result = native_probe_result(&target, sample.clone(), Duration::from_millis(5)).unwrap();
         assert_eq!(result["native_connected"], true);
+        let reported = result["node"]["capabilities"].as_array().unwrap();
+        for id in ["storage.begin_write", "content.mark_read", "android.control.status"] {
+            assert!(reported.contains(&json!(id)));
+        }
+        let mut invalid = sample.clone();
+        invalid["capabilities"] = json!(["storage.invalid/name"]);
+        assert!(native_probe_result(&target, invalid, Duration::ZERO).is_err());
         assert_eq!(result["node"]["device"], sample["device"]);
         assert_eq!(result["node"]["battery"], sample["battery"]);
         assert_eq!(result["node"]["screen"], sample["screen"]);

@@ -11,7 +11,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Default-network observations are hints for Iroh re-detection, not member authorization. */
-internal class NetworkMonitor(context: Context, private val handler: Handler, private val changed: () -> Unit) {
+internal class NetworkMonitor(context: Context, private val handler: Handler, private val changed: (Boolean) -> Unit) {
     private val manager = context.getSystemService(ConnectivityManager::class.java)
     private var current: Network? = null
     private var capabilities: NetworkCapabilities? = null
@@ -19,20 +19,32 @@ internal class NetworkMonitor(context: Context, private val handler: Handler, pr
     private var blocked: Boolean? = null
     private var registered = false
     private var revision = 0L
-    private var fingerprint: String? = null
-    private val notifyChange = Runnable { if (registered) changed() }
+    private data class Route(val handle: Long?, val transports: List<String>, val valid: Boolean?,
+        val blocked: Boolean, val iface: String?, val addresses: Set<android.net.LinkAddress>?,
+        val dns: List<java.net.InetAddress>?, val routes: Set<android.net.RouteInfo>?)
+    private data class State(val route: Route, val unmetered: Boolean?, val internet: Boolean?, val blocked: Boolean?)
+    private var delivered: State? = null
+    private var pending: State? = null
+    private val notifyChange = Runnable {
+        val next = pending ?: return@Runnable
+        if (!registered || next == delivered) return@Runnable
+        val routeChanged = delivered?.route != next.route
+        delivered = next
+        revision++
+        changed(routeChanged)
+    }
 
     private fun record() {
         // Signal-strength/bandwidth fluctuations need not trigger route re-detection.
-        val next = listOf(current?.networkHandle, transports(),
-            capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
-            capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED), blocked,
-            links?.interfaceName, links?.linkAddresses, links?.dnsServers, links?.routes).toString()
-        if (next == fingerprint) return
-        fingerprint = next
-        revision++
+        val route = Route(current?.networkHandle, transports(),
+            capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED), blocked == true,
+            links?.interfaceName, links?.linkAddresses?.toSet(), links?.dnsServers, links?.routes?.toSet())
+        val next = State(route, capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+            capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET), blocked)
+        if (next == pending) return
+        pending = next
         handler.removeCallbacks(notifyChange)
-        handler.postDelayed(notifyChange, 300)
+        if (next != delivered) handler.postDelayed(notifyChange, 300)
     }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
@@ -68,6 +80,9 @@ internal class NetworkMonitor(context: Context, private val handler: Handler, pr
             current?.let { capabilities = manager.getNetworkCapabilities(it); links = manager.getLinkProperties(it) }
         }
         record()
+        // The endpoint binds using the current network. Its initial callback is not a handover.
+        delivered = pending
+        handler.removeCallbacks(notifyChange)
     }
 
     fun close() {

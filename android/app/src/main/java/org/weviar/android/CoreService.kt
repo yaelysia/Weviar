@@ -11,10 +11,12 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Binder
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import org.json.JSONObject
 import org.weviar.core.NativeCore
 import java.io.File
@@ -72,7 +74,8 @@ class CoreService : Service() {
     private val worker = coreWorker
     private val networkWorker = Executors.newSingleThreadExecutor { Thread(it, "weviar-network") }
     private val closed = AtomicBoolean(false)
-    private val sampling = AtomicBoolean(false)
+    private var sampling = false
+    private var samplePending = false
     private val stopRequested = AtomicBoolean(false)
     private val preferences by lazy { getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE) }
     private lateinit var network: NetworkMonitor
@@ -80,7 +83,8 @@ class CoreService : Service() {
     @Volatile private var core: NativeCore? = null // Owned by worker; network notifications only borrow it.
     private val controlBorrow = Any()
     @Volatile private var lastComputerUse = JSONObject()
-    private var visible = false
+    @Volatile private var visible = false
+    private val controlListeners = mutableSetOf<(JSONObject) -> Unit>()
     @Volatile private var foreground = false
     @Volatile private var continuous = false
     @Volatile private var phase = "starting"
@@ -91,20 +95,72 @@ class CoreService : Service() {
     @Volatile private var lastNetworkCheck = JSONObject()
     private var lastNotificationText = ""
     private val store by lazy { StorageStore.get(this) }
-    @Volatile private var lastStorage = JSONObject()
-    private var lastAuthorization = ""
-    private var lastStorageRevision = -1L
-
-    private val timer = object : Runnable {
-        override fun run() {
-            if (closed.get()) return
-            sample()
-            main.postDelayed(this, if (visible) 5_000 else 30_000)
+    private val receiver by lazy {
+        AttachmentReceiver(store, java.io.File(noBackupFilesDir, "storage")) {
+            if (closed.get() || stopRequested.get()) null else core
         }
     }
+    @Volatile private var lastStorage = JSONObject()
+    private var lastAuthorization = ""
+    @Volatile private var lastStorageRevision = -1L
+
+    // Timed checks only while the user can see admission or control progress.
+    private val liveCheck = Runnable {
+        if (visible && !closed.get() && !stopRequested.get() && phase == "running") {
+            worker.execute {
+                try {
+                    val current = core ?: return@execute
+                    if (!visible || closed.get() || stopRequested.get()) return@execute
+                    if (lastCore.optJSONObject("admission")?.optString("state") == "pending") {
+                        lastCore = JSONObject(current.status())
+                    }
+                    if (lastComputerUse.optJSONObject("availability")?.optBoolean("available") == true) {
+                        lastComputerUse = JSONObject().put("availability", ComputerUse.status(this))
+                            .put("session", JSONObject(current.nativeAndroidControlStatus()))
+                    }
+                } catch (error: Exception) {
+                    lastError = error.message ?: error.javaClass.simpleName
+                } finally { main.post { publish() } }
+            }
+        }
+    }
+    private fun scheduleLiveCheck() {
+        main.removeCallbacks(liveCheck)
+        if (!visible || closed.get() || phase != "running" || stopRequested.get()) return
+        val waiting = lastCore.optJSONObject("admission")?.optString("state") == "pending"
+        val sharing = controlListeners.isNotEmpty() &&
+            lastComputerUse.optJSONObject("availability")?.optBoolean("available") == true
+        if ((waiting || sharing) && getSystemService(PowerManager::class.java).isInteractive) {
+            main.postDelayed(liveCheck, 5_000L)
+        }
+    }
+
+    private val storageUpdate = Runnable {
+        if (visible && !closed.get() && store.revision != lastStorageRevision) sample()
+    }
+    internal fun storageChanged() {
+        if (visible && !closed.get() && !main.hasCallbacks(storageUpdate)) main.postDelayed(storageUpdate, 250)
+    }
+
     private val systemState = object : BroadcastReceiver() {
+        private var battery: List<Any>? = null
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_OFF) ComputerUse.changed()
+            when (intent?.action) {
+                Intent.ACTION_BATTERY_CHANGED -> {
+                    // Ignore temperature, voltage and current fluctuations not published by Weviar.
+                    val next = listOf(intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1),
+                        intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1),
+                        intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN),
+                        intent.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true))
+                    if (next == battery) return
+                    battery = next
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    main.removeCallbacks(liveCheck)
+                    ComputerUse.changed() // Invalidates input and requests the screen update.
+                    return
+                }
+            }
             sample()
         }
     }
@@ -116,7 +172,10 @@ class CoreService : Service() {
             NotificationChannel(CHANNEL, "织域持续连接", NotificationManager.IMPORTANCE_LOW)
                 .apply { description = "显示节点连接状态，并提供停止连接入口。" },
         )
-        network = NetworkMonitor(this, main) { notifyNetworkChange(); sample() }
+        network = NetworkMonitor(this, main) { routeChanged ->
+            if (routeChanged) notifyNetworkChange()
+            sample()
+        }
         try { network.start() } catch (error: Exception) { lastError = error.message }
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_BATTERY_CHANGED)
@@ -126,7 +185,6 @@ class CoreService : Service() {
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(systemState, filter, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(systemState, filter)
-        main.post(timer)
     }
 
     override fun onBind(intent: Intent): IBinder {
@@ -134,8 +192,8 @@ class CoreService : Service() {
         submit(JSONObject().put("op", "start")) {}
         return LocalBinder()
     }
-    override fun onRebind(intent: Intent) { visible = true; sample(); super.onRebind(intent) }
-    override fun onUnbind(intent: Intent): Boolean { visible = false; return true }
+    override fun onRebind(intent: Intent) { visible = true; scheduleLiveCheck(); sample(); super.onRebind(intent) }
+    override fun onUnbind(intent: Intent): Boolean { visible = false; scheduleLiveCheck(); return true }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == STOP_CONTROL) {
@@ -177,7 +235,7 @@ class CoreService : Service() {
         val created = NativeCore(File(noBackupFilesDir, "native-node").absolutePath, name)
         try {
             store.setOwner(JSONObject(created.status()).getJSONObject("profile"))
-            created.nativeSetStorage(NativeStorageBridge(store))
+            created.nativeSetStorage(NativeStorageBridge(store, receiver))
             created.nativeSetAndroidControl(NativeAndroidControlBridge(this))
             lastAuthorization = store.authorizationFingerprint()
             lastStorageRevision = store.revision
@@ -225,18 +283,20 @@ class CoreService : Service() {
         return try {
             current.stop()
             JSONObject(current.status())
-        } finally { current.destroy() }
+        } finally { receiver.drain(); current.destroy() }
     }
 
-    private fun updateSample(networkSnapshot: JSONObject) {
-        lastPlatform = PlatformStatus.sample(this, networkSnapshot)
+    private fun updateSample(networkSnapshot: JSONObject, refreshResources: Boolean = false) {
+        val resources = lastPlatform.optJSONObject("resources")?.takeUnless { refreshResources }
+            ?: PlatformStatus.resources(this)
+        lastPlatform = PlatformStatus.sample(this, networkSnapshot, resources)
         val authorization = store.authorizationFingerprint()
         val authorizationChanged = authorization != lastAuthorization
         if (authorizationChanged) {
             core?.nativeStorageChanged()
             lastAuthorization = authorization
         }
-        // Content and task histories are unchanged in most periodic samples.
+        // A network or screen change does not invalidate the storage snapshot.
         // Read the revision first so a concurrent save cannot be missed.
         val storageRevision = store.revision
         if (authorizationChanged || storageRevision != lastStorageRevision) {
@@ -273,7 +333,10 @@ class CoreService : Service() {
     }
 
     private fun sample() {
-        if (closed.get() || !sampling.compareAndSet(false, true)) return
+        if (closed.get()) return
+        if (Looper.myLooper() != main.looper) { main.post { sample() }; return }
+        if (sampling) { samplePending = true; return }
+        sampling = true
         val observed = network.snapshot()
         try {
             worker.execute {
@@ -283,11 +346,14 @@ class CoreService : Service() {
                     }
                 } catch (error: Exception) { lastError = error.message ?: error.javaClass.simpleName }
                 finally {
-                    sampling.set(false)
-                    main.post { publish() }
+                    main.post {
+                        sampling = false
+                        publish()
+                        if (samplePending) { samplePending = false; sample() }
+                    }
                 }
             }
-        } catch (_: RejectedExecutionException) { sampling.set(false) }
+        } catch (_: RejectedExecutionException) { sampling = false }
     }
 
 
@@ -316,6 +382,7 @@ class CoreService : Service() {
         store.beginShareImport(importId)?.let { return it }
         val text = request.optString("text")
         val uris = request.optJSONArray("uris") ?: org.json.JSONArray()
+        require(uris.length() <= 128) { "一次最多选择 128 个文件。" }
         val references = mutableListOf<JSONObject>()
         try { for (index in 0 until uris.length()) {
             val uri = android.net.Uri.parse(uris.getString(index))
@@ -329,11 +396,14 @@ class CoreService : Service() {
         }
         check(!closed.get() && !stopRequested.get()) { "分享导入已取消。" }
         val parsed = android.net.Uri.parse(text.trim())
-        val item = if (references.isEmpty() && parsed.scheme in setOf("http", "https") && !parsed.host.isNullOrEmpty()) {
+        val item = if (!request.optBoolean("plain_text") && references.isEmpty() && parsed.scheme in setOf("http", "https") && !parsed.host.isNullOrEmpty()) {
             JSONObject().put("kind", "link").put("url", text.trim())
         } else JSONObject().put("kind", "text").put("text", text)
         return store.enqueueShare(item, references, importId)
-        } catch (error: Exception) { store.discardImported(references); throw error }
+        } catch (error: Exception) { store.discardImported(references, importId); throw error }
+        finally {
+            for (index in 0 until uris.length()) ExchangeProvider.clearCapture(this, android.net.Uri.parse(uris.optString(index)))
+        }
     }
 
     private fun sendContent(request: JSONObject): JSONObject {
@@ -453,6 +523,10 @@ class CoreService : Service() {
                                 .also { open().nativeStorageChanged() }
                             "storage_enabled" -> store.setEnabled(request.getString("root"), request.getBoolean("enabled"))
                                 .also { open().nativeStorageChanged() }
+                            "content_fetch" -> {
+                                receiver.start(request.getString("item_id"))
+                                JSONObject()
+                            }
                             "content_import" -> importShare(request)
                             "content_send" -> sendContent(request)
                             "content_receipt" -> contentReceipt(request)
@@ -461,7 +535,7 @@ class CoreService : Service() {
                             "copy_cancel" -> taskAction(request, "cancel")
                             "copy_resume" -> taskAction(request, "resume")
                             "start" -> start(request.optJSONObject("options"))
-                            "status" -> core?.let { JSONObject(it.status()) } ?: JSONObject(lastCore.toString())
+                            "status" -> lastCore // updateSample refreshes it before the reply snapshot.
                             "request_join" -> JSONObject(open().nativeRequestJoin())
                             "cancel_join_request" -> JSONObject(open().nativeCancelJoinRequest())
                             "refresh_membership" -> JSONObject(open().nativeRefreshMembership())
@@ -488,7 +562,7 @@ class CoreService : Service() {
                             }
                             else -> error("unknown_operation")
                         }
-                        updateSample(observed)
+                        updateSample(observed, operation == "status" && request.optBoolean("refresh_resources"))
                         lastError = null
                         JSONObject().put("ok", true).put("result", result)
                     } catch (error: Exception) {
@@ -516,13 +590,25 @@ class CoreService : Service() {
         .put("permissions", PlatformStatus.permissions(this)).put("platform_status", lastPlatform).put("storage", lastStorage)
         .put("computer_use", lastComputerUse)
 
-    internal fun observe(listener: (JSONObject) -> Unit) { listeners.add(listener); listener(snapshot()) }
-    internal fun removeObserver(listener: (JSONObject) -> Unit) { listeners.remove(listener) }
+    // Read-only UI snapshots. Nested storage objects are replaced on revision changes.
+    internal fun observe(listener: (JSONObject) -> Unit, watchControl: Boolean = false) {
+        listeners.add(listener)
+        if (watchControl) controlListeners.add(listener)
+        listener(snapshot())
+        scheduleLiveCheck()
+    }
+    internal fun removeObserver(listener: (JSONObject) -> Unit) {
+        listeners.remove(listener)
+        if (controlListeners.remove(listener)) scheduleLiveCheck()
+    }
 
     private fun publish() {
         if (closed.get()) return
-        val state = snapshot()
-        listeners.toList().forEach { it(JSONObject(state.toString())) }
+        scheduleLiveCheck()
+        if (listeners.isNotEmpty()) {
+            val state = snapshot()
+            listeners.toList().forEach { it(state) }
+        }
         if (foreground) {
             val networkState = lastPlatform.optJSONObject("network")
             val text = when {
@@ -560,10 +646,12 @@ class CoreService : Service() {
         ComputerUse.changed()
         if (instance === this) instance = null
         closed.set(true)
-        main.removeCallbacks(timer)
+        main.removeCallbacks(liveCheck)
+        main.removeCallbacks(storageUpdate)
         runCatching { network.close() }
         runCatching { unregisterReceiver(systemState) }
         listeners.clear()
+        controlListeners.clear()
         worker.execute { try { release() } finally { networkWorker.shutdown() } }
         super.onDestroy()
     }

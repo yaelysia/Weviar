@@ -2,7 +2,6 @@ package org.weviar.android
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -11,7 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -19,34 +22,53 @@ import android.os.PersistableBundle
 import android.provider.Settings
 import android.text.TextUtils
 import android.text.format.Formatter
+import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
 
-/** A2 admission and runtime page. UI and debug commands use the same service/core. */
+/** The device overview observes the existing Service; only roster changes rebuild its grid. */
 class MainActivity : Activity() {
+    private data class MetricViews(val value: TextView, val detail: TextView)
+
     private var service: CoreService? = null
     private var bound = false
     private var currentCode = ""
+    private var darkTheme = false
+    private var snapshot = JSONObject()
+    private var rosterSignature: String? = null
+    private var operationError: String? = null
+    private lateinit var ui: UiKit
     private lateinit var nodeState: TextView
     private lateinit var memberState: TextView
+    private lateinit var networkState: TextView
+    private lateinit var joinSection: LinearLayout
+    private lateinit var joinTitle: TextView
+    private lateinit var joinDescription: TextView
+    private lateinit var joinActions: LinearLayout
     private lateinit var code: TextView
     private lateinit var expiry: TextView
     private lateinit var permissions: TextView
-    private lateinit var devices: TextView
+    private lateinit var controlStatus: TextView
+    private lateinit var memberGrid: LinearLayout
+    private lateinit var memberCount: TextView
+    private lateinit var membersEmpty: TextView
     private lateinit var metrics: TextView
+    private lateinit var battery: MetricViews
+    private lateinit var memory: MetricViews
+    private lateinit var disk: MetricViews
     private lateinit var errors: TextView
     private lateinit var start: Button
     private lateinit var stop: Button
     private lateinit var continuous: Button
-    private var backgroundHelp: Button? = null
+    private lateinit var backgroundHelp: Button
     private lateinit var requestJoin: Button
     private lateinit var cancelJoin: Button
     private lateinit var copyJoin: Button
@@ -57,100 +79,232 @@ class MainActivity : Activity() {
             service = (binder as CoreService.LocalBinder).service
             service?.observe(observer)
         }
+
         override fun onServiceDisconnected(name: ComponentName) {
             service = null
-            nodeState.text = "连接服务已停止，重新打开页面可恢复。"
+            render(snapshot)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        UiKit.applyTheme(this)
         super.onCreate(savedInstanceState)
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(24), dp(20), dp(32))
-        }
-        fun text(value: String = "", size: Float = 16f, identifier: Int = View.NO_ID): TextView = TextView(this).apply {
-            id = identifier; text = value; textSize = size; setPadding(0, dp(8), 0, dp(8))
-            content.addView(this)
-        }
-        fun button(label: String, identifier: Int, action: () -> Unit): Button = Button(this).apply {
-            id = identifier; text = label; minHeight = dp(48); setOnClickListener { action() }
-            content.addView(this, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        }
-        text("织域", 26f)
-        nodeState = text("正在读取节点状态…", identifier = R.id.node_status)
-        memberState = text(identifier = R.id.member_status)
-        start = button("连接节点", R.id.node_start) { send("start") }
-        continuous = button("开启持续连接", R.id.continuous_start) {
-            try {
-                CoreService.enableContinuous(this)
-                val prefs = getPreferences(Context.MODE_PRIVATE)
-                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                    && !prefs.getBoolean("notification_requested", false)) {
-                    prefs.edit().putBoolean("notification_requested", true).apply()
-                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
-                }
-            } catch (error: Exception) { errors.text = error.message ?: "无法开启持续连接。" }
-        }
-        if (Build.BRAND.equals("HONOR", ignoreCase = true)) {
-            backgroundHelp = button("熄屏后连不上？", View.NO_ID) {
-                AlertDialog.Builder(this)
-                    .setTitle("检查荣耀后台设置")
-                    .setMessage("在系统设置中搜索「应用启动管理」，找到织域，关闭自动管理，允许后台活动。按需开启自启动。后台运行可能增加耗电。\n\n若清理任务时停止了织域，请重新打开应用。可在最近任务中锁定织域，避免误清理。")
-                    .setPositiveButton("打开系统设置") { _, _ -> startActivity(Intent(Settings.ACTION_SETTINGS)) }
-                    .setNegativeButton("关闭", null)
-                    .show()
-            }.apply { visibility = View.GONE }
-        }
-        stop = button("停止连接", R.id.node_stop) { send("stop") }
-        text("加入织域", 20f)
-        text("生成申请码，在已加入织域的设备面板中接纳此手机。申请码有效期为 10 分钟。")
-        requestJoin = button("生成申请码", R.id.join_request) { send("request_join") }
-        code = text(identifier = R.id.join_code).apply {
-            typeface = Typeface.MONOSPACE; maxLines = 3; ellipsize = TextUtils.TruncateAt.END
-        }
-        expiry = text(size = 14f)
-        copyJoin = button("复制完整申请码", R.id.join_copy) {
-            if (currentCode.isNotEmpty()) {
-                val clip = ClipData.newPlainText("织域入域申请码", currentCode)
-                if (Build.VERSION.SDK_INT >= 33) clip.description.extras = PersistableBundle().apply {
-                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                }
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
-                Toast.makeText(this, "申请码已复制", Toast.LENGTH_SHORT).show()
-            }
-        }
-        cancelJoin = button("取消申请", R.id.join_cancel) { send("cancel_join_request") }
-        refresh = button("刷新成员状态", R.id.member_refresh) { send("refresh_membership") }
-        devices = text(size = 14f)
-        button("打开手机控制", View.NO_ID) { startActivity(Intent(this, ComputerUseActivity::class.java)) }
-        text("本机状态", 20f)
-        metrics = text(identifier = R.id.device_status)
-        text("运行权限", 20f)
-        permissions = text(identifier = R.id.permission_status)
-        button("通知设置", R.id.notification_settings) {
-            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
-        }
-        text("关闭页面后，只有已开启的持续连接会继续运行。系统仍可能限制后台网络；离线会保留成员身份。", 14f)
-        errors = text(size = 14f)
-        AndroidNavigation.setContent(this, "device", ScrollView(this).apply {
-            isFillViewport = true
-            addView(content)
+        ui = UiKit(this)
+        darkTheme = UiKit.isDark(this)
+        val screen = ui.screen("织域", "本机总览", onRefresh = { refreshState() })
+        val content = screen.body
+
+        val hero = ui.card(20, ui.colors.hero)
+        hero.addView(ui.row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(ui.icon("phone", ui.colors.heroText, 20))
+            addView(ui.text("本机 · Android", 14f, ui.colors.heroText), LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = ui.dp(8) })
         })
+        hero.addView(ui.spacer(12))
+        nodeState = ui.text("正在读取节点状态…", 25f, ui.colors.heroText, true).apply { id = R.id.node_status }
+        hero.addView(nodeState)
+        memberState = ui.text("正在读取成员身份…", 14f, ui.colors.heroText).apply { id = R.id.member_status }
+        hero.addView(memberState, verticalParams(6))
+        val heroActions = ui.row()
+        start = heroButton("连接节点", true) { send("start") }.apply { id = R.id.node_start }
+        continuous = heroButton("开启持续连接", true) { enableContinuous() }.apply { id = R.id.continuous_start }
+        stop = heroButton("停止连接", true) {
+            ui.confirm("停止连接？", "停止节点连接并结束手机控制，保留成员身份、目录授权和本机记录。", "停止连接", true) { send("stop") }
+        }.apply { id = R.id.node_stop }
+        backgroundHelp = heroButton("后台设置", false) { showBackgroundHelp() }
+        listOf(start, continuous, stop, backgroundHelp).forEach { button ->
+            heroActions.addView(button, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        hero.addView(heroActions, verticalParams(16))
+        networkState = ui.text("正在读取网络状态…", 13f, ui.colors.heroText)
+        hero.addView(networkState, verticalParams(12))
+        content.addView(hero)
+        errors = ui.text(size = 14f, color = ui.colors.danger).apply { visibility = View.GONE }
+        content.addView(errors, verticalParams(10))
+
+        joinSection = ui.column()
+        joinTitle = ui.sectionTitle("加入织域")
+        joinSection.addView(joinTitle)
+        val joinCard = ui.card()
+        joinDescription = ui.text("生成申请码，在已加入织域的设备面板中接纳此手机。申请码有效期为 10 分钟。", 14f, ui.colors.secondary)
+        joinCard.addView(joinDescription)
+        joinActions = ui.column()
+        requestJoin = ui.button("生成申请码", primary = true) { send("request_join") }.apply { id = R.id.join_request }
+        joinActions.addView(requestJoin, verticalParams(12))
+        code = ui.text(size = 13f, color = ui.colors.secondary).apply {
+            id = R.id.join_code
+            typeface = Typeface.MONOSPACE
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(ui.dp(12), ui.dp(12), ui.dp(12), ui.dp(12))
+            background = GradientDrawable().apply { cornerRadius = ui.dp(8).toFloat(); setColor(ui.colors.soft) }
+            isFocusable = true
+            contentDescription = "申请码预览，点按查看完整申请码"
+            setOnClickListener { showFullCode() }
+        }
+        joinActions.addView(code, verticalParams(12))
+        copyJoin = ui.button("复制完整申请码", primary = true) { copyCode() }.apply { id = R.id.join_copy }
+        joinActions.addView(copyJoin, verticalParams(8))
+        cancelJoin = ui.button("取消申请") { send("cancel_join_request") }.apply { id = R.id.join_cancel }
+        joinActions.addView(cancelJoin, verticalParams(6))
+        joinCard.addView(joinActions)
+        expiry = ui.text(size = 13f, color = ui.colors.secondary)
+        joinCard.addView(expiry, verticalParams(8))
+        refresh = ui.button("刷新成员状态") { send("refresh_membership") }.apply { id = R.id.member_refresh }
+        joinCard.addView(refresh, verticalParams(8))
+        joinSection.addView(joinCard)
+        content.addView(joinSection)
+
+        val resourceHeading = ui.row().apply { gravity = Gravity.CENTER_VERTICAL }
+        resourceHeading.addView(ui.sectionTitle("本机资源"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        metrics = ui.text("等待采样", 13f, ui.colors.muted).apply { id = R.id.device_status; maxWidth = ui.dp(156) }
+        resourceHeading.addView(metrics, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        resourceHeading.addView(ui.iconButton("refresh", "刷新资源快照") {
+            service?.submit(JSONObject().put("op", "status").put("refresh_resources", true)) {}
+        })
+        content.addView(resourceHeading)
+        val resources = ui.card(0)
+        val resourceRow = ui.row()
+        battery = metric(resourceRow, "电池")
+        memory = metric(resourceRow, "可用内存")
+        disk = metric(resourceRow, "可用存储")
+        resources.addView(resourceRow)
+        resources.isFocusable = true
+        resources.contentDescription = "查看本机资源详情"
+        resources.setOnClickListener { showLocalDetails() }
+        resources.foreground = RippleDrawable(ColorStateList.valueOf(UiKit.withAlpha(ui.colors.accent, 24)), null, ui.rounded(Color.WHITE, 16))
+        content.addView(resources)
+
+        val rosterHeading = ui.row().apply { gravity = Gravity.CENTER_VERTICAL }
+        rosterHeading.addView(ui.sectionTitle("织域成员"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        memberCount = ui.text(size = 13f, color = ui.colors.muted).apply { maxWidth = ui.dp(140) }
+        rosterHeading.addView(memberCount, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        content.addView(rosterHeading)
+        membersEmpty = ui.text("加入织域后可查看成员名册。", 14f, ui.colors.secondary)
+        content.addView(membersEmpty)
+        memberGrid = ui.column()
+        content.addView(memberGrid)
+
+        content.addView(ui.sectionTitle("本机能力"))
+        val capabilities = ui.card(0)
+        val control = ui.actionRow("手机控制", "正在读取开放状态…", "control") {
+            startActivity(Intent(this, ComputerUseActivity::class.java))
+        }
+        controlStatus = control.subtitle
+        capabilities.addView(control.view)
+        capabilities.addView(ui.divider())
+        val permissionRow = ui.actionRow("运行权限", "通知、电池与系统授权", "shield") {
+            startActivity(Intent(this, SettingsActivity::class.java))
+        }
+        permissions = permissionRow.subtitle.apply { id = R.id.permission_status }
+        capabilities.addView(permissionRow.view)
+        content.addView(capabilities)
+        AndroidNavigation.setContent(this, "device", screen.root)
+        render(snapshot)
+    }
+
+    private fun heroButton(label: String, filled: Boolean, action: () -> Unit) = ui.button(label, action = action).apply {
+        setTextColor(if (filled) ui.colors.hero else ui.colors.heroText)
+        background = RippleDrawable(ColorStateList.valueOf(0x22ffffff), GradientDrawable().apply {
+            cornerRadius = ui.dp(10).toFloat()
+            setColor(if (filled) ui.colors.heroText else Color.TRANSPARENT)
+            if (!filled) setStroke(ui.dp(1), 0x66ffffff)
+        }, null)
+    }
+
+    private fun metric(parent: LinearLayout, label: String): MetricViews {
+        val column = ui.column(12)
+        column.addView(ui.text(label, 13f, ui.colors.secondary))
+        val value = ui.text("—", 20f, bold = true)
+        column.addView(value, verticalParams(7))
+        val detail = ui.text("等待采样", 13f, ui.colors.muted)
+        column.addView(detail, verticalParams(5))
+        parent.addView(column, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        return MetricViews(value, detail)
+    }
+
+    private fun enableContinuous() {
+        try {
+            operationError = null
+            CoreService.enableContinuous(this)
+            val prefs = getPreferences(Context.MODE_PRIVATE)
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                && !prefs.getBoolean("notification_requested", false)) {
+                prefs.edit().putBoolean("notification_requested", true).apply()
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
+            }
+        } catch (error: Exception) {
+            showError(error.message ?: "无法开启持续连接。")
+        }
+    }
+
+    private fun copyCode() {
+        if (currentCode.isEmpty()) return
+        // Display truncation is only a preview; never copy the TextView's rendered text.
+        val clip = ClipData.newPlainText("织域入域申请码", currentCode)
+        if (Build.VERSION.SDK_INT >= 33) clip.description.extras = PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+        Toast.makeText(this, "完整申请码已复制", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showFullCode() {
+        if (currentCode.isEmpty()) return
+        val content = ui.column()
+        content.addView(ui.text(currentCode, 13f).apply { typeface = Typeface.MONOSPACE; setTextIsSelectable(true) })
+        content.addView(ui.button("复制完整申请码", primary = true) { copyCode() }, verticalParams(12))
+        ui.sheet("完整申请码", content)
+    }
+
+    private fun showBackgroundHelp() {
+        val content = ui.column()
+        content.addView(ui.text("关闭页面后，只有已开启的持续连接会继续运行。系统仍可能限制后台网络；离线会保留成员身份。", 15f, ui.colors.secondary))
+        if (Build.BRAND.equals("HONOR", ignoreCase = true)) {
+            content.addView(ui.text("荣耀后台设置", 16f, bold = true), verticalParams(16))
+            content.addView(ui.text("在系统设置中搜索「应用启动管理」，找到织域，关闭自动管理，允许后台活动。按需开启自启动。后台运行可能增加耗电。\n\n若清理任务时停止了织域，请重新打开应用。可在最近任务中锁定织域，避免误清理。", 15f, ui.colors.secondary), verticalParams(8))
+            content.addView(ui.button("打开系统设置") { startActivity(Intent(Settings.ACTION_SETTINGS)) }, verticalParams(12))
+        }
+        content.addView(ui.button("电池优化设置") { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }, verticalParams(12))
+        content.addView(ui.button("通知设置") {
+            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+        }.apply { id = R.id.notification_settings }, verticalParams(6))
+        ui.sheet("后台连接帮助", content)
+    }
+
+    private fun refreshState() {
+        val runtime = snapshot.optJSONObject("android_runtime")
+        if (runtime != null && ((!runtime.isNull("busy") && runtime.optString("busy").isNotBlank())
+            || runtime.optString("phase") == "stopping")) {
+            Toast.makeText(this, "正在处理，请稍候再刷新", Toast.LENGTH_SHORT).show()
+            return
+        }
+        send(if (snapshot.optBoolean("running")) "refresh_membership" else "status")
     }
 
     private fun send(op: String) {
         val owner = service ?: return
-        errors.text = ""
+        operationError = null
+        errors.visibility = View.GONE
         owner.submit(JSONObject().put("op", op)) { result ->
             runOnUiThread {
-                if (!isFinishing && !isDestroyed && !result.optBoolean("ok")) errors.text = result.optString("message", "操作失败。")
+                if (!isFinishing && !isDestroyed && !result.optBoolean("ok")) showError(result.optString("message", "操作失败。"))
             }
         }
     }
 
+    private fun showError(message: String) {
+        operationError = message
+        errors.text = message
+        errors.visibility = if (message.isBlank()) View.GONE else View.VISIBLE
+    }
+
     private fun render(state: JSONObject) {
-        if (isFinishing || isDestroyed) return
+        AndroidNavigation.unread(this, ExchangeRepository.unread(state))
+        if (isFinishing || isDestroyed || !::nodeState.isInitialized) return
+        snapshot = state
         val runtime = state.optJSONObject("android_runtime") ?: JSONObject()
         val admission = state.optJSONObject("admission") ?: JSONObject()
         val platform = state.optJSONObject("platform_status") ?: JSONObject()
@@ -160,6 +314,7 @@ class MainActivity : Activity() {
         val member = admission.optString("state")
         val foreground = runtime.optBoolean("foreground")
         val stopping = runtime.optString("phase") == "stopping"
+        val connected = service != null
         val networkLabel = when {
             network == null -> "网络状态读取中"
             !network.optBoolean("available") -> "等待默认网络"
@@ -167,93 +322,248 @@ class MainActivity : Activity() {
             network.optBoolean("validated") -> "网络可用"
             else -> "网络可用，互联网尚未验证"
         }
-        nodeState.text = "${if (stopping) "正在停止连接…" else if (running) "节点运行中" else if (runtime.optString("phase") == "starting") "节点启动中" else "节点已停止"} · $networkLabel\n" +
-            if (foreground) "持续连接已开启" else "仅在页面打开期间保持连接"
-        memberState.text = when (member) {
-            "never_joined" -> "本机尚未加入织域。"
-            "pending" -> "等待现有成员接纳。"
-            "active" -> "本机已加入织域。"
-            "retired" -> "本机成员已退役，原身份不再接受业务访问。"
+        setText(nodeState, when {
+            !connected -> if (state.length() == 0) "正在读取节点状态…" else "连接服务已断开"
+            stopping -> "正在停止连接…"
+            running -> "节点运行中"
+            runtime.optString("phase") == "starting" -> "节点启动中"
+            else -> "连接已停止"
+        })
+        val membership = when (member) {
+            "never_joined" -> "尚未加入织域"
+            "pending" -> "等待现有成员接纳"
+            "active" -> "已加入织域"
+            "retired" -> "成员已退役"
             else -> "正在读取成员身份…"
         }
-        start.isEnabled = service != null && !running && !working && !stopping
-        stop.isEnabled = service != null && (running || foreground) && !stopping
-        continuous.isEnabled = service != null && !foreground && !stopping
-        continuous.text = if (foreground) "持续连接已开启" else "开启持续连接"
-        backgroundHelp?.visibility = if (foreground && !stopping) View.VISIBLE else View.GONE
-        requestJoin.isEnabled = running && !working && !stopping && member in setOf("never_joined", "pending")
-        requestJoin.text = if (member == "pending") "重新生成申请码（旧码失效）" else "生成申请码"
-        cancelJoin.isEnabled = running && !working && !stopping && member == "pending"
-        refresh.isEnabled = running && !working && !stopping
+        val mode = when {
+            state.length() == 0 -> "连接状态读取中"
+            !running && !foreground -> "已停止连接"
+            foreground -> "持续连接已开启"
+            else -> "仅页面打开时连接"
+        }
+        setText(memberState, "$membership · $mode")
+        setText(networkState, "$networkLabel · 成员连通性以实际请求为准")
+        start.visibility = if (!running && !stopping) View.VISIBLE else View.GONE
+        continuous.visibility = if (running && !foreground && !stopping) View.VISIBLE else View.GONE
+        stop.visibility = if (running || foreground || stopping) View.VISIBLE else View.GONE
+        backgroundHelp.visibility = if (foreground && !stopping) View.VISIBLE else View.GONE
+        listOf(start, continuous, stop, backgroundHelp).filter { it.visibility == View.VISIBLE }.forEachIndexed { index, button ->
+            val params = button.layoutParams as LinearLayout.LayoutParams
+            val margin = if (index == 0) 0 else ui.dp(8)
+            if (params.marginStart != margin) { params.marginStart = margin; button.layoutParams = params }
+        }
+        enabled(start, connected && !running && !working && !stopping)
+        enabled(stop, connected && (running || foreground) && !stopping)
+        enabled(continuous, connected && !foreground && !stopping)
+
+        joinSection.visibility = if (member == "active" || member.isBlank()) View.GONE else View.VISIBLE
+        val retired = member == "retired"
+        setText(joinTitle, if (retired) "成员身份" else "加入织域")
+        setText(joinDescription, when {
+            retired -> "原身份已退役，不再接受业务访问。"
+            !running -> "连接节点后可生成申请码，在已加入织域的设备面板中接纳此手机。"
+            else -> "在已加入织域的设备面板中接纳这台手机。申请码有效期为 10 分钟。"
+        })
+        joinActions.visibility = if (retired) View.GONE else View.VISIBLE
+        enabled(requestJoin, connected && running && !working && !stopping && member in setOf("never_joined", "pending"))
+        setText(requestJoin, if (member == "pending") "重新生成申请码" else "生成申请码")
+        enabled(cancelJoin, connected && running && !working && !stopping && member == "pending")
+        cancelJoin.visibility = if (member == "pending") View.VISIBLE else View.GONE
+        enabled(refresh, connected && running && !working && !stopping)
+        refresh.visibility = if (retired) View.GONE else View.VISIBLE
         currentCode = if (member == "pending") admission.optString("code") else ""
-        code.text = currentCode
+        setText(code, currentCode)
         code.visibility = if (currentCode.isEmpty()) View.GONE else View.VISIBLE
-        copyJoin.isEnabled = currentCode.isNotEmpty()
-        expiry.text = when {
-            currentCode.isNotEmpty() -> "有效期至 ${time(admission.optLong("expires_at_ms"))}"
+        copyJoin.visibility = code.visibility
+        enabled(copyJoin, currentCode.isNotEmpty())
+        val expiryText = when {
+            currentCode.isNotEmpty() -> "有效期至 ${time(admission.optLong("expires_at_ms"))} · 重新生成后旧码失效\n点按申请码可查看完整内容。"
             admission.optString("request_state") == "expired" -> "申请码已过期，可以重新生成。"
-            member == "retired" -> "此阶段不提供退役成员重新入域入口。"
+            retired -> "当前版本不提供原身份重新加入入口。"
             else -> ""
         }
-        val roster = state.optJSONArray("members")
-        devices.text = if (roster != null && roster.length() > 0) {
-            "已登记成员（名册）：\n" + (0 until roster.length()).joinToString("\n") { index ->
-                roster.optJSONObject(index)?.optString("name", "未命名设备") ?: "未命名设备"
+        setText(expiry, expiryText)
+        expiry.visibility = if (expiryText.isBlank()) View.GONE else View.VISIBLE
+
+        renderMetrics(platform)
+        renderMembers(state, member)
+        val granted = state.optJSONObject("permissions")
+        val availability = state.optJSONObject("computer_use")?.optJSONObject("availability")
+        val session = state.optJSONObject("computer_use")?.optJSONObject("session")
+        setText(controlStatus, when {
+            availability == null -> "正在读取开放状态…"
+            !availability.optBoolean("enabled") -> "已暂停"
+            member == "retired" -> "已开放 · 成员已退役，当前不可用"
+            member != "active" -> "已开放 · 尚未加入织域"
+            !connected || !running -> "已开放 · 节点未运行"
+            availability.optBoolean("available") && session?.optBoolean("active") == true -> "控制会话进行中"
+            else -> "已开放 · ${ComputerUse.availabilityLabel(availability)}"
+        })
+        setText(permissions, if (granted == null) "正在读取系统授权…" else {
+            val notification = if (granted.optBoolean("notifications_enabled")) "通知已开启" else "通知未开启"
+            val batteryPolicy = if (granted.optBoolean("battery_optimization_exempt")) "已获电池优化豁免" else "遵循系统电池优化"
+            val access = availability?.let { if (it.optBoolean("granted")) "无障碍已授权" else "无障碍未授权" }
+            listOfNotNull(notification, batteryPolicy, access).joinToString(" · ")
+        })
+        val errorText = if (!runtime.isNull("last_error")) runtime.optString("last_error") else operationError.orEmpty()
+        setText(errors, errorText)
+        errors.visibility = if (errorText.isBlank()) View.GONE else View.VISIBLE
+    }
+
+    private fun renderMetrics(platform: JSONObject) {
+        val batteryStatus = platform.optJSONObject("battery")
+        val percent = batteryStatus?.takeUnless { it.isNull("percent") }?.optDouble("percent")
+        setText(battery.value, if (percent != null && percent.isFinite() && percent in 0.0..100.0) String.format(Locale.getDefault(), "%.0f%%", percent) else "—")
+        setText(battery.detail, flag(batteryStatus, "charging", "充电中", "未充电"))
+        val resources = platform.optJSONObject("resources")
+        updateSpace(memory, resources?.optJSONObject("memory"))
+        updateSpace(disk, internalDisk(platform))
+        val sampled = ((resources?.optDouble("sampled_at", 0.0) ?: 0.0) * 1000).toLong()
+        setText(metrics, if (sampled > 0) "${time(sampled)} 采样" else "等待采样")
+        metrics.contentDescription = describeDevice(platform)
+    }
+
+    private fun updateSpace(view: MetricViews, value: JSONObject?) {
+        val known = value?.optBoolean("supported") == true && !value.isNull("available") && !value.isNull("total")
+            && value.optLong("total") > 0 && value.optLong("available") in 0..value.optLong("total")
+        setText(view.value, if (known) Formatter.formatShortFileSize(this, value!!.optLong("available")) else "—")
+        setText(view.detail, if (known) "共 ${Formatter.formatShortFileSize(this, value!!.optLong("total"))}" else "暂不可用")
+    }
+
+    private fun renderMembers(state: JSONObject, membership: String) {
+        val roster = state.optJSONArray("members") ?: JSONArray()
+        val localEndpoint = state.optJSONObject("profile")?.optString("endpoint").orEmpty()
+        val signature = "$membership:$localEndpoint:$roster"
+        if (signature == rosterSignature) return
+        rosterSignature = signature
+        memberGrid.removeAllViews()
+        if (membership != "active") {
+            memberGrid.visibility = View.GONE
+            membersEmpty.visibility = View.VISIBLE
+            setText(memberCount, "")
+            setText(membersEmpty, when (membership) {
+                "retired" -> "原身份已退役，成员业务访问已关闭。"
+                "never_joined", "pending" -> "加入织域后可查看成员名册。"
+                else -> "正在读取成员名册…"
+            })
+            return
+        }
+        memberGrid.visibility = View.VISIBLE
+        membersEmpty.visibility = View.GONE
+        setText(memberCount, "${roster.length()} 台 · 名册")
+        val members = (0 until roster.length()).mapNotNull { roster.optJSONObject(it) }
+            .filter { it.optString("endpoint") != localEndpoint }
+        val tiles = members.map { member ->
+            val name = member.optString("name").ifBlank { "未命名设备" }
+            val native = !member.isNull("native_access")
+            memberTile(name, if (native) "已登记" else "原生接入未启用", "device") {
+                if (native) {
+                    startActivity(Intent(this, StorageActivity::class.java).putExtra("member_endpoint", member.optString("endpoint")))
+                } else {
+                    ui.sheet(name, ui.text("此成员尚未开放原生存储访问。请在该设备的织域成员设置中启用手机接入。", 15f, ui.colors.secondary))
+                }
             }
-        } else ""
-        val granted = state.optJSONObject("permissions") ?: JSONObject()
-        permissions.text = "通知：${if (granted.optBoolean("notifications_enabled")) "已开启" else "已关闭（持续连接仍可启动）"}\n" +
-            "连接通知频道：${if (granted.isNull("connection_channel_enabled")) "尚未创建" else if (granted.optBoolean("connection_channel_enabled")) "已开启" else "已关闭"}\n" +
-            "电池策略：${if (granted.optBoolean("battery_optimization_exempt")) "已获系统电池优化豁免" else "遵循系统电池优化"}"
-        metrics.text = describeDevice(platform)
-        errors.text = if (runtime.isNull("last_error")) "" else runtime.optString("last_error")
+        } + memberTile("本机", "Android · 本机信息", "phone") { showLocalDetails() }
+        tiles.chunked(2).forEachIndexed { index, pair ->
+            val row = ui.row()
+            pair.forEachIndexed { column, tile ->
+                row.addView(tile, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (column > 0) marginStart = ui.dp(10)
+                })
+            }
+            if (pair.size == 1) row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = ui.dp(10) })
+            memberGrid.addView(row, verticalParams(if (index == 0) 0 else 10))
+        }
+    }
+
+    private fun memberTile(name: String, subtitle: String, icon: String, action: () -> Unit): LinearLayout = ui.card(16).apply {
+        minimumHeight = ui.dp(126)
+        addView(ui.icon(icon, ui.colors.accent, 25))
+        addView(ui.text(name, 16f, bold = true).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }, verticalParams(10))
+        addView(ui.text(subtitle, 13f, ui.colors.secondary), verticalParams(4))
+        isFocusable = true
+        contentDescription = "$name，$subtitle"
+        setOnClickListener { action() }
+        foreground = RippleDrawable(ColorStateList.valueOf(UiKit.withAlpha(ui.colors.accent, 24)), null, ui.rounded(Color.WHITE, 16))
+    }
+
+    private fun showLocalDetails() {
+        val content = ui.column()
+        content.addView(ui.text(describeDevice(snapshot.optJSONObject("platform_status") ?: JSONObject()), 15f))
+        ui.sheet("本机信息", content)
+    }
+
+    private fun internalDisk(platform: JSONObject): JSONObject? {
+        val disks = platform.optJSONObject("resources")?.optJSONArray("disks") ?: return null
+        return (0 until disks.length()).mapNotNull { disks.optJSONObject(it) }
+            .firstOrNull { it.optString("scope") == "internal_data" || it.optString("resource_id") == "android/internal-data" }
+    }
+
+    private fun flag(section: JSONObject?, key: String, yes: String, no: String): String = when {
+        section == null || section.isNull(key) -> "未知"
+        section.optBoolean(key) -> yes
+        else -> no
     }
 
     private fun describeDevice(value: JSONObject): String {
-        val device = value.optJSONObject("device") ?: return "正在采集…"
-        val resources = value.optJSONObject("resources") ?: JSONObject()
-        val memory = resources.optJSONObject("memory")
-        val disk = resources.optJSONArray("disks")?.optJSONObject(0)
+        val device = value.optJSONObject("device") ?: return "正在采集本机信息…"
+        val resources = value.optJSONObject("resources")
         val battery = value.optJSONObject("battery")
         val screen = value.optJSONObject("screen")
-        fun space(section: JSONObject?) = if (section?.optBoolean("supported") == true) {
-            "${Formatter.formatFileSize(this, section.optLong("available"))} 可用 / ${Formatter.formatFileSize(this, section.optLong("total"))} 总量"
-        } else "暂不可用"
-        fun flag(section: JSONObject?, key: String, yes: String, no: String) = when {
-            section == null || section.isNull(key) -> "未知"
-            section.optBoolean(key) -> yes
-            else -> no
+        fun space(section: JSONObject?): String {
+            if (section?.optBoolean("supported") != true || section.isNull("available") || section.isNull("total")) return "暂不可用"
+            return "${Formatter.formatFileSize(this, section.optLong("available"))} 可用 / ${Formatter.formatFileSize(this, section.optLong("total"))} 总量"
         }
-        val percent = if (battery == null || battery.isNull("percent")) "未知" else String.format(Locale.getDefault(), "%.0f%%", battery.optDouble("percent"))
-        return "${device.optString("manufacturer")} ${device.optString("model")}\n" +
-            "Android ${device.optString("os_version", "未知")} · API ${if (device.isNull("api_level")) "未知" else device.optInt("api_level")}\n" +
-            "电池：$percent · ${flag(battery, "charging", "充电中", "未充电")}\n" +
-            "内存：${space(memory)}\n内部数据分区：${space(disk)}\n" +
+        val percent = battery?.takeUnless { it.isNull("percent") }?.optDouble("percent")
+        val percentText = if (percent != null && percent.isFinite() && percent in 0.0..100.0) String.format(Locale.getDefault(), "%.0f%%", percent) else "未知"
+        val model = listOf(device.optString("manufacturer"), device.optString("model")).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "设备信息暂不可用" }
+        return "$model\n" +
+            "Android ${device.optString("os_version", "未知")} · API ${if (device.isNull("api_level")) "未知" else device.optInt("api_level")}\n\n" +
+            "电池：$percentText · ${flag(battery, "charging", "充电中", "未充电")}\n" +
+            "内存：${space(resources?.optJSONObject("memory"))}\n内部数据分区：${space(internalDisk(value))}\n\n" +
             "屏幕：${flag(screen, "interactive", "亮屏", "未亮屏")} · ${flag(screen, "locked", "已锁定", "未锁定")}\n" +
-            "采样时间：${time(value.optLong("sampled_at_ms"))}"
+            "采样时间：${time(((resources?.optDouble("sampled_at", 0.0) ?: 0.0) * 1000).toLong())}"
     }
 
+    private fun enabled(view: View, value: Boolean) {
+        view.isEnabled = value
+        view.alpha = if (value) 1f else 0.48f
+    }
+
+    private fun setText(view: TextView, value: String) {
+        if (view.text.toString() != value) view.text = value
+    }
+
+    private fun verticalParams(top: Int = 0) = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT,
+    ).apply { topMargin = ui.dp(top) }
+
     private fun time(millis: Long): String = if (millis > 0) DateFormat.getTimeInstance().format(Date(millis)) else "未知"
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     override fun onStart() {
         super.onStart()
         bound = bindService(Intent(this, CoreService::class.java), connection, Context.BIND_AUTO_CREATE)
     }
+
     override fun onResume() {
         super.onResume()
+        if (UiKit.isDark(this) != darkTheme) { recreate(); return }
         try { CoreService.restoreContinuous(this) }
-        catch (error: Exception) { errors.text = error.message ?: "无法恢复持续连接。" }
+        catch (error: Exception) { showError(error.message ?: "无法恢复持续连接。") }
         service?.submit(JSONObject().put("op", "status")) {}
     }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         service?.submit(JSONObject().put("op", "status")) {}
     }
+
     override fun onStop() {
         service?.removeObserver(observer)
         if (bound) unbindService(connection)
-        bound = false; service = null
+        bound = false
+        service = null
         super.onStop()
     }
 }

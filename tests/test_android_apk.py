@@ -64,10 +64,14 @@ class AndroidApkTest(unittest.TestCase):
 
     def test_release_rejects_debuggable_and_debug_manifest_components(self):
         badging = ("package: name='org.weviar.android' versionCode='6' versionName='0.1.0-rc.1'\n"
-                   "sdkVersion:'30'\ntargetSdkVersion:'36'\nnative-code: 'arm64-v8a'\n")
+                   "sdkVersion:'30'\ntargetSdkVersion:'36'\nnative-code: 'arm64-v8a'\n"
+                   "launchable-activity: name='org.weviar.android.MainActivity'  label='织域' icon='res/mipmap/ic_launcher.xml'\n")
         metadata = CHECK.apk_metadata(badging, "")
         args = ("org.weviar.android", 6, "0.1.0-rc.1", "arm64-v8a", 30, 36, False)
         CHECK.check_metadata(metadata, *args)
+        for missing in ("织域", "res/mipmap/ic_launcher.xml"):
+            with self.assertRaisesRegex(ValueError, "launcher"):
+                CHECK.check_metadata(CHECK.apk_metadata(badging.replace(missing, ""), ""), *args)
         leaked = CHECK.apk_metadata(badging, 'A: android:name=".ProbeReceiver"')
         with self.assertRaisesRegex(ValueError, "Debug manifest"):
             CHECK.check_metadata(leaked, *args)

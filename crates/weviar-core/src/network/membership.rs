@@ -18,6 +18,8 @@ struct Application { ticket: Ticket, expires_at_ms: u64 }
 #[derive(Default)]
 struct Attempt { due_ms: u64, failures: u32 }
 
+const SYNC_INTERVAL_MS: u64 = 120_000;
+
 pub(super) struct Membership {
     path: PathBuf,
     pending: Mutex<Option<Application>>,
@@ -314,7 +316,19 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
         };
     // Native A2 does not exchange desktop project tables. Omitting projects is
     // already the old-client negotiation path and uses the original receipt.
-    respond(&inner, stream, &hello, &challenge, Reply { projects:None, proof, applied:true }).await
+    let matched = hello.action == Action::Sync && request.proof.is_none() && proof.is_none()
+        && present && removed.is_none();
+    respond(&inner, stream, &hello, &challenge, Reply { projects:None, proof, applied:true }).await?;
+    // The authenticated peer just confirmed the same roster. Avoid a second,
+    // outgoing handshake for this generation. Preserve initial and forced probes.
+    if matched {
+        let mut schedule = inner.membership.schedule.lock().map_err(|_|anyhow!("同步计划不可用。"))?;
+        if let Some(attempt) = schedule.get_mut(&sender).filter(|a| a.due_ms != 0 && a.failures == 0) {
+            attempt.due_ms = unix_ms() + SYNC_INTERVAL_MS;
+            inner.membership.notify.notify_one();
+        }
+    }
+    Ok(())
 }
 
 async fn exchange_on(inner: &Arc<Inner>, endpoint: &Endpoint, target: &Profile,
@@ -446,7 +460,7 @@ async fn refresh_on(inner: Arc<Inner>, endpoint: &Endpoint, forced: bool) -> Res
     let member = MemberRef::from(&target);
     let mut schedule = inner.membership.schedule.lock().map_err(|_|anyhow!("同步计划不可用。"))?;
     let attempt = schedule.entry(member.clone()).or_default();
-    if result.is_ok() { attempt.failures = 0; attempt.due_ms = unix_ms() + 120_000; }
+    if result.is_ok() { attempt.failures = 0; attempt.due_ms = unix_ms() + SYNC_INTERVAL_MS; }
     else { attempt.failures = attempt.failures.saturating_add(1); attempt.due_ms = unix_ms() + (2u64.pow(attempt.failures.min(7)) * 1000).min(240_000); }
     *inner.membership.last_sync.lock().map_err(|_|anyhow!("同步状态不可用。"))? = json!({
         "member":member,"sampled_at_ms":unix_ms(),"ok":result.is_ok(),"error":result.as_ref().err().map(|e|format!("{e:#}"))});
@@ -459,27 +473,29 @@ pub(super) async fn refresh(inner: Arc<Inner>) -> Result<()> {
     refresh_on(inner, &endpoint, true).await
 }
 
-fn next_sync_delay(inner: &Inner) -> Result<Duration> {
+fn next_sync_delay(inner: &Inner) -> Result<Option<Duration>> {
     let roster = inner.roster.lock().map_err(|_|anyhow!("名册不可用。"))?;
-    let idle = Duration::from_secs(120);
     let local = MemberRef::from(&inner.profile);
-    if !roster.active.contains(&local) { return Ok(idle); }
+    if !roster.active.contains(&local) { return Ok(None); }
     let schedule = inner.membership.schedule.lock().map_err(|_|anyhow!("同步计划不可用。"))?;
     let now = unix_ms();
     Ok(roster.active.iter().filter(|member| *member != &local)
         .map(|member| Duration::from_millis(schedule.get(member).map_or(0, |attempt|
             attempt.due_ms.saturating_sub(now))))
-        .min().unwrap_or(idle).min(idle))
+        .min())
 }
 
 pub(super) async fn run(inner: Arc<Inner>, endpoint: Endpoint) {
     loop {
         // Sleep until useful work is due. Admission, roster and OS network
         // changes keep their immediate Notify wakeup even while idle.
-        let delay = next_sync_delay(&inner).unwrap_or(Duration::from_secs(2));
+        let Some(delay) = next_sync_delay(&inner).unwrap_or(Some(Duration::from_secs(2))) else {
+            inner.membership.notify.notified().await;
+            continue;
+        };
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
-            _ = inner.membership.notify.notified() => {}
+            _ = inner.membership.notify.notified() => continue,
         }
         // The owning endpoint lifecycle aborts this worker before closing Iroh.
         let _ = refresh_on(inner.clone(), &endpoint, false).await;
@@ -549,16 +565,38 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let host = NativeNode::open(temporary.path().join("host").to_str().unwrap(), "idle host").unwrap();
         let peer = NativeNode::open(temporary.path().join("peer").to_str().unwrap(), "idle peer").unwrap();
-        assert_eq!(next_sync_delay(&host.inner).unwrap(),Duration::from_secs(120));
+        assert_eq!(next_sync_delay(&host.inner).unwrap(),None);
         let proof = create(&host).changed(&MemberRef::from(&host.inner.profile),
             Change::Include(peer.inner.profile.clone()),&host.inner.identity).unwrap();
         host.install_roster(&serde_json::to_string(&proof).unwrap()).unwrap();
-        assert_eq!(next_sync_delay(&host.inner).unwrap(),Duration::ZERO);
+        assert_eq!(next_sync_delay(&host.inner).unwrap(),Some(Duration::ZERO));
         host.inner.membership.schedule.lock().unwrap().insert(MemberRef::from(&peer.inner.profile),
             Attempt {due_ms:unix_ms()+120_000,failures:0});
-        assert!(next_sync_delay(&host.inner).unwrap() > Duration::from_secs(60));
+        assert!(next_sync_delay(&host.inner).unwrap().unwrap() > Duration::from_secs(60));
         network_changed(&host.inner).unwrap();
-        assert_eq!(next_sync_delay(&host.inner).unwrap(),Duration::ZERO);
+        assert_eq!(next_sync_delay(&host.inner).unwrap(),Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn matching_inbound_sync_defers_only_a_healthy_scheduled_return_call() {
+        let temporary = tempfile::tempdir().unwrap();
+        let host = NativeNode::open(temporary.path().join("host").to_str().unwrap(), "host").unwrap();
+        let peer = NativeNode::open(temporary.path().join("peer").to_str().unwrap(), "peer").unwrap();
+        let initial = create(&host);
+        assert_eq!(next_sync_delay(&host.inner).unwrap(), None);
+        let proof = initial.changed(&MemberRef::from(&host.inner.profile),
+            Change::Include(peer.inner.profile.clone()), &host.inner.identity).unwrap();
+        host.install_roster(&serde_json::to_string(&proof).unwrap()).unwrap();
+        let member = MemberRef::from(&peer.inner.profile);
+        for (due_ms, failures) in [(1, 0), (0, 0), (1, 1)] {
+            host.inner.membership.schedule.lock().unwrap().insert(member.clone(), Attempt {due_ms, failures});
+            let (result, reply) = exchange(&host, &peer, &proof, Action::Sync, None, None);
+            result.unwrap();
+            assert!(reply.unwrap().proof.is_none());
+            let delay = next_sync_delay(&host.inner).unwrap().unwrap();
+            if due_ms == 0 || failures > 0 { assert!(delay.is_zero()); }
+            else { assert!(delay > Duration::from_secs(110) && delay <= Duration::from_secs(120)); }
+        }
     }
 
     #[test]

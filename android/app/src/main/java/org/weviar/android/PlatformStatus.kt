@@ -29,15 +29,9 @@ internal object PlatformStatus {
         unavailable(error.javaClass.simpleName)
     }
 
-    @Suppress("DEPRECATION")
-    fun sample(context: Context, network: JSONObject): JSONObject {
+    // Resource age is independent of network, battery and lock-screen updates.
+    fun resources(context: Context): JSONObject {
         val now = System.currentTimeMillis()
-        val device = section {
-            val info = context.packageManager.getPackageInfo(context.packageName, 0)
-            JSONObject().put("manufacturer", Build.MANUFACTURER).put("model", Build.MODEL)
-                .put("os_version", Build.VERSION.RELEASE).put("api_level", Build.VERSION.SDK_INT)
-                .put("version", info.versionName ?: JSONObject.NULL)
-        }
         val memory = section {
             val info = ActivityManager.MemoryInfo()
             context.getSystemService(ActivityManager::class.java).getMemoryInfo(info)
@@ -52,6 +46,21 @@ internal object PlatformStatus {
                 .put("resource_id", "android/internal-data").put("path", path.absolutePath)
                 .put("total", fs.totalBytes).put("available", fs.availableBytes)
                 .put("used", fs.totalBytes - fs.freeBytes)
+        }
+        return JSONObject().put("os", "Android ${Build.VERSION.RELEASE}")
+            .put("arch", Build.SUPPORTED_ABIS.firstOrNull() ?: JSONObject.NULL)
+            .put("memory", memory).put("disks", JSONArray().put(disk))
+            .put("sampled_at", now / 1000.0).put("sampler", "android-api")
+    }
+
+    @Suppress("DEPRECATION")
+    fun sample(context: Context, network: JSONObject, resources: JSONObject): JSONObject {
+        val now = System.currentTimeMillis()
+        val device = section {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            JSONObject().put("manufacturer", Build.MANUFACTURER).put("model", Build.MODEL)
+                .put("os_version", Build.VERSION.RELEASE).put("api_level", Build.VERSION.SDK_INT)
+                .put("version", info.versionName ?: JSONObject.NULL)
         }
         val battery = section {
             val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -78,10 +87,6 @@ internal object PlatformStatus {
                 .put("physical_height_px", display.mode.physicalHeight)
                 .put("resolution_scope", "display_mode_physical_pixels")
         }
-        val resources = JSONObject().put("os", "Android ${Build.VERSION.RELEASE}")
-            .put("arch", Build.SUPPORTED_ABIS.firstOrNull() ?: JSONObject.NULL)
-            .put("memory", memory).put("disks", JSONArray().put(disk))
-            .put("sampled_at", now / 1000.0).put("sampler", "android-api")
         return JSONObject().put("device", device).put("resources", resources)
             .put("battery", battery).put("screen", screen).put("network", network)
             .put("unsupported", JSONObject()

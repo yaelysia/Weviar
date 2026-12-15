@@ -73,6 +73,30 @@ impl NativeCore {
         self.node.call(&target_json, &request_json).map_err(Into::into)
     }
 
+    /// Pull one sender-owned, versioned attachment into a private staging FD.
+    /// The platform publishes only after verifying the size and syncing it.
+    pub fn native_receive_attachment(
+        &self, sender_json: String, object_json: String, request_id: String, output: NativeFd,
+    ) -> Result<u64, CoreError> {
+        use crate::storage::{DataOperation, DataRequest, DataState, ObjectRef};
+        let receive = || -> anyhow::Result<u64> {
+            let member = serde_json::from_str(&sender_json)?;
+            let object: ObjectRef = serde_json::from_str(&object_json)?;
+            object.validate_owner(&member)?;
+            anyhow::ensure!(object.version.is_some(), "附件缺少文件版本。");
+            let target = crate::network::CallTarget {
+                member, direct_addresses: vec![], relay_url: None, via_member: None,
+            };
+            let request = DataRequest::new(request_id, DataOperation::Read {
+                object, offset: 0, length: output.length,
+            }, std::time::Duration::from_secs(300));
+            let receipt = self.node.data_get(target, request, output.into_writer()?.writer)?;
+            anyhow::ensure!(receipt.state == DataState::Completed, "附件未完整接收。");
+            Ok(receipt.bytes_transferred)
+        };
+        receive().map_err(Into::into)
+    }
+
     /// Register once for the service-owned core. The platform owns grants and
     /// opaque references; Rust owns every detached FD returned by the callback.
     pub fn native_set_storage(&self, provider: Box<dyn PlatformStorage>) -> Result<(), CoreError> {
