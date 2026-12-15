@@ -18,6 +18,21 @@ async function check() {
         if (!elements.has(id)) elements.set(id, element());
         return elements.get(id);
     }
+    // nodes.html initially places the service controls in the updates panel.
+    const service = get('local-service');
+    const updates = get('setting-updates'), startup = get('setting-startup');
+    const notice = element();
+    service.parentNode = updates;
+    updates.children = [service, notice];
+    for (const panel of [updates, startup]) {
+        panel.querySelector = selector => selector === '.notice' && panel === updates ? notice : null;
+        panel.insertBefore = (child, before) => {
+            const prior = child.parentNode;
+            prior.children = prior.children.filter(node => node !== child);
+            child.parentNode = panel;
+            panel.children.splice(before ? panel.children.indexOf(before) : panel.children.length, 0, child);
+        };
+    }
     const endpoint = 'a'.repeat(64);
     let reply = {
         local: {name: '本机', platform: 'linux', mode: 'workbench'},
@@ -200,6 +215,14 @@ async function check() {
     await run('load()');
     assert.equal(get('exit-node').hidden, false);
     const originalPanel = reply;
+    reply = {...reply, autostart: {enabled: true}};
+    await run('load()');
+    assert.equal(service.parentNode, startup);
+    assert.equal(get('autostart-toggle')['aria-checked'], 'true');
+    reply = originalPanel;
+    await run('load()');
+    assert.deepEqual(updates.children, [service, notice]);
+    assert.equal(startup.children.includes(service), false);
     const membershipWrites = [];
     fetchNodes = async (_url, options) => {
         if (!options.body) return {ok: true, json: async () => reply};
