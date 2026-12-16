@@ -477,6 +477,42 @@ while data:=channel.recv(65536):
         return relay.with_suffix('.starts')
 
 
+@unittest.skipUnless(os.name == 'nt', 'Windows SSH terminal wrapper')
+class WindowsTerminalRpcTest(unittest.TestCase):
+    def test_helper_receives_input_before_ssh_eof(self):
+        import base64
+        script = Path(__file__).resolve().parents[1] / 'terminal-prototype/src/node/peers/terminal-rpc.ps1'
+        # Substitute only the executable. The synthetic reader must see the first
+        # chunk while SSH still holds stdin open, then receive the rest verbatim.
+        code = script.read_text(encoding='utf-8').replace(
+            r"Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ClaudeWorkbench\bin\workbench.exe'",
+            '$env:TEST_RPC_READER')
+        self.assertIn('$env:TEST_RPC_READER', code)
+        encoded = base64.b64encode(code.encode('utf-16le')).decode('ascii')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'terminal-rpc').write_text(
+                "import pathlib, sys\n"
+                "head = sys.stdin.buffer.read(4)\n"
+                "pathlib.Path('ready').touch()\n"
+                "sys.stdout.buffer.write(head + sys.stdin.buffer.read())\n"
+                "sys.exit(7)\n", encoding='ascii')
+            cmd = ['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded]
+            with subprocess.Popen(cmd, cwd=root, env={**os.environ, 'TEST_RPC_READER': sys.executable},
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                proc.stdin.write(b'QUJD')
+                proc.stdin.flush()
+                deadline = time.monotonic() + 8
+                while not (root / 'ready').exists() and time.monotonic() < deadline and proc.poll() is None:
+                    time.sleep(.03)
+                ready = (root / 'ready').exists()
+                tail = b'ZGVm' * 11000
+                stdout, stderr = proc.communicate(tail, timeout=10)
+                self.assertTrue(ready, stderr)
+                self.assertEqual(proc.returncode, 7, stderr)
+                self.assertEqual(stdout, b'QUJD' + tail)
+
+
 class NodeFixtureCleanupTest(unittest.TestCase):
     def test_non_object_receipts_do_not_skip_other_workers(self):
         worker = '''

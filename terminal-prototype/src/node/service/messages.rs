@@ -203,7 +203,7 @@ mod tests {
         assert_eq!(files[0]["phase"],"interrupted");
         assert_eq!(files[1]["name"],"failed.txt");
         assert!(files[1].get("folder").is_none());
-        assert_eq!(files[2]["folder"],json!(dir.join("2")));
+        assert_eq!(Path::new(files[2]["folder"].as_str().unwrap()),dir.join("2"));
     }
 
     #[test]

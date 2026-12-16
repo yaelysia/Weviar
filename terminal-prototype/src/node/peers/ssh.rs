@@ -57,9 +57,10 @@ impl Peers {
         use base64::{engine::general_purpose::STANDARD,Engine};
         let wrapper=match platform {
             "windows"=>{
-                // Protect the fixed script from expansion by a PowerShell
-                // default SSH shell. Only ASCII transport data reaches stdin.
-                let script=r#"$data=[Console]::In.ReadToEnd(); $OutputEncoding=[Text.Encoding]::ASCII; $data | & (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ClaudeWorkbench\bin\workbench.exe') terminal-rpc; exit $LASTEXITCODE"#;
+                // Hand the SSH handles straight to the bounded native reader.
+                // PowerShell's Console.In.ReadToEnd can stall before the helper
+                // even starts on Windows OpenSSH. Never replay a timed-out RPC.
+                let script=include_str!("terminal-rpc.ps1");
                 let bytes:Vec<u8>=script.encode_utf16().flat_map(u16::to_le_bytes).collect();
                 format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",STANDARD.encode(bytes))
             }
