@@ -105,6 +105,19 @@ async function exerciseNode() {
     await until(() => !$id('mesh-settings').disabled, 'node snapshot not rendered');
     const nav = $id('workspace-tabs');
     check(!$id('overview-view').hidden && $id('device-view').hidden, 'overview is not a separate initial workspace');
+    const phone = {endpoint:sharedId, name:'手机', native_access:{protocol:1}, ssh_user:null,
+        last_checked:new Date().toISOString(), result:null, error:'tls handshake eof'};
+    const mobile = {...panel, directory:panel.directory.slice(0,1),peers:[peer,phone],
+        mesh:{...panel.mesh,members:[...panel.mesh.members,{endpoint:sharedId,incarnation:'p1',name:'手机'}]}};
+    eventStream.send('snapshot',mobile);
+    check($id('overview-warning').hidden && [...$id('overview-view').querySelectorAll('tr')].some(row =>
+        row.textContent.includes('手机') && row.textContent.includes('探测')), '手机离线应仅保留设备行及探测入口');
+    eventStream.send('snapshot',{...mobile,peers:[{...peer,result:null,error:'desktop failure'},
+        {...phone,last_node:{platform:'android'},native_access:null}]});
+    check(!$id('overview-warning').hidden && $id('overview-issues').textContent.includes('desktop failure') &&
+        !$id('overview-issues').textContent.includes('tls handshake eof'), '手机离线不应盖过电脑故障');
+    eventStream.send('snapshot',{...mobile,mesh:{...mobile.mesh,migration_errors:{[sharedId]:'迁移异常'}}});
+    check(!$id('overview-warning').hidden && $id('overview-issues').textContent.includes('迁移异常'), '不应隐藏手机授权异常');
     const proof = {...peer, last_checked:'2000-01-01T00:00:00Z', result:null,
         confirmed_at:new Date().toISOString(), confirmed_via:'messages', last_resources:{sampled_at:1}};
     eventStream.send('snapshot', {...panel, peers:[proof]});
@@ -1378,6 +1391,11 @@ async function exerciseMessages() {
     const fixture = {enabled:true,owner,skipped:1,peers:[{name:'测试手机',id:peer.endpoint,connection:'one',member:peer,phone:true},
         {name:'备用机',id:other.endpoint,connection:'two',member:other,phone:true}],
         messages:[{id:'in',peer,read:false,time:Date.now(),item:{kind:'text',text:'<b>hello</b>'},incoming:true,delivery:'received'}]};
+    const reads = [];
+    const ref = {owner:peer,root:'outbox',grant_version:1,object_id:'opaque',version:'original'};
+    fixture.messages.push({id:'pending',peer,incoming:true,read:false,time:Date.now(),delivery:'received',
+        attachment:'interrupted',item:{kind:'files',files:[ref,ref]},files:[{name:'报告.pdf',phase:'error'},{phase:'interrupted'}]},
+        {id:'other',peer:other,incoming:true,read:false,time:1,delivery:'received',item:{kind:'text',text:'其他会话'}});
     let sends=0, queries=0, sent, delayPicker = false, releasePicker;
     window.EventSource = class {addEventListener(){} close(){}};
     window.fetch = async (_,options={}) => {
@@ -1385,7 +1403,17 @@ async function exerciseMessages() {
         let result = {};
         if (!p.action) result = {local:{name:'Desk',platform:'linux',capabilities:[]},csrf:'fixture',peers:[],directory:[]};
         if (p.action === 'messages-list') result=fixture;
-        if (p.action === 'messages-read') fixture.messages[0].read=true;
+        if (p.action === 'messages-read') {
+            check(p.owner.incarnation===owner.incarnation,'Read leaked to another owner');
+            reads.push(p.item_id);
+            if(p.item_id==='retry' && reads.filter(v=>v==='retry').length===1) throw Error('read failed');
+            fixture.messages.find(row=>row.id===p.item_id).read=true;
+            result={read:true};
+        }
+        if (p.action === 'storage-file-info') {
+            check(p.location.connection==='one' && p.location.object.version==='original' && !p.location.path,'Wrong file reference');
+            result={name:'截图.png',size:1234,version:'original'};
+        }
         if (p.action === 'storage-sources') {
             if (delayPicker) await new Promise(resolve => { releasePicker = resolve; });
             result={sources:[{id:'local',path:'/fixtures',kind:'local',roots:['/','/fixtures']}]};
@@ -1400,8 +1428,9 @@ async function exerciseMessages() {
         if (p.action === 'messages-receipt') {
             check(p.request_id===sent.request_id && p.connection==='one','Wrong receipt binding');
             queries++;
-            fixture.messages[1].attachment='complete';
-            fixture.messages[1].read=true;
+            const row = fixture.messages.find(row=>row.id===p.request_id);
+            row.attachment='complete';
+            row.read=true;
         }
         return new Response(JSON.stringify(result),{status:200});
     };
@@ -1411,6 +1440,12 @@ async function exerciseMessages() {
     check(ui('warning').textContent.includes('1 条') && ui('send').disabled,'Missing skipped record or empty-send guard');
     const select = name => [...ui('nav').querySelectorAll('button')].find(b=>b.textContent.includes(name)).click();
     const type = value => {ui('input').value=value;ui('input').dispatchEvent(new Event('input'));};
+    check(reads.join(',')==='in,pending' && ui('nav').querySelectorAll('.msg-unread').length===1,'Auto-read touched hidden conversation or missed active one');
+    check(ui('feed').textContent.includes('报告.pdf') && ui('nav').textContent.includes('报告.pdf') &&
+        !ui('feed').textContent.includes('个附件') && !ui('feed').textContent.includes('打开目录'),'Incomplete attachment lost its name or claimed a saved file');
+    [...ui('feed').querySelectorAll('button')].find(b=>b.textContent==='查询文件名').click();
+    await tick(60);
+    check(ui('feed').textContent.includes('截图.png') && ui('feed').textContent.includes('接收中断'),'Metadata lookup changed the delivery state');
     type('草稿');
     delayPicker = true;
     ui('attach').click();
@@ -1423,7 +1458,7 @@ async function exerciseMessages() {
     select('测试手机');
     check(ui('input').value==='草稿','Lost per-member draft');
     check(ui('feed').textContent.includes('<b>hello</b>') && !ui('feed').querySelector('b'),'Text must not inject markup');
-    [...ui('feed').querySelectorAll('button')].find(b=>b.textContent==='标为已读').click();
+    check(reads.join(',')==='in,pending,other','Messages should be acknowledged once per visible conversation');
     await tick(80);
     check(ui('feed').textContent.includes('已读'),'Missing read confirmation');
     ui('attach').click();await tick(80);
@@ -1443,6 +1478,21 @@ async function exerciseMessages() {
     const firstAttempt=sent.request_id;
     ui('send').click();await tick(100);
     check(sends===3 && sent.request_id===firstAttempt,'Retry created a duplicate journal slot');
+    fixture.messages.push({id:'retry',peer,incoming:true,read:false,time:Date.now(),delivery:'received',item:{kind:'text',text:'新消息'}});
+    ui('refresh').click();await tick(60);
+    const retryRead = [...ui('feed').querySelectorAll('button')].find(b=>b.textContent==='重试标为已读');
+    check(retryRead && ui('nav').querySelector('.msg-unread'),'Failed read was shown as successful');
+    retryRead.click();await tick(60);
+    check(!ui('nav').querySelector('.msg-unread') && reads.filter(v=>v==='retry').length===2,'Failed read did not recover');
+    const offscreen = {id:'old',peer,incoming:true,read:false,time:1,delivery:'received',item:{kind:'text',text:'顶部未读'}};
+    fixture.messages.unshift(offscreen);
+    fixture.messages.splice(1,0,{...offscreen,id:'filler',read:true,item:{kind:'text',text:'长消息\n'.repeat(150)}});
+    ui('refresh').click();await tick(90);
+    check(!reads.includes('old'),'Offscreen message acknowledged');
+    ui('feed').scrollTop=0;
+    ui('feed').dispatchEvent(new Event('scroll'));
+    await tick(60);
+    check(reads.filter(id=>id==='old').length===1,'Scrolled message was not acknowledged');
     fixture.owner={...owner,incarnation:'v2'};
     ui('refresh').click();await tick(100);
     check(!ui('input').value,'Draft leaked across local memberships');

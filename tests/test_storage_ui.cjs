@@ -629,6 +629,7 @@ async function exerciseNativeExplorer() {
     const owner = {endpoint:'e'.repeat(64),member:'m'.repeat(64),incarnation:'a'.repeat(32)};
     const object = id => ({owner,root:'grant',grant_version:7,object_id:id,version:null});
     const root = object('root'), sub = object('sub'), file = object('file');
+    let finishSources;
     const calls = [];
     function objectEntry(name, reference, directory) {
         return {name,object:reference,location:{source:phone.id,connection:phone.connection,object:reference},directory,size:directory?null:5};
@@ -639,7 +640,11 @@ async function exerciseNativeExplorer() {
         if (!options.body) data = {local:{name:'本机',platform:'linux',capabilities:['storage.explicit-dispatch.v1']},csrf:'fixture',peers:[{endpoint:'phone',last_resources:{disks:[{path:'/data',name:'内部数据分区',total:100,available:80}]}}],directory:[],storage_devices:[local,phone]};
         else {
             const p = JSON.parse(options.body); calls.push(p);
-            if (p.action === 'storage-sources') data = {sources:[local,phone],available:true};
+            if (p.action === 'storage-sources') {
+                check(p.include_member_clouds===false,'First browse waited for member clouds');
+                await new Promise(resolve=>{finishSources=resolve;});
+                data = {sources:[local,phone,{id:"remote/slow",name:"云盘",kind:"remote",path:"",status:"configured"}],available:true};
+            }
             else if (p.action === 'storage-cloud-summary') data = {remotes:[],capacities:{}};
             else if (p.action === 'storage-status') data = {jobs:[]};
             else if (p.action === 'storage-copy') data = {job:'native-copy'};
@@ -665,8 +670,12 @@ async function exerciseNativeExplorer() {
     const nav=name=>[...byId('rail').querySelectorAll('button')].find(b=>b.querySelector('.nlabel')?.textContent===name);
     await waitFor(()=>nav('测试手机'),'Native source is missing');
     check(!byId('rail').textContent.includes('/data'), 'Android capacity leaked into folder navigation');
+    storageView.openLocation('remote/slow','');
     storageView.openLocation(phone.id, '/data', phone.connection);
     await waitFor(()=>row('已授权目录'),'Disk shortcut must open the authorized root catalog');
+    check(calls.some(p=>p.action==='storage-browse' && p.location.source==='local'),'Home must load while the catalog is pending');
+    finishSources();await tick();
+    check(row('已授权目录'),'Late catalog reset the active member folder');
     check(pane().querySelector('.phone-folders')?.textContent.includes('开放手机文件夹'),'Missing phone authorization guidance');
     check(!calls.some(p => p.location?.path === '/data'), 'Sent a filesystem path to Android');
     nav('测试手机').click();
@@ -687,6 +696,9 @@ async function exerciseNativeExplorer() {
     check(!byId('rail').textContent.includes('/data'), 'Android capacity leaked into folder navigation');
     storageView.openLocation(phone.id, '/data', phone.connection);
     await waitFor(()=>row('已授权目录'),'Disk shortcut must open the authorized root catalog');
+    check(calls.some(p=>p.action==='storage-browse' && p.location.source==='local'),'Home must load while the catalog is pending');
+    finishSources();await tick();
+    check(row('已授权目录'),'Late catalog reset the active member folder');
     check(pane().querySelector('.phone-folders')?.textContent.includes('开放手机文件夹'),'Missing phone authorization guidance');
     check(!calls.some(p => p.location?.path === '/data'), 'Sent a filesystem path to Android');
     nav('测试手机').click();

@@ -224,12 +224,20 @@ impl Node {
             _=>bail!("桌面文件写入由所选桌面复制任务执行，此平台不提供直接文件写入流。")
         }
     }
-    pub(super) fn content_status(&self, mut row: Value) -> Result<Value> {
+    fn content_status(&self, row: Value) -> Result<Value> {
+        self.content_with_tasks(row).map(|(row,_)|row)
+    }
+
+    // Keep local task details out of the wire receipt. The panel needs one
+    // entry per original file, including preflights that never created a job.
+    pub(super) fn content_with_tasks(&self, mut row:Value) -> Result<(Value,Vec<Option<Value>>)> {
+        let mut tasks = Vec::new();
         if let Some(ids) = row["attachment_tasks"].as_array() {
             let mut phases = Vec::new();
             for id in ids {
                 let task = self.storage.task_snapshot(id.as_str().context("附件任务编号无效。")?)?;
                 phases.push(task.as_ref().and_then(|v| v["phase"].as_str()).unwrap_or("unknown").to_owned());
+                tasks.push(task);
             }
             // The receiver journals all task IDs before launching preflights.
             // A receipt may arrive before even the first task is registered.
@@ -238,7 +246,7 @@ impl Node {
             let pending = phases.iter().any(|p| p == "unknown") && age < 60_000;
             row["attachment_state"] = json!(if pending { "pending" } else { attachment_state(&phases) });
         }
-        Ok(row)
+        Ok((row,tasks))
     }
 
     fn receive_files(&self, mut context: StorageContext, row: &Value) -> Result<()> {

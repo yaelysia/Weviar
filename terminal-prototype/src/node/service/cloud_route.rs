@@ -100,6 +100,9 @@ impl Node {
 
     pub(super) fn cloud_sources(&self,request:&Value)->Result<Value>{
         let mut result=self.storage.operate(self,request)?;
+        // The file browser already receives member clouds from cloud_summary.
+        // Its first directory and the message picker must not queue on remote SSH.
+        if request["include_member_clouds"]==false { return Ok(result); }
         let (samples,warnings)=self.cloud_samples(request["refresh"]==true)?;
         let rows=result["sources"].as_array_mut().context("存储来源响应无效。")?;
         let mut count=0;

@@ -441,10 +441,11 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
                     _ => Err("工具名称或参数无效".into()),
                 }
             })();
+            let structured = params["_meta"]["wevia/resultMode"] == "structured";
             if native && catalog::android_result(params["name"].as_str().unwrap_or(""), args) {
-                media::android_result(value)
+                media::android_result(value,structured)
             } else {
-                media::result(value, native && catalog::complete_image(params["name"].as_str().unwrap_or(""), args))
+                media::result(value, native && catalog::complete_image(params["name"].as_str().unwrap_or(""), args),structured)
             }
         }
         _ => return failure(-32601, "Method not found"),
@@ -453,7 +454,7 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
         result["_meta"]["wevia/toolsetRevision"]=json!(toolset_revision(native,version,""));
     }
     if native && matches!(request["method"].as_str(), Some("initialize" | "server/discover")) {
-        result["instructions"] = "Wevia exposes device, resource, storage and Agent operations. Use direct tools for core operations; list_capabilities with query or group and detail=schema discovers other operations. local means the connected Wevia node. Shared discovery does not grant access.".into();
+        result["instructions"] = "local is the connected Wevia node. Discovery grants no access. Prefer detail=brief for list_devices, browse_files and list_capabilities. Use detail=schema for exact operation arguments.".into();
     }
     if matches!(
         request["method"].as_str(),
@@ -462,7 +463,9 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
     {
         result["resultType"] = "complete".into();
     }
-    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    let mut envelope = json!({"jsonrpc":"2.0","id":id});
+    envelope["result"] = result;
+    Some(envelope)
 }
 
 pub fn session_rpc(

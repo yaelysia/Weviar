@@ -176,6 +176,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn device_selection_filters_before_projection_and_keeps_requested_resources() {
+        let row = |id:&str, caps:Value| json!({"id":id,"connection":"selected","paired":true,
+            "membership":"active","capabilities":caps,"resources":{"sampled_at":1},
+            "last_native_attempt":{"failed_at":"tls"}});
+        let rows=vec![row("skip",json!([])),row("a",json!(["cap"])),row("b",json!(["cap"]))];
+        let page=device_page(rows.clone(),&json!({"detail":"brief","requires":["cap"],"limit":1}));
+        assert_eq!(page["total"],2);
+        assert_eq!(page["next_cursor"],1);
+        assert_eq!(page["devices"][0],json!({"id":"a","connection":"selected","paired":true,"membership":"active"}));
+        let next=device_page(rows.clone(),&json!({"detail":"brief","requires":["cap"],"include":["resources"],"cursor":1}));
+        assert_eq!(next["devices"][0]["id"],"b");
+        assert_eq!(next["devices"][0]["resources"]["sampled_at"],1);
+        let full=device_page(rows,&json!({}));
+        assert_eq!(full["devices"][0]["last_native_attempt"]["failed_at"],"tls");
+        assert!(full["devices"][0].get("resources").is_none());
+    }
+
+    #[test]
+    fn brief_directory_keeps_ambiguous_paths_native_references_and_cursor() {
+        let mut page = json!({"next":{"native":"opaque"},"connection":"current","entries":[
+            {"name":"same","directory":false,"object_id":"one","path_error":"ambiguous","path":"x","size":12},
+            {"name":"same","directory":true,"location":{"object":{"grant_version":2}},"version":"v1","modified":10}
+        ]});
+        let mut expected=page.clone();
+        expected["entries"][0].as_object_mut().unwrap().remove("size");
+        expected["entries"][1].as_object_mut().unwrap().remove("modified");
+        brief_directory(&mut page);
+        assert_eq!(page,expected);
+    }
+
+    #[test]
     fn device_diagnostics_do_not_attach_a_previous_enrollment_or_account_probe() {
         let member = json!({"endpoint":"peer","member":"current-member","incarnation":"current-incarnation",
             "ssh_user":"current-account","status":"active","name":"Current device","applied":true});
@@ -285,21 +316,48 @@ mod tests {
     }
 }
 fn devices(node:&Node,args:&Value) -> Result<Value> {
-    let mut rows = snapshot(node)?;
+    Ok(device_page(snapshot(node)?,args))
+}
+
+fn device_page(mut rows:Vec<Value>, args:&Value) -> Value {
     let paired = args["paired_only"] == true;
     let with_resources = args["include"].as_array().is_some_and(|v|v.iter().any(|v|v=="resources"));
     rows.retain(|row| (!paired || row["paired"] == true || row["local"] == true)
         && args["requires"].as_array().is_none_or(|requires| requires.iter().all(|cap|
             row["capabilities"].as_array().is_some_and(|caps| caps.contains(cap)))));
-    if !with_resources {
-        for row in &mut rows { row.as_object_mut().unwrap().remove("resources"); }
-    }
     let total = rows.len();
     let cursor = args["cursor"].as_u64().unwrap_or(0).min(total as u64) as usize;
     let limit = args["limit"].as_u64().unwrap_or(50) as usize;
     let next = cursor.saturating_add(limit);
-    Ok(json!({"devices":rows.into_iter().skip(cursor).take(limit).collect::<Vec<_>>(),
-        "total":total,"next_cursor":(next < total).then_some(next)}))
+    let brief = args["detail"] == "brief";
+    let page = rows.into_iter().skip(cursor).take(limit).map(|mut row| {
+        if let Some(fields) = row.as_object_mut() {
+            if brief {
+                fields.retain(|field,_| matches!(field.as_str(),
+                    "id"|"name"|"platform"|"version"|"membership"|"local"|"paired"|
+                    "connection"|"connection_state"|"reachable"|"ssh_account"|"checked_at"|"confirmed_at")
+                    || (with_resources && field == "resources"));
+            } else if !with_resources {
+                fields.remove("resources");
+            }
+        }
+        row
+    }).collect::<Vec<_>>();
+    let mut result = json!({"total":total,"next_cursor":(next < total).then_some(next)});
+    result["devices"] = Value::Array(page);
+    result
+}
+
+fn brief_directory(result:&mut Value) {
+    // Preserve paths, ambiguity markers, ObjectRefs, versions and continuation
+    // cursors exactly. Never reconstruct a path from a display name.
+    if let Some(entries) = result["entries"].as_array_mut() {
+        for row in entries {
+            if let Some(fields) = row.as_object_mut() {
+                fields.retain(|k,_| !matches!(k.as_str(), "size"|"modified"|"modified_ms"|"type"|"mime_type"));
+            }
+        }
+    }
 }
 fn manage_operation(node:&Node,args:&Value,op:&str,params:&Value,write:bool) -> Result<Value> {
     let local = node.local()?;
@@ -377,10 +435,14 @@ pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
             &json!({"remote":args["remote"],"refresh":args["refresh"].as_bool().unwrap_or(false)})),
         "storage.source.list" | "storage.directory.browse" => {
             let mut req = args.clone();
+            if let Some(fields) = req.as_object_mut() { fields.remove("detail"); }
             req["action"] = json!(if id == "storage.source.list" {"storage-sources"}else{"storage-browse"});
             let mut result = node.operate(&req)?;
             result["access_device"] = json!(identity(node,&node.local()?));
-            if id == "storage.directory.browse" { result["source"] = args["location"]["source"].clone(); }
+            if id == "storage.directory.browse" {
+                result["source"] = args["location"]["source"].clone();
+                if args["detail"] == "brief" { brief_directory(&mut result); }
+            }
             Ok(result)
         }
         "storage.file.info" | "storage.file.read" => {

@@ -19,6 +19,7 @@
     ],
     "requires_rclone": false,
     "direct_tool": "run_command",
+    "summary": "执行短命令，返回退出码、标准输出、错误、截断和超时状态。",
     "read_only": false,
     "destructive": true,
     "schema": {
@@ -26,19 +27,19 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         },
         "command": {
           "type": "string",
-          "description": "在明确选择的 Shell 中执行的命令文本；按用户授权执行，不将普通命令返回的非零退出码当作 MCP 失败。"
+          "description": "已授权命令，非零退出码仍返回结果"
         },
         "cwd": {
           "type": "string",
-          "description": "执行账户可访问的绝对工作目录；默认执行账户主目录。"
+          "description": "绝对工作目录，默认用户主目录"
         },
         "shell": {
           "type": "string",
@@ -54,13 +55,13 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 30,
-          "description": "最长等待执行秒数，默认15；ssh 模式包含连接时间。"
+          "description": "默认 15 秒，SSH 含建连"
         },
         "output_limit": {
           "type": "integer",
           "minimum": 1,
           "maximum": 65536,
-          "description": "每个输出流返回的最大字节数，默认32768。"
+          "description": "各流字节上限，默认 32768"
         }
       },
       "required": [
@@ -88,6 +89,7 @@
     ],
     "requires_rclone": false,
     "direct_tool": "list_terminals",
+    "summary": "列当前账户的持久终端，不接管。",
     "read_only": true,
     "destructive": false,
     "schema": {
@@ -95,15 +97,15 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         },
         "owner_account": {
           "type": "string",
-          "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+          "description": "原执行账户，任务及已有远端终端必传"
         }
       },
       "required": [
@@ -121,6 +123,7 @@
     "required_capabilities": [],
     "requires_rclone": false,
     "direct_tool": "list_terminal_shells",
+    "summary": "查原生终端和可用 WSL 发行版。",
     "read_only": true,
     "destructive": false,
     "schema": {
@@ -128,11 +131,11 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "可选的当前远端连接代次；本机省略。"
+          "description": "远端可传当前代次，本机省略"
         }
       },
       "required": ["device"],
@@ -157,6 +160,7 @@
     ],
     "requires_rclone": false,
     "direct_tool": "create_terminal",
+    "summary": "创建持久终端，可选 WSL，支持 UI/CLI 接管。",
     "read_only": false,
     "destructive": false,
     "schema": {
@@ -164,21 +168,21 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         },
         "cwd": {
           "type": "string",
-          "description": "执行账户可访问的绝对工作目录；默认执行账户主目录。"
+          "description": "绝对工作目录，默认用户主目录"
         },
         "wsl_distribution": {
           "type": "string",
           "minLength": 1,
           "maxLength": 1024,
-          "description": "可选。list_terminal_shells 返回的 WSL 发行版名称。指定后创建原生 Linux 终端，省略 cwd 时从该发行版的 Linux 用户主目录启动。"
+          "description": "list_terminal_shells 返回的 WSL 发行版，默认从 Linux 主目录启动"
         },
         "rows": {
           "type": "integer",
@@ -217,6 +221,7 @@
     ],
     "requires_rclone": false,
     "direct_tool": "read_terminal",
+    "summary": "读当前终端屏幕、光标和修订号，不接管。",
     "read_only": true,
     "destructive": false,
     "schema": {
@@ -224,19 +229,19 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         },
         "owner_account": {
           "type": "string",
-          "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+          "description": "原执行账户，任务及已有远端终端必传"
         },
         "session_id": {
           "type": "string",
-          "description": "目标账户持久终端的实际 16 位十六进制会话 ID。"
+          "description": "原账户终端 ID，16 位十六进制"
         }
       },
       "required": [
@@ -264,6 +269,7 @@
     ],
     "requires_rclone": false,
     "direct_tool": "write_terminal",
+    "summary": "写入 UTF-8 终端输入，accepted 仅表示入队。",
     "read_only": false,
     "destructive": true,
     "schema": {
@@ -271,19 +277,19 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         },
         "owner_account": {
           "type": "string",
-          "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+          "description": "原执行账户，任务及已有远端终端必传"
         },
         "session_id": {
           "type": "string",
-          "description": "目标账户持久终端的实际 16 位十六进制会话 ID。"
+          "description": "原账户终端 ID，16 位十六进制"
         },
         "input": {
           "type": "string",
@@ -321,19 +327,19 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         },
         "owner_account": {
           "type": "string",
-          "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+          "description": "原执行账户，任务及已有远端终端必传"
         },
         "session_id": {
           "type": "string",
-          "description": "目标账户持久终端的实际 16 位十六进制会话 ID。"
+          "description": "原账户终端 ID，16 位十六进制"
         },
         "rows": {
           "type": "integer",
@@ -374,6 +380,7 @@
     ],
     "requires_rclone": false,
     "direct_tool": "close_terminal",
+    "summary": "关闭终端及 Shell，可能终止交互程序。",
     "read_only": false,
     "destructive": true,
     "schema": {
@@ -381,19 +388,19 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         },
         "owner_account": {
           "type": "string",
-          "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+          "description": "原执行账户，任务及已有远端终端必传"
         },
         "session_id": {
           "type": "string",
-          "description": "目标账户持久终端的实际 16 位十六进制会话 ID。"
+          "description": "原账户终端 ID，16 位十六进制"
         }
       },
       "required": [
@@ -430,19 +437,19 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "完整目标设备 ID；local 指当前接入的 Wevia 节点。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         },
         "command": {
           "type": "string",
-          "description": "在明确选择的 Shell 中执行的命令文本；按用户授权执行，不将普通命令返回的非零退出码当作 MCP 失败。"
+          "description": "已授权命令，非零退出码仍返回结果"
         },
         "cwd": {
           "type": "string",
-          "description": "执行账户可访问的绝对工作目录；默认执行账户主目录。"
+          "description": "绝对工作目录，默认用户主目录"
         },
         "shell": {
           "type": "string",
@@ -455,7 +462,7 @@
         },
         "request_id": {
           "type": "string",
-          "description": "调用方生成并保留的 32 位小写十六进制请求 ID；重试同一提交时必须复用。"
+          "description": "32 位小写十六进制，同一提交须复用"
         },
         "timeout_seconds": {
           "type": "integer",
@@ -501,7 +508,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         },
         "kind": {
           "type": "string",
@@ -512,7 +519,7 @@
             "codex",
             "github"
           ],
-          "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
+          "description": "按原任务类型填写"
         },
         "limit": {
           "type": "integer",
@@ -551,6 +558,7 @@
     "required_capabilities": [],
     "requires_rclone": false,
     "direct_tool": "get_task",
+    "summary": "查原任务，失联时返回查询错误。",
     "read_only": true,
     "destructive": false,
     "schema": {
@@ -561,11 +569,11 @@
           "properties": {
             "owner_device": {
               "type": "string",
-              "description": "真实任务所有者设备，优先使用返回的完整 ID。"
+              "description": "任务所有者设备 ID"
             },
             "owner_account": {
               "type": "string",
-              "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+              "description": "原执行账户，任务及已有远端终端必传"
             },
             "owner_member": {
               "type": "string",
@@ -584,11 +592,11 @@
                 "codex",
                 "github"
               ],
-              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
+              "description": "按原任务类型填写"
             },
             "id": {
               "type": "string",
-              "description": "实际后台任务 ID，不是 PID。"
+              "description": "任务 ID，非 PID"
             },
             "category": {
               "type": "string",
@@ -597,7 +605,7 @@
                 "claude-code",
                 "power"
               ],
-              "description": "管理任务类别，仅 kind=management 时必填。"
+              "description": "仅 management 必填"
             }
           },
           "required": [
@@ -607,7 +615,7 @@
             "owner_account"
           ],
           "additionalProperties": false,
-          "description": "创建或列表返回的稳定 task 引用。读取时按真实设备及原账户查找，不依赖连接代次；取消远端任务时另传当前 connection。"
+          "description": "原 task 引用。读取无需连接代次，远端取消另传 connection"
         }
       },
       "required": [
@@ -634,6 +642,7 @@
     "required_capabilities": [],
     "requires_rclone": false,
     "direct_tool": "get_task_output",
+    "summary": "读命令、复制、管理、Codex 或 GitHub 输出，按流使用游标。",
     "read_only": true,
     "destructive": false,
     "schema": {
@@ -644,11 +653,11 @@
           "properties": {
             "owner_device": {
               "type": "string",
-              "description": "真实任务所有者设备，优先使用返回的完整 ID。"
+              "description": "任务所有者设备 ID"
             },
             "owner_account": {
               "type": "string",
-              "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+              "description": "原执行账户，任务及已有远端终端必传"
             },
             "owner_member": {
               "type": "string",
@@ -667,11 +676,11 @@
                 "codex",
                 "github"
               ],
-              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
+              "description": "按原任务类型填写"
             },
             "id": {
               "type": "string",
-              "description": "实际后台任务 ID，不是 PID。"
+              "description": "任务 ID，非 PID"
             },
             "category": {
               "type": "string",
@@ -680,7 +689,7 @@
                 "claude-code",
                 "power"
               ],
-              "description": "管理任务类别，仅 kind=management 时必填。"
+              "description": "仅 management 必填"
             }
           },
           "required": [
@@ -690,7 +699,7 @@
             "owner_account"
           ],
           "additionalProperties": false,
-          "description": "创建或列表返回的稳定 task 引用。读取时按真实设备及原账户查找，不依赖连接代次；取消远端任务时另传当前 connection。"
+          "description": "原 task 引用。读取无需连接代次，远端取消另传 connection"
         },
         "stream": {
           "type": "string",
@@ -708,7 +717,7 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991,
-          "description": "命令或复制结果的字节游标，默认0。 GitHub 使用事件序号游标，不是字节位置。"
+          "description": "默认 0，GitHub 用事件序号，其余用字节"
         },
         "limit": {
           "type": "integer",
@@ -748,6 +757,7 @@
     "required_capabilities": [],
     "requires_rclone": false,
     "direct_tool": "cancel_task",
+    "summary": "请求取消命令、复制或 GitHub 监听。受理后须复查，已投递事件不可撤回。",
     "read_only": false,
     "destructive": true,
     "schema": {
@@ -758,11 +768,11 @@
           "properties": {
             "owner_device": {
               "type": "string",
-              "description": "真实任务所有者设备，优先使用返回的完整 ID。"
+              "description": "任务所有者设备 ID"
             },
             "owner_account": {
               "type": "string",
-              "description": "返回的实际执行/所有者账户。远端已存在的终端和所有任务引用须保留此值。"
+              "description": "原执行账户，任务及已有远端终端必传"
             },
             "owner_member": {
               "type": "string",
@@ -781,11 +791,11 @@
                 "codex",
                 "github"
               ],
-              "description": "command=独立后台命令；transfer=复制；management=当前组件安装/更新或电源管理任务；codex=执行账户持有的 Codex 派单。 github=节点 Claude 会话的 GitHub 监听。"
+              "description": "按原任务类型填写"
             },
             "id": {
               "type": "string",
-              "description": "实际后台任务 ID，不是 PID。"
+              "description": "任务 ID，非 PID"
             },
             "category": {
               "type": "string",
@@ -794,7 +804,7 @@
                 "claude-code",
                 "power"
               ],
-              "description": "管理任务类别，仅 kind=management 时必填。"
+              "description": "仅 management 必填"
             }
           },
           "required": [
@@ -804,11 +814,11 @@
             "owner_account"
           ],
           "additionalProperties": false,
-          "description": "创建或列表返回的稳定 task 引用。读取时按真实设备及原账户查找，不依赖连接代次；取消远端任务时另传当前 connection。"
+          "description": "原 task 引用。读取无需连接代次，远端取消另传 connection"
         },
         "connection": {
           "type": "string",
-          "description": "远端取消必须携带当前连接代次，取自 get_device_status；本机省略。任务引用自身不携带连接代次。"
+          "description": "远端取消必传当前代次，本机省略"
         }
       },
       "required": [

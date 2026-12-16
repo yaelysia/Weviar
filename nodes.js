@@ -517,9 +517,11 @@ function resourceRows() {
         const online = sampled || Boolean(confirmed(peer));
         const state = peer ? peerState(peer) : {label:'待授权', tone:'warn'};
         const routeType = sampled ? peer.result.route : null;
+        const platform = peer?.result?.node?.platform || peer?.last_node?.platform || device.platform;
         rows.push({id:device.id, name:device.name, sample, stale:!sampled || !peer.result.resources || staleResource(sample),
             online, route:routeType, label:online && routeType ? route(routeType) : state.label, tone:routeType === 'relay' ? 'warn' : state.tone,
-            platform:device.platform, offline:state.tone === 'error', issue:online ? state.hint : peer?.error || peer?.result?.message || state.hint,
+            platform, phone:platform === 'android' || (!platform && !peer?.ssh_user && !!peer?.native_access),
+            offline:state.tone === 'error', issue:online ? state.hint : peer?.error || peer?.result?.message || state.hint,
             manageable:connected.has('peer/' + device.id) && (peer?.result?.node || peer?.last_node)?.capabilities?.includes('node.management.v1')});
     }
     return rows;
@@ -842,7 +844,9 @@ function renderOverview() {
     }
     drawOverviewTransfers();
     const pending = snapshot.mesh?.migration_errors || {};
-    const issues = rows.filter(row => row.offline || pending[row.id]).map(row => [
+    // Background Android probes often fail while asleep. Keep the row and
+    // device diagnostics, and still surface explicit membership failures.
+    const issues = rows.filter(row => pending[row.id] || (row.offline && !row.phone)).map(row => [
         row.name + (pending[row.id] ? ' · 旧配对迁入失败' : ' · 连接失败'),
         pending[row.id] || row.issue || '最近一次探测未响应。'
     ]);
@@ -1689,11 +1693,11 @@ function render() {
     else if (!messages) renderDevice();
 }
 
-async function api(payload) {
+async function api(payload, {signal} = {}) {
     const response = await fetch('/api/nodes', payload ? {
         method: 'POST',
         headers: {'Content-Type': 'application/json', 'X-Workbench-Node': snapshot.csrf},
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload), signal
     } : {cache: 'no-store', headers: snapshot?.csrf ? {'X-Workbench-Node': snapshot.csrf} : {}});
     const value = await response.json().catch(() => null);
     if (!response.ok) {

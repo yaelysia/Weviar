@@ -50,11 +50,110 @@ function createMessages(request, reveal) {
         if (!drafts.has(active)) drafts.set(active, {text:'',files:[]});
         return drafts.get(active);
     };
-    const summary = m => m.item.text || m.item.url || m.files?.[0]?.name || '文件附件';
+    const failedReads = new Set(), fileInfo = new Map();
+    const feed = ui('feed');
+    let shown = [], reading = false;
+    const viewing = () => visible && !document.hidden && !ui('picker').open && !ui('view').hidden;
+    function inView(element) {
+        const box = element.getBoundingClientRect(), area = feed.getBoundingClientRect();
+        return element.isConnected && box.width > 0 && Math.min(box.bottom,area.bottom,innerHeight) >
+            Math.max(box.top,area.top,0);
+    }
+    // Only acknowledge an incoming message after its bubble reaches the visible
+    // conversation. Recheck on each turn, since the user can switch tabs mid-write.
+    async function readVisible() {
+        if (reading || !viewing()) return;
+        reading = true;
+        let dirty = false;
+        try {
+            while (viewing()) {
+                const next = shown.find(({m,bubble}) => !m.read && !failedReads.has(m.id) &&
+                    key(m.peer) === active && inView(bubble));
+                if (!next) break;
+                const {m} = next, owner = data.owner;
+                try {
+                    const result = await request({action:'messages-read',owner,item_id:m.id,request_id:id()});
+                    if (result.read !== true) throw Error('暂未确认已读');
+                    if (key(data.owner) === key(owner)) {
+                        m.read = true;
+                        const current = data.messages.find(x=>x.incoming && x.id === m.id && key(x.peer) === key(m.peer));
+                        if (current) current.read = true;
+                        dirty = true;
+                    }
+                } catch {
+                    if (key(data.owner) === key(owner)) { failedReads.add(m.id); dirty = true; }
+                }
+            }
+        } finally {
+            reading = false;
+            if (dirty && visible) paint();
+        }
+    }
+    feed.addEventListener('scroll',readVisible,{passive:true});
+    new ResizeObserver(readVisible).observe(feed);
+    const fileKey = (m,i) => JSON.stringify([key(data.owner),key(m.peer),m.id,i,peerOf(m)?.connection]);
+    const fileLabel = (m,i) => m.files?.[i]?.name || fileInfo.get(fileKey(m,i))?.name ||
+        (m.item.files.length > 1 ? '文件 ' + (i+1) + ' · ' : '') + '文件名暂不可用';
+    function summary(m) {
+        if (m.item.kind !== 'files') return m.item.text || m.item.url;
+        const n = m.item.files.length;
+        const name = m.files?.[0]?.name || fileInfo.get(fileKey(m,0))?.name;
+        return name ? '[文件] ' + name + (n > 1 ? ' 等 ' + n + ' 项' : '') : state(m);
+    }
+    // Old failed preflights have an opaque ObjectRef but no task metadata.
+    // Look up metadata only on demand; never turn it into a path or re-send.
+    async function lookup(m,i,ref,peer,control) {
+        const token = fileKey(m,i);
+        control.disabled = true;
+        control.textContent = '查询中…';
+        try {
+            const info = await request({action:'storage-file-info',location:{
+                source:'peer/'+peer.id,connection:peer.connection,object:ref}});
+            if (token !== fileKey(m,i) || !visible || key(m.peer) !== active) return;
+            if (!info.name || info.directory || info.version !== ref.version)
+                throw Error('文件版本已变化，请向发送方确认。');
+            fileInfo.set(token,{name:info.name,size:info.size});
+            paint();
+        } catch (e) {
+            if (control.isConnected && visible && active === key(m.peer)) notice(e.message || '暂时无法获取文件名。');
+        } finally {
+            control.disabled = false;
+            control.textContent = '查询文件名';
+        }
+    }
+    function drawFiles(bubble,m) {
+        m.item.files.forEach((ref,i) => {
+            const file = m.files?.[i] || {};
+            const name = fileLabel(m,i);
+            const line = el('div','','msg-file');
+            const filename = el('strong', name);
+            filename.dir = 'auto';
+            line.append(filename);
+            const size = file.size ?? fileInfo.get(fileKey(m,i))?.size;
+            if (Number.isFinite(size) && size >= 0) line.append(el('small',size < 1024 ? size + ' B' :
+                size < 1048576 ? (size/1024).toFixed(1) + ' KB' : (size/1048576).toFixed(1) + ' MB'));
+            if (file.folder) line.append(button('打开目录', () => reveal(file.folder)), button('复制位置', () => copy(file.folder)));
+            else if (m.incoming) {
+                const peer = peerOf(m);
+                if (m.item.files.length > 1) line.append(el('small',
+                    ({running:'接收中',pending:'待接收',complete:'已保存',cancelled:'已取消'})[file.phase] || '未接收'));
+                if (!file.name && !fileInfo.has(fileKey(m,i)) && peer?.phone && ref.owner &&
+                        key(ref.owner) === key(peer.member) && ref.version) {
+                    const info = button('查询文件名', () => lookup(m,i,ref,peer,info));
+                    line.append(info);
+                }
+            }
+            bubble.append(line);
+        });
+    }
     function state(m) {
         if (m.delivery !== 'received') return '结果未知';
         if (m.item.kind !== 'files') return m.incoming ? (m.read ? '已读' : '未读') : (m.read ? '对端已读' : '已送达');
-        return {pending:'准备接收',receiving:'附件接收中',interrupted:'附件未完成',
+        if (m.attachment === 'interrupted') {
+            const saved = m.files?.filter(file=>file.folder).length || 0;
+            return saved ? '接收中断 · 已保存 ' + saved + '/' + m.item.files.length : m.incoming ? '接收中断 · 未保存' : '对端接收中断';
+        }
+        return {pending:'准备接收',receiving:'附件接收中',
             complete:m.incoming?'已保存':m.read?'对端已保存 · 已读':'对端已保存'}[m.attachment] || '仅确认消息';
     }
     function fileChips() {
@@ -108,7 +207,7 @@ function createMessages(request, reveal) {
             ui('input').value = draft().text;
         }
         fileChips();
-        const feed = ui('feed');
+        shown = [];
         const bottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
         const top = feed.scrollTop;
         feed.replaceChildren();
@@ -131,29 +230,24 @@ function createMessages(request, reveal) {
                 }
                 bubble.append(link);
             }
-            if (m.item.kind === 'files' && !m.files?.length) bubble.append(el('strong',m.item.files.length + ' 个附件'));
-            for (const file of m.files || []) {
-                const fileRow = el('div','','msg-file');
-                fileRow.append(el('strong',file.name || '文件'));
-                if (file.folder) fileRow.append(button('打开目录', () => reveal(file.folder)),
-                    button('复制位置', () => copy(file.folder)));
-                bubble.append(fileRow);
-            }
+            if (m.item.kind === 'files') drawFiles(bubble,m);
             const meta = el('div','','msg-meta');
             meta.append(el('span',new Date(m.time).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}) + ' · ' + state(m)));
             if (m.item.text || m.item.url) meta.append(button('复制',() => copy(m.item.text || m.item.url)));
-            if (m.incoming && !m.read) meta.append(button('标为已读', async () => {
-                try {
-                    await request({action:'messages-read', owner:data.owner, item_id:m.id, request_id:id()});
-                    refresh();
-                } catch (e) { notice(e.message); }
-            }));
+            if (m.incoming && !m.read) {
+                shown.push({m,bubble});
+                if (failedReads.has(m.id)) meta.append(button('重试标为已读', () => {
+                    failedReads.delete(m.id);
+                    readVisible();
+                }));
+            }
             if (!m.incoming && current.peer && (!m.read || (m.item.kind === 'files' && m.attachment !== 'complete')))
                 meta.append(button('查回执', () => receipt(m,true)));
             row.append(bubble,meta);
             feed.append(row);
         }
         feed.scrollTop = scroll || previous !== active || bottom ? feed.scrollHeight : top;
+        void readVisible();
     }
     async function copy(text) {
         try { await navigator.clipboard.writeText(text); notice('已复制'); }
@@ -208,6 +302,8 @@ function createMessages(request, reveal) {
                     closePicker();
                     drafts.clear();
                     checks.clear();
+                    failedReads.clear();
+                    fileInfo.clear();
                     sending.clear();
                     active = '';
                     ui('input').value = '';
@@ -312,7 +408,7 @@ function createMessages(request, reveal) {
         if (!to || sending.has(active)) return;
         const selected = pickerTarget = {peer:active,connection:to.connection};
         try {
-            const {sources} = await request({action:'storage-sources'});
+            const {sources} = await request({action:'storage-sources', include_member_clouds:false});
             if (pickerTarget !== selected || !validPicker()) return;
             const local = sources.find(s => s.id === 'local');
             if (!local) return notice('本机存储不可用。');
@@ -325,12 +421,13 @@ function createMessages(request, reveal) {
     };
     ui('close').onclick = closePicker;
     ui('picker').oncancel = closePicker;
+    ui('picker').addEventListener('close',readVisible);
     ui('refresh').onclick = () => { checks.clear(); refresh().then(due); };
-    document.addEventListener('visibilitychange', () => { if (visible && !document.hidden) refresh(); else clearTimeout(timer); });
+    document.addEventListener('visibilitychange', () => { if (visible && !document.hidden) refresh().then(readVisible); else clearTimeout(timer); });
     return {visible(value) {
         if (value === visible) return;
         visible = value;
-        if (visible) { checks.clear(); refresh(); }
+        if (visible) { checks.clear(); failedReads.clear(); refresh().then(readVisible); }
         else { clearTimeout(timer); closePicker(); }
     }};
 }

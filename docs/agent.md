@@ -14,6 +14,22 @@
 
 规范操作 ID 按 `domain.group.operation` 组织，如 `storage.cloud.capacity`。工具和参数取决于连接类型及节点版本。对端设备公布的能力、SSH 可达性和账户授权共同决定操作能否执行。
 
+## 减少上下文用量
+
+按当前工具 Schema 选用 `detail="brief"`。旧客户端省略该参数时仍收到原有字段。精简只影响返回内容，过滤、排序、授权、分页和实际操作使用相同的后端。
+
+| 场景 | 一次调用 | 需要详情时 |
+| --- | --- | --- |
+| 选择设备 | `list_devices(detail="brief", requires=["android.control.status"])` | 去掉 requires 可查看所有设备。单台详情用 `get_device_status`，资源比较加 `include=["resources"]` |
+| 定位文件 | `browse_files(location, query="report", detail="brief")` | 省略 detail 可取大小、时间和类型。续页沿用 next、位置与筛选条件，保留对象引用及路径歧义标记 |
+| 发现能力 | `list_capabilities(query="android", detail="brief", limit=5)` | 需要参数可直接用 `detail="schema"`，已知 ID 可调用 `describe_capability`。支持状态只来自缓存，不代表获得权限 |
+
+自行实现的 MCP 客户端若直接读取 `structuredContent`，可在织域原生工具的 `tools/call` 请求中设置 `params._meta["wevia/resultMode"]="structured"`。此选项与 detail 独立，适用于避免客户端将同一 JSON 以文本和结构化结果重复放进模型上下文。成功时仍返回完整的所选结构和图片块，纯 JSON 成功响应的 `content` 为空数组。错误仍提供文本。只消费文本的客户端应沿用默认模式。客户端已主动去重时，此选项主要节省序列化和传输。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_devices","arguments":{"detail":"brief"},"_meta":{"wevia/resultMode":"structured"}}}
+```
+
 ## 设备、存储与项目
 
 - **设备选择**。`local` 指 MCP 接入节点。通过 `list_devices` 和 `get_device_status` 取得实际设备标识、成员状态和连接代次。远端写操作携带该设备当前的 `connection`。成员创建、接纳、退出和退役由节点面板办理。

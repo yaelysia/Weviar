@@ -497,6 +497,7 @@ const storageView = (() => {
 
     function navigate(pane, location, record = true) {
         if (!pane || !location) return;
+        pendingLocation = null;
         if (record && !same(location, pane.location)) {
             pane.history.splice(pane.index + 1, Infinity, location);
             pane.index = pane.history.length - 1;
@@ -669,32 +670,64 @@ const storageView = (() => {
         deviceSnapshot = next;
         deviceEpoch++;
         if (started && loadedSources) reconcileSources(withDeviceSnapshot(sources, deviceSnapshot), available);
+        else if (started) mountDevices();
+    }
+
+    function memberClouds(rows) {
+        return rows.filter(row => row.source_id?.startsWith('cloud/')).map(row => ({
+            id:row.source_id,kind:'remote',name:row.label||row.remote_name,path:'',
+            remote_name:row.remote_name,owner_device:row.owner_device,owner_name:row.owner_name,
+            connection:row.connection,status:row.stale?'offline':'configured',roots:[''],shortcuts:[]
+        })).filter(source => !deviceSnapshot || deviceSnapshot.some(device =>
+            device.id==='peer/'+source.owner_device && device.connection===source.connection));
+    }
+
+    function showPendingLocation() {
+        if (!pendingLocation || !active) return;
+        const target = pendingLocation;
+        pendingLocation = null;
+        openStorageLocation(target.source, target.path, target.connection, target.nativePath);
+    }
+
+    function mountDevices() {
+        if (loadedSources || !deviceSnapshot?.some(s => s.id === 'local')) return;
+        // The panel already owns the home directory and current member generations.
+        // A slow cloud catalog must never prevent the first local browse.
+        reconcileSources([...deviceSnapshot, ...memberClouds([...cloudMetadata.values()])], true);
+        loadedSources = true;
+        showPendingLocation();
     }
 
     async function loadSources(refresh = false) {
         if (loadingSources) return;
-        loadingSources = true;
         const epoch = deviceEpoch;
+        loadingSources = true;
+        mountDevices();
         renderRail();
-        let next = [], usable = false;
+        toolbar();
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15000);
         try {
-            const data = await api({action: 'storage-sources', refresh});
-            next = annotateDevices(data.sources, snapshot);
+            const data = await api({action:'storage-sources', refresh, include_member_clouds:false}, {signal:controller.signal});
+            let next = annotateDevices(data.sources, snapshot);
             if (epoch !== deviceEpoch && deviceSnapshot) next = withDeviceSnapshot(next, deviceSnapshot);
-            usable = data.available;
+            // The summary can arrive before or after this response. Merge by ID
+            // without losing current local shortcuts or a user's active tab.
+            const remote = memberClouds([...cloudMetadata.values()]);
+            if (remote.length) next = [...next.filter(s => !s.id.startsWith('cloud/')), ...remote];
+            const usable = data.available || remote.some(s => s.status !== 'offline');
             show('storage-error', data.warning || (!usable ? '此设备尚无 Rclone，请安装后刷新存储位置。' : ''));
+            reconcileSources(next, usable, refresh && loadedSources);
+            loadedSources = true;
         } catch (error) {
-            show('storage-error', error.message);
+            show('storage-error', (controller.signal.aborted ? '读取存储位置超时。' : error.message) + ' 可点击「刷新存储位置」重试。');
         } finally {
+            clearTimeout(timeout);
             loadingSources = false;
+            showPendingLocation();
+            renderRail();
+            toolbar();
         }
-        reconcileSources(next, usable, loadedSources);
-        loadedSources = true;
-        // Warm a few directly paired roots during the initial local view.
-        // Remaining roots / subdirectories are fetched only on hover.
-        if (usable) for (const source of sources.filter(s => s.kind === 'peer' && s.status === 'online').slice(0, 3))
-            queueWarm(defaultLocation(source));
-        if(pendingLocation){const target=pendingLocation;pendingLocation=null;openStorageLocation(target.source,target.path,target.connection,target.nativePath);}
     }
 
     function renderTabs() {
@@ -808,7 +841,7 @@ const storageView = (() => {
         function heading(label, refresh = false) {
             const head = create('div', label, 'rail-heading');
             if (refresh) {
-                const control = iconButton('refresh', '刷新存储位置', () => loadSources(true));
+                const control = iconButton('refresh', '刷新存储位置', () => { loadSources(true); refreshCloud(true); });
                 control.disabled = loadingSources;
                 head.append(control);
             }
@@ -1652,8 +1685,12 @@ const storageView = (() => {
     }
 
     function openStorageLocation(id,path,connection,nativePath=false){
-        if(!loadedSources||!active){pendingLocation={source:id,path,connection,nativePath};return;}
-        const source=sources.find(s=>s.id===id);if(!source){notify('该存储位置当前不可用。','warn');return;}
+        const source = sources.find(s=>s.id===id);
+        if (!loadedSources || !active || (!source && loadingSources)) {
+            pendingLocation = {source:id,path,connection,nativePath};
+            return;
+        }
+        if (!source) { notify('该存储位置当前不可用。','warn'); return; }
         if(connection && source.connection!==connection){notify('此设备连接已变更，请重新选择目录。','warn');return;}
         if (source.object_storage) {
             navigate(active, defaultLocation(source));
@@ -1696,12 +1733,7 @@ const storageView = (() => {
                 // New generations replace old source IDs instead of silently
                 // redirecting an open tab/clipboard to a different account.
                 if (loadedSources) {
-                    const remote = rows.filter(row => row.source_id?.startsWith('cloud/')).map(row => ({
-                        id:row.source_id,kind:'remote',name:row.label||row.remote_name,path:'',
-                        remote_name:row.remote_name,owner_device:row.owner_device,owner_name:row.owner_name,
-                        connection:row.connection,status:row.stale?'offline':'configured',roots:[''],shortcuts:[]
-                    })).filter(source => !deviceSnapshot || deviceSnapshot.some(device =>
-                        device.id==='peer/'+source.owner_device && device.connection===source.connection));
+                    const remote = memberClouds(rows);
                     const current = sources.filter(source=>source.id.startsWith('cloud/'));
                     const signature = list => list.map(source=>[source.id,source.name,source.connection,source.status]);
                     if (JSON.stringify(signature(current))!==JSON.stringify(signature(remote)))

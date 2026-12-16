@@ -22,7 +22,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "distribution_request_id": {
           "type": "string",
@@ -58,7 +58,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         }
       },
       "required": [
@@ -93,7 +93,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         }
       },
       "required": [
@@ -125,7 +125,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "peer": {
           "type": "string",
@@ -191,7 +191,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -290,7 +290,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -385,7 +385,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         }
       },
       "required": [
@@ -418,7 +418,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -472,7 +472,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -562,7 +562,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -609,7 +609,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -664,7 +664,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "kind": {
           "type": "string",
@@ -707,13 +707,14 @@
     ],
     "requires_rclone": false,
     "direct_tool": "list_agent_providers",
+    "summary": "查询 Claude/Codex CLI、接单状态、Skill 和安装任务。",
     "read_only": true,
     "schema": {
       "type": "object",
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         }
       },
       "required": [
@@ -745,7 +746,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         }
       },
       "required": [
@@ -773,17 +774,18 @@
     ],
     "requires_rclone": false,
     "direct_tool": "get_environment",
+    "summary": "查开发环境与工具版本，可异步刷新。",
     "read_only": true,
     "schema": {
       "type": "object",
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "refresh": {
           "type": "boolean",
-          "description": "是否请求刷新已有采样，默认 false。"
+          "description": "异步刷新采样，默认 false"
         }
       },
       "required": [
@@ -811,13 +813,14 @@
     ],
     "requires_rclone": false,
     "direct_tool": "list_processes",
+    "summary": "按名称或 PID 查进程及启动身份。",
     "read_only": true,
     "schema": {
       "type": "object",
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "query": {
           "type": "string",
@@ -825,7 +828,7 @@
         },
         "refresh": {
           "type": "boolean",
-          "description": "是否请求刷新已有采样，默认 false。"
+          "description": "异步刷新采样，默认 false"
         }
       },
       "required": [
@@ -858,7 +861,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -905,7 +908,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         }
       },
       "required": [
@@ -937,7 +940,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -973,7 +976,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -1009,7 +1012,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -1046,7 +1049,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -1087,6 +1090,7 @@
     "required_capabilities": [],
     "requires_rclone": false,
     "direct_tool": "copy_files",
+    "summary": "复制到目录，返回执行节点和任务 ID。云盘由所属端执行，不跨节点云盘复制。结果未知时查原回执，勿重发。",
     "read_only": false,
     "destructive": true,
     "schema": {
@@ -1097,19 +1101,19 @@
           "properties": {
             "source": {
               "type": "string",
-              "description": "list_storage_sources 返回的 id：local、peer/<节点 ID>、本机 remote/<名称> 或远端 cloud/...（含成员及配置代次）。原样保留，不自行拼接。"
+              "description": "list_storage_sources 的原始 id，勿拼接"
             },
             "path": {
               "type": "string",
-              "description": "文件系统或云盘路径；原生存储使用 object，目录名和对象 ID 不作为路径。原生来源根目录使用空字符串。"
+              "description": "文件路径。原生根用空串，子项用 object"
             },
             "native_path": {
               "type": "boolean",
-              "description": "使用项目登记返回的系统原生路径时保留此标记。远端 WSL 目录由所属 Windows 节点执行复制。"
+              "description": "保留项目返回的原生路径标记"
             },
             "connection": {
               "type": "string",
-              "description": "成员设备及远端云盘返回的连接代次，翻页和操作时原样保留。"
+              "description": "远端来源的原连接代次"
             },
             "path_error": {
               "type": [
@@ -1117,11 +1121,11 @@
                 "boolean",
                 "null"
               ],
-              "description": "来源条目标注的路径歧义，若存在原样保留。"
+              "description": "原样保留路径歧义标记"
             },
             "object_id": {
               "type": "string",
-              "description": "来源返回的对象标识，若存在原样保留。"
+              "description": "原样保留对象 ID"
             },
             "object": {
               "type": "object",
@@ -1170,14 +1174,14 @@
                 "object_id"
               ],
               "additionalProperties": false,
-              "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
+              "description": "原生 ObjectRef，含授权和版本，原样传回"
             }
           },
           "required": [
             "source"
           ],
           "additionalProperties": false,
-          "description": "选中的文件或目录位置；peer 或 cloud 来源必须保留连接代次及已有对象 ID。",
+          "description": "来源位置，保留连接代次和对象 ID",
           "anyOf": [
             {
               "required": [
@@ -1196,19 +1200,19 @@
           "properties": {
             "source": {
               "type": "string",
-              "description": "list_storage_sources 返回的 id：local、peer/<节点 ID>、本机 remote/<名称> 或远端 cloud/...（含成员及配置代次）。原样保留，不自行拼接。"
+              "description": "list_storage_sources 的原始 id，勿拼接"
             },
             "path": {
               "type": "string",
-              "description": "文件系统或云盘路径；原生存储使用 object，目录名和对象 ID 不作为路径。原生来源根目录使用空字符串。"
+              "description": "文件路径。原生根用空串，子项用 object"
             },
             "native_path": {
               "type": "boolean",
-              "description": "使用项目登记返回的系统原生路径时保留此标记。远端 WSL 目录由所属 Windows 节点执行复制。"
+              "description": "保留项目返回的原生路径标记"
             },
             "connection": {
               "type": "string",
-              "description": "成员设备及远端云盘返回的连接代次，翻页和操作时原样保留。"
+              "description": "远端来源的原连接代次"
             },
             "path_error": {
               "type": [
@@ -1216,11 +1220,11 @@
                 "boolean",
                 "null"
               ],
-              "description": "来源条目标注的路径歧义，若存在原样保留。"
+              "description": "原样保留路径歧义标记"
             },
             "object_id": {
               "type": "string",
-              "description": "来源返回的对象标识，若存在原样保留。"
+              "description": "原样保留对象 ID"
             },
             "object": {
               "type": "object",
@@ -1269,14 +1273,14 @@
                 "object_id"
               ],
               "additionalProperties": false,
-              "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
+              "description": "原生 ObjectRef，含授权和版本，原样传回"
             }
           },
           "required": [
             "source"
           ],
           "additionalProperties": false,
-          "description": "已有目标目录位置，不是目标文件全名；peer 或 cloud 位置必须保留连接代次。",
+          "description": "已有目标目录，保留连接代次",
           "anyOf": [
             {
               "required": [
@@ -1296,24 +1300,24 @@
         },
         "executor_device": {
           "type": "string",
-          "description": "可选：指定具有 storage.explicit-dispatch.v1 的现役执行节点 ID，或 local（直接由当前节点执行，不带远端幂等编号）；不填自动选择。云盘必须由凭据所属节点执行。"
+          "description": "默认自动。可指定 local 或支持 storage.explicit-dispatch.v1 的成员 ID。云盘限定凭据所属节点"
         },
         "executor_connection": {
           "type": "string",
-          "description": "指定远端执行节点时必填其当前 connection，本机或自动选择不填。"
+          "description": "指定远端执行节点时必传其 connection"
         },
         "request_id": {
           "type": "string",
           "pattern": "^[0-9a-f]{32}$",
-          "description": "32 位小写十六进制幂等编号；原生文件任务查询与恢复保留原编号，远端派单还需保留 issued_at。"
+          "description": "32 位小写十六进制。查询或恢复须复用"
         },
         "issued_at": {
           "type": "integer",
-          "description": "仅远端路径派单使用：request_id 首次生成时的 UTC Unix 秒，两项须同时提供且重试不得刷新；原生文件任务不传。"
+          "description": "仅远端路径派单，与 request_id 同传首次 UTC Unix 秒，重试不变"
         },
         "resume": {
           "type": "boolean",
-          "description": "明确恢复原生文件任务；必须提供原 request_id 和相同请求，先查询原任务及接收端收据。默认 false。"
+          "description": "查询原任务和收据后，以相同编号和参数恢复原生任务"
         }
       },
       "required": [
@@ -1342,17 +1346,18 @@
     ],
     "requires_rclone": false,
     "direct_tool": "list_transfers",
+    "summary": "列所有者节点复制任务和进度。",
     "read_only": true,
     "schema": {
       "type": "object",
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         }
       },
       "required": [
@@ -1380,29 +1385,30 @@
     ],
     "requires_rclone": false,
     "direct_tool": "get_transfer_results",
+    "summary": "分页读逐文件结果，续页用 next。",
     "read_only": true,
     "schema": {
       "type": "object",
       "properties": {
         "owner_device": {
           "type": "string",
-          "description": "持有复制任务的实际节点 ID 或 local，不是文件来源或目的地。"
+          "description": "任务所有者 ID 或 local"
         },
         "owner_account": {
           "type": "string",
-          "description": "原任务返回的执行账户；提供成员身份时必须保留。"
+          "description": "原任务账户，携带成员身份时必填"
         },
         "owner_member": {
           "type": "string",
-          "description": "原任务返回的成员身份，与 owner_incarnation 一起保留。"
+          "description": "保留原成员及 owner_incarnation"
         },
         "owner_incarnation": {
           "type": "string",
-          "description": "原任务返回的入域代次，不能替换成新的连接代次。"
+          "description": "原任务入域代次"
         },
         "job": {
           "type": "string",
-          "description": "已返回的复制任务 ID。"
+          "description": "复制任务 ID"
         },
         "offset": {
           "type": "integer",
@@ -1412,7 +1418,7 @@
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         }
       },
       "required": [
@@ -1441,6 +1447,7 @@
     ],
     "requires_rclone": false,
     "direct_tool": "cancel_transfer",
+    "summary": "请求取消复制，保留已复制文件。",
     "read_only": false,
     "destructive": true,
     "schema": {
@@ -1448,27 +1455,27 @@
       "properties": {
         "owner_device": {
           "type": "string",
-          "description": "持有复制任务的实际节点 ID 或 local，不是文件来源或目的地。"
+          "description": "任务所有者 ID 或 local"
         },
         "owner_account": {
           "type": "string",
-          "description": "原任务返回的执行账户；提供成员身份时必须保留。"
+          "description": "原任务账户，携带成员身份时必填"
         },
         "owner_member": {
           "type": "string",
-          "description": "原任务返回的成员身份，与 owner_incarnation 一起保留。"
+          "description": "保留原成员及 owner_incarnation"
         },
         "owner_incarnation": {
           "type": "string",
-          "description": "原任务返回的入域代次，不能替换成新的连接代次。"
+          "description": "原任务入域代次"
         },
         "job": {
           "type": "string",
-          "description": "已返回的复制任务 ID。"
+          "description": "复制任务 ID"
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         }
       },
       "required": [
@@ -1496,33 +1503,34 @@
     ],
     "requires_rclone": false,
     "direct_tool": "get_transfer_log",
+    "summary": "读取复制日志尾部，最多 32 KiB。",
     "read_only": true,
     "schema": {
       "type": "object",
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "owner_account": {
           "type": "string",
-          "description": "原任务返回的执行账户；提供成员身份时必须保留。"
+          "description": "原任务账户，携带成员身份时必填"
         },
         "owner_member": {
           "type": "string",
-          "description": "原任务返回的成员身份，与 owner_incarnation 一起保留。"
+          "description": "保留原成员及 owner_incarnation"
         },
         "owner_incarnation": {
           "type": "string",
-          "description": "原任务返回的入域代次，不能替换成新的连接代次。"
+          "description": "原任务入域代次"
         },
         "job": {
           "type": "string",
-          "description": "已返回的复制任务 ID。"
+          "description": "复制任务 ID"
         },
         "connection": {
           "type": "string",
-          "description": "目标当前连接代次，取自 get_device_status。远端执行或写操作必须提供；本机省略。"
+          "description": "远端写入或执行必传当前 connection，本机省略"
         }
       },
       "required": [
@@ -1557,7 +1565,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         }
       },
       "required": [
@@ -1591,7 +1599,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -1705,6 +1713,7 @@
     "requires_rclone": false,
     "read_only": false,
     "direct_tool": "create_project",
+    "summary": "登记项目和首个目录，可离线，不创建物理目录。",
     "schema": {
       "type": "object",
       "properties": {
@@ -1714,27 +1723,27 @@
         },
         "device_id": {
           "type": "string",
-          "description": "list_projects.devices 返回的完整设备 ID，64 位小写十六进制；不能使用 local。设备可以离线。"
+          "description": "list_projects 的 device_id，64 位小写十六进制，禁用 local"
         },
         "member": {
           "type": "string",
-          "description": "同一设备条目的 member，64 位小写十六进制；用于拒绝身份重入后的旧登记请求。"
+          "description": "同设备 member，64 位小写十六进制"
         },
         "incarnation": {
           "type": "string",
-          "description": "同一设备条目的 incarnation，32 位小写十六进制。"
+          "description": "同设备 incarnation，32 位小写十六进制"
         },
         "path": {
           "type": "string",
-          "description": "所属设备的系统原生绝对路径。在线选择可使用 browse_files(project_directory=true) 返回的非空 native_path；已知路径可离线登记，不要求目录当前存在。"
+          "description": "所属设备原生绝对路径，可用 browse_files 的 native_path 或离线登记"
         },
         "local_incarnation": {
           "type": "string",
-          "description": "当前接入节点的入域代次，取自 device.mesh.status 中 local=true 的成员 incarnation；必须为 32 位小写十六进制。"
+          "description": "device.mesh.status 本机 incarnation，32 位小写十六进制"
         },
         "request_id": {
           "type": "string",
-          "description": "本次创建请求的 32 位小写十六进制 ID。重试必须复用原 ID 和相同参数；登记已修改或移除时旧请求不会恢复它。"
+          "description": "32 位小写十六进制，重试复用编号与参数，不恢复旧登记"
         }
       },
       "required": [
@@ -1776,7 +1785,7 @@
         },
         "local_incarnation": {
           "type": "string",
-          "description": "当前接入节点的入域代次，取自 device.mesh.status 中 local=true 的成员 incarnation；必须为 32 位小写十六进制。"
+          "description": "device.mesh.status 本机 incarnation，32 位小写十六进制"
         }
       },
       "required": [
@@ -1812,7 +1821,7 @@
         },
         "local_incarnation": {
           "type": "string",
-          "description": "当前接入节点的入域代次，取自 device.mesh.status 中 local=true 的成员 incarnation；必须为 32 位小写十六进制。"
+          "description": "device.mesh.status 本机 incarnation，32 位小写十六进制"
         }
       },
       "required": [
@@ -1838,6 +1847,7 @@
     "requires_rclone": false,
     "read_only": false,
     "direct_tool": "add_project_directory",
+    "summary": "添加目录登记，可离线，不创建或验证物理目录。",
     "schema": {
       "type": "object",
       "properties": {
@@ -1847,27 +1857,27 @@
         },
         "device_id": {
           "type": "string",
-          "description": "list_projects.devices 返回的完整设备 ID，64 位小写十六进制；不能使用 local。设备可以离线。"
+          "description": "list_projects 的 device_id，64 位小写十六进制，禁用 local"
         },
         "member": {
           "type": "string",
-          "description": "同一设备条目的 member，64 位小写十六进制；用于拒绝身份重入后的旧登记请求。"
+          "description": "同设备 member，64 位小写十六进制"
         },
         "incarnation": {
           "type": "string",
-          "description": "同一设备条目的 incarnation，32 位小写十六进制。"
+          "description": "同设备 incarnation，32 位小写十六进制"
         },
         "path": {
           "type": "string",
-          "description": "所属设备的系统原生绝对路径。在线选择可使用 browse_files(project_directory=true) 返回的非空 native_path；已知路径可离线登记，不要求目录当前存在。"
+          "description": "所属设备原生绝对路径，可用 browse_files 的 native_path 或离线登记"
         },
         "local_incarnation": {
           "type": "string",
-          "description": "当前接入节点的入域代次，取自 device.mesh.status 中 local=true 的成员 incarnation；必须为 32 位小写十六进制。"
+          "description": "device.mesh.status 本机 incarnation，32 位小写十六进制"
         },
         "request_id": {
           "type": "string",
-          "description": "本次创建请求的 32 位小写十六进制 ID。重试必须复用原 ID 和相同参数；登记已修改或移除时旧请求不会恢复它。"
+          "description": "32 位小写十六进制，重试复用编号与参数，不恢复旧登记"
         }
       },
       "required": [
@@ -1910,23 +1920,23 @@
         },
         "device_id": {
           "type": "string",
-          "description": "list_projects.devices 返回的完整设备 ID，64 位小写十六进制；不能使用 local。设备可以离线。"
+          "description": "list_projects 的 device_id，64 位小写十六进制，禁用 local"
         },
         "member": {
           "type": "string",
-          "description": "同一设备条目的 member，64 位小写十六进制；用于拒绝身份重入后的旧登记请求。"
+          "description": "同设备 member，64 位小写十六进制"
         },
         "incarnation": {
           "type": "string",
-          "description": "同一设备条目的 incarnation，32 位小写十六进制。"
+          "description": "同设备 incarnation，32 位小写十六进制"
         },
         "path": {
           "type": "string",
-          "description": "所属设备的系统原生绝对路径。在线选择可使用 browse_files(project_directory=true) 返回的非空 native_path；已知路径可离线登记，不要求目录当前存在。"
+          "description": "所属设备原生绝对路径，可用 browse_files 的 native_path 或离线登记"
         },
         "local_incarnation": {
           "type": "string",
-          "description": "当前接入节点的入域代次，取自 device.mesh.status 中 local=true 的成员 incarnation；必须为 32 位小写十六进制。"
+          "description": "device.mesh.status 本机 incarnation，32 位小写十六进制"
         }
       },
       "required": [
@@ -1970,7 +1980,7 @@
         },
         "local_incarnation": {
           "type": "string",
-          "description": "当前接入节点的入域代次，取自 device.mesh.status 中 local=true 的成员 incarnation；必须为 32 位小写十六进制。"
+          "description": "device.mesh.status 本机 incarnation，32 位小写十六进制"
         }
       },
       "required": [
@@ -1998,6 +2008,7 @@
     "requires_rclone": false,
     "read_only": false,
     "direct_tool": "create_directory",
+    "summary": "创建单个本机或成员子目录，不覆盖、不递归，云盘不支持。",
     "schema": {
       "type": "object",
       "properties": {
@@ -2010,15 +2021,15 @@
             },
             "path": {
               "type": "string",
-              "description": "文件系统或云盘路径；原生存储使用 object，目录名和对象 ID 不作为路径。原生来源根目录使用空字符串。"
+              "description": "文件路径。原生根用空串，子项用 object"
             },
             "connection": {
               "type": "string",
-              "description": "成员设备必须提供选定来源返回的 connection，原样保留。"
+              "description": "成员来源必传原 connection"
             },
             "native_path": {
               "type": "boolean",
-              "description": "输入为系统原生绝对路径时设为 true，与 browse_files 相同。"
+              "description": "系统原生绝对路径设 true"
             },
             "path_error": {
               "type": [
@@ -2026,7 +2037,7 @@
                 "boolean",
                 "null"
               ],
-              "description": "来源条目标注的路径歧义，若存在原样保留。"
+              "description": "原样保留路径歧义标记"
             },
             "object": {
               "type": "object",
@@ -2075,7 +2086,7 @@
                 "object_id"
               ],
               "additionalProperties": false,
-              "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
+              "description": "原生 ObjectRef，含授权和版本，原样传回"
             }
           },
           "required": [
@@ -2097,11 +2108,11 @@
         },
         "name": {
           "type": "string",
-          "description": "单个子目录名称，不能包含路径分隔符或控制字符，Windows 保留名称会被拒绝。"
+          "description": "单个合法子目录名，禁用路径分隔符和控制字符"
         },
         "request_id": {
           "type": "string",
-          "description": "原生目录创建的持久请求ID；同ID同参数返回原回执。"
+          "description": "原生创建编号，同参重试返回原回执"
         }
       },
       "required": [
@@ -2211,7 +2222,7 @@
                   "object_id"
                 ],
                 "additionalProperties": false,
-                "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
+                "description": "原生 ObjectRef，含授权和版本，原样传回"
               },
               "minItems": 1,
               "maxItems": 128

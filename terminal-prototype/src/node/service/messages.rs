@@ -61,6 +61,21 @@ fn files_in(folder: &Path, skipped: &mut usize) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
+fn incoming_files(state:&Path, row:&Value, jobs:&[Option<Value>]) -> Vec<Value> {
+    let folder = state.join("native-content/files").join(row["item_id"].as_str().unwrap_or_default());
+    row["item"]["files"].as_array().into_iter().flatten().enumerate().map(|(i,_)| {
+        let Some(job) = jobs.get(i).and_then(Option::as_ref) else {
+            return json!({"phase":row["attachment_state"]});
+        };
+        let mut file = json!({"name":job["name"], "phase":job["phase"]});
+        if job["phase"] == "complete" {
+            let dir = folder.join(i.to_string());
+            if dir.is_dir() { file["folder"] = json!(dir); }
+        }
+        file
+    }).collect()
+}
+
 impl Node {
     pub(super) fn messages(&self, action: &str, v: &Value) -> Result<Value> {
         let local = mesh::current_profile(&self.state)?.context("请先加入织域。")?;
@@ -80,17 +95,8 @@ impl Node {
             for row in files_in(&self.state.join("native-content"), &mut skipped)? {
                 // Earlier local inbox records predate the recipient field.
                 if !row["recipient"].is_null() && row["recipient"] != json!(owner) { continue; }
-                let Ok(row) = self.content_status(row) else { skipped += 1; continue; };
-                let mut files = Vec::new();
-                for (i,task) in row["attachment_tasks"].as_array().into_iter().flatten().enumerate() {
-                    let Some(job) = self.storage.task_snapshot(task.as_str().context("无效附件任务")?)? else { continue; };
-                    if job["phase"] != "complete" { continue; }
-                    let dir = self.state.join("native-content/files")
-                        .join(row["item_id"].as_str().context("无效消息")?).join(i.to_string());
-                    if dir.is_dir() {
-                        files.push(json!({"name":job["name"],"folder":dir}));
-                    }
-                }
+                let Ok((row,jobs)) = self.content_with_tasks(row) else { skipped += 1; continue; };
+                let files = incoming_files(&self.state,&row,&jobs);
                 rows.push(json!({"id":row["item_id"],"peer":row["sender"],"incoming":true,
                     "read":row["read"],"time":row["received_at_ms"],"item":row["item"],"files":files,
                     "attachment":row["attachment_state"],"delivery":"received"}));
@@ -184,6 +190,22 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_attachment_list_keeps_names_positions_and_only_saved_folders() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = state.path().join("native-content/files/fixture");
+        for i in [1,2] { fs::create_dir_all(dir.join(i.to_string())).unwrap(); }
+        let row = json!({"item_id":"fixture","item":{"files":[{},{},{}]},"attachment_state":"interrupted"});
+        let jobs = [None,Some(json!({"phase":"error","name":"failed.txt"})),
+            Some(json!({"phase":"complete","name":"saved.txt"}))];
+        let files = incoming_files(state.path(),&row,&jobs);
+        assert_eq!(files.len(),3);
+        assert_eq!(files[0]["phase"],"interrupted");
+        assert_eq!(files[1]["name"],"failed.txt");
+        assert!(files[1].get("folder").is_none());
+        assert_eq!(files[2]["folder"],json!(dir.join("2")));
+    }
+
     #[test]
     fn corrupt_record_is_counted_and_retained_without_hiding_valid_messages() {
         let dir = tempfile::tempdir().unwrap();

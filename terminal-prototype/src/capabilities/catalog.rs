@@ -10,6 +10,8 @@ struct Operation {
     id: String,
     description: String,
     #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
     keywords: Vec<String>,
     #[serde(default)]
     tags: Vec<String>,
@@ -29,6 +31,9 @@ struct Operation {
     result_format: Option<String>,
 }
 impl Operation {
+    fn summary(&self) -> &str {
+        self.summary.as_deref().unwrap_or(&self.description)
+    }
     fn domain(&self) -> &str {
         self.id.split('.').next().unwrap()
     }
@@ -37,6 +42,12 @@ impl Operation {
     }
     fn annotations(&self) -> Value {
         json!({"readOnlyHint":self.read_only,"destructiveHint":self.destructive})
+    }
+    fn brief(&self) -> Value {
+        let mut row = json!({"id":self.id, "scope":self.scope,
+            "description":self.summary(), "annotations":self.annotations()});
+        if let Some(name) = &self.direct_tool { row["direct_tool"] = json!(name); }
+        row
     }
     fn entry(&self, schema: bool) -> Value {
         let mut row = json!({
@@ -135,7 +146,7 @@ fn operations() -> &'static [Operation] {
             let optional = fields(a, "optional");
             let mut props: Map<String, Value> = required.iter().chain(&optional)
                 .map(|&key| (key.to_owned(), def["parameters"][key].clone())).collect();
-            props.insert("device".into(), json!({"type":"string","description":"Full target node ID, or local for the connected Wevia node."}));
+            props.insert("device".into(), json!({"type":"string","description":"Full device ID or local."}));
             let mut req = vec!["device"];
             req.extend(required);
             let mut caps = vec![CLAUDE.to_owned()];
@@ -144,7 +155,7 @@ fn operations() -> &'static [Operation] {
             }
             ops.push(Operation {
                 id: format!("agent.claude.{name}"),
-                description: a["description"].as_str().unwrap().into(),
+                description: a["description"].as_str().unwrap().into(), summary: None,
                 keywords: keywords.split(',').map(str::to_owned).collect(),
                 tags: vec!["development".into(), "agent".into()],
                 scope: "device".into(), required_capabilities: caps,
@@ -156,11 +167,11 @@ fn operations() -> &'static [Operation] {
         for op in ops.iter_mut().filter(|op| op.component.is_some()) {
             op.schema["properties"]["owner_account"] = json!({
                 "type":"string",
-                "description":"Expected execution account from the original session reference. Reject a pairing to a different account."
+                "description":"Keep the original session account."
             });
             op.schema["properties"]["connection"] = json!({
                 "type":"string",
-                "description":"Current connection token from get_device_status. Required for remote writes, optional for remote reads. Omit on the local node."
+                "description":"Remote writes require current connection. Omit locally."
             });
         }
         ops.sort_by(|a,b| a.id.cmp(&b.id));
@@ -176,8 +187,8 @@ fn schema_list() -> Value {
         "query": {"type":"string","description":"Chinese or English keyword, action ID, or use case."},
         "domain":text(), "group":text(), "tag":text(),
         "device":{"type":"string","description":"Target for device-scoped availability; access-node operations remain local."},
-        "available_only":{"type":"boolean","description":"Only candidates supported by current samples; does not guarantee authorization or successful execution. Defaults to false."},
-        "detail":{"type":"string","enum":["summary","schema"]},
+        "available_only":{"type":"boolean","description":"Filter by cached support, not authorization."},
+        "detail":{"type":"string","enum":["brief","summary","schema"]},
         "limit":{"type":"integer","minimum":1,"maximum":50},
         "cursor":{"type":"integer","minimum":0}
     }))
@@ -199,12 +210,12 @@ pub(super) fn definitions_for_revision() -> Value {
 pub(super) fn tools() -> &'static Value {
     TOOLS.get_or_init(|| {
         let mut result = vec![
-            json!({"name":"list_capabilities","description":"Discover Wevia operations by exact tool name, domain, group, use case or keyword. A first summary page without a query includes group counts. Use detail=schema for exact arguments; no discovery is required for already known operations.","inputSchema":schema_list(),"annotations":{"readOnlyHint":true}}),
+            json!({"name":"list_capabilities","description":"Find tools or operations. Use detail=brief for discovery, schema for parameters.","inputSchema":schema_list(),"annotations":{"readOnlyHint":true}}),
             json!({"name":"describe_capability","description":"Describe one operation (id), a group, multiple ids, or a legacy component (capability).","inputSchema":schema_describe(),"annotations":{"readOnlyHint":true}}),
-            json!({"name":"call_capability","description":"Execute a known canonical capability by id and arguments. Target fields belong in arguments. Also accepts the legacy device/capability/operation form.","inputSchema":schema_call()}),
+            json!({"name":"call_capability","description":"Call by id and arguments (including target), or legacy device/capability/operation.","inputSchema":schema_call()}),
         ];
         result.extend(operations().iter().filter_map(|op| op.direct_tool.as_ref().map(|name|
-            json!({"name":name,"description":op.description,"inputSchema":op.schema,"annotations":op.annotations()}))));
+            json!({"name":name,"description":op.summary(),"inputSchema":op.schema,"annotations":op.annotations()}))));
         json!(result)
     })
 }
@@ -272,7 +283,7 @@ fn find(id: &str) -> Result<&'static Operation,String> {
 fn row_for<'a>(rows: &'a [Value], id: &str) -> Option<&'a Value> {
     rows.iter().find(|row| row["id"] == id || (id == "local" && row["local"] == true))
 }
-fn availability(op: &Operation, row: &Value) -> Value {
+fn support(op: &Operation, row: &Value) -> (&'static str, bool) {
     let caps = &row["capabilities"];
     let raw_ssh=op.id=="terminal.command.run" && row["paired"]==true && row["reachable"]==true;
     let state = if row["connection_state"] == "unpaired" {
@@ -296,6 +307,10 @@ fn availability(op: &Operation, row: &Value) -> Value {
     } else {
         "candidate"
     };
+    (state,raw_ssh)
+}
+fn availability(op: &Operation, row: &Value) -> Value {
+    let (state,raw_ssh) = support(op,row);
     json!({"device":row["id"],"state":state,"checked_at":row["checked_at"],
         "capability_source":row["capability_source"],
         "note":if raw_ssh {"Raw SSH is a candidate; structured execution requires the target account's helper. Actual conditions are checked when called."}else{"Cached support/connection only; target account, paths and actual execution conditions are checked by the operation."}})
@@ -318,27 +333,41 @@ fn list(host: &mut impl Host, args: &Map<String,Value>) -> Result<Value,String> 
             filter("group").is_some_and(|v| v != op.group()) ||
             filter("tag").is_some_and(|v| !op.tags.iter().any(|t| t == v)) { continue; }
         let Some(score) = op.score(&q) else { continue };
-        let mut row = op.entry(filter("detail") == Some("schema"));
-        if let (Some(rows),Some(target)) = (&rows, selected) {
-            let effective = if op.scope == "access_node" { row_for(rows,"local").ok_or("未找到本机节点")? } else { target };
-            let avail = availability(op,effective);
-            if only && avail["state"] != "candidate" { continue; }
-            row["availability"] = avail;
-        }
+        let effective = if let (Some(rows),Some(target)) = (&rows, selected) {
+            let row = if op.scope == "access_node" { row_for(rows,"local").ok_or("未找到本机节点")? } else { target };
+            if only && support(op,row).0 != "candidate" { continue; }
+            Some(row)
+        } else { None };
         if overview {
             let stats=groups.entry(op.group()).or_insert((op.domain(),0,0));
             stats.1+=1;
             stats.2+=if op.direct_tool.is_some(){1}else{0};
         }
-        items.push((score,row));
+        items.push((score,op,effective));
     }
-    items.sort_by(|a,b| b.0.cmp(&a.0).then_with(|| a.1["id"].as_str().cmp(&b.1["id"].as_str())));
+    items.sort_by(|a,b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
     let total = items.len();
     let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0).min(total as u64) as usize;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
     let next = cursor.saturating_add(limit);
-    let matches: Vec<_> = items.into_iter().skip(cursor).take(limit).map(|(_,v)| v).collect();
-    let mut result = json!({"matches":matches,"total":total,"next_cursor":(next < total).then_some(next)});
+    // Sort references and materialize only the requested page. A one-row
+    // schema lookup must not clone every matching operation or device report.
+    let detail = filter("detail");
+    let matches: Vec<_> = items.into_iter().skip(cursor).take(limit).map(|(_,op,effective)| {
+        let mut row = if detail == Some("brief") { op.brief() } else { op.entry(detail == Some("schema")) };
+        if let Some(device) = effective {
+            row["availability"] = if detail == Some("brief") {
+                let (state,raw_ssh) = support(op, device);
+                json!({"state":state,"raw_ssh":raw_ssh})
+            } else { availability(op,device) };
+        }
+        row
+    }).collect();
+    let mut result = json!({"total":total,"next_cursor":(next < total).then_some(next)});
+    result["matches"] = Value::Array(matches);
+    if detail == Some("brief") && selected.is_some() {
+        result["availability_note"] = "Cached support only. raw_ssh does not imply helper access.".into();
+    }
     if overview {
         result["groups"]=json!(groups.into_iter().map(|(group,(domain,total,direct_tools))|
             json!({"domain":domain,"group":group,"total":total,"direct_tools":direct_tools})).collect::<Vec<_>>());
@@ -647,6 +676,25 @@ mod tests {
         let next=call("list_capabilities",json!({"limit":1,"cursor":first["next_cursor"]})).unwrap();
         assert!(next.get("groups").is_none());
     }
+    #[test]
+    fn brief_discovery_keeps_ranking_pagination_and_availability() {
+        for query in ["", "copy_files", "android"] {
+            let mut args = json!({"query":query,"device":"local","limit":4});
+            let full=call("list_capabilities",args.clone()).unwrap();
+            args["detail"]="brief".into();
+            let brief=call("list_capabilities",args).unwrap();
+            for field in ["total","next_cursor","groups"] { assert_eq!(brief[field],full[field]); }
+            assert_eq!(brief["matches"].as_array().unwrap().len(),full["matches"].as_array().unwrap().len());
+            for (index, row) in brief["matches"].as_array().unwrap().iter().enumerate() {
+                let original=&full["matches"][index];
+                for key in ["id","scope","annotations","direct_tool"] { assert_eq!(row[key],original[key]); }
+                assert_eq!(row["availability"]["state"],original["availability"]["state"]);
+                assert!(row.get("inputSchema").is_none());
+            }
+            assert!(brief.to_string().len() < full.to_string().len());
+        }
+    }
+
     #[test]
     fn search_group_and_pagination_with_honest_availability() {
         let r=call("list_capabilities",json!({"query":"云盘容量","detail":"schema","limit":1})).unwrap();

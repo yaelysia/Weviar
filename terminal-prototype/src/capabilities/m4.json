@@ -23,11 +23,11 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "实际运行 Claude 组件并接收 Webhook 的节点 ID，或 local。"
+          "description": "运行 Claude 并收 Webhook 的节点 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "远端写操作使用 get_device_status 返回的当前连接代次。本机省略。"
+          "description": "远端必传当前 connection，本机省略"
         }
       },
       "required": [
@@ -60,11 +60,11 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "实际运行 Claude 组件并接收 Webhook 的节点 ID，或 local。"
+          "description": "运行 Claude 并收 Webhook 的节点 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "远端写操作使用 get_device_status 返回的当前连接代次。本机省略。"
+          "description": "远端必传当前 connection，本机省略"
         }
       },
       "required": [
@@ -95,28 +95,29 @@
     "read_only": false,
     "destructive": false,
     "direct_tool": "wait_for_github_event",
+    "summary": "为指定 Claude 会话登记 GitHub Webhook 监听。无可用终端时排队，用 get_task_output 读取事件。",
     "schema": {
       "type": "object",
       "properties": {
         "device": {
           "type": "string",
-          "description": "实际运行 Claude 组件并接收 Webhook 的节点 ID，或 local。"
+          "description": "运行 Claude 并收 Webhook 的节点 ID 或 local"
         },
         "connection": {
           "type": "string",
-          "description": "远端写操作使用 get_device_status 返回的当前连接代次。本机省略。"
+          "description": "远端必传当前 connection，本机省略"
         },
         "id": {
           "type": "string",
-          "description": "目标 Claude 项目真实 ID，来自 list_claude_projects。"
+          "description": "list_claude_projects 返回的项目 ID"
         },
         "session": {
           "type": "string",
-          "description": "目标项目的完整原生会话 ID，可从 list_claude_sessions 获取。会话已停止或在后台续接也可登记。"
+          "description": "目标项目的原生会话 ID，停止或后台续接时也可登记"
         },
         "request_id": {
           "type": "string",
-          "description": "调用方生成并保存的32位小写十六进制提交ID；同一登记重试复用。任务ID为 github_<request_id>。"
+          "description": "32 位小写十六进制，重试须复用，任务 ID 为 github_<request_id>"
         },
         "repo": {
           "type": "string",
@@ -124,7 +125,7 @@
         },
         "event": {
           "type": "string",
-          "description": "GitHub 原生事件名，例如 pull_request、issues、issue_comment、push。"
+          "description": "GitHub 原生事件名"
         },
         "actions": {
           "type": "array",
@@ -155,7 +156,7 @@
             "continuous"
           ],
           "default": "once",
-          "description": "once 等下一条事件；continuous 监听整个窗口并向原会话投递。"
+          "description": "once 等一次，continuous 在窗口内逐条投递"
         },
         "timeout_seconds": {
           "type": "integer",

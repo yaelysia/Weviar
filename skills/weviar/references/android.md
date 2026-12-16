@@ -6,7 +6,7 @@
 
 ## 1. 发现设备和能力
 
-1. 调用 `list_devices`，从现役成员中选择公布 `android.control.status`、`android.screen.inspect` 等所需能力的手机，保存完整设备 ID。
+1. 用 `list_devices(detail="brief",requires=["android.control.status"])` 选择已公布手机控制能力的现役成员，保存完整设备 ID。旧版没有 detail 时省略该参数。
 2. 调用 `get_device_status`，核对成员状态、当前 `connection`、连接状态和能力可用性。每次远端写操作使用当前连接代次，不复用历史 connection。
 3. 调用 `list_capabilities(query="android", detail="schema")`，再用 `describe_capability` 检查所需操作的精确 Schema。不能只依据设备公布能力推断系统授权已完成。
 4. 使用 `call_capability` 调用下列操作，传实际的 `device` 和 `connection`。从 `android.control.status` 返回的 `platform` 读取 `supported`、`granted`、`enabled`、`available` 及 `reason`。顶层的 `active`、`owned` 和 `busy` 表示会话状态。

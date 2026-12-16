@@ -4,7 +4,7 @@
 
 ## 选择执行设备
 
-1. `list_devices`：默认列出本机、织域成员和待迁移连接，可从 membership 和 connection 读取成员与连接状态；include=["resources"] 获取已有采样；requires 筛选公布能力（例如 agent.codex.delegate）。cursor/limit 分页。
+1. 选目标时优先用 `list_devices(detail="brief")`，保留完整 ID、成员状态和当前连接代次。可用 `requires` 筛选公布能力，`cursor`、`limit` 分页。需要完整能力或诊断时省略 detail，需要已有资源采样时加 `include=["resources"]`。
    旧配对等待迁入时可继续使用原连接。中控台「织域成员」显示该设备最近一次迁入失败的原因。项目空间会在名册接纳设备后列出该设备，远端目录选择还需要有效的连接探测。
    Windows 需要安装或更新共享管理员 SSH 授权助手时，可从目标节点面板发起。无头设备使用运行节点的同一账户，在已有管理员权限的终端执行 `Wevia.exe ssh-grants-install`，自定义状态目录同时传入原 `--state`。该命令也能更新 0.8.23 或更早版本安装的助手，保留原有授权记录。
 2. 用完整设备 ID 调用 `get_device_status`，核对 ssh_account、platform、connection_state、connection。缓存采样与当前运行条件不同；unknown 不表示离线，ssh_only 不表示已接通节点管理。`ssh_enabled=false` 表示 SSH 已暂停，不能用 gateway 的 running 推断可接受 SSH；旧节点缺此字段时值为 null。

@@ -21,6 +21,9 @@
 .msg-bubble p { margin:0; white-space:pre-wrap }
 .msg-bubble a { color:var(--accent); text-decoration:underline }
 .msg-meta,.msg-file,.msg-actions,#messages-files { display:flex; align-items:center; gap:6px 10px; flex-wrap:wrap }
+.msg-file + .msg-file { border-top:1px solid var(--line); margin-top:8px; padding-top:8px }
+.msg-file strong { min-width:0; overflow-wrap:anywhere; unicode-bidi:isolate }
+.msg-file small { color:var(--dim); font-size:12px }
 .msg-meta { font-size:12px }
 .msg-meta button,.msg-file button { min-height:24px; height:auto; padding:2px 4px; color:var(--accent); font-size:12px; background:transparent; border:0 }
 .msg-actions { justify-content:space-between }

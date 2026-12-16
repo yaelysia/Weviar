@@ -19,13 +19,19 @@
     ],
     "scope": "access_node",
     "direct_tool": "list_devices",
+    "summary": "列设备和连接代次。选设备用 detail=brief，资源按需 include。",
     "read_only": true,
     "schema": {
       "type": "object",
       "properties": {
+        "detail": {
+          "type": "string",
+          "enum": ["brief", "full"],
+          "description": "brief 仅列设备选择信息，默认 full"
+        },
         "requires": {
           "type": "array",
-          "description": "所有要求的已公布能力标识，例如 agent.codex.delegate。公布状态不保证本次执行成功。",
+          "description": "同时匹配所有公布的能力，不保证可执行",
           "items": {
             "type": "string",
             "description": "公布的能力标识"
@@ -81,13 +87,14 @@
     ],
     "scope": "access_node",
     "direct_tool": "get_device_status",
+    "summary": "读取单台设备缓存的身份、能力、连接和资源。",
     "read_only": true,
     "schema": {
       "type": "object",
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         }
       },
       "required": [
@@ -122,13 +129,14 @@
       "node.management.v1"
     ],
     "direct_tool": "get_system_resources",
+    "summary": "请求异步刷新，返回当前资源采样。",
     "read_only": true,
     "schema": {
       "type": "object",
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         }
       },
       "required": [
@@ -155,13 +163,14 @@
     ],
     "scope": "access_node",
     "direct_tool": "list_storage_sources",
+    "summary": "列本地、成员及云盘来源，保留 id 和 connection。",
     "read_only": true,
     "schema": {
       "type": "object",
       "properties": {
         "refresh": {
           "type": "boolean",
-          "description": "是否请求刷新；默认 false。"
+          "description": "刷新，默认 false"
         }
       },
       "required": [],
@@ -190,24 +199,30 @@
     "scope": "access_node",
     "requires_rclone": false,
     "direct_tool": "browse_files",
+    "summary": "检索、排序和分页浏览目录。仅定位文件用 detail=brief。",
     "read_only": true,
     "schema": {
       "type": "object",
       "properties": {
+        "detail": {
+          "type": "string",
+          "enum": ["brief", "full"],
+          "description": "brief 省略大小、类型和时间，默认 full"
+        },
         "location": {
           "type": "object",
           "properties": {
             "source": {
               "type": "string",
-              "description": "list_storage_sources 返回的 id：local、peer/<节点 ID>、本机 remote/<名称> 或远端 cloud/...（含成员及配置代次）。原样保留，不自行拼接。"
+              "description": "list_storage_sources 的原始 id，勿拼接"
             },
             "path": {
               "type": "string",
-              "description": "文件系统或云盘路径；原生存储使用 object，目录名和对象 ID 不作为路径。原生来源根目录使用空字符串。"
+              "description": "文件路径。原生根用空串，子项用 object"
             },
             "connection": {
               "type": "string",
-              "description": "成员设备及远端云盘返回的连接代次，翻页和操作时原样保留。"
+              "description": "远端来源的原连接代次"
             },
             "native_path": {
               "type": "boolean",
@@ -219,11 +234,11 @@
                 "boolean",
                 "null"
               ],
-              "description": "来源条目标注的路径歧义，若存在原样保留。"
+              "description": "原样保留路径歧义标记"
             },
             "object_id": {
               "type": "string",
-              "description": "来源返回的对象标识，若存在原样保留。"
+              "description": "原样保留对象 ID"
             },
             "object": {
               "type": "object",
@@ -272,7 +287,7 @@
                 "object_id"
               ],
               "additionalProperties": false,
-              "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
+              "description": "原生 ObjectRef，含授权和版本，原样传回"
             }
           },
           "required": [
@@ -295,7 +310,7 @@
         },
         "project_directory": {
           "type": "boolean",
-          "description": "确认当前目录的系统原生路径，响应增加 native_path（不可确认时为 null）。用于登记项目目录，默认 false；它不锁定目录，实际执行仍重新检查。"
+          "description": "附加可确认的 native_path 供项目登记，执行时复核"
         },
         "query": {
           "type": "string",
@@ -321,7 +336,7 @@
         },
         "refresh": {
           "type": "boolean",
-          "description": "是否请求刷新；默认 false。"
+          "description": "刷新，默认 false"
         },
         "after": {
           "type": [
@@ -329,7 +344,7 @@
             "array",
             "null"
           ],
-          "description": "不透明的分页游标：将上次返回的 next 原样传回，保持来源、路径、搜索及排序不变。"
+          "description": "原样传回 next，保持位置、筛选和排序不变"
         }
       },
       "required": [
@@ -354,6 +369,7 @@
     "requires_rclone": false,
     "read_only": true,
     "direct_tool": "get_file_info",
+    "summary": "按原位置读取大小和修改时间。",
     "schema": {
       "type": "object",
       "properties": {
@@ -362,19 +378,19 @@
           "properties": {
             "source": {
               "type": "string",
-              "description": "从 list_storage_sources 返回的实际存储来源 ID。"
+              "description": "list_storage_sources 的原始 id"
             },
             "path": {
               "type": "string",
-              "description": "文件系统或云盘路径；原生存储使用 object，目录名和对象 ID 不作为路径。原生来源根目录使用空字符串。"
+              "description": "文件路径。原生根用空串，子项用 object"
             },
             "connection": {
               "type": "string",
-              "description": "成员设备及远端云盘必须提供选定来源的当前 connection。"
+              "description": "远端来源必传当前 connection"
             },
             "object_id": {
               "type": "string",
-              "description": "如果选定条目包含对象 ID，原样提供。"
+              "description": "原样保留对象 ID"
             },
             "path_error": {
               "type": [
@@ -382,7 +398,7 @@
                 "boolean",
                 "null"
               ],
-              "description": "如果条目标注路径歧义，原样保留。"
+              "description": "原样保留路径歧义标记"
             },
             "object": {
               "type": "object",
@@ -431,7 +447,7 @@
                 "object_id"
               ],
               "additionalProperties": false,
-              "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
+              "description": "原生 ObjectRef，含授权和版本，原样传回"
             }
           },
           "required": [
@@ -475,6 +491,7 @@
     "requires_rclone": false,
     "read_only": true,
     "direct_tool": "read_file",
+    "summary": "分页读取 ≤1 MiB 文本快照，续页携带 revision，过期从头读。",
     "schema": {
       "type": "object",
       "properties": {
@@ -483,19 +500,19 @@
           "properties": {
             "source": {
               "type": "string",
-              "description": "从 list_storage_sources 返回的实际存储来源 ID。"
+              "description": "list_storage_sources 的原始 id"
             },
             "path": {
               "type": "string",
-              "description": "文件系统或云盘路径；原生存储使用 object，目录名和对象 ID 不作为路径。原生来源根目录使用空字符串。"
+              "description": "文件路径。原生根用空串，子项用 object"
             },
             "connection": {
               "type": "string",
-              "description": "成员设备及远端云盘必须提供选定来源的当前 connection。"
+              "description": "远端来源必传当前 connection"
             },
             "object_id": {
               "type": "string",
-              "description": "如果选定条目包含对象 ID，原样提供。"
+              "description": "原样保留对象 ID"
             },
             "path_error": {
               "type": [
@@ -503,7 +520,7 @@
                 "boolean",
                 "null"
               ],
-              "description": "如果条目标注路径歧义，原样保留。"
+              "description": "原样保留路径歧义标记"
             },
             "object": {
               "type": "object",
@@ -552,7 +569,7 @@
                 "object_id"
               ],
               "additionalProperties": false,
-              "description": "原生存储返回的不透明对象引用；原样保留所有者、入域代次、授权根及版本，不将其解析为路径。"
+              "description": "原生 ObjectRef，含授权和版本，原样传回"
             }
           },
           "required": [
@@ -576,7 +593,7 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 1048576,
-          "description": "从 0 开始计数的 Unicode 字符位置，续读使用上次返回的 next_offset。"
+          "description": "Unicode 字符偏移，从 0 或 next_offset 开始"
         },
         "limit": {
           "type": "integer",
@@ -586,7 +603,7 @@
         },
         "revision": {
           "type": "string",
-          "description": "续读必须原样传入上一页的 revision（捕获字节的内容哈希），不带 revision 从头捕获。快照空闲 120 秒或缓存淘汰后需重新开始。"
+          "description": "续页原样传回。省略时重新捕获，空闲 120 秒或淘汰后从头读取"
         }
       },
       "required": [
@@ -623,7 +640,7 @@
       "properties": {
         "device": {
           "type": "string",
-          "description": "目标节点的完整 ID，或 local（当前接入的 Wevia 节点）；不使用易歧义的显示名称。"
+          "description": "完整设备 ID 或 local"
         },
         "connection": {
           "type": "string",
@@ -635,7 +652,7 @@
         },
         "refresh": {
           "type": "boolean",
-          "description": "是否请求刷新；默认 false。"
+          "description": "刷新，默认 false"
         }
       },
       "required": [
@@ -662,6 +679,7 @@
     "scope": "access_node",
     "read_only": true,
     "direct_tool": "get_project_workspace",
+    "summary": "查询项目目录、设备身份和访问位置。",
     "schema": {
       "type": "object",
       "properties": {
@@ -708,6 +726,7 @@
     "requires_rclone": false,
     "read_only": true,
     "direct_tool": "list_projects",
+    "summary": "列项目、离线目录和登记所需的设备身份。",
     "schema": {
       "type": "object",
       "properties": {},

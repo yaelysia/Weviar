@@ -27,21 +27,27 @@ fn image(value: &Value) -> Result<Value, String> {
     Ok(json!({"type":"image", "mimeType":mime, "data":encoded}))
 }
 
-pub(super) fn result(value: Result<Value, String>, complete_image: bool) -> Value {
-    let value = value.and_then(|data| {
-        let content = if complete_image { image(&data)? }
-            else { json!({"type":"text", "text":data.to_string()}) };
-        Ok(json!({"content":[content], "structuredContent":data, "isError":false}))
-    });
-    value.unwrap_or_else(|message| {
-        let data = json!({"error":message});
-        json!({"content":[{"type":"text","text":data.to_string()}], "structuredContent":data, "isError":true})
-    })
+// Text-only clients need the compatibility JSON block. Clients explicitly
+// consuming structuredContent can skip it without losing images or errors.
+fn response(data:Value, mut content:Vec<Value>, error:bool, text:bool) -> Value {
+    if error || text {
+        content.insert(0,json!({"type":"text","text":data.to_string()}));
+    }
+    let mut result = json!({"isError":error});
+    result["content"] = Value::Array(content);
+    result["structuredContent"] = data;
+    result
 }
 
+pub(super) fn result(value: Result<Value, String>, complete_image: bool, structured:bool) -> Value {
+    value.and_then(|data| {
+        let content = if complete_image { vec![image(&data)?] } else { Vec::new() };
+        Ok(response(data,content,false,!complete_image && !structured))
+    }).unwrap_or_else(|message|response(json!({"error":message}),vec![],true,true))
+}
 
-pub(super) fn android_result(value: Result<Value, String>) -> Value {
-    let mut data = match value { Ok(data) => data, Err(error) => return result(Err(error), false) };
+pub(super) fn android_result(value: Result<Value, String>, structured:bool) -> Value {
+    let mut data = match value { Ok(data) => data, Err(error) => return result(Err(error), false,structured) };
     let mut images = Vec::new();
     // These are the declared Android observation shapes, not arbitrary nested media.
     for path in ["/image", "/observation/image", "/result/observation/image"] {
@@ -59,9 +65,8 @@ pub(super) fn android_result(value: Result<Value, String>) -> Value {
             }
         }
     }
-    let mut content = vec![json!({"type":"text","text":data.to_string()})];
-    content.extend(images);
-    json!({"content":content,"isError":data["status"]=="error","structuredContent":data})
+    let error = data["status"]=="error";
+    response(data,images,error,!structured)
 }
 
 #[cfg(test)]
@@ -74,14 +79,28 @@ mod tests {
     }
 
     #[test]
+    fn structured_only_keeps_images_error_details_and_full_json() {
+        let data = json!({"revision":"original","output":"full output","next_offset":12});
+        let compact = result(Ok(data.clone()),false,true);
+        assert_eq!(compact["content"],json!([]));
+        assert_eq!(compact["structuredContent"],data);
+        let picture = android_result(Ok(json!({"image":png(),"nodes":[1]})),true);
+        assert_eq!(picture["content"][0]["type"],"image");
+        assert_eq!(picture["structuredContent"]["nodes"],json!([1]));
+        let failed = android_result(Ok(json!({"status":"error","request_id":"original"})),true);
+        assert_eq!(failed["content"][0]["type"],"text");
+        assert_eq!(failed["structuredContent"]["request_id"],"original");
+    }
+
+    #[test]
     fn complete_images_preserve_json_and_pages_remain_text() {
         let data = png();
-        let rendered = result(Ok(data.clone()), true);
+        let rendered = result(Ok(data.clone()), true, false);
         assert_eq!(rendered["content"][0]["type"], "image");
         assert_eq!(rendered["content"][0]["mimeType"], "image/png");
         assert_eq!(rendered["structuredContent"], data);
         assert_eq!(rendered["isError"], false);
-        let page = result(Ok(data), false);
+        let page = result(Ok(data), false, false);
         assert_eq!(page["content"][0]["type"], "text");
         assert_eq!(page["isError"], false);
     }
@@ -97,7 +116,7 @@ mod tests {
         let mut oversized = png();
         oversized["data"] = json!("a".repeat(INLINE_LIMIT.div_ceil(3) * 4 + 1));
         for value in [Ok(wrong_mime), Ok(wrong_size), Ok(invalid), Ok(oversized), Err("missing image".into())] {
-            let rendered = result(value, true);
+            let rendered = result(value, true, false);
             assert_eq!(rendered["isError"], true);
             assert_eq!(rendered["content"][0]["type"], "text");
         }
@@ -108,7 +127,7 @@ mod tests {
         let mut bytes = vec![0; INLINE_LIMIT];
         bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         let data = json!({"data":STANDARD.encode(&bytes), "encoding":"base64", "media_type":"image/png", "size":bytes.len()});
-        let rendered = result(Ok(data), true);
+        let rendered = result(Ok(data), true, false);
         assert_eq!(rendered["isError"], false);
         assert_eq!(rendered["content"].as_array().unwrap().len(), 1);
         assert_eq!(rendered["content"][0]["type"], "image");
@@ -152,7 +171,7 @@ mod tests {
         for value in [sample.clone(), json!({"state":"system_completed","observation":sample.clone()}),
             json!({"state":"completed","result":{"state":"system_completed","observation":sample.clone()}})] {
             let encoded = picture["data"].as_str().unwrap();
-            let rendered = android_result(Ok(value));
+            let rendered = android_result(Ok(value),false);
             assert_eq!(rendered["isError"], false);
             assert_eq!(rendered["content"].as_array().unwrap().len(), 2);
             assert_eq!(rendered["content"][1]["type"], "image");
@@ -167,14 +186,14 @@ mod tests {
     #[test]
     fn android_unavailable_images_keep_the_tree_and_execution_errors_keep_ids() {
         for image in [Value::Null, json!({"available":false,"reason":"secure_window"}), json!({"data":"invalid"})] {
-            let rendered = android_result(Ok(json!({"observation_id":"obs","nodes":[{"node_ref":"node"}],"image":image})));
+            let rendered = android_result(Ok(json!({"observation_id":"obs","nodes":[{"node_ref":"node"}],"image":image})),false);
             assert_eq!(rendered["isError"], false);
             assert_eq!(rendered["content"].as_array().unwrap().len(), 1);
             assert_eq!(rendered["structuredContent"]["nodes"][0]["node_ref"], "node");
             assert!(rendered["structuredContent"]["image"].get("data").is_none());
         }
         let rendered = android_result(Ok(json!({"status":"error","request_id":"original","state":"unknown",
-            "error":{"code":"connection_closed","execution":"unknown"}})));
+            "error":{"code":"connection_closed","execution":"unknown"}})),false);
         assert_eq!(rendered["isError"], true);
         assert_eq!(rendered["structuredContent"]["request_id"], "original");
         assert_eq!(rendered["structuredContent"]["state"], "unknown");

@@ -597,6 +597,33 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         }), {'Content-Type': 'application/json', 'Origin': 'http://invalid.example'})
         self.assertEqual(code, 403)
 
+    def test_brief_directory_and_explicit_structured_result_are_independent(self):
+        (self.state / 'updates/current.json').write_text(
+            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.start()
+        self.await_get('/api/nodes', 200)
+        def call(params):
+            code, raw = self.request('POST', '/mcp', json.dumps({
+                'jsonrpc':'2.0', 'id':1, 'method':'tools/call', 'params':params,
+            }), {'Content-Type':'application/json'})
+            self.assertEqual(code, 200)
+            return json.loads(raw)['result']
+        args = {'detail':'brief'}
+        direct = call({'name':'list_devices','arguments':args})
+        self.assertFalse(direct['isError'])
+        self.assertEqual(json.loads(direct['content'][0]['text']),direct['structuredContent'])
+        self.assertNotIn('capabilities',direct['structuredContent']['devices'][0])
+        meta = {'wevia/resultMode':'structured'}
+        generic = call({'name':'call_capability','arguments':{'id':'device.directory.list','arguments':args},'_meta':meta})
+        self.assertEqual(generic['content'],[])
+        self.assertEqual(generic['structuredContent'],direct['structuredContent'])
+        full = call({'name':'list_devices','arguments':{},'_meta':meta})
+        self.assertIn('capabilities',full['structuredContent']['devices'][0])
+        self.assertEqual(full['content'],[])
+        bad = call({'name':'list_devices','arguments':{'detail':'invalid'},'_meta':meta})
+        self.assertTrue(bad['isError'])
+        self.assertEqual(bad['content'][0]['type'],'text')
+
     def test_m1_existing_local_management_operations(self):
         (self.state / 'updates/current.json').write_text(
             json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
@@ -1426,6 +1453,12 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         (nested / 'second.bin').write_bytes(b'second entry')
         bound = {'source': 'peer/' + 'b' * 64, 'connection': connection}
         listing = action(action='storage-browse', location={**bound, 'path': str(directory)})
+        brief = self.mcp('browse_files', {'location':{**bound, 'path':str(directory)}, 'detail':'brief'})
+        self.assertEqual(brief['connection'], connection)
+        self.assertEqual(brief['entries'], [
+            {k:v for k,v in item.items() if k not in ('size','type','modified','modified_ms','mime_type')}
+            for item in listing['entries']
+        ])
         self.assertEqual({item['name'] for item in listing['entries']}, {'source.bin', 'nested'})
         source = next(row for row in self.mcp('list_storage_sources')['sources']
                       if row['id'] == bound['source'])
