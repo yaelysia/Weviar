@@ -202,6 +202,84 @@ fn completed_target(reference:&Value,entry:&Value,bytes:u64)->Result<()> {
     Ok(())
 }
 
+// The staging and digest files share a task-private key derived from the
+// complete ObjectRef (including enrollment, grant and version) and target.
+const CHECKPOINT: usize = 8 * 1024 * 1024;
+struct StagingWriter {
+    file: tokio::fs::File,
+    hashes: Option<File>,
+    hash: Sha256,
+    pending: usize,
+}
+impl tokio::io::AsyncWrite for StagingWriter {
+    fn poll_write(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, data: &[u8])
+        -> std::task::Poll<std::io::Result<usize>> {
+        let writer = self.get_mut();
+        let count = std::task::ready!(std::pin::Pin::new(&mut writer.file).poll_write(cx, data))?;
+        if let Some(hashes) = &mut writer.hashes {
+            let mut rest = &data[..count];
+            while !rest.is_empty() {
+                let n = rest.len().min(CHECKPOINT - writer.pending);
+                writer.hash.update(&rest[..n]);
+                writer.pending += n;
+                rest = &rest[n..];
+                if writer.pending == CHECKPOINT {
+                    hashes.write_all(&writer.hash.finalize_reset())?;
+                    writer.pending = 0;
+                }
+            }
+        }
+        std::task::Poll::Ready(Ok(count))
+    }
+    fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>)
+        -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().file).poll_flush(cx)
+    }
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>)
+        -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().file).poll_shutdown(cx)
+    }
+}
+
+fn staging_writer(stage: &Path, sidecar: &Path, expected: Option<u64>, cancel: &Path) -> Result<(StagingWriter,u64)> {
+    use std::io::{Seek,SeekFrom};
+    let open = |p: &Path| OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p);
+    let mut file = open(stage)?;
+    let mut offset = 0;
+    let width = CHECKPOINT as u64;
+    let hashes = if let Some(size) = expected {
+        let mut hashes = open(sidecar)?;
+        let available = size.min(file.metadata()?.len());
+        let mut digest = [0;32];
+        // A crash may have written either file first. Trust only the common
+        // verified prefix, never a length or a partial checksum by itself.
+        while available - offset >= width && hashes.read_exact(&mut digest).is_ok() {
+            ensure!(!cancel.exists(),"复制已请求取消。");
+            let mut hash = Sha256::new();
+            ensure!(std::io::copy(&mut (&mut file).take(width), &mut hash)? == width,"暂存文件读取不完整。");
+            if <[u8;32]>::from(hash.finalize()) != digest { break; }
+            offset += width;
+        }
+        hashes.set_len(offset/width*32)?;
+        hashes.seek(SeekFrom::End(0))?;
+        Some(hashes)
+    } else { None };
+    file.set_len(offset)?;
+    file.seek(SeekFrom::Start(offset))?;
+    Ok((StagingWriter {file:tokio::fs::File::from_std(file), hashes, hash:Sha256::new(), pending:0},offset))
+}
+
+fn resume_position<'a>(remote:&'a Value,intent:&str,meta:&Value)->Option<(&'a str,u64,u64)> {
+    let stream=&remote["stream_receipt"];
+    let previous=remote["resume_request"].as_str()?;
+    let offset=stream["bytes_transferred"].as_u64()?;
+    let size=meta["size"].as_u64()?;
+    (remote["intent_id"]==intent && stream["intent_id"]==intent && stream["request_id"]==previous
+        && matches!(stream["state"].as_str(),Some("unknown"|"cancelled"))
+        && matches!(remote["state"].as_str(),Some("unknown"|"streaming"))
+        && offset>0 && offset<size).then_some((previous,offset,size))
+}
+
 struct Worker<'a> {client:native_client::Client,folder:&'a Path,log:&'a File,id:String,bytes:u64,cancel:PathBuf}
 impl Worker<'_> {
     fn check(&self)->Result<()> {ensure!(!self.cancel.exists(),"复制已请求取消。");Ok(())}
@@ -230,17 +308,38 @@ impl Worker<'_> {
         }
         let stage=self.folder.join("files").join(format!("{file_key}.data"));
         if receipt["state"]!="staged" {
-            // The staging directory belongs solely to this task. Incomplete
-            // bytes are retransmitted from zero; confirmed destination files remain.
-            let file=OpenOptions::new().write(true).create(true).truncate(true).open(&stage)?;
-            let mut output=tokio::fs::File::from_std(file);
-            let req=native_client::data_request(&rclone::token()?,json!({"method":"read","object":refvalue,"offset":0,"length":entry["size"]}))?;
-            let base=self.bytes;let log=self.log;let label=target.to_string_lossy().into_owned();
-            let mut progress=|bytes|log_event(log,&label,"文件传输中",base+bytes);
-            let data=self.client.download(req,&mut output,Some(&self.cancel),Some(&mut progress)).await?;
-            use tokio::io::AsyncWriteExt;output.flush().await?;output.sync_all().await?;drop(output);
-            ensure!(entry["size"].as_u64().is_none_or(|n|n==data.bytes_transferred),"来源文件长度发生变化。");
-            receipt=json!({"state":"staged","object":refvalue,"bytes":data.bytes_transferred,"target_path":target});
+            use weviar_core::rpc::{ErrorCode, ExecutionState, RpcError};
+            use tokio::io::AsyncWriteExt;
+            let sidecar = stage.with_extension("sha256");
+            let caps = &entry["capabilities"];
+            let size = entry["size"].as_u64();
+            let mut resume = size.filter(|n| *n >= CHECKPOINT as u64 && refvalue["version"].is_string()
+                && (caps["seek"] == true || caps["range_read"] == "if_seekable"));
+            let bytes = loop {
+                self.check()?;
+                let (path, hashes, cancel) = (stage.clone(), sidecar.clone(), self.cancel.clone());
+                let (mut output, offset) = tokio::task::spawn_blocking(move ||
+                    staging_writer(&path,&hashes,resume,&cancel)).await??;
+                let req=native_client::data_request(&rclone::token()?,json!({"method":"read","object":refvalue,
+                    "offset":offset,"length":size.map(|n|n-offset)}))?;
+                let base=self.bytes+offset;let log=self.log;let label=target.to_string_lossy().into_owned();
+                let mut progress=|bytes|log_event(log,&label,"文件传输中",base+bytes);
+                let data=match self.client.download(req,&mut output,Some(&self.cancel),Some(&mut progress)).await {
+                    Err(e) if offset > 0 && e.downcast_ref::<RpcError>().is_some_and(|error|
+                        error.code == ErrorCode::UnsupportedCapability && error.execution == ExecutionState::NotStarted) => {
+                        resume = None;
+                        continue;
+                    }
+                    other => other?,
+                };
+                output.flush().await?;
+                output.file.sync_all().await?;
+                let total = offset.checked_add(data.bytes_transferred).context("传输长度溢出。")?;
+                ensure!(size.is_none_or(|n|n==total) && output.file.metadata().await?.len()==total,"来源文件长度发生变化。");
+                if resume.is_some() { self.verify_completed(refvalue,total).await?; }
+                break total;
+            };
+            receipt=json!({"state":"staged","object":refvalue,"bytes":bytes,"target_path":target});
             self.save(&file_key,&receipt)?;
         }
         self.check()?;
@@ -248,6 +347,7 @@ impl Worker<'_> {
         #[cfg(unix)] File::open(target.parent().context("目标缺少父目录。")?)?.sync_all()?;
         receipt["state"]=json!("completed");receipt["target"]=file_meta(target)?;self.save(&file_key,&receipt)?;
         self.bytes+=receipt["bytes"].as_u64().unwrap_or(0);log_event(self.log,target.to_string_lossy().as_ref(),"文件已确认完成",self.bytes)?;
+        let _ = fs::remove_file(stage.with_extension("sha256"));
         fs::remove_file(stage)?;Ok(())
     }
     async fn pull_tree(&mut self,root:Value,target:PathBuf,directory:bool)->Result<()> {
@@ -271,6 +371,34 @@ impl Worker<'_> {
             }
         }Ok(())
     }
+    async fn append_file(&mut self, path:&Path, intent:&str, previous:&str, offset:u64, size:u64, meta:&Value) -> Result<Value> {
+        use tokio::io::AsyncReadExt;
+        let mut file=tokio::fs::File::open(path).await?;
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0u8;128*1024];
+        let mut left=offset;
+        while left>0 {
+            self.check()?;
+            let n=left.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..n]).await?;
+            hash.update(&buffer[..n]);
+            left-=n as u64;
+        }
+        ensure!(file_meta(path)?==*meta, "校验期间来源已变化，未续写。");
+        let request=native_client::data_request(&rclone::token()?,json!({"method":"resume_write",
+            "intent_id":intent,"previous":previous,"offset":offset,"length":size-offset,
+            "prefix_sha256":format!("{:x}",hash.finalize())}))?;
+        let base=self.bytes+offset;
+        let log=self.log;
+        let mut progress=|bytes|log_event(log,&path.to_string_lossy(),"正在续写文件",base+bytes);
+        let result=self.client.upload(request,Box::new(file),Some(&self.cancel),Some(&mut progress)).await?;
+        ensure!(result.state==weviar_core::storage::DataState::Completed && result.error.is_none()
+            && result.bytes_transferred==size,"续写结果未确认，请检查原意图回执。");
+        ensure!(file_meta(path)?==*meta,"续写期间来源已变化，未确认完成。");
+        let done=self.control(&format!("f-{intent}"),json!({"method":"storage.finish","intent_id":intent,"bytes_written":size})).await?;
+        ensure!(done["state"]=="completed","提供方没有确认文件完成。");
+        Ok(done["object"].clone())
+    }
     async fn push_file(&mut self,path:&Path,parent:&Value)->Result<()> {
         self.check()?;let meta=file_meta(path)?;let name=path.file_name().and_then(|v|v.to_str()).context("来源文件名无效。")?;child_name(name)?;
         let file_key=key(&json!([path,parent]))?;let mut saved=self.load(&file_key)?;
@@ -291,6 +419,13 @@ impl Worker<'_> {
                 let done=self.control(&rclone::token()?,json!({"method":"storage.finish","intent_id":intent,"bytes_written":remote["stream_receipt"]["bytes_transferred"]})).await?;
                 ensure!(done["state"]=="completed","提供方没有确认文件完成。");
                 saved["state"]=json!("completed");saved["object"]=done["object"].clone();self.save(&file_key,&saved)?;self.bytes+=meta["size"].as_u64().unwrap_or(0);return Ok(());
+            }
+            if let Some((previous,offset,size))=resume_position(&remote,&intent,&meta) {
+                saved["object"]=self.append_file(path,&intent,previous,offset,size,&meta).await?;
+                saved["state"]=json!("completed");
+                self.save(&file_key,&saved)?;
+                self.bytes+=size;
+                return Ok(());
             }
             let aborted=self.control(&rclone::token()?,json!({"method":"storage.abort","intent_id":intent})).await?;
             ensure!(aborted["state"]=="aborted","上次写入尚未确认停止，不能重传。");attempt+=1;
@@ -373,12 +508,49 @@ pub(super) fn run(plan:&Value,folder:&Path,log:&File)->Result<&'static str> {
 mod tests {
     use super::*;
     #[test]
+    fn resumed_download_checks_every_block_and_discards_an_unconfirmed_tail() -> Result<()> {
+        let tmp=tempfile::tempdir()?;
+        let path=tmp.path().join("file.data");
+        let hashes=path.with_extension("sha256");
+        let cancel=tmp.path().join("cancel");
+        let total=CHECKPOINT as u64*3;
+        native_client::executor()?.block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let (mut out,offset)=staging_writer(&path,&hashes,Some(total),&cancel)?;
+            assert_eq!(offset,0);
+            out.write_all(&vec![7;CHECKPOINT*2+3]).await?;
+            out.flush().await?;
+            drop(out);
+            assert_eq!(staging_writer(&path,&hashes,Some(total),&cancel)?.1,total/3*2);
+            assert_eq!(fs::metadata(&path)?.len(),total/3*2);
+            let mut file=OpenOptions::new().write(true).open(&path)?;
+            std::io::Seek::seek(&mut file,std::io::SeekFrom::Start(CHECKPOINT as u64+1))?;
+            file.write_all(&[0])?;
+            assert_eq!(staging_writer(&path,&hashes,Some(total),&cancel)?.1,total/3);
+            assert_eq!(staging_writer(&path,&hashes,None,&cancel)?.1,0);
+            Ok(())
+        })
+    }
+    #[test]
     fn publish_preserves_different_targets_and_recovers_identical_commit() -> Result<()> {
         let folder=tempfile::tempdir()?;let stage=folder.path().join("stage");let target=folder.path().join("target");
         fs::write(&stage,b"new")?;fs::write(&target,b"old")?;
         assert!(publish(&stage,&target).is_err());assert_eq!(fs::read(&target)?,b"old");
         fs::remove_file(&target)?;publish(&stage,&target)?;publish(&stage,&target)?;
         assert_eq!(fs::read(&target)?,b"new");Ok(())
+    }
+    #[test]
+    fn append_requires_a_matching_settled_prefix_and_provider_opt_in() {
+        let meta=json!({"size":100});
+        let mut remote=json!({"intent_id":"file","state":"streaming","resume_request":"x",
+            "stream_receipt":{"intent_id":"file","request_id":"x","state":"unknown","bytes_transferred":55}});
+        assert_eq!(resume_position(&remote,"file",&meta),Some(("x",55,100)));
+        assert!(resume_position(&remote,"other",&meta).is_none());
+        remote["resume_request"]=Value::Null;
+        assert!(resume_position(&remote,"file",&meta).is_none());
+        remote["resume_request"]=json!("x");
+        remote["stream_receipt"]["bytes_transferred"]=Value::Null;
+        assert!(resume_position(&remote,"file",&meta).is_none());
     }
     #[test]
     fn resume_identity_excludes_only_resume_flag() {

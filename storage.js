@@ -1477,6 +1477,8 @@ const storageView = (() => {
                 progress = bytes(job.bytes || 0) + ' / ' + bytes(job.total) + ' · ' + percent + '%';
                 if (job.stage === 'upload') progress = '发送归档 · ' + progress;
                 if (job.stage === 'materialize') progress = '正在目标设备写入文件 · ' + progress;
+                if (job.stage === 'segments' && percent === 100) progress = '正在确认最后的分片 · ' + bytes(job.total);
+                if (job.stage === 'verify') progress = '接收完成，正在校验 · ' + bytes(job.total);
             } else if (phase === 'running' && job.stage === 'materialize') {
                 progress = '正在目标设备写入文件…';
             }
@@ -1484,6 +1486,10 @@ const storageView = (() => {
                 progress = [progress, bytes(job.speed) + '/s'].filter(Boolean).join(' · ');
             }
             if (job.mode === 'segmented' && phase === 'running') progress = progress ? '并行分片 · ' + progress : '正在接收分片…';
+            if (job.mode === 'segmented' && (phase === 'running' || phase === 'complete')
+                && Number.isFinite(job.assisted_bytes) && job.assisted_bytes > 0) {
+                progress = [progress || message, '成员协作接收 ' + bytes(job.assisted_bytes)].filter(Boolean).join(' · ');
+            }
             setText(row.message, unknown ? job.lifecycle_error || '暂时无法确认写入进程状态，请稍后重试。'
                 : recovering ? '正在核实写入进程' : progress || message || (phase === 'running' ? '正在传输…' : ''));
             row.cancel.hidden = phase !== 'running';

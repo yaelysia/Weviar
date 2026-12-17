@@ -183,6 +183,12 @@ pub trait StorageProvider: Send + Sync + 'static {
     /// A write starts once at offset zero. Providers must not reopen/truncate an
     /// already streaming, completed or uncertain intent, including after restart.
     fn open_write(&self, context: StorageContext, request: WriteRequest) -> StorageFuture<WriteStream>;
+    /// Providers opt in separately. Open the existing private object without
+    /// truncation and verify the complete prefix on the same descriptor.
+    fn resume_write(&self, _context: StorageContext, _request: WriteRequest, _previous: String,
+        _prefix_sha256: String) -> StorageFuture<WriteStream> {
+        Box::pin(async { Err(RpcError::before(ErrorCode::UnsupportedCapability,"此存储不支持安全续写。")) })
+    }
 }
 
 pub fn capability_entries() -> Vec<Value> {

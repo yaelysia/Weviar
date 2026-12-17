@@ -72,18 +72,18 @@ impl Client {
         Ok(())
     }
 
-    async fn connect(&mut self, deadline: tokio::time::Instant, trace: &mut Timing)
+    async fn connect(&mut self, deadline: tokio::time::Instant, trace: &mut Timing, class: node::transport::broker::Class)
         -> Result<(Child, AuthenticatedIo<tokio_rustls::client::TlsStream<Pipe>>)> {
         self.via = None;
         self.current().map_err(|e|before_submit(ErrorCode::MemberRevoked,e))?;
         let rotation = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()/30;
         let alternatives = tunnel::relay_candidates(&mesh::active(&self.state)?,&self.local,&self.target,rotation as usize);
         trace.stage("broker");
-        let primary = node::transport::broker::open_native(&self.state, &self.target.endpoint, deadline);
+        let primary = node::transport::broker::open_native(&self.state, &self.target.endpoint, deadline, class);
         let (broker, via) = tokio::time::timeout_at(deadline,tunnel::open_path(primary,&alternatives,async |peer| {
             ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==*peer),
                 "中转成员已失效。");
-            let stream = node::transport::broker::open_native(&self.state,&peer.endpoint,deadline).await?;
+            let stream = node::transport::broker::open_native(&self.state,&peer.endpoint,deadline,class).await?;
             ensure!(stream.is_some(),"本机常驻端点已关闭。");
             Ok(stream)
         })).await.map_err(|_|RpcError::before(ErrorCode::DeadlineExceeded,"原生通道拨号超时。"))??;
@@ -140,7 +140,14 @@ impl Client {
             self.close_control().await;
         }
         if self.control.is_none() {
-            let (child,io)=self.connect(deadline, trace).await
+            use node::transport::broker::Class;
+            let class = match &op {
+                RpcOperation::Android{..} | RpcOperation::Storage {
+                    operation: weviar_core::storage::StorageOperation::Abort {..}
+                } => Class::Interactive,
+                _ => Class::Normal,
+            };
+            let (child,io)=self.connect(deadline, trace, class).await
                 .map_err(|e|before_submit(ErrorCode::ConnectionClosed,e))?;
             trace.stage("http");
             let client=tokio::time::timeout_at(deadline,RpcClient::connect(io,self.trust.clone()))
@@ -184,7 +191,7 @@ impl Client {
         let deadline=tokio::time::Instant::now()+Duration::from_secs(45);
         let mut trace = Timing::new();
         let (child,io) = {
-        let dial=self.connect(deadline, &mut trace);tokio::pin!(dial);
+        let dial=self.connect(deadline, &mut trace, node::transport::broker::Class::Bulk);tokio::pin!(dial);
         let mut check=tokio::time::interval(Duration::from_millis(250));
         loop {tokio::select! {
             result=&mut dial=>break result?,
@@ -193,7 +200,7 @@ impl Client {
         };
         let client=tokio::time::timeout_at(deadline,DataClient::connect(io,self.trust.clone()))
             .await.context("原生数据连接建立超时，尚未提交存储请求。")??;
-        Ok((child,client))
+        Ok((child,client.with_progress_lease()))
     }
 
     pub async fn download<W:AsyncWrite+Unpin+Send>(&mut self, request:DataRequest,
@@ -277,9 +284,9 @@ pub(crate) fn executor() -> Result<&'static tokio::runtime::Runtime> {
 }
 
 pub(crate) fn data_request(request_id:&str,operation:Value) -> Result<DataRequest> {
-    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
-    Ok(serde_json::from_value(serde_json::json!({"protocol":1,"request_id":request_id,
-        "deadline_unix_ms":now+30*60*1000,"operation":operation}))?)
+    // Legacy servers ignore the lease header. Allow slow transfers a larger
+    // absolute budget there; the caller still detects 120s without progress.
+    Ok(DataRequest::new(request_id.to_owned(),serde_json::from_value(operation)?,Duration::from_secs(24*3600)))
 }
 
 #[cfg(test)]

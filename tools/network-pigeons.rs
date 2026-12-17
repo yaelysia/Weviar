@@ -3,7 +3,7 @@
 //! Every stream is still an independent byte tunnel to the existing Weviar
 //! gateway. Neither QUIC identity nor connection reuse grants member access.
 use anyhow::{bail, ensure, Context, Result};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, SecretKey, TransportAddr,
+use iroh::{Watcher, Endpoint, EndpointAddr, EndpointId, RelayMap, SecretKey, TransportAddr,
     endpoint::{presets, Connection, RecvStream, RelayMode, SendStream},
     protocol::{AcceptError, ProtocolHandler, Router}};
 use std::{collections::HashMap, io::{self, Write}, net::Ipv4Addr, path::{Path, PathBuf},
@@ -11,8 +11,17 @@ use std::{collections::HashMap, io::{self, Write}, net::Ipv4Addr, path::{Path, P
     time::{Duration, Instant}};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream}, sync::{Mutex, Semaphore}};
+use tokio_stream::StreamExt as LanStreamExt;
+
+#[path = "../weviar_lan_hints.rs"]
+mod lan_hints;
+#[path = "../weviar_session.rs"]
+mod session;
 
 const LEGACY: &[u8] = b"/pigeons/0";
+// Only mutually negotiated v3 peers retain a session across connections.
+const SESSION: &[u8] = b"/weviar/pigeons/3";
+const READY: &[u8] = b"/weviar/pigeons/2";
 const MULTI: &[u8] = b"/weviar/pigeons/1";
 const MAGIC: &[u8; 4] = b"WVN1";
 const MAX_PEERS: usize = 128;
@@ -30,34 +39,90 @@ const RELAYS: [&str; 4] = [
 #[derive(Default)]
 struct Peer {
     connection: Option<Connection>,
+    health: Health,
     legacy_until: Option<Instant>,
 }
+// Observations are connection-local and never confer membership. Sampling
+// at stream boundaries keeps idle nodes free of timer-driven probe traffic.
+#[derive(Default)]
+struct Health {
+    confirmed: Option<Instant>,
+    route: u8,
+    rtt: Duration,
+    jitter: Duration,
+    lost: u64,
+}
+
+impl Health {
+    fn observed(&mut self, connection:&Connection) {
+        let rtt = connection.paths().iter().find(|p| p.is_selected()).map(|p| p.rtt()).unwrap_or_default();
+        if !self.rtt.is_zero() { self.jitter = (self.jitter * 3 + self.rtt.abs_diff(rtt)) / 4; }
+        self.rtt = rtt;
+        self.route = route(connection);
+        self.lost = connection.stats().lost_packets;
+        self.confirmed = Some(Instant::now());
+    }
+
+    fn reuse_budget(&self, connection:&Connection) -> Option<Duration> {
+        if connection.alpn() != READY && connection.alpn() != SESSION {
+            // Older receivers have no readiness frame. Do not indefinitely
+            // extend their reuse lifetime on a successful local open_bi.
+            if self.confirmed?.elapsed() > Duration::from_secs(20)
+                || self.route != route(connection) || connection.stats().lost_packets > self.lost {
+                return None;
+            }
+        }
+        Some((self.rtt.saturating_mul(5) + self.jitter.saturating_mul(4))
+            .clamp(Duration::from_secs(1),Duration::from_secs(4)))
+    }
+}
+
 #[derive(Default)]
 struct Slot {
     peer: Mutex<Peer>,
+    repairing: Mutex<()>,
     failed_dials: AtomicUsize,
 }
 struct Pool {
-    endpoint: Endpoint,
+    endpoint: lan_hints::Dialer,
     peers: Mutex<HashMap<EndpointId, (Instant, Arc<Slot>)>>,
 }
 struct Opened {
     connection: Connection,
     stream: BiStream,
     reused: bool,
+    ticket: Option<session::Ticket>,
 }
 
 impl Opened {
-    async fn start(connection: Connection, target: EndpointId, reused: bool) -> Result<Self> {
+    async fn start(connection: Connection, target: EndpointId, reused: bool, class: u8) -> Result<Self> {
         ensure!(connection.remote_id() == target, "transport peer mismatch");
-        let (send, recv) = connection.open_bi().await?;
-        Ok(Self { connection, stream: BiStream { send, recv }, reused })
+        let (mut send, mut recv) = connection.open_bi().await?;
+        send.set_priority(priority(class)?)?;
+        let ticket = if connection.alpn() == SESSION {
+            Some(session::create(&mut send, &mut recv, class, reused).await?)
+        } else { None };
+        if connection.alpn() == READY {
+            // A new connection has just completed a handshake. On reuse prove
+            // that the peer can answer before exposing the stream to a caller.
+            send.write_all(&[class | if reused { 4 } else { 0 }]).await?;
+            if reused {
+                let mut ack = [0];
+                recv.read_exact(&mut ack).await?;
+                ensure!(ack == [class], "invalid readiness acknowledgement");
+            }
+        }
+        Ok(Self { connection, stream: BiStream { send, recv }, reused, ticket })
     }
 }
 
+fn priority(class: u8) -> Result<i32> {
+    match class { 0 => Ok(0), 1 => Ok(8), 2 => Ok(-8), _ => bail!("invalid stream class") }
+}
+
 impl Pool {
-    fn new(endpoint: Endpoint) -> Self {
-        Self { endpoint, peers: Mutex::new(HashMap::new()) }
+    fn new(endpoint: impl Into<lan_hints::Dialer>) -> Self {
+        Self { endpoint: endpoint.into(), peers: Mutex::new(HashMap::new()) }
     }
     async fn slot(&self, target: EndpointId) -> Result<Arc<Slot>> {
         let mut peers = self.peers.lock().await;
@@ -78,7 +143,12 @@ impl Pool {
         Ok(slot)
     }
 
+    #[cfg(test)]
     async fn open(&self, address: EndpointAddr) -> Result<Opened> {
+        self.open_class(address, 0).await
+    }
+
+    async fn open_class(&self, address: EndpointAddr, class: u8) -> Result<Opened> {
         let target = address.id;
         let slot = self.slot(target).await?;
         // Only callers already queued for a failed negotiation share that
@@ -89,11 +159,20 @@ impl Pool {
         loop {
             ensure!(slot.failed_dials.load(Ordering::Acquire) == round, "shared peer dial failed");
             if let Some(connection) = peer.connection.clone() {
+                let budget = peer.health.reuse_budget(&connection);
                 drop(peer);
                 // Waiting for stream credit must not lock out sibling opens.
                 let id = connection.stable_id();
-                if connection.close_reason().is_none() {
-                    if let Ok(opened) = Opened::start(connection, target, true).await {
+                if let Some(wait) = budget.filter(|_| connection.close_reason().is_none()) {
+                    if let Ok(Ok(opened)) = tokio::time::timeout(wait,
+                        Opened::start(connection, target, true, class)).await {
+                        if matches!(opened.connection.alpn(), READY | SESSION) {
+                            if let Ok(mut live) = slot.peer.try_lock() {
+                                if live.connection.as_ref().is_some_and(|c| c.stable_id() == id) {
+                                    live.health.observed(&opened.connection);
+                                }
+                            }
+                        }
                         return Ok(opened);
                     }
                 }
@@ -108,21 +187,23 @@ impl Pool {
                 // Each legacy stream needs its own connection. Do not queue
                 // these dials or renew the hint if a dial crosses its expiry.
                 drop(peer);
-                let connection = self.endpoint.connect(address, LEGACY).await?;
-                return Opened::start(connection, target, false).await;
+                let connection = self.endpoint.begin(address, LEGACY, Default::default()).await?.await?;
+                return Opened::start(connection, target, false, class).await;
             }
-            return self.dial(address, &mut peer).await.inspect_err(|_| {
+            return self.dial(address, &mut peer, class).await.inspect_err(|_| {
                 slot.failed_dials.fetch_add(1, Ordering::Release);
             });
         }
     }
 
-    async fn dial(&self, address: EndpointAddr, peer: &mut Peer) -> Result<Opened> {
+    async fn dial(&self, address: EndpointAddr, peer: &mut Peer, class: u8) -> Result<Opened> {
         let target = address.id;
         let (connection, multi) = self.negotiate(address).await?;
-        let opened = Opened::start(connection, target, false).await?;
+        let opened = Opened::start(connection, target, false, class).await?;
         if multi {
             peer.legacy_until = None;
+            peer.health = Health::default();
+            peer.health.observed(&opened.connection);
             peer.connection = Some(opened.connection.clone());
         } else {
             peer.legacy_until = Some(Instant::now() + LEGACY_HINT);
@@ -131,12 +212,12 @@ impl Pool {
     }
 
     async fn negotiate(&self, address: EndpointAddr) -> Result<(Connection, bool)> {
-        // Offer both protocols in a single Iroh handshake. A slow path must
+        // Offer all protocols in a single Iroh handshake. A slow path must
         // not spin up a second dial or accidentally cache a legacy-only hint.
         let opts = iroh::endpoint::ConnectOptions::new()
-            .with_additional_alpns(vec![LEGACY.to_vec()]);
-        let connection = self.endpoint.connect_with_opts(address, MULTI, opts).await?.await?;
-        let multi = connection.alpn() == MULTI;
+            .with_additional_alpns(vec![READY.to_vec(), MULTI.to_vec(), LEGACY.to_vec()]);
+        let connection = self.endpoint.begin(address, SESSION, opts).await?.await?;
+        let multi = matches!(connection.alpn(), SESSION | READY | MULTI);
         Ok((connection, multi))
     }
 }
@@ -195,9 +276,17 @@ impl ProtocolHandler for Ingress {
                 continue;
             };
             let port = self.port;
+            let framed = connection.alpn() == READY;
             let task = async move {
                 let _permit = permit;
+                let mut header = [0u8];
+                if framed {
+                    if !matches!(tokio::time::timeout(Duration::from_secs(3), recv.read_exact(&mut header)).await, Ok(Ok(_))) { return; }
+                    let Ok(value) = priority(header[0] & !4) else { return; };
+                    if send.set_priority(value).is_err() { return; }
+                }
                 if let Ok(socket) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+                    if framed && header[0] & 4 != 0 && send.write_all(&[header[0] & !4]).await.is_err() { return; }
                     let _ = bridge(socket, BiStream { send, recv }).await;
                 }
             };
@@ -229,7 +318,7 @@ fn publish_broker(path: &Path, port: u16, secret: &[u8; 32]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("broker parent missing")?)?;
     // tempfile creates an owner-only file on Unix. The state directory is
     // the same account-owned trust boundary as the existing SSH identity.
-    writeln!(file, "WVN1 {port} {}", hex(secret))?;
+    writeln!(file, "WVN2 {port} {}", hex(secret))?;
     file.flush()?;
     file.persist(path)?;
     Ok(())
@@ -240,7 +329,11 @@ async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) 
     let mut header = [0u8; 104];
     tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut header)).await??;
     let different = header[4..36].iter().zip(secret).fold(0u8, |a, (b, s)| a | (*b ^ s));
-    ensure!(&header[..4] == MAGIC && different == 0, "invalid local broker request");
+    ensure!(different == 0, "invalid local broker request");
+    let class = match &header[..4] {
+        b"WVH1" => 1, b"WVB1" => 2, m if m == MAGIC => 0,
+        _ => bail!("invalid local broker request"),
+    };
     let target: EndpointId = std::str::from_utf8(&header[36..100])?.parse()?;
     ensure!(target != pool.endpoint.id(), "local broker target is self");
     let millis = u32::from_be_bytes(header[100..].try_into().unwrap());
@@ -250,7 +343,7 @@ async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) 
     // must not leave an abandoned network dial running in the broker.
     let mut early = [0u8; 1];
     let result = tokio::select! {
-        result = tokio::time::timeout(budget, pool.open(EndpointAddr::new(target))) => result,
+        result = tokio::time::timeout(budget, pool.open_class(EndpointAddr::new(target), class)) => result,
         _ = socket.read(&mut early) => bail!("local broker client closed or sent early bytes"),
     };
     let opened = match result {
@@ -263,16 +356,17 @@ async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) 
     socket.write_all(&[b'O', route(&opened.connection), if opened.reused { b'1' } else { b'0' }]).await?;
     // Retain connection ownership until forwarding completes, even if the
     // cached reference was evicted in the meantime.
+    if let Some(ticket) = opened.ticket {
+        return session::outgoing(socket, pool, opened.connection, opened.stream, ticket, class).await;
+    }
     let _connection = opened.connection;
     bridge(socket, opened.stream).await
 }
 
-async fn run(port: u16, broker: PathBuf) -> Result<()> {
-    ensure!(port != 0, "invalid gateway port");
-    let ssh_dir = iroh_pigeons::home_ssh_dir()?;
-    let secret = iroh_pigeons::dot_ssh_secret_key(ssh_dir).await?;
+fn network_builder(secret: SecretKey) -> Result<iroh::endpoint::Builder> {
     let relay_map = RelayMap::try_from_iter(RELAYS).context("invalid Pigeons relay map")?;
     let builder = Endpoint::builder(presets::N0).secret_key(secret)
+        .transport_config(lan_hints::transport())
         .relay_mode(RelayMode::Custom(relay_map));
     // Match the legacy transport's explicit exit setting, without leaking
     // a proxy URL that may include credentials or inheriting HTTP_PROXY.
@@ -288,22 +382,44 @@ async fn run(port: u16, broker: PathBuf) -> Result<()> {
             builder.proxy_url(value.parse().map_err(|_| invalid())?)
         }
     };
-    let endpoint = builder.bind().await?;
+    Ok(builder)
+}
+
+async fn run(port: u16, broker: PathBuf) -> Result<()> {
+    ensure!(port != 0, "invalid gateway port");
+    let ssh_dir = iroh_pigeons::home_ssh_dir()?;
+    let secret = iroh_pigeons::dot_ssh_secret_key(ssh_dir).await?;
+    let endpoint = lan_hints::bind(broker.parent().context("broker parent missing")?,
+        secret.public(), || network_builder(secret.clone())).await?;
     let connections = Arc::new(Semaphore::new(MAX_PEERS));
     let streams = Arc::new(Semaphore::new(MAX_STREAMS));
     let old = Ingress { port, multi: false, connections, streams };
     let new = Ingress { multi: true, ..old.clone() };
-    let router = Router::builder(endpoint.clone()).accept(MULTI, new).accept(LEGACY, old).spawn();
+    let sessions = session::Ingress::new(port, new.connections.clone(), new.streams.clone());
+    let router = Router::builder(endpoint.endpoint.clone()).accept(SESSION, sessions)
+        .accept(READY, new.clone()).accept(MULTI, new).accept(LEGACY, old).spawn();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let token = SecretKey::generate().to_bytes();
-    publish_broker(&broker, listener.local_addr()?.port(), &token)?;
+    let listener_port = listener.local_addr()?.port();
+    publish_broker(&broker, listener_port, &token)?;
     // Keep the existing Receiver readiness/identity format.
     println!("roost is running! id: {}", endpoint.id());
     io::stdout().flush()?;
+    let mut addresses = endpoint.watch_addr();
+    let mut previous = addresses.get();
     let pool = Arc::new(Pool::new(endpoint));
     let local = Arc::new(Semaphore::new(MAX_STREAMS));
     loop {
         tokio::select! {
+            result = addresses.updated() => {
+                let Ok(current) = result else { break; };
+                if current != previous {
+                    previous = current;
+                    // Do not close active streams on a network change.
+                    pool.peers.lock().await.clear();
+                    let _ = publish_broker(&broker, listener_port, &token);
+                }
+            }
             result = listener.accept() => {
                 let (socket, _) = result?;
                 let Ok(permit) = local.clone().try_acquire_owned() else { continue; };
@@ -318,6 +434,7 @@ async fn run(port: u16, broker: PathBuf) -> Result<()> {
     }
     let _ = std::fs::remove_file(broker);
     router.shutdown().await?;
+    pool.endpoint.close().await;
     Ok(())
 }
 
@@ -333,7 +450,7 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    async fn endpoint() -> Endpoint {
+    pub(super) async fn endpoint() -> Endpoint {
         Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).bind().await.unwrap()
     }
 
@@ -357,7 +474,7 @@ mod tests {
             streams: Arc::new(Semaphore::new(MAX_STREAMS)) };
         let builder = Router::builder(server.clone());
         let router = if multi {
-            builder.accept(MULTI, Ingress { multi: true, ..old.clone() }).accept(LEGACY,old).spawn()
+            builder.accept(READY, Ingress { multi: true, ..old.clone() }).accept(MULTI, Ingress { multi: true, ..old.clone() }).accept(LEGACY,old).spawn()
         } else { builder.accept(LEGACY,old).spawn() };
         (router, server, echo)
     }
@@ -368,6 +485,35 @@ mod tests {
         let mut reply = Vec::new();
         opened.stream.read_to_end(&mut reply).await.unwrap();
         assert_eq!(reply, bytes);
+    }
+
+    // An ID-only broker request after process replacement has no connection
+    // pool or public address lookup to rescue it. Verify actual stream bytes.
+    #[tokio::test]
+    async fn restarted_broker_opens_known_local_peer_by_identity() {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let tmp = tempfile::tempdir().unwrap();
+            let key = SecretKey::generate();
+            let (router, server, echo) = fixture(true).await;
+            let local = server.addr().ip_addrs().copied().find(|addr| match addr.ip() {
+                std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
+                std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
+            }).expect("local test interface");
+            let initial = EndpointAddr::new(server.id()).with_ip_addr(local);
+            for (addr, message) in [(initial, b"initial"), (EndpointAddr::new(server.id()), b"resumed")] {
+                let client = lan_hints::bind(tmp.path(), key.public(), || Ok(
+                    Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+                        .secret_key(key.clone()))).await.unwrap();
+                let pool = Pool::new(client.clone());
+                let opened = pool.open(addr).await.unwrap();
+                assert!(!opened.reused);
+                roundtrip(opened,message).await;
+                drop(pool);
+                client.close().await;
+            }
+            router.shutdown().await.unwrap();
+            echo.abort();
+        }).await.unwrap();
     }
 
     #[tokio::test]
@@ -382,11 +528,18 @@ mod tests {
             assert_ne!(a.reused, b.reused);
             roundtrip(a, b"first").await;
             roundtrip(b, b"second").await;
-            let third = pool.open(server.addr()).await.unwrap();
+            let third = pool.open_class(server.addr(), 1).await.unwrap();
+            assert_eq!(third.connection.alpn(), READY);
+            assert_eq!(third.stream.send.priority().unwrap(), 8);
             assert!(third.reused);
             roundtrip(third, b"third").await;
             // A closed cached connection is replaced, without replaying bytes.
+            let active = pool.open_class(server.addr(), 2).await.unwrap();
+            assert_eq!(active.stream.send.priority().unwrap(), -8);
+            pool.peers.lock().await.clear();
             let closed = pool.open(server.addr()).await.unwrap();
+            assert_ne!(active.connection.stable_id(), closed.connection.stable_id());
+            roundtrip(active, b"still running").await;
             let old = closed.connection.stable_id();
             closed.connection.close(0u32.into(), b"test reconnect");
             drop(closed);
@@ -399,6 +552,32 @@ mod tests {
             client.close().await;
             router.shutdown().await.unwrap();
             echo.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_cached_peer_is_replaced_before_application_data() {
+        #[derive(Debug)]
+        struct Silent;
+        impl ProtocolHandler for Silent {
+            async fn accept(&self, connection:Connection) -> Result<(), AcceptError> {
+                // Keep the connection alive and never answer the readiness frame.
+                connection.closed().await;
+                Ok(())
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(12),async {
+            let server=endpoint().await;
+            let router=Router::builder(server.clone()).accept(READY,Silent).spawn();
+            let client=endpoint().await;
+            let pool=Pool::new(client.clone());
+            let first=pool.open(server.addr()).await.unwrap();
+            let next=pool.open(server.addr()).await.unwrap();
+            assert!(!next.reused);
+            assert_ne!(first.connection.stable_id(),next.connection.stable_id());
+            assert!(first.connection.close_reason().is_none());
+            client.close().await;
+            router.shutdown().await.unwrap();
         }).await.unwrap();
     }
 
@@ -433,8 +612,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(15), async {
             let (router, server, echo) = fixture(true).await;
             let client = endpoint().await;
+            let connection = client.connect(server.addr(), MULTI).await.unwrap();
+            roundtrip(Opened::start(connection, server.id(), false, 0).await.unwrap(), b"v1 client").await;
             let connection = client.connect(server.addr(), LEGACY).await.unwrap();
-            roundtrip(Opened::start(connection, server.id(), false).await.unwrap(), b"old client").await;
+            roundtrip(Opened::start(connection, server.id(), false, 0).await.unwrap(), b"old client").await;
             client.close().await;
             router.shutdown().await.unwrap();
             echo.abort();

@@ -246,6 +246,16 @@ impl StorageProvider for ForeignStorage {
                 .map_err(platform_callback_error)?.into_reader()
         })
     }
+    fn resume_write(&self,context:StorageContext,request:WriteRequest,previous:String,hash:String)->StorageFuture<WriteStream> {
+        let provider=self.provider.clone();
+        let offset=request.offset;
+        let input=envelope(&context,json!({"method":"storage.resume_write","intent_id":request.intent_id,
+            "offset":offset,"length":request.length,"previous":previous}));
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move||provider.open_write(input)).await.map_err(platform_error)?
+                .map_err(platform_callback_error)?.into_verified_append(offset,&hash).await
+        })
+    }
     fn open_write(&self,context:StorageContext,request:WriteRequest)->StorageFuture<WriteStream> {
         let provider=self.provider.clone();
         let request=envelope(&context,json!({"method":"storage.open_write","intent_id":request.intent_id,

@@ -292,6 +292,8 @@ def prepare_network_source():
     injected = source / 'src/bin/weviar-pigeons.rs'
     injected.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / 'tools/network-pigeons.rs', injected)
+    shutil.copy2(ROOT / 'tools/network-session.rs', source / 'src/weviar_session.rs')
+    shutil.copy2(ROOT / 'crates/weviar-core/src/lan_hints.rs', source / 'src/weviar_lan_hints.rs')
     return source
 
 

@@ -2,6 +2,8 @@
 
 # 命令、终端与任务
 
+普通操作用 run_command 或 start_background_command。需要交互输入、持续查看屏幕时用 create_terminal，用户可以稍后接管。用户要求在桌面打开终端，或确实需要用户在窗口里操作时，保留前台窗口。不要用窗口标题、进程名或全局隐藏规则拦截终端。
+
 ## 短命令与持久任务
 
 run_command(device,command,cwd?,shell?,timeout_seconds?,output_limit?) 在实际执行账户运行短命令；远端带当前 connection。native 使用 Unix /bin/sh 或 Windows PowerShell，cwd 必须是实际绝对目录。默认超时 15 秒，最大 30 秒，stdout/stderr 分离并报告截断和 exit_code。非零 exit_code 是命令结果。目标缺少新版 helper 时显式选择 shell="ssh"（不另传 cwd）；SSH 255/超时可能表示远端结果未知，不自动重试。

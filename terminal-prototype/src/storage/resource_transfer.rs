@@ -89,21 +89,20 @@ pub(super) fn prove(rt:&Runtime,loc:&Location,exe:&Path,env:&Env,alias:&str,gran
         let token=p["token"].as_str().filter(|v|super::dispatch_receipt::valid_id(v)).context("资源证明编号无效。")?;
         ensure!(wire.rsplit('/').next().is_some_and(|n|n.strip_prefix(".wevia-resource-").is_some_and(super::dispatch_receipt::valid_id)),"资源证明文件无效。");
         let at=format!("{alias}:{wire}");
-        // The witness is always read anew through the original Rclone
-        // backend; only the authenticated read-only worker is reused.
-        // Older Rclone versions and unavailable pool workers retain the CLI
-        // path. A returned but incorrect witness is never accepted.
-        let text = match rt.pooled_query(exe,env,loc,&at,"getfile")?
+        // Every proof is fresh. Only the transport can be reused. A mismatched
+        // witness is final and must not be retried through another backend.
+        let matched = if let Some(matched) = rt.check_witness(loc,env,alias,wire,token) {
+            matched
+        } else if let Some(text) = rt.pooled_query(exe,env,loc,&at,"getfile")?
             .and_then(|reply| reply["result"].as_str().map(str::to_owned)) {
-            Some(text) => text,
-            None => {
-                let mut text=String::new();
-                rclone::query(exe,env,"cat",&[&at],&["--count=33","--retries=1"])?
-                    .take(rclone::PROOF_READ_LIMIT).read_to_string(&mut text)?;
-                text
-            }
+            text == token
+        } else {
+            let mut text=String::new();
+            rclone::query(exe,env,"cat",&[&at],&["--count=33","--retries=1"])?
+                .take(rclone::PROOF_READ_LIMIT).read_to_string(&mut text)?;
+            text == token
         };
-        ensure!(text==token,"无法确认原 SFTP 路径与资源所属节点一致。");
+        ensure!(matched,"无法确认原 SFTP 路径与资源所属节点一致。");
         if p["write"]==true{
             let mut sample=tempfile::NamedTempFile::new()?;
             sample.write_all(token.chars().rev().collect::<String>().as_bytes())?;

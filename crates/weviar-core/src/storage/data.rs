@@ -34,6 +34,9 @@ fn now_ms() -> u64 {
 pub enum DataOperation {
     Read { object: super::ObjectRef, #[serde(default)] offset: u64, #[serde(default)] length: Option<u64> },
     Write { intent_id: String, #[serde(default)] offset: u64, #[serde(default)] length: Option<u64> },
+    /// An explicit new request bound to a settled, incomplete stream. Never
+    /// interpret a repeated Write or an unknown pending claim as an append.
+    ResumeWrite { intent_id: String, previous: String, offset: u64, length: u64, prefix_sha256: String },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +56,13 @@ impl DataRequest {
         if !identifier(&self.request_id) { return Err(invalid("数据 request_id 无效。")); }
         match &self.operation {
             DataOperation::Read { object, .. } => object.validate()?,
+            DataOperation::ResumeWrite { intent_id, previous, offset, length, prefix_sha256 } => {
+                if !identifier(intent_id) || !identifier(previous) || previous == &self.request_id
+                    || *offset == 0 || *length == 0 || offset.checked_add(*length).is_none()
+                    || prefix_sha256.len() != 64 || !prefix_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(invalid("续写意图、前序收据或摘要无效。"));
+                }
+            }
             DataOperation::Write { intent_id, offset, .. } => {
                 if !identifier(intent_id) || *offset != 0 { return Err(invalid("文件意图无效或请求了未支持的字节续传。")); }
             }
@@ -84,6 +94,37 @@ fn receipt_reply(receipt: &DataReceipt) -> Response<HttpBody> {
         .body(full_body(serde_json::to_vec(receipt).expect("data receipt serializable"))).expect("fixed data headers")
 }
 
+// Opt in over HTTP so older v1 peers can ignore the extension without
+// changing the signed object, write fingerprint or receipt. The absolute
+// deadline still bounds admission. Only actual payload bytes renew the lease.
+const PROGRESS_HEADER: &str = "x-weviar-progress-lease";
+const IDLE: Duration = Duration::from_secs(120);
+
+async fn transfer_timeout<T>(budget: Duration, renewable: bool, bytes: &AtomicU64,
+    future: impl std::future::Future<Output=T>) -> Result<T, ()> {
+    if !renewable { return timeout(budget, future).await.map_err(|_| ()); }
+    progress_timeout(IDLE, bytes, future).await
+}
+
+async fn progress_timeout<T>(idle: Duration, bytes: &AtomicU64,
+    future: impl std::future::Future<Output=T>) -> Result<T, ()> {
+    tokio::pin!(future);
+    let mut last = bytes.load(Ordering::Relaxed);
+    let mut changed = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            value = &mut future => return Ok(value),
+            _ = tokio::time::sleep(idle.min(Duration::from_secs(1))) => {
+                let current = bytes.load(Ordering::Relaxed);
+                if current > last {
+                    changed = tokio::time::Instant::now();
+                    last = current;
+                } else if changed.elapsed() >= idle { return Err(()); }
+            }
+        }
+    }
+}
+
 pub(crate) async fn serve_request(request: Request<Incoming>, session: &AuthenticatedSession, trust: &NativeTrust,
     owner_account: &str, storage: Option<Arc<StorageDispatcher>>) -> Response<HttpBody> {
     let reject = |request_id: String, error| rpc::reply(RpcResponse::failure(request_id,owner_account,error),true);
@@ -105,6 +146,7 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
         Ok(value) => value, Err(_) => return reject(String::new(),invalid("数据请求元数据无效。")),
     };
     let budget = match control.validate() { Ok(value) => value, Err(error) => return reject(control.request_id,error) };
+    let renewable = request.headers().get(PROGRESS_HEADER).is_some_and(|value| value == "1");
     let permit = match storage.data_slot() { Ok(value) => value, Err(error) => return reject(control.request_id,error) };
     let context = StorageContext { member:session.peer().clone(), owner_account:owner_account.to_owned(),
         request_id:control.request_id.clone(), deadline_unix_ms:control.deadline_unix_ms };
@@ -116,7 +158,7 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
                 return reject(control.request_id,invalid("读取数据请求不能携带文件正文。"));
             }
             let changes = storage.changes();
-            let opened = timeout(budget,storage.provider.open_read(context,ReadRequest { reference:object,offset,length })).await;
+            let opened = timeout(if renewable { budget.min(IDLE) } else { budget },storage.provider.open_read(context,ReadRequest { reference:object,offset,length })).await;
             let stream = match opened {
                 Ok(Ok(stream)) => stream, Ok(Err(error)) => return reject(control.request_id,error),
                 Err(_) => return reject(control.request_id,RpcError::before(ErrorCode::DeadlineExceeded,"打开读取流超时。")),
@@ -125,16 +167,26 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
             let limit = match (stream.length,length) {
                 (Some(a),Some(b)) => Some(a.min(b)), (known,None) => known, (None,limit) => limit,
             };
-            let body = receive_body(stream.reader,known_length,limit,control.deadline_unix_ms,changes,permit);
+            let body = receive_body(stream.reader,known_length,limit,control.deadline_unix_ms,renewable,changes,permit);
             let mut response = Response::builder().status(StatusCode::OK).header("Content-Type","application/octet-stream")
                 .header("Connection","close").header("Cache-Control","no-store")
                 .header("X-Weviar-Request-Id",&control.request_id);
             if let Some(length) = known_length { response = response.header("Content-Length",length); }
             response.body(body).expect("validated data response")
         }
-        DataOperation::Write { intent_id, offset, length } => {
+        DataOperation::Write { intent_id, offset, .. } | DataOperation::ResumeWrite { intent_id, offset, .. } => {
+            let (length,resume) = match &control.operation {
+                DataOperation::Write {length,..} => (*length,None),
+                DataOperation::ResumeWrite {length,previous,prefix_sha256,..} =>
+                    (Some(*length),Some((previous.clone(),prefix_sha256.clone()))),
+                _ => unreachable!(),
+            };
             let operation = json!({"stream_write":control.operation});
-            match storage.claim_write(&context,&intent_id,&operation) {
+            let (_active,mut cancelled) = match storage.active_write(&context.member,&intent_id) {
+                Ok(value) => value, Err(error) => return reject(control.request_id,error),
+            };
+            let prior = resume.as_ref().map(|(previous,_)| (previous.as_str(),offset));
+            match storage.claim_write(&context,&intent_id,&operation,prior) {
                 Ok(Claim::Existing(Ok(value))) => match serde_json::from_value::<DataReceipt>(value) {
                     Ok(receipt) => return receipt_reply(&receipt),
                     Err(_) => return reject(control.request_id,RpcError::unknown(ErrorCode::InvalidResponse,"原数据收据无效。")),
@@ -142,9 +194,6 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
                 Ok(Claim::Existing(Err(error))) | Err(error) => return reject(control.request_id,error),
                 Ok(Claim::New) => {}
             }
-            let (_active,mut cancelled) = match storage.active_write(&context.member,&intent_id) {
-                Ok(value) => value, Err(error) => return reject(control.request_id,error),
-            };
             let mut changed = storage.changes();
             let bytes = Arc::new(AtomicU64::new(0));
             let counted = bytes.clone();
@@ -152,7 +201,10 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
             let opened_context = context.clone();
             let opened_intent = intent_id.clone();
             let transfer = async move {
-                let mut writer = provider.open_write(opened_context,WriteRequest { intent_id:opened_intent,offset,length }).await?.writer;
+                let request_info = WriteRequest { intent_id:opened_intent,offset,length };
+                let mut writer = if let Some((previous,hash)) = resume {
+                    provider.resume_write(opened_context,request_info,previous,hash).await?
+                } else { provider.open_write(opened_context,request_info).await? }.writer;
                 let mut body = request.into_body();
                 while let Some(frame) = body.frame().await {
                     let frame = frame.map_err(|_| RpcError::unknown(ErrorCode::ConnectionClosed,"文件正文接收中断。"))?;
@@ -176,7 +228,7 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
                 drop(writer);
                 Ok::<_,RpcError>(())
             };
-            let outcome = timeout(budget,async {
+            let outcome = transfer_timeout(budget,renewable,&bytes,async {
                 tokio::select! {
                     result = transfer => result,
                     _ = changed.changed() => Err(RpcError::unknown(ErrorCode::GrantRevoked,"存储授权或服务状态变化，数据流已停止。")),
@@ -190,7 +242,7 @@ pub(crate) async fn serve_request(request: Request<Incoming>, session: &Authenti
                 Err(_) => DataState::Unknown,
             };
             let receipt = DataReceipt { protocol:RPC_PROTOCOL,request_id:control.request_id.clone(),intent_id:Some(intent_id),
-                bytes_transferred:bytes.load(Ordering::Relaxed),state,error:outcome.err() };
+                bytes_transferred:offset+bytes.load(Ordering::Relaxed),state,error:outcome.err() };
             let value = serde_json::to_value(&receipt).expect("data receipt serializable");
             match storage.complete(&context,Ok(value)) {
                 Ok(_) => receipt_reply(&receipt),
@@ -223,11 +275,12 @@ impl Body for ResponseBody {
     }
 }
 impl Drop for ResponseBody { fn drop(&mut self) { self.producer.abort(); } }
-fn receive_body(mut reader:BoxReader,length:Option<u64>,limit:Option<u64>,deadline:u64,mut changes:tokio::sync::watch::Receiver<u64>,
+fn receive_body(mut reader:BoxReader,length:Option<u64>,limit:Option<u64>,deadline:u64,renewable:bool,mut changes:tokio::sync::watch::Receiver<u64>,
     permit:tokio::sync::OwnedSemaphorePermit) -> HttpBody {
     let (sender,receiver)=mpsc::channel(2);
     let producer=tokio::spawn(async move {
         let _permit=permit;
+        let delivered = AtomicU64::new(0);
         let transfer=async {
             let mut remaining=limit;
             loop {
@@ -242,15 +295,16 @@ fn receive_body(mut reader:BoxReader,length:Option<u64>,limit:Option<u64>,deadli
                 bytes.truncate(count);
                 if let Some(left)=&mut remaining {*left-=count as u64;}
                 if sender.send(Ok(Bytes::from(bytes))).await.is_err() {return Ok(());}
+                delivered.fetch_add(count as u64,Ordering::Relaxed);
             }
         };
-        let result=timeout(Duration::from_millis(deadline.saturating_sub(now_ms())),async {
+        let result=transfer_timeout(Duration::from_millis(deadline.saturating_sub(now_ms())),renewable,&delivered,async {
             tokio::select! {
                 result=transfer=>result,
                 _=changes.changed()=>Err(RpcError::unknown(ErrorCode::GrantRevoked,"存储授权或服务状态变化，数据流已停止。")),
             }
         }).await.unwrap_or_else(|_|Err(RpcError::unknown(ErrorCode::DeadlineExceeded,"文件读取超时。")));
-        if let Err(error)=result {let _=sender.send(Err(error)).await;}
+        if let Err(error)=result {let _=timeout(IDLE,sender.send(Err(error))).await;}
     });
     ResponseBody {receiver,producer,remaining:length}.boxed_unsync()
 }
@@ -303,6 +357,7 @@ pub struct DataClient {
     session:AuthenticatedSession,
     trust:NativeTrust,
     driver:JoinHandle<()>,
+    renewable:bool,
     used:bool,
     bytes:Arc<AtomicU64>,
 }
@@ -324,12 +379,14 @@ impl DataClient {
                 changed=changes.changed()=>{if changed.is_err() || !check_trust.is_current(&check_session){break;}}
             }}
         });
-        Ok(Self {sender,session,trust,driver,used:false,bytes:Arc::new(AtomicU64::new(0))})
+        Ok(Self {sender,session,trust,driver,renewable:false,used:false,bytes:Arc::new(AtomicU64::new(0))})
     }
     pub fn peer(&self)->&crate::identity::MemberRef {self.session.peer()}
     /// Application body bytes emitted/read so far; a receiver's durable receipt
     /// is authoritative when available.
     pub fn transferred_bytes(&self)->u64 {self.bytes.load(Ordering::Relaxed)}
+    /// Use a rolling inactivity budget for a dedicated file transfer.
+    pub fn with_progress_lease(mut self) -> Self { self.renewable=true; self }
     pub fn progress(&self)->TransferProgress {TransferProgress {bytes:self.bytes.clone()}}
     fn prepare(&mut self,request:&DataRequest,body:HttpBody)->std::result::Result<(Duration,Request<HttpBody>),RpcError> {
         if self.used {return Err(RpcError::before(ErrorCode::ConnectionClosed,"数据连接已使用；未自动重连。"));}
@@ -337,10 +394,11 @@ impl DataClient {
         let budget=request.validate()?;
         let metadata=serde_json::to_vec(request).map_err(|_|invalid("数据请求无法编码。"))?;
         if metadata.len()>DATA_HEADER_LIMIT {return Err(RpcError::before(ErrorCode::PayloadTooLarge,"数据请求元数据超过限制。"));}
-        let message=Request::builder().method(Method::POST).uri(DATA_PATH)
+        let mut message=Request::builder().method(Method::POST).uri(DATA_PATH)
             .header("Host","weviar.native").header("Content-Type","application/octet-stream")
             .header("Connection","close").header(REQUEST_HEADER,metadata)
             .body(body).map_err(|_|invalid("数据请求头无效。"))?;
+        if self.renewable { message.headers_mut().insert(PROGRESS_HEADER,hyper::header::HeaderValue::from_static("1")); }
         self.used=true;
         Ok((budget,message))
     }
@@ -350,7 +408,7 @@ impl DataClient {
         if let DataOperation::Read{object,..}=&request.operation {object.validate_owner(self.session.peer())?;}
         let (budget,message)=self.prepare(&request,full_body(Bytes::new()))?;
         let _flight=InFlight(&self.driver);
-        timeout(budget,async{
+        transfer_timeout(budget,self.renewable,&self.bytes,async{
             let response=self.sender.send_request(message).await.map_err(|_|RpcError::unknown(ErrorCode::ConnectionClosed,"数据连接中断。"))?;
             if response.status()!=StatusCode::OK || response.headers().get("Content-Type").and_then(|v|v.to_str().ok())!=Some("application/octet-stream") {
                 return Err(response_error(response).await);
@@ -377,11 +435,12 @@ impl DataClient {
         }).await.map_err(|_|RpcError::unknown(ErrorCode::DeadlineExceeded,"下载超时，未自动重放。"))?
     }
     pub async fn put(&mut self,request:DataRequest,reader:BoxReader)->std::result::Result<DataReceipt,RpcError> {
-        let (intent_id,length)=match &request.operation {DataOperation::Write{intent_id,length,..}=>(intent_id.clone(),*length),_=>return Err(invalid("上传需要 write 操作。"))};
+        let (intent_id,length)=match &request.operation {DataOperation::Write{intent_id,length,..}=>(intent_id.clone(),*length),
+            DataOperation::ResumeWrite{intent_id,length,..}=>(intent_id.clone(),Some(*length)),_=>return Err(invalid("上传需要 write 操作。"))};
         let body=UploadBody {reader,remaining:length,bytes:self.bytes.clone(),done:false}.boxed_unsync();
         let (budget,message)=self.prepare(&request,body)?;
         let _flight=InFlight(&self.driver);
-        timeout(budget,async{
+        transfer_timeout(budget,self.renewable,&self.bytes,async{
             let response=self.sender.send_request(message).await.map_err(|_|RpcError::unknown(ErrorCode::ConnectionClosed,"上传连接中断，请查询原意图收据。"))?;
             let status=response.status();
             let bytes=Limited::new(response.into_body(),MAX_RESPONSE_BYTES).collect().await
@@ -410,5 +469,24 @@ fn decode_response_error(bytes:&[u8])->RpcError {
     match serde_json::from_slice::<RpcResponse>(bytes) {
         Ok(RpcResponse::Error{error,..})=>error,
         _=>RpcError::unknown(ErrorCode::InvalidResponse,"数据入口返回无效响应。"),
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    #[tokio::test]
+    async fn payload_progress_extends_only_the_renewable_lease() {
+        let bytes = AtomicU64::new(0);
+        let idle = Duration::from_millis(40);
+        let work = async {
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                bytes.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        assert_eq!(progress_timeout(idle, &bytes, work).await, Ok(()));
+        assert!(progress_timeout(idle, &bytes, std::future::pending::<()>()).await.is_err());
+        assert!(transfer_timeout(idle, false, &bytes, tokio::time::sleep(idle*2)).await.is_err());
     }
 }

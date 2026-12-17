@@ -11,7 +11,10 @@ fn network_bytes(stats: &Value) -> Option<u64> {
     for key in ["serverSideCopyBytes", "serverSideMoveBytes"] {
         bytes = bytes.saturating_sub(stats[key].as_u64().unwrap_or(0));
     }
-    Some(bytes)
+    // A short segment may need the same bytes again. Progress reflects the
+    // current staged file, traffic includes bytes discarded on previous tries.
+    bytes.checked_add(stats["retryBytes"].as_u64().unwrap_or(0))?
+        .checked_add(stats["pendingAssistanceBytes"].as_u64().unwrap_or(0)).filter(|n| *n <= MAX_VALUE)
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -87,6 +90,25 @@ pub fn scan(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn private_tail_counts_during_reception_and_only_once_after_resolution() {
+        use serde_json::json;
+        for sample in [
+            json!({"bytes":16,"pendingAssistanceBytes":4}),
+            json!({"bytes":20,"assistedBytes":4}),
+            json!({"bytes":16,"retryBytes":4}),
+        ] {
+            assert_eq!(network_bytes(&sample), Some(20));
+        }
+    }
+
+    #[test]
+    fn a_retried_partial_range_counts_input_even_when_progress_rolls_back() {
+        let log = b"{\"stats\":{\"bytes\":48}}\n{\"stats\":{\"bytes\":32,\"retryBytes\":16}}\n{\"stats\":{\"bytes\":64,\"retryBytes\":16}}\n";
+        let sample = scan(Cursor::new(log), 0, None, 0.0, 10.0, false).unwrap();
+        assert_eq!(sample.count, Some(80));
+    }
 
     #[test]
     fn incremental_stats_keep_partial_line_and_subtract_server_side_operations() {

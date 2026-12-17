@@ -579,7 +579,7 @@ pub fn external_ssh(config:&str,args:&[std::ffi::OsString])->Result<()> {
         Err(cmd.exec().into())
     }
     #[cfg(not(unix))] {
-        ensure!(cmd.status()?.success(),"受管 SFTP 会话失败。");
+        ensure!(crate::node::transport::quiet(&mut cmd).status()?.success(),"受管 SFTP 会话失败。");
         Ok(())
     }
 }

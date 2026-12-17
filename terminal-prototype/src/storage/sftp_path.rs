@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 const MAX_SESSIONS: usize = 6;
 const IDLE: Duration = Duration::from_secs(120);
 
-// SFTP v3, as used by OpenSSH. Only INIT and the read-only REALPATH operation.
+// SFTP v3, as used by OpenSSH. REALPATH and bounded owner witness checks.
 fn frame(input: &mut impl Write, payload: &[u8]) -> io::Result<()> {
     input.write_all(&(payload.len() as u32).to_be_bytes())?;
     input.write_all(payload)?;
@@ -105,9 +105,63 @@ fn canonical_many(input: &mut impl Write, output: &mut impl Read, paths: &[Strin
 }
 
 type Paths = Vec<Option<String>>;
-type Request = (Vec<String>, mpsc::SyncSender<Option<Paths>>);
 
-enum Outcome { Complete(Paths), Failed, Busy }
+// Read exactly one new owner witness. Do not return file data or retain a
+// handle across requests. A match requires the 32 bytes AND EOF at byte 32.
+fn witness(input: &mut impl Write, output: &mut impl Read, path: &str, expected: &[u8; 32],
+    serial: &mut u32) -> Option<bool> {
+    let first = serial.checked_add(1)?;
+    *serial = serial.checked_add(4)?;
+    let mut open = vec![3]; // SSH_FXP_OPEN, SSH_FXF_READ, no attributes
+    open.extend(first.to_be_bytes());
+    open.extend(u32::try_from(path.len()).ok()?.to_be_bytes());
+    open.extend(path.as_bytes());
+    open.extend(1u32.to_be_bytes());
+    open.extend(0u32.to_be_bytes());
+    frame(input, &open).ok()?;
+    let handle = reply(output)?;
+    if handle[1..5] != first.to_be_bytes() { return None; }
+    if handle[0] == 101 { return Some(false); }
+    let length = u32::from_be_bytes(handle.get(5..9)?.try_into().ok()?) as usize;
+    if handle[0] != 102 || length > 256 || length + 9 != handle.len() { return None; }
+
+    // Pipeline the two independent reads. CLOSE follows them on this handle.
+    // Replies may arrive out of order. A missing or duplicate id retires it.
+    for (index, offset, count) in [(1, 0u64, 32u32), (2, 32, 1), (3, 0, 0)] {
+        let mut packet = vec![if count == 0 { 4 } else { 5 }];
+        packet.extend((first + index).to_be_bytes());
+        packet.extend(&handle[5..]);
+        if count != 0 {
+            packet.extend(offset.to_be_bytes());
+            packet.extend(count.to_be_bytes());
+        }
+        frame(input, &packet).ok()?;
+    }
+    let mut answers = [None; 3];
+    for _ in 0..3 {
+        let packet = reply(output)?;
+        let id = u32::from_be_bytes(packet[1..5].try_into().ok()?);
+        let slot = id.checked_sub(first + 1)? as usize;
+        let item = answers.get_mut(slot)?;
+        if item.is_some() { return None; }
+        let field = u32::from_be_bytes(packet.get(5..9)?.try_into().ok()?);
+        *item = Some(match (slot, packet[0]) {
+            (0, 103) => field == 32 && &packet[9..] == expected,
+            (1, 101) => field == 1, // SSH_FX_EOF
+            (2, 101) if field == 0 => true,
+            (0, 101) | (1, 103) => false,
+            _ => return None,
+        });
+    }
+    Some(answers == [Some(true); 3])
+}
+
+enum Request {
+    Paths(Vec<String>, mpsc::SyncSender<Option<Paths>>),
+    Witness(String, [u8; 32], mpsc::SyncSender<Option<bool>>),
+}
+
+enum Outcome<T = Paths> { Complete(T), Failed, Busy }
 
 struct Session {
     child: Mutex<Option<ChildGroup>>,
@@ -128,10 +182,18 @@ impl Session {
         std::thread::spawn(move || {
             if initialize(&mut input, &mut output).is_none() { return; }
             let mut serial = 0;
-            while let Ok((paths, response)) = receive.recv() {
-                let result = canonical_many(&mut input, &mut output, &paths, &mut serial);
-                let healthy = result.is_some();
-                if response.send(result).is_err() || !healthy { break; }
+            while let Ok(request) = receive.recv() {
+                match request {
+                    Request::Paths(paths, response) => {
+                        let result = canonical_many(&mut input, &mut output, &paths, &mut serial);
+                        let healthy = result.is_some();
+                        if response.send(result).is_err() || !healthy { break; }
+                    }
+                    Request::Witness(path, expected, response) => {
+                        let result = witness(&mut input, &mut output, &path, &expected, &mut serial);
+                        if response.send(result).is_err() || result.is_none() { break; }
+                    }
+                }
             }
         });
         Some(Self { child: Mutex::new(Some(child)), requests: Mutex::new(send) })
@@ -144,12 +206,16 @@ impl Session {
     }
 
     fn query(&self, paths: &[String], deadline: Instant) -> Outcome {
+        self.exchange(deadline, |send| Request::Paths(paths.to_vec(), send))
+    }
+
+    fn exchange<T>(&self, deadline: Instant, task: impl FnOnce(mpsc::SyncSender<Option<T>>) -> Request) -> Outcome<T> {
         let Ok(requests) = self.requests.try_lock() else { return Outcome::Busy; };
         if self.child.lock().unwrap().is_none() || Instant::now() >= deadline {
             return Outcome::Failed;
         }
         let (send, receive) = mpsc::sync_channel(1);
-        if requests.send((paths.to_vec(), send)).is_ok() {
+        if requests.send(task(send)).is_ok() {
             if let Ok(Some(result)) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 return Outcome::Complete(result);
             }
@@ -298,6 +364,46 @@ impl Pool {
 }
 
 impl Runtime {
+    // Only use the original SFTP connection that just resolved this path.
+    // Missing or busy sessions leave the existing bounded Rclone read intact.
+    pub(super) fn check_witness(&self, loc: &super::locations::Location, env: &super::rclone::Env,
+        alias: &str, wire: &str, token: &str) -> Option<bool> {
+        let peer = loc.peer.as_ref()?;
+        if !wire.starts_with('/') || wire.starts_with("//") || wire.len() > 32768
+            || !wire.rsplit('/').next()?.strip_prefix(".wevia-resource-").is_some_and(super::dispatch_receipt::valid_id)
+            || !super::rclone::pool_allowed(env)
+            || !super::copy::sftp_path(loc, &format!("{alias}:{wire}"), "").ok()?.1 {
+            return None;
+        }
+        let expected = token.as_bytes().try_into().ok()?;
+        let ssh = env.get(&format!("RCLONE_CONFIG_{}_SSH", alias.to_ascii_uppercase()))?;
+        let binding = self.peer_cache_key(peer, "sftp-realpath")?;
+        let session = {
+            let mut state = self.sftp_paths.0.lock().unwrap();
+            state.reap();
+            let entry = state.entries.get(&peer.endpoint)?;
+            if entry.binding != binding || super::locations::sftp_command(entry.ssh.clone()).ok()? != *ssh {
+                return None;
+            }
+            entry.session.clone()
+        };
+        let deadline = Instant::now() + Duration::from_secs(crate::node::mesh_gateway::SSH_PROBE_TIMEOUT_SECS);
+        let outcome = session.exchange(deadline, |send| Request::Witness(wire.to_owned(), expected, send));
+        let mut state = self.sftp_paths.0.lock().unwrap();
+        if !state.current(&peer.endpoint, &session) { return Some(false); }
+        match outcome {
+            Outcome::Complete(matched) => {
+                state.entries.get_mut(&peer.endpoint)?.used = Instant::now();
+                Some(matched)
+            }
+            Outcome::Busy => None,
+            Outcome::Failed => {
+                state.remove(&peer.endpoint);
+                None
+            }
+        }
+    }
+
     pub(super) fn resolve_sftp_paths(&self, peer: &Peer, ssh: &[String], paths: &[String]) -> Paths {
         // A generation and the actual identity/host-pin file stamps are
         // checked for every reuse. The argv includes the selected account
@@ -328,6 +434,36 @@ mod tests {
         packet.extend((path.len() as u32).to_be_bytes());
         packet.extend(path.as_bytes());
         packet
+    }
+
+    #[test]
+    fn witness_requires_matching_content_exact_eof_and_current_request_ids() {
+        let expected = [b'a'; 32];
+        let check = |data: &[u8], eof: bool, second_id: u32| {
+            let mut responses = Vec::new();
+            let mut packet = |kind, id: u32, size: u32, bytes: &[u8]| {
+                let mut buf = vec![kind];
+                buf.extend(id.to_be_bytes());
+                buf.extend(size.to_be_bytes());
+                buf.extend(bytes);
+                frame(&mut responses, &buf).unwrap();
+            };
+            packet(102, 11, 1, b"h");
+            // Even a valid EOF can arrive before the body.
+            if eof { packet(101, second_id, 1, b""); } else { packet(103, second_id, 1, b"x"); }
+            packet(103, 12, data.len() as u32, data);
+            packet(101, 14, 0, b"");
+            let mut serial = 10;
+            let result = witness(&mut Vec::new(), &mut responses.as_slice(), "/test", &expected, &mut serial);
+            assert_eq!(serial, 14);
+            result
+        };
+        assert_eq!(check(&expected, true, 13), Some(true));
+        assert_eq!(check(&expected, false, 13), Some(false));
+        assert_eq!(check(&[b'b'; 32], true, 13), Some(false));
+        assert_eq!(check(&expected[..31], true, 13), Some(false));
+        assert_eq!(check(&expected, true, 9), None);
+        assert_eq!(check(&expected, true, 12), None);
     }
 
     #[test]

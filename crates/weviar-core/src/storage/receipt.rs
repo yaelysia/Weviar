@@ -154,7 +154,7 @@ impl StorageDispatcher {
         let result = self.provider.content(context.clone(), operation).await;
         if mutation { self.complete(&context, result) } else { result }
     }
-    pub(crate) fn claim_write(&self, context: &StorageContext, intent_id: &str, operation: &impl Serialize)
+    pub(crate) fn claim_write(&self, context: &StorageContext, intent_id: &str, operation: &impl Serialize, prior: Option<(&str,u64)>)
         -> std::result::Result<Claim, RpcError> {
         let _guard = self.journal.lock().map_err(internal)?;
         let path = self.index_path(&context.member, intent_id).map_err(internal)?;
@@ -163,11 +163,32 @@ impl StorageDispatcher {
             let bytes = fs::read(&path).map_err(internal)?;
             if bytes.len() > 4096 { return Err(internal("文件意图索引超过限制。")); }
             let index: IntentIndex = serde_json::from_slice(&bytes).map_err(internal)?;
+            if let Some((previous,offset)) = prior.filter(|_| index.request_id != context.request_id) {
+                let conflict = || RpcError::before(ErrorCode::RequestConflict,"原数据流尚未停止或续写位置已变化。");
+                if index.request_id != previous { return Err(conflict()); }
+                let old = read_record(&self.record_path(&context.member,previous).map_err(internal)?)
+                    .map_err(internal)?.ok_or_else(conflict)?;
+                if old.fingerprint != index.fingerprint || old.caller != context.member { return Err(conflict()); }
+                let receipt: DataReceipt = serde_json::from_value(old.response.and_then(Result::ok)
+                    .ok_or_else(conflict)?).map_err(|_| conflict())?;
+                if receipt.request_id != previous || receipt.intent_id.as_deref() != Some(intent_id)
+                    || receipt.state == DataState::Completed || receipt.bytes_transferred != offset {
+                    return Err(conflict());
+                }
+                // Keep the old request receipt immutable. A crash between the
+                // two writes can leave an unexecuted claim, never a replay.
+                let claim = self.claim_locked(context,operation)?;
+                if matches!(claim, Claim::New) {
+                    persist(&path,&IntentIndex { request_id:context.request_id.clone(),fingerprint }).map_err(internal)?;
+                }
+                return Ok(claim);
+            }
             if index.request_id != context.request_id || index.fingerprint != fingerprint {
                 return Err(RpcError::before(ErrorCode::RequestConflict,
                     "该文件意图已关联原数据请求；请查询收据，不能重新打开写入。"));
             }
         } else {
+            if prior.is_some() { return Err(invalid("续写缺少原文件意图。")); }
             persist(&path, &IntentIndex { request_id:context.request_id.clone(), fingerprint }).map_err(internal)?;
         }
         self.claim_locked(context, operation)
@@ -190,7 +211,11 @@ impl StorageDispatcher {
         -> std::result::Result<(ActiveWrite, watch::Receiver<bool>), RpcError> {
         let key = Self::intent_key(member,intent_id).map_err(internal)?;
         let (sender, receiver) = watch::channel(false);
-        self.active_writes.lock().map_err(internal)?.insert(key.clone(),sender);
+        let mut active = self.active_writes.lock().map_err(internal)?;
+        if active.contains_key(&key) {
+            return Err(RpcError::before(ErrorCode::RequestConflict,"原文件仍在写入。"));
+        }
+        active.insert(key.clone(),sender);
         Ok((ActiveWrite { storage:self.clone(), key }, receiver))
     }
 }
@@ -209,6 +234,27 @@ mod shared_journal_tests {
         fn open_read(&self, _: StorageContext, _: ReadRequest) -> StorageFuture<ReadStream> { panic!("unused") }
         fn open_write(&self, _: StorageContext, _: WriteRequest) -> StorageFuture<WriteStream> { panic!("unused") }
     }
+    #[test]
+    fn resume_requires_a_settled_partial_receipt_and_current_request_id() {
+        let temp=tempfile::tempdir().unwrap();
+        let member=MemberRef {endpoint:"11".repeat(32),member:"22".repeat(32),incarnation:"33".repeat(16)};
+        let mut context=StorageContext {member:member.clone(),owner_account:"fixture".into(),
+            request_id:"first".into(),deadline_unix_ms:1};
+        let storage=StorageDispatcher::new(member.clone(),temp.path(),Arc::new(UnusedProvider)).unwrap();
+        let op=json!({"stream_write":1});
+        assert!(matches!(storage.claim_write(&context,"file",&op,None),Ok(Claim::New)));
+        let old=context.clone();
+        context.request_id="second".into();
+        assert!(storage.claim_write(&context,"file",&op,Some(("first",5))).is_err());
+        storage.complete(&old,Ok(json!({"protocol":1,"request_id":"first","intent_id":"file",
+            "state":"unknown","bytes_transferred":5}))).unwrap();
+        assert!(storage.claim_write(&context,"file",&op,Some(("first",4))).is_err());
+        assert!(matches!(storage.claim_write(&context,"file",&op,Some(("first",5))),Ok(Claim::New)));
+        context.request_id="third".into();
+        assert!(storage.claim_write(&context,"file",&op,Some(("first",5))).is_err());
+        assert_eq!(storage.stream_receipt(&member,"file").unwrap()["request_id"],"second");
+    }
+
     #[test]
     fn shared_receipt_primitives_preserve_storage_pending_complete_and_caller_keys() {
         let temp=tempfile::tempdir().unwrap();

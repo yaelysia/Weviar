@@ -91,6 +91,7 @@ impl Peers {
         cmd.args(&argv[1..argv.len()-2]).args(["-T","-o","StrictHostKeyChecking=yes","peer",script]).stdin(Stdio::null());
         let deadline_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis()
             + u128::from(timeout) * 1000;
+        cmd.env("WEVIAR_TRAFFIC", "interactive");
         cmd.env(super::super::mesh_gateway::RAW_SSH_DEADLINE_ENV, deadline_ms.to_string());
         let mut result=crate::terminal_agent::capture_short(&mut cmd,timeout,limit,
             ||self.checked(&lock(&self.inner),id,user,token).is_err())?;
@@ -562,7 +563,7 @@ fn legacy(
     seconds: u64,
     stopping: impl Fn() -> bool,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-    legacy_until(argv, tail, body, Instant::now() + Duration::from_secs(seconds), stopping)
+    execute_until(argv, tail, body, Instant::now() + Duration::from_secs(seconds), stopping, true)
 }
 
 fn legacy_until(
@@ -572,6 +573,17 @@ fn legacy_until(
     deadline: Instant,
     stopping: impl Fn() -> bool,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    execute_until(argv, tail, body, deadline, stopping, false)
+}
+
+fn execute_until(
+    argv: &[String],
+    tail: &[&str],
+    body: Option<&[u8]>,
+    deadline: Instant,
+    stopping: impl Fn() -> bool,
+    interactive: bool,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     probe_remaining(deadline)?;
     // Anonymous files keep synchronous SSH I/O from bypassing the deadline.
     let mut stdout = tempfile::tempfile()?;
@@ -580,6 +592,9 @@ fn legacy_until(
     cmd.args(&argv[1..argv.len() - 2])
         .args(tail)
         .env("RUST_LOG", peer_control::PIGEONS_ROUTE_LOG);
+    if interactive {
+        cmd.env("WEVIAR_TRAFFIC", "interactive");
+    }
     if let Some(body) = body {
         let mut input = tempfile::tempfile()?;
         input.write_all(body)?;

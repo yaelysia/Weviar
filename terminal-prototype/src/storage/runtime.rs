@@ -590,7 +590,14 @@ impl Runtime {
                     row["bytes"] = stats.get("bytes").cloned().unwrap_or(json!(0));
                     row["total"] = stats.get("totalBytes").cloned().unwrap_or(json!(0));
                     row["speed"] = stats.get("speed").cloned().unwrap_or(Value::Null);
-                    if matches!(event["weviaStage"].as_str(), Some("upload" | "materialize")) {
+                    if row["mode"] == "segmented" && matches!(event["weviaStage"].as_str(), Some("segments" | "verify")) {
+                        row["stage"] = event["weviaStage"].clone();
+                        row["confirmed_bytes"] = event["stats"]["confirmedBytes"].clone();
+                        row["retry_bytes"] = event["stats"]["retryBytes"].clone();
+                        if let Some(bytes) = event["stats"]["assistedBytes"].as_u64() {
+                            row["assisted_bytes"] = json!(bytes);
+                        }
+                    } else if matches!(event["weviaStage"].as_str(), Some("upload" | "materialize")) {
                         row["stage"] = event["weviaStage"].clone();
                     }
                     break;

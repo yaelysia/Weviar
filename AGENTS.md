@@ -30,6 +30,7 @@ Weviar 是多平台、设备对等的节点协作软件。基础运行时逐步�
 - [开发、验证与发布](docs/development.md)
 - [节点设计与实现入口](docs/node-design.md)
 - [Android 原生节点施工方案](docs/ANDROID_NATIVE_PLAN.md)
+- [网络长期目标与研究原则](docs/network-vision.md)
 - [网络性能与测量](docs/network-performance.md)
 - [节点安装与使用](NODE-README.md)
 - [Agent 接入与能力发现](docs/agent.md)

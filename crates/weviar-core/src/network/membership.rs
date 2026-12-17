@@ -4,7 +4,7 @@ use super::{persist, read_limited, unix_ms, Inner, RosterState};
 use crate::{identity::{self, MemberRef, Profile}, iroh_transport::{self, DialHint},
     ledger::{Instance, Proof, View}, membership::{self as wire, *}, tls::NativeTrust, tunnel};
 use anyhow::{anyhow, ensure, Context, Result};
-use iroh::Endpoint;
+use crate::iroh_transport::Dialer;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
@@ -375,7 +375,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(inner: Arc<Inner>, 
     Ok(())
 }
 
-async fn exchange_on(inner: &Arc<Inner>, endpoint: &Endpoint, target: &Profile,
+async fn exchange_on(inner: &Arc<Inner>, endpoint: &Dialer, target: &Profile,
     proof: &Proof, action: Action, ticket: Option<String>, hint: &DialHint) -> Result<Reply>
 {
     let mut trace = inner.diagnostics.begin(inner.run_epoch.load(std::sync::atomic::Ordering::Acquire),
@@ -423,7 +423,7 @@ async fn exchange_on(inner: &Arc<Inner>, endpoint: &Endpoint, target: &Profile,
     result
 }
 
-async fn sync_to(inner: &Arc<Inner>, endpoint: &Endpoint, target: &Profile) -> Result<()> {
+async fn sync_to(inner: &Arc<Inner>, endpoint: &Dialer, target: &Profile) -> Result<()> {
     let (proof, view) = snapshot(inner)?;
     ensure!(view.permits(&Instance::from(&inner.profile)) && view.permits(&Instance::from(target)), "同步成员已失效。");
     let hint = DialHint { endpoint:target.endpoint.clone(), direct_addresses:Vec::new(), relay_url:None };
@@ -481,7 +481,7 @@ pub(super) fn network_changed(inner: &Inner) -> Result<()> {
     Ok(())
 }
 
-async fn refresh_on(inner: Arc<Inner>, endpoint: &Endpoint, forced: bool) -> Result<()> {
+async fn refresh_on(inner: Arc<Inner>, endpoint: &Dialer, forced: bool) -> Result<()> {
     let _syncing = inner.membership.syncing.lock().await;
     if !forced && inner.membership.unavailable.load(Ordering::Relaxed) { return Ok(()); }
     let targets = {
@@ -537,7 +537,7 @@ fn next_sync_delay(inner: &Inner) -> Result<Option<Duration>> {
         .min())
 }
 
-pub(super) async fn run(inner: Arc<Inner>, endpoint: Endpoint) {
+pub(super) async fn run(inner: Arc<Inner>, endpoint: Dialer) {
     loop {
         // Sleep until useful work is due. Admission, roster and OS network
         // changes keep their immediate Notify wakeup even while idle.

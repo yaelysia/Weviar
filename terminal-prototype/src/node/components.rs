@@ -383,6 +383,7 @@ pub fn open_terminal(command: &[String]) -> Result<Value> {
         }
         if session != 0 {
             Command::new(&command[0])
+                .env("WEVIAR_TRAFFIC","interactive")
                 .args(&command[1..])
                 .creation_flags(0x10)
                 .spawn()?;
@@ -409,7 +410,7 @@ pub fn open_terminal(command: &[String]) -> Result<Value> {
         ] {
             if let Some(bin) = executable(name) {
                 let mut cmd = Command::new(bin);
-                cmd.arg(flag).args(command);
+                cmd.env("WEVIAR_TRAFFIC","interactive").arg(flag).args(command);
                 launch_terminal(&mut cmd)?;
                 launched = true;
                 break;
@@ -427,7 +428,7 @@ pub fn terminal_command(command: &[String], op: &str) -> Result<Value> {
         !command.is_empty() && matches!(op, "list" | "new" | "close"),
         "终端操作无效。"
     );
-    let data = super::update::output(Command::new(&command[0]).args(&command[1..]), 30, 4 << 20)?;
+    let data = super::update::output(Command::new(&command[0]).env("WEVIAR_TRAFFIC","interactive").args(&command[1..]), 30, 4 << 20)?;
     terminal_reply(op, &data)
 }
 

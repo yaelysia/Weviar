@@ -9,9 +9,9 @@ pub(in crate::node) fn descriptor_path(state: &Path) -> PathBuf {
     state.join("network-broker-v1")
 }
 
-fn parse(text: &str) -> Option<(u16, [u8; 32])> {
+fn parse(text: &str) -> Option<(u16, [u8; 32], bool)> {
     let mut fields = text.split_whitespace();
-    if fields.next()? != "WVN1" { return None; }
+    let priorities = match fields.next()? { "WVN1" => false, "WVN2" => true, _ => return None };
     let port: u16 = fields.next()?.parse().ok()?;
     let token = fields.next()?;
     if port == 0 || token.len() != 64 || fields.next().is_some() ||
@@ -20,10 +20,10 @@ fn parse(text: &str) -> Option<(u16, [u8; 32])> {
     for (i, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&token[i * 2..i * 2 + 2], 16).ok()?;
     }
-    Some((port, bytes))
+    Some((port, bytes, priorities))
 }
 
-fn descriptor(state: &Path) -> Option<(u16, [u8; 32])> {
+fn descriptor(state: &Path) -> Option<(u16, [u8; 32], bool)> {
     let mut text = String::new();
     File::open(descriptor_path(state)).ok()?.take(257).read_to_string(&mut text).ok()?;
     if text.len() > 256 { return None; }
@@ -35,8 +35,25 @@ pub(in crate::node) fn remaining(deadline: Instant) -> Result<Duration> {
         .context("织域连接已超时。")
 }
 
-fn begin(state: &Path, target: &str, deadline: Instant) -> Result<Option<TcpStream>> {
-    let Some((port, token)) = descriptor(state) else { return Ok(None); };
+#[derive(Clone,Copy)]
+pub(crate) enum Class { Interactive, Normal, Bulk }
+
+impl Class {
+    fn magic(self) -> &'static [u8;4] {
+        match self { Self::Interactive => b"WVH1", Self::Normal => b"WVN1", Self::Bulk => b"WVB1" }
+    }
+
+    pub(crate) fn ssh() -> Self {
+        match std::env::var("WEVIAR_TRAFFIC").as_deref() {
+            Ok("bulk") => Self::Bulk,
+            Ok("interactive") => Self::Interactive,
+            _ => Self::Normal,
+        }
+    }
+}
+
+fn begin(state: &Path, target: &str, deadline: Instant, class: Class) -> Result<Option<TcpStream>> {
+    let Some((port, token, supports_class)) = descriptor(state) else { return Ok(None); };
     ensure!(target.len() == 64 && target.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "织域设备地址无效。");
     let Ok(mut stream) = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(),
@@ -47,7 +64,7 @@ fn begin(state: &Path, target: &str, deadline: Instant) -> Result<Option<TcpStre
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(remaining(deadline)?))?;
     let mut header = [0u8; 104];
-    header[..4].copy_from_slice(b"WVN1");
+    header[..4].copy_from_slice(if supports_class { class.magic() } else { b"WVN1" });
     header[4..36].copy_from_slice(&token);
     header[36..100].copy_from_slice(target.as_bytes());
     let millis = remaining(deadline)?.as_millis().clamp(1, u32::MAX as u128) as u32;
@@ -64,9 +81,10 @@ fn accepted(ack: [u8; 3]) -> Result<(u8, bool)> {
     Ok((ack[1], ack[2] == b'1'))
 }
 
-pub(in crate::node) fn open(state: &Path, target: &str, deadline: Instant)
+pub(in crate::node) fn open(state: &Path, target: &str, deadline: Instant, class: Class, observe: impl FnOnce(&TcpStream) -> Result<()>)
     -> Result<Option<(TcpStream, u8, bool)>> {
-    let Some(mut stream) = begin(state, target, deadline)? else { return Ok(None) };
+    let Some(mut stream) = begin(state, target, deadline, class)? else { return Ok(None) };
+    observe(&stream)?;
     stream.set_read_timeout(Some(remaining(deadline)?))?;
     let mut ack = [0u8; 3];
     stream.read_exact(&mut ack).context("常驻网络端点未完成连接。")?;
@@ -77,11 +95,11 @@ pub(in crate::node) fn open(state: &Path, target: &str, deadline: Instant)
 
 /// Only local file, socket ownership and header setup run on a blocking thread.
 /// Dropping the async ACK wait closes the socket and cancels the broker dial.
-pub(crate) async fn open_native(state: &Path, target: &str, deadline: tokio::time::Instant)
+pub(crate) async fn open_native(state: &Path, target: &str, deadline: tokio::time::Instant, class: Class)
     -> Result<Option<(tokio::net::TcpStream, u8, bool)>> {
     use tokio::io::AsyncReadExt;
     let (state, target) = (state.to_owned(), target.to_owned());
-    let start = tokio::task::spawn_blocking(move || begin(&state, &target, deadline.into_std()));
+    let start = tokio::task::spawn_blocking(move || begin(&state, &target, deadline.into_std(), class));
     let Some(stream) = tokio::time::timeout_at(deadline, start).await??? else { return Ok(None) };
     stream.set_nonblocking(true)?;
     let mut stream = tokio::net::TcpStream::from_std(stream)?;
@@ -98,8 +116,9 @@ mod tests {
     #[test]
     fn descriptor_is_versioned_and_bounded() {
         let token = "ab".repeat(32);
-        assert_eq!(parse(&format!("WVN1 1234 {token}\n")), Some((1234, [0xab; 32])));
-        assert!(parse(&format!("WVN2 1234 {token}")).is_none());
+        assert_eq!(parse(&format!("WVN1 1234 {token}\n")), Some((1234, [0xab; 32], false)));
+        assert_eq!(parse(&format!("WVN2 1234 {token}")), Some((1234,[0xab;32],true)));
+        assert!(parse(&format!("WVN3 1234 {token}")).is_none());
         assert!(parse(&format!("WVN1 0 {token}")).is_none());
         assert!(parse(&format!("WVN1 1234 {token} extra")).is_none());
         assert!(parse(&format!("WVN1 1234 {}", "g".repeat(64))).is_none());
@@ -107,17 +126,23 @@ mod tests {
 
     #[test]
     fn same_account_broker_keeps_application_bytes_separate() -> Result<()> {
+        broker_roundtrip("WVN1",Class::Bulk,b"WVN1")?;
+        broker_roundtrip("WVN2",Class::Interactive,b"WVH1")?;
+        broker_roundtrip("WVN2",Class::Bulk,b"WVB1")
+    }
+
+    fn broker_roundtrip(version:&str,class:Class,magic:&'static [u8;4]) -> Result<()> {
         use std::net::{Shutdown, TcpListener};
         let temp = tempfile::tempdir()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
-        std::fs::write(descriptor_path(temp.path()), format!("WVN1 {port} {}\n", "ab".repeat(32)))?;
+        std::fs::write(descriptor_path(temp.path()), format!("{version} {port} {}\n", "ab".repeat(32)))?;
         let server = std::thread::spawn(move || -> Result<()> {
             let (mut socket, _) = listener.accept()?;
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
             let mut request = [0u8; 104];
             socket.read_exact(&mut request)?;
-            assert_eq!(&request[..4], b"WVN1");
+            assert_eq!(&request[..4], magic);
             assert_eq!(&request[4..36], &[0xab; 32]);
             assert_eq!(&request[36..100], "a".repeat(64).as_bytes());
             assert!(u32::from_be_bytes(request[100..].try_into().unwrap()) <= 3000);
@@ -131,7 +156,7 @@ mod tests {
         });
         let result = (|| -> Result<()> {
             let (mut socket, route, reused) = open(temp.path(), &"a".repeat(64),
-                Instant::now() + Duration::from_secs(3))?.context("broker not available")?;
+                Instant::now() + Duration::from_secs(3), class, |_| Ok(()))?.context("broker not available")?;
             assert_eq!(route, b'D');
             assert!(reused);
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -150,7 +175,7 @@ mod tests {
     #[test]
     fn missing_broker_keeps_legacy_path() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        assert!(open(temp.path(), &"a".repeat(64), Instant::now() + Duration::from_secs(1))?.is_none());
+        assert!(open(temp.path(), &"a".repeat(64), Instant::now() + Duration::from_secs(1), Class::Bulk, |_| Ok(()))?.is_none());
         Ok(())
     }
 }

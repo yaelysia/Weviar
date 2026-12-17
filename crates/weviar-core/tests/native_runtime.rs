@@ -400,6 +400,92 @@ fn simultaneous_cold_reads_share_one_handshake_and_expired_http_uses_a_new_strea
 #[path = "../examples/native_lab/storage.rs"]
 mod files;
 
+#[path = "path_study/mod.rs"]
+mod path_study;
+
+#[test]
+fn withdrawing_a_blocked_read_keeps_the_sibling_and_transport_alive() {
+    use tokio::io::AsyncReadExt;
+    use weviar_core::storage::{DataOperation, DataRequest, DataState, ObjectRef};
+    let dir = tempfile::tempdir().unwrap();
+    let (left, right, target) = direct_pair(&dir);
+    let root = files::register(&right, dir.path(), target.member.clone()).unwrap();
+    let mut object: ObjectRef = serde_json::from_value(root["root"].clone()).unwrap();
+    let size = 256 * 1024;
+    object.object_id = files::seed(dir.path(), "input", size).unwrap()["object_id"].as_str().unwrap().into();
+    let request = |name: &str| DataRequest::new(name.into(), DataOperation::Read {
+        object: object.clone(), offset: 0, length: Some(size),
+    }, Duration::from_secs(10));
+    // Losing an unused offer must not dial. Withdrawal is never a way to
+    // represent the result of a remote mutation.
+    let unused = tokio::sync::oneshot::channel().1;
+    assert!(left.data_get_cancellable(target.clone(), request("unused"),
+        Box::new(tokio::io::sink()), unused).unwrap().is_none());
+    let write = DataRequest::new("write".into(), DataOperation::Write {
+        intent_id: "intent".into(), offset: 0, length: Some(size),
+    }, Duration::from_secs(10));
+    assert!(left.data_get_cancellable(target.clone(), write, Box::new(tokio::io::sink()),
+        tokio::sync::oneshot::channel().1).is_err());
+    let (cancel, signal) = tokio::sync::oneshot::channel();
+    let (extra, mut rx) = tokio::io::duplex(1);
+    let (normal, mut body) = tokio::io::duplex(4096);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    thread::scope(|scope| {
+        let primary = scope.spawn(|| left.data_get(target.clone(), request("original"), Box::new(normal)));
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(4), body.read_u8()).await.unwrap().unwrap() });
+        let helper = scope.spawn(|| left.data_get_cancellable(target.clone(), request("optional"), Box::new(extra), signal));
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(4), rx.read_u8()).await.unwrap().unwrap() });
+        cancel.send(()).unwrap();
+        assert!(helper.join().unwrap().unwrap().is_none());
+        assert!(!primary.is_finished());
+        let count = rt.block_on(tokio::io::copy(&mut body, &mut tokio::io::sink())).unwrap();
+        assert_eq!(count + 1, size);
+        assert_eq!(primary.join().unwrap().unwrap().state, DataState::Completed);
+    });
+    let after = left.data_get(target, request("following"), Box::new(tokio::io::sink())).unwrap();
+    assert_eq!(after.bytes_transferred, size);
+    let status: Value = serde_json::from_str(&left.status().unwrap()).unwrap();
+    assert!(!status["connection_diagnostics"].as_array().unwrap().iter()
+        .any(|entry| matches!(entry["request_id"].as_str(), Some("unused" | "write"))));
+    for id in ["optional", "following"] {
+        let trace = status["connection_diagnostics"].as_array().unwrap().iter()
+            .find(|entry| entry["request_id"] == id).unwrap();
+        assert!(trace["steps"].as_array().unwrap().iter().any(|step| step["phase"] == "quic_reused"));
+    }
+}
+
+// Only the original call supplies an address. Both runtimes then go away.
+// No relay, external lookup, shared connection or address is available to the caller.
+#[test]
+fn paired_nodes_reconnect_without_lookup_after_both_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (left,right,mut target) = direct_pair(&dir);
+    // A multi-homed runner may also advertise public addresses, which are
+    // intentionally excluded from persistent local hints.
+    let first = target.direct_addresses.iter().find(|addr| {
+        addr.parse::<std::net::SocketAddr>().is_ok_and(|addr| match addr.ip() {
+            std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
+            std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
+        })
+    }).expect("local test interface").clone();
+    target.direct_addresses = vec![first];
+    assert_direct_status(&call(&left,&target,"first-contact"),&target.member);
+    target.direct_addresses.clear();
+    left.stop().unwrap();
+    right.stop().unwrap();
+    drop((left,right));
+    let reopen = |name:&str| {
+        let node = NativeNode::open(dir.path().join(name).to_str().unwrap(), name).unwrap();
+        node.start(r#"{"direct_only":true}"#).unwrap();
+        node
+    };
+    let _receiver = reopen("receiver");
+    let sender = reopen("sender");
+    let reply = call(&sender,&target,"after-both-restart");
+    assert_eq!(reply["response"]["status"],"ok","{:?}",reply["response"]["error"]["code"]);
+    assert_direct_status(&reply,&target.member);
+}
+
 #[test]
 fn blocked_file_consumer_allows_another_file_and_control_and_drops_only_its_stream() {
     use tokio::io::AsyncReadExt;

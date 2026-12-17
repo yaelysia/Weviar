@@ -10,6 +10,11 @@ use serde_json::{json, Value};
 use std::{io, net::SocketAddr, pin::Pin, task::{Context as TaskContext, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use futures_util::StreamExt as LanStreamExt;
+
+#[path = "lan_hints.rs"]
+mod lan_hints;
+pub(crate) use lan_hints::Dialer;
 
 pub const MULTI_ALPN: &[u8] = b"/weviar/pigeons/1";
 pub const PIGEONS_ALPN: &[u8] = b"/pigeons/0";
@@ -56,13 +61,21 @@ impl DialHint {
 /// minimal preset as well as disabled relays: disabling relays alone on N0 would
 /// still publish/resolve addresses using external lookup services.
 pub async fn bind(secret: [u8; 32], direct_only: bool) -> Result<Endpoint> {
+    Ok(configured(secret, direct_only)?.bind().await?)
+}
+
+pub(crate) async fn bind_node(secret: [u8; 32], direct_only: bool, dir: &std::path::Path) -> Result<Dialer> {
+    lan_hints::bind(dir, SecretKey::from_bytes(&secret).public(), || configured(secret,direct_only)).await
+}
+
+fn configured(secret: [u8; 32], direct_only: bool) -> Result<iroh::endpoint::Builder> {
     let builder = if direct_only {
         Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
     } else {
         relay_proxy(Endpoint::builder(presets::N0), std::env::var_os("WEVIAR_RELAY_PROXY"))?
     };
-    Ok(builder.secret_key(SecretKey::from_bytes(&secret)).alpns(vec![MULTI_ALPN.to_vec(), PIGEONS_ALPN.to_vec()])
-        .bind().await?)
+    Ok(builder.transport_config(lan_hints::transport())
+        .secret_key(SecretKey::from_bytes(&secret)).alpns(vec![MULTI_ALPN.to_vec(), PIGEONS_ALPN.to_vec()]))
 }
 
 // Explicit opt-in: generic HTTP_PROXY settings do not change node connectivity.
@@ -91,17 +104,17 @@ pub async fn connect(endpoint: &Endpoint, hint: &DialHint) -> Result<(Connection
 /// Keep QUIC establishment separate from opening a stream so failures in the
 /// native header/TLS stages retain the actual authenticated connection paths.
 pub async fn dial(endpoint: &Endpoint, hint: &DialHint) -> Result<Connection> {
-    dial_observed(endpoint, hint, |_| {}).await
+    dial_observed(&Dialer::from(endpoint.clone()), hint, |_| {}).await
 }
 
-pub(crate) async fn dial_observed<F>(endpoint: &Endpoint, hint: &DialHint,
+pub(crate) async fn dial_observed<F>(endpoint: &Dialer, hint: &DialHint,
     observe: F) -> Result<Connection>
 where F: FnMut(DialObservation)
 {
     dial_protocol(endpoint, hint, false, observe).await
 }
 
-pub(crate) async fn dial_protocol(endpoint: &Endpoint, hint: &DialHint, multi: bool,
+pub(crate) async fn dial_protocol(endpoint: &Dialer, hint: &DialHint, multi: bool,
     mut observe: impl FnMut(DialObservation)) -> Result<Connection>
 {
     let address = hint.endpoint_addr()?;
@@ -120,7 +133,7 @@ pub(crate) async fn dial_protocol(endpoint: &Endpoint, hint: &DialHint, multi: b
     let (protocol, options) = if multi {
         (MULTI_ALPN, iroh::endpoint::ConnectOptions::new().with_additional_alpns(vec![PIGEONS_ALPN.to_vec()]))
     } else { (PIGEONS_ALPN, Default::default()) };
-    let connecting = endpoint.connect_with_opts(address, protocol, options).await?;
+    let connecting = endpoint.begin(address, protocol, options).await?;
     observe(DialObservation::Phase("iroh_handshake"));
     observe(DialObservation::KnownAddresses(
         known_addresses(endpoint, expected, "before_handshake").await));
@@ -302,7 +315,8 @@ mod diagnostic_tests {
                 let hint = DialHint { endpoint: receiver.id().to_string(), relay_url: None,
                     direct_addresses: receiver.addr().ip_addrs().map(ToString::to_string).collect() };
                 let accept = async { receiver.accept().await.unwrap().await.unwrap() };
-                let (client,server) = tokio::join!(dial_protocol(sender,&hint,offer_multi,|_|{}),accept);
+                let dialer = Dialer::from(sender.clone());
+                let (client,server) = tokio::join!(dial_protocol(&dialer,&hint,offer_multi,|_|{}),accept);
                 assert_eq!(client.unwrap().alpn(), PIGEONS_ALPN);
                 assert_eq!(server.alpn(), PIGEONS_ALPN);
             }).await?;

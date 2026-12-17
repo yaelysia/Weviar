@@ -6,11 +6,96 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
+use std::fs::{File, OpenOptions};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(super) const MAGIC: [u8; 4] = *b"WVR1";
 const HANDSHAKE: Duration = Duration::from_secs(super::RELAY_HANDSHAKE_SECS);
+// Expire an optional dial before the range worker abandons a silent read.
+// Ordinary fallback paths still have their full connection budget.
+pub(super) const SPARE_HANDSHAKE: Duration = Duration::from_secs(3);
+
+fn marker(state: &Path, name: &str) -> io::Result<File> {
+    OpenOptions::new().create(true).truncate(false).read(true).write(true).open(state.join("mesh").join(name))
+}
+
+pub(crate) fn foreground_activity(state: &Path) -> Option<File> {
+    let file = marker(state, "foreground.lock").ok()?;
+    // An exclusive holder only does an instantaneous availability check.
+    // Missing a registration here would hide activity for the whole transfer.
+    file.lock_shared().ok()?;
+    Some(file)
+}
+
+pub(super) fn free_of_transfers(state: &Path) -> bool {
+    let Ok(file) = marker(state, "foreground.lock") else { return false; };
+    file.try_lock().is_ok()
+}
+
+fn quiet(state: &Path) -> bool {
+    match std::fs::metadata(state.join("mesh/ssh-activity")) {
+        Ok(meta) => meta.modified().ok().and_then(|s|s.elapsed().ok()).is_some_and(|d| d >= Duration::from_secs(1)),
+        Err(e) => e.kind()==io::ErrorKind::NotFound,
+    }
+}
+
+fn idle(state: &Path) -> bool { free_of_transfers(state) && quiet(state) }
+
+// A short SSH interaction may end before a new stream could even be
+// established. Stop consuming the bulk response so flow control propagates
+// upstream. A sustained transfer still takes the slot back immediately.
+pub(super) struct SpareReader<'a,R> {
+    pub input: &'a mut R,
+    pub state: &'a Path,
+    pub next: Instant,
+}
+impl<R: Read> Read for SpareReader<'_,R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.next {
+            let until = Instant::now()+Duration::from_secs(2);
+            while !quiet(self.state) {
+                if Instant::now() >= until || !free_of_transfers(self.state) {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut,"中转设备恢复本地工作。"));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            self.next = Instant::now()+Duration::from_millis(100);
+        }
+        self.input.read(buffer)
+    }
+}
+
+fn spare_slot(state: &Path, ordinary: &AtomicUsize, wait: Duration) -> Result<File> {
+    let slot = marker(state, "spare-relay.lock")?;
+    ensure!(slot.try_lock().is_ok(), "中转设备正在工作。");
+    // Only one authenticated optional request may wait. This holds no
+    // foreground permit, does not dial the target and lets the owner offer
+    // capacity as soon as a short burst finishes. The original never waits.
+    let until = Instant::now() + wait;
+    while ordinary.load(Ordering::Acquire) != 0 || !idle(state) {
+        ensure!(Instant::now() < until, "中转设备正在工作。");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(slot)
+}
+
+// Open but idle SSH control connections are common. Observe actual traffic,
+// not the lifetime of the process. Failure to record a hint must not block SSH.
+pub(super) struct Activity {
+    file: Option<File>,
+    last: Option<Instant>,
+}
+impl Activity {
+    pub(super) fn new(state: &Path) -> Self {
+        Self { file: marker(state,"ssh-activity").ok(), last: None }
+    }
+    pub(super) fn observe(&mut self) {
+        if self.last.is_some_and(|t|t.elapsed()<Duration::from_millis(500)) { return; }
+        self.last=Some(Instant::now());
+        if let Some(file)=&self.file { let _=file.set_modified(SystemTime::now()); }
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +124,8 @@ struct Route {
     relay: Member,
     destination: Member,
     nonce: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    spare: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -62,14 +149,9 @@ fn forward_frame(input: &mut impl Read, output: &mut impl Write, limit: usize) -
     Ok(())
 }
 
-pub(super) fn open(state: &Path, source: &mesh::Profile, relay: &mesh::Profile, target: &mesh::Profile) -> Result<Flight> {
-    open_for(state, source, relay, target, HANDSHAKE, None)
-}
-
-pub(super) fn open_for(state: &Path, source: &mesh::Profile, relay: &mesh::Profile, target: &mesh::Profile,
-    timeout: Duration, until: Option<Instant>) -> Result<Flight> {
-    let mut flight = Flight::connect_before(state, &relay.endpoint, timeout.min(HANDSHAKE), until)?;
-    let route = Route { source: source.into(), relay: relay.into(), destination: target.into(), nonce: wire::nonce()? };
+pub(super) fn handshake(state: &Path, source: &mesh::Profile, relay: &mesh::Profile,
+    target: &mesh::Profile, mut flight: Flight, spare: bool) -> Result<Flight> {
+    let route = Route { source: source.into(), relay: relay.into(), destination: target.into(), nonce: wire::nonce()?, spare };
     let input = flight.input.as_mut().context("中转连接缺少输入。")?;
     input.write_all(&MAGIC)?;
     wire::write(input, &route, wire::HEADER_LIMIT)?;
@@ -126,9 +208,21 @@ impl Gateway {
         wire::write(&mut socket, &Challenge { nonce: nonce.clone(), signature }, wire::HEADER_LIMIT)?;
         let signature: String = wire::read(&mut socket, wire::HEADER_LIMIT)?;
         mesh::verify(&source.member, &transcript("source", &route, &nonce)?, &signature)?;
-        let count = self.relaying.fetch_add(1, Ordering::AcqRel);
-        let _permit = Permit(&self.relaying);
-        ensure!(count < 12 && !self.closed.load(Ordering::Acquire), "中转设备暂时没有空闲连接。");
+        ensure!(!self.closed.load(Ordering::Acquire), "中转设备正在退出。");
+        let (_permit, _activity) = if route.spare {
+            ensure!(local.ssh_access.is_some() && source.ssh_access.is_some() && target.ssh_access.is_some(),
+                "空闲中转只支持 SSH 成员。");
+            let slot = spare_slot(&self.state, &self.relaying, Duration::from_secs(2))?;
+            ensure!(!self.closed.load(Ordering::Acquire)
+                && mesh::enrollments_active(&self.state, &local, source)?
+                && mesh::enrollments_active(&self.state, &local, target)?, "中转授权已变化。");
+            (None, Some(slot))
+        } else {
+            let count = self.relaying.fetch_add(1, Ordering::AcqRel);
+            let permit = Permit(&self.relaying);
+            ensure!(count < 12, "中转设备暂时没有空闲连接。");
+            (Some(permit), foreground_activity(&self.state))
+        };
         wire::write(&mut socket, &true, 16)?;
 
         let mut prefix = [0; 4];
@@ -137,7 +231,10 @@ impl Gateway {
             "中转仅接受成员 SSH 或原生通道。");
         let frame: serde_json::Value = wire::read(&mut socket, wire::HEADER_LIMIT)?;
         let native = validate_inner(prefix, &frame, source, target)?;
-        let mut flight = Flight::connect_for(&self.state, &target.endpoint, HANDSHAKE)?;
+        ensure!(!route.spare || (!native && idle(&self.state)), "空闲中转已取消。");
+        let mut flight = if route.spare {
+            Flight::connect_spare(&self.state, &target.endpoint, SPARE_HANDSHAKE)?
+        } else { Flight::connect_for(&self.state, &target.endpoint, HANDSHAKE)? };
         let input = flight.input.as_mut().context("中转目标缺少输入。")?;
         input.write_all(&prefix)?;
         wire::write(input, &frame, wire::HEADER_LIMIT)?;
@@ -157,8 +254,9 @@ impl Gateway {
                 incarnation: source.incarnation.clone(), socket: socket.try_clone()?, sshd: None, member_relay: true, native: false });
         }
         let _stream = ProjectStream { gateway: self, id };
-        flight.watch_members(&self.state, &local, target, Some(source));
-        flight.forward(socket)
+        let spare_input = if route.spare { Some(socket.try_clone()?) } else { None };
+        flight.watch_members(&self.state, &local, target, Some(source), spare_input);
+        flight.forward(socket, route.spare.then_some(&self.state))
     }
 }
 
@@ -176,9 +274,48 @@ mod tests {
     }
 
     #[test]
+    fn spare_slot_is_exclusive_but_does_not_lock_out_regular_work() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path();
+        std::fs::create_dir(state.join("mesh"))?;
+        let ordinary = AtomicUsize::new(1);
+        assert!(spare_slot(state,&ordinary,Duration::ZERO).is_err());
+        ordinary.store(0,Ordering::Release);
+        let slot = spare_slot(state,&ordinary,Duration::ZERO)?;
+        assert!(spare_slot(state,&ordinary,Duration::ZERO).is_err());
+        let normal = foreground_activity(state).unwrap();
+        assert!(!idle(state));
+        drop(slot);
+        assert!(spare_slot(state,&ordinary,Duration::ZERO).is_err());
+        drop(normal);
+        let mut control = Activity::new(state);
+        control.observe();
+        assert!(!idle(state));
+        // A live but quiet persistent control stream stops reserving the link.
+        control.file.as_ref().unwrap().set_modified(SystemTime::now()-Duration::from_secs(3))?;
+        assert!(spare_slot(state,&ordinary,Duration::ZERO).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn spare_is_signed_and_cannot_be_downgraded_to_an_ordinary_route() -> Result<()> {
+        let mut route = Route { source:(&profile(1)).into(), relay:(&profile(2)).into(),
+            destination:(&profile(3)).into(), nonce:"41".repeat(32), spare:false };
+        let plain = serde_json::to_vec(&route)?;
+        assert!(!serde_json::from_slice::<Route>(&plain)?.spare);
+        let normal = transcript("source",&route,"challenge")?;
+        route.spare = true;
+        let bytes = serde_json::to_vec(&route)?;
+        assert!(serde_json::from_slice::<Route>(&bytes)?.spare);
+        assert_ne!(normal,transcript("source",&route,"challenge")?);
+        assert!(serde_json::from_slice::<RelayRoute>(&bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn native_route_is_exact_and_preserves_the_existing_relay_transcript() {
         let (source, relay, target) = (profile(1), profile(2), profile(3));
-        let route = Route {source:(&source).into(), relay:(&relay).into(), destination:(&target).into(), nonce:"41".repeat(32)};
+        let route = Route {source:(&source).into(), relay:(&relay).into(), destination:(&target).into(), nonce:"41".repeat(32),spare:false};
         let portable = RelayRoute {source:MemberRef::from(&source), relay:MemberRef::from(&relay),
             destination:MemberRef::from(&target), nonce:route.nonce.clone()};
         assert_eq!(transcript("source", &route, "challenge").unwrap(),

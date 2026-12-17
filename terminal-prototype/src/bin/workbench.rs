@@ -160,7 +160,15 @@ fn ssh(
         Err(command.exec())
     }
     #[cfg(windows)]
-    command.status()
+    {
+        use std::io::IsTerminal;
+        // Keep attach, interactive SSH and CLI users on their own console.
+        // A relay connected exclusively to pipes needs no local terminal.
+        if !interactive && !io::stdin().is_terminal() && !io::stdout().is_terminal() && !io::stderr().is_terminal() {
+            node::transport::quiet(&mut command);
+        }
+        command.status()
+    }
 }
 
 fn offers_codex(peer: &Device<'_>) -> bool {

@@ -17,6 +17,35 @@ pub(super) struct Slot {
     used: AtomicU64,
 }
 
+// A locally open QUIC connection can outlive the route to the peer. Only
+// retire the cached reference when setup of a fresh stream fails or times out.
+// In-flight sibling streams own their handles and must not be interrupted.
+pub(super) struct Reuse<'a> {
+    slot: &'a Slot,
+    network: u64,
+    id: usize,
+    confirmed: bool,
+    withdrawn: Option<&'a AtomicBool>,
+}
+
+impl Reuse<'_> {
+    pub(super) fn confirm(mut self) {
+        self.confirmed = true;
+    }
+}
+
+impl Drop for Reuse<'_> {
+    fn drop(&mut self) {
+        if self.confirmed || self.withdrawn.is_some_and(|flag| flag.load(Ordering::Relaxed)) { return; }
+        let mut link = self.slot.link.lock().unwrap();
+        if link.as_ref().is_some_and(|(conn, _, network)| {
+            *network == self.network && conn.stable_id() == self.id
+        }) {
+            link.take();
+        }
+    }
+}
+
 impl Links {
     pub(super) fn slot(
         &self,
@@ -92,13 +121,16 @@ impl Slot {
         self.failures.fetch_add(1, Ordering::Release);
     }
 
-    pub(super) fn reuse(&self, network: u64) -> Option<(Connection, Option<MemberRef>)> {
+    pub(super) fn reuse<'a>(&'a self, network: u64, withdrawn: Option<&'a AtomicBool>)
+        -> Option<(Connection, Option<MemberRef>, Reuse<'a>)> {
         self.link
             .lock()
             .unwrap()
             .as_ref()
             .filter(|(c, _, generation)| *generation == network && c.close_reason().is_none())
-            .map(|(c, via, _)| (c.clone(), via.clone()))
+            .map(|(c, via, _)| (c.clone(), via.clone(), Reuse {
+                slot: self, network, id: c.stable_id(), confirmed: false, withdrawn,
+            }))
     }
 
     pub(super) fn remember(&self, connection: &Connection, via: Option<MemberRef>, network: u64) {
@@ -122,6 +154,47 @@ pub(super) fn close_legacy(connection: &Connection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A timed-out setup releases the route for redial. A concurrent stream
+    // can still send bytes, and a late failure cannot retire a newer route.
+    #[tokio::test]
+    async fn unfinished_reuse_discards_only_the_old_cache_entry() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let client = iroh_transport::bind([10;32], true).await?;
+            let server = iroh_transport::bind([11;32], true).await?;
+            let target = CallTarget {
+                member: MemberRef { endpoint: server.id().to_string(), member: "a".repeat(64), incarnation: "b".repeat(32) },
+                direct_addresses: vec![], relay_url: None, via_member: None,
+            };
+            let slot = Links::default().slot(1,&target,false,"peer")?;
+            let (outbound, inbound) = tokio::join!(
+                client.connect(server.addr(), iroh_transport::MULTI_ALPN),
+                async {server.accept().await.unwrap().await}
+            );
+            let (conn, peer) = (outbound?, inbound?);
+            slot.remember(&conn, None, 1);
+            let (mut writer, _reader) = conn.open_bi().await?;
+            let withdrawn = AtomicBool::new(false);
+            let optional = slot.reuse(1, Some(&withdrawn)).unwrap();
+            withdrawn.store(true, Ordering::Relaxed);
+            drop(optional);
+            let (_,_,late) = slot.reuse(1,None).unwrap();
+            drop(slot.reuse(1,None).unwrap());
+            assert!(slot.reuse(1,None).is_none());
+            writer.write_all(b"ok").await?;
+            let (_,mut reader) = peer.accept_bi().await?;
+            let mut data = [0;2];
+            reader.read_exact(&mut data).await?;
+            assert_eq!(data,*b"ok");
+            slot.remember(&conn,None,2);
+            drop(late);
+            slot.reuse(2,None).unwrap().2.confirm();
+            assert!(slot.reuse(2,None).is_some());
+            client.close().await;
+            server.close().await;
+            Ok::<_,anyhow::Error>(())
+        }).await?
+    }
 
     #[tokio::test]
     async fn failed_round_releases_waiters_and_cancellation_does_not_poison_next_dial() {

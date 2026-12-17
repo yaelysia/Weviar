@@ -35,6 +35,34 @@ impl NativeFd {
         Ok(ReadStream {reader,length})
     }
     #[cfg(unix)]
+    pub async fn into_verified_append(self, offset:u64, expected:&str) -> Result<WriteStream,RpcError> {
+        use sha2::{Digest,Sha256};
+        use tokio::io::{AsyncReadExt,AsyncSeekExt};
+        let length = self.length;
+        let conflict = || RpcError::before(ErrorCode::Conflict,"续写文件长度或已有内容不匹配。");
+        if offset == 0 || self.offset != offset { return Err(conflict()); }
+        let unix::Stream::File(mut file) = unix::take(self)? else { return Err(conflict()); };
+        if file.metadata().await.map_err(failure)?.len() != offset { return Err(conflict()); }
+        file.rewind().await.map_err(failure)?;
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0u8;128*1024];
+        let mut left = offset;
+        while left != 0 {
+            let n = left.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..n]).await.map_err(failure)?;
+            hash.update(&buffer[..n]);
+            left -= n as u64;
+        }
+        if format!("{:x}",hash.finalize()) != expected || file.metadata().await.map_err(failure)?.len()!=offset {
+            return Err(conflict());
+        }
+        Ok(WriteStream {writer:Box::new(unix::BoundedWriter {stream:unix::Stream::File(file),remaining:length})})
+    }
+    #[cfg(not(unix))]
+    pub async fn into_verified_append(self,_offset:u64,_expected:&str) -> Result<WriteStream,RpcError> {
+        Err(failure("此平台不接受 Android FD。"))
+    }
+    #[cfg(unix)]
     pub fn into_writer(self) -> Result<WriteStream,RpcError> {
         let length=self.length;
         let stream=unix::take(self)?;
@@ -134,4 +162,21 @@ mod unix {
         fn poll_flush(self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<io::Result<()>> {Pin::new(&mut self.get_mut().stream).poll_flush(cx)}
         fn poll_shutdown(self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<io::Result<()>> {Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)}
     }
+}
+
+#[cfg(all(unix,test))]
+#[tokio::test]
+async fn resume_validates_prefix_before_writing_on_the_same_fd() {
+    use std::os::fd::IntoRawFd;
+    use sha2::{Digest,Sha256};
+    use tokio::io::AsyncWriteExt;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), b"start").unwrap();
+    let fd = || NativeFd {fd:tmp.reopen().unwrap().into_raw_fd(),offset:5,length:Some(3)};
+    assert!(fd().into_verified_append(5, "bad").await.is_err());
+    assert_eq!(std::fs::read(tmp.path()).unwrap(),b"start");
+    let mut stream=fd().into_verified_append(5,&format!("{:x}",Sha256::digest(b"start"))).await.unwrap();
+    stream.writer.write_all(b"end").await.unwrap();
+    stream.writer.shutdown().await.unwrap();
+    assert_eq!(std::fs::read(tmp.path()).unwrap(),b"startend");
 }

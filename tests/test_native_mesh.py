@@ -591,6 +591,67 @@ class MeshTransportTest(unittest.TestCase):
             b.ssh_config(a)
 
     @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
+    def test_borrowed_ranges_survive_relay_departure_without_losing_the_original(self):
+        """The helper leaves after one committed tail. The same job must publish the exact file."""
+        rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as folder:
+            routes = Path(folder)
+            a, b, c = (MeshNode(self, routes, ch, autostart=False) for ch in 'abc')
+            for node in (a, b, c):
+                tool = node.home / 'rclone'
+                if node is b:
+                    # Keep the original reads alive long enough for a real SSH
+                    # tail to finish. No path is preselected by the fixture.
+                    tool.write_text(f'''#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+if args[0] == 'cat' and os.getenv('WEVIAR_RANGE_DOWNLOAD') == '1' and not os.getenv('WEVIAR_SPARE_RELAY'):
+    args.insert(1, '--bwlimit=3M')
+os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
+''')
+                    tool.chmod(0o700)
+                else:
+                    tool.symlink_to(rclone)
+                (node.home / 'rclone.conf').touch()
+                node.restart()
+            a.op('mesh-create')
+            for node in (b, c):
+                a.op('mesh-accept', code=node.op('mesh-join-request')['code'])
+            for receiver, peer in ((c, a), (b, c), (b, a)):
+                receiver.ssh_config(peer)
+            key = 'peer/' + a.endpoint
+            view = json.loads(b.await_get('/api/nodes', 200, lambda raw: any(
+                p['id'] == key and p['status'] == 'online' for p in json.loads(raw)['storage_devices'])))
+            peer = next(p for p in view['storage_devices'] if p['id'] == key)
+            original = a.home / 'exclusive-source.bin'
+            destination = b.home / 'received'
+            destination.mkdir()
+            target = destination / original.name
+            with original.open('wb') as f:
+                for n in range(192):
+                    f.write(bytes([n]) * (1 << 20))
+            job = b.op('storage-copy', source=dict(source=key, connection=peer['connection'], path=str(original)),
+                       destination=dict(source='local', path=str(destination)), directory=False)['job']
+            observed = 0
+            deadline = time.monotonic() + 75
+            while time.monotonic() < deadline:
+                row = next(r for r in b.op('storage-status')['jobs'] if r['id'] == job)
+                if row['phase'] != 'running':
+                    break
+                if not observed and row.get('assisted_bytes'):
+                    self.assertFalse(target.exists())
+                    observed = row['assisted_bytes']
+                    (routes / 'block-b-c').touch()
+                time.sleep(.1)
+            self.assertGreater(observed, 0)
+            self.assertEqual(row['phase'], 'complete')
+            self.assertGreaterEqual(row['assisted_bytes'], observed)
+            with target.open('rb') as f:
+                for n in range(192):
+                    self.assertTrue(f.read(1 << 20) == bytes([n]) * (1 << 20))
+                self.assertFalse(f.read(1))
+
+    @unittest.skipUnless(os.environ.get('WEVIA_TEST_PAIRED_RCLONE'), 'requires the packaged Rclone')
     def test_segmented_transfer_recovers_through_member_relay(self):
         rclone = Path(os.environ['WEVIA_TEST_PAIRED_RCLONE']).resolve(strict=True)
         with tempfile.TemporaryDirectory() as folder:
@@ -610,7 +671,11 @@ if args[0] == 'cat' and any(arg.startswith('--offset=') for arg in args):
     offset = next(arg.split('=', 1)[1] for arg in args if arg.startswith('--offset='))
     with open({str(attempts)!r}, 'a') as log:
         log.write(offset + '\\n')
-    if offset != '0':
+    if offset == '0':
+        # Short first stream after a complete 32 MiB checkpoint and some
+        # extra bytes. The retry must not re-read the verified prefix.
+        args = ['--count=33554439' if arg.startswith('--count=') else arg for arg in args]
+    else:
         while not os.path.exists({str(proceed)!r}):
             time.sleep(.03)
 os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
@@ -635,9 +700,9 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             peer = next(p for p in snapshot['storage_devices'] if p['id'] == 'peer/' + a.endpoint)
             original = a.home / 'segments.bin'
             with original.open('wb') as file:
-                for part in range(4):
+                # Six checksum parts, three initial SFTP sessions.
+                for part in range(12):
                     file.write(bytes([part]) * (16 * 1024 * 1024))
-                file.write(b'tail')
             destination = b.home / 'received'
             destination.mkdir()
             (routes / 'block-b-a').touch()
@@ -679,7 +744,8 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             self.assertEqual(status()['mode'], 'segmented')
             offsets = attempts.read_text().splitlines()
             self.assertEqual(offsets.count('0'), 1)
-            self.assertEqual(len(set(offsets)), 3, 'the short tail must share an existing range')
+            self.assertEqual(set(map(int, offsets)), {0, 32 << 20, 64 << 20, 128 << 20},
+                             'resume at the first missing checksum part and keep the other sessions open')
             # Only a managed range going through the real proxy records
             # download timing. A directory probe cannot supply this sample.
             hints = json.loads((b.state / 'mesh' / f'routes-{a.endpoint}.json').read_text())

@@ -30,15 +30,16 @@ class NativePackageTest(unittest.TestCase):
             upstream = root / 'cached-upstream'
             upstream.mkdir()
             subprocess.run(['git', 'init', '--quiet', str(upstream)], check=True)
-            (upstream / 'version.txt').write_text('original\n', encoding='utf-8')
+            # Match the LF upstream checkout and vendor/pigeons/*.patch on Windows too.
+            (upstream / 'version.txt').write_bytes(b'original\n')
             subprocess.run(['git', '-C', str(upstream), 'add', '.'], check=True)
             subprocess.run(['git', '-C', str(upstream), '-c', 'user.name=Fixture',
                             '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture'], check=True)
             revision = subprocess.check_output(['git', '-C', str(upstream), 'rev-parse', 'HEAD'], text=True).strip()
             patch_dir = root / 'vendor/pigeons'
             patch_dir.mkdir(parents=True)
-            (patch_dir / 'relay-proxy.patch').write_text(
-                '--- a/version.txt\n+++ b/version.txt\n@@ -1 +1 @@\n-original\n+patched\n', encoding='utf-8')
+            (patch_dir / 'relay-proxy.patch').write_bytes(
+                b'--- a/version.txt\n+++ b/version.txt\n@@ -1 +1 @@\n-original\n+patched\n')
             binaries = root / 'binaries'
             binaries.mkdir()
             binary = root / 'output/network-pigeons-target/release/pigeons'

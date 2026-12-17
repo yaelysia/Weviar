@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, SystemTime, UNIX_EPOCH}};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, runtime::Runtime, sync::Mutex as AsyncMutex, task::{JoinHandle, JoinSet}, time::timeout};
+use tokio::{io::AsyncReadExt, runtime::Runtime, sync::Mutex as AsyncMutex, task::{JoinHandle, JoinSet}, time::timeout};
 
 mod diagnostics;
 mod links;
@@ -66,7 +66,7 @@ struct CachedConnection {
 
 struct Running {
     epoch: u64,
-    endpoint: Endpoint,
+    endpoint: iroh_transport::Dialer,
     server: JoinHandle<()>,
     membership_worker: JoinHandle<()>,
     direct_only: bool,
@@ -77,7 +77,7 @@ struct RunLease {
     direct_only: bool,
     network: u64,
     epoch: u64,
-    endpoint: Endpoint,
+    endpoint: iroh_transport::Dialer,
 }
 
 struct RosterState {
@@ -228,11 +228,11 @@ impl NativeNode {
             return self.status();
         }
         let endpoint = self.runtime.block_on(async {
-            timeout(Duration::from_secs(30), iroh_transport::bind(self.inner.endpoint_seed, options.direct_only))
+            timeout(Duration::from_secs(30), iroh_transport::bind_node(self.inner.endpoint_seed, options.direct_only, &self.inner.directory))
                 .await.context("原生 Endpoint 启动超时。")?
         })?;
         let epoch = self.inner.run_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        let server_endpoint = endpoint.clone();
+        let server_endpoint = endpoint.endpoint.clone();
         let inner = self.inner.clone();
         let server = self.runtime.spawn(async move { serve_endpoint(inner, server_endpoint, epoch).await; });
         let membership_worker = self.runtime.spawn(membership::run(self.inner.clone(), endpoint.clone()));
@@ -761,7 +761,7 @@ async fn serve_stream(inner: Arc<Inner>, epoch: u64, connection: iroh::endpoint:
 }
 
 async fn connect_authenticated(inner: Arc<Inner>, lease: &RunLease, target: &CallTarget,
-    slot: &links::Slot, trace: &mut diagnostics::Trace) -> Result<(iroh::endpoint::Connection,
+    slot: &links::Slot, trace: &mut diagnostics::Trace, withdrawn: Option<&AtomicBool>) -> Result<(iroh::endpoint::Connection,
         crate::tls::AuthenticatedIo<tokio_rustls::client::TlsStream<iroh_transport::BiStream>>, Option<MemberRef>)>
 {
     let local = MemberRef::from(&inner.profile);
@@ -772,9 +772,11 @@ async fn connect_authenticated(inner: Arc<Inner>, lease: &RunLease, target: &Cal
     } else {
         DialHint { endpoint: target.member.endpoint.clone(), direct_addresses: target.direct_addresses.clone(), relay_url: target.relay_url.clone() }
     };
-    let (connection, via) = if let Some(link) = slot.reuse(lease.network) {
+    let mut reused = None;
+    let (connection, via) = if let Some((connection, via, attempt)) = slot.reuse(lease.network,withdrawn) {
         trace.phase("quic_reused");
-        link
+        reused = Some(attempt);
+        (connection, via)
     } else {
         // Explicit hints, pinned relay routes and LAN-only labs never expand
         // the caller's candidate set. Ordinary product calls have no hints.
@@ -808,7 +810,11 @@ async fn connect_authenticated(inner: Arc<Inner>, lease: &RunLease, target: &Cal
     trace.phase("tls_connect");
     let authenticated = tls.connect(stream, &target.member).await?;
     check_route(&inner,target,lease.epoch,via.as_ref())?;
-    slot.remember(&connection,via.clone(),lease.network);
+    if let Some(attempt) = reused {
+        attempt.confirm();
+    } else {
+        slot.remember(&connection,via.clone(),lease.network);
+    }
     pending.established = true;
     Ok((connection, authenticated, via))
 }
@@ -816,7 +822,7 @@ async fn connect_authenticated(inner: Arc<Inner>, lease: &RunLease, target: &Cal
 async fn connect(inner: Arc<Inner>, lease: &RunLease, target: &CallTarget,
     slot: &links::Slot, trace: &mut diagnostics::Trace) -> Result<CachedConnection>
 {
-    let (connection, authenticated, via_member)=connect_authenticated(inner.clone(),lease,target,slot,trace).await?;
+    let (connection, authenticated, via_member)=connect_authenticated(inner.clone(),lease,target,slot,trace,None).await?;
     let mut pending=PendingConnection {connection:connection.clone(),established:false};
     trace.phase("http_connect");
     let client = RpcClient::connect(authenticated, inner.trust.clone()).await?;

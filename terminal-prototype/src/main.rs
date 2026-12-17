@@ -371,7 +371,10 @@ fn spawn_managed_worker(body: &[u8]) -> io::Result<Child> {
         command.env(key, value);
     }
     let log = OpenOptions::new().create(true).append(true).open(log)?;
-    command
+    // The detached server has no console to inherit. Redirecting logs alone
+    // still lets Windows open one for each process-start worker. PTY sessions
+    // and explicit terminal attachments use separate launch paths.
+    workbench_terminal_prototype::node::transport::quiet(&mut command)
         .args(fields)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -603,6 +606,32 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod protocol_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_worker_runs_without_a_visible_console_and_keeps_its_log() {
+        const ROLE: &str = "WEVIAR_TEST_WORKER_CONSOLE";
+        const TEST: &str = "protocol_tests::managed_worker_runs_without_a_visible_console_and_keeps_its_log";
+        if env::var_os(ROLE).is_some() {
+            use windows_sys::Win32::{System::Console::GetConsoleWindow, UI::WindowsAndMessaging::IsWindowVisible};
+            let window = unsafe { GetConsoleWindow() };
+            assert!(window.is_null() || unsafe { IsWindowVisible(window) } == 0);
+            println!("worker-stdout");
+            eprintln!("worker-stderr");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("worker.log");
+        let exe = env::current_exe().unwrap();
+        let system = env::var("SystemRoot").unwrap();
+        let body = [
+            dir.path().to_str().unwrap(), log.to_str().unwrap(), exe.to_str().unwrap(),
+            "2", "SystemRoot", &system, ROLE, "1", "--exact", TEST, "--nocapture",
+        ].join("\0");
+        let status = spawn_managed_worker(body.as_bytes()).unwrap().wait().unwrap();
+        let output = fs::read_to_string(log).unwrap();
+        assert!(status.success() && output.contains("worker-stdout") && output.contains("worker-stderr"), "{output}");
+    }
 
     #[test]
     fn ended_cc_screen_consumes_its_request_body() {

@@ -740,6 +740,7 @@ impl Runtime {
                     segments = Some(super::segmented::Plan {
                         program: exe.clone(),
                         source: source.argument.clone(),
+                        endpoint: source.peer.as_ref().map(|p|p.endpoint.clone()),
                         target: PathBuf::from(&target_identity.1),
                         size,
                         modified: actual["ModTime"].as_str().unwrap().to_owned(),

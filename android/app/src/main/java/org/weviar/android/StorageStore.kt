@@ -6,6 +6,8 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import android.system.Os
+import android.system.OsConstants
 import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
@@ -183,7 +185,12 @@ internal class StorageStore private constructor(private val context: Context) {
         val meta = entry(resolved)
         if (meta.getBoolean("directory")) fail("invalid_request", "不能将目录作为文件读取。")
         if (!meta.getJSONObject("capabilities").optBoolean("read")) fail("unsupported_capability", "该对象未提供原始可读流。")
-        if (op.optLong("offset", 0) != 0L) fail("unsupported_capability", "当前文件传输只支持从文件起点顺序读取。")
+        val start = op.optLong("offset", 0)
+        if (start < 0) fail("invalid_request", "读取偏移量无效。")
+        if (start > 0 && (op.getJSONObject("reference").stringOr("version", "").isBlank() ||
+                meta.isNull("version") || start > meta.getLong("size"))) {
+            fail("conflict", "续读需要可核对的来源版本和长度。")
+        }
         val fd: ParcelFileDescriptor
         val offset: Long
         val length: Long?
@@ -201,7 +208,26 @@ internal class StorageStore private constructor(private val context: Context) {
             offset = 0
             length = file.length()
         }
-        return Descriptor(fd, offset, length)
+        if (start == 0L) return Descriptor(fd, offset, length)
+        try {
+            if (offset < 0 || start > Long.MAX_VALUE - offset || (length != null && start > length)) {
+                fail("conflict", "读取范围超出文件边界。")
+            }
+            // SAF may return a pipe or a slice of a larger backing file.
+            // Never assume random access from the document name or MIME type.
+            try {
+                Os.lseek(fd.fileDescriptor, offset + start, OsConstants.SEEK_SET)
+            } catch (error: android.system.ErrnoException) {
+                if (error.errno == OsConstants.ESPIPE || error.errno == OsConstants.EINVAL) {
+                    fail("unsupported_capability", "此文件提供方只支持顺序读取。")
+                }
+                throw error
+            }
+            return Descriptor(fd, offset + start, length?.minus(start))
+        } catch (error: Exception) {
+            fd.close()
+            throw error
+        }
     }
 
     @Synchronized fun openWrite(request: JSONObject): Descriptor {
@@ -209,8 +235,32 @@ internal class StorageStore private constructor(private val context: Context) {
         val record = intent(op.getString("intent_id"), request.getJSONObject("caller"))
         val reference = record.optJSONObject("object") ?: fail("result_unknown", "文件创建结果未知，不能重放。", "unknown")
         val resolved = resolve(reference, write = true, checkVersion = false)
+        val managed = resolved.root.getString("kind") == "managed"
+        if (op.getString("method") == "storage.resume_write") {
+            val start = op.getLong("offset")
+            val length = op.getLong("length")
+            val total = record.getJSONObject("request").optLong("size", -1)
+            if (!managed || record.getString("state") !in setOf("streaming", "unknown") ||
+                record.optString("stream_id") != op.getString("previous") ||
+                start <= 0 || length <= 0 || total <= start || total - start != length) {
+                fail("conflict", "原文件意图或续写范围不匹配。")
+            }
+            // The native side checks the prefix digest on this same descriptor
+            // before writing. Never create or truncate when resuming.
+            val fd = ParcelFileDescriptor.open(managedFile(resolved), ParcelFileDescriptor.MODE_READ_WRITE)
+            try {
+                if (fd.statSize != start) fail("conflict", "已写入长度发生变化。")
+                record.put("state", "streaming").put("stream_id", request.getString("request_id"))
+                save()
+                return Descriptor(fd, start, length)
+            } catch (error: Exception) {
+                fd.close()
+                throw error
+            }
+        }
         if (record.getString("state") != "ready") fail("invalid_state", "文件没有处于可开始写入的状态。")
         if (op.optLong("offset", 0) != 0L) fail("unsupported_capability", "未完成的文件需要从头传输。")
+        if (managed) record.put("stream_id", request.getString("request_id"))
         record.put("state", "streaming"); save()
         return try {
             val fd = if (resolved.root.getString("kind") == "saf") {
@@ -328,6 +378,7 @@ internal class StorageStore private constructor(private val context: Context) {
     private fun receipt(record: JSONObject): JSONObject = JSONObject().put("intent_id", record.getString("intent_id"))
         .put("state", if (record.getString("state") == "creating") "unknown" else record.getString("state"))
         .put("object", record.optJSONObject("object") ?: JSONObject.NULL).put("entry", record.optJSONObject("entry") ?: JSONObject.NULL)
+        .put("resume_request", record.opt("stream_id") ?: JSONObject.NULL)
         .put("bytes_written", record.opt("bytes_written") ?: JSONObject.NULL).put("atomic_publish", false)
 
     private fun deleteCreated(resolved: Resolved) {
@@ -487,8 +538,13 @@ internal class StorageStore private constructor(private val context: Context) {
     private fun withReference(resolved: Resolved, value: JSONObject): JSONObject {
         val version = if (!value.getBoolean("directory") && !value.isNull("size") && !value.isNull("modified_ms"))
             "meta:" + value.getLong("modified_ms") + ":" + value.getLong("size") else null
+        val caps = scopedCapabilities(value.getJSONObject("capabilities"), resolved.root)
+        if (version != null && caps.optBoolean("read")) {
+            if (resolved.root.getString("kind") == "managed") caps.put("seek", true)
+            else caps.put("range_read", "if_seekable")
+        }
         return value.put("version", version ?: JSONObject.NULL).put("object", reference(resolved, version))
-            .put("capabilities", scopedCapabilities(value.getJSONObject("capabilities"), resolved.root))
+            .put("capabilities", caps)
     }
 
     private fun reference(resolved: Resolved, version: String?): JSONObject = JSONObject()

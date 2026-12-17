@@ -114,8 +114,11 @@ impl Launch {
         Ok(Self { command, folder: folder.into(), nonce, keep_input, kind: kind.into() })
     }
     pub fn command(&mut self) -> &mut Command { &mut self.command }
-    pub fn spawn(mut self, slot: Lease<'_>) -> Result<Writer> {
-        ensure!(!self.folder.join("cancel").exists(), "复制已取消。");
+    pub fn spawn(self, slot: Lease<'_>) -> Result<Writer> {
+        self.spawn_while(slot, || true)
+    }
+    pub fn spawn_while(mut self, slot: Lease<'_>, wanted: impl Fn() -> bool) -> Result<Writer> {
+        ensure!(wanted() && !self.folder.join("cancel").exists(), "复制已取消。");
         let name = match slot { Lease::Log(_) => "transfer.log".into(), _ => format!("writer-{}.lease", self.nonce) };
         let lease = match slot { Lease::Log(log) => log.try_clone()?, _ => log_file(&self.folder.join(&name))? };
         #[cfg(unix)] lease.lock()?;
@@ -139,13 +142,13 @@ impl Launch {
                 ensure!(value["nonce"] == self.nonce && value["pid"].as_u64() == Some(u64::from(group.inner().id())), "复制启动身份不匹配。");
                 break value;
             }
-            ensure!(!self.folder.join("cancel").exists(), "复制已取消。");
+            ensure!(wanted() && !self.folder.join("cancel").exists(), "复制已取消。");
             ensure!(group.wait_for(Duration::from_millis(20))?.is_none() && Instant::now() < deadline, "复制启动进程未就绪。");
         };
         record["identity"] = identity;
         record["stage"] = json!("armed");
         persist(&path, &record)?;
-        ensure!(!self.folder.join("cancel").exists(), "复制已取消。");
+        ensure!(wanted() && !self.folder.join("cancel").exists(), "复制已取消。");
         input.write_all(self.nonce.as_bytes())?;
         input.flush()?;
         let input = self.keep_input.then_some(input);
@@ -169,6 +172,12 @@ impl Writer {
     pub fn stdout(&mut self) -> Option<ChildStdout> { self.group.as_mut()?.inner().stdout.take() }
     pub fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
         self.group.as_mut().unwrap().wait_for(Duration::ZERO)
+    }
+    /// Withdraw a speculative read-only Rclone process. There is no remote
+    /// write to finish gracefully. Drop reaps the group before recording
+    /// completion, without the Unix cancellation grace period.
+    pub fn withdraw(self) {
+        drop(self);
     }
     pub fn cancel(&mut self) -> io::Result<()> {
         self.input.take();

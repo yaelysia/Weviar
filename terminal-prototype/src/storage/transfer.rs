@@ -17,6 +17,11 @@ fn local_directory_ready(path: &Path) -> bool {
 
 pub fn run(commands: &[Vec<String>], folder: &Path, log: &File,
     mkdir_if_missing: Option<&Path>) -> Result<&'static str> {
+    run_copy(commands, folder, log, mkdir_if_missing, false)
+}
+
+fn run_copy(commands: &[Vec<String>], folder: &Path, log: &File,
+    mkdir_if_missing: Option<&Path>, upload: bool) -> Result<&'static str> {
     let marker = folder.join("cancel");
     if marker.exists() {
         return Ok("cancelled");
@@ -33,7 +38,8 @@ pub fn run(commands: &[Vec<String>], folder: &Path, log: &File,
             continue;
         }
         let mut launch = super::lifetime::Launch::new(folder, "copy", program, false)?;
-        launch.command().args(args).stderr(log.try_clone()?);
+        if upload { launch.command().env("WEVIAR_UPLOAD","1"); }
+        launch.command().args(args).env("WEVIAR_TRAFFIC", "bulk").stderr(log.try_clone()?);
         let mut child = launch.spawn(super::lifetime::Lease::Stdout)?;
         loop {
             if let Some(status) = child.poll()? {
@@ -131,6 +137,7 @@ fn capture(plan: &InlineRead, timeout: Duration) -> Result<Vec<u8>> {
 
 impl InlineRead {
     pub(super) fn run(mut self, timeout: Duration) -> Result<Vec<u8>> {
+        let _activity = super::segmented::Activity::start(&self.folder);
         let path = self.folder.join("job.json");
         self.row["started"] = json!(true);
         super::lifetime::persist(&path, &self.row)?;
@@ -248,12 +255,18 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
         row["lifecycle"] = json!("active");
         super::lifetime::persist(&path, &row)?;
         let mut log = super::lifetime::log_file(&log_path)?;
+        // Local work always has priority over forwarding optional ranges.
+        let activity = super::segmented::Activity::start(folder);
         if request["native"].is_object() {
             return super::native_transfer::run(&request["native"], folder, &log);
         }
         if request["segments"].is_object() {
             let plan = serde_json::from_value(request["segments"].clone())?;
-            return super::segmented::receive(&plan, folder, &log);
+            let Some(assisted) = super::segmented::receive(&plan, folder, &log, activity.as_ref())? else {
+                return Ok("cancelled");
+            };
+            if assisted > 0 { row["assisted_bytes"] = json!(assisted); }
+            return Ok("complete");
         }
         if let Some(plan) = peer {
             let start = log.metadata()?.len();
@@ -268,7 +281,8 @@ pub fn worker(folder: &Path, input: impl Read) -> Result<()> {
             }
         }
         let mkdir_if_missing = request["mkdir_if_missing"].as_str().map(Path::new);
-        run(&commands, folder, &log, mkdir_if_missing)
+        let upload = row["target_identity"][0].as_str().is_some_and(|id| id.starts_with("sftp:"));
+        run_copy(&commands, folder, &log, mkdir_if_missing, upload)
     })();
     let error = match outcome {
         Ok("error") => Some(failure(&log_path)),

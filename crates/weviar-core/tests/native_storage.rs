@@ -137,6 +137,21 @@ impl StorageProvider for Provider {
             Ok(ReadStream {reader:Box::new(file),length})
         })
     }
+    #[cfg(unix)]
+    fn resume_write(&self,context:StorageContext,request:WriteRequest,previous:String,hash:String)->StorageFuture<WriteStream> {
+        let files=self.0.clone();
+        Box::pin(async move {
+            use std::os::fd::IntoRawFd;
+            let intent=files.intents.lock().unwrap().get(&request.intent_id).cloned().unwrap();
+            assert_eq!(context.member,intent.caller);
+            assert_eq!(previous,"part-one");
+            assert_eq!(intent.state,"streaming");
+            let file=fs::OpenOptions::new().read(true).write(true)
+                .open(files.directory.join(format!("pending-{}",request.intent_id))).unwrap();
+            weviar_core::storage::fd::NativeFd {fd:file.into_raw_fd(),offset:request.offset,length:request.length}
+                .into_verified_append(request.offset,&hash).await
+        })
+    }
     fn open_write(&self,context:StorageContext,request:WriteRequest)->StorageFuture<WriteStream> {
         let files=self.0.clone();
         Box::pin(async move {
@@ -302,6 +317,46 @@ async fn incomplete_file_does_not_reopen_or_publish_and_abort_preserves_other_fi
         StorageOperation::Finish {intent_id:"short".into(),bytes_written:5}).await.is_err());
     storage.control(provider.context(fixture.member(0),"abort-short"),StorageOperation::Abort {intent_id:"short".into()}).await.unwrap();
     assert!(!temp.path().join("pending-short").exists());assert_eq!(fs::read(temp.path().join("untouched")).unwrap(),b"existing");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_upload_resumes_only_the_verified_prefix_in_the_original_intent() {
+    use sha2::{Digest,Sha256};
+    let fixture=Fixture::new();
+    let temp=tempfile::tempdir().unwrap();
+    let provider=Provider::new(temp.path().to_owned(),fixture.member(1));
+    let storage=Arc::new(StorageDispatcher::new(fixture.member(1),temp.path(),Arc::new(provider.clone())).unwrap());
+    storage.control(provider.context(fixture.member(0),"begin"),StorageOperation::BeginWrite {
+        parent:provider.object("root"),name:"test.bin".into(),mime_type:None,size:Some(8),intent_id:"item".into()
+    }).await.unwrap();
+    let (mut client,server)=data_client(&fixture,storage.clone(),fixture.trust()).await;
+    let first=DataRequest::new("part-one".into(),DataOperation::Write{
+        intent_id:"item".into(),offset:0,length:Some(8)},Duration::from_secs(5));
+    let (reader,mut input)=tokio::io::duplex(32);
+    let sending=tokio::spawn(async move { client.put(first,Box::new(reader)).await });
+    input.write_all(b"start").await.unwrap();
+    timeout(Duration::from_secs(3),async {
+        while fs::metadata(temp.path().join("pending-item")).unwrap().len()!=5 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    storage.changed();
+    let _=sending.await.unwrap();
+    settle(server).await;
+    assert!(!temp.path().join("test.bin").exists());
+    let (client,server)=data_client(&fixture,storage.clone(),fixture.trust()).await;
+    let second=DataRequest::new("part-two".into(),DataOperation::ResumeWrite{
+        intent_id:"item".into(),previous:"part-one".into(),offset:5,length:3,
+        prefix_sha256:format!("{:x}",Sha256::digest(b"start"))},Duration::from_secs(5));
+    let mut client=client.with_progress_lease();
+    let receipt=client.put(second,Box::new(std::io::Cursor::new(b"end"))).await.unwrap();
+    assert_eq!((receipt.state,receipt.bytes_transferred),(DataState::Completed,8));
+    client.close().await;
+    settle(server).await;
+    storage.control(provider.context(fixture.member(0),"finish"),
+        StorageOperation::Finish{intent_id:"item".into(),bytes_written:8}).await.unwrap();
+    assert_eq!(fs::read(temp.path().join("test.bin")).unwrap(),b"startend");
 }
 
 #[tokio::test]

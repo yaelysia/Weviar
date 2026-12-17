@@ -1,3 +1,4 @@
+use crate::node::transport::quiet;
 use std::env;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -29,11 +30,9 @@ pub(crate) fn executable(path: &Path) -> bool {
 
 #[cfg(windows)]
 fn desktop_codex() -> Option<PathBuf> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
     let powershell = PathBuf::from(env::var_os("WINDIR")?)
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let result = Command::new(powershell)
+    let result = quiet(&mut Command::new(powershell))
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -43,7 +42,6 @@ fn desktop_codex() -> Option<PathBuf> {
 Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue |
     Select-Object -First 1 -ExpandProperty InstallLocation"#,
         ])
-        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -57,6 +55,14 @@ Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue |
 }
 
 pub fn codex() -> io::Result<Command> {
+    // Provider operations use pipes or log files, including the version
+    // and login probes that run without a ChildGroup.
+    let mut command = resolve_codex()?;
+    quiet(&mut command);
+    Ok(command)
+}
+
+fn resolve_codex() -> io::Result<Command> {
     if let Some(path) = env::var_os("WORKBENCH_CODEX").filter(|p| !p.is_empty()) {
         if let Some(found) = path
             .to_str()
@@ -178,7 +184,7 @@ pub(crate) fn canonical(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn git(path: &Path, args: &[&str]) -> io::Result<String> {
-    let result = Command::new("git")
+    let result = quiet(&mut Command::new("git"))
         .arg("-C")
         .arg(path)
         .args(args)

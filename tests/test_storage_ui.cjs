@@ -357,6 +357,14 @@ async function exerciseExplorer() {
         .find(el => el.querySelector('.jobtop').textContent.includes(name));
     check(jobRow('sample.txt').textContent.includes('90%') && jobRow('docs').textContent.includes('37%'),
         'The two jobs did not display their own progress');
+    storageView.receiveStatus({jobs: [{...fileJob, mode: 'segmented', bytes: 10, assisted_bytes: 4, stage: 'segments'}, docsJob]});
+    check(jobRow('sample.txt').textContent.includes('成员协作接收 4') && !jobRow('docs').textContent.includes('成员协作'),
+        'Assisted bytes must only appear on the corresponding transfer');
+    check(jobRow('sample.txt').textContent.includes('正在确认最后的分片'), 'A full pipe was shown as a finished file');
+    storageView.receiveStatus({jobs: [{...fileJob, bytes: 10, speed: null, stage: 'verify'}, docsJob]});
+    check(jobRow('sample.txt').textContent.includes('正在校验') && !jobRow('sample.txt').textContent.includes('KB/s'),
+        'Local verification kept displaying the last download rate');
+    storageView.receiveStatus({jobs: [fileJob, docsJob]});
     const stableJob = jobRow('sample.txt'), stableCancel = textButton(stableJob, '取消');
     const stableClipboard = byId('clipboard').querySelector('button');
     await waitFor(() => getComputedStyle(stableCancel).visibility === 'visible', 'Transfer action is still hidden');
@@ -430,10 +438,11 @@ async function exerciseExplorer() {
     // Two independent workers may have the same opaque ID. Detail and
     // cancellation requests must retain their execution identity.
     const remoteOwner = {device: 'remote-executor', account: 'bob', member: 'member', incarnation: 'incarnation'};
-    const sameLocal = {...fileJob, name: 'local-same-id', phase: 'complete'};
+    const sameLocal = {...fileJob, name: 'local-same-id', phase: 'complete', mode: 'segmented', assisted_bytes: 4};
     const sameRemote = {...fileJob, name: 'remote-same-id', owner: remoteOwner,
         owner_device: remoteOwner.device, owner_name: '执行节点'};
     storageView.receiveStatus({jobs: [sameLocal, sameRemote]});
+    check(jobRow('local-same-id').textContent.includes('成员协作接收 4'), 'Lost the completed transfer contribution');
     check(jobRow('local-same-id') && jobRow('remote-same-id'), 'Identical IDs on two owners collapsed into one row');
     storageView.receiveStatus({jobs: [sameRemote, {...sameLocal, phase: 'running'}]});
     check(jobRow('local-same-id').textContent.includes('已完成') && textButton(jobRow('remote-same-id'), '取消'),

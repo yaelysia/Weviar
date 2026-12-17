@@ -4,7 +4,7 @@ use super::{mesh, projects, service::Node};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, io::{self,Read,Write}, net::{Ipv4Addr,Shutdown,TcpListener,TcpStream},
+use std::{collections::HashMap, io::{Read,Write}, net::{Ipv4Addr,Shutdown,TcpListener,TcpStream},
     path::{Path,PathBuf}, sync::{Arc,Mutex,Weak,atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering}},
     thread, time::{Duration, SystemTime, UNIX_EPOCH}};
 use subtle::ConstantTimeEq;
@@ -18,6 +18,8 @@ pub use legacy::legacy_proxy;
 pub(super) use legacy::prepare_legacy;
 mod wire;
 pub use client::proxy;
+pub(crate) use relay::foreground_activity;
+pub(crate) use routes::spare_candidate;
 use wire::*;
 
 // Allow the direct Iroh dial and both member-relay attempts to finish before
@@ -289,7 +291,7 @@ impl Gateway {
                 streams.insert(id,Stream{endpoint:String::new(),member:String::new(),incarnation:String::new(),
                     socket:socket.try_clone()?,sshd:Some(service.try_clone()?),member_relay:false, native:false});
             }
-            let result=bridge(socket,service);
+            let result=bridge_ssh(socket,service,Some(&self.state));
             self.streams.lock().unwrap().remove(&id);
             return result;
         }
@@ -484,7 +486,7 @@ impl Gateway {
         }
         let result = respond(&mut socket,reply);
         drop(verification);
-        let result=result.and_then(|_| bridge(socket,service));
+        let result=result.and_then(|_| bridge_ssh(socket,service,Some(&self.state)));
         self.streams.lock().unwrap().remove(&id);
         result
     }
@@ -499,19 +501,24 @@ fn connect_ssh(port:u16) -> Result<TcpStream> {
     Ok(TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST,port).into(),Duration::from_secs(4))?)
 }
 
-fn bridge(mut remote:TcpStream, mut service:TcpStream) -> Result<()> {
+fn bridge(remote:TcpStream, service:TcpStream) -> Result<()> {
+    bridge_ssh(remote,service,None)
+}
+
+fn bridge_ssh(mut remote:TcpStream, mut service:TcpStream, state:Option<&Path>) -> Result<()> {
     remote.set_read_timeout(None)?;
     remote.set_write_timeout(None)?;
     service.set_nodelay(true)?;
     remote.set_nodelay(true)?;
     let mut input = remote.try_clone()?;
     let mut output = service.try_clone()?;
+    let incoming = state.map(relay::Activity::new);
     let copy_in = thread::spawn(move || {
-        let result = io::copy(&mut input,&mut output);
+        let result = client::pump(&mut input,&mut output,None,incoming);
         let _ = output.shutdown(Shutdown::Write);
         result
     });
-    let result = io::copy(&mut service,&mut remote);
+    let result = client::pump(&mut service,&mut remote,None,state.map(relay::Activity::new));
     let _ = remote.shutdown(Shutdown::Both);
     let _ = service.shutdown(Shutdown::Both);
     let _ = copy_in.join();

@@ -26,6 +26,7 @@ pub(crate) type NativeProbe = Arc<dyn Fn(&weviar_core::identity::MemberRef, &str
 #[derive(Clone)]
 struct Pair {
     // Never serialized into directory, authorization, or restored after restart.
+    probe_failures: u8,
     last_native: Option<Value>,
     evidence: BTreeMap<&'static str, Evidence>,
     entry: Value,
@@ -47,8 +48,16 @@ impl Pair {
     }
 
     fn report(&self, row: &mut Value) {
-        for key in ["confirmed_at","confirmed_via","channels","last_native_attempt"] {
+        for key in ["confirmed_at","confirmed_via","channels","last_native_attempt","probe_state"] {
             row.as_object_mut().unwrap().remove(key);
+        }
+        if self.entry["ssh_user"].is_string() && self.entry["mesh_incarnation"].is_string() {
+            let sample = &self.entry["result"];
+            row["probe_state"] = json!(if stale(&self.entry,120) { "unknown" }
+                else if sample["node"].is_object() { "online" }
+                else if sample["ssh_connected"] == true { "ssh_only" }
+                else if self.probe_failures == 0 { "unknown" }
+                else if self.probe_failures < 3 { "suspect" } else { "offline" });
         }
         if let Some(last) = &self.last_native { row["last_native_attempt"] = last.clone(); }
         if let Some((lane, evidence)) = self.recent() {
@@ -80,6 +89,7 @@ struct Registry {
     local: Value,
     pending: VecDeque<String>,
     active: HashSet<String>,
+    network_stamp: Option<std::time::SystemTime>,
     next: Instant,
 }
 pub struct Peers {
@@ -464,7 +474,7 @@ impl Peers {
                 pairs.insert(
                     id,
                     Pair {
-                        last_native: None, evidence: Default::default(),
+                        probe_failures: 0, last_native: None, evidence: Default::default(),
                         entry,
                         generation: random_key()?,
                     },
@@ -514,6 +524,7 @@ impl Peers {
                 local: Value::Null,
                 pending: VecDeque::new(),
                 active: HashSet::new(),
+                network_stamp: None,
                 next: Instant::now(),
             }),
             pool: Pool::default(),
@@ -564,7 +575,7 @@ impl Peers {
                 "ssh_user": ssh.user,
                 "last_node": record
             });
-            rows.insert(member.endpoint, Pair { last_native: None, evidence: Default::default(), entry, generation:String::new() });
+            rows.insert(member.endpoint, Pair { probe_failures: 0, last_native: None, evidence: Default::default(), entry, generation:String::new() });
         }
         Registry::write_device_rows(&self.state, &rows)
     }
@@ -627,7 +638,7 @@ impl Peers {
                 }
                 self.remove_projected(&mut reg, id);
             }
-            reg.pairs.insert(id.clone(), Pair { last_native: None, evidence: Default::default(), generation: random_key()?, entry: json!({
+            reg.pairs.insert(id.clone(), Pair { probe_failures: 0, last_native: None, evidence: Default::default(), generation: random_key()?, entry: json!({
                 "endpoint":id,"name":member.name,"ssh_user":user,"mesh_incarnation":member.incarnation,"mesh_member":member.member,
                 "host_keys":host_keys,"mesh_key":public_key,"control_port":control_port,"native_access":member.native_access,
                 "result":null,"last_checked":null,"error":""
@@ -889,11 +900,19 @@ impl Peers {
             reg.refresh_directory(None, &self.state)?;
         }
         if Instant::now() >= reg.next {
-            reg.next = Instant::now() + Duration::from_secs(20);
+            reg.next = Instant::now() + Duration::from_secs(2);
+            // Broker publishes a new stamp when the local endpoint changes.
+            let stamp = std::fs::metadata(super::transport::broker::descriptor_path(&self.state))
+                .and_then(|m| m.modified()).ok();
+            let changed = stamp.is_some() && reg.network_stamp.is_some() && stamp != reg.network_stamp;
+            if stamp.is_some() { reg.network_stamp = stamp; }
+            if changed {
+                for pair in reg.pairs.values_mut() { pair.probe_failures = 0; }
+            }
             let mut ids: Vec<_> = reg
                 .pairs
                 .iter()
-                .filter(|(_, p)| probe_due(&p.entry))
+                .filter(|(_, p)| probe_due(&p.entry, p.probe_failures, changed))
                 .map(|(id, p)| {
                     (
                         p.entry["last_checked"].as_str().unwrap_or("").to_owned(),
@@ -1006,7 +1025,11 @@ impl Peers {
                 }
                 Ok(probe)
             });
-            let entry = &mut reg.pairs[id].entry;
+            let pair = &mut reg.pairs[id];
+            pair.probe_failures = if outcome.as_ref().is_ok_and(|p| p["node"].is_object()) {
+                0
+            } else { pair.probe_failures.saturating_add(1) };
+            let entry = &mut pair.entry;
             match outcome {
                 Ok(p) => {
                     if p["unavailable"] != "local_native_disabled" {
@@ -1082,7 +1105,7 @@ impl Peers {
                     r.pairs.insert(
                         id.into(),
                         Pair {
-                            last_native: None, evidence: Default::default(),
+                            probe_failures: 0, last_native: None, evidence: Default::default(),
                             generation: gen,
                             entry: json!({"endpoint":id,"ssh_user":user,"name":remark,
                         "result":null,"last_checked":null,"last_seen":null,"error":""}),
@@ -1204,10 +1227,15 @@ impl Peers {
 
 // A native-only phone does not run the SSH roster sync that retries desktop
 // failures. Keep its recovery independent from resource sampling and UI visits.
-fn probe_due(entry: &Value) -> bool {
+fn probe_due(entry: &Value, failures: u8, network_changed: bool) -> bool {
     let result = &entry["result"];
     if entry["mesh_incarnation"].is_null() { return stale(entry, 20); }
-    if !entry["ssh_user"].is_null() { return result["node"].is_object() && stale(entry, 20); }
+    if !entry["ssh_user"].is_null() {
+        if result["node"].is_object() { return stale(entry, 20); }
+        // Never depend on roster sync to rediscover a paired desktop.
+        let delay = (4_i64 << failures.saturating_sub(1).min(4)).min(60);
+        return network_changed || stale(entry, delay);
+    }
     if result["unavailable"] == "local_native_disabled" { return false; }
     // Keep the period below the 120s freshness limit, including tick rounding.
     let seconds = if !result["node"].is_object() { 60 }
@@ -1294,39 +1322,62 @@ mod tests {
         let local = json!({"endpoint":"a".repeat(64),"name":"local","platform":"linux","capabilities":[]});
         peers.tick(&local).unwrap();
         let queued: Vec<_> = lock(&peers.inner).pending.iter().cloned().collect();
-        assert_eq!(queued, vec![legacy, reachable]);
+        assert_eq!(queued, vec![legacy, reachable, offline]);
+    }
+
+    #[test]
+    fn failed_desktop_rejoins_the_queue_and_success_resets_backoff() {
+        let temp=tempfile::tempdir().unwrap();
+        let id="d".repeat(64);
+        write_json(&temp.path().join("nodes.json"),&json!([{"endpoint":id,"ssh_user":"owner","mesh_incarnation":"fixture"}])).unwrap();
+        let peers=Peers::open(temp.path().to_owned(),18769,Arc::new(|_,_| unreachable!())).unwrap();
+        let generation=peers.pairing(&id).unwrap().0;
+        for state in ["suspect","suspect","offline"] {
+            peers.finish_probe(&id,&generation,Err(anyhow::anyhow!("offline fixture")));
+            assert_eq!(peers.panel()[0]["probe_state"],state);
+        }
+        peers.finish_probe(&id,&generation,Ok(json!({"ssh_connected":true})));
+        assert_eq!(peers.panel()[0]["probe_state"],"ssh_only");
+        peers.finish_probe(&id,&generation,Ok(json!({"ssh_connected":true,"node":{
+            "endpoint":id,"platform":"linux","name":"fixture","capabilities":[]}})));
+        assert_eq!(peers.panel()[0]["probe_state"],"online");
+        assert_eq!(lock(&peers.inner).pairs[&id].probe_failures,0);
     }
 
     #[test]
     fn native_probe_spacing_tracks_display_without_affecting_ssh() {
         let mut row = json!({"mesh_incarnation":"phone","last_checked":(now()-chrono::TimeDelta::seconds(50)).to_rfc3339(),
             "result":{"node":{"screen":{"interactive":false}}}});
-        assert!(!probe_due(&row));
+        assert!(!probe_due(&row, 0, false));
         row["result"]["node"]["screen"]["interactive"] = json!(true);
-        assert!(probe_due(&row));
+        assert!(probe_due(&row, 0, false));
         row["last_checked"] = json!((now()-chrono::TimeDelta::seconds(25)).to_rfc3339());
-        assert!(!probe_due(&row));
+        assert!(!probe_due(&row, 0, false));
         row["ssh_user"] = json!("desktop");
-        assert!(probe_due(&row));
+        assert!(probe_due(&row, 0, false));
         row["ssh_user"] = Value::Null;
         row["result"]["node"]["screen"]["interactive"] = json!(false);
         row["last_checked"] = json!((now()-chrono::TimeDelta::seconds(81)).to_rfc3339());
-        assert!(probe_due(&row));
+        assert!(probe_due(&row, 0, false));
     }
 
     #[test]
     fn failed_native_probe_recovers_without_ssh_or_foreground_refresh() {
         let mut entry = json!({"mesh_incarnation":"active","last_checked":stamp(),"error":"tls handshake eof"});
-        assert!(!probe_due(&entry));
+        assert!(!probe_due(&entry, 0, false));
         entry["last_checked"] = json!((now()-chrono::TimeDelta::seconds(55)).to_rfc3339());
-        assert!(!probe_due(&entry));
+        assert!(!probe_due(&entry, 0, false));
         entry["last_checked"] = json!((now()-chrono::TimeDelta::seconds(65)).to_rfc3339());
-        assert!(probe_due(&entry));
+        assert!(probe_due(&entry, 0, false));
         entry["ssh_user"] = json!("desktop");
-        assert!(!probe_due(&entry));
+        assert!(probe_due(&entry, 20, false));
+        entry["last_checked"] = json!((now()-chrono::TimeDelta::seconds(6)).to_rfc3339());
+        assert!(probe_due(&entry, 1, false));
+        assert!(!probe_due(&entry, 2, false));
+        assert!(probe_due(&entry, 2, true));
         entry["ssh_user"] = Value::Null;
         entry["result"] = json!({"unavailable":"local_native_disabled"});
-        assert!(!probe_due(&entry));
+        assert!(!probe_due(&entry, 0, false));
     }
 
     #[test]
