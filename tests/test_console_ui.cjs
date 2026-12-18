@@ -1004,17 +1004,18 @@ async function exerciseCodex() {
     check(!calls.some(c=>c.id.endsWith('submit')),'浏览历史不应发起轮次');
     check(document.documentElement.scrollWidth<=innerWidth+1,'Agent 页面溢出');
     get('prompt').value='合成续接请求';
-    const send=async()=>{
+    const sendDisconnected=async()=>{
+        const before=calls.length;
         get('compose').requestSubmit();
-        await until(()=>!get('send').disabled && !get('receipt').hidden);
+        await until(()=>calls.length>before && !get('send').disabled && !get('receipt').hidden);
         return calls.at(-1).arguments;
     };
-    const first=await send();
+    const first=await sendDisconnected();
     check(first.write===false && first.owner_account==='test' && first.session.action==='resume' &&
         first.session.thread_id===thread.thread_id && first.workspace===thread.workspace,'续接目标或默认权限错误');
-    check((await send()).request_id===first.request_id,'未知结果重复派单');
+    check((await sendDisconnected()).request_id===first.request_id,'未知结果重复派单');
     get('mode').value='fork';
-    const fork=await send();
+    const fork=await sendDisconnected();
     check(fork.session.action==='fork' && fork.request_id!==first.request_id,'分叉误用了续接收据');
     get('models').click();
     await until(()=>releaseModels);
@@ -1025,9 +1026,12 @@ async function exerciseCodex() {
     check(get('model').options.length===1 && get('receipt').hidden,'新会话残留了旧模型或任务');
     get('dir').value='/fixture/';
     get('prompt').value='合成新会话';
-    await send();
+    // A fast completed task can switch to its native thread before the next
+    // timer tick. The task dialog and the thread are the durable outcomes.
+    get('compose').requestSubmit();
     const dialog=document.getElementById('management-dialog');
     await until(()=>dialog.open && dialog.textContent.includes('已完成合成任务'));
+    check(dialog.textContent.includes(record.id),'任务详情未展示本次派单编号');
     dialog.close();
     await until(()=>get('items').textContent.includes('提问') && !get('send').disabled);
     check(get('dir').readOnly && get('dir').value===thread.workspace,'完成任务没有回到原生会话目录');
