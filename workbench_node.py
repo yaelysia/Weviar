@@ -88,6 +88,8 @@ ASSETS = {
     '/resources.css': ('resources.css', 'text/css'),
     '/storage.js': ('storage.js', 'application/javascript'),
     '/messages.js': ('messages.js', 'application/javascript'),
+    '/agents.js': ('agents.js', 'application/javascript'),
+    '/agents.css': ('agents.css', 'text/css'),
     '/messages.css': ('messages.css', 'text/css'),
     '/management.js': ('management.js', 'application/javascript'),
 }
@@ -218,7 +220,9 @@ def refresh_agent_skills(state):
     for agent, path, previous in managed_agent_skills(invocation, include_legacy=True):
         try:
             write_agent_skill(path, invocation, previous)
-        except (OSError, ValueError) as error:
+            if agent == 'claude-code':
+                wevia_claude.install_user_mcp()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f'Agent Skill ({agent}): {error}', file=sys.stderr)
 
 
@@ -520,6 +524,8 @@ class Node:
             raise ValueError(f'已存在同名 Skill，请保留或重命名后再接入：{path}')
         install_node_cli(self.state)
         save_agent_devices(self.state, self.peers.values())
+        if agent == 'claude-code':
+            wevia_claude.install_user_mcp()
         write_agent_skill(path, agent_invocation(self.state), previous)
         return {'accepted': True, 'skill': str(path)}
 

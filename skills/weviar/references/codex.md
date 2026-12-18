@@ -2,6 +2,14 @@
 
 # Codex 派单与交互
 
+## 查找原生会话
+
+执行节点公布 `agent.codex.history.v1` 时，通过现有 `call_capability` 查询，无需启动模型。先选执行设备，远端带当前 connection。
+
+- `agent.codex.sessions` 传 `device`，可选 `query`（原生正文检索）、`archived`（仅归档）、`limit`（默认 25，最多 50）。从 `sessions` 选择 thread_id 和 workspace，保留响应中的 owner_account。
+- `agent.codex.history` 传 `device,owner_account,thread_id`，可选 `limit`（默认 6，最多 20）。返回最近一页轮次，页内正序，仅呈现用户与助手对话。两种查询均把 next_cursor 原样作为 cursor 翻页，切换账户或条件后重新开始。
+- 续接时用 `delegate_to_codex`，传原 workspace、owner_account、`session={action:"resume",thread_id}`、新 task 和新的 24 位 request_id。分叉用 fork。先确认原客户端没有在同一会话执行，浏览历史不代表接管。非 Git 目录需明确 skip_git_repo_check。未知结果先按原任务号查询。
+
 ## 普通 MCP 的执行节点所有权
 
 list_codex_devices 发现支持接单的节点；get_device_status 确认账户及当前连接；list_codex_models(device,workspace?) 查询实际模型目录。不启动模型轮次来探测。必要时通过 get_environment 和 run_command 核对工作树与 Git HEAD。

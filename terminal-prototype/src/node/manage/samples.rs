@@ -170,7 +170,7 @@ impl Snapshots {
                 .into();
         Ok(status)
     }
-    pub(super) fn invalidate_agents(&self) {
+    pub(crate) fn invalidate_agents(&self) {
         *self.versions.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     pub(super) fn agents(&self, h: &impl Host) -> Result<Value> {
@@ -189,10 +189,13 @@ impl Snapshots {
             .as_ref()
             .is_none_or(|(at, old, _)| old != &key || at.elapsed() >= Duration::from_secs(300))
         {
-            let info = ["claude", "codex"]
+            let mut info: Vec<Value> = ["claude", "codex"]
                 .iter()
                 .map(|n| jobs::version(h.app(), n))
                 .collect();
+            if info[0]["installed"] == true {
+                info[0]["sdk"] = super::super::components::sdk_status(h.app());
+            }
             *cached = Some((Instant::now(), key, info));
         }
         let mut values = cached.as_ref().unwrap().2.clone();

@@ -496,13 +496,15 @@ const projectView = (() => {
         const codex=a.kind==='codex';
         for (const b of field('agent-project-kind').querySelectorAll('button')) b.setAttribute('aria-pressed',String(b.dataset.kind === a.kind));
         field('agent-project-task-label').hidden=!codex;
+        field('agent-project-write-label').hidden=!codex;
+        field('agent-project-write').disabled=a.saving || !codex;
         field('agent-project-task').required=codex;
         field('agent-project-task').disabled=a.saving;
         field('agent-project-add').hidden=dirs.length>0 || !a.target;
         field('agent-project-add').disabled=a.saving;
         field('agent-project-submit').disabled=!main.value || a.reading || a.saving;
         field('agent-project-submit').textContent = codex ? (session ? '继续 Codex 会话' : '提交 Codex 任务') : '打开 Claude Code 协作台';
-        field('agent-project-hint').textContent = codex ? '任务在选定设备的项目目录中执行，审批沿用 Codex 原生策略。' : '在新标签页打开执行设备的 Claude Code 协作台。';
+        field('agent-project-hint').textContent = codex ? '默认只读，支持已登记的非 Git 目录。其他原生对话可从 Agent 页打开。' : '在新标签页打开执行设备的 Claude Code 协作台。';
         field('agent-project-route').textContent = a.target ? deviceRoute(a.target.owner.device_id) : '';
         field('project-agent-state').textContent = a.saving ? '提交中' : a.reading ? '读取会话中' : main.value ? '可执行' : '待选目录';
         field('project-agent-state').dataset.ready = String(!field('agent-project-submit').disabled);
@@ -513,6 +515,7 @@ const projectView = (() => {
     async function readSessions(preserveSession = false) {
         const a=launching;
         if (!a || a.saving) return;
+        field('agent-project-write').checked=false;
         const previous = preserveSession ? field('agent-project-session').value : '';
         const ticket=++a.version;
         a.target=bind(device(field('agent-project-device').value));
@@ -616,7 +619,7 @@ const projectView = (() => {
             field('agent-project-error').textContent='请输入本轮指令。'; return;
         }
         // Keep the request ID on an uncertain reply until the submitted operation changes.
-        const request_id=requestId(a,JSON.stringify([a.target.id,a.target.connection,a.kind,id,path,session,task]),12);
+        const write=codex && field('agent-project-write').checked;
         const tab=codex?null:window.open('about:blank','_blank');
         if (tab) tab.opener=null;
         a.saving=true; sessionSettings();
@@ -624,9 +627,25 @@ const projectView = (() => {
         try {
             const main=mainDirectories(a).find(d=>d.id===id);
             if (!main || main.path!==path) throw Error('主工作目录已变更，请重新选择。');
-            const value=await agentParams(a,'project-agent-open',{main_directory:id,working_directory:path,session,task,request_id});
+            const projectRef={project_id:a.projectId,directory_id:id,working_directory:path,
+                member:main.member,incarnation:main.incarnation};
+            if (!main.member || !main.incarnation) throw Error('主目录缺少成员身份，请刷新项目。');
+            const intent={main_directory:id,working_directory:path,session,task,...(codex?{write}:{})};
+            const receipt=await agentReceipt([domain,a.projectId,a.target.id,main.member,main.incarnation,a.kind],intent);
+            if (a!==launching || domain!==currentScope()) throw Error('派单目标已变化，请重新确认。');
+            // Bind to the directory and enrollment that the user saw, just
+            // like MCP. Never fall back to an older implicitly writable launch.
+            const t=checked(a.target);
+            const value=await api({action:'node-manage',endpoint:t.id,connection:t.connection,
+                operation:codex?'project-codex-submit':'project-claude-open',
+                params:codex?{project:projectRef,arguments:{task,write,request_id:receipt.id,
+                    skip_git_repo_check:true,...(session?{session:{action:'resume',task_id:session}}:{})}}:
+                    {project:projectRef,session,request_id:receipt.id}});
             checked(a.target);
             if (domain!==currentScope()) throw Error('本机织域身份已变化。');
+            if (codex && value.record?.id!=='codex_'+receipt.id)
+                throw Error('任务回执编号不匹配，请先查询原任务。');
+            if (!codex || !value.record.submission_warning) clearAgentReceipt(receipt);
             preferences.agent[a.projectId]={kind:a.kind,device:a.target.owner.device_id,main:id};
             save();
             if (codex) {
@@ -641,7 +660,6 @@ const projectView = (() => {
                 if (tab && !tab.closed) tab.location.replace(url.href);
                 else location.assign(url.href);
             }
-            a.signature = undefined;
             a.saving = false;
             // Switching the inline launcher does not cancel an accepted
             // operation. Preserve the new project's inputs and report the
@@ -703,7 +721,8 @@ const projectView = (() => {
             field('agent-project-main').replaceChildren();
             readSessions();
         });
-        on('agent-project-session','change',sessionSettings);
+        on('agent-project-session','change',()=>{field('agent-project-write').checked=false;sessionSettings();});
+        on('agent-project-main','change',()=>{field('agent-project-write').checked=false;});
         on('agent-project-form','submit',startAgent);
         on('agent-project-add','click',()=>{
             const a=launching, p=catalog.projects.find(item=>item.id===a?.projectId);

@@ -11,6 +11,7 @@ mod local_http;
 mod catalog;
 mod media;
 pub(crate) use catalog::component_action;
+pub(crate) use catalog::panel_codex;
 pub const CLAUDE: &str = "agent.claude-code.console";
 pub(crate) const PROJECT_AGENT_MCP: &str = "project.agent.mcp.v1";
 const PROTOCOL: &str = "2025-11-25";

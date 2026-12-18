@@ -18,11 +18,11 @@ const scope = {
     snapshot: {mesh: {domain: 'fixture', members: [
         {endpoint: 'local', name: '本机', local: true},
         {endpoint: 'peer-a', name: '设备甲', applied: true},
-        {endpoint: 'peer-b', name: '设备乙', applied: true}],
+        {endpoint: 'peer-b', name: '设备乙', applied: true, platform:'android'}],
         project_sync: {'peer-a': {phase: 'error', error: '<未连接>', retry_seconds: 15},
             'peer-b': {phase: 'in_flight'}, local: {phase: 'error', error: '不能出现在本机'}}}},
     operation: null, devices: new Map(), $: get, create: element, findPeer: () => null,
-    previewApplication: () => false, consoleIcon: () => element('svg'),
+    previewApplication: () => false, consoleIcon: name => element('svg','',name),
     small: value => element('small', value), button: name => element('button', name),
     show: (id, value) => { get(id).textContent = value; },
     updateList(id, value, render) {
@@ -31,10 +31,13 @@ const scope = {
     }
 };
 vm.createContext(scope);
+vm.runInContext(source.slice(source.indexOf('function isPhone('),source.indexOf('function peerState(')),scope);
 vm.runInContext(source.slice(source.indexOf('function memberProjectSync('),
     source.indexOf('function previewApplication(')), scope);
 const rows = () => get('members').children[0].children.slice(1);
 scope.renderMembers();
+assert.equal(rows()[1].children[0].children[0].className,'computer');
+assert.equal(rows()[2].children[0].children[0].className,'phone');
 assert(!text(rows()[0]).includes('不能出现在本机'));
 assert(text(rows()[1]).includes('项目同步失败 · <未连接> · 15 秒后重试'));
 assert(text(rows()[2]).includes('项目同步中'));

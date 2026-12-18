@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 pub mod catalog;
 pub mod journal;
+mod native;
 pub mod probe;
 mod questions;
 mod store;

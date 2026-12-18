@@ -31,10 +31,9 @@ pub(super) fn dispatch(node: &Node, action: &str, params: &Value) -> Result<Valu
     let session = str_field(params, "session")?;
     let request = str_field(params, "request_id")?;
     if agent == "codex" {
-        // Preserve the UI's existing explicit policy. Ordinary MCP submissions
-        // use their own options and retain Codex's default read-only behavior.
+        // Registered directories can be non-Git. Writing always needs an explicit choice.
         let mut arguments = json!({"request_id":request,"task":str_field(params,"task")?,
-            "write":true,"skip_git_repo_check":true});
+            "write":params["write"]==true,"skip_git_repo_check":true});
         if !session.is_empty() { arguments["session"] = json!({"action":"resume","task_id":session}); }
         codex(node, &project, &arguments)
     } else {

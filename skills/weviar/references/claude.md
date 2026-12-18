@@ -2,6 +2,8 @@
 
 # Claude 原生会话与扩展
 
+发现 CLI 可用但缺少 `agent.claude-code.history` 时，先查节点的 Agent 状态。受管会话可通过 `get_claude_session` 读取最近消息。安装官方 SDK 需用户明确同意下载，在支持的节点通过「Agent 状态 → 下载并安装」或 `device.component.agent_cli` 的 `agent=claude-code,mode=install-sdk` 发起，按原管理任务查询并复查能力。CLI 的安装、更新与 SDK 安装独立。
+
 list_claude_projects(device) 和 list_claude_sessions(device,id,refresh?) 返回执行设备上的 Claude 原生项目和会话。refresh 是布尔值，true 请求刷新实际索引。查询关联的织域项目时，使用启动上下文中的织域项目 ID 调用 get_project_workspace。通过 list_capabilities(group="agent.claude",query=...,detail="schema") 按需寻找具体操作，避免加载全部专项定义。
 
 远端规范操作读取时可携带所选设备的 connection，写入时必须携带。用 get_device_status 取得当前代次，本机省略。项目启动和会话列表返回的 session_ref 包含 device、owner_account、id、session，后续会话级操作原样保留这四个字段，再加本次参数及当前 connection；项目级或账户级操作按实际 Schema 摘取相应字段，不额外传入 session 或 id。owner_account 用于拒绝配对账户变化，不传给 Claude HTTP 业务接口。

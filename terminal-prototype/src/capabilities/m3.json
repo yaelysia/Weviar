@@ -25,6 +25,36 @@
     }
   },
   {
+    "id": "agent.codex.sessions",
+    "description": "在执行账户分页发现 Codex 原生会话，query 使用原生正文检索，archived=true 只查归档。返回 thread_id、workspace、owner_account 和 next_cursor，不恢复会话。",
+    "keywords": ["会话搜索", "Codex threads", "history", "search"],
+    "tags": ["agent"], "scope": "device", "required_capabilities": ["agent.codex.history.v1"],
+    "read_only": true,
+    "schema": {
+      "type": "object", "additionalProperties": false, "required": ["device"],
+      "properties": {
+        "device": {"type":"string"}, "connection": {"type":"string"}, "owner_account": {"type":"string"},
+        "query": {"type":"string"}, "archived": {"type":"boolean"}, "cursor": {"type":"string"},
+        "limit": {"type":"integer","minimum":1,"maximum":50}
+      }
+    }
+  },
+  {
+    "id": "agent.codex.history",
+    "description": "只读 Codex 原生对话。最新一页内按时间正序返回用户和助手文本，用 next_cursor 向前翻页。沿用列表的 owner_account。",
+    "keywords": ["会话历史", "Codex turns", "history"],
+    "tags": ["agent"], "scope": "device", "required_capabilities": ["agent.codex.history.v1"],
+    "read_only": true,
+    "schema": {
+      "type": "object", "additionalProperties": false, "required": ["device","thread_id","owner_account"],
+      "properties": {
+        "device": {"type":"string"}, "connection": {"type":"string"}, "owner_account": {"type":"string"},
+        "thread_id": {"type":"string"}, "cursor": {"type":"string"},
+        "limit": {"type":"integer","minimum":1,"maximum":20}
+      }
+    }
+  },
+  {
     "id": "agent.codex.models",
     "description": "查询目标账户 Codex 模型目录、思考档位及输入类型，不启动模型轮次。List Codex models.",
     "keywords": [
@@ -56,6 +86,7 @@
           "type": "string",
           "description": "远端写入或执行必传当前 connection，本机省略"
         },
+        "owner_account": {"type":"string"},
         "workspace": {
           "type": "string",
           "description": "可选执行节点实际绝对目录，使用该项目配置读取模型目录。"

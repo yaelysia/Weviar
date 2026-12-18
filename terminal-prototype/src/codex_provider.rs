@@ -58,8 +58,65 @@ pub fn codex() -> io::Result<Command> {
     // Provider operations use pipes or log files, including the version
     // and login probes that run without a ChildGroup.
     let mut command = resolve_codex()?;
+    if let Some(path) = proxy_file() {
+        configure_proxy(&mut command, &path)?;
+    }
     quiet(&mut command);
     Ok(command)
+}
+
+// Only an executing account can opt its CLI into a local HTTP proxy.
+// This is never a remote task argument or an ambient change to the node.
+pub(crate) fn proxy_file() -> Option<PathBuf> {
+    crate::node::data_home().ok().map(|home| home.join("codex-proxy-port"))
+}
+
+fn configure_proxy(command: &mut Command, path: &Path) -> io::Result<()> {
+    let invalid = || error("codex-proxy-port 必须是本机 HTTP 代理端口 (1–65535)");
+    let mut value = String::new();
+    match std::fs::File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(file) => file.take(32).read_to_string(&mut value)?,
+    };
+    if value.len() >= 32 { return Err(invalid()); }
+    let port = value.trim().parse::<std::num::NonZeroU16>().map_err(|_| invalid())?;
+    let url = format!("http://127.0.0.1:{port}");
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+        command.env(key, &url);
+    }
+    let mut skip = vec!["127.0.0.1".to_owned(),"localhost".to_owned(),"::1".to_owned()];
+    for key in ["NO_PROXY","no_proxy"] {
+        if let Ok(prior) = env::var(key) {
+            for name in prior.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+                if !skip.iter().any(|s| s == name) { skip.push(name.to_owned()); }
+            }
+        }
+    }
+    let bypass = skip.join(",");
+    command.env("NO_PROXY",&bypass).env("no_proxy",bypass);
+    Ok(())
+}
+
+#[test]
+fn codex_proxy_is_opt_in_loopback_only_and_preserves_local_mcp() {
+    let dir=tempfile::tempdir().unwrap();
+    let path=dir.path().join("port");
+    let mut cmd=Command::new("codex");
+    configure_proxy(&mut cmd,&path).unwrap();
+    assert_eq!(cmd.get_envs().count(),0);
+    for invalid in ["0","65536","8080\nother","http://somewhere:80"] {
+        std::fs::write(&path,invalid).unwrap();
+        assert!(configure_proxy(&mut cmd,&path).is_err());
+    }
+    std::fs::write(&path,"17890\n").unwrap();
+    configure_proxy(&mut cmd,&path).unwrap();
+    let vars:std::collections::HashMap<_,_>=cmd.get_envs().map(|(k,v)|
+        (k.to_str().unwrap().to_ascii_uppercase(),v.unwrap().to_str().unwrap())).collect();
+    for name in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY"] {
+        assert_eq!(vars[name],"http://127.0.0.1:17890");
+    }
+    assert!(vars["NO_PROXY"].starts_with("127.0.0.1,localhost,::1"));
 }
 
 fn resolve_codex() -> io::Result<Command> {

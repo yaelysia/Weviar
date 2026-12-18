@@ -11,18 +11,51 @@ import native_features
 import sessions
 import session_service
 import wevia_claude
+import wevia_sdk
 import wevia_update
 import workbench as wb
 from tests import test_dashboard as fixtures
 
 
 class AgentConsoleTest(unittest.TestCase):
+    def test_sdk_probe_does_not_download_and_failed_install_is_not_published(self):
+        with tempfile.TemporaryDirectory() as home:
+            target=Path(home)/'sdk'
+            with patch.object(native_features,'SDK_DIRECTORY',str(target)), \
+                    patch.object(native_features,'sdk',side_effect=ImportError()), \
+                    patch.object(wevia_sdk,'download') as download:
+                self.assertFalse(wevia_sdk.probe()['ready'])
+                download.assert_not_called()
+                download.side_effect=OSError('断线')
+                with self.assertRaises(OSError):
+                    wevia_sdk.install()
+                self.assertEqual(list(Path(home).iterdir()),[])
+                target.mkdir()
+                with self.assertRaises(ValueError):
+                    wevia_sdk.install()
+                download.assert_called_once()
+
+    def test_running_dashboard_discovers_sdk_published_after_negative_lookup(self):
+        import sys
+        with tempfile.TemporaryDirectory() as home, patch.dict(sys.modules), patch.object(sys,'path',list(sys.path)):
+            target=Path(home)/'sdk'
+            with patch.object(native_features,'SDK_DIRECTORY',str(target)):
+                sys.path.insert(0,str(target))
+                sys.path_importer_cache[str(target)]=None
+                sys.modules.pop('claude_agent_sdk',None)
+                target.mkdir()
+                (target/'claude_agent_sdk.py').write_text('list_sessions = get_session_messages = list')
+                self.assertTrue(native_features.session_capabilities()['native_history'])
+                self.assertEqual(Path(native_features.sdk().__file__).parent,target)
+                sys.path_importer_cache.pop(str(target),None)
+
     def test_user_mcp_install_uses_official_cli_and_preserves_conflicting_name(self):
         url=f'http://127.0.0.1:{wevia_update.PORT}/mcp'
         with tempfile.TemporaryDirectory() as directory, patch.dict(wevia_claude.os.environ,{'CLAUDE_CONFIG_DIR':directory}), \
                 patch.object(wevia_claude,'cli_path',return_value='claude'), patch.object(wevia_claude,'cli_query') as cli:
             cli.return_value.returncode=0
-            wevia_claude.install_user_mcp()
+            with self.assertRaises(ValueError):
+                wevia_claude.install_user_mcp()
             cli.assert_called_once_with('claude',['mcp','add','--scope','user','--transport','http','wevia',url])
             cli.return_value.returncode=1
             path=Path(directory)/'.claude.json'
@@ -33,6 +66,18 @@ class AgentConsoleTest(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         wevia_claude.install_user_mcp()
+            self.assertEqual(cli.call_count, 1)
+
+    def test_desktop_cli_tracks_completed_updates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for version in ('2.1.9', '2.1.10', '2.1.11'):
+                folder = root / 'Claude-3p' / 'claude-code' / version / ('a' * 12)
+                folder.mkdir(parents=True)
+                (folder / 'claude.exe').write_bytes(b'fixture')
+                if version != '2.1.11':
+                    (folder / '.verified').write_text('a' * 64)
+            self.assertEqual(Path(wevia_claude.desktop_cli(root)).parents[1].name, '2.1.10')
 
     def test_auth_requires_an_explicit_login_status(self):
         for code, json_text in ((0, '{}'), (0, '{"loggedIn":"true"}'), (1, '{"loggedIn":true}')):

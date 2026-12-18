@@ -250,6 +250,9 @@ fn normalize(base:&Path,v:&Value)->Result<Value> {
     spec["images"]=json!(images);
     spec["project"]=v.get("project").cloned().unwrap_or(Value::Null);
     spec["native_questions"]=true.into();
+    // Account-owned conversations stay visible in Codex. Legacy one-shot
+    // workers retain their separate archival policy.
+    spec["keep_thread"]=true.into();
     spec.as_object_mut().unwrap().remove("worktree");
     spec.as_object_mut().unwrap().remove("request_id");
     Ok(spec)
@@ -695,6 +698,9 @@ fn models(v:&Value)->Result<Value> {
 pub fn execute(v:&Value,program:Option<&Path>)->Result<Value> {
     let op=text(v,"op")?;
     if op=="codex-models" {return models(v);}
+    if matches!(op,"codex-sessions"|"codex-history") {
+        return super::native::read(v, op=="codex-history");
+    }
     let base=root()?;
     match op {
         "codex-submit"=>{

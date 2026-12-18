@@ -15,6 +15,8 @@
 <script src="/android-control.js" defer></script>
 <link rel="stylesheet" href="/messages.css">
 <script src="/messages.js" defer></script>
+<link rel="stylesheet" href="/agents.css">
+<script src="/agents.js" defer></script>
 <script src="/nodes.js" defer></script>
 <script src="/management.js" defer></script>
 </head>
@@ -87,6 +89,42 @@
           <p id="rail-note" class="rail-note"></p>
         </aside>
         <div class="workspace-pages">
+          <section id="agents-view" hidden aria-label="Agent">
+            <div class="pagehead">
+              <div class="grow"><h2 id="agents-title">Agent</h2><p class="kicker" id="agents-context"></p></div>
+              <div id="agents-claude"></div>
+              <button id="agents-tasks" type="button">查看派单</button>
+              <button id="agents-new" class="primary" type="button">新建 Codex 会话</button>
+            </div>
+            <div id="agents-empty" class="notice" hidden></div>
+            <div id="agents-work">
+              <section class="agent-catalog">
+                <form id="agents-find"><input type="search" id="agents-search" aria-label="搜索 Codex 会话" placeholder="搜索对话内容" maxlength="128">
+                  <button>搜索</button></form>
+                <div class="agent-line"><label><input type="checkbox" id="agents-archived"> 已归档</label><button id="agents-refresh" type="button" class="text-button">刷新列表</button></div>
+                <p id="agents-notice" role="status" class="quiet"></p>
+                <div id="agents-list"></div>
+                <button id="agents-more" type="button" hidden>加载更多</button>
+              </section>
+              <section class="agent-conversation">
+                <div class="agent-line"><h3 id="agents-subject">Codex</h3><button id="agents-reload" type="button" hidden>刷新对话</button></div>
+                <div id="agents-log"><button id="agents-older" type="button" hidden>更早的对话</button><div id="agents-items"></div></div>
+                <form id="agents-compose">
+                  <label>执行目录<input id="agents-dir" placeholder="执行设备上的绝对路径" required></label>
+                  <textarea id="agents-prompt" rows="3" required placeholder="输入本轮指令" aria-label="本轮指令"></textarea>
+                  <div class="agent-line">
+                    <select id="agents-mode" aria-label="本轮操作"><option value="resume">继续原会话</option><option value="fork">分叉为新会话</option></select>
+                    <select id="agents-model" aria-label="模型"><option value="">默认模型</option></select>
+                    <button type="button" class="text-button" id="agents-models">获取模型</button>
+                    <label><input type="checkbox" id="agents-skip"> 允许非 Git 目录</label>
+                    <label><input type="checkbox" id="agents-write"> 允许写入工作区</label>
+                    <button class="primary" id="agents-send">只读派单</button>
+                  </div>
+                </form>
+                <div class="agent-line"><span id="agents-status" role="status"></span><button id="agents-receipt" type="button" hidden>查看原任务</button></div>
+              </section>
+            </div>
+          </section>
 
       <section id="messages-view" aria-label="消息" hidden>
         <header class="msg-head"><h2 id="messages-title">消息</h2><span id="messages-subtitle"></span></header>
@@ -146,6 +184,7 @@
                   <button id="agent-project-add" type="button" hidden>为此设备添加目录</button>
                   <label>会话<select id="agent-project-session"></select></label>
                   <label id="agent-project-task-label">本轮指令<textarea id="agent-project-task" rows="3" placeholder="描述本轮要执行的目标…" required></textarea></label>
+                  <label id="agent-project-write-label"><input id="agent-project-write" type="checkbox"> 允许写入工作区</label>
                   <p id="agent-project-hint" class="quiet"></p>
                   <p id="agent-project-error" class="form-message error" role="alert"></p>
                   <button id="agent-project-submit" type="submit" class="primary" disabled>提交 Codex 任务</button>
@@ -196,12 +235,24 @@
             <span class="hero-icon" id="device-icon" aria-hidden="true"></span>
             <div class="grow"><div class="device-crumb">设备 <span aria-hidden="true">/</span> <span id="device-crumb"></span></div><h2 id="device-title"></h2><p class="kicker" id="device-platform"></p></div>
             <div class="actions"><span class="badge" id="device-status"></span>
+              <button id="phone-message" type="button" hidden>发消息</button>
+              <button id="phone-control" class="primary" type="button" hidden>手机控制</button>
               <button id="device-terminal" class="primary" type="button" disabled>打开终端</button>
               <button id="manage-device" type="button" disabled>节点管理</button></div>
           </header>
           <p id="device-message" class="notice device-message" hidden></p>
           <div class="device-detail-layout" id="device-detail-layout">
-            <div class="device-main">
+            <div class="device-main" id="phone-main" hidden>
+              <div class="section-head"><h3>手机状态</h3><span id="phone-status-time" class="quiet"></span></div>
+              <div id="phone-status" class="device-metrics"></div>
+              <div class="section-head"><h3>存储与内存</h3><span id="phone-resource-time" class="quiet"></span></div>
+              <div id="phone-capacity" class="device-metrics"></div>
+              <div class="panel phone-access">
+                <div><strong>授权目录</strong><p class="quiet" id="phone-storage-note"></p></div>
+                <button id="phone-storage" type="button">浏览授权目录</button>
+              </div>
+            </div>
+            <div class="device-main" id="computer-main">
               <div class="section-head"><h3>硬件与实时负载</h3><span id="device-sample-time" class="quiet"></span></div>
               <div id="resource-detail" class="device-metrics"></div>
               <div class="section-head"><h3>磁盘与挂载卷 <small id="device-volume-count"></small></h3><button id="device-open-storage" type="button">打开存储</button></div>
@@ -214,6 +265,10 @@
             <details id="connection-details" open>
               <summary>连接详情</summary>
               <dl id="device-facts" class="facts"></dl>
+              <details id="phone-diagnostics" hidden>
+                <summary>身份与诊断</summary>
+                <dl id="phone-details" class="facts"></dl>
+              </details>
             </details>
           </div>
         </div></div>
@@ -336,6 +391,10 @@
           <div class="capability">
             <div><strong id="claude-discovery-status"></strong><p id="claude-discovery-message"></p></div>
             <button id="detect-claude" type="button">重新检测</button>
+          </div>
+          <div id="claude-sdk-missing" class="capability" hidden>
+            <div><strong>Claude Agent SDK 未安装</strong><p>读取外部 Claude Code 会话历史需要此组件。已有织域会话仍可使用。</p></div>
+            <button id="claude-sdk-manage" type="button">管理 SDK</button>
           </div>
           <div class="capability">
             <div><strong>节点控制台</strong><p id="settings-claude-console-note">打开独立的 Claude Code 节点控制台。</p></div>

@@ -90,6 +90,8 @@ for line in sys.stdin.buffer:
         else:
             if method == 'thread/resume':
                 thread = source
+            elif scenario == 'owned':
+                thread = '00000000-0000-4000-8000-000000000003'
             send({'id':m['id'], 'result':{'thread':{'id':thread},'runtimeWorkspaceRoots':[] if scenario=='unconfirmed-roots' else m['params']['runtimeWorkspaceRoots']}})
     elif method == 'thread/start':
         assert m['params']['sandbox'] in ('read-only', 'workspace-write')
@@ -262,7 +264,8 @@ class NativeCodexTest(unittest.TestCase):
                            session={'action':action,'task_id':key})['id']
             q=wait(next_task,lambda row:bool(row['pending']))['pending'][0]
             call('codex-respond',id=next_task,request_id=q['id'],answers={'choice':'继续'})
-            wait(next_task,lambda row:row['phase']=='complete')
+            thread_id=wait(next_task,lambda row:row['phase']=='complete')['codex_session_id']
+            self.assertEqual(thread_id==call('codex-get',id=key)['codex_session_id'],action=='resume')
         review=call('codex-submit',request_id='4'*24,workspace=str(self.root),
                     skip_git_repo_check=True,review={'target':'base','ref':'main'})['id']
         self.assertEqual(wait(review,lambda row:row['phase']=='complete')['result']['content'][1]['text'],'合成审查结果')

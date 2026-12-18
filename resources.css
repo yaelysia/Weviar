@@ -61,9 +61,19 @@
 #connection-details .facts { display:block; margin-top:12px }
 #connection-details .facts > div { padding:10px 0; border-top:1px solid var(--line); border-bottom:0 }
 #connection-details .facts dd { justify-content:space-between; overflow-wrap:anywhere }
+#phone-diagnostics { border-top:1px solid var(--line); padding-top:12px }
+#phone-diagnostics summary { color:var(--ink-secondary); font-size:13px; cursor:pointer }
+#phone-main .missing-info { grid-column:1/-1 }
 #device-view .pagehead { flex-wrap:wrap; padding-bottom:16px }
 #device-view .hero-icon { width:44px; height:44px }
 .device-metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px }
+#phone-capacity { grid-template-columns:repeat(2,minmax(0,1fr)) }
+.phone-access { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; padding:16px; margin-top:12px }
+.phone-access p { margin-top:4px }
+.phone-label { display:flex; align-items:center; gap:7px }
+.phone-label .ui-icon { color:var(--accent) }
+#phone-main .metric-sub { margin-top:auto }
+#phone-main .usage-bar.charging .usage-fill { background:var(--good) }
 .metric-card { display:flex; flex-direction:column; gap:8px; padding:14px 16px; min-width:0 }
 .metric-card small,.metric-sub { font-size:12px; color:var(--ink-secondary); overflow-wrap:anywhere }
 .metric-skeleton { max-width:125px; height:26px; border-radius:4px; background:linear-gradient(100deg,var(--surface-subtle) 20%,var(--hover) 50%,var(--surface-subtle) 80%); background-size:200% 100%; animation:shimmer 1.4s linear infinite }
@@ -109,7 +119,7 @@
   .page-content.wide { padding:16px }
 }
 @media(max-width:650px) {
-  .device-metrics { grid-template-columns:minmax(0,1fr) }
+  .device-metrics, #phone-capacity { grid-template-columns:minmax(0,1fr) }
   .summary-item { padding:10px; }
   .summary-value { font-size:20px }
   .management-layout { display:flex; flex-direction:column }

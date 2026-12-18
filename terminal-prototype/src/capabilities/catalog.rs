@@ -398,6 +398,13 @@ fn execute(host: &mut impl Host, op: &Operation, args: &Map<String,Value>) -> Re
     host.native_operation(&op.id,&Value::Object(args.clone()))
 }
 
+pub(crate) fn panel_codex(host: &mut impl Host, id: &str, args: &Value) -> Result<Value,String> {
+    if !matches!(id,"agent.codex.sessions"|"agent.codex.history"|"agent.codex.submit"|"agent.codex.models") {
+        return Err("未知 Codex 操作".into());
+    }
+    execute(host,find(id)?,args.as_object().ok_or("Codex 参数无效")?)
+}
+
 pub(crate) fn component_action(id: &str) -> Option<(&'static Value, bool)> {
     let op = find(id).ok()?;
     Some((op.component.as_ref()?, !op.read_only))
@@ -469,6 +476,20 @@ mod tests {
     }
     fn call(name:&str,args:Value)->Result<Value,String> {
         dispatch(&mut Fake,name,args.as_object().unwrap()).unwrap()
+    }
+    #[test]
+    fn codex_panel_and_mcp_accept_same_account_bound_queries() {
+        for (id, args) in [
+            ("agent.codex.sessions", json!({"device":"local","owner_account":"fixture","query":"reply"})),
+            ("agent.codex.history", json!({"device":"local","owner_account":"fixture","thread_id":"thread","limit":5})),
+            ("agent.codex.models", json!({"device":"local","owner_account":"fixture"})),
+        ] {
+            let result=panel_codex(&mut Fake,id,&args).unwrap();
+            assert_eq!(result,call("call_capability",json!({"id":id,"arguments":args})).unwrap());
+        }
+        let args=json!({"device":"local","thread_id":"thread"});
+        assert!(panel_codex(&mut Fake,"agent.codex.history",&args).is_err());
+        assert!(panel_codex(&mut Fake,"agent.codex.devices",&json!({})).is_err());
     }
     #[test]
     fn direct_tools_and_catalog_share_one_schema_and_dispatch() {

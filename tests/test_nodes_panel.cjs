@@ -73,7 +73,7 @@ async function check() {
     assert.equal(run('canOpenClaude({endpoint,result:{node:{capabilities:[]}}})'), false);
     assert.equal(run('canOpenClaude({endpoint,result:{node:{capabilities:["agent.claude-code.console"]}}})'), true);
 
-    // Open from a real capability row. A protected image must leave the tree usable.
+    // Open from the phone header. A protected image must leave the tree usable.
     const beforePhone = reply, beforeFetch = fetchNodes;
     vm.runInContext(fs.readFileSync('android-control.js', 'utf8'), context);
     get('android-control-dialog').showModal = function () { this.open = true; };
@@ -88,7 +88,10 @@ async function check() {
         return {ok:true,json:async () => cmd.id === 'android.control.status' ? {platform:{available:true}}
             : {partial:true, image_error:'screenshot_secure_window',nodes:[{node_ref:'one',text:'合成元素'}]}};
     };
-    get('capabilities').children[actions().indexOf('手机控制')].children[1].onclick();
+    assert.equal(get('computer-main').hidden, true);
+    assert.equal(get('phone-control').hidden, false);
+    assert.equal(get('device-terminal').hidden, true);
+    get('phone-control').onclick();
     await new Promise(resolve => setImmediate(resolve));
     get('android-refresh').onclick();
     await new Promise(resolve => setImmediate(resolve));
@@ -111,6 +114,8 @@ async function check() {
     await run('load()');
     assert.equal(run('devices.has("' + gossip + '")'), false);
     assert.equal(get('device-title').textContent, '工作机');
+    assert.equal(get('device-terminal').hidden, false);
+    assert.equal(get('phone-main').hidden, true);
     const mesh = reply.mesh;
     reply = {...reply, mesh:{...mesh,members:[]}, peers:[]};
     await run('load()');

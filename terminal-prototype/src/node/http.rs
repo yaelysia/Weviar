@@ -136,6 +136,8 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/resources.css" => ("resources.css", "text/css"),
         "/storage.js" => ("storage.js", "application/javascript"),
         "/messages.js" => ("messages.js", "application/javascript"),
+        "/agents.js" => ("agents.js", "application/javascript"),
+        "/agents.css" => ("agents.css", "text/css"),
         "/messages.css" => ("messages.css", "text/css"),
         "/management.js" => ("management.js", "application/javascript"),
         _ => return None,
@@ -354,6 +356,8 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
     let wake = wake && !(data["action"] == "android-control"
         && matches!(data["id"].as_str(), Some("android.control.status" | "android.screen.inspect" | "android.input.receipt")));
     let target = path == "/api/node-manage";
+    let wake = wake && !(data["action"] == "agent-codex" && matches!(data["id"].as_str(),
+        Some("agent.codex.sessions" | "agent.codex.history" | "agent.codex.models")));
     let res = blocking(move || {
         if target {
             manage::target_request(node.as_ref(), &data)

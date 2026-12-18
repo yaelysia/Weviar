@@ -112,6 +112,27 @@ async function exerciseNode() {
     eventStream.send('snapshot',mobile);
     check($id('overview-warning').hidden && [...$id('overview-view').querySelectorAll('tr')].some(row =>
         row.textContent.includes('手机') && row.textContent.includes('探测')), '手机离线应仅保留设备行及探测入口');
+    selectDevice(sharedId);
+    const phonePage = $id('device-view');
+    check(!$id('phone-main').hidden && $id('device-terminal').hidden && $id('phone-storage').disabled &&
+        !phonePage.innerText.includes('SSH'), '未取得快照的手机误用了电脑布局');
+    const reported = {platform:'android',device:{manufacturer:'示例',model:'Model A',os_version:'14',api_level:34},
+        sampled_at_ms:Date.now(),battery:{percent:0,charging:false},network:{available:true,transports:['wifi','vpn'],validated:true},
+        screen:{display_state:3,interactive:false,locked:true,physical_width_px:1080,physical_height_px:2400},
+        capabilities:['android.screen.inspect','content.receive']};
+    const capacity = {sampled_at:1,disks:[{scope:'internal_data',path:'/data',total:2147483648,available:1073741824,used:1073741824}]};
+    eventStream.send('snapshot',{...mobile,peers:[peer,{...phone,connection:'p',result:{node:reported,resources:capacity,route:'native'}}],
+        storage_devices:[{id:'peer/'+sharedId,object_storage:true,connection:'p'}]});
+    check(['Model A','Android 14','0%','未充电','Wi-Fi + VPN','息屏显示','已锁定','1 GiB'].every(v=>phonePage.innerText.includes(v)),
+        '手机状态、锁屏或容量缺失');
+    check(!$id('phone-storage').disabled && !$id('phone-control').hidden && $id('phone-resource-time').textContent.includes('上次记录') &&
+        !/SSH|显存|处理器|挂载卷|\/data|节点管理/.test(phonePage.innerText), '手机页面残留桌面操作或资源时间错误');
+    check(phonePage.scrollWidth <= phonePage.clientWidth+1 && $id('phone-main').scrollWidth <= $id('phone-main').clientWidth+1,
+        '手机详情横向溢出');
+    eventStream.send('snapshot',{...mobile,peers:[peer,{...phone,last_node:reported,last_resources:capacity}]});
+    check($id('phone-status-time').textContent.includes('上次记录') && $id('phone-control').disabled &&
+        $id('phone-storage').disabled && $id('device-terminal').hidden, '离线手机误报实时状态或保留旧连接');
+    activate(OVERVIEW);
     eventStream.send('snapshot',{...mobile,peers:[{...peer,result:null,error:'desktop failure'},
         {...phone,last_node:{platform:'android'},native_access:null}]});
     check(!$id('overview-warning').hidden && $id('overview-issues').textContent.includes('desktop failure') &&
@@ -753,7 +774,11 @@ async function exerciseManagement() {
                     return new Response(JSON.stringify({error:'无法读取容量'}),{status:503});
                 if(p.operation==='cloud-capacity')value={quota:{total:4096,used:1024,free:3072}};
                 if(p.operation==='cloud-policy')policy=p.params.policy;
-                if(p.operation==='agent-info')value={agents:[{id:'codex',installed:true,version:'codex 1.0',ready:true,skill:true,job:{phase:'idle'}}]};
+                if(p.operation==='agent-info'){
+                    const installed=calls.some(x=>x.operation==='agent-cli'&&x.params.mode==='install-sdk');
+                    value={agents:[{id:'claude-code',installed:true,ready:true,sdk:{ready:installed,installable:!installed}},
+                        {id:'codex',installed:true,version:'codex 1.0',ready:true,skill:true,job:{phase:'idle'}}]};
+                }
                 if(['process-list','process-refresh'].includes(p.operation)){
                     value={sampled_at:processSample,refreshing:true,warning:processWarning,total:1,protected_pid:99,cpu_note:'test',processes:[{pid:42,name:'worker',cpu:processCpu,memory:1024,identity:'fixture-process'}]};
                     if(holdProcess)await new Promise(resolve=>{releaseProcess=resolve;});
@@ -808,6 +833,15 @@ async function exerciseManagement() {
     await until(()=>!body.inert&&calls.some(p=>p.operation==='cloud-policy'&&p.params.remote==='archive'),
                 'Cloud policy escaped the selected remote on a capacity error');
     await tab('Agent 状态','codex 1.0');
+    click(body,'下载并安装');
+    await decide(false);
+    check(!calls.some(p=>p.operation==='agent-cli'),'取消 SDK 下载后仍发出了请求');
+    click(body,'下载并安装');
+    await decide(true);
+    await until(()=>!body.inert && body.textContent.includes('已验证，可读取原生会话历史'),'SDK 状态未复检');
+    const sdkJobs=calls.filter(p=>p.operation==='agent-cli');
+    check(sdkJobs.length===1 && sdkJobs[0].params.agent==='claude-code' && sdkJobs[0].endpoint===endpoint,
+        'SDK 安装未绑定原设备或重复执行');
     await tab('进程监控','worker');
     check($id('management-message').textContent===processWarning,'读取完成时清除了采样失败提示');
     processWarning='';
@@ -913,6 +947,96 @@ function browserCheck(t, file, exercise, claude = false, narrow = false) {
     assert.match(stdout.slice(stdout.lastIndexOf('<body')), /CONSOLE_PASS<\/body>/);
 }
 test('unified node workspace keeps existing operations and selected terminal identity', t=>browserCheck(t,'nodes.html',exerciseNode));
+
+async function exerciseCodex() {
+    const get = name => document.getElementById('agents-'+name);
+    const check = (ok,msg)=>{ if(!ok) throw Error(msg); };
+    const until = async fn=>{
+        for(let i=0;i<100;i++) { if(fn()) return; await new Promise(r=>setTimeout(r,20)); }
+        throw Error('等待 Codex 界面超时 '+get('status')?.textContent+' '+get('notice')?.textContent);
+    };
+    const caps=['agent.codex.owned.v1','agent.codex.delegate','agent.codex.history.v1','terminal.background.v1'];
+    const endpoint='b'.repeat(64);
+    const panel={local:{name:'fixture',platform:'linux',ssh_account:'test',capabilities:caps},csrf:'fixture',directory:[],
+        peers:[{endpoint,connection:'remote',ssh_user:'other',name:'old',result:{node:{platform:'linux',capabilities:[]}}}]};
+    const thread={thread_id:'01234567-89ab-cdef-0123-456789abcdef',workspace:'/fixture',title:'<b>原生会话</b>'};
+    const calls=[];
+    let connected=false, record, releaseModels;
+    window.EventSource=class {addEventListener(){} close(){}};
+    window.fetch=async(_,options={})=>{
+        const p=options.body && JSON.parse(options.body);
+        let data=panel;
+        if(p?.action==='agent-codex') {
+            const a=p.arguments;
+            calls.push(p);
+            if(p.id==='agent.codex.sessions') data={owner_account:'test',sessions:[thread]};
+            if(p.id==='agent.codex.models') {
+                await new Promise(resolve=>{releaseModels=resolve;});
+                data={models:[{slug:'stale-model'}]};
+            }
+            if(p.id==='agent.codex.history') data={owner_account:'test',thread,next_cursor:a.cursor?null:'older',
+                turns:[{messages:[{role:'user',text:a.cursor?'早期内容':'提问'},{role:'assistant',text:'<script>原样显示'}]}]};
+            if(p.id==='agent.codex.submit') {
+                if(!connected) throw Error('模拟断线');
+                record={id:'codex_'+a.request_id,phase:'complete',codex_session_id:thread.thread_id,message:'已完成合成任务'};
+                data={task:{id:record.id,owner_account:'test'},record};
+            }
+        } else if(p?.action==='node-manage') {
+            if(p.operation==='agent-info') data={agents:[],codex_owner_tasks:true};
+            if(p.operation==='codex-task-list') data={jobs:[record],total:1};
+            if(p.operation==='codex-task-get' && p.params.id===record.id) data=record;
+        }
+        return new Response(JSON.stringify(data),{status:200});
+    };
+    await until(()=>document.querySelector('[data-key=agents] button'));
+    const open=()=>document.querySelector('[data-key=agents] button').click();
+    open();
+    await until(()=>get('list').firstChild);
+    get('search').value='关键字';
+    get('find').requestSubmit();
+    await until(()=>get('list').firstChild);
+    check(calls.at(-1).arguments.query==='关键字' && !get('list').querySelector('b'),'检索没有使用原生查询或错误插入 HTML');
+    get('list').firstChild.click();
+    await until(()=>!get('older').hidden);
+    check(get('items').textContent.includes('<script>') && get('dir').readOnly,'查看历史时丢失正文或目录未绑定');
+    get('older').click();
+    await until(()=>get('items').textContent.startsWith('你早期内容'));
+    check(!calls.some(c=>c.id.endsWith('submit')),'浏览历史不应发起轮次');
+    check(document.documentElement.scrollWidth<=innerWidth+1,'Agent 页面溢出');
+    get('prompt').value='合成续接请求';
+    const send=async()=>{
+        get('compose').requestSubmit();
+        await until(()=>!get('send').disabled && !get('receipt').hidden);
+        return calls.at(-1).arguments;
+    };
+    const first=await send();
+    check(first.write===false && first.owner_account==='test' && first.session.action==='resume' &&
+        first.session.thread_id===thread.thread_id && first.workspace===thread.workspace,'续接目标或默认权限错误');
+    check((await send()).request_id===first.request_id,'未知结果重复派单');
+    get('mode').value='fork';
+    const fork=await send();
+    check(fork.session.action==='fork' && fork.request_id!==first.request_id,'分叉误用了续接收据');
+    get('models').click();
+    await until(()=>releaseModels);
+    connected=true;
+    get('new').click();
+    releaseModels();
+    await new Promise(resolve=>setTimeout(resolve,20));
+    check(get('model').options.length===1 && get('receipt').hidden,'新会话残留了旧模型或任务');
+    get('dir').value='/fixture/';
+    get('prompt').value='合成新会话';
+    await send();
+    const dialog=document.getElementById('management-dialog');
+    await until(()=>dialog.open && dialog.textContent.includes('已完成合成任务'));
+    dialog.close();
+    await until(()=>get('items').textContent.includes('提问') && !get('send').disabled);
+    check(get('dir').readOnly && get('dir').value===thread.workspace,'完成任务没有回到原生会话目录');
+    selectDevice(endpoint);
+    open();
+    check(!get('empty').hidden && get('work').hidden && !get('items').textContent,'老节点显示了其他账户的历史');
+}
+test('Codex 原生检索、分页、续接与断线回执',t=>browserCheck(t,'nodes.html',exerciseCodex));
+test('Codex 原生对话在窄屏可操作',t=>browserCheck(t,'nodes.html',exerciseCodex,false,true));
 test('Claude terminal uses the execution device folder picker and Chinese controls', t=>browserCheck(t,'cc.html',exerciseClaude,true));
 test('Claude terminal pins writes, receipts, settings and local draft imports to their original session',t=>browserCheck(t,'cc.html',exerciseClaudeOwnership,true));
 test('Claude terminal notification recovery and controls fit a narrow viewport', t=>browserCheck(t,'cc.html',exerciseClaude,true,true));
@@ -988,9 +1112,12 @@ async function exerciseProjects() {
             } else if (p.operation==='project-agent-sessions') {
                 if (holdSessions===p.params.project_id) await new Promise(resolve=>{releaseSessions=resolve;});
                 value={sessions:p.endpoint===b?[{id:'linked-session',label:'原生会话',path:'W:\\',main_directory:'d1'}]:[]};
-            } else if (p.operation==='project-agent-open') {
+            } else if (p.operation==='project-codex-submit' || p.operation==='project-claude-open') {
                 if (holdLaunch) await new Promise(resolve=>{releaseLaunch=resolve;});
-                value=p.params.agent==='codex'?{record:task}:{route:'native-route',session:p.params.session};
+                if (p.operation==='project-codex-submit') {
+                    task.id='codex_'+p.params.arguments.request_id;
+                    value={record:task};
+                } else value={route:'native-route',session:p.params.session};
             }
             else if (p.operation==='agent-info') value={agents:[],codex_owner_tasks:true};
             else if (p.operation==='codex-task-list') value={jobs:[task],total:1};
@@ -1198,9 +1325,11 @@ async function exerciseProjects() {
     await until(()=>opened,'未打开 Claude 控制台');
     const url=new URL(opened);
     check(url.searchParams.get('project')==='native-route' && url.searchParams.get('session')==='linked-session','恢复了错误会话');
-    const command=calls.find(p=>p.operation==='project-agent-open');
-    check(command?.endpoint===b && command.connection==='connection-b' && command.params.project_id==='p' &&
-        command.params.main_directory==='d1' && command.params.working_directory==='W:\\' && /^[a-f0-9]{24}$/.test(command.params.request_id),'Agent 目标身份或任务编号错误');
+    const command=calls.find(p=>p.operation==='project-claude-open');
+    check(command?.endpoint===b && command.connection==='connection-b' && command.params.project.project_id==='p' &&
+        command.params.project.directory_id==='d1' && command.params.project.working_directory==='W:\\' &&
+        command.params.project.member===members[1].member && command.params.project.incarnation===members[1].incarnation &&
+        /^[a-f0-9]{24}$/.test(command.params.request_id),'Agent 目标身份或任务编号错误');
     check(id('agent-project-device').value===b,'丢失本机默认执行设备');
     click(id('agent-project-kind'),'Codex');
     check(!id('agent-project-task-label').hidden,'Codex 缺少任务输入');
@@ -1211,6 +1340,9 @@ async function exerciseProjects() {
     id('agent-project-form').requestSubmit();
     const body=id('management-body');
     await until(()=>body.querySelector('.project-ticket') && !body.inert,'未回到执行节点任务面板');
+    const submission=calls.find(p=>p.operation==='project-codex-submit');
+    check(submission?.params.arguments.write===false && submission.params.project.incarnation===members[1].incarnation,
+        '项目派单未绑定原成员或默认开启了写入');
     check(body.textContent.includes('合成输出'),'无法阅读 Codex 的回复');
     const form=body.querySelector('.project-ticket');
     form.querySelector('select').value='本目录';
@@ -1496,6 +1628,18 @@ async function exerciseMessages() {
     fixture.owner={...owner,incarnation:'v2'};
     ui('refresh').click();await tick(100);
     check(!ui('input').value,'Draft leaked across local memberships');
+    const openPhone = ref => {
+        applySnapshot({...snapshot, mesh:{members:[{...ref,native:true,name:'备用机'}]},
+            peers:[{endpoint:ref.endpoint,connection:'two',result:{node:{platform:'android',capabilities:['content.receive']}}}]});
+        selectDevice(ref.endpoint);
+        document.getElementById('phone-message').click();
+    };
+    openPhone(other);
+    await tick(100);
+    check(ui('title').textContent==='备用机' && ui('feed').textContent.includes('其他会话'),'手机入口未打开指定设备的消息');
+    openPhone({...other,incarnation:'v2'});
+    await tick(100);
+    check(ui('compose').hidden && !ui('feed').textContent.includes('其他会话'),'新成员错误复用了旧会话');
     check(document.documentElement.scrollWidth<=innerWidth+1,'Messages overflowed viewport');
 }
 test('消息页绑定设备并自动查询原文件回执，不重发',t=>browserCheck(t,'nodes.html',exerciseMessages));

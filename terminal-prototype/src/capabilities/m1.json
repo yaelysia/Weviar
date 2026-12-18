@@ -586,7 +586,7 @@
   },
   {
     "id": "device.component.agent_cli",
-    "description": "在所选节点按现有安装渠道安装或更新 Claude Code/Codex，返回管理任务 ID。Install/update Agent CLI.",
+    "description": "在所选节点安装或更新 CLI。claude-code 的 install-sdk 仅在用户确认后下载官方历史组件及依赖。返回管理任务 ID。",
     "keywords": [
       "安装Agent",
       "更新Codex",
@@ -627,9 +627,10 @@
           "type": "string",
           "enum": [
             "install",
-            "update"
+            "update",
+            "install-sdk"
           ],
-          "description": "安装或更新。"
+          "description": "安装或更新 CLI，或为已安装的 Claude Code 安装 SDK。"
         }
       },
       "required": [

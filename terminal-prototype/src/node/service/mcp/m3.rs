@@ -9,18 +9,30 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
     match id {
         "agent.codex.devices"=>{
             let devices:Vec<_>=snapshot(node)?.into_iter().filter(|row|
-                (row["local"]==true||row["paired"]==true) &&
+                (row["local"]==true||(row["paired"]==true && row["reachable"]==true && row["capability_source"]=="verified_probe")) &&
                 row["capabilities"].as_array().is_some_and(|caps|
                     ["agent.codex.delegate","agent.codex.owned.v1","terminal.background.v1"]
                         .iter().all(|cap|caps.iter().any(|v|v==*cap)))).collect();
             Ok(json!({"devices":devices}))
         }
+        "agent.codex.sessions" | "agent.codex.history" => {
+            let target = select(node,a,"device",false)?;
+            let op = if id.ends_with(".sessions") { "codex-sessions" } else { "codex-history" };
+            let mut page = target.terminal(node,op,a)?;
+            target.check_connection(node)?;
+            page["owner_account"] = target.account.into();
+            page["device"] = target.id.into();
+            Ok(page)
+        }
         "agent.codex.models"=>{
             let target=select(node,a,"device",false)?;
-            target.terminal(node,"codex-models",a)
+            let catalog=target.terminal(node,"codex-models",a)?;
+            target.check_connection(node)?;
+            Ok(catalog)
         }
         "agent.codex.submit"=>{
             let target=select(node,a,"device",true)?;
+            let request=a["request_id"].as_str().context("缺少派单编号")?;
             let row=if a.get("weviar_project").is_some() {
                 let params=project_submission(a)?;
                 let result=target.project_management(node,"project-codex-submit",&params)?;
@@ -29,6 +41,7 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
             } else {
                 target.terminal(node,"codex-submit",a)?
             };
+            ensure!(row["id"] == format!("codex_{request}"),"目标返回的任务编号不匹配，请查询原任务，勿重复派单");
             Ok(wrap(&target,"codex",row,None))
         }
         "project.agent.sessions"=>{

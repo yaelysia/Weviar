@@ -144,15 +144,14 @@ class ProjectAgentMcpTest(unittest.TestCase):
             self.assertTrue(all(row['task']['owner_account']==task['owner_account'] for row in sessions))
             self.assertTrue(any(row['task']==fork_task for row in sessions))
 
-            # The old UI launches through the same executor with its existing
-            # explicit workspace-write / non-Git-directory policy.
+            # A project may be non-Git, but opening it must not implicitly grant writes.
             ui = node.op('node-manage',endpoint='local',connection=None,operation='project-agent-open',params={
                 'project_id':project_id,'agent':'codex','main_directory':directory_id,
                 'working_directory':directory['path'],'session':'','task':'UI turn','request_id':uuid.uuid4().hex[:24]})
             ui_task = {**task,'id':ui['record']['id']}
             self.addCleanup(node.mcp,'cancel_task',{'task':ui_task})
             wait(ui_task)
-            self.assertEqual([r['params']['sandbox'] for r in requests() if r.get('method')=='thread/start'][-1],'workspace-write')
+            self.assertEqual([r['params']['sandbox'] for r in requests() if r.get('method')=='thread/start'][-1],'read-only')
 
             # Replaying a confirmed receipt must not require the project to
             # remain registered, and must never start another native turn.

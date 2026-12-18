@@ -196,15 +196,8 @@ pub fn install_skill(app: &Path, state: &Path, agent: &str) -> Result<Value> {
 }
 
 pub fn install_agent(app: &Path, state: &Path, agent: &str, port: u16) -> Result<Value> {
-    if let Some(cli) = (agent == "claude-code").then(claude_cli).flatten() {
-        let runtime = app.join("runtime/python.exe");
-        let python = if cfg!(windows) && runtime.is_file() { runtime } else {
-            executable(if cfg!(windows) { "python.exe" } else { "python3" }).context("找不到 Claude 组件的 Python 运行时")?
-        };
-        let mut cmd=Command::new(python);
-        cmd.args(["-B","-X","utf8"]).arg(app.join("wevia_claude.py")).arg("--install-user-mcp")
-            .env("WEVIA_CLAUDE_CLI",cli).env("WEVIA_LOOPBACK_PORT",port.to_string());
-        super::update::output(&mut cmd,15,65536).context("无法安装当前账户的 Claude Code MCP")?;
+    if agent == "claude-code" {
+        discovery::ensure_mcp(port)?;
     }
     install_skill(app,state,agent)
 }
@@ -286,15 +279,44 @@ fn install_skill_files(source:&Path,destination:&Path,command:&str)->Result<()> 
     Ok(())
 }
 
+pub fn restore_claude_mcp(state: &Path, port: u16) -> Result<()> {
+    if managed_skills(state).iter().any(|agent| agent == "claude-code") {
+        discovery::ensure_mcp(port)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn worker_access(app: &Path, program: &Path) -> Result<()> {
+    let root = data_home()?;
+    let versions = root.join("pigeons/updates/versions");
+    // Never propagate permissions into a developer checkout or a state directory.
+    let packaged = app.file_name().is_some_and(|n| n == "app")
+        && app.parent().is_some_and(|p| p.parent() == Some(versions.as_path())
+            && p.file_name().and_then(|n| n.to_str()).is_some_and(|slot|
+                super::version(app).is_ok_and(|v| super::update::valid_slot(slot, &v))));
+    let powershell = PathBuf::from(env::var_os("WINDIR").context("找不到系统目录")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = Command::new(powershell);
+    command.args(["-NoProfile", "-NonInteractive", "-Command", include_str!("components/worker-access.ps1")])
+        .env("WEVIAR_PROGRAM_ROOT", root).env("WEVIAR_PROGRAM_FILE", program)
+        .env_remove("WEVIAR_PROGRAM_APP");
+    if packaged { command.env("WEVIAR_PROGRAM_APP", app); }
+    super::update::output(&mut command, 12, 4096).context("检查普通会话的程序读取和执行权限失败")?;
+    Ok(())
+}
+
 pub fn install_cli(app: &Path, state: &Path, port: u16) -> Result<()> {
     install_transport(app, state)?;
     let source = bin(app, "workbench")?;
     let target = cli(state);
     install_binary(&source, &target)?;
-    install_binary(
-        &source,
-        &data_home()?.join("bin").join(source.file_name().unwrap()),
-    )?;
+    let program = data_home()?.join("bin").join(source.file_name().unwrap());
+    install_binary(&source, &program)?;
+    #[cfg(windows)]
+    if let Err(error) = worker_access(app, &program) {
+        eprintln!("Worker access: {error:#}");
+    }
     let binding = data_home()?.join(format!("node-cli-{port}.json"));
     let value = json!({"command":dunce::canonicalize(target)?});
     if super::json_file(&binding).ok().as_ref() != Some(&value) {
@@ -453,6 +475,7 @@ fn terminal_reply(op: &str, data: &[u8]) -> Result<Value> {
 
 mod discovery;
 pub use discovery::{claude, claude_cli, claude_state};
+pub(crate) use discovery::{sdk_command, sdk_status};
 
 #[cfg(all(test, unix))]
 mod launcher_tests {

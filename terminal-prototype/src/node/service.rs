@@ -249,6 +249,7 @@ impl Node {
                 "CLI",
                 components::install_cli(&self.app, &self.state, self.port),
             ),
+            ("Claude Code MCP", components::restore_claude_mcp(&self.state, self.port)),
         ] {
             if let Err(e) = outcome {
                 eprintln!("{name}: {e}");
@@ -278,7 +279,7 @@ impl Node {
         let weak = self.this.clone();
         self.agents.refresh(force_agents, 5, move || {
             let node = weak.upgrade().context("节点已退出。")?;
-            let codex = provider.is_ok_and(|p| crate::agent::probe::ready(&p, force_agents));
+            let codex = provider.ok().and_then(|p| crate::agent::probe::account(&p, force_agents));
             let term = components::terminal_ready();
             let term_agent = term && components::terminal_agent_ready();
             let claude = node.claude.value()["ready"] == true
@@ -293,7 +294,8 @@ impl Node {
                         &node.version,
                     )
                     .is_ok();
-            Ok(json!({"codex":codex,"terminal":term,"terminal_agent":term_agent,"claude":claude}))
+            Ok(json!({"codex":codex==Some(true),"codex_history":codex.is_some(),
+                "terminal":term,"terminal_agent":term_agent,"claude":claude}))
         });
     }
     pub fn resources(&self, force: bool) -> Value {
@@ -360,6 +362,9 @@ impl Node {
         }
         if agents["codex"] == true {
             caps.push("agent.codex.delegate");
+        }
+        if agents["codex_history"] == true {
+            caps.push("agent.codex.history.v1");
         }
         let discovery = self.claude.value();
         if agents["claude"] == true && discovery["ready"] == true {
@@ -684,6 +689,8 @@ impl Node {
             "messages-list" | "messages-send" | "messages-read" | "messages-receipt" =>
                 self.messages(op, v),
             "android-control" => self.android_control(str_field(v, "id")?, &v["arguments"]),
+            "agent-codex" => capabilities::panel_codex(&mut &*self,str_field(v,"id")?,&v["arguments"])
+                .map_err(anyhow::Error::msg),
             "project-list" => self.project_list(None),
             "project-create" | "project-rename" | "project-remove" | "project-directory-add"
             | "project-directory-update" | "project-directory-remove" => {
@@ -1134,6 +1141,15 @@ impl manage::Host for Node {
     fn refresh_agents(&self) {
         self.probe(true, true);
     }
+    fn after_agent_job(&self) -> Box<dyn FnOnce() + Send> {
+        let weak = self.this.clone();
+        Box::new(move || {
+            if let Some(node) = weak.upgrade() {
+                node.management.invalidate_agents();
+                node.probe(true, true);
+            }
+        })
+    }
     fn manage_resources(&self, force: bool) -> Result<Value> {
         Ok(self.resources(force))
     }
@@ -1217,7 +1233,7 @@ impl manage::Host for Node {
     fn manage_power(&self, action: &str) -> Result<Value> {
         let mut l = self.lifecycle.lock().unwrap();
         self.idle(&mut l)?;
-        manage::start_job(&self.app, &self.state, "power", action)
+        manage::start_job(&self.app, &self.state, "power", action, || {})
     }
 }
 mod dispatch;

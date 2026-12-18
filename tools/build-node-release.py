@@ -238,7 +238,7 @@ def application_files():
         html = node_dashboard() if page == 'dashboard.html' else (ROOT / page).read_text(encoding='utf-8')
         selected.update(re.findall(r'(?:src|href)="/(?:assets/)?([\w.-]+\.(?:js|css))"', html))
     selected.difference_update({'markdown-it.min.js','xterm.js','xterm.css'})
-    pending = ['wevia_update.py', 'dashboard.py', 'wevia_claude.py', 'remote_session.py', 'cc_terminal.py',
+    pending = ['wevia_update.py', 'dashboard.py', 'wevia_claude.py', 'wevia_sdk.py', 'remote_session.py', 'cc_terminal.py',
                'cc_hook.py', 'cc_history_migration.py']
     while pending:
         name = pending.pop()

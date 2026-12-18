@@ -30,6 +30,7 @@ pub trait Host {
     fn manage_peers(&self) -> Vec<Value>;
     fn manage_flags(&self) -> Result<(bool, bool)>;
     fn refresh_agents(&self);
+    fn after_agent_job(&self) -> Box<dyn FnOnce() + Send> { Box::new(|| {}) }
     fn manage_resources(&self, force: bool) -> Result<Value>;
     fn manage_peer(&self, id: &str) -> Result<Option<(Value, Value)>>;
     fn manage_control(
@@ -102,6 +103,8 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         "project-agent-sessions" => &["project_id", "agent"],
         "project-codex-submit" => &["project", "arguments"],
         "project-claude-open" => &["project", "session", "request_id"],
+        "project-agent-open" if params["agent"]=="codex" && params.get("write").is_some() =>
+            &["project_id", "agent", "main_directory", "session", "task", "request_id", "working_directory","write"],
         "project-agent-open" if params.get("working_directory").is_some() =>
             &["project_id", "agent", "main_directory", "session", "task", "request_id", "working_directory"],
         "project-agent-open" => &["project_id", "agent", "main_directory", "session", "task", "request_id"],
@@ -426,7 +429,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
                 matches!(kind, "codex" | "claude-code"),
                 "请选择支持的 Agent。"
             );
-            start_job(h.app(), h.state(), kind, text(p, "mode")?)
+            start_job(h.app(), h.state(), kind, text(p, "mode")?, h.after_agent_job())
         }
         "agent-refresh" => {
             h.snapshots().invalidate_agents();

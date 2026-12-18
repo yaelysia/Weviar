@@ -224,6 +224,10 @@ pub(super) fn supported_power() -> Vec<&'static str> {
         .collect()
 }
 fn agent(app: &Path, kind: &str, action: &str) -> Result<Command> {
+    if kind == "claude-code" && action == "install-sdk" {
+        ensure!(components::claude_cli().is_some(), "请先安装 Claude Code。");
+        return components::sdk_command(app, "install");
+    }
     ensure!(
         matches!(kind, "codex" | "claude-code") && matches!(action, "install" | "update"),
         "未知 Agent 或安装操作。"
@@ -233,6 +237,9 @@ fn agent(app: &Path, kind: &str, action: &str) -> Result<Command> {
         ("update", None) => bail!("尚未安装该 Agent。"),
         ("install", Some(_)) => bail!("Agent 已安装，请使用更新。"),
         ("update", Some(p)) if kind == "claude-code" => {
+            #[cfg(windows)]
+            ensure!(!p.ancestors().nth(3).is_some_and(|dir| dir.ends_with("claude-code")),
+                "内置 CLI 由 Claude 桌面版管理，请更新桌面应用。");
             let mut c = Command::new(p);
             c.arg("update");
             return Ok(c);
@@ -280,7 +287,8 @@ fn fixed_command(app: &Path, kind: &str, op: &str) -> Result<Command> {
         agent(app, kind, op)
     }
 }
-pub fn start_job(app: &Path, state: &Path, kind: &str, action: &str) -> Result<Value> {
+pub fn start_job(app: &Path, state: &Path, kind: &str, action: &str,
+    finished: impl FnOnce() + Send + 'static) -> Result<Value> {
     fixed_command(app, kind, action)?;
     let dir = folder(state, kind)?;
     private_directory(&dir)?;
@@ -311,7 +319,7 @@ pub fn start_job(app: &Path, state: &Path, kind: &str, action: &str) -> Result<V
     match launched {
         Ok(mut child) => {
             std::thread::spawn(move || {
-                let _ = child.wait();
+                if child.wait().is_ok() { finished(); }
             });
         }
         Err(e) => {
@@ -355,6 +363,10 @@ pub fn run_job(app: &Path, state: &Path, kind: &str, id: &str, action: &str) -> 
                 "安装命令已结束，但节点未找到可运行的 CLI；请检查目标账户 PATH。"
             );
             row["version"] = info["version"].clone();
+            if action == "install-sdk" {
+                ensure!(components::sdk_status(app)["ready"] == true, "Claude Agent SDK 复检失败。");
+                row["message"] = "Claude Agent SDK 已安装并验证。".into();
+            }
         }
         Ok(())
     })();

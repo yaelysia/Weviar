@@ -22,6 +22,31 @@ def report(label, message='', ready=False):
     return {'label': label, 'message': message, 'ready': ready}
 
 
+def desktop_cli(root):
+    candidates = []
+    for app in ('Claude-3p', 'Claude'):
+        for exe in (root / app / 'claude-code').glob('*/*/claude.exe'):
+            try:
+                parts = exe.parent.parent.name.split('.')
+                if not all(part.isascii() and part.isdigit() for part in parts):
+                    continue
+                version = tuple(map(int, parts))
+                tag = exe.parent.name
+                marker = exe.parent / '.verified'
+                if marker.is_symlink() or not marker.is_file() or not 64 <= marker.stat().st_size <= 66:
+                    continue
+                mark = marker.read_text(encoding='ascii').strip()
+                if (len(version) == 3 and len(tag) == 12 and len(mark) == 64 and mark.startswith(tag)
+                        and all(c in '0123456789abcdefABCDEF' for c in mark) and exe.is_file()
+                        and not any(p.is_symlink() for p in (exe, exe.parent, exe.parent.parent))):
+                    stat = exe.stat()
+                    if stat.st_size:
+                        candidates.append((version, stat.st_mtime_ns, str(exe)))
+            except (OSError, ValueError):
+                continue
+    return max(candidates)[2] if candidates else None
+
+
 def cli_path():
     override = os.environ.get('WEVIA_CLAUDE_CLI')
     if override:
@@ -29,26 +54,38 @@ def cli_path():
     home = Path.home()
     names = [home / '.local/bin/claude.exe', Path(os.environ.get('APPDATA', home)) / 'npm/claude.cmd'] if os.name == 'nt' else [
         home / '.local/bin/claude', Path('/opt/homebrew/bin/claude'), Path('/usr/local/bin/claude')]
-    return shutil.which('claude') or next((path for path in map(str, names) if shutil.which(path)), None)
+    cli = shutil.which('claude') or next((path for path in map(str, names) if shutil.which(path)), None)
+    local = Path(os.environ.get('LOCALAPPDATA') or '')
+    return cli or (desktop_cli(local) if WINDOWS and local.is_absolute() else None)
 
 
 def install_user_mcp():
     from wevia_update import PORT as node_port
+    url = f'http://127.0.0.1:{node_port}/mcp'
+    config = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home()) / '.claude.json'
+
+    def registered():
+        try:
+            data = json.loads(config.read_text(encoding='utf-8-sig'))
+        except FileNotFoundError:
+            return False
+        if not isinstance(data, dict) or not isinstance(data.get('mcpServers', {}), dict):
+            raise ValueError('Claude Code 用户配置格式无效。')
+        servers = data.get('mcpServers', {})
+        if 'wevia' not in servers:
+            return False
+        if servers['wevia'] != {'type':'http','url':url}:
+            raise ValueError('Claude Code 已有不同的 wevia MCP 配置，已保留原配置。')
+        return True
+
+    if registered():
+        return {'message':'当前执行账户已注册织域 MCP。'}
     cli = cli_path()
     if not cli:
         raise ValueError('执行账户未找到 Claude Code CLI')
-    url = f'http://127.0.0.1:{node_port}/mcp'
-    result = cli_query(cli, ['mcp','add','--scope','user','--transport','http','wevia',url])
-    if result.returncode:
-        # Claude refuses duplicate names. Only accept our exact user registration.
-        directory = os.environ.get('CLAUDE_CONFIG_DIR')
-        config = (Path(directory) if directory else Path.home()) / '.claude.json'
-        try:
-            server = json.loads(config.read_text(encoding='utf-8')).get('mcpServers',{}).get('wevia')
-        except (OSError, ValueError):
-            server = None
-        if server != {'type':'http','url':url}:
-            raise ValueError('用户级 MCP 安装失败，请检查 Claude Code 登录账户、CLI 版本及同名配置。')
+    cli_query(cli, ['mcp','add','--scope','user','--transport','http','wevia',url])
+    if not registered():
+        raise ValueError('未能确认 Claude Code 用户级织域 MCP 注册。')
     return {'message':'已安装到当前执行账户。新开的 Claude Code 命令行会话可使用织域 MCP。'}
 
 

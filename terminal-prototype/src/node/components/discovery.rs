@@ -37,7 +37,74 @@ pub fn claude_cli() -> Option<PathBuf> {
         paths
             .into_iter()
             .find_map(|p| executable(&p.to_string_lossy()))
+    }).or_else(|| {
+        #[cfg(windows)]
+        if let Some(root) = env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            return desktop_cli(&root);
+        }
+        None
     })
+}
+
+// Desktop installs each CLI update under a new version and payload directory.
+// Only consider completed installs, never recursively search the user's profile.
+#[cfg(any(windows, test))]
+fn desktop_cli(root: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    for app in ["Claude-3p", "Claude"] {
+        for version in fs::read_dir(root.join(app).join("claude-code")).into_iter().flatten().flatten() {
+            let name = version.file_name();
+            let Some(name) = name.to_str() else {continue};
+            let Some(parts) = name.split('.').map(|s| s.parse::<u32>().ok()).collect::<Option<Vec<_>>>() else {continue};
+            if parts.len() != 3 || !version.file_type().is_ok_and(|t| t.is_dir()) {continue}
+            for entry in fs::read_dir(version.path()).into_iter().flatten().flatten() {
+                let dir = entry.path();
+                let hash = entry.file_name();
+                let Some(hash) = hash.to_str() else {continue};
+                if hash.len()!=12 || !entry.file_type().is_ok_and(|t| t.is_dir()) {continue}
+                let marker = dir.join(".verified");
+                if !fs::symlink_metadata(&marker).is_ok_and(|m|m.is_file() && (64..=66).contains(&m.len())) {continue}
+                let Ok(mark) = fs::read_to_string(marker) else {continue};
+                let mark = mark.trim();
+                if mark.len()!=64 || !mark.starts_with(hash) || !mark.bytes().all(|b| b.is_ascii_hexdigit()) {continue}
+                let path = dir.join("claude.exe");
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if meta.is_file() && meta.len() > 0 {
+                        candidates.push((parts.clone(), meta.modified().ok(), path));
+                    }
+                }
+            }
+        }
+    }
+    candidates.into_iter().max().map(|(_,_,path)| path)
+}
+
+fn registered(config: &Path, url: &str) -> Result<bool> {
+    let raw = match fs::read(config) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let value: Value = serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))?;
+    ensure!(value.is_object(), "Claude Code 用户配置格式无效。");
+    let Some(servers) = value.get("mcpServers") else {return Ok(false)};
+    ensure!(servers.is_object(), "Claude Code MCP 配置格式无效。");
+    let Some(server) = servers.get("wevia") else {return Ok(false)};
+    ensure!(server == &json!({"type":"http","url":url}), "Claude Code 已有不同的 wevia MCP 配置，已保留原配置。");
+    Ok(true)
+}
+
+pub(super) fn ensure_mcp(port: u16) -> Result<()> {
+    let config = env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty())
+        .map(PathBuf::from).unwrap_or(home()?).join(".claude.json");
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    if registered(&config, &url)? {return Ok(())}
+    let cli = claude_cli().context("未找到 Claude Code CLI，未注册织域 MCP。")?;
+    let result = query(&cli, &["mcp","add","--scope","user","--transport","http","wevia",&url]);
+    // A concurrent registration or a timed-out CLI may already have committed.
+    if registered(&config, &url)? {return Ok(())}
+    result?;
+    anyhow::bail!("未能确认 Claude Code 用户级织域 MCP 注册，请检查 CLI 和配置目录。")
 }
 pub fn claude_state(node: &Path) -> Result<PathBuf> {
     let path = env::var_os("WEVIA_CLAUDE_STATE")
@@ -147,7 +214,40 @@ fn report(label: &str, message: &str) -> Value {
     json!({"label":label,"message":message,"ready":false})
 }
 
+fn console_python(app: &Path) -> Option<PathBuf> {
+    let embedded = app.join("runtime/python.exe");
+    if cfg!(windows) && embedded.is_file() { Some(embedded) }
+    else { executable(if cfg!(windows) { "python.exe" } else { "python3" }) }
+}
+
+pub(crate) fn sdk_command(app: &Path, op: &str) -> Result<Command> {
+    let mut cmd = Command::new(console_python(app).context("找不到 Claude 控制台 Python")?);
+    cmd.args(["-B","-X","utf8"]).arg(app.join("wevia_sdk.py")).arg(op);
+    Ok(cmd)
+}
+
+pub(crate) fn sdk_status(app: &Path) -> Value {
+    sdk_command(app, "probe").and_then(|mut cmd| super::super::update::output(&mut cmd, 10, 4096))
+        .ok().and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_else(|| json!({"ready":false,"installable":false}))
+}
+
 pub fn claude(app: &Path, state: &Path, force: bool) -> Result<Value> {
+    let mut report = discover(app, state, force)?;
+    if report["native_history"] == true {
+        report["sdk"] = json!({"ready":true,"installable":false});
+    } else if report["native_history"] == false && !force {
+        // Reuse dashboard health on idle probes. Agent management does a
+        // separate interpreter check before offering to install anything.
+        let missing = home()?.join(".local/share/claude-workbench/sdk").try_exists().is_ok_and(|v| !v);
+        report["sdk"] = json!({"ready":false,"installable":missing});
+    } else if claude_cli().is_some() {
+        report["sdk"] = sdk_status(app);
+    }
+    Ok(report)
+}
+
+fn discover(app: &Path, state: &Path, force: bool) -> Result<Value> {
     let Some(cli) = claude_cli() else {
         return Ok(report(
             "未找到 Claude Code",
@@ -208,16 +308,7 @@ pub fn claude(app: &Path, state: &Path, force: bool) -> Result<Value> {
             }
         }
     }
-    let python = if cfg!(windows) && app.join("runtime/python.exe").is_file() {
-        Some(app.join("runtime/python.exe"))
-    } else {
-        executable(if cfg!(windows) {
-            "python.exe"
-        } else {
-            "python3"
-        })
-    };
-    let Some(python) = python else {
+    let Some(python) = console_python(app) else {
         return Ok(report(
             "缺少 Claude 适配运行时",
             "本机 Claude Code 适配需要 Python。",
@@ -248,6 +339,39 @@ pub fn claude(app: &Path, state: &Path, force: bool) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_cli_prefers_latest_complete_version() {
+        let root = tempfile::tempdir().unwrap();
+        let install = |app: &str, version: &str, complete: bool| {
+            let dir = root.path().join(app).join("claude-code").join(version).join("0123456789ab");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("claude.exe");
+            fs::write(&path, b"fixture").unwrap();
+            if complete {
+                fs::write(dir.join(".verified"), format!("0123456789ab{}", "0".repeat(52))).unwrap();
+            }
+            path
+        };
+        install("Claude", "2.1.9", true);
+        let newest = install("Claude-3p", "2.1.10", true);
+        install("Claude-3p", "2.1.11", false);
+        assert_eq!(desktop_cli(root.path()), Some(newest));
+    }
+
+    #[test]
+    fn user_mcp_distinguishes_missing_matching_and_conflicting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+        let url = "http://127.0.0.1:18769/mcp";
+        assert!(!registered(&path,url).unwrap());
+        fs::write(&path, br#"{"mcpServers":{"other":{}}}"#).unwrap();
+        assert!(!registered(&path,url).unwrap());
+        fs::write(&path, json!({"mcpServers":{"wevia":{"type":"http","url":url}}}).to_string()).unwrap();
+        assert!(registered(&path,url).unwrap());
+        assert!(registered(&path,"http://127.0.0.1:9999/mcp").is_err());
+        fs::write(&path, b"{").unwrap();
+        assert!(registered(&path,url).is_err());
+    }
     #[test]
     fn login_requires_an_explicit_boolean_and_consistent_exit_status() {
         assert!(authorized(Some(0), br#"{"loggedIn":true,"provider":"fixture"}"#).unwrap());

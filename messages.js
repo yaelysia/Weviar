@@ -23,6 +23,7 @@ function createMessages(request, reveal) {
     const notice = text => { ui('notice').textContent = text; };
     let data = {peers:[],messages:[]}, active = '', visible = false, timer, checking = false;
     let revision = '', listing = false, again = false, browseToken = 0;
+    let requested = '';
     const drafts = new Map(), checks = new Map(), sending = new Set();
     let pickerTarget = null;
     const target = () => data.enabled && data.peers.find(p => key(p.member) === active);
@@ -173,7 +174,10 @@ function createMessages(request, reveal) {
         }
         const sorted = [...groups.entries()].sort((a,b) => (b[1].rows.at(-1)?.time || 0) - (a[1].rows.at(-1)?.time || 0));
         const previous = active;
-        if (!groups.has(active)) active = sorted[0]?.[0] || '';
+        // A device shortcut must never select (and auto-read) a different
+        // conversation when the original member retired during navigation.
+        if (requested) active = requested;
+        else if (!groups.has(active)) active = sorted[0]?.[0] || '';
         if (pickerTarget && !validPicker()) closePicker();
         ui('warning').textContent = data.skipped ? '有 ' + data.skipped + ' 条消息记录无法读取，原文件已保留。' : '';
         const rail = ui('nav');
@@ -182,6 +186,7 @@ function createMessages(request, reveal) {
             const pick = button('', () => {
                 if (active === k) return;
                 closePicker();
+                requested = '';
                 active = k;
                 notice(draft().notice || '');
                 ui('input').value = draft().text;
@@ -198,7 +203,7 @@ function createMessages(request, reveal) {
         const enabled = !!current?.peer && data.enabled;
         ui('title').textContent = current?.name || '消息';
         ui('subtitle').textContent = !data.enabled ? '请在本机设置中启用手机接入' :
-            !current ? '等待启用原生接入的设备' : !enabled ? '只读历史记录' :
+            !current ? (requested ? '这台手机的会话暂不可用' : '等待启用原生接入的设备') : !enabled ? '只读历史记录' :
             (current.peer.phone ? 'Android' : '电脑') + ' · ' + current.peer.id.slice(0,10);
         ui('compose').hidden = !enabled;
         ui('input').disabled = ui('attach').disabled = ui('send').disabled = sending.has(active);
@@ -424,10 +429,20 @@ function createMessages(request, reveal) {
     ui('picker').addEventListener('close',readVisible);
     ui('refresh').onclick = () => { checks.clear(); refresh().then(due); };
     document.addEventListener('visibilitychange', () => { if (visible && !document.hidden) refresh().then(readVisible); else clearTimeout(timer); });
-    return {visible(value) {
+    return {select(member) {
+        requested = key(member);
+        revision = '';
+        shown = [];
+        feed.replaceChildren();
+        ui('nav').replaceChildren();
+        ui('title').textContent = '消息';
+        ui('subtitle').textContent = '正在打开会话…';
+        ui('compose').hidden = true;
+        notice('');
+    }, visible(value) {
         if (value === visible) return;
         visible = value;
         if (visible) { checks.clear(); failedReads.clear(); refresh().then(readVisible); }
-        else { clearTimeout(timer); closePicker(); }
+        else { requested = ''; clearTimeout(timer); closePicker(); }
     }};
 }

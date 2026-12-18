@@ -1,0 +1,217 @@
+//! Read the executing account's Codex store through the CLI. Never resume a
+//! thread, attach to another client, or expose rollout files / raw tool output.
+use super::{transport::ChildGroup, worker::uuid};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    process::Stdio,
+    sync::mpsc,
+    time::Duration,
+};
+
+struct Reader<R, W> {
+    input: W,
+    output: R,
+    seq: u32,
+}
+
+impl<R: BufRead, W: Write> Reader<R, W> {
+    fn send(&mut self, request: Value) -> Result<()> {
+        serde_json::to_writer(&mut self.input, &request)?;
+        self.input.write_all(b"\n")?;
+        Ok(self.input.flush()?)
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.seq += 1;
+        self.send(json!({"id":self.seq,"method":method,"params":params}))?;
+        loop {
+            let mut line = Vec::new();
+            self.output.by_ref().take(16 << 20).read_until(b'\n', &mut line)?;
+            ensure!(!line.is_empty(), "Codex 服务已退出，请检查执行账户的 CLI 版本及配置");
+            ensure!(line.ends_with(b"\n"), "原生历史响应过大，请减小每页条数");
+            let mut reply: Value = serde_json::from_slice(&line)?;
+            if reply.get("method").is_some() || reply["id"] != self.seq { continue; }
+            if let Some(error) = reply.get("error") {
+                if error["code"] == -32601 {
+                    bail!("当前 Codex 不支持 {method}，请更新执行端 CLI");
+                }
+                bail!("Codex {method}：{}", clip(&error["message"], 300));
+            }
+            ensure!(reply["result"].is_object(), "Codex {method} 未返回有效结果");
+            return Ok(reply["result"].take());
+        }
+    }
+
+    fn page(&mut self, args: &Value, history: bool) -> Result<Value> {
+        self.call("initialize", json!({"clientInfo":{"name":"weviar-history","version":"1"},
+            "capabilities":{"experimentalApi":true}}))?;
+        self.send(json!({"method":"initialized"}))?;
+        let limit = args["limit"].as_u64().unwrap_or(if history { 6 } else { 25 });
+        ensure!(limit > 0 && limit <= if history { 20 } else { 50 }, "无效的分页大小");
+        let mut p = json!({"limit":limit, "sortDirection":"desc"});
+        if let Some(cursor) = args.get("cursor") {
+            ensure!(cursor.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 8192), "分页游标无效");
+            p["cursor"] = cursor.clone();
+        }
+        if history {
+            let id = uuid(args["thread_id"].as_str().context("缺少原生线程编号")?)?;
+            let meta = self.call("thread/read", json!({"threadId":id,"includeTurns":false}))?;
+            ensure!(meta["thread"]["id"] == id, "Codex 会话标识变化");
+            p["threadId"] = json!(id);
+            p["itemsView"] = json!("full");
+            p["deferImages"] = json!(true);
+            // Ask Codex for a smaller page so its cursor still points to
+            // the first unseen turn, even when the last turn is very long.
+            loop {
+                let page = self.call("thread/turns/list", p.clone())?;
+                if let Some(rows) = messages(&page)? {
+                    return Ok(json!({"thread":summary(&meta["thread"])?,"turns":rows,"next_cursor":page["nextCursor"]}));
+                }
+                ensure!(p["limit"] != 1, "单轮消息超过 256 KiB，请在原生客户端打开");
+                p["limit"] = json!(1);
+            }
+        }
+        p["sourceKinds"] = json!(["cli","vscode","exec","appServer","unknown"]);
+        p["archived"] = json!(args["archived"] == true);
+        p["currentAccountOnly"] = json!(true);
+        p["sortKey"] = json!("updated_at");
+        let q = args["query"].as_str().unwrap_or("").trim();
+        let page = if q.is_empty() {
+            p["modelProviders"] = json!([]);
+            self.call("thread/list", p)?
+        } else {
+            ensure!(q.len() <= 512, "检索词过长");
+            p["searchTerm"] = json!(q);
+            self.call("thread/search", p)?
+        };
+        let mut sessions = Vec::new();
+        for row in page["data"].as_array().context("Codex 列表格式不兼容")? {
+            sessions.push(summary(row.get("thread").unwrap_or(row))?);
+        }
+        Ok(json!({"sessions":sessions,"next_cursor":page["nextCursor"]}))
+    }
+}
+
+fn messages(page: &Value) -> Result<Option<Vec<Value>>> {
+    let turns = page["data"].as_array().context("Codex 历史格式不兼容")?;
+    let mut budget: usize = 256 * 1024;
+    let mut rows = Vec::new();
+    for turn in turns.iter().rev() {
+        let mut messages = Vec::new();
+        for item in turn["items"].as_array().into_iter().flatten() {
+            let (role, text) = match item["type"].as_str() {
+                Some("userMessage") => ("user", item["content"].as_array().into_iter().flatten()
+                    .filter_map(|part| match part["type"].as_str()? {
+                        "text" => part["text"].as_str(),
+                        "image" | "localImage" => Some("[图片]"),
+                        _ => None,
+                    }).collect::<Vec<_>>().join("\n")),
+                Some("agentMessage") => ("assistant", item["text"].as_str().unwrap_or("").to_owned()),
+                _ => continue,
+            };
+            if text.is_empty() { continue; }
+            let Some(left) = budget.checked_sub(text.len() + 64) else { return Ok(None); };
+            budget = left;
+            messages.push(json!({"role":role,"text":text}));
+        }
+        rows.push(json!({"id":turn["id"],"status":turn["status"],"messages":messages}));
+    }
+    Ok(Some(rows))
+}
+
+fn clip(value: &Value, max: usize) -> String {
+    value.as_str().unwrap_or("").chars().take(max).collect()
+}
+
+fn summary(row: &Value) -> Result<Value> {
+    let id = uuid(row["id"].as_str().context("缺少 Codex 会话标识")?)?;
+    let title = if row["name"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+        &row["name"]
+    } else { &row["preview"] };
+    Ok(json!({"thread_id":id,"title":clip(title,160),"workspace":row["cwd"],
+        "updated_at":row["updatedAt"],"status":row["status"]["type"],"model":row["model"]}))
+}
+
+pub(super) fn read(args: &Value, history: bool) -> Result<Value> {
+    let mut cmd = crate::codex_provider::codex()?;
+    cmd.args(["app-server","--stdio"]).current_dir(crate::node::components::home()?)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = ChildGroup::spawn(&mut cmd)?;
+    let input = child.inner().stdin.take().context("缺少 Codex 输入")?;
+    let output = BufReader::new(child.inner().stdout.take().context("缺少 Codex 输出")?);
+    let args = args.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(Reader { input, output, seq: 0 }.page(&args, history));
+    });
+    rx.recv_timeout(Duration::from_secs(20)).context("读取 Codex 会话超时")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+    fn exchange(args: Value, history: bool, replies: Vec<Value>) -> (Value, Vec<Value>) {
+        let mut data = String::from("{\"id\":1,\"result\":{}}\n");
+        for (i, result) in replies.into_iter().enumerate() {
+            data.push_str(&format!("{}\n",json!({"id":i+2,"result":result})));
+        }
+        let mut reader = Reader { input: Vec::new(), output: data.as_bytes(), seq: 0 };
+        let page = reader.page(&args, history).unwrap();
+        let sent = reader.input.lines().map(|s|serde_json::from_str(&s.unwrap()).unwrap()).collect();
+        (page, sent)
+    }
+
+    #[test]
+    fn native_search_preserves_cursor_and_projects_only_public_metadata() {
+        let (page, calls) = exchange(json!({"query":"回复内容","cursor":"a","archived":true}),false,
+            vec![json!({"data":[{"thread":{"id":ID,"cwd":"/demo","name":"合成会话","path":"private"},
+                     "snippet":"private"}],"nextCursor":"b"})]);
+        assert_eq!(calls[2]["method"],"thread/search");
+        assert_eq!(calls[2]["params"]["cursor"],"a");
+        assert_eq!(calls[2]["params"]["archived"],true);
+        assert_eq!(calls[2]["params"]["searchTerm"],"回复内容");
+        assert_eq!(page["next_cursor"],"b");
+        assert_eq!(page["sessions"][0]["title"],"合成会话");
+        assert!(!page.to_string().contains("private"));
+    }
+
+    #[test]
+    fn oversized_history_requeries_same_cursor_without_skipping_turns() {
+        let turn = json!({"items":[{"type":"agentMessage","text":"x".repeat(140000)}]});
+        let (page, calls) = exchange(json!({"thread_id":ID,"cursor":"start"}), true, vec![
+            json!({"thread":{"id":ID}}),
+            json!({"data":[turn,turn],"nextCursor":"two"}),
+            json!({"data":[turn],"nextCursor":"one"}),
+        ]);
+        assert_eq!(calls[4]["params"]["cursor"],"start");
+        assert_eq!(calls[4]["params"]["limit"],1);
+        assert_eq!(page["next_cursor"],"one");
+        assert_eq!(page["turns"][0]["messages"][0]["text"].as_str().unwrap().len(),140000);
+    }
+
+    #[test]
+    fn old_cli_returns_an_actionable_error_without_resuming() {
+        let mut reader = Reader { input:Vec::new(), output:&b"{\"id\":1,\"result\":{}}\n{\"id\":2,\"error\":{\"code\":-32601}}\n"[..], seq:0 };
+        let err=reader.page(&json!({"query":"keyword"}),false).unwrap_err();
+        assert!(err.to_string().contains("不支持 thread/search"));
+        assert_eq!(reader.input.lines().count(),3);
+    }
+
+    #[test]
+    fn reading_a_page_never_resumes_and_does_not_return_reasoning_or_tool_payloads() {
+        let (page, calls) = exchange(json!({"thread_id":ID}),true,vec![
+            json!({"thread":{"id":ID}}),
+            json!({"data":[{"id":"later","items":[{"type":"agentMessage","text":"answer"}]},
+                {"id":"first","items":[{"type":"userMessage","content":[{"type":"text","text":"question"}]},
+                {"type":"reasoning","text":"private"},{"type":"commandExecution","command":"private"}]}]})]);
+        assert_eq!(calls.iter().map(|c|c["method"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["initialize","initialized","thread/read","thread/turns/list"]);
+        assert_eq!(page["turns"][0]["messages"][0]["text"],"question");
+        assert_eq!(page["turns"][1]["messages"][0]["text"],"answer");
+        assert!(!page.to_string().contains("private"));
+    }
+}

@@ -7,8 +7,8 @@ use anyhow::{bail,ensure,Context,Result};
 use serde_json::{json,Value};
 
 pub(super) struct Target {
-    id:String,
-    account:String,
+    pub(super) id:String,
+    pub(super) account:String,
     connection:Option<String>,
     platform:String,
     task_access:bool,
@@ -38,7 +38,7 @@ impl Target {
         json!({"device":self.id,"owner_account":self.account,"id":id,"session":session})
     }
 
-    fn check_connection(&self, node: &Node) -> Result<()> {
+    pub(super) fn check_connection(&self, node: &Node) -> Result<()> {
         if let Some(generation)=&self.connection {
             let (actual,peer)=node.peers.pairing(&self.id)?;
             ensure!(&actual==generation && peer["ssh_user"]==self.account.as_str(),

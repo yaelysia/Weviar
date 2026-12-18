@@ -5,7 +5,7 @@
 const nodeManagement = (() => {
     const $m = id => document.getElementById('management-' + id);
     let target, label, page, generation = 0, pending = false, selectedCloud = '', processQuery = '', monitorTimer;
-    let batchRows = [], batchCatalog, snapshotTimer, projectTask, snapshotRead = 0, confirming = false;
+    let batchRows = [], batchCatalog, snapshotTimer, projectTask, onTaskComplete, snapshotRead = 0, confirming = false;
     let batchProvider='direct', singleProvider='direct', singleCatalog=null;
     const retained = new Map();
     const batchSelected = new Set(), batchStatus = new Map();
@@ -320,6 +320,11 @@ const nodeManagement = (() => {
                 const task=await callTarget(watched,'codex-task-get',{id});
                 if (!isCurrent()) return;
                 displayedPhase=task.phase;
+                if (task.phase==='complete' && task.codex_session_id && onTaskComplete?.id===task.id) {
+                    const notify=onTaskComplete.notify;
+                    onTaskComplete=null;
+                    notify(task);
+                }
                 const output=task.result?.content?.map(entry=>entry.text).filter(Boolean).join('\n\n') ||
                     task.error || task.message || '';
                 const requests=(task.pending || []).filter(q=>!answered.has(q.id));
@@ -356,8 +361,7 @@ const nodeManagement = (() => {
                     panel.replaceChildren(el('h3','','实际执行账户的 Codex 任务'),
                         el('p','quiet','任务 '+tasks.jobs.length+' / '+tasks.total+' · 运行及等待交互的任务优先显示；完整列表可通过 MCP list_tasks 查询。'),
                         ...tasks.jobs.map(t=>row(t.id,jobText(t)+' · '+(t.cwd||t.workspace||'')+
-                            (t.cancel_requested?' · 已请求取消':''),...(t.project_binding?
-                                [control('查看任务',()=>readTask(t.id))]:[]),...(active(t)&&!t.cancel_requested?
+                            (t.cancel_requested?' · 已请求取消':''),control('查看任务',()=>readTask(t.id)),...(active(t)&&!t.cancel_requested?
                                 [control('取消任务',()=>action('codex-task-cancel',{id:t.id}), '将请求停止任务 ' + t.id + '。')]:[]))));
                     previous=version;
                 }
@@ -462,11 +466,33 @@ const nodeManagement = (() => {
                 detail,el('div','management-fields',...fields.map(x=>x.f),zone,reset),el('div','actions',save)));
         } else if(page==='agents') {
             const data=await call('agent-info');if(ticket!==generation)return;
+            const cc=data.agents.find(a=>a.id==='claude-code' && a.installed);
+            const installing=cc?.job?.action==='install-sdk' && ['queued','running'].includes(cc.job.phase);
             const rows=data.agents.map(a=>row(a.id==='claude-code'?'Claude Code':'Codex',
                 (a.installed?(a.version||'已安装，版本未知'):'未安装')+' · '+(a.ready?'能力可用':'能力未就绪')+
                 ' · Skill '+(a.skill?'已接入':'未接入')+' · '+jobText(a.job)+(a.job?.message?' · '+a.job.message:''),
                 control(a.installed?'更新 CLI':'安装 CLI',()=>action('agent-cli',{agent:a.id,mode:a.installed?'update':'install'}),'将更改目标账户的 ' + a.id + ' CLI 安装。'),
                 control('安装 Weviar Skill',()=>action('agent-install',{agent:a.id}))));
+            if (cc?.sdk) {
+                const hint=cc.sdk.ready ? '已验证，可读取原生会话历史。' :
+                    cc.sdk.installable ? '未安装。读取外部会话历史需要 SDK，受管会话仍可使用。' :
+                    '暂不可用，请检查控制台 Python 和已有的 SDK 目录。';
+                const install=control('下载并安装',()=>action('agent-cli',{agent:'claude-code',mode:'install-sdk'}),
+                    '从 PyPI 下载 Claude Agent SDK 及依赖，安装到目标账户的织域专用目录。保留现有 CLI 和全局 Python。');
+                rows.splice(data.agents.indexOf(cc)+1,0,row('Claude Agent SDK',
+                    installing?'正在下载和验证，请稍候…':hint,...(!installing && cc.sdk.installable?[install]:[])));
+                clearTimeout(monitorTimer);
+                if (installing) {
+                    const poll=()=>{
+                        if(ticket!==generation || !dialog.open)return;
+                        if(pending||confirming||document.hidden||body.querySelector('.project-ticket')){
+                            monitorTimer=setTimeout(poll,3000);return;
+                        }
+                        refresh();
+                    };
+                    monitorTimer=setTimeout(poll,3000);
+                }
+            }
             const taskPanel=data.codex_owner_tasks ? el('div','panel') : null;
             const detail=el('section','project-task-detail');
             body.replaceChildren(el('p','quiet','CLI 在目标账户执行安装/更新，不自动登录或调用模型。Codex 使用 npm 发行版；Claude 已安装时使用原生 update。'),
@@ -752,8 +778,9 @@ const nodeManagement = (() => {
         batchSelected.clear();batchStatus.clear();$m('title').textContent='批量节点更新';
         $m('context').textContent='按节点显示可用版本与安装进度。';nav();dialog.showModal();drawBatch();runBatch('status');
     }
-    function open(id, initialPage='node', taskId) {
+    function open(id, initialPage='node', taskId, notify) {
         projectTask=taskId;
+        onTaskComplete=notify ? {id:taskId,notify} : null;
         const peer = id === 'local' ? null : findPeer(id);
         if (!snapshot || (id !== 'local' && !peer)) return;
         target=bindTarget(id);label=id==='local'?(snapshot.local.name || '本机'):peerName(peer);page=initialPage;
@@ -769,6 +796,7 @@ const nodeManagement = (() => {
     dialog.addEventListener('close',()=>{
         // A close notification can arrive after a new management dialog has opened.
         if(dialog.open)return;
+        onTaskComplete=null;
         generation++;confirming=false;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);
     });
     document.addEventListener('wevia-connections-invalidated', event => {

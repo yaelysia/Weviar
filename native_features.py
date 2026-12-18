@@ -18,13 +18,25 @@ SDK_DIRECTORY = str(Path.home() / '.local/share/claude-workbench/sdk')
 
 
 def sdk():
+    if SDK_DIRECTORY in sys.path and SDK_DIRECTORY in sys.path_importer_cache and sys.path_importer_cache[SDK_DIRECTORY] is None:
+        # A running dashboard may have probed before the SDK was installed.
+        sys.path_importer_cache.pop(SDK_DIRECTORY, None)
     if SDK_DIRECTORY not in sys.path:
         sys.path.insert(0, SDK_DIRECTORY)
+    if os.name == 'nt':
+        # The embedded Python ignores .pth files. Resolve pywin32's private
+        # paths without executing arbitrary .pth directives.
+        for relative in ('win32', 'win32/lib', 'pythonwin'):
+            path = Path(SDK_DIRECTORY) / relative
+            if path.is_dir() and str(path) not in sys.path:
+                sys.path.insert(1, str(path))
     try:
+        if os.name == 'nt' and (Path(SDK_DIRECTORY) / 'win32/lib/pywin32_bootstrap.py').is_file():
+            __import__('pywin32_bootstrap')
         import claude_agent_sdk
         if not all(callable(getattr(claude_agent_sdk, name, None)) for name in ('list_sessions', 'get_session_messages')):
             raise ImportError('SDK 缺少原生会话读取接口')
-    except ImportError as error:
+    except (ImportError, OSError) as error:
         raise ModuleNotFoundError('原生历史需要在控制台 Python 中安装支持会话读取的 claude-agent-sdk。',
                                   name='claude_agent_sdk') from error
     return claude_agent_sdk

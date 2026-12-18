@@ -130,7 +130,7 @@ fn turn(
         }
     }
     let thread = uuid(string(&thread["thread"], "id")?)?;
-    if action == "fork" && source.as_deref() == Some(&thread) && r["project_binding"].is_object() {
+    if action == "fork" && source.as_deref() == Some(&thread) {
         return Err(error("Codex 未创建独立的分叉会话"));
     }
     if action == "resume" && source.as_deref() != Some(&thread) {
@@ -143,7 +143,7 @@ fn turn(
     // An explicitly selected native thread can already be active in the
     // user's CLI. Only restore its archive flag if this turn changed it.
     let external_resume = action == "resume" && r["session"]["thread_id"].is_string();
-    if r["ephemeral"] != true && !external_resume && r.get("project_context").is_none() {
+    if r["ephemeral"] != true && !external_resume && r["keep_thread"] != true && r.get("project_context").is_none() {
         archive.insert(thread.clone());
     }
     let started = if let Some(review) = r.get("review") {

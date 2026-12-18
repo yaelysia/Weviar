@@ -6,6 +6,7 @@ const DEVICE = 'devices';
 const SETTINGS = 'settings';
 const STORAGE = 'storage';
 const MESSAGES = 'messages';
+const AGENTS = 'agents';
 const PROJECTS = 'projects';
 const LOCAL = 'local';
 const OVERVIEW = 'overview';
@@ -13,7 +14,7 @@ const CLOUD = 'cloud';
 const endpointPattern = /^[a-f0-9]{64}$/i;
 const pages = [
     [OVERVIEW, '资源总览', 'overview'], [DEVICE, '设备', 'computer'], [PROJECTS, '项目', 'folder'],
-    [STORAGE, '存储', 'storage'], [MESSAGES, '消息', 'message'], [CLOUD, '云盘管理', 'cloud'], [SETTINGS, '本机设置', 'settings']
+    [AGENTS, 'Agent', 'bot'], [STORAGE, '存储', 'storage'], [MESSAGES, '消息', 'message'], [CLOUD, '云盘管理', 'cloud'], [SETTINGS, '本机设置', 'settings']
 ];
 const workKinds = {terminal: 'SSH 终端', sessions: '终端会话'};
 const capabilityNames = {'agent.claude-code': 'Claude Code', 'agent.codex': 'Codex'};
@@ -72,7 +73,7 @@ function readLayout() {
         }
         return {
             selected: typeof data.selected === 'string' ? data.selected : '',
-            active: [SETTINGS, STORAGE, MESSAGES, PROJECTS, OVERVIEW, CLOUD, DEVICE].includes(data.active) || tabs.some(tab => keyFor(tab) === data.active) ? data.active : DEVICE,
+            active: [SETTINGS, STORAGE, MESSAGES, PROJECTS, AGENTS, OVERVIEW, CLOUD, DEVICE].includes(data.active) || tabs.some(tab => keyFor(tab) === data.active) ? data.active : DEVICE,
             tabs
         };
     } catch {
@@ -119,6 +120,9 @@ function button(label, callback, className = '') {
 
 // Fixed local SVG paths only. Names, paths and all server strings use textContent.
 const consoleIcons = {
+    phone: '<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M10 5h4m-3 14h2"/>',
+    battery: '<rect x="2" y="6" width="18" height="12" rx="2"/><path d="M23 10v4M6 10v4m4-4v4m4-4v4"/>',
+    signal: '<path d="M4 20v-3m5 3v-8m6 8V8m5 12V4"/>',
     message:'<path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 2-2Z"/><path d="M8 9h8M8 13h5"/>',
     overview: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
     cloud: '<path d="M6.5 19a4.5 4.5 0 0 1-.4-8.98A6 6 0 0 1 17.6 8.3 4 4 0 0 1 18 19Z"/>',
@@ -235,17 +239,26 @@ function peerName(peer) {
         || layout.tabs.find(tab => tab.endpoint === peer.endpoint)?.label || peer.endpoint.slice(0, 12);
 }
 
+function isPhone(peer, device) {
+    const node = peer?.result?.node || peer?.last_node;
+    if (node?.capabilities?.includes('android.screen.inspect')) return true;
+    if (!peer?.ssh_user && !device?.ssh_user && (peer?.native_access || device?.native)) return true;
+    const os = node?.platform || device?.platform;
+    return os === 'android';
+}
+
 function peerState(peer) {
     const channel = confirmed(peer);
     if (channel && (!fresh(peer) || !peer.result?.node)) {
         return {label: channel + '可用', tone: 'good', hint: time(peer.confirmed_at) + ' 已收到' + channel + '响应，资源仍按上次采样显示。'};
     }
     if (peer.checking && !(fresh(peer) && peer.result?.node)) return {label:'正在探测', tone:'warn', hint:'正在核对设备连接。'};
-    if (!peer.last_checked) return {label: '尚未探测', tone: 'none', hint: '可以探测连接，也可以直接尝试打开终端。'};
+    const phone = isPhone(peer, sharedDevice(peer.endpoint));
+    if (!peer.last_checked) return {label: '尚未探测', tone: 'none', hint: phone ? '请在手机上启动织域，再重新探测。' : '可以探测连接，也可以直接尝试打开终端。'};
     if (!fresh(peer)) return {label: '状态待更新', tone: 'warn', hint: '上次探测结果已过期。重新探测可确认设备当前状态。'};
     if (peer.result?.node) return {label: '在线', tone: 'good', hint: peer.result.message || ''};
     if (peer.result?.unavailable === 'local_native_disabled') return {label:'本机未启用接入',tone:'warn',hint:peer.result.message};
-    if (!peer.ssh_user && peer.native_access) return {label:'原生连接失败',tone:'error',hint:'请检查手机网络、持续连接与系统后台活动设置。'};
+    if (phone) return {label:'离线',tone:'error',hint:'请检查手机网络、持续连接与系统后台活动设置。'};
     if (peer.result?.ssh_connected) {
         return {label: '仅 SSH 可达', tone: 'warn', hint: peer.result.message || 'SSH 可以登录，尚未读到对端的节点信息。'};
     }
@@ -395,7 +408,7 @@ function renderSidebar() {
             group: device.incarnation ? 'members' : 'pending',
             hint: state.tone === 'good' ? ({direct: '直连', relay: '公共中继', member_relay: '成员中转'}[peer?.result?.route] || '在线')
                 : state.tone === 'error' ? '离线' : state.label,
-            note: [platform(device.platform), state.label].filter(Boolean).join(' · ')};
+            note: [isPhone(peer, device) ? 'Android 手机' : platform(device.platform), state.label].filter(Boolean).join(' · ')};
     })].sort((left,right) => left.identity.localeCompare(right.identity));
     updateList('devices', rows, () => {
         const groups = [];
@@ -406,7 +419,11 @@ function renderSidebar() {
             if (key === 'members') heading.append(create('span', String(members.length), 'rail-count'));
             group.append(heading);
             for (const row of members) {
-                const control = button('', () => selectDevice(row.id), 'device-button' + (row.tone === 'error' ? ' offline' : ''));
+                const control = button('', () => {
+                    if (layout.active !== AGENTS) return selectDevice(row.id);
+                    layout.selected = row.id;
+                    activate(AGENTS);
+                }, 'device-button' + (row.tone === 'error' ? ' offline' : ''));
                 control.dataset.endpoint = row.id;
                 control.setAttribute('aria-label', row.name + ' · ' + row.note);
                 control.title = row.name + ' · ' + row.note;
@@ -520,7 +537,7 @@ function resourceRows() {
         const platform = peer?.result?.node?.platform || peer?.last_node?.platform || device.platform;
         rows.push({id:device.id, name:device.name, sample, stale:!sampled || !peer.result.resources || staleResource(sample),
             online, route:routeType, label:online && routeType ? route(routeType) : state.label, tone:routeType === 'relay' ? 'warn' : state.tone,
-            platform, phone:platform === 'android' || (!platform && !peer?.ssh_user && !!peer?.native_access),
+            platform, phone:isPhone(peer, device),
             offline:state.tone === 'error', issue:online ? state.hint : peer?.error || peer?.result?.message || state.hint,
             manageable:connected.has('peer/' + device.id) && (peer?.result?.node || peer?.last_node)?.capabilities?.includes('node.management.v1')});
     }
@@ -1063,6 +1080,105 @@ function openAndroidControl(peer, source) {
         member:source?.member,incarnation:source?.incarnation,name:source?.name || peerName(peer)});
 }
 
+function phoneStamp(ms, current) {
+    if (!Number.isFinite(ms) || ms <= 0) return '尚无采样时间';
+    const date = new Date(ms);
+    if (!Number.isFinite(date.getTime())) return '尚无采样时间';
+    return current && Math.abs(Date.now() - ms) < 120000
+        ? '最近采样 · ' + date.toLocaleTimeString() : '上次记录 · ' + date.toLocaleString();
+}
+
+function phoneStatusCards(node) {
+    const {battery, screen, network} = node;
+    const card = (icon, title, value, notes, meter) => el('div','metric-card panel',
+        el('small','phone-label',consoleIcon(icon),title),el('strong','metric-main',value || '暂无数据'),
+        meter, el('p','metric-sub quiet',notes.filter(Boolean).join(' · ')));
+    const cards = [];
+    if (battery && battery.supported !== false && battery.present !== false) {
+        const pct = battery.percent;
+        const known = Number.isFinite(pct) && pct >= 0 && pct <= 100;
+        const charge = battery.charging === true ? (pct === 100 ? '已充满' : '充电中') :
+            battery.charging === false ? '未充电' : '';
+        cards.push(card('battery','电量',known ? resourcePercent(pct) : charge, [known && charge],
+            known ? bar(pct,100,'剩余电量',battery.charging ? 'charging' : pct <= 20 ? 'near-limit' : 'normal') : null));
+    }
+    if (network && network.supported !== false) {
+        const names = {wifi:'Wi-Fi',cellular:'移动数据',ethernet:'有线网络',vpn:'VPN',bluetooth:'蓝牙',usb:'USB'};
+        const links = Array.isArray(network.transports) ? network.transports.filter(t => Object.hasOwn(names,t)).map(t => names[t]) : [];
+        const offline = network.available === false;
+        const status = network.blocked ? '访问受限' : network.suspended ? '网络已暂停' :
+            network.validated === true ? '互联网已验证' : network.validated === false ? '互联网未验证' : '';
+        cards.push(card('signal','手机网络',offline ? '未连接' : links.join(' + ') || (network.available ? '已连接' : ''),
+            offline ? [] : [status,network.metered === true ? '按流量计费' : network.metered === false ? '不按流量计费' : '']));
+    }
+    if (screen && screen.supported !== false) {
+        const display = ({1:'熄屏',2:'亮屏',3:'息屏显示',4:'息屏显示'})[screen.display_state] ||
+            (screen.interactive === true ? '可交互' : screen.interactive === false ? '非交互' : '');
+        const lock = screen.locked === true ? '已锁定' : screen.keyguard_showing === true ? '锁屏界面' :
+            screen.locked === false ? '已解锁' : '';
+        const {physical_width_px:w,physical_height_px:h} = screen;
+        const resolution = [w,h].every(x => Number.isInteger(x) && x > 0) ? w + ' × ' + h : '';
+        cards.push(card('phone','屏幕',display || lock,[display && lock,resolution]));
+    }
+    return cards.length ? cards : [el('p','panel missing-info','尚未收到手机状态，连接后可重新探测。')];
+}
+
+function renderPhone(peer, source) {
+    const node = peer?.result?.node || peer?.last_node || {};
+    const sample = peer?.result?.resources || peer?.last_resources;
+    const current = Boolean(peer?.result?.node && fresh(peer));
+    const device = node.device || {};
+    const os = device.os_version ? 'Android ' + device.os_version : sample?.os || 'Android';
+    $('device-platform').textContent = [device.manufacturer, device.model, os, device.api_level && 'API ' + device.api_level]
+        .filter(Boolean).join(' · ');
+    $('phone-status-time').textContent = phoneStamp(node.sampled_at_ms, current);
+    $('phone-resource-time').textContent = phoneStamp(sample?.sampled_at * 1000, current && peer.result.resources);
+    updateList('phone-status', [node.battery,node.screen,node.network], () => phoneStatusCards(node));
+    const disk = sample?.disks?.find(d => d.scope === 'internal_data' || d.path === '/data');
+    updateList('phone-capacity', [disk,sample?.memory], () => {
+        const rows = [];
+        for (const [title,info] of [['内部存储',disk],['运行内存',sample?.memory]]) {
+            if (!Number.isFinite(info?.available)) continue;
+            const total = info.total > 0 ? '共 ' + resourceBytes(info.total) : '';
+            rows.push(metricCard(title + ' · 可用',resourceBytes(info.available),
+                [Number.isFinite(info.used) && '已用 ' + resourceBytes(info.used),total].filter(Boolean).join(' · '),
+                info.used,info.total));
+        }
+        return rows.length ? rows : [el('p','panel missing-info','尚无容量记录，可在手机的设备页刷新资源。')];
+    });
+    const storage = phoneStorage();
+    $('phone-storage').disabled = !storage?.connection;
+    $('phone-storage-note').textContent = storage?.connection
+        ? '要共享更多文件夹，请在手机的「存储」页添加系统目录。'
+        : '存储暂不可用，请确认手机已联网且本机已启用手机接入。';
+    $('phone-control').hidden = !node.capabilities?.includes('android.screen.inspect');
+    $('phone-control').disabled = Boolean(operation) || !peer?.connection || peer.result?.unavailable === 'local_native_disabled';
+    $('phone-message').hidden = !source?.member || !source.incarnation || !node.capabilities?.includes('content.receive');
+    const trace = peer?.last_native_attempt;
+    const path = trace?.member_relay ? '成员中转' : ({direct:'直连',relay:'公共中继'})[trace?.route];
+    const facts = [
+        ['接入方式','Android 原生接入'],
+        ['织域版本',node.version || device.version],
+        ['上次连接路径',path],
+        ['最近探测',peer?.last_checked && time(peer.last_checked)],
+        ['最近连通',peer?.last_seen && time(peer.last_seen)],
+        ['最近业务响应',confirmed(peer) && confirmed(peer) + ' · ' + time(peer.confirmed_at)],
+        ['本机授权',source?.incarnation && (source.applied ? '已就绪' : '待应用')]
+    ].filter(([,value]) => value);
+    const details = [
+        ['系统架构',sample?.arch],
+        ['设备 ID',layout.selected,true],
+        ['成员代次',source?.incarnation],
+        ...nativeFacts(trace)
+    ].filter(([,value]) => value);
+    updateList('device-facts', facts, () => facts.map(fact));
+    updateList('phone-details', details, () => details.map(fact));
+}
+
+function phoneStorage() {
+    return snapshot.storage_devices?.find(d => d.id === 'peer/' + layout.selected && d.object_storage);
+}
+
 function renderDevice() {
     const peer = findPeer(layout.selected);
     const local = snapshot.local;
@@ -1072,14 +1188,18 @@ function renderDevice() {
     if (renderedDevice !== layout.selected) {
         renderedDevice = layout.selected;
         $('connection-details').open = true;
+        $('phone-diagnostics').open = false;
     }
     $('device-title').textContent = name;
     $('device-crumb').textContent = name;
-    updateList('device-icon', 'computer', () => [consoleIcon('computer')]);
+    const phone = !isLocal && isPhone(peer, source);
+    const icon = phone ? 'phone' : 'computer';
+    updateList('device-icon', icon, () => [consoleIcon(icon)]);
+    $('computer-main').hidden = $('device-terminal').hidden = $('manage-device').hidden = $('device-settings').hidden = phone;
+    $('phone-main').hidden = $('phone-diagnostics').hidden = !phone;
+    if (!phone) $('phone-control').hidden = $('phone-message').hidden = true;
     $('connection-details').hidden = !deviceDetails;
     $('device-detail-layout').classList.toggle('no-details', !deviceDetails);
-    const sample = isLocal ? snapshot.local_resources : peer?.result?.resources || peer?.last_resources;
-    $('device-platform').textContent = [sample?.os || platform(source?.platform), sample?.arch, isLocal ? '本机回环' : route(peer?.result?.route)].filter(Boolean).join(' · ');
     const state = isLocal ? {
         label: snapshot.busy ? '正在更新接入' : local.running ? '接入已启用' : '接入未启用',
         tone: local.running && !snapshot.busy ? 'good' : 'warn',
@@ -1090,6 +1210,9 @@ function renderDevice() {
     badge('device-status', state);
     show('device-message', state.hint);
     $('device-message').className = 'notice device-message' + (state.tone === 'error' ? ' error' : state.tone === 'warn' ? ' warn' : '');
+    if (phone) return renderPhone(peer, source);
+    const sample = isLocal ? snapshot.local_resources : peer?.result?.resources || peer?.last_resources;
+    $('device-platform').textContent = [sample?.os || platform(source?.platform), sample?.arch, isLocal ? '本机回环' : route(peer?.result?.route)].filter(Boolean).join(' · ');
     const facts = isLocal ? [
         ['节点版本', local.version],
         ['连接路径', '本机回环'],
@@ -1118,8 +1241,7 @@ function renderDevice() {
     const canBrowse = isLocal || Boolean(storage?.connection);
     $('device-terminal').disabled = Boolean(operation) || !(peer || (isLocal && sessions));
     const ssh = source?.capabilities?.includes('terminal.ssh');
-    const phoneControl = (peer?.result?.node || peer?.last_node)?.capabilities?.includes('android.screen.inspect');
-    updateList('capabilities', [layout.selected, peer?.connection, name, offers, nativeConsole, nativeHistory, sessions, codexDelegate, canOperate, ssh, phoneControl, canBrowse, storage?.connection, Boolean(operation)], () => {
+    updateList('capabilities', [layout.selected, peer?.connection, name, offers, nativeConsole, nativeHistory, sessions, codexDelegate, canOperate, ssh, canBrowse, storage?.connection, Boolean(operation)], () => {
         const rows = [];
         if (sessions) {
             const manage = canOperate ? button('管理会话', () => openTab('sessions', peer || {endpoint: LOCAL, name})) : null;
@@ -1132,18 +1254,13 @@ function renderDevice() {
         } else if (ssh) {
             rows.push(capability('SSH 终端', '允许已授权的设备连接。'));
         }
-        if (phoneControl) {
-            const control = button('手机控制', () => openAndroidControl(peer, source));
-            control.disabled = !peer?.connection;
-            rows.push(capability('Android 控制', '观察屏幕和元素，在已开启会话中操作手机。', control));
-        }
         if (canBrowse) rows.push(capability('跨设备存储', '浏览目录，跨节点复制文件。', button('浏览', () => openDeviceStorage(layout.selected, undefined, storage?.connection))));
         for (const id of offers) {
             if (id === 'agent.claude-code' && consoleAvailable) {
                 const detail = '使用 ' + name + ' 上的项目目录和 Claude Code 历史。';
                 rows.push(capability('Claude Code', detail, canOperate ? claudeLink(peer, isLocal) : null));
             } else if (id === 'agent.codex' && codexDelegate) {
-                rows.push(capability('Codex', '在已登记的项目目录中执行任务。', button('选择项目', () => activate(PROJECTS))));
+                rows.push(capability('Codex', '检索原生对话、继续会话或派发任务。', button('查看会话', () => activate(AGENTS))));
             } else {
                 rows.push(capability(capabilityNames[id], '由 ' + name + ' 提供。'));
             }
@@ -1186,6 +1303,7 @@ function renderSettings() {
     $('agent-skill-status').textContent = skills.length ? '已安装到 ' + skills.join('、') : '未安装';
     $('claude-discovery-status').textContent = snapshot.claude_discovery?.label || '尚未报告检测状态';
     $('claude-discovery-message').textContent = snapshot.claude_discovery?.message || '';
+    $('claude-sdk-missing').hidden = snapshot.claude_discovery?.sdk?.installable !== true;
     const consoleAvailable = canOpenClaude(null, true);
     $('settings-claude-console-note').textContent = consoleAvailable ? '打开独立的 Claude Code 节点控制台。'
         : '当前设备尚未公布 Claude Code 控制台能力，请检查 CLI 和登录状态后重新检测。';
@@ -1306,7 +1424,7 @@ function renderMembers() {
             if (conflict) {
                 label.append(small('入域 ' + member.incarnation), small('签名身份 ' + member.member));
             }
-            identity.append(consoleIcon('computer'), label);
+            identity.append(consoleIcon(!member.local && isPhone(findPeer(member.endpoint), member) ? 'phone' : 'computer'), label);
             identity.title = member.endpoint;
             const status = create('div', '', 'member-state');
             status.append(create('span', conflict ? '身份冲突' : local ? '本机' : member.applied === true ? '已就绪' : '待应用', 'badge'));
@@ -1627,6 +1745,10 @@ function renderConnection() {
 }
 
 let messagePage;
+let agentPage;
+function messagesPage() {
+    return messagePage ||= createMessages(api, folder => openDeviceStorage(LOCAL, folder, null, true));
+}
 function render() {
     if (exitStatus) {
         $('workspace-tabs').hidden = $('btn-open-cmd').hidden = true;
@@ -1650,11 +1772,25 @@ function render() {
     const settings = layout.active === SETTINGS;
     const overview = layout.active === OVERVIEW, cloud = layout.active === CLOUD;
     const messages = layout.active === MESSAGES;
-    const full = overview || cloud || messages;
+    const agents = layout.active === AGENTS;
+    const full = overview || cloud || messages || agents;
+    $('agents-view').hidden = !agents;
+    if (agents && !agentPage) agentPage = createAgentPage(api, (id,task,notify) => nodeManagement.open(id,'agents',task,notify));
+    if (agents) {
+        const localTarget = layout.selected === LOCAL;
+        const peer = localTarget ? null : findPeer(layout.selected);
+        const member = localTarget ? localNativeMember() : sharedDevice(layout.selected);
+        const info = localTarget ? local : peer?.result?.node || peer?.last_node;
+        agentPage.show({
+            device:layout.selected, connection:peer?.connection, name:localTarget ? local.name : member?.name,
+            account:localTarget ? local.ssh_account : peer?.ssh_user,
+            identity:[snapshot.mesh?.domain,member?.member,member?.incarnation,localTarget ? snapshot.directory_self : null],
+            caps:info?.capabilities || [], local:localTarget
+        }, canOpenClaude(peer,localTarget) ? claudeLink(peer,localTarget) : null);
+    } else agentPage?.hide();
     $('messages-view').hidden = $('messages-nav').hidden = $('messages-tools').hidden = !messages;
     if (typeof createMessages === 'function' && (messages || messagePage)) {
-        messagePage ||= createMessages(api, folder => openDeviceStorage(LOCAL, folder, null, true));
-        messagePage.visible(messages);
+        messagesPage().visible(messages);
     }
     $('node-toolbar').hidden = $('workspace-content').hidden = storage;
     $('node-footer').hidden = false;
@@ -1690,6 +1826,7 @@ function render() {
     else if (projects) projectView.show();
     else if (overview) renderOverview();
     else if (cloud) renderCloud();
+    else if (agents) $('footer-context').textContent = 'Agent · 会话与派单';
     else if (!messages) renderDevice();
 }
 
@@ -1781,7 +1918,7 @@ function applySnapshot(value, changes = value) {
         drawOverviewTransfers();
     } else if (changes.local_resources) {
         if (layout.active === OVERVIEW) renderOverview();
-        else if (layout.active === DEVICE) renderResources();
+        else if (layout.active === DEVICE && $('phone-main').hidden) renderResources();
     }
 }
 
@@ -1887,6 +2024,7 @@ async function chooseTerminal(endpoint, connection, persistent) {
 }
 
 async function openTerminal(peer) {
+    if (isPhone(peer, sharedDevice(peer.endpoint))) return;
     const distribution = await chooseTerminal(peer.endpoint, peer.connection, false);
     if (distribution === null || operation) return;
     const key = openTab('terminal', peer);
@@ -1910,6 +2048,21 @@ $('overview-refresh').addEventListener('click',()=>{perform({action:'refresh-res
 $('overview-manage').addEventListener('click', () => nodeManagement.open(LOCAL));
 $('overview-reprobe').addEventListener('click', () => perform({action:'recheck'}));
 $('overview-members').addEventListener('click', () => { settingCategory = 'members'; activate(SETTINGS); });
+$('phone-control').addEventListener('click', () => {
+    const peer = findPeer(layout.selected);
+    if (!operation && peer?.connection && !$('phone-control').hidden && !$('phone-control').disabled)
+        openAndroidControl(peer, sharedDevice(layout.selected));
+});
+$('phone-storage').addEventListener('click', () => {
+    const storage = phoneStorage();
+    if (storage?.connection) openDeviceStorage(layout.selected, undefined, storage.connection);
+});
+$('phone-message').addEventListener('click', () => {
+    const member = sharedDevice(layout.selected);
+    if ($('phone-message').hidden || !member?.member || !member.incarnation) return;
+    messagesPage().select({endpoint:layout.selected,member:member.member,incarnation:member.incarnation});
+    activate(MESSAGES);
+});
 $('device-terminal').addEventListener('click', () => {
     const peer = findPeer(layout.selected);
     if (peer) openTerminal(peer);
@@ -1995,6 +2148,7 @@ $('work-terminal-open').addEventListener('click', () => {
     if (peer) openTerminal(peer);
 });
 $('agent-settings').addEventListener('click', showAgentDialog);
+$('claude-sdk-manage').addEventListener('click',()=>nodeManagement.open(LOCAL,'agents'));
 $('detect-claude').addEventListener('click', () => perform({action: 'detect-claude'}));
 $('name-form').addEventListener('submit', event => {
     event.preventDefault();
