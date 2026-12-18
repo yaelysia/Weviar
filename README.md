@@ -2,7 +2,7 @@
 
 Weviar 把 Windows、Linux、macOS 和 Android 设备连成一个织域。桌面面板可以查看设备状态、传输文件、打开远程终端和运行项目 Agent。手机可与电脑互传文件、收发内容，并在你授权后接受屏幕查看与操作。
 
-**1.1.2 改进断线恢复和大文件续传，减少 Windows 后台任务弹窗。** [下载 ARM64 APK](https://github.com/yaelysia/Weviar/releases/download/v1.1.2/weviar-android-1.1.2-arm64-v8a.apk) · [手机接入与使用](android/README.md) · [版本说明](docs/releases/1.1.2.md)
+**1.2.0 新增 Agent 页面，可跨设备查找和继续 Codex 会话，手机设备页单独显示电量、网络和屏幕状态。** [下载 ARM64 APK](https://github.com/yaelysia/Weviar/releases/download/v1.2.0/weviar-android-1.2.0-arm64-v8a.apk) · [手机接入与使用](android/README.md) · [版本说明](docs/releases/1.2.0.md)
 
 ## 快速开始
 

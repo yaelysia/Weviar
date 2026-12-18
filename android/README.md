@@ -2,7 +2,7 @@
 
 Android 手机作为具有独立身份的织域成员，可查看设备、开放指定目录、收发内容、提交和查询文件任务，并在用户开放后提供屏幕观察与输入。手机不需要 Root、SSH Server、ADB 或端侧 Agent。桌面面板和现有 MCP/Skill 使用同一条成员认证业务链路。
 
-[下载 Android 1.1.2 正式版](https://github.com/yaelysia/Weviar/releases/download/v1.1.2/weviar-android-1.1.2-arm64-v8a.apk)（versionCode `10`，`arm64-v8a`）。最低安装配置为 Android 11 / API 30，目标 API 36。1.1.0 在 Android 17 真机上验证了四页导航和分享入口。1.0.0 候选阶段还覆盖了 Android 14、产品首次入域和 Wi-Fi 与蜂窝往返。最低版本和 16 KiB 页设备仍待实测。具体范围见 [A6 发行验收](../docs/ANDROID_NATIVE_A6.md)。
+[下载 Android 1.2.0 正式版](https://github.com/yaelysia/Weviar/releases/download/v1.2.0/weviar-android-1.2.0-arm64-v8a.apk)（versionCode `11`，`arm64-v8a`）。最低安装配置为 Android 11 / API 30，目标 API 36。1.1.0 在 Android 17 真机上验证了四页导航和分享入口。1.0.0 候选阶段还覆盖了 Android 14、产品首次入域和 Wi-Fi 与蜂窝往返。最低版本和 16 KiB 页设备仍待实测。具体范围见 [A6 发行验收](../docs/ANDROID_NATIVE_A6.md)。
 
 ## 安装并加入织域
 
@@ -196,7 +196,7 @@ python -B tools/check-android-apk.py \
   --apk android/app/build/outputs/apk/release/app-release.apk \
   --aapt "$ANDROID_HOME/build-tools/35.0.0/aapt" \
   --apksigner "$ANDROID_HOME/build-tools/35.0.0/apksigner" \
-  --application-id org.weviar.android --version-code 10 --version-name 1.1.2 \
+  --application-id org.weviar.android --version-code 11 --version-name 1.2.0 \
   --abi arm64-v8a --signer-sha256 "$EXPECTED_SIGNER_SHA256"
 ```
 
