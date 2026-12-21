@@ -147,6 +147,7 @@ function Write-AtomicText($destination, [string]$text) {
 
 function Save-AgentDevices {
     $lines = foreach ($peer in $peers.Values) {
+        if (!$peer.ssh_user) { continue }
         $node = if ($peer.result.node) { $peer.result.node } else { $peer.last_node }
         $name = if ($peer.name) { $peer.name } elseif ($node.name) { $node.name } else { $peer.endpoint.Substring(0,12) }
         $capabilities = @('terminal.ssh'; $node.capabilities) | Where-Object { $_ } | Select-Object -Unique

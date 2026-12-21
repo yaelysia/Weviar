@@ -89,6 +89,7 @@ ASSETS = {
     '/storage.js': ('storage.js', 'application/javascript'),
     '/messages.js': ('messages.js', 'application/javascript'),
     '/agents.js': ('agents.js', 'application/javascript'),
+    '/vendor/markdown-it.min.js': ('vendor/markdown-it.min.js', 'application/javascript'),
     '/agents.css': ('agents.css', 'text/css'),
     '/messages.css': ('messages.css', 'text/css'),
     '/management.js': ('management.js', 'application/javascript'),
@@ -229,6 +230,8 @@ def refresh_agent_skills(state):
 def save_agent_devices(state, peers):
     rows = []
     for peer in peers:
+        if not peer.get('ssh_user'):
+            continue
         node = (peer.get('result') or {}).get('node') or peer.get('last_node') or {}
         name = peer.get('name') or node.get('name') or peer['endpoint'][:12]
         fields = (peer['endpoint'], peer['ssh_user'], name, node.get('platform', ''),

@@ -13,7 +13,8 @@ import time
 # The embeddable Windows runtime omits the script directory from sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from channel import Remote, deadline, exact, serve_frames
-from pair_gpu import BATCH, LIMIT, OUTPUT, ROW, FULL_BYTES, Stage
+from model_profile import SMOL
+from pair_gpu import BATCH, LIMIT, OUTPUT, ROW, Stage
 
 
 def emit(**fields):
@@ -31,7 +32,10 @@ def propose(ids, size):
 
 
 def generate(a, b, prompt, count, draft, publish=None, window=3, reuse=0):
-    if (not prompt or count < 1 or len(prompt)+count > LIMIT or not 0 <= draft < OUTPUT
+    if (not isinstance(prompt, list) or not prompt
+            or any(type(v) is not int for v in (count, draft, window, reuse))
+            or count < 1 or len(prompt)+count > LIMIT or not 0 <= draft < OUTPUT
+            or any(type(t) is not int or not 0 <= t < SMOL.vocab for t in prompt)
             or not 1 <= window <= 4 or not 0 <= reuse < len(prompt)):
         raise ValueError("invalid generation limits")
     stats = dict(calls=0, worker_us=0, sent_bytes=0, received_bytes=0, recoveries=0,
@@ -97,7 +101,7 @@ def generate(a, b, prompt, count, draft, publish=None, window=3, reuse=0):
         if confirmed[-1] == 2:
             break
     dt = points[-1]-start
-    gaps = [1000*(y-x) for x, y in zip(points, points[1:])]
+    gaps = [1000*(y-x) for x, y in zip(points, points[1:], strict=False)]
     stats.update(generated=len(ids)-len(prompt), elapsed_ms=round(dt*1000, 2),
                  first_ms=round(1000*(points[0]-start), 2),
                  worst_gap_ms=round(max(gaps, default=0), 2),
@@ -142,7 +146,7 @@ def interactive(stage, remote):
         current = row["prompt"]
         reuse = 0
         if row.get("reuse"):
-            for x, y in zip(previous, current[:-1]):
+            for x, y in zip(previous, current[:-1], strict=False):
                 if x != y:
                     break
                 reuse += 1
@@ -167,10 +171,9 @@ def main():
     p.add_argument("--remote-root", help="Windows experiment directory without spaces")
     args = p.parse_args()
     role = "b" if args.role == "worker" else "a"
-    stage = Stage(args.folder, role, args.arena_mib)
-    emit(stage=role, arena=stage.gpu.capacity, used=stage.gpu.used, weights=stage.weight_bytes,
-         full_weights=FULL_BYTES, full_fits=stage.full_fits)
-    with contextlib.closing(stage.gpu):
+    with contextlib.closing(Stage(args.folder, role, args.arena_mib)) as stage:
+        emit(stage=role, arena=stage.gpu.capacity, used=stage.gpu.used, weights=stage.weight_bytes,
+             full_weights=stage.profile.full_bytes, full_fits=stage.full_fits)
         if role == "b":
             serve_frames(stage, sys.stdin.buffer, sys.stdout.buffer, raw=True)
             return
@@ -201,6 +204,8 @@ def main():
             else:
                 from tokenizers import Tokenizer
                 tokenizer = Tokenizer.from_file(str(args.folder / "tokenizer.json"))
+                if tokenizer.token_to_id("<|im_end|>") != SMOL.eos:
+                    raise ValueError("tokenizer does not match SmolLM2")
                 prompts = [args.prompt] if args.prompt else sys.stdin
                 if args.pipe and not args.prompt:
                     p.error("stdin is occupied by the pipe")

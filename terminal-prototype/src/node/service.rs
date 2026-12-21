@@ -341,7 +341,7 @@ impl Node {
         caps.push("node.update-staged.v1");
         caps.push("node.update-alpha.v1");
         let agents = self.agents.value();
-        caps.extend(["terminal.command.v1","agent.codex.owned.v1"]);
+        caps.extend(["terminal.command.v1","agent.codex.owned.v1","agent.codex.control.v1"]);
         #[cfg(windows)]
         caps.push(terminal_shell::WSL_CAPABILITY);
         caps.push("node.task-access.v1");
@@ -564,6 +564,7 @@ impl Node {
     }
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
+        crate::agent::close_reader();
         self.claude.close();
         self.agents.close();
         self.resources.close();
@@ -689,6 +690,7 @@ impl Node {
             "messages-list" | "messages-send" | "messages-read" | "messages-receipt" =>
                 self.messages(op, v),
             "android-control" => self.android_control(str_field(v, "id")?, &v["arguments"]),
+            "agent-claude" => mcp::panel_claude(self, str_field(v,"id")?, &v["arguments"]),
             "agent-codex" => capabilities::panel_codex(&mut &*self,str_field(v,"id")?,&v["arguments"])
                 .map_err(anyhow::Error::msg),
             "project-list" => self.project_list(None),

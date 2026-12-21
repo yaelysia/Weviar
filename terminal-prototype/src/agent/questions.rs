@@ -9,6 +9,35 @@ pub struct Questions {
     unsent: HashSet<String>,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_is_bound_to_writable_thread_and_failed_delivery_keeps_answer() {
+        let dir=tempfile::tempdir().unwrap();
+        let mut q=Questions::new(dir.path());
+        let request=json!({"id":11,"method":"item/fileChange/requestApproval",
+            "params":{"threadId":"ours","itemId":"file"},"item":{"diff":"+example"}});
+        for (thread,write) in [("other",true),("ours",false)] {
+            let reply=q.request(&request,Some(thread),write).unwrap().unwrap();
+            assert_eq!(reply["result"]["decision"],"decline");
+            assert!(q.pending.is_empty());
+        }
+        assert!(q.request(&request,Some("ours"),true).unwrap().is_none());
+        assert_eq!(q.pending[0]["details"]["item"]["diff"],"+example");
+        let path=q.response(&q.pending[0]);
+        store::save(&path,&json!({"decision":"accept"})).unwrap();
+        q.answers(|v|{
+            assert_eq!(v,json!({"id":11,"result":{"decision":"accept"}}));
+            Err(io::ErrorKind::BrokenPipe.into())
+        }).unwrap_err();
+        q.close().unwrap();
+        assert!(path.exists());
+        assert_eq!(store::read(&dir.path().join("questions.json")).unwrap()[0]["native_id"],11);
+    }
+}
+
 fn choices(method: &str, params: &Value) -> (Vec<(&'static str, Value)>, Value, &'static str) {
     if method == "item/permissions/requestApproval" {
         let denied = json!({"permissions":{}, "scope":"turn"});

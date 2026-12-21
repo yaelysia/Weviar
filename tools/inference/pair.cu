@@ -1,9 +1,20 @@
-// SmolLM2-135M. One warp per matrix row keeps short decode batches simple.
+// One warp per matrix row keeps short decode batches simple.
 // The weight buffer is BF16 as stored. Accumulation, KV and the wire are FP32.
 #include <cuda_runtime.h>
 #include <math.h>
 using W = unsigned short;
-constexpr int H = 576, D = 64, KV = 192, M = 1536, V = 49152, T = 128;
+constexpr int D = 64, T = 128;
+#ifdef QWEN2_05B
+constexpr int H = 896, KV = 128, M = 4864, V = 151936;
+constexpr float EPS = 1.e-6f, THETA = 1000000.f;
+#define EMBED qwen_embed
+#else
+constexpr int H = 576, KV = 192, M = 1536, V = 49152;
+constexpr float EPS = 1.e-5f, THETA = 100000.f;
+#define EMBED embed
+#endif
+constexpr int HEADS = H / D, GROUP = H / KV;
+static_assert((H + KV) % (2 * T) == 0, "whole rotary blocks required");
 __device__ float load(W x) { return __uint_as_float(unsigned(x) << 16); }
 __device__ float sum(float x) {
     for (int i = 16; i; i /= 2)
@@ -26,7 +37,7 @@ __device__ float reduce(float x) {
     __syncthreads();
     return x;
 }
-extern "C" __global__ void embed(const int *ids, const W *table, float *x) {
+extern "C" __global__ void EMBED(const int *ids, const W *table, float *x) {
     int row = blockIdx.x;
     for (int j = threadIdx.x; j < H; j += T)
         x[row * H + j] = load(table[ids[row] * H + j]);
@@ -36,7 +47,7 @@ extern "C" __global__ void rms(const float *x, const W *weight, float *out) {
     out += blockIdx.x * H;
     float s = 0;
     for (int j = threadIdx.x; j < H; j += T) s += x[j] * x[j];
-    float scale = rsqrtf(reduce<false>(s) / H + 1.e-5f);
+    float scale = rsqrtf(reduce<false>(s) / H + EPS);
     for (int j = threadIdx.x; j < H; j += T)
         out[j] = x[j] * scale * load(weight[j]);
 }
@@ -46,12 +57,18 @@ __device__ float dot(const float *x, const W *w, int n) {
     return sum(s);
 }
 extern "C" __global__ void qkv(const float *x, const W *qw, const W *kw, const W *vw,
+#ifdef QWEN2_05B
+                               const W *qb, const W *kb, const W *vb,
+#endif
                                float *q, float *k, float *v, int pos) {
     int row = blockIdx.y, j = blockIdx.x * (T/32) + threadIdx.x / 32;
     int i = j < H ? j : (j-H) % KV;
     const W *weight = j < H ? qw : (j < H+KV ? kw : vw);
     float y = dot(x + row*H, weight + i*H, H);
     if (threadIdx.x % 32 == 0) {
+#ifdef QWEN2_05B
+        y += load((j < H ? qb : (j < H+KV ? kb : vb))[i]);
+#endif
         if (j < H) q[row*H+i] = y;
         else (j < H+KV ? k : v)[(pos+row)*KV+i] = y;
     }
@@ -59,9 +76,9 @@ extern "C" __global__ void qkv(const float *x, const W *qw, const W *kw, const W
 extern "C" __global__ void rotate(float *q, float *k, int pos) {
     int row = blockIdx.y, j = blockIdx.x * T + threadIdx.x;
     int head = j / (D/2), i = j % (D/2);
-    float *p = head < 9 ? q + row*H + head*D : k + (pos+row)*KV + (head-9)*D;
+    float *p = head < HEADS ? q + row*H + head*D : k + (pos+row)*KV + (head-HEADS)*D;
     float c, s;
-    sincosf((pos+row) * powf(100000.f, -2.f*i/D), &s, &c);
+    sincosf((pos+row) * powf(THETA, -2.f*i/D), &s, &c);
     float a = p[i], b = p[i+D/2];
     p[i] = a*c - b*s;
     p[i+D/2] = b*c + a*s;
@@ -71,8 +88,8 @@ extern "C" __global__ void attention(const float *q, const float *k, const float
     __shared__ float weights[1024];
     int row = blockIdx.y, head = blockIdx.x, n = pos+row+1, t = threadIdx.x;
     q += row*H + head*D;
-    k += (head/3)*D;
-    v += (head/3)*D;
+    k += (head/GROUP)*D;
+    v += (head/GROUP)*D;
     float top = -INFINITY;
     for (int i = t; i < n; i += T) {
         float x = 0;

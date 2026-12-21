@@ -12,7 +12,7 @@
 use super::*;
 use std::{
     collections::VecDeque,
-    sync::{Mutex as SyncMutex, atomic::AtomicU64},
+    sync::{Mutex as SyncMutex, Weak, atomic::AtomicU64},
 };
 use tokio::sync::{SemaphorePermit, mpsc, watch};
 
@@ -25,6 +25,9 @@ const FIN: u32 = u32::MAX;
 const CHUNK: usize = 32 * 1024;
 const ACK_STEP: usize = 2 * CHUNK;
 const ACK_DELAY: Duration = Duration::from_millis(5);
+// A slow sender can receive a timed ACK well before it has delivered ACK_STEP.
+// Do not reserve one whole ACK_STEP per competing transfer at a bottleneck.
+const MIN_CREDIT: usize = 4096;
 const HOLD: Duration = Duration::from_secs(45);
 const ATTACH: Duration = Duration::from_secs(4);
 
@@ -80,6 +83,62 @@ impl Journal {
     }
 }
 
+// One controller per live QUIC connection and sending direction. In
+// particular, sibling downloads must not each add a full ACK interval to
+// the same bottleneck. A path change on that connection resets its samples.
+type Window = SyncMutex<BulkWindow>;
+
+#[derive(Clone, Default)]
+pub(super) struct BulkPaths(Arc<SyncMutex<HashMap<usize, Weak<Window>>>>);
+
+impl BulkPaths {
+    fn sender(&self, connection: &Connection, class: u8) -> Option<BulkSender> {
+        if class != 2 {
+            return None;
+        }
+        let id = connection.stable_id();
+        let mut paths = self.0.lock().unwrap();
+        let window = paths.get(&id).and_then(Weak::upgrade).unwrap_or_else(|| {
+            paths.retain(|_, weak| weak.strong_count() != 0);
+            let window = Arc::new(SyncMutex::new(BulkWindow::new(connection)));
+            paths.insert(id, Arc::downgrade(&window));
+            window
+        });
+        Some(BulkSender {
+            window,
+            active: false,
+        })
+    }
+}
+
+struct BulkSender {
+    window: Arc<Window>,
+    active: bool,
+}
+
+impl BulkSender {
+    fn credit(&mut self, c: &Connection, pending: bool, delivered: u64) -> usize {
+        let mut group = self.window.lock().unwrap();
+        if self.active != pending {
+            if pending {
+                group.active += 1;
+            } else {
+                group.active -= 1;
+            }
+            self.active = pending;
+        }
+        group.credit(c, delivered)
+    }
+}
+
+impl Drop for BulkSender {
+    fn drop(&mut self) {
+        if self.active {
+            self.window.lock().unwrap().active -= 1;
+        }
+    }
+}
+
 // QUIC can prioritize a terminal packet, but it cannot recall bulk bytes
 // already queued at a bottleneck. Limit the sender's read-ahead using the
 // rate actually written to the other socket and the selected path's RTT.
@@ -87,7 +146,8 @@ struct BulkWindow {
     path: Option<iroh::endpoint::PathId>,
     base: Duration,
     since: Instant,
-    ack: u64,
+    bytes: u64,
+    active: usize,
     limit: usize,
     peak: usize,
     round: Instant,
@@ -103,40 +163,56 @@ fn selected_path(c: &Connection) -> (Option<iroh::endpoint::PathId>, Duration) {
 }
 
 impl BulkWindow {
-    fn new(c: &Connection, ack: u64) -> Self {
+    fn new(c: &Connection) -> Self {
         let (path, base) = selected_path(c);
-        Self::start(path, base, ack)
+        Self::start(path, base, 0)
     }
 
-    fn start(path: Option<iroh::endpoint::PathId>, base: Duration, ack: u64) -> Self {
+    fn start(path: Option<iroh::endpoint::PathId>, base: Duration, active: usize) -> Self {
         let now = Instant::now();
         Self {
             path,
             base,
             since: now,
-            ack,
-            limit: 2 * SMALL,
+            bytes: 0,
+            active,
+            // A cold connection has not earned a large queue yet. Start
+            // with enough for multiple QUIC flights, not 512 KiB per file.
+            limit: if base <= ACK_DELAY {
+                2 * SMALL
+            } else {
+                4 * CHUNK
+            },
             peak: 0,
             round: now,
             constrained: false,
         }
     }
 
-    fn credit(&mut self, c: &Connection, ack: u64) -> usize {
-        let bytes = ack - self.ack;
+    fn share(&self) -> usize {
+        let share = self.limit / self.active.max(1);
+        share.clamp(MIN_CREDIT, LARGE).next_multiple_of(MIN_CREDIT)
+    }
+
+    fn credit(&mut self, c: &Connection, delivered: u64) -> usize {
+        if delivered == 0 {
+            return self.share();
+        }
+        self.bytes += delivered;
         let elapsed = self.since.elapsed();
-        if bytes >= 128 * 1024 && elapsed >= Duration::from_millis(6) {
+        let sample = (self.base / 2).clamp(Duration::from_millis(10), Duration::from_millis(50));
+        if elapsed >= sample || (self.bytes >= 128 * 1024 && elapsed >= Duration::from_millis(6)) {
             let (path, rtt) = selected_path(c);
             if path.is_some() && path != self.path {
                 // E.g. a relay handed off to direct UDP within this connection.
-                *self = Self::start(path, rtt, ack);
-                return self.limit;
+                *self = Self::start(path, rtt, self.active);
+                return self.share();
             }
-            self.ack = ack;
+            let bytes = std::mem::take(&mut self.bytes);
             self.since = Instant::now();
             self.update(bytes, elapsed, rtt);
         }
-        self.limit
+        self.share()
     }
 
     fn update(&mut self, bytes: u64, elapsed: Duration, rtt: Duration) {
@@ -146,43 +222,95 @@ impl BulkWindow {
         if self.base.is_zero() || rtt < self.base {
             self.base = rtt;
         }
-        // Coalesced ACKs can leave gaps within a round. Keep the best
-        // delivery sample for one base RTT and allow one ACK still in flight.
-        // Probe beyond it only until we see queueing on this path.
+        // Count delivery to the other socket, not the rate of local writes.
+        // The timed ACK bounds the gap on a narrow path. Only a fast transfer
+        // earns a full additional ACK interval in its read-ahead budget.
         let end_round = self.round.elapsed() >= self.base;
-        let slack = Duration::from_millis(12);
-        let target = ((bytes as u128 * (self.base + slack).as_micros()) / elapsed.as_micros())
-            .min(LARGE as u128) as usize
-            + ACK_STEP;
+        // A fixed delay allowance starves distant, rate-limited paths.
+        // Bound it on both ends so a long RTT cannot excuse a deep queue.
+        let slack = (self.base / 4).clamp(Duration::from_millis(16), Duration::from_millis(40));
+        let max_flight = LARGE * self.active.clamp(1, 2);
+        let flight = ((bytes as u128 * (self.base + slack).as_micros()) / elapsed.as_micros())
+            .min(max_flight as u128) as usize;
+        let target = (flight + (flight / 8).min(ACK_STEP)).clamp(MIN_CREDIT, max_flight);
         self.peak = self.peak.max(target);
         if rtt > self.base + slack {
             self.constrained = true;
-            if end_round {
-                // Smooth RTT includes delayed acknowledgements. Between
-                // these thresholds retain credit, without repeatedly cutting
-                // a window that is already delivery-limited.
-                if rtt < self.base + slack * 2 {
-                    self.limit = self.limit.max(self.peak.min(self.limit + CHUNK)).min(LARGE);
-                } else if rtt > self.base + slack * 3 {
-                    let ceiling = (self.limit * 15 / 16).max(ACK_STEP);
-                    self.limit = ceiling.min(self.peak.max(self.limit / 2));
-                }
+            if end_round && rtt > self.base + slack * 2 {
+                // Even an ACK burst at the start of this round cannot
+                // justify growing a queue. Trim once, by 1/16 to 1/8.
+                self.limit = self
+                    .peak
+                    .clamp(self.limit * 7 / 8, self.limit * 15 / 16)
+                    .max(MIN_CREDIT);
             }
-        } else {
-            let room = if self.constrained {
-                self.peak
-            } else {
-                self.peak * 5 / 4
-            };
+        } else if !self.constrained {
+            let room = self.peak * 2;
             self.limit = self
                 .limit
-                .max(room.min(self.limit + bytes as usize))
-                .min(LARGE);
+                .max(room.min(self.limit + 2 * bytes as usize))
+                .min(max_flight);
+        } else if end_round {
+            self.limit = self
+                .limit
+                .max(self.peak.min(self.limit + self.limit / 4))
+                .min(max_flight);
         }
         if end_round {
             self.peak = 0;
             self.round = Instant::now();
         }
+    }
+}
+
+// For downloads the retained bytes live on the peer, not in our local
+// send journal. An unfinished frame is direct evidence of missing data.
+// A quiet bulk stream after a burst is weaker evidence: it only earns a
+// single independent check. Do not poll an idle terminal or a blocked
+// local consumer. Require another substantial delivery before probing
+// another application pause.
+struct Download {
+    last: u64,
+    checked: u64,
+    advanced: Instant,
+    tested: bool,
+}
+
+impl Download {
+    fn new(position: u64, now: Instant) -> Self {
+        Self {
+            last: position,
+            checked: position,
+            advanced: now,
+            tested: false,
+        }
+    }
+
+    fn due(&mut self, observed: u64, bulk: bool, now: Instant, grace: Duration) -> bool {
+        if observed == u64::MAX {
+            self.advanced = now;
+            return false;
+        }
+        let position = observed & !EOF;
+        if self.last != observed {
+            self.last = observed;
+            self.advanced = now;
+            self.tested = false;
+        }
+        if self.tested || now.duration_since(self.advanced) < grace {
+            return false;
+        }
+        let cost = if self.checked == 0 {
+            2 * CHECK_BYTES
+        } else {
+            SMALL
+        };
+        if observed & EOF == 0 && (!bulk || position.saturating_sub(self.checked) < cost as u64) {
+            return false;
+        }
+        self.tested = true;
+        self.checked = position;
+        true
     }
 }
 
@@ -206,7 +334,8 @@ impl Session {
         socket: &mut TcpStream,
         stream: BiStream,
         connection: &Connection,
-        class: u8,
+        window: Option<BulkSender>,
+        download: Option<&AtomicU64>,
     ) -> Step {
         let (input, output) = socket.split();
         let (notify, seen) = watch::channel((
@@ -221,9 +350,9 @@ impl Session {
                 seen,
                 self.delivered,
                 connection,
-                class
+                window
             ),
-            deliver(output, stream.recv, &mut self.delivered, notify)
+            deliver(output, stream.recv, &mut self.delivered, notify, download)
         )?;
         Ok(())
     }
@@ -236,6 +365,7 @@ async fn deliver(
     mut recv: RecvStream,
     delivered: &mut u64,
     notify: watch::Sender<(u64, u64)>,
+    download: Option<&AtomicU64>,
 ) -> Step {
     let mut data = vec![0u8; CHUNK];
     let mut last = notify.borrow().1;
@@ -258,18 +388,31 @@ async fn deliver(
             FIN => {
                 local.shutdown().await.map_err(|_| Exit::Local)?;
                 *delivered |= EOF;
+                if let Some(position) = download {
+                    position.store(u64::MAX, Ordering::Relaxed);
+                }
             }
             0 => {}
             n if n as usize <= CHUNK => {
                 // Do not wait for a whole frame: the first congestion window
                 // can be smaller than CHUNK on a cold, distant connection.
                 let mut remaining = n as usize;
+                let mut reported = *delivered;
                 while remaining > 0 {
+                    if let Some(position) = download {
+                        // A frame header itself proves that more bytes are due.
+                        position.store(*delivered | EOF, Ordering::Relaxed);
+                    }
                     let n = recv
                         .read(&mut data[..remaining])
                         .await
                         .map_err(|_| Exit::Link)?
                         .ok_or(Exit::Link)?;
+                    if let Some(position) = download {
+                        // The network has supplied these bytes. A slow local
+                        // application cannot be fixed by changing transports.
+                        position.store(u64::MAX, Ordering::Relaxed);
+                    }
                     let mut rest = &data[..n];
                     while !rest.is_empty() {
                         let written = local.write(rest).await.map_err(|_| Exit::Local)?;
@@ -280,6 +423,17 @@ async fn deliver(
                         rest = &rest[written..];
                     }
                     remaining -= n;
+                    if remaining == 0 {
+                        if let Some(position) = download {
+                            position.store(*delivered, Ordering::Relaxed);
+                        }
+                    }
+                    // Free credit for an already delivered prefix even when
+                    // the tail of this frame is still on the wire.
+                    if remaining != 0 && *delivered - reported >= CHUNK as u64 / 2 {
+                        notify.send_replace((*delivered, ack));
+                        reported = *delivered;
+                    }
                 }
             }
             _ => return Err(Exit::Invalid),
@@ -295,23 +449,23 @@ async fn transmit(
     mut seen: watch::Receiver<(u64, u64)>,
     mut reported: u64,
     connection: &Connection,
-    class: u8,
+    mut window: Option<BulkSender>,
 ) -> Step {
     let mut position = out.base;
     let mut fin_sent = out.fin_acked;
-    let mut window = (class == 2).then(|| BulkWindow::new(connection, out.base));
     let mut frame = vec![0; 12 + CHUNK];
     let mut changed = Instant::now();
     loop {
         let (received, ack) = *seen.borrow_and_update();
+        let before = out.base;
         out.acknowledge(ack)?;
         if out.fin_acked && received & EOF != 0 && reported == received {
             send.finish().map_err(|_| Exit::Link)?;
             return Ok(());
         }
-        let budget = window
-            .as_mut()
-            .map_or(LARGE, |w| w.credit(connection, out.base));
+        let budget = window.as_mut().map_or(LARGE, |w| {
+            w.credit(connection, !out.pending.is_empty(), out.base - before)
+        });
         let outstanding = position.checked_sub(out.base).ok_or(Exit::Invalid)? as usize;
         let length = if position < out.end() && outstanding < budget {
             // Only after a transport change. A normal write goes straight
@@ -424,6 +578,7 @@ impl Drop for Registration {
 
 #[derive(Clone)]
 pub(super) struct Ingress {
+    paths: BulkPaths,
     port: u16,
     connections: Arc<Semaphore>,
     streams: Arc<Semaphore>,
@@ -463,6 +618,7 @@ impl ProtocolHandler for Ingress {
 impl Ingress {
     pub(super) fn new(port: u16, connections: Arc<Semaphore>, streams: Arc<Semaphore>) -> Self {
         Self {
+            paths: BulkPaths::default(),
             port,
             connections,
             streams,
@@ -559,9 +715,10 @@ impl Ingress {
         }
         let mut session = Session::default();
         loop {
+            let window = self.paths.sender(&link.connection, class);
             let mut offer = tokio::select! {
                 next = incoming.recv() => next,
-                result = session.forward(&mut socket, link.stream, &link.connection, class) => {
+                result = session.forward(&mut socket, link.stream, &link.connection, window, None) => {
                     if result != Err(Exit::Link) { return Ok(()); }
                     // A reset on an otherwise live connection usually means
                     // the caller went away. Allow a racing handoff only.
@@ -610,12 +767,24 @@ async fn check_data_path(c: &Connection) -> Result<()> {
     Ok(())
 }
 
+impl Slot {
+    fn promote(&self, c: &Connection, old: usize) {
+        if let Ok(mut peer) = self.peer.try_lock() {
+            if peer.connection.as_ref().is_none_or(|current| {
+                current.stable_id() == old || current.close_reason().is_some()
+            }) {
+                peer.health = Health::default();
+                peer.health.observed(c);
+                peer.connection = Some(c.clone());
+            }
+        }
+    }
+}
+
 impl Pool {
-    // Coalesce simultaneous repairs of a peer's streams. Never hold the
-    // ordinary open queue across a repair dial, and never close a sibling.
-    async fn replace(&self, target: EndpointId, old: usize, check: bool) -> Result<Connection> {
-        let slot = self.slot(target).await?;
-        let _gate = slot.repairing.lock().await;
+    // The caller holds the repair gate, never the ordinary stream-open
+    // mutex. A speculative dial must not displace a working cached peer.
+    async fn candidate(&self, slot: &Slot, target: EndpointId, old: usize) -> Result<Connection> {
         let cached = slot
             .peer
             .try_lock()
@@ -624,9 +793,6 @@ impl Pool {
         if let Some(c) = cached
             .filter(|c| c.stable_id() != old && c.alpn() == SESSION && c.close_reason().is_none())
         {
-            if check {
-                check_data_path(&c).await?;
-            }
             return Ok(c);
         }
         let c = self
@@ -638,18 +804,22 @@ impl Pool {
             c.remote_id() == target && c.alpn() == SESSION,
             "invalid replacement"
         );
-        if check {
-            check_data_path(&c).await?;
-        }
-        if let Ok(mut peer) = slot.peer.try_lock() {
-            if peer.connection.as_ref().is_none_or(|current| {
-                current.stable_id() == old || current.close_reason().is_some()
-            }) {
-                peer.health = Health::default();
-                peer.health.observed(&c);
-                peer.connection = Some(c.clone());
-            }
-        }
+        Ok(c)
+    }
+
+    async fn replace(
+        &self,
+        target: EndpointId,
+        old: usize,
+        needed: impl Fn() -> bool,
+    ) -> Result<Connection> {
+        let slot = self.slot(target).await?;
+        let mut gate = slot.repairing.lock().await;
+        ensure!(needed(), "original recovered");
+        let c = self.candidate(&slot, target, old).await?;
+        ensure!(needed(), "original recovered");
+        *gate = None;
+        slot.promote(&c, old);
         Ok(c)
     }
 }
@@ -736,19 +906,133 @@ impl Stalled {
     }
 }
 
-async fn alternative(pool: &Pool, current: &Connection, progress: &AtomicU64) -> Connection {
+// Only overlapping repairs on the very same pair of paths may share
+// evidence. Never retain a connection, ticket or delivery position here.
+pub(super) struct PathProof {
+    old: usize,
+    new: usize,
+    original: Option<iroh::endpoint::PathId>,
+    replacement: Option<iroh::endpoint::PathId>,
+    completed: Instant,
+    tested_original: bool,
+}
+
+impl PathProof {
+    fn reuse(
+        &self,
+        slot: &Slot,
+        current: &Connection,
+        started: Instant,
+        check: bool,
+    ) -> Option<Connection> {
+        if self.completed < started
+            || self.completed.elapsed() > ATTACH
+            || self.old != current.stable_id()
+            || (check && !self.tested_original)
+            || self.original != selected_path(current).0
+        {
+            return None;
+        }
+        let fresh = slot.peer.try_lock().ok()?.connection.clone()?;
+        (fresh.stable_id() == self.new
+            && fresh.close_reason().is_none()
+            && fresh.remote_id() == current.remote_id()
+            && fresh.alpn() == SESSION
+            && self.replacement == selected_path(&fresh).0)
+            .then_some(fresh)
+    }
+}
+
+// If the original path needs an independent check, give it two RTTs
+// unopposed. A spare may then dial and validate while the original is
+// still being checked. Do not send a RESUME or change the pool on a tie.
+async fn prepare(
+    pool: &Pool,
+    current: &Connection,
+    check_original: bool,
+    grace: Duration,
+    rtt: Duration,
+    still_stalled: impl Fn() -> bool,
+) -> Result<Connection> {
+    let target = current.remote_id();
+    let old = current.stable_id();
+    let started = Instant::now();
+    let slot = pool.slot(target).await?;
+    let mut gate = slot.repairing.lock().await;
+    ensure!(still_stalled(), "original recovered");
+    if let Some(fresh) = gate
+        .as_ref()
+        .and_then(|proof| proof.reuse(&slot, current, started, check_original))
+    {
+        return Ok(fresh);
+    }
+    let check = async {
+        if check_original {
+            let healthy = tokio::time::timeout(grace, check_data_path(current)).await;
+            ensure!(!matches!(healthy, Ok(Ok(()))), "original responds");
+        }
+        Ok(())
+    };
+    let reserve = async {
+        if check_original {
+            tokio::time::sleep((2 * rtt).clamp(Duration::from_millis(150), grace / 2)).await;
+        }
+        ensure!(still_stalled(), "original recovered");
+        let fresh = pool.candidate(&slot, target, old).await?;
+        let path = selected_path(&fresh).0;
+        check_data_path(&fresh).await?;
+        Ok::<_, anyhow::Error>((fresh, path))
+    };
+    let (_, (fresh, path)) = tokio::try_join!(check, reserve)?;
+    ensure!(still_stalled(), "original recovered");
+    ensure!(
+        fresh.close_reason().is_none() && selected_path(&fresh).0 == path,
+        "replacement changed"
+    );
+    *gate = Some(PathProof {
+        old,
+        new: fresh.stable_id(),
+        original: selected_path(current).0,
+        replacement: path,
+        completed: Instant::now(),
+        tested_original: check_original,
+    });
+    slot.promote(&fresh, old);
+    Ok(fresh)
+}
+
+async fn alternative(
+    pool: &Pool,
+    current: &Connection,
+    progress: &AtomicU64,
+    received: &AtomicU64,
+    mut incoming: Download,
+    class: u8,
+) -> Connection {
     let mut last = current.stats();
     let mut since = Instant::now();
     let mut stall = Stalled::default();
+    let mut last_path = selected_path(current).0;
+    let trace =
+        std::env::var_os("WEVIAR_NETWORK_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"));
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         let stats = current.stats();
         let offset = progress.load(Ordering::Relaxed);
+        let down = received.load(Ordering::Relaxed);
+        let now = Instant::now();
         let selected = current.paths();
         let path = selected.iter().find(|p| p.is_selected());
+        let id = path.as_ref().map(|p| p.id());
+        if id != last_path {
+            last_path = id;
+            incoming.advanced = now;
+            incoming.tested = false;
+            since = now;
+        }
+        let rtt = path.as_ref().map(|p| p.rtt()).unwrap_or_default();
         let idle = Duration::from_secs(7);
-        let active = (path.as_ref().map(|p| p.rtt()).unwrap_or_default() * 4)
-            .clamp(Duration::from_secs(2), idle);
+        let active = (rtt * 4).clamp(Duration::from_secs(1), idle);
         let action = if let Some(path) = path {
             let s = path.stats();
             stall.observe(
@@ -759,51 +1043,58 @@ async fn alternative(pool: &Pool, current: &Connection, progress: &AtomicU64) ->
                     lost: s.lost_packets.saturating_sub(s.lost_plpmtud_probes),
                     streams: s.frame_tx.stream,
                 },
-                Instant::now(),
+                now,
                 active,
             )
         } else {
             stall = Stalled::default();
             Action::Wait
         };
-        // A stalled stream with outbound traffic need not wait for the
-        // idle heartbeat. Leave several round trips for a distant path.
-        let grace = if stats.frame_tx.stream != last.frame_tx.stream {
-            active
-        } else {
-            idle
-        };
+        let transmitting = stats.frame_tx.stream != last.frame_tx.stream;
         if stats.udp_rx.datagrams != last.udp_rx.datagrams {
-            since = Instant::now();
+            since = now;
             last = stats;
         }
-        let silent = since.elapsed() >= grace;
-        if !silent && action == Action::Wait {
+        let quiet = now.duration_since(since);
+        let silence = quiet >= idle;
+        let unanswered = quiet >= active && (offset & EOF != 0 || transmitting);
+        let missing = incoming.due(down, class == 2, now, active);
+        if !silence && !unanswered && !missing && action == Action::Wait {
             continue;
         }
-        let stalled = !silent;
-        if stalled && action == Action::Check {
-            let healthy = tokio::time::timeout(active, check_data_path(current)).await;
-            if matches!(healthy, Ok(Ok(()))) || progress.load(Ordering::Relaxed) != offset {
-                continue;
-            }
-            stall = Stalled::default();
-        }
-        let trace =
-            std::env::var_os("WEVIAR_NETWORK_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"));
-        if trace && stalled {
+        if trace {
             eprintln!("Weviar network session delivery_stalled");
         }
-        let attempt = pool.replace(current.remote_id(), current.stable_id(), stalled);
-        if let Ok(Ok(fresh)) = tokio::time::timeout(ATTACH, attempt).await {
-            if (stalled && progress.load(Ordering::Relaxed) == offset)
-                || (!stalled && current.stats().udp_rx.datagrams == last.udp_rx.datagrams)
+        let same = || {
+            selected_path(current).0 == id
+                && (!missing || received.load(Ordering::Relaxed) == down)
+                && (action == Action::Wait || progress.load(Ordering::Relaxed) == offset)
+                && ((!silence && (missing || action != Action::Wait))
+                    || current.stats().udp_rx.datagrams == last.udp_rx.datagrams)
+        };
+        if silence {
+            // Preserve recovery for pre-CHECK v3 peers on complete silence.
+            if let Ok(Ok(c)) = tokio::time::timeout(
+                ATTACH,
+                pool.replace(current.remote_id(), current.stable_id(), same),
+            )
+            .await
             {
-                if trace && stalled {
-                    eprintln!("Weviar network session data_path_checked");
-                }
-                return fresh;
+                return c;
             }
+            continue;
+        }
+        let check = action != Action::Replace;
+        if let Ok(Ok(fresh)) = tokio::time::timeout(
+            ATTACH.max(active + rtt),
+            prepare(pool, current, check, active, rtt, same),
+        )
+        .await
+        {
+            if trace {
+                eprintln!("Weviar network session data_path_checked");
+            }
+            return fresh;
         }
     }
 }
@@ -854,12 +1145,19 @@ pub(super) async fn outgoing(
     let mut generation = 0u64;
     let progress = session.out.progress.clone();
     loop {
+        let window = pool.paths.sender(&link.connection, class);
+        let incoming = Download::new(session.delivered & !EOF, Instant::now());
+        let received = AtomicU64::new(if session.delivered & EOF == 0 {
+            session.delivered
+        } else {
+            u64::MAX
+        });
         let mut fresh = tokio::select! {
-            result=session.forward(&mut socket,link.stream,&link.connection,class)=>match result {
+            result=session.forward(&mut socket,link.stream,&link.connection,window,Some(&received))=>match result {
                 Err(Exit::Link) if link.connection.close_reason().is_some()=>None,
                 _=>return Ok(()),
             },
-            active=alternative(&pool,&link.connection,&progress)=>Some(active)
+            active=alternative(&pool,&link.connection,&progress,&received,incoming,class)=>Some(active)
         };
         let mut stale = link.connection.stable_id();
         let until = tokio::time::Instant::now() + HOLD;
@@ -870,7 +1168,7 @@ pub(super) async fn outgoing(
             let attempt = async {
                 let connection = match fresh.take() {
                     Some(c) => c,
-                    None => pool.replace(target, stale, false).await?,
+                    None => pool.replace(target, stale, || true).await?,
                 };
                 stale = connection.stable_id();
                 resume(connection, ticket, class, generation, session.delivered).await
@@ -897,6 +1195,156 @@ pub(super) async fn outgoing(
 mod tests {
     use super::*;
     use iroh::address_lookup::memory::MemoryLookup;
+
+    #[test]
+    fn receive_gap_is_checked_only_with_evidence_and_never_during_local_backpressure() {
+        let start = Instant::now();
+        let grace = Duration::from_secs(1);
+        let mut gap = Download::new(0, start);
+        let burst = CHUNK as u64;
+        assert!(!gap.due(0, true, start + grace, grace));
+        assert!(!gap.due(burst, false, start + 2 * grace, grace));
+        assert!(!gap.due(burst, false, start + 3 * grace, grace));
+        assert!(!gap.due(u64::MAX, true, start + 4 * grace, grace));
+        assert!(!gap.due(burst, true, start + 4 * grace, grace));
+        assert!(gap.due(burst, true, start + 5 * grace, grace));
+        assert!(!gap.due(burst, true, start + 6 * grace, grace));
+        assert!(!gap.due(burst + 1, true, start + 7 * grace, grace));
+        assert!(!gap.due(burst + 1, true, start + 8 * grace, grace));
+        // A partially received frame is evidence in any traffic class.
+        let partial = EOF | (burst + 2);
+        assert!(!gap.due(partial, false, start + 9 * grace, grace));
+        assert!(gap.due(partial, false, start + 10 * grace, grace));
+        // A resumed socket doesn't owe any more data just because it
+        // delivered a large amount on the previous path.
+        let mut resumed = Download::new(burst, start);
+        assert!(!resumed.due(burst, true, start + grace, grace));
+    }
+
+    #[test]
+    fn a_shared_narrow_path_can_recover_after_a_queue_drains() {
+        let rtt = Duration::from_millis(24);
+        let mut group = BulkWindow::start(None, rtt, 3);
+        for _ in 0..16 {
+            group.round = Instant::now() - rtt;
+            group.update(20 * 1024, rtt, 4 * rtt);
+        }
+        let low = group.share();
+        assert!(low >= MIN_CREDIT && low < ACK_STEP);
+        // Each round delivers only the current allowance. A small
+        // increase can be hidden by rounding the three shares to 4 KiB.
+        for _ in 0..3 {
+            let previous = group.limit;
+            group.round = Instant::now() - rtt;
+            group.update(previous as u64, rtt, rtt);
+            assert!(group.limit > previous && group.limit <= previous + previous / 4);
+        }
+        assert!(group.share() > low);
+    }
+
+    // Binding each endpoint can take several seconds on Windows. Keep
+    // fixture setup bounded separately from the actual handoff deadline.
+    async fn session_pair() -> Result<(TcpListener, Ingress, Router, EndpointAddr, Endpoint)> {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let gateway = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let server = crate::tests::endpoint().await;
+            let service = Ingress::new(
+                gateway.local_addr()?.port(),
+                Arc::new(Semaphore::new(4)),
+                Arc::new(Semaphore::new(2)),
+            );
+            let router = Router::builder(server.clone())
+                .accept(SESSION, service.clone())
+                .spawn();
+            let lookup = MemoryLookup::from_endpoint_info([server.addr()]);
+            let client = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .address_lookup(lookup)
+                .bind()
+                .await?;
+            Ok((gateway, service, router, server.addr(), client))
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn sibling_streams_share_only_live_credit_and_overlapping_path_checks() -> Result<()> {
+        let (gateway, _, router, destination, client) = session_pair().await?;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let pool = Pool::new(client.clone());
+            let original = client.connect(destination, SESSION).await?;
+            let slot = pool.slot(original.remote_id()).await?;
+            slot.promote(&original, original.stable_id());
+
+            let mut first = pool.paths.sender(&original, 2).unwrap();
+            let mut second = pool.paths.sender(&original, 2).unwrap();
+            assert!(pool.paths.sender(&original, 1).is_none());
+            let full = first.credit(&original, true, 0);
+            assert_eq!(second.credit(&original, false, 0), full);
+            assert_eq!(second.credit(&original, true, 0), full / 2);
+            assert_eq!(first.credit(&original, true, 0), full / 2);
+            drop(second);
+            assert_eq!(first.credit(&original, true, 0), full);
+
+            // A quiet application on a responsive path cannot lose its
+            // pooled connection to a speculative repair.
+            let grace = Duration::from_secs(1);
+            let rtt = Duration::from_millis(25);
+            assert!(
+                prepare(&pool, &original, true, grace, rtt, || true)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                slot.peer
+                    .lock()
+                    .await
+                    .connection
+                    .as_ref()
+                    .unwrap()
+                    .stable_id(),
+                original.stable_id()
+            );
+            // A strong loss signal can require a verified replacement.
+            // It is reusable only by siblings already waiting on that pair.
+            let started = Instant::now();
+            let fresh = prepare(&pool, &original, false, grace, rtt, || true).await?;
+            assert_ne!(fresh.stable_id(), original.stable_id());
+            let new_flow = pool.paths.sender(&fresh, 2).unwrap();
+            assert!(!Arc::ptr_eq(&first.window, &new_flow.window));
+            {
+                let proof = slot.repairing.lock().await;
+                let proof = proof.as_ref().unwrap();
+                assert_eq!(
+                    proof
+                        .reuse(&slot, &original, started, false)
+                        .unwrap()
+                        .stable_id(),
+                    fresh.stable_id()
+                );
+                assert!(proof.reuse(&slot, &original, started, true).is_none());
+                assert!(
+                    proof
+                        .reuse(&slot, &original, proof.completed + grace, false)
+                        .is_none()
+                );
+            }
+            assert!(
+                prepare(&pool, &original, false, grace, rtt, || false)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), gateway.accept())
+                    .await
+                    .is_err()
+            );
+            client.close().await;
+            router.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
 
     #[test]
     fn stalled_delivery_needs_new_losses_retransmission_and_an_unmoved_offset() {
@@ -1000,24 +1448,9 @@ mod tests {
     // the reply sent after EOF, without a second local gateway accept.
     #[tokio::test]
     async fn reconnects_partial_stream_without_replaying_or_reopening() -> Result<()> {
+        let (gateway, service, router, destination, client) = session_pair().await?;
+        let other = tokio::time::timeout(Duration::from_secs(10), crate::tests::endpoint()).await?;
         tokio::time::timeout(Duration::from_secs(15), async {
-            let gateway = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-            let server = crate::tests::endpoint().await;
-            let service = Ingress::new(
-                gateway.local_addr()?.port(),
-                Arc::new(Semaphore::new(4)),
-                Arc::new(Semaphore::new(2)),
-            );
-            let router = Router::builder(server.clone())
-                .accept(SESSION, service.clone())
-                .spawn();
-            let destination = server.addr();
-            let lookup = MemoryLookup::from_endpoint_info([destination.clone()]);
-            let client = Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::Disabled)
-                .address_lookup(lookup)
-                .bind()
-                .await?;
             let pool = Arc::new(Pool::new(client.clone()));
             let Opened {
                 connection,
@@ -1030,7 +1463,6 @@ mod tests {
             // A data-path check must never create a second local socket.
             check_data_path(&connection).await?;
             assert_eq!(service.sessions.lock().unwrap().len(), 1);
-            let other = crate::tests::endpoint().await;
             let stranger = other.connect(destination.clone(), SESSION).await?;
             assert!(resume(stranger, ticket, 2, 1, 0).await?.is_none());
             assert!(resume(connection.clone(), ticket, 1, 1, 0).await?.is_none());

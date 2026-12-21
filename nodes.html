@@ -16,6 +16,7 @@
 <link rel="stylesheet" href="/messages.css">
 <script src="/messages.js" defer></script>
 <link rel="stylesheet" href="/agents.css">
+<script src="/vendor/markdown-it.min.js" defer></script>
 <script src="/agents.js" defer></script>
 <script src="/nodes.js" defer></script>
 <script src="/management.js" defer></script>
@@ -31,6 +32,7 @@
         <span class="kbd">Ctrl K</span>
       </button>
       <span id="current-device" class="host-pill" title="当前控制面板所在本机">正在连接…</span>
+      <button id="local-settings" type="button" title="本机设置" aria-label="本机设置">本机设置</button>
       <div class="theme-seg" id="theme-mode-seg" role="group" aria-label="深浅主题模式">
         <button type="button" data-mode="system" title="跟随系统" aria-label="跟随系统" aria-pressed="false">
           <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
@@ -53,11 +55,12 @@
         <button id="node-rail-toggle" type="button" aria-pressed="true">导航栏</button>
         <span class="sep"></span>
         <div id="device-tools" class="tool-group">
+          <button id="device-overview" type="button">资源总览</button>
           <button id="mesh-settings" type="button" disabled>织域成员</button>
           <button id="refresh" type="button" disabled>重新探测</button>
           <span class="sep"></span>
           <button id="retire-member" type="button" disabled>退役成员</button>
-          <button id="device-settings" type="button">连接设置</button>
+          <button id="device-settings" type="button">本机 SSH 设置</button>
         </div>
         <div id="messages-tools" class="tool-group" hidden><button id="messages-refresh" type="button">刷新消息</button></div>
         <div id="project-tools" class="tool-group" hidden>
@@ -68,7 +71,7 @@
           <button id="exit-node" type="button" hidden>停止本机服务</button>
         </div>
         <div id="work-actions" class="tool-group" hidden></div>
-          <div id="overview-tools" class="tool-group" hidden><button id="overview-refresh" type="button">刷新资源</button><button id="overview-devices-link" type="button">设备列表</button><button id="manage-batch" type="button">批量更新</button></div>
+          <div id="overview-tools" class="tool-group" hidden><button id="overview-refresh" type="button">刷新资源</button><button id="overview-devices-link" type="button">设备详情</button><button id="manage-batch" type="button">批量更新</button></div>
           <div id="cloud-tools" class="tool-group" hidden><button id="cloud-refresh" type="button">刷新数据</button><button id="cloud-back-storage" type="button">返回存储</button></div>
         <span class="grow"></span>
         <button id="node-details-toggle" type="button" aria-pressed="true">连接详情</button>
@@ -89,39 +92,67 @@
           <p id="rail-note" class="rail-note"></p>
         </aside>
         <div class="workspace-pages">
-          <section id="agents-view" hidden aria-label="Agent">
-            <div class="pagehead">
-              <div class="grow"><h2 id="agents-title">Agent</h2><p class="kicker" id="agents-context"></p></div>
-              <div id="agents-claude"></div>
-              <button id="agents-tasks" type="button">查看派单</button>
-              <button id="agents-new" class="primary" type="button">新建 Codex 会话</button>
-            </div>
-            <div id="agents-empty" class="notice" hidden></div>
-            <div id="agents-work">
-              <section class="agent-catalog">
-                <form id="agents-find"><input type="search" id="agents-search" aria-label="搜索 Codex 会话" placeholder="搜索对话内容" maxlength="128">
-                  <button>搜索</button></form>
-                <div class="agent-line"><label><input type="checkbox" id="agents-archived"> 已归档</label><button id="agents-refresh" type="button" class="text-button">刷新列表</button></div>
+          <section id="agents-view" hidden aria-label="Agent 工作区">
+            <aside class="agent-catalog" aria-label="会话导航">
+              <div class="agent-target">
+                <label for="agents-device">执行设备</label>
+                <select id="agents-device"></select>
+                <div id="agents-providers" role="group" aria-label="选择 Agent"></div>
+                <select id="agents-project" aria-label="Claude Code 工作目录" hidden></select>
+                <button id="agents-new" type="button">＋ 新建对话</button>
+              </div>
+              <div id="agents-library">
+                <form id="agents-find">
+                  <input type="search" id="agents-search" aria-label="搜索会话" placeholder="搜索对话内容" maxlength="128">
+                  <button type="submit">搜索</button>
+                </form>
+                <div class="agent-line">
+                  <button id="agents-recent" aria-pressed="true" type="button">对话</button>
+                  <button id="agents-tasks" aria-pressed="false" type="button">派单</button>
+                  <button id="agents-refresh" type="button" title="刷新列表" aria-label="刷新列表"></button>
+                </div>
+                <label id="agents-archive-option"><input type="checkbox" id="agents-archived"> 已归档</label>
                 <p id="agents-notice" role="status" class="quiet"></p>
-                <div id="agents-list"></div>
-                <button id="agents-more" type="button" hidden>加载更多</button>
-              </section>
-              <section class="agent-conversation">
-                <div class="agent-line"><h3 id="agents-subject">Codex</h3><button id="agents-reload" type="button" hidden>刷新对话</button></div>
-                <div id="agents-log"><button id="agents-older" type="button" hidden>更早的对话</button><div id="agents-items"></div></div>
+                <div class="agent-scroll">
+                  <div id="agents-list"></div>
+                  <button id="agents-more" type="button" hidden>加载更多</button>
+                </div>
+              </div>
+            </aside>
+            <div class="agent-main">
+              <header class="agent-head">
+                <button id="agents-rail" type="button" aria-label="切换会话列表" title="切换会话列表"></button>
+                <div class="grow">
+                  <h2 id="agents-subject">对话</h2>
+                  <p class="quiet"><span id="agents-title"></span><span id="agents-context"></span></p>
+                </div>
+                <div id="agents-claude"></div>
+                <button id="agents-reload" type="button" title="刷新对话" aria-label="刷新对话" hidden></button>
+              </header>
+              <div id="agents-empty" class="quiet" hidden></div>
+              <section id="agents-work" class="agent-conversation">
+                <div id="agents-log">
+                  <button id="agents-older" type="button" hidden>更早的对话</button>
+                  <div id="agents-items"></div>
+                </div>
+                <div class="agent-line agent-feedback">
+                  <span id="agents-status" role="status"></span>
+                  <button id="agents-receipt" type="button" hidden>查看原任务</button>
+                </div>
                 <form id="agents-compose">
-                  <label>执行目录<input id="agents-dir" placeholder="执行设备上的绝对路径" required></label>
-                  <textarea id="agents-prompt" rows="3" required placeholder="输入本轮指令" aria-label="本轮指令"></textarea>
+                  <label class="agent-path">工作目录<input id="agents-dir" placeholder="执行设备上的绝对路径" required></label>
+                  <textarea id="agents-prompt" rows="3" required placeholder="输入消息，Ctrl + Enter 发送" aria-label="本轮指令"></textarea>
                   <div class="agent-line">
                     <select id="agents-mode" aria-label="本轮操作"><option value="resume">继续原会话</option><option value="fork">分叉为新会话</option></select>
                     <select id="agents-model" aria-label="模型"><option value="">默认模型</option></select>
+                    <select id="agents-effort" aria-label="推理强度" hidden></select>
                     <button type="button" class="text-button" id="agents-models">获取模型</button>
-                    <label><input type="checkbox" id="agents-skip"> 允许非 Git 目录</label>
-                    <label><input type="checkbox" id="agents-write"> 允许写入工作区</label>
-                    <button class="primary" id="agents-send">只读派单</button>
+                    <label id="agents-skip-option"><input type="checkbox" id="agents-skip"> 非 Git 目录</label>
+                    <label id="agents-write-option"><input type="checkbox" id="agents-write"> 允许写入工作区</label>
+                    <span id="agents-cc-policy" class="quiet" hidden>沿用 Claude Code 的模型和权限设置</span>
+                    <button class="primary" id="agents-send">发送</button>
                   </div>
                 </form>
-                <div class="agent-line"><span id="agents-status" role="status"></span><button id="agents-receipt" type="button" hidden>查看原任务</button></div>
               </section>
             </div>
           </section>

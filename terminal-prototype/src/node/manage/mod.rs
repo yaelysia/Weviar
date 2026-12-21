@@ -109,6 +109,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
             &["project_id", "agent", "main_directory", "session", "task", "request_id", "working_directory"],
         "project-agent-open" => &["project_id", "agent", "main_directory", "session", "task", "request_id"],
         "github-owner" => &["operation", "arguments"],
+        "codex-history" | "codex-sessions" | "codex-models" | "codex-submit" => &["arguments"],
         "codex-task-list" => &["limit","cursor"],
         "codex-task-get" | "codex-task-cancel" => &["id"],
         "codex-task-respond" => &["id", "request_id", "answers"],
@@ -417,6 +418,24 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             ensure!(dir.join("job.json").is_file(), "找不到复制任务。");
             tail(&dir.join("transfer.log"))
         }
+        "codex-history" | "codex-sessions" | "codex-models" | "codex-submit" => {
+            let mut args=p["arguments"].clone();
+            let map=args.as_object_mut().context("缺少 Codex 参数")?;
+            ensure!(map.remove("op").as_ref().and_then(Value::as_str)==Some(action),"Codex 操作不匹配");
+            ensure!(["device","connection","owner_account","weviar_project"].iter().all(|k| !map.contains_key(*k)),
+                "不得转发到其他设备、账户或项目");
+            // Re-enter the local typed catalog. Never accept a remote executable,
+            // generic terminal command or a second target on this channel.
+            args["device"]="local".into();
+            if action=="codex-history" {args["owner_account"]=account_name()?.into();}
+            let id=format!("agent.codex.{}", &action["codex-".len()..]);
+            let mut result=h.operate(&json!({"action":"agent-codex","id":id,"arguments":args}))?;
+            if action=="codex-submit" {
+                ensure!(result["record"].is_object(),"未收到派单记录，请核对原任务");
+                return Ok(result["record"].take());
+            }
+            Ok(result)
+        }
         "codex-task-list" => crate::agent::owned::execute(&json!({"op":"codex-list","limit":p["limit"],"cursor":p["cursor"]}),None),
         "codex-task-get" => crate::agent::owned::execute(&json!({"op":"codex-get","id":p["id"]}),None),
         "codex-task-respond" => crate::agent::owned::execute(&json!({"op":"codex-respond","id":p["id"],
@@ -607,6 +626,23 @@ mod tests {
             assert_eq!(paused["running"], true);
             assert_eq!(paused["ssh_enabled"], false);
         }
+    }
+
+    #[test]
+    fn codex_history_uses_bound_control_and_cannot_dispatch_a_write() {
+        let host = TestHost::new();
+        let args = json!({"arguments":{"op":"codex-history","thread_id":"sample"}});
+        assert!(invoke(&host,"paired","codex-history",&args,&json!("stale")).is_err());
+        assert_eq!(host.control.get(),0);
+        assert_eq!(invoke(&host,"paired","codex-history",&args,&json!("live")).unwrap()["accepted"],true);
+        assert_eq!(host.control.get(),1);
+        assert!(execute(&host,"codex-history",&json!({"arguments":{"op":"codex-submit"}}))
+            .unwrap_err().to_string().contains("操作不匹配"));
+        assert!(execute(&host,"codex-submit",&json!({"arguments":{"op":"codex-submit","device":"other"}})).is_err());
+        let result=execute(&host,"codex-history",&args).unwrap();
+        assert_eq!(result["arguments"]["device"],"local");
+        assert_eq!(result["arguments"]["owner_account"],account_name().unwrap());
+        assert_eq!(result["id"],"agent.codex.history");
     }
 
     #[test]

@@ -96,13 +96,15 @@ class NativePackageTest(unittest.TestCase):
                     self.assertEqual(output.read('app/licenses/pigeons/' + name),
                                      (release.ROOT / 'vendor/pigeons' / name).read_bytes())
                 self.assertIn('app/wevia_console.py', output.namelist())
+                for retired in ('codex_app_server', 'workbench_node', 'wevia_manage', 'wevia_storage', 'wevia_panel_events'):
+                    self.assertNotIn(f'app/{retired}.py', output.namelist())
                 self.assertNotIn('app/project_sync.py',output.namelist())
                 self.assertNotIn('app/sync_merge.py',output.namelist())
                 self.assertNotIn('app/web/sync-editor.js',output.namelist())
                 self.assertNotIn(b'id="sync-dialog"',output.read('app/web/dashboard.html'))
                 self.assertIn(b'id="terminal-pane"',output.read('app/web/dashboard.html'))
                 self.assertIn(b'id="message-input"',output.read('app/web/dashboard.html'))
-                for name in ('app/wevia_sdk.py','app/web/agents.js','app/web/agents.css',
+                for name in ('app/wevia_sdk.py','app/web/agents.js','app/web/agents.css','app/web/vendor/markdown-it.min.js',
                              'app/cc_terminal.py','app/cc_hook.py','app/cc_history_migration.py','app/web/cc.js','app/web/cc-chat.js','app/web/reset-cards.js',
                              'app/web/vendor/xterm.js','app/web/vendor/xterm.css','app/web/vendor/xterm.LICENSE'):
                     self.assertIn(name,output.namelist())

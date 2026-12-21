@@ -649,7 +649,7 @@ const projectView = (() => {
             preferences.agent[a.projectId]={kind:a.kind,device:a.target.owner.device_id,main:id};
             save();
             if (codex) {
-                if (a===launching && layout.active === PROJECTS) nodeManagement.open(a.target.id,'agents',value.record.id);
+                if (a===launching && layout.active === PROJECTS) nodeManagement.open(a.target.id,'tasks',value.record.id);
                 show('operation-message','「'+name+'」：'+(value.record.submission_warning || 'Codex 已受理任务 '+value.record.id+'。'));
             } else {
                 const opened=await api({action:'claude-open',endpoint:a.target.id,connection:a.target.connection});

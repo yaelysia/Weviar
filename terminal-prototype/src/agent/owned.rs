@@ -509,13 +509,12 @@ fn list_record(dir:&Path)->Result<Value> {
 }
 
 struct IndexedSession {
-    stamp: TaskStamp,
-    row: Option<(String, Value)>,
+    stamp: StatusStamp,
+    summary: Value,
 }
 struct SessionIndex {
     base: PathBuf,
     entries: HashMap<String, IndexedSession>,
-    by_project: HashMap<String, BTreeSet<String>>,
     age: BTreeSet<(SystemTime, String)>,
     limit: usize,
     #[cfg(test)]
@@ -524,7 +523,7 @@ struct SessionIndex {
 impl Default for SessionIndex {
     fn default() -> Self {
         Self {base:PathBuf::new(),entries:HashMap::new(),
-            by_project:HashMap::new(),age:BTreeSet::new(),limit:4096,
+            age:BTreeSet::new(),limit:4096,
             #[cfg(test)] reads:0}
     }
 }
@@ -532,12 +531,6 @@ impl SessionIndex {
     fn remove(&mut self, key: &str) {
         if let Some(entry) = self.entries.remove(key) {
             self.age.remove(&(entry.stamp.status.modified, key.to_owned()));
-            if let Some((project, _)) = entry.row {
-                if let Some(keys) = self.by_project.get_mut(&project) {
-                    keys.remove(key);
-                    if keys.is_empty() { self.by_project.remove(&project); }
-                }
-            }
         }
     }
 
@@ -549,9 +542,6 @@ impl SessionIndex {
             let Some(oldest) = self.age.first().cloned() else { return; };
             if age <= oldest { return; }
             self.remove(&oldest.1);
-        }
-        if let Some((project, _)) = &entry.row {
-            self.by_project.entry(project.clone()).or_default().insert(key.to_owned());
         }
         self.age.insert(age);
         self.entries.insert(key.to_owned(), entry);
@@ -575,44 +565,45 @@ impl SessionIndex {
         Ok(keys)
     }
 
-    fn sessions(&mut self, base: &Path, project: &str) -> Result<Value> {
+    // One bounded index serves both views. Enumerate every time so new jobs,
+    // replacement files and removed directories take effect immediately.
+    fn visit(&mut self, base: &Path, mut visit: impl FnMut(&Value)) -> Result<()> {
         if self.base != base {
             let limit = self.limit;
             *self = Self {base:base.to_owned(),limit,..Self::default()};
         }
-        let keys = self.enumerate(base)?;
-        // Seed only the requested project's rows. The current result remains
-        // complete even if a newer record evicts an older cache entry.
-        let mut rows: HashMap<String, Value> = self.by_project.get(project).into_iter().flatten()
-            .filter_map(|key| self.entries.get(key).and_then(|entry| entry.row.as_ref())
-                .map(|(_, row)| (key.clone(),row.clone()))).collect();
-        for key in keys {
-            let dir = base.join(&key);
-            let stamp = task_stamp(&dir);
-            if self.entries.get(&key).is_some_and(|entry| Some(entry.stamp) == stamp) { continue; }
-            self.remove(&key);
-            rows.remove(&key);
-            #[cfg(test)] { self.reads += 1; }
-            // Do not let one deleted or invalid task hide other sessions.
-            let Ok(record) = folder(base, &key).and_then(|dir| record(&dir)) else { continue; };
-            let terminal = matches!(record["status"].as_str(),Some("completed"|"cancelled"|"failed"));
-            let binding = &record["project_binding"];
-            let row = if terminal && record["codex_session_id"].is_string() {
-                binding["id"].as_str().map(|owner| (owner.to_owned(),json!({
-                    "id":key,"native_session_id":record["codex_session_id"],"main_directory":binding["main_directory"],
-                    "path":binding["path"],"label":record["codex_session_id"],"phase":record_phase(&record),"updated_at":record["updated_at"]
-                })))
-            } else { None };
-            if let Some((owner, row)) = &row {
-                if owner == project { rows.insert(key.clone(),row.clone()); }
+        for key in self.enumerate(base)? {
+            let Ok(dir) = folder(base,&key) else { self.remove(&key); continue };
+            let stamp = status_stamp(&dir);
+            if let Some(entry) = self.entries.get(&key).filter(|e| Some(&e.stamp)==stamp.as_ref()) {
+                visit(&entry.summary);
+                continue;
             }
-            // A live worker or a replacement during the read must be checked
-            // again. Never cache the recovery result under an older stamp.
-            if terminal && stamp.is_some() && stamp == task_stamp(&dir) {
-                self.insert(&key, IndexedSession {stamp:stamp.unwrap(),row});
+            self.remove(&key);
+            #[cfg(test)] { self.reads += 1; }
+            let Ok(summary) = list_record(&dir) else { continue };
+            visit(&summary);
+            // Never cache a live task or publish a replacement under the old stamp.
+            if matches!(summary["status"].as_str(),Some("completed"|"cancelled"|"failed")) {
+                if let Some(stamp) = stamp.filter(|s| status_stamp(&dir).as_ref()==Some(s)) {
+                    self.insert(&key, IndexedSession {stamp,summary});
+                }
             }
         }
-        let mut rows: Vec<_> = rows.into_values().collect();
+        Ok(())
+    }
+
+    fn sessions(&mut self, base: &Path, project: &str) -> Result<Value> {
+        let mut rows=Vec::new();
+        self.visit(base,|record| {
+            let binding=&record["project_binding"];
+            if binding["id"]==project && record["codex_session_id"].is_string() &&
+                matches!(record["status"].as_str(),Some("completed"|"cancelled"|"failed")) {
+                rows.push(json!({"id":record["id"],"native_session_id":record["codex_session_id"],
+                    "main_directory":binding["main_directory"],"path":binding["path"],
+                    "label":record["codex_session_id"],"phase":record["phase"],"updated_at":record["updated_at"]}));
+            }
+        })?;
         rows.sort_by(|a,b| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()).then_with(|| a["id"].as_str().cmp(&b["id"].as_str())));
         let mut seen = HashSet::new();
         rows.retain(|row| seen.insert(row["native_session_id"].as_str().unwrap_or_default().to_owned()));
@@ -620,28 +611,21 @@ impl SessionIndex {
     }
 }
 
-pub(crate) fn project_sessions(project:&str)->Result<Value> {
+fn summary_index() -> &'static Mutex<SessionIndex> {
     static INDEX: OnceLock<Mutex<SessionIndex>> = OnceLock::new();
+    INDEX.get_or_init(Default::default)
+}
+
+pub(crate) fn project_sessions(project:&str)->Result<Value> {
     let base = root()?;
-    INDEX.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
-        .sessions(&base, project)
+    summary_index().lock().unwrap_or_else(|e|e.into_inner()).sessions(&base, project)
 }
 
 fn list(base:&Path,v:&Value)->Result<Value> {
     let cursor=integer(v,"cursor",0,0,9_007_199_254_740_991)?;
     let limit=integer(v,"limit",50,1,100)? as usize;
     let mut rows=Vec::new();
-    for e in fs::read_dir(base)? {
-        let e=e?;
-        if !e.file_type()?.is_dir(){continue;}
-        let key=e.file_name();
-        if let Some(key)=key.to_str().filter(|s|id(s)) {
-            if let Ok(mut row)=folder(base,key).and_then(|dir| list_record(&dir)) {
-                row["cancel_requested"]=e.path().join("cancel").is_file().into();
-                rows.push(row);
-            }
-        }
-    }
+    summary_index().lock().unwrap_or_else(|e|e.into_inner()).visit(base,|row|rows.push(row.clone()))?;
     let active=|v:&Value| matches!(v["phase"].as_str(),Some("queued"|"running"|"waiting_input"|"unknown"));
     rows.sort_by(|a,b|active(b).cmp(&active(a)).then_with(||b["created_at"].as_str().cmp(&a["created_at"].as_str())).then_with(||a["id"].as_str().cmp(&b["id"].as_str())));
     let total=rows.len();
@@ -653,6 +637,8 @@ fn list(base:&Path,v:&Value)->Result<Value> {
             *row=snapshot(base,text(row,"id")?)?;
             row.as_object_mut().unwrap().remove("result");
             row.as_object_mut().unwrap().remove("pending");
+        } else {
+            row["cancel_requested"]=base.join(text(row,"id")?).join("cancel").is_file().into();
         }
     }
     Ok(json!({"jobs":page,"total":total,"next_cursor":(cursor+limit<total).then_some(cursor+limit)}))
@@ -832,6 +818,24 @@ mod project_tests {
         worker::store_status(&dir,&mut changed).unwrap();
         assert_eq!(list_record(&dir).unwrap()["phase"],"error");
         assert_eq!(snapshot(base.path(),key).unwrap()["result"],changed["result"]);
+    }
+
+    #[test]
+    fn task_and_project_views_share_only_unchanged_terminal_summaries() {
+        let root=tempfile::tempdir().unwrap();
+        let dir=fixture(root.path(),1,"completed");
+        let mut index=SessionIndex::default();
+        index.sessions(root.path(),"project").unwrap();
+        let mut seen=Vec::new();
+        index.visit(root.path(),|v|seen.push(v["phase"].clone())).unwrap();
+        assert_eq!(index.reads,1);
+        assert_eq!(seen,[json!("complete")]);
+        let mut updated=store::read(&dir.join("status.json")).unwrap();
+        updated["status"]="failed".into();
+        store::save(&dir.join("status.json"),&updated).unwrap();
+        index.visit(root.path(),|v|seen.push(v["phase"].clone())).unwrap();
+        assert_eq!(index.reads,2);
+        assert_eq!(seen[1],"error");
     }
 
     #[test]

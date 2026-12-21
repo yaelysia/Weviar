@@ -401,6 +401,46 @@ fn cloud_source_operation(node:&Node,args:&Value,op:&str)->Result<Value>{
     result["device"]=json!(reference.device);
     Ok(result)
 }
+pub(super) fn panel_claude(node:&Node,id:&str,args:&Value) -> Result<Value> {
+    let action = crate::capabilities::panel_claude_action(id,args).map_err(anyhow::Error::msg)?;
+    let target = m2::select(node,args,"device",action["method"]!="GET")?;
+    let mut params = args.as_object().context("组件参数无效")?.clone();
+    for key in ["device","connection","owner_account"] { params.remove(key); }
+    let result = target.component_action(node,&action,&Value::Object(params))?;
+    let mut page = claude_page(id,result);
+    page["owner_account"] = target.account.into();
+    page["device"] = target.id.into();
+    Ok(page)
+}
+
+// Do not copy component configuration, tool payloads or inline media into
+// the device panel's short-lived conversation cache.
+fn claude_page(id:&str, mut data:Value) -> Value {
+    match id {
+        "agent.claude.projects" => json!({"projects":data["projects"].take(),"selected":data["selected"]}),
+        "agent.claude.sessions" => json!({"sessions":data["sessions"].take(),"warning":data["warning"]}),
+        "agent.claude.messages" | "agent.claude.state" => {
+            let messages:Vec<_> = data["messages"].as_array().into_iter().flatten()
+                .filter(|m| matches!(m["kind"].as_str(),Some("user"|"assistant")))
+                .map(|m| json!({"role":m["kind"],"text":if m["native_images"].is_array() {
+                    "[图片]" } else { m["text"].as_str().unwrap_or("") }})).collect();
+            json!({"messages":messages,"before":data["before"],"source":data["source"],"reset":data["reset"],
+                "session_id":data["state"]["session_id"],"phase":data["state"]["phase"]})
+        }
+        _ => json!({"id":data["id"], "session_id":data["session_id"], "delivery":data["delivery"]}),
+    }
+}
+
+#[test]
+fn claude_panel_projects_chat_without_inline_media_or_component_settings() {
+    let page=claude_page("agent.claude.messages",json!({"config":"private","source":"s","before":15,
+        "messages":[{"kind":"assistant","text":"answer"},{"kind":"tool","text":"private"},
+                    {"kind":"user","native_images":[{"data":"private"}]}]}));
+    assert_eq!(page["before"],15);
+    assert_eq!(page["messages"],json!([{"role":"assistant","text":"answer"},{"role":"user","text":"[图片]"}]));
+    assert!(!page.to_string().contains("private"));
+}
+
 pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
     if let Some((action, write)) = crate::capabilities::component_action(id) {
         let target = m2::select(node, args, "device", write)?;

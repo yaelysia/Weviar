@@ -104,6 +104,8 @@ async function exerciseNode() {
     await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once:true}));
     await until(() => !$id('mesh-settings').disabled, 'node snapshot not rendered');
     const nav = $id('workspace-tabs');
+    check([...nav.children].slice(0,5).map(row=>row.dataset.key).join(',')==='devices,projects,agents,storage,messages'
+        && !nav.querySelector('[data-key=settings],[data-key=cloud],[data-key=overview]'),'一级导航分组错误');
     check(!$id('overview-view').hidden && $id('device-view').hidden, 'overview is not a separate initial workspace');
     const phone = {endpoint:sharedId, name:'手机', native_access:{protocol:1}, ssh_user:null,
         last_checked:new Date().toISOString(), result:null, error:'tls handshake eof'};
@@ -207,7 +209,7 @@ async function exerciseNode() {
     $id('node-rail-toggle').click();
     await until(() => sidebar.getBoundingClientRect().width === 0, 'rail toggle did not hide navigation');
     $id('node-rail-toggle').click();
-    clickText(nav, '本机设置');
+    $id('local-settings').click();
     check(!$id('setting-ssh').hidden && $id('setting-name').hidden && $id('devices').hidden, 'settings categories not isolated');
     const category = name => [...$id('settings-nav').querySelectorAll('button')].find(row => row.textContent.trim() === name);
     const nameCategory = category('设备名称');
@@ -231,7 +233,7 @@ async function exerciseNode() {
     clickText(memberRow, '退役');
     confirmAction();
     await until(() => calls.some(p => p.action === 'mesh-retire') && !operation, 'retirement not submitted');
-    clickText(nav, '本机设置');
+    $id('local-settings').click();
     category('Claude Code').click();
     const ccButton = () => $id('settings-claude-action').querySelector('button');
     local.capabilities = caps.filter(cap => cap !== 'agent.claude-code.console');
@@ -245,7 +247,7 @@ async function exerciseNode() {
     check(calls.filter(p => p.action === 'claude-open').length === 1
         && calls.find(p => p.action === 'claude-open').endpoint === 'local', 'settings launched wrong console');
     check(!$id('workspace-tabs').querySelector('[data-key="claude:local"]'), 'Claude console created a redundant workspace tab');
-    clickText(nav, '本机设置');
+    $id('local-settings').click();
     check(!category('启动与服务'), 'older node presented an unsupported startup toggle');
     panel.autostart = {enabled:false};
     eventStream.send('patch', {autostart:panel.autostart});
@@ -907,7 +909,7 @@ async function exerciseManagement() {
     await load();
     await until(()=>!dialog.open&&$id('operation-message').textContent.includes('目标设备连接已变化'),'Changed pairing left its old management dialog open');
     check(calls.length===priorCalls+1,'Pairing refresh sent another management request');
-    click($id('workspace-tabs'),'资源总览');$id('manage-batch').click();
+    click($id('workspace-tabs'),'设备');$id('device-overview').click();$id('manage-batch').click();
     check(body.querySelectorAll('input[type=checkbox]').length===2,'Batch must contain local and paired target only');
     await until(()=>!body.inert,'Batch did not read current node status');
     click(body,'全选');click(body,'检查更新');
@@ -927,7 +929,7 @@ function browserCheck(t, file, exercise, claude = false, narrow = false) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(),'wevia-console-ui-'));
     t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
     const root = path.resolve(__dirname,'..');
-    let html = fs.readFileSync(path.join(root,file),'utf8').replace(/(href|src)="\/(?:assets\/)?([^"/]+)"/g,
+    let html = fs.readFileSync(path.join(root,file),'utf8').replace(/(href|src)="\/(?:(?:assets|vendor)\/)?([^"/]+)"/g,
         (_,attr,name)=>attr+'="'+pathToFileURL(path.join(root,['markdown-it.min.js','xterm.js','xterm.css'].includes(name)?'vendor/'+name:name)).href+'"');
     if (claude) html = html.replace(/<!-- standalone -->[\s\S]*?<!-- \/standalone -->/g,'').replace('<body>','<body class="wevia-node-claude" data-native-history="available" data-native-rename="available" data-native-fork="available" data-execution-device="执行设备测试">');
     const harness = '<script>const testErrors=[];window.addEventListener("error",e=>testErrors.push(e.message||"asset error"));window.addEventListener("unhandledrejection",e=>testErrors.push(String(e.reason)));function report(value){document.body.textContent=value;if(parent!==window)parent.postMessage(value,"*");}('+exercise.toString()+')().then(()=>report(testErrors.length?"CONSOLE_FAIL "+testErrors.join(";"):"CONSOLE_PASS"),e=>report("CONSOLE_FAIL "+e.stack+" "+testErrors.join(";")));</script>';
@@ -961,7 +963,7 @@ async function exerciseCodex() {
         peers:[{endpoint,connection:'remote',ssh_user:'other',name:'old',result:{node:{platform:'linux',capabilities:[]}}}]};
     const thread={thread_id:'01234567-89ab-cdef-0123-456789abcdef',workspace:'/fixture',title:'<b>原生会话</b>'};
     const calls=[];
-    let connected=false, record, releaseModels;
+    let connected=false, record, releaseModels, releaseHistory;
     window.EventSource=class {addEventListener(){} close(){}};
     window.fetch=async(_,options={})=>{
         const p=options.body && JSON.parse(options.body);
@@ -972,13 +974,16 @@ async function exerciseCodex() {
             if(p.id==='agent.codex.sessions') data={owner_account:'test',sessions:[thread]};
             if(p.id==='agent.codex.models') {
                 await new Promise(resolve=>{releaseModels=resolve;});
-                data={models:[{slug:'stale-model'}]};
+                data={models:[{slug:'fixture-model',supported_reasoning_levels:[{effort:'low'}]}]};
             }
+            if(p.id==='agent.codex.history' && record && !releaseHistory)
+                await new Promise(resolve=>{releaseHistory=resolve;});
             if(p.id==='agent.codex.history') data={owner_account:'test',thread,next_cursor:a.cursor?null:'older',
-                turns:[{messages:[{role:'user',text:a.cursor?'早期内容':'提问'},{role:'assistant',text:'<script>原样显示'}]}]};
+                turns:[{messages:[{role:'user',text:a.cursor?'早期内容':'提问'},{role:'assistant',text:'<script>原样显示 **回复** ![图](https://example.invalid/pixel)'}]}]};
             if(p.id==='agent.codex.submit') {
                 if(!connected) throw Error('模拟断线');
-                record={id:'codex_'+a.request_id,phase:'complete',codex_session_id:thread.thread_id,message:'已完成合成任务'};
+                record={id:'codex_'+a.request_id,phase:'complete',codex_session_id:thread.thread_id,
+                    result:{content:[{type:'text',text:'metadata'},{type:'text',text:'回执正文'}]}};
                 data={task:{id:record.id,owner_account:'test'},record};
             }
         } else if(p?.action==='node-manage') {
@@ -999,6 +1004,7 @@ async function exerciseCodex() {
     get('list').firstChild.click();
     await until(()=>!get('older').hidden);
     check(get('items').textContent.includes('<script>') && get('dir').readOnly,'查看历史时丢失正文或目录未绑定');
+    check(get('items').querySelector('.agent-answer strong') && !get('items').querySelector('script,img'),'回复不得加载远端图片或直接解释 HTML');
     get('older').click();
     await until(()=>get('items').textContent.startsWith('你早期内容'));
     check(!calls.some(c=>c.id.endsWith('submit')),'浏览历史不应发起轮次');
@@ -1025,20 +1031,122 @@ async function exerciseCodex() {
     await new Promise(resolve=>setTimeout(resolve,20));
     check(get('model').options.length===1 && get('receipt').hidden,'新会话残留了旧模型或任务');
     get('dir').value='/fixture/';
+    releaseModels=null;
+    get('models').click();
+    await until(()=>releaseModels);
+    releaseModels();
+    await until(()=>get('model').options.length===2);
+    get('model').value='fixture-model';
+    get('model').dispatchEvent(new Event('change'));
+    get('effort').value='low';
     get('prompt').value='合成新会话';
-    // A fast completed task can switch to its native thread before the next
-    // timer tick. The task dialog and the thread are the durable outcomes.
+    const previousReads=calls.filter(c=>c.id==='agent.codex.history').length;
     get('compose').requestSubmit();
     const dialog=document.getElementById('management-dialog');
-    await until(()=>dialog.open && dialog.textContent.includes('已完成合成任务'));
-    check(dialog.textContent.includes(record.id),'任务详情未展示本次派单编号');
-    dialog.close();
-    await until(()=>get('items').textContent.includes('提问') && !get('send').disabled);
+    await until(()=>releaseHistory);
+    check(get('items').textContent.includes('回执正文') && !get('items').textContent.includes('metadata') &&
+        get('send').disabled,'历史返回前应显示答复，不能把机器回执暴露为对话或提前允许续接');
+    releaseHistory();
+    await until(()=>record && get('items').textContent.includes('提问') && !get('send').disabled);
+    const sent=calls.filter(c=>c.id==='agent.codex.submit').at(-1).arguments;
+    check(sent.model==='fixture-model' && sent.reasoning_effort==='low' && get('effort').value==='low' &&
+        !get('items').textContent.includes('回执正文'),'续接丢失用户选择的模型强度或回执与原生历史重复');
+    check(!dialog.open && calls.filter(c=>c.id==='agent.codex.history').length>previousReads,'完成后应在当前对话读取本轮新结果');
     check(get('dir').readOnly && get('dir').value===thread.workspace,'完成任务没有回到原生会话目录');
+    const count=calls.length;
+    get('list').firstChild.click();
+    await until(()=>get('items').textContent.includes('提问'));
+    check(calls.length===count,'重复打开同一线程重新查询了远端历史');
+    get('reload').click();
+    await until(()=>calls.length>count);
+    get('tasks').click();
+    await until(()=>get('list').textContent.includes('已完成'));
+    check(!dialog.open,'查派单不应打开节点管理');
+    get('prompt').value='线程草稿';
     selectDevice(endpoint);
     open();
     check(!get('empty').hidden && get('work').hidden && !get('items').textContent,'老节点显示了其他账户的历史');
+    get('device').value='local';
+    get('device').dispatchEvent(new Event('change'));
+    await until(()=>get('items').textContent.includes('提问'));
+    check(get('prompt').value==='线程草稿','切换设备丢失了当前对话或草稿');
 }
+async function exerciseAgents() {
+    const get=name=>document.getElementById('agents-'+name);
+    const check=(ok,msg)=>{if(!ok) throw Error(msg);};
+    const until=async fn=>{
+        for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,15));}
+        throw Error('等待 Agent 界面超时 '+get('status').textContent+' '+get('notice').textContent);
+    };
+    const cc=['agent.claude-code','agent.claude-code.console','agent.claude-code.history','agent.codex.owned.v1'];
+    const id='b'.repeat(64),calls=[];
+    const panel={local:{name:'Desk',platform:'linux',ssh_account:'me',capabilities:[...cc,'agent.codex.history.v1']},
+        csrf:'fixture',directory:[],peers:[{endpoint:id,name:'Remote',ssh_user:'user',connection:'v1',
+            result:{node:{name:'Remote',platform:'linux',capabilities:cc}}}]};
+    const provider=label=>[...get('providers').children].find(b=>b.textContent===label);
+    let release;
+    window.EventSource=class {addEventListener(){} close(){}};
+    window.fetch=async(_,options={})=>{
+        const p=options.body && JSON.parse(options.body);
+        if(!p)return Response.json(panel);
+        const a=p.arguments;
+        calls.push(p);
+        if(p.id==='agent.codex.sessions')return Response.json({owner_account:'me',sessions:[]});
+        if(p.action!=='agent-claude')throw Error('意外请求 '+p.action);
+        const remote=a.device===id;
+        const reply=data=>Response.json({owner_account:remote?'user':'me',device:a.device,...data});
+        switch(p.id){
+            case 'agent.claude.projects':return reply({projects:[{id:'p',workspace:'/demo',name:'Demo'}]});
+            case 'agent.claude.sessions':return reply({sessions:[{session_id:'s',title:'远端对话',last_modified:1000}]});
+            case 'agent.claude.messages':
+                if(!remote)await new Promise(r=>release=r);
+                return reply({messages:[{role:'assistant',text:!remote?'迟到的本机回复':a.before?'第一段':'第二段'}],
+                    before:a.before?0:14,source:'src'});
+            case 'agent.claude.create':return reply({session_id:'new'});
+            case 'agent.claude.resume':return reply({session_id:a.session});
+            case 'agent.claude.send':return reply({id:'queued',session_id:a.session});
+            default:throw Error('意外能力 '+p.id);
+        }
+    };
+    await until(()=>document.querySelector('[data-key=agents] button'));
+    document.querySelector('[data-key=agents] button').click();
+    await until(()=>get('providers').childElementCount || !get('empty').hidden);
+    check(provider('Codex')&&provider('Claude Code'),'双 Agent 未提供选择');
+    provider('Claude Code').click();
+    await until(()=>get('list').firstChild);
+    get('list').firstChild.click();
+    await until(()=>release);
+    provider('Codex').click();
+    provider('Claude Code').click();
+    await until(()=>get('list').firstChild);
+    check(calls.filter(c=>c.id==='agent.claude.messages').length===1,'切换回来没有复用尚未完成的会话读取');
+    get('device').value=id;
+    get('device').dispatchEvent(new Event('change'));
+    await until(()=>get('list').firstChild);
+    check(!provider('Codex') && !get('work').hidden && get('empty').hidden,'仅 CC 的设备被 Codex 能力门槛拦截');
+    get('list').firstChild.click();
+    await until(()=>get('items').textContent.includes('第二段'));
+    release();
+    get('older').click();
+    await until(()=>get('items').textContent.includes('第一段'));
+    check(!get('items').textContent.includes('迟到') && calls.at(-1).arguments.source==='src','跨设备串页或分页缺少原日志标识');
+    check(!calls.some(c=>/resume|send|create/.test(c.id)),'查看历史启动了模型');
+    check(!calls.some(c=>c.arguments.device===id && c.action!=='agent-claude'),'仅 CC 的设备请求了 Codex');
+    check(get('write-option').hidden && get('mode').hidden && get('models').hidden,'Claude 显示了 Codex 专用选项');
+    const send=async(text,session)=>{
+        get('prompt').value=text;
+        get('compose').requestSubmit();
+        await until(()=>calls.some(c=>c.id==='agent.claude.send' && c.arguments.session===session)&&!get('send').disabled);
+        const request=calls.find(c=>c.id==='agent.claude.send' && c.arguments.session===session).arguments;
+        check(request.text===text && request.connection==='v1' && request.owner_account==='user' && request.id==='p','发送未绑定原账户');
+    };
+    await send('续接','s');
+    get('new').click();
+    await send('新建','new');
+    check(calls.filter(c=>c.id==='agent.claude.resume').length===1 && calls.filter(c=>c.id==='agent.claude.create').length===1,'错误重建会话');
+    check(document.documentElement.scrollWidth<=innerWidth+1,'Agent 工作区溢出');
+}
+test('通用 Agent 工作区切换设备和提供方，Claude 原生历史与收发',t=>browserCheck(t,'nodes.html',exerciseAgents));
 test('Codex 原生检索、分页、续接与断线回执',t=>browserCheck(t,'nodes.html',exerciseCodex));
 test('Codex 原生对话在窄屏可操作',t=>browserCheck(t,'nodes.html',exerciseCodex,false,true));
 test('Claude terminal uses the execution device folder picker and Chinese controls', t=>browserCheck(t,'cc.html',exerciseClaude,true));

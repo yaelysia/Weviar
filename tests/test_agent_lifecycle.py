@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import wevia_process
-from codex_app_server import close_process_group
+from wevia_process import close_process_group
 
 
 @unittest.skipIf(os.name == 'nt', 'Unix non-reaping wait; Windows uses existing Job tests')

@@ -1458,6 +1458,11 @@ os.execv(provider, [provider, *command[2:]])
             self.assertEqual(request('/api/project?id='+self.project_id,headers={'If-None-Match':tag})[0],200)
             self.assertEqual(request('/api/message',{'id':self.project_id,'text':'x'})[0],403)
             headers={'X-Workspace-Token':ui.CSRF,'Origin':base.replace('http:','https:')}
+            with patch.object(wb, 'NODE_STATE', str(wb.STATE)):
+                code, project = request('/api/projects', {'workspace':str(self.cloud), 'select':False}, headers)
+                self.assertEqual(code, 200)
+                self.assertNotEqual(project['id'], self.project_id)
+                self.assertEqual(wb.read(wb.STATE / 'projects.json')['selected'], self.project_id)
             settings=request('/api/settings?id='+self.project_id)[1]
             self.assertIsInstance(settings['revision'],str)
             changed={**settings['config'],'name':'saved project'}

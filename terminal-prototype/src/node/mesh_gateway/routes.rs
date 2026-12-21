@@ -55,6 +55,7 @@ struct History {
     paths: BTreeMap<String, Sample>,
 }
 
+#[derive(Clone)]
 pub(super) struct Routes {
     file: PathBuf,
     binding: String,
@@ -243,9 +244,9 @@ impl Routes {
         Duration::from_millis(ms.into())
     }
 
-    pub fn transfer(self, target: &Profile, relay: Option<&Profile>) -> Option<Window> {
+    pub fn transfer(&self, target: &Profile, relay: Option<&Profile>) -> Option<Window> {
         (self.bulk && !self.spare).then(|| Window {
-            routes: self, key: relay.map(|p| ssh_binding(target,p)).unwrap_or_else(|| NATIVE.into()),
+            routes: self.clone(), key: relay.map(|p| ssh_binding(target,p)).unwrap_or_else(|| NATIVE.into()),
             bytes: 0, start: None, sampled: false,
         })
     }

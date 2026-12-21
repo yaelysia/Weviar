@@ -15,6 +15,14 @@ import subscription
 
 
 class InteractiveConsole(unittest.TestCase):
+    def test_panel_sessions_reuse_index_and_console_can_force_refresh(self):
+        with patch.object(cc.sessions, 'catalog', return_value={'sessions': []}) as index, \
+                patch.object(cc.sessions, 'runtimes', return_value=[]):
+            cc.catalog('project', refresh=False)
+            index.assert_called_once_with('project', refresh=False)
+            cc.catalog('project')
+            index.assert_called_with('project', refresh=True)
+
     def test_folder_browser_uses_native_names_and_only_directories(self):
         with tempfile.TemporaryDirectory() as root, patch.object(wb,'NODE_STATE',root):
             folder=Path(root).resolve()

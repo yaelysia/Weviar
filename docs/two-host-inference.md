@@ -4,7 +4,9 @@
 
 ## 先确定放置，再决定传什么
 
-当前 CUDA 内核只支持 [SmolLM2-135M-Instruct 的固定快照](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/12fd25f77366fa6b3b4b768ec3050bf629380bac)。输入嵌入和词表投影共享 A 上的权重，B 持有后续层和最终归一化。A 给 B 发送隐藏向量，B 只回传需要投影的位置。输入前缀和生成结果的确认顺序由同一个请求维护。
+本页的 `pair_run.py` 使用 [SmolLM2-135M-Instruct 的固定快照](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/12fd25f77366fa6b3b4b768ec3050bf629380bac)。输入嵌入和词表投影共享 A 上的权重，B 持有后续层和最终归一化。A 给 B 发送隐藏向量，B 只回传需要投影的位置。输入前缀和生成结果的确认顺序由同一个请求维护。
+
+[第三阶段](inference-pipeline.md)沿用这里的 CUDA 基础，另建 `stream.py` 入口。它能把选词放在 B 上，也能将词表拆成互斥两部分，适合比较不同放置方案在长延迟链路上的表现。
 
 | 角色 | GPU 与 CPU 组合 | 双 GPU 组合 |
 | --- | --- | --- |

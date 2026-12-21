@@ -636,7 +636,8 @@ class Handler(HTTPHandler):
                 project = query.get('id',[''])[0]
                 if wb.NODE_STATE:
                     import cc_terminal
-                    self.send_value(200,cc_terminal.catalog(project))
+                    refresh = query.get('refresh', ['1'])[0].lower() in ('1','true')
+                    self.send_value(200,cc_terminal.catalog(project, refresh=refresh))
                 else:
                     self.send_value(200, sessions.catalog(project,refresh=query.get('refresh',['0'])[0].lower() in ('1','true')))
             elif wb.NODE_STATE and url.path == '/api/cc-running':
@@ -817,7 +818,7 @@ class Handler(HTTPHandler):
                     wb.save_config(project,settings)
                     result = {'auto_resume_on_limit':settings['auto_resume_on_limit']}
             elif url.path == '/api/projects':
-                result = wb.register(value.get('workspace', ''))
+                result = wb.register(value.get('workspace', ''), select=not wb.NODE_STATE or value.get('select') is not False)
             elif url.path == '/api/settings':
                 with wb.LOCK:
                     if value.get('revision') != wb.settings_snapshot(identifier)['revision']:

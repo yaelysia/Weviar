@@ -80,12 +80,13 @@ impl Health {
 #[derive(Default)]
 struct Slot {
     peer: Mutex<Peer>,
-    repairing: Mutex<()>,
+    repairing: Mutex<Option<session::PathProof>>,
     failed_dials: AtomicUsize,
 }
 struct Pool {
     endpoint: lan_hints::Dialer,
     peers: Mutex<HashMap<EndpointId, (Instant, Arc<Slot>)>>,
+    paths: session::BulkPaths,
 }
 struct Opened {
     connection: Connection,
@@ -122,7 +123,7 @@ fn priority(class: u8) -> Result<i32> {
 
 impl Pool {
     fn new(endpoint: impl Into<lan_hints::Dialer>) -> Self {
-        Self { endpoint: endpoint.into(), peers: Mutex::new(HashMap::new()) }
+        Self { endpoint: endpoint.into(), peers: Mutex::new(HashMap::new()), paths: session::BulkPaths::default() }
     }
     async fn slot(&self, target: EndpointId) -> Result<Arc<Slot>> {
         let mut peers = self.peers.lock().await;
@@ -491,16 +492,19 @@ mod tests {
     // pool or public address lookup to rescue it. Verify actual stream bytes.
     #[tokio::test]
     async fn restarted_broker_opens_known_local_peer_by_identity() {
-        tokio::time::timeout(Duration::from_secs(12), async {
-            let tmp = tempfile::tempdir().unwrap();
-            let key = SecretKey::generate();
-            let (router, server, echo) = fixture(true).await;
-            let local = server.addr().ip_addrs().copied().find(|addr| match addr.ip() {
-                std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
-                std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
-            }).expect("local test interface");
-            let initial = EndpointAddr::new(server.id()).with_ip_addr(local);
-            for (addr, message) in [(initial, b"initial"), (EndpointAddr::new(server.id()), b"resumed")] {
+        // Measure each broker lifetime separately. A Windows endpoint bind
+        // can otherwise consume the next broker's entire dial budget.
+        let limit = Duration::from_secs(12);
+        let tmp = tempfile::tempdir().unwrap();
+        let key = SecretKey::generate();
+        let (router, server, echo) = tokio::time::timeout(limit, fixture(true)).await.unwrap();
+        let local = server.addr().ip_addrs().copied().find(|addr| match addr.ip() {
+            std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
+            std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
+        }).expect("local test interface");
+        let initial = EndpointAddr::new(server.id()).with_ip_addr(local);
+        for (addr, message) in [(initial, b"initial"), (EndpointAddr::new(server.id()), b"resumed")] {
+            tokio::time::timeout(limit, async {
                 let client = lan_hints::bind(tmp.path(), key.public(), || Ok(
                     Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
                         .secret_key(key.clone()))).await.unwrap();
@@ -510,10 +514,10 @@ mod tests {
                 roundtrip(opened,message).await;
                 drop(pool);
                 client.close().await;
-            }
-            router.shutdown().await.unwrap();
-            echo.abort();
-        }).await.unwrap();
+            }).await.unwrap();
+        }
+        tokio::time::timeout(limit, router.shutdown()).await.unwrap().unwrap();
+        echo.abort();
     }
 
     #[tokio::test]

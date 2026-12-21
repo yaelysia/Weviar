@@ -405,6 +405,32 @@ pub(crate) fn panel_codex(host: &mut impl Host, id: &str, args: &Value) -> Resul
     execute(host,find(id)?,args.as_object().ok_or("Codex 参数无效")?)
 }
 
+// The panel can only use these fixed Claude routes. Reuse the MCP contract
+// for project/session identity. cc-messages is the existing console's tail reader.
+pub(crate) fn panel_claude_action(id: &str, args: &Value) -> Result<Value,String> {
+    let chat = id == "agent.claude.messages";
+    if !chat && !matches!(id, "agent.claude.projects" | "agent.claude.sessions" |
+        "agent.claude.state" | "agent.claude.register_project" | "agent.claude.create" |
+        "agent.claude.resume" | "agent.claude.send") {
+        return Err("未知 Claude Code 操作".into());
+    }
+    let op = find(if chat { "agent.claude.state" } else { id })?;
+    if chat {
+        let mut schema = op.schema.clone();
+        schema["properties"]["before"] = json!({"type":"integer","minimum":0});
+        schema["properties"]["source"] = json!({"type":"string","maxLength":8192});
+        validate(args,&schema,"arguments")?;
+        return Ok(json!({"method":"GET","path":"/api/cc-messages"}));
+    }
+    validate(args,&op.schema,"arguments")?;
+    let mut action = op.component.clone().ok_or("缺少 Claude Code 组件")?;
+    if id == "agent.claude.register_project" {
+        // A new Agent chat must not change the dedicated console's active project.
+        action["defaults"]["select"] = false.into();
+    }
+    Ok(action)
+}
+
 pub(crate) fn component_action(id: &str) -> Option<(&'static Value, bool)> {
     let op = find(id).ok()?;
     Some((op.component.as_ref()?, !op.read_only))
@@ -490,6 +516,21 @@ mod tests {
         let args=json!({"device":"local","thread_id":"thread"});
         assert!(panel_codex(&mut Fake,"agent.codex.history",&args).is_err());
         assert!(panel_codex(&mut Fake,"agent.codex.devices",&json!({})).is_err());
+    }
+    #[test]
+    fn claude_panel_reuses_session_contract_and_only_allows_scoped_routes() {
+        let mut args=json!({"device":"peer","owner_account":"user","connection":"generation","id":"project","session":"sid"});
+        let route=panel_claude_action("agent.claude.messages",&args).unwrap();
+        assert_eq!(route["path"],"/api/cc-messages");
+        assert_eq!(route["method"],"GET");
+        assert!(panel_claude_action("agent.claude.send",&args).is_err());
+        args["text"]="prompt".into();
+        assert_eq!(panel_claude_action("agent.claude.send",&args).unwrap()["path"],"/api/message");
+        assert!(panel_claude_action("agent.claude.interrupt",&args).is_err());
+        assert!(panel_claude_action("agent.claude.messages",&args).is_err());
+        let register = json!({"device":"peer","owner_account":"user","connection":"generation","workspace":"/tmp/project"});
+        let action = panel_claude_action("agent.claude.register_project", &register).unwrap();
+        assert_eq!(action["defaults"]["select"], false);
     }
     #[test]
     fn direct_tools_and_catalog_share_one_schema_and_dispatch() {

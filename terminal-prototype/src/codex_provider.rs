@@ -30,6 +30,17 @@ pub(crate) fn executable(path: &Path) -> bool {
 
 #[cfg(windows)]
 fn desktop_codex() -> Option<PathBuf> {
+    // Resolving the AppX installation starts PowerShell. Keep the result for
+    // the short interval in which a user opens and pages through a thread.
+    // PATH and WORKBENCH_CODEX still take precedence on every call.
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, PathBuf)>> = std::sync::Mutex::new(None);
+    let mut cached=CACHE.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some((at,path))=cached.as_ref() {
+        if at.elapsed()<std::time::Duration::from_secs(60) && executable(path) {
+            return Some(path.clone());
+        }
+    }
+    *cached=None;
     let powershell = PathBuf::from(env::var_os("WINDIR")?)
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let result = quiet(&mut Command::new(powershell))
@@ -51,7 +62,9 @@ Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue |
         return None;
     }
     let path = Path::new(installed).join(r"app\resources\codex.exe");
-    executable(&path).then_some(path)
+    if !executable(&path) {return None;}
+    *cached=Some((std::time::Instant::now(),path.clone()));
+    Some(path)
 }
 
 pub fn codex() -> io::Result<Command> {

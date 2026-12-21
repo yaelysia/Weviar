@@ -5,9 +5,9 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    process::Stdio,
-    sync::mpsc,
-    time::Duration,
+    process::{ChildStdin,ChildStdout,Command,Stdio},
+    sync::{mpsc,Mutex},
+    time::{Duration,Instant},
 };
 
 struct Reader<R, W> {
@@ -45,9 +45,11 @@ impl<R: BufRead, W: Write> Reader<R, W> {
     }
 
     fn page(&mut self, args: &Value, history: bool) -> Result<Value> {
-        self.call("initialize", json!({"clientInfo":{"name":"weviar-history","version":"1"},
-            "capabilities":{"experimentalApi":true}}))?;
-        self.send(json!({"method":"initialized"}))?;
+        if self.seq==0 {
+            self.call("initialize", json!({"clientInfo":{"name":"weviar-history","version":"1"},
+                "capabilities":{"experimentalApi":true}}))?;
+            self.send(json!({"method":"initialized"}))?;
+        }
         let limit = args["limit"].as_u64().unwrap_or(if history { 6 } else { 25 });
         ensure!(limit > 0 && limit <= if history { 20 } else { 50 }, "无效的分页大小");
         let mut p = json!({"limit":limit, "sortDirection":"desc"});
@@ -134,19 +136,77 @@ fn summary(row: &Value) -> Result<Value> {
         "updated_at":row["updatedAt"],"status":row["status"]["type"],"model":row["model"]}))
 }
 
-pub(super) fn read(args: &Value, history: bool) -> Result<Value> {
-    let mut cmd = crate::codex_provider::codex()?;
+type Session = (ChildGroup,Reader<BufReader<ChildStdout>,ChildStdin>);
+fn start(mut cmd: Command) -> Result<Session> {
     cmd.args(["app-server","--stdio"]).current_dir(crate::node::components::home()?)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = ChildGroup::spawn(&mut cmd)?;
     let input = child.inner().stdin.take().context("缺少 Codex 输入")?;
     let output = BufReader::new(child.inner().stdout.take().context("缺少 Codex 输出")?);
-    let args = args.clone();
+    Ok((child,Reader { input, output, seq: 0 }))
+}
+
+fn query((child,mut reader):Session,args:&Value,history:bool) -> Result<(Value,Session)> {
+    let args=args.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let _ = tx.send(Reader { input, output, seq: 0 }.page(&args, history));
+        let _ = tx.send((reader.page(&args,history),reader));
     });
-    rx.recv_timeout(Duration::from_secs(20)).context("读取 Codex 会话超时")?
+    let (result,reader)=rx.recv_timeout(Duration::from_secs(20)).context("读取 Codex 会话超时")?;
+    Ok((result?,(child,reader)))
+}
+
+pub(super) fn read(args:&Value,history:bool) -> Result<Value> {
+    // A one-shot SSH helper must reap its process before returning.
+    Ok(query(start(crate::codex_provider::codex()?)?,args,history)?.0)
+}
+
+// Only the account's long-lived node may retain one idle read-only CLI.
+// Concurrent reads never queue behind slow queries. This channel never
+// resumes threads or starts model turns.
+struct Idle {
+    key:[super::probe::Identity;4],
+    expires:Instant,
+    session:Session,
+    _wake:mpsc::Sender<()>,
+}
+static IDLE:Mutex<Option<Idle>>=Mutex::new(None);
+
+pub(crate) fn node_read(args:&Value,history:bool) -> Result<Value> {
+    pooled_read(crate::codex_provider::codex()?,args,history,Duration::from_secs(15))
+}
+
+pub(crate) fn close_reader() {
+    let idle=IDLE.lock().unwrap_or_else(|e|e.into_inner()).take();
+    drop(idle);
+}
+
+fn pooled_read(cmd:Command,args:&Value,history:bool,ttl:Duration) -> Result<Value> {
+    let key=super::probe::identity(cmd.get_program().as_ref());
+    let previous=IDLE.lock().unwrap_or_else(|e|e.into_inner()).take();
+    let session=match previous {
+        Some(mut idle) if idle.key==key && idle.expires>Instant::now() => {
+            if idle.session.0.wait_for(Duration::ZERO)?.is_none() {idle.session} else {start(cmd)?}
+        }
+        _=>start(cmd)?,
+    };
+    let (result,session)=query(session,args,history)?;
+    let (wake,rx)=mpsc::channel();
+    let old=IDLE.lock().unwrap_or_else(|e|e.into_inner()).replace(Idle{
+        key,expires:Instant::now()+ttl,session,_wake:wake});
+    drop(old);
+    std::thread::spawn(move || {
+        // Taking/replacing a slot drops the sender and ends this timer.
+        if matches!(rx.recv_timeout(ttl),Err(mpsc::RecvTimeoutError::Timeout)) {
+            let mut slot=IDLE.lock().unwrap_or_else(|e|e.into_inner());
+            if slot.as_ref().is_some_and(|idle| idle.expires<=Instant::now()) {
+                let expired=slot.take();
+                drop(slot);
+                drop(expired);
+            }
+        }
+    });
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -163,6 +223,44 @@ mod tests {
         let page = reader.page(&args, history).unwrap();
         let sent = reader.input.lines().map(|s|serde_json::from_str(&s.unwrap()).unwrap()).collect();
         (page, sent)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn node_reader_reuses_one_process_then_expires_it() {
+        let read=|| {
+            let mut cmd=Command::new("sh");
+            cmd.arg("-c").arg(r#"
+                read init; echo '{"id":1,"result":{}}'; read ready
+                for id in 2 3; do
+                    read request || exit 1
+                    printf '{"id":%s,"result":{"data":[],"nextCursor":"%s-%s"}}\n' "$id" "$$" "$id"
+                done
+                read closed
+            "#);
+            pooled_read(cmd,&json!({}),false,Duration::from_millis(500)).unwrap()["next_cursor"].clone()
+        };
+        let first=read();
+        let second=read();
+        assert_eq!(second,first.as_str().unwrap().replace("-2","-3"));
+        for _ in 0..100 {
+            if IDLE.lock().unwrap().is_none() {return;}
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("idle CLI wasn't released");
+    }
+
+    #[test]
+    fn consecutive_pages_share_initialization_but_read_fresh_data() {
+        let input=b"{\"id\":1,\"result\":{}}\n{\"id\":2,\"result\":{\"data\":[],\"nextCursor\":\"p\"}}\n{\"id\":3,\"result\":{\"data\":[]}}\n";
+        let mut reader=Reader{input:Vec::new(),output:&input[..],seq:0};
+        let first=reader.page(&json!({}),false).unwrap();
+        let second=reader.page(&json!({"cursor":first["next_cursor"]}),false).unwrap();
+        assert!(second["next_cursor"].is_null());
+        let calls:Vec<Value>=reader.input.lines().map(|s|serde_json::from_str(&s.unwrap()).unwrap()).collect();
+        assert_eq!(calls.len(),4);
+        assert_eq!(calls[3]["method"],"thread/list");
+        assert_eq!(calls[3]["params"]["cursor"],"p");
     }
 
     #[test]

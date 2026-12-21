@@ -356,8 +356,11 @@ impl Registry {
 
     fn write_device_rows(state: &Path, pairs: &IndexMap<String, Pair>) -> Result<()> {
         let mut tsv = Vec::new();
-        for (i, (id, p)) in pairs.iter().enumerate() {
+        for (id, p) in pairs {
             let entry = &p.entry;
+            // The command-line index is for SSH targets. Native-only members
+            // are still discoverable through the panel and MCP.
+            let Some(account) = entry["ssh_user"].as_str().filter(|s| !s.is_empty()) else {continue};
             let node = reported(entry);
             let name = entry["name"]
                 .as_str()
@@ -378,12 +381,12 @@ impl Registry {
             let joined = caps.join(",");
             let fields = [
                 id,
-                entry["ssh_user"].as_str().unwrap_or(""),
+                account,
                 name,
                 node["platform"].as_str().unwrap_or(""),
                 &joined,
             ];
-            if i > 0 {
+            if !tsv.is_empty() {
                 tsv.write_all(b"\n")?;
             }
             let line = fields

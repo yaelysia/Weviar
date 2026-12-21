@@ -6,6 +6,7 @@ use std::collections::HashMap;
 pub mod catalog;
 pub mod journal;
 mod native;
+pub(crate) use native::{node_read,close_reader};
 pub mod probe;
 mod questions;
 mod store;
@@ -61,6 +62,19 @@ fn difference(
         );
     }
     Ok(result)
+}
+
+#[test]
+fn resumed_usage_excludes_prior_turns() {
+    let mut session=Session::default();
+    session.bind("thread",false);
+    for (total,last) in [(108,8),(113,5)] {
+        let event=json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"thread","tokenUsage":{"total":{"inputTokens":total},"last":{"inputTokens":last}}}});
+        session.ingest(&serde_json::to_vec(&event).unwrap()).unwrap();
+    }
+    assert_eq!(session.summary("turn")["usage"]["inputTokens"],13);
+    assert_eq!(session.summary("turn")["thread_usage"]["inputTokens"],113);
 }
 
 impl Session {

@@ -220,6 +220,7 @@ class NodeRoutingTest(unittest.TestCase):
         self.node.control = None
         node = {'platform': 'linux', 'name': 'paired', 'capabilities': ['terminal.sessions']}
         self.node.peers[ep] = {'endpoint': ep, 'ssh_user': 'alice', 'last_node': node}
+        self.node.peers['b' * 64] = {'endpoint':'b' * 64, 'ssh_user':'', 'name':'mobile'}
         failed = Future()
         failed.set_exception(OSError('connection interrupted'))
         self.node.jobs[ep] = failed
@@ -228,6 +229,7 @@ class NodeRoutingTest(unittest.TestCase):
         saved = (self.root / 'agent-devices.tsv').read_text()
         self.assertIn('terminal.sessions', saved)
         self.assertIn('paired', saved)
+        self.assertNotIn('mobile', saved)
 
     def test_corrupt_state_and_invalid_peer_rows_do_not_block_startup(self):
         broken = self.root / 'directory.json'

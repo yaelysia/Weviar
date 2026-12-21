@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, io};
 
 #[derive(PartialEq)]
-struct Identity(PathBuf, Option<SystemTime>, u64, u64);
+pub(super) struct Identity(PathBuf, Option<SystemTime>, u64, u64);
 fn stamp(path: PathBuf) -> Identity {
     let meta = fs::metadata(&path).ok();
     #[cfg(unix)]
@@ -104,8 +104,7 @@ fn probe(provider: &Path) -> io::Result<bool> {
     }
 }
 
-pub fn account(provider: &Path, force: bool) -> Option<bool> {
-    static CACHE: Mutex<Option<([Identity; 4], Instant, Option<bool>)>> = Mutex::new(None);
+pub(super) fn identity(provider: &Path) -> [Identity; 4] {
     let home = env::var_os("CODEX_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -114,12 +113,17 @@ pub fn account(provider: &Path, force: bool) -> Option<bool> {
                 .map(|s| PathBuf::from(s).join(".codex"))
         })
         .unwrap_or_default();
-    let key = [
+    [
         stamp(provider.to_owned()),
         stamp(home.join("auth.json")),
         stamp(home.join("config.toml")),
         stamp(crate::codex_provider::proxy_file().unwrap_or_default()),
-    ];
+    ]
+}
+
+pub fn account(provider: &Path, force: bool) -> Option<bool> {
+    static CACHE: Mutex<Option<([Identity; 4], Instant, Option<bool>)>> = Mutex::new(None);
+    let key = identity(provider);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((old, at, result)) = cache.as_ref() {
         let ttl = if *result == Some(true) { 300 } else { 60 };

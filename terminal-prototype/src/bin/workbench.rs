@@ -32,6 +32,9 @@ fn state_directory() -> io::Result<PathBuf> {
 fn devices(index: &str) -> io::Result<Vec<Device<'_>>> {
     index
         .lines()
+        // Older panels also wrote phones into this SSH-only index.
+        .filter(|line| !matches!(line.split('\t').collect::<Vec<_>>().as_slice(),
+            [id,"",_,_,_] if id.len()==64 && id.bytes().all(|b| b.is_ascii_hexdigit())))
         .map(|line| {
             let cols: Vec<_> = line.split('\t').collect();
             let [id, account, name, platform, capabilities] = cols.as_slice() else {
@@ -348,6 +351,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn native_only_rows_never_disable_other_ssh_targets() {
+        let phone="a".repeat(64);
+        let machine="b".repeat(64);
+        let rows=format!("{phone}\t\tPhone\t\tterminal.ssh\n{machine}\towner\tMachine\tlinux\tterminal.ssh");
+        let parsed=devices(&rows).unwrap();
+        assert_eq!(parsed.len(),1);
+        assert_eq!(parsed[0].id,machine);
+        assert!(devices(&rows.replace("owner","bad/user")).is_err());
+    }
     #[test]
     fn stale_device_index_cannot_restore_a_retired_pairing() {
         let state = tempfile::tempdir().unwrap();

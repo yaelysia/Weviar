@@ -16,6 +16,7 @@ pub(super) struct Target {
     structured_terminal:bool,
     wsl_terminal:bool,
     project_agent_mcp:bool,
+    codex_control:bool,
 }
 impl Target {
     fn require_project_protocol(&self) -> Result<()> {
@@ -85,9 +86,16 @@ impl Target {
         let map=body.as_object_mut().context("终端参数无效")?;
         for field in ["device","connection","owner_account"] {map.remove(field);}
         body["op"]=json!(op);
-        if self.local() {
+        if self.local() && matches!(op,"codex-sessions"|"codex-history") {
+            crate::agent::node_read(&body,op=="codex-history")
+        } else if self.local() {
             let worker=super::super::super::components::bin(&node.app,"workbench").ok();
             terminal_agent::execute(&body,worker.as_deref())
+        } else if self.codex_control && matches!(op,"codex-sessions"|"codex-history"|"codex-models"|"codex-submit") {
+            // Reuse the verified management stream. Older peers keep terminal RPC.
+            let result=super::manage::invoke(node,&self.id,op,&json!({"arguments":body}),&json!(self.connection))?;
+            self.check_connection(node)?;
+            Ok(result)
         } else if op=="run" && body["shell"]=="ssh" {
             ensure!(body.get("cwd").is_none(),"原生 SSH 模式不接受独立 cwd，请在远端命令中显式指定目录");
             let script=body["command"].as_str().filter(|s|!s.trim().is_empty() && !s.contains('\0') && s.len()<=32768).context("命令无效")?;
@@ -105,7 +113,7 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
     let target=if id=="local" || id==own {
         ensure!(args["connection"].is_null(),"本机目标不应携带远端连接代次");
         Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into(),
-            task_access:true,transfer_ref:true,structured_terminal:true,wsl_terminal:cfg!(windows),project_agent_mcp:true}
+            task_access:true,transfer_ref:true,structured_terminal:true,wsl_terminal:cfg!(windows),project_agent_mcp:true,codex_control:false}
     } else {
         let (generation,peer)=node.peers.pairing(id)?;
         if write || !args["connection"].is_null() {
@@ -117,6 +125,8 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
         Target{id:id.into(),account,connection:Some(generation),platform:reported["platform"].as_str().unwrap_or("").into(),
             task_access:advertises("node.task-access.v1"),transfer_ref:advertises("storage.task-ref.v1"),structured_terminal:advertises("terminal.command.v1"),
             wsl_terminal:advertises(crate::terminal_shell::WSL_CAPABILITY),
+            codex_control:reported["control_version"]==1 && advertises("node.management.v1") &&
+                advertises("agent.codex.control.v1"),
             project_agent_mcp:advertises(crate::capabilities::PROJECT_AGENT_MCP)}
     };
     if let Some(expected)=args["owner_account"].as_str() {
@@ -333,7 +343,7 @@ mod project_protocol_tests {
     #[test]
     fn project_operations_require_the_new_remote_protocol_without_affecting_task_references() {
         let mut target=Target{id:"remote".into(),account:"owner".into(),connection:Some("generation".into()),
-            platform:"linux".into(),task_access:true,transfer_ref:true,structured_terminal:true,wsl_terminal:false,project_agent_mcp:false};
+            platform:"linux".into(),task_access:true,transfer_ref:true,structured_terminal:true,wsl_terminal:false,project_agent_mcp:false,codex_control:false};
         assert!(target.require_project_protocol().unwrap_err().to_string().contains("更新目标节点"));
         // Existing owner tasks on older nodes keep their ordinary reference
         // contract; the protocol gate is only in project_management.

@@ -314,7 +314,10 @@ function selectDevice(endpoint) {
     render();
 }
 
+let fromSettings=DEVICE, fromCloud=STORAGE;
 function activate(key) {
+    if (key===SETTINGS && layout.active!==key) fromSettings=layout.active;
+    if (key===CLOUD && layout.active!==key) fromCloud=layout.active;
     layout.active = key;
     saveLayout();
     show('operation-message', '');
@@ -349,15 +352,18 @@ function canOpenClaude(peer, local = false) {
     return Boolean(target?.capabilities?.includes('agent.claude-code.console'));
 }
 
-function claudeLink(peer, local = false) {
+function claudeLink(peer, local = false, currentProject) {
     const target = local ? {endpoint:LOCAL,name:snapshot.local.name || '本机'} : peer;
     const open = button('打开 Claude Code', () => {
         if (operation) return;
+        const project=currentProject?.();
         const tab = window.open('about:blank', '_blank');
         if (tab) tab.opener = null;
         perform({action:'claude-open', endpoint:target.endpoint, connection:target.connection}, result => {
-            if (tab && !tab.closed) tab.location.replace(result.url);
-            else location.assign(result.url);
+            const url=new URL(result.url);
+            if (project) url.searchParams.set('project',project);
+            if (tab && !tab.closed) tab.location.replace(url.href);
+            else location.assign(url.href);
         }, error => {
             if (tab && !tab.closed) tab.close();
             show('operation-message', error, 'danger');
@@ -368,7 +374,8 @@ function claudeLink(peer, local = false) {
 }
 
 function renderTabs() {
-    const state = [...pages.map(([key, label, icon]) => ({key, label, icon})), ...layout.tabs.map(tab => {
+    $('local-settings').setAttribute('aria-current',layout.active===SETTINGS?'page':'false');
+    const state = [...pages.filter(([key])=>![OVERVIEW,CLOUD,SETTINGS].includes(key)).map(([key, label, icon]) => ({key, label, icon})), ...layout.tabs.map(tab => {
         const peer = findPeer(tab.endpoint);
         const name = tab.endpoint === LOCAL ? snapshot?.local.name : sharedDevice(tab.endpoint)?.name;
         return {key: keyFor(tab), label: (name || (peer ? peerName(peer) : tab.label || tab.endpoint.slice(0, 12))) + ' · ' + workKinds[tab.kind]};
@@ -387,7 +394,7 @@ function renderTabs() {
         return group;
     }));
     for (const group of $('workspace-tabs').children) {
-        const selected = group.dataset.key === layout.active;
+        const selected = group.dataset.key === ({overview:DEVICE,cloud:STORAGE}[layout.active] || layout.active);
         group.dataset.selected = String(selected);
         group.children[0].setAttribute('aria-current', selected ? 'page' : 'false');
     }
@@ -419,11 +426,7 @@ function renderSidebar() {
             if (key === 'members') heading.append(create('span', String(members.length), 'rail-count'));
             group.append(heading);
             for (const row of members) {
-                const control = button('', () => {
-                    if (layout.active !== AGENTS) return selectDevice(row.id);
-                    layout.selected = row.id;
-                    activate(AGENTS);
-                }, 'device-button' + (row.tone === 'error' ? ' offline' : ''));
+                const control = button('', () => selectDevice(row.id), 'device-button' + (row.tone === 'error' ? ' offline' : ''));
                 control.dataset.endpoint = row.id;
                 control.setAttribute('aria-label', row.name + ' · ' + row.note);
                 control.title = row.name + ' · ' + row.note;
@@ -1195,7 +1198,8 @@ function renderDevice() {
     const phone = !isLocal && isPhone(peer, source);
     const icon = phone ? 'phone' : 'computer';
     updateList('device-icon', icon, () => [consoleIcon(icon)]);
-    $('computer-main').hidden = $('device-terminal').hidden = $('manage-device').hidden = $('device-settings').hidden = phone;
+    $('computer-main').hidden = $('device-terminal').hidden = $('manage-device').hidden = phone;
+    $('device-settings').hidden = phone || !isLocal;
     $('phone-main').hidden = $('phone-diagnostics').hidden = !phone;
     if (!phone) $('phone-control').hidden = $('phone-message').hidden = true;
     $('connection-details').hidden = !deviceDetails;
@@ -1258,9 +1262,9 @@ function renderDevice() {
         for (const id of offers) {
             if (id === 'agent.claude-code' && consoleAvailable) {
                 const detail = '使用 ' + name + ' 上的项目目录和 Claude Code 历史。';
-                rows.push(capability('Claude Code', detail, canOperate ? claudeLink(peer, isLocal) : null));
+                rows.push(capability('Claude Code', detail, canOperate ? button('查看会话',()=>{preferredAgent='claude';activate(AGENTS);}) : null));
             } else if (id === 'agent.codex' && codexDelegate) {
-                rows.push(capability('Codex', '检索原生对话、继续会话或派发任务。', button('查看会话', () => activate(AGENTS))));
+                rows.push(capability('Codex', '检索原生对话、继续会话或派发任务。', button('查看会话', () => {preferredAgent='codex';activate(AGENTS);})));
             } else {
                 rows.push(capability(capabilityNames[id], '由 ' + name + ' 提供。'));
             }
@@ -1745,7 +1749,38 @@ function renderConnection() {
 }
 
 let messagePage;
-let agentPage;
+// Read-only, scoped to this panel. Invalidation also fences in-flight reads.
+function agentReadCache() {
+    const values=new Map(), pending=new Map();
+    let bytes=0;
+    function clear() { values.clear(); pending.clear(); bytes=0; }
+    function read(key, load, ttl=12000, force=false) {
+        const old=values.get(key);
+        if (!force && old?.expires>Date.now()) return Promise.resolve(old.value);
+        if (!force && pending.has(key)) return pending.get(key);
+        if (old) { bytes-=old.size; values.delete(key); }
+        const result=Promise.resolve().then(load).then(value=>{
+            if (pending.get(key)!==result) return value;
+            const size=JSON.stringify(value).length*2;
+            if (size<=1024*1024 && !value.pending?.length) {
+                values.set(key,{value,size,expires:Date.now()+ttl});
+                bytes+=size;
+                while (bytes>4*1024*1024 || values.size>32) {
+                    const first=values.keys().next().value;
+                    bytes-=values.get(first).size;
+                    values.delete(first);
+                }
+            }
+            return value;
+        }).finally(()=>{if (pending.get(key)===result) pending.delete(key);});
+        pending.set(key,result);
+        return result;
+    }
+    document.addEventListener('wevia-connections-invalidated',clear);
+    return {read,clear};
+}
+
+let agentPage, preferredAgent;
 function messagesPage() {
     return messagePage ||= createMessages(api, folder => openDeviceStorage(LOCAL, folder, null, true));
 }
@@ -1775,24 +1810,31 @@ function render() {
     const agents = layout.active === AGENTS;
     const full = overview || cloud || messages || agents;
     $('agents-view').hidden = !agents;
-    if (agents && !agentPage) agentPage = createAgentPage(api, (id,task,notify) => nodeManagement.open(id,'agents',task,notify));
+    if (agents && !agentPage) agentPage = createAgentPage(api, (id,task,notify) => nodeManagement.open(id,'tasks',task,notify),
+        id=>{layout.selected=id; activate(AGENTS);});
     if (agents) {
         const localTarget = layout.selected === LOCAL;
         const peer = localTarget ? null : findPeer(layout.selected);
         const member = localTarget ? localNativeMember() : sharedDevice(layout.selected);
         const info = localTarget ? local : peer?.result?.node || peer?.last_node;
+        const available=[[LOCAL,(local.name||'本机')+' · 本机'],...[...devices.values()]
+            .filter(d=>d.id!==(snapshot.directory_self||local.endpoint) && (d.id===layout.selected || !isPhone(findPeer(d.id),d)))
+            .map(d=>[d.id,d.name+(findPeer(d.id)?.connection?'':' · 未连接')])];
+        agentPage.devices(available,layout.selected);
         agentPage.show({
             device:layout.selected, connection:peer?.connection, name:localTarget ? local.name : member?.name,
             account:localTarget ? local.ssh_account : peer?.ssh_user,
             identity:[snapshot.mesh?.domain,member?.member,member?.incarnation,localTarget ? snapshot.directory_self : null],
             caps:info?.capabilities || [], local:localTarget
-        }, canOpenClaude(peer,localTarget) ? claudeLink(peer,localTarget) : null);
+        }, canOpenClaude(peer,localTarget) ? claudeLink(peer,localTarget,agentPage.claudeProject) : null, preferredAgent);
+        preferredAgent=undefined;
     } else agentPage?.hide();
     $('messages-view').hidden = $('messages-nav').hidden = $('messages-tools').hidden = !messages;
     if (typeof createMessages === 'function' && (messages || messagePage)) {
         messagesPage().visible(messages);
     }
-    $('node-toolbar').hidden = $('workspace-content').hidden = storage;
+    $('node-toolbar').hidden = storage || agents;
+    $('workspace-content').hidden = storage;
     $('node-footer').hidden = false;
     $('device-tools').hidden = storage || projects || settings || full || !!tab;
     $('overview-tools').hidden = !overview;
@@ -1802,7 +1844,9 @@ function render() {
     $('devices').hidden = settings || projects || messages;
     $('project-tools').hidden = $('project-nav').hidden = $('project-view').hidden = !projects;
     $('settings-nav').hidden = !settings;
-    $('workspace-content').className = 'workspace-content' + (railClosed ? ' rail-closed' : '');
+    $('workspace-content').className = 'workspace-content' + (agents ? ' agent-layout' : railClosed ? ' rail-closed' : '');
+    if (settings) $('back-device').textContent='返回'+(pages.find(([id])=>id===fromSettings)?.[1] || '工作区');
+    if (cloud) $('cloud-back-storage').textContent=fromCloud===OVERVIEW?'返回资源总览':'返回存储';
     $('workspace-content').querySelector?.('.sidebar')?.toggleAttribute('inert', railClosed);
     $('node-rail-toggle').setAttribute('aria-pressed', String(!railClosed));
     $('node-details-toggle').hidden = storage || projects || settings || full || !!tab;
@@ -2045,7 +2089,10 @@ for (const [id,icon] of [['mesh-settings','link'],['refresh','refresh'],['device
     ['back-device','back'],['exit-node','power'],['node-rail-toggle','sidebar'],['node-details-toggle','details'],
     ['mesh-copy','copy'],['copy-local-id','copy']]) decorateButton($(id), icon);
 $('overview-refresh').addEventListener('click',()=>{perform({action:'refresh-resources'});refreshCloud(true);});
+decorateButton($('local-settings'),'settings').addEventListener('click',()=>activate(SETTINGS));
+$('overview-manage').textContent='管理本机';
 $('overview-manage').addEventListener('click', () => nodeManagement.open(LOCAL));
+$('device-overview').addEventListener('click',()=>activate(OVERVIEW));
 $('overview-reprobe').addEventListener('click', () => perform({action:'recheck'}));
 $('overview-members').addEventListener('click', () => { settingCategory = 'members'; activate(SETTINGS); });
 $('phone-control').addEventListener('click', () => {
@@ -2071,7 +2118,7 @@ $('device-terminal').addEventListener('click', () => {
 $('overview-devices-link').addEventListener('click',()=>activate(DEVICE));
 $('overview-cloud').addEventListener('click',()=>activate(CLOUD));
 $('cloud-refresh').addEventListener('click',()=>refreshCloud(true));
-$('cloud-back-storage').addEventListener('click',()=>activate(STORAGE));
+$('cloud-back-storage').addEventListener('click',()=>activate(fromCloud));
 $('device-open-storage').addEventListener('click',()=>openDeviceStorage(layout.selected));
 $('cloud-policy-form').addEventListener('submit',saveCloudPolicy);
 for(const id of ['cloud-policy-close','cloud-policy-cancel'])$(id).addEventListener('click',()=>$('cloud-policy-dialog').close());
@@ -2083,7 +2130,7 @@ $('node-details-toggle').addEventListener('click', () => {
     render();
 });
 $('device-settings').addEventListener('click', () => { settingCategory = 'ssh'; activate(SETTINGS); });
-$('back-device').addEventListener('click', () => activate(DEVICE));
+$('back-device').addEventListener('click', () => activate(pages.some(([id])=>id===fromSettings)||layout.tabs.some(tab=>keyFor(tab)===fromSettings)?fromSettings:DEVICE));
 $('mesh-settings').addEventListener('click', () => { settingCategory = 'members'; activate(SETTINGS); });
 $('mesh-create').addEventListener('click', () => perform({action:'mesh-create'}));
 $('mesh-native-enable').addEventListener('click', enableNativeMember);

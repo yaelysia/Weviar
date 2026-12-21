@@ -8,6 +8,8 @@ const nodeManagement = (() => {
     let batchRows = [], batchCatalog, snapshotTimer, projectTask, onTaskComplete, snapshotRead = 0, confirming = false;
     let batchProvider='direct', singleProvider='direct', singleCatalog=null;
     const retained = new Map();
+    let taskReads;
+    function clearTasks() { taskReads?.clear(); }
     const batchSelected = new Set(), batchStatus = new Map();
     const groups = [
         ['运行与维护', [['node','节点与更新'],['processes','进程监控'],['power','电源控制'],['logs','运行日志']]],
@@ -52,7 +54,7 @@ const nodeManagement = (() => {
     function bindTarget(id) {
         if (id === 'local') return {id};
         const source = snapshot.storage_devices?.find(s => s.id === 'peer/' + id);
-        return {id, connection: source?.connection};
+        return {id, connection: findPeer(id)?.connection || source?.connection};
     }
     function call(op, params={}) {
         return callTarget(target,op,params);
@@ -60,6 +62,19 @@ const nodeManagement = (() => {
     async function callTarget({id,connection}, op, params={}) {
         if (id !== 'local' && !connection) throw Error('无法确认设备连接，请刷新设备后重新打开节点管理。');
         return api({action:'node-manage',endpoint:id,connection,operation:op,params});
+    }
+    function readTasks(device,id,force=false,cursor=0) {
+        const local=device.id==='local';
+        const member=local?localNativeMember():sharedDevice(device.id);
+        const key=JSON.stringify([device.id,device.connection,snapshot.mesh?.domain,
+            member?.member,member?.incarnation,local?snapshot.local.ssh_account:findPeer(device.id)?.ssh_user,id,cursor]);
+        taskReads ??= agentReadCache();
+        return taskReads.read(key,async()=>{
+            const result=id ? await callTarget(device,'codex-task-get',{id}) :
+                await callTarget(device,'codex-task-list',{limit:100,cursor});
+            if (id && result.id!==id) throw Error('派单编号与查询不一致。');
+            return result;
+        },5000,force);
     }
     function refreshDevice(device) {
         if (device.id === 'local') return load();
@@ -228,6 +243,7 @@ const nodeManagement = (() => {
         setPending(true); message('正在请求 '+label+'…');
         try {
             const value=await call(op,params);
+            if (op.startsWith('codex-task-')) clearTasks();
             if(ticket!==generation)return;
             message(value?.message || '目标节点已受理。');
             if(['update-check','update-install','restart'].includes(op))watch(op);
@@ -239,7 +255,8 @@ const nodeManagement = (() => {
     }
     function nav() {
         const items = [];
-        for (const [title, pages] of page === 'batch' ? [['运行与维护', [['batch','批量更新']]]] : groups) {
+        for (const [title, pages] of page === 'batch' ? [['运行与维护', [['batch','批量更新']]]] :
+            page==='tasks' ? [['Agent',[['tasks','派单记录']]]] : groups) {
             items.push(el('div','management-group',title));
             for (const [key,name] of pages) {
                 const item = control(name, () => {
@@ -307,7 +324,7 @@ const nodeManagement = (() => {
         const active=t=>['running','queued','waiting_input','unknown'].includes(t.phase);
         let previous, detailRead=0, displayedPhase, displayedContent;
         const answered=new Set(), forms=new Map();
-        async function readTask(id) {
+        async function readTask(id,force=true) {
             if (projectTask!==id) {
                 displayedContent=displayedPhase=undefined;
                 forms.clear(); answered.clear();
@@ -317,7 +334,7 @@ const nodeManagement = (() => {
             const version=++detailRead;
             const isCurrent=()=>current() && detailRead===version;
             try {
-                const task=await callTarget(watched,'codex-task-get',{id});
+                const task=await readTasks(watched,id,force);
                 if (!isCurrent()) return;
                 displayedPhase=task.phase;
                 if (task.phase==='complete' && task.codex_session_id && onTaskComplete?.id===task.id) {
@@ -353,7 +370,7 @@ const nodeManagement = (() => {
             if(!current())return;
             if(!first && (pending||confirming||document.hidden)){snapshotTimer=setTimeout(poll,2500);return;}
             try {
-                const tasks=await callTarget(watched,'codex-task-list',{limit:100,cursor:0});
+                const tasks=await readTasks(watched,null,!first || page==='agents');
                 if(!current())return;
                 if(!first && (pending||confirming)){snapshotTimer=setTimeout(poll,2500);return;}
                 const version=JSON.stringify(tasks);
@@ -366,7 +383,7 @@ const nodeManagement = (() => {
                     previous=version;
                 }
                 const selected=tasks.jobs.find(t=>t.id===projectTask);
-                if(projectTask && (first || displayedPhase==='waiting_input' || !displayedContent ||
+                if(projectTask && !first && (displayedPhase==='waiting_input' || !displayedContent ||
                         (selected && displayedPhase!==selected.phase) || (!selected && active({phase:displayedPhase}))))
                     await readTask(projectTask);
                 if(current() && (tasks.jobs.some(active) || active({phase:displayedPhase})))snapshotTimer=setTimeout(poll,3000);
@@ -377,11 +394,20 @@ const nodeManagement = (() => {
                 if(!first)snapshotTimer=setTimeout(poll,8000);
             }
         }
-        await poll(true);
+        await Promise.all([projectTask && readTask(projectTask,false),poll(true)]);
+        if (current() && active({phase:displayedPhase})) {
+            clearTimeout(snapshotTimer);
+            snapshotTimer=setTimeout(poll,3000);
+        }
     }
     async function draw(ticket) {
         const body=$m('body');
         if(page==='batch'){drawBatch();return;}
+        if(page==='tasks'){
+            const panel=el('div','panel'), detail=el('section','project-task-detail');
+            body.replaceChildren(detail,panel);
+            return monitorCodexTasks(ticket,panel,detail);
+        }
         if(page==='node') {
             const s=await call('status');if(ticket!==generation)return;
             label=s.name;
@@ -788,6 +814,10 @@ const nodeManagement = (() => {
         singleCatalog=null;
         generation++;confirming=false;clearTimeout(monitorTimer);clearTimeout(snapshotTimer);setPending(false);selectedCloud='';processQuery='';
         $m('title').textContent='节点管理 · '+label;$m('context').textContent=id === 'local' ? '本机运行账户' : '管理操作绑定本次设备连接。';
+        if (page==='tasks') {
+            $m('title').textContent='Codex 派单 · '+label;
+            if (taskId) clearTasks();
+        }
         $m('body').replaceChildren();nav();dialog.showModal();refresh();
     }
     document.getElementById('manage-device').addEventListener('click',()=>open(layout.selected));
@@ -813,6 +843,7 @@ const nodeManagement = (() => {
     });
     $m('refresh').addEventListener('click',()=>{
         if (pending || confirming) return;
+        if (page==='tasks') clearTasks();
         if(['environment','processes'].includes(page)){
             const ticket=generation;
             setPending(true);
@@ -820,5 +851,5 @@ const nodeManagement = (() => {
                 .finally(()=>{if(ticket===generation)setPending(false);});
         }else refresh();
     });
-    return {open};
+    return {open,readTasks,clearTasks};
 })();

@@ -5,16 +5,10 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import threading
 import time
 
-import bridge
 import workbench as wb
-import wevia_process
 from wevia_native_codex_tasks import project_catalog
-
-
-PROTOCOL = 'workbench-codex-1'
 
 
 def local_cli():
@@ -68,77 +62,6 @@ def devices():
 
 def relay(device, operation):
     return [local_cli(), 'codex-relay', device['id'], device['account'], operation]
-
-
-def frame(value):
-    encoded = value.encode('utf-8')
-    return str(len(encoded)).encode('ascii') + b'\n' + encoded
-
-
-def read_field(stream):
-    prefix = stream.readline(10)
-    if not re.fullmatch(rb'[0-9]{1,7}\n', prefix) or int(prefix) > 1_048_576:
-        raise ValueError('未收到有效的 Workbench Codex 握手')
-    count = int(prefix)
-    value = stream.read(count)
-    if len(value) != count:
-        raise ValueError('Workbench Codex 握手中断')
-    return value.decode('utf-8')
-
-
-def launch(task, request, errors):
-    device = request['execution_device']
-    images = request['images']
-    worktree = request.get('previous_checkout') or request.get('worktree') or ''
-    fields = [PROTOCOL, request['workspace'], worktree,
-              request.get('previous_cwd') or request['cwd'],
-              request.get('expect_head') or '', '1' if request.get('skip_git_repo_check') else '0',
-              str(len(images)), *images]
-    header = b''.join(map(frame, fields))
-    child = wevia_process.start_agent(relay(device, 'serve'), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=errors, encoding='utf-8', bufsize=1)
-    response = []
-
-    def exchange():
-        try:
-            child.stdin.buffer.write(header)
-            child.stdin.flush()
-            stream = child.stdout.buffer
-            if read_field(stream) != PROTOCOL:
-                raise ValueError('接单设备的 Workbench Codex 协议版本不兼容')
-            response.extend((read_field(stream), read_field(stream)))
-            response.append([read_field(stream) for _ in images])
-        except (OSError, ValueError) as error:
-            response[:] = [error]
-
-    handshake = threading.Thread(target=exchange, daemon=True)
-    handshake.start()
-    try:
-        for _ in range(140):
-            handshake.join(.25)
-            if not handshake.is_alive():
-                break
-            if (task / 'cancel').exists():
-                raise InterruptedError()
-        if handshake.is_alive():
-            raise TimeoutError(f'{device["name"]} 的 Codex 启动超时')
-        if len(response) != 3:
-            with (task / 'stderr.log').open('rb') as log:
-                log.seek(max(0, os.fstat(log.fileno()).st_size - 4096))
-                detail = log.read().decode('utf-8', 'replace').strip()
-            raise ValueError(detail or (str(response[0]) if response else '接单设备没有返回启动结果'))
-        return (child, *response)
-    except BaseException:
-        wevia_process.stop_agent(child)
-        handshake.join(1)
-        child.stdin.close()
-        child.stdout.close()
-        raise
-
-
-def archive(device, thread_id):
-    return subprocess.run(relay(device, 'archive'), input=frame(thread_id), capture_output=True,
-                          timeout=20)
 
 
 def models(device):

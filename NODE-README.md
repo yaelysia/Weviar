@@ -35,7 +35,7 @@ Android 原生节点使用独立 APK。先将参与同步的桌面节点及已�
 
 手机提供设备、存储、任务、设置四页。存储通过系统目录选择器授权，再由手机决定是否向织域开放；文件任务仍归实际执行设备。手机控制另外要求用户授予系统无障碍权限、开启应用内开放，并保持手机解锁；可随时在手机本地停止。
 
-从 [1.2.0 正式版](https://github.com/yaelysia/Weviar/releases/tag/v1.2.0) 下载 ARM64 APK，安装与升级方式见 [Android 使用说明](https://github.com/yaelysia/Weviar/blob/master/android/README.md)。实际验证范围见 [A6 记录](https://github.com/yaelysia/Weviar/blob/master/docs/ANDROID_NATIVE_A6.md)。普通桌面 ZIP 的更新入口不会安装手机 APK。
+从 [1.2.0 正式版](https://github.com/yaelysia/Weviar/releases/tag/v1.2.0) 下载 ARM64 APK，安装与升级方式见 [Android 使用说明](https://github.com/yaelysia/Weviar/blob/master/android/README.md)。已测设备及限制见 [Android 验证范围](https://github.com/yaelysia/Weviar/blob/master/docs/ANDROID_NATIVE_A6.md)。普通桌面 ZIP 的更新入口不会安装手机 APK。
 
 ### 消息和手机文件
 
@@ -109,7 +109,7 @@ Windows PowerShell 可先执行 `$env:WEVIAR_RELAY_PROXY = 'http://127.0.0.1:808
 
 ### 云盘管理
 
-用节点运行账户执行 `rclone config` 配置云盘。也可以从安装包的 `app/tool-bin/<平台-架构>/` 运行随包的 Rclone，传入 `config`。存储页按所属设备列出可用云盘。浏览和复制由该云盘的所属节点处理。「云盘管理」可查看容量、用量和速率，并分别设置上传、下载的日额度、月额度和限速。留空表示不限，额度填 `0` 会禁止该方向的新复制。
+用节点运行账户执行 `rclone config` 配置云盘。也可以从安装包的 `app/tool-bin/<平台-架构>/` 运行随包的 Rclone，传入 `config`。存储页按所属设备列出可用云盘。浏览和复制由该云盘的所属节点处理。「存储 → 云盘管理」可查看容量、用量和速率，并分别设置上传、下载的日额度、月额度和限速。留空表示不限，额度填 `0` 会禁止该方向的新复制。
 
 配额和用量按节点账户及 Rclone 远端名称记录。它们统计经过织域的传输。同一账户在多个节点上的配置各自计量，服务商账单以服务商为准。
 
@@ -122,7 +122,7 @@ Windows PowerShell 可先执行 `$env:WEVIAR_RELAY_PROXY = 'http://127.0.0.1:808
 | Windows | `%LOCALAPPDATA%\ClaudeWorkbench\pigeons` |
 | Linux 和 macOS | `~/.local/share/claude-workbench/pigeons` |
 
-在「本机连接设置 → 织域更新」先检查，再安装。总览的「批量更新」可一次查看多个设备的可用版本。支持代下载的远端节点可选用成员提供的正式安装包。提供端按目标平台下载并校验，目标端复核后安装。关闭面板后，已受理的单节点分发仍会继续，可凭原分发编号查询结果。远端完成后再更新提供节点和当前控制节点。
+在「本机设置 → 织域更新」先检查，再安装。「设备 → 资源总览 → 批量更新」可一次查看多个设备的可用版本。支持代下载的远端节点可选用成员提供的正式安装包。提供端按目标平台下载并校验，目标端复核后安装。关闭面板后，已受理的单节点分发仍会继续，可凭原分发编号查询结果。远端完成后再更新提供节点和当前控制节点。
 
 在「节点管理 → 节点与更新」或「批量节点更新」输入 `0.9.7-alpha.1` 一类完整版本号，选择「检查实验版」，确认目标后安装。日常「检查更新」获取稳定版。实验版也支持成员代下载，参与分发的节点需支持实验版更新。`0.9.6` 等旧节点可先通过下方手动流程安装已校验的 Alpha，后续即可从面板更新。
 
@@ -142,13 +142,15 @@ Windows PowerShell 可先执行 `$env:WEVIAR_RELAY_PROXY = 'http://127.0.0.1:808
 
 ## 接入 Agent
 
-打开「本机连接设置 → Agent 接入」安装 `weviar` Skill。选择 Claude Code 时，已有 CLI 的账户会同时配置织域 MCP；其他客户端可复制地址添加连接。默认地址是 `http://127.0.0.1:18769/mcp`。Skill 提供设备、项目、存储和任务工具的使用指南。
+打开「本机设置 → Agent 接入」安装 `weviar` Skill。选择 Claude Code 时，已有 CLI 的账户会同时配置织域 MCP；其他客户端可复制地址添加连接。默认地址是 `http://127.0.0.1:18769/mcp`。Skill 提供设备、项目、存储和任务工具的使用指南。
 
 也可用 `./wevia agent-install --agent codex` 或 `./wevia agent-install --agent claude-code` 安装。Windows 将 `./wevia` 换成 `Wevia.exe`。新版安装成功后，同一状态目录绑定的旧托管 Skill 会移出发现目录，原目录内的个人文件随之保留。新会话加载 `weviar`。
 
 节点包提供 `workbench` CLI。在「Agent 接入」可查看安装位置。常用命令为 `devices`、`ssh DEVICE -- COMMAND` 和 `attach DEVICE SESSION_ID`。
 
 ### Codex 与 Claude Code
+
+在「Agent」页先选执行设备和 Agent，再选择已有对话，或新建对话并填写该设备上的工作目录。点击发送或按 Ctrl + Enter。Claude Code 可按目录切换会话，从「打开协作台」进入独立控制台。Codex 的「派单」显示执行账户的任务，点击记录查看结果或处理交互。
 
 - **Codex** 需要在执行账户中已登录并能启动原生 Codex App Server。设备公布接单能力后，可以从项目页选择目标和目录，或经 MCP 提交任务。已受理的任务由执行节点管理。
 

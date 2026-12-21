@@ -229,7 +229,7 @@ impl Flight {
         });
     }
 
-    fn bridge(mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile, routes: Routes) -> Result<()> {
+    fn bridge(mut self, state: &Path, local: &mesh::Profile, target: &mesh::Profile, routes: &Routes) -> Result<()> {
         self.timer.take();
         let relay = self.relay.take();
         self.watch_members(state, local, target, relay.as_ref(), None);
@@ -395,7 +395,7 @@ fn exchange_on(
     let reply=signed.reply;
     mesh::verify(&target.member,&receipt(&hello,&c.nonce,&reply)?,&signed.signature)?;
     network_stage("member_auth", authenticating);
-    if action==Action::Sync {flight.timer.take();}
+    if matches!(action,Action::Sync|Action::Ssh) {flight.timer.take();}
     ensure!(action != Action::Ssh || reply.applied,"目标尚未应用织域变更。");
     Ok((flight, reply))
 }
@@ -485,7 +485,11 @@ pub fn proxy(state:&Path, endpoint:&str, incarnation:&str, binding:Option<&str>)
         ensure!(binding == super::super::transport::ssh_binding(local,target), "织域连接身份已变化。");
     }
     let routes = Routes::new(state, local, target);
-    let (flight,reply) = ssh_route(state,local,target,&profiles,&routes,deadline)?;
+    ssh_route(state,local,target,&profiles,&routes,deadline)
+}
+
+fn bridge_verified(state:&Path,local:&mesh::Profile,target:&mesh::Profile,routes:&Routes,
+    (flight,reply):(Flight,Reply)) -> Result<()> {
     if let Some(proof) = reply.proof {
         // The resident service alone writes and projects roster changes. This
         // helper can still reject an SSH session using newer retirement data.
@@ -564,8 +568,8 @@ enum RaceEvent<T> {
 // Start subsequent dials only after a head start or an early failure.
 // Socket shutdown also cancels the broker's pre-ACK dial. Scoped workers
 // cannot outlive this proxy or leave a fallback Pigeons child behind.
-fn race_routes<T: Send>(limits: &[Duration], delay: Duration, deadline: Option<Instant>,
-    connect: impl Fn(&Attempt, Instant) -> Result<T> + Sync) -> Result<T> {
+fn race_and_use<T: Send,R>(limits: &[Duration], delay: Duration, deadline: Option<Instant>,
+    connect: impl Fn(&Attempt, Instant) -> Result<T> + Sync, use_winner:impl FnOnce(T)->Result<R>) -> Result<R> {
     let race = Mutex::new(Race::default());
     let (send, recv) = mpsc::channel();
     let public_path = || { let _ = send.send(RaceEvent::PublicPath); };
@@ -612,7 +616,10 @@ fn race_routes<T: Send>(limits: &[Duration], delay: Duration, deadline: Option<I
                 }
             };
             running -= 1;
-            if race.lock().unwrap().winner == Some(index) { return result; }
+            // A losing dial may still be unwinding a blocking socket read.
+            // Start forwarding now, before the scoped threads are joined.
+            let won=race.lock().unwrap().winner == Some(index);
+            if won { return use_winner(result?); }
             if let Err(e) = result { last = Some(e); }
             launch_at = Instant::now();
         }
@@ -624,7 +631,7 @@ fn race_routes<T: Send>(limits: &[Duration], delay: Duration, deadline: Option<I
 fn ssh_route(
     state: &Path, local: &mesh::Profile, target: &mesh::Profile,
     profiles: &[mesh::Profile], routes: &Routes, deadline: Option<Instant>,
-) -> Result<(Flight, Reply)> {
+) -> Result<()> {
     let paths = if routes.spare {
         let requested = std::env::var("WEVIAR_SPARE_HOP").context("缺少中转成员代次。")?;
         let hop = routes.spare_hop(state, local, target, profiles, |id| id == requested)
@@ -636,7 +643,7 @@ fn ssh_route(
         else if relay.is_some() {Duration::from_secs(super::RELAY_HANDSHAKE_SECS)}
         else {Duration::from_secs(super::DIRECT_HANDSHAKE_SECS)}
     }).collect();
-    race_routes(&limits, routes.delay(target,&paths), deadline, |attempt, end| {
+    race_and_use(&limits, routes.delay(target,&paths), deadline, |attempt, end| {
         let relay = paths[attempt.index];
         let started = Instant::now();
         let class = if routes.spare { broker::Class::Bulk } else { broker::Class::ssh() };
@@ -656,7 +663,7 @@ fn ssh_route(
             routes.record(target, relay, None);
         }
         result
-    })
+    },|pair|bridge_verified(state,local,target,routes,pair))
 }
 
 pub(super) fn deliver_leave(state:&Path,local:&mesh::Profile,target:&mesh::Profile,_domain:&str,proof:&Value)->Result<()> {
@@ -670,9 +677,32 @@ mod route_budget_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // A local cached open completed immediately, but the public path
-    // cannot return a challenge. Even candidate 3 must get a chance
-    // before the original 1.8s head start expires.
+    #[test]
+    fn authenticated_stream_starts_before_a_slow_loser_joins() {
+        let (wake,wait)=mpsc::channel();
+        let wait=Mutex::new(wait);
+        let drained=std::sync::atomic::AtomicBool::new(false);
+        race_and_use(&[Duration::from_secs(2);2],Duration::ZERO,None,|attempt,_|{
+            if attempt.index==0 {
+                let _=wait.lock().unwrap().recv_timeout(Duration::from_secs(2));
+                drained.store(true,Ordering::Release);
+                anyhow::bail!("cancelled dial")
+            }
+            attempt.claim()
+        },|()|{
+            assert!(!drained.load(Ordering::Acquire));
+            wake.send(())?;
+            Ok(())
+        }).unwrap();
+        assert!(drained.load(Ordering::Acquire));
+    }
+
+    fn race_routes<T:Send>(limits:&[Duration],delay:Duration,deadline:Option<Instant>,
+        connect:impl Fn(&Attempt,Instant)->Result<T>+Sync)->Result<T> {
+        race_and_use(limits,delay,deadline,connect,Ok)
+    }
+
+    // Even candidate 3 must get a chance before the original 1.8s head start expires.
     #[test]
     fn relay_open_wakes_both_fallbacks_without_cancelling_the_original() {
         let (a,b) = super::progress_tests::pair();

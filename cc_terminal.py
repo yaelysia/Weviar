@@ -46,8 +46,8 @@ def record(route):
     return wb.folder(route) / 'interactive-terminal.json'
 
 
-def catalog(project):
-    page = sessions.catalog(project, refresh=True)
+def catalog(project, *, refresh=True):
+    page = sessions.catalog(project, refresh=refresh)
     rows = {row['session_id']:row for row in page['sessions']}
     for route in sessions.runtimes(project):
         state = wb.state(route)

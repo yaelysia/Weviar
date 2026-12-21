@@ -265,12 +265,7 @@ fn field(out: &mut impl Write, s: &str) -> io::Result<()> {
     out.write_all(s.as_bytes())
 }
 
-fn handshake(
-    (mut input, mut output): Pipes,
-    r: &Value,
-    images: &[String],
-    target: &Path,
-) -> io::Result<(Pipes, Vec<String>)> {
+fn handshake_header(r:&Value,images:&[String]) -> io::Result<Vec<u8>> {
     let mut header = vec![];
     for s in [
         PROTOCOL,
@@ -293,6 +288,27 @@ fn handshake(
     for s in images {
         field(&mut header, s)?;
     }
+    Ok(header)
+}
+
+#[test]
+fn resume_uses_original_workspace_and_verified_checkout() {
+    let request=json!({"workspace":"/project","cwd":"src","previous_checkout":"/linked","previous_cwd":"/linked/src"});
+    let header=handshake_header(&request,&[]).unwrap();
+    let mut expected=Vec::new();
+    for value in [PROTOCOL,"/project","/linked","/linked/src","","0","0"] {
+        field(&mut expected,value).unwrap();
+    }
+    assert_eq!(header,expected);
+}
+
+fn handshake(
+    (mut input, mut output): Pipes,
+    r: &Value,
+    images: &[String],
+    target: &Path,
+) -> io::Result<(Pipes, Vec<String>)> {
+    let header=handshake_header(r,images)?;
     let count = images.len();
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {

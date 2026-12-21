@@ -1412,6 +1412,12 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         fixture.chmod(0o700)
         (target.home/'scenario').write_text('owned',encoding='utf-8')
         target.start_terminal_fixture()
+        # The management channel invokes the receiving node's own packaged
+        # worker, in contrast to the standalone terminal-rpc fixture.
+        from wevia_platform import ARCH
+        worker_dir=target.app/'terminal-bin'/ARCH
+        worker_dir.mkdir(parents=True,exist_ok=True)
+        shutil.copy2(target.home/'.local/share/claude-workbench/bin/workbench',worker_dir/'workbench')
         _,manage,connection,_=self.pair_nodes(target)
         device='b'*64
         args={'device':device,'connection':connection,'request_id':uuid.uuid4().hex[:24],

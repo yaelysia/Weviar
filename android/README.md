@@ -2,7 +2,7 @@
 
 Android 手机作为具有独立身份的织域成员，可查看设备、开放指定目录、收发内容、提交和查询文件任务，并在用户开放后提供屏幕观察与输入。手机不需要 Root、SSH Server、ADB 或端侧 Agent。桌面面板和现有 MCP/Skill 使用同一条成员认证业务链路。
 
-[下载 Android 1.2.0 正式版](https://github.com/yaelysia/Weviar/releases/download/v1.2.0/weviar-android-1.2.0-arm64-v8a.apk)（versionCode `11`，`arm64-v8a`）。最低安装配置为 Android 11 / API 30，目标 API 36。1.1.0 在 Android 17 真机上验证了四页导航和分享入口。1.0.0 候选阶段还覆盖了 Android 14、产品首次入域和 Wi-Fi 与蜂窝往返。最低版本和 16 KiB 页设备仍待实测。具体范围见 [A6 发行验收](../docs/ANDROID_NATIVE_A6.md)。
+[下载 Android 1.2.0 正式版](https://github.com/yaelysia/Weviar/releases/download/v1.2.0/weviar-android-1.2.0-arm64-v8a.apk)（versionCode `11`，`arm64-v8a`）。最低安装配置为 Android 11 / API 30，目标 API 36。已测设备和限制见 [Android 验证范围](../docs/ANDROID_NATIVE_A6.md)。
 
 ## 安装并加入织域
 
@@ -106,7 +106,7 @@ Android 13 及以上的通知授权单独显示；拒绝通知不等于前台服
 
 如果清理最近任务时系统停止了织域，请重新打开应用。需要避免误清理时，可在最近任务中锁定织域。复验时拔掉充电线并熄屏，用另一台已授权设备重新查询手机状态。仅看到通知不能确认手机可达。
 
-网络切换会通知核心重新检查连接，不更换成员身份或重放业务请求。是否恢复以新的实际业务成功为准。设备页的采样附带时间，内存与容量按实际口径显示；未支持的指标不会伪装成零。A6 记录单独区分 Wi-Fi 断网恢复、蜂窝切换和后台观察时长。
+网络切换会通知核心重新检查连接，不更换成员身份或重放业务请求。是否恢复以新的实际业务成功为准。设备页的采样附带时间，内存与容量按实际口径显示；未支持的指标不会伪装成零。
 
 开发版不再定时采集内存和磁盘。节点服务首次读取时保留一份资源快照，需要最新值时，在「设备 → 查看设备详情」点击「刷新资源快照」。桌面读取的是最近一次快照，资源时间见 `resources.sampled_at`。网络、电池、锁屏状态随系统事件更新，不会改变资源时间。
 
@@ -250,4 +250,4 @@ Debug APK 含受 `android.permission.DUMP` 保护的 `ProbeReceiver`；Release M
 
 广播 action 为 `org.weviar.android.PROBE`，目标组件为 `org.weviar.android/org.weviar.android.ProbeReceiver`，请求仍为 base64 UTF-8 JSON。结果存于本包 `files/probe-results/<request_id>.json`。每个新动作使用新 ID；结果不明时通过 `-ReadResultOnly` 读取同一 ID。已有回执不重放动作，进程退出遗留的未完成收据返回 unknown。
 
-验收结束保存关键结果，停止本次服务、宿主和模拟器，清理本次临时请求与分发文件；后续阶段仍需使用的合成身份、授权与名册保留在原测试状态中。具体阶段范围见 [原生节点方案](../docs/ANDROID_NATIVE_PLAN.md) 和 [A6 发行验收](../docs/ANDROID_NATIVE_A6.md)。
+验证结束后停止本次启动的服务、宿主和模拟器，删除临时请求和分发文件。保留仍在使用的合成身份、授权与名册。协议与运行时约束见 [原生节点架构](../docs/ANDROID_NATIVE_PLAN.md)。

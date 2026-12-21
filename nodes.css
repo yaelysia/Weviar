@@ -300,6 +300,10 @@ dialog button[type=submit] { margin-top: 7px }
 
 .header-right,.host-pill,.theme-seg,.kbd-search-btn { display:flex; align-items:center; gap:7px }
 .header-right { flex:none }
+#local-settings {min-height:30px; padding:5px 8px; border-color:transparent; background:transparent}
+#local-settings:is(:hover,[aria-current=page]) {background:var(--surface-subtle);color:var(--accent);border-color:var(--line)}
+@media(max-width:1000px){#local-settings span:not(.ui-icon){display:none}}
+@media(max-width:610px){.header-right #current-device {display:none}}
 .host-pill { padding:0 10px; height:30px; max-width:140px; overflow:hidden; white-space:nowrap;
   border-radius:999px; background:var(--surface); border:1px solid var(--line); color:var(--ink-secondary); font-size:12px }
 .host-pill::before { content:""; width:7px; height:7px; flex:none; border-radius:50%; background:var(--ink-muted) }

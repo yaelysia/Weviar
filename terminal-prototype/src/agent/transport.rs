@@ -294,14 +294,18 @@ impl Transport {
     }
 
     pub fn wait_turn(&mut self, turn: &str) -> io::Result<Value> {
-        let mut deadline = Instant::now() + Duration::from_secs(90);
+        self.wait_with_idle(turn,Duration::from_secs(90))
+    }
+
+    fn wait_with_idle(&mut self,turn:&str,idle:Duration) -> io::Result<Value> {
+        let mut deadline = Instant::now() + idle;
         loop {
             if let Some(result) = self.completed.remove(turn) {
                 return Ok(result);
             }
             let (_, active) = self.pump()?;
             if active {
-                deadline = Instant::now() + Duration::from_secs(90);
+                deadline = Instant::now() + idle;
             }
             if Instant::now() >= deadline {
                 let thread = self.call(
@@ -336,7 +340,7 @@ impl Transport {
                         return Err(error("Codex 原生会话已停止工作，未获得本轮的完成记录"));
                     }
                 }
-                deadline = Instant::now() + Duration::from_secs(90);
+                deadline = Instant::now() + idle;
             }
         }
     }
@@ -359,6 +363,23 @@ mod group_tests {
             .output().unwrap();
         output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
             && !String::from_utf8_lossy(&output.stdout).trim().starts_with('Z')
+    }
+
+    #[test]
+    fn silent_turn_recovers_from_history_and_eof_does_not_wait_for_process_exit() {
+        let dir=tempfile::tempdir().unwrap();
+        let script=r#"
+            read query; echo '{"id":1,"result":{"thread":{"status":{"type":"idle"}}}}'
+            read query; echo '{"id":2,"result":{"thread":{"turns":[{"id":"t","status":"completed"}]}}}'
+            exec 1>&-
+            sleep 10
+        "#;
+        let (group,pipes)=spawn(Command::new("sh").args(["-c",script]),&tempfile::tempfile().unwrap()).unwrap();
+        let mut transport=Transport::new(group,pipes,dir.path(),false).unwrap();
+        transport.bind("thread".into(),false);
+        assert_eq!(transport.wait_with_idle("t",Duration::ZERO).unwrap()["status"],"completed");
+        assert!(transport.wait_turn("missing").unwrap_err().to_string().contains("提前关闭输出"));
+        assert!(transport.group.wait_for(Duration::ZERO).unwrap().is_none());
     }
 
     #[test]

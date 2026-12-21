@@ -137,6 +137,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/storage.js" => ("storage.js", "application/javascript"),
         "/messages.js" => ("messages.js", "application/javascript"),
         "/agents.js" => ("agents.js", "application/javascript"),
+        "/vendor/markdown-it.min.js" => ("vendor/markdown-it.min.js", "application/javascript"),
         "/agents.css" => ("agents.css", "text/css"),
         "/messages.css" => ("messages.css", "text/css"),
         "/management.js" => ("management.js", "application/javascript"),
@@ -327,6 +328,9 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
                     | "transfer-results"
                     | "task-management-list"
                     | "codex-task-list"
+                    | "codex-history"
+                    | "codex-sessions"
+                    | "codex-models"
                     | "codex-task-get"
                     | "project-agent-sessions"
                     | "task-management-get"
@@ -358,6 +362,8 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
     let target = path == "/api/node-manage";
     let wake = wake && !(data["action"] == "agent-codex" && matches!(data["id"].as_str(),
         Some("agent.codex.sessions" | "agent.codex.history" | "agent.codex.models")));
+    let wake = wake && !(data["action"] == "agent-claude" && matches!(data["id"].as_str(),
+        Some("agent.claude.projects" | "agent.claude.sessions" | "agent.claude.messages" | "agent.claude.state")));
     let res = blocking(move || {
         if target {
             manage::target_request(node.as_ref(), &data)
@@ -885,6 +891,7 @@ mod tests {
         assert!(!token(Some("prefix-fixture"), "fixture"));
         assert!(!token(None, "fixture"));
         assert!(asset("/nodes.js").is_some());
+        assert_eq!(asset("/vendor/markdown-it.min.js").unwrap().0,"vendor/markdown-it.min.js");
         assert!(asset("/android-control.js").is_some());
         assert!(asset("/../nodes.js").is_none());
         assert!(asset("/nodes.js?other=1").is_none());

@@ -1,19 +1,15 @@
 """Run Codex delegations as durable Workbench MCP tasks."""
-from contextlib import nullcontext
 from functools import lru_cache
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-import sys
-import tempfile
 import threading
 import time
 import uuid
 
 import bridge
-import codex_app_server
 import codex_delegate
 import codex_questions
 import codex_owned
@@ -205,13 +201,18 @@ def request_options(route, workspace, arguments):
 def worker_command(target, device, managed):
     from wevia_platform import ARCH, SUFFIX
     binary = Path(__file__).resolve().parent / 'terminal-bin' / ARCH / ('workbench' + SUFFIX)
-    if binary.is_file():
-        command = [str(binary), 'codex-task', str(target), 'managed' if managed else 'inherited']
-        if device:
-            command.append(codex_remote.local_cli())
-        return command
-    # A source checkout can still run without a compiled worker.
-    return [sys.executable, '-B', str(Path(__file__).resolve()), str(target), *(['--managed'] if managed else [])]
+    # Source and packaged consoles must start the same native worker.
+    if not binary.is_file():
+        root = Path(__file__).resolve().parent
+        candidate = root / 'terminal-prototype' / 'target' / 'release' / ('workbench' + SUFFIX)
+        if candidate.is_file():
+            binary = candidate
+        else:
+            binary = Path(codex_remote.local_cli())
+    command = [str(binary), 'codex-task', str(target), 'managed' if managed else 'inherited']
+    if device:
+        command.append(codex_remote.local_cli())
+    return command
 
 
 def submit(route, arguments):
@@ -465,131 +466,3 @@ def read_output(route, arguments):
         log = target / 'output.log'  # Plain-text tasks created before native JSON events.
     page = bridge.read_text_chunk(log, arguments.get('offset', 0), arguments.get('max_bytes', 16000))
     return {'task_id': target.name, 'stream': stream, 'status': wb.read(target / 'status.json')['status'], **page}
-
-
-def excerpt(file, limit):
-    if not file.is_file():
-        return ''
-    page = bridge.read_text_chunk(file, max(0, file.stat().st_size - limit), limit)
-    return ('[仅显示末尾。完整日志保存在本机 ' + str(file) + ']\n' if page['offset'] else '') + page['text']
-
-
-def event_summary(path):
-    summary = {}
-    with path.open(encoding='utf-8', errors='replace') as source:
-        for line in source:
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            kind = event.get('type')
-            if kind == 'thread.started' and isinstance(event.get('thread_id'), str):
-                try:
-                    summary['codex_session_id'] = str(uuid.UUID(event['thread_id']))
-                except ValueError:
-                    pass
-            elif kind == 'turn.completed' and isinstance(event.get('usage'), dict):
-                summary['usage'] = event['usage']
-            elif kind == 'error' and isinstance(event.get('message'), str):
-                summary['error'] = event['message']
-            elif kind == 'turn.failed' and isinstance(event.get('error'), dict):
-                summary['error'] = event['error'].get('message') or summary.get('error')
-    return summary
-
-
-def run_exec(target, request, cwd, images, output, events, errors):
-    schema_path = None
-    if 'output_schema' in request:
-        schema_path = target / 'output-schema.json'
-        bridge.save(schema_path, request['output_schema'])
-    prompt_text = request.get('task')
-    command, env = codex_delegate.task_command(cwd, write=request.get('write', False), images=images,
-        response_schema=schema_path, last_message=output, subcommand=request.get('subcommand', ()),
-        use_prompt=prompt_text is not None, json_events=True, **{key: request[key] for key in NATIVE_OPTIONS if key in request})
-    with tempfile.TemporaryFile() as prompt, events.open('wb') as out:
-        if prompt_text is not None:
-            prompt.write(prompt_text.encode('utf-8'))
-            prompt.seek(0)
-        child = subprocess.Popen(command, cwd=wb.ROOT, env=env,
-                                 stdin=prompt if prompt_text is not None else subprocess.DEVNULL, stdout=out, stderr=errors,
-                                 start_new_session=True)
-        while True:
-            try:
-                exit_code = child.wait(timeout=.25)
-                break
-            except subprocess.TimeoutExpired:
-                if (target / 'cancel').exists():
-                    bridge.stop_process_group(child)
-                    raise InterruptedError() from None
-    return exit_code, event_summary(events)
-
-
-def run(target):
-    request = wb.read(target / 'request.json')
-    status = wb.read(target / 'status.json')
-    cancelled = target / 'cancel'
-    events, output, errors = target / 'events.jsonl', target / 'result.txt', target / 'stderr.log'
-    try:
-        device = request.get('execution_device')
-        if device:
-            workspace, cwd, images = request['workspace'], request['cwd'], request['images']
-        else:
-            workspace = Path(request['workspace'])
-            cwd = codex_delegate.workspace_path(workspace, request.get('cwd', '.'))
-            if request.get('expect_head'):
-                codex_delegate.verify_head(workspace, request['expect_head'])
-            images = [codex_delegate.workspace_path(workspace, value, file=True) for value in request.get('images', [])]
-        status['stage'] = '执行中'
-        bridge.save(target / 'status.json', status)
-        source_thread = request.get('source_thread')
-        lock_path = target.parent / 'threads' / source_thread if source_thread else None
-        if lock_path is not None:
-            lock_path.mkdir(parents=True, exist_ok=True)
-        with (wb.job_lock(lock_path, blocking=False) if lock_path else nullcontext(True)) as lock, errors.open('wb') as err:
-            if not lock:
-                raise ValueError('已有派单在使用这段 Codex 会话')
-            # Do not start Codex if cancellation arrived while resolving the CLI or HEAD.
-            if cancelled.exists():
-                raise InterruptedError()
-            if request.get('native_questions'):
-                with events.open('w', encoding='utf-8') as log:
-                    exit_code, native = codex_app_server.run(target, request, cwd, images, output, log, err)
-            else:
-                exit_code, native = run_exec(target, request, cwd, images, output, events, err)
-        if native.get('codex_session_id') and not request.get('ephemeral'):
-            status['codex_session_id'] = native['codex_session_id']
-        if device:
-            status.update(worktree=native['worktree'], cwd=native['cwd'])
-        summary = {'task_id': target.name, 'project': request['project'], 'exit_code': exit_code,
-                   'worktree': native.get('worktree', str(workspace)), 'cwd': native.get('cwd', str(cwd)),
-                   'resumable': 'codex_session_id' in status,
-                   **({'execution_device': device} if device else {}),
-                   **{key: request[key] for key in NATIVE_OPTIONS if key in request},
-                   **{key: native[key] for key in ('codex_session_id', 'usage', 'thread_usage', 'archive_warnings') if key in native}}
-        content = [{'type': 'text', 'text': json.dumps(summary, ensure_ascii=False)}]
-        messages = [excerpt(output, 65536)]
-        if exit_code:
-            messages.extend([native.get('error') or '', excerpt(errors, 8192)])
-        for message in messages:
-            message = message.strip()
-            if message:
-                content.append({'type': 'text', 'text': message})
-        status.update(status='completed', result={'resultType': 'complete', 'isError': exit_code != 0, 'content': content})
-    except InterruptedError:
-        status.update(status='cancelled')
-    except Exception as error:
-        status.update(status='failed', error='Codex 执行失败：' + str(error))
-    finally:
-        status['stage'] = '结束'
-        bridge.save(target / 'status.json', status)
-
-
-if __name__ == '__main__':
-    target = Path(sys.argv[1])
-    if '--managed' in sys.argv[2:]:
-        with wb.job_lock(target):
-            run(target)
-    else:
-        run(target)
