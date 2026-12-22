@@ -7,6 +7,9 @@ use std::fs::File;
 use std::io::{Read, Seek};
 use std::process::{Command, ExitStatus, Stdio};
 
+mod spare;
+pub(super) use spare::Spares;
+
 type Credential = (String, String, String);
 fn as_json(body: &serde_json::value::RawValue) -> Result<Value> {
     Ok(serde_json::from_str(body.get())?)
@@ -67,12 +70,20 @@ impl Peers {
             "linux"|"darwin"=>r#"exec "$HOME/.local/share/claude-workbench/bin/workbench" terminal-rpc"#.into(),
             _=>bail!("尚未识别执行设备平台；请先探测，或短命令使用 ssh 模式"),
         };
-        let argv=self.ssh(id,user,token)?;
+        let mut argv=Some(self.ssh(id,user,token)?);
         let serialized=serde_json::to_vec(payload)?;
         ensure!(serialized.len()<=crate::terminal_agent::MAX_RPC_JSON,"终端请求过大");
         let data=STANDARD.encode(serialized);
-        let (status,bytes,_) = legacy(&argv,&["-T","-o","StrictHostKeyChecking=yes","peer",&wrapper],Some(data.as_bytes()),65,
-            ||self.checked(&lock(&self.inner),id,user,token).is_err())
+        let deadline=Instant::now()+Duration::from_secs(65);
+        let key=(id.to_owned(),user.to_owned(),token.to_owned());
+        let channel=match self.spares.take(&key,&wrapper) {
+            Some(channel)=>channel,
+            None=>spare::Channel::start(&argv.take().unwrap(),&wrapper)?,
+        };
+        // Connect the next channel while this request is already on its way.
+        let request=channel.submit(data.into_bytes())?;
+        self.warm(&key,&wrapper);
+        let (status,bytes) = request.wait(deadline,||self.checked(&lock(&self.inner),id,user,token).is_err())
             .context("未收到目标账户的完整执行结果；写操作可能已受理，请查询原任务，勿盲目重试")?;
         self.checked(&lock(&self.inner),id,user,token)
             .context("目标设备连接已变化。写操作可能已受理，请核对原任务。")?;
@@ -586,8 +597,8 @@ fn execute_until(
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     probe_remaining(deadline)?;
     // Anonymous files keep synchronous SSH I/O from bypassing the deadline.
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
+    let stdout = tempfile::tempfile()?;
+    let stderr = tempfile::tempfile()?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..argv.len() - 2])
         .args(tail)
@@ -606,7 +617,17 @@ fn execute_until(
     cmd.stdout(stdout.try_clone()?).stderr(stderr.try_clone()?);
     probe_remaining(deadline)?;
     ensure!(!stopping(), "目标节点连接已变化。");
-    let mut child = Process::spawn(&mut cmd)?;
+    let child = Process::spawn(&mut cmd)?;
+    collect(child, stdout, stderr, deadline, stopping)
+}
+
+fn collect(
+    mut child: Process,
+    mut stdout: File,
+    mut stderr: File,
+    deadline: Instant,
+    stopping: impl Fn() -> bool,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let status = loop {
         if let Some(status) = child.0.try_wait()? {
             break status;

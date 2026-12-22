@@ -1,5 +1,7 @@
 //! Per-node short-read sessions. Only the read lane queues behind HTTP/1.
 //! Writes, screen inspection, close and probes always get independent streams.
+//! Consecutive screen operations take over an idle finished one, never a busy
+//! one, so a tap does not repeat the TLS handshake of the previous screenshot.
 use super::*;
 use serde_json::json;
 use std::{
@@ -81,6 +83,7 @@ pub(crate) struct Sessions(Mutex<BTreeMap<Key, Arc<Slot>>>);
 
 struct Slot {
     idle: AsyncMutex<Option<Client>>,
+    screen: Mutex<Vec<Client>>,
     retired: watch::Sender<bool>,
     failures: AtomicU64,
     expiry: Mutex<Option<tokio::time::Instant>>,
@@ -99,6 +102,16 @@ fn short_read(op: &RpcOperation) -> bool {
     }
 }
 
+fn screen_operation(op: &RpcOperation) -> bool {
+    matches!(op, RpcOperation::Android { .. }) && !short_read(op)
+}
+
+impl Client {
+    fn reusable(&self) -> bool {
+        self.control.as_ref().is_some_and(|(_, rpc)| rpc.is_reusable())
+    }
+}
+
 impl Sessions {
     pub(crate) fn forget(&self, endpoint: Option<&str>) {
         self.0.lock().unwrap().retain(|(_, peer, _), slot| {
@@ -106,6 +119,7 @@ impl Sessions {
                 return true;
             }
             slot.retired.send_replace(true);
+            slot.screen.lock().unwrap().clear();
             false
         });
     }
@@ -125,6 +139,7 @@ impl Sessions {
         }
         let slot = Arc::new(Slot {
             idle: AsyncMutex::new(None),
+            screen: Mutex::new(Vec::new()),
             retired: watch::channel(false).0,
             failures: AtomicU64::new(0),
             expiry: Mutex::new(None),
@@ -159,6 +174,7 @@ impl Sessions {
             .slot((local.clone(), target.clone(), generation.to_owned()))
             .map_err(|e| before_submit(ErrorCode::CapabilityUnavailable, e))?;
         let round = slot.failures.load(Ordering::Acquire);
+        let screen = screen_operation(&op);
         let mut retired = slot.retired.subscribe();
         executor()?.block_on(async {
             trace.stage("queue");
@@ -184,7 +200,12 @@ impl Sessions {
             if *retired.borrow() {
                 return Err(RpcError::before(ErrorCode::MemberRevoked, "连接已失效。").into());
             }
-            let mut client = match lane.as_mut().and_then(|guard| guard.take()) {
+            let ready = match lane.as_mut() {
+                Some(guard) => guard.take(),
+                None if screen => slot.finished_screen(),
+                None => None,
+            };
+            let mut client = match ready {
                 Some(client) => client,
                 None => Client::new(state, target.clone())
                     .map_err(|e| before_submit(ErrorCode::CapabilityUnavailable, e))?,
@@ -226,15 +247,21 @@ impl Sessions {
             trace.stage("check");
             verify().map_err(|e| RpcError::unknown(ErrorCode::MemberRevoked, e.to_string()))?;
             trace.stage("cleanup");
-            if let Some(mut guard) = lane {
-                if client
-                    .control
-                    .as_ref()
-                    .is_some_and(|(_, rpc)| rpc.is_reusable())
-                {
+            if client.reusable() {
+                if let Some(mut guard) = lane {
                     *guard = Some(client);
                     slot.expire();
                     return result;
+                }
+                if screen {
+                    let mut idle = slot.screen.lock().unwrap();
+                    // A retirement drops this slot from the table first.
+                    if idle.len() < 2 && !*slot.retired.borrow() {
+                        idle.push(client);
+                        drop(idle);
+                        slot.expire();
+                        return result;
+                    }
                 }
             }
             client.close_control().await;
@@ -244,6 +271,13 @@ impl Sessions {
 }
 
 impl Slot {
+    /// The most recent session has the most of its reuse window left.
+    fn finished_screen(&self) -> Option<Client> {
+        let mut idle = self.screen.lock().unwrap();
+        idle.retain(Client::reusable);
+        idle.pop()
+    }
+
     // One timer per idle lane even when a directory produces a burst of reads.
     // A busy lane already owns the client and reschedules on success.
     fn expire(self: &Arc<Self>) {
@@ -264,6 +298,7 @@ impl Slot {
                     }
                 }
                 *expiry = None;
+                slot.screen.lock().unwrap().clear();
                 if let Ok(mut guard) = slot.idle.try_lock() {
                     *guard = None;
                 }
@@ -277,6 +312,8 @@ impl Slot {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use weviar_core::android_control::{AndroidControlContext, AndroidControlDispatcher,
+        AndroidControlFuture, AndroidControlProvider};
     use weviar_core::rpc::{self, Dispatcher, ReadOnlySnapshot, SnapshotHandler};
 
     #[test]
@@ -319,34 +356,47 @@ mod tests {
             state.join("network-broker-v1"),
             format!("WVN1 {port} {}", "ad".repeat(32)),
         )?;
+        struct Screen;
+        impl AndroidControlProvider for Screen {
+            fn control(&self, _: AndroidControlContext, _: Value) -> AndroidControlFuture {
+                Box::pin(async { Ok(json!({"supported":true,"granted":true,"enabled":true,"available":true,"locked":false})) })
+            }
+            fn stop(&self) {}
+        }
+        let handler = SnapshotHandler::new(ReadOnlySnapshot {
+            device_status: json!({"platform":"fixture"}),
+            capabilities: vec![json!({"id":"device.status"})],
+        });
+        let dispatcher = Arc::new(Dispatcher::new("fixture".into(), Arc::new(handler))?);
+        dispatcher.set_android_control(Arc::new(AndroidControlDispatcher::new(peer.path(), Arc::new(Screen))?))?;
         let (accepted, wait) = std::sync::mpsc::channel();
         let server = runtime.spawn(async move {
-            let (mut socket, _) = listener.accept().await?;
-            let mut header = [0; 104];
-            socket.read_exact(&mut header).await?;
-            ensure!(
-                &header[..4] == b"WVN1" && &header[36..100] == remote.endpoint.as_bytes(),
-                "wrong target"
-            );
-            socket.write_all(b"OD1").await?;
-            let mut magic = [0; 4];
-            socket.read_exact(&mut magic).await?;
-            ensure!(magic == tunnel::NATIVE_MAGIC, "missing native header");
-            let header: NativeTunnel =
-                tunnel::read_frame(&mut socket, tunnel::HEADER_LIMIT).await?;
-            header.validate()?;
-            ensure!(
-                header.source == source && header.target == MemberRef::from(&remote),
-                "wrong binding"
-            );
-            let stream = tls.accept(socket, &source).await?;
-            let handler = SnapshotHandler::new(ReadOnlySnapshot {
-                device_status: json!({"platform":"fixture"}),
-                capabilities: vec![json!({"id":"device.status"})],
-            });
-            let dispatcher = Arc::new(Dispatcher::new("fixture".into(), Arc::new(handler))?);
+            let mut tasks = Vec::new();
+            // One session for reads, one for screen operations.
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await?;
+                let mut header = [0; 104];
+                socket.read_exact(&mut header).await?;
+                ensure!(
+                    matches!(&header[..4], b"WVN1" | b"WVH1")
+                        && &header[36..100] == remote.endpoint.as_bytes(),
+                    "wrong target"
+                );
+                socket.write_all(b"OD1").await?;
+                let mut magic = [0; 4];
+                socket.read_exact(&mut magic).await?;
+                ensure!(magic == tunnel::NATIVE_MAGIC, "missing native header");
+                let header: NativeTunnel =
+                    tunnel::read_frame(&mut socket, tunnel::HEADER_LIMIT).await?;
+                header.validate()?;
+                ensure!(
+                    header.source == source && header.target == MemberRef::from(&remote),
+                    "wrong binding"
+                );
+                let stream = tls.accept(socket, &source).await?;
+                tasks.push(tokio::spawn(rpc::serve(stream, dispatcher.clone(), trust.clone())));
+            }
             // The next request after local retirement must dial again.
-            let task = tokio::spawn(rpc::serve(stream, dispatcher, trust));
             let (mut next, _) = listener.accept().await?;
             next.read_exact(&mut [0; 104]).await?;
             next.write_all(b"E00").await?;
@@ -355,24 +405,25 @@ mod tests {
             accepted.send(())?;
             // Retirement must close the socket without waiting for an ACK.
             assert_eq!(stalled.read(&mut [0; 1]).await?, 0);
-            let _ = task.await;
+            for task in tasks { let _ = task.await; }
             Ok::<_, anyhow::Error>(())
         });
         let pool = Sessions::default();
-        let read = |id: &str, generation: &str| {
+        let call = |id: &str, generation: &str, operation: Value| {
             let mut trace = Timing::new();
             let result = pool.request(
                 state,
                 &target,
                 generation,
                 id,
-                json!({"method":"capabilities.list"}),
+                operation,
                 &mut trace,
                 || Ok(()),
             );
             let info = trace.finish(&result);
             (result, info)
         };
+        let read = |id: &str, generation: &str| call(id, generation, json!({"method":"capabilities.list"}));
         let barrier = std::sync::Barrier::new(4);
         let attempts = std::thread::scope(|scope| {
             let barrier = &barrier;
@@ -398,6 +449,15 @@ mod tests {
         second?;
         assert_eq!(warm["rpc_reused"], true);
         assert!(warm["stages_us"].get("broker").is_none());
+        // A screen operation never waits for the read lane, but the next one
+        // continues on the finished session instead of repeating TLS.
+        let (opened, trace) = call("open", "one",
+            json!({"method":"android","operation":{"method":"android.control.open"}}));
+        assert_eq!(trace["rpc_reused"], false);
+        let (closed, trace) = call("close", "one", json!({"method":"android","operation":{
+            "method":"android.control.close","session_id":opened?["session_id"]}}));
+        closed?;
+        assert_eq!(trace["rpc_reused"], true);
         pool.forget(Some(&target.endpoint));
         let (third, failed) = read("third", "two");
         assert!(third.is_err());
@@ -431,5 +491,14 @@ mod tests {
         assert!(short_read(&RpcOperation::Android {
             operation: AndroidOperation::Status
         }));
+        assert!(screen_operation(&RpcOperation::Android {
+            operation: AndroidOperation::Close {
+                session_id: "x".into()
+            }
+        }));
+        assert!(!screen_operation(&RpcOperation::Android {
+            operation: AndroidOperation::Status
+        }));
+        assert!(!screen_operation(&RpcOperation::DeviceStatus));
     }
 }

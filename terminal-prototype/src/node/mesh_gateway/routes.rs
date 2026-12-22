@@ -110,7 +110,9 @@ impl Routes {
     fn update(&self, key: &str, change: impl FnOnce(&mut Sample, u64) -> bool) {
         let Ok(lock) = OpenOptions::new().create(true).truncate(false).read(true).write(true)
             .open(self.file.with_extension("lock")) else { return };
-        if lock.try_lock().is_err() { return; }
+        // Other tests start processes, which briefly inherit this descriptor.
+        let held = if cfg!(test) { lock.lock().is_ok() } else { lock.try_lock().is_ok() };
+        if !held { return; }
         let time = now();
         let mut history = self.load(time);
         if !change(history.paths.entry(key.into()).or_default(), time) { return; }

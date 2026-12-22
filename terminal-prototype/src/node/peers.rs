@@ -100,6 +100,7 @@ pub struct Peers {
     native_sessions: crate::storage::native_client::Sessions,
     inner: Mutex<Registry>,
     pool: Pool,
+    spares: ssh::Spares,
     tunnels: Mutex<ssh::Tunnels>,
     stopped: AtomicBool,
     probes_done: Condvar,
@@ -508,6 +509,7 @@ impl Peers {
             port,
             ssh,
             native_probe: OnceLock::new(),
+            spares: Default::default(),
             native_sessions: Default::default(),
             inner: Mutex::new(Registry {
                 suspended: false,
@@ -669,6 +671,7 @@ impl Peers {
     fn remove_projected(&self, reg: &mut Registry, id: &str) {
         let Some(old) = reg.pairs.shift_remove(id) else { return; };
         self.pool.forget(Some(id));
+        self.spares.forget(Some(id));
         self.native_sessions.forget(Some(id));
         lock(&self.tunnels).forget(Some(id));
         if old.entry["mesh_incarnation"].is_null() {
@@ -690,6 +693,7 @@ impl Peers {
         reg.pairs.retain(|_, p| p.entry["mesh_incarnation"].is_null());
         reg.check_member_files = true;
         self.pool.forget(None);
+        self.spares.forget(None);
         self.native_sessions.forget(None);
         lock(&self.tunnels).forget(None);
         if let Err(error) = reg.write_devices(&self.state) {
@@ -895,6 +899,7 @@ impl Peers {
 
     pub fn tick(self: &Arc<Self>, local: &Value) -> Result<()> {
         self.pool.reap();
+        self.tend_spares();
         let mut reg = lock(&self.inner);
         reg.local(local, &self.state)?;
         if reg.suspended { return Ok(()); }
@@ -1205,6 +1210,7 @@ impl Peers {
 
     fn revoke(&self, id: &str, user: &str) -> Result<()> {
         self.pool.forget(Some(id));
+        self.spares.forget(Some(id));
         self.native_sessions.forget(Some(id));
         lock(&self.tunnels).forget(Some(id));
         match fs::remove_file(self.state.join(format!("peer-{id}-{user}.conf"))) {
@@ -1215,6 +1221,7 @@ impl Peers {
     pub fn close(&self) {
         self.stopped.store(true, Ordering::Release);
         self.pool.close();
+        self.spares.close();
         self.native_sessions.forget(None);
         lock(&self.tunnels).forget(None);
         // Wait until interrupted legacy SSH children and their proxies have
