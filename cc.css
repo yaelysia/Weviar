@@ -134,6 +134,8 @@ html.cc-classic{
 .cc-classic .copy-button .icon{width:15px;height:15px}
 .cc-classic .icon-button.copied{color:var(--green);opacity:1}
 .cc-classic .chat .message.user{margin-left:auto;width:fit-content;max-width:88%}
+.cc-classic .chat .native-notice{display:flex;align-items:center;gap:12px;color:var(--muted);font-size:13px;line-height:1.6;margin:14px 0;overflow-wrap:anywhere}
+.cc-classic .chat .native-notice::after{content:"";flex:1;border-top:1px solid var(--line)}
 .cc-classic .chat .user .author{justify-content:flex-end;margin:0 3px 4px}
 .cc-classic .chat .user .body{background:#eeebe3;padding:12px 18px;border-radius:17px 4px 17px 17px;color:#312f29}
 .cc-classic .message .body :is(h1,h2,h3,h4){line-height:1.5;margin:22px 0 8px;color:var(--ink)}
@@ -153,9 +155,6 @@ html.cc-classic{
 .cc-classic .chat .tool-group{width:fit-content;max-width:100%;margin:0 0 20px;border:0;color:var(--muted);font-size:13px}
 .cc-classic .chat .tool-group summary{padding:4px 9px;overflow-wrap:anywhere;background:#f2f0ea;border-radius:7px}
 .cc-classic .chat .tool-group .message.tool{margin:3px 0;font-size:13px;color:#635e52}
-.cc-classic .event-summary{white-space:normal;font-size:14px}
-.cc-classic .event-summary summary{cursor:pointer}
-.cc-classic .chat .event-summary pre{font:13px/1.7 Consolas,monospace;white-space:pre-wrap}
 .cc-classic .chat .message.event{font-size:13px;margin-bottom:14px;color:#7d4e24;border-left-color:#bf8550}
 .cc-classic #jump-latest{grid-area:1/1;align-self:end;justify-self:center;z-index:2;margin-bottom:12px;
     background:var(--panel);border-radius:24px;box-shadow:0 2px 10px #3a29151a}

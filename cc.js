@@ -140,7 +140,12 @@ function sessionButton(row,detail=false,running=false){
     if(running){
         const name=projects.find(p=>p.id===id)?.name||row.cwd||id;
         const status=({busy:'处理中',idle:'空闲',waiting:'等待操作'})[row.status]||'运行中';
+        const version=row.cli_version?'CLI '+row.cli_version+(row.cli_target?' → '+row.cli_target+' 待切换':''):'';
         caption.append(node('small','',name+' · '+status+' · '+row.session_id.slice(0,6)));
+        if(version){
+            caption.append(node('small','',version));
+            b.title+='\n'+version;
+        }
         b.dataset.status=row.status||'running';
     }else if(detail)caption.append(node('small','',row.cwd||row.session_id));
     b.append(node('i','session-dot'+(running||row.alive?' running':'')),caption);
@@ -323,15 +328,18 @@ async function flushInput(queue){
             const {data,group,afterPause}=queue.pending.shift();
             const quiet=performance.now()-queue.lastKeyAt>48;
             const preview=queue.pending.length===0 && (afterPause || quiet || (group && group!=='text'));
-            const delivery=terminalApi(queue.target,'write',{data});
+            const delivery=terminalApi(queue.target,'write',preview?{data,preview:revision}:{data});
             if(preview){
                 // Give the native TUI one paint, then read while the write
                 // acknowledgement travels back. Bursts prioritize queued input.
                 inputUntil=performance.now()+200;
                 refreshScreen(24);
             }else inputUntil=0;
-            await delivery;
-            if(opened===queue.target)refreshScreen();
+            const result=await delivery;
+            if(opened===queue.target){
+                const painted=paintFrame(queue.target,result?.preview);
+                if(!painted)refreshScreen();
+            }
         }
     }catch(e){
         if(opened===queue.target)toast('输入交付未确认，请核对终端内容。'+e.message);
@@ -370,6 +378,14 @@ function refreshScreen(delay=0){
     if(performance.now()+delay<nextScreenAt)scheduleScreen(delay);
 }
 document.addEventListener('visibilitychange',()=>{if(opened)refreshScreen()});
+function paintFrame(target,frame){
+    if(!frame||target!==opened||typeof frame.screen!=='string'||!Number.isInteger(frame.revision)
+            ||revision!==null&&frame.revision<=revision)return false;
+    revision=frame.revision;
+    if(term.cols!==frame.cols||term.rows!==frame.rows)term.resize(frame.cols,frame.rows);
+    term.write(frame.screen,()=>{if(opened===target&&revision===frame.revision)observeFrame(frame)});
+    return true;
+}
 async function pollScreen(){
     let target=opened;
     const started=performance.now();
@@ -403,12 +419,9 @@ async function pollScreen(){
                     run(listHistory)();run(refreshRunning)();refreshNotifications();
                 }else if(connecting){connecting=false;setControls()}
                 if(frame.ended){endChat();run(listHistory)();run(refreshRunning)()}
-                else if(frame.revision!==revision && typeof frame.screen==='string'){
-                    revision=frame.revision;
+                else if(paintFrame(target,frame)){
                     delay=$('native-panel').inert?200:32;
-                    if(term.cols!==frame.cols||term.rows!==frame.rows)term.resize(frame.cols,frame.rows);
-                    term.write(frame.screen,()=>{if(opened===target)observeFrame(frame)});
-                }else observeFrame(frame);
+                }else if(frame.revision===revision)observeFrame(frame);
             }
         }
         if(performance.now()<inputUntil)delay=Math.max(0,32-(performance.now()-started));

@@ -132,6 +132,13 @@ def _chat_rows(raw, sid, position, inherited=()):
         return []
     if 'uuid' not in row:
         row['uuid'] = str(position)
+    if row['type']=='user':
+        import native_features
+        text = content if isinstance(content,str) else (
+            content[0].get('text') if len(content)==1 and isinstance(content[0],dict) else None)
+        notice = native_features.native_notice(row,text if isinstance(text,str) else '')
+        if notice is not None:
+            return [{'id':row['uuid']+':notice','kind':'notice','text':notice}] if notice else []
     messages = sessions.message_rows([row])
     if isinstance(content,list) and any(not isinstance(block,dict) for block in content):
         print(f'跳过无效的消息块 {sid[:8]}@{position}',file=sys.stderr)
@@ -139,6 +146,13 @@ def _chat_rows(raw, sid, position, inherited=()):
         if item['kind']=='user':
             item['position'] = position
             item['text'] = _PASTED_CONTENT.sub(r'\2',item['text'])
+            if item['text'].startswith('GitHub 事件通知。'):
+                try:
+                    event = json.loads(item['text'].partition('\n')[2])
+                except ValueError:
+                    continue
+                if isinstance(event,dict) and all(event.get(k) for k in ('repo','event','watch_id','delivery_id')):
+                    item['kind'] = 'github'
     return messages
 
 
@@ -305,7 +319,8 @@ def input_confirmed(route, sid, cursor, text, *, notification=False):
     if notification:
         cursor['source'] = parts[-1].source
     for end,rows in _forward_rows(parts,cursor['after']):
-        if any(item['kind']=='user' and item['text'].strip()==text.strip() for item in rows):
+        if any((item['kind']=='user' or (notification and item['kind']=='github'))
+               and item['text'].strip()==text.strip() for item in rows):
             return True
         if notification:
             cursor['after'] = end
@@ -626,6 +641,95 @@ def binding_project(info, marker, projects):
     return project
 
 
+def cli_update():
+    root = os.environ.get('WEVIA_NODE_STATE_DIR')
+    if root:
+        job = wb.read(Path(root)/'management-jobs/claude-code/status.json', {})
+        if (isinstance(job,dict) and job.get('action') == 'update' and job.get('phase') == 'complete'
+                and job.get('id') and isinstance(job.get('version'),str)
+                and re.fullmatch(r'\d+\.\d+\.\d+(?: \(Claude Code\))?', job['version'])):
+            return job['id'], job['version'].split()[0]
+
+
+def older_cli(worker, update):
+    version = worker.get('version') or ''
+    if update and re.fullmatch(r'\d+\.\d+\.\d+', version):
+        return tuple(map(int, version.split('.'))) < tuple(map(int, update[1].split('.')))
+    return False
+
+
+def apply_cli_update(info, update):
+    """Switch the actual worker once. Never stop a PTY or replay a launch prompt."""
+    if not update or not info.get('pid'):
+        return
+    owner = foreground(info['pid'])
+    if owner.get('sessionId') != info['session'] or not marker_is_live(owner):
+        return
+    worker = execution_marker(info, owner)
+    if not older_cli(worker, update) or worker.get('status') != 'idle':
+        return
+    run = Path(info['run'])
+    receipt = run/'cli-switch.json'
+    sid = worker['sessionId']
+    attempt = {'update':update[0], 'session':sid}
+    if wb.read(receipt, {}) == attempt:
+        return
+    cli, prefix = cli_command()
+    # A native installation points at a versioned binary. Do not execute an
+    # arbitrary shell wrapper, a pinned older CLI or a different installation.
+    if prefix or cli.name.removesuffix('.exe') != update[1]:
+        return
+    job = owner.get('parkedJobId')
+    if job:
+        if job != sid[:8] or not re.fullmatch('[a-f0-9]{8}', job):
+            return
+        state = wb.read(marker_dir().parent/'jobs'/job/'state.json', {})
+        active = state.get('inFlight') or {}
+        if (state.get('sessionId') != sid or active.get('queued')
+                or set(active.get('kinds') or ()) - {'mcp_task','session_cron'}
+                or (active.get('tasks') and not active.get('kinds'))):
+            return
+    elif sys.platform not in ('linux','darwin') or tuple(map(int,worker['version'].split('.'))) < (2,1,288):
+        return
+    path = transcript(info['route'],sid)
+    if not path:
+        return
+    stat = path.stat()
+    if not _message_ids(path,sid,log_source(stat),stat.st_size,stat.st_mtime_ns):
+        return
+    with wb.session_start_lock('interactive:' + info['session']):
+        if wb.read(receipt,{}) == attempt or cli_update() != update:
+            return
+        identity = write_identity(info)
+        if identity.task_session != sid or identity.worker_pid != worker['pid'] or identity.parked_job != job:
+            return
+        limit = run_event(info,'limit.json')
+        if limit and wb.read(run/'handled.json',{}).get('id') != limit['id']:
+            return
+        if notification_status(info['route'],info['session'])['pending']:
+            return
+        frame = rpc('cc-screen',info['terminal'])
+        if not automatic_prompt(info,frame) or write_identity(info) != identity:
+            return
+        if not job:
+            # Only use the native command when the installed CLI advertises
+            # restart in its footer. Never infer support from chat text.
+            footer = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', frame['screen']).rsplit('❯',1)[-1]
+            if not re.search(r'Update installed\s*·\s*(?:/restart|Restart to update)',footer,re.I):
+                return
+        latest = path.stat()
+        if (not os.path.samestat(stat,latest) or latest.st_size != stat.st_size
+                or latest.st_mtime_ns != stat.st_mtime_ns or cli_command() != (cli,prefix)):
+            return
+        # Persist before invoking Claude. A lost response must not restart it twice.
+        bridge.save(receipt,attempt)
+        if job:
+            subprocess.run([str(cli),'respawn',job],cwd=identity.cwd,timeout=20,check=True,
+                           stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        else:
+            rpc('cc-write',info['terminal'],b'/restart\r')
+
+
 def running_sessions():
     """Report sessions that can reattach to an existing PTY without launching Claude."""
     home = Path(environment()['WORKBENCH_TERMINAL_HOME'])
@@ -634,6 +738,7 @@ def running_sessions():
     terminals = terminal_entries()
     projects = {row['id']:row['workspace'] for row in wb.read(wb.STATE/'projects.json', {}).get('projects',[])}
     active = {}
+    update = cli_update()
     for path in binding_paths():
         info = wb.read(path, {})
         entry = registered_terminal(info,terminals)
@@ -647,8 +752,10 @@ def running_sessions():
         if project not in projects:
             continue
         route = sessions.runtime(project,sid)
+        worker = execution_marker(info,marker)
         active[project,sid] = {'project':project,'session_id':sid,'terminal':entry['id'],'cwd':marker.get('cwd') or projects[project],
-                               'title':sessions.title(route) if route else sid,'status':execution_marker(info,marker).get('status')}
+                               'title':sessions.title(route) if route else sid,'status':worker.get('status'),
+                               'cli_version':worker.get('version'),'cli_target':update[1] if older_cli(worker,update) else None}
     return list(active.values())
 
 
@@ -850,6 +957,27 @@ def open_session(project, identifier, fresh, rows, cols, *, continuation=None, t
         return info
 
 
+def _with_preview(info, value, result):
+    """Piggyback the first changed frame. A failed preview never invalidates input."""
+    revision = value.get('preview')
+    if type(revision) is not int or not isinstance(result,dict) or not result.get('accepted'):
+        return result
+    try:
+        for delay in (0.012,0.018):
+            time.sleep(delay)
+            frame = rpc('cc-screen',info['terminal'],{'revision':revision})
+            if frame.get('ended'):
+                break
+            if frame.get('screen') is not None:
+                if foreground(info['pid']).get('sessionId') == info['session']:
+                    frame['prompt_ready'] = prompt_ready(frame['screen'])
+                    return {**result,'preview':frame}
+                break
+    except (RuntimeError,ValueError,OSError,subprocess.SubprocessError):
+        pass
+    return result
+
+
 def operate(project, value):
     route = sessions.resolve(project, value.get('session'), require=True)
     with wb.session_start_lock('interactive:' + wb.state(route)['session_id']):
@@ -887,7 +1015,7 @@ def operate(project, value):
         if action == 'review-notification':
             return review_notification(actual,value)
         if action == 'message':
-            return submit_message(actual,value.get('text'))
+            return _with_preview(actual,value,submit_message(actual,value.get('text')))
         if action == 'resize':
             return rpc('cc-size', key, {'rows':value.get('rows'),'cols':value.get('cols')})
         if action == 'attachment':
@@ -919,7 +1047,7 @@ def operate(project, value):
             bridge.save(Path(info['run'])/'input.json', {'at':time.time()})
             if action == 'stop':
                 return rpc('cc-stop', key)
-            return rpc('cc-write', key, data.encode())
+            return _with_preview(actual,value,rpc('cc-write',key,data.encode()))
         raise ValueError('未知终端操作')
 
 
@@ -1184,6 +1312,7 @@ def monitor():
         while True:
             try:
                 paths=binding_paths()
+                update=cli_update()
             except Exception as exc:
                 print('额度续接列表：'+type(exc).__name__,file=sys.stderr,flush=True)
                 paths=()
@@ -1192,8 +1321,9 @@ def monitor():
                     info = wb.read(path,{})
                     if info.get('terminal'):
                         resume_limit(info['route'], info)
+                        apply_cli_update(info,update)
                 except Exception as exc:
-                    print(f'额度续接 {path.parent.name}：{type(exc).__name__}',file=sys.stderr,flush=True)
+                    print(f'会话维护 {path.parent.name}：{type(exc).__name__}',file=sys.stderr,flush=True)
             time.sleep(15)
     threading.Thread(target=poll, name='claude-terminal-quota', daemon=True).start()
     threading.Thread(target=events, name='claude-terminal-github', daemon=True).start()

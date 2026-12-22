@@ -577,7 +577,6 @@ def _worker(config):
             return value
         context = current_project()
         extra_dirs = projects.native_dirs(context)
-        prompt = prompt + '\n\n' + projects.render(context)
     (control / 'system.md').write_text(prompt, encoding='utf-8')
     cli = os.environ.get('WEVIA_CLAUDE_CLI') or shutil.which('claude') or str(Path.home() / '.local/bin/claude')
     args = [cli, '-p', '--input-format', 'stream-json',
@@ -638,8 +637,11 @@ def _worker(config):
                 child.stdin.write((json.dumps(message,ensure_ascii=False)+'\n').encode())
                 child.stdin.flush()
             hooks={};active_tasks=set();task_tools={};turn_active=False
+            delivered_project = None
             def lifecycle(event):
-                nonlocal turn_active
+                nonlocal turn_active, delivered_project
+                if event.get('type')=='system' and event.get('subtype')=='compact_boundary':
+                    delivered_project = None
                 request=event.get('request',{})
                 callback=request.get('callback_id','')
                 if event.get('type')=='control_request' and request.get('subtype')=='hook_callback' and callback.startswith('wb-sync-'):
@@ -673,9 +675,11 @@ def _worker(config):
                             state['phase']='waiting_sync';continue
                         turn_active=True;state['phase']='working'
                         if binding:
-                            context = current_project()
-                            response = {'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit',
-                                                               'additionalContext': projects.render(context)}}
+                            fragment = projects.render(current_project())
+                            if fragment != delivered_project:
+                                response = {'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit',
+                                                                   'additionalContext': fragment}}
+                                delivered_project = fragment
                     # Stop hooks are acknowledged promptly. Release at result,
                     # after the native stop-hook sequence actually finishes.
                     write({'type':'control_response','response':{'subtype':'success','request_id':identifier,'response':response}})

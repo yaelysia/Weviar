@@ -261,6 +261,69 @@ class TerminalReattachment(unittest.TestCase):
             wb.bridge.save(path,{**wb.read(path),key:self.background[:8],'status':'busy' if pid==302 else 'idle'})
         return new
 
+    def update_fixture(self):
+        self.delivery_fixture(0)
+        self.append_native('saved')
+        path=self.markers/f'{self.pid}.json'
+        wb.bridge.save(path,{**wb.read(path),'version':'2.1.300'})
+        node=self.workspace.parent/'node'
+        self.update_path=node/'management-jobs/claude-code/status.json'
+        wb.bridge.save(self.update_path,dict(action='update',phase='complete',id='fixture',version='2.1.301 (Claude Code)'))
+        self.cli=self.workspace.parent/'versions/2.1.301'
+        for ctx in (patch.dict(cc.os.environ,WEVIA_NODE_STATE_DIR=str(node)),
+                    patch.object(cc,'cli_command',return_value=(self.cli,[]))):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        return wb.read(cc.record(self.route))
+
+    def test_update_respawns_only_idle_linked_worker_once_and_keeps_watch(self):
+        info=self.update_fixture()
+        self.park_session()
+        child=self.markers/'302.json'
+        job=self.background[:8]
+        wb.bridge.save(child,{**wb.read(child),'version':'2.1.300'})
+        wb.bridge.save(self.markers.parent/'jobs'/job/'state.json',dict(sessionId=self.background))
+        with patch.object(cc.subprocess,'run') as respawn:
+            cc.apply_cli_update(info,cc.cli_update())
+            respawn.assert_not_called()
+            wb.bridge.save(child,{**wb.read(child),'status':'idle'})
+            job_path=self.markers.parent/'jobs'/job/'state.json'
+            wb.bridge.save(job_path,dict(sessionId=self.background,inFlight={'tasks':1,'kinds':['shell']}))
+            cc.apply_cli_update(info,cc.cli_update())
+            respawn.assert_not_called()
+            wb.bridge.save(job_path,dict(sessionId=self.background,inFlight={'tasks':3,'kinds':['mcp_task']}))
+            with patch.object(cc,'notification_status',return_value={'pending':1}):
+                cc.apply_cli_update(info,cc.cli_update())
+            respawn.assert_not_called()
+            cc.apply_cli_update(info,cc.cli_update())
+            cc.apply_cli_update(info,cc.cli_update())
+            respawn.assert_called_once()
+            self.assertEqual(respawn.call_args.args[0],[str(self.cli),'respawn',job])
+            self.assertEqual(self.sent,[])
+            self.assertEqual(cc.notification_status(self.route,self.foreground)['listening'],1)
+            self.assertEqual(wb.read(cc.record(self.route)),info)
+            wb.bridge.save(child,{**wb.read(child),'version':'2.1.301'})
+            self.assertFalse(cc.older_cli(cc.execution_marker(info,cc.foreground(self.pid)),cc.cli_update()))
+
+    def test_update_requires_native_restart_offer_empty_prompt_and_current_receipt(self):
+        info=self.update_fixture()
+        update=cc.cli_update()
+        offer='Update installed · Restart to update'
+        with patch.object(cc.sys,'platform','linux'),patch.object(cc,'rpc') as rpc:
+            for screen in (offer+'\n─────\n❯\n─────','─────\n❯ draft\n─────\n'+offer):
+                rpc.return_value={'screen':screen}
+                cc.apply_cli_update(info,update)
+            self.assertFalse(any(call.args[0]=='cc-write' for call in rpc.call_args_list))
+            rpc.return_value={'screen':'─────\n❯\n─────\n'+offer}
+            wb.bridge.save(self.update_path,{**wb.read(self.update_path),'phase':'error'})
+            cc.apply_cli_update(info,update)
+            self.assertIsNone(cc.cli_update())
+            wb.bridge.save(self.update_path,{**wb.read(self.update_path),'phase':'complete'})
+            cc.apply_cli_update(info,update)
+            cc.apply_cli_update(info,update)
+            self.assertEqual([call.args for call in rpc.call_args_list if call.args[0]=='cc-write'],
+                             [('cc-write',self.terminal,b'/restart\r')])
+
     def test_parked_child_opens_original_terminal_and_blocks_duplicate_after_foreground_exit(self):
         info=self.reopen()
         self.append_native('原记录')
@@ -353,6 +416,7 @@ class TerminalReattachment(unittest.TestCase):
         self.tick(180)
         self.assertEqual(store.owner_status(self.watch)['delivered'],1)
         self.assertEqual(len(self.sent),1)
+        self.assertEqual(cc.chat_page(self.project,self.foreground)['messages'][-1]['kind'],'github')
 
     def test_unrelated_job_cannot_supply_status_or_messages_via_one_sided_link(self):
         info=self.reopen()
@@ -936,6 +1000,33 @@ class TerminalReattachment(unittest.TestCase):
                 self.assertFalse(cc.automatic_prompt(info,frame))
                 self.assertFalse(self.command('message',text='保留草稿')['accepted'])
                 rpc.assert_called_once_with('cc-screen',self.terminal)
+
+    def test_native_housekeeping_is_not_human_chat_or_a_delivery_receipt(self):
+        self.append_native('真实文字')
+        first=cc.chat_page(self.project,self.foreground)
+        cursor={'source':first['source'],'after':first['after']}
+        self.append_native('内部压缩内容',isCompactSummary=True,isVisibleInTranscriptOnly=True)
+        self.append_native('<command-name>/model</command-name><command-message>model</command-message><command-args></command-args>')
+        self.append_native('<local-command-stdout>Set model to \x60Opus 5.6\x60 and saved as your default for new sessions</local-command-stdout>')
+        self.append_native('<task-notification><task-id>x</task-id><status>completed</status><result>secret</result></task-notification>',origin={'kind':'task-notification'})
+        self.append_native('<task-notification><summary>cannot follow</summary></task-notification>',origin={'kind':'task-notification'})
+        quote='<task-notification><task-id>sample</task-id></task-notification>'
+        self.append_native(quote,origin={'kind':'human'})
+        rows=cc.chat_page(self.project,self.foreground,**cursor)['messages']
+        self.assertEqual([(r['kind'],r['text']) for r in rows],[
+            ('notice','上下文已压缩'),('notice','模型已切换为 Opus 5.6'),
+            ('notice','暂时无法跟踪后台任务，Claude 会继续检查'),('user',quote)])
+        self.assertEqual(cc.chat_page(self.project,self.foreground)['messages'][1:],rows)
+        self.assertFalse(cc.input_confirmed(self.project,self.foreground,cursor,'内部压缩内容'))
+
+    def test_native_write_returns_first_paint_and_never_retries_input_on_preview_failure(self):
+        self.reopen()
+        with patch.object(cc,'rpc',side_effect=[{'accepted':True},{'screen':None},
+                {'revision':8,'screen':'Select model'},{'accepted':True},RuntimeError('lost preview')]) as rpc:
+            result=self.command('write',data='\x1b[A',preview=7)
+            self.assertEqual(result['preview']['revision'],8)
+            self.assertEqual(self.command('write',data='\r',preview=8),{'accepted':True})
+            self.assertEqual([c.args[2] for c in rpc.call_args_list if c.args[0]=='cc-write'],[b'\x1b[A',b'\r'])
 
     def test_chat_submits_one_paste_only_at_an_empty_native_prompt(self):
         self.info=self.reopen()

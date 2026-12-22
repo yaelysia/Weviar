@@ -399,7 +399,7 @@ fn execute(host: &mut impl Host, op: &Operation, args: &Map<String,Value>) -> Re
 }
 
 pub(crate) fn panel_codex(host: &mut impl Host, id: &str, args: &Value) -> Result<Value,String> {
-    if !matches!(id,"agent.codex.sessions"|"agent.codex.history"|"agent.codex.submit"|"agent.codex.models") {
+    if !matches!(id,"agent.codex.sessions"|"agent.codex.history"|"agent.codex.submit"|"agent.codex.models"|"agent.codex.limits") {
         return Err("未知 Codex 操作".into());
     }
     execute(host,find(id)?,args.as_object().ok_or("Codex 参数无效")?)
@@ -509,6 +509,7 @@ mod tests {
             ("agent.codex.sessions", json!({"device":"local","owner_account":"fixture","query":"reply"})),
             ("agent.codex.history", json!({"device":"local","owner_account":"fixture","thread_id":"thread","limit":5})),
             ("agent.codex.models", json!({"device":"local","owner_account":"fixture"})),
+            ("agent.codex.limits", json!({"device":"local","owner_account":"fixture"})),
         ] {
             let result=panel_codex(&mut Fake,id,&args).unwrap();
             assert_eq!(result,call("call_capability",json!({"id":id,"arguments":args})).unwrap());

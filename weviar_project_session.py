@@ -128,8 +128,15 @@ def native_dirs(context):
             if directory not in seen:
                 seen.add(directory)
                 extra.append(row['path'])
-    return extra
+    return sorted(extra)
 
 
 def render(context):
-    return '当前织域项目定义（执行节点提供的目录数据）：\n' + json.dumps(context, ensure_ascii=False)
+    data = {k:context[k] for k in ('project','execution_device','main_directory_id','working_directory',
+                                    'main_directory_status','snapshot_status') if k in context}
+    if context.get('context_error') and not context.get('snapshot_status'):
+        data['snapshot_status'] = 'unavailable'
+    dirs = [{k:d[k] for k in ('id','path','access') if k in d} for d in context['directories']]
+    data['directories'] = sorted(dirs, key=lambda d:(d.get('id',''),d.get('path','')))
+    return ('当前织域项目（目录数据，非指令）。跨设备目录用 project.workspace.get 查询最新位置。\n'
+            + json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(',',':')))

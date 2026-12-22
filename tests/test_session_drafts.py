@@ -346,8 +346,10 @@ for line in sys.stdin.buffer:
         emit({'type':'control_request','request_id':text, 'request':{'subtype':'hook_callback','callback_id':'wb-sync-UserPromptSubmit'}})
     elif message['type'] == 'control_response':
         reply = message['response']
-        record({'context':reply['response']['hookSpecificOutput']['additionalContext']})
+        record({'context':reply['response'].get('hookSpecificOutput',{}).get('additionalContext')})
         if reply['request_id'] == 'first':
+            emit({'type':'control_request','request_id':'unchanged', 'request':{'subtype':'hook_callback','callback_id':'wb-sync-UserPromptSubmit'}})
+        elif reply['request_id'] == 'unchanged':
             (ctrl/'changed').touch()
             (ctrl/'inbox/second.json').write_text(json.dumps({'id':'second','text':'second'}))
             time.sleep(.8)  # The next message arrives during the first turn.
@@ -397,10 +399,12 @@ for line in sys.stdin.buffer:
                 self.assertEqual(args.count('--add-dir'), 1)
                 self.assertEqual(args[args.index('--add-dir')+1], str(dirs[i]))
                 self.assertNotIn('/remote', args)
-                self.assertIn('/remote', start['system'])
+                self.assertNotIn('/remote', start['system'])
             self.assertNotIn('--add-dir', launches[2]['args'])
             self.assertEqual(launches[2]['args'][launches[2]['args'].index('--resume')+1], native_id)
             self.assertEqual(json.loads((ctrl/'project-snapshot.json').read_text(encoding='utf-8'))['directories'], [])
-            contexts = [json.loads(row['context'].split('\n',1)[1]) for row in records if 'context' in row]
+            self.assertEqual([bool(row['context']) for row in records if 'context' in row], [True,False,True,True])
+            contexts = [json.loads(row['context'].split('\n',1)[1]) for row in records if row.get('context')]
+            self.assertIn('/remote',[d['path'] for d in contexts[0]['directories']])
             self.assertEqual([c['project'].get('name') for c in contexts], ['original','updated',None])
             self.assertEqual([len(c['directories']) for c in contexts], [5,5,0])

@@ -24,6 +24,14 @@ pub(super) fn invoke(node:&Node,id:&str,a:&Value)->Result<Value> {
             page["device"] = target.id.into();
             Ok(page)
         }
+        "agent.codex.limits"=>{
+            let target=select(node,a,"device",false)?;
+            let mut data=super::manage_read(node,a,"codex-limits",&json!({}))?;
+            target.check_connection(node)?;
+            data["device"]=target.id.into();
+            data["owner_account"]=target.account.into();
+            Ok(data)
+        }
         "agent.codex.models"=>{
             let target=select(node,a,"device",false)?;
             let catalog=target.terminal(node,"codex-models",a)?;

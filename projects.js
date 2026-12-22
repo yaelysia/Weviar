@@ -44,6 +44,12 @@ const projectView = (() => {
     }
 
     function checked(target) {
+        if (target?.pickerSource) {
+            const source=snapshot.storage_devices?.find(s=>s.id===target.source);
+            if (!source || source.connection!==target.connection || currentScope()!==scope)
+                throw Error('目录所在设备已变化，请重新选择。');
+            return target;
+        }
         const current = target && bind(target.owner);
         if (!current || current.connection !== target.connection || currentScope() !== scope)
             throw Error('设备连接或成员身份已变更，请重新选择。');
@@ -84,7 +90,7 @@ const projectView = (() => {
             const p = catalog.projects.find(item=>item.id===e.p?.id);
             const d = p?.directories.find(item=>item.id===e.dir?.id);
             if ((e.p && !p) || (e.dir && !e.saving && (!sameMember(d,e.dir) || d.path!==e.dir.path)) ||
-                    (e.target && !bind(e.target.owner))) {
+                    (e.target && !e.choose && !bind(e.target.owner))) {
                 editing=null;
                 closeChanged(picker(),changed);
             }
@@ -102,17 +108,17 @@ const projectView = (() => {
 
     async function reload(force = false) {
         const stamp = listStamp();
-        if (!scope || (!force && (pending || (stamp === readStamp && Date.now() < nextRead)))) return;
+        if (!scope || (!force && (pending || (stamp === readStamp && Date.now() < nextRead)))) return pending;
         const ticket = ++readVersion;
         readStamp = stamp;
         // The shared panel stream publishes the project revision and device
         // changes. Keep a slower fallback for local filesystem availability,
         // a node restart, or older nodes without the revision field.
         nextRead = Date.now() + (Number.isSafeInteger(snapshot.mesh?.projects_revision) ? 30000 : 6000);
-        pending = ticket;
         field('project-refresh').disabled = true;
         try {
-            const value = await api({action:'project-list'});
+            pending = api({action:'project-list'});
+            const value = await pending;
             if (ticket !== readVersion || currentScope() !== scope) return;
             const signature = JSON.stringify(value);
             if (signature !== catalogStamp) pageStamp = '';
@@ -289,6 +295,7 @@ const projectView = (() => {
     }
 
     function renderPage() {
+        if (layout.active!==PROJECTS) return;
         const p = project(), mesh = snapshot?.mesh;
         const stamp = JSON.stringify([preferences.selected, listStamp(), mesh?.pending_sync, mesh?.error,
             snapshot?.local?.capabilities, snapshot?.peers?.map(r=>[r.result?.node?.capabilities,r.result?.route]), !!operation]);
@@ -341,11 +348,12 @@ const projectView = (() => {
         const e = editing;
         const ready = e && !e.reading && !e.saving && !!e.page && (e.page.native_path || e.page.path) === field('picker-path').value;
         field('picker-confirm').disabled = !ready || !e.page.native_path ||
-            (!e.p && !field('picker-name').value.trim());
+            (!e.choose && !e.p && !field('picker-name').value.trim());
         field('picker-up').disabled = !ready || e.page.parent === e.page.path;
         field('picker-mkdir').disabled = !ready || !e.page.native_path;
         field('picker-more').hidden = !ready || !e.page.next;
-        field('picker-device').disabled = field('picker-close').disabled = !!e?.saving;
+        field('picker-device').disabled = !!e?.choose || !!e?.saving;
+        field('picker-close').disabled = !!e?.saving;
         field('picker-jump').inert = field('picker-folders').inert = !!e?.saving;
     }
 
@@ -413,13 +421,20 @@ const projectView = (() => {
         browse(path ?? e.target?.start ?? '',false,!!path || e.target?.id===LOCAL);
     }
 
-    function openPicker(p, dir, preferredDevice) {
+    function openPicker(p, dir, preferredDevice, choose, target) {
         const initial = dir && available(dir) ? dir : null;
-        editing={p,dir,version:0};
-        field('picker-title').textContent=!p?'创建项目':dir?'修改目录':'添加目录';
-        field('picker-confirm').textContent=!p?'创建项目并登记':dir?'保存目录':'确认添加到项目';
-        field('picker-name-label').hidden=!!p;
+        editing={p,dir,version:0,choose};
+        field('picker-title').textContent=choose?'选择工作目录':!p?'创建项目':dir?'修改目录':'添加目录';
+        field('picker-confirm').textContent=choose?'使用此目录':!p?'创建项目并登记':dir?'保存目录':'确认添加到项目';
+        field('picker-name-label').hidden=!!p || !!choose;
         field('picker-name').value='';
+        if (choose) {
+            editing.target=target;
+            options(field('picker-device'),[[target.id,target.name]],target.id);
+            picker().showModal();
+            browse(target.start || '',false,target.id===LOCAL);
+            return;
+        }
         deviceOptions(field('picker-device'),initial?.device_id || preferredDevice || catalog.local_device_id);
         if (dir && !initial) {
             const select=field('picker-device');
@@ -462,6 +477,12 @@ const projectView = (() => {
         e.saving=true; pickerState();
         try {
             const t=checked(e.target), owner=t.owner;
+            if (e.choose) {
+                e.choose(e.page.native_path);
+                editing=null;
+                picker().close();
+                return;
+            }
             const payload={action:!e.p?'project-create':e.dir?'project-directory-update':'project-directory-add',
                 project_id:e.p?.id,directory_id:e.dir?.id,device_id:owner.device_id,member:owner.member,
                 incarnation:owner.incarnation,path:e.page.native_path,name:e.p?undefined:field('picker-name').value.trim()};
@@ -515,7 +536,7 @@ const projectView = (() => {
     async function readSessions(preserveSession = false) {
         const a=launching;
         if (!a || a.saving) return;
-        field('agent-project-write').checked=false;
+        if (!preserveSession) field('agent-project-write').value='auto_review';
         const previous = preserveSession ? field('agent-project-session').value : '';
         const ticket=++a.version;
         a.target=bind(device(field('agent-project-device').value));
@@ -619,7 +640,7 @@ const projectView = (() => {
             field('agent-project-error').textContent='请输入本轮指令。'; return;
         }
         // Keep the request ID on an uncertain reply until the submitted operation changes.
-        const write=codex && field('agent-project-write').checked;
+        const permissions=codex ? codexPermissions(field('agent-project-write').value) : {};
         const tab=codex?null:window.open('about:blank','_blank');
         if (tab) tab.opener=null;
         a.saving=true; sessionSettings();
@@ -630,7 +651,7 @@ const projectView = (() => {
             const projectRef={project_id:a.projectId,directory_id:id,working_directory:path,
                 member:main.member,incarnation:main.incarnation};
             if (!main.member || !main.incarnation) throw Error('主目录缺少成员身份，请刷新项目。');
-            const intent={main_directory:id,working_directory:path,session,task,...(codex?{write}:{})};
+            const intent={main_directory:id,working_directory:path,session,task,...permissions};
             const receipt=await agentReceipt([domain,a.projectId,a.target.id,main.member,main.incarnation,a.kind],intent);
             if (a!==launching || domain!==currentScope()) throw Error('派单目标已变化，请重新确认。');
             // Bind to the directory and enrollment that the user saw, just
@@ -638,7 +659,7 @@ const projectView = (() => {
             const t=checked(a.target);
             const value=await api({action:'node-manage',endpoint:t.id,connection:t.connection,
                 operation:codex?'project-codex-submit':'project-claude-open',
-                params:codex?{project:projectRef,arguments:{task,write,request_id:receipt.id,
+                params:codex?{project:projectRef,arguments:{task,...permissions,request_id:receipt.id,
                     skip_git_repo_check:true,...(session?{session:{action:'resume',task_id:session}}:{})}}:
                     {project:projectRef,session,request_id:receipt.id}});
             checked(a.target);
@@ -721,8 +742,7 @@ const projectView = (() => {
             field('agent-project-main').replaceChildren();
             readSessions();
         });
-        on('agent-project-session','change',()=>{field('agent-project-write').checked=false;sessionSettings();});
-        on('agent-project-main','change',()=>{field('agent-project-write').checked=false;});
+        on('agent-project-session','change',sessionSettings);
         on('agent-project-form','submit',startAgent);
         on('agent-project-add','click',()=>{
             const a=launching, p=catalog.projects.find(item=>item.id===a?.projectId);
@@ -757,7 +777,33 @@ const projectView = (() => {
         initialized=true;
     }
 
-    return {context, show() {
+    async function agentDirectories(target, current, choose) {
+        if (!initialized) init();
+        resetDomain();
+        if (choose) {
+            const id=target.local ? LOCAL : 'peer/'+target.device;
+            const entry=snapshot.storage_devices?.find(s=>s.id===id);
+            if (!entry || (!target.local && (!entry.connection || entry.connection!==target.connection)))
+                throw Error('该执行设备的存储暂不可用。');
+            if (!picker().open && current()) openPicker(null,null,null,choose,{
+                pickerSource:true,id:target.device,name:target.name,source:id,connection:entry.connection,
+                platform:entry.platform,start:entry.path});
+            return;
+        }
+        if (!scope) throw Error('请先加入织域。');
+        await reload();
+        if (!current()) return [];
+        if (!catalog) throw Error(field('project-error').textContent || '项目列表暂不可用。');
+        const id=target.local ? catalog?.local_device_id : target.device;
+        const bound=bind(device(id));
+        if (!bound || bound.id!==target.device || (!target.local && bound.connection!==target.connection))
+            throw Error('执行设备的目录暂不可用，请刷新设备。');
+        return catalog.projects.flatMap(p=>p.directories.filter(d=>d.device_id===id && available(d))
+            .map(d=>({name:p.name,project:{project_id:p.id,directory_id:d.id,working_directory:d.path,
+                member:d.member,incarnation:d.incarnation}})));
+    }
+
+    return {context, agentDirectories, show() {
         if (!initialized) init();
         resetDomain();
         renderPage();

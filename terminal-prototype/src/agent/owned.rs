@@ -150,12 +150,16 @@ fn snapshot(base:&Path,key:&str)->Result<Value> {
     if phase=="unknown" {v["message"]="当前无法确认执行状态；查询原任务，不要重新派单".into();}
     Ok(v)
 }
-const SUBMISSION_FIELDS: &[&str] = &["request_id","task","workspace","worktree","cwd","write","model","reasoning_effort","session",
+const SUBMISSION_FIELDS: &[&str] = &["request_id","task","workspace","worktree","cwd","write","approvals_reviewer","model","reasoning_effort","session",
     "review","images","output_schema","ephemeral","web_search","skip_git_repo_check","expect_head","project"];
 
 fn submission_fields(v:&Value)->Result<()> {
     let args=v.as_object().context("派单参数必须是对象")?;
     ensure!(args.keys().all(|k|SUBMISSION_FIELDS.contains(&k.as_str())),"未知 Codex 派单参数");
+    if let Some(reviewer) = args.get("approvals_reviewer") {
+        ensure!(v["write"] == true && matches!(reviewer.as_str(), Some("auto_review" | "user")),
+            "审批方式只适用于工作区写入，支持 auto_review 或 user");
+    }
     Ok(())
 }
 

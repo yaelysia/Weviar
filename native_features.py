@@ -56,6 +56,43 @@ def plain(value):
     return dataclasses.asdict(value) if dataclasses.is_dataclass(value) else vars(value)
 
 
+def native_notice(row, text):
+    """None is human input. Empty string is an internal record with no UI row."""
+    if row.get('isCompactSummary'):
+        return '上下文已压缩'
+    origin = row.get('origin')
+    kind = origin.get('kind') if isinstance(origin,dict) else None
+    if kind == 'task-notification' or (not kind and text.startswith('<task-notification>')
+            and '<task-id>' in text and text.rstrip().endswith('</task-notification>')):
+        status = re.search(r'<status>(\w+)</status>',text)
+        if status:
+            return {'completed':'', 'failed':'后台任务失败', 'killed':'后台任务已停止'}.get(status[1],'后台任务状态已更新')
+        if 'cannot follow' in text:
+            return '暂时无法跟踪后台任务，Claude 会继续检查'
+        return '后台任务状态已更新'
+    if kind == 'human':
+        return None
+    if row.get('isVisibleInTranscriptOnly') or text.startswith('<local-command-caveat>'):
+        return ''
+    if re.fullmatch(r'<command-name>/[^<]+</command-name>\s*<command-message>.*?</command-message>'
+                    r'(?:\s*<command-args>.*?</command-args>)?\s*',text,re.S):
+        return ''
+    result = re.fullmatch(r'<local-command-(stdout|stderr)>(.*?)</local-command-\1>\s*',text,re.S)
+    if result:
+        value = result[2].strip()
+        if result[1]=='stderr':
+            return '命令执行出错，请查看原生交互'
+        model = re.match(r'Set model to \x60([^\x60\n]{1,80})\x60',value)
+        if model:
+            return '模型已切换为 '+model[1]
+        effort = re.match(r'Set effort level to (\w+)',value)
+        if effort:
+            level = effort[1]
+            return '思考强度已设为 '+{'low':'低','medium':'中','high':'高','xhigh':'更高','max':'最高'}.get(level,level)
+        return ''
+    return None
+
+
 def _transcript_entry(path, info):
     # An atomic replacement can preserve both size and modification time.
     return _transcript_metadata(path, info.st_mtime_ns, info.st_size, info.st_dev, info.st_ino)
@@ -89,7 +126,7 @@ def _transcript_metadata(path, modified, size, _device, _inode):
                 if isinstance(content, list):
                     content = ' '.join(b['text'] for b in content if isinstance(b,dict) and b.get('type') == 'text'
                                        and isinstance(b.get('text'),str)) or '附件'
-                if isinstance(content, str):
+                if isinstance(content, str) and native_notice(item,content) is None:
                     prompt = content[:160]
             if cwd and prompt is not None:
                 break

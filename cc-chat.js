@@ -198,9 +198,7 @@ function notificationElement(text){
     let entry;
     try{entry=JSON.parse(text.slice(text.indexOf('\n')+1))}catch{return}
     if(!entry?.watch_id||!entry.delivery_id||typeof entry.repo!=='string'||typeof entry.event!=='string')return;
-    const details=node('details','event-summary');
-    details.append(node('summary','',eventLabel(entry)),node('pre','',text));
-    return details;
+    return node('div','native-notice','GitHub · '+eventLabel(entry));
 }
 function appendTool(fragment,item){
     let group=fragment.lastElementChild;
@@ -214,12 +212,14 @@ function appendTool(fragment,item){
         '使用了 '+list.childElementCount+' 次工具 · '+list.firstChild.textContent+' 等';
 }
 function messageElement(item){
+    if(item.kind==='notice')return node('div','native-notice',item.text);
     const assistant=item.kind==='assistant';
     const notice=!assistant&&notificationElement(item.text||'');
+    if(notice)return notice;
     const article=node('article','message '+(assistant?'assistant':'user'));
     const author=node('div','author');
     if(assistant)author.append(icon('spark'));
-    author.append(node('strong','',assistant?'Claude':notice?'GitHub 通知':'你'));
+    author.append(node('strong','',assistant?'Claude':'你'));
     if(item.at){
         const date=new Date(item.at);
         if(!Number.isNaN(date.getTime())){
@@ -242,8 +242,7 @@ function messageElement(item){
             bar.append(node('span','',code.className.match(/language-([^\s]+)/)?.[1]||'代码'),copyButton('复制代码',code.textContent));
             pre.replaceWith(block);block.append(bar,pre);
         }
-    }else if(notice)body.append(notice);
-    else body.textContent=item.text;
+    }else body.textContent=item.text;
     for(const image of item.native_images||[]){
         if(!/^image\/(jpeg|png|gif|webp)$/.test(image.media_type)||!image.data)continue;
         const img=node('img');img.alt='会话图片';img.loading='lazy';
@@ -275,7 +274,11 @@ async function readChat(older=false){
             if(view.seen.has(item.id)||rendered.has(item.id))continue;
             try{
                 if(item.kind==='tool')appendTool(fragment,item);
-                else fragment.append(messageElement(item));
+                else {
+                    const last=fragment.lastElementChild||(!older&&list.lastElementChild);
+                    if(!(item.kind==='notice'&&last?.classList.contains('native-notice')&&last.textContent===item.text))
+                        fragment.append(messageElement(item));
+                }
             }catch{
                 fragment.append(node('div','message render-fallback',item.text||'这条消息无法显示'));
             }
@@ -358,7 +361,7 @@ $('show-terminal').onclick=()=>panel.inert?showNative():hideNative();
 $('hide-terminal').onclick=()=>hideNative();
 function observeFrame(frame){
     if(!chat||!opened)return;
-    chat.busy=frame.status==='busy';
+    if(frame.status)chat.busy=frame.status==='busy';
     if(frame.status||frame.prompt_ready!==undefined)chat.observed=true;
     if(frame.prompt_ready!==undefined){
         const wasReady=chat.ready;
@@ -418,7 +421,7 @@ async function sendChat(command){
         const normalMessage=!command&&!(slash&&Object.hasOwn(nativeCommandZh,slash[1]));
         const entry=normalMessage?{id:crypto.randomUUID(),text}:null;
         if(entry){view.pending.push(entry);savePending(view)}
-        const response=await terminalApi(target,'message',{text});
+        const response=await terminalApi(target,'message',normalMessage?{text}:{text,preview:revision});
         const saved=entry&&finishAttempt(view,entry,response);
         if(target!==opened)return;
         if(!response.accepted){
@@ -431,6 +434,7 @@ async function sendChat(command){
             if(!command&&editor.value===text){editor.value='';rememberDraft()}
             showNative('正在打开原生命令…');
             view.automatic=true;
+            paintFrame(target,response.preview);
             $('send-state').textContent='已交给 Claude Code';
         }else{
             if(!panel.inert)hideNative(false);

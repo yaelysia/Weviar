@@ -70,6 +70,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
         | "environment"
         | "environment-refresh"
         | "power-info"
+        | "codex-limits"
         | "network"
         | "config"
         | "terminal-list"
@@ -436,6 +437,7 @@ pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
             }
             Ok(result)
         }
+        "codex-limits" => crate::agent::node_read(&json!({"op":"codex-limits"}), false),
         "codex-task-list" => crate::agent::owned::execute(&json!({"op":"codex-list","limit":p["limit"],"cursor":p["cursor"]}),None),
         "codex-task-get" => crate::agent::owned::execute(&json!({"op":"codex-get","id":p["id"]}),None),
         "codex-task-respond" => crate::agent::owned::execute(&json!({"op":"codex-respond","id":p["id"],

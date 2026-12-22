@@ -12,6 +12,9 @@ async function agentReceipt(owner, intent) {
     sessionStorage.setItem(key, id);
     return {key,id};
 }
+function codexPermissions(mode) {
+    return ['auto_review','user'].includes(mode) ? {write:true,approvals_reviewer:mode} : {write:false};
+}
 function clearAgentReceipt(receipt) {
     if (sessionStorage.getItem(receipt.key) === receipt.id)
         sessionStorage.removeItem(receipt.key);
@@ -33,7 +36,7 @@ function agentSessionClient(request) {
                 throw Error('设备或执行账户已变化，请重新选择设备。');
             return result;
         };
-        if (!['projects','sessions','history','messages','state','models'].includes(op)) {
+        if (!['projects','sessions','history','messages','state','models','limits'].includes(op)) {
             cache.clear();
             return load().finally(cache.clear);
         }
@@ -66,14 +69,25 @@ function agentSessionClient(request) {
     }
     async function sendClaude(p,workspace,text,current) {
         let id=p.project?.id;
-        if (!id || p.project.workspace!==workspace) {
+        let opened;
+        if (!p.thread && p.binding) {
+            const project=p.binding.project;
+            const receipt=await agentReceipt([p.owner,'claude',project],text);
+            if (!current()) return;
+            const result=await request({action:'node-manage',endpoint:p.target.device,connection:p.target.connection,
+                operation:'project-claude-open',params:{project,session:'',request_id:receipt.id}});
+            if (!result.id || !result.session) throw Error('没有收到项目会话编号，请更新执行节点。');
+            id=result.id;
+            opened={session_id:result.session};
+            clearAgentReceipt(receipt);
+        } else if (!id || p.project.workspace!==workspace) {
             const project=await invoke(p,'register_project',{workspace});
             if (!project.id) throw Error('没有收到目录编号。');
             id=project.id;
         }
         if (!current()) return;
         const thread=p.thread;
-        const opened=thread?.managed ? {session_id:thread.thread_id} : thread
+        opened ??= thread?.managed ? {session_id:thread.thread_id} : thread
             ? await invoke(p,'resume',{id,session:thread.thread_id}) : await invoke(p,'create',{id});
         if (!opened.session_id || (thread && opened.session_id!==thread.thread_id))
             throw Error('Claude Code 返回的会话与选择不一致。');
@@ -171,19 +185,27 @@ function createAgentPage(request, openTasks, changeDevice) {
         if (!page || !page.canSend || (!page.ready && !page.thread)) return;
         const key = draftKey(page);
         if (ui('prompt').value || (!page.thread && ui('dir').value))
-            drafts.set(key,{text:ui('prompt').value,dir:ui('dir').value});
+            drafts.set(key,{text:ui('prompt').value,dir:ui('dir').value,binding:page.binding});
         else drafts.delete(key);
     }
     function controls() {
         const busy = submitting || !page.ready || page.reading;
         ui('compose').hidden = !page.canSend || !page.ready;
         for (const id of ['dir','prompt','mode','model','effort','write','skip','models','send']) ui(id).disabled = busy;
-        ui('send').textContent = submitting ? '提交中…' : page.cc ? '发送' : ui('write').checked ? '允许写入并发送' : '只读发送';
+        ui('send').textContent = submitting ? '提交中…' : page.cc || ui('write').value!=='read_only' ? '发送' : '只读发送';
         ui('device').disabled=submitting;
         ui('mode').hidden = page.cc || !page.thread;
         ui('project').disabled=submitting || !!page.loadingProjects;
         for (const b of ui('providers').children) b.disabled=submitting;
-        ui('dir').readOnly = !!page.thread;
+        ui('dir').readOnly = !!page.thread || !!page.binding;
+        ui('location').textContent=page.binding?.name || '工作目录';
+        ui('location').title=page.binding?.name || '';
+        for (const id of ['choose','browse']) {
+            ui(id).hidden=!!page.thread;
+            ui(id).disabled=busy;
+        }
+        ui('choose').textContent=page.binding?'取消绑定':'选择项目';
+        ui('skip-option').hidden=page.cc || !!page.binding;
         ui('models').disabled = busy || page.loadingModels;
         ui('reload').disabled = ui('older').disabled = submitting || page.reading;
         ui('reload').hidden = !page.thread;
@@ -202,6 +224,7 @@ function createAgentPage(request, openTasks, changeDevice) {
     function select(thread,{restore=false,submitted=false}={}) {
         if (!page || (submitting && !restore)) return;
         const sameThread=thread && page.thread?.thread_id===thread.thread_id && !restore;
+        if (sameThread && page.binding) thread={...thread,binding:page.binding};
         remember();
         stopFollowing();
         page.thread = thread;
@@ -213,10 +236,12 @@ function createAgentPage(request, openTasks, changeDevice) {
         page.before = null;
         ++readSeq;
         const draft = drafts.get(draftKey(page));
+        page.binding=thread ? thread.binding : draft?.binding;
         ui('subject').textContent = thread ? thread.title || thread.thread_id : '新建对话';
         ui('dir').value = thread ? thread.workspace || '' : draft?.dir || page.project?.workspace || page.lastDir || '';
         ui('prompt').value = draft?.text || '';
-        ui('write').checked = ui('skip').checked = false;
+        ui('skip').checked = false;
+        ui('write').value=page.permission || 'auto_review';
         if (!submitted && !sameThread) resetModels();
         ui('mode').value = 'resume';
         if (!submitted) ui('items').replaceChildren();
@@ -322,8 +347,17 @@ function createAgentPage(request, openTasks, changeDevice) {
         if (!p?.ready || !p.canSend || submitting || p.reading || !ui('prompt').value.trim()) return;
         if (p.cc) { await submitClaude(p); return; }
         const args={workspace:ui('dir').value.trim(),task:ui('prompt').value,
-            write:ui('write').checked,skip_git_repo_check:ui('skip').checked};
-        if (p.thread) args.session={thread_id:p.thread.thread_id,action:ui('mode').value};
+            ...codexPermissions(ui('write').value),skip_git_repo_check:ui('skip').checked};
+        if (p.binding) {
+            args.weviar_project=p.binding.project;
+            args.skip_git_repo_check=true;
+            delete args.workspace;
+        }
+        if (p.thread) {
+            args.session={thread_id:p.thread.thread_id,action:ui('mode').value};
+            // Let the execution account recover an existing project binding.
+            if (!args.skip_git_repo_check) delete args.skip_git_repo_check;
+        }
         if (ui('model').value) args.model=ui('model').value;
         if (args.model && !ui('effort').hidden && ui('effort').value) args.reasoning_effort=ui('effort').value;
         submitting=true;
@@ -343,7 +377,6 @@ function createAgentPage(request, openTasks, changeDevice) {
             drafts.delete(key);
             if (page!==p) return;
             ui('prompt').value='';
-            ui('write').checked=false;
             p.task=result.task.id;
             note('status',result.record.submission_warning || '已受理 · '+p.task);
             nodeManagement.clearTasks();
@@ -356,7 +389,71 @@ function createAgentPage(request, openTasks, changeDevice) {
             if (page===p) note('status',e.message+(p.task?' 请先核对原任务，相同内容重试会复用编号。':''),true);
         } finally { submitting=false; if (page) controls(); }
     };
+    function setWorkspace(path,binding) {
+        page.binding=binding;
+        ui('dir').value=path;
+        ui('skip').checked=false;
+        resetModels();
+        controls();
+    }
     ui('dir').oninput=()=>{ resetModels(); controls(); };
+    const dialog=ui('dialog'), options=ui('options');
+    let dialogVersion=0;
+    async function showOptions(title,load) {
+        const p=page, ticket=++dialogVersion;
+        const current=()=>page===p && dialog.open && ticket===dialogVersion;
+        ui('dialog-title').textContent=title+' · '+p.target.name;
+        options.textContent='读取中…';
+        dialog.showModal();
+        try {
+            const rows=await load(p,current);
+            if (current()) options.replaceChildren(...rows);
+        } catch(e) { if (current()) options.textContent=e.message; }
+    }
+    ui('choose').onclick=()=>{
+        if (page.binding) return setWorkspace('');
+        showOptions('选择织域项目',async(p,current)=>{
+            const dirs=await projectView.agentDirectories(p.target,current);
+            if (!dirs.length) return ['该设备暂无已登记的项目目录。请在项目页添加目录，或使用「浏览目录」。'];
+            const rows=dirs.map(item=>{
+                const button=node('button','');
+                const path=item.project.working_directory;
+                button.append(node('strong',item.name),node('small',path));
+                button.onclick=()=>{
+                    if (!current() || p.thread || submitting) return;
+                    setWorkspace(path,item);
+                    dialog.close();
+                };
+                return button;
+            });
+            if (!p.cc) rows.unshift(node('small','选择主目录。此设备上同项目的其他可用目录也会加入 Codex 工作区。'));
+            return rows;
+        });
+    };
+    ui('browse').onclick=async()=>{
+        const p=page, ticket=readSeq;
+        const current=()=>page===p && ticket===readSeq && !p.thread && !submitting;
+        try {
+            await projectView.agentDirectories(p.target,current,path=>{if(current()) setWorkspace(path);});
+        } catch(e) { if(current()) note('status',e.message,true); }
+    };
+    ui('quota').onclick=()=>showOptions('Codex 限额',async p=>{
+        if (!p.target.caps.includes('agent.codex.limits.v1')) return ['请先将执行设备更新到支持限额查询的版本。'];
+        const result=await client.invoke(p,'limits',{},true);
+        const rows=result.windows.map(w=>{
+            const m=w.minutes;
+            const period=!m ? (w.slot==='primary'?'主窗口':'次窗口') :
+                m%1440===0 ? m/1440+' 天' : m%60===0 ? m/60+' 小时' : m+' 分钟';
+            const free=100-w.used_percent;
+            const row=node('div',''), bar=node('progress','');
+            bar.max=100; bar.value=free;
+            row.append(node('strong',w.name+' · '+period+' · 剩余 '+Number(free.toFixed(2))+'%'),bar,
+                node('small',w.resets_at ? '重置时间 '+new Date(w.resets_at*1000).toLocaleString() : '未提供重置时间'));
+            return row;
+        });
+        if (result.allowed===false) rows.unshift(node('p','当前账户暂不可使用常规额度。'));
+        return rows;
+    });
     ui('models').onclick=async()=>{
         const p=page, ticket=++modelSeq;
         p.loadingModels=true;
@@ -379,7 +476,7 @@ function createAgentPage(request, openTasks, changeDevice) {
         ui('effort').hidden=!levels.length;
         ui('effort').replaceChildren(new Option('默认强度',''),...levels.map(level=>new Option(level,level)));
     };
-    ui('write').onchange=controls;
+    ui('write').onchange=()=>{page.permission=ui('write').value;controls();};
     ui('reload').onclick=()=>read(false,true);
     ui('older').onclick=()=>read(true);
     ui('new').onclick=()=>{
@@ -453,7 +550,7 @@ function createAgentPage(request, openTasks, changeDevice) {
                 if (!current()) return;
                 if (task.phase==='complete' && task.codex_session_id && !ui('prompt').value) {
                     if (initial) client.clear();
-                    select({thread_id:task.codex_session_id},{submitted:!!initial});
+                    select({thread_id:task.codex_session_id,binding:initial?p.binding:undefined},{submitted:!!initial});
                     // Worker content[0] is the machine-readable receipt. Show the reply
                     // immediately while the native transcript loads over the network.
                     const answer=task.result?.content?.[1];
@@ -519,10 +616,11 @@ function createAgentPage(request, openTasks, changeDevice) {
                 p.project={id:ref.id,workspace,name:workspace};
                 p.projects.push(p.project);
                 ui('project').append(new Option(workspace,ref.id));
+                ui('project').hidden=false;
                 ui('project').value=ref.id;
             }
             submitting=false;
-            select({thread_id:ref.session,workspace,managed:true,title:p.thread?.title || text.slice(0,80)});
+            select({thread_id:ref.session,workspace,managed:true,binding:p.binding,title:p.thread?.title || text.slice(0,80)});
             list(false,true);
             follow(p,ref);
         } catch (e) {
@@ -565,6 +663,7 @@ function createAgentPage(request, openTasks, changeDevice) {
     }
     function hide() {
         if (!page) return;
+        if (dialog.open) dialog.close();
         remember();
         stopFollowing();
         page=null;stamp=null;
@@ -588,7 +687,7 @@ function createAgentPage(request, openTasks, changeDevice) {
         if (reachable && caps.includes('agent.claude-code.console')) providers.push(['claude','Claude Code']);
         const choice=preferred || preferences.get(key)?.provider;
         const [provider,label]=providers.find(([id])=>id===choice) || providers[0] || [];
-        const next=JSON.stringify([owner,target.connection,providers,provider,caps.includes('agent.codex.delegate'),
+        const next=JSON.stringify([owner,target.connection,providers,provider,caps.includes('agent.codex.delegate'),caps.includes('agent.codex.limits.v1'),
             caps.includes('terminal.background.v1'),caps.includes('agent.codex.owned.v1'),caps.includes('agent.claude-code.history')]);
         ui('title').textContent=target.name || 'Agent';
         if (claude) claude.textContent='打开协作台';
@@ -597,6 +696,7 @@ function createAgentPage(request, openTasks, changeDevice) {
         hide();
         stamp=next;
         const cc=provider==='claude';
+        ui('quota').hidden=provider!=='codex';
         const canSend=cc || !!provider && caps.includes('agent.codex.delegate') && caps.includes('terminal.background.v1');
         page={target,key,owner,provider,label,cc,canSend,account:target.account || undefined,projects:[]};
         if (provider) preferences.set(key,{...preferences.get(key),provider});

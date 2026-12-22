@@ -331,6 +331,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
                     | "codex-history"
                     | "codex-sessions"
                     | "codex-models"
+                    | "codex-limits"
                     | "codex-task-get"
                     | "project-agent-sessions"
                     | "task-management-get"
@@ -361,7 +362,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
         && matches!(data["id"].as_str(), Some("android.control.status" | "android.screen.inspect" | "android.input.receipt")));
     let target = path == "/api/node-manage";
     let wake = wake && !(data["action"] == "agent-codex" && matches!(data["id"].as_str(),
-        Some("agent.codex.sessions" | "agent.codex.history" | "agent.codex.models")));
+        Some("agent.codex.sessions" | "agent.codex.history" | "agent.codex.models" | "agent.codex.limits")));
     let wake = wake && !(data["action"] == "agent-claude" && matches!(data["id"].as_str(),
         Some("agent.claude.projects" | "agent.claude.sessions" | "agent.claude.messages" | "agent.claude.state")));
     let res = blocking(move || {

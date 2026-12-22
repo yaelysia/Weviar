@@ -1,5 +1,6 @@
 """Run project MCP submissions through the real node/worker and a synthetic model."""
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -36,6 +37,10 @@ for line in sys.stdin:
     elif method in ('thread/start','thread/resume','thread/fork'):
         thread = request['params']['threadId'] if method == 'thread/resume' else str(uuid.uuid4())
         result = {'thread':{'id':thread},'runtimeWorkspaceRoots':request['params']['runtimeWorkspaceRoots']}
+        if 'approvalsReviewer' in request['params']:
+            assert request['params']['sandbox']=='workspace-write'
+            assert request['params']['approvalPolicy']=='on-request'
+            result.update(approvalsReviewer=request['params']['approvalsReviewer'],approvalPolicy='on-request',sandbox={'type':'workspaceWrite'})
     elif method in ('turn/start','review/start'):
         turn = str(uuid.uuid4())
         emit({'id':request['id'],'result':{'turn':{'id':turn}}})
@@ -61,7 +66,9 @@ class ProjectAgentMcpTest(unittest.TestCase):
             cli.chmod(0o700)
             worker = node.app/'terminal-bin'/ARCH/'workbench'
             worker.parent.mkdir(parents=True)
-            shutil.copy2(Path(__file__).resolve().parents[1]/'terminal-prototype/target/release/workbench',worker)
+            native = os.environ.get('WEVIA_TEST_NODE_BINARY')
+            shutil.copy2(Path(native).with_name('workbench') if native else
+                         Path(__file__).resolve().parents[1]/'terminal-prototype/target/release/workbench',worker)
             node.start_terminal_fixture()
             node.restart()
             self.assertIn('project.agent.mcp.v1',node.mcp('get_device_status',{'device':'local'})['capabilities'])
@@ -109,8 +116,10 @@ class ProjectAgentMcpTest(unittest.TestCase):
             self.assertEqual(started['model'],'fixture-model')
             self.assertEqual(started['config']['model_reasoning_effort'],'high')
             turn = next(r['params'] for r in requests() if r.get('method')=='turn/start')
-            self.assertIn(project_id,turn['input'][0]['text'])
-            self.assertEqual(turn['input'][1]['text'],'first turn')
+            fragment = turn['additionalContext']['weviar.project']
+            self.assertEqual(fragment['kind'],'untrusted')
+            self.assertIn(project_id,fragment['value'])
+            self.assertEqual(turn['input'],[{'type':'text','text':'first turn'}])
             self.assertEqual(turn['outputSchema'],{'type':'object'})
             self.assertEqual(node.mcp('delegate_to_codex',arguments)['task'],task)
             for key,value in [('write',True),('model','different'),('reasoning_effort','low')]:
@@ -129,7 +138,11 @@ class ProjectAgentMcpTest(unittest.TestCase):
             self.assertIn('账户',node.mcp('delegate_to_codex',rejected,error=True)['error'])
 
             resumed_task, resumed = submit({**arguments,'request_id':uuid.uuid4().hex[:24],'task':'resume',
+                'write':True,'approvals_reviewer':'auto_review',
                 'owner_account':task['owner_account'],'session':{'action':'resume','task_id':task['id']}})
+            self.assertEqual(next(r['params']['approvalsReviewer'] for r in requests() if r.get('method')=='thread/resume'),'auto_review')
+            self.assertEqual([r['params']['additionalContext']['weviar.project'] for r in requests()
+                              if r.get('method')=='turn/start'],[fragment,fragment])
             self.assertEqual(resumed['record']['codex_session_id'],record['codex_session_id'])
             fork_task, forked = submit({**arguments,'request_id':uuid.uuid4().hex[:24],'task':'fork',
                 'session':{'action':'fork','thread_id':record['codex_session_id']}})

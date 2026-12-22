@@ -50,6 +50,9 @@ impl<R: BufRead, W: Write> Reader<R, W> {
                 "capabilities":{"experimentalApi":true}}))?;
             self.send(json!({"method":"initialized"}))?;
         }
+        if args["op"] == "codex-limits" {
+            return limits(&self.call("account/rateLimits/read", json!({}))?);
+        }
         let limit = args["limit"].as_u64().unwrap_or(if history { 6 } else { 25 });
         ensure!(limit > 0 && limit <= if history { 20 } else { 50 }, "无效的分页大小");
         let mut p = json!({"limit":limit, "sortDirection":"desc"});
@@ -121,6 +124,33 @@ fn messages(page: &Value) -> Result<Option<Vec<Value>>> {
         rows.push(json!({"id":turn["id"],"status":turn["status"],"messages":messages}));
     }
     Ok(Some(rows))
+}
+
+// Only carry displayable windows across the device boundary. Account IDs,
+// billing details and promotional fields stay in the originating process.
+fn limits(data: &Value) -> Result<Value> {
+    let mut windows = Vec::new();
+    let mut add = |name: &str, bucket: &Value| {
+        for slot in ["primary", "secondary"] {
+            let window = &bucket[slot];
+            let Some(used) = window["usedPercent"].as_f64() else { continue };
+            if !(0.0..=100.0).contains(&used) { continue; }
+            windows.push(json!({"name":name.chars().take(80).collect::<String>(), "slot":slot,
+                "used_percent":used, "minutes":window["windowDurationMins"].as_u64(),
+                "resets_at":window["resetsAt"].as_u64()}));
+        }
+    };
+    let buckets = data["rateLimitsByLimitId"].as_object();
+    if !buckets.is_some_and(|b| b.contains_key("codex")) {
+        add("codex", &data["rateLimits"]);
+    }
+    if let Some(buckets) = buckets {
+        for (id, bucket) in buckets {
+            add(bucket["limitName"].as_str().unwrap_or(id), bucket);
+        }
+    }
+    ensure!(!windows.is_empty(), "当前 Codex 账户没有提供限额窗口");
+    Ok(json!({"windows":windows,"allowed":data["ordinaryUsageAllowed"].as_bool()}))
 }
 
 fn clip(value: &Value, max: usize) -> String {
@@ -213,6 +243,19 @@ fn pooled_read(cmd:Command,args:&Value,history:bool,ttl:Duration) -> Result<Valu
 mod tests {
     use super::*;
     const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+    #[test]
+    fn quota_is_read_only_and_redacts_account_data() {
+        let bucket=json!({"primary":{"usedPercent":24,"windowDurationMins":10080,"resetsAt":123}});
+        let (data,sent)=exchange(json!({"op":"codex-limits"}),false,vec![json!({
+            "rateLimits":bucket,"rateLimitsByLimitId":{"codex":bucket},"accountId":"private"})]);
+        assert_eq!(sent.len(),3);
+        assert_eq!(sent[2]["method"],"account/rateLimits/read");
+        assert_eq!(data["windows"].as_array().unwrap().len(),1);
+        assert_eq!(data["windows"][0]["minutes"],10080);
+        assert!(!data.to_string().contains("private"));
+        assert!(limits(&json!({})).is_err());
+    }
 
     fn exchange(args: Value, history: bool, replies: Vec<Value>) -> (Value, Vec<Value>) {
         let mut data = String::from("{\"id\":1,\"result\":{}}\n");

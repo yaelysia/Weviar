@@ -147,6 +147,8 @@ class NativeCodexTest(unittest.TestCase):
         (self.root / 'peer.py').write_text(PEER, encoding='utf-8')
         self.peer = command(self.root / 'codex')
         binary = Path(__file__).resolve().parents[1] / 'terminal-prototype/target/release' / ('workbench' + SUFFIX)
+        if os.environ.get('WEVIA_TEST_NODE_BINARY'):
+            binary = Path(os.environ['WEVIA_TEST_NODE_BINARY']).with_name('workbench' + SUFFIX)
         package = self.root / 'app/terminal-bin' / ARCH / ('workbench' + SUFFIX)
         package.parent.mkdir(parents=True)
         shutil.copy2(binary, package)
@@ -342,6 +344,13 @@ class NativeCodexTest(unittest.TestCase):
         self.assertEqual(interrupted['codex_session_id'], fork_thread)
         self.assertEqual(interrupted['status'], 'failed')
 
+    def test_missing_reviewer_confirmation_stops_before_turn(self):
+        self.request.update(write=True, approvals_reviewer='auto_review')
+        status = self.result(self.launch())
+        self.assertIn('未确认',status['error'])
+        calls=[json.loads(line) for line in (self.root/'requests.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertFalse(any(row.get('method')=='turn/start' for row in calls))
+
     def test_local_approval_and_persisted_completion(self):
         self.request['write'] = True
         child = self.launch()
@@ -381,7 +390,7 @@ class NativeCodexTest(unittest.TestCase):
                 self.assertCountEqual((self.root/'archived').read_text().splitlines(), {source, thread})
                 (self.root/'archived').unlink()
 
-    def test_project_start_and_resume_use_native_local_roots_and_fresh_full_context(self):
+    def test_project_start_and_resume_use_native_local_roots_and_fresh_context(self):
         (self.root/'scenario').write_text('project', encoding='utf-8')
         extra = self.root / 'second folder'
         extra.mkdir()
@@ -397,9 +406,15 @@ class NativeCodexTest(unittest.TestCase):
         context = {'project': {'id': 'project_fixture', 'name': '首次'}, 'execution_device': 'a',
                    'working_directory': str(self.root), 'directories': directories}
         self.request.update(project_context=context, project_mcp_url='http://127.0.0.1:18769/mcp')
-        for action in ('start', 'resume'):
-            if action == 'resume':
-                context['project']['name'] = '已更新'
+        fragments=[]
+        for i, action in enumerate(('start', 'resume', 'resume')):
+            if i:
+                directories.reverse()
+                context['mcp_access_device'] = 'access_device'
+                for d in directories:
+                    d['storage_location']={'connection':str(i)}
+                if i==2:
+                    context['project']['name'] = '已更新'
                 self.request.update(session={'action': 'resume'}, source_thread='00000000-0000-4000-8000-000000000002')
             status = self.result(self.launch())
             self.assertEqual(status['status'], 'completed', status)
@@ -410,9 +425,16 @@ class NativeCodexTest(unittest.TestCase):
             self.assertTrue(os.path.samefile(main_root, self.root))
             self.assertTrue(os.path.samefile(extra_root, extra))
             turn = next(r for r in reversed(requests) if r.get('method') == 'turn/start')
-            metadata, prompt = turn['params']['input']
-            self.assertEqual(json.loads(metadata['text'].split('\n', 1)[1]), context)
+            prompt, = turn['params']['input']
+            metadata = turn['params']['additionalContext']['weviar.project']
+            fragments.append(metadata)
+            data = json.loads(metadata['value'].split('\n',1)[1])
+            self.assertEqual(data['project'],context['project'])
+            self.assertEqual({d['id'] for d in data['directories']},{d['id'] for d in directories})
+            self.assertNotIn('native_available',metadata['value'])
             self.assertEqual(prompt['text'], self.request['task'])
+        self.assertEqual(fragments[0],fragments[1])
+        self.assertNotEqual(fragments[1],fragments[2])
 
         (self.root/'scenario').write_text('unconfirmed-roots')
         previous = len(requests)

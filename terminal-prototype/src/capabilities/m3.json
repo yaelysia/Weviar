@@ -55,6 +55,21 @@
     }
   },
   {
+    "id": "agent.codex.limits",
+    "description": "查询执行账户 Codex 原生限额窗口、已用百分比和重置时间，不发起模型轮次。Read Codex rate limits.",
+    "keywords": ["Codex限额", "quota", "rate limits"],
+    "tags": ["development", "agent"],
+    "scope": "device",
+    "required_capabilities": ["agent.codex.limits.v1"],
+    "read_only": true,
+    "destructive": false,
+    "schema": {
+      "type":"object",
+      "properties":{"device":{"type":"string"},"connection":{"type":"string"},"owner_account":{"type":"string"}},
+      "required":["device"],"additionalProperties":false
+    }
+  },
+  {
     "id": "agent.codex.models",
     "description": "查询目标账户 Codex 模型目录、思考档位及输入类型，不启动模型轮次。List Codex models.",
     "keywords": [
@@ -158,6 +173,11 @@
           "type": "boolean",
           "default": false,
           "description": "授权时才使用 workspace-write；默认 read-only。"
+        },
+        "approvals_reviewer": {
+          "type": "string",
+          "enum": ["auto_review", "user"],
+          "description": "仅 write=true 时可选。使用 Codex on-request 原生自动审查或人工审批，省略沿用执行账户配置。"
         },
         "model": {
           "type": "string",

@@ -365,6 +365,7 @@ impl Node {
         }
         if agents["codex_history"] == true {
             caps.push("agent.codex.history.v1");
+            caps.push("agent.codex.limits.v1");
         }
         let discovery = self.claude.value();
         if agents["claude"] == true && discovery["ready"] == true {

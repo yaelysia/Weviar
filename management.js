@@ -400,6 +400,90 @@ const nodeManagement = (() => {
             snapshotTimer=setTimeout(poll,3000);
         }
     }
+    // Refresh only the CLI rows. Codex task forms on the same page must keep their input.
+    function monitorAgents(ticket,panel,agents) {
+        const current=()=>ticket===generation && dialog.open && panel.isConnected;
+        const busy=a=>['queued','running'].includes(a.job?.phase);
+        let revision=0;
+        function schedule(delay=3000) {
+            clearTimeout(monitorTimer);
+            monitorTimer=setTimeout(poll,delay);
+        }
+        async function poll() {
+            if(!current())return;
+            if(pending || confirming || document.hidden)return schedule();
+            const read=revision;
+            try {
+                const data=await call('agent-info');
+                if(!current() || read!==revision)return;
+                if(pending || confirming)return schedule();
+                const results=[];
+                for(const old of agents.filter(busy)) {
+                    const next=data.agents.find(a=>a.id===old.id);
+                    const job=next?.job, name=old.id==='claude-code'?'Claude Code':'Codex';
+                    if(!job || (old.job.id && old.job.id!==job.id)) {
+                        results.push(name+' 任务记录已变化，请核对当前版本。');
+                    } else if(!busy(next)) {
+                        const version=job.version||next.version;
+                        results.push(name+' '+operation(job)+jobText(job)+(job.message?' · '+job.message:'')+
+                            (version?' · '+version:''));
+                    }
+                }
+                agents=data.agents;
+                render(results);
+            } catch(e) {
+                if(!current() || read!==revision)return;
+                if(!pending)message('暂时无法确认安装或更新结果，正在自动重查。'+e.message);
+                schedule();
+            }
+        }
+        async function start(a,mode) {
+            const result=await action('agent-cli',{agent:a.id,mode},false);
+            if(!current() || !result)return;
+            revision++;
+            a.job={id:result.job,action:mode,phase:'queued',created:Date.now()/1000};
+            render();
+            schedule(0);
+        }
+        function operation(job) {
+            return job.action==='install-sdk'?'SDK 安装':job.action==='install'?'CLI 安装':'CLI 更新';
+        }
+        function render(results=[]) {
+            const rows=[], progress=[];
+            for(const a of agents) {
+                const cc=a.id==='claude-code', name=cc?'Claude Code':'Codex';
+                const job=a.job, sdk=job?.action==='install-sdk';
+                const elapsed=job?.created?Math.max(0,Math.floor(Date.now()/1000-job.created)):0;
+                const state=busy(a)?operation(job)+' · '+jobText(job)+' · 已用 '+elapsed+' 秒':
+                    job?.action?operation(job)+jobText(job):jobText(job);
+                if(busy(a))progress.push(name+' '+state);
+                const cli=control(busy(a)&&!sdk?'执行中…':a.installed?'更新 CLI':'安装 CLI',
+                    ()=>start(a,a.installed?'update':'install'),'将更改目标账户的 ' + a.id + ' CLI 安装。');
+                cli.disabled=busy(a);
+                const version=a.installed?(a.version||job?.version||'已安装，版本未知'):'未安装';
+                rows.push(row(name,version+' · '+(a.ready?'能力可用':'能力未就绪')+
+                    ' · Skill '+(a.skill?'已接入':'未接入')+' · '+state+(job?.message?' · '+job.message:''),
+                    cli,control('安装 Weviar Skill',()=>action('agent-install',{agent:a.id}))));
+                if(cc && a.installed && a.sdk) {
+                    const hint=a.sdk.ready?'已验证，可读取原生会话历史。':a.sdk.installable?
+                        '未安装。读取外部会话历史需要 SDK，受管会话仍可使用。':'暂不可用，请检查控制台 Python 和已有的 SDK 目录。';
+                    const install=control('下载并安装',()=>start(a,'install-sdk'),
+                        '从 PyPI 下载 Claude Agent SDK 及依赖，安装到目标账户的织域专用目录。保留现有 CLI 和全局 Python。');
+                    install.disabled=busy(a);
+                    const installing=sdk&&busy(a);
+                    rows.push(row('Claude Agent SDK',installing?'正在下载和验证，请稍候…':hint,
+                        ...(!installing&&a.sdk.installable?[install]:[])));
+                }
+            }
+            panel.replaceChildren(...rows);
+            if(progress.length) {
+                schedule();
+                results.push(progress.join('、')+' · 自动刷新中');
+            }
+            if(panel.isConnected)message(results.join('。'));
+        }
+        render();
+    }
     async function draw(ticket) {
         const body=$m('body');
         if(page==='batch'){drawBatch();return;}
@@ -492,37 +576,12 @@ const nodeManagement = (() => {
                 detail,el('div','management-fields',...fields.map(x=>x.f),zone,reset),el('div','actions',save)));
         } else if(page==='agents') {
             const data=await call('agent-info');if(ticket!==generation)return;
-            const cc=data.agents.find(a=>a.id==='claude-code' && a.installed);
-            const installing=cc?.job?.action==='install-sdk' && ['queued','running'].includes(cc.job.phase);
-            const rows=data.agents.map(a=>row(a.id==='claude-code'?'Claude Code':'Codex',
-                (a.installed?(a.version||'已安装，版本未知'):'未安装')+' · '+(a.ready?'能力可用':'能力未就绪')+
-                ' · Skill '+(a.skill?'已接入':'未接入')+' · '+jobText(a.job)+(a.job?.message?' · '+a.job.message:''),
-                control(a.installed?'更新 CLI':'安装 CLI',()=>action('agent-cli',{agent:a.id,mode:a.installed?'update':'install'}),'将更改目标账户的 ' + a.id + ' CLI 安装。'),
-                control('安装 Weviar Skill',()=>action('agent-install',{agent:a.id}))));
-            if (cc?.sdk) {
-                const hint=cc.sdk.ready ? '已验证，可读取原生会话历史。' :
-                    cc.sdk.installable ? '未安装。读取外部会话历史需要 SDK，受管会话仍可使用。' :
-                    '暂不可用，请检查控制台 Python 和已有的 SDK 目录。';
-                const install=control('下载并安装',()=>action('agent-cli',{agent:'claude-code',mode:'install-sdk'}),
-                    '从 PyPI 下载 Claude Agent SDK 及依赖，安装到目标账户的织域专用目录。保留现有 CLI 和全局 Python。');
-                rows.splice(data.agents.indexOf(cc)+1,0,row('Claude Agent SDK',
-                    installing?'正在下载和验证，请稍候…':hint,...(!installing && cc.sdk.installable?[install]:[])));
-                clearTimeout(monitorTimer);
-                if (installing) {
-                    const poll=()=>{
-                        if(ticket!==generation || !dialog.open)return;
-                        if(pending||confirming||document.hidden||body.querySelector('.project-ticket')){
-                            monitorTimer=setTimeout(poll,3000);return;
-                        }
-                        refresh();
-                    };
-                    monitorTimer=setTimeout(poll,3000);
-                }
-            }
+            const agentPanel=el('div','panel');
+            monitorAgents(ticket,agentPanel,data.agents);
             const taskPanel=data.codex_owner_tasks ? el('div','panel') : null;
             const detail=el('section','project-task-detail');
-            body.replaceChildren(el('p','quiet','CLI 在目标账户执行安装/更新，不自动登录或调用模型。Codex 使用 npm 发行版；Claude 已安装时使用原生 update。'),
-                el('div','panel',...rows),control('重新检测能力',()=>action('agent-refresh',{},false)),...(taskPanel?[taskPanel,detail]:[]));
+            body.replaceChildren(el('p','quiet','CLI 在目标账户安装或更新，不自动登录或调用模型。Codex 使用 npm，Claude 使用原生 update。支持原生重启的织域会话会在空闲时尝试切换。可在「运行中的会话」查看实际版本。'),
+                agentPanel,control('重新检测能力',()=>action('agent-refresh',{},false)),...(taskPanel?[taskPanel,detail]:[]));
             if(taskPanel)await monitorCodexTasks(ticket,taskPanel,detail);
         } else if(page==='environment'||page==='processes') {
             return drawSnapshot(ticket);

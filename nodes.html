@@ -127,6 +127,7 @@
                   <p class="quiet"><span id="agents-title"></span><span id="agents-context"></span></p>
                 </div>
                 <div id="agents-claude"></div>
+                <button id="agents-quota" type="button" hidden>查看限额</button>
                 <button id="agents-reload" type="button" title="刷新对话" aria-label="刷新对话" hidden></button>
               </header>
               <div id="agents-empty" class="quiet" hidden></div>
@@ -140,15 +141,24 @@
                   <button id="agents-receipt" type="button" hidden>查看原任务</button>
                 </div>
                 <form id="agents-compose">
-                  <label class="agent-path">工作目录<input id="agents-dir" placeholder="执行设备上的绝对路径" required></label>
+                  <div class="agent-path">
+                    <label for="agents-dir" id="agents-location">工作目录</label>
+                    <input id="agents-dir" placeholder="选择项目、浏览文件夹或输入绝对路径" required>
+                    <button type="button" class="text-button" id="agents-choose">选择项目</button>
+                    <button type="button" class="text-button" id="agents-browse">浏览目录</button>
+                  </div>
                   <textarea id="agents-prompt" rows="3" required placeholder="输入消息，Ctrl + Enter 发送" aria-label="本轮指令"></textarea>
                   <div class="agent-line">
                     <select id="agents-mode" aria-label="本轮操作"><option value="resume">继续原会话</option><option value="fork">分叉为新会话</option></select>
                     <select id="agents-model" aria-label="模型"><option value="">默认模型</option></select>
                     <select id="agents-effort" aria-label="推理强度" hidden></select>
                     <button type="button" class="text-button" id="agents-models">获取模型</button>
-                    <label id="agents-skip-option"><input type="checkbox" id="agents-skip"> 非 Git 目录</label>
-                    <label id="agents-write-option"><input type="checkbox" id="agents-write"> 允许写入工作区</label>
+                    <label id="agents-skip-option" title="仅跳过派单前的 Git 工作树检查，不改变读写权限"><input type="checkbox" id="agents-skip"> 跳过 Git 检查</label>
+                    <label id="agents-write-option"><select id="agents-write" aria-label="Codex 权限与审批">
+                      <option value="auto_review">工作区写入 · Auto Review</option>
+                      <option value="user">工作区写入 · 人工审批</option>
+                      <option value="read_only">只读</option>
+                    </select></label>
                     <span id="agents-cc-policy" class="quiet" hidden>沿用 Claude Code 的模型和权限设置</span>
                     <button class="primary" id="agents-send">发送</button>
                   </div>
@@ -215,7 +225,11 @@
                   <button id="agent-project-add" type="button" hidden>为此设备添加目录</button>
                   <label>会话<select id="agent-project-session"></select></label>
                   <label id="agent-project-task-label">本轮指令<textarea id="agent-project-task" rows="3" placeholder="描述本轮要执行的目标…" required></textarea></label>
-                  <label id="agent-project-write-label"><input id="agent-project-write" type="checkbox"> 允许写入工作区</label>
+                  <label id="agent-project-write-label">权限与审批<select id="agent-project-write">
+                    <option value="auto_review">工作区写入 · Auto Review</option>
+                    <option value="user">工作区写入 · 人工审批</option>
+                    <option value="read_only">只读</option>
+                  </select></label>
                   <p id="agent-project-hint" class="quiet"></p>
                   <p id="agent-project-error" class="form-message error" role="alert"></p>
                   <button id="agent-project-submit" type="submit" class="primary" disabled>提交 Codex 任务</button>
@@ -517,6 +531,10 @@
     <label><span id="project-name-label">项目名称</span><input id="project-name-value" required autocomplete="off"></label>
     <div class="actions"><button id="project-name-cancel" type="button">取消</button><button value="save" type="submit" class="primary">确定</button></div>
   </form>
+</dialog>
+<dialog id="agents-dialog" aria-labelledby="agents-dialog-title">
+  <header class="heading"><h2 id="agents-dialog-title"></h2><form method="dialog"><button>关闭</button></form></header>
+  <div id="agents-options" role="status"></div>
 </dialog>
 <dialog id="project-picker" aria-labelledby="picker-title">
   <header class="heading"><h2 id="picker-title">添加目录</h2><button id="picker-close" type="button">取消</button></header>
