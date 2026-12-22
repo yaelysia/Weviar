@@ -101,7 +101,7 @@ function renderPending(view){
         const row=node('div','unconfirmed-message');
         const preview=node('span','',entry.text);
         preview.title=entry.text;
-        row.append(node('span','','未确认收到'),preview,button('取回草稿',()=>{
+        row.append(node('span','',entry.cursor?'已送入终端，等待 Claude 接收':'交付待核对'),preview,button('取回草稿',()=>{
             if(chat!==view||!view.pending.includes(entry))return;
             if(editor.value && editor.value!==entry.text){toast('输入框已有草稿，请先保存或清空再取回');return}
             editor.value=entry.text;editor.dispatchEvent(new Event('input'));editor.focus();

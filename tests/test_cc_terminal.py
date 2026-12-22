@@ -356,6 +356,30 @@ class TerminalReattachment(unittest.TestCase):
         self.assertTrue(cc.input_confirmed(self.route,self.foreground,cursor,'返回'))
         self.assertEqual([m['text'] for m in cc.chat_page(self.project,self.foreground)['messages']],['前台','后台','返回'])
 
+    def test_queued_human_attachment_confirms_even_across_compaction_and_parked_session(self):
+        info=self.reopen()
+        self.append_native('同一句话')
+        self.park_session()
+        cursor=cc.input_cursor(info)
+        def append(**fields):
+            row=dict(sessionId=self.background,uuid=str(uuid.uuid4()),cwd=str(self.workspace),**fields)
+            with (self.log/(self.background+'.jsonl')).open('ab') as stream:
+                stream.write((json.dumps(row)+'\n').encode())
+        prompt=dict(type='queued_command',commandMode='prompt',humanTurn=True,origin={'kind':'human'},prompt='同一句话')
+        append(type='queue-operation',operation='enqueue',content='同一句话')
+        append(type='user',isCompactSummary=True,message={'content':'同一句话'})
+        append(type='attachment',attachment={**prompt,'origin':{'kind':'task-notification'}})
+        append(type='attachment',isSidechain=True,attachment=prompt)
+        self.assertFalse(cc.input_confirmed(self.route,self.foreground,cursor,'同一句话'))
+        append(type='attachment',renderedRole='system',attachment=prompt)
+        self.assertTrue(cc.input_confirmed(self.route,self.foreground,cursor,'同一句话'))
+        append(type='attachment',attachment={**prompt,'prompt':[{'type':'text','text':'图片说明'},
+            {'type':'image','source':{'media_type':'image/png','data':'AA=='}}]})
+        rows=cc.chat_page(self.project,self.foreground,**cursor)['messages']
+        self.assertEqual([r['text'] for r in rows],['上下文已压缩','同一句话','图片说明',''])
+        self.assertEqual(rows[-1]['native_images'][0]['data'],'AA==')
+        self.assertEqual(cc.chat_page(self.project,self.foreground)['messages'][-4:],rows)
+
     def test_parked_session_keeps_binding_and_confirms_only_new_messages_across_logs(self):
         info=self.reopen()
         self.append_native('与之前完全相同')

@@ -114,12 +114,29 @@ _PASTED_CONTENT = re.compile(
     r'\n\n<pasted_content id="([0-9a-f]+)">\n(.*?)\n</pasted_content id="\1">\n\n',re.S)
 
 
+def _queued_prompt(row):
+    # A queue operation can be cancelled. Only the committed human prompt
+    # attachment belongs to the conversation, even if renderedRole is system.
+    if row.get('type')!='attachment' or row.get('isMeta'):
+        return None
+    item = row.get('attachment')
+    if not isinstance(item,dict) or item.get('type')!='queued_command':
+        return None
+    origin = item.get('origin')
+    if (item.get('commandMode')=='prompt' and item.get('humanTurn') is True
+            and isinstance(origin,dict) and origin.get('kind')=='human'
+            and isinstance(item.get('prompt'),(str,list))):
+        return item['prompt']
+
+
 def _chat_rows(raw, sid, position, inherited=()):
     try:
         row = json.loads(raw)
     except (ValueError, RecursionError):
         print(f'跳过无法解析的原生记录 {sid[:8]}@{position}',file=sys.stderr)
         return []
+    if isinstance(row,dict) and (prompt:=_queued_prompt(row)) is not None:
+        row = {**row,'type':'user','message':{'content':prompt},'origin':{'kind':'human'}}
     if (not isinstance(row,dict) or row.get('sessionId') != sid or row.get('isSidechain')
             or row.get('isMeta') or row.get('type') not in ('user','assistant')
             or not isinstance(row.get('uuid',''),str) or row.get('uuid') in inherited
@@ -212,7 +229,7 @@ class _Links:
                             elif row.get('type')=='derived-from' and isinstance(row.get('sessions'),list):
                                 self.parents.update(ref['id'] for ref in row['sessions'] if isinstance(ref,dict)
                                     and ref.get('type')=='claude_code_session' and isinstance(ref.get('id'),str))
-                            elif row.get('type') in ('user','assistant') and not row.get('isMeta'):
+                            elif (row.get('type') in ('user','assistant') and not row.get('isMeta')) or _queued_prompt(row) is not None:
                                 self.last_message=self.offset
                         except (ValueError,RecursionError):
                             continue
@@ -239,7 +256,8 @@ def _message_ids(path, sid, identity, size, modified):
             except (ValueError,RecursionError):
                 continue
             if (isinstance(row,dict) and row.get('sessionId')==sid and not row.get('isSidechain')
-                    and row.get('type') in ('user','assistant') and isinstance(row.get('uuid'),str)):
+                    and (row.get('type') in ('user','assistant') or _queued_prompt(row) is not None)
+                    and isinstance(row.get('uuid'),str)):
                 ids.add(row['uuid'])
     return frozenset(ids)
 
