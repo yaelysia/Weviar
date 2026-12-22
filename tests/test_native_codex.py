@@ -522,7 +522,7 @@ class NativeCodexTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux WSL compatibility')
     def test_paired_windows_provider_accepts_cwd_from_previous_handshake(self):
-        from codex_remote import frame, read_field
+        from tests.test_codex_worktrees import frame, read_field
         from io import BytesIO
         self.peer.rename(self.root/'codex.exe')
         converter = self.root/'wslpath'
@@ -588,7 +588,7 @@ class NativeCodexTest(unittest.TestCase):
 
     def test_disconnecting_from_a_quiet_execution_provider_ends_its_process_tree(self):
         import socket
-        from codex_remote import frame, read_field
+        from tests.test_codex_worktrees import frame, read_field
         (self.root/'listener.py').write_text(
             'import socket,time\nfrom pathlib import Path\n'
             'server=socket.socket()\nserver.bind(("127.0.0.1",0))\nserver.listen()\n'
