@@ -70,10 +70,10 @@ impl StorageProvider for Provider {
         Box::pin(async move {
             files.calls.fetch_add(1,Ordering::SeqCst);
             match operation {
-                StorageOperation::AndroidRelease { download:true } => {
+                StorageOperation::AndroidRelease { download:true, alpha } => {
                     let mut package = Provider(files.clone()).object("apk");
                     package.version = Some("fixture-v1".into());
-                    Ok(json!({"version":"1.2.3","object":package}))
+                    Ok(json!({"version":alpha.as_deref().unwrap_or("1.2.3"),"object":package}))
                 }
                 StorageOperation::Mkdir {parent,name}=>{
                     Self::grant(&files,&parent)?;
@@ -453,6 +453,13 @@ async fn apk_delivery_uses_authenticated_storage_and_a_versioned_object() {
     })).unwrap();
     let result = control.call(RpcRequest::new("catalog".into(),operation,Duration::from_secs(5))).await.unwrap();
     let RpcResponse::Ok {result,..} = result else { panic!("catalog rejected"); };
+    assert_eq!(result["version"], "1.2.3");
+    let operation = serde_json::from_value::<RpcOperation>(json!({
+        "method":"storage","operation":{"method":"storage.android_release","download":true,"alpha":"1.2.1-alpha.5"}
+    })).unwrap();
+    let result = control.call(RpcRequest::new("alpha".into(),operation,Duration::from_secs(5))).await.unwrap();
+    let RpcResponse::Ok {result,..} = result else { panic!("alpha rejected"); };
+    assert_eq!(result["version"], "1.2.1-alpha.5");
     let object: ObjectRef = serde_json::from_value(result["object"].clone()).unwrap();
     assert_eq!(object.owner, fixture.member(1));
     assert_eq!(object.version.as_deref(), Some("fixture-v1"));

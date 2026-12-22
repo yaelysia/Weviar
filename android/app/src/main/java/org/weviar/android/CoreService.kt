@@ -388,8 +388,9 @@ class CoreService : Service() {
         return JSONObject((core ?: error("node_not_started")).call(target.toString(), request.toString()))
     }
 
-    internal fun androidRelease(member: JSONObject, download: Boolean): JSONObject {
+    internal fun androidRelease(member: JSONObject, download: Boolean, alpha: String?): JSONObject {
         val op = JSONObject().put("method", "storage.android_release").put("download", download)
+        if (alpha != null) op.put("alpha", alpha)
         val reply = rpc(JSONObject().put("member", member), JSONObject().put("method","storage")
             .put("operation",op)).getJSONObject("response")
         check(reply.getString("status") == "ok")

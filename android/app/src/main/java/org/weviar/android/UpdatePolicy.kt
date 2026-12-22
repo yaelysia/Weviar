@@ -13,11 +13,20 @@ internal object UpdatePolicy {
     fun canUse(version: String, newest: String?) = newest == null || !isNewer(newest, version)
 
 
+    private const val num = "(?:0|[1-9][0-9]{0,5})"
+    private val pattern = Regex("$num[.]$num[.]$num(?:-alpha[.][1-9][0-9]{0,5})?")
+    fun accepts(version: String, alpha: String?): Boolean =
+        pattern.matches(version) && if (alpha == null) '-' !in version else version == alpha && '-' in version
+
     fun isNewer(candidate: String, installed: String): Boolean {
-        val next = candidate.split('.').map(String::toInt)
-        val current = installed.substringBefore('-').split('.').map(String::toInt)
-        require(next.size == 3 && current.size == 3)
+        fun parts(v: String): List<Int> {
+            require(pattern.matches(v))
+            return v.substringBefore('-').split('.').map(String::toInt) +
+                (v.substringAfter("-alpha.", "").toIntOrNull() ?: Int.MAX_VALUE)
+        }
+        val next = parts(candidate)
+        val current = parts(installed)
         for (i in next.indices) if (next[i] != current[i]) return next[i] > current[i]
-        return '-' in installed
+        return false
     }
 }

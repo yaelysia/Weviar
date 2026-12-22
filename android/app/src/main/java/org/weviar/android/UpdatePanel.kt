@@ -17,6 +17,7 @@ internal class UpdatePanel(private val activity: Activity, private val ui: UiKit
     private var info: TextView? = null
     private var action: Button? = null
     private var sourcePicker: Button? = null
+    private var experiment: Button? = null
     private var cancel: Button? = null
     private val item = ui.actionRow("应用更新", "直连 GitHub 或由电脑代下载", "download") { show() }
     val row get() = item.view
@@ -30,7 +31,8 @@ internal class UpdatePanel(private val activity: Activity, private val ui: UiKit
 
     private fun refresh() {
         info?.text = status.text
-        sourcePicker?.isEnabled = !status.busy && !status.ready
+        sourcePicker?.isEnabled = !status.busy
+        experiment?.isEnabled = !status.busy
         cancel?.apply {
             visibility = if (status.busy) android.view.View.VISIBLE else android.view.View.GONE
             isEnabled = !status.stopping
@@ -41,7 +43,7 @@ internal class UpdatePanel(private val activity: Activity, private val ui: UiKit
                 status.busy -> "处理中…"
                 status.ready && !activity.packageManager.canRequestPackageInstalls() -> "允许安装此来源的应用"
                 status.ready -> "打开系统安装器"
-                else -> "检查并下载更新"
+                else -> "检查并下载正式版"
             }
         }
     }
@@ -64,7 +66,27 @@ internal class UpdatePanel(private val activity: Activity, private val ui: UiKit
         }
         sourcePicker = picker
         body.addView(picker)
-        action = ui.button("检查并下载更新", true) {
+        experiment = ui.button("指定 Alpha 版本") {
+            val input = android.widget.EditText(activity).apply {
+                hint = "例如 1.2.1-alpha.5"
+                setSingleLine()
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+            val prompt = android.app.AlertDialog.Builder(activity)
+                .setTitle("检查实验版")
+                .setMessage("仅本次使用 " + selected.name + " 下载指定版本。实验版可能不稳定，安装后需等更高版本才能升级。")
+                .setView(input).setNegativeButton("取消", null).setPositiveButton("检查并下载", null).show()
+            prompt.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val version = input.text.toString().trim().removePrefix("v")
+                if (!UpdatePolicy.accepts(version, version)) input.error = "请输入完整版本号，例如 1.2.1-alpha.5"
+                else {
+                    prompt.dismiss()
+                    AndroidUpdater.checkNow(activity, service(), selected, version)
+                }
+            }
+        }
+        body.addView(experiment)
+        action = ui.button("检查并下载正式版", true) {
             if (status.ready) install() else AndroidUpdater.checkNow(activity, service(), selected)
         }
         // Keep the primary action in place if the user taps twice.
@@ -81,7 +103,7 @@ internal class UpdatePanel(private val activity: Activity, private val ui: UiKit
                 return
             }
             if (!AndroidUpdater.apk(activity).isFile) {
-                AndroidUpdater.checkNow(activity, service(), selected)
+                Toast.makeText(activity, "安装包已失效，请重新检查指定版本。", Toast.LENGTH_LONG).show()
                 return
             }
             val uri = ExchangeProvider.uri(activity, "update", UUID.randomUUID().toString().replace("-", ""))

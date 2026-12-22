@@ -62,7 +62,10 @@ fn name_valid(name: &str) -> bool {
 pub enum StorageOperation {
     /// Desktop provider only. No arbitrary URL, path or installation action.
     #[serde(rename = "storage.android_release")]
-    AndroidRelease { #[serde(default)] download: bool },
+    AndroidRelease {
+        #[serde(default)] download: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] alpha: Option<String>,
+    },
     #[serde(rename = "storage.roots")]
     Roots,
     #[serde(rename = "storage.list")]

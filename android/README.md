@@ -59,7 +59,9 @@ Android 手机作为具有独立身份的织域成员，可查看设备、开放
 
 ### 在手机上更新
 
-进入「设置 → 应用更新 → 检查并下载更新」。首次自动检查优先从 GitHub 获取稳定版，以后优先尝试上次成功且仍在名册内的来源。自动模式失败时会尝试其他来源，包括已启用手机接入、支持 APK 代下载的电脑。已发现新版本但下载失败时，其他来源的旧版本不会被当作最新版本。也可以直接指定手机或电脑。设备列表基于名册，离线或旧版电脑可能暂时不能提供安装包。
+进入「设置 → 应用更新 → 检查并下载正式版」。首次自动检查优先从 GitHub 获取稳定版，以后优先尝试上次成功且仍在名册内的来源。自动模式失败时会尝试其他来源，包括已启用手机接入、支持 APK 代下载的电脑。已发现新版本但下载失败时，其他来源的旧版本不会被当作最新版本。也可以直接指定手机或电脑。设备列表基于名册，离线或旧版电脑可能暂时不能提供安装包。
+
+试用实验版时，先选下载方式，再点「指定 Alpha 版本」，输入完整版本号（例如 `1.2.1-alpha.5`）。仅本次查询指定的公开预发布，直连和电脑代下载都要求版本完全一致。自动切换来源不会切换版本。仅桌面发行的版本没有 APK。代下载电脑需升级至 1.2.1-alpha.5 或更高。旧手机端首次需手动覆盖安装带此入口的 APK。实验版可升级到同一基础版本的正式版或更高版本，均要求 versionCode 递增。
 
 检查或下载期间可以点「取消检查或下载」。当前网络调用结束后停止，不再切换其他来源。重新检查时，只有缓存文件与当前发行信息、安装包身份及签名重新核验一致，才会跳过下载。确认安装仍需经过系统安装器。
 
@@ -196,7 +198,7 @@ python -B tools/check-android-apk.py \
   --apk android/app/build/outputs/apk/release/app-release.apk \
   --aapt "$ANDROID_HOME/build-tools/35.0.0/aapt" \
   --apksigner "$ANDROID_HOME/build-tools/35.0.0/apksigner" \
-  --application-id org.weviar.android --version-code 11 --version-name 1.2.0 \
+  --application-id org.weviar.android --version-code 12 --version-name 1.2.1-alpha.5 \
   --abi arm64-v8a --signer-sha256 "$EXPECTED_SIGNER_SHA256"
 ```
 

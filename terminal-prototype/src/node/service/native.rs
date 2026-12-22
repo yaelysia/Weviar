@@ -205,7 +205,7 @@ fn capabilities() -> Vec<Value> {
     vec![json!({"id":"device.status","description":"读取所属节点基础状态","read_only":true}),
         json!({"id":"capabilities.list","description":"查询原生入口能力","read_only":true}),
         json!({"id":"capabilities.describe","description":"读取原生能力说明","read_only":true}),
-        json!({"id":"storage.android_release","description":"为手机提供官方稳定版 APK","read_only":true}),
+        json!({"id":"storage.android_release","description":"为手机提供官方正式版或指定 Alpha APK","read_only":true}),
         json!({"id":"storage.roots","description":"读取本机授权存储来源","read_only":true}),
         json!({"id":"storage.list","description":"浏览原生存储对象","read_only":true}),
         json!({"id":"storage.stat","description":"查询原生存储对象","read_only":true}),

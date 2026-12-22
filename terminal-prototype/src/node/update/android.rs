@@ -1,4 +1,4 @@
-//! Only the official stable ARM64 asset can enter this cache. The phone
+//! Only the official stable or explicitly selected Alpha ARM64 asset can enter this cache. The phone
 //! pulls its versioned ObjectRef over the ordinary authenticated data stream.
 use super::*;
 use std::sync::{Arc, Mutex};
@@ -9,7 +9,7 @@ pub(crate) struct Provider(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     running: bool,
-    completed: Option<(Instant, Result<Release, String>)>,
+    completed: std::collections::HashMap<Option<String>, (Instant, Result<Release, String>)>,
 }
 
 struct Release {
@@ -19,8 +19,8 @@ struct Release {
     file: Option<PathBuf>,
 }
 
-fn select(data: &Value, authenticated: bool) -> Result<Release> {
-    let version = release_version(data, None)?;
+fn select(data: &Value, authenticated: bool, alpha: Option<&str>) -> Result<Release> {
+    let version = release_version(data, alpha)?;
     let config = json!({"archives":{"arm64":"weviar-android-{version}-arm64-v8a.apk"}});
     let asset = release_asset(data, &config, "arm64", version)?;
     ensure!(asset["state"] == "uploaded", "Android 安装包尚未上传完成。");
@@ -32,12 +32,13 @@ fn select(data: &Value, authenticated: bool) -> Result<Release> {
     })
 }
 
-fn prepare(state: &Path, previous: Option<Release>, fetch: bool) -> Result<Release> {
+fn prepare(state: &Path, previous: Option<Release>, fetch: bool, alpha: Option<&str>) -> Result<Release> {
     let mut package = match previous {
         Some(p) => p,
         None => {
-            let (release, authenticated) = release("latest")?.context("没有正式发行版。")?;
-            select(&release, authenticated)?
+            let reference = alpha.map(|v| format!("tags/v{v}")).unwrap_or_else(|| "latest".into());
+            let (release, authenticated) = release(&reference)?.context("找不到所选发行版。")?;
+            select(&release, authenticated, alpha)?
         }
     };
     if !fetch { return Ok(package); }
@@ -65,11 +66,13 @@ fn prepare(state: &Path, previous: Option<Release>, fetch: bool) -> Result<Relea
 }
 
 impl Provider {
-    pub(crate) fn query(&self, state: &Path, fetch: bool) -> Result<(Value, Option<PathBuf>)> {
+    pub(crate) fn query(&self, state: &Path, fetch: bool, alpha: Option<String>) -> Result<(Value, Option<PathBuf>)> {
+        if let Some(v) = &alpha {
+            ensure!(version_key(v)?[3] != u32::MAX, "请指定有效的 Alpha 版本。");
+        }
         let mut job = self.0.lock().map_err(|_| anyhow::anyhow!("更新状态不可用。"))?;
         let waiting = || Ok((json!({"pending":true}), None));
-        if job.running { return waiting(); }
-        if let Some((at, result)) = &job.completed {
+        if let Some((at, result)) = job.completed.get(&alpha) {
             match result {
                 Err(reason) if at.elapsed() < Duration::from_secs(12) => bail!("{reason}"),
                 Ok(package) if at.elapsed() < Duration::from_secs(300) &&
@@ -78,15 +81,21 @@ impl Provider {
                 _ => {}
             }
         }
-        let previous = job.completed.take().and_then(|(at, r)|
+        if job.running { return waiting(); }
+        let previous = job.completed.remove(&alpha).and_then(|(at, r)|
             if at.elapsed() < Duration::from_secs(300) { r.ok() } else { None });
         let owner = self.0.clone();
         let state = state.to_path_buf();
         thread::Builder::new().name("android-release".into()).spawn(move || {
-            let value = prepare(&state, previous, fetch).map_err(|_| "电脑无法获取或校验 Android 正式包，请检查网络和发行版本。".to_string());
+            let value = prepare(&state, previous, fetch, alpha.as_deref()).map_err(|_| "电脑无法获取或校验 Android 发行包，请检查网络和发行版本。".to_string());
             if let Ok(mut job) = owner.lock() {
                 job.running = false;
-                job.completed = Some((Instant::now(), value));
+                if job.completed.len() >= 8 {
+                    if let Some(old) = job.completed.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
+                        job.completed.remove(&old);
+                    }
+                }
+                job.completed.insert(alpha, (Instant::now(), value));
             }
         })?;
         job.running = true;
@@ -109,7 +118,7 @@ mod tests {
         fs::create_dir_all(&cache)?;
         let file = cache.join(format!("{digest}.apk"));
         fs::write(&file, b"test")?;
-        let pkg = prepare(dir.path(), Some(select(&meta, false)?), true)?;
+        let pkg = prepare(dir.path(), Some(select(&meta, false, None)?), true, None)?;
         assert_eq!(pkg.file.as_ref(), Some(&file));
         fs::write(&file, b"bad!")?;
         assert!(verify_archive(&pkg.asset, &file).is_err());
@@ -120,13 +129,36 @@ mod tests {
     #[ignore = "requires the public stable Android release and Internet access"]
     fn download_latest_android_release_and_reuse_verified_cache() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let package = prepare(dir.path(), None, true)?;
+        let package = prepare(dir.path(), None, true, None)?;
         let path = package.file.clone().context("missing APK")?;
         let modified = path.metadata()?.modified()?;
-        let reused = prepare(dir.path(), Some(package), true)?;
+        let reused = prepare(dir.path(), Some(package), true, None)?;
         assert_eq!(path.metadata()?.modified()?, modified);
         verify_archive(&reused.asset, &path)?;
         println!("{}", reused.info);
+        Ok(())
+    }
+
+    #[test]
+    fn alpha_requires_an_exact_opt_in_and_separate_cache() -> Result<()> {
+        let version = "1.2.1-alpha.5";
+        let data = json!({"tag_name":format!("v{version}"),"draft":false,"prerelease":true,
+            "assets":[{"name":format!("weviar-android-{version}-arm64-v8a.apk"),"size":4,
+                "state":"uploaded","digest":format!("sha256:{}", "a".repeat(64))}]});
+        assert!(select(&data,false,None).is_err());
+        assert!(select(&data,false,Some("1.2.1-alpha.4")).is_err());
+        let provider = Provider::default();
+        let dir = tempfile::tempdir()?;
+        for bad in ["1.2.1","../latest","1.2.1-alpha.0"] {
+            assert!(provider.query(dir.path(),false,Some(bad.into())).is_err());
+        }
+        let key = Some(version.to_owned());
+        let mut job = provider.0.lock().unwrap();
+        job.completed.insert(key.clone(), (Instant::now(), Ok(select(&data,false,Some(version))?)));
+        job.running = true;
+        drop(job);
+        assert_eq!(provider.query(dir.path(),false,None)?.0["pending"],true);
+        assert_eq!(provider.query(dir.path(),false,key)?.0["version"],version);
         Ok(())
     }
 
@@ -135,17 +167,17 @@ mod tests {
         let mut data = json!({"tag_name":"v1.2.3","draft":false,"prerelease":false,
             "assets":[{"name":"weviar-android-1.2.3-arm64-v8a.apk","size":4,"state":"uploaded",
                        "digest":format!("sha256:{}", "a".repeat(64))}]});
-        assert_eq!(select(&data,false).unwrap().info["version"], "1.2.3");
+        assert_eq!(select(&data,false,None).unwrap().info["version"], "1.2.3");
         for field in ["draft", "prerelease"] {
             data[field] = json!(true);
-            assert!(select(&data,false).is_err());
+            assert!(select(&data,false,None).is_err());
             data[field] = json!(false);
         }
         for (field, value) in [("name",json!("other.apk")), ("size",json!(0)),
                                ("state",json!("starter")), ("digest",json!("bad"))] {
             let mut invalid = data.clone();
             invalid["assets"][0][field] = value;
-            assert!(select(&invalid,false).is_err());
+            assert!(select(&invalid,false,None).is_err());
         }
     }
 }

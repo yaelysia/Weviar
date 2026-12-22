@@ -63,11 +63,11 @@ internal object AndroidUpdater {
     }
 
     private data class Release(val version: String, val size: Long, val sha: String, val ref: JSONObject?)
-    private fun parse(meta: JSONObject): Release {
+    private fun parse(meta: JSONObject, alpha: String?): Release {
         val version = meta.getString("version")
         val sha = meta.getString("digest").removePrefix("sha256:")
         val size = meta.getLong("size")
-        require(version.matches(Regex("[0-9]{1,6}([.][0-9]{1,6}){2}")) &&
+        require(UpdatePolicy.accepts(version, alpha) &&
             sha.matches(Regex("[a-f0-9]{64}")) && size in 1..maxBytes)
         return Release(version, size, sha, meta.optJSONObject("object"))
     }
@@ -81,8 +81,9 @@ internal object AndroidUpdater {
             conn.inputStream.use(consume)
         } finally { conn.disconnect() }
     }
-    private fun directRelease(): Release {
-        val release = get("https://api.github.com/repos/$repo/releases/latest") { input ->
+    private fun directRelease(alpha: String?): Release {
+        val ref = alpha?.let { "tags/v$it" } ?: "latest"
+        val release = get("https://api.github.com/repos/$repo/releases/$ref") { input ->
             val bytes = java.io.ByteArrayOutputStream()
             val buf = ByteArray(8192)
             while (true) {
@@ -94,21 +95,21 @@ internal object AndroidUpdater {
             }
             JSONObject(bytes.toString("UTF-8"))
         }
-        check(!release.getBoolean("draft") && !release.getBoolean("prerelease"))
+        check(!release.getBoolean("draft") && release.getBoolean("prerelease") == (alpha != null))
         val ver = release.getString("tag_name").removePrefix("v")
         val files = release.getJSONArray("assets")
         val asset = (0 until files.length()).map { files.getJSONObject(it) }.single {
             it.optString("name") == "weviar-android-$ver-arm64-v8a.apk" && it.optString("state") == "uploaded"
         }
-        return parse(asset.put("version",ver))
+        return parse(asset.put("version",ver), alpha)
     }
-    private fun fromMember(service: CoreService, member: String, download: Boolean): Release {
+    private fun fromMember(service: CoreService, member: String, download: Boolean, alpha: String?): Release {
         val deadline = android.os.SystemClock.elapsedRealtime() + if (download) 240000 else 45000
         var pause = 800L
         while (android.os.SystemClock.elapsedRealtime() < deadline) {
             checkpoint()
-            val info = service.androidRelease(JSONObject(member), download)
-            if (!info.optBoolean("pending")) return parse(info)
+            val info = service.androidRelease(JSONObject(member), download, alpha)
+            if (!info.optBoolean("pending")) return parse(info, alpha)
             Thread.sleep(pause)
             pause = minOf(5000, pause * 2)
         }
@@ -118,7 +119,7 @@ internal object AndroidUpdater {
         FileOutputStream(output).use { stream ->
             if (source.member != null) {
                 val node = requireNotNull(service)
-                val ready = fromMember(node, source.member, true)
+                val ready = fromMember(node, source.member, true, release.version.takeIf { '-' in it })
                 check(ready.version == release.version && ready.sha == release.sha && ready.size == release.size)
                 progress("正在从电脑接收 ${release.version} · " + source.name)
                 checkpoint()
@@ -172,8 +173,9 @@ internal object AndroidUpdater {
     }
 
     @Suppress("DEPRECATION")
-    fun checkNow(context: Context, service: CoreService?, selected: UpdateSource) {
+    fun checkNow(context: Context, service: CoreService?, selected: UpdateSource, alpha: String? = null) {
         if (state.busy) return
+        require(alpha == null || UpdatePolicy.accepts(alpha, alpha))
         val app = context.applicationContext
         val prefs = app.getSharedPreferences("update-source", Context.MODE_PRIVATE)
         val options = UpdatePolicy.plan(sources(service), selected, prefs.getString("last_member", null))
@@ -182,7 +184,7 @@ internal object AndroidUpdater {
             return
         }
         cancelled = false
-        publish(UpdateStatus("正在检查正式版…", busy = true))
+        publish(UpdateStatus("正在检查 ${alpha ?: "正式版"}…", busy = true))
         worker.execute {
             val stage = File(app.cacheDir, "official-update.part")
             val result = try {
@@ -197,7 +199,7 @@ internal object AndroidUpdater {
                     val route = if (options.size == 1) source.name else "${source.name}（${index+1}/${options.size}）"
                     try {
                         progress(if (index == 0) "正在检查 · $route" else "上一来源失败，切换至 $route")
-                        val release = source.member?.let { fromMember(requireNotNull(service), it, false) } ?: directRelease()
+                        val release = source.member?.let { fromMember(requireNotNull(service), it, false, alpha) } ?: directRelease(alpha)
                         checkpoint()
                         // A stale mirror cannot mask a newer version whose download failed.
                         if (!UpdatePolicy.canUse(release.version, newest)) {
@@ -239,7 +241,7 @@ internal object AndroidUpdater {
                         failures.add("${source.name} $phase 失败")
                     }
                 }
-                status ?: UpdateStatus(failures.joinToString("；") + "。请检查网络或更换下载方式。")
+                status ?: UpdateStatus(failures.joinToString("；") + if (alpha == null) "。请检查网络或更换下载方式。" else "。请确认 $alpha 已发布安卓包，代下载电脑已更新。")
             } catch (_: Exception) { UpdateStatus("无法确认当前版本，请重新打开织域。") }
             finally { stage.delete() }
             main.post { publish(if (cancelled) UpdateStatus("已取消更新，未启动安装。") else result) }

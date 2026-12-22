@@ -137,8 +137,8 @@ impl Node {
         let (_,_,local)=self.native_context()?;
         ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==context.member),"调用成员已撤权。");
         match operation {
-            StorageOperation::AndroidRelease { download } => {
-                let (mut info, path) = self.native_runtime.apk.query(&self.state, download)?;
+            StorageOperation::AndroidRelease { download, alpha } => {
+                let (mut info, path) = self.native_runtime.apk.query(&self.state, download, alpha)?;
                 if let Some(path) = path {
                     let location = json!({"source":"local","path":path});
                     let meta = self.storage.native_stat_location(self, &location)?;
