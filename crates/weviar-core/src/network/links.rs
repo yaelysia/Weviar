@@ -137,7 +137,8 @@ impl Slot {
         if connection.alpn() == iroh_transport::MULTI_ALPN {
             let mut link = self.link.lock().unwrap();
             if link.as_ref().is_none_or(|(old, _, generation)| {
-                *generation < network || (*generation == network && old.close_reason().is_some())
+                *generation < network || (*generation == network && (old.close_reason().is_some()
+                    || iroh_transport::direct::carried(connection) && !iroh_transport::direct::carried(old)))
             }) {
                 *link = Some((connection.clone(), via, network));
             }

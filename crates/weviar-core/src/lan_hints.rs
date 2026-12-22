@@ -349,6 +349,8 @@ impl EndpointHooks for Hooks {
 #[derive(Clone)]
 pub(crate) struct Dialer {
     pub(crate) endpoint: Endpoint,
+    /// Our own path to peers that Iroh reaches only from afar.
+    pub(crate) direct: Option<Arc<super::direct::Direct>>,
     hints: Option<Arc<State>>,
 }
 
@@ -356,6 +358,7 @@ impl From<Endpoint> for Dialer {
     fn from(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
+            direct: None,
             hints: None,
         }
     }
@@ -370,6 +373,9 @@ impl std::ops::Deref for Dialer {
 
 impl Dialer {
     pub(crate) async fn close(&self) {
+        if let Some(direct) = &self.direct {
+            direct.carrier().close().await;
+        }
         self.endpoint.close().await;
         if let Some(state) = &self.hints {
             state.finish_saves().await;
@@ -481,6 +487,7 @@ pub(super) async fn bind(
     }
     Ok(Dialer {
         endpoint: ep,
+        direct: None,
         hints: Some(state),
     })
 }

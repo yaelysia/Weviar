@@ -807,6 +807,19 @@ impl Pool {
         Ok(c)
     }
 
+    /// A stream opened before our direct path was ready moves onto it.
+    async fn nearer(&self, current: &Connection) -> Option<Connection> {
+        let direct = self.endpoint.direct.as_ref()?;
+        let target = current.remote_id();
+        if carried(current) || !direct.available(target) {
+            return None;
+        }
+        let slot = self.peers.lock().await.get(&target)?.1.clone();
+        let cached = slot.peer.try_lock().ok()?.connection.clone()?;
+        (carried(&cached) && cached.alpn() == SESSION && cached.close_reason().is_none())
+            .then_some(cached)
+    }
+
     async fn replace(
         &self,
         target: EndpointId,
@@ -1017,6 +1030,9 @@ async fn alternative(
         std::env::var_os("WEVIAR_NETWORK_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"));
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
+        if let Some(direct) = pool.nearer(current).await {
+            return direct;
+        }
         let stats = current.stats();
         let offset = progress.load(Ordering::Relaxed);
         let down = received.load(Ordering::Relaxed);
@@ -1441,6 +1457,87 @@ mod tests {
         journal.closed = true;
         assert_eq!(journal.acknowledge(EOF | 6), Ok(()));
         assert_eq!(journal.acknowledge(6), Err(Exit::Invalid));
+    }
+
+    // An open terminal moves to the direct path and, when that disappears
+    // without notice, back again. Neither end sees anything but its bytes.
+    #[tokio::test]
+    async fn an_open_session_follows_the_direct_path_and_survives_its_loss() -> Result<()> {
+        use crate::direct::{self, Direct};
+        let gateway = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let discovery = direct::tests::local_discovery().await;
+        let open = |key: SecretKey, lookup: MemoryLookup| {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .address_lookup(lookup)
+                .secret_key(key)
+                .bind()
+        };
+        let (far, near) = (SecretKey::generate(), SecretKey::generate());
+        let server = open(far.clone(), MemoryLookup::new()).await?;
+        let client = open(near.clone(), MemoryLookup::from_endpoint_info([server.addr()])).await?;
+        let protocols = vec![SESSION.to_vec()];
+        let attach = |endpoint: &Endpoint, key| {
+            Direct::bind(endpoint.clone(), key, protocols.clone(), crate::lan_hints::transport(), discovery.clone())
+        };
+        let (theirs, ours) = (attach(&server, far).await?, attach(&client, near).await?);
+        let service = Ingress::new(gateway.local_addr()?.port(),
+            Arc::new(Semaphore::new(8)), Arc::new(Semaphore::new(8)));
+        let _ordinary = Router::builder(server.clone()).accept(SESSION, service.clone())
+            .accept(direct::ALPN, crate::Meet(theirs.clone())).spawn();
+        let _carrier = Router::builder(theirs.carrier().clone()).accept(SESSION, service.clone()).spawn();
+        let mut dialer = crate::lan_hints::Dialer::from(client.clone());
+        dialer.direct = Some(ours.clone());
+        let pool = Arc::new(Pool::new(dialer));
+        let target = server.id();
+        let opened = pool.open_class(EndpointAddr::new(target), 1).await?;
+        assert!(!carried(&opened.connection));
+        pool.note_use(&opened, 1).await;
+        let (mut remote, _) = gateway.accept().await?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut local = TcpStream::connect(listener.local_addr()?).await?;
+        let (socket, _) = listener.accept().await?;
+        let worker = tokio::spawn(outgoing(socket, pool.clone(), opened.connection, opened.stream,
+            opened.ticket.unwrap(), 1));
+        // Every handover raises the receiver's generation of its only session.
+        let handover = |after: u64| {
+            let service = service.clone();
+            async move {
+                loop {
+                    let seen: Vec<_> = service.sessions.lock().unwrap().values().map(|e| e.generation).collect();
+                    ensure!(seen.len() == 1, "the session was reopened");
+                    if seen[0] > after { return anyhow::Ok(seen[0]); }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        let mut sequence = 0u32;
+        let mut talk = async |count: u32| {
+            for _ in 0..count {
+                sequence += 1;
+                local.write_all(&sequence.to_be_bytes()).await?;
+                ensure!(remote.read_u32().await? == sequence, "keystrokes out of order");
+                remote.write_all(&(!sequence).to_be_bytes()).await?;
+                ensure!(local.read_u32().await? == !sequence, "output out of order");
+            }
+            anyhow::Ok(())
+        };
+        talk(50).await?;
+        let moved = tokio::time::timeout(Duration::from_secs(20), handover(0)).await??;
+        let slot = pool.slot(target).await?;
+        assert!(slot.peer.lock().await.connection.as_ref().is_some_and(carried));
+        talk(200).await?;
+        direct::tests::sever(&theirs, client.id());
+        direct::tests::sever(&ours, target);
+        let begun = Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), talk(50)).await??;
+        eprintln!("resumed within {:?}", begun.elapsed());
+        tokio::time::timeout(Duration::from_secs(1), handover(moved)).await??;
+        // A new stream has a usable connection as well.
+        assert!(!pool.open_class(EndpointAddr::new(target), 1).await?.connection.close_reason().is_some());
+        drop((local, remote));
+        let _ = tokio::time::timeout(Duration::from_secs(5), worker).await?;
+        Ok(())
     }
 
     // Cut the actual QUIC connection in the middle of one file. The

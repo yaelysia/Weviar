@@ -269,6 +269,33 @@ def native_manifest(binaries, arch, revision):
                 'patch_sha256': hashlib.sha256((ROOT / 'vendor/pigeons/relay-proxy.patch').read_bytes()).hexdigest()}}}
 
 
+PIGEONS_MANIFESTS = ('Cargo.toml', 'Cargo.lock')
+# Already resolved in the pinned lockfile. Naming their types adds no package.
+IROH_TYPES = ('iroh-base', 'n0-watcher', 'noq-udp', 'socket2')
+
+
+def expose_iroh_transports(source):
+    """Enable Iroh's custom transport interface without resolving anything new."""
+    manifest, lock = (source / name for name in PIGEONS_MANIFESTS)
+    text, locked = manifest.read_text(encoding='utf-8'), lock.read_text(encoding='utf-8')
+    versions = {}
+    for name in ('iroh', *IROH_TYPES):
+        found = re.findall(rf'^name = "{name}"\nversion = "([^"]+)"$', locked, re.M)
+        if len(found) != 1:
+            raise ValueError(f'The pinned lockfile must contain exactly one {name}.')
+        versions[name] = found[0]
+    text, count = re.subn(r'^iroh = "[^"]+"$', '\n'.join([
+        f'iroh = {{ version = "={versions["iroh"]}", features = ["unstable-custom-transports"] }}',
+        *(f'{name} = "={versions[name]}"' for name in IROH_TYPES)]), text, count=1, flags=re.M)
+    own = re.search(r'(name = "iroh-pigeons"\nversion = "[^"]+"\ndependencies = \[\n)(.*?)(\])', locked, re.S)
+    if count != 1 or not own:
+        raise ValueError('The pinned Pigeons manifest has an unexpected layout.')
+    names = sorted({*own[2].splitlines(), *(f' "{name}",' for name in IROH_TYPES)})
+    manifest.write_text(text, encoding='utf-8', newline='\n')
+    lock.write_text(locked[:own.start(2)] + '\n'.join(names) + '\n' + locked[own.end(2):],
+                    encoding='utf-8', newline='\n')
+
+
 def prepare_network_source():
     """Use the exact upstream package and lockfile, not a moving dependency."""
     cache = ROOT / 'output/network-pigeons'
@@ -288,12 +315,15 @@ def prepare_network_source():
     actual = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
     if actual != PIGEONS_COMMIT:
         raise ValueError('The cached Pigeons checkout does not match the pinned commit.')
+    subprocess.run(['git', '-C', str(source), 'checkout', '-q', 'HEAD', '--', *PIGEONS_MANIFESTS], check=True)
     subprocess.run(['git', '-C', str(source), 'diff', '--exit-code', 'HEAD', '--'], check=True)
+    expose_iroh_transports(source)
     injected = source / 'src/bin/weviar-pigeons.rs'
     injected.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / 'tools/network-pigeons.rs', injected)
     shutil.copy2(ROOT / 'tools/network-session.rs', source / 'src/weviar_session.rs')
     shutil.copy2(ROOT / 'crates/weviar-core/src/lan_hints.rs', source / 'src/weviar_lan_hints.rs')
+    shutil.copy2(ROOT / 'crates/weviar-core/src/direct.rs', source / 'src/weviar_direct.rs')
     return source
 
 

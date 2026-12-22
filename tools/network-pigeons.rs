@@ -4,10 +4,10 @@
 //! gateway. Neither QUIC identity nor connection reuse grants member access.
 use anyhow::{bail, ensure, Context, Result};
 use iroh::{Watcher, Endpoint, EndpointAddr, EndpointId, RelayMap, SecretKey, TransportAddr,
-    endpoint::{presets, Connection, RecvStream, RelayMode, SendStream},
+    endpoint::{presets, Connection, ReadError, RecvStream, RelayMode, SendStream},
     protocol::{AcceptError, ProtocolHandler, Router}};
 use std::{collections::HashMap, io::{self, Write}, net::Ipv4Addr, path::{Path, PathBuf},
-    pin::Pin, sync::{Arc, atomic::{AtomicUsize, Ordering}}, task::{Context as TaskContext, Poll},
+    pin::Pin, sync::{Arc, Mutex as SyncMutex, Weak, atomic::{AtomicBool, AtomicUsize, Ordering}}, task::{Context as TaskContext, Poll},
     time::{Duration, Instant}};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream}, sync::{Mutex, Semaphore}};
@@ -15,8 +15,11 @@ use tokio_stream::StreamExt as LanStreamExt;
 
 #[path = "../weviar_lan_hints.rs"]
 mod lan_hints;
+#[path = "../weviar_direct.rs"]
+mod direct;
 #[path = "../weviar_session.rs"]
 mod session;
+use direct::{carried, distant, SETTLE};
 
 const LEGACY: &[u8] = b"/pigeons/0";
 // Only mutually negotiated v3 peers retain a session across connections.
@@ -28,6 +31,16 @@ const MAX_PEERS: usize = 128;
 const MAX_STREAMS: usize = 96;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(23);
 const LEGACY_HINT: Duration = Duration::from_secs(60);
+// v1 receivers (native phones) cannot acknowledge a new stream, and close a
+// connection after 30 idle seconds. While somebody is actually using such a
+// peer, check it well within both limits so the next operation need not dial.
+const TRUST: Duration = Duration::from_secs(20);
+const BEAT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
+const CHECK_WAIT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
+const WARM_CONTROL: Duration = Duration::from_secs(180);
+// The node samples a phone every 40 s with its screen on and every 80 s with
+// it off. Only the former counts as use, so an unused phone may still sleep.
+const WARM_REPEAT: Duration = Duration::from_secs(50);
 // Same relay map as Pigeons v0.2.4, not a new paid relay service.
 const RELAYS: [&str; 4] = [
     "https://ee92s2vncvnx9k0vd.euc1.relay.iroh-svc.com/",
@@ -63,18 +76,30 @@ impl Health {
         self.confirmed = Some(Instant::now());
     }
 
-    fn reuse_budget(&self, connection:&Connection) -> Option<Duration> {
-        if connection.alpn() != READY && connection.alpn() != SESSION {
-            // Older receivers have no readiness frame. Do not indefinitely
-            // extend their reuse lifetime on a successful local open_bi.
-            if self.confirmed?.elapsed() > Duration::from_secs(20)
-                || self.route != route(connection) || connection.stats().lost_packets > self.lost {
-                return None;
-            }
-        }
-        Some((self.rtt.saturating_mul(5) + self.jitter.saturating_mul(4))
-            .clamp(Duration::from_secs(1),Duration::from_secs(4)))
+    /// Older receivers have no readiness frame, so a successful local open_bi
+    /// says nothing about the peer. Loss or a new route on such a connection
+    /// asks for one check; neither is a reason to discard a working path.
+    fn trusted(&self, connection:&Connection) -> bool {
+        matches!(connection.alpn(), READY | SESSION)
+            || (self.confirmed.is_some_and(|at| at.elapsed() <= TRUST)
+                && self.route == route(connection) && connection.stats().lost_packets <= self.lost)
     }
+
+    fn reuse_budget(&self) -> Duration {
+        (self.rtt.saturating_mul(5) + self.jitter.saturating_mul(4))
+            .clamp(Duration::from_secs(1),Duration::from_secs(4))
+    }
+}
+
+/// Every receiver refuses a stream that ends before its header, without
+/// reaching an application. Any answer proves the path and its accept loop.
+async fn answers(connection: &Connection, wait: Duration) -> bool {
+    let check = async {
+        let (mut send, mut recv) = connection.open_bi().await.ok()?;
+        send.finish().ok()?;
+        matches!(recv.read(&mut [0]).await, Ok(_) | Err(ReadError::Reset(_))).then_some(())
+    };
+    matches!(tokio::time::timeout(wait, check).await, Ok(Some(())))
 }
 
 #[derive(Default)]
@@ -82,6 +107,52 @@ struct Slot {
     peer: Mutex<Peer>,
     repairing: Mutex<Option<session::PathProof>>,
     failed_dials: AtomicUsize,
+    demand: SyncMutex<Demand>,
+    improving: AtomicBool,
+}
+
+impl Slot {
+    async fn adopt(&self, direct: &Connection) {
+        let mut peer = self.peer.lock().await;
+        peer.health = Health::default();
+        peer.health.observed(direct);
+        peer.connection = Some(direct.clone());
+    }
+
+    /// Keep a newer connection that a caller has dialled in the meantime.
+    async fn fall_back(&self, lost: &Connection, ordinary: Connection) {
+        let mut peer = self.peer.lock().await;
+        if peer.connection.as_ref().is_some_and(|c| c.stable_id() != lost.stable_id() && c.close_reason().is_none()) { return; }
+        peer.health = Health::default();
+        peer.connection = Some(ordinary).filter(|c| c.close_reason().is_none());
+    }
+}
+
+/// Recent local use of a peer. Expired demand ends its only keeper task.
+#[derive(Default)]
+struct Demand {
+    last: Option<Instant>,
+    until: Option<Instant>,
+    kept: bool,
+}
+
+impl Demand {
+    /// Returns whether the caller must start a keeper.
+    fn note(&mut self, class: u8, now: Instant) -> bool {
+        let repeated = self.last.replace(now).is_some_and(|at| now.duration_since(at) <= WARM_REPEAT);
+        let until = match class {
+            1 => now + WARM_CONTROL,
+            _ if repeated => now + WARM_REPEAT,
+            _ => return false,
+        };
+        self.until = self.until.max(Some(until));
+        !std::mem::replace(&mut self.kept, true)
+    }
+
+    fn active(&mut self) -> bool {
+        self.kept = self.until.is_some_and(|at| at > Instant::now());
+        self.kept
+    }
 }
 struct Pool {
     endpoint: lan_hints::Dialer,
@@ -160,14 +231,15 @@ impl Pool {
         loop {
             ensure!(slot.failed_dials.load(Ordering::Acquire) == round, "shared peer dial failed");
             if let Some(connection) = peer.connection.clone() {
-                let budget = peer.health.reuse_budget(&connection);
+                let budget = peer.health.reuse_budget();
+                let trusted = peer.health.trusted(&connection);
                 drop(peer);
                 // Waiting for stream credit must not lock out sibling opens.
                 let id = connection.stable_id();
-                if let Some(wait) = budget.filter(|_| connection.close_reason().is_none()) {
-                    if let Ok(Ok(opened)) = tokio::time::timeout(wait,
+                if connection.close_reason().is_none() && (trusted || answers(&connection, budget).await) {
+                    if let Ok(Ok(opened)) = tokio::time::timeout(budget,
                         Opened::start(connection, target, true, class)).await {
-                        if matches!(opened.connection.alpn(), READY | SESSION) {
+                        if !trusted || matches!(opened.connection.alpn(), READY | SESSION) {
                             if let Ok(mut live) = slot.peer.try_lock() {
                                 if live.connection.as_ref().is_some_and(|c| c.stable_id() == id) {
                                     live.health.observed(&opened.connection);
@@ -197,6 +269,48 @@ impl Pool {
         }
     }
 
+    /// Follow a successful open by a local caller. Newer peers acknowledge
+    /// every stream and never close an idle connection; they need no keeper.
+    async fn note_use(self: &Arc<Self>, opened: &Opened, class: u8) {
+        let target = opened.connection.remote_id();
+        let Some(slot) = self.peers.lock().await.get(&target).map(|(_, slot)| slot.clone()) else { return };
+        if self.endpoint.direct.is_some() && opened.connection.alpn() != LEGACY && distant(&opened.connection)
+            && !slot.improving.swap(true, Ordering::AcqRel) {
+            tokio::spawn(improve(Arc::downgrade(self), Arc::downgrade(&slot), target));
+        }
+        if opened.connection.alpn() != MULTI { return; }
+        if slot.demand.lock().unwrap().note(class, Instant::now()) {
+            tokio::spawn(keep(Arc::downgrade(self), Arc::downgrade(&slot), target));
+        }
+    }
+
+    /// Check a cached connection. Retiring it never closes streams in use.
+    async fn verify(slot: &Slot, connection: Connection) -> bool {
+        let live = answers(&connection, CHECK_WAIT).await;
+        let mut peer = slot.peer.lock().await;
+        if peer.connection.as_ref().is_some_and(|c| c.stable_id() == connection.stable_id()) {
+            if live { peer.health.observed(&connection); } else { peer.connection = None; }
+        }
+        live
+    }
+
+    /// An address change can leave every existing path intact, for example when
+    /// a relay or a virtual adapter comes and goes. Iroh migrates connections
+    /// itself, so ask each peer instead of dialling all of them again.
+    async fn recheck(&self) {
+        let slots: Vec<_> = self.peers.lock().await.values().map(|(_, slot)| slot.clone()).collect();
+        for slot in slots {
+            tokio::spawn(async move {
+                let connection = {
+                    let mut peer = slot.peer.lock().await;
+                    peer.health.confirmed = None;
+                    peer.connection.clone()
+                };
+                if let Some(connection) = connection { Self::verify(&slot, connection).await; }
+            });
+        }
+    }
+
     async fn dial(&self, address: EndpointAddr, peer: &mut Peer, class: u8) -> Result<Opened> {
         let target = address.id;
         let (connection, multi) = self.negotiate(address).await?;
@@ -220,6 +334,68 @@ impl Pool {
         let connection = self.endpoint.begin(address, SESSION, opts).await?.await?;
         let multi = matches!(connection.alpn(), SESSION | READY | MULTI);
         Ok((connection, multi))
+    }
+}
+
+/// Keep one v1 connection usable while its peer is in use, and replace a lost
+/// one before the next caller needs it. A failed dial ends the task: an absent
+/// phone is not polled, and the next local request starts over.
+async fn keep(pool: Weak<Pool>, slot: Weak<Slot>, target: EndpointId) {
+    loop {
+        tokio::time::sleep(BEAT).await;
+        let (Some(pool), Some(slot)) = (pool.upgrade(), slot.upgrade()) else { return };
+        if !slot.demand.lock().unwrap().active() { return; }
+        let connection = slot.peer.lock().await.connection.clone();
+        if let Some(connection) = connection.filter(|c| c.close_reason().is_none()) {
+            if connection.alpn() == MULTI && Pool::verify(&slot, connection).await { continue; }
+        }
+        // Callers arriving now wait for this dial rather than starting another.
+        let mut peer = slot.peer.lock().await;
+        if peer.connection.as_ref().is_some_and(|c| c.close_reason().is_none()) { continue; }
+        let dialled = tokio::time::timeout(DIAL_TIMEOUT, pool.negotiate(EndpointAddr::new(target))).await;
+        if let Ok(Ok((connection, true))) = dialled {
+            peer.health = Health::default();
+            peer.health.observed(&connection);
+            peer.connection = Some(connection);
+        } else {
+            *slot.demand.lock().unwrap() = Demand::default();
+            return;
+        }
+    }
+}
+
+/// Replace a distant connection with our own direct path while the peer is in
+/// use. The ordinary connection stays open and takes over if that path fails.
+async fn improve(pool_ref: Weak<Pool>, slot_ref: Weak<Slot>, target: EndpointId) {
+    let mut pause = SETTLE;
+    loop {
+        tokio::time::sleep(pause).await;
+        let (Some(pool), Some(slot)) = (pool_ref.upgrade(), slot_ref.upgrade()) else { return };
+        let ordinary = slot.peer.lock().await.connection.clone().filter(|c| c.close_reason().is_none());
+        let (Some(direct), Some(ordinary)) = (pool.endpoint.direct.clone(), ordinary.filter(distant)) else {
+            slot.improving.store(false, Ordering::Release);
+            return;
+        };
+        let better = async {
+            if !direct.available(target) { direct.establish(target).await?; }
+            let opts = iroh::endpoint::ConnectOptions::new()
+                .with_additional_alpns(vec![READY.to_vec(), MULTI.to_vec()]);
+            let connection = direct.connect(target, SESSION, opts).await?;
+            ensure!(answers(&connection, CHECK_WAIT).await, "direct path does not answer");
+            anyhow::Ok(connection)
+        }.await;
+        let Ok(connection) = better else {
+            drop((pool, slot));
+            pause = direct.wait(target).max(Duration::from_secs(30));
+            continue;
+        };
+        slot.adopt(&connection).await;
+        drop((pool, slot));
+        connection.closed().await;
+        // Sessions notice as well and resume on the ordinary connection.
+        let Some(slot) = slot_ref.upgrade() else { return };
+        slot.fall_back(&connection, ordinary).await;
+        pause = SETTLE;
     }
 }
 
@@ -305,7 +481,7 @@ impl ProtocolHandler for Ingress {
 fn route(connection: &Connection) -> u8 {
     connection.paths().iter().find(|path| path.is_selected())
         .map_or(b'?', |path| match path.remote_addr() {
-            TransportAddr::Ip(_) => b'D',
+            TransportAddr::Ip(_) | TransportAddr::Custom(_) => b'D',
             TransportAddr::Relay(_) => b'R',
             _ => b'?',
         })
@@ -355,6 +531,7 @@ async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) 
         }
     };
     socket.write_all(&[b'O', route(&opened.connection), if opened.reused { b'1' } else { b'0' }]).await?;
+    pool.note_use(&opened, class).await;
     // Retain connection ownership until forwarding completes, even if the
     // cached reference was evicted in the meantime.
     if let Some(ticket) = opened.ticket {
@@ -362,6 +539,19 @@ async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) 
     }
     let _connection = opened.connection;
     bridge(socket, opened.stream).await
+}
+
+/// Only negotiates a path. The members' own handlers serve what runs on it.
+#[derive(Clone)]
+struct Meet(Arc<direct::Direct>);
+impl std::fmt::Debug for Meet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Meet") }
+}
+impl ProtocolHandler for Meet {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let _ = self.0.serve(connection).await;
+        Ok(())
+    }
 }
 
 fn network_builder(secret: SecretKey) -> Result<iroh::endpoint::Builder> {
@@ -390,15 +580,24 @@ async fn run(port: u16, broker: PathBuf) -> Result<()> {
     ensure!(port != 0, "invalid gateway port");
     let ssh_dir = iroh_pigeons::home_ssh_dir()?;
     let secret = iroh_pigeons::dot_ssh_secret_key(ssh_dir).await?;
-    let endpoint = lan_hints::bind(broker.parent().context("broker parent missing")?,
+    let mut endpoint = lan_hints::bind(broker.parent().context("broker parent missing")?,
         secret.public(), || network_builder(secret.clone())).await?;
     let connections = Arc::new(Semaphore::new(MAX_PEERS));
     let streams = Arc::new(Semaphore::new(MAX_STREAMS));
     let old = Ingress { port, multi: false, connections, streams };
     let new = Ingress { multi: true, ..old.clone() };
     let sessions = session::Ingress::new(port, new.connections.clone(), new.streams.clone());
-    let router = Router::builder(endpoint.endpoint.clone()).accept(SESSION, sessions)
-        .accept(READY, new.clone()).accept(MULTI, new).accept(LEGACY, old).spawn();
+    // A node without this path keeps every ordinary connection.
+    endpoint.direct = if direct::Direct::enabled() {
+        direct::Direct::bind(endpoint.endpoint.clone(), secret, vec![SESSION.to_vec(), READY.to_vec(), MULTI.to_vec()],
+            lan_hints::transport(), Default::default()).await.ok()
+    } else { None };
+    let mut router = Router::builder(endpoint.endpoint.clone()).accept(SESSION, sessions.clone())
+        .accept(READY, new.clone()).accept(MULTI, new.clone()).accept(LEGACY, old);
+    if let Some(direct) = &endpoint.direct { router = router.accept(direct::ALPN, Meet(direct.clone())); }
+    let router = router.spawn();
+    let carrier = endpoint.direct.as_ref().map(|direct| Router::builder(direct.carrier().clone())
+        .accept(SESSION, sessions).accept(READY, new.clone()).accept(MULTI, new).spawn());
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let token = SecretKey::generate().to_bytes();
     let listener_port = listener.local_addr()?.port();
@@ -416,8 +615,8 @@ async fn run(port: u16, broker: PathBuf) -> Result<()> {
                 let Ok(current) = result else { break; };
                 if current != previous {
                     previous = current;
-                    // Do not close active streams on a network change.
-                    pool.peers.lock().await.clear();
+                    pool.recheck().await;
+                    if let Some(direct) = &pool.endpoint.direct { direct.network_changed(); }
                     let _ = publish_broker(&broker, listener_port, &token);
                 }
             }
@@ -434,6 +633,7 @@ async fn run(port: u16, broker: PathBuf) -> Result<()> {
         }
     }
     let _ = std::fs::remove_file(broker);
+    if let Some(carrier) = carrier { let _ = carrier.shutdown().await; }
     router.shutdown().await?;
     pool.endpoint.close().await;
     Ok(())
@@ -581,6 +781,140 @@ mod tests {
             assert_ne!(first.connection.stable_id(),next.connection.stable_id());
             assert!(first.connection.close_reason().is_none());
             client.close().await;
+            router.shutdown().await.unwrap();
+        }).await.unwrap();
+    }
+
+    // The native phone core: v1 only, refuses a stream without a header, and
+    // closes a connection that has had no streams for a while.
+    #[derive(Debug, Clone)]
+    struct Phone { idle: Duration, silent: Arc<std::sync::atomic::AtomicBool>, accepted: Arc<AtomicUsize> }
+    impl ProtocolHandler for Phone {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            self.accepted.fetch_add(1, Ordering::SeqCst);
+            let mut held = vec![];
+            while let Ok(next) = tokio::time::timeout(self.idle, connection.accept_bi()).await {
+                let Ok((mut send, mut recv)) = next else { return Ok(()) };
+                if self.silent.load(Ordering::SeqCst) { held.push((send, recv)); continue; }
+                tokio::spawn(async move {
+                    let mut header = [0; 4];
+                    if recv.read_exact(&mut header).await.is_err() { return; }
+                    let rest = recv.read_to_end(1024).await.unwrap();
+                    send.write_all(&[&header[..], &rest].concat()).await.unwrap();
+                    send.finish().unwrap();
+                    let _ = send.stopped().await;
+                });
+            }
+            connection.close(0u32.into(), b"idle native transport");
+            Ok(())
+        }
+    }
+
+    async fn phone(idle: Duration) -> (Router, Phone, Arc<Pool>, EndpointAddr) {
+        use iroh::address_lookup::memory::MemoryLookup;
+        let server = endpoint().await;
+        let phone = Phone { idle, silent: Default::default(), accepted: Default::default() };
+        let address = server.addr();
+        let router = Router::builder(server).accept(MULTI, phone.clone()).spawn();
+        let client = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+            .address_lookup(MemoryLookup::from_endpoint_info([address.clone()])).bind().await.unwrap();
+        (router, phone, Arc::new(Pool::new(client)), address)
+    }
+
+    #[tokio::test]
+    async fn aged_or_lossy_phone_connection_is_checked_instead_of_redialled() {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let (router, phone, pool, address) = phone(Duration::from_secs(10)).await;
+            let first = pool.open(address.clone()).await.unwrap();
+            let id = first.connection.stable_id();
+            roundtrip(first, b"first").await;
+            let slot = pool.slot(address.id).await.unwrap();
+            for lossy in [false, true] {
+                {
+                    let mut peer = slot.peer.lock().await;
+                    if lossy { peer.health.route = b'?'; }
+                    else { peer.health.confirmed = Instant::now().checked_sub(TRUST * 2); }
+                }
+                let next = pool.open(address.clone()).await.unwrap();
+                assert!(next.reused);
+                assert_eq!(next.connection.stable_id(), id);
+                assert!(slot.peer.lock().await.health.trusted(&next.connection));
+                roundtrip(next, b"still here").await;
+            }
+            // Without an answer the same suspicion must still lead to a dial.
+            phone.silent.store(true, Ordering::SeqCst);
+            slot.peer.lock().await.health.confirmed = None;
+            let next = pool.open(address).await.unwrap();
+            assert!(!next.reused);
+            assert_ne!(next.connection.stable_id(), id);
+            pool.endpoint.close().await;
+            router.shutdown().await.unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phone_in_use_stays_connected_and_a_lost_connection_is_replaced_early() {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let (router, phone, pool, address) = phone(BEAT * 5).await;
+            let opened = pool.open_class(address.clone(), 1).await.unwrap();
+            let id = opened.connection.stable_id();
+            pool.note_use(&opened, 1).await;
+            pool.note_use(&opened, 1).await;
+            roundtrip(opened, b"taps").await;
+            tokio::time::sleep(BEAT * 12).await;
+            let opened = pool.open_class(address.clone(), 1).await.unwrap();
+            assert!(opened.reused);
+            assert_eq!(opened.connection.stable_id(), id);
+            assert_eq!(phone.accepted.load(Ordering::SeqCst), 1);
+            opened.connection.close(0u32.into(), b"test loss");
+            drop(opened);
+            tokio::time::sleep(BEAT * 4).await;
+            let opened = pool.open_class(address.clone(), 1).await.unwrap();
+            assert!(opened.reused, "the keeper should have dialled already");
+            assert_eq!(phone.accepted.load(Ordering::SeqCst), 2);
+            roundtrip(opened, b"tap again").await;
+            // Demand over: the phone closes the idle connection and may sleep.
+            let slot = pool.slot(address.id).await.unwrap();
+            slot.demand.lock().unwrap().until = None;
+            tokio::time::sleep(BEAT * 12).await;
+            assert!(slot.peer.lock().await.connection.as_ref().unwrap().close_reason().is_some());
+            assert!(!slot.demand.lock().unwrap().kept);
+            assert_eq!(phone.accepted.load(Ordering::SeqCst), 2);
+            pool.endpoint.close().await;
+            router.shutdown().await.unwrap();
+        }).await.unwrap();
+    }
+
+    #[test]
+    fn occasional_status_samples_do_not_keep_a_phone_awake() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut demand = Demand::default();
+        assert!(!demand.note(0, at(0)));
+        assert!(!demand.note(0, at(80)));
+        assert_eq!(demand.until, None);
+        assert!(demand.note(0, at(120)));
+        assert_eq!(demand.until, Some(at(120) + WARM_REPEAT));
+        assert!(!demand.note(1, at(121)));
+        assert!(!demand.note(0, at(122)));
+        assert_eq!(demand.until, Some(at(121) + WARM_CONTROL));
+    }
+
+    // Losing one address must not discard connections that still work.
+    #[tokio::test]
+    async fn address_change_keeps_answering_peers_and_drops_silent_ones() {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let (router, phone, pool, address) = phone(Duration::from_secs(10)).await;
+            let id = pool.open(address.clone()).await.unwrap().connection.stable_id();
+            let slot = pool.slot(address.id).await.unwrap();
+            pool.recheck().await;
+            tokio::time::sleep(CHECK_WAIT / 2).await;
+            assert_eq!(slot.peer.lock().await.connection.as_ref().unwrap().stable_id(), id);
+            phone.silent.store(true, Ordering::SeqCst);
+            pool.recheck().await;
+            tokio::time::sleep(CHECK_WAIT * 2).await;
+            assert!(slot.peer.lock().await.connection.is_none());
+            pool.endpoint.close().await;
             router.shutdown().await.unwrap();
         }).await.unwrap();
     }

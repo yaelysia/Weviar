@@ -232,9 +232,16 @@ impl NativeNode {
                 .await.context("原生 Endpoint 启动超时。")?
         })?;
         let epoch = self.inner.run_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        let server_endpoint = endpoint.endpoint.clone();
+        let serving = endpoint.clone();
         let inner = self.inner.clone();
-        let server = self.runtime.spawn(async move { serve_endpoint(inner, server_endpoint, epoch).await; });
+        let server = self.runtime.spawn(async move {
+            let carrier = async {
+                if let Some(path) = &serving.direct {
+                    serve_endpoint(inner.clone(), path.carrier().clone(), None, epoch).await;
+                }
+            };
+            tokio::join!(serve_endpoint(inner.clone(), serving.endpoint.clone(), serving.direct.clone(), epoch), carrier);
+        });
         let membership_worker = self.runtime.spawn(membership::run(self.inner.clone(), endpoint.clone()));
         *running = Some(Running { epoch, endpoint, server, membership_worker, direct_only: options.direct_only });
         drop(running);
@@ -286,6 +293,7 @@ impl NativeNode {
                 "run_epoch":self.inner.run_epoch.load(Ordering::Acquire),"sampled_at_ms":unix_ms()}).to_string());
         };
         self.runtime.block_on(async {
+            if let Some(path) = &lease.endpoint.direct { path.network_changed(); }
             timeout(Duration::from_secs(3), lease.endpoint.network_change()).await
                 .context("网络变化通知尚未提交。")
         })?;
@@ -405,7 +413,7 @@ impl NativeNode {
                     let mut pool = self.inner.connections.lock().await;
                     let cached = pool.get(&key).cloned();
                     if cached.as_ref().is_some_and(|entry| entry.epoch != lease.epoch || entry.network != lease.network
-                        || entry.connection.close_reason().is_some()
+                        || entry.connection.close_reason().is_some() || superseded(&lease, &target, &entry.connection)
                         || entry.client.try_lock().is_ok_and(|client| !client.is_reusable())) {
                         if let Some(entry) = &cached { links::close_legacy(&entry.connection); }
                         pool.remove(&key);
@@ -626,7 +634,16 @@ impl Drop for PendingConnection {
     }
 }
 
-async fn serve_endpoint(inner: Arc<Inner>, endpoint: Endpoint, epoch: u64) {
+/// A direct path became ready after this connection was made. Its running
+/// calls finish undisturbed; new ones use the shorter path.
+fn superseded(lease: &RunLease, target: &CallTarget, connection: &iroh::endpoint::Connection) -> bool {
+    target.via_member.is_none() && target.direct_addresses.is_empty() && target.relay_url.is_none()
+        && !iroh_transport::direct::carried(connection)
+        && lease.endpoint.direct.as_ref().is_some_and(|path|
+            target.member.endpoint.parse().is_ok_and(|peer| path.available(peer)))
+}
+
+async fn serve_endpoint(inner: Arc<Inner>, endpoint: Endpoint, direct: Option<Arc<iroh_transport::direct::Direct>>, epoch: u64) {
     let streams = Arc::new(tokio::sync::Semaphore::new(64));
     let mut tasks = JoinSet::new();
     loop {
@@ -636,6 +653,7 @@ async fn serve_endpoint(inner: Arc<Inner>, endpoint: Endpoint, epoch: u64) {
                 if tasks.len() >= 32 { drop(incoming); continue; }
                 let inner = inner.clone();
                 let streams = streams.clone();
+                let direct = direct.clone();
                 tasks.spawn(async move {
                     let mut trace = inner.diagnostics.begin(epoch, "inbound", None);
                     let result: Result<()> = async {
@@ -644,6 +662,16 @@ async fn serve_endpoint(inner: Arc<Inner>, endpoint: Endpoint, epoch: u64) {
                         let connection = timeout(Duration::from_secs(15), incoming).await
                             .context("Iroh 入站握手超时。")??;
                         trace.connection(&connection);
+                        if connection.alpn() == iroh_transport::direct::ALPN {
+                            trace.phase("direct_path");
+                            // Our addresses are for members. Requests on the
+                            // new path still pass the ordinary admission.
+                            let peer = connection.remote_id().to_string();
+                            let member = inner.roster.lock().map_err(|_| anyhow!("名册不可用。"))?
+                                .active.iter().any(|m| m.endpoint == peer);
+                            ensure!(member, "直连协商方不是当前成员。");
+                            return match direct { Some(path) => path.serve(connection).await, None => Ok(()) };
+                        }
                         if connection.alpn() == iroh_transport::MULTI_ALPN {
                             trace.phase("multi_accept");
                             return serve_multi(inner, epoch, connection, streams).await;
@@ -652,7 +680,10 @@ async fn serve_endpoint(inner: Arc<Inner>, endpoint: Endpoint, epoch: u64) {
                         trace.phase("stream_accept");
                         let stream = timeout(Duration::from_secs(15), iroh_transport::accept_stream(&connection)).await
                             .context("等待原生数据流超时。")??;
-                        serve_stream(inner, epoch, connection, stream, &mut trace, false).await
+                        trace.phase("protocol_header");
+                        let mut stream = stream;
+                        let prefix = read_prefix(&mut stream).await;
+                        serve_stream(inner, epoch, connection, stream, prefix, &mut trace, false).await
                     }.await;
                     match result {
                         Ok(()) => trace.finish("closed", None),
@@ -695,9 +726,14 @@ async fn serve_multi(inner: Arc<Inner>, epoch: u64, connection: iroh::endpoint::
                 let connection = connection.clone();
                 streams.spawn(async move {
                     let _permit = permit;
+                    let mut stream = stream;
+                    let prefix = read_prefix(&mut stream).await;
+                    // Desktops check a connection they are using with an empty
+                    // stream. Ending ours answers it; that is not a failed call.
+                    if matches!(prefix, Ok(None)) { return; }
                     let mut trace = inner.diagnostics.begin(epoch, "inbound_stream", None);
                     trace.connection(&connection);
-                    match serve_stream(inner, epoch, connection, stream, &mut trace, true).await {
+                    match serve_stream(inner, epoch, connection, stream, prefix, &mut trace, true).await {
                         Ok(()) => trace.finish("closed", None),
                         Err(e) => trace.finish(if e.is::<tokio::time::error::Elapsed>() { "timeout" } else { "failed" },
                             Some(&format!("{e:#}"))),
@@ -710,13 +746,22 @@ async fn serve_multi(inner: Arc<Inner>, epoch: u64, connection: iroh::endpoint::
     Ok(())
 }
 
+/// None is a stream that ended without sending anything.
+async fn read_prefix(stream: &mut iroh_transport::BiStream) -> Result<Option<[u8; 4]>> {
+    let mut magic = [0u8; 4];
+    timeout(Duration::from_secs(10), async {
+        let first = stream.read(&mut magic).await?;
+        if first == 0 { return Ok(None); }
+        stream.read_exact(&mut magic[first..]).await?;
+        Ok::<_, std::io::Error>(Some(magic))
+    }).await.context("读取原生协议前缀超时。")?.context("读取原生协议前缀失败。")
+}
+
 async fn serve_stream(inner: Arc<Inner>, epoch: u64, connection: iroh::endpoint::Connection,
-    mut stream: iroh_transport::BiStream, trace: &mut diagnostics::Trace, multiplexed: bool) -> Result<()>
+    mut stream: iroh_transport::BiStream, prefix: Result<Option<[u8; 4]>>, trace: &mut diagnostics::Trace, multiplexed: bool) -> Result<()>
 {
     trace.phase("protocol_header");
-    let mut magic = [0u8; 4];
-    timeout(Duration::from_secs(10), stream.read_exact(&mut magic)).await
-        .context("读取原生协议前缀超时。")??;
+    let magic = prefix?.context("原生入口未收到协议前缀。")?;
     if &magic == crate::membership::MAGIC {
         trace.phase("membership");
         return timeout(Duration::from_secs(30), async {
@@ -773,7 +818,8 @@ async fn connect_authenticated(inner: Arc<Inner>, lease: &RunLease, target: &Cal
         DialHint { endpoint: target.member.endpoint.clone(), direct_addresses: target.direct_addresses.clone(), relay_url: target.relay_url.clone() }
     };
     let mut reused = None;
-    let (connection, via) = if let Some((connection, via, attempt)) = slot.reuse(lease.network,withdrawn) {
+    let (connection, via) = if let Some((connection, via, attempt)) = slot.reuse(lease.network,withdrawn)
+        .filter(|(connection, _, _)| !superseded(lease, target, connection)) {
         trace.phase("quic_reused");
         reused = Some(attempt);
         (connection, via)

@@ -14,6 +14,8 @@ use futures_util::StreamExt as LanStreamExt;
 
 #[path = "lan_hints.rs"]
 mod lan_hints;
+#[path = "direct.rs"]
+pub(crate) mod direct;
 pub(crate) use lan_hints::Dialer;
 
 pub const MULTI_ALPN: &[u8] = b"/weviar/pigeons/1";
@@ -65,7 +67,17 @@ pub async fn bind(secret: [u8; 32], direct_only: bool) -> Result<Endpoint> {
 }
 
 pub(crate) async fn bind_node(secret: [u8; 32], direct_only: bool, dir: &std::path::Path) -> Result<Dialer> {
-    lan_hints::bind(dir, SecretKey::from_bytes(&secret).public(), || configured(secret,direct_only)).await
+    let key = SecretKey::from_bytes(&secret);
+    let mut dialer = lan_hints::bind(dir, key.public(), || configured(secret,direct_only)).await?;
+    if !direct_only && direct::Direct::enabled() {
+        // Optional: without it every ordinary connection works as before.
+        if let Ok(path) = direct::Direct::bind(dialer.endpoint.clone(), key, vec![MULTI_ALPN.to_vec()],
+            lan_hints::transport(), Default::default()).await {
+            dialer.endpoint.set_alpns(vec![MULTI_ALPN.to_vec(), PIGEONS_ALPN.to_vec(), direct::ALPN.to_vec()]);
+            dialer.direct = Some(path);
+        }
+    }
+    Ok(dialer)
 }
 
 fn configured(secret: [u8; 32], direct_only: bool) -> Result<iroh::endpoint::Builder> {
@@ -133,6 +145,13 @@ pub(crate) async fn dial_protocol(endpoint: &Dialer, hint: &DialHint, multi: boo
     let (protocol, options) = if multi {
         (MULTI_ALPN, iroh::endpoint::ConnectOptions::new().with_additional_alpns(vec![PIGEONS_ALPN.to_vec()]))
     } else { (PIGEONS_ALPN, Default::default()) };
+    let improvable = multi && address.addrs.is_empty();
+    if let Some(path) = endpoint.direct.as_ref().filter(|path| improvable && path.available(expected)) {
+        if let Ok(connection) = path.connect(expected, MULTI_ALPN, Default::default()).await {
+            observe(DialObservation::Phase("weviar_direct"));
+            return Ok(connection);
+        }
+    }
     let connecting = endpoint.begin(address, protocol, options).await?;
     observe(DialObservation::Phase("iroh_handshake"));
     observe(DialObservation::KnownAddresses(
@@ -142,6 +161,9 @@ pub(crate) async fn dial_protocol(endpoint: &Dialer, hint: &DialHint, multi: boo
         known_addresses(endpoint, expected, "after_handshake").await));
     let connection = result?;
     ensure!(connection.remote_id() == expected, "Iroh 远端身份与目标不匹配。");
+    if let Some(path) = endpoint.direct.as_ref().filter(|_| improvable && connection.alpn() == MULTI_ALPN) {
+        path.prepare(&connection);
+    }
     Ok(connection)
 }
 
@@ -182,6 +204,7 @@ fn diagnostic_address(address: &TransportAddr) -> Value {
     match address {
         TransportAddr::Ip(address) => json!({"kind":"direct", "address":address.to_string()}),
         TransportAddr::Relay(url) => json!({"kind":"relay", "address":public_relay_url(url)}),
+        TransportAddr::Custom(_) => json!({"kind":"direct", "address":"weviar"}),
         _ => json!({"kind":"other"}),
     }
 }
@@ -268,6 +291,7 @@ pub fn paths(connection: &Connection) -> Value {
         let (kind, remote_addr) = match path.remote_addr() {
             TransportAddr::Ip(address) => ("direct", address.to_string()),
             TransportAddr::Relay(url) => ("relay", public_relay_url(url)),
+            TransportAddr::Custom(_) => ("direct", "weviar".to_owned()),
             address => ("other", format!("{address:?}")),
         };
         json!({"selected": path.is_selected(), "kind": kind,
