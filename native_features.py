@@ -302,6 +302,8 @@ def control_roundtrip(control, request, session_id=None, timeout=18, *, expected
     inbox = control / 'native-inbox'
     inbox.mkdir(exist_ok=True)
     payload = {'generation': state['generation'], 'wire': {'type': 'control_request', 'request_id': identifier, 'request': request}}
+    if request.get('subtype')=='set_permission_mode':
+        payload['permission_mode']=request['mode']
     temporary = inbox / (identifier + '.tmp')
     temporary.write_text(json.dumps(payload, ensure_ascii=False))
     temporary.replace(inbox / (identifier + '.json'))

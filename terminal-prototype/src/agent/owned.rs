@@ -112,6 +112,15 @@ fn runner_locked(dir:&Path)->io::Result<bool> {
         Err(std::fs::TryLockError::Error(e))=>Err(e),
     }
 }
+pub(crate) fn panel_task(key:&str)->Result<Value> {
+    let base=root()?;
+    let mut row=snapshot(&base,key)?;
+    if let Some(thread)=row["codex_session_id"].as_str() {
+        let view=super::panel::progress(&folder(&base,key)?,thread).unwrap_or(Value::Null);
+        row["progress"]=view;
+    }
+    Ok(row)
+}
 fn snapshot(base:&Path,key:&str)->Result<Value> {
     let dir=folder(base,key)?;
     let mut v=record(&dir)?;
@@ -151,7 +160,7 @@ fn snapshot(base:&Path,key:&str)->Result<Value> {
     Ok(v)
 }
 const SUBMISSION_FIELDS: &[&str] = &["request_id","task","workspace","worktree","cwd","write","approvals_reviewer","model","reasoning_effort","session",
-    "review","images","output_schema","ephemeral","web_search","skip_git_repo_check","expect_head","project"];
+    "review","images","inline_images","output_schema","ephemeral","web_search","skip_git_repo_check","expect_head","project"];
 
 fn submission_fields(v:&Value)->Result<()> {
     let args=v.as_object().context("派单参数必须是对象")?;
@@ -165,6 +174,24 @@ fn submission_fields(v:&Value)->Result<()> {
 
 fn normalize(base:&Path,v:&Value)->Result<Value> {
     submission_fields(v)?;
+    if let Some(images)=v.get("inline_images") {
+        use base64::{engine::general_purpose::STANDARD,Engine};
+        let items=images.as_array().context("无效图片")?;
+        ensure!(items.len()<=8 && v.get("review").is_none(),"图片数量超过限制或与审查模式冲突");
+        let mut total=0;
+        for item in items {
+            let (media,data)=item.as_str().and_then(|s|s.split_once(";base64,")).context("无效图片")?;
+            total+=data.len();
+            ensure!(total<=3_000_000,"图片过大");
+            let bytes=STANDARD.decode(data)?;
+            ensure!(match media {
+                "data:image/png"=>bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "data:image/jpeg"=>bytes.starts_with(b"\xff\xd8\xff"),
+                "data:image/webp"=>bytes.starts_with(b"RIFF") && bytes.get(8..12)==Some(b"WEBP"),
+                _=>false
+            },"只支持 PNG、JPEG 和 WebP 图片");
+        }
+    }
     for k in ["write","ephemeral","skip_git_repo_check"] {
         ensure!(v.get(k).is_none_or(Value::is_boolean),"参数 {k} 必须是布尔值");
     }

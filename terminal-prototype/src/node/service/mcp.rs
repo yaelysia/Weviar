@@ -417,6 +417,8 @@ pub(super) fn panel_claude(node:&Node,id:&str,args:&Value) -> Result<Value> {
 // the device panel's short-lived conversation cache.
 fn claude_page(id:&str, mut data:Value) -> Value {
     match id {
+        "agent.claude.options" | "agent.claude.live" | "agent.claude.tool" | "agent.claude.configure" => data,
+        "agent.claude.limits" => json!({"usage":data["usage"].take(),"checked_at":data["checked_at"]}),
         "agent.claude.projects" => json!({"projects":data["projects"].take(),"selected":data["selected"]}),
         "agent.claude.sessions" => json!({"sessions":data["sessions"].take(),"warning":data["warning"]}),
         "agent.claude.messages" | "agent.claude.state" => {

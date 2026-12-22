@@ -236,6 +236,10 @@
           ],
           "additionalProperties": false
         },
+        "inline_images": {
+          "type":"array","items":{"type":"string"},"maxItems":8,
+          "description":"受限大小的 PNG、JPEG、WebP 图片 data URL。"
+        },
         "images": {
           "type": "array",
           "items": {

@@ -17,6 +17,7 @@
 <script src="/messages.js" defer></script>
 <link rel="stylesheet" href="/agents.css">
 <script src="/vendor/markdown-it.min.js" defer></script>
+<script src="/agent-tools.js" defer></script>
 <script src="/agents.js" defer></script>
 <script src="/nodes.js" defer></script>
 <script src="/management.js" defer></script>
@@ -98,7 +99,13 @@
                 <label for="agents-device">执行设备</label>
                 <select id="agents-device"></select>
                 <div id="agents-providers" role="group" aria-label="选择 Agent"></div>
-                <select id="agents-project" aria-label="Claude Code 工作目录" hidden></select>
+                <div id="agents-scope" role="group" aria-label="工作范围">
+                  <button type="button" id="agents-local" aria-pressed="true">节点目录</button>
+                  <button type="button" id="agents-choose" aria-pressed="false">织域项目</button>
+                </div>
+                <select id="agents-project" aria-label="节点工作目录" hidden></select>
+                <button type="button" id="agents-bound" hidden></button>
+                <small id="agents-scope-note"></small>
                 <button id="agents-new" type="button">＋ 新建对话</button>
               </div>
               <div id="agents-library">
@@ -109,6 +116,7 @@
                 <div class="agent-line">
                   <button id="agents-recent" aria-pressed="true" type="button">对话</button>
                   <button id="agents-tasks" aria-pressed="false" type="button">派单</button>
+                  <button id="agents-waiting" aria-pressed="false" type="button">待处理</button>
                   <button id="agents-refresh" type="button" title="刷新列表" aria-label="刷新列表"></button>
                 </div>
                 <label id="agents-archive-option"><input type="checkbox" id="agents-archived"> 已归档</label>
@@ -126,8 +134,9 @@
                   <h2 id="agents-subject">对话</h2>
                   <p class="quiet"><span id="agents-title"></span><span id="agents-context"></span></p>
                 </div>
-                <div id="agents-claude"></div>
+                <span id="agents-phase" hidden></span>
                 <button id="agents-quota" type="button" hidden>查看限额</button>
+                <button id="agents-details" type="button" aria-controls="agents-inspector" aria-expanded="false">详情</button>
                 <button id="agents-reload" type="button" title="刷新对话" aria-label="刷新对话" hidden></button>
               </header>
               <div id="agents-empty" class="quiet" hidden></div>
@@ -135,36 +144,64 @@
                 <div id="agents-log">
                   <button id="agents-older" type="button" hidden>更早的对话</button>
                   <div id="agents-items"></div>
+                  <div id="agents-live" hidden>
+                    <div id="agents-steps"></div>
+                    <div id="agents-partial"></div>
+                    <div id="agents-questions"></div>
+                  </div>
                 </div>
                 <div class="agent-line agent-feedback">
                   <span id="agents-status" role="status"></span>
+                  <span id="agents-tokens" class="quiet"></span>
+                  <button id="agents-stop" type="button" hidden>中断</button>
                   <button id="agents-receipt" type="button" hidden>查看原任务</button>
                 </div>
                 <form id="agents-compose">
                   <div class="agent-path">
                     <label for="agents-dir" id="agents-location">工作目录</label>
                     <input id="agents-dir" placeholder="选择项目、浏览文件夹或输入绝对路径" required>
-                    <button type="button" class="text-button" id="agents-choose">选择项目</button>
                     <button type="button" class="text-button" id="agents-browse">浏览目录</button>
                   </div>
-                  <textarea id="agents-prompt" rows="3" required placeholder="输入消息，Ctrl + Enter 发送" aria-label="本轮指令"></textarea>
-                  <div class="agent-line">
+                  <div id="agents-files" class="agent-line" hidden></div>
+                  <textarea id="agents-prompt" rows="3" placeholder="输入消息，@ 引用文件，/ 选择操作" aria-label="本轮指令"></textarea>
+                  <div id="agents-actions" class="agent-line">
+                    <input id="agents-file" type="file" multiple hidden>
+                    <button type="button" id="agents-add" aria-label="添加附件" title="添加附件或粘贴图片">＋</button>
+                    <button type="button" id="agents-mention" aria-label="引用执行设备文件" title="引用执行设备文件">@</button>
+                    <button type="button" id="agents-commands" aria-label="选择操作" title="会话操作">/</button>
                     <select id="agents-mode" aria-label="本轮操作"><option value="resume">继续原会话</option><option value="fork">分叉为新会话</option></select>
+                    <select id="agents-delivery" hidden aria-label="忙碌时发送方式"><option value="queue">排队</option><option value="steer">引导</option></select>
                     <select id="agents-model" aria-label="模型"><option value="">默认模型</option></select>
                     <select id="agents-effort" aria-label="推理强度" hidden></select>
-                    <button type="button" class="text-button" id="agents-models">获取模型</button>
+                    <button type="button" class="text-button" id="agents-models" title="刷新模型目录">刷新模型</button>
                     <label id="agents-skip-option" title="仅跳过派单前的 Git 工作树检查，不改变读写权限"><input type="checkbox" id="agents-skip"> 跳过 Git 检查</label>
                     <label id="agents-write-option"><select id="agents-write" aria-label="Codex 权限与审批">
                       <option value="auto_review">工作区写入 · Auto Review</option>
                       <option value="user">工作区写入 · 人工审批</option>
                       <option value="read_only">只读</option>
                     </select></label>
-                    <span id="agents-cc-policy" class="quiet" hidden>沿用 Claude Code 的模型和权限设置</span>
+                    <select id="agents-cc-mode" aria-label="Claude Code 权限模式" hidden>
+                      <option value="">沿用原权限</option><option value="default">询问</option>
+                      <option value="acceptEdits">接受编辑</option><option value="plan">计划模式</option><option value="auto">自动审核</option>
+                    </select>
+                    <span id="agents-cc-policy" class="quiet" hidden>更新执行端后可在这里设置模型与权限</span>
                     <button class="primary" id="agents-send">发送</button>
+                  </div>
+                  <div class="agent-line agent-caption"><span id="agents-config" role="status"></span>
+                    <select id="agents-shortcut" aria-label="发送快捷键"><option value="ctrl">Ctrl + Enter 发送</option><option value="enter">Enter 发送</option></select>
                   </div>
                 </form>
               </section>
             </div>
+            <aside id="agents-inspector" aria-label="工作详情" hidden>
+              <header class="agent-line"><strong>工作详情</strong><button id="agents-close" aria-label="关闭工作详情" type="button">×</button></header>
+              <section><h3>当前会话</h3><div id="agents-info"></div><div id="agents-claude"></div></section>
+              <section><h3>工作区</h3><div id="agents-roots"></div>
+                <div class="agent-line"><button id="agents-git">Git 状态</button><button id="agents-diff">查看改动</button></div>
+                <div id="agents-changes"></div>
+              </section>
+              <section><h3>后台任务</h3><div id="agents-jobs"></div></section>
+            </aside>
           </section>
 
       <section id="messages-view" aria-label="消息" hidden>
@@ -224,6 +261,7 @@
                   <label>主工作目录<select id="agent-project-main" class="mono" required></select></label>
                   <button id="agent-project-add" type="button" hidden>为此设备添加目录</button>
                   <label>会话<select id="agent-project-session"></select></label>
+                  <button type="button" id="agent-project-chat">在 Agent 工作区打开</button>
                   <label id="agent-project-task-label">本轮指令<textarea id="agent-project-task" rows="3" placeholder="描述本轮要执行的目标…" required></textarea></label>
                   <label id="agent-project-write-label">权限与审批<select id="agent-project-write">
                     <option value="auto_review">工作区写入 · Auto Review</option>

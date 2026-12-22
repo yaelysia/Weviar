@@ -495,12 +495,6 @@ const projectView = (() => {
         finally { if (editing===e) { e.saving=false; pickerState(); } }
     }
 
-    function agentParams(a, operation, params) {
-        const t=checked(a.target);
-        return api({action:'node-manage',endpoint:t.id,connection:t.connection,operation,
-            params:{project_id:a.projectId,agent:a.kind,...params}});
-    }
-
     function mainDirectories(a) {
         return catalog.projects.find(p=>p.id===a.projectId)?.directories
             .filter(d=>d.device_id===a.target?.owner.device_id && available(d)) || [];
@@ -525,15 +519,16 @@ const projectView = (() => {
         field('agent-project-add').disabled=a.saving;
         field('agent-project-submit').disabled=!main.value || a.reading || a.saving;
         field('agent-project-submit').textContent = codex ? (session ? '继续 Codex 会话' : '提交 Codex 任务') : '打开 Claude Code 协作台';
-        field('agent-project-hint').textContent = codex ? '默认只读，支持已登记的非 Git 目录。其他原生对话可从 Agent 页打开。' : '在新标签页打开执行设备的 Claude Code 协作台。';
+        field('agent-project-hint').textContent = '打开工作区可选择模型、思考强度和权限，打开时不会发送消息。';
         field('agent-project-route').textContent = a.target ? deviceRoute(a.target.owner.device_id) : '';
         field('project-agent-state').textContent = a.saving ? '提交中' : a.reading ? '读取会话中' : main.value ? '可执行' : '待选目录';
         field('project-agent-state').dataset.ready = String(!field('agent-project-submit').disabled);
         field('agent-project-session').disabled=a.reading || a.saving || !a.target;
+        field('agent-project-chat').disabled=field('agent-project-submit').disabled;
         field('agent-project-kind').disabled=field('agent-project-device').disabled=a.saving;
     }
 
-    async function readSessions(preserveSession = false) {
+    async function readSessions(preserveSession = false, force = preserveSession) {
         const a=launching;
         if (!a || a.saving) return;
         if (!preserveSession) field('agent-project-write').value='auto_review';
@@ -549,7 +544,7 @@ const projectView = (() => {
         field('agent-project-error').textContent='';
         if (!a.target) return;
         try {
-            const response=await agentParams(a,'project-agent-sessions',{});
+            const response=await projectHistory(agentTarget(checked(a.target).id),a.projectId,a.kind,force);
             if (a!==launching || ticket!==a.version) return;
             checked(a.target);
             a.sessions=response.sessions;
@@ -687,7 +682,7 @@ const projectView = (() => {
             // original result without opening its task over the new view.
             if (a===launching) {
                 field('agent-project-task').value = '';
-                readSessions();
+                readSessions(false,true);
             }
         } catch(err) {
             if (tab && !tab.closed) tab.close();
@@ -744,6 +739,18 @@ const projectView = (() => {
         });
         on('agent-project-session','change',sessionSettings);
         on('agent-project-form','submit',startAgent);
+        on('agent-project-chat','click',()=>{
+            const a=launching;
+            try {
+                const t=checked(a.target);
+                const d=mainDirectories(a).find(row=>row.id===field('agent-project-main').value);
+                if (!d) throw Error('请重新选择主目录');
+                const session=a.sessions.find(s=>s.id===field('agent-project-session').value);
+                if (session && (session.main_directory!==d.id || session.path!==d.path)) throw Error('原主目录已变化');
+                const group=agentGroup(project(),t.id);
+                openProjectChat(t,a.kind,{...group,project:group.directories.find(row=>row.project.directory_id===d.id).project},session);
+            } catch(e) { field('agent-project-error').textContent=e.message; }
+        });
         on('agent-project-add','click',()=>{
             const a=launching, p=catalog.projects.find(item=>item.id===a?.projectId);
             if (!p || !a.target) return;
@@ -777,7 +784,7 @@ const projectView = (() => {
         initialized=true;
     }
 
-    async function agentDirectories(target, current, choose) {
+    async function agentDirectories(target, current, choose, force=false) {
         if (!initialized) init();
         resetDomain();
         if (choose) {
@@ -791,19 +798,32 @@ const projectView = (() => {
             return;
         }
         if (!scope) throw Error('请先加入织域。');
-        await reload();
+        await reload(force);
         if (!current()) return [];
         if (!catalog) throw Error(field('project-error').textContent || '项目列表暂不可用。');
-        const id=target.local ? catalog?.local_device_id : target.device;
-        const bound=bind(device(id));
-        if (!bound || bound.id!==target.device || (!target.local && bound.connection!==target.connection))
-            throw Error('执行设备的目录暂不可用，请刷新设备。');
-        return catalog.projects.flatMap(p=>p.directories.filter(d=>d.device_id===id && available(d))
-            .map(d=>({name:p.name,project:{project_id:p.id,directory_id:d.id,working_directory:d.path,
-                member:d.member,incarnation:d.incarnation}})));
+        return catalog.projects.map(p=>agentGroup(p,target.device));
+    }
+    function agentGroup(p,preferred){
+            const directories=p.directories.map(d=>{
+                const t=bind(d);
+                const deviceId=d.device_id===catalog.local_device_id?LOCAL:d.device_id;
+                return {deviceId,label:device(d.device_id)?.device_name||d.device_name||deviceId,
+                    target:t,project:{project_id:p.id,directory_id:d.id,working_directory:d.path,
+                        member:d.member,incarnation:d.incarnation}};
+            });
+            directories.sort((a,b)=>Number(b.deviceId===preferred)-Number(a.deviceId===preferred));
+            return {name:p.name,directories};
     }
 
-    return {context, agentDirectories, show() {
+    function checkedRoot(root){
+        const ref=root.project;
+        const owner=catalog?.projects.find(p=>p.id===ref.project_id)?.directories.find(d=>d.id===ref.directory_id);
+        if(!owner || owner.path!==ref.working_directory || owner.device_id!==root.target.owner.device_id ||
+            !sameMember(owner,root.target.owner) || !available(owner))throw Error('项目目录已变化，请刷新列表。');
+        return checked(root.target);
+    }
+
+    return {context, agentDirectories, checkedRoot, show() {
         if (!initialized) init();
         resetDomain();
         renderPage();

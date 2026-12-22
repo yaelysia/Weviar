@@ -89,6 +89,7 @@ ASSETS = {
     '/storage.js': ('storage.js', 'application/javascript'),
     '/messages.js': ('messages.js', 'application/javascript'),
     '/agents.js': ('agents.js', 'application/javascript'),
+    '/agent-tools.js': ('agent-tools.js', 'application/javascript'),
     '/vendor/markdown-it.min.js': ('vendor/markdown-it.min.js', 'application/javascript'),
     '/agents.css': ('agents.css', 'text/css'),
     '/messages.css': ('messages.css', 'text/css'),

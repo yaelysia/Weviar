@@ -356,12 +356,13 @@ function claudeLink(peer, local = false, currentProject) {
     const target = local ? {endpoint:LOCAL,name:snapshot.local.name || '本机'} : peer;
     const open = button('打开 Claude Code', () => {
         if (operation) return;
-        const project=currentProject?.();
+        const ref=currentProject?.();
         const tab = window.open('about:blank', '_blank');
         if (tab) tab.opener = null;
         perform({action:'claude-open', endpoint:target.endpoint, connection:target.connection}, result => {
             const url=new URL(result.url);
-            if (project) url.searchParams.set('project',project);
+            if (ref?.project) url.searchParams.set('project',ref.project);
+            if (ref?.session) url.searchParams.set('session',ref.session);
             if (tab && !tab.closed) tab.location.replace(url.href);
             else location.assign(url.href);
         }, error => {
@@ -1780,7 +1781,31 @@ function agentReadCache() {
     return {read,clear};
 }
 
-let agentPage, preferredAgent;
+function agentTarget(id) {
+    const local=id===LOCAL, peer=local?null:findPeer(id);
+    const member=local?localNativeMember():sharedDevice(id);
+    const info=local?snapshot.local:peer?.result?.node||peer?.last_node;
+    return {device:id,connection:peer?.connection,name:local?info.name:member?.name,
+        account:local?info.ssh_account:peer?.ssh_user,
+        identity:[snapshot.mesh?.domain,member?.member,member?.incarnation,local?snapshot.directory_self:null],
+        caps:info?.capabilities||[],local};
+}
+const projectHistoryCache=agentReadCache();
+function projectHistory(target,project_id,agent,force=false) {
+    const {device:endpoint,connection,account,identity}=target;
+    const params={project_id,agent};
+    return projectHistoryCache.read(JSON.stringify([endpoint,connection,account,identity,params]),
+        ()=>api({action:'node-manage',endpoint,connection,operation:'project-agent-sessions',params}),15000,force);
+}
+
+let agentPage, preferredAgent, openingProject;
+function openProjectChat(target,provider,binding,session) {
+    layout.selected=target.id;
+    preferredAgent=provider;
+    openingProject=true;
+    try { activate(AGENTS); } finally { openingProject=false; }
+    agentPage.openProject(target,provider,binding,session);
+}
 function messagesPage() {
     return messagePage ||= createMessages(api, folder => openDeviceStorage(LOCAL, folder, null, true));
 }
@@ -1815,18 +1840,11 @@ function render() {
     if (agents) {
         const localTarget = layout.selected === LOCAL;
         const peer = localTarget ? null : findPeer(layout.selected);
-        const member = localTarget ? localNativeMember() : sharedDevice(layout.selected);
-        const info = localTarget ? local : peer?.result?.node || peer?.last_node;
         const available=[[LOCAL,(local.name||'本机')+' · 本机'],...[...devices.values()]
             .filter(d=>d.id!==(snapshot.directory_self||local.endpoint) && (d.id===layout.selected || !isPhone(findPeer(d.id),d)))
             .map(d=>[d.id,d.name+(findPeer(d.id)?.connection?'':' · 未连接')])];
         agentPage.devices(available,layout.selected);
-        agentPage.show({
-            device:layout.selected, connection:peer?.connection, name:localTarget ? local.name : member?.name,
-            account:localTarget ? local.ssh_account : peer?.ssh_user,
-            identity:[snapshot.mesh?.domain,member?.member,member?.incarnation,localTarget ? snapshot.directory_self : null],
-            caps:info?.capabilities || [], local:localTarget
-        }, canOpenClaude(peer,localTarget) ? claudeLink(peer,localTarget,agentPage.claudeProject) : null, preferredAgent);
+        agentPage.show(agentTarget(layout.selected), canOpenClaude(peer,localTarget) ? claudeLink(peer,localTarget,agentPage.claudeProject) : null, preferredAgent, openingProject);
         preferredAgent=undefined;
     } else agentPage?.hide();
     $('messages-view').hidden = $('messages-nav').hidden = $('messages-tools').hidden = !messages;
@@ -1877,7 +1895,8 @@ function render() {
 async function api(payload, {signal} = {}) {
     const response = await fetch('/api/nodes', payload ? {
         method: 'POST',
-        headers: {'Content-Type': 'application/json', 'X-Workbench-Node': snapshot.csrf},
+        headers: {'Content-Type': 'application/json', 'X-Workbench-Node': snapshot.csrf,
+            ...(payload.id==='agent.claude.attach'||payload.arguments?.inline_images?{'X-Weviar-Attachments':'1'}:{})},
         body: JSON.stringify(payload), signal
     } : {cache: 'no-store', headers: snapshot?.csrf ? {'X-Workbench-Node': snapshot.csrf} : {}});
     const value = await response.json().catch(() => null);

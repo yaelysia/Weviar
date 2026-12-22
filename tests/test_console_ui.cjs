@@ -981,7 +981,7 @@ async function exerciseCodex() {
         for(let i=0;i<100;i++) { if(fn()) return; await new Promise(r=>setTimeout(r,20)); }
         throw Error('等待 Codex 界面超时 '+get('status')?.textContent+' '+get('notice')?.textContent);
     };
-    const caps=['agent.codex.owned.v1','agent.codex.delegate','agent.codex.history.v1','terminal.background.v1','agent.codex.limits.v1'];
+    const caps=['agent.codex.owned.v1','agent.codex.delegate','agent.codex.history.v1','terminal.background.v1','agent.codex.limits.v1','project.agent.mcp.v1'];
     const endpoint='b'.repeat(64);
     const panel={local:{name:'fixture',platform:'linux',ssh_account:'test',capabilities:caps},csrf:'fixture',directory:[],
         peers:[{endpoint,connection:'remote',ssh_user:'other',name:'old',result:{node:{platform:'linux',capabilities:[]}}}]};
@@ -1001,7 +1001,7 @@ async function exerciseCodex() {
             const a=p.arguments;
             calls.push(p);
             if(p.id==='agent.codex.limits') data={windows:[{name:'codex',minutes:10080,used_percent:24,resets_at:1798327175}]};
-            if(p.id==='agent.codex.sessions') data={owner_account:'test',sessions:[thread]};
+            if(p.id==='agent.codex.sessions') data={owner_account:'test',sessions:[thread,{...thread,thread_id:'other',title:'项目专属',project_bound:true}]};
             if(p.id==='agent.codex.models') {
                 await new Promise(resolve=>{releaseModels=resolve;});
                 data={models:[{slug:'fixture-model',supported_reasoning_levels:[{effort:'low'}]}]};
@@ -1013,6 +1013,7 @@ async function exerciseCodex() {
             if(p.id==='agent.codex.submit') {
                 if(!connected) throw Error('模拟断线');
                 record={id:'codex_'+a.request_id,phase:'complete',codex_session_id:thread.thread_id,
+                    project_binding:{id:a.weviar_project.project_id,main_directory:a.weviar_project.directory_id},
                     result:{content:[{type:'text',text:'metadata'},{type:'text',text:'回执正文'}]}};
                 data={task:{id:record.id,owner_account:'test'},record};
             }
@@ -1023,6 +1024,7 @@ async function exerciseCodex() {
             data={path:'/folder',native_path:'/folder',parent:'/',entries:[],breadcrumbs:[],total:0,matched:0};
         } else if(p?.action==='node-manage') {
             if(p.operation==='agent-info') data={agents:[],codex_owner_tasks:true};
+            if(p.operation==='project-agent-sessions') data={sessions:record?[{native_session_id:thread.thread_id,path:'/fixture',main_directory:'main',label:'项目专属'}]:[]};
             if(p.operation==='codex-task-list') data={jobs:[record],total:1};
             if(p.operation==='codex-task-get' && p.params.id===record.id) data=record;
         }
@@ -1079,10 +1081,23 @@ async function exerciseCodex() {
     await until(()=>document.getElementById('project-picker').open && !confirm.disabled);
     confirm.click();
     check(get('dir').value==='/folder' && !get('dir').readOnly,'选择文件夹错误');
+    get('project').value='/fixture';
+    get('project').dispatchEvent(new Event('change'));
+    await until(()=>get('list').querySelector('button'));
+    check(!get('list').textContent.includes('项目专属'),'节点目录混入了绑定项目的对话');
+    get('prompt').value='本地草稿';
     get('choose').click();
     await until(()=>get('options').querySelector('button'));
     get('options').querySelector('button').click();
     check(get('dir').value==='/fixture' && get('dir').readOnly && get('skip-option').hidden,'项目身份未绑定');
+    check(!get('prompt').value && get('choose').getAttribute('aria-pressed')==='true','同路径项目继承了节点草稿');
+    get('prompt').value='项目草稿';
+    get('local').click();
+    check(get('prompt').value==='本地草稿' && !get('dir').readOnly,'节点草稿或可编辑路径丢失');
+    get('choose').click();
+    await until(()=>get('options').querySelector('button'));
+    get('options').querySelector('button').click();
+    check(get('prompt').value==='项目草稿','未恢复独立的项目草稿');
     releaseModels=null;
     get('models').click();
     await until(()=>get('model').options.length===2);
@@ -1131,7 +1146,7 @@ async function exerciseAgents() {
         for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,15));}
         throw Error('等待 Agent 界面超时 '+get('status').textContent+' '+get('notice').textContent);
     };
-    const cc=['agent.claude-code','agent.claude-code.console','agent.claude-code.history','agent.codex.owned.v1'];
+    const cc=['agent.claude-code','agent.claude-code.console','agent.claude-code.history','agent.codex.owned.v1','agent.claude.panel.v1','agent.panel.v1','project.agent.mcp.v1'];
     const id='b'.repeat(64),calls=[];
     const panel={local:{name:'Desk',platform:'linux',ssh_account:'me',capabilities:[...cc,'agent.codex.history.v1']},
         csrf:'fixture',directory:[],peers:[{endpoint:id,name:'Remote',ssh_user:'user',connection:'v1',
@@ -1141,7 +1156,9 @@ async function exerciseAgents() {
     panel.directory_self='a'.repeat(64);
     panel.mesh={domain:'test',members:[{endpoint:panel.directory_self,local:true,member:'self',incarnation:'local'},remoteDevice]};
     panel.storage_devices=[{id:'peer/'+id,kind:'peer',platform:'linux',connection:'v1',path:'/'}];
-    let release;
+    const desk={...panel.mesh.members[0],device_id:panel.directory_self,device_name:'Desk',available:true};
+    panel.storage_devices.push({id:'local',kind:'local',platform:'linux',path:'/'});
+    let release,releaseIndex,offline=false;
     window.EventSource=class {addEventListener(){} close(){}};
     window.fetch=async(_,options={})=>{
         const p=options.body && JSON.parse(options.body);
@@ -1149,14 +1166,35 @@ async function exerciseAgents() {
         const a=p.arguments;
         calls.push(p);
         if(p.id==='agent.codex.sessions')return Response.json({owner_account:'me',sessions:[]});
-        if(p.action==='project-list')return Response.json({devices:[remoteDevice],local_device_id:panel.directory_self,
-            projects:[{id:'mesh-project',name:'远端工程',directories:[{...remoteDevice,id:'main',path:'/demo'}]}]});
+        if(p.action==='project-list')return Response.json({devices:[remoteDevice,desk],local_device_id:panel.directory_self,
+            projects:[{id:'mesh-project',name:'远端工程',directories:[{...remoteDevice,id:'main',path:'/demo'},
+                {...desk,id:'desk',path:'/desk'},{...desk,id:'lib',path:'/lib'}]}]});
+        if(p.operation==='project-agent-sessions' && p.endpoint==='local'){
+            if(offline)throw Error('模拟暂时离线');
+            if(p.params.agent==='claude')return Response.json({sessions:[]});
+            await new Promise(resolve=>releaseIndex=resolve);
+            return Response.json({sessions:[{native_session_id:'desk-thread',main_directory:'lib',path:'/lib',
+                updated_at:'2026-01-02',label:'本机工程对话'}]});
+        }
+        if(p.id==='agent.codex.history')return Response.json({owner_account:'me',thread:{thread_id:a.thread_id,workspace:'/lib'},
+            turns:[{messages:[{role:'assistant',text:'本机工程正文'}]}]});
+        if(p.operation==='project-agent-sessions')return Response.json({sessions:[
+            {id:'existing',native_project_id:'p',main_directory:'main',path:'/demo',label:'织域项目历史'},
+            {id:'stale',native_project_id:'p',main_directory:'main',path:'/old',label:'旧目录历史'}]});
         if(p.operation==='project-claude-open')return Response.json({id:'p',session:'bound'});
+        if(p.operation==='agent-workspace')return Response.json({git:true,branch:'test-branch',diff:'+changed',files:['src/main.rs']});
         if(p.action!=='agent-claude')throw Error('意外请求 '+p.action);
         const remote=a.device===id;
         const reply=data=>Response.json({owner_account:remote?'user':'me',device:a.device,...data});
         switch(p.id){
             case 'agent.claude.projects':return reply({projects:[{id:'p',workspace:'/demo',name:'Demo'}]});
+            case 'agent.claude.options':return reply({models:[{value:'sample',displayName:'Sample',supportedEffortLevels:['low','high']}]});
+            case 'agent.claude.configure':return reply({ok:true});
+            case 'agent.claude.live':return reply({session_id:a.session,phase:'working',partial:'合成增量',
+                pending:[{id:'approval',name:'Edit',details:'{"file_path":"main.rs"}'}],tools:[{name:'Read',id:'read'}],context:{totalTokens:42}});
+            case 'agent.claude.respond':return reply({ok:true});
+            case 'agent.claude.interrupt':return reply({ok:true});
+            case 'agent.claude.limits':return reply({usage:{five_hour:{utilization:35}}});
             case 'agent.claude.sessions':return reply({sessions:[{session_id:'s',title:'远端对话',last_modified:1000}]});
             case 'agent.claude.messages':
                 if(!remote)await new Promise(r=>release=r);
@@ -1192,7 +1230,7 @@ async function exerciseAgents() {
     check(!get('items').textContent.includes('迟到') && calls.findLast(c=>c.id==='agent.claude.messages')?.arguments.source==='src','跨设备串页或分页缺少原日志标识');
     check(!calls.some(c=>/resume|send|create/.test(c.id)),'查看历史启动了模型');
     check(!calls.some(c=>c.arguments?.device===id && c.action!=='agent-claude'),'仅 CC 的设备请求了 Codex');
-    check(get('write-option').hidden && get('mode').hidden && get('models').hidden,'Claude 显示了 Codex 专用选项');
+    check(get('write-option').hidden && get('mode').hidden && !get('model').hidden && !get('cc-mode').hidden,'Claude 的权限和模型控件未按能力切换');
     const send=async(text,session)=>{
         get('prompt').value=text;
         get('compose').requestSubmit();
@@ -1208,11 +1246,62 @@ async function exerciseAgents() {
     get('choose').click();
     await until(()=>get('options').querySelector('button'));
     get('options').querySelector('button').click();
+    await until(()=>get('model').options.length===2);
+    get('model').value='sample';
+    get('model').dispatchEvent(new Event('change'));
+    get('effort').value='low';
+    await until(()=>releaseIndex && get('list').textContent.includes('织域项目历史'));
+    check(!get('list').textContent.includes('本机工程对话'),'慢节点阻塞了远端列表');
+    get('find').requestSubmit();
+    releaseIndex();
+    await until(()=>get('list').firstChild?.textContent.includes('本机工程对话'));
+    check(get('list').firstChild.textContent.includes('Desk · Codex') && get('list').textContent.includes('Remote · Claude Code'),'会话缺少来源');
+    get('list').firstChild.click();
+    await until(()=>get('items').textContent.includes('本机工程正文'));
+    check(get('device').value==='local' && get('dir').value==='/lib' && provider('Codex').getAttribute('aria-pressed')==='true','未切换到原设备、Agent 和目录');
+    await until(()=>get('list').querySelector('[data-id="existing"]'));
+    get('list').querySelector('[data-id="existing"]').click();
+    await until(()=>get('items').textContent.includes('第二段') && get('device').value===id);
+    check(calls.filter(c=>c.operation==='project-agent-sessions').length===3,'聚合重复查询同节点多目录或未复用请求');
+    check(get('dir').value==='/demo' && provider('Claude Code').getAttribute('aria-pressed')==='true','未恢复远端 Claude 会话');
+    await send('跨节点续接','existing');
+    check(!calls.some(c=>c.operation==='project-claude-open') && calls.filter(c=>c.operation==='project-agent-sessions' && c.endpoint==='local').length===2,
+        '续接错误新建会话或刷新了无关节点');
+    get('new').click();
+    await until(()=>get('model').options.length===2);
+    get('model').value='sample';
+    get('model').dispatchEvent(new Event('change'));
+    get('effort').value='low';
+    get('cc-mode').value='plan';
+    check(!get('effort').hidden && get('project').hidden,'CC 未显示思考强度或仍展示另一个目录');
     await send('项目对话','bound');
+    const settings=calls.find(c=>c.id==='agent.claude.configure')?.arguments;
+    check(settings?.session==='bound' && settings.device===id && settings.effort==='low' &&
+        settings.model==='sample' && settings.mode==='plan','设置未送达项目绑定的原会话');
+    get('details').click();
+    get('git').click();
+    await until(()=>get('changes').textContent.includes('test-branch'));
+    get('diff').click();
+    await until(()=>get('changes').querySelector('.added'));
+    get('close').click();
+    get('quota').click();
+    await until(()=>get('options').textContent.includes('65%'));
+    get('dialog').close();
+    await until(()=>get('partial').textContent.includes('合成增量'));
+    check(get('tokens').textContent.includes('42') && !get('stop').hidden,'丢失实时用量或停止操作');
+    get('questions').querySelector('button').click();
+    await until(()=>calls.some(c=>c.id==='agent.claude.respond'&&c.arguments.request_id==='approval'));
+    get('stop').click();
+    await until(()=>calls.some(c=>c.id==='agent.claude.interrupt'&&c.arguments.session==='bound'));
     const launch=calls.find(c=>c.operation==='project-claude-open');
     check(launch?.endpoint===id && launch.connection==='v1' && launch.params.project.member==='peer' &&
-        launch.params.project.project_id==='mesh-project' && !calls.some(c=>c.operation==='project-agent-sessions'),
-        '项目对话未绑定远端目录或触发了额外的历史读取');
+        launch.params.project.project_id==='mesh-project' && calls.some(c=>c.operation==='project-agent-sessions' && c.endpoint===id && c.params.project_id==='mesh-project') &&
+        get('list').textContent.includes('织域项目历史') && !get('list').textContent.includes('旧目录历史'),
+        '项目对话或历史列表未绑定远端项目和有效目录');
+    offline=true;
+    get('refresh').click();
+    await until(()=>get('notice').textContent.includes('未读取') && get('list').textContent.includes('织域项目历史'));
+    check(!get('list').textContent.includes('本机工程对话'),'刷新失败后仍显示旧节点可续接');
     check(document.documentElement.scrollWidth<=innerWidth+1,'Agent 工作区溢出');
 }
 test('通用 Agent 工作区切换设备和提供方，Claude 原生历史与收发',t=>browserCheck(t,'nodes.html',exerciseAgents));
@@ -1553,9 +1642,11 @@ async function exerciseProjects() {
     id('project-refresh').click();
     const projectButton=name=>[...id('project-list').querySelectorAll('button')].find(control=>control.title===name);
     await until(()=>projectButton('另一个项目'),'缺少并存的另一个项目');
-    holdSessions='p';
     id('agent-project-device').value=a;
     id('agent-project-device').dispatchEvent(new Event('change'));
+    await until(()=>!id('agent-project-submit').disabled,'原项目目录未就绪');
+    holdSessions='p';
+    id('project-refresh').click();
     id('agent-project-task').value='仅限第一个项目';
     await until(()=>releaseSessions,'没有发起原项目的会话请求');
     projectButton('另一个项目').click();

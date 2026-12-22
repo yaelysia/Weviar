@@ -37,7 +37,11 @@ def accept(project, value):
 def perform(project):
     target = path(project)
     try:
-        accept(project, wb().rpc(project,'cli_update_models'))
+        if wb().NODE_STATE:
+            import cli_updates
+            accept(project,cli_updates.dispatch({'op':'cli_update_models','project':str(cli_updates.HOME)}))
+        else:
+            accept(project, wb().rpc(project,'cli_update_models'))
     except Exception as error:
         with LOCK:
             value = wb().read_cached(target,{})
@@ -48,7 +52,7 @@ def perform(project):
 
 
 def refresh(project, force=False):
-    project = wb().sessions.project_id(project)
+    if project is not None:project = wb().sessions.project_id(project)
     target = path(project)
     with LOCK:
         value = status(project)

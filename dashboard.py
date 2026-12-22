@@ -616,6 +616,7 @@ class Handler(HTTPHandler):
                 self.send_value(200, {'app': 'wevia-claude' if wb.NODE_STATE else 'wevia-workbench',
                                       'root': str(ROOT), **({'owner': getpass.getuser(), 'state': str(STATE),
                                          'version': __import__('wevia_update').VERSION, 'extended_operations': True, 'github_watch_operations':True,
+                                         'agent_panel':True,
                                          'codex_owner_port': codex_tasks.codex_owned.owner_port(),
                                          **native_features.session_capabilities(),
                                          'interactive_terminal':True} if wb.NODE_STATE else {})})
@@ -648,6 +649,12 @@ class Handler(HTTPHandler):
                 sid = sessions.validate_id(query.get('session',[''])[0])
                 route = sessions.resolve(query.get('id',[''])[0],sid,require=True)
                 self.send_value(200,cc_terminal.notification_status(route,sid))
+            elif wb.NODE_STATE and url.path == '/api/agent-live':
+                import agent_panel
+                self.send_value(200,agent_panel.live(query['id'][0],query['session'][0]))
+            elif wb.NODE_STATE and url.path == '/api/agent-tool':
+                import agent_panel
+                self.send_value(200,agent_panel.tool(query['id'][0],query['session'][0],query['tool'][0]))
             elif wb.NODE_STATE and url.path == '/api/cc-messages':
                 import cc_terminal
                 offsets = {key:int(query[key][0]) for key in ('before','after') if key in query}
@@ -853,6 +860,15 @@ class Handler(HTTPHandler):
                 result = {'updates':updater.queue(identifier,'install')}
             elif url.path == '/api/cli-update-settings':
                 result = {'updates':updater.save_settings(identifier,value.get('settings'))}
+            elif wb.NODE_STATE and url.path == '/api/agent-options':
+                import agent_panel
+                result=agent_panel.options(value)
+            elif wb.NODE_STATE and url.path == '/api/agent-attach':
+                import agent_panel
+                result=agent_panel.attach(sessions.resolve(project,value['session'],require=True),value)
+            elif wb.NODE_STATE and url.path == '/api/agent-configure':
+                import agent_panel
+                result=agent_panel.configure(sessions.resolve(project,value['session'],require=True),value)
             elif url.path == '/api/runtime-settings':
                 result = {'runtime': native_runtime.settings(identifier)}
             elif url.path == '/api/runtime-apply':

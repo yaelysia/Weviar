@@ -278,6 +278,15 @@ class NodeFixture:
 
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if self.path == '/api/agent-configure':
+                    valid=(self.headers.get('X-Workspace-Token')=='synthetic-token' and
+                           request=={'id':'target-project','session':'synthetic-session','model':'fixture','effort':'low','mode':'plan'})
+                    payload=json.dumps({'ok':valid}).encode()
+                    self.send_response(200 if valid else 400)
+                    self.send_header('Content-Length',str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
                 if self.path == '/api/runtime-apply':
                     valid = (self.headers.get('X-Workspace-Token') == 'synthetic-token' and
                              self.headers.get('Origin') == 'https://' + self.headers.get('Host') and

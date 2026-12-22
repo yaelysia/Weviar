@@ -184,6 +184,9 @@ fn turn(
         let mut input = Vec::new();
         input.push(json!({"type":"text","text":string(r,"task")?}));
         input.extend(images.iter().map(|p| json!({"type":"localImage","path":p})));
+        for image in r["inline_images"].as_array().into_iter().flatten() {
+            input.push(json!({"type":"image","url":image}));
+        }
         let mut params = json!({"threadId":thread,"input":input});
         if let Some(context) = r.get("project_context") {
             params["additionalContext"] = json!({"weviar.project":project_fragment(context)});

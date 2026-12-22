@@ -285,7 +285,7 @@ const nodeManagement = (() => {
         catch(e){if(ticket===generation)message(e.message);}
         finally{if(ticket===generation)setPending(false);}
     }
-    function ticketForm(taskId, request, answered) {
+    function ticketForm(taskId, request, answered, respond) {
         const form=el('form','project-ticket',el('h4','',request.approval?'待审批':'待回答'));
         if (request.details) form.append(el('pre','project-task-output',JSON.stringify(request.details,null,2)));
         const fields=new Map();
@@ -309,9 +309,16 @@ const nodeManagement = (() => {
         const submit=create('button','提交答复','primary'); submit.type='submit'; form.append(submit);
         form.addEventListener('submit',async event=>{
             event.preventDefault();
-            if (pending || !form.isConnected) return;
+            if (form.inert || (!respond && pending) || !form.isConnected) return;
             const answers=Object.fromEntries([...fields].map(([key,field])=>[key,field.value]));
-            const accepted=await action('codex-task-respond',{id:taskId,request_id:request.id,answers},false);
+            const params={id:taskId,request_id:request.id,answers};
+            if (respond) {
+                form.inert=true;
+                try {await respond(params);await answered();}
+                catch(e) {form.inert=false;form.append(el('p','error',e.message));}
+                return;
+            }
+            const accepted=await action('codex-task-respond',params,false);
             if (accepted && form.isConnected) {form.inert=true;await answered();}
         });
         return form;
@@ -910,5 +917,5 @@ const nodeManagement = (() => {
                 .finally(()=>{if(ticket===generation)setPending(false);});
         }else refresh();
     });
-    return {open,readTasks,clearTasks};
+    return {open,readTasks,clearTasks,ticketForm};
 })();

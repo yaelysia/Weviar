@@ -25,10 +25,12 @@ def owner_operation(operation, arguments):
                 binding = info.get('weviar_project', {})
                 if binding.get('project_id') != project_id:
                     continue
+                state = wb.state(route)
                 rows.append({'id': info['session_id'], 'native_project_id': info['project_id'], 'main_directory': binding['directory_id'],
                              'path': binding['working_directory'], 'label': info.get('title') or info['session_id'],
-                             'phase': wb.state(route).get('phase'), 'created_at': info['created_at']})
-        return {'sessions': sorted(rows, key=lambda row: row['created_at'], reverse=True)}
+                             'phase': state.get('phase'), 'created_at': info['created_at'],
+                             'updated_at': state.get('last_input_at') or info['created_at']})
+        return {'sessions': sorted(rows, key=lambda row: row['updated_at'], reverse=True)}
     if operation != 'open':
         raise ValueError('未知的项目会话操作')
 

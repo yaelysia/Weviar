@@ -111,6 +111,10 @@ class ProjectAgentMcpTest(unittest.TestCase):
             record = first['record']
             self.assertEqual(record['project_binding']['id'],project_id)
             self.assertEqual(record['project_binding']['incarnation'],directory['incarnation'])
+            shown=node.op('node-manage',endpoint='local',connection=None,operation='codex-task-progress',params={'id':task['id']})
+            self.assertEqual(shown['id'],task['id'])
+            self.assertEqual(shown['progress']['partial'],'合成项目结果')
+            self.assertNotIn('worker_key',shown)
             started = next(r['params'] for r in requests() if r.get('method')=='thread/start')
             self.assertEqual(started['sandbox'],'read-only')
             self.assertEqual(started['model'],'fixture-model')
@@ -144,8 +148,11 @@ class ProjectAgentMcpTest(unittest.TestCase):
             self.assertEqual([r['params']['additionalContext']['weviar.project'] for r in requests()
                               if r.get('method')=='turn/start'],[fragment,fragment])
             self.assertEqual(resumed['record']['codex_session_id'],record['codex_session_id'])
-            fork_task, forked = submit({**arguments,'request_id':uuid.uuid4().hex[:24],'task':'fork',
+            image='data:image/png;base64,iVBORw0KGgo='
+            fork_task, forked = submit({**arguments,'request_id':uuid.uuid4().hex[:24],'task':'fork','inline_images':[image],
                 'session':{'action':'fork','thread_id':record['codex_session_id']}})
+            self.assertEqual([r for r in requests() if r.get('method')=='turn/start'][-1]['params']['input'][-1],
+                             {'type':'image','url':image})
             self.assertNotEqual(forked['record']['codex_session_id'],record['codex_session_id'])
             direct = {key:value for key,value in arguments.items() if key!='weviar_project'}
             _, continued = submit({**direct,'request_id':uuid.uuid4().hex[:24],'task':'legacy direct resume',
@@ -185,6 +192,15 @@ class ProjectAgentMcpTest(unittest.TestCase):
         device = node.mcp('get_device_status',{'device':'local'})
         owner = device['ssh_account']
         handle = {'device':'local','owner_account':owner,'id':'target-project','session':'synthetic-session'}
+        headers={'Content-Type':'application/json','Origin':node.origin,
+                 'X-Workbench-Node':json.loads(node.await_get('/api/nodes',200))['csrf']}
+        def configure(mode):
+            return node.request('POST','/api/nodes',json.dumps({'action':'agent-claude','id':'agent.claude.configure',
+                'arguments':{**handle,'mode':mode,'model':'fixture','effort':'low'}}),headers)
+        code,body=configure('plan')
+        self.assertEqual(code,200,body)
+        self.assertTrue(json.loads(body)['ok'])
+        self.assertEqual(configure('bypassPermissions')[0],400)
         result = node.mcp('call_capability',{'id':'agent.claude.runtime_apply','arguments':{
             **handle,'settings':{'model':'fixture','effort':'high'}}})
         self.assertEqual(result['runtime']['applied'],{'model':'fixture','effort':'high'})

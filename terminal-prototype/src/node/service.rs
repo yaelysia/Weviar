@@ -341,7 +341,7 @@ impl Node {
         caps.push("node.update-staged.v1");
         caps.push("node.update-alpha.v1");
         let agents = self.agents.value();
-        caps.extend(["terminal.command.v1","agent.codex.owned.v1","agent.codex.control.v1"]);
+        caps.extend(["terminal.command.v1","agent.codex.owned.v1","agent.codex.control.v1","agent.panel.v1"]);
         #[cfg(windows)]
         caps.push(terminal_shell::WSL_CAPABILITY);
         caps.push("node.task-access.v1");
@@ -370,6 +370,7 @@ impl Node {
         let discovery = self.claude.value();
         if agents["claude"] == true && discovery["ready"] == true {
             caps.extend(["agent.claude-code", capabilities::CLAUDE]);
+            if discovery["agent_panel"]==true {caps.push("agent.claude.panel.v1");}
             if discovery["native_history"] == true {
                 caps.push("agent.claude-code.history");
             }

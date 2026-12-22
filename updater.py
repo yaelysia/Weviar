@@ -20,7 +20,7 @@ def wb():
 
 
 def folder(project):
-    host = wb().config(project)['host']
+    host = 'local' if wb().NODE_STATE and project is None else wb().config(project)['host']
     return wb().STATE/'cli-updates'/hashlib.sha256(host.encode()).hexdigest()[:24]
 
 
@@ -55,6 +55,7 @@ def save_settings(project, value):
 
 def notify(project):
     wb().live.invalidate_metadata()
+    if project is None:return
     host = wb().config(project)['host']
     for entry in wb().projects():
         if wb().config(entry['id'])['host'] == host:

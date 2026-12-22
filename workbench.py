@@ -1086,7 +1086,7 @@ def _start_remote(project_id):
     update_state(project_id, phase='starting', error=None)
     result = rpc(project_id, 'start', id=project_id, source=(ROOT / 'remote_session.py').read_text(),
         model=selection.get('model'), effort=selection.get('effort'), session_id=None if s.get('fresh_session') else s.get('session_id'),
-        permission_mode=s.get('native',{}).get('permission_mode') if not s.get('fresh_session') else None,
+        permission_mode=s.get('launch_permission') or ((s.get('native') or {}).get('permission_mode') if not s.get('fresh_session') else None),
         new_session_id=s.get('session_id') if s.get('fresh_session') else None,
         session_name=sessions.launch_title(project_id), system_prompt=c['system_prompt'],
         features_source=(ROOT / 'native_features.py').read_text(encoding='utf-8'),
@@ -1096,7 +1096,7 @@ def _start_remote(project_id):
         weviar_project=binding,
         project_snapshot=read(folder(project_id) / 'project-snapshot.json', None) if binding else None)
     if result.get('started'):
-        update_state(project_id, active_prompt=c['system_prompt'], **selection, launch_pending=False)
+        update_state(project_id, active_prompt=c['system_prompt'], **selection, launch_pending=False,launch_permission=None)
     elif result.get('already_running') and s.get('launch_pending'):
         # A stale local connection can look stopped while the remote CLI lives.
         # Apply the saved selection before the watcher delivers the first input.

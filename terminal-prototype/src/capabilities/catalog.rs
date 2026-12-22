@@ -408,10 +408,50 @@ pub(crate) fn panel_codex(host: &mut impl Host, id: &str, args: &Value) -> Resul
 // The panel can only use these fixed Claude routes. Reuse the MCP contract
 // for project/session identity. cc-messages is the existing console's tail reader.
 pub(crate) fn panel_claude_action(id: &str, args: &Value) -> Result<Value,String> {
+    // The panel can neither select a URL nor forward arbitrary CLI controls.
+    let extra = match id {
+        "agent.claude.options" => Some(("POST","/api/agent-options")),
+        "agent.claude.configure" => Some(("POST","/api/agent-configure")),
+        "agent.claude.live" => Some(("GET","/api/agent-live")),
+        "agent.claude.tool" => Some(("GET","/api/agent-tool")),
+        "agent.claude.limits" => Some(("POST","/api/quota")),
+        "agent.claude.attach" => Some(("POST","/api/agent-attach")),
+        _ => None,
+    };
+    if let Some((method,path))=extra {
+        let mut schema=find("agent.claude.state")?.schema.clone();
+        let props=&mut schema["properties"];
+        match id {
+            "agent.claude.options" => {
+                props["refresh"]=json!({"type":"boolean"});
+                schema["required"]=json!(["device"]);
+            }
+            "agent.claude.limits" => schema=find("agent.claude.projects")?.schema.clone(),
+            "agent.claude.configure" => {
+                props["mode"]=json!({"enum":["auto","default","acceptEdits","plan"]});
+                props["effort"]=json!({"enum":["low","medium","high","xhigh","max",null]});
+                props["model"]=json!({"type":["string","null"]});
+            }
+            "agent.claude.tool" => {
+                props["tool"]=json!({"type":"string"});
+                schema["required"]=json!(["device","id","session","tool"]);
+            }
+            "agent.claude.attach" => {
+                schema=find("agent.claude.send")?.schema.clone();
+                schema["properties"]["files"]=json!({"type":"array","maxItems":8,"minItems":1,
+                    "items":{"type":"object","properties":{"name":{"type":"string"},"data":{"type":"string"}},
+                        "required":["name","data"],"additionalProperties":false}});
+                schema["required"]=json!(["device","id","session","files","text"]);
+            }
+            _=>{}
+        }
+        validate(args,&schema,"arguments")?;
+        return Ok(json!({"method":method,"path":path}));
+    }
     let chat = id == "agent.claude.messages";
     if !chat && !matches!(id, "agent.claude.projects" | "agent.claude.sessions" |
         "agent.claude.state" | "agent.claude.register_project" | "agent.claude.create" |
-        "agent.claude.resume" | "agent.claude.send") {
+        "agent.claude.resume" | "agent.claude.send" | "agent.claude.interrupt" | "agent.claude.respond") {
         return Err("未知 Claude Code 操作".into());
     }
     let op = find(if chat { "agent.claude.state" } else { id })?;

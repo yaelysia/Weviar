@@ -20,6 +20,27 @@ import workbench as wb
 
 
 class SessionDraftCheck(unittest.TestCase):
+    def test_panel_model_selection_and_attachment_use_only_selected_route(self):
+        import agent_panel
+        route=sessions.new_draft(self.project)
+        sid=wb.state(route)['session_id']
+        models=[{'value':'sample','supportedEffortLevels':['low','high'],'private':'omit'}]
+        with patch.object(agent_panel.model_catalog,'refresh',return_value={'models':models}), \
+             patch('cc_terminal.check_managed_writer'):
+            choices=agent_panel.options({'id':self.project,'session':sid})
+            self.assertNotIn('private',choices['models'][0])
+            agent_panel.configure(route,{'model':'sample','effort':'low','mode':'plan'})
+            self.assertEqual(wb.state(route)['launch_permission'],'plan')
+            self.assertEqual(wb.state(route)['launch_settings'],{'model':'sample','effort':'low'})
+            self.assertFalse(sessions.has_conversation(route))
+            with self.assertRaises(ValueError):
+                agent_panel.configure(route,{'mode':'bypassPermissions'})
+            with patch.object(wb,'ensure_watch'):
+                row=agent_panel.attach(route,{'files':[{'name':'hello.txt','data':'SGk='}],'text':'','message_mode':'queue'})
+            self.assertEqual(row['session_id'],sid)
+            self.assertEqual(row['attachments'][0]['name'],'hello.txt')
+            self.assertEqual(agent_panel.live(self.project,sid)['queued'],1)
+
     def setUp(self):
         self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
         self.remote=patch.object(wb,'rpc',return_value={'sessions':[]});self.rpc=self.remote.start()
@@ -55,6 +76,12 @@ class SessionDraftCheck(unittest.TestCase):
         other = projects.owner_operation('open', args('project_b'))
         self.assertEqual(first, projects.owner_operation('open', args('project_a')))
         self.assertNotEqual(first['session'], other['session'])
+        import cc_terminal
+        own = sessions.new_draft(self.project)
+        items = cc_terminal.catalog(self.project, refresh=False)['sessions']
+        self.assertEqual({row['session_id'] for row in items if row.get('project_bound')},
+                         {first['session'], other['session']})
+        self.assertIn(wb.state(own)['session_id'], {row['session_id'] for row in items})
         rows = projects.owner_operation('list', {'project_id': 'project_a'})['sessions']
         self.assertEqual([row['id'] for row in rows], [first['session']])
         self.rpc.return_value = {'session_id': str(uuid.uuid4())}
@@ -105,6 +132,10 @@ class SessionDraftCheck(unittest.TestCase):
         row, = projects.owner_operation('list', {'project_id':'mesh-project'})['sessions']
         self.assertEqual((row['native_project_id'],row['id']),(value['id'],value['session']))
         route = sessions.runtime(value['id'],value['session'])
+        latest = wb.now()
+        wb.update_state(route, last_input_at=latest)
+        updated, = projects.owner_operation('list', {'project_id':'mesh-project'})['sessions']
+        self.assertEqual(updated['updated_at'], latest)
         native_runtime.apply(route,{'model':'chosen-model','effort':'high'})
         self.assertEqual(wb.state(route)['launch_settings'],{'model':'chosen-model','effort':'high'})
         changed = {**args,'context':{**args['context'],'directories':[

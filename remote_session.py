@@ -993,7 +993,10 @@ def dispatch(x):
         import native_features
         if not alive(control):
             raise ValueError('此会话没有正在运行的 CLI')
-        if x['request'].get('subtype') not in ('get_context_usage','background_tasks','stop_task','get_settings','apply_flag_settings',
+        mode=x['request'].get('subtype')=='set_permission_mode'
+        if mode and x['request'].get('mode') not in ('default','auto','acceptEdits','plan'):
+            raise ValueError('无效的权限模式')
+        if not mode and x['request'].get('subtype') not in ('get_context_usage','background_tasks','stop_task','get_settings','apply_flag_settings',
                 'mcp_status','mcp_reconnect','get_skills_dialog','reload_skills','reload_plugins'):
             raise ValueError('Unknown native operation')
         expected=x.get('expected_generation')

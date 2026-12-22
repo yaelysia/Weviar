@@ -137,6 +137,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/storage.js" => ("storage.js", "application/javascript"),
         "/messages.js" => ("messages.js", "application/javascript"),
         "/agents.js" => ("agents.js", "application/javascript"),
+        "/agent-tools.js" => ("agent-tools.js", "application/javascript"),
         "/vendor/markdown-it.min.js" => ("vendor/markdown-it.min.js", "application/javascript"),
         "/agents.css" => ("agents.css", "text/css"),
         "/messages.css" => ("messages.css", "text/css"),
@@ -253,7 +254,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
             }
             // Android text input is bounded by the native 64 KiB request limit.
             // Other browser actions retain SMALL after the action is decoded.
-            weviar_core::rpc::MAX_REQUEST_BYTES
+            if header(h,"x-weviar-attachments")==Some("1") { LARGE } else { weviar_core::rpc::MAX_REQUEST_BYTES }
         }
     };
     if !media(h) {
@@ -264,8 +265,12 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
         Ok(v) => v,
         Err(e) => return reject(400, e),
     };
-    if path == "/api/nodes" && data["action"] != "android-control" && data["action"] != "messages-send"
-        && header(h, "content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) > SMALL {
+    let max_body=match (data["action"].as_str(),data["id"].as_str()) {
+        (Some("agent-claude"),Some("agent.claude.attach")) | (Some("agent-codex"),Some("agent.codex.submit")) => LARGE,
+        (Some("android-control"|"messages-send"|"agent-claude"),_) => weviar_core::rpc::MAX_REQUEST_BYTES,
+        _=> SMALL,
+    };
+    if path == "/api/nodes" && header(h, "content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) > max_body {
         return reject(400, "请求长度无效。");
     }
     if mcp {
@@ -333,6 +338,8 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
                     | "codex-models"
                     | "codex-limits"
                     | "codex-task-get"
+                    | "codex-task-progress"
+                    | "agent-workspace"
                     | "project-agent-sessions"
                     | "task-management-get"
                     | "task-management-log"
@@ -364,7 +371,8 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
     let wake = wake && !(data["action"] == "agent-codex" && matches!(data["id"].as_str(),
         Some("agent.codex.sessions" | "agent.codex.history" | "agent.codex.models" | "agent.codex.limits")));
     let wake = wake && !(data["action"] == "agent-claude" && matches!(data["id"].as_str(),
-        Some("agent.claude.projects" | "agent.claude.sessions" | "agent.claude.messages" | "agent.claude.state")));
+        Some("agent.claude.projects" | "agent.claude.sessions" | "agent.claude.messages" | "agent.claude.state" |
+            "agent.claude.live" | "agent.claude.options" | "agent.claude.limits" | "agent.claude.tool")));
     let res = blocking(move || {
         if target {
             manage::target_request(node.as_ref(), &data)

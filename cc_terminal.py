@@ -49,12 +49,15 @@ def record(route):
 def catalog(project, *, refresh=True):
     page = sessions.catalog(project, refresh=refresh)
     rows = {row['session_id']:row for row in page['sessions']}
+    routes = sessions.routes()
     for route in sessions.runtimes(project):
         state = wb.state(route)
         sid = state.get('session_id')
         if sid and sid not in rows:
             rows[sid] = {'session_id':sid,'title':sessions.title(route),'draft':bool(state.get('fresh_session')),
                          'route_id':route}
+        if sid and routes.get(route, {}).get('weviar_project'):
+            rows[sid] = {**rows[sid], 'project_bound':True}
     return {**page,'sessions':list(rows.values())}
 
 

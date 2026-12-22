@@ -183,7 +183,38 @@ fn query((child,mut reader):Session,args:&Value,history:bool) -> Result<(Value,S
         let _ = tx.send((reader.page(&args,history),reader));
     });
     let (result,reader)=rx.recv_timeout(Duration::from_secs(20)).context("读取 Codex 会话超时")?;
-    Ok((result?,(child,reader)))
+    let mut page=result?;
+    if let Some(rows)=page.get_mut("sessions").and_then(Value::as_array_mut) {
+        mark_bound(rows,&crate::terminal_client::home()?.join("codex-tasks"))?;
+    }
+    Ok((page,(child,reader)))
+}
+
+// The same cwd can host unrelated CLI threads and several Weviar projects.
+// Keep private binding metadata on the executor.
+fn mark_bound(rows:&mut [Value],base:&std::path::Path)->Result<()> {
+    for row in rows {
+        let id=row["thread_id"].as_str().context("缺少原生线程编号")?;
+        if super::owned::thread_project(base,id)?.is_some() {
+            row["project_bound"]=true.into();
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_bound_thread_is_marked_in_shared_directory(){
+    let dir=tempfile::tempdir().unwrap();
+    let id="00000000-0000-4000-8000-000000000001";
+    let folder=dir.path().join("threads").join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("project.json"),r#"{"id":"private"}"#).unwrap();
+    let mut rows=[json!({"thread_id":id,"workspace":"/same"}),
+        json!({"thread_id":"00000000-0000-4000-8000-000000000002","workspace":"/same"})];
+    mark_bound(&mut rows,dir.path()).unwrap();
+    assert_eq!(rows[0]["project_bound"],true);
+    assert!(rows[1]["project_bound"].is_null());
+    assert!(!json!(rows).to_string().contains("private"));
 }
 
 pub(super) fn read(args:&Value,history:bool) -> Result<Value> {
