@@ -1287,6 +1287,13 @@ def _parse_stream(project_id):
     def apply(**values):
         s.update(values)
         updates.update(values)
+
+    def remember_tool(identifier):
+        if identifier:
+            recent = s.get('turn_tool_ids', [])
+            if identifier not in recent:
+                apply(turn_tool_ids=recent[-29:] + [identifier])
+
     with path.open('rb') as stream:
         stream.seek(offset)
         while True:
@@ -1304,13 +1311,18 @@ def _parse_stream(project_id):
                       last_rate_limit_at=event.get('timestamp') or now())
             elif kind == 'system' and event.get('subtype') == 'init':
                 if s.get('session_id') and event.get('session_id') and event['session_id']!=s['session_id']:
-                    apply(conversation_started=False,draft=True,first_prompt=None,conversation_started_at=None,
+                    partial = ''
+                    apply(turn_tool_ids=[], completed_tool_ids=[], conversation_started=False,draft=True,first_prompt=None,conversation_started_at=None,
                           last_delivered_message_id=None,last_delivered_at=None,cli_confirmed_at=None,turn_rate_limit=None)
                 apply(session_id=event.get('session_id'), model=event.get('model'),
                       mcp_servers=event.get('mcp_servers', []), fresh_session=False)
+            elif kind == 'tool_progress' and not event.get('heartbeat'):
+                remember_tool(event.get('tool_use_id'))
             elif kind == 'stream_event':
                 delta = event.get('event', {}).get('delta', {})
                 progress = event.get('event', {}).get('type') == 'message_start' or delta.get('type') in ('text_delta', 'thinking_delta', 'input_json_delta')
+                if progress and s.get('completed_tool_ids'):
+                    apply(completed_tool_ids=[])
                 if progress and s.get('quota_wait'):
                     apply(quota_wait=None, quota_error_seen=False, phase='working')
                     append(project_id, 'event', 'CLI 已自行继续，保留本次执行，不再追加续接指令。')
@@ -1318,6 +1330,8 @@ def _parse_stream(project_id):
                     partial += delta.get('text', '')
                     apply(phase='working')
             elif kind == 'user':
+                if s.get('completed_tool_ids'):
+                    apply(completed_tool_ids=[])
                 identifier = event.get('uuid')
                 if isinstance(identifier,str) and re.fullmatch(r'[0-9a-f-]{36}',identifier):
                     # Use the session already established by this stream's
@@ -1340,11 +1354,14 @@ def _parse_stream(project_id):
                         append_block(index, 'assistant', item.get('text', ''), native_uuid=event.get('uuid'), session_id=event.get('session_id') or s.get('session_id'))
                         partial = ''
                     elif item.get('type') == 'tool_use':
+                        remember_tool(item.get('id'))
                         data = item.get('input', {})
                         detail = data.get('file_path') or data.get('path') or data.get('suite') or data.get('name') or data.get('argv') or data.get('job_id') or data.get('pattern') or ''
                         append_block(index, 'tool', item.get('name', '') + (' · ' + str(detail) if detail else ''),
                                tool_use_id=item.get('id'), native_uuid=event.get('uuid'), session_id=event.get('session_id') or s.get('session_id'))
             elif kind == 'result':
+                # Tool results are user blocks within a turn. Only the CLI result ends it.
+                apply(turn_tool_ids=[], completed_tool_ids=s.get('turn_tool_ids', []))
                 limited = event.get('api_error_status') == 429 or s.get('quota_error_seen')
                 failed = bool(event.get('is_error') or limited)
                 waiting = False

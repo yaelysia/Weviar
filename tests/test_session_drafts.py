@@ -20,6 +20,31 @@ import workbench as wb
 
 
 class SessionDraftCheck(unittest.TestCase):
+    def test_live_tools_follow_cli_turns(self):
+        import activity
+        import agent_panel
+        route = sessions.new_draft(self.project)
+        sid = wb.state(route)['session_id']
+
+        def emit(kind, **fields):
+            with (wb.folder(route)/'stream.jsonl').open('a', encoding='utf8') as stream:
+                print(json.dumps(dict(type=kind, session_id=sid, **fields)), file=stream)
+            wb.parse_stream(route)
+            return [row['id'] for row in agent_panel.live(self.project, sid)['tools']]
+
+        def tool(key):
+            return emit('assistant', message={'content':[{'type':'tool_use','name':'Read','id':key,'input':{}}]})
+
+        self.assertEqual(tool('a'), ['a'])
+        emit('user', message={'content':[{'type':'tool_result','tool_use_id':'a','content':'ok'}]})
+        self.assertEqual(tool('b'), ['b','a'])
+        self.assertEqual(emit('result'), ['b','a'])
+        self.assertEqual(emit('stream_event', event={'type':'message_start'}), [])
+        self.assertEqual(tool('c'), ['c'])
+        self.assertEqual(emit('result'), ['c'])
+        self.assertEqual(emit('result'), [])
+        self.assertEqual(len(activity.snapshot(route, sid)['tools']), 3)
+
     def test_panel_model_selection_and_attachment_use_only_selected_route(self):
         import agent_panel
         route=sessions.new_draft(self.project)

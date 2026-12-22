@@ -78,6 +78,10 @@ def live(project,sid):
     state = wb.state(route)
     native = state.get('native') or {}
     info = activity.snapshot(route,sid)
+    ids = state.get('turn_tool_ids', [])
+    if not ids and state.get('phase') == 'idle':
+        ids = state.get('completed_tool_ids', [])
+    current_tools = set(ids)
     context = info.get('context') or {}
     pending = []
     for item in native.get('requests') or []:
@@ -90,7 +94,8 @@ def live(project,sid):
     return {'session_id':state.get('session_id'),'phase':state.get('phase'),
             'partial':(state.get('partial_text') or '')[-24000:],
             'pending':pending[:8], 'queued':sum(1 for _ in (wb.folder(route)/'outbox').glob('*.json')),
-            'tools':[{k:row.get(k) for k in ('id','name','status','duration','exit_code')} for row in info['tools'][:30]],
+            'tools':[{k:row.get(k) for k in ('id','name','status','duration','exit_code')}
+                     for row in info['tools'] if row['id'] in current_tools],
             'tasks':[{k:row.get(k) for k in ('id','status','description')} for row in info['tasks'][:20]],
             'context':{k:context.get(k) for k in ('totalTokens','maxTokens','model')},
             'model':state.get('model'),'effort':state.get('effort'),'mode':native.get('permission_mode')}
