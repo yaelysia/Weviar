@@ -141,7 +141,8 @@ jobs:
         id: keys
         shell: bash
         run: python -B tools/build-node-release.py --cache-keys >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: rclone
         with:
           path: |
             output/rclone/*.zip
@@ -166,13 +167,13 @@ jobs:
         if: steps.components.outputs.cache-hit != 'true'
         run: python -B tools/network_components.py
       - uses: actions/cache/save@v4
-        if: steps.components.outputs.cache-hit != 'true'
+        if: env.SAVE_CACHE == 'true' && steps.components.outputs.cache-hit != 'true'
         with:
           path: output/network-components
           key: network-components-${{ steps.keys.outputs.components }}
       - uses: actions/cache/save@v4
         if: >-
-          github.ref == 'refs/heads/master' && steps.components.outputs.cache-hit != 'true' &&
+          env.SAVE_CACHE == 'true' && steps.components.outputs.cache-hit != 'true' &&
           steps.dependencies.outputs.cache-hit != 'true'
         with:
           path: |
@@ -181,6 +182,16 @@ jobs:
           key: network-dependencies-${{ steps.keys.outputs.dependencies }}
       - name: 构建安装包并验证实际 ZIP
         run: python -B tools/prepare-node-release.py smoke --target ${{ matrix.arch }}
+      - uses: actions/cache/save@v4
+        if: env.SAVE_CACHE == 'true' && steps.rclone.outputs.cache-hit != 'true'
+        with:
+          path: |
+            output/rclone/*.zip
+            output/rclone/${{ matrix.arch }}/COPYING
+          key: ${{ steps.rclone.outputs.cache-primary-key }}
+      - name: 运行实验版选定的定向回归
+        if: runner.os == 'Linux' && github.event_name == 'push'
+        run: python -B tools/prepare-node-release.py regress
       - uses: actions/upload-artifact@v7
         with:
           name: wevia-${{ matrix.arch }}
@@ -188,9 +199,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
-      - name: 运行实验版选定的定向回归
-        if: runner.os == 'Linux' && github.event_name == 'push'
-        run: python -B tools/prepare-node-release.py regress
   node:
     name: 节点回归（${{ matrix.arch }}）
     needs: package
