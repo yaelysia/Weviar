@@ -4,6 +4,8 @@ use std::{io, net::{Ipv4Addr, SocketAddr, TcpStream}, path::Path, ptr, thread, t
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_SERVICE_ALREADY_RUNNING,
         ERROR_SERVICE_DISABLED, ERROR_SERVICE_DOES_NOT_EXIST, WAIT_OBJECT_0},
+    NetworkManagement::NetManagement::{NERR_Success, NetApiBufferFree, NetUserGetInfo, NetUserModalsGet,
+        UF_LOCKOUT, USER_INFO_1, USER_MODALS_INFO_3},
     System::{
         Services::*,
         StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, USEROBJECTFLAGS, UOI_FLAGS},
@@ -44,6 +46,31 @@ pub(super) fn interactive_desktop() -> bool {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
+}
+
+/// Wrong passwords from any program, such as Chrome testing for an empty one,
+/// make Windows refuse every login of a local account, public keys included.
+/// Returns the longest wait in minutes, or 0 if it is unknown or an
+/// administrator has to unlock the account.
+pub(super) fn locked_minutes(account: &str) -> Option<u32> {
+    struct Buffer(*mut u8);
+    impl Drop for Buffer {
+        fn drop(&mut self) {
+            if !self.0.is_null() { unsafe { NetApiBufferFree(self.0.cast()) }; }
+        }
+    }
+    let account = wide(account);
+    let mut user = Buffer(ptr::null_mut());
+    let read = unsafe { NetUserGetInfo(ptr::null(), account.as_ptr(), 1, &mut user.0) };
+    if read != NERR_Success || user.0.is_null()
+        || unsafe { (*user.0.cast::<USER_INFO_1>()).usri1_flags } & UF_LOCKOUT == 0 { return None; }
+    let mut policy = Buffer(ptr::null_mut());
+    let read = unsafe { NetUserModalsGet(ptr::null(), 3, &mut policy.0) };
+    if read != NERR_Success || policy.0.is_null() { return Some(0); }
+    match unsafe { (*policy.0.cast::<USER_MODALS_INFO_3>()).usrmod3_lockout_duration } {
+        u32::MAX => Some(0),
+        seconds => Some(seconds.div_ceil(60)),
+    }
 }
 
 fn alert(message: &str, buttons: u32) -> i32 {
@@ -204,6 +231,31 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let settings = serde_json::json!({"port": port});
         assert!(check_listener(transport::receiver_port(&settings)).is_ok());
+    }
+
+    /// Changes the lockout policy and locks a new account, so this only runs on
+    /// a disposable CI machine.
+    #[test]
+    fn wrong_passwords_are_reported_until_the_account_is_unlocked() {
+        use windows_sys::Win32::Security::{LogonUserW, LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT};
+        if std::env::var_os("GITHUB_ACTIONS").is_none() { return; }
+        let net = |args: &[&str]| {
+            let done = std::process::Command::new("net").args(args).output().unwrap();
+            assert!(done.status.success(), "{args:?}: {}", String::from_utf8_lossy(&done.stderr));
+        };
+        let name = "wevia-lock-test";
+        net(&["accounts", "/lockoutthreshold:3", "/lockoutduration:10", "/lockoutwindow:10"]);
+        net(&["user", name, "Fixture-7d1f!", "/add"]);
+        assert_eq!(locked_minutes(name), None);
+        for _ in 0..4 {
+            let mut token = ptr::null_mut();
+            assert_eq!(0, unsafe { LogonUserW(wide(name).as_ptr(), wide(".").as_ptr(), wide("wrong").as_ptr(),
+                LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, &mut token) });
+        }
+        assert_eq!(locked_minutes(name), Some(10));
+        net(&["user", name, "/active:yes"]);
+        assert_eq!(locked_minutes(name), None);
+        net(&["user", name, "/delete"]);
     }
 
     #[test]

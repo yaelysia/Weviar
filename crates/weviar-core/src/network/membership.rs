@@ -257,7 +257,7 @@ async fn respond<S: AsyncWrite + Unpin>(inner: &Inner, stream: &mut S, hello: &H
     challenge: &str, reply: Reply) -> Result<()>
 {
     let signature = inner.identity.sign(&receipt(hello, challenge, &reply)?);
-    tunnel::write_frame(stream, &SignedReply { reply, signature }, PROOF_LIMIT).await
+    tunnel::write_frame(stream, &SignedReply { reply, signature, account_locked:None }, PROOF_LIMIT).await
 }
 
 /// WVM1's four-byte prefix has already been consumed by the endpoint router.

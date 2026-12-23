@@ -68,6 +68,11 @@ pub fn project_offer(hello: &Hello, challenge: &str, digest: &str) -> Result<Vec
 pub struct SignedReply {
     pub reply: Reply,
     pub signature: String,
+    /// Windows refuses every login of the target account for up to this many
+    /// minutes, or for an unknown time if 0. Only words an error message, so it
+    /// is not part of the signed receipt. Older peers ignore it.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub account_locked: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -180,6 +185,10 @@ mod tests {
         let reply = Reply { projects:None, proof:None, applied:true };
         assert_eq!(String::from_utf8(receipt(&hello, "challenge", &reply).unwrap()).unwrap(),
             format!(r#"["wevia-member-receipt-v1",{original},"challenge",true,null]"#));
+        let signed = r#"{"reply":{"proof":null,"applied":true},"signature":"sig"}"#;
+        let parsed: SignedReply = serde_json::from_str(signed).unwrap();
+        assert!(parsed.account_locked.is_none());
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), signed);
         assert_eq!(serde_json::to_string(&Request { projects:None, proof:None, signature:"sig".into(), departing:None }).unwrap(),
             r#"{"proof":null,"signature":"sig"}"#);
     }

@@ -16,6 +16,7 @@ description: 使用 Weviar（Wevia、织域）的 MCP 和 CLI 操作成员设备
 - 已知工具直接调用。以当前 Schema 为准，支持时用 `detail="brief"` 精简 `list_devices`、`browse_files` 和 `list_capabilities`。按名称检索用 `query`，已知工具名要参数时用 `list_capabilities(query=工具名,detail="schema",limit=1)`。长尾操作用 `call_capability(id=...,arguments=...)`。
 - `local` 是 MCP 接入节点。选设备用 `list_devices`，可用 `requires` 筛选。只在比较负载时加 `include=["resources"]`。需要单台设备详情时用 `get_device_status`。远端写操作携带当前 `connection`，不能用旧代次。已取得所需信息时无需再查一遍。
 - 长任务保存实际返回的 task 引用；通过 `list_tasks`、`get_task`、`get_task_output`、`cancel_task` 访问原所有者。accepted、queued、waiting_event 等不代表完成；状态未知不盲目重放。
+- 在 Windows 设备上启动 Chrome 做测试时，重复使用同一个专用 `--user-data-dir`。反复新建配置会让 Windows 锁定账户，使整台设备约 10 分钟无法远程访问，见 [devices.md](references/devices.md)。
 - 普通 MCP 与受管 Claude 的 Tasks 票据工具同名时，按本次实际 tools/list 的 Schema 调用。旧版节点可能只有三个通用工具和旧 Claude 组件能力；不假设新版接口可用。
 
 ## 按需读取

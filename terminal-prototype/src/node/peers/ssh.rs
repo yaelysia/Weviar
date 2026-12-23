@@ -83,10 +83,13 @@ impl Peers {
         // Connect the next channel while this request is already on its way.
         let request=channel.submit(data.into_bytes())?;
         self.warm(&key,&wrapper);
-        let (status,bytes) = request.wait(deadline,||self.checked(&lock(&self.inner),id,user,token).is_err())
+        let (status,bytes,errors) = request.wait(deadline,||self.checked(&lock(&self.inner),id,user,token).is_err())
             .context("未收到目标账户的完整执行结果；写操作可能已受理，请查询原任务，勿盲目重试")?;
         self.checked(&lock(&self.inner),id,user,token)
             .context("目标设备连接已变化。写操作可能已受理，请核对原任务。")?;
+        if status.code()==Some(255) {
+            if let Some(notice)=super::super::mesh_gateway::locked_account(&errors) {bail!("{notice}");}
+        }
         ensure!(status.success(),"目标账户的 Workbench 结构化执行组件不可用或连接中断，请检查实际状态");
         let decoded=STANDARD.decode(std::str::from_utf8(&bytes)?.trim()).context("目标账户未返回有效结构化结果")?;
         let response:Value=serde_json::from_slice(&decoded)?;
@@ -274,10 +277,10 @@ impl Peers {
                 // A failed connection and its compatibility fallback share the
                 // original probe deadline; never spend another full timeout.
                 let (status,bytes,err)=legacy_until(&native,&["-n","-T","peer",&format!("curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 http://127.0.0.1:{fallback_port}/api/node-info")],None,deadline,|| self.checked(&lock(&self.inner),id,user,token).is_err())?;
-                ensure!(
-                    status.code() != Some(255),
-                    "SSH 握手或登录失败，请检查对端接入和公钥授权。"
-                );
+                if status.code() == Some(255) {
+                    bail!(super::super::mesh_gateway::locked_account(&err)
+                        .unwrap_or_else(|| "SSH 握手或登录失败，请检查对端接入和公钥授权。".into()));
+                }
                 let route = crate::peer_control::reported_route(&err).to_owned();
                 (
                     if status.success() { 200 } else { 502 },
@@ -732,6 +735,25 @@ for method, reply in [(b'GET /api/node-info ', info),
         assert_eq!(result["node"]["platform"], "windows");
         assert_eq!(result["node"]["control_version"], 1);
         assert_eq!(fs::read_to_string(log).unwrap(), "-n\n");
+    }
+
+    #[test]
+    fn a_locked_windows_account_is_named_instead_of_a_login_failure() {
+        for notice in [Some(super::super::super::mesh_gateway::locked_notice("fixture", 10)), None] {
+            let temp = tempfile::tempdir().unwrap();
+            let id = "b".repeat(64);
+            write_json(&temp.path().join("nodes.json"), &json!([{"endpoint":id,"ssh_user":"fixture"}])).unwrap();
+            let script = temp.path().join("refused-ssh.sh");
+            fs::write(&script, format!("echo 'Weviar native path direct\n{}\nConnection closed by UNKNOWN port 65535' >&2\nexit 255\n",
+                notice.as_deref().unwrap_or_default())).unwrap();
+            let argv = vec!["/bin/sh".into(), script.to_string_lossy().into_owned(), "-tt".into(), "peer".into()];
+            let peers = Peers::open(temp.path().into(), 18769, Arc::new(move |_,_| Ok(argv.clone()))).unwrap();
+            let (token, _) = peers.pairing(&id).unwrap();
+            lock(&peers.inner).pairs.get_mut(&id).unwrap().entry["last_node"] =
+                json!({"platform":"windows","capabilities":[]});
+            let expected = notice.unwrap_or_else(|| "SSH 握手或登录失败，请检查对端接入和公钥授权。".into());
+            assert_eq!(peers.probe(&id, "fixture", &token).unwrap_err().to_string(), expected);
+        }
     }
 
     #[test]
