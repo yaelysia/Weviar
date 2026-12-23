@@ -76,7 +76,8 @@ jobs:
           command -v nft || sudo apt-get install -y -qq nftables
           binary=$(cargo test --locked --manifest-path crates/weviar-core/Cargo.toml --features network --lib --no-run \
             --message-format=json | jq -r 'select(.executable != null and .target.name == "weviar_core").executable')
-          for policy in accept drop; do bash tests/nat_lab.sh "$binary" "$policy"; done
+          # 后两种情形中，一侧像不少移动网络那样为每个目标更换端口。
+          for route in accept drop "accept a" "drop b"; do bash tests/nat_lab.sh "$binary" $route; done
       - name: 验证中控 AI 的对话、工具与存档
         run: cargo test --locked --manifest-path crates/weviar-agent/Cargo.toml
   native:
