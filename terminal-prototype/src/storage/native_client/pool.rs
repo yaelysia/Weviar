@@ -39,7 +39,7 @@ impl Timing {
     }
     pub(super) fn path(&mut self, route: u8, reused: bool) {
         self.info["route"] = json!(match route {
-            b'D' => "direct",
+            b'D' | b'W' => "direct",
             b'R' => "relay",
             _ => "unknown",
         });
@@ -394,16 +394,18 @@ mod tests {
         let shorter = near.clone();
         let server = runtime.spawn(async move {
             let mut tasks = Vec::new();
-            // One session for reads, one for screen operations, and another
-            // of those once a direct path exists.
-            for _ in 0..3 {
+            // One session for reads and one for screen operations. A direct
+            // path then exists, but the broker opens one more session on its
+            // previous connection before it changes over.
+            for path in *b"DDRW" {
                 let (mut socket, header) = dialled(&listener, &shorter).await?;
                 ensure!(
                     matches!(&header[..4], b"WVN1" | b"WVH1")
                         && &header[36..100] == remote.endpoint.as_bytes(),
                     "wrong target"
                 );
-                socket.write_all(b"OD1").await?;
+                ensure!(header[100] & 0x80 != 0, "the path in use was not asked for");
+                socket.write_all(&[b'O', path, b'1']).await?;
                 let mut magic = [0; 4];
                 socket.read_exact(&mut magic).await?;
                 ensure!(magic == tunnel::NATIVE_MAGIC, "missing native header");
@@ -477,14 +479,19 @@ mod tests {
             "method":"android.control.close","session_id":opened?["session_id"]}}));
         closed?;
         assert_eq!(trace["rpc_reused"], true);
-        // Continuous use must not hold on to the longer path.
-        near.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(600));
-        for moved in [true, false] {
+        // Continuous use must not hold on to the longer path, not even after
+        // a session that was meant for the direct one but did not get it.
+        for (route, own) in [(Some("relay"), false), (Some("direct"), true), (None, true)] {
+            near.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(600));
             let (opened, trace) = call("again", "one",
                 json!({"method":"android","operation":{"method":"android.control.open"}}));
-            assert_eq!(trace["rpc_reused"], !moved);
-            if moved { assert_eq!(trace["own_direct_path"], true); }
+            assert_eq!(trace["rpc_reused"], route.is_none());
+            if let Some(route) = route {
+                assert_eq!((&trace["route"], &trace["own_direct_path"]), (&json!(route), &json!(own)));
+            }
+            // Closing continues on that session, however long this has taken.
+            near.store(false, Ordering::SeqCst);
             call("end", "one", json!({"method":"android","operation":{
                 "method":"android.control.close","session_id":opened?["session_id"]}})).0?;
         }

@@ -36,7 +36,8 @@ pub(crate) struct Client {
     roster_digest: Mutex<String>,
     via: Option<MemberRef>,
     control: Option<(Child, RpcClient)>,
-    /// Dialled on the broker's own direct path, and when that was last asked.
+    /// The broker opened this session on its own direct path, as it reported
+    /// for that very connection, and when a path was last asked for.
     near: bool,
     asked: std::time::Instant,
 }
@@ -91,8 +92,6 @@ impl Client {
         let rotation = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()/30;
         let alternatives = tunnel::relay_candidates(&mesh::active(&self.state)?,&self.local,&self.target,rotation as usize);
         trace.stage("broker");
-        self.near = node::transport::broker::nearby(&self.state, &self.target.endpoint).await;
-        self.asked = std::time::Instant::now();
         let primary = node::transport::broker::open_native(&self.state, &self.target.endpoint, deadline, class);
         let (broker, via) = tokio::time::timeout_at(deadline,tunnel::open_path(primary,&alternatives,async |peer| {
             ensure!(mesh::active(&self.state)?.iter().any(|p|MemberRef::from(p)==*peer),
@@ -101,7 +100,10 @@ impl Client {
             ensure!(stream.is_some(),"本机常驻端点已关闭。");
             Ok(stream)
         })).await.map_err(|_|RpcError::before(ErrorCode::DeadlineExceeded,"原生通道拨号超时。"))??;
-        self.near &= via.is_none();
+        // Only the connection in use counts. Shortly after a path was found
+        // the broker still opens streams on the previous, longer one.
+        self.near = via.is_none() && matches!(broker, Some((_, b'W', _)));
+        self.asked = std::time::Instant::now();
         self.via = via;
         trace.nearby(self.near);
         let (child, mut stream): (Child, Pipe) = if let Some((socket, route, reused)) = broker {

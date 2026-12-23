@@ -52,11 +52,12 @@ impl Class {
     }
 }
 
-fn begin(state: &Path, target: &str, deadline: Instant, class: Class) -> Result<Option<TcpStream>> {
-    request(state, target, deadline, class.magic())
-}
+/// Set in the deadline to learn whether a stream runs on the broker's own
+/// direct path. An older broker takes it for a long deadline and answers as
+/// before; closing the socket still cancels its dial in time.
+const ASKS_PATH: u32 = 1 << 31;
 
-fn request(state: &Path, target: &str, deadline: Instant, magic: &[u8; 4]) -> Result<Option<TcpStream>> {
+fn request(state: &Path, target: &str, deadline: Instant, magic: &[u8; 4], flags: u32) -> Result<Option<TcpStream>> {
     let Some((port, token, supports_class)) = descriptor(state) else { return Ok(None); };
     ensure!(target.len() == 64 && target.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "织域设备地址无效。");
@@ -71,23 +72,25 @@ fn request(state: &Path, target: &str, deadline: Instant, magic: &[u8; 4]) -> Re
     header[..4].copy_from_slice(if supports_class { magic } else { b"WVN1" });
     header[4..36].copy_from_slice(&token);
     header[36..100].copy_from_slice(target.as_bytes());
-    let millis = remaining(deadline)?.as_millis().clamp(1, u32::MAX as u128) as u32;
-    header[100..].copy_from_slice(&millis.to_be_bytes());
+    let millis = remaining(deadline)?.as_millis().clamp(1, u128::from(ASKS_PATH - 1)) as u32;
+    header[100..].copy_from_slice(&(millis | flags).to_be_bytes());
     stream.write_all(&header).context("常驻网络端点未受理连接。")?;
     stream.set_write_timeout(None)?;
     Ok(Some(stream))
 }
 
+/// The path of the connection in use: direct, a relay or unknown, and `W` for
+/// the broker's own direct path if the request asked for that.
 fn accepted(ack: [u8; 3]) -> Result<(u8, bool)> {
     if ack[0] == b'E' { bail!("常驻网络端点无法连接目标。"); }
-    ensure!(ack[0] == b'O' && matches!(ack[1], b'D' | b'R' | b'?') && matches!(ack[2], b'0' | b'1'),
+    ensure!(ack[0] == b'O' && matches!(ack[1], b'D' | b'R' | b'W' | b'?') && matches!(ack[2], b'0' | b'1'),
         "常驻网络端点响应无效。");
     Ok((ack[1], ack[2] == b'1'))
 }
 
 pub(in crate::node) fn open(state: &Path, target: &str, deadline: Instant, class: Class, observe: impl FnOnce(&TcpStream) -> Result<()>)
     -> Result<Option<(TcpStream, u8, bool)>> {
-    let Some(mut stream) = begin(state, target, deadline, class)? else { return Ok(None) };
+    let Some(mut stream) = request(state, target, deadline, class.magic(), 0)? else { return Ok(None) };
     observe(&stream)?;
     stream.set_read_timeout(Some(remaining(deadline)?))?;
     let mut ack = [0u8; 3];
@@ -97,14 +100,14 @@ pub(in crate::node) fn open(state: &Path, target: &str, deadline: Instant, class
     Ok(Some((stream, path, reused)))
 }
 
-/// Whether the broker now has its own direct path to the peer. This opens no
-/// connection. An older broker refuses the question, which means no.
+/// Whether a stream opened now would run on the broker's own direct path. This
+/// opens no connection. An older broker refuses the question, which means no.
 pub(crate) async fn nearby(state: &Path, target: &str) -> bool {
     let (state, target) = (state.to_owned(), target.to_owned());
     tokio::task::spawn_blocking(move || -> Result<bool> {
         ensure!(descriptor(&state).is_some_and(|(_, _, versioned)| versioned), "older broker");
         let deadline = Instant::now() + Duration::from_millis(500);
-        let mut stream = request(&state, &target, deadline, b"WVQ1")?.context("no broker")?;
+        let mut stream = request(&state, &target, deadline, b"WVQ1", 0)?.context("no broker")?;
         stream.set_read_timeout(Some(remaining(deadline)?))?;
         let mut answer = [0u8; 3];
         stream.read_exact(&mut answer)?;
@@ -118,7 +121,8 @@ pub(crate) async fn open_native(state: &Path, target: &str, deadline: tokio::tim
     -> Result<Option<(tokio::net::TcpStream, u8, bool)>> {
     use tokio::io::AsyncReadExt;
     let (state, target) = (state.to_owned(), target.to_owned());
-    let start = tokio::task::spawn_blocking(move || begin(&state, &target, deadline.into_std(), class));
+    let start = tokio::task::spawn_blocking(move ||
+        request(&state, &target, deadline.into_std(), class.magic(), ASKS_PATH));
     let Some(stream) = tokio::time::timeout_at(deadline, start).await??? else { return Ok(None) };
     stream.set_nonblocking(true)?;
     let mut stream = tokio::net::TcpStream::from_std(stream)?;
@@ -131,6 +135,7 @@ pub(crate) async fn open_native(state: &Path, target: &str, deadline: tokio::tim
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     #[test]
     fn descriptor_is_versioned_and_bounded() {
@@ -151,7 +156,7 @@ mod tests {
     }
 
     fn broker_roundtrip(version:&str,class:Class,magic:&'static [u8;4]) -> Result<()> {
-        use std::net::{Shutdown, TcpListener};
+        use std::net::Shutdown;
         let temp = tempfile::tempdir()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
@@ -189,6 +194,38 @@ mod tests {
         let server_result = server.join().expect("broker fixture panicked");
         result?;
         server_result
+    }
+
+    #[test]
+    fn only_a_caller_that_asks_is_told_about_the_own_direct_path() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        std::fs::write(descriptor_path(temp.path()),
+            format!("WVN2 {} {}\n", listener.local_addr()?.port(), "ab".repeat(32)))?;
+        let server = std::thread::spawn(move || -> Result<Vec<u32>> {
+            // The last one answers like a broker from before this question.
+            [b"OD1", b"OW1", b"OR0"].into_iter().map(|ack| {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+                let mut request = [0u8; 104];
+                socket.read_exact(&mut request)?;
+                socket.write_all(ack)?;
+                Ok(u32::from_be_bytes(request[100..].try_into().unwrap()))
+            }).collect()
+        });
+        let (target, limit) = ("a".repeat(64), Duration::from_secs(3));
+        let plain = open(temp.path(), &target, Instant::now() + limit, Class::Normal, |_| Ok(()))?.context("no broker")?;
+        assert_eq!((plain.1, plain.2), (b'D', true));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        for expected in [(b'W', true), (b'R', false)] {
+            let asked = runtime.block_on(open_native(temp.path(), &target, tokio::time::Instant::now() + limit,
+                Class::Interactive))?.context("no broker")?;
+            assert_eq!((asked.1, asked.2), expected);
+        }
+        let deadlines = server.join().expect("broker fixture panicked")?;
+        assert!(deadlines[0] <= 3000);
+        assert!(deadlines[1..].iter().all(|d| d & ASKS_PATH != 0 && (1..=3000).contains(&(d & !ASKS_PATH))));
+        Ok(())
     }
 
     #[test]
