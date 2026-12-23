@@ -45,6 +45,9 @@ impl Timing {
         });
         self.info["quic_reused"] = json!(reused);
     }
+    pub(super) fn nearby(&mut self, near: bool) {
+        self.info["own_direct_path"] = json!(near);
+    }
     pub(super) fn member_relay(&mut self, used: bool) {
         self.info["member_relay"] = json!(used);
     }
@@ -205,6 +208,10 @@ impl Sessions {
                 None if screen => slot.finished_screen(),
                 None => None,
             };
+            let mut ready = ready.filter(Client::reusable);
+            if let Some(client) = &mut ready {
+                if client.outdated().await { ready = None; }
+            }
             let mut client = match ready {
                 Some(client) => client,
                 None => Client::new(state, target.clone())
@@ -316,6 +323,19 @@ mod tests {
         AndroidControlFuture, AndroidControlProvider};
     use weviar_core::rpc::{self, Dispatcher, ReadOnlySnapshot, SnapshotHandler};
 
+    /// The next connection that wants a stream. Questions about the direct path
+    /// are answered on the way.
+    async fn dialled(listener: &tokio::net::TcpListener, near: &std::sync::atomic::AtomicBool)
+        -> Result<(tokio::net::TcpStream, [u8; 104])> {
+        loop {
+            let (mut socket, _) = listener.accept().await?;
+            let mut header = [0; 104];
+            socket.read_exact(&mut header).await?;
+            if &header[..4] != b"WVQ1" { return Ok((socket, header)); }
+            socket.write_all(if near.load(Ordering::SeqCst) { b"OW0" } else { b"O?0" }).await?;
+        }
+    }
+
     #[test]
     fn broker_reads_reuse_tls_and_generation_retirement_discards_the_session() -> Result<()> {
         let state = tempfile::tempdir()?;
@@ -354,7 +374,7 @@ mod tests {
         let port = listener.local_addr()?.port();
         std::fs::write(
             state.join("network-broker-v1"),
-            format!("WVN1 {port} {}", "ad".repeat(32)),
+            format!("WVN2 {port} {}", "ad".repeat(32)),
         )?;
         struct Screen;
         impl AndroidControlProvider for Screen {
@@ -370,13 +390,14 @@ mod tests {
         let dispatcher = Arc::new(Dispatcher::new("fixture".into(), Arc::new(handler))?);
         dispatcher.set_android_control(Arc::new(AndroidControlDispatcher::new(peer.path(), Arc::new(Screen))?))?;
         let (accepted, wait) = std::sync::mpsc::channel();
+        let near = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shorter = near.clone();
         let server = runtime.spawn(async move {
             let mut tasks = Vec::new();
-            // One session for reads, one for screen operations.
-            for _ in 0..2 {
-                let (mut socket, _) = listener.accept().await?;
-                let mut header = [0; 104];
-                socket.read_exact(&mut header).await?;
+            // One session for reads, one for screen operations, and another
+            // of those once a direct path exists.
+            for _ in 0..3 {
+                let (mut socket, header) = dialled(&listener, &shorter).await?;
                 ensure!(
                     matches!(&header[..4], b"WVN1" | b"WVH1")
                         && &header[36..100] == remote.endpoint.as_bytes(),
@@ -397,11 +418,9 @@ mod tests {
                 tasks.push(tokio::spawn(rpc::serve(stream, dispatcher.clone(), trust.clone())));
             }
             // The next request after local retirement must dial again.
-            let (mut next, _) = listener.accept().await?;
-            next.read_exact(&mut [0; 104]).await?;
+            let (mut next, _) = dialled(&listener, &shorter).await?;
             next.write_all(b"E00").await?;
-            let (mut stalled, _) = listener.accept().await?;
-            stalled.read_exact(&mut [0; 104]).await?;
+            let (mut stalled, _) = dialled(&listener, &shorter).await?;
             accepted.send(())?;
             // Retirement must close the socket without waiting for an ACK.
             assert_eq!(stalled.read(&mut [0; 1]).await?, 0);
@@ -458,6 +477,17 @@ mod tests {
             "method":"android.control.close","session_id":opened?["session_id"]}}));
         closed?;
         assert_eq!(trace["rpc_reused"], true);
+        // Continuous use must not hold on to the longer path.
+        near.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(600));
+        for moved in [true, false] {
+            let (opened, trace) = call("again", "one",
+                json!({"method":"android","operation":{"method":"android.control.open"}}));
+            assert_eq!(trace["rpc_reused"], !moved);
+            if moved { assert_eq!(trace["own_direct_path"], true); }
+            call("end", "one", json!({"method":"android","operation":{
+                "method":"android.control.close","session_id":opened?["session_id"]}})).0?;
+        }
         pool.forget(Some(&target.endpoint));
         let (third, failed) = read("third", "two");
         assert!(third.is_err());

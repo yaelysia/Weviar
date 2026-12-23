@@ -30,6 +30,8 @@ const MAGIC: &[u8; 4] = b"WVN1";
 const MAX_PEERS: usize = 128;
 const MAX_STREAMS: usize = 96;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(23);
+const DIRECT_WAIT: Duration = Duration::from_secs(2);
+const SEEK_AGAIN: Duration = Duration::from_secs(30);
 const LEGACY_HINT: Duration = Duration::from_secs(60);
 // v1 receivers (native phones) cannot acknowledge a new stream, and close a
 // connection after 30 idle seconds. While somebody is actually using such a
@@ -109,6 +111,7 @@ struct Slot {
     failed_dials: AtomicUsize,
     demand: SyncMutex<Demand>,
     improving: AtomicBool,
+    sought: SyncMutex<Option<Instant>>,
 }
 
 impl Slot {
@@ -311,6 +314,32 @@ impl Pool {
         }
     }
 
+    /// A caller has taken a detour through another member. Finish its dial for
+    /// the next one: without any connection no direct path is ever negotiated.
+    async fn seek(self: Arc<Self>, target: EndpointId) {
+        let Some(direct) = self.endpoint.direct.clone() else { return };
+        let Ok(slot) = self.slot(target).await else { return };
+        if direct.available(target) { return; }
+        {
+            let mut sought = slot.sought.lock().unwrap();
+            if sought.is_some_and(|at| at.elapsed() < SEEK_AGAIN) { return; }
+            *sought = Some(Instant::now());
+        }
+        let mut peer = slot.peer.lock().await;
+        if peer.connection.as_ref().is_none_or(|c| c.close_reason().is_some()) {
+            let dialled = tokio::time::timeout(DIAL_TIMEOUT, self.negotiate(EndpointAddr::new(target))).await;
+            let Ok(Ok((connection, true))) = dialled else { return };
+            peer.health = Health::default();
+            peer.health.observed(&connection);
+            peer.connection = Some(connection);
+        }
+        let connection = peer.connection.clone();
+        drop(peer);
+        if connection.is_some_and(|c| distant(&c)) && !slot.improving.swap(true, Ordering::AcqRel) {
+            tokio::spawn(improve(Arc::downgrade(&self), Arc::downgrade(&slot), target));
+        }
+    }
+
     async fn dial(&self, address: EndpointAddr, peer: &mut Peer, class: u8) -> Result<Opened> {
         let target = address.id;
         let (connection, multi) = self.negotiate(address).await?;
@@ -329,6 +358,13 @@ impl Pool {
     async fn negotiate(&self, address: EndpointAddr) -> Result<(Connection, bool)> {
         // Offer all protocols in a single Iroh handshake. A slow path must
         // not spin up a second dial or accidentally cache a legacy-only hint.
+        // An idle phone ends its connections long before the path itself.
+        if let Some(direct) = self.endpoint.direct.as_ref()
+            .filter(|direct| address.addrs.is_empty() && direct.available(address.id)) {
+            let dial = direct.connect(address.id, SESSION, iroh::endpoint::ConnectOptions::new()
+                .with_additional_alpns(vec![READY.to_vec(), MULTI.to_vec()]));
+            if let Ok(Ok(connection)) = tokio::time::timeout(DIRECT_WAIT, dial).await { return Ok((connection, true)); }
+        }
         let opts = iroh::endpoint::ConnectOptions::new()
             .with_additional_alpns(vec![READY.to_vec(), MULTI.to_vec(), LEGACY.to_vec()]);
         let connection = self.endpoint.begin(address, SESSION, opts).await?.await?;
@@ -386,9 +422,16 @@ async fn improve(pool_ref: Weak<Pool>, slot_ref: Weak<Slot>, target: EndpointId)
         }.await;
         let Ok(connection) = better else {
             drop((pool, slot));
-            pause = direct.wait(target).max(Duration::from_secs(30));
+            pause = direct.wait(target).max(Duration::from_secs(5));
             continue;
         };
+        if !distant(&ordinary) {
+            // Iroh found a path inside the same network in the meantime.
+            connection.close(0u32.into(), b"");
+            direct.forget(target);
+            slot.improving.store(false, Ordering::Release);
+            return;
+        }
         slot.adopt(&connection).await;
         drop((pool, slot));
         connection.closed().await;
@@ -508,20 +551,29 @@ async fn local_stream(mut socket: TcpStream, pool: Arc<Pool>, secret: [u8; 32]) 
     let different = header[4..36].iter().zip(secret).fold(0u8, |a, (b, s)| a | (*b ^ s));
     ensure!(different == 0, "invalid local broker request");
     let class = match &header[..4] {
-        b"WVH1" => 1, b"WVB1" => 2, m if m == MAGIC => 0,
+        b"WVQ1" => 3, b"WVH1" => 1, b"WVB1" => 2, m if m == MAGIC => 0,
         _ => bail!("invalid local broker request"),
     };
     let target: EndpointId = std::str::from_utf8(&header[36..100])?.parse()?;
     ensure!(target != pool.endpoint.id(), "local broker target is self");
+    if class == 3 {
+        // Lets a caller leave a session that began on a longer path.
+        let near = pool.endpoint.direct.as_ref().is_some_and(|direct| direct.available(target));
+        return Ok(socket.write_all(&[b'O', if near { b'W' } else { b'?' }, b'0']).await?);
+    }
     let millis = u32::from_be_bytes(header[100..].try_into().unwrap());
     ensure!(millis > 0, "empty broker deadline");
     let budget = Duration::from_millis(u64::from(millis)).min(DIAL_TIMEOUT);
     // A caller with a shorter relay deadline or a closed local connection
-    // must not leave an abandoned network dial running in the broker.
+    // must not leave an abandoned network dial running in the broker, except
+    // for one that can lead to a direct path.
     let mut early = [0u8; 1];
     let result = tokio::select! {
         result = tokio::time::timeout(budget, pool.open_class(EndpointAddr::new(target), class)) => result,
-        _ = socket.read(&mut early) => bail!("local broker client closed or sent early bytes"),
+        _ = socket.read(&mut early) => {
+            tokio::spawn(pool.clone().seek(target));
+            bail!("local broker client closed or sent early bytes")
+        }
     };
     let opened = match result {
         Ok(Ok(opened)) => opened,
@@ -882,6 +934,71 @@ mod tests {
             assert_eq!(phone.accepted.load(Ordering::SeqCst), 2);
             pool.endpoint.close().await;
             router.shutdown().await.unwrap();
+        }).await.unwrap();
+    }
+
+    // The caller took a detour and gave up on this dial. That must still lead
+    // to a direct path, and a phone whose idle connection has ended must be
+    // dialled on it again.
+    #[tokio::test]
+    async fn an_abandoned_dial_leads_to_a_direct_path_that_later_dials_use() {
+        use iroh::address_lookup::memory::MemoryLookup;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let discovery = direct::tests::local_discovery().await;
+            let (far, near) = (SecretKey::generate(), SecretKey::generate());
+            let open = |key: &SecretKey, lookup| Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+                .address_lookup(lookup).secret_key(key.clone()).bind();
+            let server = open(&far, MemoryLookup::new()).await.unwrap();
+            let client = open(&near, MemoryLookup::from_endpoint_info([server.addr()])).await.unwrap();
+            let attach = |endpoint: &Endpoint, key| direct::Direct::bind(endpoint.clone(), key, vec![MULTI.to_vec()],
+                lan_hints::transport(), discovery.clone());
+            let theirs = attach(&server, far).await.unwrap();
+            let ours = attach(&client, near).await.unwrap();
+            let phone = Phone { idle: Duration::from_millis(300), silent: Default::default(), accepted: Default::default() };
+            let _ordinary = Router::builder(server.clone()).accept(MULTI, phone.clone())
+                .accept(direct::ALPN, Meet(theirs.clone())).spawn();
+            let _carrier = Router::builder(theirs.carrier().clone()).accept(MULTI, phone).spawn();
+            let mut dialer = lan_hints::Dialer::from(client);
+            dialer.direct = Some(ours.clone());
+            let pool = Arc::new(Pool::new(dialer));
+            let target = server.id();
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let ask = |magic: &'static [u8; 4]| {
+                let (listener, pool) = (&listener, pool.clone());
+                async move {
+                    let mut caller = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut request = [0u8; 104];
+                    request[..4].copy_from_slice(magic);
+                    request[4..36].fill(7);
+                    request[36..100].copy_from_slice(target.to_string().as_bytes());
+                    request[100..].copy_from_slice(&5000u32.to_be_bytes());
+                    caller.write_all(&request).await.unwrap();
+                    (caller, tokio::spawn(local_stream(socket, pool, [7; 32])))
+                }
+            };
+            let nearby = || async {
+                let (mut caller, _task) = ask(b"WVQ1").await;
+                let mut answer = [0u8; 3];
+                caller.read_exact(&mut answer).await.unwrap();
+                answer
+            };
+            assert_eq!(&nearby().await, b"O?0");
+            assert!(pool.peers.lock().await.is_empty(), "a question must not dial");
+            let slot = pool.slot(target).await.unwrap();
+            let busy = slot.peer.lock().await;
+            let (caller, task) = ask(b"WVH1").await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(caller);
+            assert!(task.await.unwrap().is_err());
+            drop(busy);
+            while &nearby().await != b"OW0" { tokio::time::sleep(Duration::from_millis(50)).await; }
+            // Long enough for the phone to end every connection.
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert!(slot.peer.lock().await.connection.as_ref().is_none_or(|c| c.close_reason().is_some()));
+            let opened = pool.open_class(EndpointAddr::new(target), 1).await.unwrap();
+            assert!(!opened.reused && carried(&opened.connection));
+            roundtrip(opened, b"taps").await;
         }).await.unwrap();
     }
 

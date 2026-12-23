@@ -57,13 +57,27 @@ const TTL: u32 = 64;
 // Covers the one-way delay of the answer that starts the other side.
 const OPEN: Duration = Duration::from_millis(1500);
 const PUNCH: Duration = Duration::from_secs(5);
-const GATHER: Duration = Duration::from_millis(1200);
+// Security software can hold back a new socket for most of a second. Ask for
+// longer than that, but do not wait for the rest once one server has answered.
+const GATHER: Duration = Duration::from_secs(3);
+const OTHERS: Duration = Duration::from_millis(400);
+const ASK: Duration = Duration::from_millis(200);
+// A carrier NAT often uses another port for every destination, which nobody
+// can report. One side then opens its router towards this many ports, and the
+// other one sends from this many sockets until a pair matches: about 96 % for
+// evenly spread ports. More entries can exhaust the per-host limit of a small
+// router and would disturb its other traffic.
+const SPREAD: usize = 512;
+const NEARBY: u16 = 96;
+const EXTRA: usize = if cfg!(target_os = "macos") { 96 } else { 400 };
+// The largest datagram QUIC sends here is far smaller.
+const DATAGRAM: usize = 9000;
 const KEEP: Duration = Duration::from_secs(15);
 const SILENT: Duration = Duration::from_millis(1500);
-const UNUSED: Duration = Duration::from_secs(120);
+const UNUSED: Duration = Duration::from_secs(600);
 const MISSES: u32 = 4;
 /// Leave Iroh time to find a local path of its own before opening ours.
-pub(crate) const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1500 });
+pub(crate) const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 400 });
 const DISTANT: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 80 });
 
 /// A relay, or a detour such as a proxy abroad, is worth replacing.
@@ -135,7 +149,29 @@ fn peer_of(addr: &CustomAddr) -> Option<EndpointId> {
     EndpointId::from_bytes(addr.data().try_into().ok()?).ok()
 }
 
-/// Peers choose these addresses. Only ordinary Internet hosts are probed.
+/// The router chose several ports for one socket, depending on the destination.
+fn shifting(addresses: &[SocketAddr]) -> Option<IpAddr> {
+    addresses.iter().find(|a| addresses.iter().any(|b| a.ip() == b.ip() && a.port() != b.port())).map(|a| a.ip())
+}
+
+/// Ports to open towards a router that assigns them itself: some near those it
+/// has used, because many count upwards, and the rest anywhere.
+fn spread(seen: &[SocketAddr], ip: IpAddr) -> Vec<SocketAddr> {
+    let used: Vec<u16> = seen.iter().filter(|a| a.ip() == ip).map(|a| a.port()).collect();
+    let (low, high) = (used.iter().min().copied().unwrap_or(1024), used.iter().max().copied().unwrap_or(1024));
+    let mut ports: HashSet<u16> = (high..=high.saturating_add(NEARBY)).chain(low.saturating_sub(NEARBY / 3)..low)
+        .filter(|port| *port >= 1024).collect();
+    while ports.len() < SPREAD {
+        for pair in random::<32>().chunks_exact(2) {
+            let port = u16::from_be_bytes([pair[0], pair[1]]);
+            if port >= 1024 && ports.len() < SPREAD { ports.insert(port); }
+        }
+    }
+    ports.into_iter().map(|port| (ip, port).into()).collect()
+}
+
+/// Peers choose these addresses. Only ordinary Internet hosts are probed,
+/// except behind the very same public address (see `reachable`).
 fn usable(addr: SocketAddr, loopback: bool) -> bool {
     let IpAddr::V4(ip) = addr.ip() else { return false };
     let [a, b, ..] = ip.octets();
@@ -145,6 +181,21 @@ fn usable(addr: SocketAddr, loopback: bool) -> bool {
                 || ip.is_broadcast() || a == 0 || a >= 240
                 || a == 100 && (64..128).contains(&b)
                 || a == 198 && (18..20).contains(&b)))
+}
+
+fn reachable(theirs: &[SocketAddr], mine: &[SocketAddr], loopback: bool) -> Vec<SocketAddr> {
+    // Few routers lead back a packet sent to their own public address.
+    let shared = theirs.iter().any(|a| usable(*a, false) && mine.iter().any(|b| a.ip() == b.ip()));
+    theirs.iter().copied().filter(|a| usable(*a, loopback)
+        || shared && a.port() >= 1024 && matches!(a.ip(), IpAddr::V4(ip) if ip.is_private())).collect()
+}
+
+/// What one side offers: its sockets and how the Internet sees them.
+struct Offer {
+    sockets: Vec<Arc<UdpSocket>>,
+    addresses: Vec<SocketAddr>,
+    /// The interface whose router assigns a port per destination.
+    shifting: Option<Ipv4Addr>,
 }
 
 struct Route {
@@ -300,6 +351,8 @@ struct Meeting {
     session: [u8; 16],
     /// Addresses that produced a signed probe for this very session.
     trusted: RwLock<HashSet<SocketAddr>>,
+    /// Sockets that heard the peer. The peer may use any of them.
+    used: Mutex<HashSet<usize>>,
     heard: AtomicBool,
     started: Instant,
 }
@@ -332,7 +385,7 @@ impl Meeting {
     async fn read(self: Arc<Self>, index: usize, socket: Arc<UdpSocket>, events: mpsc::Sender<Event>) {
         let sender = self.net.inbound.lock().unwrap().clone();
         let Some(inbound) = sender else { return };
-        let mut buffer = vec![0u8; 65536];
+        let mut buffer = vec![0u8; DATAGRAM];
         loop {
             let Ok((size, from)) = socket.recv_from(&mut buffer).await else {
                 // Windows reports ICMP answers to earlier packets here. Our
@@ -343,6 +396,7 @@ impl Meeting {
             let data = &buffer[..size];
             if let Some((kind, nonce)) = self.parse(data) {
                 self.heard.store(true, Ordering::Relaxed);
+                self.used.lock().unwrap().insert(index);
                 {
                     let mut trusted = self.trusted.write().unwrap();
                     if trusted.len() < 16 { trusted.insert(from); }
@@ -363,30 +417,63 @@ impl Meeting {
 
     async fn punch(
         self: &Arc<Self>,
-        sockets: &[Arc<UdpSocket>],
+        mut sockets: Vec<Arc<UdpSocket>>,
         mut targets: Vec<SocketAddr>,
-        events: &mut mpsc::Receiver<Event>,
+        plan: Plan,
+        events: (mpsc::Sender<Event>, &mut mpsc::Receiver<Event>),
+        readers: &mut Readers,
     ) -> Result<Arc<Route>> {
-        for socket in sockets { let _ = socket.set_ttl(OPEN_TTL); }
+        let (sender, events) = events;
+        let given = sockets.len();
+        // Some systems need milliseconds for each socket. Use the time until
+        // the peer's router is open; fewer only lower the chance of a match.
+        let (ready, mut extra) = mpsc::unbounded_channel();
+        if let Some(ip) = plan.extra {
+            tokio::task::spawn_blocking(move || {
+                for _ in 0..EXTRA {
+                    let Ok(socket) = bound(ip, false) else { break };
+                    if ready.send(socket).is_err() { break; }
+                }
+            });
+        }
+        for socket in &sockets { let _ = socket.set_ttl(OPEN_TTL); }
+        let mut wide = plan.spread.chunks(plan.spread.len().div_ceil(10).max(1));
         while self.started.elapsed() < OPEN && !self.heard.load(Ordering::Relaxed) {
-            for (socket, to) in pairs(sockets, &targets) { let _ = socket.send_to(&[0], to).await; }
+            for (socket, to) in pairs(&sockets, &targets) { let _ = socket.send_to(&[0], to).await; }
+            for to in wide.next().unwrap_or_default() { let _ = sockets[0].send_to(&[0], to).await; }
             sleep(Duration::from_millis(100)).await;
         }
-        for socket in sockets { let _ = socket.set_ttl(TTL); }
+        for socket in &sockets { let _ = socket.set_ttl(TTL); }
         let begun = Instant::now();
-        let mut waiting: HashMap<[u8; 8], (usize, SocketAddr)> = HashMap::new();
-        while begun.elapsed() < PUNCH {
-            for (index, socket) in sockets.iter().enumerate() {
-                for to in &targets {
-                    let nonce = random();
-                    waiting.insert(nonce, (index, *to));
-                    let _ = socket.send_to(&self.probe(PING, &nonce), to).await;
-                }
+        // One signature serves every socket: hundreds of them would outlast
+        // the peer's patience. The answer names the socket by arriving there.
+        let mut waiting: HashMap<[u8; 8], SocketAddr> = HashMap::new();
+        let mut round = 0;
+        // Leaves a peer that is slow to open its sockets the time to use them.
+        let patience = if plan.spread.is_empty() && plan.extra.is_none() { PUNCH } else { PUNCH * 2 };
+        while begun.elapsed() < patience {
+            // Not earlier: their packets must not meet a router still closed.
+            let before = sockets.len();
+            if !self.heard.load(Ordering::Relaxed) {
+                while let Ok(socket) = extra.try_recv() { sockets.extend(UdpSocket::from_std(socket.into()).map(Arc::new)); }
+            }
+            for (index, socket) in sockets.iter().enumerate().skip(before) {
+                readers.spawn(index, self.clone().read(index, socket.clone(), sender.clone()));
+            }
+            let all = begun.elapsed() >= Duration::from_millis(500) * round;
+            if all { round += 1; }
+            for (index, to) in targets.iter().enumerate() {
+                let nonce = random();
+                waiting.insert(nonce, *to);
+                let probe = self.probe(PING, &nonce);
+                let rest = if all { given } else { before.max(given) };
+                let more = if index < 2 { &sockets[rest..] } else { &[] };
+                for socket in sockets[..given].iter().chain(more) { let _ = socket.send_to(&probe, to).await; }
             }
             let pause = Duration::from_millis(if begun.elapsed() < Duration::from_secs(1) { 60 } else { 250 });
             let deadline = tokio::time::Instant::now() + pause;
             while let Ok(Some(event)) = tokio::time::timeout_at(deadline, events.recv()).await {
-                if event.kind == PONG && waiting.get(&event.nonce) == Some(&(event.socket, event.from)) {
+                if event.kind == PONG && waiting.get(&event.nonce) == Some(&event.from) {
                     let started = Instant::now();
                     let route = Arc::new(Route { socket: sockets[event.socket].clone(), to: event.from, started,
                         sent: AtomicU64::new(0), received: AtomicU64::new(0), doubted: AtomicBool::new(false) });
@@ -402,10 +489,13 @@ impl Meeting {
 
     /// Keep the router entries alive while the path is in use, and withdraw it
     /// quickly once it stops answering.
-    async fn hold(self: Arc<Self>, route: Arc<Route>, mut events: mpsc::Receiver<Event>, mut readers: JoinSet<()>) {
+    async fn hold(self: Arc<Self>, route: Arc<Route>, mut events: mpsc::Receiver<Event>, mut readers: Readers) {
         let (mut missed, mut checked, mut rtt) = (0, Instant::now(), Duration::from_millis(100));
+        let chosen = Instant::now();
         while missed < MISSES {
             sleep(Duration::from_millis(250)).await;
+            // By now the peer has chosen as well.
+            if chosen.elapsed() > PUNCH { readers.keep(&self.used.lock().unwrap()); }
             let current = self.net.route(self.peer).is_some_and(|now| Arc::ptr_eq(&now, &route));
             if !current || route.unused() > UNUSED { break; }
             let doubted = route.doubted.swap(false, Ordering::Relaxed);
@@ -427,7 +517,31 @@ impl Meeting {
             } else { missed += 1; }
         }
         self.net.retire(self.peer, &route);
-        readers.shutdown().await;
+        readers.tasks.shutdown().await;
+    }
+}
+
+/// How to meet a router whose port cannot be known. At most one is set.
+#[derive(Default)]
+struct Plan {
+    spread: Vec<SocketAddr>,
+    extra: Option<Ipv4Addr>,
+}
+
+#[derive(Default)]
+struct Readers {
+    tasks: JoinSet<()>,
+    handles: Vec<(usize, tokio::task::AbortHandle)>,
+}
+
+impl Readers {
+    fn spawn(&mut self, index: usize, reader: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.handles.push((index, self.tasks.spawn(reader)));
+    }
+    /// A finished reader closes its socket.
+    fn keep(&mut self, used: &HashSet<usize>) {
+        self.handles.retain(|(index, handle)| used.contains(index) || { handle.abort(); false });
+        while self.tasks.try_join_next().is_some() {}
     }
 }
 
@@ -437,13 +551,19 @@ fn pairs<'a>(sockets: &'a [Arc<UdpSocket>], targets: &'a [SocketAddr])
 }
 
 fn open_socket(ip: Ipv4Addr) -> io::Result<Arc<UdpSocket>> {
+    Ok(Arc::new(UdpSocket::from_std(bound(ip, true)?.into())?))
+}
+
+fn bound(ip: Ipv4Addr, bulk: bool) -> io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     // The default on Windows holds only a few milliseconds of a fast transfer.
-    let _ = socket.set_recv_buffer_size(4 << 20);
-    let _ = socket.set_send_buffer_size(2 << 20);
+    if bulk {
+        let _ = socket.set_recv_buffer_size(4 << 20);
+        let _ = socket.set_send_buffer_size(2 << 20);
+    }
     socket.set_nonblocking(true)?;
     socket.bind(&SocketAddr::from((ip, 0)).into())?;
-    Ok(Arc::new(UdpSocket::from_std(socket.into())?))
+    Ok(socket)
 }
 
 fn dns_query(id: [u8; 2], name: &str) -> Vec<u8> {
@@ -503,7 +623,7 @@ fn stun_answer(data: &[u8]) -> Option<([u8; 12], SocketAddr)> {
 }
 
 /// The public addresses of one interface, or none if it leads nowhere.
-async fn mappings(socket: &UdpSocket, discovery: &Discovery) -> Vec<SocketAddr> {
+async fn mappings(socket: Arc<UdpSocket>, discovery: Discovery) -> Vec<SocketAddr> {
     let mut names: HashMap<[u8; 2], usize> = HashMap::new();
     let mut servers: Vec<(usize, SocketAddr)> = Vec::new();
     let mut unresolved: HashSet<usize> = HashSet::new();
@@ -518,8 +638,8 @@ async fn mappings(socket: &UdpSocket, discovery: &Discovery) -> Vec<SocketAddr> 
     request.extend(id);
     let (mut found, mut answered) = (Vec::new(), HashSet::new());
     let mut buffer = [0u8; 1500];
-    let begun = tokio::time::Instant::now();
-    for round in 0..4u32 {
+    let mut end = tokio::time::Instant::now() + GATHER;
+    while tokio::time::Instant::now() < end && answered.len() < discovery.stun.len() {
         for (query, index) in &names {
             if !unresolved.contains(index) { continue; }
             for to in &discovery.resolvers {
@@ -529,13 +649,14 @@ async fn mappings(socket: &UdpSocket, discovery: &Discovery) -> Vec<SocketAddr> 
         for (index, to) in &servers {
             if !answered.contains(index) { let _ = socket.send_to(&request, to).await; }
         }
-        let deadline = begun + GATHER * (round + 1) / 4;
+        let deadline = end.min(tokio::time::Instant::now() + ASK);
         while answered.len() < discovery.stun.len() {
             let Ok(received) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buffer)).await else { break };
             let Ok((size, from)) = received else { sleep(Duration::from_millis(2)).await; continue };
             let data = &buffer[..size];
             if let Some((_, address)) = stun_answer(data).filter(|(got, _)| *got == id) {
                 let Some((index, _)) = servers.iter().find(|(_, to)| *to == from) else { continue };
+                if answered.is_empty() { end = end.min(tokio::time::Instant::now() + OTHERS); }
                 answered.insert(*index);
                 if !found.contains(&address) { found.push(address); }
             } else if discovery.resolvers.contains(&from) && size > 12 {
@@ -571,11 +692,27 @@ fn decode(data: &[u8]) -> Result<Vec<SocketAddr>> {
     }).collect())
 }
 
+/// How many addresses a side offered, and whether its router assigns a port
+/// per destination. Two such routers cannot be connected directly.
+type Seen = (usize, bool);
+
+/// Names no address.
+#[derive(Clone)]
+#[allow(dead_code, reason = "the broker has no report")]
+pub(crate) struct Outcome {
+    pub(crate) at: Instant,
+    pub(crate) started: bool,
+    pub(crate) local: Option<Seen>,
+    pub(crate) remote: Option<Seen>,
+    pub(crate) error: Option<String>,
+}
+
 #[derive(Default)]
 struct Attempts {
     busy: HashSet<EndpointId>,
     /// No earlier than this, after that many consecutive failures.
     after: HashMap<EndpointId, (Instant, u32)>,
+    last: HashMap<EndpointId, Outcome>,
 }
 
 pub(crate) struct Direct {
@@ -625,44 +762,98 @@ impl Direct {
 
     fn loopback(&self) -> bool { self.discovery.local.is_some() }
 
-    async fn gather(&self) -> Result<(Vec<Arc<UdpSocket>>, Vec<SocketAddr>)> {
-        let mut local = self.discovery.local.clone().unwrap_or_else(|| {
-            self.ordinary.addr().ip_addrs().filter_map(|a| match a.ip() { IpAddr::V4(ip) => Some(ip), _ => None })
-                // A proxy TUN would send from its own socket and drop the TTL.
-                .filter(|ip| !ip.is_loopback() && !ip.is_link_local() && !matches!(ip.octets(), [198, 18..=19, ..]))
-                .collect()
-        });
+    fn interfaces(&self) -> Vec<Ipv4Addr> {
+        if let Some(local) = &self.discovery.local { return local.clone(); }
+        // Some systems do not let an application list its interfaces. The one
+        // that leads to the Internet can always be found from a route.
+        let routed = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|socket| {
+            socket.connect(self.discovery.resolvers.first().ok_or(io::ErrorKind::NotFound)?)?;
+            socket.local_addr()
+        }).ok();
+        let mut local: Vec<_> = self.ordinary.addr().ip_addrs().copied().chain(routed)
+            .filter_map(|a| match a.ip() { IpAddr::V4(ip) => Some(ip), _ => None })
+            // A proxy TUN would send from its own socket and drop the TTL.
+            .filter(|ip| !ip.is_loopback() && !ip.is_link_local() && !matches!(ip.octets(), [198, 18..=19, ..]))
+            .collect();
         local.sort();
         local.dedup();
-        // Addresses learned from outside cannot be bound and are skipped here.
-        let open: Vec<_> = local.into_iter().filter_map(|ip| open_socket(ip).ok()).take(8).collect();
-        let results = futures_join(open.iter().map(|socket| mappings(socket, &self.discovery)).collect()).await;
-        let (mut sockets, mut addresses) = (Vec::new(), Vec::new());
-        for (socket, found) in open.into_iter().zip(results) {
-            if found.is_empty() || sockets.len() >= MAX_INTERFACES { continue; }
-            sockets.push(socket);
-            for address in found { if !addresses.contains(&address) { addresses.push(address); } }
-        }
-        addresses.truncate(MAX_ADDRESSES);
-        ensure!(!sockets.is_empty(), "no interface has a public address");
-        Ok((sockets, addresses))
+        local
     }
 
-    async fn meet(self: &Arc<Self>, peer: EndpointId, session: [u8; 16], sockets: Vec<Arc<UdpSocket>>,
-        targets: Vec<SocketAddr>) -> Result<()>
-    {
-        let targets: Vec<_> = targets.into_iter().filter(|a| usable(*a, self.loopback())).collect();
-        ensure!(!targets.is_empty(), "the peer has no usable address");
-        let meeting = Arc::new(Meeting { net: self.net.clone(), peer, session, trusted: Default::default(),
-            heard: AtomicBool::new(false), started: Instant::now() });
-        let (sender, mut events) = mpsc::channel(256);
-        let mut readers = JoinSet::new();
-        for (index, socket) in sockets.iter().enumerate() {
-            readers.spawn(meeting.clone().read(index, socket.clone(), sender.clone()));
+    async fn gather(&self) -> Result<Offer> {
+        // Addresses learned from outside cannot be bound and are skipped here.
+        let open: Vec<_> = self.interfaces().into_iter().filter_map(|ip| Some((ip, open_socket(ip).ok()?))).take(8).collect();
+        let mut running = JoinSet::new();
+        for (index, (_, socket)) in open.iter().enumerate() {
+            let asked = mappings(socket.clone(), self.discovery.clone());
+            running.spawn(async move { (index, asked.await) });
         }
-        let route = meeting.punch(&sockets, targets, &mut events).await?;
+        // Virtual adapters never answer. Do not wait for them once one has.
+        let mut results = Vec::new();
+        let mut end = tokio::time::Instant::now() + GATHER + OTHERS;
+        while let Ok(Some(done)) = tokio::time::timeout_at(end, running.join_next()).await {
+            let Ok((index, found)) = done else { continue };
+            if found.is_empty() { continue; }
+            if results.is_empty() { end = end.min(tokio::time::Instant::now() + OTHERS); }
+            results.push((index, found));
+        }
+        running.shutdown().await;
+        results.sort_by_key(|(index, _)| *index);
+        results.truncate(MAX_INTERFACES);
+        let mut offer = Offer { sockets: Vec::new(), addresses: Vec::new(), shifting: None };
+        let mut local = Vec::new();
+        for (index, found) in results {
+            let (ip, socket) = &open[index];
+            if shifting(&found).is_some() && offer.shifting.is_none() { offer.shifting = Some(*ip); }
+            if ip.is_private() { local.extend(socket.local_addr()); }
+            offer.sockets.push(socket.clone());
+            for address in found { if !offer.addresses.contains(&address) { offer.addresses.push(address); } }
+        }
+        ensure!(!offer.sockets.is_empty(), "no interface has a public address");
+        // Useful to a peer behind the same router only.
+        offer.addresses.truncate(MAX_ADDRESSES - local.len());
+        offer.addresses.extend(local);
+        Ok(offer)
+    }
+
+    async fn meet(self: &Arc<Self>, peer: EndpointId, session: [u8; 16], offer: Offer,
+        theirs: Vec<SocketAddr>) -> Result<()>
+    {
+        let targets = reachable(&theirs, &offer.addresses, self.loopback());
+        ensure!(!targets.is_empty(), "the peer has no usable address");
+        let plan = match (offer.shifting, shifting(&targets)) {
+            (Some(ip), None) => Plan { extra: Some(ip), ..Default::default() },
+            (None, Some(ip)) => Plan { spread: spread(&targets, ip), ..Default::default() },
+            _ => Plan::default(),
+        };
+        let meeting = Arc::new(Meeting { net: self.net.clone(), peer, session, trusted: Default::default(),
+            used: Default::default(), heard: AtomicBool::new(false), started: Instant::now() });
+        let (sender, mut events) = mpsc::channel(256);
+        let mut readers = Readers::default();
+        for (index, socket) in offer.sockets.iter().enumerate() {
+            readers.spawn(index, meeting.clone().read(index, socket.clone(), sender.clone()));
+        }
+        let route = meeting.punch(offer.sockets, targets, plan, (sender, &mut events), &mut readers).await?;
         tokio::spawn(meeting.hold(route, events, readers));
         Ok(())
+    }
+
+    /// The last negotiation with each peer, for a connection report.
+    #[allow(dead_code, reason = "the broker has no report")]
+    pub(crate) fn report(&self) -> Vec<(EndpointId, bool, Outcome)> {
+        let last = self.attempts.lock().unwrap().last.clone();
+        last.into_iter().map(|(peer, outcome)| (peer, self.available(peer), outcome)).collect()
+    }
+
+    fn record(&self, peer: EndpointId, started: bool, local: Option<Seen>, remote: Option<Seen>, result: &Result<()>) {
+        let error = result.as_ref().err().map(|e| format!("{e:#}").chars().take(200).collect());
+        let outcome = Outcome { at: Instant::now(), started, local, remote, error };
+        let mut attempts = self.attempts.lock().unwrap();
+        if attempts.last.len() >= 32 && !attempts.last.contains_key(&peer) {
+            let oldest = attempts.last.iter().min_by_key(|(_, last)| last.at).map(|(id, _)| *id);
+            if let Some(oldest) = oldest { attempts.last.remove(&oldest); }
+        }
+        attempts.last.insert(peer, outcome);
     }
 
     /// Open a path to a peer reachable through the ordinary endpoint.
@@ -671,9 +862,11 @@ impl Direct {
         ensure!(self.attempts.lock().unwrap().busy.insert(peer), "already negotiating");
         let _busy = Busy(self, peer);
         let mut unsupported = false;
+        let (mut mine, mut theirs) = (None, None);
         let result = async {
-            let (sockets, mine) = self.gather().await?;
-            let connection = match timeout(Duration::from_secs(10), self.ordinary.connect(peer, ALPN)).await? {
+            let (offer, connected) = tokio::join!(self.gather(),
+                timeout(Duration::from_secs(10), self.ordinary.connect(peer, ALPN)));
+            let connection = match connected? {
                 Ok(connection) => connection,
                 Err(error) => {
                     // Older nodes refuse the protocol during the handshake.
@@ -681,22 +874,28 @@ impl Direct {
                     return Err(error.into());
                 }
             };
+            let offer = offer?;
+            mine = Some((offer.addresses.len(), offer.shifting.is_some()));
             let session = random();
-            let theirs = timeout(Duration::from_secs(8), async {
+            let answer = timeout(Duration::from_secs(8), async {
                 let (mut send, mut recv) = connection.open_bi().await?;
-                send.write_all(&[MAGIC.as_slice(), &session, &encode(&mine)].concat()).await?;
+                send.write_all(&[MAGIC.as_slice(), &session, &encode(&offer.addresses)].concat()).await?;
                 send.finish()?;
                 decode(&recv.read_to_end(1 + 6 * MAX_ADDRESSES).await?)
             }).await??;
             // Begin now: the peer started as it answered.
             connection.close(0u32.into(), b"");
-            self.meet(peer, session, sockets, theirs).await
+            theirs = Some((answer.len(), shifting(&answer).is_some()));
+            self.meet(peer, session, offer, answer).await
         }.await;
+        self.record(peer, true, mine, theirs, &result);
+        // Hundreds of router entries need time to expire; one pair does not,
+        // because the next attempt has new ports.
+        let wide = mine.is_some_and(|m| m.1) != theirs.is_some_and(|t| t.1);
         let mut attempts = self.attempts.lock().unwrap();
         if result.is_ok() { attempts.after.remove(&peer); } else {
             let failures = attempts.after.get(&peer).map_or(0, |(_, count)| *count) + 1;
-            // Leave routers time to forget the attempted pair of ports.
-            let pause = if unsupported { 3600 } else { (45u64 << failures.min(6)).min(1800) };
+            let pause = if unsupported { 3600 } else { (if wide { 45u64 } else { 5 } << failures.min(9)).min(1800) };
             if attempts.after.len() >= 256 { attempts.after.retain(|_, (at, _)| *at > Instant::now()); }
             attempts.after.insert(peer, (Instant::now() + Duration::from_secs(pause), failures));
         }
@@ -720,14 +919,22 @@ impl Direct {
             !own || peer < self.net.key.public()
         };
         let _busy = admitted.then(|| Busy(self, peer));
-        let gathered = if admitted { self.gather().await.ok() } else { None };
-        let mine = gathered.as_ref().map_or(&[][..], |(_, addresses)| addresses);
-        send.write_all(&encode(mine)).await?;
+        let gathered = if admitted { Some(self.gather().await) } else { None };
+        let mine = gathered.as_ref().and_then(|offer| offer.as_ref().ok());
+        send.write_all(&encode(mine.map_or(&[][..], |offer| &offer.addresses))).await?;
         send.finish()?;
-        let Some((sockets, _)) = gathered else { return Ok(()) };
-        self.meet(peer, session, sockets, theirs).await?;
-        self.attempts.lock().unwrap().after.remove(&peer);
-        Ok(())
+        let Some(offer) = gathered else { return Ok(()) };
+        let seen = offer.as_ref().ok().map(|offer| (offer.addresses.len(), offer.shifting.is_some()));
+        let remote = Some((theirs.len(), shifting(&theirs).is_some()));
+        let result = match offer { Ok(offer) => self.meet(peer, session, offer, theirs).await, Err(error) => Err(error) };
+        self.record(peer, false, seen, remote, &result);
+        if result.is_ok() { self.attempts.lock().unwrap().after.remove(&peer); }
+        result
+    }
+
+    /// A shorter path was found in the meantime.
+    pub(crate) fn forget(&self, peer: EndpointId) {
+        self.net.routes.write().unwrap().remove(&peer);
     }
 
     /// An ordinary authenticated connection over the established path.
@@ -764,8 +971,8 @@ impl Direct {
         tokio::spawn(async move {
             sleep(SETTLE).await;
             if connection.close_reason().is_none() && distant(&connection) && !direct.available(peer) {
-                drop(connection);
-                let _ = direct.establish(peer).await;
+                // Iroh can still find a path inside the same network.
+                if direct.establish(peer).await.is_ok() && !distant(&connection) { direct.forget(peer); }
             }
         });
     }
@@ -776,21 +983,6 @@ impl Direct {
         for route in self.net.routes.read().unwrap().values() { route.doubted.store(true, Ordering::Relaxed); }
         self.attempts.lock().unwrap().after.clear();
     }
-}
-
-/// Run a few futures together without another dependency.
-async fn futures_join<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
-    let mut running: Vec<_> = futures.into_iter().map(Box::pin).collect();
-    let mut done: Vec<Option<F::Output>> = running.iter().map(|_| None).collect();
-    std::future::poll_fn(|cx| {
-        for (future, slot) in running.iter_mut().zip(&mut done) {
-            if slot.is_none() {
-                if let Poll::Ready(value) = future.as_mut().poll(cx) { *slot = Some(value); }
-            }
-        }
-        if done.iter().all(Option::is_some) { Poll::Ready(()) } else { Poll::Pending }
-    }).await;
-    done.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
@@ -909,7 +1101,7 @@ pub(crate) mod tests {
         let meeting = |key: &SecretKey, peer: EndpointId, session| Meeting {
             net: Arc::new(Net { key: key.clone(), local: n0_watcher::Watchable::new(vec![]),
                 routes: Default::default(), inbound: Default::default() }),
-            peer, session, trusted: Default::default(), heard: AtomicBool::new(false), started: Instant::now() };
+            peer, session, trusted: Default::default(), used: Default::default(), heard: AtomicBool::new(false), started: Instant::now() };
         let probe = meeting(&a, b.public(), [7; 16]).probe(PING, &[1; 8]);
         assert_eq!(meeting(&b, a.public(), [7; 16]).parse(&probe), Some((PING, [1; 8])));
         assert_eq!(meeting(&b, a.public(), [8; 16]).parse(&probe), None);
@@ -943,6 +1135,27 @@ pub(crate) mod tests {
         assert!(usable("192.0.2.1:4000".parse().unwrap(), false));
     }
 
+    #[test]
+    fn only_a_port_per_destination_is_answered_with_many_ports() {
+        let at = |list: &[&str]| list.iter().map(|a| a.parse().unwrap()).collect::<Vec<SocketAddr>>();
+        // A line with several public addresses is not such a router.
+        assert_eq!(shifting(&at(&["192.0.2.1:4000", "192.0.2.2:4100"])), None);
+        let carrier = at(&["192.0.2.1:4000", "192.0.2.1:4007"]);
+        let ports = spread(&carrier, shifting(&carrier).unwrap());
+        assert_eq!(ports.iter().collect::<HashSet<_>>().len(), SPREAD);
+        assert!(ports.iter().all(|a| a.port() >= 1024 && a.ip() == carrier[0].ip()));
+        assert!((4007..4100).all(|port| ports.contains(&(carrier[0].ip(), port).into())));
+        assert_eq!(spread(&at(&["192.0.2.1:65535", "192.0.2.1:1024"]), carrier[0].ip()).len(), SPREAD);
+    }
+
+    #[test]
+    fn local_addresses_are_tried_only_behind_the_same_public_address() {
+        let at = |list: &[&str]| list.iter().map(|a| a.parse().unwrap()).collect::<Vec<SocketAddr>>();
+        let theirs = at(&["192.0.2.1:4000", "192.168.1.9:4000", "192.168.1.9:53", "127.0.0.1:4000"]);
+        assert_eq!(reachable(&theirs, &at(&["192.0.2.9:5000", "192.168.1.9:5000"]), false), theirs[..1]);
+        assert_eq!(reachable(&theirs, &at(&["192.0.2.1:5000"]), false), theirs[..2]);
+    }
+
     /// Run by tests/nat_lab.sh in separate network namespaces, with a real
     /// Linux NAT in front of each side. It never leaves the machine.
     #[tokio::test]
@@ -952,6 +1165,7 @@ pub(crate) mod tests {
         let hub: Ipv4Addr = std::env::var("WEVIAR_LAB_HUB").unwrap().parse().unwrap();
         if role == "hub" {
             stun(hub, 3478).await;
+            stun(hub, 3479).await;
             let listener = TcpListener::bind((hub, 4000)).await.unwrap();
             let (mut a, _) = listener.accept().await.unwrap();
             let (mut b, _) = listener.accept().await.unwrap();
@@ -968,19 +1182,20 @@ pub(crate) mod tests {
             sleep(Duration::from_secs(12)).await;
             return;
         }
-        let discovery = Discovery { resolvers: vec![], stun: vec![(hub.to_string(), 3478)],
+        let discovery = Discovery { resolvers: vec![], stun: vec![(hub.to_string(), 3478), (hub.to_string(), 3479)],
             local: Some(vec![std::env::var("WEVIAR_LAB_IP").unwrap().parse().unwrap()]) };
         let (_, direct) = node(&[], discovery).await;
-        let (sockets, mine) = direct.gather().await.unwrap();
+        let offer = direct.gather().await.unwrap();
+        println!("port per destination: {}", offer.shifting.is_some());
         let mut link = TcpStream::connect((hub, 4000)).await.unwrap();
-        let message = [direct.net.key.public().as_bytes().as_slice(), &encode(&mine)].concat();
+        let message = [direct.net.key.public().as_bytes().as_slice(), &encode(&offer.addresses)].concat();
         link.write_u16(message.len() as u16).await.unwrap();
         link.write_all(&message).await.unwrap();
         let mut theirs = vec![0; link.read_u16().await.unwrap() as usize];
         link.read_exact(&mut theirs).await.unwrap();
         let peer = EndpointId::from_bytes(theirs[..32].try_into().unwrap()).unwrap();
         let begun = Instant::now();
-        direct.meet(peer, [3; 16], sockets, decode(&theirs[32..]).unwrap()).await.unwrap();
+        direct.meet(peer, [3; 16], offer, decode(&theirs[32..]).unwrap()).await.unwrap();
         println!("path after {:?}", begun.elapsed());
         if role == "a" {
             let connection = direct.connect(peer, b"echo", Default::default()).await.unwrap();

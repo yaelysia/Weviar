@@ -1,12 +1,14 @@
 #!/bin/bash
 # Two members behind separate Linux NATs, built from unprivileged namespaces.
-# Usage: nat_lab.sh TEST_BINARY [accept|drop]
+# Usage: nat_lab.sh TEST_BINARY [accept|drop] [a|b]
 # "accept" is a router that answers unexpected packets itself, which is what
 # makes the port of a later reply change; "drop" ignores them.
+# The router of the side named last assigns a port per destination, as many
+# mobile carriers do.
 set -e
-binary=$(realpath "$1"); policy=${2:-accept}
+binary=$(realpath "$1"); policy=${2:-accept}; carrier=${3:-none}
 if [ -z "$WEVIAR_LAB_INSIDE" ]; then
-  exec env WEVIAR_LAB_INSIDE=1 unshare -Urnm bash "$0" "$binary" "$policy"
+  exec env WEVIAR_LAB_INSIDE=1 unshare -Urnm bash "$0" "$binary" "$policy" "$carrier"
 fi
 mount -t tmpfs none /run; mkdir -p /run/netns
 for n in a na r1 hub r2 nb b; do ip netns add $n; ip -n $n link set dev lo up; done
@@ -30,7 +32,7 @@ ip -n hub route add 203.0.113.0/30 via 192.0.2.1; ip -n hub route add 198.51.100
 for n in na nb; do
   ip netns exec $n nft add table ip lab
   ip netns exec $n nft 'add chain ip lab out { type nat hook postrouting priority 100; }'
-  ip netns exec $n nft add rule ip lab out oifname wan masquerade
+  ip netns exec $n nft add rule ip lab out oifname wan masquerade $([ $n = n$carrier ] && echo fully-random)
   ip netns exec $n nft 'add chain ip lab in { type filter hook input priority 0; }'
   ip netns exec $n nft add rule ip lab in iifname wan $policy
   ip netns exec $n tc qdisc add dev wan root netem delay 5ms 2>/dev/null || true

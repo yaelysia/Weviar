@@ -42,6 +42,24 @@ internal data class ConnectionReport(val hint: String, val summary: String, val 
             return "$path · $status · ${row.optLong("elapsed_ms")} ms"
         }
 
+        // Counts and network kinds only, as above.
+        private fun directPaths(state: JSONObject): String {
+            val rows = state.optJSONObject("connectivity")?.optJSONArray("direct") ?: return "未启用"
+            val peers = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
+            if (peers.isEmpty()) return "尚未协商"
+            val shifting = { side: String -> peers.any { it.optJSONObject(side)?.optBoolean("port_per_destination") == true } }
+            val last = peers.minBy { it.optLong("seconds_ago") }
+            val result = when {
+                last.optBoolean("open") -> "已打通"
+                last.isNull("error") -> "已关闭"
+                last.isNull("local") -> "本机未取得公网地址"
+                last.optJSONObject("remote")?.optInt("addresses") == 0 -> "对方未取得公网地址"
+                else -> "未打通"
+            }
+            val network = if (shifting("local")) "本机网络按目标更换端口" else "本机端口固定"
+            return "${peers.count { it.optBoolean("open") }}/${peers.size} 台 · 最近一次$result · $network"
+        }
+
         fun from(state: JSONObject): ConnectionReport {
             val runtime = state.optJSONObject("android_runtime") ?: JSONObject()
             val network = state.optJSONObject("platform_status")?.optJSONObject("network") ?: JSONObject()
@@ -88,6 +106,7 @@ internal data class ConnectionReport(val hint: String, val summary: String, val 
             }
             val report = listOf("节点  $mode · $membership", "网络  $link",
                 "最近对外请求  " + lastCall(state),
+                "自建直连  " + directPaths(state),
                 "上次网络重检  " + time(state.optJSONObject("connectivity")?.optLong("last_network_change_ms") ?: 0),
                 "最近一次成员同步  " + if (sync == null) syncStatus else "$syncStatus · " + time(sync.optLong("sampled_at_ms")),
                 "本机采样  " + time(state.optLong("sampled_at_ms")))

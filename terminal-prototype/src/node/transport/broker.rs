@@ -53,6 +53,10 @@ impl Class {
 }
 
 fn begin(state: &Path, target: &str, deadline: Instant, class: Class) -> Result<Option<TcpStream>> {
+    request(state, target, deadline, class.magic())
+}
+
+fn request(state: &Path, target: &str, deadline: Instant, magic: &[u8; 4]) -> Result<Option<TcpStream>> {
     let Some((port, token, supports_class)) = descriptor(state) else { return Ok(None); };
     ensure!(target.len() == 64 && target.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "织域设备地址无效。");
@@ -64,7 +68,7 @@ fn begin(state: &Path, target: &str, deadline: Instant, class: Class) -> Result<
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(remaining(deadline)?))?;
     let mut header = [0u8; 104];
-    header[..4].copy_from_slice(if supports_class { class.magic() } else { b"WVN1" });
+    header[..4].copy_from_slice(if supports_class { magic } else { b"WVN1" });
     header[4..36].copy_from_slice(&token);
     header[36..100].copy_from_slice(target.as_bytes());
     let millis = remaining(deadline)?.as_millis().clamp(1, u32::MAX as u128) as u32;
@@ -91,6 +95,21 @@ pub(in crate::node) fn open(state: &Path, target: &str, deadline: Instant, class
     let (path, reused) = accepted(ack)?;
     stream.set_read_timeout(None)?;
     Ok(Some((stream, path, reused)))
+}
+
+/// Whether the broker now has its own direct path to the peer. This opens no
+/// connection. An older broker refuses the question, which means no.
+pub(crate) async fn nearby(state: &Path, target: &str) -> bool {
+    let (state, target) = (state.to_owned(), target.to_owned());
+    tokio::task::spawn_blocking(move || -> Result<bool> {
+        ensure!(descriptor(&state).is_some_and(|(_, _, versioned)| versioned), "older broker");
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut stream = request(&state, &target, deadline, b"WVQ1")?.context("no broker")?;
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        let mut answer = [0u8; 3];
+        stream.read_exact(&mut answer)?;
+        Ok(&answer == b"OW0")
+    }).await.is_ok_and(|answer| answer.unwrap_or(false))
 }
 
 /// Only local file, socket ownership and header setup run on a blocking thread.
