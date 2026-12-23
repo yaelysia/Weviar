@@ -1290,9 +1290,10 @@ def _parse_stream(project_id):
 
     def remember_tool(identifier):
         if identifier:
-            recent = s.get('turn_tool_ids', [])
-            if identifier not in recent:
-                apply(turn_tool_ids=recent[-29:] + [identifier])
+            # Keep the boundary, not a rolling list. Activity deduplicates by
+            # (session, tool id) and preserves rowid through progress updates.
+            if not s.get('turn_tool_ids'):
+                apply(turn_tool_ids=[identifier])
 
     with path.open('rb') as stream:
         stream.seek(offset)

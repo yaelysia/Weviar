@@ -137,6 +137,8 @@ fn asset(path: &str) -> Option<(&'static str, &'static str)> {
         "/storage.js" => ("storage.js", "application/javascript"),
         "/messages.js" => ("messages.js", "application/javascript"),
         "/agents.js" => ("agents.js", "application/javascript"),
+        "/ai-runtime.js" => ("ai-runtime.js", "application/javascript"),
+        "/ai-runtime.css" => ("ai-runtime.css", "text/css"),
         "/agent-tools.js" => ("agent-tools.js", "application/javascript"),
         "/vendor/markdown-it.min.js" => ("vendor/markdown-it.min.js", "application/javascript"),
         "/agents.css" => ("agents.css", "text/css"),
@@ -373,8 +375,11 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
     let wake = wake && !(data["action"] == "agent-claude" && matches!(data["id"].as_str(),
         Some("agent.claude.projects" | "agent.claude.sessions" | "agent.claude.messages" | "agent.claude.state" |
             "agent.claude.live" | "agent.claude.options" | "agent.claude.limits" | "agent.claude.tool")));
+    let wake = wake && data["action"] != "weviar-ai";
     let res = blocking(move || {
-        if target {
+        if !target && data["action"] == "weviar-ai" {
+            node.ai_request(&data)
+        } else if target {
             manage::target_request(node.as_ref(), &data)
         } else {
             node.operate(&data)

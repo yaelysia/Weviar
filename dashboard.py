@@ -651,7 +651,9 @@ class Handler(HTTPHandler):
                 self.send_value(200,cc_terminal.notification_status(route,sid))
             elif wb.NODE_STATE and url.path == '/api/agent-live':
                 import agent_panel
-                self.send_value(200,agent_panel.live(query['id'][0],query['session'][0]))
+                offsets = {key:int(query[key][0]) for key in ('after','revision') if key in query}
+                self.send_value(200,agent_panel.live(query['id'][0],query['session'][0],
+                                                     source=query.get('source',[None])[0],**offsets))
             elif wb.NODE_STATE and url.path == '/api/agent-tool':
                 import agent_panel
                 self.send_value(200,agent_panel.tool(query['id'][0],query['session'][0],query['tool'][0]))

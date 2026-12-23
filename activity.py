@@ -266,12 +266,19 @@ def scan(route):
         wb().live.notify(route)
 
 
-def snapshot(route, session_id=None):
+def snapshot(route, session_id=None, *, turn_start=None):
     if not (wb().runtime_folder(route) / 'activity.sqlite').exists():
         return {'tools': [], 'tasks': [], 'context': None, 'native': {}}
     session_id = session_id or wb().state(route).get('session_id') or ''
     with database(route) as db:
-        tools = [dict(row) for row in db.execute('SELECT session,id,name,native_uuid,status,started,finished,duration,exit_code FROM tools WHERE session=? ORDER BY rowid DESC LIMIT 100', (session_id,))]
+        fields = 'SELECT session,id,name,native_uuid,status,started,finished,duration,exit_code FROM tools '
+        if turn_start is None:
+            tools = [dict(row) for row in db.execute(fields+'WHERE session=? ORDER BY rowid DESC LIMIT 100', (session_id,))]
+        else:
+            tools = [dict(row) for row in db.execute('''SELECT id,name,status,duration,exit_code,
+                COUNT(*) OVER () AS turn_count FROM tools WHERE session=? AND rowid >=
+                (SELECT rowid FROM tools WHERE session=? AND id=?) ORDER BY rowid DESC LIMIT 30''',
+                (session_id,session_id,turn_start))]
         tasks = [dict(row) for row in db.execute('''SELECT t.* FROM tasks t WHERE session=? AND NOT EXISTS
             (SELECT 1 FROM tasks newer WHERE newer.session=t.session AND newer.id=t.id AND newer.rowid>t.rowid)
             ORDER BY updated DESC LIMIT 100''', (session_id,))]

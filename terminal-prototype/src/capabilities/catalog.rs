@@ -422,6 +422,12 @@ pub(crate) fn panel_claude_action(id: &str, args: &Value) -> Result<Value,String
         let mut schema=find("agent.claude.state")?.schema.clone();
         let props=&mut schema["properties"];
         match id {
+            "agent.claude.live" => {
+                for field in ["after","revision"] {
+                    props[field]=json!({"type":"integer","minimum":0});
+                }
+                props["source"]=json!({"type":"string","maxLength":8192});
+            }
             "agent.claude.options" => {
                 props["refresh"]=json!({"type":"boolean"});
                 schema["required"]=json!(["device"]);
@@ -563,6 +569,13 @@ mod tests {
         let mut args=json!({"device":"peer","owner_account":"user","connection":"generation","id":"project","session":"sid"});
         let route=panel_claude_action("agent.claude.messages",&args).unwrap();
         assert_eq!(route["path"],"/api/cc-messages");
+        let mut stream=args.clone();
+        stream["source"]=json!("log");
+        stream["after"]=json!(42);
+        stream["revision"]=json!(5);
+        assert_eq!(panel_claude_action("agent.claude.live",&stream).unwrap()["path"],"/api/agent-live");
+        stream["after"]=json!(-1);
+        assert!(panel_claude_action("agent.claude.live",&stream).is_err());
         assert_eq!(route["method"],"GET");
         assert!(panel_claude_action("agent.claude.send",&args).is_err());
         args["text"]="prompt".into();

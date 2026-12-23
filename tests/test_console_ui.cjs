@@ -1218,8 +1218,15 @@ async function exerciseAgents() {
             case 'agent.claude.projects':return reply({projects:[{id:'p',workspace:'/demo',name:'Demo'}]});
             case 'agent.claude.options':return reply({models:[{value:'sample',displayName:'Sample',supportedEffortLevels:['low','high']}]});
             case 'agent.claude.configure':return reply({ok:true});
-            case 'agent.claude.live':return reply({session_id:a.session,phase:'working',partial:'合成增量',
-                pending:[{id:'approval',name:'Edit',details:'{"file_path":"main.rs"}'}],tools:[{name:'Read',id:'read'}],context:{totalTokens:42}});
+            case 'agent.claude.live':
+                if(a.session==='s')return reply({session_id:a.session,phase:'working',revision:1,
+                    partial:a.after===40?'先查':'',tool_count:a.revision?42:0,
+                    tools:a.revision?Array.from({length:30},(_,id)=>({id:String(id),name:'Read'})):[],
+                    tail:{source:'src',after:a.revision?82:40,messages:a.after===40&&a.revision?
+                        [{role:'user',text:'续接'},{role:'assistant',text:'先查真机状态'}]:[]}});
+                return reply({session_id:a.session,phase:'working',partial:'合成增量',
+                pending:[{id:'approval',name:'Edit',details:'{"file_path":"main.rs"}'}],
+                tools:Array.from({length:30},(_,id)=>({name:'Read',id:String(id)})),context:{totalTokens:42}});
             case 'agent.claude.respond':return reply({ok:true});
             case 'agent.claude.interrupt':return reply({ok:true});
             case 'agent.claude.limits':return reply({usage:{five_hour:{utilization:35}}});
@@ -1227,7 +1234,7 @@ async function exerciseAgents() {
             case 'agent.claude.messages':
                 if(!remote)await new Promise(r=>release=r);
                 return reply({messages:[{role:'assistant',text:!remote?'迟到的本机回复':a.before?'第一段':'第二段'}],
-                    before:a.before?0:14,source:'src'});
+                    before:a.before?0:14,source:'src',after:a.before?14:40});
             case 'agent.claude.create':return reply({session_id:'new'});
             case 'agent.claude.resume':return reply({session_id:a.session});
             case 'agent.claude.send':return reply({id:'queued',session_id:a.session});
@@ -1267,6 +1274,11 @@ async function exerciseAgents() {
         check(request.text===text && request.connection==='v1' && request.owner_account==='user' && request.id==='p','发送未绑定原账户');
     };
     await send('续接','s');
+    await until(()=>get('partial').textContent.includes('先查'));
+    await until(()=>get('items').textContent.includes('先查真机状态')&&!get('partial').textContent);
+    check(get('steps').textContent.includes('工具活动 · 42') && get('steps').textContent.includes('最近 30 次调用'),'显示上限被当作总数');
+    check(get('steps').textContent.includes('Read') && get('items').textContent.split('续接').length===2 &&
+        get('items').textContent.includes('第一段'),'工具期间丢失正文、重复回显或覆盖了翻页历史');
     get('new').click();
     await send('新建','new');
     check(calls.filter(c=>c.id==='agent.claude.resume').length===1 && calls.filter(c=>c.id==='agent.claude.create').length===1,'错误重建会话');
@@ -1316,6 +1328,7 @@ async function exerciseAgents() {
     await until(()=>get('options').textContent.includes('65%'));
     get('dialog').close();
     await until(()=>get('partial').textContent.includes('合成增量'));
+    check(get('steps').textContent.includes('至少 30'),'旧执行端的滚动窗口被标成精确总数');
     check(get('tokens').textContent.includes('42') && !get('stop').hidden,'丢失实时用量或停止操作');
     get('questions').querySelector('button').click();
     await until(()=>calls.some(c=>c.id==='agent.claude.respond'&&c.arguments.request_id==='approval'));
@@ -1944,3 +1957,38 @@ async function exerciseMessages() {
 }
 test('消息页绑定设备并自动查询原文件回执，不重发',t=>browserCheck(t,'nodes.html',exerciseMessages));
 test('消息页在窄屏保留可用的会话与发送操作',t=>browserCheck(t,'nodes.html',exerciseMessages,false,true));
+
+async function exerciseAiRuntime() {
+    const tick = () => new Promise(resolve=>setTimeout(resolve,80));
+    const calls=[];
+    window.EventSource=class {addEventListener(){} close(){}};
+    window.fetch=async (_,options={})=>{
+        const p=JSON.parse(options.body||'{}');
+        let result={};
+        if (!p.action) result={local:{name:'Desk',platform:'linux',capabilities:[]},csrf:'fixture',peers:[],directory:[],ai_runtime:true};
+        if (p.action==='weviar-ai') {
+            calls.push(p);
+            result={id:'one',sessions:[{id:'one',title:'会话'}],state:'WaitingModel',draft:'查询中',events:[]};
+        }
+        return new Response(JSON.stringify(result));
+    };
+    await new Promise(resolve=>addEventListener('load',resolve));
+    await tick();
+    const click=s=>document.querySelector(s).click();
+    click('#aiRuntime button');
+    await tick();
+    document.querySelector('.ai-dialog textarea').value='查询设备';
+    click('.ai-dialog [data-op=send]');
+    await tick();
+    if(!document.querySelector('.ai-log').textContent.includes('查询中')) throw Error('未展示流式响应');
+    click('.ai-dialog [data-op=close]');
+    await tick();
+    click('#aiRuntime button');
+    await tick();
+    click('.ai-dialog [data-op=stop]');
+    await tick();
+    const stops=calls.filter(c=>c.op==='stop');
+    if(stops.length!==1 || stops[0].session!=='one' || calls.filter(c=>c.op==='start').length!==1)
+        throw Error('重新打开中控重复派单或停止了错误会话');
+}
+test('中控 AI 关闭重开不重复派单，停止指向原会话', t=>browserCheck(t,'nodes.html',exerciseAiRuntime));

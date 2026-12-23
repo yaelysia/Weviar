@@ -20,6 +20,45 @@ import workbench as wb
 
 
 class SessionDraftCheck(unittest.TestCase):
+    def test_live_tail_follows_committed_native_text_during_tools(self):
+        import agent_panel
+        import cc_terminal
+        route = sessions.new_draft(self.project)
+        sid = wb.state(route)['session_id']
+        log = self.fixture.workspace / 'stream-test.jsonl'
+        log.write_bytes(b'')
+        with patch.object(cc_terminal, 'transcript', return_value=log):
+            wb.update_state(route, phase='working', partial_text='先查')
+            first = agent_panel.live(self.project,sid,after=0)
+            self.assertEqual(first['partial'], '先查')
+            row = dict(type='assistant', sessionId=sid, uuid='answer',
+                       message={'content':[{'type':'text','text':'先查真机状态'}]})
+            log.write_text(json.dumps(row)+'\n',encoding='utf8')
+            wb.update_state(route,partial_text='')
+            next_page = agent_panel.live(self.project,sid,after=0,source=first['tail']['source'],revision=first['revision'])
+            tail = next_page['tail']
+            self.assertEqual(tail['messages'],[{'role':'assistant','text':'先查真机状态'}])
+            self.assertEqual(agent_panel.live(self.project,sid,after=tail['after'],source=tail['source'])['tail']['messages'],[])
+
+    def test_live_tool_total_exceeds_both_display_and_history_limits(self):
+        import agent_panel
+        route = sessions.new_draft(self.project)
+        sid = wb.state(route)['session_id']
+        def emit(*events):
+            with (wb.folder(route)/'stream.jsonl').open('a', encoding='utf8') as stream:
+                for row in events:
+                    print(json.dumps(dict(session_id=sid, **row)),file=stream)
+            wb.parse_stream(route)
+            return agent_panel.live(self.project,sid)
+        def calls(start,n):
+            return dict(type='assistant',message={'content':[
+                dict(type='tool_use',id=str(i),name='Read',input={}) for i in range(start,start+n)]})
+        emit(calls(0,2),dict(type='result'))
+        page = emit(calls(2,105),dict(type='tool_progress',tool_use_id='2',tool_name='Read'))
+        self.assertEqual((page['tool_count'],len(page['tools']),page['tools'][0]['id']),(105,30,'106'))
+        self.assertEqual(emit(dict(type='result'))['tool_count'],105)
+        self.assertEqual(emit(calls(107,1))['tool_count'],1)
+
     def test_live_tools_follow_cli_turns(self):
         import activity
         import agent_panel

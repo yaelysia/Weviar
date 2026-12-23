@@ -121,6 +121,7 @@ function agentSessionClient(request) {
         if (result.session_id && result.session_id!==ref.session) throw Error('Claude Code 会话已变化。');
         const next_cursor=result.before>0 ? {before:result.before,source:result.source} : null;
         return {thread,owner_account:result.owner_account,next_cursor,reset:result.reset,
+            tail:result.source && Number.isSafeInteger(result.after)?{source:result.source,after:result.after}:null,
             turns:[{messages:result.messages}]};
     }
     async function sendClaude(p,workspace,text,current,settings,files,delivery) {
@@ -221,28 +222,48 @@ function createAgentPage(request, openTasks, changeDevice) {
         stopFollowing();
         const version=followVersion;
         const current=()=>version===followVersion && page===p && p.project?.id===ref.id && p.thread?.thread_id===ref.session;
-        let changed=sent;
+        let changed=sent, retries=0;
         async function tick() {
             if (!current()) return;
-            if (document.hidden || p.reading || submitting) {followTimer=setTimeout(tick,2000);return;}
+            if (document.hidden || p.reading || submitting) {followTimer=setTimeout(tick,document.hidden?1500:100);return;}
             try {
-                const result=await client.invoke(p,p.enhanced?'live':'state',ref,true);
+                const cursor=p.tail;
+                const result=await client.invoke(p,p.enhanced?'live':'state',
+                    p.enhanced?{...ref,after:0,...cursor}:ref,true);
                 if (!current() || result.session_id!==ref.session) return;
+                retries=0;
+                if(p.tail!==cursor || p.reading){followTimer=setTimeout(tick,100);return;}
                 const active=['working','queued','starting','stopping','waiting_input','waiting'].includes(result.phase)||!!result.pending?.length;
-                if(p.enhanced) extras.render(p,result,active);
+                if(p.enhanced){
+                    const tail=result.tail;
+                    if(tail?.source && Number.isSafeInteger(tail.after)){
+                        appendClaude(p,tail);
+                        p.tail={source:tail.source,after:tail.after,revision:result.revision};
+                    }else if(active && !tail && result.tools?.[0]?.id &&
+                             result.tools[0].id!==p.live?.tools?.[0]?.id){
+                        // Older execution nodes only expose the transient text.
+                        await read(false,true);
+                        if(!current())return;
+                    }
+                    extras.render(p,result,active);
+                }
                 if(active){
                     changed=true;
                     note('status',result.pending?.length?'等待你的答复':result.queued?'消息已排队':'Claude Code 正在处理…');
-                    followTimer=setTimeout(tick,result.pending?.length?3500:1200);
+                    followTimer=setTimeout(tick,result.pending?.length?1000:p.tail?.revision!=null?75:500);
                 } else if(changed) {
                     await read(false,true);
                     if(!current())return;
                     if(!ui('status').classList.contains('error'))note('status','Claude Code · '+phaseText(result.phase));
                     list(false,'active');
                 }
-            } catch(e) { if(current()) note('status',e.message,true); }
+            } catch(e) {
+                if(!current())return;
+                note('status',e.message,true);
+                if(++retries<=3)followTimer=setTimeout(tick,500*retries);
+            }
         }
-        followTimer=setTimeout(tick,sent?850:0);
+        followTimer=setTimeout(tick,0);
     }
     function phaseText(phase) {
         return ({queued:'已排队',working:'执行中',starting:'启动中',stopped:'已停止',idle:'空闲',
@@ -374,6 +395,7 @@ function createAgentPage(request, openTasks, changeDevice) {
         stopFollowing();
         ++choiceVersion;
         page.thread = thread;
+        if(!sameThread || !submitted)page.tail=null;
         if(thread?.binding)page.binding=thread.binding;
         page.historyIndex=0;
         if (thread) selections.set(selectionKey(page),thread);
@@ -429,6 +451,30 @@ function createAgentPage(request, openTasks, changeDevice) {
             [page.target.name,page.label,ui('dir').value].join('  ·  '):'选择项目或工作目录，告诉 '+page.label+' 要做什么。';
         ui('subject').textContent=name?name+' · 新建对话':'新建对话';
     }
+    function messageNodes(p,m){
+        return [node('strong',m.role==='user'?'你':p.label),m.role==='user'?node('p',m.text,'agent-user'):reply(m.text)];
+    }
+    function appendClaude(p,tail){
+        const items=ui('items'), log=ui('log');
+        const near=log.scrollHeight-log.scrollTop-log.clientHeight<85;
+        if(tail.reset){
+            items.replaceChildren();
+            p.before=tail.before>0?{before:tail.before,source:tail.source}:null;
+            ui('older').hidden=!p.before;
+        }
+        for(const m of tail.messages){
+            items.querySelector(':scope > .quiet')?.remove();
+            if(m.role==='user'){
+                const pending=items.querySelector('[data-pending-user]');
+                if(pending && pending.textContent===m.text){
+                    delete pending.dataset.pendingUser;
+                    continue;
+                }
+            }
+            items.append(...messageNodes(p,m));
+        }
+        if(near)log.scrollTop=log.scrollHeight;
+    }
     async function read(older=false,force=false) {
         const p=page, thread=p.thread;
         if (!thread || submitting || p.reading) return;
@@ -453,7 +499,8 @@ function createAgentPage(request, openTasks, changeDevice) {
             const log=ui('log'), items=ui('items'), height=log.scrollHeight;
             const rows=[];
             for (const turn of result.turns) for (const m of turn.messages)
-                rows.push(node('strong',m.role==='user'?'你':p.label),m.role==='user'?node('p',m.text,'agent-user'):reply(m.text));
+                rows.push(...messageNodes(p,m));
+            if(p.cc && (!older || result.reset))p.tail=result.tail;
             if (older && !result.reset) items.prepend(...rows);
             else items.replaceChildren(...rows);
             p.before=result.next_cursor;
@@ -981,7 +1028,9 @@ function createAgentPage(request, openTasks, changeDevice) {
             submitting=false;
             select({thread_id:ref.session,workspace,managed:true,binding:p.binding,title:p.thread?.title || text.slice(0,80)},{submitted:true});
             ui('items').querySelector('.agent-start')?.remove();
-            ui('items').append(node('strong','你'),node('p',text||'附件','agent-user'));
+            const pending=node('p',text||'附件','agent-user');
+            pending.dataset.pendingUser='1';
+            ui('items').append(node('strong','你'),pending);
             ui('log').scrollTop=ui('log').scrollHeight;
             ui('cc-mode').value='';
             scheduleModels();

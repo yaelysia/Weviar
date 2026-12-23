@@ -2,6 +2,8 @@
 
 项目级目标和工程边界见 [AGENTS.md](../AGENTS.md)。
 
+[织域中控 AI 运行时设计](ai-runtime.md)说明拟建的推理循环、上下文管理、跨设备委托和分阶段验收方案。
+
 ## 节点与连接
 
 - 所有节点共用控制面板。Web 入口是 `nodes.html`、`nodes.js`、`storage.js` 和 `management.js`。正式节点从 `terminal-prototype/src/bin/wevia.rs` 进入 `node/http.rs`，业务编排在 `node/service.rs`，SSE 共享采样在 `node/events.rs`。

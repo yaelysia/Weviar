@@ -1967,7 +1967,9 @@ function applySnapshot(value, changes = value) {
         devices = indexDevices(value);
         storageView.sync(value);
     }
+    const firstSnapshot = !snapshot;
     snapshot = value;
+    if (firstSnapshot && value.ai_runtime) window.initAiRuntime?.(api);
     updateInProgress = ['checking', 'downloading', 'switching'].includes(value.update?.phase);
     nextRead = Date.now() + (value.busy || updateInProgress || value.peers.some(peer => peer.checking) ? 1500 : 8000);
     connectionError = '';

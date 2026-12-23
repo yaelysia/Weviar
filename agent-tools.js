@@ -213,12 +213,15 @@ function agentTools({ui,node,note,reply,client,current,showOptions,setWorkspace,
         p.live=value;
         const log=ui('log'), near=log.scrollHeight-log.scrollTop-log.clientHeight<85;
         const steps=ui('steps'), pending=ui('questions');
-        const list=value.tools||[], key=JSON.stringify(list);
+        const list=value.tools||[];
+        const capped=value.tool_count==null && list.length>=(p.cc?30:24);
+        const count=value.tool_count??list.length, key=JSON.stringify([count,capped,list]);
         if(key!==p.stepKey){
             p.stepKey=key;
             const group=node('details','');
             group.open=!!steps.firstChild?.open;
-            group.append(node('summary','工具活动 · '+list.length+'　'+(list[0]?.name||'')));
+            group.append(node('summary','工具活动 · '+(capped?'至少 ':'')+count+'　'+(list[0]?.name||'')));
+            if(count>list.length)group.append(node('small','最近 '+list.length+' 次调用'));
             for (const t of list) {
                 const label=[t.name,t.detail,t.status].filter(Boolean).join(' · ');
                 group.append(p.cc?button(label,()=>toolDetails(p,t)):node('p',label));

@@ -9,6 +9,7 @@ publish = false
 android-fixture = ["weviar-core/network"]
 
 [dependencies]
+weviar-agent = { path = "../crates/weviar-agent" }
 weviar-core = { path = "../crates/weviar-core" }
 anyhow = "1"
 tar = "0.4"

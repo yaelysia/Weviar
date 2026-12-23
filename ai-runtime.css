@@ -1,0 +1,16 @@
+#aiRuntime:empty { display:none }
+#aiRuntime button { white-space:nowrap; color:var(--accent); font-weight:600 }
+.ai-dialog { width:min(760px,96vw); padding:0; overflow:hidden }
+.ai-shell { height:min(760px,90dvh); padding:18px; display:grid; gap:12px; grid-template-rows:auto minmax(0,1fr) auto auto auto }
+.ai-row { display:flex; gap:8px; align-items:center }
+.ai-row strong,.ai-row button { flex:none }
+.ai-row select { flex:1; min-width:0; margin:0; text-overflow:ellipsis }
+.ai-log { overflow:auto; padding:8px 14px; background:var(--canvas); border-radius:var(--radius-sm) }
+.ai-line { padding:10px 0; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.65 }
+.ai-line b { display:block; font-size:12px; color:var(--dim); margin-bottom:3px }
+.ai-line[data-kind=user] b { color:var(--accent) }
+.ai-line[data-kind=tool],.ai-line[data-kind=status],.ai-hint { font-size:12px; color:var(--dim); overflow-wrap:anywhere }
+.ai-shell textarea { width:100%; background:var(--surface); border:1px solid var(--line-strong); padding:10px; border-radius:var(--radius-sm); resize:none }
+.ai-actions { justify-content:flex-end; flex-wrap:wrap }
+.ai-actions [data-op=send] { background:var(--accent); color:var(--accent-ink); min-width:72px }
+@media(max-width:540px){.ai-shell { padding:10px }.ai-row button,#aiRuntime button { padding-inline:7px }}

@@ -426,7 +426,7 @@ fn claude_page(id:&str, mut data:Value) -> Value {
                 .filter(|m| matches!(m["kind"].as_str(),Some("user"|"assistant")))
                 .map(|m| json!({"role":m["kind"],"text":if m["native_images"].is_array() {
                     "[图片]" } else { m["text"].as_str().unwrap_or("") }})).collect();
-            json!({"messages":messages,"before":data["before"],"source":data["source"],"reset":data["reset"],
+            json!({"messages":messages,"before":data["before"],"after":data["after"],"source":data["source"],"reset":data["reset"],
                 "session_id":data["state"]["session_id"],"phase":data["state"]["phase"]})
         }
         _ => json!({"id":data["id"], "session_id":data["session_id"], "delivery":data["delivery"]}),
@@ -435,10 +435,11 @@ fn claude_page(id:&str, mut data:Value) -> Value {
 
 #[test]
 fn claude_panel_projects_chat_without_inline_media_or_component_settings() {
-    let page=claude_page("agent.claude.messages",json!({"config":"private","source":"s","before":15,
+    let page=claude_page("agent.claude.messages",json!({"config":"private","source":"s","before":15,"after":123,
         "messages":[{"kind":"assistant","text":"answer"},{"kind":"tool","text":"private"},
                     {"kind":"user","native_images":[{"data":"private"}]}]}));
     assert_eq!(page["before"],15);
+    assert_eq!(page["after"],123);
     assert_eq!(page["messages"],json!([{"role":"assistant","text":"answer"},{"role":"user","text":"[图片]"}]));
     assert!(!page.to_string().contains("private"));
 }

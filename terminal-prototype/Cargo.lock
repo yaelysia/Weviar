@@ -3962,6 +3962,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "weviar-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "weviar-core"
 version = "0.1.0"
 dependencies = [
@@ -4476,6 +4486,7 @@ dependencies = [
  "unicode-normalization",
  "ureq",
  "vt100",
+ "weviar-agent",
  "weviar-core",
  "whoami",
  "windows-sys 0.61.2",
