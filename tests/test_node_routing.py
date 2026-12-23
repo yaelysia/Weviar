@@ -5,7 +5,7 @@ from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import tempfile
-from threading import Thread
+from threading import Event, Lock, Thread
 import unittest
 from urllib.error import HTTPError
 from unittest.mock import Mock, patch
@@ -188,12 +188,18 @@ class NodeRoutingTest(unittest.TestCase):
 
     def test_local_and_cached_component_use_current_account(self):
         endpoint = 'a' * 64
-        child = Mock()
-        child.poll.return_value = None
-        self.node.peers[endpoint] = {'ssh_user': 'alice', 'result': {'node': {'capabilities': [capabilities.CLAUDE]}}}
-        self.node.component_tunnels[(endpoint, 'alice', capabilities.CLAUDE)] = (child, 'http://127.0.0.1:10001')
+        peer = self.node.peers[endpoint] = {
+            'ssh_user': 'alice', 'result': {'node': {'capabilities': [capabilities.CLAUDE]}}}
+
+        def cached(port):
+            return {'starter': Lock(), 'closed': Event(), 'instance': 'running',
+                    'proxy': Mock(url=f'http://127.0.0.1:{port}')}
+        generation = self.node.storage.peer_connection(endpoint, peer)
+        self.node.component_tunnels[('local', 'local', capabilities.CLAUDE)] = cached(10000)
+        self.node.component_tunnels[(endpoint, generation, capabilities.CLAUDE)] = cached(10001)
         with patch.object(self.node, 'local', return_value={'endpoint': 'b' * 64}), \
-                patch.object(wb.getpass, 'getuser', return_value='bob'), \
+                patch.object(wb.wevia_loopback, 'account_name', return_value='bob'), \
+                patch('wevia_console.read_descriptor', return_value={'instance': 'running'}), \
                 patch.object(capabilities, 'component_ready', return_value=True) as ready:
             self.node.component_url('local', capabilities.CLAUDE)
             self.assertEqual(ready.call_args.args[-1], 'bob')
@@ -203,8 +209,7 @@ class NodeRoutingTest(unittest.TestCase):
             with patch.object(self.node, 'ssh_command', side_effect=ValueError('new connection')):
                 with self.assertRaisesRegex(ValueError, 'new connection'):
                     self.node.component_url(endpoint, capabilities.CLAUDE)
-            child.terminate.assert_called_once()
-            self.assertFalse(self.node.component_tunnels)
+            self.node.component_tunnels[(endpoint, generation, capabilities.CLAUDE)]['proxy'].close.assert_called_once()
 
 
     def test_node_service_recovers_receiver_and_keeps_last_verified_capabilities(self):
@@ -265,9 +270,9 @@ class NodeRoutingTest(unittest.TestCase):
         self.assertIn('updatedInput', response['properties'])
         self.assertEqual(ops['history']['inputSchema']['properties']['offset']['type'], 'integer')
         failure = HTTPError('http://localhost', 400, 'Bad Request', {}, BytesIO(b'{"error":"missing project"}'))
-        with patch.object(capabilities.NO_PROXY, 'open', side_effect=failure):
+        with patch.object(capabilities, 'owner_get', side_effect=failure):
             with self.assertRaisesRegex(ValueError, 'missing project'):
-                capabilities.component_json('http://localhost', '/api/projects')
+                capabilities.component_json('http://127.0.0.1:1', '/api/projects')
 
     def test_directory_can_publish_self_after_learning_a_full_snapshot(self):
         node = {'name': 'peer', 'platform': 'linux', 'capabilities': []}

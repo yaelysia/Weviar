@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import os
-import platform
 import re
 from pathlib import Path
 import shutil
@@ -14,24 +13,22 @@ import stat
 import struct
 import sys
 import subprocess
-import tempfile
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import network_components  # noqa: E402
+from network_components import NETWORK_NATIVE, PIGEONS_COMMIT, PIGEONS_PATCH, PIGEONS_REVISION, pigeons_name  # noqa: E402
+
 RELEASE = json.loads((ROOT / 'wevia-release.json').read_text(encoding='utf-8'))
 BINS = ROOT / 'output/terminal'
 VERSION = RELEASE['version']
 CORE_NATIVE = ('wevia', 'workbench', 'workbench-terminal')
-NETWORK_NATIVE = 'weviar-pigeons'
 NATIVE = (*CORE_NATIVE, NETWORK_NATIVE)
-PIGEONS_TAG = 'v0.2.4'
-PIGEONS_COMMIT = '3a3641cf0c7cd9e99ee059988b8435895ff3f883'
-PIGEONS_SOURCE = 'https://github.com/n0-computer/pigeons.git'
 NETWORK_LICENSES = ('LICENSE-MIT', 'LICENSE-APACHE', 'README.md')
-PIGEONS_REVISION = 'v0.2.4-weviar.1'
 PIGEONS_FILES = ('PIGEONS.md', 'PIGEONS-LICENSE-MIT.txt', 'PIGEONS-LICENSE-APACHE.txt')
 NATIVE_TLS_LICENSES = ('NATIVE-TLS.md', 'rcgen-LICENSE.txt', 'tokio-rustls-LICENSE-MIT.txt',
                        'tokio-rustls-LICENSE-APACHE.txt')
@@ -181,40 +178,6 @@ def bundle_rclone(output, arch):
     archive_file(output, license_path, f'app/tool-bin/{arch}/RCLONE-LICENSE.txt')
 
 
-def pigeons_name(arch):
-    return f'pigeons-{PIGEONS_REVISION}' + ('.exe' if arch.startswith('windows-') else '')
-
-
-def build_pigeons(binaries, arch):
-    upstream = prepare_network_source()
-    cache = ROOT / 'output/pigeons'
-    cache.mkdir(parents=True, exist_ok=True)
-    # Reuse the already verified upstream checkout. Apply the CLI-only patch in
-    # a disposable local clone without downloading the same revision again.
-    with tempfile.TemporaryDirectory(prefix='source-', dir=cache) as folder:
-        source = Path(folder)
-        subprocess.run(['git', 'clone', '--quiet', '--shared', '--no-checkout',
-                        '--', str(upstream), str(source)], check=True)
-        def git(*args):
-            subprocess.run(['git', '-C', str(source), *args], check=True)
-        git('config', 'core.autocrlf', 'false')
-        git('-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', PIGEONS_COMMIT)
-        git('apply', str(ROOT / 'vendor/pigeons/relay-proxy.patch'))
-        # Both transports use the same pinned upstream graph. Reuse the
-        # resident build's dependency artifacts with the same release profile.
-        target = ROOT / 'output/network-pigeons-target'
-        env = {**os.environ, 'CARGO_PROFILE_RELEASE_LTO': 'false',
-               'CARGO_PROFILE_RELEASE_STRIP': 'symbols', 'CARGO_PROFILE_RELEASE_PANIC': 'unwind'}
-        subprocess.run(['cargo', 'build', '--release', '--locked', '--bin', 'pigeons',
-                        '--manifest-path', str(source / 'Cargo.toml'),
-                        '--target-dir', str(target)], env=env, check=True)
-        binary = target / 'release' / ('pigeons.exe' if arch.startswith('windows-') else 'pigeons')
-        reported = subprocess.check_output([str(binary), 'version'], text=True, timeout=10).strip()
-        if reported != f'pigeons {PIGEONS_REVISION}':
-            raise ValueError('The built Pigeons component reports an unexpected revision.')
-        shutil.copy2(binary, binaries / pigeons_name(arch))
-
-
 def bundle_pigeons(output, binaries, arch):
     prefix = f'app/tool-bin/{arch}/'
     name = pigeons_name(arch)
@@ -266,80 +229,7 @@ def native_manifest(binaries, arch, revision):
         hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
     return {'commit': revision, 'version': VERSION, 'platform': arch, 'sha256': hashes,
             'components': {'pigeons': {'revision': PIGEONS_REVISION, 'upstream_commit': PIGEONS_COMMIT,
-                'patch_sha256': hashlib.sha256((ROOT / 'vendor/pigeons/relay-proxy.patch').read_bytes()).hexdigest()}}}
-
-
-PIGEONS_MANIFESTS = ('Cargo.toml', 'Cargo.lock')
-# Already resolved in the pinned lockfile. Naming their types adds no package.
-IROH_TYPES = ('iroh-base', 'n0-watcher', 'noq-udp', 'socket2')
-
-
-def expose_iroh_transports(source):
-    """Enable Iroh's custom transport interface without resolving anything new."""
-    manifest, lock = (source / name for name in PIGEONS_MANIFESTS)
-    text, locked = manifest.read_text(encoding='utf-8'), lock.read_text(encoding='utf-8')
-    versions = {}
-    for name in ('iroh', *IROH_TYPES):
-        found = re.findall(rf'^name = "{name}"\nversion = "([^"]+)"$', locked, re.M)
-        if len(found) != 1:
-            raise ValueError(f'The pinned lockfile must contain exactly one {name}.')
-        versions[name] = found[0]
-    text, count = re.subn(r'^iroh = "[^"]+"$', '\n'.join([
-        f'iroh = {{ version = "={versions["iroh"]}", features = ["unstable-custom-transports"] }}',
-        *(f'{name} = "={versions[name]}"' for name in IROH_TYPES)]), text, count=1, flags=re.M)
-    own = re.search(r'(name = "iroh-pigeons"\nversion = "[^"]+"\ndependencies = \[\n)(.*?)(\])', locked, re.S)
-    if count != 1 or not own:
-        raise ValueError('The pinned Pigeons manifest has an unexpected layout.')
-    names = sorted({*own[2].splitlines(), *(f' "{name}",' for name in IROH_TYPES)})
-    manifest.write_text(text, encoding='utf-8', newline='\n')
-    lock.write_text(locked[:own.start(2)] + '\n'.join(names) + '\n' + locked[own.end(2):],
-                    encoding='utf-8', newline='\n')
-
-
-def prepare_network_source():
-    """Use the exact upstream package and lockfile, not a moving dependency."""
-    cache = ROOT / 'output/network-pigeons'
-    cache.mkdir(parents=True, exist_ok=True)
-    source = cache / PIGEONS_COMMIT
-    if not source.exists():
-        with tempfile.TemporaryDirectory(prefix='source-', dir=cache) as folder:
-            checkout = Path(folder) / 'checkout'
-            subprocess.run(['git', 'init', '-q', str(checkout)], check=True)
-            subprocess.run(['git', '-C', str(checkout), 'fetch', '--depth=1',
-                            PIGEONS_SOURCE, 'refs/tags/' + PIGEONS_TAG], check=True)
-            subprocess.run(['git', '-C', str(checkout), 'checkout', '--detach', 'FETCH_HEAD'], check=True)
-            actual = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
-            if actual != PIGEONS_COMMIT:
-                raise ValueError('The pinned Pigeons tag does not match its expected commit.')
-            checkout.rename(source)
-    actual = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
-    if actual != PIGEONS_COMMIT:
-        raise ValueError('The cached Pigeons checkout does not match the pinned commit.')
-    subprocess.run(['git', '-C', str(source), 'checkout', '-q', 'HEAD', '--', *PIGEONS_MANIFESTS], check=True)
-    subprocess.run(['git', '-C', str(source), 'diff', '--exit-code', 'HEAD', '--'], check=True)
-    expose_iroh_transports(source)
-    injected = source / 'src/bin/weviar-pigeons.rs'
-    injected.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ROOT / 'tools/network-pigeons.rs', injected)
-    shutil.copy2(ROOT / 'tools/network-session.rs', source / 'src/weviar_session.rs')
-    shutil.copy2(ROOT / 'crates/weviar-core/src/lan_hints.rs', source / 'src/weviar_lan_hints.rs')
-    shutil.copy2(ROOT / 'crates/weviar-core/src/direct.rs', source / 'src/weviar_direct.rs')
-    return source
-
-
-def native_network_build(binaries, suffix):
-    source = prepare_network_source()
-    target = ROOT / 'output/network-pigeons-target'
-    options = ['--release', '--locked', '--manifest-path', str(source / 'Cargo.toml'),
-               '--target-dir', str(target), '--bin', NETWORK_NATIVE]
-    env = {**os.environ, 'CARGO_PROFILE_RELEASE_LTO': 'false',
-           'CARGO_PROFILE_RELEASE_STRIP': 'symbols', 'CARGO_PROFILE_RELEASE_PANIC': 'unwind'}
-    # These are real loopback QUIC tests; they never use the production roster
-    # or public relays. Build and tests share the same locked release dependencies.
-    subprocess.run(['cargo', 'test', *options, '--', '--nocapture'], cwd=source, env=env, check=True)
-    subprocess.run(['cargo', 'build', *options], cwd=source, env=env, check=True)
-    name = NETWORK_NATIVE + suffix
-    shutil.copy2(target / 'release' / name, binaries / name)
+                'patch_sha256': hashlib.sha256((ROOT / PIGEONS_PATCH).read_bytes()).hexdigest()}}}
 
 
 def native_build(binaries, arch, revision):
@@ -351,8 +241,8 @@ def native_build(binaries, arch, revision):
     binaries.mkdir(parents=True, exist_ok=True)
     for name in [*(name + suffix for name in CORE_NATIVE), system_library(arch)]:
         shutil.copy2(target / 'release' / name, binaries / name)
-    native_network_build(binaries, suffix)
-    build_pigeons(binaries, arch)
+    for component in network_components.prepare(arch):
+        shutil.copy2(component, binaries / component.name)
     record = native_manifest(binaries, arch, revision)
     (binaries / 'build.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
 
@@ -429,9 +319,17 @@ def main():
     parser.add_argument('--platform', action='append', choices=RELEASE['archives'], help='Default: this host.')
     parser.add_argument('--build-native', action='store_true', help='Build and record native binaries on this host.')
     parser.add_argument('--with-rclone', action='store_true', help='Bundle the verified Rclone binary for each target.')
+    parser.add_argument('--cache-keys', action='store_true',
+                        help='Only print, as GitHub step outputs, what identifies each reusable build input on this host.')
     args = parser.parse_args()
+    if args.cache_keys:
+        host = network_components.host()
+        print(f'components={host}-{network_components.inputs(host)[:32]}')
+        print(f'dependencies={host}-{network_components.dependencies(host)[:32]}')
+        print(f'rclone={host}-{RCLONE_VERSION}')
+        return
     args.destination.mkdir(exist_ok=True, parents=True)
-    host = f'{platform.system().lower()}-{platform.machine().lower().replace("amd64", "x86_64")}'
+    host = network_components.host()
     targets = list(dict.fromkeys(args.platform or [host]))
     if args.build_native and targets != [host]:
         parser.error('--build-native builds for this host. Build other platforms on their own hosts.')
