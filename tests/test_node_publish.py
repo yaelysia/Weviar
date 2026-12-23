@@ -73,6 +73,7 @@ class PublishPackageTest(unittest.TestCase):
                 publish.release_bumped({'version': '0.8.30'}, {'version': invalid})
 
     def test_complete_set_produces_exact_download_checksums(self):
+        self.assertEqual(set(publish.TARGETS), {'linux-x86_64', 'windows-x86_64'})
         expected = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in self.packages.iterdir()}
         publish.verify_packages(self.folder, self.release)
         lines = (self.packages / 'SHA256SUMS').read_text(encoding='utf-8').splitlines()
@@ -85,7 +86,7 @@ class PublishPackageTest(unittest.TestCase):
             self.package(target)
         publish.verify_packages(self.folder, self.release)
         lines = (self.packages / 'SHA256SUMS').read_text(encoding='utf-8').splitlines()
-        self.assertEqual(len(lines), 4)
+        self.assertEqual(len(lines), len(publish.TARGETS) + 1)
         self.assertIn('ab' * 32 + '  weviar-android-0.9.0-arm64-v8a.apk', lines)
         with self.assertRaisesRegex(ValueError, 'Invalid Android'):
             publish.android_package({'android_sha256': 'missing'})
@@ -100,13 +101,13 @@ class PublishPackageTest(unittest.TestCase):
                 publish.alpha_checks({'alpha_checks': invalid})
 
     def test_missing_or_unexpected_assets_are_rejected(self):
-        extra = self.packages / 'another-version.zip'
+        extra = self.packages / 'wevia-macos-arm64-0.9.0.zip'
         extra.touch()
-        with self.assertRaisesRegex(ValueError, 'exactly the three'):
+        with self.assertRaisesRegex(ValueError, 'exactly the accepted'):
             publish.verify_packages(self.folder, self.release)
         extra.unlink()
         next(self.packages.iterdir()).unlink()
-        with self.assertRaisesRegex(ValueError, 'exactly the three'):
+        with self.assertRaisesRegex(ValueError, 'exactly the accepted'):
             publish.verify_packages(self.folder, self.release)
         self.assertFalse((self.packages / 'SHA256SUMS').exists())
 

@@ -14,7 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = 'yaelysia/Weviar'
-TARGETS = ('linux-x86_64', 'windows-x86_64', 'darwin-arm64')
+TARGETS = ('linux-x86_64', 'windows-x86_64')
 PIGEONS_REVISION = 'v0.2.4-weviar.1'
 ALPHA_CHECKS = ('updates', 'sftp', 'ui')
 
@@ -141,9 +141,9 @@ def regress(release):
         subprocess.run(['node', '--test', '--test-name-pattern', 'storage explorer uses', 'tests/test_storage_ui.cjs'], check=True)
 
 
-def archive_targets(release):
-    expected = {release['archives'][target].format(**release): target for target in TARGETS}
-    if len(expected) != len(TARGETS) or any(Path(name).name != name for name in expected):
+def archive_targets(release, targets=TARGETS):
+    expected = {release['archives'][target].format(**release): target for target in targets}
+    if len(expected) != len(targets) or any(Path(name).name != name for name in expected):
         raise ValueError('Release package names must be distinct filenames.')
     return expected
 
@@ -165,7 +165,7 @@ def verify_packages(folder, release):
     expected = archive_targets(release)
     actual = {path.name for path in folder.iterdir()}
     if actual != set(expected):
-        raise ValueError(f'Expected exactly the three accepted packages: {sorted(expected)}; got {sorted(actual)}')
+        raise ValueError(f'Expected exactly the accepted packages: {sorted(expected)}; got {sorted(actual)}')
     checksums = []
     for name, target in sorted(expected.items()):
         path = folder / name
@@ -250,7 +250,9 @@ def status(revision):
     if release['tag_name'] != tag or release['prerelease'] != ('-alpha.' in tag):
         raise ValueError(f'{tag} 的发行类型或标签不符。')
 
-    packages = set(archive_targets(manifest))
+    # Status can also inspect past releases that shipped a macOS package.
+    targets = TARGETS + (('darwin-arm64',) if 'darwin-arm64' in manifest['archives'] else ())
+    packages = set(archive_targets(manifest, targets))
     apk = android_package(manifest)
     if apk:
         packages.add(apk)

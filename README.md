@@ -1,13 +1,15 @@
 # Weviar 织域
 
-Weviar 把 Windows、Linux、macOS 和 Android 设备连成一个织域。桌面面板可以查看设备状态、传输文件、打开远程终端和运行项目 Agent。手机可与电脑互传文件、收发内容，并在你授权后接受屏幕查看与操作。
+Weviar 把 Windows、Linux 和 Android 设备连成一个织域。桌面面板可以查看设备状态、传输文件、打开远程终端和运行项目 Agent。手机可与电脑互传文件、收发内容，并在你授权后接受屏幕查看与操作。
+
+**自 1.2.1-alpha.6 起，桌面版支持 Windows x64 和 Linux x64，不支持 macOS。** 历史发行页保留已发布的安装包。
 
 **1.2.0 新增 Agent 页面，可跨设备查找和继续 Codex 会话，手机设备页单独显示电量、网络和屏幕状态。** [下载 ARM64 APK](https://github.com/yaelysia/Weviar/releases/download/v1.2.0/weviar-android-1.2.0-arm64-v8a.apk) · [手机接入与使用](android/README.md) · [版本说明](docs/releases/1.2.0.md)
 
 ## 快速开始
 
 1. 从 [GitHub Releases](https://github.com/yaelysia/Weviar/releases/latest) 下载对应平台的 ZIP 并解压。
-2. Windows 双击 `Wevia.exe`。Linux 和 macOS 在解压目录运行 `./wevia start`，然后打开 `http://127.0.0.1:18769/`。
+2. Windows 双击 `Wevia.exe`。Linux 在解压目录运行 `./wevia start`，然后打开 `http://127.0.0.1:18769/`。
 3. 在第一台设备的「设备 → 织域成员」创建织域。其他设备生成申请码，由现有成员接纳。
 4. 要接入手机，先在桌面「本机设置 → 织域成员」启用手机接入，再用桌面接纳手机「设备」页生成的申请码。
 

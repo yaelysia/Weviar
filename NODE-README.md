@@ -2,12 +2,14 @@
 
 ## 安装与启动
 
+桌面版支持 Windows x64 和 Linux x64，不支持 macOS。
+
 从 [GitHub Releases](https://github.com/yaelysia/Weviar/releases/latest) 下载对应系统和架构的 ZIP。发布页的 `SHA256SUMS` 提供正式安装包的校验值。解压后从安装目录启动节点。
 
 | 系统 | 启动方式 |
 | --- | --- |
 | Windows | 双击 `Wevia.exe` 打开面板。命令行可用 `Wevia.exe start --open`。 |
-| Linux 和 macOS | 运行 `./wevia start`，打开 `http://127.0.0.1:18769/`。有桌面环境时可用 `./wevia start --open`。 |
+| Linux | 运行 `./wevia start`，打开 `http://127.0.0.1:18769/`。有桌面环境时可用 `./wevia start --open`。 |
 
 面板默认只监听本机回环地址。配置了 `WEVIA_LOOPBACK_PORT` 时，面板和 MCP 使用该端口。节点用于接入其他设备时，需要 OpenSSH 客户端。接受其他成员连接的设备需要运行 OpenSSH Server（`sshd`）。
 
@@ -53,14 +55,14 @@ Android 原生节点使用独立 APK。先将参与同步的桌面节点及已�
 
 ### 无头设备
 
-在 Linux 或 macOS 的节点账户下运行以下命令。把 `22` 换成 `sshd` 的实际监听端口。
+在 Linux 的节点账户下运行以下命令。把 `22` 换成 `sshd` 的实际监听端口。
 
 ```sh
 ./wevia start --ssh-port 22
 ./wevia join-request
 ```
 
-把输出的申请码粘贴到现有成员面板。申请码有效期为 10 分钟。若启动时用了 `--state` 或 `WEVIA_LOOPBACK_PORT`，生成申请码时沿用相同设置。Linux 和 macOS 默认将成员登录公钥写入节点账户的 `~/.ssh/authorized_keys`。自定义 `AuthorizedKeysFile` 时，请确认 sshd 接受相应的授权文件。
+把输出的申请码粘贴到现有成员面板。申请码有效期为 10 分钟。若启动时用了 `--state` 或 `WEVIA_LOOPBACK_PORT`，生成申请码时沿用相同设置。Linux 默认将成员登录公钥写入节点账户的 `~/.ssh/authorized_keys`。自定义 `AuthorizedKeysFile` 时，请确认 sshd 接受相应的授权文件。
 
 ### 旧配对自动迁入
 
@@ -132,7 +134,7 @@ Windows PowerShell 可先执行 `$env:WEVIAR_RELAY_PROXY = 'http://127.0.0.1:808
 | 系统 | 默认状态目录 |
 | --- | --- |
 | Windows | `%LOCALAPPDATA%\ClaudeWorkbench\pigeons` |
-| Linux 和 macOS | `~/.local/share/claude-workbench/pigeons` |
+| Linux | `~/.local/share/claude-workbench/pigeons` |
 
 在「本机设置 → 织域更新」先检查，再安装。「设备 → 资源总览 → 批量更新」可一次查看多个设备的可用版本。支持代下载的远端节点可选用成员提供的正式安装包。提供端按目标平台下载并校验，目标端复核后安装。关闭面板后，已受理的单节点分发仍会继续，可凭原分发编号查询结果。远端完成后再更新提供节点和当前控制节点。
 

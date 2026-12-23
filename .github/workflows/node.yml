@@ -83,8 +83,6 @@ jobs:
             arch: linux-x86_64
           - os: windows-latest
             arch: windows-x86_64
-          - os: macos-15
-            arch: darwin-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -167,8 +165,6 @@ jobs:
             arch: linux-x86_64
           - os: windows-latest
             arch: windows-x86_64
-          - os: macos-15
-            arch: darwin-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
