@@ -11,6 +11,8 @@ import tempfile
 import time
 import unittest
 
+from tests.ports import free_port
+
 
 class NodeFixture:
     def prepare(self, cleanup):
@@ -35,9 +37,7 @@ class NodeFixture:
         self.exe = shutil.copy2(binary, install / exe)
         self.home = root / 'home'
         self.home.mkdir()
-        with socket.socket() as bound:
-            bound.bind(('127.0.0.1', 0))
-            self.port = bound.getsockname()[1]
+        self.port = free_port()
         self.origin = f'http://127.0.0.1:{self.port}'
 
     def start(self, *, process_umask=None, **env_overrides):

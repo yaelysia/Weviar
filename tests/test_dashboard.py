@@ -1645,7 +1645,7 @@ class QuotaCheck(unittest.TestCase):
              patch('urllib.request.build_opener',return_value=opener),\
              patch('subprocess.run',return_value=SimpleNamespace(returncode=0)) as refresh,redirect_stdout(output):
             exec(ui.USAGE_QUERY,{})
-        self.assertEqual(refresh.call_args.args[0],['/root/.local/bin/claude','auth','status'])
+        self.assertEqual(refresh.call_args.args[0],[str(Path.home()/'.local/bin/claude'),'auth','status'])
         self.assertEqual([c.args[0].get_header('Authorization') for c in opener.open.call_args_list],['Bearer old','Bearer new'])
         self.assertEqual(json.loads(output.getvalue())['usage']['five_hour']['utilization'],26)
 

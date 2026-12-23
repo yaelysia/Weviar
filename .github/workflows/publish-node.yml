@@ -1,10 +1,6 @@
 name: 发布 Weviar 安装包
 on:
   workflow_call:
-    inputs:
-      artifact-pattern:
-        required: true
-        type: string
 permissions:
   contents: write
   actions: read
@@ -22,7 +18,7 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@v5
         with:
-          pattern: ${{ inputs.artifact-pattern }}
+          pattern: wevia-*
           merge-multiple: true
           path: output/publish
       - name: 核对平台与版本并生成资产摘要

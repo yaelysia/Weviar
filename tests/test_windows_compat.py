@@ -9,7 +9,8 @@ import tempfile
 import unittest
 import zipfile
 
-from tests.test_wevia_update import LEGACY_VERSION, WINDOWS_NODE, available_port
+from tests.ports import free_port
+from tests.test_wevia_update import LEGACY_VERSION, WINDOWS_NODE
 import wevia_update as update
 from wevia_platform import ARCH
 
@@ -146,7 +147,7 @@ try {
                     asset = {'name':update.RELEASE['archives'][ARCH].format(version='9.0.0'),
                              'size':archive.stat().st_size, 'digest':'sha256:'+hashlib.sha256(archive.read_bytes()).hexdigest()}
                     (trial/'release.json').write_text(json.dumps({'tag_name':'v9.0.0', 'assets':[asset]}))
-                    port = available_port()
+                    port = free_port()
                     script = trial/'migrate.ps1'
                     script.write_text(MIGRATE, encoding='utf-8-sig')
                     environment = {'WEVIA_TEST_ROOT':str(trial), 'WEVIA_TEST_FIXTURES':str(trial),

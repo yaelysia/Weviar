@@ -8,7 +8,7 @@
 
 1. 若用户指定本地合并，先核对工作区已有改动，在本地合入 PR 并确认结果包含应发布的两边修改。版本配置与发布说明在合并后的 `master` 提交。
 2. 稳定版更新 `wevia-release.json`，提交同名 `docs/releases/<version>.md`。完整 CI 通过后，发布当次验收的 Linux x86_64 和 Windows x86_64 ZIP 和 `SHA256SUMS`。发布任务单独取得写权限。
-3. 小修可发 `X.Y.Z-alpha.N`。在发行配置里用 `alpha_checks` 选与改动匹配的 `updates`、`sftp` 或 `ui`。定向回归及两个实际 ZIP 的冒烟通过后发布 GitHub Pre-release，完整回归在后台复用本次 ZIP。后台失败时暂停分发，按影响决定已安装节点是否需要回退。转为稳定版时移除 `alpha_checks`。
+3. 小修可发 `X.Y.Z-alpha.N`。在发行配置里用 `alpha_checks` 选与改动匹配的 `updates`、`sftp` 或 `ui`。`package` 作业构建两个实际 ZIP，冒烟和定向回归通过后立即发布 GitHub Pre-release，不等其他作业。完整回归在后台复用本次 ZIP。后台失败时暂停分发，按影响决定已安装节点是否需要回退。转为稳定版时移除 `alpha_checks`。
 4. 检查失败且尚未创建标签和 Release 时，修好后保持原 Alpha 版本号推送 `master`。`plan` 会重新走快发验收。正式版验收失败且没有标签时，可在修复提交末尾单独加一行 `Release-Retry: vX.Y.Z`，与当前正式版本精确匹配后重走完整发布流程。若有尚未公开的 Android 草稿，核对源码与摘要后将草稿目标切到修复提交。若已有标签且发布步骤失败，从原提交的 Actions 运行重试失败作业，复用该提交的未发布草稿。
 
 同时发布 Android 时，用产品签名离线构建并按 [Android 验包步骤](../android/README.md) 核对 APK。将 SHA-256 小写摘要填入 `wevia-release.json` 的 `android_sha256`。推送后，在发布作业开始前创建指向该提交完整 SHA 的同名 GitHub Release 草稿，上传 `weviar-android-<version>-arm64-v8a.apk`。发布作业核对 GitHub 返回的 APK 摘要并保留原文件，三个安装包共用 `SHA256SUMS`。若缺少 APK，补齐同一草稿后重试失败作业。只发桌面版时移除该字段。
@@ -31,6 +31,7 @@ python -B tools/prepare-node-release.py status --revision <提交或标签>
 | --- | --- |
 | 原生运行时特定行为 | `cargo test --locked --manifest-path terminal-prototype/Cargo.toml <过滤条件>` |
 | 原生系统接入 | `python -B -m unittest -v tests.test_native_system`，复用对应的动态库及隔离子进程 |
+| 整组节点回归 | `python -B tools/test-node.py` 并行运行全部节点用例，需要已构建的程序和发行版 Rclone。加上名称可只跑一部分，例如 `tools/test-node.py native_http native_mesh.ProjectRegistryTest` |
 | 节点能力、管理、性能 | 按问题选 `tests.test_wevia_capabilities`、`tests.test_wevia_manage` 或 `tests.test_node_performance` 中的用例 |
 | 存储浏览、元数据、读写 | 按问题选 `tests.test_storage_browse`、`tests.test_storage_metadata`、`tests.test_wevia_storage` 或 `tests.test_native_http` 中的用例 |
 | 名册、项目同步、项目 Agent | `node::mesh::tests`、`tests.test_native_mesh`、`tests.test_project_agents_mcp`，项目 Agent 使用合成 App Server |
@@ -40,7 +41,23 @@ python -B tools/prepare-node-release.py status --revision <提交或标签>
 
 实际 ZIP 的冒烟验证隔离节点能启动，健康接口返回匹配的版本、协议和状态标识，页面响应与包内文件一致。首次启动尚未入域时织域端点允许为空。完整包验收复用此次构建及 ZIP。Rust 测试和 release 构建分别核对退出码，release 构建可用 `cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml`。依赖可用后运行真实 SSH、发行版 Rclone 和原生库相关用例，缺依赖导致的跳过要如实记录。
 
-CI 固定 Rust 1.100.1。节点主矩阵使用 Python 3.12，Linux 前端使用 Node 24，旧 Git 容器使用发行版 Python。缓存复用依赖和已校验的 Rclone，发行包仍绑定验收提交。同一 PR 的新提交取消旧运行。仅修改根 `README.md`、`AGENTS.md` 或 `docs/` 的普通说明时跳过自动工作流。`NODE-README.md`、Skills、发行配置和代码变动保留Windows 和 Linux 验证，手动验收运行完整流程。
+CI 固定 Rust 1.100.1。节点回归使用 Python 3.12，Linux 前端使用 Node 24，旧 Git 容器使用发行版 Python。发行包绑定验收提交。同一 PR 的新提交取消旧运行。仅修改根 `README.md`、`AGENTS.md` 或 `docs/` 的普通说明时跳过自动工作流。`NODE-README.md`、Skills、发行配置和代码变动保留 Windows 和 Linux 验证，手动验收运行完整流程。
+
+### CI 作业
+
+| 作业 | 内容 | 谁等它 |
+| --- | --- | --- |
+| `package` | 构建两个平台的 ZIP，冒烟并跑实验版定向回归 | 实验版、正式版 |
+| `node` | 用同一 ZIP 验证安装包，再运行 `tools/test-node.py` | 正式版 |
+| `native` | 原生运行时的 Rust 测试。Linux 另在 Ubuntu 22.04 容器里用 Git 2.34.1 验证派单与历史对齐 | 正式版 |
+| `core` | 共享核心与中控 AI 的 Rust 测试 | 正式版 |
+| `checks` | 前端回归与发布脚本 | 正式版 |
+| Android APK 验证 | `android/` 或共享核心改动时编译并验包，单独的工作流 | 无 |
+
+- 两个网络组件（`tools/network_components.py`）按源码、补丁、工具链和构建步骤的摘要复用。组件先通过自身测试才会被记录，任何输入变化都会重新编译和测试。
+- `tests/` 下新增的 `test_*.py` 默认进入 Linux 节点回归。Windows 只重复依赖系统差异或直接驱动发行程序的部分，清单在 `tools/test-node.py`。旧协作台的文件同步模块不进入发行包，相应测试列在该脚本的 `retired` 组，CI 不运行。成员出借带宽的用例依赖机器有余力，在其余用例跑完后单独运行。
+- 用例会同时运行。夹具需要先定端口时使用 `tests/ports.py` 的 `free_port`，不要依赖进程在极短时间内启动。
+- 编译缓存只由 `master` 写入，PR 只读。仓库缓存上限为 10 GB，超过后 GitHub 会先删最久未用的缓存。
 
 ## 设备、Skill 与重复操作
 
