@@ -7,19 +7,10 @@
       "webhook receiver",
       "监听配置"
     ],
-    "tags": [
-      "github",
-      "event",
-      "development"
-    ],
-    "scope": "device",
-    "required_capabilities": [
-      "event.github.watch.v1"
-    ],
+    "profile": "github_receiver",
     "read_only": true,
     "destructive": false,
     "schema": {
-      "type": "object",
       "properties": {
         "device": {
           "type": "string",
@@ -32,8 +23,7 @@
       },
       "required": [
         "device"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -44,19 +34,10 @@
       "接收器启动",
       "start webhook"
     ],
-    "tags": [
-      "github",
-      "event",
-      "development"
-    ],
-    "scope": "device",
-    "required_capabilities": [
-      "event.github.watch.v1"
-    ],
+    "profile": "github_receiver",
     "read_only": false,
     "destructive": false,
     "schema": {
-      "type": "object",
       "properties": {
         "device": {
           "type": "string",
@@ -69,8 +50,7 @@
       },
       "required": [
         "device"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -83,21 +63,12 @@
       "wait for github event",
       "webhook"
     ],
-    "tags": [
-      "github",
-      "event",
-      "development"
-    ],
-    "scope": "device",
-    "required_capabilities": [
-      "event.github.watch.v1"
-    ],
+    "profile": "github_receiver",
     "read_only": false,
     "destructive": false,
     "direct_tool": "wait_for_github_event",
     "summary": "为指定 Claude 会话登记 GitHub Webhook 监听。无可用终端时排队，用 get_task_output 读取事件。",
     "schema": {
-      "type": "object",
       "properties": {
         "device": {
           "type": "string",
@@ -176,8 +147,7 @@
         "request_id",
         "repo",
         "event"
-      ],
-      "additionalProperties": false
+      ]
     }
   }
 ]

@@ -22,7 +22,6 @@
     "summary": "列设备和连接代次。选设备用 detail=brief，资源按需 include。",
     "read_only": true,
     "schema": {
-      "type": "object",
       "properties": {
         "detail": {
           "type": "string",
@@ -66,8 +65,7 @@
           "minimum": 0
         }
       },
-      "required": [],
-      "additionalProperties": false
+      "required": []
     }
   },
   {
@@ -90,17 +88,9 @@
     "summary": "读取单台设备缓存的身份、能力、连接和资源。",
     "read_only": true,
     "schema": {
-      "type": "object",
-      "properties": {
-        "device": {
-          "type": "string",
-          "description": "完整设备 ID 或 local"
-        }
-      },
       "required": [
         "device"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -132,17 +122,9 @@
     "summary": "请求异步刷新，返回当前资源采样。",
     "read_only": true,
     "schema": {
-      "type": "object",
-      "properties": {
-        "device": {
-          "type": "string",
-          "description": "完整设备 ID 或 local"
-        }
-      },
       "required": [
         "device"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -166,15 +148,13 @@
     "summary": "列本地、成员及云盘来源，保留 id 和 connection。",
     "read_only": true,
     "schema": {
-      "type": "object",
       "properties": {
         "refresh": {
           "type": "boolean",
           "description": "刷新，默认 false"
         }
       },
-      "required": [],
-      "additionalProperties": false
+      "required": []
     }
   },
   {
@@ -197,12 +177,10 @@
       "development"
     ],
     "scope": "access_node",
-    "requires_rclone": false,
     "direct_tool": "browse_files",
     "summary": "检索、排序和分页浏览目录。仅定位文件用 detail=brief。",
     "read_only": true,
     "schema": {
-      "type": "object",
       "properties": {
         "detail": {
           "type": "string",
@@ -349,8 +327,7 @@
       },
       "required": [
         "location"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -366,112 +343,13 @@
       "development"
     ],
     "scope": "access_node",
-    "requires_rclone": false,
     "read_only": true,
     "direct_tool": "get_file_info",
     "summary": "按原位置读取大小和修改时间。",
     "schema": {
-      "type": "object",
-      "properties": {
-        "location": {
-          "type": "object",
-          "properties": {
-            "source": {
-              "type": "string",
-              "description": "list_storage_sources 的原始 id"
-            },
-            "path": {
-              "type": "string",
-              "description": "文件路径。原生根用空串，子项用 object"
-            },
-            "connection": {
-              "type": "string",
-              "description": "远端来源必传当前 connection"
-            },
-            "object_id": {
-              "type": "string",
-              "description": "原样保留对象 ID"
-            },
-            "path_error": {
-              "type": [
-                "string",
-                "boolean",
-                "null"
-              ],
-              "description": "原样保留路径歧义标记"
-            },
-            "object": {
-              "type": "object",
-              "properties": {
-                "owner": {
-                  "type": "object",
-                  "properties": {
-                    "endpoint": {
-                      "type": "string"
-                    },
-                    "member": {
-                      "type": "string"
-                    },
-                    "incarnation": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "endpoint",
-                    "member",
-                    "incarnation"
-                  ],
-                  "additionalProperties": false
-                },
-                "root": {
-                  "type": "string"
-                },
-                "grant_version": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "object_id": {
-                  "type": "string"
-                },
-                "version": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "owner",
-                "root",
-                "grant_version",
-                "object_id"
-              ],
-              "additionalProperties": false,
-              "description": "原生 ObjectRef，含授权和版本，原样传回"
-            }
-          },
-          "required": [
-            "source"
-          ],
-          "additionalProperties": false,
-          "anyOf": [
-            {
-              "required": [
-                "path"
-              ]
-            },
-            {
-              "required": [
-                "object"
-              ]
-            }
-          ]
-        }
-      },
       "required": [
         "location"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -488,107 +366,11 @@
       "development"
     ],
     "scope": "access_node",
-    "requires_rclone": false,
     "read_only": true,
     "direct_tool": "read_file",
     "summary": "分页读取 ≤1 MiB 文本快照，续页携带 revision，过期从头读。",
     "schema": {
-      "type": "object",
       "properties": {
-        "location": {
-          "type": "object",
-          "properties": {
-            "source": {
-              "type": "string",
-              "description": "list_storage_sources 的原始 id"
-            },
-            "path": {
-              "type": "string",
-              "description": "文件路径。原生根用空串，子项用 object"
-            },
-            "connection": {
-              "type": "string",
-              "description": "远端来源必传当前 connection"
-            },
-            "object_id": {
-              "type": "string",
-              "description": "原样保留对象 ID"
-            },
-            "path_error": {
-              "type": [
-                "string",
-                "boolean",
-                "null"
-              ],
-              "description": "原样保留路径歧义标记"
-            },
-            "object": {
-              "type": "object",
-              "properties": {
-                "owner": {
-                  "type": "object",
-                  "properties": {
-                    "endpoint": {
-                      "type": "string"
-                    },
-                    "member": {
-                      "type": "string"
-                    },
-                    "incarnation": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "endpoint",
-                    "member",
-                    "incarnation"
-                  ],
-                  "additionalProperties": false
-                },
-                "root": {
-                  "type": "string"
-                },
-                "grant_version": {
-                  "type": "integer",
-                  "minimum": 0
-                },
-                "object_id": {
-                  "type": "string"
-                },
-                "version": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                }
-              },
-              "required": [
-                "owner",
-                "root",
-                "grant_version",
-                "object_id"
-              ],
-              "additionalProperties": false,
-              "description": "原生 ObjectRef，含授权和版本，原样传回"
-            }
-          },
-          "required": [
-            "source"
-          ],
-          "additionalProperties": false,
-          "anyOf": [
-            {
-              "required": [
-                "path"
-              ]
-            },
-            {
-              "required": [
-                "object"
-              ]
-            }
-          ]
-        },
         "offset": {
           "type": "integer",
           "minimum": 0,
@@ -608,8 +390,7 @@
       },
       "required": [
         "location"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -636,12 +417,7 @@
     "requires_rclone": true,
     "read_only": true,
     "schema": {
-      "type": "object",
       "properties": {
-        "device": {
-          "type": "string",
-          "description": "完整设备 ID 或 local"
-        },
         "connection": {
           "type": "string",
           "description": "远端 cloud/... 来源返回的 connection，使用完整来源 ID 时必填。"
@@ -658,8 +434,7 @@
       "required": [
         "device",
         "remote"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -672,16 +447,11 @@
       "workspace",
       "project directories"
     ],
-    "tags": [
-      "development",
-      "storage"
-    ],
-    "scope": "access_node",
+    "profile": "local_project",
     "read_only": true,
     "direct_tool": "get_project_workspace",
     "summary": "查询项目目录、设备身份和访问位置。",
     "schema": {
-      "type": "object",
       "properties": {
         "project_id": {
           "type": "string",
@@ -705,8 +475,7 @@
       },
       "required": [
         "project_id"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -718,20 +487,12 @@
       "目录登记",
       "list projects"
     ],
-    "tags": [
-      "development",
-      "storage"
-    ],
-    "scope": "access_node",
-    "requires_rclone": false,
+    "profile": "local_project",
     "read_only": true,
     "direct_tool": "list_projects",
     "summary": "列项目、离线目录和登记所需的设备身份。",
     "schema": {
-      "type": "object",
-      "properties": {},
-      "required": [],
-      "additionalProperties": false
+      "required": []
     }
   },
   {
@@ -749,13 +510,9 @@
       "device"
     ],
     "scope": "access_node",
-    "requires_rclone": false,
     "read_only": true,
     "schema": {
-      "type": "object",
-      "properties": {},
-      "required": [],
-      "additionalProperties": false
+      "required": []
     }
   }
 ]

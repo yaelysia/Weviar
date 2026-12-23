@@ -1,0 +1,350 @@
+{
+  "profiles": {
+    "local_project": {
+      "tags": [
+        "development",
+        "storage"
+      ],
+      "scope": "access_node"
+    },
+    "device_diagnostics": {
+      "tags": [
+        "diagnostics",
+        "management"
+      ],
+      "scope": "device",
+      "required_capabilities": [
+        "node.management.v1"
+      ]
+    },
+    "managed_device": {
+      "tags": [
+        "management",
+        "device"
+      ],
+      "scope": "device",
+      "required_capabilities": [
+        "node.management.v1"
+      ]
+    },
+    "local_management": {
+      "tags": [
+        "management",
+        "device"
+      ],
+      "scope": "access_node"
+    },
+    "device_environment": {
+      "tags": [
+        "development",
+        "scheduling"
+      ],
+      "scope": "device",
+      "required_capabilities": [
+        "node.management.v1"
+      ]
+    },
+    "device_storage": {
+      "tags": [
+        "storage",
+        "file-transfer"
+      ],
+      "scope": "device",
+      "required_capabilities": [
+        "node.management.v1"
+      ]
+    },
+    "device_content": {
+      "tags": [
+        "storage",
+        "content"
+      ],
+      "scope": "device"
+    },
+    "remote_terminal": {
+      "tags": [
+        "development",
+        "remote-execution"
+      ],
+      "scope": "device",
+      "required_capabilities": [
+        "terminal.agent.v1"
+      ]
+    },
+    "task_owner": {
+      "tags": [
+        "scheduling",
+        "development",
+        "file-transfer"
+      ],
+      "scope": "device"
+    },
+    "claude_console": {
+      "tags": [
+        "development",
+        "agent",
+        "claude"
+      ],
+      "scope": "device",
+      "required_capabilities": [
+        "agent.claude-code.console"
+      ]
+    },
+    "github_receiver": {
+      "tags": [
+        "github",
+        "event",
+        "development"
+      ],
+      "scope": "device",
+      "required_capabilities": [
+        "event.github.watch.v1"
+      ]
+    }
+  },
+  "parameters": {
+    "device": {
+      "type": "string",
+      "description": "完整设备 ID 或 local"
+    },
+    "connection": {
+      "type": "string",
+      "description": "远端写入或执行必传当前 connection，本机省略"
+    },
+    "command": {
+      "type": "string",
+      "description": "已授权命令，非零退出码仍返回结果"
+    },
+    "cwd": {
+      "type": "string",
+      "description": "绝对工作目录，默认用户主目录"
+    },
+    "session_id": {
+      "type": "string",
+      "description": "原账户终端 ID，16 位十六进制"
+    },
+    "task": {
+      "type": "object",
+      "properties": {
+        "owner_device": {
+          "type": "string",
+          "description": "任务所有者设备 ID"
+        },
+        "owner_account": {
+          "type": "string",
+          "description": "原执行账户，任务及已有远端终端必传"
+        },
+        "owner_member": {
+          "type": "string",
+          "description": "新版复制任务的原成员身份"
+        },
+        "owner_incarnation": {
+          "type": "string",
+          "description": "新版复制任务的原入域代次"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "command",
+            "transfer",
+            "management",
+            "codex",
+            "github"
+          ],
+          "description": "按原任务类型填写"
+        },
+        "id": {
+          "type": "string",
+          "description": "任务 ID，非 PID"
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "codex",
+            "claude-code",
+            "power"
+          ],
+          "description": "仅 management 必填"
+        }
+      },
+      "required": [
+        "owner_device",
+        "kind",
+        "id",
+        "owner_account"
+      ],
+      "additionalProperties": false,
+      "description": "原 task 引用。读取无需连接代次，远端取消另传 connection"
+    },
+    "owner_account": {
+      "type": "string",
+      "description": "原执行账户，任务及已有远端终端必传"
+    },
+    "job": {
+      "type": "string",
+      "description": "复制任务 ID"
+    },
+    "owner_device": {
+      "type": "string",
+      "description": "任务所有者 ID 或 local"
+    },
+    "owner_incarnation": {
+      "type": "string",
+      "description": "原任务入域代次"
+    },
+    "owner_member": {
+      "type": "string",
+      "description": "保留原成员及 owner_incarnation"
+    },
+    "location": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "list_storage_sources 的原始 id"
+        },
+        "path": {
+          "type": "string",
+          "description": "文件路径。原生根用空串，子项用 object"
+        },
+        "connection": {
+          "type": "string",
+          "description": "远端来源必传当前 connection"
+        },
+        "object_id": {
+          "type": "string",
+          "description": "原样保留对象 ID"
+        },
+        "path_error": {
+          "type": [
+            "string",
+            "boolean",
+            "null"
+          ],
+          "description": "原样保留路径歧义标记"
+        },
+        "object": {
+          "type": "object",
+          "properties": {
+            "owner": {
+              "type": "object",
+              "properties": {
+                "endpoint": {
+                  "type": "string"
+                },
+                "member": {
+                  "type": "string"
+                },
+                "incarnation": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "endpoint",
+                "member",
+                "incarnation"
+              ],
+              "additionalProperties": false
+            },
+            "root": {
+              "type": "string"
+            },
+            "grant_version": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "object_id": {
+              "type": "string"
+            },
+            "version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "owner",
+            "root",
+            "grant_version",
+            "object_id"
+          ],
+          "additionalProperties": false,
+          "description": "原生 ObjectRef，含授权和版本，原样传回"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "path"
+          ]
+        },
+        {
+          "required": [
+            "object"
+          ]
+        }
+      ]
+    },
+    "project_id": {
+      "type": "string",
+      "description": "list_projects 返回的项目 ID。"
+    },
+    "directory_id": {
+      "type": "string",
+      "description": "list_projects 返回的目录登记 ID。"
+    },
+    "device_id": {
+      "type": "string",
+      "description": "list_projects 的 device_id，64 位小写十六进制，禁用 local"
+    },
+    "member": {
+      "type": "string",
+      "description": "同设备 member，64 位小写十六进制"
+    },
+    "incarnation": {
+      "type": "string",
+      "description": "同设备 incarnation，32 位小写十六进制"
+    },
+    "path": {
+      "type": "string",
+      "description": "所属设备原生绝对路径，可用 browse_files 的 native_path 或离线登记"
+    },
+    "local_incarnation": {
+      "type": "string",
+      "description": "device.mesh.status 本机 incarnation，32 位小写十六进制"
+    },
+    "provider_device": {
+      "type": "string",
+      "description": "指定代下载提供节点 ID 或 local（当前接入节点）。省略时使用原自行下载方式。"
+    },
+    "provider_connection": {
+      "type": "string",
+      "description": "远端提供节点当前连接代次，本机提供端省略。"
+    },
+    "agent": {
+      "type": "string",
+      "enum": [
+        "codex",
+        "claude-code"
+      ],
+      "description": "Agent 类型。"
+    },
+    "id": {
+      "type": "string",
+      "description": "执行节点 Claude 控制台返回的实际项目 ID。"
+    },
+    "session": {
+      "type": "string",
+      "description": "实际 Claude 原生会话 ID。"
+    },
+    "attachment": {
+      "type": "string",
+      "description": "附件 ID。"
+    }
+  }
+}

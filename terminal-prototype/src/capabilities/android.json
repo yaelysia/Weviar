@@ -18,12 +18,10 @@
     "required_capabilities": [
       "android.control.open"
     ],
-    "direct_tool": null,
     "read_only": false,
     "destructive": false,
     "result_format": "android",
     "schema": {
-      "type": "object",
       "properties": {
         "device": {
           "type": "string",
@@ -43,8 +41,7 @@
         "device",
         "connection",
         "request_id"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -66,12 +63,10 @@
     "required_capabilities": [
       "android.control.status"
     ],
-    "direct_tool": null,
     "read_only": true,
     "destructive": false,
     "result_format": "android",
     "schema": {
-      "type": "object",
       "properties": {
         "device": {
           "type": "string",
@@ -85,8 +80,7 @@
       "required": [
         "device",
         "connection"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -108,12 +102,10 @@
     "required_capabilities": [
       "android.control.close"
     ],
-    "direct_tool": null,
     "read_only": false,
     "destructive": false,
     "result_format": "android",
     "schema": {
-      "type": "object",
       "properties": {
         "device": {
           "type": "string",
@@ -137,8 +129,7 @@
         "connection",
         "request_id",
         "session_id"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -160,12 +151,10 @@
     "required_capabilities": [
       "android.screen.inspect"
     ],
-    "direct_tool": null,
     "read_only": true,
     "destructive": false,
     "result_format": "android",
     "schema": {
-      "type": "object",
       "properties": {
         "device": {
           "type": "string",
@@ -193,8 +182,7 @@
       "required": [
         "device",
         "connection"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -216,12 +204,10 @@
     "required_capabilities": [
       "android.input.execute"
     ],
-    "direct_tool": null,
     "read_only": false,
     "destructive": false,
     "result_format": "android",
     "schema": {
-      "type": "object",
       "properties": {
         "device": {
           "type": "string",
@@ -519,7 +505,6 @@
         "session_id",
         "actions"
       ],
-      "additionalProperties": false,
       "anyOf": [
         {
           "required": [
@@ -553,12 +538,10 @@
     "required_capabilities": [
       "android.input.receipt"
     ],
-    "direct_tool": null,
     "read_only": true,
     "destructive": false,
     "result_format": "android",
     "schema": {
-      "type": "object",
       "properties": {
         "device": {
           "type": "string",
@@ -578,8 +561,7 @@
         "device",
         "connection",
         "original_request_id"
-      ],
-      "additionalProperties": false
+      ]
     }
   }
 ]

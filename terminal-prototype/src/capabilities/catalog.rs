@@ -3,7 +3,7 @@
 use super::{definition, fields, Host, CLAUDE};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::{collections::BTreeMap,sync::OnceLock};
+use std::{collections::BTreeMap, sync::{LazyLock, OnceLock}};
 
 #[derive(Deserialize)]
 struct Operation {
@@ -66,7 +66,7 @@ impl Operation {
         }
         row
     }
-    fn score(&self, query: &str) -> Option<u32> {
+    fn score(&self, query: &str, normalized: &str) -> Option<u32> {
         if query.is_empty() {
             return Some(0);
         }
@@ -80,8 +80,7 @@ impl Operation {
             return Some(90);
         }
         let desc = self.description.to_lowercase();
-        let keywords: Vec<_> = self.keywords.iter().map(|s| s.to_lowercase()).collect();
-        let normalized=search_words(query);
+        let keywords = &self.keywords;
         let direct=self.direct_tool.as_deref().map(search_words).unwrap_or_default();
         if !normalized.is_empty() && direct==normalized {
             return Some(95);
@@ -118,13 +117,9 @@ static TOOLS: OnceLock<Value> = OnceLock::new();
 
 fn operations() -> &'static [Operation] {
     OPERATIONS.get_or_init(|| {
-        let mut ops: Vec<Operation> =
-            serde_json::from_str(include_str!("m0.json")).expect("M0 capability catalog");
-        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m1.json")).expect("M1 capability catalog"));
-        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m2.json")).expect("M2 capability catalog"));
-        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m3.json")).expect("M3 capability catalog"));
-        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("m4.json")).expect("M4 capability catalog"));
-        ops.extend(serde_json::from_str::<Vec<Operation>>(include_str!("android.json")).expect("Android capability catalog"));
+        let mut ops: Vec<Operation> = serde_json::from_str(
+            include_str!(concat!(env!("OUT_DIR"), "/catalog.json")),
+        ).expect("native capability catalog");
         // The pre-existing Claude manifest remains the source of its exact
         // parameters and component routes. Canonical IDs are aliases, not new
         // implementations or a second manifest.
@@ -174,6 +169,10 @@ fn operations() -> &'static [Operation] {
                 "description":"Remote writes require current connection. Omit locally."
             });
         }
+        // Keywords are private search data, not part of the returned definitions.
+        for keyword in ops.iter_mut().flat_map(|op| &mut op.keywords) {
+            *keyword = keyword.to_lowercase();
+        }
         ops.sort_by(|a,b| a.id.cmp(&b.id));
         ops
     })
@@ -182,7 +181,7 @@ fn object(properties: Value) -> Value {
     json!({"type":"object","properties":properties,"additionalProperties":false})
 }
 fn text() -> Value { json!({"type":"string"}) }
-fn schema_list() -> Value {
+static SCHEMA_LIST: LazyLock<Value> = LazyLock::new(|| {
     object(json!({
         "query": {"type":"string","description":"Chinese or English keyword, action ID, or use case."},
         "domain":text(), "group":text(), "tag":text(),
@@ -192,17 +191,17 @@ fn schema_list() -> Value {
         "limit":{"type":"integer","minimum":1,"maximum":50},
         "cursor":{"type":"integer","minimum":0}
     }))
-}
-fn schema_describe() -> Value {
+});
+static SCHEMA_DESCRIBE: LazyLock<Value> = LazyLock::new(|| {
     object(json!({"id":text(),"group":text(),"ids":{"type":"array","items":text(),"minItems":1,"maxItems":20},
         "capability":{"type":"string","description":"Legacy component ID; use id or group for the canonical catalog."}}))
-}
-fn schema_call() -> Value {
+});
+static SCHEMA_CALL: LazyLock<Value> = LazyLock::new(|| {
     object(json!({"id":{"type":"string","description":"Canonical domain.group.operation ID."},
         "arguments":{"type":"object","description":"Parameters from the operation inputSchema, including its own target fields when needed."},
         "device":{"type":"string","description":"Legacy form only."},
         "capability":{"type":"string","description":"Legacy component ID."},"operation":text()}))
-}
+});
 pub(super) fn definitions_for_revision() -> Value {
     Value::Array(operations().iter().map(|op| op.entry(true)).collect())
 }
@@ -210,13 +209,13 @@ pub(super) fn definitions_for_revision() -> Value {
 pub(super) fn tools() -> &'static Value {
     TOOLS.get_or_init(|| {
         let mut result = vec![
-            json!({"name":"list_capabilities","description":"Find tools or operations. Use detail=brief for discovery, schema for parameters.","inputSchema":schema_list(),"annotations":{"readOnlyHint":true}}),
-            json!({"name":"describe_capability","description":"Describe one operation (id), a group, multiple ids, or a legacy component (capability).","inputSchema":schema_describe(),"annotations":{"readOnlyHint":true}}),
-            json!({"name":"call_capability","description":"Call by id and arguments (including target), or legacy device/capability/operation.","inputSchema":schema_call()}),
+            json!({"name":"list_capabilities","description":"Find tools or operations. Use detail=brief for discovery, schema for parameters.","inputSchema":&*SCHEMA_LIST,"annotations":{"readOnlyHint":true}}),
+            json!({"name":"describe_capability","description":"Describe one operation (id), a group, multiple ids, or a legacy component (capability).","inputSchema":&*SCHEMA_DESCRIBE,"annotations":{"readOnlyHint":true}}),
+            json!({"name":"call_capability","description":"Call by id and arguments (including target), or legacy device/capability/operation.","inputSchema":&*SCHEMA_CALL}),
         ];
         result.extend(operations().iter().filter_map(|op| op.direct_tool.as_ref().map(|name|
             json!({"name":name,"description":op.summary(),"inputSchema":op.schema,"annotations":op.annotations()}))));
-        json!(result)
+        Value::Array(result)
     })
 }
 
@@ -278,7 +277,9 @@ fn validate(v: &Value, s: &Value, path: &str) -> Result<(), String> {
     Ok(())
 }
 fn find(id: &str) -> Result<&'static Operation,String> {
-    operations().iter().find(|op| op.id == id).ok_or_else(|| format!("未知能力操作：{id}"))
+    let ops = operations();
+    ops.binary_search_by(|op| op.id.as_str().cmp(id))
+        .map(|i| &ops[i]).map_err(|_| format!("未知能力操作：{id}"))
 }
 fn row_for<'a>(rows: &'a [Value], id: &str) -> Option<&'a Value> {
     rows.iter().find(|row| row["id"] == id || (id == "local" && row["local"] == true))
@@ -315,10 +316,11 @@ fn availability(op: &Operation, row: &Value) -> Value {
         "capability_source":row["capability_source"],
         "note":if raw_ssh {"Raw SSH is a candidate; structured execution requires the target account's helper. Actual conditions are checked when called."}else{"Cached support/connection only; target account, paths and actual execution conditions are checked by the operation."}})
 }
-fn list(host: &mut impl Host, args: &Map<String,Value>) -> Result<Value,String> {
-    validate(&json!(args), &schema_list(), "arguments")?;
+fn list(host: &mut impl Host, args: &Value) -> Result<Value,String> {
+    validate(args, &SCHEMA_LIST, "arguments")?;
     let q = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
-    let filter = |key| args.get(key).and_then(Value::as_str);
+    let normalized = search_words(&q);
+    let filter = |key: &str| args.get(key).and_then(Value::as_str);
     let only = args.get("available_only") == Some(&Value::Bool(true));
     let rows = if filter("device").is_some() || only { Some(host.catalog_devices()?) } else { None };
     let selected = if let Some(rows) = rows.as_ref() {
@@ -332,7 +334,7 @@ fn list(host: &mut impl Host, args: &Map<String,Value>) -> Result<Value,String> 
         if filter("domain").is_some_and(|v| v != op.domain()) ||
             filter("group").is_some_and(|v| v != op.group()) ||
             filter("tag").is_some_and(|v| !op.tags.iter().any(|t| t == v)) { continue; }
-        let Some(score) = op.score(&q) else { continue };
+        let Some(score) = op.score(&q, &normalized) else { continue };
         let effective = if let (Some(rows),Some(target)) = (&rows, selected) {
             let row = if op.scope == "access_node" { row_for(rows,"local").ok_or("未找到本机节点")? } else { target };
             if only && support(op,row).0 != "candidate" { continue; }
@@ -345,7 +347,10 @@ fn list(host: &mut impl Host, args: &Map<String,Value>) -> Result<Value,String> 
         }
         items.push((score,op,effective));
     }
-    items.sort_by(|a,b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    // Stable sort keeps the catalog's ID order within each rank.
+    if !q.is_empty() {
+        items.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
+    }
     let total = items.len();
     let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0).min(total as u64) as usize;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
@@ -372,16 +377,16 @@ fn list(host: &mut impl Host, args: &Map<String,Value>) -> Result<Value,String> 
         result["groups"]=json!(groups.into_iter().map(|(group,(domain,total,direct_tools))|
             json!({"domain":domain,"group":group,"total":total,"direct_tools":direct_tools})).collect::<Vec<_>>());
     }
-    if args.is_empty() {
+    if args.as_object().is_some_and(Map::is_empty) {
         // Preserve the exact legacy directory field and component IDs.
         result["devices"] = host.devices()?;
         result["mcp_capabilities"] = json!([CLAUDE]);
     }
     Ok(result)
 }
-fn describe(args: &Map<String,Value>) -> Result<Value,String> {
-    validate(&json!(args),&schema_describe(),"arguments")?;
-    if args.len() != 1 { return Err("请指定 id、group 或 ids 中的一项".into()); }
+fn describe(args: &Value) -> Result<Value,String> {
+    validate(args, &SCHEMA_DESCRIBE, "arguments")?;
+    if !args.as_object().is_some_and(|obj| obj.len() == 1) { return Err("请指定 id、group 或 ids 中的一项".into()); }
     let ops: Vec<&Operation> = if let Some(id) = args.get("id").and_then(Value::as_str) {
         vec![find(id)?]
     } else if let Some(group) = args.get("group").and_then(Value::as_str) {
@@ -391,11 +396,12 @@ fn describe(args: &Map<String,Value>) -> Result<Value,String> {
     } else if let Some(ids) = args.get("ids").and_then(Value::as_array) {
         ids.iter().map(|id| find(id.as_str().unwrap())).collect::<Result<_,_>>()?
     } else { return Err("请指定 id、group 或 ids 中的一项".into()); };
-    Ok(json!({"operations":ops.iter().map(|op| op.entry(true)).collect::<Vec<_>>()}))
+    let rows = Value::Array(ops.into_iter().map(|op| op.entry(true)).collect());
+    Ok(Value::Object(Map::from_iter([("operations".into(), rows)])))
 }
-fn execute(host: &mut impl Host, op: &Operation, args: &Map<String,Value>) -> Result<Value,String> {
-    validate(&json!(args),&op.schema,"arguments")?;
-    host.native_operation(&op.id,&Value::Object(args.clone()))
+fn execute(host: &mut impl Host, op: &Operation, args: &Value) -> Result<Value,String> {
+    validate(args, &op.schema, "arguments")?;
+    host.native_operation(&op.id, args)
 }
 
 // One canonical operation ID per grant. Never expose the legacy component or a nested RPC.
@@ -414,7 +420,8 @@ pub(crate) fn panel_codex(host: &mut impl Host, id: &str, args: &Value) -> Resul
     if !matches!(id,"agent.codex.sessions"|"agent.codex.history"|"agent.codex.submit"|"agent.codex.models"|"agent.codex.limits") {
         return Err("未知 Codex 操作".into());
     }
-    execute(host,find(id)?,args.as_object().ok_or("Codex 参数无效")?)
+    if !args.is_object() { return Err("Codex 参数无效".into()); }
+    execute(host, find(id)?, args)
 }
 
 // The panel can only use these fixed Claude routes. Reuse the MCP contract
@@ -495,52 +502,49 @@ pub(crate) fn component_action(id: &str) -> Option<(&'static Value, bool)> {
     let op = find(id).ok()?;
     Some((op.component.as_ref()?, !op.read_only))
 }
-pub(super) fn android_result(name: &str, args: &Value) -> bool {
-    name == "call_capability" && args["id"].as_str().and_then(|id| find(id).ok())
-        .is_some_and(|op| op.result_format.as_deref() == Some("android"))
+fn direct(name: &str) -> Option<&'static Operation> {
+    operations().iter().find(|op| op.direct_tool.as_deref() == Some(name))
 }
-pub(super) fn complete_image(name: &str, args: &Value) -> bool {
-    let op = if name == "call_capability" {
-        args["id"].as_str().and_then(|id| find(id).ok())
-    } else {
-        operations().iter().find(|op| op.direct_tool.as_deref() == Some(name))
-    };
-    op.and_then(|op| op.component.as_ref()).is_some_and(|action| action["image"] == true)
+fn requested(name: &str, args: &Value) -> Option<&'static Operation> {
+    if name == "call_capability" { find(args["id"].as_str()?).ok() } else { direct(name) }
 }
+
+pub(super) fn result(name: &str, args: &Value, value: Result<Value,String>, structured: bool) -> Value {
+    let op = requested(name, args);
+    if name == "call_capability" && op.is_some_and(|op| op.result_format.as_deref() == Some("android")) {
+        return super::media::android_result(value, structured);
+    }
+    let image = op.and_then(|op| op.component.as_ref()).is_some_and(|action| action["image"] == true);
+    super::media::result(value, image, structured)
+}
+
 pub(super) fn mutates(request: &Value) -> bool {
     if request["method"] != "tools/call" { return false; }
     let params = &request["params"];
     let args = &params["arguments"];
-    if params["name"] == "call_capability" {
-        if let Some(id) = args["id"].as_str() {
-            return find(id).is_ok_and(|op| !op.read_only);
-        }
+    let Some(name) = params["name"].as_str() else { return false };
+    if name == "call_capability" && !args["id"].is_string() {
         return args["capability"].as_str().and_then(definition)
             .and_then(|def| args["operation"].as_str().and_then(|op| def["actions"].get(op)))
             .is_some_and(|action| action["method"] == "POST");
     }
-    operations().iter().any(|op| !op.read_only &&
-        op.direct_tool.as_deref().is_some_and(|name| params["name"] == name))
+    requested(name, args).is_some_and(|op| !op.read_only)
 }
-pub(super) fn dispatch(host: &mut impl Host, name: &str, args: &Map<String,Value>) -> Option<Result<Value,String>> {
+
+pub(super) fn dispatch(host: &mut impl Host, name: &str, args: &Value) -> Option<Result<Value,String>> {
+    let object = args.as_object()?;
     match name {
-        "list_capabilities" => Some(list(host,args)),
-        "describe_capability" if !args.contains_key("capability") => Some(describe(args)),
-        "call_capability" if args.contains_key("id") => Some((|| {
-            validate(&json!(args),&schema_call(),"arguments")?;
-            if args.keys().any(|k| !matches!(k.as_str(),"id"|"arguments")) {
+        "list_capabilities" => Some(list(host, args)),
+        "describe_capability" if !object.contains_key("capability") => Some(describe(args)),
+        "call_capability" if object.contains_key("id") => Some((|| {
+            validate(args, &SCHEMA_CALL, "arguments")?;
+            if object.keys().any(|k| !matches!(k.as_str(),"id"|"arguments")) {
                 return Err("正式能力 ID 不能与旧式调用参数混用".into());
             }
             let op = find(args["id"].as_str().ok_or("能力 ID 无效")?)?;
-            let empty = Map::new();
-            let params = match args.get("arguments") {
-                None => &empty,
-                Some(v) => v.as_object().ok_or("能力参数应为对象")?,
-            };
-            execute(host,op,params)
+            execute(host, op, args.get("arguments").unwrap_or(&json!({})))
         })()),
-        _ => operations().iter().find(|op| op.direct_tool.as_deref() == Some(name))
-            .map(|op| execute(host,op,args)),
+        _ => direct(name).map(|op| execute(host, op, args)),
     }
 }
 
@@ -561,7 +565,7 @@ mod tests {
         fn native_operation(&mut self,id:&str,args:&Value)->Result<Value,String> { Ok(json!({"id":id,"args":args})) }
     }
     fn call(name:&str,args:Value)->Result<Value,String> {
-        dispatch(&mut Fake,name,args.as_object().unwrap()).unwrap()
+        dispatch(&mut Fake, name, &args).unwrap()
     }
     #[test]
     fn codex_panel_and_mcp_accept_same_account_bound_queries() {
@@ -891,8 +895,12 @@ mod tests {
             assert!(op.direct_tool.is_none());
             assert!(op.component.is_none());
             assert_eq!(op.result_format.as_deref(), Some("android"));
-            assert!(android_result("call_capability", &json!({"id":id})));
-            assert!(!complete_image("call_capability", &json!({"id":id})));
+            // A bad screenshot degrades just the image, never the whole observation.
+            let observation = json!({"nodes":[1],"image":{"data":"not-base64"}});
+            let reply = result("call_capability", &json!({"id":id}), Ok(observation), false);
+            assert_eq!(reply["isError"], false);
+            assert_eq!(reply["structuredContent"]["nodes"], json!([1]));
+            assert_eq!(reply["structuredContent"]["image"]["available"], false);
         }
         let mut args=json!({"device":"phone","connection":"generation","request_id":"original",
             "session_id":"session","observation_id":"obs","actions":[{"kind":"click","node_ref":"node"}]});

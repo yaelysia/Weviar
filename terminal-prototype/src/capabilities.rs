@@ -407,27 +407,29 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
             json!({"protocolVersion":if params["protocolVersion"]=="2025-06-18" {"2025-06-18"} else {PROTOCOL},
             "capabilities":{"tools":{}},"serverInfo":{"name":"wevia","version":version}})
         }
-        Some("tools/list") => json!({"tools":if native { catalog::tools() } else { tools() }}),
+        Some("tools/list") => {
+            let tools = if native { catalog::tools() } else { tools() };
+            Value::Object(Map::from_iter([("tools".into(), tools.clone())]))
+        }
         Some("ping") => json!({}),
         Some("tools/call") => {
             let args = params.get("arguments").unwrap_or(&empty);
+            let name = params["name"].as_str().unwrap_or("");
             let value: Result<Value, String> = (|| {
-                let args = args.as_object().ok_or("工具参数应为对象")?;
                 if native {
-                    if let Some(result) = catalog::dispatch(host, params["name"].as_str().unwrap_or(""), args) {
+                    if let Some(result) = catalog::dispatch(host, name, args) {
                         return result;
                     }
                 }
-                match params["name"].as_str() {
-                    Some("list_capabilities") if args.is_empty() => Ok(
+                let args = args.as_object().ok_or("工具参数应为对象")?;
+                match name {
+                    "list_capabilities" if args.is_empty() => Ok(
                         json!({"devices":host.devices()?,"mcp_capabilities":definitions().keys().collect::<Vec<_>>()}),
                     ),
-                    Some("describe_capability")
-                        if args.len() == 1 && args.contains_key("capability") =>
-                    {
+                    "describe_capability" if args.len() == 1 && args.contains_key("capability") => {
                         describe(&args["capability"])
                     }
-                    Some("call_capability")
+                    "call_capability"
                         if ["device", "capability", "operation"]
                             .iter()
                             .all(|k| args.contains_key(*k))
@@ -444,10 +446,10 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
                 }
             })();
             let structured = params["_meta"]["wevia/resultMode"] == "structured";
-            if native && catalog::android_result(params["name"].as_str().unwrap_or(""), args) {
-                media::android_result(value,structured)
+            if native {
+                catalog::result(name, args, value, structured)
             } else {
-                media::result(value, native && catalog::complete_image(params["name"].as_str().unwrap_or(""), args),structured)
+                media::result(value, false, structured)
             }
         }
         _ => return failure(-32601, "Method not found"),

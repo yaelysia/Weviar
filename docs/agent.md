@@ -89,6 +89,6 @@ Claude Code 检测会同时检查控制台 Python 能否读取原生历史。缺
 
 ## 开发参考
 
-- [原生能力定义](../terminal-prototype/src/capabilities/)保存操作 ID、直接工具和输入 Schema。[节点执行适配](../terminal-prototype/src/node/service/mcp/)复用实际管理、存储和项目入口。
+- [原生能力定义](../terminal-prototype/src/capabilities/)按操作声明 ID、直接工具、读写和破坏性标记。[共享声明](../terminal-prototype/src/capabilities/shared.json)中的 `profile` 只复用范围、标签和依赖能力，不能授予访问权限。`schema.required` 按原顺序列出必填字段，`schema.optional` 引入可选的共享字段；类型从 `parameters` 取，语义不同或操作专有的字段在本条 `properties` 定义（未列为必填即为可选）。[构建入口](../terminal-prototype/build.rs)将顶层对象封闭并展开字段，不改嵌套约束。运行时只读展开结果，继续注入组件账户和连接字段。[节点执行适配](../terminal-prototype/src/node/service/mcp/)仍负责实际管理、存储和项目的验证。
 - [共用 MCP 工具定义](../wevia-mcp-tools.json)提供检索、描述和通用调用的 Schema。[Claude 兼容能力定义](../wevia-capabilities.json)保留现有专项入口。
 - [项目 Agent 回归](../tests/test_project_agents_mcp.py)、[原生 HTTP 回归](../tests/test_native_http.py)和 [Skill 安装回归](../tests/test_skill_references.py)覆盖接口和兼容性。[工程指引](../AGENTS.md)记录构建与发行方式。

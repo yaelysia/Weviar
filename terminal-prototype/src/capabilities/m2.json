@@ -17,30 +17,12 @@
     "required_capabilities": [
       "terminal.command.v1"
     ],
-    "requires_rclone": false,
     "direct_tool": "run_command",
     "summary": "执行短命令，返回退出码、标准输出、错误、截断和超时状态。",
     "read_only": false,
     "destructive": true,
     "schema": {
-      "type": "object",
       "properties": {
-        "device": {
-          "type": "string",
-          "description": "完整设备 ID 或 local"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端写入或执行必传当前 connection，本机省略"
-        },
-        "command": {
-          "type": "string",
-          "description": "已授权命令，非零退出码仍返回结果"
-        },
-        "cwd": {
-          "type": "string",
-          "description": "绝对工作目录，默认用户主目录"
-        },
         "shell": {
           "type": "string",
           "enum": [
@@ -68,7 +50,10 @@
         "device",
         "command"
       ],
-      "additionalProperties": false
+      "optional": [
+        "connection",
+        "cwd"
+      ]
     }
   },
   {
@@ -87,31 +72,18 @@
     "required_capabilities": [
       "terminal.sessions"
     ],
-    "requires_rclone": false,
     "direct_tool": "list_terminals",
     "summary": "列当前账户的持久终端，不接管。",
     "read_only": true,
     "destructive": false,
     "schema": {
-      "type": "object",
-      "properties": {
-        "device": {
-          "type": "string",
-          "description": "完整设备 ID 或 local"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端写入或执行必传当前 connection，本机省略"
-        },
-        "owner_account": {
-          "type": "string",
-          "description": "原执行账户，任务及已有远端终端必传"
-        }
-      },
       "required": [
         "device"
       ],
-      "additionalProperties": false
+      "optional": [
+        "connection",
+        "owner_account"
+      ]
     }
   },
   {
@@ -120,26 +92,18 @@
     "keywords": ["终端选择", "WSL", "terminal shells"],
     "tags": ["development", "remote-execution"],
     "scope": "device",
-    "required_capabilities": [],
-    "requires_rclone": false,
     "direct_tool": "list_terminal_shells",
     "summary": "查原生终端和可用 WSL 发行版。",
     "read_only": true,
     "destructive": false,
     "schema": {
-      "type": "object",
       "properties": {
-        "device": {
-          "type": "string",
-          "description": "完整设备 ID 或 local"
-        },
         "connection": {
           "type": "string",
           "description": "远端可传当前代次，本机省略"
         }
       },
-      "required": ["device"],
-      "additionalProperties": false
+      "required": ["device"]
     }
   },
   {
@@ -150,34 +114,13 @@
       "持久终端",
       "create terminal"
     ],
-    "tags": [
-      "development",
-      "remote-execution"
-    ],
-    "scope": "device",
-    "required_capabilities": [
-      "terminal.agent.v1"
-    ],
-    "requires_rclone": false,
+    "profile": "remote_terminal",
     "direct_tool": "create_terminal",
     "summary": "创建持久终端，可选 WSL，支持 UI/CLI 接管。",
     "read_only": false,
     "destructive": false,
     "schema": {
-      "type": "object",
       "properties": {
-        "device": {
-          "type": "string",
-          "description": "完整设备 ID 或 local"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端写入或执行必传当前 connection，本机省略"
-        },
-        "cwd": {
-          "type": "string",
-          "description": "绝对工作目录，默认用户主目录"
-        },
         "wsl_distribution": {
           "type": "string",
           "minLength": 1,
@@ -200,7 +143,10 @@
       "required": [
         "device"
       ],
-      "additionalProperties": false
+      "optional": [
+        "connection",
+        "cwd"
+      ]
     }
   },
   {
@@ -211,44 +157,20 @@
       "屏幕输出",
       "read terminal"
     ],
-    "tags": [
-      "development",
-      "remote-execution"
-    ],
-    "scope": "device",
-    "required_capabilities": [
-      "terminal.agent.v1"
-    ],
-    "requires_rclone": false,
+    "profile": "remote_terminal",
     "direct_tool": "read_terminal",
     "summary": "读当前终端屏幕、光标和修订号，不接管。",
     "read_only": true,
     "destructive": false,
     "schema": {
-      "type": "object",
-      "properties": {
-        "device": {
-          "type": "string",
-          "description": "完整设备 ID 或 local"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端写入或执行必传当前 connection，本机省略"
-        },
-        "owner_account": {
-          "type": "string",
-          "description": "原执行账户，任务及已有远端终端必传"
-        },
-        "session_id": {
-          "type": "string",
-          "description": "原账户终端 ID，16 位十六进制"
-        }
-      },
       "required": [
         "device",
         "session_id"
       ],
-      "additionalProperties": false
+      "optional": [
+        "connection",
+        "owner_account"
+      ]
     }
   },
   {
@@ -259,38 +181,13 @@
       "发送命令",
       "write terminal"
     ],
-    "tags": [
-      "development",
-      "remote-execution"
-    ],
-    "scope": "device",
-    "required_capabilities": [
-      "terminal.agent.v1"
-    ],
-    "requires_rclone": false,
+    "profile": "remote_terminal",
     "direct_tool": "write_terminal",
     "summary": "写入 UTF-8 终端输入，accepted 仅表示入队。",
     "read_only": false,
     "destructive": true,
     "schema": {
-      "type": "object",
       "properties": {
-        "device": {
-          "type": "string",
-          "description": "完整设备 ID 或 local"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端写入或执行必传当前 connection，本机省略"
-        },
-        "owner_account": {
-          "type": "string",
-          "description": "原执行账户，任务及已有远端终端必传"
-        },
-        "session_id": {
-          "type": "string",
-          "description": "原账户终端 ID，16 位十六进制"
-        },
         "input": {
           "type": "string",
           "description": "1—8192 字节 UTF-8 文本；需执行命令时包含实际回车，例如 JSON 转义 \\r。"
@@ -301,7 +198,10 @@
         "session_id",
         "input"
       ],
-      "additionalProperties": false
+      "optional": [
+        "connection",
+        "owner_account"
+      ]
     }
   },
   {
@@ -311,36 +211,11 @@
       "终端尺寸",
       "resize terminal"
     ],
-    "tags": [
-      "development",
-      "remote-execution"
-    ],
-    "scope": "device",
-    "required_capabilities": [
-      "terminal.agent.v1"
-    ],
-    "requires_rclone": false,
+    "profile": "remote_terminal",
     "read_only": false,
     "destructive": false,
     "schema": {
-      "type": "object",
       "properties": {
-        "device": {
-          "type": "string",
-          "description": "完整设备 ID 或 local"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端写入或执行必传当前 connection，本机省略"
-        },
-        "owner_account": {
-          "type": "string",
-          "description": "原执行账户，任务及已有远端终端必传"
-        },
-        "session_id": {
-          "type": "string",
-          "description": "原账户终端 ID，16 位十六进制"
-        },
         "rows": {
           "type": "integer",
           "minimum": 1,
@@ -360,7 +235,10 @@
         "rows",
         "cols"
       ],
-      "additionalProperties": false
+      "optional": [
+        "connection",
+        "owner_account"
+      ]
     }
   },
   {
@@ -378,36 +256,19 @@
     "required_capabilities": [
       "terminal.sessions"
     ],
-    "requires_rclone": false,
     "direct_tool": "close_terminal",
     "summary": "关闭终端及 Shell，可能终止交互程序。",
     "read_only": false,
     "destructive": true,
     "schema": {
-      "type": "object",
-      "properties": {
-        "device": {
-          "type": "string",
-          "description": "完整设备 ID 或 local"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端写入或执行必传当前 connection，本机省略"
-        },
-        "owner_account": {
-          "type": "string",
-          "description": "原执行账户，任务及已有远端终端必传"
-        },
-        "session_id": {
-          "type": "string",
-          "description": "原账户终端 ID，16 位十六进制"
-        }
-      },
       "required": [
         "device",
         "session_id"
       ],
-      "additionalProperties": false
+      "optional": [
+        "connection",
+        "owner_account"
+      ]
     }
   },
   {
@@ -428,29 +289,11 @@
     "required_capabilities": [
       "terminal.background.v1"
     ],
-    "requires_rclone": false,
     "direct_tool": "start_background_command",
     "read_only": false,
     "destructive": true,
     "schema": {
-      "type": "object",
       "properties": {
-        "device": {
-          "type": "string",
-          "description": "完整设备 ID 或 local"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端写入或执行必传当前 connection，本机省略"
-        },
-        "command": {
-          "type": "string",
-          "description": "已授权命令，非零退出码仍返回结果"
-        },
-        "cwd": {
-          "type": "string",
-          "description": "绝对工作目录，默认用户主目录"
-        },
         "shell": {
           "type": "string",
           "enum": [
@@ -476,7 +319,10 @@
         "command",
         "request_id"
       ],
-      "additionalProperties": false
+      "optional": [
+        "connection",
+        "cwd"
+      ]
     }
   },
   {
@@ -488,27 +334,15 @@
       "复制任务",
       "list tasks"
     ],
-    "tags": [
-      "scheduling",
-      "development",
-      "file-transfer"
-    ],
-    "scope": "device",
-    "required_capabilities": [],
-    "requires_rclone": false,
+    "profile": "task_owner",
     "direct_tool": "list_tasks",
     "read_only": true,
     "destructive": false,
     "schema": {
-      "type": "object",
       "properties": {
         "owner_device": {
           "type": "string",
           "description": "任务所有者节点 ID 或 local。"
-        },
-        "connection": {
-          "type": "string",
-          "description": "远端写入或执行必传当前 connection，本机省略"
         },
         "kind": {
           "type": "string",
@@ -538,7 +372,9 @@
         "owner_device",
         "kind"
       ],
-      "additionalProperties": false
+      "optional": [
+        "connection"
+      ]
     }
   },
   {
@@ -549,79 +385,15 @@
       "任务进度",
       "get task"
     ],
-    "tags": [
-      "scheduling",
-      "development",
-      "file-transfer"
-    ],
-    "scope": "device",
-    "required_capabilities": [],
-    "requires_rclone": false,
+    "profile": "task_owner",
     "direct_tool": "get_task",
     "summary": "查原任务，失联时返回查询错误。",
     "read_only": true,
     "destructive": false,
     "schema": {
-      "type": "object",
-      "properties": {
-        "task": {
-          "type": "object",
-          "properties": {
-            "owner_device": {
-              "type": "string",
-              "description": "任务所有者设备 ID"
-            },
-            "owner_account": {
-              "type": "string",
-              "description": "原执行账户，任务及已有远端终端必传"
-            },
-            "owner_member": {
-              "type": "string",
-              "description": "新版复制任务的原成员身份"
-            },
-            "owner_incarnation": {
-              "type": "string",
-              "description": "新版复制任务的原入域代次"
-            },
-            "kind": {
-              "type": "string",
-              "enum": [
-                "command",
-                "transfer",
-                "management",
-                "codex",
-                "github"
-              ],
-              "description": "按原任务类型填写"
-            },
-            "id": {
-              "type": "string",
-              "description": "任务 ID，非 PID"
-            },
-            "category": {
-              "type": "string",
-              "enum": [
-                "codex",
-                "claude-code",
-                "power"
-              ],
-              "description": "仅 management 必填"
-            }
-          },
-          "required": [
-            "owner_device",
-            "kind",
-            "id",
-            "owner_account"
-          ],
-          "additionalProperties": false,
-          "description": "原 task 引用。读取无需连接代次，远端取消另传 connection"
-        }
-      },
       "required": [
         "task"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -633,74 +405,13 @@
       "逐文件结果",
       "get task output"
     ],
-    "tags": [
-      "scheduling",
-      "development",
-      "file-transfer"
-    ],
-    "scope": "device",
-    "required_capabilities": [],
-    "requires_rclone": false,
+    "profile": "task_owner",
     "direct_tool": "get_task_output",
     "summary": "读命令、复制、管理、Codex 或 GitHub 输出，按流使用游标。",
     "read_only": true,
     "destructive": false,
     "schema": {
-      "type": "object",
       "properties": {
-        "task": {
-          "type": "object",
-          "properties": {
-            "owner_device": {
-              "type": "string",
-              "description": "任务所有者设备 ID"
-            },
-            "owner_account": {
-              "type": "string",
-              "description": "原执行账户，任务及已有远端终端必传"
-            },
-            "owner_member": {
-              "type": "string",
-              "description": "新版复制任务的原成员身份"
-            },
-            "owner_incarnation": {
-              "type": "string",
-              "description": "新版复制任务的原入域代次"
-            },
-            "kind": {
-              "type": "string",
-              "enum": [
-                "command",
-                "transfer",
-                "management",
-                "codex",
-                "github"
-              ],
-              "description": "按原任务类型填写"
-            },
-            "id": {
-              "type": "string",
-              "description": "任务 ID，非 PID"
-            },
-            "category": {
-              "type": "string",
-              "enum": [
-                "codex",
-                "claude-code",
-                "power"
-              ],
-              "description": "仅 management 必填"
-            }
-          },
-          "required": [
-            "owner_device",
-            "kind",
-            "id",
-            "owner_account"
-          ],
-          "additionalProperties": false,
-          "description": "原 task 引用。读取无需连接代次，远端取消另传 connection"
-        },
         "stream": {
           "type": "string",
           "enum": [
@@ -736,8 +447,7 @@
       },
       "required": [
         "task"
-      ],
-      "additionalProperties": false
+      ]
     }
   },
   {
@@ -748,74 +458,13 @@
       "取消后台命令",
       "cancel task"
     ],
-    "tags": [
-      "scheduling",
-      "development",
-      "file-transfer"
-    ],
-    "scope": "device",
-    "required_capabilities": [],
-    "requires_rclone": false,
+    "profile": "task_owner",
     "direct_tool": "cancel_task",
     "summary": "请求取消命令、复制或 GitHub 监听。受理后须复查，已投递事件不可撤回。",
     "read_only": false,
     "destructive": true,
     "schema": {
-      "type": "object",
       "properties": {
-        "task": {
-          "type": "object",
-          "properties": {
-            "owner_device": {
-              "type": "string",
-              "description": "任务所有者设备 ID"
-            },
-            "owner_account": {
-              "type": "string",
-              "description": "原执行账户，任务及已有远端终端必传"
-            },
-            "owner_member": {
-              "type": "string",
-              "description": "新版复制任务的原成员身份"
-            },
-            "owner_incarnation": {
-              "type": "string",
-              "description": "新版复制任务的原入域代次"
-            },
-            "kind": {
-              "type": "string",
-              "enum": [
-                "command",
-                "transfer",
-                "management",
-                "codex",
-                "github"
-              ],
-              "description": "按原任务类型填写"
-            },
-            "id": {
-              "type": "string",
-              "description": "任务 ID，非 PID"
-            },
-            "category": {
-              "type": "string",
-              "enum": [
-                "codex",
-                "claude-code",
-                "power"
-              ],
-              "description": "仅 management 必填"
-            }
-          },
-          "required": [
-            "owner_device",
-            "kind",
-            "id",
-            "owner_account"
-          ],
-          "additionalProperties": false,
-          "description": "原 task 引用。读取无需连接代次，远端取消另传 connection"
-        },
         "connection": {
           "type": "string",
           "description": "远端取消必传当前代次，本机省略"
@@ -823,8 +472,7 @@
       },
       "required": [
         "task"
-      ],
-      "additionalProperties": false
+      ]
     }
   }
 ]
