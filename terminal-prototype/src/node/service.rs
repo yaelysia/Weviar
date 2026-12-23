@@ -273,7 +273,8 @@ impl Node {
         let app = self.app.clone();
         let state = self.state.clone();
         self.claude.refresh(force_claude, 60, move || {
-            components::claude(&app, &state, force_claude)
+            Ok(components::claude(&app, &state, force_claude).unwrap_or_else(|error|
+                json!({"ready":false,"label":"Claude Code 检测失败","message":error.to_string()})))
         });
         let provider = super::data_home().map(|p| {
             p.join("bin")
@@ -285,8 +286,7 @@ impl Node {
             let codex = provider.ok().and_then(|p| crate::agent::probe::account(&p, force_agents));
             let term = components::terminal_ready();
             let term_agent = term && components::terminal_agent_ready();
-            let claude = node.claude.value()["ready"] == true
-                && node
+            let claude = (node.claude.value()["ready"] == true).then(|| node
                     .peers
                     .component(
                         "local",
@@ -295,10 +295,10 @@ impl Node {
                         &node.owner,
                         &node.app,
                         &node.version,
-                    )
-                    .is_ok();
+                    ));
             Ok(json!({"codex":codex==Some(true),"codex_history":codex.is_some(),
-                "terminal":term,"terminal_agent":term_agent,"claude":claude}))
+                "terminal":term,"terminal_agent":term_agent,"claude":matches!(claude,Some(Ok(_))),
+                "claude_error":claude.and_then(Result::err).map(|e|e.to_string())}))
         });
     }
     pub fn resources(&self, force: bool) -> Value {
@@ -1105,6 +1105,21 @@ impl runtime::Host for Node {
     }
 }
 impl manage::Host for Node {
+    fn claude_diagnostic(&self) -> Value {
+        let discovery = self.claude.value();
+        let agents = self.agents.value();
+        if self.claude.manual_refresh_in_progress() {
+            json!({"label":"正在重新检测 Claude Code","checking":true})
+        } else if discovery["ready"] != true {
+            json!({"label":discovery["label"],"message":discovery["message"]})
+        } else if agents["claude"] == true {
+            Value::Null
+        } else if let Some(reason) = agents["claude_error"].as_str() {
+            json!({"label":"控制台连接验证失败","message":reason})
+        } else {
+            json!({"label":"等待验证控制台连接","checking":true})
+        }
+    }
     fn state(&self) -> &Path {
         &self.state
     }

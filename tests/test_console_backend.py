@@ -1,5 +1,7 @@
 """Console authorization, HTTP framing and real TLS without opening OS sockets."""
 import base64
+import errno
+import socket
 from contextlib import redirect_stdout
 import io
 import json
@@ -60,6 +62,26 @@ def dispatch(wire, handler=dashboard.Handler, credential=CREDENTIAL):
 
 
 class ConsoleAuthorizationTest(unittest.TestCase):
+    def test_owner_uses_free_preference_then_keeps_a_distinct_loopback_socket(self):
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        with dashboard.bind_owner(port) as first, dashboard.bind_owner(port) as second:
+            self.assertEqual(first.server_port, port)
+            self.assertNotEqual(second.server_port, port)
+            self.assertEqual(second.server_address[0], '127.0.0.1')
+            self.assertIs(second.RequestHandlerClass, dashboard.OwnerHandler)
+            with socket.create_connection(second.server_address, timeout=2):
+                pass
+
+    def test_reserved_owner_port_retries_only_bind_errors(self):
+        with patch.object(dashboard,'OwnerServer',side_effect=[PermissionError(errno.EACCES,'reserved'), 'server']) as bind:
+            self.assertEqual(dashboard.bind_owner(PORT),'server')
+            self.assertEqual([c.args[0] for c in bind.call_args_list],[('127.0.0.1', PORT),('127.0.0.1',0)])
+        with patch.object(dashboard,'OwnerServer',side_effect=OSError(errno.EMFILE,'limit')) as bind:
+            with self.assertRaises(OSError):dashboard.bind_owner(PORT)
+            self.assertEqual(bind.call_count,1)
+
     def test_node_console_does_not_serve_standalone_sync_features(self):
         auth={'X-Wevia-Console':CREDENTIAL}
         with patch.object(dashboard.wb,'NODE_STATE','fixture'), patch.object(dashboard.native_features,'session_capabilities',return_value={}):
@@ -181,6 +203,13 @@ def fixture_descriptor(state):
 
 
 class ConsoleClientTest(unittest.TestCase):
+    def test_private_descriptor_rejects_invalid_owner_port(self):
+        with tempfile.TemporaryDirectory() as root:
+            value = fixture_descriptor(Path(root).resolve())
+            for port in (0, -1, True, '1234', 65536):
+                with self.assertRaises(ValueError):
+                    console.validate_descriptor({**value,'owner_port':port})
+
     def test_native_linux_node_in_wsl_keeps_native_runtime_and_proxy(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary).resolve()

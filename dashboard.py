@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Project workbench UI and a private MCP Tasks endpoint. Standard library only."""
 import argparse
+import errno
 from datetime import datetime, timezone
 import hmac
 import html
@@ -616,7 +617,7 @@ class Handler(HTTPHandler):
                 self.send_value(200, {'app': 'wevia-claude' if wb.NODE_STATE else 'wevia-workbench',
                                       'root': str(ROOT), **({'owner': getpass.getuser(), 'state': str(STATE),
                                          'version': __import__('wevia_update').VERSION, 'extended_operations': True, 'github_watch_operations':True,
-                                         'agent_panel':True,
+                                         'agent_panel':True, 'owner_port':getattr(self.server,'owner_port',None),
                                          'codex_owner_port': codex_tasks.codex_owned.owner_port(),
                                          **native_features.session_capabilities(),
                                          'interactive_terminal':True} if wb.NODE_STATE else {})})
@@ -992,6 +993,27 @@ class LoopbackServer(ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 
+class OwnerServer(LoopbackServer):
+    # HTTPServer's SO_REUSEADDR can share an occupied socket on Windows.
+    allow_reuse_address = os.name != 'nt'
+
+    def server_bind(self):
+        if os.name == 'nt':
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def bind_owner(port):
+    try:
+        return OwnerServer(('127.0.0.1', port), OwnerHandler)
+    except OSError as error:
+        if not port or (error.errno not in (errno.EADDRINUSE, errno.EACCES)
+                        and getattr(error, 'winerror', None) not in (10013, 10048)):
+            raise
+    # Keep the socket open from allocation through publication.
+    return OwnerServer(('127.0.0.1', 0), OwnerHandler)
+
+
 class TLSConsoleServer(LoopbackServer):
     """Bound TLS handshakes to workers; one stalled peer cannot block accept()."""
     def __init__(self, address, identity):
@@ -1179,6 +1201,21 @@ def main():
                                           codex_owner_port=codex_tasks.codex_owned.owner_port() if wb.NODE_STATE else None,
                                           legacy_wsl=legacy_wsl)
         server = TLSConsoleServer(('127.0.0.1', 0), identity)
+        if wb.NODE_STATE:
+            try:
+                listener = bind_owner(PORT)
+            except OSError as error:
+                code = getattr(error, 'winerror', None) or error.errno
+                print(f'owner-bind-failed {PORT} {code}', file=sys.stderr, flush=True)
+                raise
+            try:
+                server.owner_port = identity.value['owner_port'] = listener.server_port
+                bridge.save(wb.STATE / 'github-owner.json', GITHUB_OWNER_TOKEN)
+                threading.Thread(target=listener.serve_forever, name='owner-http', daemon=True).start()
+                owner_server = listener
+            except BaseException:
+                listener.server_close()
+                raise
         descriptor = identity.publish(server.server_port)
         if not wb.NODE_STATE:
             wb.retire_legacy_tunnel()
@@ -1193,11 +1230,6 @@ def main():
                     child.wait()
                     server.shutdown()
                 threading.Thread(target=proxy_exited, name='console-proxy-lifetime', daemon=True).start()
-        if wb.NODE_STATE:
-            owner_server = LoopbackServer(('127.0.0.1', PORT), OwnerHandler)
-            threading.Thread(target=owner_server.serve_forever, name='owner-http', daemon=True).start()
-            # The independent owner/MCP endpoint never serves ordinary UI data.
-            bridge.save(wb.STATE / 'github-owner.json', GITHUB_OWNER_TOKEN)
         if (wb.STATE / github_events.CONFIG).is_file():
             status=ensure_github_receiver()
             if not status['running']:

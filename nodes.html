@@ -366,6 +366,15 @@
           <div class="grow"><div class="page-crumb">本机设置 · <span id="settings-crumb"></span></div><h2 id="settings-title">本机设置</h2><p id="settings-description" class="kicker"></p></div>
           <span id="settings-status" class="badge" hidden></span>
         </header>
+        <section class="capability-section settings-panel" id="setting-ai" hidden>
+          <h3>模型服务</h3>
+          <div class="panel setting-row">
+            <div class="grow"><strong id="ai-profile-label">OpenAI 兼容接口</strong>
+              <p class="quiet">管理地址、密钥、模型和读取权限。配置只保存在本机，保存后无需重启。</p></div>
+            <button id="ai-configure" type="button" class="primary">API 设置</button>
+          </div>
+          <p class="notice">对话和已授权的查询结果会发送到所选服务。密钥不会同步到其他设备。</p>
+        </section>
         <section class="capability-section settings-panel" id="setting-startup" hidden aria-labelledby="startup-title">
           <h3 id="startup-title">启动与服务</h3>
           <div class="panel setting-row">

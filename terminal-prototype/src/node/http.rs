@@ -267,9 +267,12 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
         Ok(v) => v,
         Err(e) => return reject(400, e),
     };
+    if path == "/api/nodes" && data["action"] == "weviar-ai" && !owned(c).await {
+        return reject(403, "请使用运行节点的本机账户访问中控 AI。");
+    }
     let max_body=match (data["action"].as_str(),data["id"].as_str()) {
         (Some("agent-claude"),Some("agent.claude.attach")) | (Some("agent-codex"),Some("agent.codex.submit")) => LARGE,
-        (Some("android-control"|"messages-send"|"agent-claude"),_) => weviar_core::rpc::MAX_REQUEST_BYTES,
+        (Some("android-control"|"messages-send"|"agent-claude"|"weviar-ai"),_) => weviar_core::rpc::MAX_REQUEST_BYTES,
         _=> SMALL,
     };
     if path == "/api/nodes" && header(h, "content-length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) > max_body {

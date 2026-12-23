@@ -15,6 +15,7 @@ pub use jobs::{job_status, run_job, start_job};
 pub use samples::Snapshots;
 
 pub trait Host {
+    fn claude_diagnostic(&self) -> Value { Value::Null }
     fn state(&self) -> &Path;
     fn app(&self) -> &Path;
     fn local(&self) -> Result<Value>;

@@ -260,6 +260,8 @@ def agent_info(node):
         {'id': agent, **agent_version('claude' if agent == 'claude-code' else 'codex',
                                     (jobs[agent].get('id'), jobs[agent].get('phase')),
                                     wevia_codex_probe.generation(), int(time.monotonic() // 300)),
+         **({'diagnostic':{k:node.claude_discovery.get(k) for k in ('label','message')}}
+            if agent == 'claude-code' and not node.claude_discovery.get('ready') else {}),
          'ready': (node.claude_available and node.claude_discovery.get('ready', False)
                    if agent == 'claude-code' else node.codex_available),
          'skill': agent in panel.get('agent_skills', []), 'job': jobs[agent]}

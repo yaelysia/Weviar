@@ -78,7 +78,6 @@ pub(crate) fn read_private(path:&Path)->Result<Value> {
     Ok(serde_json::from_reader(file.take(64*1024))?)
 }
 
-#[cfg(windows)]
 pub(crate) fn write_private_record(path: &Path, value: &Value) -> Result<()> {
     private::write_json(path, value)
 }

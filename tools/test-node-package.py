@@ -1008,9 +1008,6 @@ def verify(package, require_rclone=False, browser=False, smoke=False):
         command = [str(app / launcher)]
         opener = build_opener(ProxyHandler({}))
         component = json.loads((app / 'app/wevia-capabilities.json').read_text(encoding='utf-8'))['agent.claude-code.console']
-        if not smoke:
-            with socket.socket() as available:
-                available.bind(('127.0.0.1', component['port']))
         try:
             # A declared component may not silently fall back to an old download.
             hidden_pigeons = pigeons.with_name(pigeons.name + '.fixture-hidden')
@@ -1114,7 +1111,9 @@ def verify(package, require_rclone=False, browser=False, smoke=False):
                 assert 'projects' in json.load(response)
             projects = mcp_call(opener, origin, 'list_claude_projects', {'device': 'local'})
             assert 'projects' in projects and 'csrf' not in projects
-            verify_project_claude(opener, f'http://127.0.0.1:{component["port"]}', claude_state, root)
+            owner_port = health['owner_port']
+            assert type(owner_port) is int and 0 < owner_port <= 65535
+            verify_project_claude(opener, f'http://127.0.0.1:{owner_port}', claude_state, root)
             toolset_before=verify_agent_discovery(opener,origin)
             for name in ('cc.js','cc-chat.js','cc.css','desktop-ui.css','markdown-it.min.js','xterm.js','xterm.css','reset-cards.js','native-commands.zh-CN.js','usage-ui.js'):
                 web_root=app/'app/web'

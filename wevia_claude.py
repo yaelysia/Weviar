@@ -4,6 +4,7 @@ from functools import lru_cache
 import getpass
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -149,6 +150,25 @@ def discover(state, program, *, node_state=None, cached=False):
         return report('Claude Code 检测失败', f'{stage}失败：{error}')
 
 
+def startup_failure(log, start):
+    # Only report known conditions from this attempt. Never send log lines to peers.
+    try:
+        with log.open('rb') as stream:
+            stream.seek(max(start, stream.seek(0, 2) - 16384))
+            tail = stream.read(16384)
+    except OSError:
+        tail = b''
+    failure = re.search(rb'(?m)^owner-bind-failed (\d{1,5}) (\d{1,6})\r?$', tail)
+    if failure:
+        port, code = map(int, failure.groups())
+        return f'无法建立本机会话监听（首选端口 {port}，系统错误 {code}）。'
+    if b'ModuleNotFoundError:' in tail:
+        return '控制台 Python 缺少运行模块，请检查 dashboard.log。'
+    if b'PermissionError:' in tail:
+        return '控制台启动时访问被拒绝，请检查 dashboard.log。'
+    return '控制台未通过启动检查，请查看 dashboard-start.log 和 dashboard.log。'
+
+
 def ensure_dashboard(state, program, cli, version_text, node_state=None):
     from wevia_update import VERSION
     stage = '检查已运行的控制台'
@@ -203,6 +223,8 @@ def ensure_dashboard(state, program, cli, version_text, node_state=None):
                 if stopped.returncode:
                     return report('旧版 Claude Code 控制台仍在运行', '请查看本状态目录中的 dashboard.log。')
             stage = '启动控制台'
+            log = state / 'dashboard.log'
+            offset = log.stat().st_size if log.is_file() else 0
             with (state / 'dashboard-start.log').open('ab') as output:
                 try:
                     result = subprocess.run([*command, 'start'], env=env, timeout=20, stdin=subprocess.DEVNULL,
@@ -213,7 +235,7 @@ def ensure_dashboard(state, program, cli, version_text, node_state=None):
                         raise
                 else:
                     if result.returncode:
-                        return report('Claude Code 控制台启动失败', '请查看此节点的 dashboard-start.log。')
+                        return report('Claude Code 控制台启动失败', startup_failure(log, offset))
             stage = '读取新控制台状态'
             current = wevia_console.health(state, timeout=1)
             if not ready(current):

@@ -646,15 +646,24 @@ class Node:
             except (OSError, subprocess.SubprocessError):
                 return False
 
-        definition = capabilities.CAPABILITIES[capabilities.CLAUDE]
         try:
             codex = wevia_codex_probe.ready(CODEX_PROVIDER)
         except (OSError, subprocess.SubprocessError) as error:
             print(f'Codex 能力探测失败：{error}', file=sys.stderr)
             codex = False
+        import wevia_console
+        state = Path(os.environ.get('WEVIA_CLAUDE_STATE') or self.state.parent/'claude-console').resolve()
+        try:
+            health = wevia_console.health(state, timeout=.5)
+            claude = isinstance(health, dict) and all(health.get(k) == v for k,v in {
+                'app':capabilities.CAPABILITIES[capabilities.CLAUDE]['application'],
+                'owner':getpass.getuser(), 'version':VERSION, 'root':str(ROOT), 'state':str(state)
+            }.items())
+        except (OSError, RuntimeError, ValueError):
+            claude = False
         return (codex,
                 os.access(TERMINAL_PROGRAM, os.X_OK) and responds([str(TERMINAL_PROGRAM), 'ping']),
-                capabilities.component_ready(f'http://127.0.0.1:{definition["port"]}', capabilities.CLAUDE, getpass.getuser()))
+                claude)
 
     def probe_agents(self):
         with self.lock:
@@ -977,7 +986,7 @@ class Node:
                         raise ValueError('设备连接已变化，请重新探测')
         def result(proxy,instance):
             value={'url':proxy.url,'pairing':str(generation)+':'+instance,
-                   'owner_url':f'http://127.0.0.1:{definition["port"]}' if is_local else None}
+                   'owner_url':f'http://127.0.0.1:{descriptor.get("owner_port", definition["port"])}' if is_local else None}
             return value if binding else proxy.url
         with slot['starter']:
             checked()

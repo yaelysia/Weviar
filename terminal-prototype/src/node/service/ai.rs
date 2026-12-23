@@ -3,14 +3,26 @@ use super::*;
 use weviar_agent::{Host, Runtime as Assistant};
 
 const READS: &[&str] = &["list_devices", "get_device_status", "list_projects"];
-struct PanelHost(Arc<Node>);
+mod settings;
+struct PanelHost {
+    node: Arc<Node>,
+    devices: bool,
+    projects: bool,
+}
 impl PanelHost {
+    fn allows(&self, name: &str) -> bool {
+        match name {
+            "list_devices" | "get_device_status" => self.devices,
+            "list_projects" => self.projects,
+            _ => false,
+        }
+    }
     fn rpc(&self, method: &str, params: Value) -> Result<Value> {
-        ensure!(!self.0.exit.load(Ordering::Acquire), "节点正在停止");
+        ensure!(!self.node.exit.load(Ordering::Acquire), "节点正在停止");
         let reply = capabilities::rpc(
-            &mut self.0.as_ref(),
+            &mut self.node.as_ref(),
             &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
-            &self.0.version,
+            &self.node.version,
         )
         .context("未收到能力响应")?;
         ensure!(
@@ -22,22 +34,19 @@ impl PanelHost {
 }
 impl Host for PanelHost {
     fn tools(&self) -> Vec<Value> {
-        if std::env::var("WEVIA_AI_READS").as_deref() != Ok("1") {
+        if !self.devices && !self.projects {
             return vec![];
         }
         let Ok(list) = self.rpc("tools/list", json!({})) else {
             return vec![];
         };
-        READS.iter().filter_map(|name|{
+        READS.iter().filter(|name|self.allows(name)).filter_map(|name|{
             let t=list["tools"].as_array()?.iter().find(|t|t["name"]==*name)?;
             Some(json!({"type":"function","function":{"name":name,"description":t["description"],"parameters":t["inputSchema"]}}))
         }).collect()
     }
     fn call(&self, name: &str, args: Value) -> Result<Value> {
-        ensure!(
-            READS.contains(&name) && std::env::var("WEVIA_AI_READS").as_deref() == Ok("1"),
-            "未授权的工具"
-        );
+        ensure!(self.allows(name), "未授权的工具");
         let result = self.rpc(
             "tools/call",
             json!({"name":name,"arguments":args,"_meta":{"wevia/resultMode":"structured"}}),
@@ -50,34 +59,42 @@ impl Host for PanelHost {
 }
 impl Node {
     pub(crate) fn ai_request(self: &Arc<Self>, v: &Value) -> Result<Value> {
-        let rt = {
-            let mut slot = self.ai.lock().map_err(|_| anyhow::anyhow!("中控不可用"))?;
-            if slot.is_none() {
-                let dir = self.state.join("ai");
-                crate::node::private_directory(&dir)?;
-                *slot = Some(Assistant::open(&dir.join("sessions.sqlite3"))?);
+        let op = v["op"].as_str().context("缺少中控操作。")?;
+        let dir = self.state.join("ai");
+        crate::node::private_directory(&dir)?;
+        let path = dir.join("settings.json");
+        let mut slot = self.ai.lock().map_err(|_| anyhow::anyhow!("中控不可用"))?;
+        let mut config = Value::Null;
+        let mut host = PanelHost {
+            node: self.clone(),
+            devices: false,
+            projects: false,
+        };
+        if !matches!(op, "get" | "list" | "stop") {
+            let settings = settings::Settings::load(&path)?;
+            match op {
+                "settings" => return Ok(settings.public()),
+                "save" | "delete" => return settings.edit(&path, v),
+                "models" | "probe" => {
+                    drop(slot);
+                    return settings.preview(v);
+                }
+                _ => {
+                    if v.get("revision").is_some() {
+                        settings.check(v)?
+                    }
+                    let profile = settings
+                        .selected()
+                        .context("请打开「API 设置」并保存一个模型配置。")?;
+                    host.devices = profile.devices;
+                    host.projects = profile.projects;
+                    config = profile.config(op != "append")?;
+                }
             }
-            slot.clone().unwrap()
-        };
-        let setting = |key: &str| std::env::var(key).unwrap_or_default();
-        let key_path = setting("WEVIA_AI_KEY_FILE");
-        let key = if matches!(v["op"].as_str(), Some("start" | "correct" | "resume"))
-            && !key_path.is_empty()
-        {
-            fs::read_to_string(&key_path)
-                .context("无法读取节点账户的模型密钥文件")?
-                .trim()
-                .to_owned()
-        } else {
-            String::new()
-        };
-        let window = setting("WEVIA_AI_WINDOW")
-            .parse::<usize>()
-            .unwrap_or(32768)
-            .clamp(4096, 2_000_000);
-        rt.request(v,Arc::new(PanelHost(self.clone())),json!({
-            "url":setting("WEVIA_AI_URL"),"model":setting("WEVIA_AI_MODEL"),"key":key,
-            "window":window,"max_tokens":4096.min(window/4),"timeout":90,"reads":setting("WEVIA_AI_READS")=="1"
-        }))
+        }
+        if slot.is_none() {
+            *slot = Some(Assistant::open(&dir.join("sessions.sqlite3"))?)
+        }
+        slot.as_ref().unwrap().request(v, Arc::new(host), config)
     }
 }

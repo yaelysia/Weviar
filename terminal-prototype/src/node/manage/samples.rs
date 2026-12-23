@@ -213,6 +213,12 @@ impl Snapshots {
                 })
                 .into();
             v["skill"] = skills.iter().any(|s| s == kind).into();
+            if kind == "claude-code" {
+                let diagnostic = h.claude_diagnostic();
+                if v["ready"] != true || diagnostic["checking"] == true {
+                    v["diagnostic"] = diagnostic;
+                }
+            }
             v["job"] = job;
         }
         Ok(json!({"agents":values,"npm":super::super::components::user_executable("npm").is_some(),"codex_owner_tasks":true}))

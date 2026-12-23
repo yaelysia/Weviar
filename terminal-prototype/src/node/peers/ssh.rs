@@ -422,7 +422,6 @@ impl Peers {
         use crate::console::{self,Config,Proxy,Transport};
         let def = capabilities::definition(cap).context("未知节点能力。")?;
         let application = def["application"].as_str().context("组件标识无效。")?;
-        let owner_port=def["port"].as_u64().context("组件端口无效。")? as u16;
         let (user,generation,platform,control_port,tunnel,is_local)={
             let reg=lock(&self.inner);
             ensure!(!self.stopped.load(Ordering::Acquire),"节点正在退出。");
@@ -448,17 +447,24 @@ impl Peers {
         };
         let _starter=lock(&tunnel.starter);tunnel.check()?;
         let state=super::super::components::claude_state(&self.state)?;
+        // Only the local account's private descriptor can name an owner endpoint.
+        let local_descriptor=is_local.then(||console::read_descriptor(&state)).transpose()?;
+        let owner_url=if let Some(d)=&local_descriptor {
+            let port=d.extra.get("owner_port").unwrap_or(&def["port"]).as_u64()
+                .and_then(|n|u16::try_from(n).ok()).filter(|&n|n!=0).context("组件端口无效。")?;
+            Some(format!("http://127.0.0.1:{port}"))
+        } else {None};
         let existing=lock(&tunnel.proxy).clone();
         if let Some((instance,proxy))=existing {
-            let same_instance=!is_local || console::read_descriptor(&state).is_ok_and(|d|d.instance==instance);
+            let same_instance=local_descriptor.as_ref().is_none_or(|d|d.instance==instance);
             if same_instance && health(proxy.url(),application,&user,if is_local{Some((app,version,&state))}else{None}) {
                 tunnel.check()?;
-                return Ok(capabilities::Component {url:proxy.url().into(),owner_url:is_local.then(||format!("http://127.0.0.1:{owner_port}")),pairing:Some(format!("{generation}:{instance}"))});
+                return Ok(capabilities::Component {url:proxy.url().into(),owner_url,pairing:Some(format!("{generation}:{instance}"))});
             }
         }
         lock(&tunnel.proxy).take();
-        let (descriptor,transport)=if is_local {
-            (console::read_descriptor(&state)?,Transport::Local)
+        let (descriptor,transport)=if let Some(descriptor)=local_descriptor {
+            (descriptor,Transport::Local)
         } else {
             let argv=self.ssh(id,&user,&generation)?;
             let helper=match platform.as_str() {
@@ -497,7 +503,7 @@ impl Peers {
             bail!("无法验证控制台健康状态，请检查组件版本、账户与连接。");
         }
         tunnel.check()?;
-        Ok(capabilities::Component {url:proxy.url().into(),owner_url:is_local.then(||format!("http://127.0.0.1:{owner_port}")),pairing:Some(format!("{generation}:{instance}"))})
+        Ok(capabilities::Component {url:proxy.url().into(),owner_url,pairing:Some(format!("{generation}:{instance}"))})
     }
 }
 

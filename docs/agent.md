@@ -46,6 +46,8 @@
 
 ## 会话与任务
 
+节点上的 Claude Code 控制台优先使用本机回环端口 18776 处理会话 MCP、项目和 GitHub 事件请求。端口被占用或系统限制绑定时，控制台自动申请可用端口，织域从执行账户的私有实例记录读取实际端口。无需修改客户端 MCP 地址。若 CLI 已安装但不能使用，在目标节点的「节点管理 → Agent 状态」查看检测原因，处理后点「重新检测能力」。
+
 Claude Code 检测会同时检查控制台 Python 能否读取原生历史。缺少官方 SDK 时，在「本机设置 → Claude Code」进入「管理 SDK」，或在目标节点的「节点管理 → Agent 状态」点击「下载并安装」。确认后，执行端从 PyPI 获取 SDK 和依赖，在临时目录验证后安装到执行账户的 `~/.local/share/claude-workbench/sdk`，自动重新检测。已有的不兼容目录会保留。仅检测、取消确认均不下载，不更换 CLI 或全局 Python。
 
 后台 Codex 不继承其他交互终端临时设置的变量。需要本机 HTTP 代理时，可在执行账户的织域数据目录中创建 `codex-proxy-port`，文件中只写十进制端口号。Windows 数据目录为 `%LOCALAPPDATA%\ClaudeWorkbench`，Linux 为 `~/.local/share/claude-workbench`。配置只影响织域启动的 Codex 子进程，回环地址保持直连。删除文件即可恢复继承原环境。修改后可在节点管理中重新检测能力。

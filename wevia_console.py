@@ -150,6 +150,8 @@ def validate_descriptor(value, state=None):
     if (not isinstance(value, dict) or value.get('protocol') != 1 or type(value.get('port')) is not int
             or not 0 < value['port'] <= 65535):
         raise ValueError('控制台定位记录无效。')
+    if 'owner_port' in value and (type(value['owner_port']) is not int or not 0 < value['owner_port'] <= 65535):
+        raise ValueError('控制台会话端口无效。')
     for key in ('instance', 'credential'):
         text = value.get(key)
         if (not isinstance(text, str) or not 32 <= len(text) <= 256 or not text.isascii()

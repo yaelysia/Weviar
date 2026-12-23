@@ -213,7 +213,6 @@ class NodeFixture:
 
     def serve_agent_component(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        import errno
         import pwd
         import threading
 
@@ -242,7 +241,6 @@ class NodeFixture:
         self.cleanup(identity.close)
 
         class Component(BaseHTTPRequestHandler):
-            # The next package test must bind this exact port without reuse.
             # Let each client close its framed response connection first.
             protocol_version = 'HTTP/1.1'
 
@@ -330,9 +328,7 @@ class NodeFixture:
                     self.wfile.write(payload)
                     return
                 if self.path != '/mcp/fixture-session' or self.headers.get('Authorization') != 'Bearer synthetic-session-token':
-                    # Frame rejected responses without actively closing the server
-                    # socket: on macOS server-side TIME_WAIT blocks the subsequent
-                    # package fixture's fixed-port bind even after server_close.
+                    # Keep rejected responses framed for persistent clients.
                     self.send_response(401)
                     self.send_header('Content-Length', '0')
                     self.end_headers()
@@ -362,33 +358,21 @@ class NodeFixture:
             def log_message(self, *unused):
                 pass
 
-        # Console content uses TLS and a private descriptor. The fixed HTTP
-        # port below serves only the original owner/MCP protocol fixture.
+        # A non-default port exercises descriptor routing on fresh and cached
+        # connections without depending on the host's installed console.
         import dashboard
         secure=dashboard.TLSConsoleServer(('127.0.0.1',0),identity)
         secure.RequestHandlerClass=Component
+        component = ThreadingHTTPServer(('127.0.0.1', 0), Component)
+        self.cleanup(component.server_close)
+        identity.value['owner_port'] = component.server_port
         identity.publish(secure.server_port)
         self.cleanup(secure.server_close)
         secure_thread=threading.Thread(target=secure.serve_forever,daemon=True);secure_thread.start()
         self.cleanup(secure_thread.join);self.cleanup(secure.shutdown)
 
-        # The component port is part of the real capability manifest. Never
-        # connect to an unrelated service if it already occupies that port.
-        try:
-            component = ThreadingHTTPServer(('127.0.0.1', definition['port']), Component)
-        except OSError as error:
-            if error.errno == errno.EADDRINUSE:
-                raise unittest.SkipTest('the fixture needs the published Claude component port') from error
-            raise
         # server_close waits for the clients' handlers after both nodes exit.
         component.daemon_threads = False
-
-        def check_port_released():
-            with socket.socket() as listener:
-                listener.bind(component.server_address)
-
-        self.cleanup(check_port_released)
-        self.cleanup(component.server_close)
         worker = threading.Thread(target=component.serve_forever)
         worker.start()
         self.cleanup(worker.join)
@@ -1097,6 +1081,9 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(manage(target_id, 'status', connection=connection)['name'], 'renamed target')
         self.assertEqual(connections.read_text().splitlines(), ['channel', 'channel'])
         self.assertEqual(manage('local', 'status')['name'], 'source')
+        local_cc = next(a for a in manage('local','agent-info')['agents'] if a['id']=='claude-code')
+        self.assertFalse(local_cc['ready'])
+        self.assertTrue(local_cc['diagnostic']['label'])
 
         job = '1' * 32
         records = target.state / 'storage-transfers' / job

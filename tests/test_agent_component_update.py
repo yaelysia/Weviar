@@ -12,6 +12,19 @@ from wevia_update import VERSION
 
 
 class ComponentUpdateTest(unittest.TestCase):
+    def test_startup_reports_current_bind_failure_without_forwarding_private_logs(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root)/'dashboard.log'
+            log.write_bytes(b'owner-bind-failed 18776 10048\n')
+            start = log.stat().st_size
+            self.assertNotIn('10048',cc.startup_failure(log,start))
+            with log.open('ab') as stream:
+                stream.write(b'owner-bind-failed 18776 10013\r\nprivate traceback\n')
+            reason = cc.startup_failure(log,start)
+            self.assertIn('18776',reason)
+            self.assertIn('10013',reason)
+            self.assertNotIn('private',reason)
+
     def test_pre_tls_dashboard_without_descriptor_is_stopped_by_exact_managed_identity(self):
         import wevia_process
         with tempfile.TemporaryDirectory() as temporary:

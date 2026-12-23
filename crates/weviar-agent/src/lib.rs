@@ -1,6 +1,7 @@
 //! Single-writer sessions. The node supplies an account-scoped read-only tool host.
 mod context;
 mod provider;
+pub use provider::probe;
 #[cfg(test)]
 mod tests;
 use anyhow::{bail, ensure, Context, Result};
@@ -118,7 +119,7 @@ impl Runtime {
         }
         ensure!(
             !text(&config["url"]).is_empty() && !text(&config["model"]).is_empty(),
-            "请先配置 WEVIA_AI_URL 和 WEVIA_AI_MODEL，再重启节点。"
+            "请先打开「中控 AI → API 设置」，填写地址和模型并保存。"
         );
         let endpoint = text(&config["url"]);
         let loopback = endpoint
@@ -133,7 +134,10 @@ impl Runtime {
                 && !endpoint.contains(['@', '?', '#', '\\']),
             "模型请求仅允许 HTTPS 或本机回环 HTTP，地址不得包含凭据、查询参数或片段"
         );
-        let binding = json!([endpoint, config["model"], config["reads"]]);
+        let mut binding = json!([endpoint, config["model"], config["reads"]]);
+        if let Some(profile) = config["profile"].as_str().filter(|p| *p != "env") {
+            binding.as_array_mut().unwrap().push(json!(profile));
+        }
         ensure!(
             s["binding"].is_null() || s["binding"] == binding,
             "模型、地址或数据授权已更改，请新建会话"

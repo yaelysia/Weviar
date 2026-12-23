@@ -91,6 +91,8 @@ def smoke(release, target):
     subprocess.run([sys.executable, '-B', 'tools/build-node-release.py', '--build-native', '--platform', target, '--with-rclone'], check=True)
     subprocess.run([sys.executable, '-B', 'tools/test-node-package.py', str(package_path(release, target)),
                     '--smoke', '--require-rclone'], check=True)
+    if 'ui' in release.get('alpha_checks', ()):
+        subprocess.run([sys.executable, '-B', '-m', 'unittest', 'tests.test_ai_runtime'], check=True)
 
 
 def restore(release, target):
@@ -138,6 +140,7 @@ def regress(release):
         if not result.wasSuccessful() or result.skipped:
             raise RuntimeError('Every selected alpha regression must run and pass.')
     if 'ui' in checks:
+        subprocess.run(['node', '--test', '--test-name-pattern', '中控 AI', 'tests/test_console_ui.cjs'], check=True)
         subprocess.run(['node', '--test', '--test-name-pattern', 'storage explorer uses', 'tests/test_storage_ui.cjs'], check=True)
 
 

@@ -65,6 +65,54 @@ const TRANSIENT_MARKERS: &[&str] = &[
     "busy",
 ];
 
+/// Synthetic request only. Do not execute tools, echo the provider response or send user data.
+pub fn probe(config: &Value) -> Result<Value> {
+    let mut request = config.clone();
+    request["max_tokens"] = json!(512);
+    request["timeout"] = json!(30);
+    let messages = [
+        json!({"role":"user","content":"请仅调用一次 connection_check 工具，参数为空对象，以验证 API 接入。"}),
+    ];
+    let tools = [
+        json!({"type":"function","function":{"name":"connection_check","description":"Verify tool support","parameters":{"type":"object","properties":{}}}}),
+    ];
+    let result = generate(
+        &request,
+        &messages,
+        &tools,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .map_err(|error| {
+        let error = error.to_string();
+        let detail = if error.starts_with("HTTP 401") || error.starts_with("HTTP 403") {
+            "鉴权失败，请检查 API Key 和模型权限"
+        } else if error.starts_with("HTTP 404") {
+            "未找到接口或模型，请检查地址和模型 ID"
+        } else if error.starts_with("retry:") {
+            "服务暂不可用、限流或流式响应中断，请稍后重试"
+        } else {
+            "请检查模型 ID、推理强度及流式工具调用支持"
+        };
+        anyhow!("测试失败。{detail}。")
+    })?;
+    let call = &result["message"]["tool_calls"][0]["function"];
+    let confirmed = call["name"] == "connection_check"
+        && call["arguments"]
+            .as_str()
+            .is_some_and(|s| serde_json::from_str::<Value>(s).is_ok_and(|v| v == json!({})));
+    if !confirmed
+        && result["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+    {
+        bail!("未收到有效的流式回复，请检查模型和接口。")
+    }
+    Ok(json!({"tools":confirmed}))
+}
+
 pub fn generate(
     config: &serde_json::Value,
     messages: &[serde_json::Value],
@@ -112,6 +160,9 @@ pub fn generate(
         "stream_options": {"include_usage": true},
     });
     body["messages"] = Value::Array(messages.to_vec());
+    if let Some(effort) = config["effort"].as_str().filter(|v| !v.is_empty()) {
+        body["reasoning_effort"] = json!(effort);
+    }
     if let Some(max_tokens) = max_tokens {
         body["max_tokens"] = json!(max_tokens);
     }

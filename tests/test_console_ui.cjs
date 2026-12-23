@@ -819,7 +819,10 @@ async function exerciseManagement() {
                     if(updates===1 && ++cliReads===2)return new Response(JSON.stringify({error:'短暂断联'}),{status:503});
                     const job=updates===2?{id:'fixture-cli',action:'update',phase:'error',message:'下载失败'}:
                         updates?{id:'fixture-cli',action:'update',phase:cliReads===1?'running':'complete',created:Date.now()/1000-9}:undefined;
-                    value={agents:[{id:'claude-code',installed:true,ready:true,job,version:cliReads>=3?'2.0.2':'2.0.1',sdk:{ready:installed,installable:!installed}},
+                    value={agents:[{id:'claude-code',installed:true,ready:installed,job,version:cliReads>=3?'2.0.2':'2.0.1',sdk:{ready:installed,installable:!installed},
+                        diagnostic:calls.some(x=>x.operation==='agent-refresh')?
+                            {label:'控制台连接验证失败',message:'控制台实例已更换'}:
+                            {label:'控制台启动失败',message:'无法监听本机端口（系统错误 10013）'}},
                         {id:'codex',installed:true,version:'codex 1.0',ready:true,skill:true,job:{phase:'idle'}}]};
                 }
                 if(['process-list','process-refresh'].includes(p.operation)){
@@ -876,12 +879,16 @@ async function exerciseManagement() {
     await until(()=>!body.inert&&calls.some(p=>p.operation==='cloud-policy'&&p.params.remote==='archive'),
                 'Cloud policy escaped the selected remote on a capacity error');
     await tab('Agent 状态','codex 1.0');
+    check(body.textContent.includes('控制台启动失败') && body.textContent.includes('系统错误 10013'),'未显示执行节点的具体失败原因');
+    click(body,'重新检测能力');
+    await until(()=>body.textContent.includes('控制台实例已更换'),'重新检测后没有更新诊断');
     click(body,'下载并安装');
     await decide(false);
     check(!calls.some(p=>p.operation==='agent-cli'),'取消 SDK 下载后仍发出了请求');
     click(body,'下载并安装');
     await decide(true);
     await until(()=>!body.inert && body.textContent.includes('已验证，可读取原生会话历史'),'SDK 状态未复检');
+    check(!body.textContent.includes('控制台实例已更换'),'恢复后仍显示过期的检测错误');
     const sdkJobs=calls.filter(p=>p.operation==='agent-cli');
     check(sdkJobs.length===1 && sdkJobs[0].params.agent==='claude-code' && sdkJobs[0].endpoint===endpoint,
         'SDK 安装未绑定原设备或重复执行');
@@ -1961,6 +1968,7 @@ test('消息页在窄屏保留可用的会话与发送操作',t=>browserCheck(t,
 async function exerciseAiRuntime() {
     const tick = () => new Promise(resolve=>setTimeout(resolve,80));
     const calls=[];
+    let settings={active:'',profiles:[],revision:''};
     window.EventSource=class {addEventListener(){} close(){}};
     window.fetch=async (_,options={})=>{
         const p=JSON.parse(options.body||'{}');
@@ -1969,6 +1977,13 @@ async function exerciseAiRuntime() {
         if (p.action==='weviar-ai') {
             calls.push(p);
             result={id:'one',sessions:[{id:'one',title:'会话'}],state:'WaitingModel',draft:'查询中',events:[]};
+            if(p.op==='settings')result=settings;
+            if(p.op==='models')result={models:['fixture-v1']};
+            if(p.op==='probe')result={tools:true};
+            if(p.op==='save') {
+                if (p.profile.key!=='fixture-key' || p.profile.model!=='fixture-v1')throw Error('错误的模型配置');
+                settings=result={active:'local',revision:'one',profiles:[{...p.profile,id:'local',key:undefined,has_key:true}]};
+            }
         }
         return new Response(JSON.stringify(result));
     };
@@ -1977,6 +1992,21 @@ async function exerciseAiRuntime() {
     const click=s=>document.querySelector(s).click();
     click('#aiRuntime button');
     await tick();
+    const config=document.querySelector('.ai-config');
+    const input=k=>config.querySelector('[name='+k+']');
+    if(!config.open || config.scrollWidth>config.clientWidth+1)throw Error('首次设置未显示或页面溢出');
+    input('url').value='https://api.example.com/v1';
+    input('key').value='fixture-key';
+    click('.ai-config [data-act=models]');
+    await tick();
+    click('.ai-config [data-act=probe]');
+    await tick();
+    if(!config.textContent.includes('连接成功'))throw Error('连接测试未通过');
+    click('.ai-config [data-act=save]');
+    await tick();
+    if(config.open)throw Error('未能保存设置');
+    if(input('key').value)throw Error('未清除输入的密钥');
+    if(!document.querySelector('.ai-profile').textContent.includes('fixture-v1'))throw Error('保存后未启用配置');
     document.querySelector('.ai-dialog textarea').value='查询设备';
     click('.ai-dialog [data-op=send]');
     await tick();
@@ -1990,5 +2020,13 @@ async function exerciseAiRuntime() {
     const stops=calls.filter(c=>c.op==='stop');
     if(stops.length!==1 || stops[0].session!=='one' || calls.filter(c=>c.op==='start').length!==1)
         throw Error('重新打开中控重复派单或停止了错误会话');
+    click('.ai-dialog [data-op=close]');
+    await tick();
+    click('#local-settings');
+    click('#settings-nav [data-category=ai]');
+    click('#ai-configure');
+    await tick();
+    if(!config.open || input('key').value || input('model').value!=='fixture-v1') throw Error('本机设置未复用中控配置');
 }
 test('中控 AI 关闭重开不重复派单，停止指向原会话', t=>browserCheck(t,'nodes.html',exerciseAiRuntime));
+test('中控 AI 窄屏可首次配置、测试、发送及从本机设置重开', t=>browserCheck(t,'nodes.html',exerciseAiRuntime,false,true));

@@ -53,6 +53,7 @@ const settingCategories = [
     ['updates','织域更新','refresh','检查并安装此设备的织域更新。'],
 ];
 const startupCategory = ['startup','启动与服务','power','管理当前 Windows 账户的启动偏好和本机节点服务。'];
+const aiCategory = ['ai','中控 AI','bot','配置本机使用的模型服务和可查询的织域数据。'];
 const rendered = new Map();
 const terminalResults = new Map();
 const sessionPanels = new Map();
@@ -471,9 +472,11 @@ function renderSettingNavigation() {
     const local = settingCategories.slice(0,2);
     if (hasStartup) local.push(startupCategory);
     else if (settingCategory === 'startup') settingCategory = 'updates';
-    updateList('settings-nav', [settingCategories,hasStartup], () => [
+    const agents = settingCategories.slice(2,5);
+    if (snapshot.ai_runtime) agents.unshift(aiCategory);
+    updateList('settings-nav', [settingCategories,hasStartup,snapshot.ai_runtime], () => [
         ['本机', local],
-        ['设备与 Agent', settingCategories.slice(2,5)],
+        ['设备与 Agent', agents],
         ['维护', settingCategories.slice(5)],
     ].map(([label, items]) => {
         const group = create('section', '', 'device-group');
@@ -491,7 +494,7 @@ function renderSettingNavigation() {
             if (control.dataset.category) control.setAttribute('aria-pressed', String(control.dataset.category === settingCategory));
         }
     }
-    const categories = [...settingCategories, startupCategory];
+    const categories = [...settingCategories, startupCategory, aiCategory];
     const [, title, icon, description] = categories.find(([key]) => key === settingCategory);
     $('settings-title').textContent = title;
     $('settings-crumb').textContent = title;
