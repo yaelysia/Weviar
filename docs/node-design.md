@@ -2,11 +2,11 @@
 
 项目级目标和工程边界见 [AGENTS.md](../AGENTS.md)。
 
-[织域中控 AI 运行时设计](ai-runtime.md)说明拟建的推理循环、上下文管理、跨设备委托和分阶段验收方案。
+[织域中控 AI 运行时设计](ai-runtime.md)说明推理循环、权限、跨设备委托、事件等待与记忆。核心在 [weviar-agent](../crates/weviar-agent/src/)，节点适配在 [service/ai.rs](../terminal-prototype/src/node/service/ai.rs)。
 
 ## 节点与连接
 
-- 所有节点共用控制面板。Web 入口是 `nodes.html`、`nodes.js`、`storage.js` 和 `management.js`。正式节点从 `terminal-prototype/src/bin/wevia.rs` 进入 `node/http.rs`，业务编排在 `node/service.rs`，SSE 共享采样在 `node/events.rs`。
+- 所有节点共用控制面板。Web 入口是 `nodes.html`，外壳和设备页在 `nodes.js`，其余功能分在 `storage.js`、`management.js`、`projects.js`、`agents.js`、`messages.js` 和 `ai-runtime.js`。页面归属、变量和用词见[前端界面规范](ui-guide.md)。正式节点从 `terminal-prototype/src/bin/wevia.rs` 进入 `node/http.rs`，业务编排在 `node/service.rs`，SSE 共享采样在 `node/events.rs`。
 - Pigeons/Iroh 负责连通，OpenSSH 核验账户授权和主机密钥。成员与接入见 `node/mesh.rs`、`node/mesh_gateway.rs`，SSH 控制连接见 `node/peers.rs`、`peer_control.rs`。本机可从面板或 CLI 生成入域申请码。创建、接纳、退出和退役走面板。共享发现用于定位，成员名册提供受管访问授权。执行端核验回环账户、进程启动身份和管理连接代次。
 - 发行包内的成员接入优先使用常驻 Iroh 传输（`tools/network-pigeons.rs`），沿用 Pigeons 的节点身份和旧 ALPN，并用独立 ALPN 复用同一目标的多条流；每条流仍由成员网关独立认证、撤权。旧包缺少常驻组件时使用原 Pigeons。常驻组件使用固定上游提交与原锁文件构建，随发行包验证并附许可。节点探测和主动管理使用独立控制通道，按目标、账户和连接代次复用；成员撤权统一关闭。
 - 常驻组件与兼容 Pigeons 修订组件均接受 WEVIAR_RELAY_PROXY 作为显式 HTTP(S) 中继出口，未设置时沿用原路径；不从普通 HTTP_PROXY 推断。兼容组件单独安装并保留旧官方缓存，构建来源、修订和校验记录随包提供。

@@ -7,6 +7,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import bridge
 import dashboard as ui
 import live_updates
 import model_catalog as catalog
@@ -44,6 +45,17 @@ class ModelCatalogCheck(unittest.TestCase):
         self.seed(cli_version='2.1.322')
         with patch.object(catalog.threading,'Thread') as thread:
             catalog.refresh(self.project);thread.assert_not_called()
+    def test_changed_user_settings_and_older_records_are_read_again(self):
+        import cli_updates
+        settings=self.fixture.workspace/'.claude/settings.json';settings.parent.mkdir();settings.write_text('{}')
+        self.seed(checked_at=time.time()+5)
+        with patch.object(wb,'NODE_STATE','fixture'),patch.object(cli_updates,'HOME',self.fixture.workspace),patch.object(catalog.threading,'Thread') as thread:
+            catalog.refresh(self.project);thread.assert_not_called()
+            self.seed(checked_at=time.time()-60);catalog.refresh(self.project);thread.assert_called_once()
+        catalog.RUNNING.clear();value=catalog.status(self.project)
+        value.update(checked_at=time.time());del value['defaults'];bridge.save(catalog.path(self.project),value)
+        with patch.object(catalog.threading,'Thread') as thread:
+            catalog.refresh(self.project);thread.assert_called_once()
     def test_expired_or_manual_refresh_queues_without_touching_session(self):
         self.seed(checked_at=time.time()-catalog.REFRESH_SECONDS-1)
         with patch.object(catalog.threading,'Thread') as thread,patch.object(wb,'send') as send,patch.object(wb,'stop') as stop:

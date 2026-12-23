@@ -1,29 +1,18 @@
 'use strict';
 
-// Presentation and local selection state only. The node owns membership,
-// receipts, original IDs, local file references and attachment delivery.
+// 只负责显示和本机的选择。成员身份、收据、原始编号、文件位置和附件投递都由织域管理。
 function createMessages(request, reveal) {
     const ui = name => document.getElementById('messages-' + name);
-    const el = (tag, text = '', cls = '') => {
-        const node = document.createElement(tag);
-        node.textContent = text;
-        node.className = cls;
-        return node;
-    };
-    const button = (label, action, cls) => {
-        const b = el('button', label, cls);
-        b.type = 'button';
-        b.addEventListener('click', action);
-        return b;
-    };
+    const {make, icon} = WeviarUI;
     const id = () => crypto.randomUUID().replaceAll('-', '');
     const key = ref => JSON.stringify([ref.endpoint, ref.member, ref.incarnation]);
     const peerOf = m => data.peers.find(p => key(p.member) === key(m.peer));
     const route = peer => ({device:peer.id, connection:peer.connection, owner:data.owner});
-    const notice = text => { ui('notice').textContent = text; };
+    const notice = (text, error = false) => { ui('notice').textContent = text; ui('notice').hidden = !text; ui('notice').classList.toggle('near', error); };
     let data = {peers:[],messages:[]}, active = '', visible = false, timer, checking = false;
     let revision = '', listing = false, again = false, browseToken = 0;
-    let requested = '';
+    let requested = '', refreshedAt=0;
+    const refreshInterval=4500;
     const drafts = new Map(), checks = new Map(), sending = new Set();
     let pickerTarget = null;
     const target = () => data.enabled && data.peers.find(p => key(p.member) === active);
@@ -43,25 +32,26 @@ function createMessages(request, reveal) {
         const max = message.files.length || /^https?:\/\/\S+$/.test(message.text) ? 8192 : 49152;
         const busy = sending.has(active);
         ui('send').disabled = !target() || busy || bytes > max || (!message.text.trim() && !message.files.length);
-        ui('send').textContent = busy ? '发送中…' : '发送';
-        ui('size').textContent = bytes > max ? '内容超出 ' + (max / 1024) + ' KiB 限制，请缩短或改发文件' :
-            message.files.length ? '已选 ' + message.files.length + ' 个附件' : '';
+        const how = busy ? '正在发送…' : '发送';
+        ui('send').lastElementChild.textContent = ui('send').title = how;
+        ui('size').textContent = bytes > max ? '内容超过 ' + (max / 1024) + ' KiB，请缩短，或改成发文件' : '';
+        ui('size').hidden = bytes <= max;
     }
     const draft = () => {
         if (!drafts.has(active)) drafts.set(active, {text:'',files:[]});
         return drafts.get(active);
     };
     const failedReads = new Set(), fileInfo = new Map();
-    const feed = ui('feed');
-    let shown = [], reading = false;
+    const feed = ui('items');
+    const scroller = ui('feed');
+    let shown = [], reading = false, wanted = [];
     const viewing = () => visible && !document.hidden && !ui('picker').open && !ui('view').hidden;
     function inView(element) {
-        const box = element.getBoundingClientRect(), area = feed.getBoundingClientRect();
+        const box = element.getBoundingClientRect(), area = scroller.getBoundingClientRect();
         return element.isConnected && box.width > 0 && Math.min(box.bottom,area.bottom,innerHeight) >
             Math.max(box.top,area.top,0);
     }
-    // Only acknowledge an incoming message after its bubble reaches the visible
-    // conversation. Recheck on each turn, since the user can switch tabs mid-write.
+    // 消息真正出现在眼前才标为已读。每一轮都重新检查，写入途中用户可能已经切走。
     async function readVisible() {
         if (reading || !viewing()) return;
         reading = true;
@@ -90,33 +80,32 @@ function createMessages(request, reveal) {
             if (dirty && visible) paint();
         }
     }
-    feed.addEventListener('scroll',readVisible,{passive:true});
-    new ResizeObserver(readVisible).observe(feed);
+    scroller.addEventListener('scroll',readVisible,{passive:true});
+    new ResizeObserver(readVisible).observe(scroller);
     const fileKey = (m,i) => JSON.stringify([key(data.owner),key(m.peer),m.id,i,peerOf(m)?.connection]);
     const fileLabel = (m,i) => m.files?.[i]?.name || fileInfo.get(fileKey(m,i))?.name ||
-        (m.item.files.length > 1 ? '文件 ' + (i+1) + ' · ' : '') + '文件名暂不可用';
+        '没有读到名称的文件' + (m.item.files.length > 1 ? ' ' + (i+1) : '');
     function summary(m) {
         if (m.item.kind !== 'files') return m.item.text || m.item.url;
         const n = m.item.files.length;
         const name = m.files?.[0]?.name || fileInfo.get(fileKey(m,0))?.name;
-        return name ? '[文件] ' + name + (n > 1 ? ' 等 ' + n + ' 项' : '') : state(m);
+        return name ? name + (n > 1 ? ' 等 ' + n + ' 个文件' : '') : n + ' 个文件，' + state(m);
     }
-    // Old failed preflights have an opaque ObjectRef but no task metadata.
-    // Look up metadata only on demand; never turn it into a path or re-send.
+    // 早期没有收成的附件只留下引用，没有名称。只在用户要求时查名称，不换算成路径，也不重发。
     async function lookup(m,i,ref,peer,control) {
         const token = fileKey(m,i);
         control.disabled = true;
-        control.textContent = '查询中…';
+        control.textContent = '正在查询…';
         try {
             const info = await request({action:'storage-file-info',location:{
                 source:'peer/'+peer.id,connection:peer.connection,object:ref}});
             if (token !== fileKey(m,i) || !visible || key(m.peer) !== active) return;
             if (!info.name || info.directory || info.version !== ref.version)
-                throw Error('文件版本已变化，请向发送方确认。');
+                throw Error('这个文件已经变化，请让对方重新发送。');
             fileInfo.set(token,{name:info.name,size:info.size});
             paint();
         } catch (e) {
-            if (control.isConnected && visible && active === key(m.peer)) notice(e.message || '暂时无法获取文件名。');
+            if (control.isConnected && visible && active === key(m.peer)) notice(e.message || '暂时查不到文件名。', true);
         } finally {
             control.disabled = false;
             control.textContent = '查询文件名';
@@ -124,87 +113,99 @@ function createMessages(request, reveal) {
     }
     function drawFiles(bubble,m) {
         m.item.files.forEach((ref,i) => {
-            const file = m.files?.[i] || {};
-            const name = fileLabel(m,i);
-            const line = el('div','','msg-file');
-            const filename = el('strong', name);
-            filename.dir = 'auto';
-            line.append(filename);
-            const size = file.size ?? fileInfo.get(fileKey(m,i))?.size;
-            if (Number.isFinite(size) && size >= 0) line.append(el('small',size < 1024 ? size + ' B' :
-                size < 1048576 ? (size/1024).toFixed(1) + ' KB' : (size/1048576).toFixed(1) + ' MB'));
-            if (file.folder) line.append(button('打开目录', () => reveal(file.folder)), button('复制位置', () => copy(file.folder)));
+            const file = m.files?.[i] || {}, name = create('span', fileLabel(m,i), 'grow msg-name'), size = file.size ?? fileInfo.get(fileKey(m,i))?.size;
+            name.dir = 'auto';
+            const row = make('div','msg-file', icon('file'), name, Number.isFinite(size) && size >= 0 ? create('span', WeviarUI.size(size), 'meta') : null);
+            if (file.folder) row.append(btn('打开所在目录', () => reveal(file.folder)), btn('复制路径', () => copy(file.folder), 'plain'));
             else if (m.incoming) {
                 const peer = peerOf(m);
-                if (m.item.files.length > 1) line.append(el('small',
-                    ({running:'接收中',pending:'待接收',complete:'已保存',cancelled:'已取消'})[file.phase] || '未接收'));
-                if (!file.name && !fileInfo.has(fileKey(m,i)) && peer?.phone && ref.owner &&
-                        key(ref.owner) === key(peer.member) && ref.version) {
-                    const info = button('查询文件名', () => lookup(m,i,ref,peer,info));
-                    line.append(info);
+                if (m.item.files.length > 1) row.append(create('span', ({running:'正在接收',pending:'等待接收',complete:'已保存',cancelled:'已停止'})[file.phase] || '没有收到', 'meta'));
+                if (!file.name && !fileInfo.has(fileKey(m,i)) && peer?.phone && ref.owner && key(ref.owner) === key(peer.member) && ref.version) {
+                    const info = btn('查询文件名', () => lookup(m,i,ref,peer,info));
+                    row.append(info);
                 }
             }
-            bubble.append(line);
+            bubble.append(row);
         });
     }
     function state(m) {
-        if (m.delivery !== 'received') return '结果未知';
-        if (m.item.kind !== 'files') return m.incoming ? (m.read ? '已读' : '未读') : (m.read ? '对端已读' : '已送达');
+        if (m.delivery !== 'received') return '不确定有没有送到';
+        if (m.item.kind !== 'files') return m.incoming ? (m.read ? '' : '未读') : (m.read ? '对方已读' : '已送达');
         if (m.attachment === 'interrupted') {
             const saved = m.files?.filter(file=>file.folder).length || 0;
-            return saved ? '接收中断 · 已保存 ' + saved + '/' + m.item.files.length : m.incoming ? '接收中断 · 未保存' : '对端接收中断';
+            return saved ? '接收中断，已保存 ' + saved + ' 个，共 ' + m.item.files.length + ' 个' : m.incoming ? '接收中断，没有保存' : '对方接收中断';
         }
-        return {pending:'准备接收',receiving:'附件接收中',
-            complete:m.incoming?'已保存':m.read?'对端已保存 · 已读':'对端已保存'}[m.attachment] || '仅确认消息';
+        return {pending:'等待接收',receiving:'正在接收附件',
+            complete:m.incoming?'已保存':m.read?'对方已保存并已读':'对方已保存'}[m.attachment] || '只确认送到了消息';
     }
     function fileChips() {
-        ui('files').replaceChildren(...draft().files.map((file, index) => button(file.name + '  ×', () => {
-            if (sending.has(active)) return;
-            draft().files.splice(index, 1);
-            fileChips();
-        })));
+        ui('files').hidden = !draft().files.length;
+        ui('files').replaceChildren(...draft().files.map((file, index) => {
+            const drop = button('', () => {
+                if (sending.has(active)) return;
+                draft().files.splice(index, 1);
+                fileChips();
+            });
+            drop.append(icon('x'));
+            drop.setAttribute('aria-label', '移除 ' + file.name);
+            return make('span', 'tag', create('span', file.name, 'cut'), drop);
+        }));
         syncSend();
+    }
+    // 现在的成员用设备 ID 作地址。同一台设备以前的身份另外带上当时的代次。
+    const addressOf = (k, group) => { const ref = JSON.parse(k); return group?.peer ? [ref[0]] : [ref[0], ref[2]]; };
+    function choose(k) {
+        // 窄屏点开已经选中的设备时内容没有变，但这时才真正看到消息。
+        if (active === k) return void readVisible();
+        closePicker();
+        requested = '';
+        active = k;
+        notice(draft().notice || '');
+        ui('input').value = draft().text;
+        paint(true);
     }
     function paint(scroll = false) {
         const groups = new Map(data.peers.map(p => [key(p.member), {name:p.name, peer:p, rows:[]}]));
         for (const row of data.messages) {
             const k = key(row.peer);
-            if (!groups.has(k)) groups.set(k, {name:'历史设备 · ' + row.peer.endpoint.slice(0,8), rows:[]});
+            if (!groups.has(k)) groups.set(k, {name:'以前的设备 ' + row.peer.endpoint.slice(0,8), rows:[]});
             groups.get(k).rows.push(row);
         }
         const sorted = [...groups.entries()].sort((a,b) => (b[1].rows.at(-1)?.time || 0) - (a[1].rows.at(-1)?.time || 0));
         const previous = active;
-        // A device shortcut must never select (and auto-read) a different
-        // conversation when the original member retired during navigation.
+        // 从设备页打开时，如果原来的成员刚好退出，不能改选（并自动标为已读）别的会话。
         if (requested) active = requested;
         else if (!groups.has(active)) active = sorted[0]?.[0] || '';
         if (pickerTarget && !validPicker()) closePicker();
-        ui('warning').textContent = data.skipped ? '有 ' + data.skipped + ' 条消息记录无法读取，原文件已保留。' : '';
-        const rail = ui('nav');
-        rail.replaceChildren(el('div','设备会话','rail-heading'));
-        for (const [k, group] of sorted) {
-            const pick = button('', () => {
-                if (active === k) return;
-                closePicker();
-                requested = '';
-                active = k;
-                notice(draft().notice || '');
-                ui('input').value = draft().text;
-                paint(true);
-            }, 'msg-peer');
-            pick.setAttribute('aria-pressed', String(k === active));
-            const last = group.rows.at(-1);
-            const unread = group.rows.filter(m => m.incoming && !m.read).length;
-            pick.append(el('strong',group.name),el('small',last ? summary(last) : '还没有消息'));
-            if (unread) pick.append(el('span',String(unread),'msg-unread'));
-            rail.append(pick);
+        ui('warning').hidden = !data.skipped;
+        ui('warning').textContent = data.skipped ? '有 ' + data.skipped + ' 条消息读不出来，原来的文件都还在。' : '';
+        if (wanted.length) {
+            // 地址里的设备可能还没读到，读到以前先不选。
+            const match = sorted.find(([k, group]) => addressOf(k, group).join('/') === wanted.join('/')) || sorted.find(([k]) => JSON.parse(k)[0] === wanted[0]);
+            if (match) { active = match[0]; wanted = []; }
         }
+        ui('nav').replaceChildren(...(sorted.length ? sorted.map(([k, group]) => {
+            const last = group.rows.at(-1), unread = group.rows.filter(m => m.incoming && !m.read).length;
+            const item = link('#/messages/' + addressOf(k, group).map(encodeURIComponent).join('/'), 'item', WeviarUI.thread(JSON.parse(k)[0]),
+                make('span', 'cut', create('b', group.name), create('br'), create('span', last ? summary(last) : '还没有消息', 'meta')), unread ? create('span', String(unread), 'count') : create('span', last ? WeviarUI.when(last.time) : '', 'meta'));
+            setCurrent(item, k === active);
+            item.addEventListener('click', event => {
+                if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+                event.preventDefault();
+                ui('view').setAttribute('data-detail', '');
+                choose(k);
+                trail(MESSAGES, addressOf(k, group));
+            });
+            return item;
+        }) : [create('p', '还没有可以互传消息的设备。', 'sub msg-none')]));
         const current = groups.get(active);
         const enabled = !!current?.peer && data.enabled;
-        ui('title').textContent = current?.name || '消息';
-        ui('subtitle').textContent = !data.enabled ? '请在本机设置中启用手机接入' :
-            !current ? (requested ? '这台手机的会话暂不可用' : '等待启用原生接入的设备') : !enabled ? '只读历史记录' :
-            (current.peer.phone ? 'Android' : '电脑') + ' · ' + current.peer.id.slice(0,10);
+        ui('title').replaceChildren(current ? WeviarUI.dev(JSON.parse(active)[0], current.name) : '消息');
+        ui('subtitle').textContent = !data.enabled ? '本机没有启用手机接入，在「设置」的「织域成员」里启用后才能收发消息。' :
+            !current ? (requested ? '这台手机的消息现在打不开' : '') : !enabled ? '这台设备已经不在织域里，只能查看以前的消息。' : '';
+        ui('subtitle').hidden = !ui('subtitle').textContent;
+        if (visible && current && !requested) trail(MESSAGES, addressOf(active, current), true);
+        ui('input').placeholder = current ? '发给 ' + current.name : '';
         ui('compose').hidden = !enabled;
         ui('input').disabled = ui('attach').disabled = ui('send').disabled = sending.has(active);
         if (previous !== active) {
@@ -213,59 +214,55 @@ function createMessages(request, reveal) {
         }
         fileChips();
         shown = [];
-        const bottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
-        const top = feed.scrollTop;
+        const bottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
+        const top = scroller.scrollTop;
         feed.replaceChildren();
-        if (!current?.rows.length) {
-            const empty = el('div','','msg-empty');
-            empty.append(el('strong',current ? '发送第一条消息' : '暂无设备会话'),
-                el('p',current ? '可以发文字、链接，或选择本机文件。' : '在设备页连接已启用原生接入的成员。'));
-            feed.append(empty);
-        }
+        if (!current?.rows.length && !requested) feed.append(make('div', 'empty', create('b', current ? '还没有消息' : '还没有可以互传消息的设备'),
+            create('p', current ? '可以发文字、链接和本机的文件。对方收到后会显示在这里。' : '手机安装织域并加入后，就能在这里互传文字和文件。')));
         for (const m of current?.rows || []) {
-            const row = el('article','',m.incoming ? 'msg-row' : 'msg-row mine');
-            const bubble = el('div','','msg-bubble');
-            if (m.item.text) bubble.append(el('p',m.item.text));
+            const bubble = make('div', 'said', m.incoming ? create('p', current.name, 'who') : null), texts = [m.item.text && create('p', m.item.text, 'said-text')];
+            if (!m.incoming) bubble.dataset.me = '';
             if (m.item.url) {
-                const link = el('a',m.item.url);
+                const address = create('a', m.item.url, 'link msg-name');
                 if (/^https?:\/\/[^\s]+$/i.test(m.item.url)) {
-                    link.href = m.item.url;
-                    link.target = '_blank';
-                    link.rel = 'noopener noreferrer';
+                    address.href = m.item.url;
+                    address.target = '_blank';
+                    address.rel = 'noopener noreferrer';
                 }
-                bubble.append(link);
+                texts.push(address);
             }
+            bubble.append(...texts.filter(Boolean));
             if (m.item.kind === 'files') drawFiles(bubble,m);
-            const meta = el('div','','msg-meta');
-            meta.append(el('span',new Date(m.time).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}) + ' · ' + state(m)));
-            if (m.item.text || m.item.url) meta.append(button('复制',() => copy(m.item.text || m.item.url)));
+            const time = create('span', WeviarUI.when(m.time) + (state(m) ? '，' + state(m) : '')), meta = make('div', 'meta msg-meta', time);
+            time.title = WeviarUI.stamp(m.time);
+            meta.toggleAttribute('data-me', !m.incoming);
+            if (m.item.text || m.item.url) meta.append(button('复制', () => copy(m.item.text || m.item.url), 'link'));
             if (m.incoming && !m.read) {
                 shown.push({m,bubble});
-                if (failedReads.has(m.id)) meta.append(button('重试标为已读', () => {
+                if (failedReads.has(m.id)) meta.append(button('重新标为已读', () => {
                     failedReads.delete(m.id);
                     readVisible();
-                }));
+                }, 'link'));
             }
             if (!m.incoming && current.peer && (!m.read || (m.item.kind === 'files' && m.attachment !== 'complete')))
-                meta.append(button('查回执', () => receipt(m,true)));
-            row.append(bubble,meta);
-            feed.append(row);
+                meta.append(button(m.delivery === 'received' ? '刷新状态' : '核对结果', () => receipt(m,true), 'link'));
+            feed.append(bubble,meta);
         }
-        feed.scrollTop = scroll || previous !== active || bottom ? feed.scrollHeight : top;
+        scroller.scrollTop = scroll || previous !== active || bottom ? scroller.scrollHeight : top;
         void readVisible();
     }
     async function copy(text) {
         try { await navigator.clipboard.writeText(text); notice('已复制'); }
-        catch { notice('复制失败，可选中文字手动复制。'); }
+        catch { notice('浏览器不允许写入剪贴板，请选中后手动复制。', true); }
     }
     async function receipt(m, manual) {
         if (checking || !peerOf(m)) return;
         checking = true;
         try {
             await request({action:'messages-receipt',...route(peerOf(m)),request_id:m.id});
-            if (manual) notice('原回执已更新');
+            if (manual) notice('已更新');
             await refresh();
-        } catch (e) { if (manual) notice(e.message); }
+        } catch (e) { if (manual) notice(e.message, true); }
         finally { checking = false; }
     }
     function due() {
@@ -292,15 +289,17 @@ function createMessages(request, reveal) {
         timer = setTimeout(async () => {
             await refresh();
             if (visible && !document.hidden) due();
-        }, 4500);
+        }, refreshedAt ? Math.max(0,refreshedAt+refreshInterval-Date.now()) : refreshInterval);
     }
     async function refresh() {
+        refreshedAt=0;
         if (!visible || document.hidden) return;
         if (listing) { again = true; return; }
         listing = true;
         try {
             const next = await request({action:'messages-list'});
             if (!visible) return;
+            refreshedAt=Date.now();
             const signature = JSON.stringify(next);
             if (signature !== revision) {
                 if (data.owner && (!next.owner || key(data.owner) !== key(next.owner))) {
@@ -322,7 +321,7 @@ function createMessages(request, reveal) {
                         drafts.delete(peer);
                         if (active === peer) {
                             ui('input').value = '';
-                            notice(row.delivery === 'received' ? '' : '已保留发送记录，请查询原回执。');
+                            notice(row.delivery === 'received' ? '' : '不确定有没有送到，请先核对结果。', row.delivery !== 'received');
                         }
                     }
                 }
@@ -330,7 +329,7 @@ function createMessages(request, reveal) {
                 revision = signature;
                 paint();
             }
-        } catch (e) { notice(e.message); }
+        } catch (e) { notice(e.message, true); }
         finally {
             listing = false;
             if (again) { again = false; void refresh(); }
@@ -340,7 +339,7 @@ function createMessages(request, reveal) {
 
     ui('input').oninput = () => { draft().text = ui('input').value; syncSend(); };
     ui('input').onkeydown = event => {
-        if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+        if (WeviarUI.sends(event)) {
             event.preventDefault();
             ui('compose').requestSubmit();
         }
@@ -351,16 +350,16 @@ function createMessages(request, reveal) {
         if (!to || sending.has(active) || ui('send').disabled) return;
         const selected = active, message = draft();
         const signature = JSON.stringify([message.text,message.files.map(f => f.path)]);
-        // Retrying the same unconfirmed draft must hit the original journal slot.
+        // 内容没变时重试沿用原来的编号，不会多发一份。
         if (message.attempt?.signature !== signature) message.attempt = {signature,id:id()};
-        const update = text => {
+        const update = (text, error = false) => {
             message.notice = text;
-            if (selected === active && drafts.get(selected) === message) notice(text);
+            if (selected === active && drafts.get(selected) === message) notice(text, error);
         };
         const focus = ui('input') === document.activeElement || ui('send') === document.activeElement;
         sending.add(selected);
         paint();
-        update('正在发送…');
+        update('');
         try {
             await request({action:'messages-send',...route(to),request_id:message.attempt.id,text:message.text,
                 files:message.files.map(f => ({source:'local',path:f.path}))});
@@ -369,7 +368,7 @@ function createMessages(request, reveal) {
             drafts.delete(selected);
             if (selected === active) ui('input').value = '';
         } catch (e) {
-            update(e.message + ' 请先核对发送记录。');
+            update(e.message + ' 内容不变时再点发送，不会重复。', true);
         } finally {
             if (!drafts.has(selected) || drafts.get(selected) === message) {
                 sending.delete(selected);
@@ -381,6 +380,11 @@ function createMessages(request, reveal) {
             }
         }
     };
+    function folderRow(name, label, open) {
+        const row = button('', open, 'opt picker-folder');
+        row.append(icon(name), create('span', label, 'grow cut'));
+        return row;
+    }
     async function browse(path, after = null) {
         if (!validPicker()) return;
         const current = ++browseToken;
@@ -390,14 +394,14 @@ function createMessages(request, reveal) {
             const result = await request({action:'storage-browse',location:{source:'local',path},after,sort:'name',order:'asc'});
             if (current !== browseToken || !validPicker() || !ui('picker').open) return;
             ui('path').textContent = result.path;
-            list.querySelector('.more')?.remove();
+            list.querySelector('.more-files')?.remove();
             if (!after && result.parent != null && result.parent !== result.path)
-                list.append(button('↑ 上一级', () => browse(result.parent)));
+                list.append(folderRow('up', '上一级', () => browse(result.parent)));
             for (const entry of result.entries) {
-                const b = button((entry.directory ? '▸  ' : '') + entry.name, () => {
+                const b = folderRow(entry.directory ? 'folder' : 'file', entry.name, () => {
                     if (!validPicker() || !ui('picker').open) return;
                     if (entry.directory) return browse(entry.path);
-                    if (draft().files.length >= 128) { ui('path').textContent = '单条消息最多添加 128 个附件。'; return; }
+                    if (draft().files.length >= 128) { ui('path').textContent = '一条消息最多 128 个附件。'; return; }
                     if (!draft().files.some(f => f.path === entry.path)) draft().files.push(entry);
                     fileChips();
                     closePicker();
@@ -405,7 +409,7 @@ function createMessages(request, reveal) {
                 b.disabled = !!entry.path_error || !entry.path;
                 list.append(b);
             }
-            if (result.next) list.append(button('加载更多', () => browse(result.path,result.next),'more'));
+            if (result.next) list.append(btn('加载更多', () => browse(result.path,result.next),'plain more-files'));
         } catch(e) { if (current === browseToken) ui('path').textContent = e.message; }
     }
     ui('attach').onclick = async () => {
@@ -416,19 +420,29 @@ function createMessages(request, reveal) {
             const {sources} = await request({action:'storage-sources', include_member_clouds:false});
             if (pickerTarget !== selected || !validPicker()) return;
             const local = sources.find(s => s.id === 'local');
-            if (!local) return notice('本机存储不可用。');
-            ui('roots').replaceChildren(button('主目录', () => browse(local.path)),
-                ...(local.roots || []).filter(root => root !== local.path).map(root => button(root, () => browse(root))));
+            if (!local) return notice('现在读不到本机的文件。', true);
+            ui('roots').replaceChildren(btn('主目录', () => browse(local.path)),
+                ...(local.roots || []).filter(root => root !== local.path).map(root => btn(root, () => browse(root))));
             ui('picker').showModal();
-            ui('path').textContent = '正在读取目录…';
+            ui('path').textContent = '正在读取…';
             await browse(local.path);
-        } catch(e) { if (pickerTarget === selected) notice(e.message); }
+        } catch(e) { if (pickerTarget === selected) notice(e.message, true); }
     };
     ui('close').onclick = closePicker;
     ui('picker').oncancel = closePicker;
     ui('picker').addEventListener('close',readVisible);
     ui('refresh').onclick = () => { checks.clear(); refresh().then(due); };
-    document.addEventListener('visibilitychange', () => { if (visible && !document.hidden) refresh().then(readVisible); else clearTimeout(timer); });
+    ui('device').onclick = () => { if (target()) selectDevice(target().id); };
+    ui('view').querySelector('.list-back').addEventListener('click', event => { event.preventDefault(); ui('view').removeAttribute('data-detail'); });
+    function resume(){
+        if(listing)return;
+        if(revision && Date.now()-refreshedAt<refreshInterval){
+            schedule();
+            void readVisible();
+        }else refresh().then(readVisible);
+    }
+    document.addEventListener('wevia-connections-invalidated',()=>{refreshedAt=0;});
+    document.addEventListener('visibilitychange', () => { if (visible && !document.hidden) resume(); else clearTimeout(timer); });
     return {select(member) {
         requested = key(member);
         revision = '';
@@ -436,13 +450,20 @@ function createMessages(request, reveal) {
         feed.replaceChildren();
         ui('nav').replaceChildren();
         ui('title').textContent = '消息';
-        ui('subtitle').textContent = '正在打开会话…';
+        ui('subtitle').textContent = '';
+        ui('subtitle').hidden = true;
         ui('compose').hidden = true;
+        ui('view').setAttribute('data-detail', '');
         notice('');
+    }, visit(parts) {
+        wanted = parts;
+        requested = '';
+        ui('view').setAttribute('data-detail', '');
+        if (revision) paint(true);
     }, visible(value) {
         if (value === visible) return;
         visible = value;
-        if (visible) { checks.clear(); failedReads.clear(); refresh().then(readVisible); }
+        if (visible) resume();
         else { requested = ''; clearTimeout(timer); closePicker(); }
     }};
 }

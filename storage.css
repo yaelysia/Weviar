@@ -1,252 +1,138 @@
-/* The explorer consumes the same semantic colors and metrics as the console shell. */
-#storage-view {
-  --storage-rail-width: 256px;
-  position: relative;
-  display: grid;
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  grid-template-columns: var(--storage-rail-width) minmax(0, 1fr);
-  grid-template-rows: 40px 46px auto minmax(0, 1fr);
-  grid-template-areas: "rail tabs" "rail toolbar" "rail alert" "rail files";
-  overflow: hidden;
-  background: var(--surface);
-  color: var(--ink);
-  font-size: 13px;
-  transition: grid-template-columns 160ms var(--ease-out);
-}
-#storage-view[hidden] { display: none }
-#storage-view.rail-closed { grid-template-columns: 0 minmax(0, 1fr) }
-#storage-view.rail-closed .rail { visibility: hidden }
-#storage-view button { font: inherit; color: inherit }
-#storage-view :is(.tool,.iconbtn,.tabname,.tabclose,.navrow,.crumb,.edit,.table-head button,.dropdown button) {
-  margin: 0; border: 0; background: transparent; box-shadow: none; min-height: 0; border-radius: 6px;
-}
-#storage-view button:not(:disabled):hover { background: var(--hover) }
-#storage-view button:disabled { cursor: default; opacity: .55 }
-#storage-view svg {
-  display: block; width: 17px; height: 17px; flex: none;
-  stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.65; fill: none;
-}
-#storage-view button svg { pointer-events: none }
-#storage-view .glyph { display: inline-grid; place-items: center; flex: none }
-#storage-view .glyph svg { width: 19px; height: 19px }
-#storage-view .folder svg { color: var(--warn); fill: var(--folder-fill) }
-#storage-view :is(.cloud,.computer,.imagefile,.codefile) svg { color: var(--accent); fill: var(--selected) }
-#storage-view :is(.file,.drive,.archive) svg { color: var(--ink-muted); fill: var(--surface-subtle) }
-#storage-view .filedetail { fill: none }
-#storage-view .drive .light { fill: var(--good); stroke: none }
+/* 文件页和后台活动。布局和操作习惯沿用 Windows 资源管理器，规则见 docs/ui-guide.md 的「文件」。 */
+#storage-view { display: flex; flex-direction: column }
+#storage-view>.note { flex: none; margin: var(--space-2) var(--space-3) }
+.fx { position: relative; display: grid; flex: 1; min-height: 0; grid-template: 40px 44px minmax(0, 1fr) / 236px minmax(0, 1fr) }
 
-#storage-view .rail {
-  grid-area: rail; width: 100%; min-width: 0; padding: 12px 10px; overflow: auto;
-  background: var(--rail); border-right: 1px solid var(--line);
-}
-#storage-view .rail-heading { display: flex; align-items: center; justify-content: space-between; margin: 2px 5px 6px; font-size: 12px; font-weight: 600; color: var(--ink-muted) }
-#storage-view .navdivider { border-top: 1px solid var(--line); margin: 14px 0 10px }
-#storage-view .navrow {
-  position: relative; width: 100%; display: flex; align-items: center; gap: 9px; padding: 7px 10px;
-  min-height: 32px; text-align: left; color: var(--ink-secondary);
-}
-#storage-view .navrow.selected { background: var(--selected); color: var(--selected-ink) }
-#storage-view .navrow.selected::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px; border-radius: 2px; background: var(--accent) }
-#storage-view .navrow.child { padding-left: 28px }
-#storage-view .navrow.capacity-row { align-items: flex-start }
-#storage-view .navrow .nlabel { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-#storage-view .hint, #storage-view .capacity-hint { color: var(--ink-muted); font-size: 12px }
-#storage-view .nav-capacity-body { display: grid; gap: 4px; min-width: 0; flex: 1 }
-#storage-view .capacity-hint.limit-text { color: var(--warn) }
-#storage-view .usage-bar { height: 4px }
-#storage-view .dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--good) }
-#storage-view .dot.off { background: var(--danger) }
-#storage-view .storage-source-group { display: flex; align-items: center }
-#storage-view .storage-source-group>.navrow { min-width: 0; flex: 1 }
-#storage-view .storage-source-group>.iconbtn { width: 22px }
+/* 标签页 */
+.fx-tabs { grid-column: 1 / -1; display: flex; align-items: end; gap: 2px; min-width: 0; padding: 0 var(--space-2); border-bottom: 1px solid var(--line); background: var(--canvas); overflow-x: auto; scrollbar-width: none }
+#storage-tabs { display: contents }
+.fx-tab { display: flex; align-items: center; min-width: 140px; max-width: 230px; height: 34px; padding-right: 5px; border-radius: var(--radius-md) var(--radius-md) 0 0; color: var(--ink-secondary) }
+.fx-tab:hover { background: var(--hover) }
+.fx-tab[data-on] { background: var(--surface); color: var(--ink) }
+.fx-tab>button:first-child { display: flex; align-items: center; gap: var(--space-2); flex: 1; min-width: 0; height: 100%; padding: 0 var(--space-1) 0 var(--space-3); font-size: var(--text-sm) }
+.fx-x { display: grid; place-items: center; width: 24px; height: 24px; flex: none; border-radius: var(--radius-sm); color: var(--ink-muted) }
+.fx-x:hover { background: var(--selected) }
+.fx-x .i { width: 14px; height: 14px }
+.fx-tabs>.fx-x { margin-bottom: 5px }
 
-#storage-view .tabbar { grid-area: tabs; display: flex; align-items: flex-end; gap: 4px; padding: 6px 12px 0; background: var(--tabs-bg); border-bottom: 1px solid var(--line); min-width: 0 }
-#storage-view .tabs { display: flex; align-items: flex-end; gap: 3px; overflow-x: auto; min-width: 0; scrollbar-width: none }
-#storage-view .tab {
-  display: flex; align-items: center; gap: 6px; height: 33px; min-width: 126px; max-width: 240px;
-  padding: 0 6px 0 10px; background: transparent; border: 1px solid transparent; border-bottom: 0;
-  border-radius: 7px 7px 0 0; color: var(--ink-secondary);
-}
-#storage-view .tab.active { background: var(--surface); border-color: var(--line); color: var(--ink); font-weight: 600 }
-#storage-view .tab .tabname { flex: 1; min-width: 0; padding: 5px 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; font-size: 12px }
-#storage-view :is(.iconbtn,.tabclose,.edit) { display: grid; place-items: center; padding: 0; width: 28px; height: 28px; flex: none; color: var(--ink-secondary) }
-#storage-view .tabclose { width: 22px; height: 22px }
-#storage-view .tabclose svg { width: 14px; height: 14px }
-#storage-view .plus { margin-bottom: 3px }
-#storage-toolbar { grid-area: toolbar; display: flex; align-items: center; gap: 4px; min-width: 0; padding: 0 12px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none }
-#storage-view .toolright { margin-left: auto; display: flex; align-items: center; gap: 4px }
-#storage-view .tool { display: inline-flex; flex: none; align-items: center; gap: 6px; height: 30px; padding: 0 8px; white-space: nowrap; color: var(--ink-secondary) }
-#storage-view .tool.active, #storage-view .tool[aria-expanded=true] { color: var(--selected-ink); background: var(--selected) }
-#storage-view .tool.primary { background: var(--accent); color: var(--accent-ink) }
-#storage-view .tool.primary:not(:disabled):hover { background: var(--accent-hover) }
-#storage-view .to-left svg { transform: rotate(180deg) }
-#storage-view .sep { width: 1px; height: 19px; background: var(--line); margin: 0 3px; flex: none }
-#storage-view .tool .tiny { width: 12px; height: 12px }
-#storage-view .clipboard { display: flex; align-items: center; gap: 5px; max-width: 220px; min-width: 68px; height: 28px; padding: 0 4px 0 8px; border-radius: 999px; color: var(--selected-ink); background: var(--selected); font-size: 12px }
-#storage-view .clipboard span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-#storage-view .clipboard .iconbtn { width: 20px; height: 20px }
-#storage-view #storage-transferBtn { border: 1px solid var(--line-strong) }
-#storage-view .transfer-count, #storage-view .slot-badge { border-radius: 999px; padding: 2px 7px; font-size: 12px; font-weight: 600; white-space: nowrap; background: var(--selected); color: var(--selected-ink) }
-#storage-view .transfer-count { background: var(--accent); color: var(--accent-ink) }
-#storage-error { grid-area: alert; margin: 0 }
-#storage-panes { grid-area: files; display: grid; grid-template-columns: minmax(0,1fr); min-width: 0; min-height: 0 }
-#storage-panes.split { grid-template-columns: repeat(2,minmax(0,1fr)) }
-#storage-view .pane { min-width: 0; min-height: 0; display: flex; flex-direction: column }
-#storage-view .pane+.pane { border-left: 1px solid var(--line-strong) }
-#storage-view .navline { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border-bottom: 1px solid var(--line); min-width: 0 }
-#storage-view .pane.active.split .navline { box-shadow: inset 0 2px var(--accent) }
-#storage-view .pane-side { white-space: nowrap; border-radius: 4px; font-size: 12px; padding: 2px 5px; color: var(--ink-secondary); background: var(--surface-subtle) }
-#storage-view .pane.active .pane-side { color: var(--selected-ink); background: var(--selected) }
-#storage-view .navcontrols { display: flex }
-#storage-view .navcontrols .iconbtn { width: 26px }
-#storage-view .address, #storage-view .searchbox {
-  height: 32px; min-width: 0; display: flex; align-items: center; gap: 4px; padding: 0 6px;
-  border-radius: 6px; border: 1px solid var(--line); background: var(--surface-subtle); color: var(--ink-secondary);
-}
-#storage-view .address { flex: 1 }
-#storage-view .searchbox { flex: 0 1 150px; max-width: 26% }
-#storage-view :is(.address,.searchbox):focus-within { border-color: var(--accent); background: var(--surface); box-shadow: 0 0 0 2px var(--focus-ring) }
-#storage-view :is(.address,.searchbox) input { width: 100%; min-width: 0; border: 0; outline: 0; box-shadow: none; background: transparent; color: var(--ink); padding: 0; font-size: 12px }
-#storage-view .address input, #storage-view .jobpath { font-family: var(--font-mono) }
-#storage-view .crumbs { flex: 1; min-width: 0; display: flex; align-items: center; overflow-x: auto; scrollbar-width: none; white-space: nowrap }
-#storage-view .crumbs svg { width: 11px; height: 11px }
-#storage-view .crumb { flex: none; padding: 3px 4px; font-size: 12px }
-#storage-view .crumb:last-child { font-weight: 600 }
-#storage-view .edit { width: 20px; height: 24px }
-#storage-view .edit svg { width: 14px; height: 14px }
-#storage-view .current-volume {
-  display: flex; align-items: center; gap: 9px; height: 36px; padding: 0 12px; flex: none; min-width: 0;
-  overflow-x: auto; scrollbar-width: none; white-space: nowrap; border-bottom: 1px solid var(--line);
-  background: var(--surface-subtle); font-size: 12px; color: var(--ink-secondary);
-}
-#storage-view .current-volume>* { flex: none }
-#storage-view .current-volume .volume-name { color: var(--ink); max-width: 22ch; overflow: hidden; text-overflow: ellipsis }
-#storage-view .current-volume .usage-bar { width: clamp(42px,6vw,110px) }
-#storage-view .current-volume .stale { color: var(--warn) }
-#storage-view .quota-shortcut { padding: 2px 6px; margin-left: auto; font-size: 12px; color: var(--selected-ink) }
-#storage-view .filearea { flex: 1; min-height: 0; position: relative; overflow: auto }
-#storage-view .phone-folders { margin: 10px 12px 4px; color: var(--ink-muted); font-size: 12px; line-height: 1.6 }
-#storage-view .filetable { padding: 0 6px 10px }
-#storage-view :is(.table-head,.filerow) { display: grid; align-items: center; gap: 8px; padding: 0 10px; grid-template-columns: minmax(100px,1fr) minmax(64px,110px) minmax(56px,82px) minmax(85px,160px) }
-#storage-view .table-head { height: 34px; position: sticky; top: 0; z-index: 2; background: var(--surface); color: var(--ink-muted); border-bottom: 1px solid var(--line); font-size: 12px }
-#storage-view .table-head button { display: flex; align-items: center; justify-content: flex-start; gap: 4px; padding: 5px 0; font-weight: 600 }
-#storage-view .table-head svg { width: 12px; height: 12px }
-#storage-view .table-head .col-size { justify-content: flex-end }
-#storage-view .filerow, #storage-view .filecard { border: 1px solid transparent; border-radius: 6px; user-select: none; cursor: default }
-#storage-view .filerow { height: 38px }
-#storage-view .filerow:hover, #storage-view .filecard:hover { background: var(--hover) }
-#storage-view .filerow.selected, #storage-view .filecard.selected { background: var(--selected); border-color: var(--accent-border); color: var(--selected-ink) }
-#storage-view .filename { display: flex; align-items: center; gap: 8px; min-width: 0 }
-#storage-view :is(.name,.size,.modified,.type) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-#storage-view :is(.size,.modified,.type) { color: var(--ink-secondary); font-size: 12px }
-#storage-view .size { text-align: right }
-#storage-view .pane.split :is(.table-head,.filerow) { grid-template-columns: minmax(75px,1fr) minmax(56px,84px) minmax(50px,75px) }
-#storage-view .pane.split :is(.col-modified,.modified) { display: none }
-#storage-view .filegrid { display: grid; grid-template-columns: repeat(auto-fill,minmax(115px,1fr)); gap: 8px; padding: 12px }
-#storage-view .grid-rows { display: contents }
-#storage-view .filecard { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 12px 7px; min-width: 0 }
-#storage-view .filecard .glyph svg { width: 34px; height: 34px }
-#storage-view .filecard .name { max-width: 100% }
-#storage-view .filecard small { color: var(--ink-muted); font-size: 12px }
-#storage-view .panel-status { display: flex; align-items: center; gap: 10px; flex: none; height: 30px; padding: 0 12px; border-top: 1px solid var(--line); color: var(--ink-muted); font-size: 12px; white-space: nowrap; overflow-x: auto }
-#storage-view .panel-status .sel { margin-left: auto; color: var(--selected-ink) }
-#storage-view .empty { min-height: 140px; display: grid; justify-items: center; align-content: center; gap: 10px; color: var(--ink-muted); padding: 14px; text-align: center }
-#storage-view .empty svg { width: 32px; height: 32px }
-#storage-view .storage-pagination { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 10px auto }
-#storage-view .dropdown { display: none; position: fixed; z-index: 25; min-width: 160px; max-width: 260px; padding: 5px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); box-shadow: var(--shadow-dialog) }
-#storage-view .dropdown.open { display: block }
-#storage-view .dropdown button { width: 100%; display: flex; align-items: center; gap: 8px; padding: 5px 8px; text-align: left }
-#storage-view .dropdown .check { margin-left: auto; color: var(--accent) }
-#storage-view .dropdown hr { margin: 4px 0; border: 0; border-top: 1px solid var(--line) }
-#storage-view .transfer {
-  position: absolute; right: 14px; bottom: 14px; z-index: 20; display: flex; flex-direction: column;
-  width: min(420px,calc(100% - 28px)); max-height: calc(100% - 64px); border: 1px solid var(--line-strong);
-  border-radius: 12px; background: var(--surface); box-shadow: var(--shadow-dialog); overflow: hidden;
-  visibility: hidden; opacity: 0; transform: translateY(8px) scale(.985);
-  transition: visibility 160ms, opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
-}
-#storage-view .transfer.open { visibility: visible; opacity: 1; transform: none }
-#storage-view .drawerhead { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line) }
-#storage-view .drawerhead strong { font-size: 16px }
-#storage-view .drawerhead button { margin-left: auto }
-#storage-view .transferlist { min-height: 0; overflow: auto; padding: 4px 14px 12px }
-#storage-view .job { padding: 10px 0; border-bottom: 1px solid var(--line) }
-#storage-view .job:last-child { border-bottom: 0 }
-#storage-view .jobtop, #storage-view .jobactions { display: flex; align-items: center; gap: 8px }
-#storage-view .jobtop { font-weight: 600; overflow-wrap: anywhere }
-#storage-view .jobphase { margin-left: auto; white-space: nowrap; font-size: 12px; color: var(--ink-secondary) }
-#storage-view .jobphase.error { color: var(--danger) }
-#storage-view .jobphase.running { color: var(--accent) }
-#storage-view .jobphase.complete { color: var(--good) }
-#storage-view .jobpath, #storage-view .jobdetail { overflow-wrap: anywhere; line-height: 1.6; margin: 6px 0; color: var(--ink-secondary); font-size: 12px }
-#storage-view .progress { height: 5px; background: var(--bar-track); border-radius: 999px; overflow: hidden; margin: 7px 0 }
-#storage-view .progress>div { height: 100%; background: var(--accent); transition: width 160ms var(--ease-out) }
-#storage-view .jobactions { justify-content: space-between; color: var(--ink-secondary); font-size: 12px }
-#storage-view .jobactions>div { display: flex; gap: 4px; flex: none }
-#storage-view :is(.jobactions,.jobdetail,.storage-pagination,.empty) button { padding: 3px 7px; min-height: 26px; font-size: 12px }
-#storage-view .jobdetail { padding: 8px; background: var(--surface-subtle); border-radius: 6px }
-#storage-view [hidden] { display: none !important }
+/* 命令栏 */
+.fx-bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 2px; min-width: 0; padding: 0 var(--space-2); border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none }
+.fx-bar .btn { height: 30px; padding: 0 10px; border-color: transparent; background: transparent }
+.fx-bar .btn:hover:not(:disabled), .fx-bar .btn[aria-pressed=true] { background: var(--selected) }
+.fx-bar .btn:disabled { opacity: .42 }
+.fx-bar>i { width: 1px; height: 20px; margin: 0 6px; flex: none; background: var(--line) }
+.fx-bar .tag { flex: none; max-width: 240px; margin-left: var(--space-2) }
 
-#cloud-view .cloud-list-head { margin-top: 16px }
-.cloud-list-head h3 { display: flex; align-items: center; gap: 8px }
-.cloud-table { min-width: 790px }
-.cloud-table tr { cursor: pointer }
-.cloud-table tr[data-selected=true] { background: var(--selected) }
-.cloud-name, .quota-cell, .capacity-cell { display: grid; gap: 4px; min-width: 0 }
-.cloud-name strong, .cloud-name .node-name { overflow-wrap: anywhere; text-align: left }
-.quota-value { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px }
-.quota-value>* { white-space: nowrap }
-.quota-cell small, .capacity-cell small { color: var(--ink-secondary); font-size: 12px }
-.cloud-row-actions { display: flex; align-items: center; gap: 5px; white-space: nowrap }
-.cloud-detail-grid { display: grid; grid-template-columns: minmax(0,1.05fr) minmax(0,1fr); gap: 16px; margin-top: 16px }
-.cloud-detail-card { min-width: 0; padding: 16px; overflow-x: auto }
-.cloud-detail-card .heading { gap: 8px; flex-wrap: wrap; margin-bottom: 10px }
-.cloud-detail-card h3 { font-size: 16px }
-.cloud-detail-card .chart-legend, .chart-legend i, .traffic-bar { display: inline-block }
-.chart-legend { color: var(--ink-secondary); font-size: 12px; white-space: nowrap }
-.chart-legend i { width: 9px; height: 9px; border-radius: 2px; margin: 0 4px 0 8px }
-.legend-upload, .traffic-bar.upload { background: var(--accent) }
-.legend-download, .traffic-bar.download { background: var(--bar-secondary) }
-.traffic-chart { display: grid; grid-template-columns: repeat(7,minmax(0,1fr)); gap: 6px; border-top: 1px dashed var(--line); padding: 8px 0 }
-.traffic-day { display: grid; justify-items: center; gap: 4px; min-width: 0 }
-.traffic-day small { white-space: nowrap; font-size: 12px }
-.traffic-bar-group { height: 92px; width: 100%; display: flex; align-items: flex-end; justify-content: center; gap: 3px; border-bottom: 1px solid var(--line) }
-.traffic-bar { width: min(12px,38%); border-radius: 3px 3px 0 0 }
-.history-disclosure { font-size: 12px; color: var(--ink-secondary); margin-top: 6px }
-.history-disclosure summary { cursor: pointer }
-.history-scroll { max-height: 160px; overflow: auto; margin-top: 6px }
-.reset-caption { font-size: 12px; margin-top: 8px }
-#cloud-policy-dialog { width: min(540px,calc(100vw - 28px)); max-height: calc(100dvh - 28px); overflow: auto }
-#cloud-policy-note, .policy-hint { margin-block: 8px; color: var(--ink-secondary); font-size: 12px }
-.policy-matrix { display: grid; grid-template-columns: minmax(90px,auto) repeat(2,minmax(0,1fr)); gap: 8px; align-items: center; margin: 16px 0 }
-.policy-matrix input, .reset-settings input { width: 100%; min-width: 0 }
-.policy-label { font-size: 13px; color: var(--ink-secondary) }
-.reset-settings { display: grid; grid-template-columns: 1fr 1fr; gap: 12px }
-.reset-settings label { display: grid; gap: 4px; font-size: 12px }
-.policy-actions { justify-content: flex-end }
+/* 位置树 */
+.fx-tree { overflow: auto; padding: var(--space-2) 6px; border-right: 1px solid var(--line) }
+.fx-group { display: flex; align-items: center; justify-content: space-between; min-height: 30px; padding: var(--space-1) 2px 0 8px; color: var(--ink-muted); font-size: var(--text-xs) }
+.fx-node { display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: center }
+.fx-node>button:first-child:not(:last-child) { display: grid; place-items: center; width: 18px; height: 30px; color: var(--ink-muted) }
+.fx-node>button:first-child:not(:last-child) .i { width: 12px; height: 12px }
+.fx-node>button[aria-expanded=true] .i { transform: rotate(90deg) }
+.fx-node>.fx-loc:only-child { grid-column: 2 }
+.fx-loc { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 30px; padding: 3px var(--space-2) 3px 6px; border-radius: var(--radius-sm); font-size: var(--text-sm) }
+.fx-loc:hover:not(:disabled) { background: var(--hover) }
+.fx-loc[aria-current] { background: var(--selected) }
+.fx-loc:disabled { color: var(--ink-muted); cursor: default }
+.fx-loc[data-drive] { padding-left: 24px }
+.fx-cap { flex: 1; min-width: 0 }
+.fx-cap>span:first-child { display: flex; align-items: baseline; gap: var(--space-2) }
+.fx [data-over] { background: var(--hover); outline: 2px solid var(--ink-muted); outline-offset: -2px }
 
-@media (max-width: 1100px) {
-  #storage-view { --storage-rail-width: 210px }
-  #storage-view .tool { padding-inline: 6px }
-  #storage-view .pane.split .navcontrols .iconbtn { width: 22px }
-  #storage-view .pane.split .searchbox { max-width: 21% }
-  #storage-view .pane.split :is(.table-head,.filerow) { grid-template-columns: minmax(90px,1fr) 64px }
-  #storage-view .pane.split :is(.col-type,.type) { display: none }
-  .cloud-detail-grid { grid-template-columns: minmax(0,1fr) }
+/* 每一栏：地址、表头、列表、翻页、状态 */
+.fx-panes { display: grid; grid-template-columns: repeat(var(--n, 1), minmax(0, 1fr)); min-width: 0; min-height: 0 }
+.fx-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; container-type: inline-size }
+.fx-pane>* { flex: none }
+.fx-pane+.fx-pane { border-left: 1px solid var(--line-strong) }
+.fx-pane>.note { margin: 0 var(--space-3) var(--space-2) }
+.fx-addr { display: flex; align-items: center; gap: 2px; padding: 6px var(--space-2) }
+.fx-addr>.btn { width: 28px; height: 30px; padding: 0; border-color: transparent; background: transparent }
+.fx-addr>.btn:hover:not(:disabled) { background: var(--hover) }
+.fx-addr>.btn:disabled { opacity: .35 }
+.fx-path { flex: 1; display: flex; align-items: center; min-width: 0; height: 32px; margin: 0 var(--space-1); padding: 0 3px 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); overflow: hidden }
+.fx-path:focus-within:has(input) { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft) }
+.fx-panes[data-two] .fx-pane[data-act] .fx-path { border-color: var(--ink-muted) }
+.fx-path>div { display: flex; align-items: center; flex: 1; min-width: 0; margin-left: 2px; overflow: hidden }
+.fx-path>div>* { display: flex; align-items: center; flex: none }
+.fx-path>div[data-tight]>:last-child { flex: 0 1 auto; min-width: 0 }
+.fx-path>div[data-tight]>:last-child>button { overflow: hidden; text-overflow: ellipsis }
+.fx-path button { height: 24px; padding: 0 6px; border-radius: var(--radius-sm); font-size: var(--text-sm); white-space: nowrap }
+.fx-path button:hover:not(:disabled) { background: var(--hover) }
+.fx-path button:disabled { cursor: default }
+.fx-path input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; background: transparent; font: var(--text-sm) var(--font-mono) }
+.fx-path .i { width: 12px; height: 12px; color: var(--ink-muted) }
+.fx-path>button .i { width: 14px; height: 14px }
+.fx-addr .search { flex: none; width: 190px }
+.fx-head, .fx-row { display: grid; grid-template-columns: minmax(150px, 1fr) 140px 116px 84px; align-items: center; gap: var(--space-3) }
+.fx-head { height: 30px; padding: 0 var(--space-4); border-bottom: 1px solid var(--line); color: var(--ink-secondary); font-size: var(--text-xs); overflow: hidden; scrollbar-gutter: stable }
+.fx-head button { display: flex; align-items: center; gap: var(--space-1); height: 30px }
+.fx-head button:hover { color: var(--ink) }
+.fx-head .i { width: 12px; height: 12px }
+.fx-head [data-desc] .i { transform: rotate(180deg) }
+.fx-head>:last-child, .fx-row>:last-child { justify-content: flex-end; text-align: right }
+.fx-pane>.fx-area { flex: 1; display: grid; min-height: 0 }
+.fx-area>* { grid-area: 1 / 1; min-width: 0; min-height: 0 }
+.fx-list { padding: 3px 6px 12px; outline: 0; overflow: auto; scrollbar-gutter: stable }
+.fx-list:focus-visible:empty { outline: 2px solid var(--accent); outline-offset: -4px }
+.fx-list[data-stale]>* { opacity: .5; pointer-events: none }
+.fx-row { height: 32px; padding: 0 10px; border: 1px solid transparent; border-radius: var(--radius-sm); font-size: var(--text-sm); cursor: default; user-select: none }
+.fx-row>span { color: var(--ink-secondary); font-size: var(--text-xs) }
+.fx-row>.fx-name { display: flex; align-items: center; gap: var(--space-2); min-width: 0; color: var(--ink); font-size: var(--text-sm) }
+:is(.fx-row, .fx-card):hover { background: var(--hover) }
+:is(.fx-row, .fx-card)[aria-selected=true] { background: var(--selected) }
+:is(.fx-row, .fx-card)[data-bad], .fx-row[data-bad]>.fx-name { color: var(--ink-muted) }
+.fx-list:focus-visible>[data-mark] { border-color: var(--ink-muted) }
+.fx-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); align-content: start; gap: var(--space-1); padding: 10px }
+.fx-card { display: grid; justify-items: center; align-content: start; gap: var(--space-1); padding: var(--space-3) 6px var(--space-2); border: 1px solid transparent; border-radius: var(--radius-sm); font-size: var(--text-sm); text-align: center; cursor: default; user-select: none }
+.fx-card>.i { width: 44px; height: 44px; stroke-width: 1 }
+.fx-card>span { max-width: 100%; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden }
+.fx-blank { padding: var(--space-5) var(--space-4); pointer-events: none }
+.fx-blank>* { pointer-events: auto }
+.fx-blank .empty { margin: 0; overflow-wrap: anywhere }
+.fx-late { animation: fx-late .3s }
+@keyframes fx-late { from, to { visibility: hidden } }
+.fx-pager { display: flex; align-items: center; justify-content: center; gap: var(--space-3); height: 40px; border-top: 1px solid var(--line) }
+.fx-foot { display: flex; align-items: center; gap: var(--space-4); height: 28px; padding: 0 var(--space-4); border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden }
+.fx-foot .meter { flex: none; width: 90px }
+.fx-foot>.fx-space { display: flex; align-items: center; gap: var(--space-2) }
+.i.dir { fill: var(--folder); stroke: var(--folder-edge) }
+.dlg .fx-title { justify-content: flex-start; flex-wrap: nowrap; margin: 0; overflow-wrap: anywhere }
+
+#storage-menu { position: fixed; z-index: 30; max-width: 300px; outline: 0 }
+.menu hr { min-height: 0; height: 1px; margin: var(--space-1) 0; padding: 0; border: 0; background: var(--line) }
+.menu button:disabled { color: var(--ink-muted); cursor: default }
+.menu .i { width: 16px; height: 16px }
+
+/* 后台活动 */
+.job-path { margin-bottom: 2px }
+.job .btn { height: 28px; padding: 0 var(--space-2) }
+.job-files { display: grid; gap: 2px; margin-top: var(--space-2); padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); background: var(--surface-subtle); font-size: var(--text-xs); overflow-wrap: anywhere }
+.job-files .line { margin-top: var(--space-1) }
+.activity h3 { margin-top: var(--space-5) }
+.activity h3:first-child { margin-top: 0 }
+
+/* 按每一栏自己的宽度收起列 */
+@container (max-width: 620px) {
+  .fx-head, .fx-row { grid-template-columns: minmax(120px, 1fr) 132px 72px }
+  .fx-head>:nth-child(3), .fx-row>:nth-child(3) { display: none }
+  .fx-addr .search { width: 120px }
 }
-@media (max-width: 700px) {
-  #storage-view, #storage-view.rail-closed { grid-template-columns: 0 minmax(0,1fr) }
-  #storage-view .rail { position: absolute; top: 86px; bottom: 0; left: 0; width: min(256px,80%); z-index: 5; box-shadow: var(--shadow-dialog); grid-area: auto }
-  #storage-panes.split { grid-template-columns: minmax(0,1fr); grid-template-rows: repeat(2,minmax(0,1fr)) }
-  #storage-view .pane+.pane { border-left: 0; border-top: 1px solid var(--line-strong) }
-  #storage-view .navline { padding: 5px; gap: 3px }
-  #storage-view .navcontrols .iconbtn { width: 22px }
-  #storage-view :is(.table-head,.filerow) { grid-template-columns: minmax(75px,1fr) 70px }
-  #storage-view :is(.col-type,.type,.col-modified,.modified) { display: none }
-  #storage-view .transfer { right: 6px; bottom: 6px; max-height: calc(100% - 90px); width: min(400px,calc(100% - 12px)) }
+@container (max-width: 460px) {
+  .fx-addr .search { width: 84px }
+  .fx-addr>[data-extra] { display: none }
 }
-@media (prefers-reduced-motion: reduce) {
-  #storage-view, #storage-view *, #storage-view *::before { transition: none !important; animation: none !important }
+@container (max-width: 400px) {
+  .fx-foot>.fx-space { display: none }
+  .fx-head, .fx-row { grid-template-columns: minmax(0, 1fr) 72px }
+  .fx-head>:nth-child(2), .fx-row>:nth-child(2) { display: none }
+}
+@media (min-width: 641px) { #storage-tree { display: none } }
+@media (max-width: 900px) { .fx { grid-template-columns: 196px minmax(0, 1fr) } }
+@media (max-width: 640px) {
+  .fx { grid-template-columns: minmax(0, 1fr) }
+  .fx-tree { display: none }
+  .fx[data-tree] .fx-tree { display: block; position: absolute; inset: 84px 20% 0 0; z-index: 10; background: var(--raised); box-shadow: var(--shadow-popover) }
+  .fx-panes { grid-template-columns: minmax(0, 1fr); grid-auto-rows: minmax(0, 1fr) }
+  .fx-pane+.fx-pane { border-left: 0; border-top: 1px solid var(--line-strong) }
 }

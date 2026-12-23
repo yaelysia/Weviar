@@ -124,7 +124,7 @@ async function check() {
     const staleInput=stale.execute({kind:'tap',x:10,y:20});
     stale.invalidate();
     replaced.resolve({state:'system_completed',observation});
-    await assert.rejects(staleInput,/设备连接已变化/);
+    await assert.rejects(staleInput,/连接已经变化/);
     assert.equal(stale.target,null);assert.equal(stale.session,null);assert.equal(stale.observation,null);
     console.log('Android control: transform, original receipt, stop and connection invalidation passed.');
 }

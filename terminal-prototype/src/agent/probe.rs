@@ -104,15 +104,19 @@ fn probe(provider: &Path) -> io::Result<bool> {
     }
 }
 
-pub(super) fn identity(provider: &Path) -> [Identity; 4] {
-    let home = env::var_os("CODEX_HOME")
+pub(super) fn home() -> PathBuf {
+    env::var_os("CODEX_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .map(|s| PathBuf::from(s).join(".codex"))
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+pub(super) fn identity(provider: &Path) -> [Identity; 4] {
+    let home = home();
     [
         stamp(provider.to_owned()),
         stamp(home.join("auth.json")),

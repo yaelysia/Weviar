@@ -7,7 +7,7 @@ use std::{env, fs, io::Read, path::Path, time::Duration};
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Settings {
     active: String,
-    revision: String,
+    pub(super) revision: String,
     profiles: Vec<Profile>,
 }
 
@@ -15,18 +15,32 @@ pub(super) struct Settings {
 pub(super) struct Profile {
     id: String,
     name: String,
-    url: String,
-    model: String,
+    pub(super) url: String,
+    pub(super) model: String,
     window: u64,
     max_tokens: u64,
     effort: String,
     pub(super) devices: bool,
     pub(super) projects: bool,
+    #[serde(default)]
+    pub(super) grants: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub(super) memory: bool,
+    #[serde(default)]
+    pub(super) vision: bool,
+    #[serde(default)]
+    pub(super) events: bool,
+    #[serde(default)]
+    pub(super) workers: Vec<String>,
+    #[serde(default)]
+    pub(super) callers: Vec<String>,
+    #[serde(default)]
+    pub(super) prefer_remote: bool,
     key: String,
     use_env_file: bool,
 }
 
-fn nonce() -> Result<String> {
+pub(super) fn nonce() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::getrandom(&mut bytes).map_err(|_| anyhow!("无法生成配置编号"))?;
     Ok(format!("{:032x}", u128::from_le_bytes(bytes)))
@@ -115,12 +129,15 @@ impl Profile {
         };
         Ok(
             json!({"profile":self.id,"url":self.url,"model":self.model,"key":if with_key{self.secret()?}else{String::new()},
-            "window":self.window,"max_tokens":self.max_tokens,"timeout":90,"reads":reads,"effort":self.effort}),
+            "window":self.window,"max_tokens":self.max_tokens,"timeout":90,"reads":reads,"effort":self.effort,
+            "memory":self.memory,"vision":self.vision,"events":self.events,"workers":self.workers,"prefer_remote":self.prefer_remote}),
         )
     }
     fn public(&self) -> Value {
         json!({"id":self.id,"name":self.name,"url":self.url,"model":self.model,"window":self.window,
             "max_tokens":self.max_tokens,"devices":self.devices,"projects":self.projects,"effort":self.effort,
+            "grants":self.grants,"memory":self.memory,"vision":self.vision,"events":self.events,"workers":self.workers,
+            "callers":self.callers,"prefer_remote":self.prefer_remote,
             "has_key":!self.key.is_empty()||self.use_env_file,"env_key":self.use_env_file})
     }
 
@@ -167,7 +184,7 @@ impl Settings {
         if path.try_exists()? {
             return serde_json::from_value(
                 crate::console::read_private(path)
-                    .context("无法读取本机 API 设置，请检查文件权限。")?,
+                    .context("无法读取本机的中控 AI 设置，请检查文件权限。")?,
             )
             .context("本机 API 配置格式无效。");
         }
@@ -244,6 +261,27 @@ impl Settings {
                 "无效的推理强度。"
             );
         }
+        let grants: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(form.get("grants").cloned().unwrap_or_else(|| json!({})))?;
+        ensure!(
+            grants
+                .iter()
+                .all(|(id, mode)| matches!(mode.as_str(), "allow" | "ask")
+                    && super::lookup(id).is_some()),
+            "未知能力或权限类型"
+        );
+        let members = |k: &str| -> Result<Vec<String>> {
+            let ids: Vec<String> =
+                serde_json::from_value(form.get(k).cloned().unwrap_or_else(|| json!([])))?;
+            ensure!(
+                ids.len() <= 32
+                    && ids
+                        .iter()
+                        .all(|id| id.len() == 96 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+                "成员授权标识无效"
+            );
+            Ok(ids)
+        };
         Ok(Profile {
             id: if id.is_empty() { nonce()? } else { id },
             name: if name.is_empty() { model.clone() } else { name },
@@ -254,6 +292,13 @@ impl Settings {
             effort,
             devices: form["devices"] == true,
             projects: form["projects"] == true,
+            grants,
+            memory: form["memory"] == true,
+            vision: form["vision"] == true,
+            events: form["events"] == true,
+            workers: members("workers")?,
+            callers: members("callers")?,
+            prefer_remote: form["prefer_remote"] == true,
             key,
             use_env_file,
         })
@@ -290,7 +335,7 @@ impl Settings {
             serde_json::to_vec(&data)?.len() <= 64 * 1024,
             "配置总大小超过 64 KiB，请清理不用的配置。"
         );
-        crate::console::write_private_record(path, &data).context("无法保存本机 API 设置。")?;
+        crate::console::write_private_record(path, &data).context("无法保存本机的中控 AI 设置。")?;
         Ok(self.public())
     }
     pub(super) fn preview(&self, v: &Value) -> Result<Value> {

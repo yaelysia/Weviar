@@ -1,0 +1,1316 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>织域界面示例</title>
+<!-- 前端界面规范 docs/ui-guide.md 的可点击示例。全部为合成数据，不连接节点，也不发送请求。 -->
+<style>
+/* 1 变量。正式页面迁移前，取值以这里为准。 */
+:root {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+  --font-mono: "SFMono-Regular", Consolas, "Cascadia Mono", "JetBrains Mono", "DejaVu Sans Mono", "Microsoft YaHei UI", monospace;
+  --text-xs: 12px; --text-sm: 13px; --text-base: 14px; --text-lg: 16px; --text-xl: 20px; --text-2xl: 24px;
+  --lh-tight: 1.35; --lh-base: 1.6;
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 24px; --space-6: 32px;
+  --radius-sm: 4px; --radius-md: 8px; --radius-lg: 12px; --radius-xl: 16px; --radius-full: 999px;
+  --mark-claude: #d97757;
+  --control-h: 32px; --row-h: 44px; --bar-h: 52px; --nav-w: 188px; --list-w: 264px; --panel-w: 384px;
+  --dur-fast: 130ms; --dur-mid: 180ms; --ease-out: cubic-bezier(.2, 0, 0, 1);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --canvas: #f3f4f6; --surface: #ffffff; --surface-subtle: #eceef2; --raised: #ffffff; --hover: #eef0f3; --selected: #e2e5ea;
+  --ink: #1b1f26; --ink-secondary: #535a66; --ink-muted: #646b77; --line: #e0e3e8; --line-strong: #c5cad2;
+  --action: #1b1f26; --action-hover: #353b46; --action-text: #ffffff;
+  --accent: #2f4a9e; --accent-soft: #e9edf9; --accent-border: #bfcaea; --accent-fill: #2f4a9e; --accent-fill-hover: #253c84; --accent-ink: #ffffff;
+  --good: #1b7447; --good-bg: #e7f4ec; --warn: #8f5400; --warn-bg: #fcf1dc; --danger: #b3261e; --danger-bg: #fcebe9; --danger-fill: #b3261e; --danger-ink: #ffffff;
+  --thread-1: #a8456b; --thread-2: #1f7a6c; --thread-3: #8f5a2b; --thread-4: #7350a8; --thread-5: #27709a; --thread-6: #66702a; --thread-7: #93508f; --thread-8: #4f6272;
+  --folder: #f3bd4f; --folder-edge: #b07a14; --bar-track: #dfe2e7; --backdrop: rgba(20, 24, 32, .42);
+  --shadow-popover: 0 8px 24px rgba(20, 24, 32, .14); --shadow-dialog: 0 20px 48px rgba(20, 24, 32, .22);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #111317; --surface: #181b20; --surface-subtle: #23272e; --raised: #20242b; --hover: #21252c; --selected: #2d323b;
+  --ink: #e7e9ed; --ink-secondary: #aab1bc; --ink-muted: #929aa6; --line: #2a2f37; --line-strong: #424955;
+  --action: #e7e9ed; --action-hover: #ffffff; --action-text: #14161a;
+  --accent: #9db2f5; --accent-soft: #232b45; --accent-border: #3f4e80; --accent-fill: #4660c2; --accent-fill-hover: #5069cd; --accent-ink: #ffffff;
+  --good: #74cf9d; --good-bg: #17291f; --warn: #e6b250; --warn-bg: #2f2614; --danger: #ff9d94; --danger-bg: #371d1b; --danger-fill: #c03a30; --danger-ink: #ffffff;
+  --thread-1: #e08aa9; --thread-2: #5fc2b0; --thread-3: #d3a071; --thread-4: #b498e0; --thread-5: #74b8de; --thread-6: #b3bf6b; --thread-7: #d396cf; --thread-8: #9db0bf;
+  --folder: #e3ae48; --folder-edge: #8f6a22; --bar-track: #333943; --backdrop: rgba(5, 7, 10, .64);
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, .5); --shadow-dialog: 0 24px 60px rgba(0, 0, 0, .6);
+}
+
+/* 2 基础 */
+* { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent }
+[hidden] { display: none !important }
+body { margin: 0; height: 100vh; height: 100dvh; display: grid; grid-template: minmax(0, 1fr) / var(--nav-w) minmax(0, 1fr); overflow: hidden;
+  background: var(--canvas); color: var(--ink); font: var(--text-base)/var(--lh-base) var(--font-sans); font-variant-numeric: tabular-nums }
+h1, h2, h3, p, ul, ol, dl, dd, pre { margin: 0; padding: 0 }
+ul, ol { list-style: none }
+h1 { font-size: var(--text-xl); line-height: var(--lh-tight); font-weight: 600 }
+h2 { font-size: var(--text-lg); line-height: var(--lh-tight); font-weight: 600 }
+h3 { font-size: var(--text-base); font-weight: 600 }
+b, strong { font-weight: 600 }
+a { color: inherit; text-decoration: none }
+button, input, textarea, select { font: inherit; color: inherit }
+button { padding: 0; border: 0; background: none; text-align: inherit; cursor: pointer }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
+.i { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
+.sub { color: var(--ink-secondary); font-size: var(--text-sm) }
+.meta { color: var(--ink-muted); font-size: var(--text-xs) }
+.mono { font-family: var(--font-mono); font-size: var(--text-xs) }
+.cut { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.grow { flex: 1; min-width: 0 }
+.line { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+.link { text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px }
+.link:hover { text-decoration-color: currentColor }
+
+/* 3 外壳 */
+.nav { display: flex; flex-direction: column; gap: 2px; min-height: 0; padding: var(--space-3) 10px; overflow: auto; border-right: 1px solid var(--line) }
+.brand { display: flex; align-items: baseline; gap: var(--space-2); padding: 2px 10px var(--space-3); font-size: var(--text-lg); font-weight: 600 }
+.brand .meta { font-weight: 400 }
+.nav-ai { display: flex; align-items: center; gap: 10px; padding: 10px; margin-bottom: var(--space-3); border-radius: var(--radius-md); background: var(--accent-soft); color: var(--accent) }
+.nav-ai .i { width: 22px; height: 22px }
+.nav-ai b, .nav-ai small { display: block; line-height: 1.45 }
+.nav-ai small { font-size: var(--text-xs) }
+.nav-ai:hover { background: var(--accent-border) }
+.nav-ai[aria-current=page] { background: var(--accent-fill); color: var(--accent-ink) }
+.nav-item { display: flex; align-items: center; gap: 10px; width: 100%; height: 36px; padding: 0 10px; border-radius: var(--radius-sm); color: var(--ink-secondary) }
+.nav-item:hover { background: var(--hover) }
+.nav-item[aria-current=page], .nav-item[aria-expanded=true] { background: var(--selected); color: var(--ink); font-weight: 600 }
+.count { margin-left: auto; min-width: 20px; padding: 0 6px; border-radius: var(--radius-full); background: var(--selected); color: var(--ink); font-size: var(--text-xs); line-height: 20px; text-align: center; font-weight: 400 }
+.nav-foot { display: grid; gap: 2px; margin-top: auto; padding-top: var(--space-4) }
+.shell { display: grid; grid-template-rows: var(--bar-h) minmax(0, 1fr); min-width: 0; background: var(--surface) }
+.bar { position: relative; display: flex; align-items: center; justify-content: center; gap: var(--space-3); padding: 0 var(--space-4); border-bottom: 1px solid var(--line) }
+.bar-side { display: flex; align-items: center; gap: var(--space-2) }
+.bar-ask { position: relative; flex: 0 1 620px }
+.bar-field { display: flex; align-items: center; gap: var(--space-2); height: 34px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--surface) }
+.bar-field>.i { color: var(--accent) }
+.bar-field input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: transparent; font-size: var(--text-sm) }
+.bar-field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft) }
+kbd { padding: 0 5px; border: 1px solid var(--line); border-radius: var(--radius-sm); color: var(--ink-muted); font: var(--text-xs)/18px var(--font-sans); white-space: nowrap }
+.bar[data-home] { justify-content: space-between }
+.bar[data-home]:not([data-open]) .bar-ask, .bar[data-home][data-open] .bar-side, .bar:not([data-home]) .bar-side { display: none }
+.bar[data-home][data-open] { justify-content: center }
+.stage { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; min-height: 0 }
+#view { min-width: 0; min-height: 0; outline: 0 }
+.scroll { height: 100%; overflow: auto }
+.page { max-width: 1180px; margin: 0 auto; padding: var(--space-5) var(--space-6) 56px }
+.split { display: grid; grid-template-columns: var(--list-w) minmax(0, 1fr); height: 100% }
+.split>.list { min-height: 0; overflow: auto; padding: var(--space-3) 10px; border-right: 1px solid var(--line) }
+.split>.main { min-width: 0; min-height: 0; overflow: auto }
+.side { display: flex; flex-direction: column; width: var(--panel-w); min-height: 0; border-left: 1px solid var(--line); background: var(--surface) }
+.side>header { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4); border-bottom: 1px solid var(--line) }
+.side>.body { flex: 1; min-height: 0; overflow: auto; padding: var(--space-4) }
+.side>.foot { padding: 0 var(--space-4) var(--space-4) }
+
+/* 4 部件 */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--control-h); padding: 0 var(--space-3); border: 1px solid var(--line-strong); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--ink); font-size: var(--text-sm); white-space: nowrap; transition: background-color var(--dur-fast) var(--ease-out) }
+.btn:hover { background: var(--hover) }
+.btn.primary { border-color: var(--action); background: var(--action); color: var(--action-text); font-weight: 600 }
+.btn.primary:hover { background: var(--action-hover) }
+.btn.ai { border-color: var(--accent-fill); background: var(--accent-fill); color: var(--accent-ink); font-weight: 600 }
+.btn.ai:hover { background: var(--accent-fill-hover) }
+.btn.plain { border-color: transparent; background: transparent; color: var(--ink-secondary) }
+.btn.plain:hover { background: var(--hover) }
+.btn.hand { border-color: transparent; background: transparent; color: var(--accent) }
+.btn.hand:hover { background: var(--accent-soft) }
+.btn.danger { border-color: var(--danger-fill); background: var(--danger-fill); color: var(--danger-ink); font-weight: 600 }
+.btn.icon { width: var(--control-h); padding: 0 }
+.btn:disabled { opacity: .5; cursor: default }
+.thread { display: inline-block; flex: none; width: 3px; height: 1.1em; background: var(--c); vertical-align: -.18em }
+.dev { display: inline-block; white-space: nowrap }
+.dev>.thread { margin-right: 6px }
+.state { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-xs); color: var(--ink-secondary); white-space: nowrap }
+.state::before { content: ""; width: 7px; height: 7px; flex: none; border-radius: 50%; border: 1.5px solid var(--ink-muted) }
+.state[data-tone=good]::before { border-color: var(--good); background: var(--good) }
+.state[data-tone=busy]::before { border-color: var(--ink) transparent var(--ink) var(--ink); animation: turn 1.6s linear infinite }
+.state[data-tone=warn] { color: var(--warn) }
+.state[data-tone=warn]::before { border-color: var(--warn); background: var(--warn) }
+.state[data-tone=error] { color: var(--danger) }
+.state[data-tone=error]::before { border-color: var(--danger); background: var(--danger) }
+.item { display: grid; grid-template-columns: 3px minmax(0, 1fr) auto; align-items: center; gap: 2px 10px; width: 100%; padding: 7px 10px 7px 8px; border-radius: var(--radius-sm) }
+.item>.thread { height: 100%; min-height: 34px }
+.item:hover { background: var(--hover) }
+.item[aria-current=page] { background: var(--selected) }
+.item b { font-weight: 400 }
+.item[aria-current=page] b { font-weight: 600 }
+.item[aria-current=page] .meta { color: var(--ink-secondary) }
+.group { padding: var(--space-3) 10px var(--space-1) 8px; color: var(--ink-muted); font-size: var(--text-xs) }
+.head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3) }
+.head>.thread { width: 4px; height: 38px }
+.sect { margin-top: var(--space-5) }
+.sect>.line { margin-bottom: var(--space-2) }
+.tabs { display: flex; gap: var(--space-5); margin-top: var(--space-4); box-shadow: inset 0 -1px var(--line); overflow: auto hidden }
+.tabs>* { padding: var(--space-2) 0; border-bottom: 2px solid transparent; color: var(--ink-secondary); white-space: nowrap }
+.tabs>:hover { color: var(--ink) }
+.tabs>[aria-current=page] { border-bottom-color: var(--ink); color: var(--ink); font-weight: 600 }
+.seg { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 2px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm) }
+.seg>* { padding: 3px 12px; border-radius: 3px; color: var(--ink-secondary); font-size: var(--text-sm) }
+.seg>:hover { background: var(--hover) }
+.seg>[aria-pressed=true], .seg>[aria-current=page] { background: var(--selected); color: var(--ink); font-weight: 600 }
+.row { display: flex; align-items: center; gap: var(--space-3); min-height: var(--row-h); padding: 6px 0; border-top: 1px solid var(--line) }
+.row:last-child { border-bottom: 1px solid var(--line) }
+.row>.grow>p { font-size: var(--text-sm); color: var(--ink-secondary) }
+a.row:hover, .data-table tbody tr:hover { background: var(--hover) }
+.metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-5); margin-top: var(--space-5) }
+.metrics b { display: block; font-size: var(--text-2xl); line-height: 1.4 }
+.meter { display: block; height: 4px; margin: var(--space-1) 0; border-radius: 2px; background: var(--bar-track); overflow: hidden }
+.meter>i { display: block; height: 100%; width: calc(var(--p) * 100%); background: var(--ink-muted) }
+.meter[data-near]>i { background: var(--warn) }
+.near { color: var(--warn) }
+.table-wrap { overflow-x: auto }
+.data-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm) }
+.data-table th { padding: var(--space-2) var(--space-3) var(--space-2) 0; border-bottom: 1px solid var(--line-strong); color: var(--ink-muted); font-size: var(--text-xs); font-weight: 400; text-align: left; white-space: nowrap }
+.data-table td { height: var(--row-h); padding: 4px var(--space-3) 4px 0; border-bottom: 1px solid var(--line) }
+.data-table .num { text-align: right }
+.data-table .meter { width: 72px }
+.facts { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 6px var(--space-3); padding: var(--space-3) 0; font-size: var(--text-sm) }
+.facts dt { color: var(--ink-muted) }
+.facts dd { overflow-wrap: anywhere }
+.fold>summary { display: flex; align-items: center; gap: var(--space-2); min-height: var(--row-h); border-block: 1px solid var(--line); cursor: pointer; list-style: none }
+.fold>summary::after { content: "展开"; margin-left: auto; color: var(--ink-muted); font-size: var(--text-xs) }
+.fold[open]>summary::after { content: "收起" }
+.note { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); margin-top: var(--space-4); padding: 10px var(--space-3); border-radius: var(--radius-sm); background: var(--surface-subtle); font-size: var(--text-sm) }
+.note[data-tone=warn] { background: var(--warn-bg) }
+.note[data-tone=error] { background: var(--danger-bg) }
+.empty { display: grid; justify-items: start; gap: var(--space-2); max-width: 46ch; margin: var(--space-6) 0; color: var(--ink-secondary) }
+.empty b { color: var(--ink); font-size: var(--text-lg) }
+.code { display: block; padding: var(--space-2) var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); font: var(--text-xs)/1.7 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere }
+.field { display: grid; gap: var(--space-1); font-size: var(--text-sm) }
+.field input, .field select, .input { height: var(--control-h); min-width: 0; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--surface) }
+.switch { position: relative; flex: none; width: 40px; height: 24px; border-radius: var(--radius-full); background: var(--line-strong); transition: background-color var(--dur-fast) }
+.switch::after { content: ""; position: absolute; top: 4px; left: 4px; width: 16px; height: 16px; border-radius: 50%; background: var(--surface); transition: transform var(--dur-fast) var(--ease-out) }
+.switch[aria-checked=true] { background: var(--action) }
+.switch[aria-checked=true]::after { transform: translateX(16px) }
+.menu { position: absolute; z-index: 20; min-width: 180px; padding: var(--space-1); border: 1px solid var(--line-strong); border-radius: var(--radius-md); background: var(--raised); box-shadow: var(--shadow-popover) }
+.menu>* { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 34px; padding: 5px 10px; border-radius: var(--radius-sm); font-size: var(--text-sm) }
+.menu>:hover, .menu>[aria-selected=true] { background: var(--hover) }
+.menu>[data-ai] { color: var(--accent) }
+.bar-ask>.menu { top: calc(100% + 4px); left: 0; right: 0 }
+.more { position: relative }
+.more>summary { list-style: none }
+.more>.menu { top: calc(100% + 4px); right: 0 }
+.dlg { width: min(440px, calc(100vw - 32px)); padding: var(--space-5); border: 1px solid var(--line-strong); border-radius: var(--radius-lg); background: var(--raised); color: var(--ink); box-shadow: var(--shadow-dialog) }
+.dlg::backdrop { background: var(--backdrop) }
+.dlg form { display: grid; gap: var(--space-3) }
+.dlg .line { justify-content: flex-end; margin-top: var(--space-2) }
+#toast { position: fixed; left: 50%; top: calc(var(--bar-h) + 12px); z-index: 30; padding: var(--space-2) var(--space-4); border-radius: var(--radius-sm); background: var(--action); color: var(--action-text); font-size: var(--text-sm); transform: translateX(-50%); box-shadow: var(--shadow-popover) }
+#toast:empty { display: none }
+
+@keyframes turn { to { transform: rotate(1turn) } }
+
+/* 5 中控与会话 */
+.composer { border: 1px solid var(--line-strong); border-radius: var(--radius-xl); background: var(--raised); transition: border-color var(--dur-fast) }
+.composer:focus-within { border-color: var(--ink-muted) }
+.composer textarea { display: block; width: 100%; padding: 14px var(--space-4) var(--space-1); border: 0; outline: 0; background: transparent; resize: none; field-sizing: content; min-height: 66px; max-height: 34vh }
+.composer textarea::placeholder { color: var(--ink-muted) }
+.composer-foot { display: flex; align-items: center; gap: 2px; padding: var(--space-1) var(--space-2) var(--space-2) }
+.composer-foot>.btn { border-radius: var(--radius-full) }
+.composer-foot .btn.plain { min-width: 0; padding: 0 var(--space-3) }
+.tool { display: inline-flex; flex: none; align-items: center; gap: 6px; max-width: 100%; height: 28px; padding: 0 var(--space-2); border-radius: var(--radius-md); color: var(--ink-secondary); font-size: var(--text-sm); white-space: nowrap; transition: background-color var(--dur-fast) }
+.tool:hover:not(:disabled), .tool[aria-expanded=true] { background: var(--selected) }
+.tool:disabled { opacity: .5; cursor: default }
+.tool>.i { width: 16px; height: 16px }
+.tool>b { color: var(--ink); font-weight: 400 }
+.tool.hand { color: var(--accent) }
+.tool.hand:hover { background: var(--accent-soft) }
+.send { display: grid; flex: none; place-items: center; width: 32px; height: 32px; margin-left: var(--space-1); border-radius: 50%; background: var(--action); color: var(--action-text); transition: background-color var(--dur-fast), color var(--dur-fast) }
+.send:hover { background: var(--action-hover) }
+.send>.i { width: 17px; height: 17px; stroke-width: 2.1 }
+.send[data-ai] { background: var(--accent-fill); color: var(--accent-ink) }
+.send[data-ai]:hover { background: var(--accent-fill-hover) }
+.send:is(:disabled, [data-empty]) { background: var(--selected); color: var(--ink-muted); cursor: default }
+.mark { width: 16px; height: 16px; flex: none; fill: currentColor }
+.mark[data-agent=claude] { color: var(--mark-claude) }
+.lead { margin-bottom: var(--space-4); font-size: var(--text-2xl) }
+.weave { margin-top: 28px; container-type: inline-size }
+.weave-head, .weft, .warps { --cols: minmax(230px, 320px) repeat(var(--n), minmax(0, 1fr)) 92px; display: grid; grid-template-columns: var(--cols) }
+.weave-head { align-items: end; padding-bottom: var(--space-2) }
+.weave-head>.meta { padding: 0 var(--space-2) 6px }
+.warp-head { display: grid; justify-items: center; min-width: 0; padding: 6px 2px; border-radius: var(--radius-sm); text-align: center }
+.warp-head:hover { background: var(--hover) }
+.warp-head b { max-width: 100% }
+.warp-head .meta { white-space: nowrap }
+.weave-body { position: relative }
+.warps { position: absolute; inset: 0; z-index: 1; pointer-events: none }
+.warps>i { justify-self: center; width: 2px; background: color-mix(in srgb, var(--c) 55%, var(--surface)) }
+.warps>i[data-off] { background: repeating-linear-gradient(var(--line-strong) 0 4px, transparent 4px 9px) }
+.weft { min-height: 58px; border-radius: var(--radius-sm) }
+.weft:hover { background: var(--hover) }
+.weft-label { position: relative; z-index: 2; min-width: 0; padding: 9px var(--space-3) 9px var(--space-2) }
+.weft-label .cut { display: block }
+.weft-label .line { margin-top: var(--space-2) }
+.pick { grid-row: 1; align-self: start; height: 2px; margin-top: 19px; background: var(--line-strong) }
+.pick[data-ai] { background: var(--accent) }
+.knot { position: relative; z-index: 2; grid-row: 1; align-self: start; justify-self: center; width: 14px; height: 14px; margin-top: 13px; border-radius: 4px; background: var(--c); box-shadow: 0 0 0 3px var(--surface) }
+.knot[data-open] { border: 3px solid var(--c); background: var(--surface) }
+.weft>.state { grid-row: 1; grid-column: -2; align-self: start; justify-self: end; padding: 10px var(--space-2) 0 0 }
+.strand { position: relative; height: 4px; border-radius: 2px; background: var(--bar-track); overflow: hidden }
+.strand>i { position: absolute; inset: 0 auto 0 0; width: calc(var(--p) * 100%); background: var(--c); transition: width var(--dur-mid) linear }
+.strand[data-rev]>i { inset: 0 0 0 auto }
+.weft .strand { z-index: 1; grid-row: 1; align-self: start; margin-top: 18px }
+.weft-devs { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+.talk { max-width: 780px; margin: 0 auto; padding: var(--space-5) var(--space-6) }
+.talk-wrap { display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr); height: 100% }
+.talk-head { padding: var(--space-3) var(--space-5); border-bottom: 1px solid var(--line) }
+.talk-foot { padding: 0 var(--space-6) var(--space-4) }
+.talk-foot>* { max-width: 716px; margin: 0 auto }
+.said { margin-top: var(--space-5) }
+.latest { position: absolute; left: 50%; bottom: calc(100% + 8px); transform: translateX(-50%); border-radius: var(--radius-full); background: var(--raised); box-shadow: var(--shadow-popover) }
+.said:first-child { margin-top: 0 }
+.said>p+p, .said>*+.data-table, .said>*+.line { margin-top: var(--space-2) }
+.said[data-me] { width: fit-content; max-width: 88%; margin-left: auto; padding: 10px var(--space-4); border-radius: var(--radius-md); background: var(--surface-subtle) }
+.who { display: flex; align-items: center; gap: 6px; margin-bottom: 2px; font-size: var(--text-xs); color: var(--ink-muted) }
+.who[data-ai] { color: var(--accent); font-weight: 600 }
+.who .i { width: 15px; height: 15px }
+.steps { margin: var(--space-3) 0 }
+.step { display: grid; grid-template-columns: calc(var(--n) * 22px + 4px) minmax(0, 1fr) auto; gap: var(--space-3) }
+.step-graph { position: relative }
+.step-graph>i { position: absolute }
+.step-graph>.warp { top: 0; bottom: 0; left: calc(var(--k) * 22px + 10px); z-index: 1; width: 2px; background: color-mix(in srgb, var(--c) 55%, var(--surface)) }
+.step-graph>.go { top: 17px; left: calc(var(--a) * 22px + 11px); width: calc((var(--b) - var(--a)) * 22px); height: 2px; background: var(--c) }
+.step-graph>.dot { top: 12px; left: calc(var(--k) * 22px + 5px); z-index: 2; width: 12px; height: 12px; border-radius: 4px; background: var(--c); box-shadow: 0 0 0 2px var(--surface) }
+.step-graph>.dot[data-open] { border: 3px solid var(--c); background: var(--surface) }
+.step>div, .step>.meta { padding: 7px 0 }
+.step summary { cursor: pointer }
+.step .code { margin: 6px 0 }
+.ask { display: grid; gap: var(--space-2); margin-top: var(--space-4); padding: var(--space-3) var(--space-4) var(--space-4); border: 1px solid var(--line-strong); border-radius: var(--radius-md) }
+.ask[data-ai] { border-color: var(--accent-border); background: var(--accent-soft) }
+.job { padding: var(--space-3) 0; border-top: 1px solid var(--line) }
+.job:first-of-type { border-top: 0 }
+.job-ends { display: grid; grid-template-columns: auto minmax(40px, 1fr) auto; align-items: center; gap: 10px; margin: 6px 0; font-size: var(--text-sm) }
+
+/* 6 会话：输入区的弹出面板和工作区。贴着打开它的按钮，正式页面由脚本计算位置 */
+.composer-wrap { position: relative }
+.tags { display: flex; flex-wrap: wrap; gap: 6px; padding: var(--space-3) var(--space-3) 0 }
+.composer .note { margin: var(--space-3) var(--space-3) 0 }
+.under { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 6px var(--space-2) 0 }
+.under>.tool:not(.hand) { color: var(--ink-secondary) }
+.under>.tool>.cut { max-width: 320px }
+.under-note { display: inline-flex; align-items: center; gap: 5px; padding: 0 var(--space-2); color: var(--ink-muted); font-size: var(--text-sm) }
+.under-note>.i { width: 14px; height: 14px }
+.ring { width: 16px; height: 16px; fill: none; stroke: var(--bar-track); stroke-width: 3 }
+.ring>:last-child { stroke: currentColor; stroke-linecap: round; transform: rotate(-90deg); transform-origin: center }
+
+/* 弹出面板：贴着打开它的按钮，位置由脚本算 */
+.chooser { position: absolute; z-index: 20; display: grid; grid-template-rows: minmax(0, 1fr); max-width: 100%; border: 1px solid var(--line-strong); border-radius: var(--radius-lg); background: var(--raised); box-shadow: var(--shadow-popover); overflow: hidden }
+.chooser[data-kind=add] { width: 230px }
+.chooser[data-kind=can] { width: 330px }
+.chooser[data-kind=who] { width: 456px; height: 358px }
+.chooser[data-kind=who][data-rail] { width: 504px }
+.chooser[data-kind=place] { width: 600px; height: 374px }
+.opt { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 34px; padding: var(--space-1) 10px; border-radius: var(--radius-md); font-size: var(--text-base); line-height: 1.45 }
+.opt:hover:not(:disabled), .opt:focus-visible { outline: 0; background: var(--selected) }
+.opt:focus-visible { box-shadow: inset 0 0 0 1px var(--line-strong) }
+.opt:disabled { color: var(--ink-muted); cursor: default }
+.opt>.i { width: 16px; height: 16px; color: var(--ink-secondary) }
+.opt>.i.on { color: var(--ink) }
+.opt>.grow { overflow-wrap: anywhere }
+.opt>.thread { align-self: stretch; height: auto; margin: 3px 0 }
+.opt .meta { line-height: 1.5 }
+.pop-list { min-height: 0; padding: 6px; overflow: auto }
+.pop-list>.meta { padding: 6px 10px 4px }
+.pop-list .group { padding: var(--space-2) 10px var(--space-1) }
+.pop-find { display: flex; align-items: center; gap: var(--space-2); height: 42px; margin: 0 var(--space-3); padding: 0 4px; border-bottom: 1px solid var(--line) }
+.pop-find:focus-within { border-bottom-color: var(--accent) }
+.pop-find>.i { width: 15px; height: 15px; color: var(--ink-muted) }
+.pop-find input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; background: transparent; font-size: var(--text-base) }
+.pop-col { display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr); min-width: 0; min-height: 0 }
+.pop-col>footer { padding: var(--space-2) var(--space-4); border-top: 1px solid var(--line) }
+.pop-none { padding: 10px }
+.pop-two { display: grid; grid-template-columns: 164px minmax(0, 1fr); min-height: 0 }
+.pop-two>nav { padding: 6px; border-right: 1px solid var(--line); overflow: auto }
+.pop-two>nav .opt { font-size: var(--text-sm) }
+.pop-two>nav .opt[aria-current=true] { background: var(--selected) }
+.pop-short { max-height: 320px }
+
+/* 模型在左，思考强度在右，下面是额度 */
+.models { display: grid; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr) 176px; min-height: 0 }
+.models[data-rail] { grid-template-columns: 48px minmax(0, 1fr) 176px }
+.models>nav { display: grid; align-content: start; gap: 2px; padding: var(--space-2) 7px; border-right: 1px solid var(--line) }
+.models>nav .opt { position: relative; justify-content: center; width: 34px; padding: 0 }
+.models>nav .opt[aria-current=true] { background: var(--selected) }
+.models>nav .opt:disabled { opacity: .4 }
+.models>nav .mark { width: 18px; height: 18px }
+.levels { border-left: 1px solid var(--line) }
+.levels>header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); height: 42px; margin: 0 var(--space-3); padding: 0 4px; border-bottom: 1px solid var(--line); color: var(--ink-muted); font-size: var(--text-sm); white-space: nowrap }
+.models>footer { grid-column: 1 / -1; display: flex; align-items: center; gap: var(--space-4); min-height: 38px; padding: 4px 6px 4px var(--space-4); border-top: 1px solid var(--line); color: var(--ink-muted); font-size: var(--text-xs) }
+.models>footer>.tool { width: 28px; padding: 0; justify-content: center }
+.fold-mark { transition: transform var(--dur-fast) }
+[aria-expanded=true]>.fold-mark { transform: rotate(90deg) }
+
+/* 新建：输入框居中，下面是最近用过的组合 */
+.fresh { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); min-height: 100%; padding: var(--space-5) var(--space-6) }
+.fresh>.list-back { position: absolute; top: var(--space-3); left: var(--space-3) }
+.fresh-mid { align-self: center; width: min(716px, 100%); margin: 0 auto; padding-bottom: 8vh }
+.fresh-mid>h1 { margin-bottom: var(--space-5); font-size: var(--text-2xl); font-weight: 400; text-align: center; overflow-wrap: anywhere }
+.tag { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 4px 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius-full); font-size: var(--text-xs) }
+.tag>button { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50% }
+.tag>button:hover { background: var(--hover) }
+.tag .i { width: 12px; height: 12px }
+.chooser { bottom: 48px }
+.composer-wrap[data-under] .chooser { bottom: 82px }
+.composer-wrap[data-under] .chooser[data-kind=place] { bottom: 38px }
+.chooser[data-kind=can] { left: 38px }
+.chooser[data-kind=who] { right: 44px }
+.where-at { display: inline-flex; align-items: center; gap: 5px; min-width: 0; color: var(--ink-secondary) }
+.where-at>.i { width: 14px; height: 14px; color: var(--ink-muted) }
+.item-at>.mark { width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px }
+.recent-list { margin-top: var(--space-5) }
+.recent { display: grid; grid-template-columns: 16px minmax(80px, 1fr) minmax(0, .8fr) minmax(0, 1.6fr); min-height: 38px; padding-inline: var(--space-3); font-size: var(--text-sm) }
+.quota { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; align-items: center; gap: 2px var(--space-3); font-size: var(--text-xs); color: var(--ink-secondary) }
+.search { display: flex; align-items: center; gap: var(--space-2); height: var(--control-h); padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm) }
+.search>.i { width: 15px; height: 15px; color: var(--ink-muted) }
+.search input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: transparent; font-size: var(--text-sm) }
+.search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft) }
+.recent-at { display: flex; gap: 10px; width: 230px }
+.list-head { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); padding: 0 4px var(--space-1) }
+.filter { position: absolute; z-index: 15; top: 100%; left: 4px; right: 4px; max-height: 60vh; overflow: auto; padding: var(--space-3); border: 1px solid var(--line-strong); border-radius: var(--radius-md); background: var(--raised); box-shadow: var(--shadow-popover) }
+.filter h3 { margin: var(--space-3) 0 var(--space-1); font-size: var(--text-xs); font-weight: 400; color: var(--ink-muted) }
+.filter h3:first-child { margin-top: 0 }
+.check { display: flex; align-items: center; gap: var(--space-2); min-height: 28px; font-size: var(--text-sm) }
+.check input { width: 16px; height: 16px; margin: 0; accent-color: var(--action) }
+.diff { margin-top: var(--space-2); border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: auto; font: var(--text-xs)/1.7 var(--font-mono); white-space: pre }
+.diff span { display: block; padding: 0 var(--space-3) }
+.diff [data-d="+"] { background: var(--good-bg); color: var(--good) }
+.diff [data-d="-"] { background: var(--danger-bg); color: var(--danger) }
+.plus { color: var(--good) }
+.minus { color: var(--danger) }
+
+/* 7 文件：资源管理器的布局和操作习惯 */
+.fx { display: grid; grid-template: 40px 44px minmax(0, 1fr) / 236px minmax(0, 1fr); height: 100% }
+.fx-tabs { grid-column: 1 / -1; display: flex; align-items: end; gap: 2px; padding: 0 var(--space-2); border-bottom: 1px solid var(--line); background: var(--canvas); overflow-x: auto; scrollbar-width: none }
+.fx-tab { display: flex; align-items: center; min-width: 140px; max-width: 230px; height: 34px; padding-right: 5px; border-radius: var(--radius-md) var(--radius-md) 0 0; color: var(--ink-secondary) }
+.fx-tab:hover { background: var(--hover) }
+.fx-tab[data-on] { background: var(--surface); color: var(--ink); box-shadow: 0 1px var(--surface) }
+.fx-tab>button:first-child { display: flex; align-items: center; gap: var(--space-2); flex: 1; min-width: 0; height: 100%; padding: 0 var(--space-1) 0 var(--space-3); font-size: var(--text-sm) }
+.fx-x { display: grid; place-items: center; width: 24px; height: 24px; flex: none; border-radius: var(--radius-sm); color: var(--ink-muted) }
+.fx-x:hover { background: var(--selected) }
+.fx-x .i { width: 14px; height: 14px }
+.fx-bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 2px; padding: 0 var(--space-2); border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none }
+.fx-bar .btn { height: 30px; padding: 0 10px; border-color: transparent; background: transparent }
+.fx-bar .btn:hover:not(:disabled), .fx-bar .btn[aria-pressed=true] { background: var(--selected) }
+.fx-bar .btn:disabled { opacity: .42 }
+.fx-bar>i { width: 1px; height: 20px; margin: 0 6px; flex: none; background: var(--line) }
+.fx-tree { overflow: auto; padding: var(--space-2) 6px; border-right: 1px solid var(--line) }
+.fx-node { display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: center }
+.fx-node>button:first-child { display: grid; place-items: center; width: 18px; height: 30px; color: var(--ink-muted) }
+.fx-node>button:first-child .i { width: 12px; height: 12px }
+.fx-node>button:first-child[aria-expanded=true] .i { transform: rotate(90deg) }
+.fx-loc { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 30px; padding: 3px var(--space-2) 3px 6px; border-radius: var(--radius-sm); font-size: var(--text-sm) }
+.fx-loc:hover, [data-over] { background: var(--hover) }
+.fx-loc[aria-current] { background: var(--selected) }
+.fx-loc[data-drive] { padding-left: 24px }
+.fx-loc .meter { width: 100% }
+[data-over] { outline: 2px solid var(--ink-muted); outline-offset: -2px }
+.fx-panes { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); min-width: 0; min-height: 0 }
+.fx-pane { display: grid; grid-template: auto auto minmax(0, 1fr) auto / minmax(0, 1fr); min-width: 0; min-height: 0; container-type: inline-size }
+.fx-pane+.fx-pane { border-left: 1px solid var(--line-strong) }
+.fx-addr { display: flex; align-items: center; gap: 2px; padding: 6px var(--space-2) }
+.fx-addr>.btn { width: 28px; height: 30px; padding: 0; border-color: transparent; background: transparent }
+.fx-addr>.btn:disabled { opacity: .35 }
+.fx-path { flex: 1; display: flex; align-items: center; min-width: 0; height: 32px; margin: 0 var(--space-1); padding: 0 3px 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); overflow: hidden }
+.fx-panes[data-two] .fx-pane[data-act] .fx-path { border-color: var(--ink-muted) }
+.fx-path>div { display: flex; align-items: center; justify-content: flex-end; flex: 1; min-width: 0; overflow: hidden }
+.fx-path>div>* { flex: none }
+.fx-path>div>:last-child { margin-right: auto }
+.fx-path button { height: 24px; padding: 0 6px; border-radius: var(--radius-sm); font-size: var(--text-sm); white-space: nowrap }
+.fx-path button:hover { background: var(--hover) }
+.fx-path input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: transparent; font: var(--text-sm) var(--font-mono) }
+.fx-path>div>.i { width: 12px; height: 12px; color: var(--ink-muted) }
+.fx-addr .search { width: 190px }
+.fx-head, .fx-row { display: grid; grid-template-columns: minmax(150px, 1fr) 140px 116px 84px; align-items: center; gap: var(--space-3); padding: 0 var(--space-4) }
+.fx-head { height: 30px; border-bottom: 1px solid var(--line); color: var(--ink-secondary); font-size: var(--text-xs) }
+.fx-head button { display: flex; align-items: center; gap: var(--space-1); height: 100% }
+.fx-head button:last-child, .fx-row>:last-child { justify-content: flex-end; text-align: right }
+.fx-head .i { width: 12px; height: 12px }
+.fx-head [data-desc] .i { transform: rotate(180deg) }
+.fx-list { overflow: auto; padding: 3px 6px 12px; outline: 0 }
+.fx-row { height: 32px; padding: 0 10px; border: 1px solid transparent; border-radius: var(--radius-sm); font-size: var(--text-sm); cursor: default; user-select: none }
+.fx-row>span { color: var(--ink-secondary); font-size: var(--text-xs) }
+.fx-row>.fx-name { display: flex; align-items: center; gap: var(--space-2); color: var(--ink); font-size: var(--text-sm) }
+.fx-row:hover, .fx-card:hover { background: var(--hover) }
+.fx-row[aria-selected=true], .fx-card[aria-selected=true] { background: var(--selected) }
+.fx-list:focus-visible [data-mark] { border-color: var(--ink-muted) }
+.fx-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: var(--space-1); padding: var(--space-1) }
+.fx-card { display: grid; justify-items: center; gap: var(--space-1); padding: var(--space-3) 6px var(--space-2); border: 1px solid transparent; border-radius: var(--radius-sm); font-size: var(--text-sm); text-align: center; cursor: default; user-select: none }
+.fx-card .i { width: 44px; height: 44px; stroke-width: 1 }
+.fx-card span { max-width: 100%; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden }
+.fx-foot { display: flex; align-items: center; gap: var(--space-4); height: 28px; padding: 0 var(--space-4); border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden }
+.fx-foot .meter { width: 90px }
+.i.dir { fill: var(--folder); stroke: var(--folder-edge) }
+#fx-menu { position: fixed; z-index: 30 }
+.menu hr { min-height: 0; height: 1px; margin: var(--space-1) 0; padding: 0; border: 0; background: var(--line) }
+.menu button:disabled { color: var(--ink-muted); cursor: default }
+.limits { display: grid; grid-template-columns: auto repeat(3, minmax(0, 1fr)); align-items: center; gap: var(--space-2); font-size: var(--text-sm) }
+@container (max-width: 620px) { .fx-head, .fx-row { grid-template-columns: minmax(120px, 1fr) 132px 72px } .fx-head :nth-child(3), .fx-row>:nth-child(3) { display: none } .fx-addr .search { width: 120px } }
+@container (max-width: 400px) { .fx-addr .search { width: 72px } .fx-addr>[data-fx=fwd], .fx-addr>[data-fx=refresh] { display: none } .fx-foot .meter, .fx-foot>:last-child:not(.grow) { display: none } .fx-head, .fx-row { grid-template-columns: minmax(0, 1fr) 72px } .fx-head :nth-child(2), .fx-row>:nth-child(2) { display: none } }
+
+/* 8 变量与部件页 */
+.swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: var(--space-3); margin-top: var(--space-3) }
+.swatch>i { display: block; height: 40px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--v) }
+.two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-5) }
+
+/* 9 窄屏：只使用这三个断点 */
+@container (max-width: 1000px) {
+  .warp-head .meta { display: none }
+}
+@container (max-width: 800px) {
+  .weave-head, .warps, .pick, .knot, .weft .strand { display: none }
+  .weft { display: block; border-bottom: 1px solid var(--line) }
+  .weft>.state { position: absolute; top: 0; right: 0; padding-top: 10px }
+  .weft { position: relative }
+  .weft-label { padding-right: 88px }
+  .weft-devs { position: static; display: flex; width: auto; height: auto; clip-path: none; flex-wrap: wrap; gap: var(--space-1) var(--space-3); margin-top: var(--space-1); font-size: var(--text-xs) }
+}
+@media (max-width: 1200px) {
+  .side { position: absolute; inset: 0 0 0 auto; z-index: 10; width: min(var(--panel-w), 100%); box-shadow: var(--shadow-popover) }
+}
+@media (min-width: 641px) { [data-fx=tree] { display: none !important } }
+@media (max-width: 900px) {
+  :root { --nav-w: 60px; --list-w: 252px }
+  .fx { grid-template-columns: 196px minmax(0, 1fr) }
+  .brand, .nav-ai span, .nav-item span:not(.count) { display: none }
+  .nav-ai, .nav-item { position: relative; justify-content: center; padding-inline: 0 }
+  .nav-ai { height: 44px }
+  .nav .count { position: absolute; top: 0; right: 0; margin: 0 }
+  .page, .talk { padding-inline: var(--space-4) }
+  .talk-foot { padding-inline: var(--space-4) }
+  .metrics { gap: var(--space-4) }
+}
+@media (max-width: 640px) {
+  body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto }
+  .nav { order: 2; flex-direction: row; justify-content: space-between; padding: var(--space-1) var(--space-2); border: 0; border-top: 1px solid var(--line) }
+  .nav-ai { width: 44px; margin: 0 }
+  .nav>div:not(.brand), .nav-foot { display: contents }
+  .nav-item { width: 40px; height: 44px }
+  .nav-item[data-wide], .bar kbd, .row>.wide { display: none }
+  .split { grid-template-columns: minmax(0, 1fr) }
+  .split[data-detail]>.list, .split:not([data-detail])>.main { display: none }
+  .two, .metrics { grid-template-columns: minmax(0, 1fr) }
+  .talk-head>.grow { flex-basis: 100% }
+  .pop-two { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) }
+  .pop-two>nav { display: flex; border-right: 0; border-bottom: 1px solid var(--line) }
+  .pop-two>nav .opt { width: auto; white-space: nowrap }
+  .pop-two>nav .group { display: none }
+  .chooser { left: 0 !important; right: 0 !important; width: 100% !important }
+  .models, .models[data-rail] { grid-template: minmax(0, 1fr) auto auto / minmax(0, 1fr) }
+  .chooser[data-kind=who] { height: 460px }
+  .models[data-rail] { grid-template-columns: 48px minmax(0, 1fr) }
+  .levels { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--line) }
+  .levels>header { display: none }
+  .levels>.pop-list { display: flex; flex-wrap: wrap; gap: 2px }
+  .levels .opt { gap: 4px; min-height: 32px; font-size: var(--text-sm) }
+  .levels .opt br { display: none }
+  .levels .opt { width: auto }
+  .levels .opt .meta { display: none }
+  .fresh { padding-inline: var(--space-4) }
+  .recent { grid-template-columns: 16px minmax(0, 1fr) auto }
+  .recent>:last-child { display: none }
+  .fx { grid-template-columns: minmax(0, 1fr) }
+  .fx-tree { display: none }
+  .fx[data-tree] .fx-tree { display: block; position: absolute; inset: 137px 20% 0 0; z-index: 10; background: var(--raised); box-shadow: var(--shadow-popover) }
+  .fx-panes { grid-template-columns: minmax(0, 1fr) }
+  .fx-pane+.fx-pane { border-left: 0; border-top: 1px solid var(--line-strong) }
+  .limits { grid-template-columns: auto repeat(3, minmax(0, 1fr)) }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important } }
+</style>
+</head>
+<body>
+<svg hidden aria-hidden="true"><defs>
+<symbol id="i-weave" viewBox="0 0 24 24"><path d="M8 3v10.5M8 18.5V21M16 3v2.5M16 10.5V21M3 8h2.5M10.5 8H21M3 16h10.5M18.5 16H21"/></symbol>
+<symbol id="i-device" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8.5 20h7M12 16v4"/></symbol>
+<symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11h-9.5L6 19.5V16H4Z"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2.5 2.5h8A1.5 1.5 0 0 1 21 9v8.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5Z"/></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6ZM14 3v4h4"/></symbol>
+<symbol id="i-project" viewBox="0 0 24 24"><path d="m12 3 9 4.5-9 4.5-9-4.5ZM3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5"/></symbol>
+<symbol id="i-mail" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="1.5"/><path d="m3.5 6.5 8.5 6.5 8.5-6.5"/></symbol>
+<symbol id="i-flow" viewBox="0 0 24 24"><path d="M4 8h15l-3.5-3.5M20 16H5l3.5 3.5"/></symbol>
+<symbol id="i-tune" viewBox="0 0 24 24"><path d="M4 7h8M18 7h2M4 17h2M12 17h8"/><circle cx="15" cy="7" r="2.5"/><circle cx="9" cy="17" r="2.5"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="2.6"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+<symbol id="i-back" viewBox="0 0 24 24"><path d="m14.5 6-6 6 6 6"/></symbol>
+<symbol id="i-clip" viewBox="0 0 24 24"><path d="m20 11-8.5 8.5a5.3 5.3 0 0 1-7.5-7.5l8.3-8.3a3.5 3.5 0 0 1 5 5l-8.2 8.2a1.8 1.8 0 0 1-2.5-2.5l7.3-7.3"/></symbol>
+<symbol id="i-parts" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9.5 6 6 6-6"/></symbol>
+<symbol id="i-next" viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6"/></symbol>
+<symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5.5M6 11l6-6 6 6"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 7.5v4.8h-4.8"/><path d="M19 12a7.2 7.2 0 1 1-2-5.2l2.4 2.4"/></symbol>
+<symbol id="i-pen" viewBox="0 0 24 24"><path d="m5 19 1-4L16 5l3 3L9 18Z"/></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="12" rx="1.5"/><path d="M15.500 5.500V5A1.500 1.500 0 0 0 14 3.500H6A1.500 1.500 0 0 0 4.500 5v9A1.500 1.500 0 0 0 6 15.500"/></symbol>
+<symbol id="i-paste" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="16" rx="1.5"/><path d="M9 5V3.500h6V5M9 11h6M9 15h4"/></symbol>
+<symbol id="i-sort" viewBox="0 0 24 24"><path d="M8 5v14l-3.500-3.500M8 19l3.500-3.500M16 19V5l-3.500 3.500M16 5l3.500 3.500"/></symbol>
+<symbol id="i-rows" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+<symbol id="i-split" viewBox="0 0 24 24"><rect x="3.500" y="5" width="17" height="14" rx="1.5"/><path d="M12 5v14"/></symbol>
+<symbol id="i-drive" viewBox="0 0 24 24"><rect x="3.500" y="13" width="17" height="6.500" rx="1.5"/><path d="M5 13 7.500 5h9L19 13M16.500 16.300h.5"/></symbol>
+<symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18.500a4 4 0 0 1-.6-7.950A5.500 5.500 0 0 1 17 9.700a4.400 4.400 0 0 1 .3 8.800Z"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.500 4.500 4.500L19 7.500"/></symbol>
+<symbol id="i-image" viewBox="0 0 24 24"><rect x="4" y="4.500" width="16" height="15" rx="1.5"/><circle cx="9" cy="9.500" r="1.500"/><path d="m4.500 17.500 5-4.500 3.500 3 3-2.500 3.500 3"/></symbol>
+<symbol id="i-code" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6ZM14 3v4h4M10.500 11.500 8.500 14l2 2.500M13.500 11.500l2 2.500-2 2.500"/></symbol>
+<symbol id="i-text" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6ZM14 3v4h4M9 11.500h6M9 14.500h6M9 17.500h3.500"/></symbol>
+<symbol id="i-table" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6ZM14 3v4h4M8.500 11.500h7v6.500h-7ZM8.500 14.700h7M12 11.500V18"/></symbol>
+<symbol id="i-zip" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6ZM14 3v4h4M10 5h2M10 8h2M10 11h2v4h-2Z"/></symbol>
+<symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.500" width="14" height="9.500" rx="2"/><path d="M8.500 10.500V8a3.500 3.500 0 0 1 7 0v2.500"/></symbol>
+<symbol id="i-plan" viewBox="0 0 24 24"><path d="M9.500 6.500H20M9.500 12H20M9.500 17.500H20M4.500 6.500h.01M4.500 12h.01M4.500 17.500h.01"/></symbol>
+<symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.500 12S6 5.500 12 5.500 21.500 12 21.500 12 18 18.500 12 18.500 2.500 12 2.500 12Z"/><circle cx="12" cy="12" r="2.800"/></symbol>
+<symbol id="i-spark" viewBox="0 0 24 24"><path d="M10.500 5 12.300 10.200 17.500 12l-5.200 1.800L10.500 19l-1.800-5.200L3.500 12l5.200-1.800ZM18.500 3.500v4M16.500 5.500h4M18.500 17v3.500M16.750 18.750h3.500"/></symbol>
+<symbol id="i-term" viewBox="0 0 24 24"><rect x="3" y="4.500" width="18" height="15" rx="2"/><path d="m7 9.500 3 2.500-3 2.500M12.500 15H17"/></symbol>
+<symbol id="i-archive" viewBox="0 0 24 24"><path d="M4.500 8.500V19h15V8.500M3 4.500h18v4H3ZM10 12.500h4"/></symbol>
+<symbol id="i-branch" viewBox="0 0 24 24"><circle cx="7" cy="5.500" r="2.200"/><circle cx="7" cy="18.500" r="2.200"/><circle cx="17" cy="8" r="2.200"/><path d="M7 7.700v8.600M17 10.200c0 3.800-6 3-9.300 6"/></symbol>
+<symbol id="i-claude" viewBox="0 0 24 24"><path d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/></symbol>
+<symbol id="i-codex" viewBox="0 0 24 24"><path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/></symbol>
+</defs></svg>
+
+<nav class="nav" aria-label="主导航">
+  <div class="brand">织域 <span class="meta">示例</span></div>
+  <a class="nav-ai" href="#/" data-nav="home" title="中控"><svg class="i" aria-hidden="true"><use href="#i-weave"/></svg><span><b>中控</b><small id="ai-line"></small></span></a>
+  <div>
+    <a class="nav-item" href="#/devices" data-nav="devices" title="设备"><svg class="i" aria-hidden="true"><use href="#i-device"/></svg><span>设备</span></a>
+    <a class="nav-item" href="#/sessions" data-nav="sessions" title="会话"><svg class="i" aria-hidden="true"><use href="#i-chat"/></svg><span>会话</span></a>
+    <a class="nav-item" href="#/files" data-nav="files" title="文件"><svg class="i" aria-hidden="true"><use href="#i-folder"/></svg><span>文件</span></a>
+    <a class="nav-item" href="#/projects" data-nav="projects" title="项目"><svg class="i" aria-hidden="true"><use href="#i-project"/></svg><span>项目</span></a>
+    <a class="nav-item" href="#/messages" data-nav="messages" title="消息"><svg class="i" aria-hidden="true"><use href="#i-mail"/></svg><span>消息</span></a>
+  </div>
+  <div class="nav-foot">
+    <button class="nav-item" type="button" id="open-jobs" data-do="jobs" aria-expanded="false" title="后台活动"><svg class="i" aria-hidden="true"><use href="#i-flow"/></svg><span>后台活动</span><span class="count" id="job-count"></span></button>
+    <a class="nav-item" href="#/settings" data-nav="settings" title="设置"><svg class="i" aria-hidden="true"><use href="#i-tune"/></svg><span>设置</span></a>
+    <a class="nav-item" href="#/parts" data-nav="parts" data-wide title="变量与部件"><svg class="i" aria-hidden="true"><use href="#i-parts"/></svg><span>变量与部件</span></a>
+  </div>
+</nav>
+<div class="shell">
+  <header class="bar" id="bar">
+    <div class="bar-side"><a class="btn plain" href="#/" id="fresh">新会话</a><button class="btn plain" type="button" data-do="memory">记忆</button></div>
+    <div class="bar-ask">
+      <label class="bar-field"><svg class="i" aria-hidden="true"><use href="#i-weave"/></svg>
+        <input id="ask" type="text" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="ask-menu" aria-label="交给中控，或搜索" placeholder="交给中控，或搜索设备和操作"><kbd>Ctrl K</kbd></label>
+      <div class="menu" id="ask-menu" role="listbox" aria-label="匹配结果" hidden></div>
+    </div>
+    <div class="bar-side"><button class="btn plain" type="button" data-do="search"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg>搜索 <kbd>Ctrl K</kbd></button></div>
+  </header>
+  <div class="stage"><main id="view" tabindex="-1"></main><aside class="side" id="side" hidden></aside></div>
+</div>
+<dialog class="dlg" id="dlg" aria-labelledby="dlg-title"></dialog>
+<div id="toast" role="status"></div>
+
+<script>
+'use strict';
+const $ = q => document.querySelector(q);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[c]);
+const icon = n => `<svg class="i" aria-hidden="true"><use href="#i-${n}"/></svg>`;
+const size = g => g >= 1024 ? (g / 1024).toFixed(1) + ' TiB' : (g < 100 ? +g.toFixed(1) : Math.round(g)) + ' GiB';
+
+/* 合成数据。归属色按入域时的编号固定，不随排序变化。 */
+const D = {
+  desk: {name: 'desk-win', note: '本机', os: 'Windows 11', c: 1, st: '在线', tone: 'good', path: '本机', cpu: 12, mem: [18.4, 64], disks: [['C:\\', 212, 930], ['D:\\', 1310, 1863]], facts: ['内存剩 18.4 GiB', '磁盘剩 1.5 TiB']},
+  lab: {name: 'lab-4090', os: 'Ubuntu 24.04', c: 2, st: '在线', tone: 'good', path: '直连', cpu: 4, mem: [241, 252], gpu: ['RTX 4090', 23.1, 24], disks: [['/home/backup', 37, 825], ['/', 115, 294], ['/data', 2612, 3726], ['/boot', 4.1, 4.8]], facts: ['内存剩 241 GiB', '显存剩 23.1 GiB']},
+  nas: {name: 'nas-home', os: 'Debian 12', c: 3, st: '在线', tone: 'good', path: '直连', cpu: 9, mem: [11.2, 16], disks: [['/volume1', 5120, 14900], ['/', 41, 98]], facts: ['内存剩 11.2 GiB', '磁盘剩 5.0 TiB']},
+  pixel: {name: 'Pixel 8', os: 'Android 15', c: 4, phone: true, st: '在线', tone: 'good', path: '经中继', disks: [['内部存储', 93, 238]], facts: ['电量 76%', '存储剩 93 GiB']},
+  vps: {name: 'vps-tokyo', os: 'Ubuntu 24.04', c: 5, st: '离线', last: '昨天 22:10', disks: [], facts: ['最后在线', '昨天 22:10']},
+  old: {name: '旧手机', os: 'Android 12', c: 8, phone: true, st: '未确认', last: '12月20日', disks: [], facts: ['最后在线', '12月20日']}
+};
+const IDS = Object.keys(D);
+const meta = id => D[id] || {...CLOUDS[id], c: D[CLOUDS[id].owner].c, cloud: true};
+const C = id => `--c:var(--thread-${meta(id).c})`;
+const dev = id => `<span class="dev"><i class="thread" style="${C(id)}"></i>${esc(meta(id).name)}</span>`;
+const state = (text, tone = 'none') => `<span class="state" data-tone="${tone}">${esc(text)}</span>`;
+const hand = text => S.ai ? `<button class="btn hand" data-do="hand:${esc(text)}">${icon('weave')}交给中控</button>` : '';
+const meter = (left, total) => { const p = 1 - left / total; return `<span class="meter"${p >= .9 ? ' data-near' : ''}><i style="--p:${p.toFixed(3)}"></i></span>`; };
+
+/* 会话的选项：目录决定有哪些 Agent，Agent 决定模型和权限，模型决定强度。 */
+const PLACES = [
+  {id: 'portal-desk', project: '门户网站', dev: 'desk', path: 'D:\\code\\portal', git: 1, last: '刚刚'},
+  {id: 'portal-tree', dev: 'desk', path: 'D:\\code\\portal-callback', git: 1, tree: 'feature/callback', of: 'portal-desk'},
+  {id: 'portal-nas', project: '门户网站', dev: 'nas', path: '/volume1/sync/portal', git: 1, last: '12月21日'},
+  {id: 'eval-lab', project: '训练与评估', dev: 'lab', path: '/data/eval', git: 1, last: '14:29'},
+  {id: 'eval-nas', project: '训练与评估', dev: 'nas', path: '/volume1/训练记录', last: '昨天'},
+  {id: 'portal-vps', project: '门户网站', dev: 'vps', path: '/srv/portal', git: 1},
+  {id: 'tools', dev: 'desk', path: 'D:\\code\\tools', git: 1, last: '12月19日'},
+  {id: 'notes', dev: 'lab', path: '/data/notes', last: '09:40'},
+  {id: 'train', dev: 'lab', path: '/data/train', git: 1, last: '昨天'},
+  {id: 'sync', dev: 'nas', path: '/volume1/sync', git: 1, last: '12月21日'}
+];
+// 名称、别名和长度都照真实回复写：模型带具体版本，旧版本单独收起，有的设备把别名指到第三方模型并固定了强度。
+const LEVELS = ['低', '中', '高', '更高', '最高'];
+const AGENTS = {
+  Codex: {mark: 'codex', perms: ['read', 'user', 'auto'], left: 62, reset: '16:49', week: 41, weekReset: '12月26日',
+    models: [{n: 'GPT-6.3 Astra', l: [...LEVELS, '极限'], usual: '中'}, {n: 'GPT-6.1 Terra', l: LEVELS, usual: '低'}, {n: 'GPT-6 Luna', l: LEVELS, usual: '中'}, {n: 'GPT-6.2 Astra', l: LEVELS, usual: '低', old: 1}]},
+  'Claude Code': {mark: 'claude', perms: ['ask', 'edit', 'plan', 'auto'], left: 38, reset: '17:20', week: 70, weekReset: '12月28日',
+    models: [{n: 'Opus 5.6', l: LEVELS, preset: 1}, {n: 'Fable 5.2', l: LEVELS}, {n: 'Sonnet 5.6', l: LEVELS}, {n: 'Haiku 5.5', l: LEVELS}, {n: 'Opus 5.5', l: LEVELS, old: 1}, {n: 'Haiku 4.5', l: [], old: 1}]}
+};
+const LAB = {...AGENTS['Claude Code'], fixed: '最高', models: [{n: 'open-model-v4.1-flash 1M', note: '默认，对应 Opus、Haiku', l: LEVELS}, {n: 'Fable 5.2', l: LEVELS}, {n: 'Sonnet 5.6', l: LEVELS}, {n: 'Sonnet 5.5', l: LEVELS, old: 1}]};
+const HAS = {desk: ['Codex', 'Claude Code'], lab: ['Codex', 'Claude Code'], nas: ['Codex']};
+const PERMS = {
+  ask: ['手动确认', '改文件和运行命令前都先问你', 'lock'], edit: ['接受编辑', '直接改文件，运行命令前先问你', 'pen'], plan: ['计划模式', '先读代码、列出计划，你同意后再动手', 'plan'],
+  read: ['只读', '读文件、回答问题，不改动任何东西', 'eye'], user: ['人工审批', '可以改工作目录，超出范围的先问你', 'pen'], auto: ['自动审核', '不逐项询问，有风险的操作先由后台审查', 'spark']
+};
+const SESSIONS = [
+  {id: 'login', t: '修复登录回调', who: 'Claude Code', place: 'portal-desk', model: 'Opus 5.6', effort: '中', perm: 'edit', st: '处理中', tone: 'busy', time: '刚刚', day: '今天', queued: 1,
+    talk: [['me', '登录后偶尔回不到原页面，查一下回调地址的处理。'], ['it', '问题出在回调参数被编码了两次。我改了解析顺序，正在补一条覆盖带查询参数的测试。']], work: ['读取 6 个文件', '修改 auth/callback.ts', '运行测试，进行中'],
+    files: [['auth/callback.ts', 18, 6], ['auth/session.ts', 9, 5], ['tests/callback.test.ts', 15, 0]], branch: 'feature/callback', used: [48, 200], tasks: [['npm test -- --watch', '运行中，12 分钟']]},
+  {id: 'split', t: '拆分账户模块', who: 'Claude Code', place: 'tools', model: 'Opus 5.6', effort: '高', perm: 'edit', st: '等你确认', tone: 'warn', time: '11:52', day: '今天',
+    talk: [['me', '账户模块太大了，拆一下。'], ['it', '我看完了调用关系，有两种拆法，需要你定一下。']], work: ['读取 14 个文件'], branch: 'main', used: [26, 200]},
+  {id: 'args', t: '检查评估脚本参数', who: 'Codex', place: 'eval-lab', model: 'GPT-6.3 Astra', effort: '低', perm: 'read', st: '已完成', time: '14:29', day: '今天', byAi: true,
+    talk: [['me', '读一下 eval.py，列出必须提供的参数。'], ['it', '必须提供 --data 和 --out。--batch 默认 32，在 24 GiB 显存上可以直接用。']], work: ['读取 2 个文件'], branch: 'main', used: [9, 128]},
+  {id: 'weekly', t: '汇总本周实验记录', who: 'Claude Code', place: 'notes', model: 'open-model-v4.1-flash 1M', effort: '最高', perm: 'edit', st: '已完成', time: '09:40', day: '今天',
+    talk: [['me', '把这周的实验记录汇总成一页。'], ['it', '已写入 weekly-51.md。本周共 7 次训练，其中 2 次提前终止，原因都写在表里。']], work: ['读取 9 个文件', '新建 weekly-51.md'], used: [22, 200]},
+  {id: 'tests', t: '补充存储测试', who: 'Codex', place: 'portal-desk', model: 'GPT-6.3 Astra', effort: '中', perm: 'user', st: '等你确认', tone: 'warn', time: '昨天 18:02', day: '昨天',
+    talk: [['me', '给存储模块补上断点续传的测试。'], ['it', '用例写好了，还需要安装一个测试依赖。']], work: ['读取 11 个文件', '新建 tests/resume.test.ts'], files: [['tests/resume.test.ts', 64, 0]], branch: 'main', used: [31, 128]},
+  {id: 'api', t: '整理接口说明', who: 'Codex', place: 'portal-desk', model: 'GPT-6 Luna', effort: '低', perm: 'user', st: '已完成', time: '昨天 11:25', day: '昨天', talk: [['me', '把接口说明按模块重新分组。'], ['it', '已按账户、项目、文件三组整理，没有改动接口。']], work: ['修改 docs/api.md'], files: [['docs/api.md', 40, 38]], branch: 'main', used: [12, 128]},
+  {id: 'deps', t: '升级依赖并处理告警', who: 'Codex', place: 'sync', model: 'GPT-6.3 Astra', effort: '中', perm: 'auto', st: '失败', tone: 'error', time: '12月21日', day: '更早', talk: [['me', '升级依赖，把告警处理掉。'], ['it', '安装依赖时磁盘空间不足，已停在升级前的状态，没有改动文件。']], work: ['安装依赖，失败'], branch: 'main', used: [6, 128]}
+];
+const RECENT = [['portal-desk', 'Codex', 'GPT-6.3 Astra', '中', 'auto'], ['eval-lab', 'Claude Code', 'open-model-v4.1-flash 1M', '最高', 'auto'], ['sync', 'Codex', 'GPT-6 Luna', '低', 'read']];
+const placeOf = id => PLACES.find(p => p.id === id), last = path => path.split(/[\\/]/).filter(Boolean).at(-1);
+const placeName = p => p.tree || p.project || last(p.path);
+for (const s of SESSIONS) { const p = placeOf(s.place); s.dev = p.dev; s.dir = p.path; }
+const CFG = {new: {place: 'portal-desk', agent: 'Codex', model: 'GPT-6.3 Astra', effort: '中', perm: 'auto'}};
+const cfg = id => CFG[id] ||= (s => ({place: s.place, agent: s.who, model: s.model, effort: s.effort, perm: s.perm}))(SESSIONS.find(s => s.id === id));
+
+/* 文件。云盘归配置它的设备所有，沿用那台设备的归属色。 */
+const CLOUDS = {arch: {name: '归档云盘', owner: 'nas', disks: [['/', 412, 1024]]}, share: {name: '共享云盘', owner: 'desk', disks: [['/', 9.1, 15]]}};
+const FS = {
+  desk: {
+    'C:\\': [['Program Files/', '2026/12/02 10:14'], ['Users/', '2026/11/18 09:02'], ['Windows/', '2026/12/11 08:30']], 'C:\\Users': [['demo/', '2026/12/23 09:12']],
+    'C:\\Users\\demo': [['桌面/', '2026/12/23 09:12'], ['文档/', '2026/12/21 17:40'], ['下载/', '2026/12/22 20:05'], ['图片/', '2026/12/18 21:33']],
+    'C:\\Users\\demo\\桌面': [['待办.md', '2026/12/23 09:12', .004], ['发布计划.docx', '2026/12/20 15:21', .31]], 'C:\\Users\\demo\\文档': [['合同扫描.pdf', '2026/12/16 10:44', 2.1], ['周报/', '2026/12/21 17:40']], 'C:\\Users\\demo\\下载': [['node-setup.zip', '2026/12/22 20:05', 31.4]],
+    'D:\\': [['code/', '2026/12/23 11:18'], ['资料/', '2026/12/23 09:12'], ['虚拟机/', '2026/11/30 22:50']], 'D:\\code': [['notes/', '2026/12/11 19:02'], ['portal/', '2026/12/23 11:18'], ['tools/', '2026/12/19 16:27']],
+    'D:\\资料': [['合同扫描/', '2026/12/16 10:44'], ['照片备份 2026/', '2026/12/23 09:12'], ['封面.jpg', '2026/12/09 13:20', 4.8], ['周报模板.docx', '2026/12/08 09:55', .11]]
+  },
+  lab: {
+    '/': [['boot/', '2026/11/02 08:11'], ['data/', '2026/12/20 10:03'], ['etc/', '2026/12/12 14:26'], ['home/', '2026/10/28 16:40'], ['var/', '2026/12/01 09:17']], '/data': [['eval/', '2026/12/23 14:31'], ['notes/', '2026/12/23 09:40'], ['train/', '2026/12/22 21:06']],
+    '/data/eval': [['reports/', '2026/12/19 18:12'], ['run-0417/', '2026/12/23 14:31'], ['baseline.json', '2026/12/19 18:12', .01], ['eval.py', '2026/12/12 11:48', .02]], '/data/notes': [['weekly-50.md', '2026/12/16 09:31', .012], ['weekly-51.md', '2026/12/23 09:40', .014]], '/home/backup': [['2025/', '2026/01/04 03:00'], ['nightly.zip', '2026/12/23 03:00', 48230]]
+  },
+  nas: {
+    '/': [['volume1/', '2026/12/22 23:51'], ['etc/', '2026/09/14 12:30']], '/volume1': [['sync/', '2026/12/21 20:14'], ['照片/', '2026/12/20 22:36'], ['训练记录/', '2026/12/22 23:51']],
+    '/volume1/训练记录': [['2026-12 归档/', '2026/12/18 19:22'], ['run-0417/', '2026/12/22 23:48'], ['checkpoint-best.pt', '2026/12/22 23:40', 1945.6], ['eval.py', '2026/12/12 11:48', .02], ['metrics.csv', '2026/12/22 23:51', 2.4], ['曲线.jpg', '2026/12/22 23:51', .9], ['说明.md', '2026/12/20 10:07', .01]],
+    '/volume1/训练记录/run-0417': [['train.log', '2026/12/22 23:48', 612], ['config.json', '2026/12/22 21:06', .003], ['events.csv', '2026/12/22 23:48', 88]]
+  },
+  pixel: {'/': [['相机/', '2026/12/23 13:05'], ['下载/', '2026/12/22 08:41']], '/相机': [['IMG_2041.jpg', '2026/12/23 13:04', 5.2], ['IMG_2042.jpg', '2026/12/23 13:05', 4.9]]},
+  arch: {'/': [['2024/', '2025/01/06 10:00'], ['2025/', '2026/01/05 10:00'], ['项目归档.zip', '2026/11/28 16:12', 8396.8]]}, share: {'/': [['交接/', '2026/12/15 11:09'], ['会议记录.docx', '2026/12/22 17:55', .28]]}
+};
+const KINDS = {csv: ['表格', 'table'], json: ['JSON 文件', 'code'], py: ['Python 文件', 'code'], md: ['Markdown 文档', 'text'], docx: ['Word 文档', 'text'], pdf: ['PDF 文档', 'text'], log: ['日志', 'text'], jpg: ['JPG 图片', 'image'], zip: ['压缩文件', 'zip'], pt: ['PT 文件', 'file']};
+const X = {tabs: [{id: 'nas', path: '/volume1/训练记录', back: [], fwd: [], q: ''}], at: 0, right: {id: 'lab', path: '/data/eval', back: [], fwd: [], q: ''}, two: false, act: 'left', view: 'list', sort: ['n', 1], clip: null, edit: null, open: new Set(['desk', 'nas']), sel: {left: new Set(), right: new Set()}, mark: {left: 0, right: 0}};
+const S = {route: [], ai: true, run: 'ask', tests: 'ask', split: 'ask', choice: null, side: null, chat: [], pick: null, cat: 'recent', q: '', bare: new Set(), forking: null, workTab: 'diff', diff: null, filter: {q: '', by: '时间', dev: new Set(), who: new Set(), old: false}, draft: {}, pressed: {filter: '全部'}, sw: {start: true, memory: true, events: true},
+  jobs: [{id: 'photos', t: '照片备份 2026', from: 'desk', to: 'nas', all: 38.6, p: .62}, {id: 'upd', t: '更新织域到 1.3.0', on: 'nas', st: '已完成', time: '13:20'}]};
+
+/* 中控状态 */
+const waiting = () => (S.run === 'ask') + (S.tests === 'ask') + (S.split === 'ask');
+const moving = () => S.jobs.filter(j => j.p < 1).length;
+const stateOf = k => ({ask: ['等你确认', 'warn'], going: ['处理中', 'busy'], done: ['已完成'], denied: ['已停止']})[k], runState = () => stateOf(S.run), testState = () => stateOf(S.tests);
+const sessionState = s => ['tests', 'split'].includes(s.id) ? stateOf(S[s.id]) : [s.st, s.tone];
+
+/* 共用片段 */
+const logo = who => `<svg class="mark" data-agent="${AGENTS[who].mark}" role="img" aria-label="${who}"><use href="#i-${AGENTS[who].mark}"/></svg>`;
+const tick = '<svg class="i on" aria-hidden="true"><use href="#i-check"/></svg>';
+const sendButton = (id, text, o = {}) => `<button class="send"${o.ai ? ' data-ai' : ''}${(S.draft[id] || '').trim() ? '' : ' data-empty'}${o.off ? ' disabled' : ''} title="${text}">${icon('up')}<span class="sr">${text}</span></button>`;
+const composer = (id, ph, o = {}) => `<form class="composer" data-form="${id}">
+  <label class="sr" for="${id}">${o.ai ? '交给中控的目标' : '消息'}</label>
+  <textarea id="${id}" rows="2" placeholder="${esc(ph)}">${esc(S.draft[id] || '')}</textarea>
+  <div class="composer-foot">
+    ${o.ai ? `<button type="button" class="tool" data-do="aiset">${icon('tune')}<span class="cut">示例服务</span></button>` : `<button type="button" class="tool" title="添加文件" aria-label="添加文件" data-do="toast:示例页不读取本机文件">${icon('plus')}</button>`}
+    <span class="grow"></span>${o.extra || ''}${o.send === '交给中控' ? '<button class="btn ai">交给中控</button>' : sendButton(id, o.send || '发送', o)}
+  </div></form>`;
+const askButtons = (id, ai) => `<div class="line"><button class="btn ${ai ? 'ai' : 'primary'}" data-do="allow:${id}" id="allow-${id}">允许本次</button><button class="btn" data-do="deny:${id}">拒绝</button></div>`;
+const jobText = j => j.p >= 1 ? '已完成，已校验' : `${fsize(j.all * 1024 * j.p)} / ${fsize(j.all * 1024)}，48 MiB/s`;
+const said = (who, html) => who === 'me' ? `<div class="said" data-me>${html}</div>`
+  : `<div class="said"><p class="${AGENTS[who] ? 'sr' : 'who'}"${who === '中控' ? ' data-ai' : ''}>${who === '中控' ? icon('weave') : ''}${who}</p>${html}</div>`;
+
+/* 中控首页：横线是事情，竖线是设备 */
+function weave() {
+  const col = id => IDS.indexOf(CLOUDS[id]?.owner || id) + 2;
+  const rows = [
+    {t: '整理训练日志并跑一遍评估', by: '中控', ai: 1, on: ['nas', 'lab'], todo: ['lab'], st: runState(), href: '#/run/eval', time: '2 分钟前', ask: S.run === 'ask' && ['eval', '在 lab-4090 上运行评估脚本']},
+    {t: '补充存储测试', by: 'Codex', on: ['desk'], st: testState(), href: '#/sessions/tests', time: '昨天 18:02', ask: S.tests === 'ask' && ['tests', '联网安装一个测试依赖']},
+    {t: '拆分账户模块', by: 'Claude Code', on: ['desk'], st: stateOf(S.split), href: '#/sessions/split', time: '11:52', ask: S.split === 'ask' && ['split', '问你一个问题']},
+    ...S.jobs.filter(j => j.from).map(j => ({t: '复制 ' + j.t, by: jobText(j), job: j, on: [j.from, j.to], st: j.p < 1 ? ['传输中', 'busy'] : ['已完成'], href: ''})),
+    {t: '修复登录回调', by: 'Claude Code', on: ['desk'], st: ['处理中', 'busy'], href: '#/sessions/login', time: '刚刚'},
+    {t: 'vps-tokyo 上线后更新证书', by: '中控', ai: 1, on: ['vps'], st: ['等条件'], href: '#/run/cert', time: '昨天 22:15'},
+    {t: '汇总本周实验记录', by: 'Claude Code', on: ['lab'], st: ['已完成'], href: '#/sessions/weekly', time: '09:40'}
+  ];
+  const weft = r => {
+    const at = r.on.map(col).sort((a, b) => a - b), last = at.at(-1), first = at[0];
+    const end = r.job ? first : last;
+    const line = `<i class="pick"${r.ai ? ' data-ai' : ''} style="grid-column:2/${end + 1};margin-right:calc(50%/${end - 1})"></i>`;
+    const strand = r.job ? `<span class="strand" data-job="${r.job.id}"${col(r.job.from) > col(r.job.to) ? ' data-rev' : ''} style="grid-column:${first}/${last + 1};margin-inline:calc(50%/${last - first + 1});${C(r.job.from)};--p:${r.job.p}"><i></i></span>` : '';
+    const ended = ['已完成', '已停止'].includes(r.st[0]);
+    const knots = r.on.map(id => `<i class="knot" style="grid-column:${col(id)};${C(id)}"${!ended && (r.todo || r.on).includes(id) ? ' data-open' : ''}></i>`).join('');
+    const title = r.href ? `<a class="cut" href="${r.href}"><b>${esc(r.t)}</b></a>` : `<button class="cut" data-do="jobs"><b>${esc(r.t)}</b></button>`;
+    return `<div class="weft"><div class="weft-label">${title}
+      <p class="sub cut"${r.job ? ` data-job-text="${r.job.id}"` : ''}>${r.ask ? `${r.by}${/\w$/.test(r.by) ? ' ' : ''}想${esc(r.ask[1])}` : esc(r.by) + (r.time ? '，' + r.time : '')}</p>
+      <p class="weft-devs"><span class="sr">涉及的设备：</span>${r.on.map(dev).join(' ')}</p>${r.ask ? r.ask[0] === 'split' ? '<div class="line"><a class="btn" href="#/sessions/split">去回答</a></div>' : askButtons(r.ask[0], r.ai) : ''}</div>
+      <span aria-hidden="true" style="display:contents">${line}${strand}${knots}</span>${state(...r.st)}</div>`;
+  };
+  return `<section class="weave" style="--n:${IDS.length}" aria-label="正在进行的事和涉及的设备">
+    <div class="weave-head"><span class="meta">横线是事情，竖线是设备，做完的打实结</span>${IDS.map(id => `<a class="warp-head" href="#/devices/${id}"><b class="cut">${esc(D[id].name)}</b>${state(D[id].st, D[id].tone)}${D[id].facts.map(f => `<span class="meta">${f}</span>`).join('')}</a>`).join('')}<span></span></div>
+    <div class="weave-body"><div class="warps" aria-hidden="true">${IDS.map((id, i) => `<i style="grid-column:${i + 2};${C(id)}"${D[id].st === '在线' ? '' : ' data-off'}></i>`).join('')}</div>${rows.map(weft).join('')}</div></section>`;
+}
+function home() {
+  const n = waiting(), on = IDS.filter(id => D[id].st === '在线').length;
+  return `<div class="scroll" data-keep="home"><div class="page">
+    <h1 class="lead">${on} 台设备在线，${n ? n + ' 件事等你确认' : '没有等你处理的事'}</h1>
+    ${S.ai ? composer('goal', '说出目标就行。例如：把 nas-home 的训练日志拷到 lab-4090，跑一遍评估', {ai: 1, send: '交给中控'})
+      : `<div class="note"><span class="grow">连接一个模型服务后，就能把事情交给中控。其他功能不受影响。</span><a class="btn ai" href="#/settings/ai">设置模型</a></div>`}
+    ${weave()}
+    <section class="sect"><h2>更早的中控会话</h2><div style="margin-top:8px">
+      ${[['比较三台设备的空闲显存', ['desk', 'lab', 'nas'], '昨天 16:20'], ['把合同扫描件发到手机', ['desk', 'pixel'], '昨天 10:04'], ['清理 lab-4090 的旧日志', ['lab'], '12月21日']].map(([t, on, time]) =>
+        `<a class="row" href="#/run/past"><span class="grow cut">${t}</span><span class="line sub">${on.map(dev).join('')}</span><span class="meta" style="width:80px;text-align:right">${time}</span></a>`).join('')}</div></section>
+  </div></div>`;
+}
+
+/* 中控会话：步骤图沿用同一套经纬 */
+function steps(cols, list) {
+  const color = k => k ? C(cols[k - 1]) : '--c:var(--accent)', all = [0, ...cols.map((_, i) => i + 1)];
+  return `<ol class="steps">${list.map(s => `<li class="step" style="--n:${all.length}"><span class="step-graph" aria-hidden="true">
+    ${all.map(k => `<i class="warp" style="--k:${k};${color(k)}"></i>`).join('')}${s.to ? `<i class="go" style="--a:${Math.min(s.from || 0, s.to)};--b:${Math.max(s.from || 0, s.to)};${color(s.from || 0)}"></i>` : ''}
+    ${s.from ? `<i class="dot" style="--k:${s.from};${color(s.from)}"></i>` : ''}<i class="dot"${s.open ? ' data-open' : ''} style="--k:${s.to};${color(s.to)}"></i></span>
+    <div>${s.more ? `<details><summary>${s.t}</summary><code class="code">${esc(s.more)}</code></details>` : s.t}</div><span class="meta">${s.time}</span></li>`).join('')}</ol>`;
+}
+function run([, id]) {
+  const back = `<a class="btn plain icon" href="#/" aria-label="返回中控">${icon('back')}</a>`;
+  const frame = (title, st, body, foot, tools = '') => `<div class="talk-wrap"><header class="talk-head head">${back}<div class="grow"><h1 class="cut" style="font-size:var(--text-lg)">${title}</h1></div>${st}${tools}</header><div class="scroll" data-keep="run"><div class="talk">${body}</div></div><div class="talk-foot">${foot}</div></div>`;
+  if (id === 'cert') return frame('vps-tokyo 上线后更新证书', state('等条件'), said('me', '等 vps-tokyo 上线以后，把网站证书更新掉。') + said('中控', `<p>已经记下。等待期间不会调用模型，关掉页面也不影响。</p>
+    <div class="ask" data-ai><p><b>等 ${dev('vps')} 上线后继续</b></p><p class="sub">最后在线是昨天 22:10。上线后我会先核对证书到期时间，更新前再问你。</p><div class="line"><button class="btn" data-do="toast:示例页没有连接模型，继续等待">立即继续</button><button class="btn plain" data-do="toast:示例页不改变等待条件">停止等待</button></div></div>`), composer('more', '补充要求', {ai: 1}));
+  if (id !== 'eval') return frame('较早的会话', state('已完成'), said('me', '示例会话') + said('中控', '<p>这里显示完整的历史对话。示例页只准备了首页最上面两件中控的事。</p>'), composer('more', '继续这件事', {ai: 1}));
+  const list = [
+    {to: 1, t: `确认 ${dev('nas')} 和 ${dev('lab')} 在线，空间足够`, time: '14:30'},
+    {to: 1, t: `在 ${dev('nas')} 找到最近一次训练的 18 个日志文件，共 4.2 GiB`, time: '14:30', more: '目录 /volume1/训练记录/run-0417\n最近修改 昨天 23:48'},
+    {from: 1, to: 2, t: `从 ${dev('nas')} 复制到 ${dev('lab')} 的 /data/eval，已校验`, time: '14:31', more: '18 个文件，4.2 GiB，用时 1 分 26 秒'},
+    {to: 2, t: `让 Codex 在 ${dev('lab')} 上核对脚本参数，<a class="link" href="#/sessions/args">查看会话</a>`, time: '14:33'}
+  ];
+  if (S.run === 'going') list.push({to: 2, open: 1, t: `在 ${dev('lab')} 上运行评估脚本，进行中`, time: '刚刚'});
+  if (S.run === 'done') list.push({to: 2, t: `在 ${dev('lab')} 上运行评估脚本`, time: '刚刚', more: 'python eval.py --data /data/eval/run-0417 --out report.json\n退出码 0'});
+  const tail = {
+    ask: `<section class="ask" data-ai aria-label="等你确认"><p><b>要在 ${dev('lab')} 上运行评估脚本吗？</b></p><code class="code">python eval.py --data /data/eval/run-0417 --out report.json</code>
+      <p class="sub">只允许这一次，之后运行命令仍会先问你。</p>${askButtons('eval', 1)}<details class="sub"><summary>完整参数</summary><code class="code" style="margin-top:6px">操作 terminal.command.run\n设备 lab-4090\n账户 demo\n目录 /data/eval</code></details></section>`,
+    going: '', denied: '<p>好，不运行。日志已经放在 lab-4090 的 /data/eval/run-0417，需要时再叫我。</p>',
+    done: `<p>评估跑完了，准确率比上次高 0.9 个百分点，召回率基本持平。</p><table class="data-table"><thead><tr><th>指标</th><th>这次</th><th>上次</th></tr></thead><tbody><tr><td>准确率</td><td>91.8%</td><td>90.9%</td></tr><tr><td>召回率</td><td>88.4%</td><td>88.7%</td></tr></tbody></table><div class="line"><a class="btn" href="#/files/lab/data%2Feval">打开报告所在目录</a></div>`
+  }[S.run];
+  return frame('整理训练日志并跑一遍评估', state(...runState()),
+    said('me', '把 nas-home 上最近一次训练的日志整理好，拷到 lab-4090，跑一遍评估，结果告诉我。') + said('中控', `<p>我先确认两台设备，再整理和复制，最后运行评估。</p>${steps(['nas', 'lab'], list)}${tail}`)
+    + S.chat.filter(m => m[2] === 'run').map(m => said(m[0], `<p>${esc(m[1])}</p>`)).join(''),
+    composer('more', S.run === 'going' ? '追加要求，会在下一步之前生效' : '继续这件事', {ai: 1, send: S.run === 'going' ? '追加' : '发送', extra: S.run === 'going' ? '<button type="button" class="btn plain" data-do="toast:示例页没有连接模型">立即纠正</button>' : ''}), S.run === 'going' ? '<button class="btn" data-do="deny:eval">停止</button>' : '');
+}
+
+/* 设备 */
+function devices([, id, tab = 'overview', part = '进程']) {
+  const list = `<nav class="list" aria-label="设备"><a class="item" href="#/devices"${id ? '' : ' aria-current="page"'}><i></i><b>全部设备</b></a><p class="group">${IDS.length} 台成员设备</p>
+    ${IDS.map(k => `<a class="item" href="#/devices/${k}"${k === id ? ' aria-current="page"' : ''}><i class="thread" style="${C(k)}"></i><span class="cut"><b>${esc(D[k].name)}</b><br><span class="meta">${D[k].note || D[k].os}</span></span>${state(D[k].st, D[k].tone)}</a>`).join('')}</nav>`;
+  if (!id) return `<div class="split">${list}<div class="main"><div class="page"><div class="head"><h1 class="grow">全部设备</h1><button class="btn" data-do="toast:已重新检查 6 台设备">检查连接</button><button class="btn" data-do="toast:所有在线设备都是最新版本">检查更新</button><a class="btn primary" href="#/settings/members">接纳设备</a></div>
+    <div class="table-wrap sect"><table class="data-table"><thead><tr><th>设备</th><th>状态</th><th>CPU</th><th>可用内存</th><th>可用显存</th><th>最满的磁盘</th></tr></thead><tbody>
+    ${IDS.map(k => { const d = D[k], full = [...d.disks].sort((a, b) => a[1] / a[2] - b[1] / b[2])[0]; return `<tr><td><a class="link" href="#/devices/${k}">${dev(k)}</a></td><td>${state(d.st, d.tone)}</td>${d.st === '在线'
+      ? `<td>${d.cpu == null ? '' : d.cpu + '%'}</td><td>${d.mem ? size(d.mem[0]) : ''}</td><td>${d.gpu ? size(d.gpu[1]) : ''}</td><td>${full ? `<span class="${full[1] / full[2] <= .1 ? 'near' : ''}">${esc(full[0])} 剩 ${size(full[1])}</span>` : ''}</td>` : `<td colspan="4" class="sub">最后在线 ${d.last}</td>`}</tr>`; }).join('')}
+    </tbody></table></div></div></div></div>`;
+  const d = D[id], on = d.st === '在线';
+  const tabs = d.phone ? [['overview', '概览'], ['control', '控制'], ['settings', '设置']] : [['overview', '概览'], ['terminal', '终端'], ['care', '维护'], ['settings', '设置']];
+  const main = !on ? `<button class="btn primary" data-do="toast:${d.name} 仍然没有回应">检查连接</button>` : d.phone ? `<a class="btn" href="#/messages">发消息</a><a class="btn primary" href="#/devices/${id}/control">控制手机</a>` : `<a class="btn" href="#/sessions/new/${id}">新建会话</a><button class="btn primary" data-do="toast:已在系统终端打开 ${d.name}">打开终端</button>`;
+  const body = on || tab === 'settings' ? {overview, terminal, care, control, settings: devSettings}[tab] || overview : overview;
+  return `<div class="split" data-detail>${list}<div class="main" data-keep="dev"><div class="page"><div class="head"><i class="thread" style="${C(id)}"></i><div class="grow"><h1>${esc(d.name)}</h1><p class="line">${state(d.st, d.tone)}<span class="sub">${d.os}${on && !d.note ? '，' + d.path : ''}</span></p></div>${main}
+    <details class="more"><summary class="btn plain icon" aria-label="更多操作">${icon('more')}</summary><div class="menu"><button data-do="toast:已复制设备信息">复制设备信息</button>${on && !d.phone ? '<button data-do="confirm:restart">重启织域服务</button>' : ''}${d.note ? '' : '<button data-do="confirm:remove">移出织域</button>'}</div></details></div>
+    <nav class="tabs" aria-label="${esc(d.name)}">${tabs.map(([k, t]) => `<a href="#/devices/${id}/${k}"${k === tab ? ' aria-current="page"' : ''}>${t}</a>`).join('')}</nav>${body(id, d, part)}</div></div></div>`;
+}
+function overview(id, d) {
+  if (d.st !== '在线') return `<div class="empty"><b>${d.st === '离线' ? '现在连不上这台设备' : '还没有确认这台设备的状态'}</b><p>最后在线是 ${d.last}。请确认它已开机并能上网${d.phone ? '，手机上的织域没有被系统关闭' : ''}，再检查一次连接。之前的会话和文件登记都还在。</p>${hand(`${d.name} 上线后告诉我`)}</div>`;
+  const here = SESSIONS.filter(s => s.dev === id);
+  const cells = d.phone ? [['电量', '76%', '未在充电', .24], ['网络', 'Wi-Fi', '不按流量计费'], ['屏幕', '已解锁', '亮屏']]
+    : [['CPU 占用', d.cpu + '%', '16 核', 1 - d.cpu / 100], ['可用内存', size(d.mem[0]), '共 ' + size(d.mem[1]), d.mem[0] / d.mem[1]], d.gpu ? ['可用显存', size(d.gpu[1]), d.gpu[0], d.gpu[1] / d.gpu[2]] : ['显卡', '无独立显卡', '']];
+  return `<div class="metrics">${cells.map(([k, v, s, left]) => `<div><p class="sub">${k}</p><b>${v}</b>${left == null ? '' : meter(left, 1)}<p class="meta">${s}</p></div>`).join('')}</div>
+    ${here.length || id === 'lab' ? `<section class="sect"><div class="line"><h2 class="grow">这台设备上的会话</h2><a class="btn plain" href="#/sessions">全部会话</a></div>
+      ${id === 'lab' ? `<a class="row" href="#/run/eval"><span class="grow cut">整理训练日志并跑一遍评估</span><span class="who" data-ai style="margin:0">${icon('weave')}中控</span>${state(...runState())}</a>` : ''}
+      ${here.map(s => `<a class="row" href="#/sessions/${s.id}"><span class="grow cut">${s.t}</span><span class="sub">${s.who}</span>${state(...sessionState(s))}</a>`).join('')}</section>` : ''}
+    <section class="sect"><div class="line"><h2 class="grow">${d.phone ? '已开放的文件夹' : '磁盘'}</h2><a class="btn plain" href="#/files/${id}">浏览文件</a></div>
+      ${d.disks.slice(0, 3).map(([n, l, t]) => `<div class="row"><span class="grow mono">${esc(n)}</span><span class="wide" style="width:120px">${meter(l, t)}</span><span class="sub${l / t <= .1 ? ' near' : ''}" style="width:150px;text-align:right">剩 ${size(l)}，共 ${size(t)}</span></div>${l / t <= .1 ? `<div class="line" style="justify-content:flex-end;margin:-6px 0 6px">${hand(`${d.name} 的 ${n} 快满了，看看能清理什么，删除前先问我`)}</div>` : ''}`).join('')}</section>
+    <details class="fold sect"><summary>诊断信息</summary><dl class="facts"><dt>连接方式</dt><dd>${d.path}</dd><dt>上次检查</dt><dd>刚刚</dd><dt>运行账户</dt><dd>demo</dd><dt>织域版本</dt><dd>1.3.0</dd><dt>设备 ID</dt><dd class="mono">0000000000000000000000000000000000000000000000000000000000demo0${d.c}</dd></dl><div class="line"><button class="btn" data-do="toast:已复制诊断信息">复制诊断信息</button></div></details>`;
+}
+function terminal(id, d) {
+  return `<section class="sect"><div class="line"><div class="grow"><h2>持久终端</h2><p class="sub">关掉窗口后程序继续运行，随时可以接回。</p></div><button class="btn primary" data-do="toast:已新建终端">新建终端</button></div>
+    <div class="table-wrap"><table class="data-table"><thead><tr><th>正在运行</th><th>目录</th><th>开始时间</th><th>状态</th><th></th></tr></thead><tbody>
+    ${[['python train.py', '/data/train', '昨天 21:06', '没有窗口连接'], ['bash', '/home/demo', '13:42', '已在别处打开']].map(([c, p, t, s]) => `<tr><td class="mono">${c}</td><td class="mono">${p}</td><td>${t}</td><td class="sub">${s}</td><td><div class="line" style="justify-content:flex-end"><button class="btn" data-do="toast:已在系统终端接回">接回</button><button class="btn plain" data-do="confirm:term">结束</button></div></td></tr>`).join('')}</tbody></table></div></section>`;
+}
+function care(id, d, part) {
+  const parts = {
+    进程: () => `<div class="table-wrap"><table class="data-table"><thead><tr><th>进程</th><th>CPU</th><th>内存</th><th></th></tr></thead><tbody>${[['python', '182%', '14.2 GiB'], ['weviar', '1%', '96 MiB'], ['sshd', '0%', '12 MiB']].map(([n, c, m]) => `<tr><td class="mono">${n}</td><td>${c}</td><td>${m}</td><td style="text-align:right">${n === 'python' ? '<button class="btn plain" data-do="confirm:kill">结束进程</button>' : ''}</td></tr>`).join('')}</tbody></table></div>`,
+    日志: () => '<code class="code">14:31:02 复制完成，18 个文件\n14:29:40 会话已结束，退出码 0\n13:20:15 已更新到 1.3.0</code>',
+    网络: () => `<div>${IDS.filter(k => k !== id && D[k].st === '在线').map(k => `<div class="row"><span class="grow">${dev(k)}</span><span class="sub">${k === 'pixel' ? '经中继，86 ms' : '直连，12 ms'}</span></div>`).join('')}</div>`,
+    环境: () => '<div><div class="row"><span class="grow">Git</span><span class="sub">2.47</span></div><div class="row"><span class="grow">Python</span><span class="sub">3.12</span></div><div class="row"><span class="grow">Node.js</span><span class="sub">没有安装</span></div></div>',
+    电源: () => '<div><div class="row"><div class="grow">重启设备<p>正在运行的程序会中断。</p></div><button class="btn" data-do="confirm:reboot">重启设备</button></div><div class="row"><div class="grow">关机<p>关机后需要到现场或用网络唤醒开机。</p></div><button class="btn" data-do="confirm:off">关机</button></div></div>'
+  };
+  return `<section class="sect"><div class="line"><nav class="seg" aria-label="维护项目">${Object.keys(parts).map(k => `<a href="#/devices/${id}/care/${k}"${k === part ? ' aria-current="page"' : ''}>${k}</a>`).join('')}</nav></div>${(parts[part] || parts.进程)()}</section>`;
+}
+function control() {
+  return `<div class="empty"><b>手机还没有允许控制</b><p>在 Pixel 8 的织域里打开「允许查看和操作屏幕」，并保持屏幕解锁。允许后画面会显示在这里。</p><button class="btn primary" data-do="toast:已向手机发送请求">请求控制</button></div>`;
+}
+function devSettings(id, d) {
+  const row = (t, s, c) => `<div class="row"><div class="grow">${t}<p>${s}</p></div>${c}</div>`;
+  return `<section class="sect"><h2 class="sr">设置</h2>${row('设备名称', '其他设备也会看到这个名称。', `<input class="input" id="name-${id}" aria-label="设备名称" value="${esc(d.name)}"><button class="btn" data-do="toast:已保存名称">保存</button>`)}
+    ${row('织域版本', d.st === '在线' ? '1.3.0，已是最新版本。' : '恢复连接后可以更新。', '<button class="btn" data-do="toast:已是最新版本">检查更新</button>')}
+    ${d.phone ? '' : row('SSH 端口', '改动后会短暂断开连接。', '<input class="input" id="port" aria-label="SSH 端口" value="22" style="width:72px"><button class="btn" data-do="confirm:port">更改端口</button>')}
+    ${d.note ? row('登录后自动启动', '在后台启动，不打开浏览器。', `<button class="switch" role="switch" aria-checked="${S.sw.start}" aria-label="登录后自动启动" data-do="switch:start" id="sw-start"></button>`) : ''}
+    ${d.phone ? '' : row('Codex', '0.180，可以使用。', '<button class="btn" data-do="toast:Codex 已是最新版本">检查更新</button>') + row('Claude Code', '2.1，可以使用，能读取历史会话。', '<button class="btn" data-do="toast:Claude Code 已是最新版本">检查更新</button>')}
+    </section>`;
+}
+
+/* 会话 */
+const agentOf = c => c.agent === 'Claude Code' && placeOf(c.place).dev === 'lab' ? LAB : AGENTS[c.agent];
+const tool = (key, html, label) => `<button type="button" class="tool" id="pick-${key}" title="${label}" aria-label="${label}" aria-haspopup="dialog" aria-expanded="${S.pick === key}" data-do="open:${key}">${html}</button>`;
+const opt = (id, run, html, {role = '', on = false, off = false} = {}) => `<button type="button" class="opt" id="o-${id}"${role ? ` role="${role}" aria-${role === 'radio' ? 'checked' : 'selected'}="${on}"` : on ? ' aria-current="true"' : ''}${off ? ' disabled' : ''} data-do="${run}">${html}</button>`;
+const two = (title, detail) => `<span class="grow">${title}${detail ? `<br><span class="meta">${detail}</span>` : ''}</span>`;
+const column = (label, html, role = 'radiogroup') => `<div class="pop-list" role="${role}" aria-label="${label}">${html}</div>`;
+const finder = hint => `<label class="pop-find">${icon('search')}<input id="pick-q" type="text" value="${esc(S.q || '')}" placeholder="${hint}" aria-label="${hint}" autocomplete="off"></label>`;
+function picker(id) {
+  const kind = S.pick; if (!['place', 'who', 'can', 'add'].includes(kind)) return '';
+  const c = cfg(id), a = agentOf(c), fresh = id === 'new', q = (S.q || '').trim().toLowerCase();
+  const pop = (label, html) => `<div class="chooser" data-kind="${kind}"${kind === 'who' && fresh ? ' data-rail' : ''} role="dialog" aria-label="${label}">${html}</div>`;
+  if (kind === 'add') return pop('添加', column('添加', opt('file', 'toast:示例页不读取本机文件', icon('clip') + `<span class="grow">${c.agent === 'Codex' ? '添加图片' : '添加文件或图片'}</span>`) + opt('at', 'toast:输入 @ 可以引用这个目录里的文件', icon('file') + '<span class="grow">引用文件</span><kbd>@</kbd>') + opt('slash', 'toast:输入 / 可以选择命令', icon('term') + '<span class="grow">命令</span><kbd>/</kbd>'), 'group'));
+  if (kind === 'can') return pop('权限', column('权限', a.perms.map((k, i) => opt(k, 'perm:' + k, icon(PERMS[k][2]) + two(PERMS[k][0], PERMS[k][1]) + (k === c.perm ? tick : `<kbd>${i + 1}</kbd>`), {role: 'radio', on: k === c.perm})).join('')));
+  if (kind === 'who') {
+    const now = a.models.find(m => m.n === c.model), hits = a.models.filter(m => m.n.toLowerCase().includes(q)), old = a.models.filter(m => m.old).length, open = S.old || q || now.old, levels = a.fixed ? [a.fixed] : now.l;
+    const row = m => opt('m' + a.models.indexOf(m), 'model:' + m.n, logo(c.agent) + two(m.n, m.note) + (m.preset ? '<span class="meta">默认</span>' : '') + (m === now ? tick : ''), {role: 'radio', on: m === now});
+    const fold = old && !q ? `<button type="button" class="opt" id="o-old" aria-expanded="${!!open}" data-do="old">${icon('archive')}<span class="grow">旧版本</span><span class="meta">${old}</span><svg class="i fold-mark" aria-hidden="true"><use href="#i-next"/></svg></button>` : '';
+    const rail = fresh ? `<nav aria-label="Agent">${Object.keys(AGENTS).map(k => { const ok = HAS[placeOf(c.place).dev].includes(k); return `<button type="button" class="opt" id="o-${AGENTS[k].mark}" title="${k}${ok ? '' : '：这台设备上没有安装'}"${k === c.agent ? ' aria-current="true"' : ''}${ok ? '' : ' disabled'} data-do="agent:${k}">${logo(k)}</button>`; }).join('')}</nav>` : '';
+    return pop('模型和思考强度', `<div class="models"${fresh ? ' data-rail' : ''}>${rail}<div class="pop-col">${finder('搜索模型')}${column('模型', hits.filter(m => !m.old).map(row).join('') + fold + (open ? hits.filter(m => m.old).map(row).join('') : '') || '<p class="sub pop-none">没有匹配的模型。</p>')}</div>
+      <div class="pop-col levels"><header>思考强度<span class="cut">${now.n}</span></header>${column('思考强度', levels.length ? levels.map((l, i) => opt('e' + i, 'effort:' + l, two(l, l === '极限' ? '会自动分派子任务' : '') + (l === now.usual ? '<span class="meta">默认</span>' : '') + (l === c.effort ? tick : ''), {role: 'radio', on: l === c.effort})).join('') + (a.fixed ? '<p class="sub pop-none">这台设备的环境变量 CLAUDE_CODE_<wbr>EFFORT_LEVEL 固定了强度，在这里改不了。</p>' : '') : '<p class="sub pop-none">这个模型不分强度。</p>')}</div>
+      <footer><span title="${a.reset} 重置">5 小时剩 ${a.left}%</span><span title="${a.weekReset} 重置">7 天剩 ${a.week}%</span><span class="grow"></span><button type="button" class="tool" title="重新读取模型列表" aria-label="重新读取模型列表" data-do="toast:模型列表已是最新">${icon('refresh')}</button></footer></div>`);
+  }
+  const path = /^([a-z]:\\|\/)/i.test(q), here = D[S.cat] ? S.cat : placeOf(c.place).dev;
+  const row = p => { const on = D[p.dev].st === '在线' && HAS[p.dev]; return opt(p.id, 'place:' + p.id, `<i class="thread" style="${C(p.dev)}"></i>` + two(p.tree ? '工作树 ' + esc(p.tree) : esc(S.cat === 'project' && !q ? D[p.dev].name : placeName(p)), (S.cat === 'project' && !q ? '' : esc(D[p.dev].name) + '，') + esc(p.path)) + `<span class="meta">${on ? p.last || '' : D[p.dev].st}</span>`, {role: 'option', on: p.id === c.place, off: !on}); };
+  const group = (title, rows) => rows.length ? `<p class="group">${title}</p>${rows.map(row).join('')}` : '';
+  const body = q ? PLACES.filter(p => [placeName(p), p.path, D[p.dev].name].some(x => x.toLowerCase().includes(q))).map(row).join('') + (path ? opt('path', 'toast:示例页不添加新目录', `<i class="thread" style="${C(here)}"></i>` + two(`在 ${esc(D[here].name)} 上使用这个路径`, esc(S.q.trim()))) : '') || '<p class="sub pop-none">没有匹配的目录。可以直接输入完整路径。</p>'
+    : S.cat === 'project' ? [...new Set(PLACES.filter(p => p.project).map(p => p.project))].map(n => group(n, PLACES.filter(p => p.project === n))).join('')
+    : S.cat === 'recent' ? PLACES.filter(p => p.last && D[p.dev].st === '在线').slice(0, 6).map(row).join('')
+    : PLACES.filter(p => p.dev === S.cat).map(row).join('') + opt('browse', 'toast:示例页不浏览文件夹', icon('folder') + '<span class="grow">浏览文件夹</span>');
+  const cat = (k, html, off) => opt('c-' + k, 'cat:' + k, html, {on: k === S.cat && !q, off});
+  return pop('在哪做', `<div class="pop-two"><nav aria-label="范围">${cat('recent', '最近用过')}${cat('project', '织域项目')}<p class="group">设备</p>${IDS.filter(k => !D[k].phone).map(k => cat(k, `<i class="thread" style="${C(k)}"></i><span class="grow cut">${D[k].name}</span>${D[k].st === '在线' ? '' : `<span class="meta">${D[k].st}</span>`}`, D[k].st !== '在线')).join('')}</nav>
+    <div class="pop-col">${finder('搜索项目或目录，也可以输入完整路径')}${column('目录', body, 'listbox')}${S.cat === 'project' ? '<footer class="meta">选中的目录决定在哪台设备上运行。同一设备上的其他目录一起加入，别的设备按需访问。</footer>' : ''}</div></div>`);
+}
+function talkBox(id, ph, o = {}) {
+  const c = cfg(id), p = placeOf(c.place), fresh = id === 'new', bare = c.agent === 'Codex' && !p.project && !p.git && !p.tree && !S.bare.has(p.id), typed = !!(S.draft[o.form] || '').trim();
+  const tags = [...(S.forking === id ? [['分出新会话', 'nofork']] : []), ...(o.queued ? [['已排队 1 条']] : [])], part = o.used ? Math.round(o.used[0] / o.used[1] * 100) : 0, who = c.agent + '，' + c.model + (c.effort ? '，思考强度' + c.effort : '');
+  return `<div class="composer-wrap"${fresh ? ' data-under' : ''} data-keep-open>${picker(id)}<form class="composer" data-form="${o.form}"${o.busy ? ' data-busy' : ''}>
+    ${tags.length ? `<div class="tags">${tags.map(([t, d]) => d ? `<span class="tag">${t}<button type="button" data-do="${d}" aria-label="取消${t}">${icon('x')}</button></span>` : `<span class="tag" style="padding-right:10px">${t}</span>`).join('')}</div>` : ''}
+    ${bare ? `<div class="note" data-tone="warn"><span class="grow">这个目录没有 Git 记录，改动不能用 Git 撤回。</span><button type="button" class="btn" data-do="bare:${p.id}">仍然在这里做</button></div>` : ''}
+    <label class="sr" for="${o.form}">消息</label><textarea id="${o.form}" rows="2" placeholder="${esc(ph)}"${o.off ? ' disabled' : ''}>${esc(S.draft[o.form] || '')}</textarea>
+    <div class="composer-foot">${tool('add', icon('plus'), '添加文件、引用和命令')}${tool('can', icon(PERMS[c.perm][2]) + `<span>${PERMS[c.perm][0]}</span>`, '权限：' + PERMS[c.perm][0])}<span class="grow"></span>
+      ${part ? `<button type="button" class="tool" title="上下文已用 ${part}%，点开查看" data-do="usage"><svg class="ring" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><circle cx="10" cy="10" r="7.5" pathLength="100" stroke-dasharray="${part} 100"/></svg><span>${part}%</span></button>` : ''}${tool('who', logo(c.agent) + `<b class="cut">${c.model}</b>${c.effort ? `<span>${c.effort}</span>` : ''}`, '模型和思考强度：' + who)}
+      ${o.steer ? `<button type="button" class="btn plain" data-when="typed"${typed ? '' : ' hidden'} data-do="toast:已插入到当前这一轮">立即引导</button>` : ''}${o.busy ? `<button type="button" class="send" title="停止" aria-label="停止" data-when="empty"${typed ? ' hidden' : ''} data-do="toast:示例页不会真的停止">${icon('stop')}</button>` : ''}${o.busy && !typed ? sendButton(o.form, '排队发送').replace('class="send"', 'class="send" hidden') : sendButton(o.form, o.busy ? '排队发送' : '发送', {off: o.off || bare})}</div></form>
+    ${fresh ? `<div class="under">${tool('place', `${dev(p.dev)}${icon('folder')}<b class="cut">${esc(placeName(p))}</b>`, '在哪做：' + D[p.dev].name + ' 的 ' + esc(p.path))}${p.git ? `<span class="under-note">${icon('branch')}${p.tree || 'main'}</span>` : ''}<span class="grow"></span>${S.ai ? `<button type="button" class="tool hand" data-do="handover">${icon('weave')}交给中控来选</button>` : ''}</div>` : ''}</div>`;
+}
+function sessionList(id) {
+  const f = S.filter, q = f.q.trim().toLowerCase();
+  const rows = SESSIONS.filter(s => (S.pressed.filter === '全部' || sessionState(s)[0] === S.pressed.filter) && (!f.dev.size || f.dev.has(s.dev)) && (!f.who.size || f.who.has(s.who)) && (!q || [s.t, s.who, D[s.dev].name, s.dir, placeName(placeOf(s.place)), ...s.talk.map(x => x[1])].some(x => x.toLowerCase().includes(q))));
+  const key = {时间: s => s.day, 项目: s => placeOf(s.place).project || '没有关联项目', 设备: s => D[s.dev].name}[f.by], groups = [...new Set(rows.map(key))];
+  const n = k => SESSIONS.filter(s => sessionState(s)[0] === k).length, on = f.dev.size + f.who.size + (f.old ? 1 : 0);
+  const check = (kind, k, html) => `<label class="check"><input type="checkbox" data-filter="${kind}:${k}" id="fl-${k}"${f[kind].has(k) ? ' checked' : ''}>${html}</label>`;
+  return `<nav class="list" aria-label="会话" data-keep="slist"><div class="list-head" data-keep-open><a class="btn primary" href="#/sessions/new">${icon('plus')}新建会话</a>
+    <div style="display:flex;gap:6px"><label class="search grow">${icon('search')}<input id="s-q" type="text" value="${esc(f.q)}" placeholder="搜索标题、内容或路径" aria-label="搜索会话" autocomplete="off"></label><button class="btn icon" id="chip-filter" aria-label="筛选和分组${on ? '，已选 ' + on + ' 项' : ''}" aria-expanded="${S.pick === 'filter'}" data-do="open:filter" style="${on ? 'background:var(--selected)' : ''}">${icon('tune')}</button></div>
+    <div class="seg">${['全部', '等你确认', '处理中'].map(k => `<button aria-pressed="${k === S.pressed.filter}" data-do="press:filter:${k}" id="f-${k}">${k}${k !== '全部' && n(k) ? ' ' + n(k) : ''}</button>`).join('')}</div>
+    ${on ? `<div class="tags" style="padding:0">${[...f.dev].map(k => `<span class="tag">${dev(k)}<button data-do="unfilter:dev:${k}" aria-label="取消筛选 ${D[k].name}">${icon('x')}</button></span>`).join('')}${[...f.who].map(k => `<span class="tag">${k}<button data-do="unfilter:who:${k}" aria-label="取消筛选 ${k}">${icon('x')}</button></span>`).join('')}</div>` : ''}
+    ${S.pick === 'filter' ? `<div class="filter" role="dialog" aria-label="筛选和分组"><h3>分组方式</h3><div class="seg">${['时间', '项目', '设备'].map(k => `<button aria-pressed="${k === f.by}" data-do="groupby:${k}" id="by-${k}">${k}</button>`).join('')}</div><h3>设备</h3>${Object.keys(HAS).map(k => check('dev', k, dev(k))).join('')}<h3>Agent</h3>${Object.keys(AGENTS).map(k => check('who', k, k)).join('')}<h3>范围</h3><label class="check"><input type="checkbox" id="fl-old" data-filter="old"${f.old ? ' checked' : ''}>包括已归档的会话</label><button class="btn" style="width:100%;margin-top:12px" data-do="reread">重新读取会话列表</button></div>` : ''}</div>
+    ${groups.map(g => `<p class="group">${esc(g)}</p>` + rows.filter(s => key(s) === g).map(s => { const [st, tone] = sessionState(s); return `<a class="item" href="#/sessions/${s.id}"${s.id === id ? ' aria-current="page"' : ''}><i class="thread" style="${C(s.dev)}"></i><span class="cut"><b>${s.t}</b><br><span class="meta item-at">${logo(s.who)}${esc(placeName(placeOf(s.place)))}</span></span>${st === '已完成' ? `<span class="meta">${f.by === '时间' ? s.time.replace('昨天 ', '') : s.time}</span>` : state(st, tone)}</a>`; }).join('')).join('') || '<p class="sub" style="padding:12px 8px">没有符合条件的会话。</p>'}
+    ${rows.length ? '<p style="padding:8px 6px"><button class="btn plain" data-do="toast:没有更早的会话了">加载更早的会话</button></p>' : ''}</nav>`;
+}
+function sessions([, id]) {
+  const list = sessionList(id);
+  if (id === 'new') return `<div class="split" data-detail>${list}<div class="main" data-keep="new"><div class="fresh"><div class="fresh-mid"><h1>要在 <b>${esc(placeName(placeOf(cfg('new').place)))}</b> 里做什么？</h1>${talkBox('new', '描述要做的事。@ 引用文件，/ 选择命令', {form: 'new'})}
+    <section class="recent-list"><h2 class="group" style="padding:0 var(--space-3)">最近用过</h2>${RECENT.map(([p, a, m, e, r], i) => `<button class="opt recent" data-do="recent:${i}" id="r-${i}">${logo(a)}<span class="cut">${esc(placeName(placeOf(p)))}</span>${dev(placeOf(p).dev)}<span class="meta cut">${m}，${e}，${PERMS[r][0]}</span></button>`).join('')}</section></div></div></div></div>`;
+  const s = SESSIONS.find(x => x.id === id);
+  if (!s) return `<div class="split">${list}<div class="main"><div class="page"><div class="empty"><h1>选一个会话继续</h1><p>这里汇总所有设备上的 Codex 和 Claude Code 会话，包括中控发起的。</p><a class="btn" href="#/sessions/new">新建会话</a></div></div></div></div>`;
+  const busy = sessionState(s)[0] === '处理中', cc = s.who === 'Claude Code', n = s.files?.length;
+  const box = {used: s.used, busy, ...(busy ? cc ? {queued: s.queued, steer: 1} : {off: 1} : {})}, at = placeOf(s.place);
+  return `<div class="split" data-detail>${list}<div class="main talk-wrap"><header class="talk-head head"><div class="grow"><h1 class="cut" style="font-size:var(--text-lg)">${logo(s.who).replace('class="mark"', 'class="mark" style="margin-right:8px;vertical-align:-2px"')}${s.t}</h1><p class="line sub">${dev(s.dev)}<span class="where-at" title="${esc(s.dir)}">${icon('folder')}<span class="cut">${esc(placeName(at))}</span></span>${s.branch ? `<span class="where-at">${icon('branch')}${s.branch}</span>` : ''}${s.byAi ? '<a class="link" href="#/run/eval">由中控发起</a>' : ''}</p></div>${state(...sessionState(s))}
+    <button class="btn" id="open-work" aria-expanded="${S.side === 'work'}" data-do="work">工作区${n ? `<span class="count" style="margin:0">${n}</span>` : ''}</button>
+    <details class="more"><summary class="btn plain icon" aria-label="更多操作">${icon('more')}</summary><div class="menu">${cc ? '<button data-do="toast:示例页不改名">重命名</button>' : ''}<button data-do="fork:${s.id}">分出新会话</button><a href="#/files/${s.dev}/${encodeURIComponent(s.dir.replace(/^\//, ''))}">浏览这个目录</a><button data-do="toast:已在这个目录打开终端">在这个目录打开终端</button><button data-do="handsession:${s.id}">交给中控继续</button>${cc ? '<button data-do="toast:示例页没有协作台">打开协作台</button><hr><button data-do="confirm:agent">结束 Claude Code 进程</button>' : ''}</div></details></header>
+    <div class="scroll" data-keep="talk"><div class="talk">${s.talk.map(([w, t]) => said(w === 'me' ? 'me' : s.who, `<p>${esc(t)}</p>${w === 'it' ? `<details class="sub" style="margin-top:6px"><summary>过程：${s.work.length} 步</summary><ul style="padding:4px 0 0 16px">${s.work.map(x => `<li>${x}</li>`).join('')}</ul></details>` : ''}`)).join('')}
+    ${s.tone === 'error' ? `<div class="note" data-tone="error"><span class="grow">nas-home 的系统盘空间不足，依赖没有装完。</span>${hand('nas-home 的系统盘空间不足，先腾出空间，再重新升级依赖')}</div>` : ''}${s.id === 'tests' && S.tests === 'ask' ? `<section class="ask"><p><b>Codex 想联网安装一个测试依赖</b></p><code class="code">npm install --save-dev example-mock</code><p class="sub">这超出了工作目录的范围，所以先问你。只允许这一次。</p>${askButtons('tests')}</section>` : ''}
+    ${s.id === 'split' && S.split === 'ask' ? `<section class="ask" aria-label="提问"><p><b>账户模块拆成几个文件？</b></p><div role="radiogroup" aria-label="账户模块拆成几个文件">${[['按功能拆成三个', '登录、资料、权限各一个文件，改动较大。'], ['只把权限拆出去', '改动小，登录和资料仍在一起。'], ['其他', '']].map(([a, b], i) => `<button type="button" class="opt" role="radio" aria-checked="${S.choice === i}" data-do="choose:${i}" id="q-${i}"><span class="grow">${a}${b ? `<br><span class="meta">${b}</span>` : ''}</span></button>`).join('')}</div>${S.choice === 2 ? '<input class="input" id="q-text" aria-label="你的回答" placeholder="写下你的想法">' : ''}<div class="line"><button class="btn primary" data-do="reply">回答</button><button class="btn" data-do="deny:split">不回答</button></div></section>` : ''}${s.id === 'split' && S.split === 'done' ? said(s.who, '<p>按你选的方式拆好了，调用处已经改完，测试通过。</p>') : ''}
+    ${s.id === 'tests' && S.tests === 'done' ? said(s.who, '<p>测试已经加好，12 条全部通过。</p>') : ''}${S.chat.filter(m => m[2] === s.id).map(m => said(m[0], `<p>${esc(m[1])}</p>`)).join('')}</div></div>
+    <div class="talk-foot">${talkBox(s.id, box.off ? '这一轮做完后可以继续' : S.forking === s.id ? '新会话会带上到这里为止的内容' : box.steer ? '可以先排队，也可以立即引导正在做的事' : '继续这个会话。@ 引用文件，/ 选择命令', {form: 'reply', ...box})}</div></div></div>`;
+}
+/* 工作区侧栏：改动、任务、用量、会话 */
+function workPanel(s) {
+  const tab = S.workTab, p = placeOf(s.place), a = AGENTS[s.who], cc = s.who === 'Claude Code';
+  const fact = rows => `<dl class="facts">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`;
+  const body = {
+    diff: () => !s.branch ? '<p class="sub">这个目录没有 Git 记录，看不到改动。</p>' : `<p class="line"><b>${s.branch}</b><span class="sub">${s.files ? `${s.files.length} 个文件，<span class="plus">+${s.files.reduce((n, f) => n + f[1], 0)}</span> <span class="minus">-${s.files.reduce((n, f) => n + f[2], 0)}</span>` : '没有改动'}</span></p>
+      ${(s.files || []).map(([f, x, y]) => `<button class="opt" style="padding-inline:0" aria-expanded="${S.diff === f}" data-do="diff:${f}" id="d-${f}"><span class="grow mono cut">${f}</span><span class="mono plus">+${x}</span><span class="mono minus">-${y}</span></button>${S.diff === f ? `<div class="diff"><span class="meta">@@ 修改处 @@</span><span data-d="-">- const target = decode(decode(raw))</span><span data-d="+">+ const target = decode(raw)</span><span data-d="+">+ if (!sameOrigin(target)) return home</span><span>  return redirect(target)</span></div>` : ''}`).join('')}
+      <p class="meta" style="margin-top:12px">与最近一次提交比较，可能包含你自己的修改。</p>`,
+    tasks: () => (s.tasks || []).map(([c, t]) => `<div class="row"><div class="grow"><span class="mono">${c}</span><p>${t}</p></div><button class="btn" data-do="toast:示例页没有输出">看输出</button><button class="btn plain" data-do="confirm:task">停止</button></div>`).join('') || '<p class="sub">这个会话没有后台任务。</p>',
+    usage: () => `<h3>上下文</h3>${meter(s.used[1] - s.used[0], s.used[1])}<p class="sub">已用 ${s.used[0]}k，共 ${s.used[1]}k</p><h3 style="margin-top:16px">${s.who} 的剩余额度</h3><div class="quota" style="margin-top:6px"><span>5 小时</span>${meter(a.left, 100)}<span>剩 ${a.left}%，${a.reset} 重置</span><span>7 天</span>${meter(a.week, 100)}<span>剩 ${a.week}%，${a.weekReset} 重置</span></div>
+      ${cc ? `<div class="row" style="margin-top:16px"><div class="grow">额度恢复后自动继续<p>只对这个会话生效，只尝试一次。</p></div><button class="switch" role="switch" id="sw-resume" aria-checked="${!!S.sw.resume}" aria-label="额度恢复后自动继续" data-do="switch:resume"></button></div><div class="row"><div class="grow">额度重置卡<p>兑换在官方页面完成。</p></div><button class="btn" data-do="toast:示例页没有重置卡">查看</button></div>` : ''}`,
+    info: () => fact([['设备', dev(s.dev)], ['运行账户', 'demo'], ['目录', `<span class="mono">${esc(s.dir)}</span>`], ['项目', p.project || '没有关联项目'], ...(p.project ? [['其他目录', PLACES.filter(x => x.project === p.project && x !== p).map(x => `${dev(x.dev)} <span class="meta">${x.dev === s.dev ? '已加入' : D[x.dev].st === '在线' ? '按需访问' : D[x.dev].st}</span>`).join('<br>')]] : [])])
+      + (cc ? `<h3>连接的工具</h3>${[['weviar', '已连接'], ['example-docs', '断开']].map(([n, t]) => `<div class="row"><span class="grow mono">${n}</span><span class="sub">${t}</span>${t === '断开' ? '<button class="btn" data-do="toast:正在重新连接">重新连接</button>' : ''}</div>`).join('')}<div class="row"><div class="grow">GitHub 事件<p>没有监听。</p></div></div><div class="row"><div class="grow">附件<p>这个会话还没有附件。</p></div></div>` : '')
+      + `<details class="fold" style="margin-top:16px"><summary>诊断信息</summary>${fact([['会话 ID', '<span class="mono">00000000-0000-0000-0000-00000000demo</span>'], ['任务编号', '<span class="mono">demo_0001</span>'], ['Agent 版本', cc ? '2.1' : '0.180']])}<button class="btn" data-do="toast:已复制诊断信息">复制诊断信息</button></details>`
+  }[tab]();
+  return `<nav class="tabs" style="margin:-16px -16px 16px;padding:0 16px" aria-label="工作区">${[['diff', '改动'], ['tasks', '任务'], ['usage', '用量'], ['info', '会话']].map(([k, t]) => `<button aria-current="${k === tab ? 'page' : 'false'}" data-do="worktab:${k}" id="w-${k}">${t}</button>`).join('')}</nav>${body}`;
+}
+
+/* 文件：布局和操作习惯沿用 Windows 资源管理器 */
+const sep = id => id === 'desk' ? '\\' : '/', cur = p => p === 'right' ? X.right : X.tabs[X.at], bare = n => n.replace(/\/$/, '');
+const rootOf = l => l.id === 'desk' ? l.path.slice(0, 3) : '/';
+const fsize = m => m >= 1024 ? (m / 1024).toFixed(1) + ' GiB' : m >= 1 ? (m < 10 ? +m.toFixed(1) : Math.round(m)) + ' MiB' : (m ? Math.max(1, Math.round(m * 1024)) : 0) + ' KiB';
+const segs = l => { const s = sep(l.id), root = rootOf(l), out = l.id === 'desk' ? [[root.slice(0, 2), root]] : meta(l.id).cloud || meta(l.id).phone ? [] : [['/', '/']]; let p = root; for (const n of l.path.slice(root.length).split(s).filter(Boolean)) { p += (p.endsWith(s) ? '' : s) + n; out.push([n, p]); } return out; };
+const parent = l => { const root = rootOf(l); if (l.path === root) return null; const i = l.path.lastIndexOf(sep(l.id)); return i < root.length ? root : l.path.slice(0, i); };
+const inside = (l, n) => l.path + (l.path.endsWith(sep(l.id)) ? '' : sep(l.id)) + n;
+const folderName = l => l.path === rootOf(l) ? (l.id === 'desk' ? `${meta(l.id).name} ${l.path.slice(0, 2)}` : meta(l.id).name) : l.path.split(sep(l.id)).pop();
+const diskOf = l => meta(l.id).disks.filter(d => meta(l.id).phone || l.path.startsWith(d[0])).sort((a, b) => b[0].length - a[0].length)[0];
+const fileIcon = e => e.dir ? '<svg class="i dir" aria-hidden="true"><use href="#i-folder"/></svg>' : icon(e.ic);
+function ls(l) {
+  const q = l.q.trim().toLowerCase(), [k, d] = X.sort;
+  return (FS[l.id]?.[l.path] || []).map(([n, t, m = 0]) => { const dir = n.endsWith('/'), name = bare(n), [kind, ic] = dir ? ['文件夹', 'folder'] : KINDS[name.split('.').pop()] || ['文件', 'file']; return {n: name, t, m, dir, kind, ic}; })
+    .filter(e => e.n.toLowerCase().includes(q)).sort((a, b) => b.dir - a.dir || d * (k === 'm' ? a.m - b.m : String(a[k]).localeCompare(String(b[k]), 'zh-CN', {numeric: true})) || a.n.localeCompare(b.n, 'zh-CN'));
+}
+function fxPane(p) {
+  const l = cur(p), rows = ls(l), [k, d] = X.sort, disk = diskOf(l), b = (fx, ic, label, off) => `<button class="btn" data-fx="${fx}" data-p="${p}" id="${p}-${fx}" title="${label}" aria-label="${label}"${off ? ' disabled' : ''}>${icon(ic)}</button>`;
+  const attr = (e, i) => `role="option" draggable="true" data-i="${i}" id="fx-${p}-${i}" aria-selected="${X.sel[p].has(e.n)}" title="${esc(e.n)}"`;
+  const col = (key, t) => `<button data-fx="sort" data-k="${key}" id="${p}-c${key}"${k === key && d < 0 ? ' data-desc' : ''} aria-label="按${t}排序">${t}${k === key ? icon('up') : ''}</button>`;
+  const items = X.view === 'list' ? rows.map((e, i) => `<div class="fx-row" ${attr(e, i)}><span class="fx-name">${fileIcon(e)}<span class="cut">${esc(e.n)}</span></span><span>${e.t}</span><span>${e.kind}</span><span>${e.dir ? '' : fsize(e.m)}</span></div>`).join('') : `<div class="fx-grid">${rows.map((e, i) => `<div class="fx-card" ${attr(e, i)}>${fileIcon(e)}<span>${esc(e.n)}</span></div>`).join('')}</div>`;
+  return `<section class="fx-pane" data-pane="${p}" aria-label="${esc(folderName(l))}"><div class="fx-addr">${b('back', 'back', '后退', !l.back.length)}${b('fwd', 'next', '前进', !l.fwd.length)}${b('up', 'up', '上一级', !parent(l))}${b('refresh', 'refresh', '刷新')}
+    <div class="fx-path">${X.edit === p ? `<input id="fx-edit" data-p="${p}" value="${esc(l.path)}" aria-label="输入路径" spellcheck="false">` : `<div><span class="dev">${`<i class="thread" style="${C(l.id)}"></i>`}</span><button data-fx="seg" data-p="${p}" data-path="${esc(rootOf(l))}">${esc(meta(l.id).name)}</button>${segs(l).map(([n, path]) => `${icon('next')}<button data-fx="seg" data-p="${p}" data-path="${esc(path)}">${esc(n)}</button>`).join('')}</div><button data-fx="edit" data-p="${p}" title="输入路径" aria-label="输入路径">${icon('pen')}</button>`}</div>
+    <label class="search">${icon('search')}<input id="fxq-${p}" data-p="${p}" value="${esc(l.q)}" placeholder="筛选" aria-label="筛选当前文件夹" autocomplete="off"></label></div>
+    ${X.view === 'list' ? `<div class="fx-head">${col('n', '名称')}${col('t', '修改日期')}${col('kind', '类型')}${col('m', '大小')}</div>` : '<span></span>'}
+    <div class="fx-list" id="fx-${p}" data-p="${p}" data-keep="fx${p}" tabindex="0" role="listbox" aria-multiselectable="true" aria-label="${esc(folderName(l))} 里的文件">${items || `<p class="sub" style="padding:24px 16px">${l.q ? '没有匹配的文件。' : '这个文件夹是空的。'}</p>`}</div>
+    <footer class="fx-foot meta"><span>${rows.length} 个项目</span><span class="grow" id="sum-${p}"></span>${disk ? `${meter(disk[1], disk[2])}<span>剩 ${size(disk[1])}，共 ${size(disk[2])}</span>` : ''}</footer></section>`;
+}
+function files() {
+  const l = cur(X.act), cloud = CLOUDS[l.id], t = (fx, ic, label, o = '') => `<button class="btn" data-fx="${fx}" id="fx-b-${fx}" ${o}>${icon(ic)}${label}</button>`;
+  const loc = (id, path, html, o = '') => `<button class="fx-loc" data-fx="go" data-id="${id}" data-path="${esc(path)}"${l.id === id && l.path === path ? ' aria-current="location"' : ''} ${o}>${html}</button>`;
+  const cap = (n, left, all) => `<span class="grow" style="min-width:0"><span class="line" style="flex-wrap:nowrap"><span class="grow cut">${n}</span><span class="meta">剩 ${size(left)}</span></span>${meter(left, all)}</span>`;
+  const home = {desk: 'C:\\Users\\demo', lab: '/', nas: '/', pixel: '/'};
+  const tree = `<p class="group">快速访问</p>${[['', '主目录'], ['\\桌面', '桌面'], ['\\文档', '文档'], ['\\下载', '下载']].map(([s, n]) => loc('desk', home.desk + s, `<svg class="i dir" aria-hidden="true"><use href="#i-folder"/></svg>${n}`)).join('')}
+    <p class="group">设备</p>${IDS.map(id => { const d = D[id], on = d.st === '在线', kids = on && !d.phone; return `<div class="fx-node">${kids ? `<button data-fx="twist" data-id="${id}" aria-expanded="${X.open.has(id)}" aria-label="${X.open.has(id) ? '收起' : '展开'} ${d.name} 的磁盘" id="tw-${id}">${icon('next')}</button>` : '<span></span>'}${loc(id, home[id] || '/', `<i class="thread" style="${C(id)}"></i><span class="grow cut">${d.name}</span>${on ? '' : `<span class="meta">${d.st}</span>`}`, on ? '' : 'disabled')}</div>${kids && X.open.has(id) ? d.disks.filter(x => x[2] > 20).map(([n, a, b]) => loc(id, n, `${icon('drive')}${cap(esc(n.replace(/\\$/, '')), a, b)}`, 'data-drive')).join('') : ''}`; }).join('')}
+    <p class="group">云盘</p>${Object.entries(CLOUDS).map(([id, c]) => loc(id, '/', `<i class="thread" style="${C(id)}"></i>${icon('cloud')}${cap(c.name, c.disks[0][1], c.disks[0][2])}`, `title="由 ${D[c.owner].name} 连接"`)).join('')}`;
+  return `<h1 class="sr">文件</h1><div class="fx"${X.tree ? ' data-tree' : ''}><div class="fx-tabs" role="tablist" aria-label="文件夹标签页">${X.tabs.map((x, i) => `<div class="fx-tab"${i === X.at ? ' data-on' : ''}><button role="tab" aria-selected="${i === X.at}" data-fx="tab" data-i="${i}" id="fxt-${i}"><i class="thread" style="${C(x.id)}"></i><span class="cut">${esc(folderName(x))}</span></button>${X.tabs.length > 1 ? `<button class="fx-x" data-fx="close" data-i="${i}" aria-label="关闭 ${esc(folderName(x))}">${icon('x')}</button>` : ''}</div>`).join('')}<button class="fx-x" style="margin-bottom:5px" data-fx="add" aria-label="新建标签页" title="新建标签页">${icon('plus')}</button></div>
+    <div class="fx-bar" role="toolbar" aria-label="文件操作">${t('tree', 'rows', '位置')}${t('mkdir', 'plus', '新建文件夹')}<i></i>${t('copy', 'copy', '复制')}${t('paste', 'paste', '粘贴')}${X.two ? t('cross', X.act === 'right' ? 'back' : 'next', '复制到另一栏') : ''}<i></i>${t('sorts', 'sort', '排序', 'aria-haspopup="menu"')}${t('view', X.view === 'list' ? 'parts' : 'rows', X.view === 'list' ? '大图标' : '详细信息')}<span class="grow"></span>${cloud ? t('limits', 'cloud', '容量和限额') : ''}${t('two', 'split', '双栏', `aria-pressed="${X.two}"`)}</div>
+    <nav class="fx-tree" aria-label="位置" data-keep="tree">${tree}</nav><div class="fx-panes" style="--n:${X.two ? 2 : 1}"${X.two ? ' data-two' : ''}>${fxPane('left')}${X.two ? fxPane('right') : ''}</div></div>`;
+}
+/* 选择时只改标记，不重画列表，双击和拖动才不会被打断。 */
+function fxSync() {
+  if (S.route[0] !== 'files') return;
+  for (const p of ['left', 'right']) {
+    const box = $('#fx-' + p); if (!box) continue;
+    const rows = ls(cur(p)), on = rows.filter(r => X.sel[p].has(r.n)), sum = on.reduce((n, r) => n + r.m, 0);
+    for (const e of box.querySelectorAll('[data-i]')) { e.setAttribute('aria-selected', X.sel[p].has(rows[e.dataset.i]?.n)); e.toggleAttribute('data-mark', X.act === p && X.mark[p] === +e.dataset.i); }
+    rows.length ? box.setAttribute('aria-activedescendant', `fx-${p}-${X.mark[p]}`) : box.removeAttribute('aria-activedescendant');
+    box.closest('.fx-pane').toggleAttribute('data-act', X.act === p);
+    $('#sum-' + p).textContent = on.length ? `已选 ${on.length} 项${sum ? '，' + fsize(sum) : ''}` : '';
+  }
+  const n = X.sel[X.act].size; $('#fx-b-copy').disabled = !n; $('#fx-b-paste').disabled = !X.clip; if ($('#fx-b-cross')) $('#fx-b-cross').disabled = !n;
+}
+function fxGo(p, id, path, record = true) {
+  const l = cur(p); if (record && (l.id !== id || l.path !== path)) { l.back.push([l.id, l.path]); l.fwd = []; }
+  Object.assign(l, {id, path, q: ''}); X.tree = false; X.sel[p].clear(); X.mark[p] = 0; X.act = p; X.edit = null;
+  history.replaceState(null, '', '#/files/' + id + '/' + encodeURIComponent(path.replace(/^\//, ''))); S.route = ['files', id]; paint(); $('#fx-' + p)?.focus({preventScroll: true});
+}
+function fxPick(p, i, e = {}) {
+  const rows = ls(cur(p)), set = X.sel[p]; X.act = p; if (!rows[i]) return;
+  if (e.shiftKey) { set.clear(); const a = X.from ?? X.mark[p]; for (let k = Math.min(a, i); k <= Math.max(a, i); k++) set.add(rows[k].n); }
+  else if (e.ctrlKey || e.metaKey) { set.has(rows[i].n) ? set.delete(rows[i].n) : set.add(rows[i].n); X.from = i; }
+  else { set.clear(); set.add(rows[i].n); X.from = i; }
+  X.mark[p] = i; X.sel[p === 'left' ? 'right' : 'left'].clear(); fxSync(); $(`#fx-${p}-${i}`)?.scrollIntoView({block: 'nearest'});
+}
+function fxOpen(p, i) { const l = cur(p), e = ls(l)[i]; if (!e) return; e.dir ? fxGo(p, l.id, inside(l, e.n)) : toast('示例页不打开文件'); }
+function fxCopy(names, from, to) {
+  if (from.id === to.id && from.path === to.path) return toast('已经在这个文件夹里');
+  const there = ((FS[to.id] ||= {})[to.path] ||= []), have = new Set(there.map(e => bare(e[0]))), src = FS[from.id][from.path].filter(e => names.includes(bare(e[0]))), move = src.filter(e => !have.has(bare(e[0]))), kept = src.length - move.length;
+  if (kept) toast(move.length ? `${kept} 项同名，已保留目标文件夹里的原文件` : '目标文件夹里有同名文件，已保留原文件');
+  if (!move.length) return;
+  S.jobs.unshift({id: 'c' + S.jobs.length + there.length, t: bare(move[0][0]) + (move.length > 1 ? ` 等 ${move.length} 项` : ''), from: from.id, to: to.id, all: Math.max(.02, move.reduce((n, e) => n + (e[2] || 1800), 0) / 1024), p: 0, fast: 1, done() { there.push(...move); }}); S.side = 'jobs'; paint();
+}
+function menuAt(x, y, items) {
+  $('#fx-menu')?.remove(); const m = document.createElement('div'); m.className = 'menu'; m.id = 'fx-menu'; m.setAttribute('role', 'menu');
+  m.innerHTML = items.map((it, i) => it ? `<button role="menuitem" data-mi="${i}"${it.off ? ' disabled' : ''}>${it.ai ? icon('weave') : ''}<span class="grow">${it.t}</span>${it.on ? icon('check') : ''}</button>` : '<hr>').join('');
+  document.body.append(m); m.style.left = Math.max(4, Math.min(x, innerWidth - m.offsetWidth - 6)) + 'px'; m.style.top = Math.max(4, Math.min(y, innerHeight - m.offsetHeight - 6)) + 'px';
+  m.onclick = e => { const b = e.target.closest('[data-mi]'); if (b) { m.remove(); items[b.dataset.mi].run(); } };
+  m.onkeydown = e => { const all = [...m.querySelectorAll('button:not(:disabled)')], i = all.indexOf(document.activeElement); if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); all[(i + (e.key === 'ArrowDown' ? 1 : all.length - 1)) % all.length].focus(); } if (e.key === 'Escape') { e.stopPropagation(); m.remove(); $('#fx-' + X.act)?.focus(); } };
+  m.querySelector('button:not(:disabled)')?.focus();
+}
+function fxMenu(p, i, x, y) {
+  const l = cur(p), rows = ls(l), e = rows[i], other = p === 'left' ? 'right' : 'left', names = [...X.sel[p]];
+  const here = [{t: '在这里新建会话', off: meta(l.id).phone || meta(l.id).cloud, run() { let q = PLACES.find(x => x.dev === l.id && x.path === l.path); if (!q) PLACES.push(q = {id: 'here' + PLACES.length, dev: l.id, path: l.path, last: '刚刚'}); Object.assign(cfg('new'), {place: q.id}); fixAgent(cfg('new')); location.hash = '#/sessions/new'; }}, {t: '在这里打开终端', off: meta(l.id).phone || meta(l.id).cloud, run() { toast(`已在系统终端打开 ${meta(l.id).name}`); }}];
+  if (!e) return menuAt(x, y, [{t: '粘贴', off: !X.clip, run: FX.paste}, {t: '新建文件夹', run: FX.mkdir}, {t: '刷新', run: () => FX.refresh()}, null, ...here]);
+  menuAt(x, y, [{t: '打开', off: !e.dir, run: () => fxOpen(p, i)}, {t: '在新标签页打开', off: !e.dir, run() { X.tabs.push({id: l.id, path: inside(l, e.n), back: [], fwd: [], q: ''}); X.at = X.tabs.length - 1; X.act = 'left'; paint(); }}, null,
+    {t: '复制', run: FX.copy}, ...(X.two ? [{t: '复制到另一栏', run: () => fxCopy(names, l, cur(other))}] : []), {t: '指定由哪台设备复制', off: !X.two, run: () => sheet('由哪台设备复制', [['设备', ['自动选择', ...new Set([l.id, cur(other).id].map(k => D[CLOUDS[k]?.owner || k].name))]]])}, {t: '复制路径', run: () => toast('已复制路径')}, null,
+    {t: '交给中控', ai: 1, off: !S.ai, run: () => DO.hand(`${meta(l.id).name} 上的 ${names.map(n => inside(l, n)).join('、')}，`)}, {t: '属性', run: () => props(l, e)}]);
+}
+function props(l, e) {
+  const d = $('#dlg'); d.onclose = null;
+  d.innerHTML = `<form method="dialog"><h2 id="dlg-title" class="line">${fileIcon(e)}${esc(e.n)}</h2><dl class="facts"><dt>类型</dt><dd>${e.kind}</dd><dt>位置</dt><dd>${dev(l.id)} <span class="mono">${esc(l.path)}</span></dd>${e.dir ? '' : `<dt>大小</dt><dd>${fsize(e.m)}</dd>`}<dt>修改日期</dt><dd>${e.t}</dd></dl><div class="line"><button class="btn primary">完成</button></div></form>`; d.showModal();
+}
+const FX = {
+  tab(b) { X.at = +b.dataset.i; X.act = 'left'; X.sel.left.clear(); X.mark.left = 0; paint(); }, close(b) { X.tabs.splice(+b.dataset.i, 1); X.at = Math.min(X.at, X.tabs.length - 1); X.sel.left.clear(); paint(); },
+  add() { X.tabs.push({id: 'desk', path: 'C:\\Users\\demo', back: [], fwd: [], q: ''}); X.at = X.tabs.length - 1; X.act = 'left'; X.sel.left.clear(); paint(); }, go(b) { fxGo(X.act, b.dataset.id, b.dataset.path); }, seg(b) { fxGo(b.dataset.p, cur(b.dataset.p).id, b.dataset.path); },
+  back(b) { const p = b?.dataset?.p || X.act, l = cur(p), t = l.back.pop(); if (t) { l.fwd.push([l.id, l.path]); fxGo(p, ...t, false); } }, fwd(b) { const p = b?.dataset?.p || X.act, l = cur(p), t = l.fwd.pop(); if (t) { l.back.push([l.id, l.path]); fxGo(p, ...t, false); } },
+  up(b) { const p = b?.dataset?.p || X.act, l = cur(p), t = parent(l); if (t) fxGo(p, l.id, t); }, refresh() { paint(); toast('已刷新'); }, edit(b) { X.edit = b.dataset.p; paint(); $('#fx-edit').focus(); $('#fx-edit').select(); },
+  sort(b) { const k = b.dataset.k; X.sort = [k, X.sort[0] === k ? -X.sort[1] : 1]; paint(); }, twist(b) { const k = b.dataset.id; X.open.has(k) ? X.open.delete(k) : X.open.add(k); paint(); }, view() { X.view = X.view === 'list' ? 'grid' : 'list'; paint(); }, two() { X.two = !X.two; if (!X.two) X.act = 'left'; paint(); },
+  sorts(b) { const r = b.getBoundingClientRect(), [k, d] = X.sort, set = (a, c) => () => { X.sort = [a, c]; paint(); }; menuAt(r.left, r.bottom + 4, [...[['n', '名称'], ['t', '修改日期'], ['kind', '类型'], ['m', '大小']].map(([a, t]) => ({t, on: a === k, run: set(a, d)})), null, {t: '升序', on: d > 0, run: set(k, 1)}, {t: '降序', on: d < 0, run: set(k, -1)}]); },
+  tree() { X.tree = !X.tree; paint(); },
+  copy() { const names = [...X.sel[X.act]]; if (!names.length) return; const l = cur(X.act); X.clip = {names, from: {id: l.id, path: l.path}}; fxSync(); toast(`已复制 ${names.length} 项，到目标文件夹里粘贴`); }, paste() { if (X.clip) fxCopy(X.clip.names, X.clip.from, cur(X.act)); }, cross() { fxCopy([...X.sel[X.act]], cur(X.act), cur(X.act === 'left' ? 'right' : 'left')); },
+  mkdir() { const l = cur(X.act), all = ((FS[l.id] ||= {})[l.path] ||= []); let n = '新建文件夹', i = 2; while (all.some(e => bare(e[0]) === n)) n = `新建文件夹 ${i++}`; all.push([n + '/', '2026/12/23 15:40']); paint(); const at = ls(l).findIndex(e => e.n === n); fxPick(X.act, at); },
+  limits() {
+    const c = CLOUDS[cur(X.act).id], [, a, b] = c.disks[0], d = $('#dlg'), f = (k, v) => `<input class="input" aria-label="${k}" value="${v}" placeholder="不限">`; d.onclose = () => { if (d.returnValue === 'save') toast('示例页不保存限额'); d.returnValue = ''; };
+    d.innerHTML = `<form method="dialog"><h2 id="dlg-title">${c.name}的容量和限额</h2><p class="sub">剩 ${size(a)}，共 ${size(b)}。由 ${dev(c.owner)} 连接。</p><div class="limits"><span></span><span class="meta">每天 GiB</span><span class="meta">每月 GiB</span><span class="meta">限速 MiB/s</span><span>上传</span>${f('每天上传', 750)}${f('每月上传', '')}${f('上传限速', '')}<span>下载</span>${f('每天下载', '')}${f('每月下载', '')}${f('下载限速', 20)}</div><p class="meta">留空表示不限。填 0 会禁止这个方向的新复制。</p><div class="line"><button class="btn" value="no">取消</button><button class="btn primary" value="save">保存限额</button></div></form>`; d.showModal();
+  }
+};
+document.addEventListener('click', e => {
+  if (!e.target.closest('#fx-menu')) $('#fx-menu')?.remove();
+  const row = e.target.closest('.fx-list [data-i]'), list = e.target.closest('.fx-list'), b = e.target.closest('[data-fx]');
+  if (row) fxPick(list.dataset.p, +row.dataset.i, e); else if (list) { X.act = list.dataset.p; X.sel[X.act].clear(); fxSync(); } else if (b) FX[b.dataset.fx](b);
+});
+document.addEventListener('dblclick', e => { const row = e.target.closest('.fx-list [data-i]'); if (row) fxOpen(row.closest('.fx-list').dataset.p, +row.dataset.i); });
+document.addEventListener('contextmenu', e => { const list = e.target.closest('.fx-list'); if (!list) return; e.preventDefault(); const row = e.target.closest('[data-i]'), p = list.dataset.p, i = row ? +row.dataset.i : -1; if (row && !X.sel[p].has(ls(cur(p))[i].n)) fxPick(p, i); X.act = p; fxSync(); fxMenu(p, i, e.clientX, e.clientY); });
+document.addEventListener('dragstart', e => { const row = e.target.closest?.('.fx-list [data-i]'); if (!row) return; const p = row.closest('.fx-list').dataset.p, i = +row.dataset.i; if (!X.sel[p].has(ls(cur(p))[i].n)) fxPick(p, i); const l = cur(p); X.drag = {names: [...X.sel[p]], from: {id: l.id, path: l.path}}; e.dataTransfer.setData('text/plain', X.drag.names.join('\n')); e.dataTransfer.effectAllowed = 'copy'; });
+document.addEventListener('dragover', e => { const to = X.drag && e.target.closest('.fx-list, .fx-loc:not(:disabled)'); document.querySelectorAll('[data-over]').forEach(x => x !== to && x.removeAttribute('data-over')); if (to) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; to.setAttribute('data-over', ''); } });
+document.addEventListener('drop', e => { const to = X.drag && e.target.closest('.fx-list, .fx-loc:not(:disabled)'); if (!to) return; e.preventDefault(); const g = X.drag; X.drag = null; to.removeAttribute('data-over'); fxCopy(g.names, g.from, to.dataset.fx ? {id: to.dataset.id, path: to.dataset.path} : cur(to.dataset.p)); });
+document.addEventListener('dragend', () => { X.drag = null; document.querySelectorAll('[data-over]').forEach(x => x.removeAttribute('data-over')); });
+document.addEventListener('keydown', e => {
+  if (e.target.id === 'fx-edit') { if (e.key === 'Enter') { const p = e.target.dataset.p, l = cur(p), v = e.target.value.trim(); FS[l.id]?.[v] ? fxGo(p, l.id, v) : toast('找不到这个路径'); } if (e.key === 'Escape') { X.edit = null; paint(); } return; }
+  const list = e.target.closest?.('.fx-list'); if (!list) return;
+  const p = list.dataset.p, rows = ls(cur(p)), mod = e.ctrlKey || e.metaKey, k = e.key.toLowerCase(), step = X.view === 'grid' ? {arrowright: 1, arrowleft: -1} : {arrowdown: 1, arrowup: -1};
+  if (e.altKey && k === 'arrowleft') FX.back(); else if (e.altKey && k === 'arrowright') FX.fwd(); else if (k === 'backspace' && cur(p).back.length) FX.back(); else if (k === 'backspace' || (e.altKey && k === 'arrowup')) FX.up();
+  else if (mod && k === 'a') { rows.forEach(r => X.sel[p].add(r.n)); X.act = p; fxSync(); } else if (mod && k === 'c') { X.act = p; FX.copy(); } else if (mod && k === 'v') { X.act = p; FX.paste(); }
+  else if (step[k] && !e.altKey) fxPick(p, Math.max(0, Math.min(rows.length - 1, X.sel[p].size ? X.mark[p] + step[k] : X.mark[p])), {shiftKey: e.shiftKey});
+  else if (k === 'home' || k === 'end') fxPick(p, k === 'home' ? 0 : rows.length - 1); else if (k === 'enter' && X.sel[p].size) fxOpen(p, X.mark[p]); else if (k === 'f5') FX.refresh(); else if (k === 'escape') { X.sel[p].clear(); fxSync(); } else return;
+  e.preventDefault(); e.stopPropagation();
+});
+
+/* 项目、消息、设置 */
+function projects([, id]) {
+  const all = {portal: ['门户网站', ['desk', 'nas'], ['D:\\code\\portal', '/volume1/sync/portal'], ['login', 'tests', 'api']], train: ['训练与评估', ['lab', 'nas'], ['/data/eval', '/volume1/训练记录'], ['args', 'weekly']]};
+  const p = all[id || 'portal'];
+  return `<div class="split"${id ? ' data-detail' : ''}><nav class="list" aria-label="项目"><div style="padding:0 4px 8px"><button class="btn" style="width:100%" data-do="toast:示例页不新建项目">${icon('plus')}新建项目</button></div>${Object.entries(all).map(([k, v]) => `<a class="item" href="#/projects/${k}"${v === p ? ' aria-current="page"' : ''}><i></i><span class="cut"><b>${v[0]}</b><br><span class="meta">${v[1].length} 台设备</span></span></a>`).join('')}</nav>
+    <div class="main"><div class="page"><div class="head"><h1 class="grow">${p[0]}</h1><a class="btn primary" href="#/sessions/new/${p[1][0]}">新建会话</a><details class="more"><summary class="btn plain icon" aria-label="更多操作">${icon('more')}</summary><div class="menu"><button data-do="toast:示例页不添加目录">添加目录</button><button data-do="toast:示例页不改名">重命名</button><button data-do="confirm:project">删除项目</button></div></details></div>
+    <section class="sect"><h2>目录</h2><div style="margin-top:8px">${p[1].map((k, i) => `<div class="row"><span style="width:110px">${dev(k)}</span><span class="grow mono cut">${esc(p[2][i])}</span><a class="btn plain" href="#/files/${k}/${encodeURIComponent(p[2][i].replace(/^\//, ''))}">浏览文件</a></div>`).join('')}</div></section>
+    <section class="sect"><h2>会话</h2><div style="margin-top:8px">${p[3].map(k => { const s = SESSIONS.find(x => x.id === k); return `<a class="row" href="#/sessions/${k}"><span class="grow cut">${s.t}</span><span class="sub">${s.who}</span>${dev(s.dev)}${state(...sessionState(s))}</a>`; }).join('')}</div></section></div></div></div>`;
+}
+function messages() {
+  return `<div class="split" data-detail><nav class="list" aria-label="消息">${[['pixel', '收到，已保存 2 张照片'], ['nas', '还没有消息']].map(([k, t], i) => `<a class="item" href="#/messages"${i ? '' : ' aria-current="page"'}><i class="thread" style="${C(k)}"></i><span class="cut"><b>${D[k].name}</b><br><span class="meta">${t}</span></span></a>`).join('')}</nav>
+    <div class="main talk-wrap"><header class="talk-head head"><h1 class="grow" style="font-size:var(--text-lg)">${dev('pixel')}</h1>${state('在线', 'good')}</header><div class="scroll"><div class="talk">${said('me', '<p>合同扫描件发你了，路上看一下。</p><p class="sub">合同扫描.pdf，2.1 MiB</p>')}<p class="meta" style="text-align:right;margin-top:4px">13:02，对方已读</p>${said('Pixel 8', '<p>照片拍好了。</p><p class="line sub">IMG_2041.jpg 等 2 个文件<button class="btn" data-do="toast:已打开所在目录">打开所在目录</button></p>')}
+    ${S.chat.filter(m => m[2] === 'msg').map(m => said(m[0], `<p>${esc(m[1])}</p>`)).join('')}</div></div><div class="talk-foot">${composer('msg', '发给 Pixel 8', {plain: 1})}</div></div></div>`;
+}
+function settings([, tab = 'members']) {
+  const row = (t, s, c = '') => `<div class="row"><div class="grow">${t}<p>${s}</p></div>${c}</div>`;
+  const sw = (k, l) => `<button class="switch" role="switch" aria-checked="${!!S.sw[k]}" aria-label="${l}" data-do="switch:${k}" id="sw-${k}"></button>`;
+  const grant = (k, now) => `<div class="seg" role="group" aria-label="${k}">${['关闭', '每次询问', '始终允许'].map(v => `<button aria-pressed="${v === (S.pressed[k] || now)}" data-do="press:${k}:${v}" id="g-${k}-${v}">${v}</button>`).join('')}</div>`;
+  const body = {
+    members: () => `<h1>织域成员</h1><section class="sect"><h2>接纳设备</h2><p class="sub">在新设备上生成申请码，粘贴到这里。申请码 10 分钟内有效。</p><div class="line" style="margin-top:8px"><input class="input grow" id="code" aria-label="申请码" placeholder="粘贴申请码"><button class="btn primary" data-do="toast:先粘贴申请码">核对并接纳</button></div></section>
+      <section class="sect"><h2>${IDS.length} 台成员设备</h2><div style="margin-top:8px">${IDS.map(k => `<a class="row" href="#/devices/${k}"><span class="grow">${dev(k)}</span><span class="sub">${D[k].os}</span>${state(D[k].st, D[k].tone)}</a>`).join('')}</div></section><div class="line sect"><button class="btn" data-do="confirm:leave">让本机退出织域</button></div>`,
+    ai: () => `<h1>中控 AI</h1><section class="sect"><h2>模型服务</h2><div style="margin-top:8px">${row('示例服务', S.ai ? '已连接，使用 example-32b。对话和获准查询的结果会发送到这个服务。' : '还没有连接模型服务。', `<button class="btn${S.ai ? '' : ' ai'}" data-do="${S.ai ? 'toast:示例页不保存密钥' : 'connect'}">${S.ai ? '修改' : '连接'}</button>`)}${row('推理设备', '默认用本机，失败时交给 lab-4090。', '<button class="btn" data-do="toast:示例页不改推理设备">选择设备</button>')}</div></section>
+      <section class="sect"><h2>允许中控做什么</h2><p class="sub">选「每次询问」时，会先把具体操作给你看。成员增减始终由你确认。</p><div style="margin-top:8px">${[['查看设备和资源', '始终允许'], ['浏览和读取文件', '始终允许'], ['复制文件', '始终允许'], ['运行命令和终端', '每次询问'], ['给 Codex 和 Claude Code 派任务', '每次询问'], ['操作手机', '关闭']].map(([k, v]) => `<div class="row"><span class="grow">${k}</span>${grant(k, v)}</div>`).join('')}</div></section>
+      <section class="sect"><h2>记忆和等待</h2><div style="margin-top:8px">${row('记住我的偏好', '随时可以查看、修改或删除。', sw('memory', '记住我的偏好'))}${row('等设备上线或任务完成后继续', '等待期间不调用模型。', sw('events', '等待后继续'))}</div></section>`,
+    look: () => `<h1>外观与输入</h1><section class="sect">${row('主题', '默认深色。跟随系统时会自动切换。', `<div class="seg" role="group" aria-label="主题">${[['dark', '深色'], ['light', '浅色'], ['system', '跟随系统']].map(([k, t]) => `<button aria-pressed="${k === mode}" data-do="theme:${k}" id="t-${k}">${t}</button>`).join('')}</div>`)}${row('发送消息', '所有输入框共用。Enter 发送时，Shift + Enter 换行。', `<div class="seg" role="group" aria-label="发送消息">${['Enter', 'Ctrl + Enter'].map(k => `<button aria-pressed="${k === (S.pressed.send || 'Enter')}" data-do="press:send:${k}" id="s-${k}">${k}</button>`).join('')}</div>`)}</section>`
+  };
+  return `<div class="split" data-detail><nav class="list" aria-label="设置">${[['members', '织域成员'], ['ai', '中控 AI'], ['look', '外观与输入']].map(([k, t]) => `<a class="item" href="#/settings/${k}"${k === tab ? ' aria-current="page"' : ''}><i></i><b>${t}</b></a>`).join('')}<p class="group">某台设备自己的设置，在那台设备的页面里。</p></nav><div class="main" data-keep="set"><div class="page" style="max-width:820px">${(body[tab] || body.members)()}</div></div></div>`;
+}
+
+/* 变量与部件：供实现时对照 */
+function parts() {
+  const css = getComputedStyle(document.documentElement), v = n => css.getPropertyValue(n).trim();
+  const sw = names => `<div class="swatches">${names.map(([n, use]) => `<div class="swatch"><i style="--v:var(${n})"></i><p class="mono">${n}</p><p class="meta">${v(n)}，${use}</p></div>`).join('')}</div>`;
+  return `<div class="scroll" data-keep="parts"><div class="page"><h1>变量与部件</h1><p class="sub" style="margin-top:4px">实现时直接沿用这里的变量名和类名。规则见 docs/ui-guide.md。</p>
+    <section class="sect"><h2>中性色</h2>${sw([['--canvas', '导航底色'], ['--surface', '内容底色'], ['--surface-subtle', '次级底色'], ['--raised', '菜单和面板'], ['--selected', '当前项'], ['--ink', '正文'], ['--ink-secondary', '次要文字'], ['--ink-muted', '附注'], ['--line', '分隔线'], ['--line-strong', '控件边框'], ['--action', '主按钮'], ['--folder', '文件夹图标']])}</section>
+    <section class="sect"><h2>中控与状态</h2>${sw([['--accent', '只给中控和焦点'], ['--accent-soft', '中控底色'], ['--accent-fill', '中控按钮和当前导航'], ['--good', '在线'], ['--warn', '等你处理'], ['--danger', '失败、不可撤销']])}</section>
+    <section class="sect"><h2>设备归属色</h2>${sw(Array.from({length: 8}, (_, i) => ['--thread-' + (i + 1), ['茜', '松', '赭', '紫', '青', '苔', '藕', '黛'][i]]))}</section>
+    <section class="sect"><h2>文字</h2>${[['--text-2xl', '首页的一句话状态'], ['--text-xl', '页面标题'], ['--text-lg', '分区标题'], ['--text-base', '正文和列表'], ['--text-sm', '次要说明和按钮'], ['--text-xs', '时间、附注、表头']].map(([n, t]) => `<div class="row"><span class="grow" style="font-size:var(${n})">${t}</span><span class="mono">${n} ${v(n)}</span></div>`).join('')}</section>
+    <section class="sect"><h2>按钮</h2><div class="line" style="margin-top:8px"><button class="btn primary">主按钮</button><button class="btn">普通按钮</button><button class="btn plain">轻按钮</button><button class="btn ai">中控按钮</button><button class="btn hand">${icon('weave')}交给中控</button><button class="btn danger">结束进程</button><button class="btn" disabled>不可用</button></div><p class="sub" style="margin-top:8px">一个视图最多一个主按钮。红色按钮只出现在确认框里。</p></section>
+    <section class="sect"><h2>输入区</h2><div class="line" style="margin-top:8px;gap:4px"><button class="tool">${icon('lock')}<span>手动确认</span></button><button class="tool" aria-expanded="true">${logo('Claude Code')}<b>Opus 5.6</b><span>中</span></button><button class="tool">${logo('Codex')}<b>GPT-6.3 Astra</b><span>高</span></button><button class="tool" disabled>不可用</button><button class="tool hand">${icon('weave')}交给中控来选</button><button class="send" data-empty title="没有写内容">${icon('up')}</button><button class="send" title="发送">${icon('up')}</button><button class="send" title="停止">${icon('stop')}</button><button class="send" data-ai title="发给中控">${icon('up')}</button></div><p class="sub" style="margin-top:8px">选项只有图标和文字，悬停和展开时才有底色。模型写具体版本。没写内容时发送变淡，正在做事时换成停止。</p></section>
+    <section class="sect"><h2>设备状态</h2><div class="line" style="margin-top:8px;gap:20px">${state('在线', 'good')}${state('连接中', 'busy')}${state('受限', 'warn')}${state('未确认')}${state('离线')}</div><h2 class="sect">事情状态</h2><div class="line" style="margin-top:8px;gap:20px">${state('排队中')}${state('处理中', 'busy')}${state('等你确认', 'warn')}${state('等条件')}${state('已暂停')}${state('待核对', 'warn')}${state('已完成')}${state('已停止')}${state('失败', 'error')}</div></section>
+    <section class="sect"><h2>设备名与传输</h2><div class="line" style="margin-top:8px;gap:20px">${IDS.map(dev).join('')}</div><div style="max-width:420px">${job({id: 'x', t: '照片备份 2026', from: 'desk', to: 'nas', all: 38.6, p: .4})}</div></section>
+    <section class="sect"><h2>确认</h2><div class="two"><div class="ask" data-ai><p><b>要在 ${dev('lab')} 上运行评估脚本吗？</b></p><p class="sub">中控提出的确认用靛色底。</p><div class="line"><button class="btn ai">允许本次</button><button class="btn">拒绝</button></div></div><div class="ask"><p><b>Claude Code 想修改 3 个测试文件</b></p><p class="sub">其他 Agent 提出的确认和提问用中性底。</p><div class="line"><button class="btn primary">允许本次</button><button class="btn">拒绝</button></div></div></div></section>
+    <section class="sect"><h2>提示、空白和结果待核对</h2><div class="note">普通说明只在需要读者改变做法时出现。</div><div class="note" data-tone="warn"><span class="grow">lab-4090 的 /home/backup 只剩 37 GiB。</span><button class="btn">浏览文件</button></div><div class="note" data-tone="error"><span class="grow">复制中断，已复制的 12 个文件还在。检查 nas-home 的连接后可以继续。</span><button class="btn">继续复制</button></div><div class="note" data-tone="warn"><span class="grow">不确定命令有没有执行，先核对结果，避免重复运行。</span><button class="btn">核对结果</button></div><div class="empty"><b>还没有项目</b><p>项目用来把几台设备上的目录放在一起。</p><button class="btn primary">新建项目</button></div></section>
+    <section class="sect"><h2>其他状态</h2><div class="line" style="margin-top:8px"><button class="btn" data-do="noai">看没有设置模型时的首页</button><button class="btn" data-do="confirm:kill">看确认框</button><a class="btn" href="#/sessions/new">看会话的输入区</a></div></section></div></div>`;
+}
+
+/* 侧栏：后台活动或中控 */
+const job = j => `<div class="job"><div class="line"><b class="grow cut">${j.from ? '复制 ' : ''}${esc(j.t)}</b>${j.p < 1 ? state('传输中', 'busy') : state('已完成')}</div>${j.from ? `<div class="job-ends">${dev(j.from)}<span class="strand" data-job="${j.id}" style="${C(j.from)};--p:${j.p}"><i></i></span>${dev(j.to)}</div><div class="line"><span class="sub grow" data-job-text="${j.id}">${jobText(j)}</span>${j.p < 1 && j.id !== 'x' ? `<button class="btn plain" data-do="stopjob:${j.id}">停止</button>` : ''}</div>` : `<p class="line sub" style="margin-top:4px">${dev(j.on)}<span>${j.time}</span></p>`}</div>`;
+function side() {
+  const el = $('#side'); el.hidden = !S.side;
+  $('#open-jobs').setAttribute('aria-expanded', S.side === 'jobs'); $('#open-work')?.setAttribute('aria-expanded', S.side === 'work');
+  if (!S.side) return;
+  const close = `<button class="btn plain icon" data-do="close" aria-label="关闭">${icon('x')}</button>`;
+  if (S.side === 'jobs') {
+    el.setAttribute('aria-label', '后台活动');
+    const go = S.jobs.filter(j => j.p < 1), done = S.jobs.filter(j => !(j.p < 1)), n = waiting();
+    el.innerHTML = `<header><h2 class="grow">后台活动</h2>${close}</header><div class="body">${n ? `<p class="line sub" style="margin-bottom:12px">${state(n + ' 件事等你确认', 'warn')}<a class="link" href="#/">去中控处理</a></p>` : ''}
+      ${go.length ? '<h3>进行中</h3>' + go.map(job).join('') : '<p class="sub">现在没有进行中的后台活动。</p>'}<h3 style="margin-top:20px">最近结束</h3>${done.map(job).join('')}</div>`;
+  } else if (S.side === 'work') {
+    el.setAttribute('aria-label', '工作区'); const s = SESSIONS.find(x => x.id === S.route[1]);
+    el.innerHTML = `<header><h2 class="grow">工作区</h2>${close}</header><div class="body">${workPanel(s)}</div>`;
+  } else {
+    el.setAttribute('aria-label', '中控');
+    const at = S.route[0] === 'devices' && D[S.route[1]] ? dev(S.route[1]) : ({devices: '全部设备', sessions: '会话', files: '文件', projects: '项目', messages: '消息', settings: '设置', parts: '变量与部件'})[S.route[0]] || '';
+    el.innerHTML = `<header><p class="who grow" data-ai style="margin:0;font-size:var(--text-base)">${icon('weave')}中控</p><a class="btn plain" href="#/">打开中控页</a>${close}</header><div class="body"><p class="line sub">正在看 ${at}</p>${S.chat.filter(m => m[2] === 'side').map(m => said(m[0], `<p>${esc(m[1])}</p>`)).join('')}</div><div class="foot">${composer('side-more', '继续说', {ai: 1})}</div>`;
+    el.querySelector('.body').scrollTop = 1e6;
+  }
+}
+
+/* 绘制与路由。刷新时保留滚动位置、焦点和未发送的内容。 */
+const PAGES = {home, run, devices, sessions, files, projects, messages, settings, parts};
+let composing = false, owed = false;
+function paint(fresh) {
+  if (composing && !fresh) { owed = true; return; }
+  const view = $('#view'), now = document.activeElement, focus = now?.id, caret = now?.matches?.('input[type=text], input:not([type]), textarea') ? now.selectionStart : null, keep = {};
+  if (!fresh) for (const e of view.querySelectorAll('[data-keep]')) keep[e.dataset.keep] = e.scrollTop;
+  const page = S.route[0] || 'home';
+  view.innerHTML = (PAGES[page] || home)(S.route);
+  for (const e of view.querySelectorAll('[data-keep]')) if (keep[e.dataset.keep]) e.scrollTop = keep[e.dataset.keep];
+  const nav = page === 'run' ? 'home' : page;
+  for (const a of document.querySelectorAll('[data-nav]')) a.dataset.nav === nav ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current');
+  $('#bar').toggleAttribute('data-home', nav === 'home');
+  $('#bar').removeAttribute('data-open');
+  $('#fresh').hidden = page !== 'run';
+  $('#ai-line').textContent = !S.ai ? '还没有设置模型' : waiting() ? waiting() + ' 件事等你确认' : S.run === 'going' ? '正在处理 1 件事' : '随时可以交代';
+  $('#job-count').textContent = moving(); $('#job-count').hidden = !moving();
+  document.title = (view.querySelector('h1')?.textContent || '中控') + '，织域界面示例';
+  const pop = $('.chooser'); if (pop) pop.style.maxHeight = Math.max(180, pop.getBoundingClientRect().bottom - view.getBoundingClientRect().top - 12) + 'px';
+  side();
+  if (page === 'files') fxSync();
+  if (fresh) view.focus({preventScroll: true}); else if (focus) { const e = document.getElementById(focus); if (e && e !== document.activeElement) { e.focus({preventScroll: true}); if (caret != null && e.setSelectionRange) e.setSelectionRange(caret, caret); } }
+}
+function go() {
+  S.route = decodeURIComponent(location.hash.slice(2)).split('/').filter(Boolean);
+  Object.assign(S, {pick: null, forking: null, diff: null});
+  if (S.route[0] === 'files' && (D[S.route[1]] || CLOUDS[S.route[1]])) { const [, id, ...rest] = S.route, path = id === 'desk' ? rest.join('/') || 'C:\\Users\\demo' : '/' + rest.join('/'), l = X.tabs[X.at]; Object.assign(l, {id, path, q: ''}); X.act = 'left'; X.sel.left.clear(); if (D[id]) X.open.add(id); }
+  if (S.side === 'work' && !(S.route[0] === 'sessions' && SESSIONS.some(s => s.id === S.route[1]))) S.side = null;
+  if (S.side === 'ai' && !['devices', 'sessions', 'files', 'projects', 'messages', 'settings', 'parts'].includes(S.route[0])) S.side = null;
+  paint(true);
+}
+let toastTimer;
+function toast(text) { $('#toast').textContent = text; clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('#toast').textContent = ''; }, 3200); }
+
+const CONFIRM = {
+  kill: ['结束 python？', '没有保存的数据会丢失。', '结束进程'], term: ['结束这个终端？', '里面正在运行的程序会退出。', '结束终端'], restart: ['重启织域服务？', '连接会中断几秒，持久终端不受影响。', '重启服务'],
+  reboot: ['重启这台设备？', '正在运行的程序会中断。', '重启设备'], off: ['关掉这台设备？', '关机后需要到现场或用网络唤醒开机。', '关机'], remove: ['把这台设备移出织域？', '它会失去访问权限，再次加入需要重新申请。磁盘上的文件不受影响。', '移出织域'],
+  agent: ['结束 Claude Code 进程？', '历史会保留，之后可以继续。', '结束进程'], task: ['停止这个后台任务？', '正在运行的命令会中断。', '停止任务'],
+  leave: ['让本机退出织域？', '其他设备将不能再访问本机。', '退出织域'], project: ['删除这个项目？', '只删除登记，磁盘上的文件不受影响。', '删除项目'], port: ['更改 SSH 端口？', '连接会短暂中断。', '更改端口']
+};
+function confirmBox(key) {
+  const [title, impact, yes] = CONFIRM[key], soft = ['restart', 'port'].includes(key), d = $('#dlg');
+  d.innerHTML = `<form method="dialog"><h2 id="dlg-title">${title}</h2><p class="sub">${impact}</p><div class="line"><button class="btn" value="no" autofocus>取消</button><button class="btn ${soft ? 'primary' : 'danger'}" value="yes">${yes}</button></div></form>`;
+  d.onclose = () => { if (d.returnValue === 'yes') toast('示例页不会真的执行'); d.returnValue = ''; };
+  d.showModal();
+}
+function sheet(title, rows) {
+  const d = $('#dlg'); d.onclose = null;
+  d.innerHTML = `<form method="dialog"><h2 id="dlg-title">${title}</h2>${rows.map(([k, o]) => `<label class="field">${k}<select>${o.map(x => `<option>${x}</option>`).join('')}</select></label>`).join('')}<div class="line"><button class="btn primary">完成</button></div></form>`;
+  d.showModal();
+}
+const later = (ms, fn) => setTimeout(() => { fn(); paint(); }, ms);
+function answer(id, yes) {
+  const key = {eval: 'run'}[id] || id, asked = id === 'split';
+  S[key] = yes ? 'going' : 'denied'; paint();
+  toast(yes ? asked ? '已回答' : '已允许这一次' : asked ? '没有回答，已停在这里' : '已拒绝，没有执行');
+  if (yes) later(2600, () => { if (S[key] === 'going') S[key] = 'done'; });
+}
+setInterval(() => {
+  let finished = false;
+  for (const j of S.jobs) if (j.p < 1) {
+    j.p = Math.min(1, j.p + (j.fast ? .06 : .0015)); finished ||= j.p === 1; if (j.p === 1) j.done?.();
+    for (const e of document.querySelectorAll(`[data-job="${j.id}"]`)) e.style.setProperty('--p', j.p);
+    for (const e of document.querySelectorAll(`[data-job-text="${j.id}"]`)) e.textContent = jobText(j);
+  }
+  if (finished) paint();
+}, 250);
+
+const sid = () => S.route[1] || 'new';
+function fixAgent(c) {
+  const ok = HAS[placeOf(c.place).dev]; if (!ok.includes(c.agent)) c.agent = ok[0];
+  const a = agentOf(c), m = a.models.find(x => x.n === c.model) || a.models[0];
+  c.model = m.n; c.effort = a.fixed || (m.l.includes(c.effort) ? c.effort : m.usual || (m.l.length ? '中' : ''));
+  if (!a.perms.includes(c.perm)) c.perm = a.perms.includes('user') ? 'auto' : 'ask';
+}
+const DO = {
+  open(k) { S.pick = S.pick === k ? null : k; Object.assign(S, {q: '', cat: 'recent', old: false}); paint(); if (S.pick) ($('#pick-q') || $('.chooser [aria-checked=true], .chooser [aria-current=true], .filter button'))?.focus(); },
+  cat(k) { S.cat = k; S.q = ''; paint(); }, place(id) { const c = cfg(sid()); c.place = id; fixAgent(c); S.pick = null; paint(); $('#new')?.focus(); }, agent(k) { const c = cfg(sid()); c.agent = k; fixAgent(c); paint(); }, model(m) { const c = cfg(sid()); c.model = m; fixAgent(c); paint(); }, effort(e) { cfg(sid()).effort = e; S.pick = null; paint(); $('#pick-who')?.focus(); }, old() { S.old = !S.old; paint(); }, usage() { S.side = 'work'; S.workTab = 'usage'; side(); },
+  perm(k) { cfg(sid()).perm = k; S.pick = null; paint(); $('#pick-can')?.focus(); }, recent(i) { const [place, agent, model, effort, perm] = RECENT[i]; Object.assign(cfg('new'), {place, agent, model, effort, perm}); paint(); $('#new').focus(); }, bare(id) { S.bare.add(id); paint(); $('#new')?.focus(); },
+  handover() { const text = (S.draft.new || '').trim(); if (!text) { toast('先写要做什么'); return $('#new').focus(); } S.draft.new = ''; paint(); DO.hand(text); }, handsession(id) { DO.hand(`接着处理「${SESSIONS.find(s => s.id === id).t}」，`); },
+  fork(id) { S.forking = id; paint(); $('#reply').focus(); }, nofork() { S.forking = null; paint(); }, work() { S.side = S.side === 'work' ? null : 'work'; side(); }, worktab(k) { S.workTab = k; side(); $('#w-' + k).focus(); }, diff(f) { S.diff = S.diff === f ? null : f; side(); $('#d-' + CSS.escape(f)).focus(); },
+  choose(i) { S.choice = +i; paint(); if (S.choice === 2) $('#q-text').focus(); }, reply() { if (S.choice == null) return toast('先选一个答案'); if (S.choice === 2 && !$('#q-text').value.trim()) return $('#q-text').focus(); answer('split', true); },
+  groupby(k) { S.filter.by = k; paint(); }, reread() { S.pick = null; paint(); toast('会话列表已是最新'); }, unfilter(kind, k) { S.filter[kind].delete(k); paint(); },
+  toast, jobs() { S.side = S.side === 'jobs' ? null : 'jobs'; side(); }, close() { S.side = null; side(); }, allow: id => answer(id, true), deny: id => answer(id, false), confirm: confirmBox,
+  switch(k) { S.sw[k] = !S.sw[k]; paint(); }, press(k, v) { S.pressed[k] = v; paint(); }, theme(k) { setTheme(k); paint(); }, connect() { S.ai = true; paint(); toast('已连接示例服务'); }, noai() { S.ai = false; location.hash = '#/'; go(); },
+  stopjob(id) { S.jobs = S.jobs.filter(j => j.id !== id); paint(); toast('已停止，复制好的文件还在'); },
+  hand(text) { S.draft['side-more'] = text; if (!S.route[0] || S.route[0] === 'run') location.hash = '#/devices'; S.side = 'ai'; side(); const f = $('#side-more'); f?.focus(); f?.setSelectionRange(text.length, text.length); },
+  aiset() { sheet('中控的运行设置', [['模型', ['example-32b', 'example-mini']], ['推理设备', ['本机优先', 'lab-4090 优先']], ['写入操作', ['每次询问', '按设置里的授权']]]); },
+  memory() { sheet('中控记住的偏好', [['复制完成后', ['校验并告诉我结果']], ['运行训练任务时', ['优先用 lab-4090']]]); }, search() { openAsk(); }
+};
+document.addEventListener('click', e => {
+  for (const m of document.querySelectorAll('details.more[open]')) if (!m.contains(e.target) || e.target.closest('.menu')) m.open = false;
+  const inside = e.target.closest('[data-keep-open]'), b = e.target.closest('[data-do]');
+  if (b) { const [name, ...args] = b.dataset.do.split(':'); DO[name]?.(...args); }
+  if (S.pick && !inside) { S.pick = null; paint(); }
+});
+document.addEventListener('change', e => { const [kind, k] = e.target.dataset?.filter?.split(':') || []; if (!kind) return; if (kind === 'old') S.filter.old = e.target.checked; else e.target.checked ? S.filter[kind].add(k) : S.filter[kind].delete(k); paint(); });
+const typed = e => { const {id, value} = e; if (id === 'pick-q') S.q = value; else if (id === 's-q') S.filter.q = value; else if (id.startsWith('fxq-')) { cur(e.dataset.p).q = value; X.sel[e.dataset.p].clear(); } else return; paint(); };
+document.addEventListener('input', e => { if (e.target.closest('.composer') && e.target.matches('textarea')) {
+  const form = e.target.form, empty = !e.target.value.trim(), send = form.querySelector('button.send:not([type=button])');
+  S.draft[e.target.id] = e.target.value; send?.toggleAttribute('data-empty', empty);
+  if ('busy' in form.dataset) { send.hidden = empty; for (const b of form.querySelectorAll('[data-when]')) b.hidden = empty !== (b.dataset.when === 'empty'); }
+} else if (!e.isComposing) typed(e.target); });
+document.addEventListener('compositionstart', () => { composing = true; }); document.addEventListener('compositionend', e => { composing = false; typed(e.target); if (owed) { owed = false; paint(); } });
+document.addEventListener('submit', e => {
+  const id = e.target.dataset.form; if (!id) return; e.preventDefault();
+  const text = (S.draft[id] || '').trim(); if (!text) return $('#' + id).focus();
+  S.draft[id] = '';
+  if (id === 'new' || (id === 'reply' && S.forking)) {
+    const c = cfg(sid()), base = SESSIONS.find(s => s.id === S.forking), p = placeOf(c.place), s = {id: 'n' + SESSIONS.length, t: base ? base.t + '（分出）' : text.slice(0, 24), who: c.agent, place: c.place, dev: p.dev, dir: p.path, model: c.model, effort: c.effort, perm: c.perm, st: '已完成', time: '刚刚', day: '今天', talk: [...(base?.talk || []), ['me', text], ['it', '收到。示例页没有连接模型，这里只展示会话建好以后的样子。']], work: [], used: [1, 128], branch: p.git ? 'main' : ''};
+    SESSIONS.unshift(s); location.hash = '#/sessions/' + s.id; return;
+  }
+  const place = {more: 'run', reply: S.route[1], msg: 'msg', 'side-more': 'side'}[id];
+  if (!place) { S.draft[id] = text; return toast('示例页没有连接模型，不会真的开始'); }
+  S.chat.push(['me', text, place]);
+  if (place !== 'msg') S.chat.push([place === 'run' || place === 'side' ? '中控' : SESSIONS.find(s => s.id === place).who, '收到。示例页没有连接模型，这里只展示对话出现的位置。', place]);
+  paint(); document.getElementById(id)?.focus();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target.matches('.composer textarea') && !e.isComposing) {
+    const ctrl = (S.pressed.send || 'Enter') !== 'Enter';
+    if (ctrl ? e.ctrlKey || e.metaKey : !e.shiftKey) { e.preventDefault(); e.target.form.requestSubmit(); }
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openAsk(); }
+  else if (e.key === 'Escape' && S.pick) { const k = S.pick; S.pick = null; paint(); $(k === 'filter' ? '#chip-filter' : '#pick-' + k)?.focus(); }
+  else if (e.key === 'Escape' && !$('#dlg').open && e.target.id !== 'ask' && S.side) DO.close();
+});
+
+/* 中控栏：同一个输入既能搜索，也能直接交代 */
+const ask = $('#ask'), menu = $('#ask-menu'); let hits = [], at = 0;
+function openAsk() { $('#bar').setAttribute('data-open', ''); ask.focus(); ask.select(); suggest(); }
+function suggest() {
+  const q = ask.value.trim().toLowerCase();
+  const all = [...[['中控', '#/'], ['全部设备', '#/devices'], ['会话', '#/sessions'], ['文件', '#/files'], ['项目', '#/projects'], ['消息', '#/messages'], ['设置', '#/settings']].map(([t, h]) => [t, '页面', () => { location.hash = h; }]),
+    ...IDS.map(k => [D[k].name, '设备', () => { location.hash = '#/devices/' + k; }]), ...IDS.filter(k => !D[k].phone && D[k].st === '在线').map(k => ['打开 ' + D[k].name + ' 的终端', '操作', () => toast('已在系统终端打开 ' + D[k].name)]),
+    ['新建会话', '操作', () => { location.hash = '#/sessions/new'; }], ['切换到深色主题', '操作', () => { setTheme('dark'); paint(); }], ['切换到浅色主题', '操作', () => { setTheme('light'); paint(); }]];
+  hits = all.filter(([t]) => t.toLowerCase().includes(q)).slice(0, q ? 6 : 7);
+  if (q && S.ai) { const text = ask.value.trim(); hits[hits.length && hits[0][0].toLowerCase().startsWith(q) ? 'push' : 'unshift']([`交给中控：${text}`, 'Enter', () => tell(text), 1]); }
+  at = 0; menu.innerHTML = hits.map(([t, h, , ai], i) => `<button type="button" role="option" tabindex="-1" id="hit-${i}" aria-selected="${i === at}"${ai ? ' data-ai' : ''}>${icon(ai ? 'weave' : 'search')}<span class="grow cut">${esc(t)}</span><span class="meta">${h}</span></button>`).join('') || '<p class="sub">没有匹配的内容</p>';
+  menu.hidden = false; ask.setAttribute('aria-expanded', 'true'); mark();
+}
+function mark() { [...menu.children].forEach((e, i) => e.setAttribute('aria-selected', i === at)); ask.setAttribute('aria-activedescendant', 'hit-' + at); }
+function shut() { menu.hidden = true; ask.setAttribute('aria-expanded', 'false'); $('#bar').removeAttribute('data-open'); }
+function choose(i) { const h = hits[i]; if (!h) return; ask.value = ''; shut(); ask.blur(); h[2](); }
+function tell(text) {
+  S.chat.push(['me', text, 'side'], ['中控', '收到。正式版会带着当前页面的对象开始处理，过程和确认都显示在这里，不用离开这一页。示例页没有连接模型。', 'side']);
+  if (!S.route[0] || S.route[0] === 'run') location.hash = '#/devices';
+  S.side = 'ai'; side(); $('#side-more')?.focus();
+}
+ask.addEventListener('focus', suggest); ask.addEventListener('input', suggest);
+ask.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== ask) shut(); }, 120));
+ask.addEventListener('keydown', e => {
+  if (e.isComposing) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); at = (at + (e.key === 'ArrowDown' ? 1 : hits.length - 1)) % Math.max(1, hits.length); mark(); }
+  else if (e.key === 'Enter') { e.preventDefault(); choose(at); } else if (e.key === 'Escape') { shut(); ask.blur(); }
+});
+menu.addEventListener('mousedown', e => { const b = e.target.closest('button'); if (b) { e.preventDefault(); choose([...menu.children].indexOf(b)); } });
+
+/* 主题 */
+const dark = matchMedia('(prefers-color-scheme: dark)'); let mode = 'dark';
+function setTheme(m) { mode = m; document.documentElement.dataset.theme = m === 'system' ? (dark.matches ? 'dark' : 'light') : m; }
+dark.addEventListener('change', () => { if (mode === 'system') { setTheme(mode); paint(); } });
+setTheme('dark'); addEventListener('hashchange', go); go();
+</script>
+</body>
+</html>

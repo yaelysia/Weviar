@@ -19,13 +19,28 @@ def options(value):
     catalog = model_catalog.refresh(project, force=value.get('refresh') is True)
     models = (native.get('models') if state.get('cli_alive') else None) or catalog.get('models') or native.get('models') or []
     selection = native_runtime.launch_selection(config, state) if project and not state.get('cli_alive') else {}
+    defaults, recorded = catalog.get('defaults') or {}, {}
+    if project and sid and not state.get('model'):
+        import cc_terminal
+        try:
+            recorded = cc_terminal.last_settings(project, sid)
+        except (OSError, ValueError):
+            pass
+    known = {} if state.get('model') else {**defaults, **recorded}
+    if defaults.get('effort_fixed'):
+        known['effort'] = defaults.get('effort')
+    # The next message starts the CLI again. Resuming restores the model but not
+    # the effort or permission mode, so the panel sends the ones it shows.
+    resuming = bool(sid) and not any(state.get(key) for key in ('cli_alive','fresh_session','launch_pending','launch_permission')) \
+        and state.get('phase') not in ('starting','working','stopping')
     return {'models':[{k:m[k] for k in ('value','displayName','supportsEffort','supportedEffortLevels','resolvedModel') if k in m}
                       for m in models if isinstance(m,dict) and m.get('value')][:100],
-            'refreshing':bool(catalog.get('refreshing') and not models),
+            'refreshing':bool(catalog.get('refreshing')),
             'warning':'原生模型目录读取失败，可刷新重试' if not models and catalog.get('error') else None,
-            'model':selection.get('model',state.get('model')),
-            'effort':selection.get('effort',state.get('effort')),
-            'mode':state.get('launch_permission') or (state.get('native') or {}).get('permission_mode'),
+            'model':selection.get('model',state.get('model')) or known.get('model'),
+            'effort':(None if defaults.get('effort_fixed') else selection.get('effort',state.get('effort'))) or known.get('effort'),
+            'mode':state.get('launch_permission') or (state.get('native') or {}).get('permission_mode') or known.get('mode'),
+            'effort_fixed':defaults.get('effort_fixed') is True, 'resuming':resuming,
             'commands':[c for c in native.get('commands') or [] if isinstance(c,str)][:100]}
 
 

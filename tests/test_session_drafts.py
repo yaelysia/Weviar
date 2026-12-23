@@ -105,6 +105,43 @@ class SessionDraftCheck(unittest.TestCase):
             self.assertEqual(row['attachments'][0]['name'],'hello.txt')
             self.assertEqual(agent_panel.live(self.project,sid)['queued'],1)
 
+    def test_panel_reports_what_the_cli_uses_for_the_next_message(self):
+        import agent_panel
+        import cc_terminal
+        defaults = {'model':'device-model','effort':'medium','mode':'plan','effort_fixed':False}
+        sid, log = str(uuid.uuid4()), self.fixture.workspace/'outside.jsonl'
+        def record(*rows):
+            log.write_text(''.join(json.dumps({'sessionId':sid,**row})+'\n' for row in rows)+'{"partial":',encoding='utf8')
+        first = {'type':'user','permissionMode':'auto','message':{'content':'first'}}
+        record(first, {'type':'assistant','effort':'max','message':{'model':'older-model'}},
+               {'type':'user','permissionMode':'acceptEdits','message':{'content':'second'}},
+               {'type':'assistant','effort':'high','message':{'model':'session-model'}},
+               {'type':'assistant','effort':'low','isSidechain':True,'message':{'model':'helper-model'}},
+               {'type':'assistant','message':{'model':'<synthetic>'}})
+        with patch.object(agent_panel.model_catalog,'refresh',return_value={'models':[{'value':'sample'}],'defaults':defaults}), \
+             patch.object(cc_terminal,'transcript',return_value=log), patch.object(cc_terminal,'check_managed_writer'):
+            def shown(session=None):
+                value = agent_panel.options({'id':self.project,'session':session})
+                return tuple(value[key] for key in ('model','effort','mode','resuming'))
+            self.assertEqual(shown(),('device-model','medium','plan',False))
+            # Started outside this console: only its own log knows the choices.
+            self.assertEqual(shown(sid),('session-model','high','acceptEdits',True))
+            # A mode the panel cannot select must not be replaced by an older one.
+            record(first,{'type':'user','permissionMode':'bypassPermissions','message':{'content':'later'}})
+            self.assertEqual(shown(sid),('device-model','medium','plan',True))
+
+            route = sessions.new_draft(self.project)
+            own = wb.state(route)['session_id']
+            self.assertEqual(shown(own),('device-model','medium','plan',False))
+            wb.update_state(route,fresh_session=False,phase='stopped',model='own-model',effort='low',native={'permission_mode':'auto'})
+            self.assertEqual(shown(own),('own-model','low','auto',True))
+            agent_panel.configure(route,{'effort':'high','mode':'plan'})
+            self.assertEqual(shown(own),('own-model','high','plan',False))
+            wb.update_state(route,cli_alive=True,launch_pending=False,launch_permission=None)
+            self.assertEqual(shown(own),('own-model','high','auto',False))
+            defaults['effort_fixed'] = True
+            self.assertEqual(shown(own),('own-model','medium','auto',False))
+
     def setUp(self):
         self.fixture=fixtures.WorkbenchCheck();self.fixture.setUp();self.project=self.fixture.project_id
         self.remote=patch.object(wb,'rpc',return_value={'sessions':[]});self.rpc=self.remote.start()

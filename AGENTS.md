@@ -12,6 +12,12 @@ Weviar 是多平台、设备对等的节点协作软件。基础运行时逐步�
 - 公开仓库 `yaelysia/Weviar` 的 `master` 是开发和发行主线。用户指定本地合并时，先核对合并结果包含应发布的本地改动，再作版本变更。Git 标签固定到验收提交，已公开的版本和资产不可覆盖。更新沿用原账户和状态目录，保留上一安装槽。
 - 只公开审查后的源码、合成夹具和通用文档。私有集成、用户项目、凭据、主机地址、实际节点 ID、个人路径、运行状态及日志留在本地。公开历史从本仓库延续，发行配置指向本仓库，保留第三方许可。
 
+## 界面
+
+- 改网页界面前先读[前端界面规范](docs/ui-guide.md)，并对照[示例页](docs/ui-demo.html)。变量、部件、状态和用词以规范为准。没有合适的就先改规范和示例，再写页面。
+- 中控 AI 的定位是默认首页和每个页面都能调用的入口。一个功能只有一个归属页，其他位置只放带上下文的跳转。新入口先在规范的「页面归属」里定位置。
+- 主控台已按规范实现，改动直接用现有部件，不新增色值、字号和重复入口。Claude Code 协作台是独立页面，与主控台共用 `wevia-ui.css`，主控台的规则写在 `:where(.node-console)` 里，以免影响协作台。
+
 ## 验证与维护
 
 - 每个测试都得验证一个具体问题，写明触发条件、实际入口和可观察的结果。优先复用现有用例，能几行说清楚就别堆夹具。覆盖率用于发现遗漏，验收依据是关键行为得到验证。
@@ -20,18 +26,21 @@ Weviar 是多平台、设备对等的节点协作软件。基础运行时逐步�
 
 ## Android 原生节点
 
-- Android 原生节点方案见 `docs/ANDROID_NATIVE_PLAN.md`。共享成员/名册与原生认证在 `crates/weviar-core`；Android 平台层在 `android/`。原生成员不伪造 SSH 账号，桌面保留原 SSH 路径。v1 历史签名序列化保持原样；启用 v2 原生资料前，参与同步的节点及 Windows SSH 授权助手都须支持 v2，不在普通启动时自动升级名册。
+- Android 原生节点架构见 `docs/ANDROID_NATIVE_PLAN.md`。共享成员/名册与原生认证在 `crates/weviar-core`；Android 平台层在 `android/`。原生成员不伪造 SSH 账号，桌面保留原 SSH 路径。v1 历史签名序列化保持原样；启用 v2 原生资料前，参与同步的节点及 Windows SSH 授权助手都须支持 v2，不在普通启动时自动升级名册。
 - 原生入口使用成员绑定的标准 mTLS 和受限 NativeTunnel。执行账户由所属节点固定，远端不能指定账户或代理任意 localhost 管理接口。MCP 继续通过现有能力目录接入，不新增成员写操作或独立 Android MCP 服务。
 - 原生对象存储与内容契约见 `docs/ANDROID_A3.md`。Android URI/document ID 留在平台层，跨节点使用绑定成员、授权版本和对象版本的 ObjectRef；FD 只转交一个所有者。手机复制接入现有桌面工作进程与资源记录，原 TaskRef、进度、取消和文件级恢复归实际执行账户；未知结果不自动重放。普通路径、SSH 与云盘仍用既有存储路由。
 - Android 测试默认使用合成成员和明确选定的模拟器；真机是否可用以当前用户指令为准。已登记上层项目目录覆盖其子目录，不重复登记实验/缓存目录。中间构建产物集中在忽略目录，阶段结束归档关键结果并清理本次临时文件和进程。
 
 ## 索引
 
-- [开发、验证与发布](docs/development.md)
-- [节点设计与实现入口](docs/node-design.md)
-- [Android 原生节点施工方案](docs/ANDROID_NATIVE_PLAN.md)
-- [网络长期目标与研究原则](docs/network-vision.md)
-- [网络性能与测量](docs/network-performance.md)
-- [节点安装与使用](NODE-README.md)
-- [Agent 接入与能力发现](docs/agent.md)
-- [版本说明](docs/releases/)
+按要改的内容选读。
+
+- 界面：[前端界面规范](docs/ui-guide.md)、[示例页](docs/ui-demo.html)
+- 中控 AI：[运行时设计](docs/ai-runtime.md)
+- 节点、存储、项目与会话：[节点设计与实现入口](docs/node-design.md)
+- Agent 接入与能力发现：[接口约定](docs/agent.md)
+- Android：[原生节点架构](docs/ANDROID_NATIVE_PLAN.md)、[存储与内容契约](docs/ANDROID_A3.md)、[使用与构建](android/README.md)、[验证范围](docs/ANDROID_NATIVE_A6.md)
+- 网络：[长期目标与研究原则](docs/network-vision.md)、[性能与测量](docs/network-performance.md)、[实验收获与下一步](docs/network-feedback.md)、[假说与反例](docs/network-research.md)
+- 分布式推理研究：[双机运行](docs/distributed-inference.md)、[分片推理](docs/two-host-inference.md)、[减少网络等待](docs/inference-pipeline.md)
+- 构建、验证与发布：[开发说明](docs/development.md)、[版本说明](docs/releases/)
+- 安装与使用：[节点使用说明](NODE-README.md)

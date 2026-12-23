@@ -132,6 +132,38 @@ def _queued_prompt(row):
         return item['prompt']
 
 
+def last_settings(project, sid):
+    """Model, effort and permission mode the CLI recorded last. A conversation
+    started outside this console has no other record of them."""
+    path = transcript(project, sessions.validate_id(sid))
+    found = {}
+    if not path:
+        return found
+    with path.open('rb') as stream:
+        end = stream.seek(0, 2)
+        for offset, raw in _previous_lines(stream, end):
+            if end-offset > 4*1024*1024 or {'model','mode'} <= found.keys():
+                break
+            try:
+                row = json.loads(raw or b'null')
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row,dict) or row.get('sessionId') != sid or row.get('isSidechain'):
+                continue
+            message = row.get('message')
+            model = message.get('model') if isinstance(message,dict) else None
+            # The CLI labels its own notices <synthetic>.
+            if 'model' not in found and isinstance(model,str) and model and not model.startswith('<'):
+                found['model'] = model
+                if row.get('effort') in ('low','medium','high','xhigh','max'):
+                    found['effort'] = row['effort']
+            if 'mode' not in found and isinstance(row.get('permissionMode'),str):
+                found['mode'] = row['permissionMode']
+    if found.get('mode') not in ('default','auto','acceptEdits','plan'):
+        found.pop('mode',None)
+    return found
+
+
 def _chat_rows(raw, sid, position, inherited=()):
     try:
         row = json.loads(raw)

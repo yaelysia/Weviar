@@ -1,49 +1,80 @@
-#aiRuntime:empty { display:none }
-#aiRuntime button { white-space:nowrap; color:var(--accent); font-weight:600 }
-.ai-dialog { width:min(760px,96vw); padding:0; overflow:hidden }
-.ai-shell { height:min(760px,90dvh); padding:18px; display:grid; gap:12px; grid-template-rows:auto auto minmax(0,1fr) auto auto auto }
-.ai-profile { color:var(--dim); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.ai-row { display:flex; gap:8px; align-items:center }
-.ai-row strong,.ai-row button { flex:none }
-.ai-row select { flex:1; min-width:0; margin:0; text-overflow:ellipsis }
-.ai-log { overflow:auto; padding:8px 14px; background:var(--canvas); border-radius:var(--radius-sm) }
-.ai-line { padding:10px 0; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.65 }
-.ai-line b { display:block; font-size:12px; color:var(--dim); margin-bottom:3px }
-.ai-line[data-kind=user] b { color:var(--accent) }
-.ai-line[data-kind=tool],.ai-line[data-kind=status],.ai-hint { font-size:12px; color:var(--dim); overflow-wrap:anywhere }
-.ai-shell textarea { width:100%; background:var(--surface); border:1px solid var(--line-strong); padding:10px; border-radius:var(--radius-sm); resize:none }
-.ai-actions { justify-content:flex-end; flex-wrap:wrap }
-.ai-actions [data-op=send] { background:var(--accent); color:var(--accent-ink); min-width:72px }
-@media(max-width:540px){.ai-shell { padding:10px }.ai-row button,#aiRuntime button { padding-inline:7px }}
-.ai-config { width:min(570px,96vw); padding:0; overflow:hidden }
-.ai-config form { display:flex; flex-direction:column; max-height:90dvh }
-.ai-config-head,.ai-config-foot { padding:16px 22px }
-.ai-config-head { display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid var(--line) }
-.ai-config fieldset { min-width:0; margin:0; padding:0; border:0; overflow:auto }
-.ai-fields { display:grid; grid-template-columns:minmax(0,1fr); gap:14px; padding:18px 22px }
-.ai-pair { display:grid; grid-template-columns:1fr 1fr; gap:12px }
-.ai-config label { margin:0; font-weight:550; min-width:0 }
-.ai-config input:not([type=checkbox]),.ai-config select { width:100%; min-width:0; margin:5px 0 0; padding:8px 10px; background:var(--surface); border:1px solid var(--line-strong); border-radius:var(--radius-sm); font-weight:400 }
-.ai-config .ai-row input:not([type=checkbox]) { flex:1; margin:0 }
-.ai-config label .ai-row { margin-top:5px }
-.ai-config p { color:var(--dim); font-size:12px; line-height:1.55; overflow-wrap:anywhere }
-.ai-fields>p,.ai-fields>select { margin-top:-8px }
-.ai-config details { padding:11px 14px; background:var(--canvas); border-radius:var(--radius-sm) }
-.ai-config summary { cursor:pointer; font-weight:550 }
-.ai-params { grid-template-columns:repeat(3,minmax(0,1fr)); margin:12px 0 }
-.ai-permissions,.ai-check { display:flex; flex-wrap:wrap; align-items:center; gap:10px }
-.ai-config .ai-check { display:inline-flex; gap:5px; font-weight:400; cursor:pointer }
-.ai-config input[type=checkbox] { width:15px; height:15px; margin:0; accent-color:var(--accent) }
-.ai-config-foot { border-top:1px solid var(--line) }
-.ai-config-foot p:not(:empty) { margin-bottom:10px; color:var(--ink) }
-.ai-config-foot p.ai-error { color:var(--danger) }
-.ai-config-foot .ai-row { justify-content:flex-end; flex-wrap:wrap }
-.ai-config [data-act=delete] { color:var(--danger); margin-right:auto }
-@media(max-width:540px) {
-    .ai-config-head,.ai-config-foot,.ai-fields { padding:12px }
-    .ai-config button { padding-inline:8px }
-    .ai-pair { grid-template-columns:1fr }
-    .ai-shell>.ai-row:first-child { flex-wrap:wrap }
-    .ai-shell>.ai-row:first-child select { order:1; flex-basis:100% }
-    .ai-shell>.ai-row:first-child strong { margin-right:auto }
+/* 中控：首页的织图、会话里的步骤和「中控 AI」设置。公共部件在 wevia-ui.css。 */
+.lead { margin-bottom: var(--space-4); font-size: var(--text-2xl) }
+.weave { margin-top: 28px; container-type: inline-size }
+.weave-head, .weft, .warps { --cols: minmax(230px, 320px) repeat(var(--n), minmax(0, 1fr)) 92px; display: grid; grid-template-columns: var(--cols) }
+.weave-head { align-items: end; padding-bottom: var(--space-2) }
+.weave-head>.meta { padding: 0 var(--space-2) 6px }
+.warp-head { display: grid; justify-items: center; min-width: 0; padding: 6px 2px; border-radius: var(--radius-sm); text-align: center }
+.warp-head:hover { background: var(--hover) }
+.warp-head b { max-width: 100% }
+.warp-head .meta { white-space: nowrap }
+.weave-body { position: relative }
+.warps { position: absolute; inset: 0; z-index: 1; pointer-events: none }
+.warps>i { justify-self: center; width: 2px; background: color-mix(in srgb, var(--c) 55%, var(--surface)) }
+.warps>i[data-off] { background: repeating-linear-gradient(var(--line-strong) 0 4px, transparent 4px 9px) }
+.weft { min-height: 58px; border-radius: var(--radius-sm) }
+.weft:hover { background: var(--hover) }
+.weft-label { position: relative; z-index: 2; min-width: 0; padding: 9px var(--space-3) 9px var(--space-2) }
+.weft-label .cut { display: block }
+.weft-label .line { margin-top: var(--space-2) }
+.pick { grid-row: 1; align-self: start; height: 2px; margin-top: 19px; background: var(--line-strong) }
+.pick[data-ai] { background: var(--accent) }
+.knot { position: relative; z-index: 2; grid-row: 1; align-self: start; justify-self: center; width: 14px; height: 14px; margin-top: 13px; border-radius: 4px; background: var(--c); box-shadow: 0 0 0 3px var(--surface) }
+.knot[data-open] { border: 3px solid var(--c); background: var(--surface) }
+.weft>.state { grid-row: 1; grid-column: -2; align-self: start; justify-self: end; padding: 10px var(--space-2) 0 0 }
+.weft .strand { z-index: 1; grid-row: 1; align-self: start; margin-top: 18px }
+.weft-devs { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+.steps { margin: var(--space-3) 0 }
+.step { display: grid; grid-template-columns: calc(var(--n) * 22px + 4px) minmax(0, 1fr) auto; gap: var(--space-3) }
+.step-graph { position: relative }
+.step-graph>i { position: absolute }
+.step-graph>.warp { top: 0; bottom: 0; left: calc(var(--k) * 22px + 10px); z-index: 1; width: 2px; background: color-mix(in srgb, var(--c) 55%, var(--surface)) }
+.step-graph>.dot { top: 12px; left: calc(var(--k) * 22px + 5px); z-index: 2; width: 12px; height: 12px; border-radius: 4px; background: var(--c); box-shadow: 0 0 0 2px var(--surface) }
+.step-graph>.dot[data-open] { border: 3px solid var(--c); background: var(--surface) }
+.step>div, .step>.meta { padding: 7px 0 }
+.step summary { cursor: pointer }
+.step .code { margin: 6px 0 }
+@container (max-width: 1000px) {
+  .warp-head .meta { display: none }
+}
+@container (max-width: 800px) {
+  .weave-head, .warps, .pick, .knot, .weft .strand { display: none }
+  .weft { display: block; border-bottom: 1px solid var(--line) }
+  .weft>.state { position: absolute; top: 0; right: 0; padding-top: 10px }
+  .weft { position: relative }
+  .weft-label { padding-right: 88px }
+  .weft-devs { position: static; display: flex; width: auto; height: auto; clip-path: none; flex-wrap: wrap; gap: var(--space-1) var(--space-3); margin-top: var(--space-1); font-size: var(--text-xs) }
+}
+.weft-lines { display: contents }
+.weft button.cut { width: 100% }
+.weft .code { max-height: 84px; margin-top: var(--space-2); overflow: auto }
+.warp-state { line-height: 1.4 }
+.warp-head .warp-facts { white-space: pre; line-height: 1.5 }
+.weave-empty { position: relative; z-index: 2; padding: var(--space-4) var(--space-2) }
+.run-title { font-size: var(--text-lg) }
+.talk-send { position: relative }
+.talk-hint { padding-bottom: var(--space-2) }
+.side-act { justify-content: flex-end; padding-bottom: var(--space-2) }
+.side-act:not(:has(>:not([hidden]))) { display: none }
+.side-ai { display: flex; align-items: center; gap: 6px; color: var(--accent); font-size: var(--text-base) }
+.memory-form { display: grid; gap: var(--space-2); margin-top: var(--space-2) }
+.memory-form .input { width: 100% }
+
+/* 设置 */
+.ai-form .row { flex-wrap: wrap }
+.ai-form .row .input { width: 320px }
+.ai-form .ai-catalog .input { width: 128px }
+.ai-key { display: grid; justify-items: end; gap: var(--space-1) }
+.clear-key { gap: 6px }
+.ai-params { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); padding: var(--space-3) 0 var(--space-2) }
+.ai-params .input { width: 100% }
+.ai-find { padding: var(--space-3) 0 }
+.ai-catalog { max-height: 60vh; overflow: auto }
+.ai-catalog h3 { padding: var(--space-3) 0 var(--space-1) }
+.ai-save { position: sticky; bottom: 0; z-index: 3; display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-5); padding: var(--space-3) 0; border-top: 1px solid var(--line); background: var(--surface) }
+@media (max-width: 640px) {
+  .ai-form .row .input { width: 100% }
+  .ai-form .row>.input, .ai-key, .ai-key .line { width: 100%; justify-items: stretch }
+  .ai-key .input { flex: 1 }
+  .ai-params { grid-template-columns: minmax(0, 1fr) }
 }

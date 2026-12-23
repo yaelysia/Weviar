@@ -59,6 +59,7 @@ pub struct Node {
     hostname: String,
     this: Weak<Node>,
     ai: Mutex<Option<Arc<weviar_agent::Runtime>>>,
+    ai_worker: ai::Worker,
     lifecycle: Mutex<Lifecycle>,
     receiver: Mutex<Receiver>,
     transport: Arc<Transport>,
@@ -206,6 +207,7 @@ impl Node {
             hostname,
             this: weak.clone(),
             ai: Mutex::new(None),
+            ai_worker: ai::Worker::default(),
             lifecycle: Mutex::new(life),
             receiver: Mutex::new(receiver),
             gateway: gateway.clone(),
@@ -348,6 +350,7 @@ impl Node {
         #[cfg(windows)]
         caps.push(terminal_shell::WSL_CAPABILITY);
         caps.push("node.task-access.v1");
+        caps.push("weviar.ai.inference.v1");
         if agents["terminal"] == true {
             caps.extend(["terminal.sessions","terminal.background.v1"]);
         }
@@ -535,6 +538,7 @@ impl Node {
         }
         #[cfg(unix)]
         components::reap_terminal_launchers();
+        self.ai_tick();
         self.storage.reap();
         self.distribution_jobs.reap(&self.state);
         self.storage.recover_helpers(self);
@@ -1105,6 +1109,7 @@ impl runtime::Host for Node {
     }
 }
 impl manage::Host for Node {
+    fn ai_inference(&self,p:&Value)->Result<Value>{self.receive_inference(p)}
     fn claude_diagnostic(&self) -> Value {
         let discovery = self.claude.value();
         let agents = self.agents.value();

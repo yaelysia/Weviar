@@ -377,7 +377,7 @@ async fn post(server: &Server, c: &Connection, parts: Parts, body: Incoming, pat
         Some("agent.codex.sessions" | "agent.codex.history" | "agent.codex.models" | "agent.codex.limits")));
     let wake = wake && !(data["action"] == "agent-claude" && matches!(data["id"].as_str(),
         Some("agent.claude.projects" | "agent.claude.sessions" | "agent.claude.messages" | "agent.claude.state" |
-            "agent.claude.live" | "agent.claude.options" | "agent.claude.limits" | "agent.claude.tool")));
+            "agent.claude.live" | "agent.claude.options" | "agent.claude.limits" | "agent.claude.tool" | "agent.claude.extensions")));
     let wake = wake && data["action"] != "weviar-ai";
     let res = blocking(move || {
         if !target && data["action"] == "weviar-ai" {

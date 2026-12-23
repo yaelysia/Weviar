@@ -1,100 +1,497 @@
-//! Panel-only entry. The model never receives a generic MCP dispatcher.
+//! Account-bound assistant. Both provider calls and side effects are checked here.
 use super::*;
-use weviar_agent::{Host, Runtime as Assistant};
-
-const READS: &[&str] = &["list_devices", "get_device_status", "list_projects"];
+use std::collections::BTreeMap;
+use weviar_agent::{Access, Host, Runtime as Assistant};
+mod delegate;
 mod settings;
+pub(super) use delegate::Worker;
+
+fn directory() -> &'static [Value] {
+    static ROWS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(||{
+        let mut rows=capabilities::ai_catalog().to_vec();
+        // These are local panel intents, never public MCP methods. Membership
+        // changes always come back to the panel for a specific user decision.
+        for (op,description,keys) in [
+            ("refresh-resources","刷新本机与成员资源状态",""),
+            ("set-autostart","Windows 登录时自动启动本机节点","enabled"),
+            ("mesh-create","在本机创建织域",""),
+            ("mesh-join-request","生成本机入域申请码，申请码只在面板显示",""),
+            ("mesh-accept","接纳申请码对应的新成员","code"),
+            ("mesh-leave","本机退出当前织域",""),
+            ("mesh-retire","退役指定代次的织域成员","endpoint member incarnation"),
+            ("mesh-native-enable","启用手机原生接入",""),
+            ("mesh-enable-shared-admin","请求安装 Windows SSH 授权助手",""),
+        ]{
+            if !cfg!(windows) && matches!(op,"set-autostart"|"mesh-enable-shared-admin"){continue}
+            let id=format!("panel.local.{op}");
+            let required=keys.split_whitespace().collect::<Vec<_>>();
+            let mut props=json!({});
+            for k in &required{props[*k]=json!({"type":if *k=="enabled"{"boolean"}else{"string"}})}
+            rows.push(json!({"id":id,"description":description,"confirm":op.starts_with("mesh-"),
+                "annotations":{"readOnlyHint":false,"destructiveHint":op.starts_with("mesh-")},
+                "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}}));
+        }
+        rows
+    })
+}
+fn lookup(id: &str) -> Option<&'static Value> {
+    directory().iter().find(|row| row["id"] == id)
+}
+fn schema(id: &str) -> Option<Value> {
+    if id.starts_with("panel.") {
+        lookup(id).cloned()
+    } else {
+        capabilities::ai_schema(id)
+    }
+}
+
 struct PanelHost {
     node: Arc<Node>,
-    devices: bool,
-    projects: bool,
+    revision: String,
+    grants: BTreeMap<String, String>,
+    workers: Vec<String>,
 }
 impl PanelHost {
-    fn allows(&self, name: &str) -> bool {
-        match name {
-            "list_devices" | "get_device_status" => self.devices,
-            "list_projects" => self.projects,
-            _ => false,
+    fn create(node: &Arc<Node>, settings: &settings::Settings) -> Result<Self> {
+        let p = settings
+            .selected()
+            .context("还没有可用的模型配置，请在「设置 → 中控 AI」里填写并保存。")?;
+        let mut grants = p.grants.clone();
+        if p.devices {
+            for id in ["device.directory.list", "device.directory.get"] {
+                grants.insert(id.into(), "allow".into());
+            }
+        }
+        if p.projects {
+            grants.insert("project.workspace.list".into(), "allow".into());
+        }
+        Ok(Self {
+            node: node.clone(),
+            revision: settings.revision.clone(),
+            grants,
+            workers: p.workers.clone(),
+        })
+    }
+    fn operation(&self, name: &str, args: &Value) -> Option<&'static Value> {
+        if name == "call_capability" {
+            lookup(args["id"].as_str()?)
+        } else {
+            directory().iter().find(|row| row["direct_tool"] == name)
         }
     }
-    fn rpc(&self, method: &str, params: Value) -> Result<Value> {
-        ensure!(!self.node.exit.load(Ordering::Acquire), "节点正在停止");
-        let reply = capabilities::rpc(
-            &mut self.node.as_ref(),
-            &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
-            &self.node.version,
-        )
-        .context("未收到能力响应")?;
+    fn mode(&self, row: &Value) -> Access {
+        match self
+            .grants
+            .get(row["id"].as_str().unwrap())
+            .map(String::as_str)
+        {
+            Some("ask") => Access::Ask,
+            Some("allow") if row["confirm"] == true => Access::Ask,
+            Some("allow") if row["annotations"]["readOnlyHint"] == true => Access::Read,
+            Some("allow") => Access::Write,
+            _ => Access::Deny,
+        }
+    }
+    fn device(&self, id: &str) -> Result<Value> {
+        mcp::snapshot(&self.node)?
+            .into_iter()
+            .find(|row| row["id"] == id || (id == "local" && row["local"] == true))
+            .context("设备已不在当前目录中")
+    }
+    fn bound(&self, device: &str) -> Result<Value> {
+        let row = self.device(device)?;
         ensure!(
-            reply["error"].is_null() && reply["result"]["isError"] != true,
-            "能力调用失败"
+            row["local"] == true || (row["member"].is_string() && row["incarnation"].is_string()),
+            "等待对象必须是有效成员"
         );
-        Ok(reply["result"].clone())
+        Ok(json!([
+            row["id"],
+            row["member"],
+            row["incarnation"],
+            row["ssh_account"]
+        ]))
+    }
+    fn execute(&self, id: &str, args: &Value) -> Result<Value> {
+        if let Some(action) = id.strip_prefix("panel.local.") {
+            let entry = lookup(id).context("未知面板操作")?;
+            let props = entry["inputSchema"]["properties"].as_object().unwrap();
+            ensure!(
+                args.as_object().is_some_and(|a| a.len() == props.len())
+                    && props.iter().all(|(k, p)| if p["type"] == "boolean" {
+                        args[k].is_boolean()
+                    } else {
+                        args[k].is_string()
+                    }),
+                "面板参数不匹配"
+            );
+            let mut request = args.clone();
+            request["action"] = json!(action);
+            return self.node.operate(&request);
+        }
+        let mut node = self.node.as_ref();
+        let reply=capabilities::rpc(&mut node,&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"call_capability","arguments":{"id":id,"arguments":args},"_meta":{"wevia/resultMode":"structured"}
+        }}),&self.node.version).context("未收到能力响应")?;
+        let result = &reply["result"];
+        ensure!(
+            reply["error"].is_null() && result["isError"] != true,
+            "{}",
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap_or("能力调用失败")
+        );
+        let mut value = result
+            .get("structuredContent")
+            .unwrap_or(&result["content"])
+            .clone();
+        // Only accept media validated and emitted by the MCP image adapter.
+        if let Some(object) = value.as_object_mut() {
+            object.remove("_weviar_images");
+            let images: Vec<_> = result["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["type"] == "image")
+                .collect();
+            if !images.is_empty() {
+                if object.get("encoding").is_some_and(|v| v == "base64") {
+                    object.remove("data");
+                }
+                object.insert("_weviar_images".into(), json!(images));
+            }
+        }
+        Ok(value)
     }
 }
 impl Host for PanelHost {
-    fn tools(&self) -> Vec<Value> {
-        if !self.devices && !self.projects {
-            return vec![];
+    fn authority(&self) -> Result<Value> {
+        let member = mesh::current_profile(&self.node.state)?;
+        Ok(json!({"account":self.node.owner,"member":member.as_ref().map(mesh::MemberRef::from)}))
+    }
+    fn preflight(&self, name: &str, args: &Value) -> Result<()> {
+        let row = self.operation(name, args).context("未知操作")?;
+        let id = row["id"].as_str().context("能力 ID 无效")?;
+        let params = &args["arguments"];
+        let definition = schema(id).context("未知操作")?;
+        capabilities::ai_validate(params, &definition["inputSchema"])
+            .map_err(anyhow::Error::msg)?;
+        if let Some(device) = params["device"].as_str().filter(|v| *v != "local") {
+            if definition["inputSchema"]["properties"]
+                .get("connection")
+                .is_some()
+                && row["annotations"]["readOnlyHint"] != true
+            {
+                let target = self.device(device)?;
+                if target["local"] != true {
+                    ensure!(
+                        params["connection"].is_string()
+                            && params["connection"] == target["connection"],
+                        "请先查询当前设备连接代次，再使用最新 connection"
+                    );
+                }
+            }
         }
-        let Ok(list) = self.rpc("tools/list", json!({})) else {
-            return vec![];
+        Ok(())
+    }
+    fn recover(&self, name: &str, args: &Value) -> Option<Value> {
+        if self.validate().is_err() || self.mode(lookup("task.record.get")?) != Access::Read {
+            return None;
+        }
+        let p = &args["arguments"];
+        let request = p["request_id"].as_str()?;
+        let (kind, id) = match self.operation(name, args)?["id"].as_str()? {
+            "agent.codex.submit" => ("codex", format!("codex_{request}")),
+            "event.github.watch" => ("github", format!("github_{request}")),
+            "terminal.background.start" => ("command", request.to_owned()),
+            _ => return None,
         };
-        READS.iter().filter(|name|self.allows(name)).filter_map(|name|{
-            let t=list["tools"].as_array()?.iter().find(|t|t["name"]==*name)?;
-            Some(json!({"type":"function","function":{"name":name,"description":t["description"],"parameters":t["inputSchema"]}}))
-        }).collect()
+        let device = self.device(p["device"].as_str()?).ok()?;
+        if device["local"] != true
+            && (p["connection"].is_null() || p["connection"] != device["connection"])
+        {
+            return None;
+        }
+        let task = json!({"kind":kind,"id":id,"owner_device":device["id"],"owner_account":device["ssh_account"]});
+        let reply = self
+            .execute("task.record.get", &json!({"task":task}))
+            .ok()?;
+        (reply["task"]["id"] == id
+            && reply["task"]["owner_account"] == task["owner_account"]
+            && reply["task"]["owner_device"] == task["owner_device"])
+            .then_some(reply)
+    }
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.node.exit.load(Ordering::Acquire) && !self.node.stopping.load(Ordering::Acquire),
+            "节点正在停止"
+        );
+        let current = settings::Settings::load(&self.node.state.join("ai/settings.json"))?;
+        ensure!(
+            current.revision == self.revision,
+            "中控 AI 的设置或权限已变化，请按当前授权恢复"
+        );
+        Ok(())
+    }
+    fn tools(&self) -> Vec<Value> {
+        let mut tools = Vec::new();
+        // Keep high-frequency entry points small. Everything else is discoverable.
+        for id in [
+            "device.directory.list",
+            "device.directory.get",
+            "project.workspace.list",
+        ] {
+            if !self.grants.contains_key(id) {
+                continue;
+            }
+            let t = schema(id).unwrap();
+            tools.push(json!({"type":"function","function":{"name":t["direct_tool"],"description":lookup(id).unwrap()["description"],"parameters":t["inputSchema"]}}));
+        }
+        if !self.grants.is_empty() {
+            let groups = self
+                .grants
+                .keys()
+                .map(|id| id.rsplit_once('.').unwrap().0)
+                .collect::<std::collections::BTreeSet<_>>();
+            let names = groups.into_iter().collect::<Vec<_>>().join(", ");
+            for (name,description,properties,required) in [
+                ("list_capabilities",format!("按关键词或分组发现授权操作。分组：{names}"),json!({"query":{"type":"string"},"cursor":{"type":"integer"}}),vec![]),
+                ("describe_capability","按规范 id 取得完整工具参数与使用约束".into(),json!({"id":{"type":"string"}}),vec!["id"]),
+                ("call_capability","执行已发现的规范操作。arguments 必须满足 describe_capability 的 inputSchema，写入保留节点、连接和任务引用。".into(),json!({"id":{"type":"string"},"arguments":{"type":"object"}}),vec!["id","arguments"])
+            ]{
+                if name=="call_capability" && self.grants.keys().all(|k|matches!(k.as_str(),"device.directory.list"|"device.directory.get"|"project.workspace.list")){continue}
+                tools.push(json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}}))
+            }
+        }
+        tools
+    }
+    fn access(&self, name: &str, args: &Value) -> Access {
+        self.operation(name, args)
+            .map_or(Access::Deny, |row| self.mode(row))
     }
     fn call(&self, name: &str, args: Value) -> Result<Value> {
-        ensure!(self.allows(name), "未授权的工具");
-        let result = self.rpc(
-            "tools/call",
-            json!({"name":name,"arguments":args,"_meta":{"wevia/resultMode":"structured"}}),
-        )?;
-        Ok(result
-            .get("structuredContent")
-            .unwrap_or(&result["content"])
-            .clone())
+        self.validate()?;
+        if name == "list_capabilities" {
+            let q = args["query"].as_str().unwrap_or("").to_lowercase();
+            let rows: Vec<_> = directory()
+                .iter()
+                .filter(|row| {
+                    self.mode(row) != Access::Deny && row.to_string().to_lowercase().contains(&q)
+                })
+                .collect();
+            let pos = (args["cursor"].as_u64().unwrap_or(0) as usize).min(rows.len());
+            let end = (pos + 16).min(rows.len());
+            return Ok(
+                json!({"matches":&rows[pos..end],"total":rows.len(),"next_cursor":(end<rows.len()).then_some(end)}),
+            );
+        }
+        if name == "describe_capability" {
+            let id = args["id"]
+                .as_str()
+                .or_else(|| args["name"].as_str())
+                .unwrap_or("");
+            let row = lookup(id)
+                .or_else(|| self.operation(id, &args))
+                .filter(|r| self.mode(r) != Access::Deny)
+                .context("未授权的能力")?;
+            return schema(row["id"].as_str().unwrap()).context("未知操作");
+        }
+        let row = self
+            .operation(name, &args)
+            .filter(|r| self.mode(r) != Access::Deny)
+            .context("未授权的工具")?;
+        let parameters = if name == "call_capability" {
+            &args["arguments"]
+        } else {
+            &args
+        };
+        ensure!(parameters.is_object(), "工具参数无效");
+        let result = self.execute(row["id"].as_str().unwrap(), parameters);
+        if row["annotations"]["readOnlyHint"] == true {
+            return Ok(result.unwrap_or_else(|e| json!({"error":e.to_string()})));
+        }
+        result
+    }
+    fn bind_condition(&self, args: &Value) -> Result<Value> {
+        let (op, device) = if args["kind"] == "task" {
+            ("task.record.get", args["task"]["owner_device"].as_str())
+        } else {
+            ("device.directory.get", args["device"].as_str())
+        };
+        ensure!(
+            self.mode(lookup(op).unwrap()) == Access::Read,
+            "等待事件需要持续的对应查询权限"
+        );
+        let mut condition = args.clone();
+        condition["identity"] = self.bound(device.context("缺少目标设备")?)?;
+        if args["kind"] == "task" {
+            let task = &args["task"];
+            let spec = schema(op).context("缺少任务查询定义")?;
+            capabilities::ai_validate(&json!({"task":task}), &spec["inputSchema"])
+                .map_err(anyhow::Error::msg)?;
+            ensure!(
+                task["owner_account"] == condition["identity"][3],
+                "原任务账户与当前设备账户不一致"
+            );
+            if task.get("owner_member").is_some() || task.get("owner_incarnation").is_some() {
+                ensure!(
+                    task["owner_member"].is_string()
+                        && task["owner_incarnation"].is_string()
+                        && task["owner_member"] == condition["identity"][1]
+                        && task["owner_incarnation"] == condition["identity"][2],
+                    "原任务的成员身份已变化"
+                );
+            }
+            ensure!(
+                (task["kind"] == "management") == task["category"].is_string(),
+                "管理任务须保留 category，其他任务不应携带该字段"
+            );
+        }
+        Ok(condition)
+    }
+    fn condition(&self, c: &Value) -> Result<Option<Value>> {
+        self.validate()?;
+        ensure!(
+            self.bind_condition(c)?["identity"] == c["identity"],
+            "等待对象的身份已变更"
+        );
+        if c["kind"] == "online" {
+            let row = self.device(c["device"].as_str().unwrap())?;
+            return Ok((row["reachable"] == true).then(
+                || json!({"online":true,"device":row["id"],"connection":row["connection"]}),
+            ));
+        }
+        let result = self.execute("task.record.get", &json!({"task":c["task"]}))?;
+        let phase = result["phase"]
+            .as_str()
+            .or_else(|| result["record"]["state"].as_str())
+            .unwrap_or("");
+        Ok(matches!(
+            phase,
+            "completed"
+                | "complete"
+                | "done"
+                | "success"
+                | "succeeded"
+                | "failed"
+                | "error"
+                | "cancelled"
+                | "canceled"
+                | "exited"
+                | "stopped"
+                | "question"
+                | "waiting_input"
+        )
+        .then(|| json!({"task":c["task"],"phase":phase})))
+    }
+    fn candidates(&self) -> Vec<String> {
+        delegate::candidates(&self.node, &self.workers)
+    }
+    fn remote(
+        &self,
+        worker: &str,
+        request: &weviar_agent::Inference,
+        emit: &mut dyn FnMut(&str),
+    ) -> Result<Value> {
+        delegate::submit(self, worker, request, emit)
     }
 }
 impl Node {
+    fn assistant(&self) -> Result<Arc<Assistant>> {
+        let mut slot = self.ai.lock().map_err(|_| anyhow::anyhow!("中控不可用"))?;
+        if slot.is_none() {
+            let dir = self.state.join("ai");
+            crate::node::private_directory(&dir)?;
+            *slot = Some(Assistant::open(&dir.join("sessions.sqlite3"))?);
+        }
+        Ok(slot.clone().unwrap())
+    }
+    fn assistant_settings(&self, mut data: Value) -> Value {
+        data["catalog"] = json!(directory());
+        data["members"] = delegate::choices(self);
+        data
+    }
     pub(crate) fn ai_request(self: &Arc<Self>, v: &Value) -> Result<Value> {
         let op = v["op"].as_str().context("缺少中控操作。")?;
+        ensure!(op != "wake", "内部事件不可手动提交");
         let dir = self.state.join("ai");
         crate::node::private_directory(&dir)?;
         let path = dir.join("settings.json");
-        let mut slot = self.ai.lock().map_err(|_| anyhow::anyhow!("中控不可用"))?;
         let mut config = Value::Null;
-        let mut host = PanelHost {
-            node: self.clone(),
-            devices: false,
-            projects: false,
-        };
-        if !matches!(op, "get" | "list" | "stop") {
+        let host;
+        if matches!(op, "get" | "list" | "stop") {
+            host = PanelHost {
+                node: self.clone(),
+                revision: String::new(),
+                grants: BTreeMap::new(),
+                workers: vec![],
+            };
+        } else {
+            let guard = self.ai.lock().map_err(|_| anyhow::anyhow!("中控不可用"))?;
             let settings = settings::Settings::load(&path)?;
             match op {
-                "settings" => return Ok(settings.public()),
-                "save" | "delete" => return settings.edit(&path, v),
+                "settings" => {
+                    drop(guard);
+                    return Ok(self.assistant_settings(settings.public()));
+                }
+                "save" | "delete" => {
+                    let public = settings.edit(&path, v)?;
+                    drop(guard);
+                    return Ok(self.assistant_settings(public));
+                }
                 "models" | "probe" => {
-                    drop(slot);
+                    drop(guard);
                     return settings.preview(v);
                 }
                 _ => {
                     if v.get("revision").is_some() {
                         settings.check(v)?
                     }
-                    let profile = settings
+                    host = PanelHost::create(self, &settings)?;
+                    config = settings
                         .selected()
-                        .context("请打开「API 设置」并保存一个模型配置。")?;
-                    host.devices = profile.devices;
-                    host.projects = profile.projects;
-                    config = profile.config(op != "append")?;
+                        .unwrap()
+                        .config(!op.starts_with("memory-") && op != "append")?;
+                    config["revision"] = json!(settings.revision);
                 }
             }
         }
-        if slot.is_none() {
-            *slot = Some(Assistant::open(&dir.join("sessions.sqlite3"))?)
+        self.assistant()?.request(v, Arc::new(host), config)
+    }
+
+    pub(super) fn ai_tick(&self) {
+        if !self.ai_worker.due() {
+            return;
         }
-        slot.as_ref().unwrap().request(v, Arc::new(host), config)
+        if !self.state.join("ai/sessions.sqlite3").exists() {
+            self.ai_worker.scanning.store(false, Ordering::Release);
+            return;
+        }
+        let Some(node) = self.this.upgrade() else {
+            return;
+        };
+        thread::spawn(move || {
+            let _ = node.wake_waiters();
+            node.ai_worker.scanning.store(false, Ordering::Release);
+        });
+    }
+    fn wake_waiters(self: &Arc<Self>) -> Result<()> {
+        let path = self.state.join("ai");
+        let rt = self.assistant()?;
+        let waiting = rt.waiting()?;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let settings = settings::Settings::load(&path.join("settings.json"))?;
+        let host = Arc::new(PanelHost::create(self, &settings)?);
+        let mut cfg = settings.selected().unwrap().config(true)?;
+        cfg["revision"] = json!(settings.revision);
+        for (id, wait) in waiting {
+            let _ = rt.wake(&id, &wait, host.clone(), cfg.clone());
+        }
+        Ok(())
+    }
+    pub(super) fn receive_inference(&self, p: &Value) -> Result<Value> {
+        delegate::receive(self, p)
     }
 }

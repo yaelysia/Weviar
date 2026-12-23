@@ -28,10 +28,11 @@ if sys.argv[1]=='update':
  if mode!='noop':
   link=base/'claude';link.unlink();link.symlink_to(base/'versions/2.1.321')
  sys.exit()
+chosen=json.loads(pathlib.Path(sys.argv[sys.argv.index('--settings')+1]).read_text()) if '--settings' in sys.argv else {}
 for line in sys.stdin:
  x=json.loads(line)
  if x['type']!='control_request':raise Exception('MODEL PROMPT FORBIDDEN')
- value={'commands':[],'claude_code_version':target.name,'models':[{'value':'fable','displayName':'Fable 5.2','resolvedModel':'claude-fable-5-2'}]} if x['request']['subtype']=='initialize' else {'applied':{'model':'haiku'}}
+ value={'commands':[],'claude_code_version':target.name,'current_permission_mode':chosen.get('permissions',{}).get('defaultMode','default'),'models':[{'value':'fable','displayName':'Fable 5.2','resolvedModel':'claude-fable-5-2'}]} if x['request']['subtype']=='initialize' else {'applied':{'model':chosen.get('model','haiku'),'effort':chosen.get('env',{}).get('CLAUDE_CODE_EFFORT_LEVEL','medium')}}
  response={'subtype':'success','request_id':x['request_id'],'response':value}
  if mode=='healthfail':response.update(subtype='error',error='fake initialization failed')
  print(json.dumps({'type':'control_response','response':response}),flush=True)
@@ -71,6 +72,16 @@ class RemoteUpdateCheck(unittest.TestCase):
         value=remote.dispatch({'op':'cli_update_models','root':str(self.base)})
         self.assertEqual(value['models'][0]['displayName'],'Fable 5.2')
         self.assertEqual(value['cli_version'],'2.1.319');self.assertEqual(value['model_prompts_sent'],0)
+        self.assertEqual(value['defaults'],{'model':'haiku','effort':'medium','mode':'default','effort_fixed':False})
+    def test_model_catalog_follows_the_model_settings_of_the_account_only(self):
+        (self.base/'.claude').mkdir()
+        chosen={'model':'vendor/model-7[1m]','permissions':{'defaultMode':'plan'},'env':{'ANTHROPIC_DEFAULT_OPUS_MODEL':'vendor/model-7[1m]','CLAUDE_CODE_EFFORT_LEVEL':'max'}}
+        (self.base/'.claude/settings.json').write_text(json.dumps({**chosen,'permissions':{'defaultMode':'plan','allow':['Bash']},'hooks':{'SessionStart':[]},
+            'env':{**chosen['env'],'ANTHROPIC_AUTH_TOKEN':'fixture-token','ANTHROPIC_BASE_URL':'https://example.invalid'}}),encoding='utf-8-sig')
+        self.assertEqual(remote.model_settings(),chosen)
+        value=remote.dispatch({'op':'cli_update_models','root':str(self.base)})
+        self.assertEqual(value['defaults'],{'model':'vendor/model-7[1m]','effort':'max','mode':'plan','effort_fixed':True})
+        self.assertNotIn('defaults',remote.dispatch({'op':'cli_update_health','root':str(self.base)}))
     def test_exit_zero_but_version_unchanged_is_not_success(self):
         value=self.run_worker('noop');self.assertEqual(value['phase'],'error');self.assertIn('没有安装',value['error'])
     def test_native_failure_and_actual_version_preserved(self):

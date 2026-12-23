@@ -1,55 +1,27 @@
 'use strict';
 
+// 文件页。前半部分管读取、缓存和连接核对，后半部分是界面。布局和操作习惯沿用 Windows 资源管理器。
 const storageView = (() => {
-    // Only fixed, bundled SVG fragments are parsed as markup.
-    const icons = {
-        plus: '<path d="M12 5v14M5 12h14"/>',
-        x: '<path d="m6 6 12 12M18 6 6 18"/>',
-        back: '<path d="m14 5-7 7 7 7M7 12h14"/>',
-        forward: '<path d="m10 5 7 7-7 7M17 12H3"/>',
-        up: '<path d="m5 10 7-7 7 7M12 3v18"/>',
-        refresh: '<path d="M20 7v5h-5M4 17v-5h5M5.5 7a8 8 0 0 1 14 0l.5 5M18.5 17a8 8 0 0 1-14 0L4 12"/>',
-        chev: '<path d="m9 6 6 6-6 6"/>',
-        down: '<path d="m6 9 6 6 6-6"/>',
-        search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/>',
-        edit: '<path d="m5 15 10-10 4 4L9 19H5v-4ZM13 7l4 4"/>',
-        copy: '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h3"/>',
-        paste: '<rect x="5" y="5" width="14" height="16" rx="2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6m-6 4h6"/>',
-        sort: '<path d="M7 4v16m-3-3 3 3 3-3M17 20V4m-3 3 3-3 3 3"/>',
-        list: '<path d="M8 5h12M8 12h12M8 19h12M4 5h.01M4 12h.01M4 19h.01" stroke-width="1.9"/>',
-        grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
-        split: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
-        sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M5.5 8h1M5.5 12h1"/>',
-        transfer: '<path d="M4 8h15m-4-4 4 4-4 4M20 16H5m4-4-4 4 4 4"/>',
-        arrow: '<path d="M3 12h17m-6-6 6 6-6 6"/>',
-        check: '<path d="m5 12 4 4 10-10"/>',
-        home: '<path d="m3 10 9-7 9 7M5 9v12h14V9M10 21v-7h4v7"/>',
-        desktop: '<rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M12 17v4M8 21h8"/>',
-        download: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>',
-        empty: '<path d="M3 6h7l2 3h9v12H3z"/>',
-        offline: '<path d="M3 6h18v12H3zM8 21h8m-4-3v3M8 9l8 6m0-6-8 6"/>',
-        folder: '<path d="M2.5 6h7l2.1 2h9.9v12H2.5z"/><path class="folderfront" d="M2.5 10h19l-1.2 10H3.4z"/>',
-        file: '<path d="M6 2.5h8l5 5V21H6z"/><path class="filefold" d="M14 2.5v5h5z"/><path class="filedetail" d="M9 12h7m-7 3h7m-7 3h4"/>',
-        archive: '<path d="M6 2.5h8l5 5V21H6z"/><path class="filefold" d="M14 2.5v5h5z"/><path class="filedetail" d="M12 4v2m0 2v2m0 2v2m0 2v2" stroke-width="2"/>',
-        imagefile: '<path d="M6 2.5h8l5 5V21H6z"/><path class="filefold" d="M14 2.5v5h5z"/><circle cx="10" cy="12" r="1.4"/><path class="filedetail" d="m7 18 4-4 2 2 2-3 3 5"/>',
-        codefile: '<path d="M6 2.5h8l5 5V21H6z"/><path class="filefold" d="M14 2.5v5h5z"/><path class="filedetail" d="m10 11-2 3 2 3m5-6 2 3-2 3m-2-6-2 6"/>',
-        drive: '<path d="m5 5-3 10v5h20v-5L19 5z"/><path d="M2 15h20"/><circle class="light" cx="17.5" cy="17.5" r="1.25"/>',
-        computer: '<rect class="screen" x="2.5" y="3.5" width="19" height="13" rx="1.5"/><path d="M12 16.5v4m-5 0h10"/>',
-        cloud: '<path d="M6.4 19a4.8 4.8 0 0 1-.8-9.5 6.5 6.5 0 0 1 12.7-.6A5.1 5.1 0 0 1 18 19z"/>',
-    };
     const ui = name => $('storage-' + name);
-    const columns = {name: '名称', type: '类型', size: '大小', modified: '修改时间'};
-    const statusLabels = {online: '在线', offline: '连接失败', unknown: '状态待确认', configured: '已配置'};
-    const phaseLabels = {running: '复制中', complete: '已完成', cancelled: '已取消', error: '失败'};
-    const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-    const number = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
+    const {make, icon, size} = WeviarUI;
+    const columns = {name: '名称', modified: '修改日期', type: '类型', size: '大小'};
+    // 扩展名对应的图标和类型名。没有列出的写成「XXX 文件」。
+    const kinds = new Map();
+    for (const [image, label, names] of [
+        ['image', '图片', 'png jpg jpeg gif svg webp bmp ico tif tiff heic avif'], ['zip', '压缩文件', 'zip gz tgz 7z tar rar xz zst bz2'],
+        ['table', '表格', 'csv tsv xls xlsx ods'], ['text', '文档', 'md txt doc docx pdf rtf odt ppt pptx'], ['text', '日志', 'log'],
+        ['file', '视频', 'mp4 mkv mov avi webm'], ['file', '音频', 'mp3 wav flac aac ogg m4a'], ['file', '安装包', 'msi apk deb rpm'], ['file', '程序', 'exe'],
+        ['code', '文件', 'py js mjs cjs ts tsx jsx css html json yaml yml toml xml sh ps1 bat rs go java kt c h cpp hpp cs swift rb php sql vue ipynb']
+    ]) for (const name of names.split(' ')) kinds.set(name, [image, name.toUpperCase() + ' ' + label]);
+    const MANY = 20, PAST = 10;
     const tabs = [];
-    let primary, secondary, active;
+    let primary, secondary, active, paneCount = 0;
     let sources = [], jobs = new Map(), clipboard = null;
     let runningCount = 0, localRunningCount = 0;
-    const submittedJobs = new Map(); // stable task key → selected destination
+    const submittedJobs = new Map(); // 本页提交的任务 → 目标文件夹和所属的这批复制
+    const queue = []; // 还没提交的复制，只在这个页面里有效
     const seenDirectoryChanges = new Set();
-    let started = false, available = false, loadingSources = false, copying = false, drawerOpen = false;
+    let started = false, available = false, loadingSources = false, copying = false, queueCount = 0;
     const collapsedRoots = new Set();
     let pendingLocation = null, cloudMetadata = new Map();
     let initializedRoots = false;
@@ -57,8 +29,8 @@ const storageView = (() => {
     let statusError = '', receivedStatus = false, needsStatusRead = false;
     let readbackIds = [];
     const cancelling = new Set();
-    let drawerDom = null, renderedClipboard = null, renderedService = '';
-    const drawerRows = new Map();
+    let activity = null, drag = null, menuOpener = null, clickedPlace = '';
+    let tabStamp = '', railStamp = '', clipStamp = null;
     let deviceSnapshot = null, deviceEpoch = 0, loadedSources = false;
     let inflightBrowses = 0;
     const MAX_BROWSES = 4;
@@ -70,69 +42,11 @@ const storageView = (() => {
     const activeReads = new Set();
     let pageBytes = 0, warming = false;
     let queuedProject = null, projectInflight = 0;
-
-
-    function icon(name, className = '') {
-        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-        svg.setAttribute('viewBox', '0 0 24 24');
-        svg.setAttribute('aria-hidden', 'true');
-        if (className) svg.setAttribute('class', className);
-        svg.innerHTML = icons[name];
-        return svg;
-    }
-
-    function glyph(name) {
-        const wrapper = create('span', '', 'glyph ' + name);
-        wrapper.append(icon(name));
-        return wrapper;
-    }
-
-    function iconButton(name, label, action, className = 'iconbtn') {
-        const control = button('', action, className);
-        control.title = label;
-        control.setAttribute('aria-label', label);
-        control.append(icon(name));
-        return control;
-    }
-
-    function setLabel(control, name, text, caret = false) {
-        if (control.dataset.label === text) return;
-        control.dataset.label = text;
-        control.replaceChildren(icon(name), create('span', text));
-        if (caret) control.append(icon('down', 'tiny'));
-    }
-
-    function setText(element, value) {
-        const text = String(value);
-        if (element.textContent !== text) element.textContent = text;
-    }
-
-    function bytes(size) {
-        if (!(size >= 0) || size == null) return '—';
-        let unit = 0;
-        while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
-        return number.format(size) + ' ' + units[unit];
-    }
-
-    function fileKind(entry) {
-        if (entry.directory) return ['folder', '文件夹'];
-        const ext = entry.type || '';
-        if (['zip', 'gz', '7z', 'tar', 'rar'].includes(ext)) return ['archive', ext.toUpperCase() + ' 压缩文件'];
-        if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'].includes(ext)) return ['imagefile', ext.toUpperCase() + ' 图像'];
-        if (['py', 'js', 'css', 'ts', 'json', 'html'].includes(ext)) return ['codefile', ext.toUpperCase() + ' 文件'];
-        if (ext === 'txt') return ['file', '文本文档'];
-        if (ext === 'md') return ['file', 'Markdown 文件'];
-        return ['file', ext ? ext.toUpperCase() + ' 文件' : '文件'];
-    }
-
-    function notify(message, tone = 'good') {
-        ui('toast').textContent = message;
-        window.WeviarUI.toast(message, tone);
-    }
+    const GONE = '这个位置现在用不了，请在左侧另选一个。';
 
     const samePath = (a, b) => a && b && a.source === b.source && a.path === b.path && JSON.stringify(a.object || null) === JSON.stringify(b.object || null) && !!a.native_path === !!b.native_path;
     const same = (a, b) => samePath(a, b) && a.connection === b.connection;
-    const findSource = pane => sources.find(item => item.id === pane?.location.source);
+    const findSource = pane => sources.find(item => item.id === pane?.location?.source);
     const boundSource = source => source?.kind === 'peer' || source?.kind === 'native' || source?.id.startsWith('cloud/');
     const defaultLocation = source => ({source: source.id, path: source.object_storage ? '' : source.path,
         ...(boundSource(source) ? {connection: source.connection} : {})});
@@ -158,9 +72,12 @@ const storageView = (() => {
         const ids=[source?.source||'',destination?.source||''];
         const remoteCloud=ids.some(id=>id.startsWith('cloud/'));
         const localOnly=ids.some(id=>id.startsWith('remote/'))||(!remoteCloud&&ids[1]==='local')||ids.some(id=>!id);
-        return copying || awaitingStatus() || ((executor ? executor==='local' : localOnly) && localRunningCount >= 2);
+        // 同一个云盘同时只能进行一项复制。别的设备执行的任务里，remote/ 指的是那台设备自己的云盘。
+        const clouds=ids.filter(id=>/^(remote|cloud)\//.test(id));
+        if (clouds.length && [...jobs.values()].some(job=>job.phase==='running' && [job.source?.source,job.destination?.source]
+            .some(id=>clouds.includes(id) && (!job.owner_device || id.startsWith('cloud/'))))) return true;
+        return (executor ? executor==='local' : localOnly) && localRunningCount >= 2;
     };
-    const sourceIcon = source => source?.kind === 'remote' ? 'cloud' : 'computer';
     const entryLocation = (pane, entry) => entry.object
         ? {source:pane.location.source, connection:pane.location.connection, object:entry.object}
         : {...pane.location, path:entry.path, ...(entry.object_id ? {object_id:entry.object_id} : {})};
@@ -168,7 +85,7 @@ const storageView = (() => {
     const parentLocation = pane => pane.result?.object_storage
         ? (pane.location.object ? pane.nativeParents.get(JSON.stringify(pane.location.object)) || defaultLocation(findSource(pane)) : null)
         : (pane.result && pane.result.parent !== pane.location.path ? {...pane.location, path:pane.result.parent} : null);
-    const title = pane => (pane.location.object && pane.nativeNames?.get(JSON.stringify(pane.location.object))) || pane.result?.breadcrumbs?.at(-1)?.name || pane.location.path || findSource(pane)?.name || '目录';
+    const title = pane => (pane.location.object && pane.nativeNames?.get(JSON.stringify(pane.location.object))) || pane.result?.breadcrumbs?.at(-1)?.name || pane.location.path?.split(/[\\/]/).filter(Boolean).at(-1) || findSource(pane)?.name || '文件夹';
 
     function listingPayload(location, query = '', sort = 'name', order = 'asc', after = null) {
         return {action: 'storage-browse', location: {...location}, after, query, sort, order};
@@ -269,15 +186,15 @@ const storageView = (() => {
         activeReads.add(entry);
         entry.request = api({...payload, ...(refresh ? {refresh: true} : {})}).then(result => {
             if (!validLocation(location, project) || (location.connection && result.connection !== location.connection))
-                throw new Error('存储连接已变更，请重新浏览并选择文件。');
+                throw new Error('连接已经变化，请重新打开这个文件夹。');
             if ((!result.object_storage && typeof result.path !== 'string') || !Array.isArray(result.entries))
-                throw new Error('目录响应无效。');
+                throw new Error('读到的文件夹内容格式不对。');
             const canonical = canonicalLocation(location, result);
             delete canonical.native_path;
             // Invalidated replies must not become a fresh verification in
             // either view, even when their connection token is still valid.
             if (entry.invalidated || entry.invalidations.some(matches => matches(canonical)))
-                throw new Error('目录内容已变更，请重新读取。');
+                throw new Error('文件夹内容有变化，请重新读取。');
             // Native aliases are only preview hints. Every foreground
             // request still resolves the real path and checks its connection.
             if (!location.native_path) rememberPage(payload, result);
@@ -301,7 +218,7 @@ const storageView = (() => {
         const response = new Promise((resolve, reject) => {
             // Like a pane, retain at most two active reads and only the latest
             // queued navigation; obsolete requests never take a new slot.
-            if (queuedProject) queuedProject.reject(new Error('目录选择已变更。'));
+            if (queuedProject) queuedProject.reject(new Error('已经换了别的文件夹。'));
             queuedProject = {payload, current, resolve, reject};
             pumpBrowses();
         });
@@ -313,7 +230,7 @@ const storageView = (() => {
         if (!job) return;
         if (!job.current() || !validLocation(job.payload.location, true)) {
             queuedProject = null;
-            job.reject(new Error('目录选择或设备连接已变更。'));
+            job.reject(new Error('文件夹或设备连接已经变化。'));
             return;
         }
         const shared = pendingReads.has(listingKey(job.payload));
@@ -383,24 +300,55 @@ const storageView = (() => {
         }
     }
 
+    /* 选中项。记的是当前这一页里的序号，重新读取后按身份对应到新的序号。 */
+    const picked = pane => !pane?.result ? [] : [...pane.selected].sort((a, b) => a - b).map(i => pane.result.entries[i]);
+    const entryKey = entry => JSON.stringify([entry.path ?? null, entry.object_id ?? null, entry.object ?? null, !!entry.directory]);
+    // 同名或编码有歧义的条目没有可靠的身份，重新读取后不沿用。
+    const pickKeys = pane => picked(pane).filter(entry => !entry.path_error).map(entryKey);
+    function findKeys(result, keys) {
+        const wanted = new Set(keys), found = new Map();
+        if (wanted.size) result.entries.forEach((entry, i) => {
+            const key = entryKey(entry);
+            if (wanted.has(key)) found.set(key, found.has(key) || entry.path_error ? -1 : i);
+        });
+        return new Set([...found.values()].filter(i => i >= 0));
+    }
+    // 返回上一级时选中刚才那个文件夹，新建后选中新文件夹。
+    function applyPick(pane) {
+        if (!pane.pick || !pane.result) return;
+        const {path, object} = pane.pick, wanted = JSON.stringify(object || null);
+        const at = pane.result.entries.findIndex(entry => entry.directory && !entry.path_error &&
+            (object ? JSON.stringify(entry.object || null) === wanted : !!path && entry.path === path));
+        if (at < 0) return;
+        pane.selected = new Set([at]);
+        pane.mark = pane.anchor = at;
+        pane.pick = null;
+        pane.reveal = true;
+    }
+
     function makePane(location) {
-        return {location, history: [location], index: 0, view: 'list', sort: 'name', order: 'asc',
-            query: '', selected: null, result: null, loading: false, error: '', request: 0,
-            timer: null, cursors: [null], dom: null, invalid: false, inflight: 0, requested: 0, disposed: false, refreshLocation: null, nativeParents: new Map(), nativeNames: new Map()};
+        return {id: ++paneCount, location, history: [location], index: 0, view: active?.view || 'list', sort: 'name', order: 'asc',
+            query: '', selected: new Set(), mark: 0, anchor: 0, result: null, shown: '', last: null, pick: null, reveal: false, editing: false,
+            loading: false, error: '', request: 0, timer: null, cursors: [null], dom: null, invalid: false, inflight: 0, requested: 0,
+            disposed: false, refreshLocation: null, nativeParents: new Map(), nativeNames: new Map()};
     }
 
     function clearSelection(pane) {
-        pane.selected = null;
+        pane.selected = new Set();
         if (visible(pane) && pane.dom) drawSelection(pane);
         toolbar();
     }
 
     function resetPage(pane) {
+        // 重新读取同一页时先留着原来的内容和选中项，读到新的再换。
+        if (pane.result) pane.last = {key: pane.shown, result: pane.result, picks: pickKeys(pane)};
         pane.cursors = [null];
-        pane.selected = null;
+        pane.selected = new Set();
         pane.result = null;
         pane.error = '';
     }
+
+    const pageRequest = pane => listingPayload(pane.location, pane.query, pane.sort, pane.order, pane.cursors.at(-1));
 
     function browse(pane, refresh = false) {
         if (pane.disposed) return;
@@ -411,11 +359,15 @@ const storageView = (() => {
         ++pane.request;
         pane.error = '';
         pane.loading = true;
-        pane.selected = null;
-        const payload = listingPayload(pane.location, pane.query, pane.sort, pane.order, pane.cursors.at(-1));
+        const payload = pageRequest(pane), key = listingKey(payload), last = pane.last?.key === key ? pane.last : null;
+        const picks = pane.result ? pickKeys(pane) : last?.picks || [];
         // Show exactly this page immediately; never display another directory
         // as the new one. Copy/paste stays disabled until the server confirms.
-        pane.result = cachedPage(payload)?.result || null;
+        pane.result = cachedPage(payload)?.result || (pane.shown === key ? pane.result : null) || last?.result || null;
+        pane.last = null;
+        pane.shown = key;
+        pane.selected = pane.result ? findKeys(pane.result, picks) : new Set();
+        applyPick(pane);
         if (refresh) {
             const canonical = aliasFor(payload.location);
             const matches = location => same(location, payload.location) || same(location, canonical);
@@ -446,29 +398,29 @@ const storageView = (() => {
         pane.requested = request;
         const location = {...pane.location};
         const refresh = same(location, pane.refreshLocation);
-        const payload = listingPayload(location, pane.query, pane.sort, pane.order, pane.cursors.at(-1));
+        const payload = pageRequest(pane);
         pane.refreshLocation = null;
         let unchanged = false;
         try {
-            if (!available || !validLocation(location)) throw new Error('此存储位置目前不可用，请重新选择。');
+            if (!available || !validLocation(location)) throw new Error(GONE);
             const result = await readListing(payload, refresh);
             if (request !== pane.request || pane.disposed) return;
             if (!validLocation(location) || (location.connection && result.connection !== location.connection)) {
-                throw new Error('存储连接已变更，请重新浏览并选择文件。');
+                throw new Error('连接已经变化，请重新打开这个文件夹。');
             }
-            unchanged = Boolean(pane.result && !location.native_path && location.path === result.path &&
+            unchanged = Boolean(pane.result && !location.native_path && (result.object_storage || location.path === result.path) &&
                 JSON.stringify(pane.result) === JSON.stringify(result));
             if (!unchanged) {
-                const selected = pane.selected;
-                const matching = selected && !selected.path_error ? result.entries.filter(entry =>
-                    entry.path === selected.path && entry.object_id === selected.object_id && JSON.stringify(entry.object || null) === JSON.stringify(selected.object || null) &&
-                    entry.directory === selected.directory && !entry.path_error) : [];
-                pane.selected = matching.length === 1 ? matching[0] : null;
+                pane.selected = findKeys(result, pickKeys(pane));
                 pane.result = result;
             }
             pane.location = canonicalLocation(location, result);
             delete pane.location.native_path;
             pane.history[pane.index] = pane.location;
+            pane.shown = listingKey(pageRequest(pane));
+            applyPick(pane);
+            pane.pick = null;
+            if (pane === active) syncTrail(true);
         } catch (error) {
             if (request !== pane.request || pane.disposed) return;
             // Retain a cached page on a failed refresh, visibly marked stale.
@@ -480,50 +432,61 @@ const storageView = (() => {
             inflightBrowses--;
             if (request === pane.request && !pane.disposed) {
                 pane.loading = false;
-                if (visible(pane)) {
-                    if (unchanged && pane.dom) {
-                        pane.dom.up.disabled = !parentLocation(pane);
-                        drawSelection(pane); toolbar();
-                    } else {
-                        const scroll = pane.dom?.area.scrollTop || 0;
-                        updatePane(pane);
-                        if (pane.dom) pane.dom.area.scrollTop = scroll;
-                    }
-                }
+                if (visible(pane)) updatePane(pane);
             }
             pumpBrowses();
         }
     }
 
-    function navigate(pane, location, record = true) {
+    // 地址里写设备编号或云盘，后面是路径。手机的文件夹没有固定路径，只写到设备。
+    function syncTrail(replace = false) {
+        if (!active || pendingLocation) return;
+        const {source, path, native_path} = active.location;
+        trail(STORAGE, [source.startsWith('peer/') ? source.slice(5) : source, ...(path && !native_path ? [path] : [])], replace);
+    }
+
+    function navigate(pane, location, record = true, replace = false) {
         if (!pane || !location) return;
         pendingLocation = null;
-        if (record && !same(location, pane.location)) {
+        const from = pane.location;
+        if (record && !same(location, from)) {
             pane.history.splice(pane.index + 1, Infinity, location);
             pane.index = pane.history.length - 1;
         }
         pane.location = location;
         pane.query = '';
+        pane.editing = false;
         resetPage(pane);
-        const previous = pane.dom?.section;
-        if (previous) previous.replaceWith(buildPane(pane, pane === secondary ? 1 : 0));
+        pane.mark = pane.anchor = 0;
+        pane.pick = from.source === location.source && !same(from, location) ? from : null;
         browse(pane);
+        if (pane === active) syncTrail(replace);
     }
 
-    function step(pane, offset) {
+    function step(pane, offset, replace = false) {
         const index = pane.index + offset;
         if (index < 0 || index >= pane.history.length) return;
         pane.index = index;
-        navigate(pane, pane.history[index], false);
+        navigate(pane, pane.history[index], false, replace);
     }
 
-    function addTab() {
-        if (!active) return;
-        primary = makePane({...active.location});
+    function goUp(pane) {
+        if (pane.result && derivedNavigation(pane) && parentLocation(pane)) navigate(pane, parentLocation(pane));
+    }
+
+    function reload(pane) {
+        resetPage(pane);
+        browse(pane, true);
+    }
+
+    function addTab(location = active?.location) {
+        if (!location) return;
+        primary = makePane({...location});
         tabs.push(primary);
         active = primary;
         mountPanes();
         browse(primary);
+        syncTrail();
     }
 
     function discard(pane) {
@@ -547,6 +510,7 @@ const storageView = (() => {
         primary = active = pane;
         mountPanes();
         if (pane.invalid) browse(pane);
+        syncTrail(true);
     }
 
     function toggleSplit() {
@@ -556,6 +520,7 @@ const storageView = (() => {
             secondary = null;
             active = primary;
             mountPanes();
+            syncTrail(true);
         } else {
             const source = sources.find(s => s.id !== primary.location.source && s.status !== 'offline');
             secondary = makePane(source ? defaultLocation(source) : {...primary.location});
@@ -570,6 +535,7 @@ const storageView = (() => {
         for (const item of [primary, secondary].filter(Boolean)) drawSelection(item);
         highlightRail();
         toolbar();
+        syncTrail(true);
     }
 
     function withDeviceSnapshot(list, devices) {
@@ -592,7 +558,7 @@ const storageView = (() => {
             }).map(old => old.id));
             if (changedSources.size) invalidatePages(location => changedSources.has(location.source));
         }
-        if (clipboard && (!available || !validLocation(clipboard.source))) clipboard = null;
+        if (clipboard && (!available || !validLocation(clipboard.from))) clipboard = null;
         let rebuild = false;
         if (!primary && sources.length) {
             primary = active = makePane(defaultLocation(sources[0]));
@@ -610,6 +576,7 @@ const storageView = (() => {
                 pane.history = [pane.location];
                 pane.index = 0;
                 pane.query = '';
+                pane.editing = false;
             }
             if (!(reload || changed || availabilityChanged || Boolean(old) !== Boolean(source))) continue;
             pane.request++;
@@ -618,7 +585,7 @@ const storageView = (() => {
             resetPage(pane);
             pane.loading = false;
             pane.invalid = available && validLocation(pane.location);
-            if (!pane.invalid) pane.error = '此存储位置目前不可用，请重新选择。';
+            if (!pane.invalid) pane.error = GONE;
             if (visible(pane)) rebuild = true;
         }
         if (rebuild) mountPanes();
@@ -630,7 +597,7 @@ const storageView = (() => {
             // cancel a search or reset scroll/selection just to update a label.
             for (const pane of [primary, secondary].filter(Boolean)) {
                 if (!pane.dom) continue;
-                if (!pane.dom.address.querySelector('input')) drawAddress(pane);
+                drawAddress(pane);
                 drawCapacity(pane);
             }
         }
@@ -716,11 +683,11 @@ const storageView = (() => {
             const remote = memberClouds([...cloudMetadata.values()]);
             if (remote.length) next = [...next.filter(s => !s.id.startsWith('cloud/')), ...remote];
             const usable = data.available || remote.some(s => s.status !== 'offline');
-            show('storage-error', data.warning || (!usable ? '此设备尚无 Rclone，请安装后刷新存储位置。' : ''));
+            alertText(data.warning || (!usable ? '本机还没有 Rclone，装好以后重新读取。' : ''));
             reconcileSources(next, usable, refresh && loadedSources);
             loadedSources = true;
         } catch (error) {
-            show('storage-error', (controller.signal.aborted ? '读取存储位置超时。' : error.message) + ' 可点击「刷新存储位置」重试。');
+            alertText(controller.signal.aborted ? '读取位置超时。' : error.message);
         } finally {
             clearTimeout(timeout);
             loadingSources = false;
@@ -728,22 +695,6 @@ const storageView = (() => {
             renderRail();
             toolbar();
         }
-    }
-
-    function renderTabs() {
-        const nodes = tabs.map(pane => {
-            const tab = create('div', '', 'tab' + (pane === primary ? ' active' : ''));
-            const source = findSource(pane);
-            const label = button((source?.name || pane.location.source) + ' · ' + title(pane),
-                () => switchTab(pane), 'tabname');
-            label.title = pane.location.path || source?.name || '';
-            const close = iconButton('x', '关闭标签页', () => closeTab(pane), 'tabclose');
-            close.disabled = tabs.length === 1;
-            tab.append(glyph(source?.kind === 'remote' ? 'cloud' : 'folder'), label, close);
-            return tab;
-        });
-        ui('tabs').replaceChildren(...nodes);
-        ui('newTab').disabled = !active;
     }
 
     function normalizeDiskPath(source, path) {
@@ -770,257 +721,289 @@ const storageView = (() => {
         const volume=exact?exactVolume(source,path):findVolume(source,path);
         return volume?{...volume,stale:source.resource_stale || source.status==='offline'}:null;
     }
-    function volumeLabel(volume) {
-        const path = volume.display || volume.path;
-        return volume.name && volume.name !== path ? path + ' · ' + volume.name : path;
+
+    /* 位置的名称和路径 */
+    const sourceOf = location => sources.find(source => source.id === location?.source);
+    const isCloud = source => source?.kind === 'remote';
+    const ownerId = source => !source || source.id === 'local' ? LOCAL : isCloud(source) ? source.owner_device || LOCAL : source.id.slice(5);
+    const tint = source => WeviarUI.thread(colorKey(ownerId(source)));
+    // Windows 设备的路径在协议里写成 /C:/x。给人看和复制时换回 C:\x，输入时再换过去。
+    function pathText(location) {
+        const source = sourceOf(location), path = location?.path || '';
+        if (isCloud(source) || source?.id === 'local' || source?.platform !== 'windows') return path;
+        return path.replace(/^\/(?=[a-z]:)/i, '').replace(/\//g, '\\').replace(/^([a-z]:)$/i, '$1\\');
+    }
+    function wirePath(source, text) {
+        if (source?.kind !== 'peer' || source.platform !== 'windows') return text;
+        const path = String(text).replace(/\\/g, '/');
+        return /^[a-z]:/i.test(path) ? '/' + path : path;
+    }
+    function placeText(pane) {
+        const source = findSource(pane), path = pane.location.object ? title(pane) : pathText(pane.location);
+        return (source?.name || pane.location.source) + (path ? ' 的 ' + path : '');
+    }
+    // 根目录的标签写成「设备 C:」，其余写文件夹名。
+    function tabName(pane) {
+        const source = findSource(pane), name = title(pane), root = !pane.location.object && /^(|[\\/]+|[\\/]?[a-z]:[\\/]?)$/i.test(pane.location.path || '');
+        const drive = root ? pathText(pane.location).replace(/[\\/]+$/, '') : '';
+        return !root ? name : [source?.name || name, drive].filter(Boolean).join(' ');
+    }
+    function alertText(message) {
+        put(ui('error'), message || '');
+        ui('alert').hidden = !message;
+    }
+    function put(node, value) {
+        const text = String(value);
+        if (node.textContent !== text) node.textContent = text;
+    }
+    const notify = (message, tone = 'good') => WeviarUI.toast(message, tone);
+    const plain = (name, label, run, className) => {
+        const node = make('button', className, icon(name));
+        node.type = 'button';
+        node.title = label;
+        node.setAttribute('aria-label', label);
+        node.addEventListener('click', run);
+        return node;
+    };
+    const textButton = (label, run, className = 'btn') => button(label, run, className);
+
+    /* 标签页 */
+    function renderTabs() {
+        const rows = tabs.map(pane => [pane.id, tabName(pane), placeText(pane), pane === primary, ownerId(findSource(pane))]);
+        const stamp = JSON.stringify(rows), host = ui('tabs');
+        ui('newTab').disabled = !active;
+        if (stamp === tabStamp) return;
+        tabStamp = stamp;
+        const held = host.contains(document.activeElement) ? document.activeElement.closest('.fx-tab').dataset.tab : '';
+        host.replaceChildren(...tabs.map((pane, i) => {
+            const [id, name, place, current] = rows[i];
+            const label = button('', () => switchTab(pane));
+            label.append(tint(findSource(pane)), make('span', 'cut', name));
+            label.title = place;
+            setCurrent(label, current);
+            const tab = make('div', 'fx-tab', label, tabs.length > 1 && plain('x', '关闭 ' + name, () => closeTab(pane), 'fx-x'));
+            tab.dataset.tab = id;
+            tab.toggleAttribute('data-on', current);
+            tab.addEventListener('auxclick', event => { if (event.button === 1) { event.preventDefault(); closeTab(pane); } });
+            return tab;
+        }));
+        if (held) host.querySelector('[data-tab="' + held + '"] button')?.focus({preventScroll: true});
     }
 
-    function railCapacity(info,label){
-        const body=create('div','','nav-capacity-body');
-        body.append(create('span',label,'nlabel'));
-        if(Number.isFinite(info.total)&&info.total>0)body.append(bar(info.used,info.total,'容量占用'));
-        const available = availableSpaceText(info.available, info.freeEstimated);
-        const total = Number.isFinite(info.total) ? ' / ' + resourceBytes(info.total) : '';
-        body.append(create('span', available + total, 'capacity-hint'));
-        if(info.stale)body.append(create('span','上次采样','capacity-hint'));
-        if(info.cloud&&quotaPressure(info.cloud))body.append(create('span','日/月额度接近上限','capacity-hint limit-text'));
-        return body;
+    /* 位置树：快速访问、设备和磁盘、云盘 */
+    function volumeLabel(source, volume, path) {
+        const drive = /^[\\/]?([a-z]:)[\\/]?$/i.exec(path)?.[1];
+        const name = volume?.name && volume.name !== (volume.display || volume.path) ? volume.name : '';
+        // 没有容量数据的可能是网络盘或移动盘，不写成本地磁盘。
+        return drive ? (name || (volume ? '本地磁盘' : '磁盘')) + ' (' + drive.toUpperCase() + ')' : path;
     }
-    function drawCapacity(pane) {
-        if (!pane.dom) return;
-        const source = findSource(pane);
-        const info = capacityInfo(source, pane.location.path);
-        const root = pane.dom.capacity;
-        const cloud = info?.cloud;
-        const stamp = JSON.stringify([source?.id, source?.name, source?.status, info && [
-            info.name, info.display, info.path, info.total, info.used, info.available, info.freeEstimated, info.stale,
-            cloud && [cloud.name, cloud.usage.upload.today, cloud.usage.download.today, cloud.policy.upload_day_limit,
-                cloud.policy.download_day_limit, cloud.usage.upload.day_remaining, cloud.usage.download.day_remaining, quotaPressure(cloud)]
-        ]]);
-        if (pane.dom.capacityStamp === stamp) return;
-        pane.dom.capacityStamp = stamp;
-        const focusedQuota = document.activeElement?.matches('.quota-shortcut') && root.contains(document.activeElement);
-        if (!info) {
-            root.replaceChildren(create('strong', source?.name || pane.location.source),
-                create('span', source?.status === 'offline' ? '设备离线' : '容量未知'));
-            return;
-        }
-        const isCloud = source.kind === 'remote';
-        const label = create('strong', isCloud ? source.name : volumeLabel(info), 'volume-name');
-        label.title = label.textContent;
-        const free = create('span', availableSpaceText(info.available, info.freeEstimated));
-        free.title = '已用 ' + resourceBytes(info.used) + ' / 总量 ' + resourceBytes(info.total);
-        root.replaceChildren(label);
-        if (info.total > 0 && Number.isFinite(info.used)) {
-            const meter = bar(info.used, info.total, '当前存储容量');
-            meter.title = free.title;
-            root.append(meter);
-        }
-        root.append(free);
-        if (info.stale) root.append(create('span', '上次采样', 'stale'));
-        if (cloud) {
-            const usage = create('span', '今日 ↑ ' + resourceBytes(cloud.usage.upload.today) + ' · ↓ ' +
-                resourceBytes(cloud.usage.download.today), quotaPressure(cloud) ? 'limit-text' : '');
-            usage.title = ['upload', 'download'].map(dir => (dir === 'upload' ? '上传' : '下载') +
-                (cloud.policy[dir + '_day_limit'] == null ? '日额度不限' : '日额度剩 ' + resourceBytes(cloud.usage[dir].day_remaining))).join(' · ');
-            root.append(usage, button('限额设置', () => editCloudPolicy(cloud.name), 'quota-shortcut'));
-            if (focusedQuota) root.querySelector('.quota-shortcut').focus({preventScroll: true});
-        }
+    // 只列能放文件的磁盘。启动分区和软件包的挂载点仍然可以从文件夹里进去。
+    function drives(source) {
+        if (source.object_storage) return [];
+        const main = mainDisks({disks: source.volumes}).map(volume => volume.path), base = source.baseRoots || source.roots || [];
+        const roots = [...new Set([...base, ...main])].sort();
+        return source.platform === 'windows' ? roots.filter(path => /[a-z]:/i.test(path)) : roots;
     }
-
-    function setRailOpen(open) {
-        ui('view').classList.toggle('rail-closed', !open);
-        ui('rail').inert = !open;
-        ui('collapseRail').setAttribute('aria-expanded', String(open));
+    const spaceText = info => Number.isFinite(info?.available) ? (info.freeEstimated ? '约剩 ' : '剩 ') + size(info.available) : '';
+    function railRows() {
+        const rows = [], byName = (a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.id.localeCompare(b.id);
+        const place = (source, path, label, more = {}) => rows.push({source: source.id, connection: source.connection || '', path, label,
+            off: source.status === 'offline', owner: ownerId(source), ...more});
+        const space = info => info && {used: info.used, total: info.total, text: spaceText(info), stale: !!info.stale, near: !!(info.cloud && quotaPressure(info.cloud))};
+        const quick = sources.flatMap(source => (source.shortcuts || []).map(shortcut => [source, shortcut]));
+        if (quick.length) rows.push({group: '快速访问'});
+        for (const [source, shortcut] of quick) place(source, shortcut.path, shortcut.name, {key: 'quick/' + shortcut.id, icon: 'folder'});
+        rows.push({group: '设备', refresh: true});
+        for (const source of sources.filter(item => !isCloud(item)).sort((a, b) => (b.id === 'local') - (a.id === 'local') || byName(a, b))) {
+            const roots = source.status === 'offline' ? [] : drives(source);
+            if (!initializedRoots && source.kind === 'peer' && active?.location.source !== source.id) collapsedRoots.add(source.id);
+            const state = deviceState(ownerId(source)), open = !collapsedRoots.has(source.id);
+            place(source, defaultLocation(source).path, source.name, {key: 'device/' + source.id, thread: true, open: roots.length ? open : null,
+                state: source.id === 'local' || (source.status !== 'offline' && state.tone === 'good') ? '' : state.tone === 'good' ? '离线' : state.label});
+            if (open) for (const path of roots)
+                place(source, path, volumeLabel(source, exactVolume(source, path), path), {key: 'drive/' + source.id + path, icon: 'drive', drive: true, space: space(capacityInfo(source, path, true))});
+        }
+        if (sources.some(source => !isCloud(source))) initializedRoots = true;
+        const clouds = sources.filter(isCloud).sort((a, b) => ownerId(a).localeCompare(ownerId(b)) || byName(a, b));
+        if (clouds.length) rows.push({group: '云盘'});
+        for (const source of clouds) place(source, source.path, source.remote_name || source.name, {key: 'cloud/' + source.id, thread: true, icon: 'cloud',
+            state: source.status === 'offline' ? '连不上' : '', space: space(capacityInfo(source, source.path, true)), note: '由 ' + (source.owner_name || deviceName(ownerId(source))) + ' 连接'});
+        return rows;
     }
-
+    function railRow(row) {
+        if (row.group) {
+            const refresh = row.refresh && plain('refresh', '刷新位置', () => { loadSources(true); refreshCloud(true); }, 'fx-x');
+            if (refresh) refresh.id = 'storage-refresh';
+            return make('div', 'fx-group', make('span', '', row.group), refresh);
+        }
+        const {space} = row, note = make('span', 'meta' + (space?.near && !row.state ? ' near' : ''), row.state || (space?.near ? '限额快用完' : space?.text) || '');
+        const label = make('span', 'grow cut', row.label), image = row.icon && icon(row.icon);
+        if (row.icon === 'folder') image.classList.add('dir');
+        const node = make('button', 'fx-loc', row.thread && WeviarUI.thread(colorKey(row.owner)), image, space && Number.isFinite(space.total) && space.total > 0
+            ? make('span', 'fx-cap', make('span', '', label, note), WeviarUI.meter(space.used, space.total, row.label + ' 占用')) : label, !(space?.total > 0) && note.textContent && note);
+        node.type = 'button';
+        node.disabled = row.off;
+        Object.assign(node.dataset, {source: row.source, path: row.path, key: row.key});
+        node.toggleAttribute('data-drive', !!row.drive);
+        node.title = [row.label === row.path ? '' : row.label, row.path, row.note, space?.near ? space.text : '', space?.stale ? '容量是上次读到的' : ''].filter(Boolean).join('，');
+        const location = {source: row.source, path: row.path, ...(row.connection ? {connection: row.connection} : {})};
+        node.addEventListener('click', () => {
+            clickedPlace = row.key;
+            openTree(false);
+            navigate(active, location);
+        });
+        if (!row.off) hintWarm(node, location);
+        if (!row.key.startsWith('device/')) return node;
+        const toggle = row.open !== null && plain('next', (row.open ? '收起 ' : '展开 ') + row.label + ' 的磁盘', () => {
+            if (row.open) collapsedRoots.add(row.source); else collapsedRoots.delete(row.source);
+            renderRail();
+        }, '');
+        if (toggle) {
+            toggle.dataset.key = 'open/' + row.source;
+            toggle.setAttribute('aria-expanded', String(row.open));
+        }
+        return make('div', 'fx-node', toggle, node);
+    }
     function renderRail() {
-        const rail = ui('rail');
-        const scroll = rail.scrollTop;
-        rail.replaceChildren();
-        function heading(label, refresh = false) {
-            const head = create('div', label, 'rail-heading');
-            if (refresh) {
-                const control = iconButton('refresh', '刷新存储位置', () => { loadSources(true); refreshCloud(true); });
-                control.disabled = loadingSources;
-                head.append(control);
-            }
-            rail.append(head);
+        const rows = railRows(), stamp = JSON.stringify(rows), rail = ui('rail');
+        if (stamp !== railStamp) {
+            railStamp = stamp;
+            const held = rail.contains(document.activeElement) ? document.activeElement.dataset.key || '#' + document.activeElement.id : '', scroll = rail.scrollTop;
+            rail.replaceChildren(...rows.map(railRow));
+            rail.scrollTop = scroll;
+            if (held) (held[0] === '#' ? rail.querySelector(held) : [...rail.querySelectorAll('[data-key]')].find(node => node.dataset.key === held))?.focus({preventScroll: true});
         }
-        function nav(source, path, label, image, child = false, hint = '', expand = false) {
-            const location = source.object_storage ? defaultLocation(source) : {...defaultLocation(source), path};
-            const row = button('', () => {
-                if (window.matchMedia('(max-width: 700px)').matches) setRailOpen(false);
-                navigate(active, location);
-            }, 'navrow');
-            row.classList.toggle('child', child);
-            row.dataset.source = location.source;
-            row.dataset.path = location.path;
-            row.classList.toggle('offline', source.status === 'offline');
-            row.title = label + (path ? ' · ' + path : '');
-            hintWarm(row, location);
-            if (expand) {
-                // The disclosure is independently keyboard accessible; the adjacent button navigates.
-                const group = create('div', '', 'storage-source-group');
-                const rootsOpen = !collapsedRoots.has(source.id);
-                const toggle = iconButton(rootsOpen ? 'down' : 'chev', rootsOpen ? '折叠磁盘' : '展开磁盘', () => {
-                    if (rootsOpen) collapsedRoots.add(source.id);
-                    else collapsedRoots.delete(source.id);
-                    renderRail();
-                });
-                toggle.setAttribute('aria-expanded', String(rootsOpen));
-                group.append(toggle, row);
-                rail.append(group);
-            } else rail.append(row);
-            const info=(child||source.kind==='remote')?capacityInfo(source,path,true):null;
-            if(info){row.classList.add('capacity-row');row.append(glyph(image),railCapacity(info,label));return;}
-            row.append(glyph(image), create('span', label, 'nlabel'));
-            if (hint) {
-                if (['online', 'offline'].includes(source.status)) row.append(create('i', '', 'dot' + (source.status === 'offline' ? ' off' : '')));
-                row.append(create('span', hint, 'hint'));
-            }
-        }
-        heading('快速访问');
-        for (const source of sources) {
-            for (const shortcut of source.shortcuts || []) {
-                const image = {home: 'home', desktop: 'desktop', downloads: 'download'}[shortcut.id] || 'folder';
-                nav(source, shortcut.path, shortcut.name, image);
-            }
-        }
-        rail.append(create('div', '', 'navdivider'));
-        heading('设备与磁盘卷', true);
-        for (const source of sources.filter(item => item.kind !== 'remote')) {
-            const roots = source.object_storage ? [] : source.roots || [];
-            if(!initializedRoots && source.kind==='peer' && active?.location.source!==source.id)collapsedRoots.add(source.id);
-            nav(source, source.path, source.name, 'computer', false,
-                source.kind === 'local' ? '当前设备' : statusLabels[source.status], roots.length > 0);
-            if (!collapsedRoots.has(source.id)) for (const path of roots) {const v=exactVolume(source,path);nav(source,path,v?volumeLabel(v):path,'drive',true);}
-        }
-        rail.append(create('div', '', 'navdivider'));
-        if(sources.some(s=>s.kind!=='remote'))initializedRoots=true;
-        heading('云存储 (Rclone)');
-        const cloudOwners=new Map();
-        for(const source of sources.filter(item => item.kind==='remote')){
-            const key=source.owner_device||'local';
-            if(!cloudOwners.has(key))cloudOwners.set(key,[]);
-            cloudOwners.get(key).push(source);
-        }
-        for(const [key,items] of cloudOwners){
-            if(cloudOwners.size>1)heading(key==='local'?'本机云盘':items[0].owner_name||items[0].name);
-            for(const source of items)
-                nav(source,source.path,source.remote_name||source.name,'cloud',cloudOwners.size>1,statusLabels[source.status]);
-        }
+        const refresh = $('storage-refresh');
+        if (refresh) refresh.disabled = loadingSources;
         highlightRail();
-        rail.scrollTop = scroll;
     }
-
-    // Metadata and disclosure changes rebuild the rail. Browsing only moves the selection.
+    // 只标一处：先看刚点过的，再看路径完全一致的，都没有就标所在的磁盘或设备。
     function highlightRail() {
-        const location = active?.location;
-        for (const row of ui('rail').querySelectorAll('.navrow')) {
-            const selected = !!location && !location.native_path && row.dataset.source === location.source && row.dataset.path === location.path;
-            row.classList.toggle('selected', selected);
-            if (selected) row.setAttribute('aria-current', 'location');
-            else row.removeAttribute('aria-current');
+        const location = active?.location, source = sourceOf(location), rows = [...ui('rail').querySelectorAll('.fx-loc')].filter(node => node.dataset.source === location?.source);
+        const exact = rows.filter(node => node.dataset.path === (location.path ?? '') && !location.object && !location.native_path);
+        const volume = source && !isCloud(source) && findVolume({...source, volumes: rows.filter(node => 'drive' in node.dataset).map(node => ({path: node.dataset.path}))}, location.path || '');
+        const chosen = exact.find(node => node.dataset.key === clickedPlace) || exact[0] || rows.find(node => 'drive' in node.dataset && node.dataset.path === volume?.path) || rows.find(node => /^(device|cloud)\//.test(node.dataset.key));
+        for (const node of ui('rail').querySelectorAll('.fx-loc')) {
+            if (node === chosen) node.setAttribute('aria-current', 'location');
+            else node.removeAttribute('aria-current');
         }
     }
-
-    function select(pane, entry) {
-        focusPane(pane);
-        pane.selected = entry;
-        drawSelection(pane);
-        toolbar();
-        if (entry.path_error) notify(entry.path_error, 'warn');
+    function openTree(open) {
+        ui('fx').toggleAttribute('data-tree', open);
+        ui('tree').setAttribute('aria-expanded', String(open));
     }
 
+    /* 一栏：地址、表头、列表和状态 */
     // Cached native-path previews contain canonical display paths, not native
     // paths. Do not navigate using them before the server resolves the input.
     const derivedNavigation = pane => !pane.location.native_path && validLocation(pane.location);
+    const fileIcon = entry => {
+        const node = icon(entry.directory ? 'folder' : fileKind(entry)[0]);
+        if (entry.directory) node.classList.add('dir');
+        return node;
+    };
+    function fileKind(entry) {
+        if (entry.directory) return ['folder', '文件夹'];
+        const type = entry.type || '';
+        return kinds.get(type) || ['file', type ? type.toUpperCase() + ' 文件' : '文件'];
+    }
 
     function openEntry(pane, entry) {
-        if (entry.directory && !entry.path_error) {
-            if (derivedNavigation(pane)) {
-                if (entry.object) {
-                    if (pane.nativeParents.size > 128) pane.nativeParents.delete(pane.nativeParents.keys().next().value);
-                    pane.nativeParents.set(JSON.stringify(entry.object), {...pane.location});
-                    if (pane.nativeNames.size > 128) pane.nativeNames.delete(pane.nativeNames.keys().next().value);
-                    pane.nativeNames.set(JSON.stringify(entry.object), entry.name);
-                }
-                navigate(pane, entryLocation(pane, entry));
-            }
+        if (!entry || entry.path_error) return;
+        if (!entry.directory) return showInfo(pane, entry);
+        if (!derivedNavigation(pane)) return;
+        if (entry.object) {
+            if (pane.nativeParents.size > 128) pane.nativeParents.delete(pane.nativeParents.keys().next().value);
+            pane.nativeParents.set(JSON.stringify(entry.object), {...pane.location});
+            if (pane.nativeNames.size > 128) pane.nativeNames.delete(pane.nativeNames.keys().next().value);
+            pane.nativeNames.set(JSON.stringify(entry.object), entry.name);
         }
-        else select(pane, entry);
+        navigate(pane, entryLocation(pane, entry));
     }
 
     function editAddress(pane) {
-        if (findSource(pane)?.object_storage) return;
-        const {address} = pane.dom;
-        if (address.querySelector('input')) return;
-        const input = create('input');
-        input.setAttribute('aria-label', '输入目录路径');
+        const source = findSource(pane), {path} = pane.dom;
+        if (!source || source.object_storage || pane.editing) return;
+        pane.editing = true;
+        const input = make('input');
+        input.setAttribute('aria-label', '输入路径');
         input.spellcheck = false;
-        input.value = pane.location.path;
-        address.replaceChildren(glyph(sourceIcon(findSource(pane))), input);
+        input.value = pathText(pane.location);
+        const leave = () => { pane.editing = false; pane.dom.addressStamp = ''; drawAddress(pane); };
         input.addEventListener('keydown', event => {
+            if (event.isComposing) return;
             if (event.key === 'Enter') {
                 event.preventDefault();
-                navigate(pane, {...pane.location, path: input.value});
+                pane.dom.addressStamp = '';
+                navigate(pane, {...defaultLocation(source), path: wirePath(source, input.value.trim())});
+                pane.dom.list.focus({preventScroll: true});
             } else if (event.key === 'Escape') {
-                event.stopPropagation();
-                input.blur();
+                event.preventDefault();
+                leave();
+                pane.dom.list.focus({preventScroll: true});
             }
         });
-        input.addEventListener('blur', () => { if (pane.dom?.address === address) drawAddress(pane); });
+        input.addEventListener('blur', () => { if (pane.editing && pane.dom?.path === path) leave(); });
+        path.replaceChildren(input);
         input.focus();
         input.select();
     }
 
     function drawAddress(pane) {
-        const {address} = pane.dom;
-        const source = findSource(pane);
-        const crumbs = create('div', '', 'crumbs');
-        if (source) crumbs.append(button(source.name, () => navigate(pane, defaultLocation(source)), 'crumb'));
-        for (const crumb of pane.result?.breadcrumbs || []) {
-            if (crumb.name === source?.name && crumb.path === source.path) continue;
-            const control = button(crumb.name, () => {
-                if (derivedNavigation(pane)) navigate(pane, {...pane.location, path: crumb.path});
-            }, 'crumb');
-            control.disabled = !derivedNavigation(pane);
-            crumbs.append(icon('chev'), control);
-        }
-        if (!pane.result && pane.location.path) crumbs.append(create('span', pane.location.path, 'crumb'));
-        if (pane.location.object) crumbs.append(icon('chev'), create('span', title(pane), 'crumb'));
-        address.replaceChildren(glyph(sourceIcon(source)), crumbs,
-            ...(source?.object_storage ? [] : [iconButton('edit', '编辑路径', () => editAddress(pane), 'edit')]));
-        crumbs.scrollLeft = crumbs.scrollWidth;
-    }
-
-    function buildPane(pane, side) {
-        const section = create('section', '', 'pane' + (secondary ? ' split' : ''));
-        section.setAttribute('aria-label', !secondary ? '文件列表' : side === 0 ? '左侧文件栏' : '右侧文件栏');
-        section.addEventListener('pointerdown', () => focusPane(pane));
-        section.addEventListener('focusin', () => focusPane(pane));
-        const nav = create('div', '', 'navline');
-        if (secondary) {
-            const sideBadge = create('span', side === 0 ? '左栏' : '右栏', 'pane-side');
-            nav.append(sideBadge);
-        }
-        const controls = create('div', '', 'navcontrols');
-        const back = iconButton('back', '后退', () => step(pane, -1));
-        const forward = iconButton('forward', '前进', () => step(pane, 1));
-        const up = iconButton('up', '上一级', () => {
-            if (pane.result && derivedNavigation(pane) && parentLocation(pane)) navigate(pane, parentLocation(pane));
+        if (pane.editing) return;
+        const {path} = pane.dom, source = findSource(pane), usable = derivedNavigation(pane), location = pane.location;
+        const crumbs = [[source?.name || location.source, source && defaultLocation(source)]];
+        // 设备名已经指向的那一层不再重复写。
+        for (const [i, crumb] of (pane.result?.breadcrumbs || []).entries())
+            if (i || (crumb.path !== source?.path && !(source?.platform === 'windows' && crumb.path === '/'))) crumbs.push([crumb.name.replace(/^([a-z]:)[\\/]$/i, '$1'), {...location, path: crumb.path}]);
+        if (!pane.result && location.path) crumbs.push([pathText(location), null]);
+        if (location.object) crumbs.push([title(pane), null]);
+        const stamp = JSON.stringify([crumbs, usable, ownerId(source), !!source?.object_storage]);
+        if (pane.dom.addressStamp === stamp) return;
+        pane.dom.addressStamp = stamp;
+        const go = (target, i) => { if (target && (!i || derivedNavigation(pane))) navigate(pane, target); };
+        const steps = crumbs.map(([name, target], i) => {
+            const control = button(name, () => go(target, i));
+            control.disabled = !target || (i > 0 && !usable);
+            return make('span', '', i > 0 && icon('next'), control);
         });
-        back.disabled = pane.index === 0;
-        forward.hidden = forward.disabled = pane.index === pane.history.length - 1;
-        controls.append(back, forward, up, iconButton('refresh', '刷新目录', () => { resetPage(pane); browse(pane, true); }));
-        const address = create('div', '', 'address');
-        address.addEventListener('dblclick', event => { if (!event.target.closest('button,input')) editAddress(pane); });
-        const search = create('label', '', 'searchbox');
-        const input = create('input');
-        input.setAttribute('aria-label', '搜索当前目录');
+        const more = plain('more', '上面的几级', () => menu(crumbs.slice(0, Number(more.dataset.hidden)).map(([text, target], i) => ({text, off: !target || (i > 0 && !usable), run: () => go(target, i)})), more), '');
+        pane.dom.crumbs = make('div', '', more, ...steps);
+        path.replaceChildren(tint(source), pane.dom.crumbs, source && !source.object_storage ? plain('pen', '输入路径', () => editAddress(pane), '') : '');
+        fitCrumbs(pane);
+    }
+    // 放不下时从左边收起几级，收起的可以在「…」里选。
+    function fitCrumbs(pane) {
+        const box = pane.dom?.crumbs;
+        if (!box?.isConnected || !box.clientWidth) return;
+        const [more, ...steps] = box.children;
+        for (const node of steps) node.hidden = false;
+        more.hidden = true;
+        box.removeAttribute('data-tight');
+        let count = 0;
+        while (count < steps.length - 1 && box.scrollWidth > box.clientWidth) {
+            more.hidden = false;
+            steps[count++].hidden = true;
+        }
+        more.dataset.hidden = count;
+        // 最后一级自己也放不下时才截短。
+        box.toggleAttribute('data-tight', box.scrollWidth > box.clientWidth);
+    }
+    const fitting = new ResizeObserver(entries => { for (const pane of [primary, secondary]) if (entries.some(entry => entry.target === pane?.dom?.path)) fitCrumbs(pane); });
+
+    function buildPane(pane) {
+        const tool = (name, label, run) => plain(name, label, run, 'btn');
+        const back = tool('back', '后退', () => step(pane, -1)), forward = tool('next', '前进', () => step(pane, 1));
+        const up = tool('up', '上一级', () => goUp(pane)), refresh = tool('refresh', '刷新', () => reload(pane));
+        forward.dataset.extra = refresh.dataset.extra = '';
+        const path = make('div', 'fx-path');
+        fitting.observe(path);
+        path.addEventListener('click', event => { if (!event.target.closest('button,input')) editAddress(pane); });
+        const input = make('input');
         input.type = 'search';
-        input.value = pane.query;
+        input.placeholder = '筛选';
+        input.autocomplete = 'off';
+        input.setAttribute('aria-label', '筛选当前文件夹');
         input.addEventListener('input', () => {
             pane.query = input.value;
             resetPage(pane);
@@ -1031,25 +1014,59 @@ const storageView = (() => {
             updatePane(pane);
             pane.timer = setTimeout(() => browse(pane), 220);
         });
-        search.append(icon('search'), input);
-        nav.append(controls, address, search);
-        const capacity = create('div', '', 'current-volume');
-        const area = create('div', '', 'filearea');
-        area.addEventListener('click', event => {
-            if (!event.target.closest('.filerow,.filecard,button')) clearSelection(pane);
+        input.addEventListener('keydown', event => {
+            if (event.key !== 'ArrowDown' || !pane.result?.entries.length) return;
+            event.preventDefault();
+            pane.dom.list.focus();
         });
-        const status = create('div', '', 'panel-status');
-        section.append(nav, capacity, area, status);
-        pane.dom = {section, address, input, area, status, up, capacity};
+        const head = make('div', 'fx-head', ...Object.keys(columns).map(field => {
+            const control = textButton(columns[field], () => setSort(pane, field), '');
+            control.dataset.field = field;
+            return control;
+        }));
+        const note = make('p', 'note'), list = make('div', 'fx-list'), blank = make('div', 'fx-blank'), pager = make('div', 'fx-pager');
+        list.id = 'fx-' + pane.id;
+        list.tabIndex = 0;
+        list.setAttribute('role', 'listbox');
+        list.setAttribute('aria-multiselectable', 'true');
+        list.addEventListener('click', event => {
+            const row = event.target.closest('[data-i]');
+            if (!row) return clearSelection(pane);
+            const index = Number(row.dataset.i), entry = pane.result?.entries[index];
+            // 触屏上点一下就打开文件夹，长按出菜单。
+            if (event.pointerType === 'touch' && entry?.directory && !pane.selected.size) return openEntry(pane, entry);
+            choose(pane, index, {range: event.shiftKey, toggle: event.ctrlKey || event.metaKey});
+        });
+        list.addEventListener('dblclick', event => {
+            const row = event.target.closest('[data-i]');
+            if (row && !event.ctrlKey && !event.shiftKey && !event.metaKey) openEntry(pane, pane.result?.entries[row.dataset.i]);
+        });
+        list.addEventListener('keydown', event => listKeys(event, pane));
+        list.addEventListener('contextmenu', event => {
+            event.preventDefault();
+            const row = event.target.closest('[data-i]') || (!event.button && pane.selected.size && document.getElementById(list.id + '-' + pane.mark));
+            const at = row && event.target === list ? row.getBoundingClientRect() : null;
+            paneMenu(pane, row ? Number(row.dataset.i) : -1, at ? {left: at.left + 40, top: at.bottom} : {left: event.clientX, top: event.clientY});
+        });
+        list.addEventListener('dragstart', event => startDrag(event, pane));
+        const count = make('span'), busyNote = make('span', 'fx-late', '正在刷新'), sum = make('span', 'grow cut'), space = make('span', 'fx-space');
+        const section = make('section', 'fx-pane', make('div', 'fx-addr', back, forward, up, refresh, path, make('label', 'search', icon('search'), input)),
+            head, note, make('div', 'fx-area', list, blank), pager, make('footer', 'fx-foot meta', count, busyNote, sum, space));
+        section.dataset.pane = pane.id;
+        section.addEventListener('pointerdown', () => focusPane(pane));
+        section.addEventListener('focusin', () => focusPane(pane));
+        pane.dom = {section, back, forward, up, path, input, head, note, list, blank, pager, count, busyNote, sum, space, drawn: undefined, view: '', page: '', folder: '', addressStamp: '', spaceStamp: '', blankStamp: '', pagerStamp: ''};
         return section;
     }
 
     function mountPanes() {
-        const container = ui('panes');
+        const host = ui('panes');
         for (const pane of tabs) if (pane !== primary) pane.dom = null;
-        container.classList.toggle('split', !!secondary);
-        container.replaceChildren(...[primary, secondary].filter(Boolean).map(buildPane));
-        for (const pane of [primary, secondary].filter(Boolean)) drawPane(pane);
+        const panes = [primary, secondary].filter(Boolean);
+        host.toggleAttribute('data-two', !!secondary);
+        host.style.setProperty('--n', String(panes.length));
+        host.replaceChildren(...panes.map(buildPane));
+        for (const pane of panes) drawPane(pane);
         renderTabs();
         renderRail();
         toolbar();
@@ -1071,130 +1088,125 @@ const storageView = (() => {
         toolbar();
     }
 
-    function pageControl(pane) {
-        const controls = create('div', '', 'storage-pagination');
-        if (pane.cursors.length > 1) {
-            const previous = button('上一页', () => {
-                if (derivedNavigation(pane)) { pane.cursors.pop(); browse(pane); }
-            });
-            previous.disabled = !derivedNavigation(pane);
-            controls.append(previous);
-        }
-        controls.append(create('span', '第 ' + pane.cursors.length + ' 页'));
-        if (pane.result?.next != null) {
-            const next = button('下一页', () => {
-                if (derivedNavigation(pane)) { pane.cursors.push(pane.result.next); browse(pane); }
-            });
-            next.disabled = !derivedNavigation(pane);
-            controls.append(next);
-        }
-        return controls;
+    function fileRow(pane, entry, index) {
+        const list = pane.view === 'list', stamp = WeviarUI.stamp(entry.modified), bytes = entry.directory || !Number.isFinite(entry.size) ? '' : size(entry.size);
+        const row = list ? make('div', 'fx-row', make('span', 'fx-name', fileIcon(entry), make('span', 'cut', entry.name)), make('span', 'cut', stamp), make('span', 'cut', fileKind(entry)[1]), make('span', 'cut', bytes))
+            : make('div', 'fx-card', fileIcon(entry), make('span', '', entry.name));
+        row.id = 'fx-' + pane.id + '-' + index;
+        row.dataset.i = index;
+        row.dataset.path = entry.path || '';
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-selected', 'false');
+        row.title = entry.path_error || [entry.name, list ? '' : [stamp, bytes].filter(Boolean).join('，')].filter(Boolean).join('\n');
+        row.toggleAttribute('data-bad', !!entry.path_error);
+        row.draggable = !entry.path_error;
+        if (entry.directory && !entry.path_error && derivedNavigation(pane)) hintWarm(row, entryLocation(pane, entry));
+        return row;
     }
 
     function drawFiles(pane) {
-        const {area} = pane.dom;
-        area.replaceChildren();
-        if (pane.result?.object_storage && !pane.location.object && !pane.query &&
-            !pane.error && findSource(pane)?.platform === 'android') {
-            const shared = pane.result.entries.some(row => row.system_directory && row.enabled && row.granted);
-            area.append(create('div', shared
-                ? '仅显示手机已开放的目录。可在手机「织域 → 存储 → 开放目录」管理授权。'
-                : '想访问手机里的其他文件？在手机「织域 → 存储」点「向织域开放手机文件夹」，选好后在这里刷新。', 'phone-folders'));
+        const {dom, result, location} = pane, {list} = dom, grid = pane.view === 'grid';
+        const folder = JSON.stringify([location.source, location.connection, location.path ?? null, location.object || null]);
+        // 筛选、排序和翻页时先留着旧内容并变淡，读到新的再换。换文件夹时不留。
+        const waiting = !result && pane.loading && dom.folder === folder && list.childElementCount > 0;
+        list.toggleAttribute('data-stale', waiting);
+        list.classList.toggle('fx-grid', grid);
+        list.setAttribute('aria-label', title(pane) + ' 里的文件');
+        dom.head.hidden = grid;
+        if (!waiting && (dom.drawn !== result || dom.view !== pane.view)) {
+            const scroll = dom.page === pane.shown && dom.folder === folder && dom.view === pane.view ? list.scrollTop : 0;
+            list.replaceChildren(...(result?.entries || []).map((entry, i) => fileRow(pane, entry, i)));
+            list.scrollTop = scroll;
+            Object.assign(dom, {drawn: result, view: pane.view, page: pane.shown});
         }
-        if (!pane.result?.entries.length) {
-            const box = create('div', '', 'empty');
-            const message = pane.loading ? '正在读取目录…' : pane.error || (pane.query ? '没有匹配的项目' : '此文件夹为空');
-            box.append(icon(pane.error ? 'offline' : pane.query ? 'search' : 'empty'), create('span', message));
-            if (pane.error) box.append(button('重新读取', () => browse(pane)));
-            area.append(box);
-        } else {
-            const detailed = pane.view === 'list';
-            const list = create('div', '', detailed ? 'filetable' : 'filegrid');
-            if (detailed) {
-                const head = create('div', '', 'table-head');
-                for (const field of Object.keys(columns)) {
-                    const control = button(columns[field], () => setSort(pane, field));
-                    control.className = 'col-' + field;
-                    if (pane.sort === field) control.append(icon(pane.order === 'asc' ? 'up' : 'down'));
-                    head.append(control);
-                }
-                list.append(head);
-            }
-            const rows = create('div');
-            rows.setAttribute('role', 'listbox');
-            rows.setAttribute('aria-label', '文件和文件夹');
-            // Let the file cards participate in their parent's grid.
-            if (!detailed) rows.className = 'grid-rows';
-            for (const entry of pane.result.entries) {
-                const [image, kind] = fileKind(entry);
-                const row = create('div', '', detailed ? 'filerow' : 'filecard');
-                row.tabIndex = 0;
-                row.dataset.path = entry.path || JSON.stringify(entry.object || null);
-                row.setAttribute('role', 'option');
-                row.title = entry.path_error || entry.name + (entry.modified ? '\n修改时间 ' + entry.modified : '');
-                const name = create('span', entry.name, 'name');
-                if (detailed) {
-                    const file = create('span', '', 'filename');
-                    file.append(glyph(image), name);
-                    row.append(file, create('span', kind, 'type'), create('span', entry.directory ? '—' : bytes(entry.size), 'size'),
-                        create('span', entry.modified || '—', 'modified'));
-                } else row.append(glyph(image), name, create('small', entry.directory ? kind : bytes(entry.size)));
-                row.addEventListener('click', () => select(pane, entry));
-                row.addEventListener('dblclick', () => openEntry(pane, entry));
-                if (entry.directory && !entry.path_error && derivedNavigation(pane))
-                    hintWarm(row, entryLocation(pane, entry));
-                row.addEventListener('keydown', event => {
-                    if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault();
-                        if (event.key === 'Enter') openEntry(pane, entry);
-                        else select(pane, entry);
-                    }
-                });
-                row.addEventListener('contextmenu', event => {
-                    event.preventDefault();
-                    select(pane, entry);
-                    menu(row, [
-                        {icon: 'folder', text: '打开', disabled: !entry.directory || !!entry.path_error || !derivedNavigation(pane), run: () => openEntry(pane, entry)},
-                        {icon: 'copy', text: '复制', disabled: !!entry.path_error || !ready(pane), run: copySelection},
-                        {icon: 'arrow', text: '复制到另一栏', disabled: !!entry.path_error || !ready(pane) || !copyDestination(other()) || busy(pane.location,other()?.location), run: directCopy},
-                        ...(canChooseExecutor(selectedPayload(),other())?[{icon:'computer',text:'指定执行节点并复制',disabled:copying||awaitingStatus(),run:()=>chooseExecutor(row,selectedPayload(),other(),{left:event.clientX,top:event.clientY})}]:[])
-                    ], {left: event.clientX, top: event.clientY});
-                });
-                rows.append(row);
-            }
-            list.append(rows);
-            area.append(list);
+        dom.folder = folder;
+        for (const control of dom.head.children) {
+            const on = control.dataset.field === pane.sort, down = on && pane.order === 'desc', name = columns[control.dataset.field];
+            if (on !== control.childElementCount > 0) control.replaceChildren(name, ...(on ? [icon('up')] : []));
+            control.toggleAttribute('data-desc', down);
+            control.setAttribute('aria-label', '按' + name + '排序' + (on ? down ? '，现在是降序' : '，现在是升序' : ''));
         }
-        if (pane.result && (pane.result.next != null || pane.cursors.length > 1)) area.append(pageControl(pane));
-        area.scrollTop = 0;
+        drawBlank(pane, waiting);
+        drawPager(pane);
+    }
+
+    function drawBlank(pane, waiting) {
+        const {dom, result} = pane, phone = findSource(pane)?.platform === 'android' && result?.object_storage && !pane.location.object && !pane.query && !pane.error;
+        const shared = phone && result.entries.some(row => row.system_directory && row.enabled && row.granted);
+        dom.note.hidden = !phone;
+        if (phone) put(dom.note, shared ? '只显示手机已经开放的文件夹。在手机的「织域 → 存储 → 开放目录」里可以增减。'
+            : '想看手机里的其他文件，在手机的「织域 → 存储」里点「向织域开放手机文件夹」，选好后回到这里刷新。');
+        const text = result?.entries.length || waiting ? '' : !result ? pane.error || 'loading' : pane.query ? '没有匹配的文件' : phone ? '手机还没有开放文件夹' : '这个文件夹是空的';
+        const stamp = JSON.stringify([text, !!pane.error, !result]);
+        if (dom.blankStamp === stamp) return;
+        dom.blankStamp = stamp;
+        dom.blank.hidden = !text;
+        dom.blank.replaceChildren(!text ? '' : result ? make('p', 'sub', text) : !pane.error ? make('p', 'sub fx-late', '正在读取…')
+            : make('div', 'empty', make('b', '', '打不开这个文件夹'), make('p', '', text), textButton('重新读取', () => browse(pane))));
+    }
+
+    function drawPager(pane) {
+        const {pager} = pane.dom, page = pane.cursors.length, more = pane.result?.next != null, usable = derivedNavigation(pane);
+        pager.hidden = !pane.result || (page < 2 && !more);
+        const stamp = JSON.stringify([page, more, usable, pager.hidden]);
+        if (pane.dom.pagerStamp === stamp) return;
+        pane.dom.pagerStamp = stamp;
+        const turn = (label, enabled, run) => {
+            const control = textButton(label, () => { if (derivedNavigation(pane)) { run(); browse(pane); } });
+            control.disabled = !enabled || !usable;
+            return control;
+        };
+        pager.replaceChildren(turn('上一页', page > 1, () => pane.cursors.pop()), make('span', 'sub', '第 ' + page + ' 页'),
+            turn('下一页', more, () => pane.cursors.push(pane.result.next)));
+    }
+
+    function drawCapacity(pane) {
+        if (!pane.dom) return;
+        const source = findSource(pane), info = capacityInfo(source, pane.location.path || ''), cloud = info?.cloud, near = !!cloud && quotaPressure(cloud);
+        const known = info?.total > 0 && Number.isFinite(info.used), text = !info || !Number.isFinite(info.available) ? ''
+            : spaceText(info) + (known ? '，共 ' + size(info.total) : '') + (info.stale ? '（上次读到）' : '');
+        const today = cloud && ['upload', 'download'].map(way => (way === 'upload' ? '今天上传 ' : '今天下载 ') + size(cloud.usage[way].today)
+            + (cloud.policy[way + '_day_limit'] == null ? '' : '，还能用 ' + size(cloud.usage[way].day_remaining))).join('；');
+        const stamp = JSON.stringify([text, info?.used, info?.total, near, today, info?.display]);
+        if (pane.dom.spaceStamp === stamp) return;
+        pane.dom.spaceStamp = stamp;
+        pane.dom.space.replaceChildren(near ? make('span', 'near', '限额快用完了') : '', known ? WeviarUI.meter(info.used, info.total, '容量占用') : '', make('span', '', text));
+        pane.dom.space.title = [info && !cloud ? info.display || info.path : '', today].filter(Boolean).join('；');
     }
 
     function drawSelection(pane) {
-        const dom = pane.dom;
+        const {dom, result} = pane;
         if (!dom) return;
-        dom.section.classList.toggle('active', pane === active);
-        for (const [index, row] of dom.area.querySelectorAll('[data-path]').entries()) {
-            const selected = pane.selected === pane.result?.entries[index];
-            row.classList.toggle('selected', selected);
-            row.setAttribute('aria-selected', String(selected));
+        const entries = result?.entries || [], chosen = picked(pane), bytes = chosen.reduce((sum, entry) => sum + (entry.directory ? 0 : entry.size || 0), 0);
+        dom.section.toggleAttribute('data-act', pane === active);
+        pane.mark = Math.max(0, Math.min(pane.mark, entries.length - 1));
+        for (const row of dom.list.children) {
+            const index = Number(row.dataset.i), on = String(!!result && pane.selected.has(index));
+            if (row.getAttribute('aria-selected') !== on) row.setAttribute('aria-selected', on);
+            row.toggleAttribute('data-mark', index === pane.mark);
         }
-        const result = pane.result;
-        const count = result ? (pane.query ? result.matched + ' / ' : '') + result.total + ' 个项目' : '';
-        const status = pane.error ? (result ? ' · 上次结果，刷新失败：' : '读取失败：') + pane.error
-            : pane.loading ? (result ? ' · 正在刷新（上次结果）' : '正在读取…') : '';
-        dom.status.replaceChildren(create('span', count + status));
-        dom.status.title = count + status;
-        if (pane.selected) dom.status.append(create('span', '', 'selection-divider'),
-            create('span', '已选择 1 项' + (pane.selected.directory ? '' : ' · ' + bytes(pane.selected.size)), 'sel'));
+        if (entries.length) dom.list.setAttribute('aria-activedescendant', dom.list.id + '-' + pane.mark);
+        else dom.list.removeAttribute('aria-activedescendant');
+        put(dom.count, !result ? '' : pane.query ? '匹配 ' + result.matched + ' 项，共 ' + result.total + ' 项' : result.total + ' 个项目');
+        dom.busyNote.hidden = !pane.loading || !result;
+        put(dom.sum, pane.error && result ? '没有刷新成功，显示的是上次的内容：' + pane.error : chosen.length ? '已选 ' + chosen.length + ' 项' + (bytes ? '，' + size(bytes) : '') : '');
+        dom.sum.classList.toggle('near', !!pane.error && !!result);
+        dom.sum.title = pane.error && result ? pane.error : '';
+        if (pane.reveal && result) {
+            pane.reveal = false;
+            dom.list.children[pane.mark]?.scrollIntoView({block: 'nearest'});
+        }
     }
 
     function drawPane(pane) {
-        const dom = pane.dom;
+        const {dom} = pane;
         if (!dom) return;
+        dom.back.disabled = pane.index === 0;
+        dom.forward.disabled = pane.index >= pane.history.length - 1;
         dom.up.disabled = !pane.result || !derivedNavigation(pane) || !parentLocation(pane);
-        dom.input.placeholder = '筛选…';
-        dom.input.title = '筛选 ' + title(pane);
-        if (!dom.address.querySelector('input')) drawAddress(pane);
+        if (dom.input.value !== pane.query) dom.input.value = pane.query;
+        dom.section.setAttribute('aria-label', (!secondary ? '' : pane === secondary ? '右栏，' : '左栏，') + title(pane));
+        drawAddress(pane);
         drawCapacity(pane);
         drawFiles(pane);
         drawSelection(pane);
@@ -1207,168 +1219,532 @@ const storageView = (() => {
         toolbar();
     }
 
-    function menu(anchor, items, position) {
-        const popup = ui('menu');
-        popup.replaceChildren();
-        for (const item of items) {
-            if (!item) { popup.append(create('hr')); continue; }
-            const control = button('', () => { closeMenu(); item.run(); });
-            control.setAttribute('role', 'menuitem');
-            control.disabled = !!item.disabled;
-            control.append(icon(item.icon), create('span', item.text));
-            if (item.checked) {
-                const tick = create('span', '', 'check');
-                tick.append(icon('check'));
-                control.append(tick);
-            }
-            popup.append(control);
+    /* 选择。只改标记，不重画列表，双击和拖动才不会被打断。 */
+    function choose(pane, index, {range = false, toggle = false} = {}) {
+        const entry = pane.result?.entries[index];
+        if (!entry) return;
+        focusPane(pane);
+        if (range) {
+            if (!toggle) pane.selected = new Set();
+            for (let i = Math.min(pane.anchor, index); i <= Math.max(pane.anchor, index); i++) pane.selected.add(i);
+        } else {
+            if (!toggle) pane.selected = new Set([index]);
+            else if (!pane.selected.delete(index)) pane.selected.add(index);
+            pane.anchor = index;
         }
-        const rect = anchor.getBoundingClientRect();
-        popup.classList.add('open');
-        popup.style.left = Math.max(4, Math.min(position?.left ?? rect.left, innerWidth - popup.offsetWidth - 5)) + 'px';
-        popup.style.top = Math.max(4, Math.min(position?.top ?? rect.bottom + 5, innerHeight - popup.offsetHeight - 5)) + 'px';
-        popup.querySelector('button:not(:disabled)')?.focus();
+        mark(pane, index);
+        toolbar();
+        if (entry.path_error && pane.selected.has(index)) notify(entry.path_error, 'warn');
+    }
+    function mark(pane, index) {
+        pane.mark = index;
+        pane.reveal = true;
+        drawSelection(pane);
     }
 
-    function closeMenu() { ui('menu').classList.remove('open'); }
+    // 大图标一行放几个，由实际位置算。
+    function across(list) {
+        const top = list.firstElementChild?.offsetTop;
+        const next = [...list.children].findIndex(row => row.offsetTop !== top);
+        return next < 1 ? Math.max(1, list.childElementCount) : next;
+    }
+    let typed = '', typedAt = 0;
+    function listKeys(event, pane) {
+        if (event.isComposing || !pane.dom || shortcut(event, pane)) return;
+        const {list} = pane.dom, entries = pane.result?.entries || [], last = entries.length - 1, mod = event.ctrlKey || event.metaKey, {key} = event;
+        const grid = pane.view === 'grid', row = grid && last >= 0 ? across(list) : 1, tall = list.children[0]?.offsetHeight || 32;
+        const screen = Math.max(1, Math.floor(list.clientHeight / (tall + (grid ? 4 : 0))) - 1) * row;
+        const moves = {ArrowDown: row, ArrowUp: -row, PageDown: screen, PageUp: -screen, Home: -Infinity, End: Infinity, ...(grid ? {ArrowRight: 1, ArrowLeft: -1} : {})};
+        if (key === 'F5' && !mod) reload(pane);
+        else if (key === 'Escape' && pane.selected.size) clearSelection(pane);
+        else if (last < 0 || event.altKey) return;
+        else if (Object.hasOwn(moves, key)) {
+            const to = pane.selected.size || mod || Math.abs(moves[key]) === Infinity ? Math.max(0, Math.min(last, pane.mark + moves[key])) : pane.mark;
+            if (mod && !event.shiftKey) mark(pane, to);
+            else choose(pane, to, {range: event.shiftKey});
+        } else if (key === ' ') choose(pane, pane.mark, {toggle: mod, range: event.shiftKey});
+        else if (key === 'Enter') {
+            if (pane.selected.size > 1) return;
+            openEntry(pane, picked(pane)[0] || entries[pane.mark]);
+        } else if (key.length === 1 && key !== '/' && !mod) {
+            // 连续输入文字时跳到名称以它开头的条目，重复同一个字母时依次往下找。
+            const now = Date.now(), letter = key.toLocaleLowerCase();
+            typed = now - typedAt < 800 && typed !== letter ? typed + letter : letter;
+            typedAt = now;
+            const from = pane.mark + (typed.length === 1 && pane.selected.size ? 1 : 0);
+            const found = entries.map((_, i) => (from + i) % entries.length).find(i => entries[i].name.toLocaleLowerCase().startsWith(typed));
+            if (found !== undefined) choose(pane, found);
+        } else return;
+        event.preventDefault();
+    }
+
+    function shortcut(event, pane) {
+        const key = event.key.toLowerCase(), mod = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey, alt = event.altKey && !event.ctrlKey && !event.metaKey;
+        if (mod && key === 'c' && pane.selected.size && !String(getSelection())) copySelection();
+        else if (mod && key === 'v' && clipboard) paste(pane);
+        else if (mod && key === 'a' && pane.result) {
+            pane.selected = new Set(pane.result.entries.keys());
+            drawSelection(pane);
+            toolbar();
+        } else if (mod && key === 't') addTab();
+        else if (alt && key === 'arrowleft') step(pane, -1);
+        else if (alt && key === 'arrowright') step(pane, 1);
+        else if (alt && key === 'arrowup') goUp(pane);
+        else if (alt && key === 'enter' && pane.selected.size === 1) showInfo(pane, picked(pane)[0]);
+        else if (key === 'backspace' && !event.ctrlKey && !event.metaKey && !event.altKey) { if (pane.index) step(pane, -1); else goUp(pane); }
+        else return false;
+        event.preventDefault();
+        return true;
+    }
+
+    /* 菜单 */
+    // 位置给出坐标，或者给一个按钮，菜单就贴在它下面。
+    function menu(items, at) {
+        const popup = ui('menu'), rect = at instanceof Element ? at.getBoundingClientRect() : null;
+        menuOpener = rect ? at : document.activeElement;
+        popup.replaceChildren(...items.filter((item, i) => item !== false && (item || items[i + 1])).map(item => {
+            if (!item) return make('hr');
+            const control = make('button', '', item.ai && icon('weave'), make('span', 'grow', item.text), item.checked && icon('check'));
+            control.type = 'button';
+            control.setAttribute('role', item.checked === undefined ? 'menuitem' : 'menuitemradio');
+            if (item.checked !== undefined) control.setAttribute('aria-checked', String(!!item.checked));
+            control.disabled = !!item.off;
+            control.title = item.hint || '';
+            control.toggleAttribute('data-ai', !!item.ai);
+            control.addEventListener('click', () => { closeMenu(); item.run(); });
+            return control;
+        }));
+        popup.hidden = false;
+        popup.style.left = Math.max(4, Math.min(rect ? rect.left : at.left, innerWidth - popup.offsetWidth - 6)) + 'px';
+        popup.style.top = Math.max(4, Math.min(rect ? rect.bottom + 4 : at.top, innerHeight - popup.offsetHeight - 6)) + 'px';
+        popup.focus({preventScroll: true});
+    }
+    function closeMenu() {
+        if (ui('menu').hidden) return;
+        const held = ui('menu').contains(document.activeElement);
+        ui('menu').hidden = true;
+        if (held && menuOpener?.isConnected) menuOpener.focus({preventScroll: true});
+        menuOpener = null;
+    }
+    function menuKeys(event) {
+        const items = [...ui('menu').querySelectorAll('button:not(:disabled)')], at = items.indexOf(document.activeElement);
+        const to = {ArrowDown: at + 1, ArrowUp: at < 0 ? -1 : at - 1, Home: 0, End: items.length - 1}[event.key];
+        if (event.key === 'Escape' || event.key === 'Tab') closeMenu();
+        else if (to === undefined || !items.length) return;
+        else items[(to + items.length) % items.length].focus();
+        event.preventDefault();
+        event.stopPropagation();
+    }
 
     function sortMenu() {
-        if (!active) return;
         const pane = active;
-        const fields = Object.entries(columns).map(([key, text]) => ({icon: 'sort', text,
-            checked: pane.sort === key, run: () => setSort(pane, key, pane.order)}));
-        menu(ui('sortBtn'), [...fields, null,
-            {icon: 'up', text: '升序', checked: pane.order === 'asc', run: () => setSort(pane, pane.sort, 'asc')},
-            {icon: 'down', text: '降序', checked: pane.order === 'desc', run: () => setSort(pane, pane.sort, 'desc')}]);
+        if (!pane) return;
+        menu([...Object.entries(columns).map(([key, text]) => ({text, checked: pane.sort === key, run: () => setSort(pane, key, pane.order)})), null,
+            {text: '升序', checked: pane.order === 'asc', run: () => setSort(pane, pane.sort, 'asc')},
+            {text: '降序', checked: pane.order === 'desc', run: () => setSort(pane, pane.sort, 'desc')}], ui('sortBtn'));
     }
 
+    function paneMenu(pane, index, at) {
+        focusPane(pane);
+        if (index >= 0 && !pane.selected.has(index)) choose(pane, index);
+        if (index < 0) clearSelection(pane);
+        const entries = picked(pane), single = entries.length === 1 ? entries[0] : null, across = secondary && (pane === secondary ? primary : secondary);
+        const group = selection(pane), folder = single?.directory && !single.path_error && derivedNavigation(pane) ? entryLocation(pane, single) : index < 0 ? pane.location : null;
+        const source = findSource(pane), computer = folder && ready(pane) && !isCloud(source) && !source.object_storage, device = ownerId(source);
+        const here = computer ? [{text: '在这里新建会话', off: !agentProviders(agentTarget(device)).length, hint: '', run: () => startHere(folder, (id, path) => { agentsView(); move({active: AGENTS}); agentPage.start({device: id, path}); })},
+            {text: '在这里打开终端', run: () => startHere(folder, openTerminalAt)}] : [];
+        const paths = (index < 0 ? [pane.location] : entries.map(entry => entryLocation(pane, entry))).map(pathText).filter(Boolean);
+        const tell = WeviarUI.assistantReady() && {text: '交给中控', ai: true, off: !paths.length, run: () => WeviarUI.draft(source.name + ' 上的 ' + paths.slice(0, 5).join('、') + (paths.length > 5 ? ' 等 ' + paths.length + ' 项' : '') + '，')};
+        const copyPaths = {text: '复制路径', off: !paths.length, run: () => copyValue(paths.join('\n'))};
+        if (index < 0) return menu([
+            {text: '粘贴', off: ui('pasteBtn').disabled, run: () => paste(pane)},
+            clipboard && canChooseExecutor(clipboard, pane.location) && copyDestination(pane) && {text: '指定由哪台设备复制', run: () => chooseExecutor(clipboard, pane.location, at)},
+            {text: '新建文件夹', off: ui('mkdir').disabled, run: makeFolder}, {text: '刷新', run: () => reload(pane)}, null, ...here, copyPaths, tell], at);
+        menu([
+            single && {text: '打开', off: !single.directory || !!single.path_error || !derivedNavigation(pane), run: () => openEntry(pane, single)},
+            single?.directory && {text: '在新标签页打开', off: !folder, run: () => addTab(folder)}, null,
+            {text: '复制', off: !group, run: copySelection},
+            across && {text: '复制到另一栏', off: !group || !copyDestination(across), run: crossCopy},
+            across && group && copyDestination(across) && canChooseExecutor(group, across.location) && {text: '指定由哪台设备复制', run: () => chooseExecutor(group, across.location, at)},
+            copyPaths, null, ...here, tell, single && {text: '属性', run: () => showInfo(pane, single)}], at);
+    }
+
+    // 会话和终端要用系统自己的路径。显示的路径里个别字符可能换过，先向设备核对。
+    async function startHere(location, run) {
+        try {
+            const page = await projectDirectory({...location}, null, () => true).response;
+            if (!page.native_path) throw new Error('这一层不是实际的文件夹，请再往里选。');
+            if (!validLocation(location)) throw new Error('连接已经变化，请重新打开这个文件夹。');
+            const source = sourceOf(location);
+            run(ownerId(source), page.native_path, source.connection);
+        } catch (error) { notify(error.message, 'danger'); }
+    }
+    function openTerminalAt(id, path, connection) {
+        const peer = id === LOCAL ? {endpoint: LOCAL} : findPeer(id);
+        if (!peer) return notify('这台设备现在连不上', 'warn');
+        openTab('sessions', peer);
+        newTerminalSession({kind: 'sessions', endpoint: id}, path, connection);
+    }
+
+    function showInfo(pane, entry) {
+        const source = findSource(pane), bytes = Number.isFinite(entry.size) && !entry.directory;
+        const facts = [['类型', fileKind(entry)[1]], ['位置', make('span', '', WeviarUI.dev(colorKey(ownerId(source)), source?.name || ''), ' ', make('span', 'mono', pane.location.object ? title(pane) : pathText(pane.location)))],
+            bytes && ['大小', size(entry.size) + (entry.size >= 1000 ? '（' + entry.size.toLocaleString('zh-CN') + ' 字节）' : '')], entry.modified && ['修改日期', WeviarUI.stamp(entry.modified)], entry.path_error && ['提示', entry.path_error]];
+        ui('info-title').replaceChildren(fileIcon(entry), make('span', '', entry.name));
+        ui('info-facts').replaceChildren(...facts.filter(Boolean).flatMap(([name, value]) => [make('dt', '', name), make('dd', '', value)]));
+        ui('info').showModal();
+    }
+
+    const canMakeFolder = pane => ready(pane) && !isCloud(findSource(pane)) && copyDestination(pane);
+    async function makeFolder() {
+        const pane = active;
+        if (!canMakeFolder(pane)) return;
+        const parent = {...pane.location}, name = await WeviarUI.ask({title: '新建文件夹', label: '名称', value: '新建文件夹', confirmLabel: '新建文件夹'});
+        if (!name) return;
+        if (!validLocation(parent)) return notify('连接已经变化，没有新建文件夹', 'warn');
+        try {
+            const result = await api({action: 'storage-mkdir', location: parent, name});
+            if (same(pane.location, parent)) pane.pick = {path: result.path || result.location?.path, object: result.location?.object};
+            invalidateDestination(parent, {});
+        } catch (error) { notify(error.message, 'danger'); }
+    }
+
+    /* 命令栏 */
     function toolbar() {
-        const canCopy = ready(active) && active.selected && !active.selected.path_error;
-        ui('copyBtn').disabled = !canCopy;
-        ui('pasteBtn').disabled = !clipboard || !validLocation(clipboard.source) || !copyDestination(active) || busy(clipboard?.source,active?.location);
-        ui('crossCopy').hidden = !secondary || !active?.selected;
-        const toLeft = active === secondary;
-        ui('crossCopy').classList.toggle('to-left', toLeft);
-        setLabel(ui('crossCopy'), 'arrow', toLeft ? '复制到左栏' : '复制到右栏');
-        ui('crossCopy').disabled = !canCopy || !copyDestination(other()) || busy(active?.location,other()?.location);
-        ui('sortBtn').disabled = !active;
-        ui('viewBtn').disabled = !active;
-        ui('splitBtn').disabled = !primary;
-        setLabel(ui('viewBtn'), active?.view === 'grid' ? 'list' : 'grid', active?.view === 'grid' ? '详细信息' : '图标视图');
-        setLabel(ui('splitBtn'), 'split', '双栏分屏');
-        for (const [id, toggled] of [['splitBtn', !!secondary], ['transferBtn', drawerOpen],
-            ['transferFooter', drawerOpen]]) {
-            ui(id).classList.toggle('active', toggled);
-            ui(id).setAttribute('aria-pressed', String(!!toggled));
-        }
+        const group = selection(), toLeft = active === secondary, grid = active?.view === 'grid';
+        ui('copyBtn').disabled = !group;
+        ui('pasteBtn').disabled = !clipboard || !validLocation(clipboard.from) || !copyDestination(active);
+        ui('mkdir').disabled = !canMakeFolder(active);
+        ui('mkdir').title = isCloud(findSource(active)) ? '云盘里不能在这里新建文件夹' : '';
+        const cross = ui('crossCopy');
+        cross.hidden = !secondary;
+        cross.disabled = !group || !copyDestination(other());
+        cross.title = !secondary ? '' : '复制到' + (toLeft ? '左栏' : '右栏');
+        cross.querySelector('use').setAttribute('href', toLeft ? '#i-back' : '#i-next');
+        ui('sortBtn').disabled = ui('viewBtn').disabled = ui('splitBtn').disabled = !active;
+        put(ui('viewBtn').lastElementChild, grid ? '详细信息' : '大图标');
+        ui('viewBtn').querySelector('use').setAttribute('href', grid ? '#i-rows' : '#i-parts');
+        ui('splitBtn').setAttribute('aria-pressed', String(!!secondary));
+        ui('limits').hidden = !activeCloud();
         const clip = ui('clipboard');
         clip.hidden = !clipboard;
-        if (clipboard !== renderedClipboard) {
-            renderedClipboard = clipboard;
-            clip.replaceChildren(...(clipboard ? [icon('copy'), create('span', '已复制：' + clipboard.name),
-                iconButton('x', '清空复制选择', () => { clipboard = null; toolbar(); })] : []));
-        }
-        const running = runningCount;
-        const transfer = ui('transferBtn');
-        transfer.setAttribute('aria-expanded', String(drawerOpen));
-        const count = ui('runningCount');
-        if (count) {
-            count.hidden = running === 0;
-            setText(count, running);
-        }
-        setLabel(ui('transferFooter'), 'transfer', running ? '传输 · ' + running + ' 项进行中' : '传输');
-        const service = loadingSources ? '正在读取存储位置…' : available ? '存储服务可用' : '存储服务不可用';
-        const serviceStamp = available + ':' + service;
-        if (renderedService !== serviceStamp) {
-            renderedService = serviceStamp;
-            ui('service').replaceChildren(create('i', '', 'dot' + (!available ? ' off' : '')), document.createTextNode(service));
+        if (clipStamp !== clipboard) {
+            clipStamp = clipboard;
+            put(clip.firstElementChild, clipboard ? '已复制 ' + groupName(clipboard.items) : '');
         }
     }
-
-    function selectedPayload() {
-        if (!ready(active) || !active.selected || active.selected.path_error) return null;
-        const {name, directory} = active.selected;
-        return {name, directory, source: entryLocation(active, active.selected)};
+    function activeCloud() {
+        const source = findSource(active);
+        return isCloud(source) ? capacityInfo(source, '')?.cloud : null;
     }
 
+    /* 复制。一次选了多项时逐项提交，每项都是单独的后台任务。 */
+    const groupName = items => items[0].name + (items.length > 1 ? ' 等 ' + items.length + ' 项' : '');
+    // 有歧义的条目按路径复制可能拿错文件，所以选中里有它就整组不能复制。
+    function selection(pane = active) {
+        const entries = ready(pane) ? picked(pane) : [];
+        if (!entries.length || entries.some(entry => entry.path_error)) return null;
+        return {from: {...pane.location}, items: entries.map(entry => ({name: entry.name, directory: entry.directory, source: entryLocation(pane, entry)}))};
+    }
     function copySelection() {
-        const item = selectedPayload();
-        if (!item) return;
-        clipboard = item;
+        const group = selection();
+        if (!group) return;
+        clipboard = group;
         toolbar();
-        notify('已复制 ' + item.name + '，可在目标目录粘贴。');
+        notify('已复制 ' + groupName(group.items) + '，到目标文件夹里粘贴');
+    }
+    function paste(pane = active, execution) { if (clipboard && copyDestination(pane)) startCopy(clipboard, pane.location, execution); }
+    function crossCopy() { if (copyDestination(other())) startCopy(selection(), other().location); }
+
+    async function startCopy(group, target, execution = {}) {
+        if (!group || !validLocation(group.from) || !validLocation(target)) return;
+        const destination = {...target};
+        if (same(group.from, destination)) return notify('已经在这个文件夹里', 'warn');
+        const items = group.items.filter(item => !same(item.source, destination));
+        if (items.length < group.items.length) notify('文件夹不能复制到它自己里面', 'warn');
+        if (!items.length) return;
+        if (items.length > MANY && !await WeviarUI.confirm({title: '复制 ' + items.length + ' 项？', soft: true, confirmLabel: '复制 ' + items.length + ' 项',
+            description: '每一项会单独排队。要复制整个文件夹时，回到上一级直接复制它会快很多。'})) return;
+        const batch = {total: items.length, left: items.length, done: 0, other: 0, told: false, place: sourceOf(destination).name};
+        for (const item of items) queue.push({key: 'queue/' + ++queueCount, item, destination, execution, batch, held: false, error: ''});
+        drawJobs();
+        pumpCopies();
     }
 
-    async function startCopy(item, pane, execution = {}) {
-        if (!item || !validLocation(item.source) || !copyDestination(pane) || busy(item.source,pane?.location,execution.executor_device)) return;
-        const destination = {...pane.location};
+    // 一次提交一项，等它出现在任务列表里再交下一项。提交结果不明时不重发，只查任务列表。
+    async function pumpCopies() {
+        for (const row of [...queue]) if (!row.error && !(validLocation(row.item.source) && validLocation(row.destination))) refuse(row, '连接已经变化，这一项没有复制');
+        if (copying || awaitingStatus()) return;
+        const row = queue.find(row => !row.error && !row.held && !busy(row.item.source, row.destination, row.execution.executor_device));
+        if (!row) return;
+        const {item, destination, execution, batch} = row;
         copying = true;
         ++statusRequest;
-        toolbar();
         try {
             const result = await api({action: 'storage-copy', source: item.source, destination, directory: item.directory, ...execution});
+            unqueue(row);
             invalidateDestination(destination, {});
-            const key=jobKey(result);
-            submittedJobs.set(key, destination);
-            drawerOpen = true;
-            drawDrawer();
-            notify(result.dispatch_phase === 'unknown' || result.dispatch_phase === 'pending' ? '派单回执待确认：' + item.name : result.dispatch_phase === 'rejected' ? (result.dispatch_error || '远端未接收任务') : '已开始复制 ' + item.name);
+            const key = jobKey(result), phase = result.dispatch_phase;
+            submittedJobs.set(key, {destination, batch, name: item.name});
+            if (phase === 'unknown' || phase === 'pending') notify('还不确定执行设备有没有收到「' + item.name + '」，会自动再查', 'warn');
+            else if (phase === 'rejected') notify(result.dispatch_error || '执行设备没有接收这次复制', 'danger');
+            // 宽屏上把进度摆出来。窄屏的侧栏会盖住文件，只给提示。
+            if (!batch.told && !WeviarUI.side.key && window.matchMedia('(min-width: 1201px)').matches) openActivity();
+            if (!batch.told && !phase && !activity) notify('已开始复制 ' + (batch.total > 1 ? batch.total + ' 项' : item.name) + '，进度在「后台活动」里');
+            batch.told = true;
             if (jobs.has(key) && jobs.get(key).phase !== 'running') receiveStatus({jobs: [...jobs.values()]});
         } catch (error) {
-            notify(error.message, 'danger');
+            // 有别的复制在进行时被拒绝，多半是占用同一个云盘或文件夹，等它结束再交一次。
+            if (error.status && runningCount) {
+                row.held = true;
+                row.note = error.message;
+                if (!batch.told) notify(error.message + '已经排队，轮到时自动开始。', 'warn');
+                batch.told = true;
+            } else if (error.status) refuse(row, error.message);
+            else {
+                unqueue(row);
+                settle(batch, 'other', '不确定「' + item.name + '」有没有开始复制，先看「后台活动」里有没有它', 'warn');
+            }
         } finally {
             copying = false;
             toolbar();
+            drawJobs();
             refreshStatus();
         }
     }
-
-    function directCopy() { return startCopy(selectedPayload(), other()); }
-    function canChooseExecutor(item,pane) {
-        if(!snapshot?.local?.capabilities?.includes('storage.explicit-dispatch.v1')||!item||!copyDestination(pane)||!validLocation(item.source))return false;
-        if (item.source.object || pane.location.object || [item.source.source, pane.location.source]
-            .some(id => sources.find(source => source.id === id)?.object_storage)) return false;
-        return [item.source.source,pane.location.source].every(id=>id==='local'||id.startsWith('peer/'));
+    function unqueue(row) {
+        const at = queue.indexOf(row);
+        if (at >= 0) queue.splice(at, 1);
     }
-    function chooseExecutor(anchor,item,pane,position) {
-        if(!canChooseExecutor(item,pane))return;
-        const targets=[{id:'local',name:'当前节点'}];
-        for(const peer of snapshot.peers||[]){
-            const info=peer.result?.node||peer.last_node;
-            const source=sources.find(s=>s.id==='peer/'+peer.endpoint);
-            if(source?.connection&&source.status!=='offline'&&info?.capabilities?.includes('storage.explicit-dispatch.v1'))
-                targets.push({id:peer.endpoint,name:source.name,connection:source.connection});
+    // 单独一项没有开始时提示原因就够了。一组里的留在后台活动，可以再试。
+    function refuse(row, message) {
+        if (row.batch.total === 1) unqueue(row);
+        else row.error = message;
+        settle(row.batch, 'other', message, 'danger');
+        drawJobs();
+    }
+    function settle(batch, kind, message, tone) {
+        batch[kind]++;
+        batch.left--;
+        if (batch.total === 1) notify(message, tone);
+        else if (!batch.left) notify(batch.other ? batch.done + ' 项已复制到 ' + batch.place + '，另外 ' + batch.other + ' 项没有完成，原因在「后台活动」里' : batch.done + ' 项已复制到 ' + batch.place, batch.other ? 'warn' : 'good');
+    }
+
+    /* 拖动就是复制，不移动原文件。 */
+    function startDrag(event, pane) {
+        const row = event.target.closest?.('[data-i]');
+        if (!row) return;
+        const index = Number(row.dataset.i);
+        if (!pane.selected.has(index)) choose(pane, index);
+        const group = selection(pane);
+        if (!group) return event.preventDefault();
+        drag = {...group, pane};
+        event.dataTransfer.effectAllowed = 'copy';
+        event.dataTransfer.setData('text/plain', group.items.map(item => pathText(item.source) || item.name).join('\n'));
+    }
+    function dropPlace(target) {
+        const node = target.closest?.('.fx-loc');
+        if (node) {
+            const source = sources.find(item => item.id === node.dataset.source);
+            return node.disabled || !source || source.object_storage ? null : {node, location: {...defaultLocation(source), path: node.dataset.path}};
         }
-        menu(anchor,targets.map(target=>({icon:'computer',text:'由 '+target.name+' 执行',
-            disabled:busy(item.source,pane.location,target.id),
-            run:()=>startCopy(item,pane,{executor_device:target.id,...(target.connection?{executor_connection:target.connection}:{})})})),position);
+        const list = target.closest?.('.fx-list'), pane = [primary, secondary].find(item => item?.dom?.list === list && list);
+        if (!pane || !ready(pane)) return null;
+        const row = target.closest('[data-i]'), index = Number(row?.dataset.i), entry = row && pane.result.entries[index];
+        if (entry?.directory && !entry.path_error && !(pane === drag.pane && pane.selected.has(index))) return {node: row, location: entryLocation(pane, entry)};
+        return copyDestination(pane) ? {node: list, location: pane.location} : null;
+    }
+    function watchDrag(host) {
+        const over = node => { for (const old of host.querySelectorAll('[data-over]')) if (old !== node) old.removeAttribute('data-over'); node?.setAttribute('data-over', ''); };
+        host.addEventListener('dragover', event => {
+            // 从系统里拖来的文件这里收不了。拦住它，免得浏览器离开这个页面去打开文件。
+            if (!drag) { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.dataTransfer.dropEffect = 'none'; } return; }
+            const place = dropPlace(event.target), usable = place && !same(place.location, drag.from) && drag.items.every(item => !same(item.source, place.location));
+            over(usable ? place.node : null);
+            if (!usable) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'copy';
+        });
+        host.addEventListener('drop', event => {
+            const group = drag, place = group && dropPlace(event.target);
+            drag = null;
+            over(null);
+            if (!place) return;
+            event.preventDefault();
+            startCopy(group, place.location);
+        });
+        document.addEventListener('dragend', () => { drag = null; over(null); });
     }
 
-    function toggleDrawer() {
-        drawerOpen = !drawerOpen;
-        if (!drawerOpen && ui('transferDrawer').contains(document.activeElement)) ui('transferBtn').focus();
-        drawDrawer();
-        toolbar();
-        if (drawerOpen && Date.now() >= nextStatus) refreshStatus();
+    /* 后台活动：右侧栏里的复制任务、排队的复制和本机更新。进度变化时只改文字和长度，不重建控件。 */
+    function openActivity() {
+        WeviarUI.side.open('activity', '后台活动', host => {
+            const error = make('div', 'note', make('span', 'grow'), textButton('重试', refreshStatus));
+            const waiting = make('p', 'line sub', WeviarUI.state('', 'warn'), link('#/', 'link', '去中控处理'));
+            const update = make('div', 'job', make('div', 'line', make('b', 'grow cut', '更新本机的织域'), WeviarUI.state('处理中', 'busy')), make('p', 'sub'));
+            const going = make('div'), none = make('p', 'sub', '现在没有进行中的后台活动。'), local = make('p', 'meta', '排队的项目只记在这个页面里，关闭页面后不会继续。');
+            const past = make('div'), pastTitle = make('h3', '', '最近结束'), more = textButton('', () => { activity.all = true; drawJobs(); }, 'btn plain');
+            error.dataset.tone = 'error';
+            activity = {error, waiting, update, going, none, local, past, pastTitle, more, rows: new Map(), all: false};
+            host.append(make('div', 'body activity', waiting, error, make('h3', '', '进行中'), update, going, local, none, pastTitle, past, more));
+        }, () => { activity = null; detail = null; });
+        drawJobs();
+        if (Date.now() >= nextStatus) refreshStatus();
+    }
+
+    // 两端各是哪台设备。云盘写云盘名，颜色用连接它的设备。
+    function jobEnd(location, id) {
+        const source = String(location?.source || ''), cloud = /^(remote|cloud)\//.test(source);
+        return [colorKey(id), cloud ? sources.find(item => item.id === source)?.name || location.name || source.replace(/^[^/]+\//, '') : deviceName(id)];
+    }
+    const jobPath = location => pathText(location) || location?.name || '根目录';
+    function jobRow(key) {
+        const name = make('b', 'grow cut'), state = WeviarUI.state('', 'none'), ends = make('div', 'job-ends'), path = make('p', 'meta cut job-path');
+        const strand = make('span', 'strand', make('i')), text = make('span', 'sub grow'), files = make('div', 'job-files');
+        const target = () => jobs.get(key), queued = () => queue.find(row => row.key === key);
+        const stop = textButton('停止', () => { const job = target(); if (job) cancelJob(job); }, 'btn plain');
+        const expand = textButton('文件明细', () => {
+            if (detail?.key === key) { detail = null; drawJobs(); }
+            else if (target()) loadDetails(target());
+        }, 'btn plain');
+        const again = textButton('再试一次', () => {
+            const row = queued();
+            if (!row) return;
+            row.error = row.note = '';
+            row.batch.left++;
+            row.batch.other--;
+            drawJobs();
+            pumpCopies();
+        }, 'btn plain');
+        const drop = textButton('', () => {
+            const row = queued();
+            if (!row) return;
+            unqueue(row);
+            if (!row.error) settle(row.batch, 'other', '已取消排队', 'good');
+            drawJobs();
+        }, 'btn plain');
+        strand.setAttribute('role', 'progressbar');
+        strand.setAttribute('aria-label', '复制进度');
+        const root = make('div', 'job', make('div', 'line', name, state), ends, path, make('div', 'line', text, stop, expand, again, drop), files);
+        return {root, name, state, ends, path, strand, text, stop, expand, again, drop, files, endStamp: '', detail: null, loading: null};
+    }
+    function drawJob(row, item, key) {
+        const waiting = !item.phase, job = waiting ? {name: item.item.name, source: item.item.source, destination: item.destination} : item;
+        const [label, tone] = !waiting ? transferState(job) : item.error ? ['失败', 'error'] : ['排队中', 'none'];
+        put(row.name, '复制 ' + job.name);
+        row.name.title = job.name;
+        put(row.state, label);
+        row.state.dataset.tone = tone;
+        const ids = transferEnds(job), from = job.source && jobEnd(job.source, ids[0]), to = job.destination && jobEnd(job.destination, ids[1]);
+        const stamp = JSON.stringify([from, to]);
+        if (row.endStamp !== stamp) {
+            row.endStamp = stamp;
+            row.ends.replaceChildren(...(from && to ? [WeviarUI.dev(...from), row.strand, WeviarUI.dev(...to)] : [make('span'), row.strand, make('span')]));
+            row.strand.style.setProperty('--c', WeviarUI.color(from?.[0] || colorKey(LOCAL)));
+        }
+        const ratio = waiting ? 0 : transferRatio(job);
+        row.ends.hidden = waiting && !!item.error;
+        row.strand.style.setProperty('--p', String(ratio));
+        row.strand.setAttribute('aria-valuenow', String(Math.floor(ratio * 100)));
+        const done = job.source ? '从 ' + jobPath(job.source) + ' 到 ' + jobPath(job.destination) : '到 ' + (job.target || (job.destination ? jobPath(job.destination) : '未知位置'));
+        const runner = job.owner_device ? '，由 ' + (job.owner_name || deviceName(job.owner_device)) + ' 执行' : '';
+        put(row.path, done + runner);
+        row.path.title = done + runner;
+        put(row.text, waiting ? item.error || item.note || '前面的复制完成后开始'
+            : transferNote(job));
+        row.stop.hidden = waiting || job.phase !== 'running';
+        row.stop.disabled = cancelling.has(key);
+        row.expand.hidden = waiting;
+        row.again.hidden = !waiting || !item.error;
+        row.drop.hidden = !waiting;
+        put(row.drop, waiting && item.error ? '移除' : '取消排队');
+        const open = detail?.key === key ? detail : null;
+        put(row.expand, open ? '收起' : '文件明细');
+        if (row.detail !== open || row.loading !== open?.loading) {
+            row.detail = open;
+            row.loading = open?.loading;
+            row.files.replaceChildren(...(open ? jobFiles(open) : []));
+        }
+        row.files.hidden = !open;
+    }
+    function jobFiles(open) {
+        if (open.loading) return [make('p', '', '正在读取文件明细…')];
+        if (open.error) return [make('p', '', open.error), make('div', 'line', textButton('重试', () => loadDetails(open.job, open.offset)))];
+        const lines = open.entries.map(item => make('p', '', item.name + '：' + item.message));
+        if (!lines.length) lines.push(make('p', '', '还没有文件记录。'));
+        const pages = [open.offset && textButton('回到开头', () => loadDetails(open.job)), open.next != null && textButton('下一页', () => loadDetails(open.job, open.next))].filter(Boolean);
+        return pages.length ? [...lines, make('div', 'line', ...pages)] : lines;
+    }
+
+    function place(host, nodes) {
+        nodes.forEach((node, i) => { if (host.children[i] !== node) host.insertBefore(node, host.children[i] || null); });
+        while (host.childElementCount > nodes.length) host.lastElementChild.remove();
+    }
+    function drawJobs() {
+        drawActivity();
+        if (!activity) return;
+        const {rows, going, past} = activity, now = [], done = [], live = new Set();
+        const held = going.contains(document.activeElement) || past.contains(document.activeElement) ? document.activeElement : null;
+        for (const [key, item] of [...jobs, ...queue.map(row => [row.key, row])]) {
+            live.add(key);
+            let row = rows.get(key);
+            if (!row) rows.set(key, row = jobRow(key));
+            drawJob(row, item, key);
+            (['running', 'queued'].includes(item.phase) || (!item.phase && !item.error) ? now : done).push(row.root);
+            if (held === row.stop && row.stop.hidden) row.expand.focus({preventScroll: true});
+        }
+        for (const [key, row] of rows) if (!live.has(key)) { rows.delete(key); row.root.remove(); }
+        place(going, now);
+        const shown = activity.all ? done : done.slice(0, PAST);
+        place(past, shown);
+        activity.more.hidden = shown.length === done.length;
+        put(activity.more, '显示更早的 ' + (done.length - shown.length) + ' 项');
+        const phase = snapshot?.update?.phase, updating = ['downloading', 'switching'].includes(phase), waits = layout.active === HOME ? 0 : homePage()?.waiting?.() || 0;
+        activity.update.hidden = !updating;
+        put(activity.update.lastElementChild, phase === 'switching' ? '正在切换到新版本，页面会短暂断开' : '正在下载' + (snapshot?.update?.latest ? ' ' + snapshot.update.latest : ''));
+        activity.none.hidden = now.length > 0 || updating;
+        activity.local.hidden = !queue.some(row => !row.error);
+        activity.pastTitle.hidden = !done.length;
+        activity.error.hidden = !statusError;
+        put(activity.error.firstElementChild, statusError);
+        activity.waiting.hidden = !waits;
+        put(activity.waiting.firstElementChild, waits + ' 件事等你确认');
+        if (held && !held.isConnected) $('side-close')?.focus({preventScroll: true});
+    }
+
+    function canChooseExecutor(group, target) {
+        if (!snapshot?.local?.capabilities?.includes('storage.explicit-dispatch.v1') || !group || !validLocation(target)) return false;
+        return [...group.items.map(item => item.source), target].every(location => !location.object && !sourceOf(location)?.object_storage &&
+            (location.source === 'local' || location.source.startsWith('peer/')));
+    }
+    function chooseExecutor(group, target, at) {
+        const targets = [{id: 'local', name: deviceName(LOCAL)}];
+        for (const peer of snapshot.peers || []) {
+            const info = peer.result?.node || peer.last_node, source = sources.find(item => item.id === 'peer/' + peer.endpoint);
+            if (source?.connection && source.status !== 'offline' && info?.capabilities?.includes('storage.explicit-dispatch.v1'))
+                targets.push({id: peer.endpoint, name: source.name, connection: source.connection});
+        }
+        menu(targets.map(item => ({text: '由 ' + item.name + ' 复制',
+            run: () => startCopy(group, target, {executor_device: item.id, ...(item.connection ? {executor_connection: item.connection} : {})})})), at);
     }
 
     async function cancelJob(job) {
-        const key=jobKey(job);
+        const key = jobKey(job);
         if (cancelling.has(key)) return;
         cancelling.add(key);
-        drawDrawer();
+        drawJobs();
         try {
             await api({action: 'storage-cancel', ...jobRequest(job)});
-            notify('已请求取消复制。');
+            notify('正在停止复制 ' + job.name);
             await refreshStatus();
         } catch (error) { notify(error.message, 'danger'); }
-        finally { cancelling.delete(key); drawDrawer(); }
+        finally { cancelling.delete(key); drawJobs(); }
     }
 
     async function loadDetails(job, offset = 0) {
-        const request = {job, key:jobKey(job), offset, loading: true};
+        const request = {job, key: jobKey(job), offset, loading: true};
         detail = request;
-        drawDrawer();
+        drawJobs();
         try {
             const data = await api({action: 'storage-results', ...jobRequest(job), offset});
             if (detail !== request) return;
@@ -1377,135 +1753,8 @@ const storageView = (() => {
             if (detail === request) request.error = error.message;
         } finally {
             request.loading = false;
-            if (detail === request) drawDrawer();
+            if (detail === request) drawJobs();
         }
-    }
-
-    function drawDetails() {
-        const box = create('div', '', 'jobdetail');
-        if (detail.loading) box.textContent = '正在读取文件明细…';
-        else if (detail.error) {
-            box.append(create('span', detail.error), button('重试', () => loadDetails(detail.job, detail.offset)));
-        } else {
-            for (const item of detail.entries) box.append(create('div', item.name + ' · ' + item.message));
-            if (!detail.entries.length) box.append(create('span', '暂无文件记录。'));
-            if (detail.offset) box.append(button('返回首页', () => loadDetails(detail.job)));
-            if (detail.next != null) box.append(button('下一页', () => loadDetails(detail.job, detail.next)));
-        }
-        return box;
-    }
-
-    function locationLabel(location) {
-        if (!location) return '';
-        const name = location.name || sources.find(source => source.id === location.source)?.name || location.source;
-        return name + ' · ' + (location.path || '/');
-    }
-
-    function makeJobRow(job) {
-        const root = create('div', '', 'job');
-        const name = create('span'), phase = create('span');
-        const head = create('div', '', 'jobtop');
-        head.append(glyph(job.directory ? 'folder' : 'file'), name, phase);
-        const path = create('div', '', 'jobpath');
-        const source = create('div'), destination = create('div');
-        path.append(source, destination);
-        const track = create('div', '', 'progress'), fill = create('div');
-        track.append(fill);
-        const actions = create('div', '', 'jobactions'), controls = create('div'), message = create('span');
-        const cancel = button('取消', () => cancelJob(job));
-        const expand = button('文件明细', () => {
-            if (detail?.key === jobKey(job)) { detail = null; drawDrawer(); }
-            else loadDetails(job);
-        });
-        controls.append(cancel, expand);
-        actions.append(message, controls);
-        const details = create('div');
-        root.append(head, path, track, actions, details);
-        return {root, name, phase, source, destination, track, fill, message, cancel, expand, details};
-    }
-
-    function drawDrawer() {
-        const drawer = ui('transferDrawer');
-        drawer.classList.toggle('open', drawerOpen);
-        drawer.inert = !drawerOpen;
-        if (!drawerOpen) return;
-        if (!drawerDom) {
-            const header = create('div', '', 'drawerhead'), slots = create('span', '', 'slot-badge');
-            const close = iconButton('x', '关闭传输记录', toggleDrawer);
-            header.append(icon('transfer'), create('strong', '传输记录'), slots, close);
-            const list = create('div', '', 'transferlist'), notices = create('div');
-            const error = create('p', '', 'error'), retry = button('重试', refreshStatus);
-            const empty = create('p', '暂无传输记录。', 'quiet');
-            notices.append(error, retry, empty);
-            list.append(notices);
-            drawer.replaceChildren(header, list);
-            drawerDom = {list, slots, close, error, retry, empty};
-        }
-        const {list, slots, close, error, retry, empty} = drawerDom;
-        const scroll = list.scrollTop, focused = drawer.contains(document.activeElement) ? document.activeElement : null;
-        setText(slots, '本机并行槽位 ' + localRunningCount + ' / 2');
-        setText(error, statusError);
-        error.hidden = retry.hidden = !statusError;
-        empty.hidden = Boolean(statusError || jobs.size);
-        for (const [id, row] of drawerRows) if (!jobs.has(id)) { row.root.remove(); drawerRows.delete(id); }
-        let index = 1;
-        for (const [key, job] of jobs) {
-            let row = drawerRows.get(key);
-            if (!row) { row = makeJobRow(job); drawerRows.set(key, row); }
-            // Progress frames update existing nodes; action focus and expanded
-            // file results must survive while bytes and speed change.
-            if (list.children[index] !== row.root) list.insertBefore(row.root, list.children[index] || null);
-            index++;
-            const phase = job.phase;
-            const recovering = phase === 'running' && job.lifecycle === 'recovering';
-            const unknown = phase === 'running' && job.lifecycle === 'unknown';
-            const label = recovering ? '正在核实写入进程' : unknown ? '写入状态未知'
-                : job.failure?.code === 'conflict' ? '同名冲突' : phaseLabels[phase] || phase;
-            setText(row.name, job.name + (job.owner_device ? ' · 执行节点 ' + (job.owner_name || job.owner_device.slice(0, 8)) : ''));
-            setText(row.phase, label);
-            row.phase.className = 'jobphase ' + phase;
-            row.source.hidden = !job.source;
-            setText(row.source, locationLabel(job.source));
-            // Older journals only recorded the final target path.
-            setText(row.destination, '→ ' + (locationLabel(job.destination) || job.target || '—'));
-            const message = job.failure?.message || job.error || '';
-            let progress = '';
-            row.track.hidden = phase !== 'running' || !(job.total > 0);
-            if (phase === 'running' && job.total > 0) {
-                const percent = Math.max(0, Math.min(100, Math.floor(100 * (job.bytes || 0) / job.total)));
-                row.fill.style.width = percent + '%';
-                progress = bytes(job.bytes || 0) + ' / ' + bytes(job.total) + ' · ' + percent + '%';
-                if (job.stage === 'upload') progress = '发送归档 · ' + progress;
-                if (job.stage === 'materialize') progress = '正在目标设备写入文件 · ' + progress;
-                if (job.stage === 'segments' && percent === 100) progress = '正在确认最后的分片 · ' + bytes(job.total);
-                if (job.stage === 'verify') progress = '接收完成，正在校验 · ' + bytes(job.total);
-            } else if (phase === 'running' && job.stage === 'materialize') {
-                progress = '正在目标设备写入文件…';
-            }
-            if (phase === 'running' && Number.isFinite(job.speed)) {
-                progress = [progress, bytes(job.speed) + '/s'].filter(Boolean).join(' · ');
-            }
-            if (job.mode === 'segmented' && phase === 'running') progress = progress ? '并行分片 · ' + progress : '正在接收分片…';
-            if (job.mode === 'segmented' && (phase === 'running' || phase === 'complete')
-                && Number.isFinite(job.assisted_bytes) && job.assisted_bytes > 0) {
-                progress = [progress || message, '成员协作接收 ' + bytes(job.assisted_bytes)].filter(Boolean).join(' · ');
-            }
-            setText(row.message, unknown ? job.lifecycle_error || '暂时无法确认写入进程状态，请稍后重试。'
-                : recovering ? '正在核实写入进程' : progress || message || (phase === 'running' ? '正在传输…' : ''));
-            row.cancel.hidden = phase !== 'running';
-            row.cancel.disabled = cancelling.has(key);
-            const expanded = detail?.key === key ? detail : null;
-            setText(row.expand, expanded ? '收起' : '文件明细');
-            if (row.detail !== expanded || row.detailLoading !== expanded?.loading) {
-                row.detail = expanded;
-                row.detailLoading = expanded?.loading;
-                row.details.replaceChildren(...(expanded ? [drawDetails()] : []));
-            }
-            row.details.hidden = !expanded;
-            if (focused === row.cancel && row.cancel.hidden) row.expand.focus({preventScroll: true});
-        }
-        list.scrollTop = scroll;
-        if (focused && !focused.isConnected) close.focus({preventScroll: true});
     }
 
     function invalidateDestination(destination, job) {
@@ -1577,7 +1826,7 @@ const storageView = (() => {
         receivedStatus = true;
         const previous = jobs;
         jobs = next;
-        const changed = drawerOpen && (statusError || JSON.stringify([...previous.values()]) !== JSON.stringify([...jobs.values()]));
+        const changed = activity && (statusError || JSON.stringify([...previous.values()]) !== JSON.stringify([...jobs.values()]));
         needsStatusRead = false;
         statusError = '';
         runningCount = localRunningCount = 0;
@@ -1587,14 +1836,15 @@ const storageView = (() => {
                 if (!job.owner_device) localRunningCount++;
                 continue;
             }
-            const old = previous.get(key);
-            if (!submittedJobs.has(key) && old?.phase !== 'running' && !(job.owner_device && !old)) continue;
-            invalidateDestination(job.destination || submittedJobs.get(key), job);
+            const old = previous.get(key), mine = submittedJobs.get(key);
+            if (!mine && old?.phase !== 'running' && !(job.owner_device && !old)) continue;
+            invalidateDestination(job.destination || mine?.destination, job);
             if (detail?.key === key) loadDetails(job, detail.offset);
-            if (submittedJobs.has(key)) {
-                notify(job.phase === 'complete' ? '复制已完成。' : job.phase === 'cancelled' ? '复制已取消。' :
-                    (job.failure?.message || job.error || '复制失败。'), job.phase === 'error' ? 'danger' : job.phase === 'cancelled' ? 'warn' : 'good');
+            if (mine) {
                 submittedJobs.delete(key);
+                if (job.phase === 'complete') settle(mine.batch, 'done', job.name + ' 已复制到 ' + mine.batch.place, 'good');
+                else if (job.phase === 'cancelled') settle(mine.batch, 'other', '已停止复制 ' + job.name, 'warn');
+                else settle(mine.batch, 'other', job.failure?.message || job.error || job.name + ' 没有复制成功', 'danger');
             }
         }
         if (readback) {
@@ -1602,18 +1852,26 @@ const storageView = (() => {
             // while disconnected. A buffered SSE frame can predate the submission.
             for (const [key, old] of previous) {
                 if (old.phase !== 'running' || jobs.has(key)) continue;
-                invalidateDestination(old.destination || submittedJobs.get(key), old);
-                submittedJobs.delete(key);
+                invalidateDestination(old.destination || submittedJobs.get(key)?.destination, old);
+                forget(key);
             }
-            for (const [id, destination] of submittedJobs) {
-                if (jobs.has(id)) continue;
+            for (const [key, {destination}] of submittedJobs) {
+                if (jobs.has(key)) continue;
                 invalidateDestination(destination, {directory: true, target: destination.path});
-                submittedJobs.delete(id);
+                forget(key);
             }
         }
         if (detail && !jobs.has(detail.key)) detail = null;
-        if (changed) drawDrawer();
+        // 有任务结束，之前被它挡住的可以再交一次。
+        if ([...previous].some(([key, job]) => job.phase === 'running' && jobs.get(key)?.phase !== 'running')) for (const row of queue) row.held = false;
+        if (changed) drawJobs();
         toolbar();
+        if (queue.length) pumpCopies();
+    }
+    function forget(key) {
+        const mine = submittedJobs.get(key);
+        submittedJobs.delete(key);
+        if (mine) settle(mine.batch, 'other', '查不到「' + mine.name + '」的复制结果，打开目标文件夹看一下', 'warn');
     }
 
     async function refreshStatus() {
@@ -1625,66 +1883,49 @@ const storageView = (() => {
             if (request !== statusRequest) return;
             receiveStatus(data, true);
         } catch (error) {
-            if (request === statusRequest) { statusError = error.message; drawDrawer(); }
+            if (request === statusRequest) { statusError = error.message; drawJobs(); }
         } finally {
             if (request === statusRequest) nextStatus = Date.now() + (needsStatusRead || awaitingStatus() || runningCount ? 1600 : 8000);
         }
     }
 
     function keyboard(event) {
-        if (ui('view').closest('[hidden]') || event.defaultPrevented || document.querySelector('dialog[open]')) return;
-        if (event.key === 'Escape') {
-            if (ui('menu').classList.contains('open')) closeMenu();
-            else if (drawerOpen) toggleDrawer();
-            return;
-        }
+        if (ui('view').hidden || event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]')) return;
+        if (event.key === 'Escape' && ui('fx').hasAttribute('data-tree')) { openTree(false); event.preventDefault(); return; }
         if (!active || event.target.closest('input,textarea,select,[contenteditable="true"]')) return;
-        const key = event.key.toLowerCase();
-        const mod = event.ctrlKey || event.metaKey;
-        if (mod && key === 'c' && active.selected) copySelection();
-        else if (mod && key === 'v' && clipboard) startCopy(clipboard, active);
-        else if (mod && key === 't') addTab();
-        else if (event.altKey && key === 'arrowleft') step(active, -1);
-        else if (event.altKey && key === 'arrowright') step(active, 1);
-        else if (event.altKey && key === 'arrowup' && !active.dom.up.disabled) active.dom.up.click();
-        else return;
-        event.preventDefault();
+        // 焦点在导航或侧栏里时不抢快捷键。
+        if (event.target === document.body || ui('view').contains(event.target)) shortcut(event, active);
     }
 
-    function openCloud() { activate(CLOUD); }
-
     function initialize() {
-        ui('newTab').append(icon('plus'));
-        setLabel(ui('collapseRail'), 'sidebar', '位置');
-        setRailOpen(!window.matchMedia('(max-width: 700px)').matches);
-        setLabel(ui('copyBtn'), 'copy', '复制');
-        setLabel(ui('pasteBtn'), 'paste', '粘贴');
-        setLabel(ui('crossCopy'), 'arrow', '复制到另一栏');
-        setLabel(ui('sortBtn'), 'sort', '排序', true);
-        setLabel(ui('transferBtn'), 'transfer', '传输记录');
-        const count = create('span', '', 'transfer-count');
-        count.id = 'storage-runningCount';
-        ui('transferBtn').append(count);
-        setLabel(ui('cloudBtn'), 'cloud', '云盘管理');
-        ui('cloudBtn').addEventListener('click', openCloud);
-        const actions = {
-            newTab: addTab, collapseRail: () => setRailOpen(ui('rail').inert),
-            copyBtn: copySelection, pasteBtn: () => startCopy(clipboard, active),
-            crossCopy: directCopy, sortBtn: sortMenu, splitBtn: toggleSplit, transferBtn: toggleDrawer,
-            transferFooter: toggleDrawer,
-            viewBtn: () => setView(active?.view === 'grid' ? 'list' : 'grid')
-        };
-        for (const [id, action] of Object.entries(actions)) ui(id).addEventListener('click', action);
-        for(const [id,selection,target] of [['pasteBtn',()=>clipboard,()=>active],['crossCopy',selectedPayload,other]]){
-            ui(id).addEventListener('contextmenu',event=>{
-                if(!canChooseExecutor(selection(),target()))return;
-                event.preventDefault();chooseExecutor(ui(id),selection(),target(),{left:event.clientX,top:event.clientY});
-            });
-        }
-        document.addEventListener('pointerdown', event => {
-            if (!event.target.closest('#storage-menu,#storage-sortBtn,#storage-viewBtn')) closeMenu();
+        ui('newTab').addEventListener('click', () => addTab());
+        ui('tree').addEventListener('click', () => openTree(!ui('fx').hasAttribute('data-tree')));
+        ui('mkdir').addEventListener('click', makeFolder);
+        ui('copyBtn').addEventListener('click', copySelection);
+        ui('pasteBtn').addEventListener('click', () => paste());
+        ui('crossCopy').addEventListener('click', crossCopy);
+        ui('clipboard').querySelector('button').addEventListener('click', () => { clipboard = null; toolbar(); });
+        ui('sortBtn').addEventListener('click', sortMenu);
+        ui('viewBtn').addEventListener('click', () => setView(active?.view === 'grid' ? 'list' : 'grid'));
+        ui('splitBtn').addEventListener('click', toggleSplit);
+        ui('limits').addEventListener('click', () => { const cloud = activeCloud(); if (cloud) editCloudPolicy(cloud.name); });
+        ui('retry').addEventListener('click', () => loadSources(true));
+        for (const [name, group, target] of [['pasteBtn', () => clipboard, () => active], ['crossCopy', selection, other]]) ui(name).addEventListener('contextmenu', event => {
+            const from = group(), pane = target();
+            if (!copyDestination(pane) || !canChooseExecutor(from, pane.location)) return;
+            event.preventDefault();
+            chooseExecutor(from, pane.location, ui(name));
         });
+        ui('menu').addEventListener('keydown', menuKeys);
+        document.addEventListener('pointerdown', event => {
+            if (!event.target.closest('#storage-menu')) closeMenu();
+            if (!event.target.closest('#storage-rail,#storage-tree')) openTree(false);
+        });
+        window.addEventListener('resize', closeMenu);
+        window.addEventListener('blur', closeMenu);
+        window.addEventListener('beforeunload', event => { if (queue.some(row => !row.error)) event.preventDefault(); });
         document.addEventListener('keydown', keyboard);
+        watchDrag(ui('fx'));
         renderTabs();
         toolbar();
         loadSources();
@@ -1696,18 +1937,15 @@ const storageView = (() => {
             pendingLocation = {source:id,path,connection,nativePath};
             return;
         }
-        if (!source) { notify('该存储位置当前不可用。','warn'); return; }
-        if(connection && source.connection!==connection){notify('此设备连接已变更，请重新选择目录。','warn');return;}
+        if (!source) { notify('这个位置现在用不了，请在左侧另选一个','warn'); syncTrail(true); return; }
+        if(connection && source.connection!==connection){notify('这台设备的连接已经变化，请重新选择文件夹','warn');syncTrail(true);return;}
         if (source.object_storage) {
-            navigate(active, defaultLocation(source));
+            navigate(active, defaultLocation(source), true, true);
             return;
         }
-        let target=path;
-        if(!nativePath && target!=null && source.kind==='peer' && source.platform==='windows'){
-            target=String(target).replace(/\\/g,'/');if(/^[a-z]:/i.test(target))target='/'+target;
-        }
         if (source.kind !== 'remote' && collapsedRoots.delete(source.id)) renderRail();
-        navigate(active,{...defaultLocation(source),path:target==null?source.path:target,...(nativePath?{native_path:true}:{})});
+        const target = nativePath || path == null ? path : wirePath(source, path);
+        navigate(active,{...defaultLocation(source),path:target==null?source.path:target,...(nativePath?{native_path:true}:{})}, true, true);
     }
     return {
         sync: syncDevices,
@@ -1747,8 +1985,28 @@ const storageView = (() => {
                 }
                 if (changed) renderRail();
                 for (const pane of [primary, secondary].filter(Boolean)) drawCapacity(pane);
+                toolbar();
             }
         },
+        // 地址变化时调用。浏览器的后退和前进对应这一栏自己的历史，不另加一条。
+        visit([id = '', path = ''] = []) {
+            if (!id) return;
+            const key = id === 'local' || id.includes('/') ? id : 'peer/' + id, source = loadedSources && active && sources.find(item => item.id === key);
+            const target = source && {...defaultLocation(source), ...(source.object_storage || !path ? {} : {path: wirePath(source, path)})};
+            if (target && same(target, active.location)) return;
+            const offset = target && [-1, 1].find(n => same(active.history[active.index + n], target));
+            if (offset) step(active, offset, true);
+            else openStorageLocation(key, path || undefined);
+        },
+        // 中控栏用一句话说明用户正在看什么。
+        where() {
+            if (!active) return '';
+            const names = picked(active).map(entry => entry.name);
+            return placeText(active) + (names.length ? '，选中 ' + (names.length > 3 ? names.slice(0, 3).join('、') + ' 等 ' + names.length + ' 项' : names.join('、')) : '');
+        },
+        openActivity,
+        drawActivity() { if (activity) drawJobs(); },
+        queued: () => queue.filter(row => !row.error).length,
         show() {
             if (!started) { started = true; initialize(); }
             if (Date.now() >= nextStatus) refreshStatus();

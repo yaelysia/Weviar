@@ -429,8 +429,22 @@ fn claude_page(id:&str, mut data:Value) -> Value {
             json!({"messages":messages,"before":data["before"],"after":data["after"],"source":data["source"],"reset":data["reset"],
                 "session_id":data["state"]["session_id"],"phase":data["state"]["phase"]})
         }
+        // Server entries carry launch settings and skills carry their full text.
+        "agent.claude.extensions" | "agent.claude.mcp_reconnect" => {
+            let servers:Vec<_> = data["runtime"]["mcp_servers"].as_array().into_iter().flatten()
+                .map(|row| json!({"name":row["name"],"status":row["status"]})).collect();
+            json!({"servers":servers})
+        }
         _ => json!({"id":data["id"], "session_id":data["session_id"], "delivery":data["delivery"]}),
     }
+}
+
+#[test]
+fn claude_panel_lists_connected_tools_without_their_settings() {
+    let page=claude_page("agent.claude.extensions",json!({"runtime":{"skills":[{"name":"private"}],
+        "mcp_servers":[{"name":"wevia","status":"connected","config":{"env":{"TOKEN":"private"}}},{"name":"docs","status":"failed"}]}}));
+    assert_eq!(page,json!({"servers":[{"name":"wevia","status":"connected"},{"name":"docs","status":"failed"}]}));
+    assert_eq!(claude_page("agent.claude.extensions",json!({})),json!({"servers":[]}));
 }
 
 #[test]

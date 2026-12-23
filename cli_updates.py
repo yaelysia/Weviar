@@ -80,13 +80,36 @@ def check(project):
     raise ValueError('官方版本检测失败：' + '; '.join(errors))
 
 
-def health():
-    """Check the installed executable and control protocol without a model prompt."""
+MODEL_ENV = re.compile(r'ANTHROPIC_(?:MODEL|SMALL_FAST_MODEL|DEFAULT_[A-Z]+_MODEL\w*|CUSTOM_MODEL_OPTION\w*)|CLAUDE_CODE_(?:EFFORT_LEVEL|MODEL_CAPABILITIES)')
+
+
+def model_settings():
+    """The user settings that choose a model, effort and permission mode.
+    Hooks, credentials and endpoints stay out of the probe."""
+    try:value = json.loads((HOME/'.claude/settings.json').read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):value = {}
+    value = value if isinstance(value, dict) else {}
+    part = lambda key:value[key] if isinstance(value.get(key), dict) else {}
+    result = {key:value[key] for key, kind in (('model', str), ('effortLevel', str), ('availableModels', list), ('modelOverrides', dict))
+              if isinstance(value.get(key), kind)}
+    result['env'] = {key:item for key, item in part('env').items() if MODEL_ENV.fullmatch(key) and isinstance(item, str)}
+    if isinstance(part('permissions').get('defaultMode'), str):
+        result['permissions'] = {'defaultMode':value['permissions']['defaultMode']}
+    return result
+
+
+def health(chosen=None):
+    """Check the installed executable and control protocol without a model prompt.
+    With model_settings(), also report what a new session of this account starts with."""
     info = installation();messages = queue.Queue()
     with tempfile.TemporaryDirectory(prefix='workbench-update-check-') as directory:
+        options = ['--model', 'haiku', '--permission-mode', 'default']
+        if chosen is not None:
+            (Path(directory)/'settings.json').write_text(json.dumps(chosen))
+            options = ['--settings', str(Path(directory)/'settings.json')]
         child = subprocess.Popen([str(CLI), '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
-            '--model', 'haiku', '--permission-mode', 'default', '--setting-sources', ''], cwd=directory,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=not WINDOWS)
+            *options, '--setting-sources', ''], cwd=directory,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding='utf-8', start_new_session=not WINDOWS)
         def receive():
             for line in child.stdout:
                 try:messages.put(json.loads(line))
@@ -111,7 +134,14 @@ def health():
                 raise ValueError('新版 CLI 初始化或设置回读不完整')
             reported = initial.get('claude_code_version')
             if reported and version(reported) != info['installed_version']:raise ValueError('启动版本与已安装版本不一致')
-            return {**info, 'protocol_ready': True, 'model_prompts_sent': 0, 'models':initial.get('models', [])}
+            result = {**info, 'protocol_ready': True, 'model_prompts_sent': 0, 'models':initial.get('models', [])}
+            if chosen is not None:
+                applied = settings['applied']
+                # This variable overrides --effort and every later change.
+                fixed = chosen['env'].get('CLAUDE_CODE_EFFORT_LEVEL') or os.environ.get('CLAUDE_CODE_EFFORT_LEVEL')
+                result['defaults'] = {'model':applied['model'], 'effort':applied.get('effort'), 'mode':initial.get('current_permission_mode'),
+                                      'effort_fixed':fixed in ('low', 'medium', 'high', 'xhigh', 'max')}
+            return result
         finally:
             terminate(child, 5)
             child.stdin.close();child.stdout.close()
@@ -259,8 +289,9 @@ def dispatch(request):
         return status(identifier)
     if request['op'] == 'cli_update_health':return health()
     if request['op'] == 'cli_update_models':
-        value = health()
-        return {'models':value['models'], 'cli_version':value['installed_version'], 'checked_at':time.time(), 'model_prompts_sent':0}
+        value = health(model_settings())
+        return {'models':value['models'], 'defaults':value['defaults'], 'cli_version':value['installed_version'],
+                'checked_at':time.time(), 'model_prompts_sent':0}
     raise ValueError('未知的 CLI 更新操作')
 
 

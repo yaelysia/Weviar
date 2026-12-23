@@ -2,36 +2,30 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-function element() {
+// 只模拟 nodes.js 和 management.js 用到的元素接口。
+function element(tag = 'div') {
     return {
-        children: [], dataset: {}, textContent: '', style: {}, classList: {toggle() {}, add() {}},
+        tag, children: [], dataset: {}, textContent: '', className: '', classList: {toggle() {}, add() {}},
+        style: {setProperty(name, value) { this[name] = value; }},
         append(...nodes) { this.children.push(...nodes); },
+        after() {},
         replaceChildren(...nodes) { this.children = nodes; this.replacements = (this.replacements || 0) + 1; },
         setAttribute(name, value) { this[name] = value; },
+        removeAttribute(name) { delete this[name]; },
+        toggleAttribute(name, on) { if (on) this[name] = ''; else delete this[name]; },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
         addEventListener(name, listener) { this['on' + name] = listener; }
     };
 }
+const flatten = node => typeof node === 'string' ? [node] : [node.textContent, ...node.children.flatMap(flatten)];
+const words = node => flatten(node).join(' ');
 
 async function check() {
     const elements = new Map();
     function get(id) {
         if (!elements.has(id)) elements.set(id, element());
         return elements.get(id);
-    }
-    // nodes.html initially places the service controls in the updates panel.
-    const service = get('local-service');
-    const updates = get('setting-updates'), startup = get('setting-startup');
-    const notice = element();
-    service.parentNode = updates;
-    updates.children = [service, notice];
-    for (const panel of [updates, startup]) {
-        panel.querySelector = selector => selector === '.notice' && panel === updates ? notice : null;
-        panel.insertBefore = (child, before) => {
-            const prior = child.parentNode;
-            prior.children = prior.children.filter(node => node !== child);
-            child.parentNode = panel;
-            panel.children.splice(before ? panel.children.indexOf(before) : panel.children.length, 0, child);
-        };
     }
     const endpoint = 'a'.repeat(64);
     let reply = {
@@ -52,9 +46,12 @@ async function check() {
     const statuses = [], toasts = [];
     const context = vm.createContext({
         storageView: {sync: value => storageSnapshots.push(value), show() {}, setCloudRows() {}, openLocation() {}, setStatusStream() {}, receiveStatus: data => statuses.push(data), refreshTransferSummary: async () => []},
-        document: {hidden: true, getElementById: get, createElement: element, addEventListener() {}},
-        location: {origin: 'http://localhost'}, setInterval() {}, endpoint, EventSource: EventStream,
-        fetch: (...args) => fetchNodes(...args), TypeError, TextDecoder, atob: globalThis.atob, WeviarUI: {confirm: async () => true, setCommands() {}, toast: (...args) => toasts.push(args)}
+        document: {hidden: true, getElementById: get, createElement: element, addEventListener() {}, dispatchEvent() {}},
+        location: {origin: 'http://localhost', hash: ''}, setInterval() {}, endpoint, performance, EventSource: EventStream,
+        fetch: (...args) => fetchNodes(...args), TypeError, TextDecoder, atob: globalThis.atob, WeviarUI: {...require('../console-ui.js'), confirm: async () => true, setCommands() {}, toast: (...args) => toasts.push(args),
+            icon: name => element('svg ' + name), thread: () => element('thread'), color: () => '', registerDevices() {}, hand: () => null, assistantReady: () => false,
+            state(label, tone) { const node = element('state'); node.textContent = label; node.dataset.tone = tone; return node; },
+            dev(id, name) { const node = element('dev'); node.textContent = name; return node; }, meter: () => element('meter'), side: {key: null, close() {}}}
     });
     vm.runInContext(fs.readFileSync('nodes.js', 'utf8'), context);
     const run = script => vm.runInContext(script, context);
@@ -66,10 +63,10 @@ async function check() {
     await run('load()');
     run('selectDevice(endpoint)');
     assert.equal(get('device-title').textContent, '工作机');
-    assert.equal(get('devices').children.flatMap(group => group.children.filter(row => row.className.startsWith('device-button'))).length, 2);
-    const actions = () => get('capabilities').children.map(row => row.children[1]?.textContent);
-    assert.ok(actions().includes('打开终端'));
-    assert.ok(!actions().includes('打开同步协作台'), '退役的协作台不能作为旧设备的回退入口');
+    assert.equal(get('devices').children.filter(row => row.className.includes('device-button')).length, 2);
+    assert.equal(get('device-one').hidden, false);
+    assert.equal(get('device-terminal').hidden, false, '还没有检查过的成员也可以直接尝试打开终端');
+    assert.equal(get('device-check').hidden, false);
     assert.equal(run('canOpenClaude({endpoint,result:{node:{capabilities:[]}}})'), false);
     assert.equal(run('canOpenClaude({endpoint,result:{node:{capabilities:["agent.claude-code.console"]}}})'), true);
 
@@ -79,7 +76,7 @@ async function check() {
     get('android-control-dialog').showModal = function () { this.open = true; };
     get('android-control-dialog').close = function () { this.open = false; };
     get('android-image').removeAttribute = function (name) { delete this[name]; };
-    reply = {...reply, peers:[{endpoint, connection:'phone', result:{node:{capabilities:['android.screen.inspect']}}}]};
+    reply = {...reply, peers:[{endpoint, connection:'phone', last_checked:new Date().toISOString(), result:{node:{capabilities:['android.screen.inspect']}}}]};
     await run('load()');
     const phoneCalls = [];
     fetchNodes = async (_, options) => {
@@ -126,45 +123,39 @@ async function check() {
     const sampled = {sampled_at: Date.now()/1000, cpu: {model: 'Fixture CPU', logical: 8, percent: 25}, memory: {used: 1024, total: 2048}, disks: [{path: '/data', used: 512, total: 1024, available: 512}], gpus: []};
     reply = {...reply, local_resources: sampled, peers: [{...reply.peers[0], last_resources: sampled}]};
     await run('load()');
-    const flatten = node => typeof node === 'string' ? [node] : [node.textContent, ...node.children.flatMap(flatten)];
-    assert.ok(flatten(get('resource-detail')).includes('Fixture CPU'));
-    assert.ok(get('device-sample-time').textContent.includes('上次采样'));
-    assert.ok(flatten(get('device-disks')).includes('/data'));
-    assert.equal(get('overview-view').hidden, true);
-    run('activate(OVERVIEW)');
-    assert.equal(get('overview-devices').children[0].children[1].children.length, 2);
-    assert.equal(get('device-view').hidden, true);
-    const summaryValue = index => flatten(get('overview-metric-' + index).children[1]).at(-1);
-    const peer = {...reply.peers[0], last_checked: new Date().toISOString(), result: {
-        node: {version: '0.8.25'}, resources: {...sampled, sampled_at: sampled.sampled_at - 61}
-    }};
-    reply = {...reply, peers: [peer]};
+    assert.ok(words(get('resource-detail')).includes('Fixture CPU'));
+    assert.ok(get('device-sample-time').textContent.includes('刚刚更新'), '过期设备的旧采样写明时间');
+    assert.ok(words(get('device-disks')).includes('/data'));
+    assert.equal(get('devices-all').hidden, true);
+    run('activate(DEVICE)');
+    assert.equal(get('devices-all').hidden, false);
+    assert.equal(get('device-one').hidden, true);
+    const table = () => get('overview-devices').children[0];
+    const cells = () => table().children[1].children.map(row => row.children);
+    assert.equal(cells().length, 2);
+    const checked = {...reply.peers[0], last_checked: new Date().toISOString(), last_seen: new Date().toISOString()};
+    const expired = {...sampled, sampled_at: sampled.sampled_at - 61};
+    reply = {...reply, peers: [{...checked, result: {node: {version: '0.8.25'}, resources: expired}}]};
     await run('load()');
-    assert.equal(summaryValue(0), '2 / 2');
-    assert.ok(flatten(get('overview-devices')).some(text => text?.includes('等待最新资源采样')));
-    assert.equal(flatten(get('overview-transfers').children[1]).at(-1), '— / 2');
+    assert.ok(words(table()).includes('等待资源数据'), '过期采样不能当成当前数据');
     assert.ok(get('summary').textContent.includes('2 台设备在线'));
-    reply = {...reply, peers: [{...peer, result: {...peer.result, resources: sampled}}]};
+    reply = {...reply, peers: [{...checked, result: {node: {version: '0.8.25'}, resources: sampled}}]};
     await run('load()');
-    assert.equal(summaryValue(0), '2 / 2');
-    assert.equal(summaryValue(1), '未知');
-    assert.equal(summaryValue(2), '未知');
-    const overviewTable = get('overview-devices').children[0];
-    const overviewCells = overviewTable.children[1].children.flatMap(row => row.children);
-    const replacements = overviewCells.map(cell => cell.replacements);
+    assert.ok(!words(table()).includes('等待资源数据'));
+    const overviewTable = table(), before = cells().map(row => row.map(cell => cell.replacements));
     reply = {...reply, local_resources: {...sampled, sampled_at: sampled.sampled_at + .5}};
     await run('load()');
-    assert.equal(get('overview-devices').children[0], overviewTable);
-    assert.deepEqual(overviewCells.map(cell => cell.replacements), replacements);
+    assert.equal(table(), overviewTable);
+    assert.deepEqual(cells().map(row => row.map(cell => cell.replacements)), before, '数值没有变化就不重画');
     reply = {...reply, local_resources: {...reply.local_resources, cpu: {...sampled.cpu, percent: 26}}};
     await run('load()');
-    assert.equal(get('overview-devices').children[0], overviewTable);
-    assert.deepEqual(overviewCells.map((cell, index) => cell.replacements - replacements[index]),
-        overviewCells.map((_, index) => index === 1 ? 1 : 0));
+    assert.equal(table(), overviewTable);
+    assert.deepEqual(cells().flatMap((row, r) => row.map((cell, c) => cell.replacements - (before[r][c] || 0))),
+        cells().flatMap((row, r) => row.map((_, c) => r === 0 && c === 2 ? 1 : 0)), '只重画 CPU 一格');
     reply = {...reply, local_resources: {...sampled, memory: {available: 0}, gpus: [{name: 'Fixture GPU', memory: {available: 0}}]}};
     await run('load()');
-    assert.equal(summaryValue(1), '0 B');
-    assert.equal(summaryValue(2), '0 B');
+    assert.equal(words(cells()[0][3]).trim(), '0 B');
+    assert.equal(words(cells()[0][4]).trim(), '0 B', '可用量为 0 不等于没有数据');
     run('selectDevice(endpoint)');
     run("terminalResults.set('terminal:' + endpoint, {command: 'old'}); sessionPanels.set('sessions:' + endpoint, {items: []})");
     reply = {...reply, peers: [{endpoint, ssh_user: 'new'}]};
@@ -178,7 +169,7 @@ async function check() {
     reply = {...reply, mesh};
     await run('load()');
 
-    run('document.hidden = false; activate(OVERVIEW); startPanelEvents()');
+    run('document.hidden = false; activate(HOME); startPanelEvents()');
     assert.equal(eventStream.url, '/api/nodes-events');
     let fallbackReads = 0;
     context.storageView.refreshTransferSummary = async () => {
@@ -187,19 +178,18 @@ async function check() {
     };
     await run('update()');
     assert.equal(fallbackReads, 1);
-    assert.ok(flatten(get('overview-transfers')).includes('2 KiB/s'));
+    assert.equal(get('activity-count').textContent, '1');
     let finishFallback;
     context.storageView.refreshTransferSummary = () => new Promise(resolve => { finishFallback = resolve; });
     const pendingFallback = run('update()');
     eventStream.send('snapshot', {...reply, storage_status: {jobs: []}});
     finishFallback([{phase:'running',speed:4096}]);
     await pendingFallback;
-    assert.ok(flatten(get('overview-transfers')).includes('0 / 2'));
-    assert.equal(run('overviewFallbackJobs'), null);
-    run('activate(OVERVIEW)');
+    assert.equal(get('activity-count').hidden, true, '推送恢复后不再使用轮询结果');
+    assert.equal(run('fallbackJobs'), null);
     eventStream.send('patch', {storage_status: {jobs: [{phase:'running',speed:1024}]}});
-    assert.ok(flatten(get('overview-transfers')).includes('1 / 2'));
-    assert.ok(flatten(get('overview-transfers')).includes('1 KiB/s'));
+    assert.equal(get('activity-count').hidden, false);
+    assert.equal(get('activity-count').textContent, '1');
     eventStream.send('patch', {message: '推送状态', storage_status: {jobs: [{id: 'sample'}]}});
     assert.equal(run('snapshot.message'), '推送状态');
     assert.equal(run('snapshot.peers[0].endpoint'), endpoint);
@@ -215,19 +205,22 @@ async function check() {
     run('activate(SETTINGS)');
     assert.equal(get('mesh-leave').hidden,false);
     assert.equal(get('mesh-enroll').hidden,true);
-    assert.equal(get('exit-node').hidden, true);
+    const servicePage = () => { run("renderLocal('node')"); return get('local-service').hidden; };
+    assert.equal(servicePage(), true);
     reply = {...reply, can_exit: true, csrf: 'token'};
     await run('load()');
-    assert.equal(get('exit-node').hidden, false);
+    assert.equal(servicePage(), false);
     const originalPanel = reply;
     reply = {...reply, autostart: {enabled: true}};
     await run('load()');
-    assert.equal(service.parentNode, startup);
+    run("renderLocal('node')");
+    assert.equal(get('autostart-row').hidden, false);
     assert.equal(get('autostart-toggle')['aria-checked'], 'true');
     reply = originalPanel;
     await run('load()');
-    assert.deepEqual(updates.children, [service, notice]);
-    assert.equal(startup.children.includes(service), false);
+    run("renderLocal('node')");
+    assert.equal(get('autostart-row').hidden, true, '不支持登录启动的平台不显示开关');
+    assert.equal(get('local-service').hidden, false);
     const membershipWrites = [];
     fetchNodes = async (_url, options) => {
         if (!options.body) return {ok: true, json: async () => reply};
@@ -254,18 +247,19 @@ async function check() {
     reply = {...reply, mesh:{...mesh,conflicts:[conflictOne, conflictTwo, conflictOne]}};
     await run('load()');
     assert.equal(run('devices.has("' + gossip + '")'), false);
-    const conflicts=get('members').children[0].children.slice(-2);
+    const conflicts=get('members').children.slice(-2);
     assert.equal(conflicts.length,2);
-    assert.ok(flatten(conflicts[0]).includes('签名身份 ' + conflictOne.member));
-    assert.ok(flatten(conflicts[1]).includes('签名身份 ' + conflictTwo.member));
-    assert.equal(conflicts[1].children.at(-1).children.length,1);
-    await conflicts[1].children.at(-1).children[0].onclick();
+    assert.ok(words(conflicts[0]).includes('签名身份 ' + conflictOne.member));
+    assert.ok(words(conflicts[1]).includes('签名身份 ' + conflictTwo.member));
+    const conflictButtons = conflicts[1].children.filter(node => node.tag === 'button');
+    assert.equal(conflictButtons.length,1);
+    await conflictButtons[0].onclick();
     await settled();
     assert.deepEqual(membershipWrites.pop(),{action:'mesh-retire',endpoint:gossip,member:conflictTwo.member,incarnation:conflictTwo.incarnation});
     reply = {...reply, mesh:{...mesh, domain:null, conflicted:true}};
     await run('load()');
     assert.equal(get('mesh-enroll').hidden,true);
-    assert.match(get('mesh-domain').textContent,/身份冲突/);
+    assert.match(get('mesh-domain').textContent,/身份有冲突/);
     reply = originalPanel;
     await run('load()');
     await get('mesh-leave').onclick();
@@ -274,6 +268,7 @@ async function check() {
     assert.equal(get('node-workspace').hidden === true, false);
     assert.equal(get('mesh-enroll').hidden,false);
     assert.match(get('mesh-propagation').textContent,/退出通知/);
+    assert.equal(get('mesh-leave-row').hidden,true);
     await get('mesh-request').onclick();
     assert.equal(get('mesh-code').value,code);
     assert.match(get('mesh-code-label').textContent,/10 分钟/);
@@ -349,53 +344,6 @@ async function check() {
     reply = beforeNative;
     await run('load()');
 
-    const managementTabs = get('management-tabs'), dialog = get('management-dialog');
-    managementTabs.querySelectorAll = () => managementTabs.children;
-    dialog.showModal = () => { dialog.open = true; };
-    dialog.close = () => { dialog.open = false; dialog.onclose(); };
-    context.document.createElement = () => Object.assign(element(), {isConnected: true});
-    let timer, phase = 'queued', delayed;
-    const operations = [];
-    context.setTimeout = fn => { timer = fn; return fn; };
-    context.clearTimeout = fn => { if (timer === fn) timer = null; };
-    const idle = () => new Promise(resolve => setImmediate(resolve));
-    fetchNodes = async (_url, options) => {
-        const {operation} = JSON.parse(options.body);
-        operations.push(operation);
-        if (operation === 'codex-task-list' && delayed) await delayed;
-        const jobs = [{id: 'sample', phase}];
-        const data = {status: {name: 'fixture'}, 'agent-info': {agents: [], codex_owner_tasks: true},
-            'codex-task-list': {jobs, total: 1}}[operation];
-        return {ok: true, json: async () => data};
-    };
-    run("layout.selected='local';document.hidden=false");
-    vm.runInContext(fs.readFileSync('management.js', 'utf8'), context);
-    get('manage-device').onclick();
-    await idle();
-    managementTabs.children.find(b => b.textContent === 'Agent 状态').onclick();
-    await idle();
-    const tick = () => { const fn = timer; timer = null; return fn(); };
-    assert.ok(flatten(get('management-body')).some(t => t?.includes('已排队')));
-    context.document.hidden = true;
-    await tick();
-    assert.deepEqual(operations, ['status','agent-info','codex-task-list']);
-    context.document.hidden = false;
-    phase = 'complete';
-    await tick();
-    assert.ok(flatten(get('management-body')).some(t => t?.includes('已完成')));
-    assert.equal(timer, null);
-    assert.deepEqual(operations, ['status','agent-info','codex-task-list','codex-task-list']);
-    phase = 'running';
-    get('management-refresh').onclick();
-    await idle();
-    let resolveTask;
-    delayed = new Promise(resolve => { resolveTask = resolve; });
-    const late = tick();
-    dialog.close();
-    resolveTask();
-    await late;
-    assert.equal(timer, null);
-
     fetchNodes = async (_url, options) => {
         assert.equal(options.method, 'POST');
         assert.equal(options.headers['X-Workbench-Node'], 'token');
@@ -410,16 +358,15 @@ async function check() {
     await get('exit-node').onclick();
     assert.equal(get('node-workspace').hidden, true);
     assert.equal(get('exit-view').hidden, false);
-    assert.equal(get('workspace-tabs').hidden, true);
-    assert.equal(get('btn-open-cmd').hidden, true);
-    assert.equal(get('exit-status').textContent, '正在停止本机服务…');
+    assert.equal(get('main-nav').dataset.exited, 'true');
+    assert.equal(get('exit-status').textContent, '正在停止本机的织域…');
     fetchNodes = async () => ({ok: false, status: 503, json: async () => ({error: '暂不可用'})});
     await run('load()');
-    assert.equal(get('exit-status').textContent, '正在停止本机服务…');
+    assert.equal(get('exit-status').textContent, '正在停止本机的织域…');
     fetchNodes = async () => { throw new TypeError('Network error'); };
     await run('load()');
-    assert.match(get('exit-status').textContent, /本机服务已停止/);
-    assert.equal(get('current-device').textContent, '本机已停止');
+    assert.match(get('exit-status').textContent, /本机的织域已停止/);
+    assert.equal(get('host-name').textContent, '本机已停止');
     context.document.hidden = false;
     let polled = false;
     fetchNodes = async () => {

@@ -694,6 +694,25 @@ fn output(base:&Path,v:&Value)->Result<Value> {
     };
     result["status"]=status["status"].clone();result["phase"]=status["phase"].clone();Ok(result)
 }
+/// The model and effort a new Codex session starts with. A selected profile can
+/// override both, so its presence means the answer is unknown.
+fn configured(text:&str)->(Option<String>,Option<String>) {
+    let mut found=(None,None);
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {break;}
+        let Some((key,value))=line.split_once('=') else {continue;};
+        let value=value.trim();
+        let Some(quote)=value.chars().next().filter(|c|matches!(c,'"'|'\'')) else {continue;};
+        let Some((value,_))=value[1..].split_once(quote) else {continue;};
+        match key.trim() {
+            "profile"=>return (None,None),
+            "model"=>found.0=Some(value.to_owned()),
+            "model_reasoning_effort"=>found.1=Some(value.to_owned()),
+            _=>{}
+        }
+    }
+    found
+}
 fn models(v:&Value)->Result<Value> {
     let dir=v["workspace"].as_str().map(Path::new);
     if let Some(dir)=dir {ensure!(dir.is_absolute()&&dir.is_dir(),"模型目录工作区无效");}
@@ -707,7 +726,8 @@ fn models(v:&Value)->Result<Value> {
             file.seek(SeekFrom::Start(0))?;
             let mut data=Vec::new();file.read_to_end(&mut data)?;
             let projected=super::catalog::project(&data)?;
-            return Ok(json!({"source":source,"models":serde_json::from_str::<Value>(&projected)?}));
+            let (model,effort)=configured(&fs::read_to_string(super::probe::home().join("config.toml")).unwrap_or_default());
+            return Ok(json!({"source":source,"models":serde_json::from_str::<Value>(&projected)?,"model":model,"effort":effort}));
         }
     }
     bail!("无法取得执行账户的 Codex 模型目录")
@@ -756,6 +776,15 @@ mod project_tests {
         store::save(&dir.join("status.json"),&json!({"id":key,"status":status,"owner_managed":true,
             "worker_key":"worker","created_at":format!("2026-01-{n:02}"),"result":{"content":"x".repeat(512*1024)}})).unwrap();
         dir
+    }
+
+    #[test]
+    fn configured_model_is_reported_only_when_it_is_certain() {
+        let text="# comment\nmodel = \"gpt-example\" # note\nmodel_reasoning_effort='high'\napproval_policy = \"never\"\n[profiles.fast]\nmodel = \"other\"\n";
+        assert_eq!(configured(text),(Some("gpt-example".into()),Some("high".into())));
+        assert_eq!(configured("model_provider = \"x\"\n[a]\nmodel=\"other\""),(None,None));
+        assert_eq!(configured("model = \"gpt-example\"\nprofile = \"fast\""),(None,None));
+        assert_eq!(configured("model = \"broken"),(None,None));
     }
 
     #[test]

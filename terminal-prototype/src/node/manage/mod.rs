@@ -15,6 +15,7 @@ pub use jobs::{job_status, run_job, start_job};
 pub use samples::Snapshots;
 
 pub trait Host {
+    fn ai_inference(&self,_params:&Value)->Result<Value>{bail!("本机不支持中控推理委托")}
     fn claude_diagnostic(&self) -> Value { Value::Null }
     fn state(&self) -> &Path;
     fn app(&self) -> &Path;
@@ -111,6 +112,7 @@ fn arguments(action: &str, params: &Value) -> Result<()> {
             &["project_id", "agent", "main_directory", "session", "task", "request_id", "working_directory"],
         "project-agent-open" => &["project_id", "agent", "main_directory", "session", "task", "request_id"],
         "github-owner" => &["operation", "arguments"],
+        "ai-inference" => &["payload","signature"],
         "codex-history" | "codex-sessions" | "codex-models" | "codex-submit" => &["arguments"],
         "codex-task-list" => &["limit","cursor"],
         "codex-task-progress" => &["id"],
@@ -339,6 +341,7 @@ fn wake(params: &Value) -> Result<Value> {
 pub fn execute(h: &impl Host, action: &str, p: &Value) -> Result<Value> {
     arguments(action, p)?;
     match action {
+        "ai-inference" => h.ai_inference(p),
         "terminal-list" | "terminal-new" | "terminal-close" => {
             ensure!(
                 h.local()?["capabilities"]

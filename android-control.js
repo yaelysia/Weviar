@@ -4,24 +4,24 @@
     const id = () => root.crypto.randomUUID().replace(/-/g, '');
     const key = target => 'weviar.android.input.' + [target.device, target.member, target.incarnation].join('.');
     const reasons = {
-        accessibility_not_granted: '请在手机上授权织域无障碍服务。',
-        sharing_disabled: '手机尚未开放控制。', locked: '手机已锁定。', screen_off: '屏幕已关闭。',
-        accessibility_not_connected: '等待手机无障碍服务连接。',
-        screenshot_secure_window: '系统禁止截取此窗口。', screenshot_geometry_mismatch: '截图尺寸与窗口不匹配。',
-        geometry_changed_during_capture: '截图期间窗口发生变化，请重新观察。'
+        accessibility_not_granted: '先在手机上授权织域的无障碍服务。',
+        sharing_disabled: '手机还没有开放控制，在手机的织域里打开。', locked: '手机已锁定，先解锁。', screen_off: '手机屏幕关着，先点亮。',
+        accessibility_not_connected: '正在等手机的无障碍服务连接。',
+        screenshot_secure_window: '系统禁止截取这个窗口。', screenshot_geometry_mismatch: '截图尺寸和窗口对不上。',
+        geometry_changed_during_capture: '截图时窗口变了，重新读取屏幕。'
     };
     function screenPoint(image, display, point, rect) {
         const m = image?.image_to_screen;
         if (!Array.isArray(m) || m.length !== 6 || !m.every(Number.isFinite)
             || !(image.width > 0 && image.height > 0 && rect.width > 0 && rect.height > 0)) {
-            throw new Error('截图坐标变换不可用，请重新观察。');
+            throw new Error('这张截图不能用来点击，重新读取屏幕。');
         }
         const x = (point.x - rect.left) * image.width / rect.width;
         const y = (point.y - rect.top) * image.height / rect.height;
         if (x < 0 || y < 0 || x >= image.width || y >= image.height) throw new Error('点击不在截图内。');
         const sx = m[0] * x + m[2] * y + m[4], sy = m[1] * x + m[3] * y + m[5];
         if (![sx, sy].every(Number.isFinite) || sx < 0 || sy < 0 || sx >= display.width || sy >= display.height) {
-            throw new Error('截图位置已无效，请重新观察。');
+            throw new Error('这个位置已经无效，重新读取屏幕。');
         }
         return {x: sx, y: sy};
     }
@@ -51,7 +51,7 @@
             this.epoch++;
             this.session = null; this.observation = null; this.target = null;
             this.busy = false; this.closing = false; this.opening = false;
-            this.message = '成员或连接已变化，请从设备页重新打开。原输入编号仍保留，未重放。';
+            this.message = '手机的连接已经变化，从设备页重新打开。之前的操作没有重发。';
             this.changed();
         }
         saveLast() {
@@ -65,11 +65,11 @@
             if (!this.target) throw new Error('请重新选择设备。');
             const epoch = this.epoch, target = {...this.target};
             const response = await this.call(operation, {device: target.device, connection: target.connection, ...params});
-            if (epoch !== this.epoch) throw new Error('设备连接已变化；旧响应没有恢复控制会话。');
+            if (epoch !== this.epoch) throw new Error('手机的连接已经变化，控制没有恢复。');
             return response;
         }
         async status() {
-            if (this.opening || this.closing) throw new Error('请等待会话开关操作结束。');
+            if (this.opening || this.closing) throw new Error('正在开始或停止控制，稍等一下。');
             const sessionEpoch = this.sessionEpoch;
             const request = ++this.statusRequest;
             const value = await this.invoke('android.control.status');
@@ -79,7 +79,7 @@
             if (session !== this.session) this.observation = null;
             this.session = session; this.platform = value.platform; this.remoteBusy = value.busy;
             const reason = value.platform?.reason;
-            this.message = value.active && !value.owned ? '控制会话已由其他成员持有。' : reasons[reason] || reason || '';
+            this.message = value.active && !value.owned ? '另一台设备正在控制这部手机。' : reasons[reason] || reason || '';
             this.changed();
             return value;
         }
@@ -90,11 +90,11 @@
             const epoch = this.epoch;
             try {
                 const value = await this.invoke('android.control.open', {request_id: this.makeId()});
-                if (value.status === 'error') throw new Error(value.error?.message || '开启结果未知，请查询会话状态。');
+                if (value.status === 'error') throw new Error(value.error?.message || '不确定控制有没有开始，重新查询状态。');
                 this.session = value.session_id; this.observation = null; this.message = '';
                 return value;
             } catch (error) {
-                if (epoch === this.epoch) this.message = error.message + ' 可查询会话状态，未自动重试。';
+                if (epoch === this.epoch) this.message = error.message + ' 没有自动重试，可以重新查询状态。';
                 throw error;
             } finally { if (epoch === this.epoch) { this.opening = false; this.busy = false; this.changed(); } }
         }
@@ -105,7 +105,7 @@
             this.session = null; this.observation = null; this.closing = true; this.changed();
             try {
                 const value = await this.invoke('android.control.close', {session_id: session, request_id: this.makeId()});
-                if (value.status === 'error') throw new Error(value.error?.message || '关闭结果未知，请查询会话状态。');
+                if (value.status === 'error') throw new Error(value.error?.message || '不确定控制有没有停止，重新查询状态。');
                 this.message = '控制已停止。';
                 return value;
             } finally { if (epoch === this.epoch) { this.closing = false; this.changed(); } }
@@ -116,14 +116,14 @@
             const epoch = this.epoch, sessionEpoch = this.sessionEpoch;
             try {
                 const value = await this.invoke('android.screen.inspect', {max_nodes: 300, max_depth: 16, screenshot: true});
-                if (value.status === 'error') throw new Error(value.error?.message || '观察失败。');
+                if (value.status === 'error') throw new Error(value.error?.message || '没有读到屏幕。');
                 if (sessionEpoch === this.sessionEpoch) { this.observation = value; this.message = ''; }
                 return value;
             } finally { if (epoch === this.epoch) { this.busy = false; this.changed(); } }
         }
         async execute(action) {
-            if (this.busy || this.closing) throw new Error('当前输入尚未结束。');
-            if (!this.session || !this.observation?.observation_id) throw new Error('请先开启控制并读取当前屏幕。');
+            if (this.busy || this.closing) throw new Error('上一次操作还没有结束。');
+            if (!this.session || !this.observation?.observation_id) throw new Error('先开始控制，再读取屏幕。');
             const session = this.session, epoch = this.epoch, requestId = this.makeId();
             const observationId = this.observation.observation_id;
             this.last = {request_id: requestId, state: 'submitting'};
@@ -142,13 +142,13 @@
                 if (epoch === this.epoch) {
                     this.last = {request_id: requestId, state: 'unknown', error: error.message};
                     this.saveLast(); this.observation = null;
-                    this.message = '输入结果未知，请查询原回执；没有重新发送。';
+                    this.message = '不确定这次操作有没有执行，先核对上次操作。没有重发。';
                 }
                 throw error;
             } finally { if (epoch === this.epoch) { this.busy = false; this.changed(); } }
         }
         async receipt() {
-            if (!this.last?.request_id) throw new Error('尚无输入请求编号。');
+            if (!this.last?.request_id) throw new Error('还没有操作过。');
             const original = this.last.request_id;
             const value = await this.invoke('android.input.receipt', {original_request_id: original});
             if (this.last?.request_id !== original) return value;
@@ -167,15 +167,15 @@
         let selected = '';
         let renderedObservation;
         const model = new Controller(options.call, {storage: options.storage || root.sessionStorage, changed: render});
-        const labels = {submitting:'正在提交',not_started:'未执行',submitted:'已提交系统',system_completed:'系统已完成',
-            cancelled:'系统已取消',failed:'执行失败',unknown:'结果未知',not_found:'未找到回执',completed:'回执已完成'};
+        const labels = {submitting:'正在提交',not_started:'没有执行',submitted:'已交给手机',system_completed:'已完成',
+            cancelled:'已停止',failed:'失败',unknown:'待核对',not_found:'没有记录',completed:'已完成'};
         function run(action) {
             Promise.resolve().then(action).catch(error => { model.message = error.message; render(); });
         }
         function render() {
             if (!dialog) return;
             const observation = model.observation, has = Boolean(model.session && observation?.observation_id);
-            get('status').textContent = model.message || (model.session ? '控制会话已开启；系统完成与业务效果分别核对。' : '尚未开启控制会话。');
+            get('status').textContent = model.message || (model.session ? '正在控制这部手机。操作完成后，看屏幕确认效果。' : '还没有开始控制。');
             get('open').disabled = !model.target || model.busy || model.closing || Boolean(model.session)
                 || model.platform?.available === false;
             get('stop').disabled = !model.session || model.closing;
@@ -183,11 +183,11 @@
             get('query-status').disabled = !model.target || model.opening || model.closing;
             get('dismiss').disabled = model.opening || model.closing;
             get('receipt').disabled = !model.target || !model.last?.request_id;
-            get('last').textContent = model.last ? (labels[model.last.state] || model.last.state || '未知') + ' · ' + model.last.request_id : '尚无输入回执';
+            get('last').textContent = model.last ? '上次操作：' + (labels[model.last.state] || model.last.state || '未知') + '，编号 ' + model.last.request_id : '还没有操作过';
             get('observation').textContent = observation
-                ? [observation.observation_id, '方向 ' + observation.display?.rotation + '°',
-                    observation.unstable ? '画面变化中' : '', observation.partial ? '部分结果' : '', observation.truncated ? '树已截断' : ''].filter(Boolean).join(' · ')
-                : '先读取屏幕，再执行输入。';
+                ? ['屏幕编号 ' + observation.observation_id, '方向 ' + observation.display?.rotation + '°',
+                    observation.unstable ? '画面还在变化' : '', observation.partial ? '只读到一部分元素' : '', observation.truncated ? '元素太多，没有列全' : ''].filter(Boolean).join('，')
+                : '';
             const changedObservation = renderedObservation !== observation;
             const picture = get('image'), image = observation?.image;
             if (changedObservation) {
@@ -199,8 +199,8 @@
                     picture.removeAttribute('src'); picture.hidden = true;
                 }
             }
-            get('image-note').textContent = image?.data ? '点击截图会按本次图像坐标变换发送屏幕点击。'
-                : observation ? (reasons[observation.image_error] || observation.image_error || '当前没有可用截图。') + ' 可使用返回的结构化元素。' : '';
+            get('image-note').textContent = image?.data ? '点截图就是点手机屏幕上的同一处。'
+                : observation ? (reasons[observation.image_error] || observation.image_error || '没有截图。') + '可以用旁边列出的元素操作。' : '先读取屏幕，再操作。';
             const select = get('nodes'), previous = selected;
             const nodes = observation?.nodes || [];
             if (changedObservation) {
@@ -209,7 +209,7 @@
                     const option = doc.createElement('option');
                     option.value = node.node_ref;
                     option.textContent = [node.text || node.content_description || node.description || node.view_id || node.class_name || '元素',
-                        node.clickable ? '可点击' : '', node.editable ? '可输入' : ''].filter(Boolean).join(' · ').slice(0, 220);
+                        node.clickable ? '可点击' : '', node.editable ? '可输入' : ''].filter(Boolean).join('，').slice(0, 220);
                     select.append(option);
                 }
                 selected = nodes.some(node => node.node_ref === previous) ? previous : (nodes[0]?.node_ref || '');
@@ -249,7 +249,7 @@
             if (event.detail?.has(model.target?.device)) model.invalidate();
         });
         return {open(target) {
-            model.select(target); get('title').textContent = target.name + ' · 手机控制';
+            model.select(target); get('title').textContent = '控制 ' + target.name;
             if (!dialog.open) dialog.showModal();
             run(() => model.status());
         }, model};

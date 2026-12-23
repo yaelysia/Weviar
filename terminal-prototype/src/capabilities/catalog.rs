@@ -398,6 +398,18 @@ fn execute(host: &mut impl Host, op: &Operation, args: &Map<String,Value>) -> Re
     host.native_operation(&op.id,&Value::Object(args.clone()))
 }
 
+// One canonical operation ID per grant. Never expose the legacy component or a nested RPC.
+pub(crate) fn ai_catalog() -> &'static [Value] {
+    static ROWS:OnceLock<Vec<Value>>=OnceLock::new();
+    ROWS.get_or_init(||operations().iter().map(|op|op.brief()).collect())
+}
+pub(crate) fn ai_schema(id:&str)->Option<Value>{
+    find(id).ok().map(|op|op.entry(true))
+}
+pub(crate) fn ai_validate(args:&Value, schema:&Value)->Result<(),String>{
+    validate(args,schema,"arguments")
+}
+
 pub(crate) fn panel_codex(host: &mut impl Host, id: &str, args: &Value) -> Result<Value,String> {
     if !matches!(id,"agent.codex.sessions"|"agent.codex.history"|"agent.codex.submit"|"agent.codex.models"|"agent.codex.limits") {
         return Err("未知 Codex 操作".into());
@@ -457,7 +469,9 @@ pub(crate) fn panel_claude_action(id: &str, args: &Value) -> Result<Value,String
     let chat = id == "agent.claude.messages";
     if !chat && !matches!(id, "agent.claude.projects" | "agent.claude.sessions" |
         "agent.claude.state" | "agent.claude.register_project" | "agent.claude.create" |
-        "agent.claude.resume" | "agent.claude.send" | "agent.claude.interrupt" | "agent.claude.respond") {
+        "agent.claude.resume" | "agent.claude.send" | "agent.claude.interrupt" | "agent.claude.respond" |
+        "agent.claude.rename" | "agent.claude.fork" | "agent.claude.stop" |
+        "agent.claude.extensions" | "agent.claude.mcp_reconnect") {
         return Err("未知 Claude Code 操作".into());
     }
     let op = find(if chat { "agent.claude.state" } else { id })?;
@@ -582,6 +596,22 @@ mod tests {
         assert_eq!(panel_claude_action("agent.claude.send",&args).unwrap()["path"],"/api/message");
         assert!(panel_claude_action("agent.claude.interrupt",&args).is_err());
         assert!(panel_claude_action("agent.claude.messages",&args).is_err());
+        let session=json!({"device":"peer","owner_account":"user","connection":"generation","id":"project","session":"sid"});
+        let with=|key:&str,value:&str|{let mut v=session.clone();v[key]=value.into();v};
+        assert_eq!(panel_claude_action("agent.claude.fork",&session).unwrap()["path"],"/api/session-fork");
+        assert_eq!(panel_claude_action("agent.claude.stop",&session).unwrap()["path"],"/api/stop");
+        assert_eq!(panel_claude_action("agent.claude.extensions",&session).unwrap()["path"],"/api/extensions");
+        assert_eq!(panel_claude_action("agent.claude.rename",&with("title","名称")).unwrap()["path"],"/api/session-rename");
+        assert!(panel_claude_action("agent.claude.rename",&session).is_err());
+        let reconnect=panel_claude_action("agent.claude.mcp_reconnect",&with("server","wevia")).unwrap();
+        assert_eq!((reconnect["path"].as_str(),reconnect["defaults"]["action"].as_str()),(Some("/api/extension-action"),Some("reconnect")));
+        // The page cannot turn a reconnect into another extension action.
+        let mut other=with("server","wevia");
+        other["action"]="reload-plugins".into();
+        assert!(panel_claude_action("agent.claude.mcp_reconnect",&other).is_err());
+        for id in ["agent.claude.connect","agent.claude.reload_plugins","agent.claude.set_project_settings"] {
+            assert!(panel_claude_action(id,&session).is_err(),"{id}");
+        }
         let register = json!({"device":"peer","owner_account":"user","connection":"generation","workspace":"/tmp/project"});
         let action = panel_claude_action("agent.claude.register_project", &register).unwrap();
         assert_eq!(action["defaults"]["select"], false);

@@ -1,0 +1,342 @@
+//! One model request per signed, bounded, account-bound grant. Never execute a tool here.
+use super::super::super::mesh;
+use super::*;
+use std::sync::atomic::AtomicBool;
+use weviar_agent::Inference;
+
+const CAP: &str = "weviar.ai.inference.v1";
+const LIMIT: usize = 2 * 1024 * 1024;
+const TTL: Duration = Duration::from_secs(105);
+type Output = Arc<Mutex<(String, Option<Value>)>>;
+struct Job {
+    created: Instant,
+    caller: String,
+    stamp: Value,
+    revision: String,
+    output: Output,
+    cancel: Arc<AtomicBool>,
+    started: bool,
+}
+#[derive(Default)]
+pub(in crate::node::service) struct Worker {
+    jobs: Mutex<BTreeMap<String, Job>>,
+    last: Mutex<Option<Instant>>,
+    pub(super) scanning: AtomicBool,
+}
+impl Worker {
+    pub(super) fn due(&self) -> bool {
+        let mut last = self.last.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        self.jobs.lock().unwrap().retain(|_, job| {
+            if job.created.elapsed() >= TTL {
+                job.cancel.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+        !self.scanning.swap(true, Ordering::AcqRel)
+    }
+}
+fn identity(p: &mesh::Profile) -> String {
+    format!("{}{}", p.member, p.incarnation)
+}
+fn endpoint(p: &mesh::Profile) -> Value {
+    json!({"identity":mesh::MemberRef::from(p),"account":p.ssh_access.as_ref().map(|ssh|&ssh.user)})
+}
+fn participants(node: &Node) -> Result<(mesh::Profile, Vec<mesh::Profile>)> {
+    let local = mesh::current_profile(&node.state)?.context("本机未入域")?;
+    let members = mesh::active(&node.state)?;
+    ensure!(
+        members.contains(&local)
+            && local
+                .ssh_access
+                .as_ref()
+                .is_some_and(|ssh| ssh.user == node.owner),
+        "本机成员或运行账户已变化"
+    );
+    Ok((local, members))
+}
+pub(super) fn choices(node: &Node) -> Value {
+    let Ok((local, members)) = participants(node) else {
+        return json!([]);
+    };
+    json!(members.iter().filter(|p|p.endpoint!=local.endpoint && p.ssh_access.is_some()).map(|p|
+        json!({"key":identity(p),"name":p.name,"device":p.endpoint,"account":p.ssh_access.as_ref().map(|s|&s.user)})).collect::<Vec<_>>())
+}
+pub(super) fn candidates(node: &Node, allowed: &[String]) -> Vec<String> {
+    if allowed.is_empty() {
+        return vec![];
+    }
+    let mut ranked = Vec::new();
+    for row in mcp::snapshot(node).unwrap_or_default() {
+        if row["local"] == true
+            || row["reachable"] != true
+            || !row["connection"].is_string()
+            || !row["capabilities"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == CAP))
+        {
+            continue;
+        }
+        let key = format!(
+            "{}{}",
+            row["member"].as_str().unwrap_or(""),
+            row["incarnation"].as_str().unwrap_or("")
+        );
+        if !allowed.contains(&key) {
+            continue;
+        }
+        let delay = row["elapsed_ms"].as_u64().unwrap_or(500);
+        let cpu = row["resources"]["cpu"]["percent"].as_f64().unwrap_or(50.0);
+        ranked.push((delay.saturating_add(cpu as u64), key));
+    }
+    ranked.sort();
+    ranked.into_iter().map(|(_, id)| id).collect()
+}
+
+fn signed_bytes(value: &Value) -> Vec<u8> {
+    let mut bytes = b"weviar.ai.inference.v1\0".to_vec();
+    bytes.extend(value.to_string().as_bytes());
+    bytes
+}
+fn packet(state: &Path, value: Value) -> Result<Value> {
+    let bytes = signed_bytes(&value);
+    ensure!(bytes.len() <= LIMIT, "推理请求超出节点通道上限");
+    Ok(json!({"signature":mesh::sign(state,&bytes)?,"payload":value}))
+}
+fn verify(peer: &mesh::Profile, wire: &Value) -> Result<Value> {
+    let bytes = signed_bytes(&wire["payload"]);
+    ensure!(bytes.len() <= LIMIT, "推理响应过大");
+    mesh::verify(
+        &peer.member,
+        &bytes,
+        wire["signature"].as_str().context("缺少成员签名")?,
+    )?;
+    Ok(wire["payload"].clone())
+}
+
+pub(super) fn submit(
+    host: &PanelHost,
+    key: &str,
+    r: &Inference,
+    emit: &mut dyn FnMut(&str),
+) -> Result<Value> {
+    let node = &host.node;
+    let (local, members) = participants(node)?;
+    let peer = members
+        .iter()
+        .find(|p| identity(p) == key && host.workers.iter().any(|id| id == key))
+        .context("未授权的推理节点")?;
+    let (generation, entry) = node.peers.pairing(&peer.endpoint)?;
+    ensure!(
+        entry["mesh_member"] == peer.member
+            && entry["mesh_incarnation"] == peer.incarnation
+            && entry["ssh_user"] == endpoint(peer)["account"],
+        "推理端身份或账户变化"
+    );
+    let pairing = json!(generation);
+    let exchange = |op: &str, token: &str, data: Value| -> Result<Value> {
+        host.validate()?;
+        ensure!(
+            mesh::enrollments_active(&node.state, &local, peer)?,
+            "成员身份已失效"
+        );
+        let payload = json!({"op":op,"token":token,"from":endpoint(&local),"to":endpoint(peer),
+            "stamp":r.stamp,"url":r.config["url"],"model":r.config["model"],"data":data});
+        let reply = manage::invoke(
+            node.as_ref(),
+            &peer.endpoint,
+            "ai-inference",
+            &packet(&node.state, payload)?,
+            &pairing,
+        )?;
+        let response = verify(peer, &reply)?;
+        ensure!(
+            response["op"] == op
+                && response["stamp"] == *r.stamp
+                && response["from"] == endpoint(peer)
+                && response["to"] == endpoint(&local)
+                && (op == "offer" || response["token"] == token)
+                && node.peers.pairing(&peer.endpoint)?.0 == generation
+                && mesh::enrollments_active(&node.state, &local, peer)?,
+            "推理响应身份或代次不一致"
+        );
+        Ok(response)
+    };
+    let offered = exchange("offer", "", json!({}))?;
+    let token = offered["token"].as_str().context("推理接单失败")?;
+    ensure!(!r.cancel.load(Ordering::Acquire), "请求已停止");
+    exchange(
+        "begin",
+        token,
+        json!({"messages":r.messages,"tools":r.tools,"max_tokens":r.config["max_tokens"],"effort":r.config["effort"]}),
+    )?;
+    let started = Instant::now();
+    let mut offset = 0;
+    let mut miss = false;
+    while started.elapsed() < TTL {
+        if r.cancel.load(Ordering::Acquire) {
+            let _ = exchange("cancel", token, json!({}));
+            bail!("请求已停止")
+        }
+        thread::sleep(Duration::from_millis(400));
+        let response = match exchange("poll", token, json!({"offset":offset})) {
+            Ok(v) => {
+                miss = false;
+                v
+            }
+            Err(_) if !miss => {
+                miss = true;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(part) = response["chunk"].as_str() {
+            emit(part);
+            offset += part.len()
+        }
+        if response["error"] == true {
+            bail!("推理端未完成模型请求")
+        }
+        if response["result"].is_object() {
+            return Ok(response["result"].clone());
+        }
+    }
+    bail!("推理委托已到期")
+}
+
+pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
+    ensure!(
+        !node.stopping.load(Ordering::Acquire) && !node.exit.load(Ordering::Acquire),
+        "节点正在停止"
+    );
+    let (local, members) = participants(node)?;
+    let caller = members
+        .iter()
+        .find(|p| {
+            p.ssh_access.is_some()
+                && p.endpoint != local.endpoint
+                && endpoint(p) == wire["payload"]["from"]
+        })
+        .context("非现役发起端")?;
+    let payload = verify(caller, wire)?;
+    let op = payload["op"].as_str().context("缺少推理步骤")?;
+    let stamp = &payload["stamp"];
+    ensure!(
+        payload["to"] == endpoint(&local)
+            && stamp["epoch"].is_u64()
+            && stamp["turn"].is_u64()
+            && stamp["session"].is_string(),
+        "失效的委托目标或代次"
+    );
+    let settings = settings::Settings::load(&node.state.join("ai/settings.json"))?;
+    let profile = settings.selected().context("本机没有已启用的模型服务")?;
+    ensure!(
+        profile.callers.contains(&identity(caller))
+            && payload["url"] == profile.url
+            && payload["model"] == profile.model,
+        "未授权该成员使用当前模型服务"
+    );
+    let mut jobs = node.ai_worker.jobs.lock().unwrap();
+    let token = if op == "offer" {
+        ensure!(jobs.len() < 16, "推理端繁忙");
+        let token = settings::nonce()?;
+        jobs.insert(
+            token.clone(),
+            Job {
+                created: Instant::now(),
+                caller: identity(caller),
+                stamp: stamp.clone(),
+                revision: settings.revision.clone(),
+                output: Default::default(),
+                cancel: Default::default(),
+                started: false,
+            },
+        );
+        token
+    } else {
+        payload["token"]
+            .as_str()
+            .context("缺少委托编号")?
+            .to_owned()
+    };
+    let job = jobs.get_mut(&token).context("委托已失效")?;
+    ensure!(
+        job.caller == identity(caller)
+            && job.revision == settings.revision
+            && job.stamp == *stamp
+            && job.created.elapsed() < TTL,
+        "委托身份或期限无效"
+    );
+    let mut response =
+        json!({"from":endpoint(&local),"to":endpoint(caller),"token":token,"stamp":stamp,"op":op});
+    let data = &payload["data"];
+    match op {
+        "offer" => {}
+        "begin" => {
+            ensure!(
+                !job.started && job.created.elapsed() < Duration::from_secs(20),
+                "委托已使用或已过期"
+            );
+            let mut config = profile.config(true)?;
+            let max = data["max_tokens"].as_u64().context("缺少输出预算")?;
+            ensure!(
+                max > 0
+                    && max <= config["max_tokens"].as_u64().unwrap_or(0)
+                    && data["effort"] == config["effort"],
+                "接单端的模型预算或推理强度不匹配"
+            );
+            config["max_tokens"] = json!(max);
+            let messages = data["messages"].as_array().context("模型输入缺失")?.clone();
+            let tools = data["tools"].as_array().context("工具定义缺失")?.clone();
+            ensure!(
+                data.to_string().len() + max as usize
+                    <= config["window"].as_u64().unwrap_or_default() as usize,
+                "接单端上下文窗口不足"
+            );
+            job.started = true;
+            let output = job.output.clone();
+            let cancel = job.cancel.clone();
+            thread::spawn(move || {
+                // No delegation or tool host is installed on this execution path.
+                let result =
+                    weviar_agent::generate(&config, &messages, &tools, &cancel, &mut |part| {
+                        let mut state = output.lock().unwrap();
+                        if state.0.len() + part.len() < LIMIT / 2 {
+                            state.0.push_str(part)
+                        } else {
+                            cancel.store(true, Ordering::Release)
+                        }
+                    })
+                    .ok()
+                    .filter(|v| v.to_string().len() < LIMIT / 2)
+                    .unwrap_or(Value::Null);
+                output.lock().unwrap().1 = Some(result);
+            });
+        }
+        "poll" => {
+            let state = job.output.lock().unwrap();
+            let offset = data["offset"].as_u64().context("缺少推理偏移")? as usize;
+            response["chunk"] = json!(state.0.get(offset..).context("错误的推理偏移")?);
+            match &state.1 {
+                Some(Value::Null) => response["error"] = json!(true),
+                Some(result) => response["result"] = result.clone(),
+                None => {}
+            }
+        }
+        "cancel" => {
+            job.cancel.store(true, Ordering::Release);
+        }
+        _ => bail!("未知推理委托步骤"),
+    }
+    // Retire the one-shot token on completion. A late begin cannot spend a second request.
+    if op == "cancel" || response["error"] == true || response["result"].is_object() {
+        jobs.remove(&token);
+    }
+    drop(jobs);
+    packet(&node.state, response)
+}
