@@ -18,6 +18,7 @@ import dashboard
 import local_rpc
 import wevia_console as console
 import wevia_loopback
+from tests.ports import free_port
 
 
 CREDENTIAL = 'a' * 64
@@ -63,9 +64,7 @@ def dispatch(wire, handler=dashboard.Handler, credential=CREDENTIAL):
 
 class ConsoleAuthorizationTest(unittest.TestCase):
     def test_owner_uses_free_preference_then_keeps_a_distinct_loopback_socket(self):
-        with socket.socket() as probe:
-            probe.bind(('127.0.0.1', 0))
-            port = probe.getsockname()[1]
+        port = free_port()
         with dashboard.bind_owner(port) as first, dashboard.bind_owner(port) as second:
             self.assertEqual(first.server_port, port)
             self.assertNotEqual(second.server_port, port)

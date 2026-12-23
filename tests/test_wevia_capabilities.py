@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -21,6 +20,7 @@ import wevia_capabilities as capabilities
 import wevia_claude
 import workbench_node
 import wevia_directory
+from tests.ports import free_port
 
 
 CLAUDE_FIXTURE = r'''
@@ -72,9 +72,7 @@ def component_ssh(root, account):
         return
     for key in ('host', 'user'):
         subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(root / key)], check=True, timeout=10)
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1', 0))
-        port = probe.getsockname()[1]
+    port = free_port()
     known_hosts = root / 'known_hosts'
     known_hosts.write_text(f'[127.0.0.1]:{port} ' + (root / 'host.pub').read_text())
     import pwd

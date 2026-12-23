@@ -1,5 +1,14 @@
 name: Android APK 验证
 on:
+  push:
+    branches: [master]
+    paths:
+      - 'android/**'
+      - 'crates/weviar-core/**'
+      - 'tools/check-android-apk.py'
+      - 'tests/test_android_apk.py'
+      - 'tests/test_android_native_build.py'
+      - '.github/workflows/android.yml'
   pull_request:
     paths:
       - 'android/**'
@@ -12,8 +21,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: android-apk-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: android-apk-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 env:
   RUSTUP_TOOLCHAIN: '1.100.1'
   CARGO_BUILD_JOBS: '2'
@@ -43,7 +52,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          cache-read-only: ${{ github.ref != 'refs/heads/master' }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
@@ -52,6 +61,8 @@ jobs:
         with:
           workspaces: crates/weviar-core -> target
           key: android-arm64-ndk-r28c
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+          cache-on-failure: true
       - name: 验证 APK 检查器的对齐、签名与组件拒绝路径
         run: python -B -m unittest -v tests.test_android_apk tests.test_android_native_build
       - name: 构建 ARM64 核心与 UniFFI Kotlin

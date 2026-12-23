@@ -116,7 +116,10 @@ class AuditRecoveryCheck(unittest.TestCase):
         self.assertEqual(rpc.call_args_list[0].kwargs['message']['id'],message['id'])
         self.assertIn(message['id'],wb.overview(self.project)['awaiting_cli_ids'])
         self.assertNotIn('last_delivered_at',wb.state(self.project))
-        (wb.folder(self.project)/'stream.jsonl').write_text(json.dumps({'type':'user','uuid':message['id'],'message':{'content':'retry safely'}})+'\n')
+        # The CLI names its session before echoing input. Only that session can confirm it.
+        events=[{'type':'system','subtype':'init','session_id':'fixture-session'},
+                {'type':'user','uuid':message['id'],'session_id':'fixture-session','message':{'content':'retry safely'}}]
+        (wb.folder(self.project)/'stream.jsonl').write_text(''.join(json.dumps(event)+'\n' for event in events))
         wb.parse_stream(self.project)
         self.assertEqual(wb.state(self.project)['last_delivered_message_id'],message['id'])
         self.assertEqual(wb.overview(self.project)['awaiting_cli_ids'],[])
@@ -216,7 +219,7 @@ class AuditRecoveryCheck(unittest.TestCase):
         image=attachments.upload(self.project,'a.png','iVBORw0KGgo=')
         item=attachments.wire(self.project,{'id':str(uuid.uuid4()),'text':'see image','attachments':[image]})
         feed=Mock()
-        feed.status={'rpc_api_version':5}
+        feed.status={'rpc_api_version':7}
         feed.frames.empty.return_value=True
         feed.roundtrip.side_effect=lambda request,timeout:remote_session.dispatch({'root':'fixture',**request})
         with patch.object(remote_session,'root_paths',return_value=(self.base,self.fixture.cloud,control)), patch.object(live_updates,'control_channel',return_value=feed), patch.object(bridge,'command') as ssh:

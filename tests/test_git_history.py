@@ -966,11 +966,13 @@ history.action(repo, 'align', json.loads(sys.stdin.read()), target)
     def test_dashboard_git_endpoint_exchanges_and_fast_forwards_native_history(self):
         cloud=self.commit(self.cloud,'cloud','src/cloud.txt','cloud\n');plan=sync.prepare(self.project)
         server=ui.ThreadingHTTPServer(('127.0.0.1',0),ui.Handler)
+        server.console_credential='fixture-console-credential'
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         base='http://127.0.0.1:'+str(server.server_address[1])
         def request(plan,action):
             value={'id':self.project,'plan':plan['id'],'revision':plan['revision'],'side':'local','action':action}
-            req=Request(base+'/api/sync-git',data=json.dumps(value).encode(),headers={'Content-Type':'application/json','X-Workspace-Token':ui.CSRF,'Origin':base})
+            req=Request(base+'/api/sync-git',data=json.dumps(value).encode(),headers={'Content-Type':'application/json',
+                'X-Workspace-Token':ui.CSRF,'Origin':base.replace('http:','https:'),'X-Wevia-Console':server.console_credential})
             with urlopen(req) as response:return json.load(response)
         try:
             result=request(plan,'exchange');self.assertTrue(result['ok']);self.assertTrue(result['plan']['git']['exchanged'])

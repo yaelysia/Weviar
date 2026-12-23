@@ -21,6 +21,7 @@ import zipfile
 import wevia_update as update
 from wevia_platform import ARCH
 import workbench_node
+from tests.ports import free_port
 
 
 # The Python and PowerShell compatibility updaters belong to stable-only
@@ -126,12 +127,6 @@ try {
     }
 }
 '''
-
-
-def available_port():
-    with socket.socket() as listener:
-        listener.bind(('127.0.0.1', 0))
-        return listener.getsockname()[1]
 
 
 def release_fixture(root, arch, fail=False):
@@ -461,7 +456,7 @@ class WeviaUpdateTest(unittest.TestCase):
                     pid_file.write_text('202')
                     raise RuntimeError('trial failed')
             with patch.object(update, 'health', side_effect=[before, {}]), patch.object(update.os, 'kill'), \
-                    patch.object(update, 'PORT', available_port()), patch.object(update, 'wait_until', return_value=True), \
+                    patch.object(update, 'PORT', free_port()), patch.object(update, 'wait_until', return_value=True), \
                     patch.object(update, 'launch_node', side_effect=[child, restored]) as launch, \
                     patch.object(update, 'verify_started', side_effect=verify) as verified:
                 with self.assertRaisesRegex(RuntimeError, '已恢复旧版'):
@@ -486,7 +481,7 @@ class WeviaUpdateTest(unittest.TestCase):
                 old.mkdir()
                 (old / 'workbench_node.py').write_text(NODE)
                 (old / 'wevia-release.json').write_text(json.dumps({**update.RELEASE, 'version': LEGACY_VERSION, 'node_runtime': 'legacy'}))
-                port = available_port()
+                port = free_port()
                 health = update.health
                 arch = update.target()
                 archive, release = release_fixture(root, arch, fail)
@@ -587,7 +582,7 @@ if (!$response.closed) { throw 'Disconnected response was not closed' }
                 (root / 'release.json').write_text(json.dumps(release))
                 driver = root / 'verify.ps1'
                 driver.write_text(WINDOWS_DRIVER, encoding='utf-8-sig')
-                env = {**os.environ, 'WEVIA_TEST_ROOT':str(root), 'WEVIA_TEST_ORIGIN':f'http://127.0.0.1:{available_port()}',
+                env = {**os.environ, 'WEVIA_TEST_ROOT':str(root), 'WEVIA_TEST_ORIGIN':f'http://127.0.0.1:{free_port()}',
                        'WEVIA_TEST_PHASE':'error' if fail else 'complete'}
                 result = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-File',str(driver)],
                                         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
@@ -624,7 +619,7 @@ class NativeSlotTest(unittest.TestCase):
             source = Path(__file__).with_name('fixtures')/'native-update-release.rs'
             gh = root / ('gh' + suffix)
             subprocess.run(['rustc', str(source), '-o', str(gh)], check=True, capture_output=True)
-            port = available_port()
+            port = free_port()
             env = {**os.environ, 'HOME': str(root), 'USERPROFILE': str(root), 'LOCALAPPDATA': str(root),
                    'WEVIA_TEST_FIXTURES': str(root), 'WEVIA_LOOPBACK_PORT': str(port),
                    'WORKBENCH_TERMINAL_HOME': str(root/'terminal')}
