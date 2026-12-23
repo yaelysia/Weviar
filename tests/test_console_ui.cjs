@@ -683,7 +683,7 @@ async function exerciseClaude() {
     const previousReads=reads;
     await until(()=>reads>previousReads,'等待写回执时没有读取远端画面');
     holdWrite=null;release();
-    const expected=['a','中文bc','\x7f'.repeat(3),'\x1b[D'.repeat(2),'\x1b[A','\r','\r'];
+    const expected=['a','中文bc'+'\x7f'.repeat(3)+'\x1b[D'.repeat(2)+'\x1b[A','\r','\r'];
     await until(()=>writes.length===expected.length,'按键尚未送达');
     if(JSON.stringify(writes.map(w=>w.data))!==JSON.stringify(expected))throw Error('文字、退格、方向键或回车乱序');
     const pasted='\x1b[200~'+'字🌿'.repeat(2300)+'\x1b[201~';
@@ -697,6 +697,34 @@ async function exerciseClaude() {
     await until(()=>byId('error').textContent.includes('输入交付未确认'),'断线未提示');
     if(writes.length!==count+1)throw Error('交付未知后仍发送回车');
     failWrite=false;
+    // The optional SSH stream must pipeline actual keys without local echo or replay.
+    const NativeSocket=window.WebSocket, packets=[];
+    try{
+        window.WebSocket=class {
+            static OPEN=1;
+            readyState=1;
+            send(data){packets.push(JSON.parse(data))}
+            close(){this.readyState=3;this.onclose?.()}
+        };
+        document.body.dataset.ccStream='1';
+        openKeyStream(inputQueue.target);
+        const sock=keyStream.socket;
+        const receive=value=>sock.onmessage({data:JSON.stringify(value)});
+        receive({ready:true});
+        const before=revision;
+        await inputQueue?.sending;
+        term.input('文');term.input('\x7f');term.input('\x1b[D');
+        if(packets.length!==3||packets.some((p,i)=>p.seq!==i+1)||packets.map(p=>p.data).join('')!=='文\x7f\x1b[D'
+            ||revision!==before)throw Error('连续按键等待了网络回执、乱序或提前回显 '+JSON.stringify([packets,before,revision]));
+        receive({ack:1});receive({ack:2});
+        if(!keyStream.sending)throw Error('过早确认输入');
+        receive({ack:3});
+        if(keyStream.sending)throw Error('输入仍在等待');
+        write('q');await until(()=>packets.length===4,'断线前未送出文字');sock.close();write('\r');
+        if(!keyStream.uncertain||packets.length!==4||writes.length!==count+1)throw Error('断线后重放了输入');
+    }finally{
+        closeKeyStream();delete document.body.dataset.ccStream;window.WebSocket=NativeSocket;
+    }
     const oldSession=opened.session, beforeSwitch=writes.length;
     holdWrite=new Promise(resolve=>{release=resolve});
     const prior=write('r');term.input('\r');

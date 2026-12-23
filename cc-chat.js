@@ -179,6 +179,7 @@ function openChat(id,session,title){
 }
 function endChat(){
     if(!chat)return;
+    closeKeyStream();
     opened=null;
     clearNotifications();
     chat.disconnected=true;
@@ -326,7 +327,15 @@ async function readChat(older=false){
         view.reading=false;
         if(chat===view&&!view.disconnected){
             const interval=document.hidden?5000:view.pending.length||view.busy?500:1800;
-            view.timer=setTimeout(()=>readChat(),interval);
+            const deadline=performance.now()+4000;
+            view.timer=setTimeout(function poll(){
+                if(chat!==view||view.disconnected)return;
+                if(keyStream?.ready&&!panel.inert&&performance.now()<deadline&&performance.now()-keyStream.lastKeyAt<700){
+                    view.timer=setTimeout(poll,750);
+                    return;
+                }
+                readChat();
+            },interval);
         }
     }
 }
@@ -349,6 +358,7 @@ function showNative(hint='',automatic=false){
     $('show-terminal').setAttribute('aria-expanded','true');
     $('translation').textContent=hint||helpForScreen()||'方向键选择 · Enter 确认 · Esc 返回';
     chat.automatic=automatic;
+    refreshScreen();
     if(!automatic)term.focus();
 }
 function hideNative(focus=true){
@@ -409,6 +419,10 @@ async function sendChat(command){
         }
         if(inputQueue?.target===target)await inputQueue.sending;
         if(target!==opened||connecting)return;
+        if(inputQueue?.target===target&&inputQueue.uncertain){
+            $('send-state').textContent='原生输入未确认，请核对终端后重新接回。';
+            return;
+        }
         if(!command&&editor.value!==text){
             $('send-state').textContent='草稿有改动，请确认后发送';
             return;
@@ -515,9 +529,9 @@ document.addEventListener('pointerdown',e=>{
 setControls();
 run(async()=>{
     const sid=url.searchParams.get('session'),id=project;
-    await loadProjects(project,false);
-    run(refreshRunning)();
+    await loadProjects(project,false,Boolean(sid));
     if(sid&&id===project)await openSession(sid,false,'继续会话');
+    else run(refreshRunning)();
 })();
 setInterval(()=>{if(!document.hidden)run(refreshRunning)()},10000);
 pollScreen();setTimeout(usagePoll,2500);

@@ -14,7 +14,12 @@ use tower_service::Service;
 
 #[derive(Clone,Deserialize,Serialize)]
 #[serde(tag="kind",rename_all="snake_case")]
-pub enum Transport {Local,Command{argv:Vec<String>}}
+pub enum Transport {Local,Command{argv:Vec<String>},Paired{argv:Vec<String>,profile:std::path::PathBuf}}
+
+#[path="routes.rs"]
+mod routes;
+#[path="stream.rs"]
+mod stream;
 #[derive(Clone,Deserialize,Serialize)]
 pub struct Config {
     pub descriptor:Descriptor,
@@ -52,7 +57,7 @@ impl Proxy {
         tls.alpn_protocols=vec![b"http/1.1".to_vec()];
         let leaf=STANDARD.decode(&config.descriptor.leaf_der)?;
         ensure!(!leaf.is_empty(),"控制台叶证书为空。");
-        if let Transport::Command{argv}=&config.transport {ensure!(!argv.is_empty() && !argv[0].is_empty(),"缺少控制台连接命令。");}
+        if let Transport::Command{argv}|Transport::Paired{argv,..}=&config.transport {ensure!(!argv.is_empty() && !argv[0].is_empty(),"缺少控制台连接命令。");}
         let listener=TcpListener::bind(("127.0.0.1",config.listen))?;
         listener.set_nonblocking(true)?;
         let url=format!("http://{}",listener.local_addr()?);
@@ -126,7 +131,7 @@ impl Connector {
                 }).await??;
                 Box::new(tokio::net::TcpStream::from_std(socket)?)
             }
-            Transport::Command{argv}=>{
+            Transport::Command{argv}|Transport::Paired{argv,..}=>{
                 let mut command=Command::new(&argv[0]);
                 command.args(&argv[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
                 let mut group=ChildGroup::spawn(&mut command)?;
@@ -159,18 +164,18 @@ impl Service<Uri> for Connector {
     }
 }
 
-type HttpClient=Client<Connector,Incoming>;
+type HttpClient=Client<Connector,Body>;
 struct Worker {url:String,config:Arc<Config>,tls:Arc<ClientConfig>,leaf:Arc<Vec<u8>>,stop:watch::Receiver<bool>}
 impl Worker {
-    fn client(&self)->HttpClient {
-        let connector=Connector{config:self.config.clone(),tls:self.tls.clone(),leaf:self.leaf.clone(),slots:Arc::new(Semaphore::new(4)),stop:self.stop.clone()};
+    fn client(&self,config:Arc<Config>)->HttpClient {
+        let connector=Connector{config,tls:self.tls.clone(),leaf:self.leaf.clone(),slots:Arc::new(Semaphore::new(4)),stop:self.stop.clone()};
         Client::builder(ScopedExecutor(self.stop.clone())).pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(60)).pool_max_idle_per_host(4)
             .retry_canceled_requests(false).build(connector)
     }
     async fn run(self,listener:TcpListener) {
         let Ok(listener)=tokio::net::TcpListener::from_std(listener) else {return};
-        let client=self.client();let events=self.client();
+        let client=routes::Pool::start(&self);let events=self.client(self.config.clone());
         let mut stop=self.stop.clone();let mut tasks=JoinSet::new();let slots=Arc::new(Semaphore::new(32));
         let worker=Arc::new(self);
         loop {
@@ -178,6 +183,7 @@ impl Worker {
             tokio::select!{
                 accepted=listener.accept()=>{
                     let Ok((socket,remote))=accepted else {break};
+                    let _=socket.set_nodelay(true);
                     let Ok(slot)=slots.clone().try_acquire_owned() else {continue};
                     let worker=worker.clone();let client=client.clone();let events=events.clone();
                     tasks.spawn(async move {
@@ -193,7 +199,7 @@ impl Worker {
                         });
                         let connection=hyper::server::conn::http1::Builder::new().timer(TokioTimer::new())
                             .header_read_timeout(Duration::from_secs(10)).max_buf_size(512*1024)
-                            .serve_connection(TokioIo::new(socket),service);
+                            .serve_connection(TokioIo::new(socket),service).with_upgrades();
                         tokio::select!{_=connection=>{},_=stop.changed()=>{}}
                     });
                 }
@@ -205,7 +211,7 @@ impl Worker {
         // on the same cancellation signal; no SSE or idle SSH survives revocation.
         tasks.abort_all();while tasks.join_next().await.is_some(){}
     }
-    async fn request(&self,mut request:Request<Incoming>,client:HttpClient,events:HttpClient)->Reply {
+    async fn request(&self,mut request:Request<Incoming>,client:Arc<routes::Pool>,events:HttpClient)->Reply {
         let host=self.url.strip_prefix("http://").unwrap();
         if request.headers().get("host").and_then(|h|h.to_str().ok())!=Some(host)
             || request.headers().get_all("host").iter().count()!=1
@@ -216,6 +222,9 @@ impl Worker {
         }
         let path=request.uri().path_and_query().map(|p|p.as_str()).unwrap_or("/").to_owned();
         if !path.starts_with('/') {return reject(400,"控制台请求路径无效。");}
+        if path=="/api/cc-stream" {
+            return stream::upgrade(request,self,client)
+        }
         // Owner and MCP credentials have their own account/bearer endpoint.
         if path.starts_with("/mcp/") || path.split('?').next().is_some_and(|p|matches!(p,"/api/github-owner"|"/api/project-owner")) {
             return reject(404,"此入口不提供控制协议。");
@@ -229,7 +238,13 @@ impl Worker {
         request.headers_mut().insert("host",backend.parse().unwrap());
         if request.headers().contains_key("origin") {request.headers_mut().insert("origin",format!("https://{backend}").parse().unwrap());}
         request.headers_mut().insert("x-wevia-console",self.config.descriptor.credential.parse().unwrap());
-        let selected=if stream{events}else{client};
+        // A history query or a slow asset download must never occupy a key's warm SSH connection.
+        client.touch();
+        let request=request.map(BodyExt::boxed_unsync);
+        if client.enabled() && path=="/api/cc-terminal" {
+            return client.terminal(request,&path).await
+        }
+        let selected=if stream{&events}else{&client.ordinary};
         match timeout(Duration::from_secs(90),selected.request(request)).await {
             Ok(Ok(mut response))=>{
                 strip_hop_headers(response.headers_mut());

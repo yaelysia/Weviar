@@ -596,7 +596,7 @@ class Handler(HTTPHandler):
                         viewers = ' '.join(remote_browser.node_viewers(STATE))
                     except (ValueError, OSError):
                         viewers = ''
-                    attributes += f' data-browser-routes="{viewers}"'
+                    attributes += f' data-browser-routes="{viewers}" data-cc-stream="1"'
                     page = page.replace('<body>', f'<body class="wevia-node-claude" {attributes} data-execution-device="{device}">', 1)
                     page = page.replace('Claude 项目协作台</title>',
                                         'Claude Code · ' + device + '</title>', 1)
@@ -808,6 +808,24 @@ class Handler(HTTPHandler):
                                                   value.get('rows',32),value.get('cols',100),terminal=value.get('terminal'))
                 result = {k:result[k] for k in ('terminal','session','route')}
                 result['project'] = sessions.project_id(result['route'])
+            elif wb.NODE_STATE and url.path == '/api/cc-stream':
+                import cc_terminal
+                if self.headers.get('Upgrade') != 'weviar-cc-v1':
+                    self.reject_post(400, '需要终端连接升级')
+                    return
+                initial = cc_terminal.stream_start(project, value)
+                self.close_connection = True
+                self.send_response(101)
+                self.send_header('Connection', 'Upgrade')
+                self.send_header('Upgrade', 'weviar-cc-v1')
+                self.end_headers()
+                try:
+                    cc_terminal.stream_terminal(self.connection,project,value,initial)
+                except Exception:
+                    # After the upgrade an HTTP error would corrupt the stream.
+                    # Close without acknowledging or retrying an uncertain write.
+                    pass
+                return
             elif wb.NODE_STATE and url.path == '/api/cc-terminal':
                 import cc_terminal
                 result = cc_terminal.operate(project,value)
@@ -993,6 +1011,7 @@ class TLSConsoleServer(LoopbackServer):
     def process_request_thread(self, request, client_address):
         stream = request
         try:
+            request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             request.settimeout(10)
             stream = self.context.wrap_socket(request, server_side=True)
             stream.settimeout(75)

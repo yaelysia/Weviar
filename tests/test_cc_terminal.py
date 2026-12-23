@@ -158,6 +158,16 @@ class TerminalReattachment(unittest.TestCase):
     def command(self,action,**values):
         return cc.operate(self.project,dict(action=action,session=self.foreground,terminal=self.terminal,**values))
 
+    def test_stream_requires_original_foreground_even_if_pty_survives_resume(self):
+        self.reopen()
+        target=dict(session=self.foreground,terminal=self.terminal)
+        with patch.object(cc,'rpc',side_effect=self.screen):
+            frame,info=cc.stream_start(self.project,target)
+            self.assertEqual((frame['session'],info['pid']),(self.foreground,self.pid))
+            self.marker(self.pid,self.background,'interactive')
+            with self.assertRaises(ValueError):
+                cc.stream_start(self.project,target)
+
     def test_lost_switch_response_can_rediscover_but_never_forward_writes(self):
         self.reopen()
         self.marker(self.pid,self.background,'interactive')
@@ -406,7 +416,8 @@ class TerminalReattachment(unittest.TestCase):
         self.assertEqual(cc.run_event(info,'activity.json')['session'],self.background)
         frame={'screen':'─────\n❯\n─────'}
         with patch.object(cc,'rpc',return_value=frame):
-            result=cc.operate(self.project,dict(action='screen',terminal=self.terminal,session=self.foreground))
+            with patch.object(cc,'log_parts',side_effect=AssertionError('读屏不应扫描历史')):
+                result=cc.operate(self.project,dict(action='screen',terminal=self.terminal,session=self.foreground))
             self.assertEqual((result['session'],result['status']),(self.foreground,'busy'))
             self.assertFalse(cc.automatic_prompt(info,frame))
         self.assertEqual(wb.read(cc.record(self.route)),info)

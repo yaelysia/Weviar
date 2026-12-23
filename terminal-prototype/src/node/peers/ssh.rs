@@ -478,7 +478,12 @@ impl Peers {
             self.checked(&lock(&self.inner),id,&user,&generation)?;
             let mut command=argv[..argv.len()-2].to_vec();
             command.extend(["-o".into(),"StrictHostKeyChecking=yes".into(),"-T".into(),"-W".into(),format!("127.0.0.1:{}",descriptor.port),"peer".into()]);
-            (descriptor,Transport::Command{argv:command})
+            let profile=self.state.join("cc-routes").join(format!("{id}.json"));
+            let transport=if profile.is_file() && command.get(2).is_some_and(|p|
+                Path::new(p).parent()==Some(self.state.join("mesh").as_path())) {
+                Transport::Paired{argv:command,profile}
+            } else {Transport::Command{argv:command}};
+            (descriptor,transport)
         };
         let instance=descriptor.instance.clone();
         let proxy=Arc::new(Proxy::start(Config{descriptor,transport,listen:0})?);

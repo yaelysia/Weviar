@@ -292,8 +292,11 @@ def log_parts(project,sid,*,history_only=False):
             if identifier not in linked[1]:
                 continue
             append(file,identifier,stat,start,end,inherited)
-            ids=_message_ids(file,identifier,log_source(stat),end,stat.st_mtime_ns)
-            visit(target,child,snapshot,linked,inherited|ids)
+            # Ownership checks need the two handoff links, not every message UUID.
+            seen=inherited
+            if not history_only:
+                seen=inherited|_message_ids(file,identifier,log_source(stat),end,stat.st_mtime_ns)
+            visit(target,child,snapshot,linked,seen)
             start=end
         if not start or last_message>start:
             append(file,identifier,stat,start,stat.st_size,inherited)
@@ -611,12 +614,23 @@ def execution_marker(info, marker):
     return _parked_process(marker,parts[-1].sid)
 
 
+def screen_status(info):
+    """Display only. Never authorize input from this lightweight status."""
+    owner=foreground(info.get('pid'))
+    job=owner.get('parkedJobId')
+    if not job:
+        return owner.get('status')
+    if owner.get('sessionId')!=info['session'] or not marker_is_live(owner):
+        return None
+    return _parked_process(owner,None).get('status')
+
+
 def _parked_process(marker,sid):
     job=marker.get('parkedJobId')
     for path in marker_dir().glob('*.json'):
         other = wb.read(path,{})
         if (isinstance(other,dict) and other.get('kind')=='bg' and other.get('jobId')==job
-                and other.get('sessionId')==sid and other.get('cwd')==marker.get('cwd')
+                and (sid is None or other.get('sessionId')==sid) and other.get('cwd')==marker.get('cwd')
                 and path.stem==str(other.get('pid')) and marker_is_live(other)):
             return other
     return {}
@@ -1030,7 +1044,7 @@ def operate(project, value):
             return {**frame,'session':actual['session'],'project':sessions.project_id(actual['route']),
                     'quota_wait':waiting.get('after'),'quota_pending':bool(waiting.get('cursor')),
                     'quota_id':waiting.get('id'),'quota_review':bool(waiting and review),
-                    'status':execution_marker(actual,foreground(actual.get('pid'))).get('status')}
+                    'status':screen_status(actual)}
         if actual['session'] != info['session'] or actual['route'] != route:
             raise ValueError('Claude 已切换会话，请在当前终端中继续')
         if action == 'review-notification':
@@ -1070,6 +1084,82 @@ def operate(project, value):
                 return rpc('cc-stop', key)
             return _with_preview(actual,value,rpc('cc-write',key,data.encode()))
         raise ValueError('未知终端操作')
+
+
+def stream_start(project, value):
+    """Only attach to the exact running foreground selected by the browser."""
+    sid, key = value['session'], value['terminal']
+    frame = operate(project, dict(session=sid, terminal=key, action='screen'))
+    route = sessions.resolve(project, sid, require=True)
+    info = wb.read(record(route), {})
+    if (frame.get('ended') or frame.get('project') != project or frame.get('session') != sid
+            or info.get('session') != sid or info.get('terminal') != key or not bound_foreground(info)):
+        raise ValueError('终端已变化，请重新接回')
+    return frame, info
+
+
+def stream_terminal(sock, project, value, initial):
+    """One TLS owner. A slow write must not block reading already painted frames."""
+    from concurrent.futures import ThreadPoolExecutor
+    import select
+
+    frame, info = initial
+    sid, key = value['session'], value['terminal']
+    revision = frame['revision']
+    sock.settimeout(10)
+
+    def emit(**packet):
+        sock.sendall(json.dumps(packet, ensure_ascii=False, separators=(',', ':')).encode()+b'\n')
+
+    emit(ready=True, frame=frame)
+    seq, pending, writing = 0, b'', None
+    active_until = 0
+    heartbeat = time.monotonic()+10
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='cc-input') as worker:
+        while True:
+            now = time.monotonic()
+            if writing and writing.done():
+                if not writing.result().get('accepted'):
+                    return
+                emit(ack=seq)
+                writing = None
+            if now >= heartbeat:
+                if not bound_foreground(info) or wb.read(record(info['route']), {}) != info:
+                    return
+                emit(heartbeat=True)
+                heartbeat = now+10
+            if not writing and b'\n' in pending:
+                line, pending = pending.split(b'\n', 1)
+                item = json.loads(line)
+                if type(item.get('seq')) is not int or item['seq'] != seq+1:
+                    return
+                seq += 1
+                # Keep the normal lock, identity checks and input receipt for every write.
+                writing = worker.submit(operate, project, dict(
+                    session=sid, terminal=key, action='write', data=item['data']))
+                active_until = now+1.2
+            wait = .012 if writing or now < active_until else .15
+            if len(pending) >= 65536 and b'\n' not in pending:
+                return
+            if len(pending) >= 65536:
+                time.sleep(wait)
+            elif getattr(sock, 'pending', lambda: 0)() or select.select([sock], [], [], wait)[0]:
+                data = sock.recv(65536)
+                if not data:
+                    return
+                pending += data
+                if not writing:
+                    continue
+            frame = rpc('cc-screen', key, {'revision': revision})
+            if frame.get('ended'):
+                return
+            if frame.get('screen') is not None:
+                if (foreground(info['pid']).get('sessionId') != sid
+                        or wb.read(record(info['route']), {}) != info):
+                    return
+                revision = frame['revision']
+                frame['prompt_ready'] = prompt_ready(frame['screen'])
+                emit(frame=frame)
 
 
 def resume_limit(route, info):

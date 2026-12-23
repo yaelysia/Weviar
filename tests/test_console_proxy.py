@@ -105,6 +105,7 @@ class ConsoleProxyTest(unittest.TestCase):
     def test_wrong_origin_host_and_owner_routes_never_contact_backend(self):
         proxy=self.proxy()
         self.assertEqual(self.request(proxy,'*',method='OPTIONS')[0],400)
+        self.assertEqual(self.request(proxy,'/api/cc-stream')[0],400)
         for headers in ({'Origin':'http://foreign.invalid'},{'Host':'foreign.invalid'}):
             self.assertEqual(self.request(proxy,headers=headers)[0],403)
         for path in ('/mcp/session','/api/github-owner','/api/project-owner'):
@@ -151,6 +152,45 @@ while data:=s.recv(65536):
         self.assertEqual(self.request(proxy)[0],200)
         self.assertEqual(self.request(proxy)[0],200)
         self.assertEqual(self.server.handshakes,1)
+    def test_terminal_stream_through_pinned_proxy(self):
+        """Consecutive browser keys reach the same dashboard in order, with no retry on a gap."""
+        import cc_terminal as cc
+        self.server.RequestHandlerClass=dashboard.Handler
+        proxy=self.proxy()
+        target=dict(id='demo',session='session',terminal='pty')
+        initial=({'revision':1},{'pid':123,'route':'fixture'})
+        self.stack.enter_context(patch.object(dashboard.wb,'NODE_STATE',str(self.state)))
+        start=self.stack.enter_context(patch.object(cc,'stream_start',return_value=initial))
+        writes=self.stack.enter_context(patch.object(cc,'operate',return_value={'accepted':True}))
+        self.stack.enter_context(patch.object(cc,'rpc',return_value={'revision':1}))
+        host=proxy.url.split('//')[1]
+        with socket.create_connection(('127.0.0.1',int(host.split(':')[1])),timeout=5) as sock, sock.makefile('rb') as reader:
+            sock.sendall((f'GET /api/cc-stream HTTP/1.1\r\nHost: {host}\r\nOrigin: {proxy.url}\r\n'
+                          'Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
+                          'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n').encode())
+            self.assertIn(b'101',reader.readline())
+            while reader.readline() not in (b'',b'\r\n'):pass
+
+            def packet(**value):
+                body=json.dumps(value,separators=(',',':')).encode()
+                self.assertLess(len(body),126)
+                mask=os.urandom(4)
+                return bytes([129,128+len(body)])+mask+bytes(b^mask[i%4] for i,b in enumerate(body))
+
+            def receive():
+                kind,length=reader.read(2)
+                self.assertEqual(kind,129)
+                return json.loads(reader.read(length))
+
+            sock.sendall(packet(**target,csrf=dashboard.CSRF))
+            self.assertTrue(receive()['ready'])
+            start.assert_called_once_with('demo',target)
+            sock.sendall(packet(seq=1,data='中')+packet(seq=2,data='\x7f'))
+            self.assertEqual([receive()['ack'],receive()['ack']],[1,2])
+            sock.sendall(packet(seq=4,data='\r'))
+            self.assertEqual(reader.read(1),b'')
+            self.assertEqual([c.args[1]['data'] for c in writes.call_args_list],['中','\x7f'])
+
     def test_private_descriptor_has_no_key_and_rejects_replaced_file(self):
         value=wevia_console.read_descriptor(self.state)
         self.assertEqual(value['instance'],self.descriptor['instance'])

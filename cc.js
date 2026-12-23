@@ -18,7 +18,22 @@ function toast(text){$('error').textContent=text;$('error').hidden=!text}
 async function request(path,body){
     const options=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json',
         'X-Workspace-Token':document.querySelector('meta[name=workspace-token]').content},body:JSON.stringify(body)};
+    if(path==='/api/cc-terminal'){
+        options.priority='high';
+        // A delayed snapshot is disposable. Never time out and replay a write.
+        if(body?.action==='screen'&&body.revision!=null&&typeof AbortSignal.timeout==='function')
+            options.signal=AbortSignal.timeout(2200);
+    }
     const response=await fetch(path,options), value=await response.json();
+    const route=response.headers?.get?.('x-weviar-route');
+    if(path==='/api/cc-terminal'){
+        const name=keyStream?.ready?'实时连接':({mesh:'织域',proxy:'本机代理',direct:'SSH 直连'})[route];
+        if(name){
+            const tag=$('route-label')||node('small','',name);
+            if(!tag.id){tag.id='route-label';$('translation').before(tag)}
+            if(tag.textContent!==name)tag.textContent=name;
+        }else $('route-label')?.remove();
+    }
     if(!response.ok)throw Error(value.error||'请求失败');
     return value;
 }
@@ -42,6 +57,7 @@ $('copy-session').onclick=()=>copyValue($('copy-session'),chat?.session);
 function query(path,params){return path+'?'+new URLSearchParams(params)}
 function terminalApi(target,action,extra={}){return request('/api/cc-terminal',{...target,action,...extra})}
 function resetView(){
+    closeKeyStream();
     connecting=false;
     settingsTarget=null;
     $('quota-settings').close();
@@ -83,9 +99,10 @@ function showProject(id){
     $('project-path').title=p?.workspace||'';
     $('desktop-environment-path').textContent=p?.workspace||'';
 }
-async function selectProject(id,save=true){
+async function selectProject(id,save=true,skipHistory=false){
     resetView();showProject(id);restoreDraft();
-    if(save)saveLocation(null);await listHistory();
+    if(save)saveLocation(null);
+    if(!skipHistory)await listHistory();
 }
 async function refreshProjects(){
     const data=await request('/api/projects');projects=data.projects;
@@ -96,10 +113,10 @@ async function refreshProjects(){
     renderQuota(data.quota);
     return data.selected;
 }
-async function loadProjects(preferred=project,save=true){
+async function loadProjects(preferred=project,save=true,opening=false){
     const selected=await refreshProjects();
     const chosen=projects.find(p=>p.id===preferred)?.id||selected||projects[0]?.id||'';
-    await selectProject(chosen,save);
+    await selectProject(chosen,save,opening&&chosen===preferred);
 }
 async function followSession(id,sid,title,seq){
     if(!projects.some(p=>p.id===id))await refreshProjects();
@@ -109,10 +126,10 @@ async function followSession(id,sid,title,seq){
     showSessionId(sid);
     saveLocation(sid);
 }
-async function listHistory(){
+async function listHistory(force=true){
     const seq=++listing,id=project;
     if(!id){historyRows=[];renderHistory('');return}
-    const data=await request(query('/api/sessions',{id,refresh:'1'}));
+    const data=await request(query('/api/sessions',{id,refresh:force?'1':'0'}));
     if(seq!==listing||id!==project)return;
     historyRows=data.sessions;
     renderHistory(data.warning||(!historyRows.length?'暂无会话':''));
@@ -130,7 +147,7 @@ function sessionButton(row,detail=false,running=false){
             await selectProject(id);
             if(project!==id)return;
         }
-        if(!opened||opened.session!==row.session_id||opened.id!==id||running&&row.terminal!==opened.terminal)
+        if(!opened||keyStream?.uncertain||opened.session!==row.session_id||opened.id!==id||running&&row.terminal!==opened.terminal)
             await openSession(row.session_id,false,label,running?row:null);
     },'sidebar-session'+(selected?' active':''));
     b.title=[label,row.cwd,row.session_id].filter(Boolean).join('\n');
@@ -279,16 +296,22 @@ async function openSession(sid,fresh,title,running=null){
     }
     catch(e){
         if(seq===selection){connecting=false;if(chat)chat.disconnected=true;setStatus('接回失败');toast(e.message);setControls()}
+        if(seq===selection&&!historyRows.length)run(()=>listHistory(false))();
         return;
     }
     if(seq!==selection)return;
     connecting=false;
     opened={id:project,session:data.session,terminal:data.terminal};revision=null;
+    openKeyStream(opened);
     setStatus('正在就绪…');setControls();saveLocation(data.session);closeSidebar();
     showSessionId(data.session);
     refreshNotifications();
     refreshScreen();await resize();
-    if(seq===selection){$('message-input').focus();run(listHistory)();run(refreshRunning)()}
+    if(seq===selection){
+        $('message-input').focus();
+        run(()=>listHistory(false))();
+        run(refreshRunning)();
+    }
 }
 async function resize(){
     const target=opened;if(!target)return;
@@ -297,9 +320,84 @@ async function resize(){
     }
 }
 new ResizeObserver(run(resize)).observe($('terminal'));
+// An optional same-origin, account-bound stream. The regular terminal
+// remains usable on nodes without it. Only remote PTY frames are rendered.
+let keyStream;
+function closeKeyStream(){
+    const stream=keyStream;
+    keyStream=null;
+    stream?.socket.close();
+}
+function openKeyStream(target,retry=0){
+    if(!document.body.dataset.ccStream||typeof WebSocket==='undefined')return;
+    let socket;
+    try{socket=new WebSocket(new URL('/api/cc-stream',location.href.replace(/^http/,'ws')))}
+    catch{return}
+    const stream=keyStream={target,socket,seq:0,ack:0,ready:false};
+    socket.onopen=()=>socket.send(JSON.stringify({id:target.id,session:target.session,terminal:target.terminal,
+        csrf:document.querySelector('meta[name=workspace-token]').content}));
+    socket.onmessage=event=>{
+        if(opened!==target||keyStream!==stream){socket.close();return}
+        const value=JSON.parse(event.data);
+        if(value.ready){stream.ready=true;refreshScreen()}
+        if(value.frame)paintFrame(target,value.frame);
+        if(value.ack){
+            if(value.ack!==stream.ack+1){socket.close();return}
+            stream.ack=value.ack;
+            if(stream.ack===stream.seq){
+                stream.done?.();
+                stream.done=null;
+                stream.sending=null;
+            }
+            clearTimeout(stream.timer);
+            if(stream.done)stream.timer=setTimeout(()=>socket.close(),12000);
+        }
+    };
+    socket.onclose=()=>{
+        clearTimeout(stream.timer);
+        const wasReady=stream.ready;
+        stream.ready=false;
+        stream.done?.();stream.done=null;stream.sending=null;
+        if(opened!==target||keyStream!==stream)return;
+        if(stream.ack<stream.seq){
+            stream.uncertain=true;
+            toast('输入交付未确认，已暂停按键。请核对终端后重新接回。');
+        }else if(wasReady||retry<2){
+            setTimeout(()=>{
+                if(opened===target&&keyStream===stream)openKeyStream(target,wasReady?1:retry+1);
+            },wasReady||!retry?800:3000);
+        }
+        refreshScreen();
+    };
+}
+function streamInput(stream,data){
+    stream.lastKeyAt=performance.now();
+    if(data.length>2048){
+        for(let start=0;start<data.length;){
+            let end=Math.min(data.length,start+2048);
+            if(end<data.length&&/[\uD800-\uDBFF]/.test(data[end-1]))end--;
+            streamInput(stream,data.slice(start,end));start=end;
+        }
+        return stream.sending;
+    }
+    if(!stream.done){
+        stream.sending=new Promise(resolve=>{stream.done=resolve});
+        stream.timer=setTimeout(()=>stream.socket.close(),12000);
+    }
+    try{stream.socket.send(JSON.stringify({seq:++stream.seq,data}))}
+    catch{stream.socket.close()}
+    return stream.sending;
+}
 function write(data){
     const target=opened;if(!target||!data||connecting)return;
-    if(inputQueue?.target!==target)inputQueue={target,pending:[],sending:null,lastKeyAt:-Infinity};
+    if(keyStream?.target===target&&(keyStream.uncertain||
+       (keyStream.done&&keyStream.socket.readyState!==WebSocket.OPEN)))return;
+    if(keyStream?.target===target&&keyStream.ready&&keyStream.socket.readyState===WebSocket.OPEN
+        && !(inputQueue?.target===target&&inputQueue!==keyStream&&inputQueue.sending)){
+        inputQueue=keyStream;
+        return streamInput(keyStream,data);
+    }
+    if(inputQueue?.target!==target||inputQueue.socket)inputQueue={target,pending:[],sending:null,lastKeyAt:-Infinity};
     const queue=inputQueue;
     const now=performance.now(),afterPause=now-queue.lastKeyAt>200;
     queue.lastKeyAt=now;
@@ -325,9 +423,13 @@ function write(data){
 async function flushInput(queue){
     try{
         while(!connecting&&opened===queue.target&&queue.pending.length){
-            const {data,group,afterPause}=queue.pending.shift();
+            let {data,group,afterPause}=queue.pending.shift();
+            // One ordered terminal write for edits accumulated during the last
+            // round trip. Never combine Enter, shortcuts or bracketed pastes.
+            while(group && queue.pending[0]?.group && data.length+queue.pending[0].data.length<=2048)
+                data+=queue.pending.shift().data;
             const quiet=performance.now()-queue.lastKeyAt>48;
-            const preview=queue.pending.length===0 && (afterPause || quiet || (group && group!=='text'));
+            const preview=queue.pending.length===0 && (afterPause || quiet || group);
             const delivery=terminalApi(queue.target,'write',preview?{data,preview:revision}:{data});
             if(preview){
                 // Give the native TUI one paint, then read while the write
@@ -388,11 +490,17 @@ function paintFrame(target,frame){
 }
 async function pollScreen(){
     let target=opened;
+    if(keyStream&&keyStream.target!==target)closeKeyStream();
     const started=performance.now();
     readingScreen=true;screenRequested=false;nextScreenAt=Infinity;
     let delay=$('native-panel').inert?480:180;
     try{
+        if(keyStream?.ready&&started-keyStream.lastKeyAt<600&&started-keyStream.lastStatusAt<4000){
+            delay=650;
+            return;
+        }
         if(target&&!document.hidden){
+            if(keyStream?.ready)keyStream.lastStatusAt=started;
             const frame=await terminalApi(target,'screen',{revision});
             if(opened===target){
                 if(frame.binding_lost){
@@ -414,6 +522,7 @@ async function pollScreen(){
                     await followSession(frame.project,frame.session,'继续会话',selection);
                     if(opened!==target)return;
                     opened={...target,id:project,session:frame.session};target=opened;
+                    closeKeyStream();openKeyStream(target);
                     connecting=false;setControls();
                     revision=null;
                     run(listHistory)();run(refreshRunning)();refreshNotifications();
@@ -424,7 +533,8 @@ async function pollScreen(){
                 }else if(frame.revision===revision)observeFrame(frame);
             }
         }
-        if(performance.now()<inputUntil)delay=Math.max(0,32-(performance.now()-started));
+        if(keyStream?.ready)delay=1600;
+        else if(performance.now()<inputUntil)delay=Math.max(0,32-(performance.now()-started));
     }catch(e){if(target&&opened===target)setStatus(e.message)}
     finally{
         readingScreen=false;

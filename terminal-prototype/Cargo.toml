@@ -32,6 +32,8 @@ http-body-util = "0.1"
 bytes = "1"
 tokio = { version = "1", features = ["rt-multi-thread","net","time","sync","signal","macros","process","io-util","fs"] }
 tokio-stream = "0.1"
+tokio-websockets = { version = "0.13.3", features = ["server", "ring"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tower-service = "0.3"
 clap = { version = "4", features = ["derive"] }
 dunce = "1"
