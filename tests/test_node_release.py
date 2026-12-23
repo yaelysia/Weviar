@@ -21,6 +21,7 @@ script = Path(__file__).resolve().parents[1] / 'tools/build-node-release.py'
 spec = importlib.util.spec_from_file_location('build_node_release', script)
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
+network = release.network_components
 
 
 class NativePackageTest(unittest.TestCase):
@@ -58,18 +59,60 @@ class NativePackageTest(unittest.TestCase):
 
             def output(command, **kwargs):
                 if command == [str(binary), 'version']:
-                    return f'pigeons {release.PIGEONS_REVISION}\n'
+                    return f'pigeons {network.PIGEONS_REVISION}\n'
                 return real_output(command, **kwargs)
 
-            with patch.object(release, 'ROOT', root), patch.object(release, 'PIGEONS_COMMIT', revision), \
-                    patch.object(release, 'prepare_network_source', return_value=upstream), \
+            with patch.object(network, 'ROOT', root), patch.object(network, 'PIGEONS_COMMIT', revision), \
+                    patch.object(network, 'prepare_network_source', return_value=upstream), \
                     patch.object(subprocess, 'run', side_effect=run), \
                     patch.object(subprocess, 'check_output', side_effect=output):
-                release.build_pigeons(binaries, 'linux-x86_64')
+                network.build_pigeons(binaries, 'linux-x86_64')
             self.assertFalse(any('fetch' in command for command in commands))
             self.assertEqual((upstream / 'version.txt').read_text(), 'original\n')
             self.assertEqual((binaries / release.pigeons_name('linux-x86_64')).read_bytes(), b'synthetic CLI')
             self.assertEqual(list((root / 'output/pigeons').iterdir()), [])
+
+    def test_network_components_are_reused_only_intact_and_for_the_same_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, arch = Path(directory), 'linux-x86_64'
+            tool = root / 'tools/network_components.py'
+            for name in (*network.INJECTED, network.PIGEONS_PATCH, 'tools/network_components.py'):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(name, encoding='utf-8')
+            builds, passing = [], True
+
+            def compile_and_test(binaries, arch):
+                builds.append(arch)
+                (binaries / network.component_names(arch)[0]).write_bytes(b'resident transport')
+                if not passing:
+                    raise subprocess.CalledProcessError(101, 'cargo test')
+
+            def compile_cli(binaries, arch):
+                (binaries / network.pigeons_name(arch)).write_bytes(b'CLI')
+
+            with patch.object(network, 'ROOT', root), patch.object(network, '__file__', str(tool)), \
+                    patch.object(network, 'toolchain', return_value=('fixture',)), \
+                    patch.object(network, 'native_network_build', side_effect=compile_and_test), \
+                    patch.object(network, 'build_pigeons', side_effect=compile_cli):
+                resident, cli = network.prepare(arch)
+                self.assertEqual((resident.read_bytes(), cli.read_bytes()), (b'resident transport', b'CLI'))
+                network.prepare(arch)
+                self.assertEqual(len(builds), 1)
+                resident.write_bytes(b'damaged')
+                network.prepare(arch)
+                self.assertEqual(len(builds), 2)
+                self.assertEqual(resident.read_bytes(), b'resident transport')
+                for name in (*network.INJECTED, network.PIGEONS_PATCH, 'tools/network_components.py'):
+                    (root / name).write_text('edited', encoding='utf-8')
+                    network.prepare(arch)
+                self.assertEqual(len(builds), 8)
+                # A pair whose tests failed must never be packaged by a retry.
+                (root / 'tools/network-session.rs').write_text('broken', encoding='utf-8')
+                passing = False
+                for _ in range(2):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        network.prepare(arch)
+                self.assertEqual(len(builds), 10)
 
     @unittest.skipUnless(ARCH.startswith(('linux-', 'darwin-')), 'POSIX 构建主机')
     def test_native_package_then_wrong_architecture(self):

@@ -95,6 +95,13 @@ def smoke(release, target):
         subprocess.run([sys.executable, '-B', '-m', 'unittest', 'tests.test_ai_runtime'], check=True)
 
 
+def verify(release, target):
+    command = [sys.executable, '-B', 'tools/test-node-package.py', str(package_path(release, target)), '--require-rclone']
+    if target.startswith('linux-'):
+        command.append('--browser')
+    subprocess.run(command, check=True)
+
+
 def restore(release, target):
     package = package_path(release, target)
     windows = target.startswith('windows-')
@@ -119,6 +126,8 @@ def restore(release, target):
 
 
 def regress(release):
+    if '-alpha.' not in release['version']:
+        return  # A stable release waits for the complete regression instead.
     checks = alpha_checks(release)
     subprocess.run([sys.executable, '-B', '-m', 'unittest', 'tests.test_node_publish'], check=True)
     if 'updates' in checks or 'sftp' in checks:
@@ -280,7 +289,7 @@ def status(revision):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('plan', 'assets', 'smoke', 'restore', 'regress', 'status'))
+    parser.add_argument('action', choices=('plan', 'assets', 'smoke', 'restore', 'verify', 'regress', 'status'))
     parser.add_argument('--directory', type=Path, default=ROOT / 'output/publish')
     parser.add_argument('--target', choices=TARGETS)
     parser.add_argument('--revision', default='HEAD', help='Git revision to check with status (default: HEAD).')
@@ -299,7 +308,7 @@ def main():
     else:
         if not args.target:
             parser.error(f'{args.action} requires --target.')
-        {'smoke': smoke, 'restore': restore}[args.action](release, args.target)
+        {'smoke': smoke, 'restore': restore, 'verify': verify}[args.action](release, args.target)
 
 
 if __name__ == '__main__':

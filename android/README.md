@@ -212,7 +212,7 @@ python -B tools/check-android-apk.py \
 ./tests/android/MessageEntrySmoke.ps1 -AdbPath $AdbPath -Serial $AndroidSerial -PackageName org.weviar.android.smoke
 ```
 
-共享核心的 `examples/native_lab.rs` 是有界 JSON 行宿主，使用同一个核心。状态放在项目内独立目录，不导入真实用户名册。Windows 版本可从手动“节点与发行包验证”工作流的 `weviar-native-lab-windows-x86_64` artifact 获取，或在已有 Rust 环境构建：
+共享核心的 `examples/native_lab.rs` 是有界 JSON 行宿主，使用同一个核心。状态放在项目内独立目录，不导入真实用户名册。在已有 Rust 环境构建：
 
 ```sh
 cargo build --locked --manifest-path crates/weviar-core/Cargo.toml --features network --example native_lab

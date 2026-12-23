@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 
+from tests.ports import free_port
 from tests.test_native_http import NodeFixture
 
 
@@ -172,9 +173,7 @@ class MeshNode(NodeFixture):
             (self.home / name).symlink_to(shutil.which(name))
         key = self.home / 'sshd_ed25519'
         subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',str(key)], check=True)
-        with socket.socket() as bound:
-            bound.bind(('127.0.0.1',0))
-            ssh_port = bound.getsockname()[1]
+        ssh_port = free_port()
         import pwd
         owner = pwd.getpwuid(os.getuid()).pw_name
         # A rootless sshd accepts command/SFTP channels but cannot write login
@@ -602,12 +601,22 @@ class MeshTransportTest(unittest.TestCase):
                 if node is b:
                     # Keep the original reads alive long enough for a real SSH
                     # tail to finish. No path is preselected by the fixture.
+                    # The pace is even from the first byte: a burst would be
+                    # measured as capacity that the helper then "displaced".
                     tool.write_text(f'''#!{sys.executable}
-import os, sys
-args = sys.argv[1:]
-if args[0] == 'cat' and os.getenv('WEVIAR_RANGE_DOWNLOAD') == '1' and not os.getenv('WEVIAR_SPARE_RELAY'):
-    args.insert(1, '--bwlimit=3M')
-os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
+import os, subprocess, sys, time
+command = [{str(rclone)!r}, *sys.argv[1:]]
+if (sys.argv[1] != 'cat' or os.getenv('WEVIAR_RANGE_DOWNLOAD') != '1' or os.getenv('WEVIAR_SPARE_RELAY')):
+    os.execv(command[0], command)
+child = subprocess.Popen(command, stdout=subprocess.PIPE)
+due = time.monotonic()
+while data := child.stdout.read(1 << 16):
+    if not os.path.exists({str(routes / 'block-b-c')!r}):
+        due = max(due + 1 / 24, time.monotonic() - .5)
+        time.sleep(max(0, due - time.monotonic()))
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+sys.exit(child.wait())
 ''')
                     tool.chmod(0o700)
                 else:
@@ -744,8 +753,11 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             self.assertEqual(status()['mode'], 'segmented')
             offsets = attempts.read_text().splitlines()
             self.assertEqual(offsets.count('0'), 1)
-            self.assertEqual(set(map(int, offsets)), {0, 32 << 20, 64 << 20, 128 << 20},
-                             'resume at the first missing checksum part and keep the other sessions open')
+            # The interrupted sessions may have finished their first part already.
+            opened, resumed = {0, 64 << 20, 128 << 20}, {32 << 20, 96 << 20, 160 << 20}
+            offsets = set(map(int, offsets))
+            self.assertLessEqual(opened | {32 << 20}, offsets)
+            self.assertLessEqual(offsets, opened | resumed, 'resume at the first missing checksum part')
             # Only a managed range going through the real proxy records
             # download timing. A directory probe cannot supply this sample.
             hints = json.loads((b.state / 'mesh' / f'routes-{a.endpoint}.json').read_text())

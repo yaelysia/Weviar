@@ -89,6 +89,8 @@ class NativePeerTest(unittest.TestCase):
         self.assertEqual(len(self.rows('starts')), 3)
 
     def test_timeout_and_revocation_interrupt_a_pending_request(self):
+        # Start the peer first: the short limit must not count its startup.
+        self.assertEqual(self.request()[0], 200)
         with self.assertRaises(control.ConnectionLost):
             self.request('/api/directory', {'kind': 'block'}, timeout=0.3)
         (self.root / 'blocked').unlink(missing_ok=True)

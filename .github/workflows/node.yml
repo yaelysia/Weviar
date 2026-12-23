@@ -13,114 +13,47 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   RUSTUP_TOOLCHAIN: '1.100.1'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  # 缓存只由主线写入，PR 只读，避免各自存一份把仓库的 10 GB 额度挤满。
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/master' }}
+# 实验版只等 package。其余作业同时开始，在后台给出完整结论；正式版等全部通过。
 jobs:
-  native-core:
-    name: 原生成员与协议
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates/weviar-core -> target
-      - name: 验证历史签名、双向认证、撤权与直接连接
-        run: cargo test --locked --manifest-path crates/weviar-core/Cargo.toml --features network
-  native-lab-windows:
-    name: Windows 原生协议实验工具
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: windows-latest
-    timeout-minutes: 15
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_BUILD_JOBS: '4'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates/weviar-core -> target
-          key: windows-native-lab-dev
-      - name: 构建原生协议对照工具
-        run: cargo build --locked --manifest-path crates/weviar-core/Cargo.toml --features network --example native_lab --jobs 4
-      - uses: actions/upload-artifact@v4
-        with:
-          name: weviar-native-lab-windows-x86_64
-          path: crates/weviar-core/target/debug/examples/native_lab.exe
-          if-no-files-found: error
-          retention-days: 7
   release-plan:
+    name: 发行计划
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-22.04
+    timeout-minutes: 5
     outputs:
       channel: ${{ steps.release.outputs.channel }}
     steps:
       - uses: actions/checkout@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         with:
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         with:
           python-version: '3.12'
       - name: 验证主线版本变更
         id: release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         run: python -B tools/prepare-node-release.py plan
-  alpha-package:
-    name: 实验版安装包与冒烟（${{ matrix.arch }}）
-    needs: release-plan
-    if: needs.release-plan.outputs.channel == 'alpha'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            arch: linux-x86_64
-          - os: windows-latest
-            arch: windows-x86_64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+  checks:
+    name: 前端与发布脚本
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - uses: actions/setup-node@v4
-        if: runner.os == 'Linux'
         with:
           node-version: '24'
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: terminal-prototype -> target
-          shared-key: node-release-${{ matrix.arch }}
-      - uses: actions/cache@v4
-        with:
-          path: |
-            output/rclone/*.zip
-            output/rclone/${{ matrix.arch }}/COPYING
-          key: rclone-${{ matrix.arch }}-${{ hashFiles('tools/build-node-release.py') }}
-      - name: 构建实验版并验证实际 ZIP
-        run: python -B tools/prepare-node-release.py smoke --target ${{ matrix.arch }}
-      - uses: actions/upload-artifact@v7
-        with:
-          name: wevia-alpha-${{ matrix.arch }}
-          path: output/distribution/*/wevia-*.zip
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-      - name: 使用已构建的原生节点运行定向回归
-        if: runner.os == 'Linux'
-        run: python -B tools/prepare-node-release.py regress
-  git-compat:
-    name: Ubuntu 22.04 Git 2.34.1 派单
+      - name: 验证全部前端脚本与浏览器回归
+        run: python -B tools/test-ui.py
+      - name: 验证发行组装、发布规则与页面资源检查
+        run: python -B tools/test-node.py --group packaging
+  core:
+    name: 共享核心与中控 AI
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
@@ -130,42 +63,62 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: terminal-prototype -> target
-      - name: 构建同平台 Workbench CLI
-        run: cargo build --locked --manifest-path terminal-prototype/Cargo.toml --bin workbench
-      - name: 用发行版 Git 验证本地派单、项目上下文和历史对齐
+          workspaces: |
+            crates/weviar-core -> target
+            crates/weviar-agent -> target
+          save-if: ${{ env.SAVE_CACHE }}
+          cache-on-failure: true
+      - name: 验证历史签名、双向认证、撤权与直接连接
+        run: cargo test --locked --manifest-path crates/weviar-core/Cargo.toml --features network
+      - name: 在两台模拟路由器之后验证打洞直连
         run: |
+          sudo modprobe -a nft_chain_nat nft_masq sch_netem || true
+          command -v nft || sudo apt-get install -y -qq nftables
+          binary=$(cargo test --locked --manifest-path crates/weviar-core/Cargo.toml --features network --lib --no-run \
+            --message-format=json | jq -r 'select(.executable != null and .target.name == "weviar_core").executable')
+          for policy in accept drop; do bash tests/nat_lab.sh "$binary" "$policy"; done
+      - name: 验证中控 AI 的对话、工具与存档
+        run: cargo test --locked --manifest-path crates/weviar-agent/Cargo.toml
+  native:
+    name: 原生运行时（${{ matrix.arch }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [linux-x86_64, windows-x86_64]
+    runs-on: ${{ startsWith(matrix.arch, 'windows-') && 'windows-latest' || 'ubuntu-22.04' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: terminal-prototype -> target
+          shared-key: node-debug-${{ matrix.arch }}
+          save-if: ${{ env.SAVE_CACHE }}
+          cache-on-failure: true
+      - name: 编译并测试原生运行时
+        run: cargo test --locked --manifest-path terminal-prototype/Cargo.toml
+      - name: 用 Git 2.34.1 验证本地派单、项目上下文和历史对齐
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --manifest-path terminal-prototype/Cargo.toml --bin workbench
           docker run --rm -v "$PWD:/wevia:ro" -w /wevia \
             -e WEVIA_TEST_CODEX_PROVIDER=/wevia/terminal-prototype/target/debug/workbench \
             ubuntu:22.04 bash -ec '
               apt-get -qq -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update
               DEBIAN_FRONTEND=noninteractive apt-get -qq -o Acquire::Retries=2 install -y --no-install-recommends git python3
-              git --version
               test "$(git --version)" = "git version 2.34.1"
-              python3 -B -m unittest -v tests.test_codex_worktrees tests.test_codex_delegation
-              python3 -B -m unittest -v \
-                tests.test_git_history.GitHistoryCheck.test_batch_alignment_keeps_git_filters_and_literal_paths \
-                tests.test_git_history.GitHistoryCheck.test_alignment_checks_missing_gitlink_even_if_diff_ignores_submodules \
-                tests.test_git_history.GitHistoryCheck.test_alignment_rejects_path_under_redirected_worktree_directory \
-                tests.test_git_history.GitHistoryCheck.test_context_round_trip_preserves_exact_ref_names_and_upgrades_legacy_receipts \
-                tests.test_git_history.GitHistoryCheck.test_context_incremental_bundle_and_missing_receiver_base_retry \
-                tests.test_git_history.GitHistoryCheck.test_context_initializes_missing_repository_and_preserves_unborn_repositories \
-                tests.test_git_history.GitHistoryCheck.test_context_initialization_retries_and_respects_a_concurrent_repository \
-                tests.test_git_history.GitHistoryCheck.test_context_refuses_symbolic_destinations_without_moving_cloud_branches \
-                tests.test_git_history.GitHistoryCheck.test_context_export_rejects_changed_head_while_creating_bundle
+              python3 -B tools/test-node.py --group old-git
             '
-  node:
-    needs: [release-plan, alpha-package]
-    if: ${{ !cancelled() && needs.release-plan.result == 'success' && (needs.alpha-package.result == 'success' || needs.alpha-package.result == 'skipped') }}
+  package:
+    name: 安装包与冒烟（${{ matrix.arch }}）
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-22.04
-            arch: linux-x86_64
-          - os: windows-latest
-            arch: windows-x86_64
-    runs-on: ${{ matrix.os }}
+        arch: [linux-x86_64, windows-x86_64]
+    runs-on: ${{ startsWith(matrix.arch, 'windows-') && 'windows-latest' || 'ubuntu-22.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -176,12 +129,6 @@ jobs:
         if: runner.os == 'Linux'
         with:
           node-version: '24'
-      - name: 验证全部前端脚本与浏览器回归
-        if: runner.os == 'Linux'
-        run: python -B tools/test-ui.py
-      - name: 验证发行组装与页面资源检查
-        if: runner.os == 'Linux'
-        run: python -B -m unittest -v tests.test_node_release tests.test_node_package_assets tests.test_node_publish tests.test_network_bench
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
@@ -189,69 +136,96 @@ jobs:
         with:
           workspaces: terminal-prototype -> target
           shared-key: node-release-${{ matrix.arch }}
-      - name: 编译并测试原生运行时
-        run: cargo test --locked --manifest-path terminal-prototype/Cargo.toml
-      - name: 构建原生发行组件
-        if: needs.release-plan.outputs.channel != 'alpha'
-        run: cargo build --release --locked --manifest-path terminal-prototype/Cargo.toml
-      - uses: actions/download-artifact@v5
-        if: needs.release-plan.outputs.channel == 'alpha'
-        with:
-          name: wevia-alpha-${{ matrix.arch }}
-          path: output/distribution
-      - name: 复用同一实验版的原生组件
-        if: needs.release-plan.outputs.channel == 'alpha'
-        run: python -B tools/prepare-node-release.py restore --target ${{ matrix.arch }}
-      - name: 三节点离线入域、真实 SSH 和 SFTP 撤权
-        if: runner.os == 'Linux'
-        run: python -B -m unittest -v tests.test_native_mesh tests.test_mesh_project_sync
-      - name: 验证原生业务入口及兼容适配
-        run: python -B -m unittest -v tests.test_native_system tests.test_native_peer tests.test_native_codex tests.test_native_http tests.test_node_codex_dispatch tests.test_project_agents_mcp tests.test_github_events tests.test_skill_references tests.test_cc_terminal tests.test_cc_history_migration
-      - name: 验证审计修复的账户、输入、生命周期和磁盘索引
+          save-if: ${{ env.SAVE_CACHE }}
+      - name: 计算可复用构建输入的标识
+        id: keys
         shell: bash
-        run: |
-          binary=wevia
-          if [[ "$RUNNER_OS" == Windows ]]; then binary=wevia.exe; fi
-          export WEVIA_TEST_BINARY="$PWD/terminal-prototype/target/release/$binary"
-          python -B -m unittest -v tests.test_account_boundaries tests.test_console_backend tests.test_console_proxy tests.test_local_rpc_owner tests.test_windows_compat tests.test_input_delivery tests.test_agent_lifecycle tests.test_agent_scaling tests.test_cloud_ledger_queries tests.test_storage_lifetime tests.test_storage_disk
-      - name: 验证节点能力与更新流程
-        shell: bash
-        run: |
-          if [[ "$RUNNER_OS" != Windows ]]; then
-            export WEVIA_TEST_TERMINAL="$PWD/terminal-prototype/target/release/workbench-terminal"
-          fi
-          python -B -m unittest tests.test_wevia_manage tests.test_wevia_capabilities tests.test_wevia_update tests.test_node_routing.NodeRoutingTest.test_panel_exit_stops_node_and_receiver_preserves_receiver_settings tests.test_agent_component_update tests.test_agent_job tests.test_agent_probe tests.test_agent_recovery.RecoveryTest.test_native_rejected_handshake_ends_worker_and_keeps_input tests.test_agent_console.AgentConsoleTest.test_history_and_each_sdk_mutation_are_independent tests.test_agent_platform.AgentPlatformTest.test_windows_cache_leaves_nested_junction_target_intact
-      - name: 验证协作台输入与状态更新
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          python -B -m unittest tests.test_runtime_inputs tests.test_connection_recovery tests.test_cli_updates.LocalUpdateCheck
-          python -B -m unittest tests.test_session_drafts tests.test_performance.ViewPerformanceCheck
-      - name: 复用固定版本的 Rclone 下载资产
-        if: needs.release-plan.outputs.channel != 'alpha'
-        uses: actions/cache@v4
+        run: python -B tools/build-node-release.py --cache-keys >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: rclone
         with:
           path: |
             output/rclone/*.zip
             output/rclone/${{ matrix.arch }}/COPYING
-          key: rclone-${{ matrix.arch }}-${{ hashFiles('tools/build-node-release.py') }}
-      - name: 从本次构建生成 ZIP 并验证存储和原生入口
-        shell: python
-        env:
-          WEVIA_TARGET: ${{ matrix.arch }}
-          WEVIA_REUSE_PACKAGE: ${{ needs.release-plan.outputs.channel == 'alpha' }}
-        run: |
-          import json, os, subprocess, sys
-          from pathlib import Path
-          arch = os.environ['WEVIA_TARGET']
-          if os.environ['WEVIA_REUSE_PACKAGE'] != 'true':
-              subprocess.run([sys.executable, '-B', 'tools/build-node-release.py', '--build-native', '--platform', arch, '--with-rclone'], check=True)
-          release = json.loads(Path('wevia-release.json').read_text(encoding='utf-8'))
-          package = Path('output/distribution') / release['version'] / release['archives'][arch].format(**release)
-          checks = [sys.executable, '-B', 'tools/test-node-package.py', str(package), '--require-rclone']
-          if sys.platform.startswith('linux'):
-              checks.append('--browser')
-          subprocess.run(checks, check=True)
+          key: rclone-${{ steps.keys.outputs.rclone }}
+      # 网络组件很少改动，编译却占大半时间。源码、补丁、工具链和构建步骤都没变时直接复用，
+      # 只有通过自身测试的组件才会写入缓存。
+      - uses: actions/cache/restore@v4
+        id: components
+        with:
+          path: output/network-components
+          key: network-components-${{ steps.keys.outputs.components }}
+      - uses: actions/cache/restore@v4
+        id: dependencies
+        if: steps.components.outputs.cache-hit != 'true'
+        with:
+          path: |
+            output/network-pigeons-target/release/build/*
+            !output/network-pigeons-target/release/build/iroh-pigeons
+          key: network-dependencies-${{ steps.keys.outputs.dependencies }}
+      - name: 编译并测试网络组件
+        if: steps.components.outputs.cache-hit != 'true'
+        run: python -B tools/network_components.py
+      - uses: actions/cache/save@v4
+        if: env.SAVE_CACHE == 'true' && steps.components.outputs.cache-hit != 'true'
+        with:
+          path: output/network-components
+          key: network-components-${{ steps.keys.outputs.components }}
+      - uses: actions/cache/save@v4
+        if: >-
+          env.SAVE_CACHE == 'true' && steps.components.outputs.cache-hit != 'true' &&
+          steps.dependencies.outputs.cache-hit != 'true'
+        with:
+          path: |
+            output/network-pigeons-target/release/build/*
+            !output/network-pigeons-target/release/build/iroh-pigeons
+          key: network-dependencies-${{ steps.keys.outputs.dependencies }}
+      - name: 构建安装包并验证实际 ZIP
+        run: python -B tools/prepare-node-release.py smoke --target ${{ matrix.arch }}
+      - uses: actions/cache/save@v4
+        if: env.SAVE_CACHE == 'true' && steps.rclone.outputs.cache-hit != 'true'
+        with:
+          path: |
+            output/rclone/*.zip
+            output/rclone/${{ matrix.arch }}/COPYING
+          key: ${{ steps.rclone.outputs.cache-primary-key }}
+      - name: 运行实验版选定的定向回归
+        if: runner.os == 'Linux' && github.event_name == 'push'
+        run: python -B tools/prepare-node-release.py regress
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wevia-${{ matrix.arch }}
+          path: output/distribution/*/wevia-*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+  node:
+    name: 节点回归（${{ matrix.arch }}）
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [linux-x86_64, windows-x86_64]
+    runs-on: ${{ startsWith(matrix.arch, 'windows-') && 'windows-latest' || 'ubuntu-22.04' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable  # 更新测试要现编一个故障夹具。
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - uses: actions/download-artifact@v5
+        with:
+          name: wevia-${{ matrix.arch }}
+          path: output/distribution
+      - name: 取出同一安装包的原生组件
+        run: python -B tools/prepare-node-release.py restore --target ${{ matrix.arch }}
       - name: 确认 Windows 原生 SFTP 测试依赖
         if: runner.os == 'Windows'
         shell: pwsh
@@ -263,75 +237,24 @@ jobs:
           if (!(Test-Path -LiteralPath $server)) {
             throw 'Windows OpenSSH Server did not provide sftp-server.exe'
           }
-      - name: 使用发行版 Rclone 验证存储、成员传输和旧连接兼容
-        shell: python
-        env:
-          WEVIA_TARGET: ${{ matrix.arch }}
-        run: |
-          import os, subprocess, sys
-          from pathlib import Path
-          binary_dir = Path('output/rclone', os.environ['WEVIA_TARGET']).resolve()
-          binary = binary_dir / ('rclone.exe' if os.name == 'nt' else 'rclone')
-          if not binary.is_file():
-              raise RuntimeError(f'发行版 Rclone 未就绪：{binary}')
-          os.environ['PATH'] = str(binary_dir) + os.pathsep + os.environ['PATH']
-          os.environ['WEVIA_TEST_LIFETIME_RCLONE'] = str(binary)
-          os.environ['WEVIA_TEST_BINARY'] = str(Path('terminal-prototype/target/release',
-              'wevia.exe' if os.name == 'nt' else 'wevia').resolve())
-          subprocess.run([sys.executable, '-B', '-m', 'unittest', '-v',
-                          'tests.test_storage_lifetime.LifetimeTest.test_distribution_rclone_keeps_lifetime_after_worker_crash'], check=True)
-          subprocess.run([sys.executable, '-B', '-m', 'unittest', 'tests.test_storage_browse',
-                          'tests.test_storage_metadata', 'tests.test_wevia_storage',
-                          'tests.test_node_performance',
-                          'tests.test_native_copy_concurrency', 'tests.test_native_mesh.ProjectStoragePathsTest'], check=True)
-          if os.name == 'nt':
-              subprocess.run([sys.executable, '-B', '-m', 'unittest', '-v',
-                              'tests.test_dispatch_d0.WindowsNativeStreamTest'], check=True)
-          if os.name == 'posix':
-              os.environ['WEVIA_TEST_PAIRED_RCLONE'] = str(binary_dir / 'rclone')
-              subprocess.run([sys.executable, '-B', '-m', 'unittest',
-                              'tests.test_native_http.NativeHttpTest.test_native_node_browses_and_copies_paired_sftp_bytes',
-                              'tests.test_dispatch_d0'], check=True)
-              if sys.platform.startswith('linux'):
-                  subprocess.run([sys.executable, '-B', '-m', 'unittest', '-v',
-                                  'tests.test_native_mesh.MeshTransportTest.test_member_storage_pool_copy_and_retirement',
-                                  'tests.test_native_mesh.MeshTransportTest.test_managed_archive_and_forwarded_sftp_keep_owner_leases',
-                                  'tests.test_native_mesh.MeshTransportTest.test_segmented_transfer_recovers_through_member_relay',
-                                  'tests.test_native_mesh.MeshTransportTest.test_third_party_copy_is_owned_by_destination_and_retry_keeps_job',
-                                  'tests.test_native_mesh.MeshTransportTest.test_remote_cloud_discovery_reads_dispatch_and_owner_ledger',
-                                  'tests.test_native_mesh.MeshTransportTest.test_member_update_uses_one_download_and_offline_install_with_rollback'], check=True)
-      - name: 保存本次验收包（非正式发布）
-        if: success() && needs.release-plan.outputs.channel != 'alpha'
-        uses: actions/upload-artifact@v7
-        with:
-          name: wevia-${{ matrix.arch }}
-          path: output/distribution/*/wevia-*.zip
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+      - name: 验证安装包的页面、存储、终端和更新
+        run: python -B tools/prepare-node-release.py verify --target ${{ matrix.arch }}
+      - name: 并行运行节点回归
+        if: ${{ !cancelled() }}
+        run: python -B tools/test-node.py
   publish-alpha:
     name: 发布实验版
-    needs: [release-plan, alpha-package]
+    needs: [release-plan, package]
     if: needs.release-plan.outputs.channel == 'alpha'
     permissions:
       contents: write
       actions: read
     uses: ./.github/workflows/publish-node.yml
-    with:
-      artifact-pattern: wevia-alpha-*
   publish:
     name: 发布已验收的正式版本
-    needs: [release-plan, node, git-compat, native-core]
-    # A stable build skips alpha-package, an indirect dependency via node.
-    # Check every required result explicitly instead of inheriting that skip.
-    if: >-
-      ${{ !cancelled() && needs.release-plan.result == 'success' &&
-          needs.release-plan.outputs.channel == 'stable' &&
-          needs.node.result == 'success' && needs.git-compat.result == 'success' &&
-          needs.native-core.result == 'success' }}
+    needs: [release-plan, checks, core, native, package, node]
+    if: needs.release-plan.outputs.channel == 'stable'
     permissions:
       contents: write
       actions: read
     uses: ./.github/workflows/publish-node.yml
-    with:
-      artifact-pattern: wevia-*

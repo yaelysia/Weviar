@@ -1,3 +1,4 @@
+import getpass
 import os
 from concurrent.futures import Future
 from pathlib import Path
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import wevia_codex_probe as probe
+import wevia_console
 import workbench_node
 
 
@@ -61,10 +63,12 @@ class ProbeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             node = workbench_node.Node(Path(temp), restore=False)
             try:
+                console = {'app': workbench_node.capabilities.CAPABILITIES[workbench_node.capabilities.CLAUDE]['application'],
+                           'owner': getpass.getuser(), 'version': workbench_node.VERSION, 'root': str(workbench_node.ROOT)}
                 with patch.object(probe, 'ready', side_effect=PermissionError('Codex process group')), \
                         patch.object(workbench_node, 'TERMINAL_PROGRAM', Path(sys.executable)), \
                         patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)), \
-                        patch.object(workbench_node.capabilities, 'component_ready', return_value=True):
+                        patch.object(wevia_console, 'health', side_effect=lambda state, **_: {**console, 'state': str(state)}):
                     self.assertEqual(node.detect_agents(), (False, True, True))
             finally:
                 node.executor.shutdown()
