@@ -1055,6 +1055,10 @@ async function exerciseCodex() {
     const panel={local:{name:'fixture',platform:'linux',version:'1',running:true,ssh_account:'test',capabilities:caps},csrf:'fixture',directory:[],
         peers:[{endpoint,connection:'remote',ssh_user:'other',last_checked:new Date().toISOString(),name:'old',result:{node:{platform:'linux',capabilities:[]}}}]};
     const thread={thread_id:'01234567-89ab-cdef-0123-456789abcdef',workspace:'/fixture',title:'<b>原生会话</b>',updated_at:Date.now()/1000};
+    // Use yesterday at local noon. Subtracting 25 hours crosses two dates just after midnight.
+    const yesterday = new Date(thread.updated_at * 1000);
+    yesterday.setHours(12, 0, 0, 0);
+    yesterday.setDate(yesterday.getDate() - 1);
     const local='a'.repeat(64), member={endpoint:local,member:'self',incarnation:'current',local:true,name:'Desk'};
     const device={...member,device_id:local,device_name:'Desk',available:true};
     panel.mesh={domain:'mesh',members:[member,{endpoint,member:'other',incarnation:'remote',name:'old',applied:true}]};
@@ -1073,7 +1077,7 @@ async function exerciseCodex() {
             if(p.id==='agent.codex.sessions'){
                 if(holdList)await new Promise(resolve=>{releaseList=resolve;});
                 data={owner_account:'test',sessions:a.archived?[{...thread,thread_id:'gone',title:'已归档的会话'}]:a.query?[{...thread,thread_id:'body',title:'正文里匹配'}]:
-                    [thread,{...thread,thread_id:'other',title:'另一个会话',updated_at:thread.updated_at-90000}],next_cursor:null};
+                    [thread,{...thread,thread_id:'other',title:'另一个会话',updated_at:yesterday.getTime()/1000}],next_cursor:null};
             }
             if(p.id==='agent.codex.models') {
                 if(releaseModels===null)await new Promise(resolve=>{releaseModels=resolve;});

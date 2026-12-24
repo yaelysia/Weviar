@@ -74,9 +74,10 @@ class NativePackageTest(unittest.TestCase):
 
     def test_network_components_are_reused_only_intact_and_for_the_same_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
-            root, arch = Path(directory), 'linux-x86_64'
+            root, arch = Path(directory).resolve(), 'linux-x86_64'
             tool = root / 'tools/network_components.py'
-            for name in (*network.INJECTED, network.PIGEONS_PATCH, 'tools/network_components.py'):
+            inputs = (*network.INJECTED, network.PIGEONS_PATCH, 'tools/network_components.py')
+            for name in inputs:
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text(name, encoding='utf-8')
             builds, passing = [], True
@@ -102,17 +103,17 @@ class NativePackageTest(unittest.TestCase):
                 network.prepare(arch)
                 self.assertEqual(len(builds), 2)
                 self.assertEqual(resident.read_bytes(), b'resident transport')
-                for name in (*network.INJECTED, network.PIGEONS_PATCH, 'tools/network_components.py'):
+                for expected, name in enumerate(inputs, start=3):
                     (root / name).write_text('edited', encoding='utf-8')
                     network.prepare(arch)
-                self.assertEqual(len(builds), 8)
+                    self.assertEqual(len(builds), expected, name)
                 # A pair whose tests failed must never be packaged by a retry.
                 (root / 'tools/network-session.rs').write_text('broken', encoding='utf-8')
                 passing = False
                 for _ in range(2):
                     with self.assertRaises(subprocess.CalledProcessError):
                         network.prepare(arch)
-                self.assertEqual(len(builds), 10)
+                self.assertEqual(len(builds), 2 + len(inputs) + 2)
 
     @unittest.skipUnless(ARCH.startswith(('linux-', 'darwin-')), 'POSIX 构建主机')
     def test_native_package_then_wrong_architecture(self):

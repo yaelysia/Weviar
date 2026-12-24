@@ -149,7 +149,7 @@ def regress(release):
         if not result.wasSuccessful() or result.skipped:
             raise RuntimeError('Every selected alpha regression must run and pass.')
     if 'ui' in checks:
-        subprocess.run(['node', '--test', '--test-name-pattern', '中控 AI', 'tests/test_console_ui.cjs'], check=True)
+        subprocess.run(['node', '--test', '--test-name-pattern', '^中控', 'tests/test_console_ui.cjs'], check=True)
         subprocess.run(['node', '--test', '--test-name-pattern', 'storage explorer uses', 'tests/test_storage_ui.cjs'], check=True)
 
 
