@@ -230,6 +230,12 @@ fn run(args: &[String]) -> io::Result<i32> {
         println!("{USAGE}");
         return Ok(0);
     }
+    if let [op, query] = args {
+        if op == "terminal-rpc" && query == "version" {
+            println!("{}", workbench_terminal_prototype::terminal_agent::PROTOCOL);
+            return Ok(0);
+        }
+    }
     if let [op] = args {
         if op == "terminal-rpc" {
             workbench_terminal_prototype::terminal_agent::cli().map_err(io::Error::other)?;

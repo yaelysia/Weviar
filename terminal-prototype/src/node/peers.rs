@@ -18,6 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 mod ssh;
+pub(super) use ssh::{Lost, Plan};
 mod telemetry;
 pub use telemetry::valid_resources;
 pub type SshFactory = Arc<dyn Fn(&str, &str) -> Result<Vec<String>> + Send + Sync>;

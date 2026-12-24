@@ -315,7 +315,9 @@ def verify_m2_execution(mcp, root, upgrade):
              else "printf stdout; printf stderr >&2; exit 7")
     result = mcp('run_command', {'device': 'local', 'cwd': str(root), 'command': short})
     assert result['exit_code'] == 7 and result['stdout'] == 'stdout' and result['stderr'] == 'stderr', result
-    assert not result['success'] and result['phase'] == 'error', result
+    assert result['phase'] == 'error' and 'stdout_truncated' not in result, result
+    full = mcp('run_command', {'device': 'local', 'command': 'exit 0', 'detail': 'full'})
+    assert full['success'] and full['stdout'] == '' and full['stdout_bytes'] == 0 and full['device'], full
     truncated = mcp('run_command', {'device': 'local', 'command': (
         "[Console]::Out.Write('abcdef')" if windows else 'printf abcdef'), 'output_limit': 3})
     assert truncated['stdout'] == 'abc' and truncated['stdout_truncated'], truncated

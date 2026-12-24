@@ -597,7 +597,8 @@ class TerminalReattachment(unittest.TestCase):
             frame['screen']='─────\n❯\n─────'
             with self.assertRaisesRegex(RuntimeError,'lost acknowledgement'):offer()
             store=github_events.Store(wb.STATE)
-            self.assertEqual(store.owner_status(task)['unconfirmed'],1)
+            # Both events were waiting for this prompt, so one message has them.
+            self.assertEqual(store.owner_status(task)['unconfirmed'],2)
             self.assertIsNone(store.claim(self.route,self.foreground))
             self.append_native(writes[0],type='assistant')
             self.append_native(writes[0],isSidechain=True)
@@ -605,12 +606,14 @@ class TerminalReattachment(unittest.TestCase):
             self.assertEqual(store.owner_status(task)['delivered'],0)
             self.append_native(writes[0])
             offer()
-            self.assertEqual(store.owner_status(task)['delivered'],1)
+            self.assertEqual(store.owner_status(task)['delivered'],2)
+            store.accept('test/repo',cfg,str(uuid.uuid4()),'issues',{'action':'opened','issue':{'number':3}})
             stale,=store.native_heads()
             store.owner_cancel(task)
             cc.offer_native_event(store,stale)
             self.assertEqual(len(writes),1)
-            self.assertEqual(json.loads(writes[0].split('\n',1)[1])['issue']['number'],1)
+            notice,=json.loads(writes[0].split('\n',1)[1])['notices']
+            self.assertEqual([event['issue']['number'] for event in notice['events']],[1,2])
 
     def test_cli_only_history_can_subscribe_without_a_console_or_running_terminal(self):
         sid=str(uuid.uuid4())
@@ -749,8 +752,7 @@ class TerminalReattachment(unittest.TestCase):
         wb.bridge.save(wb.STATE/github_events.CONFIG,{'example/project':cfg})
         store=github_events.Store(wb.STATE)
         self.watch=store.submit(self.route,self.foreground,dict(repo='example/project',event='issues',mode='continuous'))['taskId']
-        for i in range(count):
-            store.accept('example/project',cfg,str(uuid.uuid4()),'issues',{'action':'opened','issue':{'number':i+1}})
+        self.arrive(*range(1,count+1))
         self.sent=[]
         def rpc(action,key,data=None):
             self.assertEqual(key,self.terminal)
@@ -762,6 +764,12 @@ class TerminalReattachment(unittest.TestCase):
         self.addCleanup(mock.stop)
         return store
 
+    def arrive(self, *numbers):
+        store=github_events.Store(wb.STATE)
+        for number in numbers:
+            store.accept('example/project',store.config('example/project'),str(uuid.uuid4()),'issues',
+                         {'action':'opened','issue':{'number':number}})
+
     def tick(self, when):
         with patch.object(cc.time,'time',return_value=when):
             store=github_events.Store(wb.STATE)
@@ -772,7 +780,7 @@ class TerminalReattachment(unittest.TestCase):
             terminal=self.terminal,sequence=entry['sequence'],attempt=entry['attempt'],decision=decision))['status']
 
     def test_quota_attempt_no_receipt_unblocks_and_stale_cancel_cannot_cancel_next(self):
-        store=self.delivery_fixture(2)
+        store=self.delivery_fixture()
         info=wb.read(cc.record(self.route))
         wb.bridge.save(self.run/'limit.json',dict(id='first',session=self.foreground,at=1))
         wb.bridge.save(self.run/'waiting.json',dict(id='first',after=2,prompt='继续',cursor=cc.input_cursor(info),attempted_at=3))
@@ -786,6 +794,7 @@ class TerminalReattachment(unittest.TestCase):
         self.assertEqual(len(self.sent),1)
         self.append_native(self.sent[0])
         self.tick(67)
+        self.arrive(2)
         wb.bridge.save(self.run/'limit.json',dict(id='second',session=self.foreground,at=68))
         wb.bridge.save(self.run/'waiting.json',dict(id='second',after=69,prompt='继续',cursor=cc.input_cursor(info),attempted_at=69))
         with self.assertRaisesRegex(ValueError,'已变化'):
@@ -799,8 +808,9 @@ class TerminalReattachment(unittest.TestCase):
         self.assertEqual(store.owner_status(self.watch)['delivered'],1)
 
     def test_malformed_log_does_not_hide_receipt_and_retry_rechecks_before_writing(self):
-        store=self.delivery_fixture(2)
+        store=self.delivery_fixture()
         self.tick(100)
+        self.arrive(2)
         self.append_native('',message={'content':[None]})
         self.append_native(self.sent[0])
         with patch('sys.stderr') as err:
@@ -818,10 +828,11 @@ class TerminalReattachment(unittest.TestCase):
         self.assertEqual(store.owner_status(self.watch)['delivered'],2)
 
     def test_managed_claim_requires_original_receipt_and_does_not_replay(self):
-        store=self.delivery_fixture(3)
+        store=self.delivery_fixture(0)
         with patch('remote_session.session_paths',return_value=(None,None,self.run)), \
                 patch('remote_session.alive',return_value=False),patch.object(wb,'rpc') as rpc:
             for i in range(2):
+                self.arrive(i+1)
                 event=store.claim(self.route,self.foreground)
                 key=github_events.message_id(event)
                 receipt={'delivery_state':'confirmed','session_id':self.foreground if not i else self.background}
@@ -831,6 +842,7 @@ class TerminalReattachment(unittest.TestCase):
         self.assertEqual(self.sent,[])
         self.assertEqual(store.owner_status(self.watch)['delivered'],1)
         self.assertEqual(store.notification_status(self.route,self.foreground)['count'],1)
+        self.arrive(3)
         self.tick(103)
         self.assertEqual(len(self.sent),1)
         self.assertEqual(json.loads(self.sent[0].split('\n',1)[1])['issue']['number'],3)
@@ -867,8 +879,9 @@ class TerminalReattachment(unittest.TestCase):
         self.assertEqual(self.sent,[])
 
     def test_timeout_frees_next_event_and_late_receipt_clears_review_without_replay(self):
-        store=self.delivery_fixture(2)
+        store=self.delivery_fixture()
         self.tick(100)
+        self.arrive(2)
         self.tick(159)
         self.assertEqual(store.owner_status(self.watch)['unconfirmed'],1)
         self.assertEqual(len(self.sent),1)
@@ -906,9 +919,50 @@ class TerminalReattachment(unittest.TestCase):
         self.assertEqual(self.review(current,'retry'),'sent')
         self.assertEqual(self.sent,[self.sent[0]]*2)
 
-    def test_skip_only_one_review_and_cancel_invalidates_remaining_actions(self):
+    def test_combined_notice_is_retried_and_confirmed_as_the_same_message(self):
         store=self.delivery_fixture(2)
         self.tick(100)
+        self.tick(160)
+        entry,=store.notification_status(self.route,self.foreground)['reviews']
+        self.assertEqual(entry['merged'],1)
+        self.arrive(3)
+        with patch.object(cc.time,'time',return_value=200):
+            self.assertEqual(self.review(entry,'retry'),'unconfirmed')
+        self.assertEqual(self.sent,[self.sent[0]]*2)
+        self.append_native(self.sent[1])
+        self.tick(201)
+        self.tick(202)
+        record=store.owner_status(self.watch)
+        self.assertEqual((record['delivered'],record['unconfirmed'],len(self.sent)),(2,1,3))
+        rows=[row for _,rows in cc._forward_rows(cc.log_parts(self.route,self.foreground),0) for row in rows]
+        self.assertEqual(rows[-1]['kind'],'github')
+
+    def test_task_notice_reaches_a_session_known_only_by_its_log(self):
+        store=self.delivery_fixture(0)
+        sid=str(uuid.uuid4())
+        (self.log/(sid+'.jsonl')).write_text(json.dumps(dict(type='user',sessionId=sid,uuid=str(uuid.uuid4()),
+            cwd=str(self.workspace),message={'content':'命令行会话'}))+'\n',encoding='utf-8')
+        for invalid in (str(uuid.uuid4()),'not-a-session',None):
+            with self.subTest(invalid=invalid),self.assertRaises(ValueError):
+                dashboard.github_owner_operation('task_session',{'session':invalid})
+        self.assertEqual(dashboard.github_owner_operation('task_session',{'session':sid}),{'session':sid})
+        route=cc.sessions.runtime(self.project,sid)
+        event={'task':{'kind':'command','id':'e'*32},'command':'make test','phase':'complete','exit_code':0,'seconds':61}
+        for _ in range(2):  # the node repeats a submission whose answer was lost
+            dashboard.github_owner_operation('task_notice',{'session':sid,'note':'继续发布','event':event})
+        self.tick(100)
+        self.assertEqual(self.sent,[])
+        self.marker(self.pid,sid,'interactive')
+        wb.bridge.save(cc.record(route),{**self.info,'route':route,'session':sid,'pid':self.pid})
+        self.tick(101)
+        notice=json.loads(self.sent[0].split('\n',1)[1])
+        self.assertEqual((notice['note'],notice['seconds'],notice['task']['id']),('继续发布',61,'e'*32))
+        self.assertEqual(len([row for row in store.native_heads() if row['session']==sid]),1)
+
+    def test_skip_only_one_review_and_cancel_invalidates_remaining_actions(self):
+        store=self.delivery_fixture()
+        self.tick(100)
+        self.arrive(2)
         self.tick(160)
         first,=store.notification_status(self.route,self.foreground)['reviews']
         self.assertEqual(self.review(first,'check'),'review')

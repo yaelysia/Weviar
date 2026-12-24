@@ -195,10 +195,20 @@ function copyButton(label,text){
     b.title=label;b.setAttribute('aria-label',label);b.append(icon('copy'));return b;
 }
 function notificationElement(text){
-    if(!text.startsWith('GitHub 事件通知。'))return;
+    if(!text.startsWith('GitHub 事件通知。')&&!text.startsWith('织域通知。'))return;
     let entry;
     try{entry=JSON.parse(text.slice(text.indexOf('\n')+1))}catch{return}
-    if(!entry?.watch_id||!entry.delivery_id||typeof entry.repo!=='string'||typeof entry.event!=='string')return;
+    const task=value=>typeof value?.task==='object'&&value.task,github=value=>typeof value?.repo==='string'&&typeof value.event==='string';
+    if(Array.isArray(entry?.notices)){
+        const labels=entry.notices.flatMap(item=>task(item)?[eventLabel(item)]:
+            github(item)&&Array.isArray(item.events)?item.events.map(event=>eventLabel({...event,repo:item.repo,event:item.event})):[]);
+        if(!labels.length)return;
+        const box=node('div','native-notice'),list=node('details');
+        list.append(node('summary','','通知 · 合并 '+labels.length+' 条'),...labels.map(label=>node('div','',label)));
+        box.append(list);return box;
+    }
+    if(task(entry))return node('div','native-notice',eventLabel(entry));
+    if(!entry?.watch_id||!entry.delivery_id||!github(entry))return;
     return node('div','native-notice','GitHub · '+eventLabel(entry));
 }
 function appendTool(fragment,item){

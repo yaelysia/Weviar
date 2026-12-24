@@ -321,6 +321,11 @@ class NodeFixture:
                             result = store.owner_status(receipt['taskId'])
                         else:
                             result = {'error': 'invalid session'}
+                    elif operation in ('task_session', 'task_notice'):
+                        valid = args['session'] == 'synthetic-session'
+                        result = {'session': args['session']} if valid else {'error': 'invalid session'}
+                        if valid and operation == 'task_notice':
+                            store.notify('fixture-session', args['session'], args['event']['task']['id'], args['note'], args['event'])
                     elif operation == 'cancel':
                         result = {'accepted': True, 'record': store.owner_cancel(args['task_id'])}
                     elif operation == 'list':
@@ -429,7 +434,19 @@ if '    HostName ' + 'b' * 64 not in config or '    User ' + owner not in config
             target_env['WORKBENCH_CODEX'] = str(target.home / 'codex')
         helper = str(target.home / '.local/share/claude-workbench/bin/workbench')
         forward += (f"target_env = {{**os.environ, **{target_env!r}}}\n"
-                    f"if sys.argv[-1].endswith(' terminal-rpc'):\n    os.execve({helper!r}, [{helper!r}, 'terminal-rpc'], target_env)\n"
+                    f"helper = {helper!r}\n"
+                    "if sys.argv[-1].endswith(' terminal-rpc'):\n"
+                    "    import subprocess, tempfile\n"
+                    "    request = tempfile.TemporaryFile()\n"
+                    "    request.write(sys.stdin.buffer.read())\n"
+                    "    request.seek(0)\n"
+                    "    drop = Path(__file__).with_suffix('.drop')\n"
+                    "    if drop.exists():  # the connection breaks after the request was executed\n"
+                    "        drop.unlink()\n"
+                    "        subprocess.run([helper, 'terminal-rpc'], stdin=request, stdout=subprocess.DEVNULL, env=target_env)\n"
+                    "        sys.exit(255)\n"
+                    "    os.dup2(request.fileno(), 0)\n"
+                    "    os.execve(helper, [helper, 'terminal-rpc'], target_env)\n"
                     "if sys.argv[-1] == \"printf raw-fixture; exit 6\":\n"
                     "    os.execve('/bin/sh', ['/bin/sh', '-c', sys.argv[-1]], target_env)\n")
         if sftp_server:
@@ -1300,8 +1317,9 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         binding = {'device': device, 'connection': connection}
         short = self.mcp('run_command', {**binding, 'cwd': str(target.home),
                          'command': "printf 'out'; printf 'err' >&2; exit 7"})
-        self.assertEqual((short['exit_code'], short['stdout'], short['stderr']), (7, 'out', 'err'))
-        self.assertEqual(short['device'], device)
+        self.assertEqual(short, {'phase': 'error', 'exit_code': 7, 'stdout': 'out', 'stderr': 'err'})
+        full = self.mcp('run_command', {**binding, 'command': 'exit 0', 'detail': 'full'})
+        self.assertEqual((full['device'], full['connection'], full['stdout'], full['stdout_truncated']), (device, connection, '', False))
         raw = self.mcp('run_command', {**binding, 'shell': 'ssh', 'command': 'printf raw-fixture; exit 6'})
         self.assertEqual((raw['exit_code'], raw['stdout']), (6, 'raw-fixture'))
         self.assertIn('error', self.mcp('run_command', {'device': device, 'connection': 'stale',
@@ -1382,6 +1400,65 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         finally:
             gate.touch()
             target.mcp('cancel_task', {'task': task})
+
+    @unittest.skipUnless(os.name == 'posix', 'Unix account-local test transport')
+    def test_commands_report_back_after_lost_replies_and_a_node_restart(self):
+        import uuid
+        from wevia_platform import ARCH
+        target = NodeFixture()
+        target.prepare(self.addCleanup)
+        target.start_terminal_fixture()
+        self.start_terminal_fixture()
+        worker = self.app / 'terminal-bin' / ARCH / 'workbench'
+        worker.parent.mkdir(parents=True)
+        shutil.copy2(self.home / '.local/share/claude-workbench/bin/workbench', worker)
+        self.serve_agent_component()
+        # The target offers this only after asking its installed helper.
+        _, _, connection, _ = self.pair_nodes(target, 'terminal.command.v2')
+        # Names and the short connection of the brief listing are enough.
+        row = next(row for row in self.mcp('list_devices', {'detail': 'brief'})['devices'] if row['name'] == 'target')
+        self.assertTrue(connection.startswith(row['connection']) and row['connection'] != connection)
+        remote = {'device': 'Target', 'connection': row['connection']}
+        script = "echo run >> runs\nprintf '%s' \"it's $HOME\"\nexit 3\n"
+        (self.home / 'ssh.drop').touch()
+        self.assertEqual(self.mcp('run_command', {**remote, 'shell': 'bash', 'cwd': str(target.home), 'command': script}),
+                         {'phase': 'error', 'exit_code': 3, 'stdout': f"it's {target.home}"})
+        self.assertFalse((self.home / 'ssh.drop').exists())
+        self.assertEqual((target.home / 'runs').read_text(), 'run\n')
+        self.assertIn('error', self.mcp('run_command', {'device': 'missing', 'command': 'exit 0'}, error=True))
+
+        gate = 'while [ ! -f notice-release ]; do /bin/sleep .1; done; printf finished; exit 4'
+        notify = {'notify_session': 'synthetic-session', 'notify_note': 'continue here', 'command': gate}
+        refused = uuid.uuid4().hex
+        self.assertIn('error', self.mcp('start_background_command', {**remote, **notify, 'cwd': str(target.home),
+            'notify_session': 'unknown-session', 'request_id': refused}, error=True))
+        self.assertFalse((target.home / 'terminal-fixture/command-jobs' / refused).exists())
+        tasks = {}
+        for binding, home in ((remote, target.home), ({'device': 'local'}, self.home)):
+            args = {**binding, **notify, 'cwd': str(home), 'request_id': uuid.uuid4().hex}
+            receipt = self.mcp('start_background_command', args)
+            self.assertEqual(receipt.get('notify'), 'registered', receipt)
+            tasks[args['request_id']] = receipt['task']
+        pending = self.state / 'task-notices'
+        self.assertEqual({path.stem for path in pending.iterdir()}, set(tasks))
+        self.reap()
+        self.start()
+        self.await_get('/api/nodes', 200)
+        self.assertIsNone(self.github_store.claim('fixture-session', 'synthetic-session'))
+        for home in (target.home, self.home):
+            (home / 'notice-release').touch()
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline and any(pending.iterdir()):
+            time.sleep(.1)
+        self.assertEqual(list(pending.iterdir()), [])
+        events = []
+        while claim := self.github_store.claim('fixture-session', 'synthetic-session'):
+            events += self.github_store.members(claim['seq'])
+            self.github_store.sent(claim['seq'])
+        self.assertEqual({event['task']['id']: event['task'] for event in events}, tasks)
+        for event in events:
+            self.assertEqual((event['purpose'], event['phase'], event['exit_code'], event['stdout_tail']),
+                             ('continue here', 'error', 4, 'finished'))
 
     @unittest.skipUnless(os.name == 'posix', 'Unix account-local test transport')
     def test_m3_owned_codex_survives_caller_restart_with_native_questions(self):

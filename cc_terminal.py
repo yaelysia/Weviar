@@ -198,13 +198,8 @@ def _chat_rows(raw, sid, position, inherited=()):
         if item['kind']=='user':
             item['position'] = position
             item['text'] = _PASTED_CONTENT.sub(r'\2',item['text'])
-            if item['text'].startswith('GitHub 事件通知。'):
-                try:
-                    event = json.loads(item['text'].partition('\n')[2])
-                except ValueError:
-                    continue
-                if isinstance(event,dict) and all(event.get(k) for k in ('repo','event','watch_id','delivery_id')):
-                    item['kind'] = 'github'
+            if github_events.is_notification(item['text']):
+                item['kind'] = 'github'
     return messages
 
 
@@ -1289,9 +1284,8 @@ def resume_limit(route, info):
             paste_message(info,prompt,identity,automatic=True)
 
 
-def notification_text(row):
-    event = dict(watch_id=row['watch_id'],purpose=row['purpose'],**json.loads(row['event_data']))
-    return message_text(github_events.notification(event))
+def notification_text(store, row):
+    return message_text(github_events.notification(store.members(row['seq'])))
 
 
 def notification_ready(info):
@@ -1354,7 +1348,7 @@ def review_notification(info, value):
         raise ValueError('无效的通知操作')
     cursor = json.loads(row['native_cursor'])
     try:
-        text = notification_text(row)
+        text = notification_text(store,row)
     except ValueError:
         if decision!='skip':
             raise
@@ -1405,12 +1399,12 @@ def offer_native_event(store, row):
                 receipt=wb.rpc(route,'message_status',ids=[key])['messages'].get(key,{})
                 confirmed=receipt.get('delivery_state')=='confirmed' and receipt.get('session_id')==sid
                 if not confirmed:
-                    confirmed=input_confirmed(route,sid,cursor,notification_text(row),notification=True)
+                    confirmed=input_confirmed(route,sid,cursor,notification_text(store,row),notification=True)
             finally:
                 store.check_native(row,cursor,confirmed=confirmed,reason='原受管会话投递未确认，请先核对记录')
         return
     try:
-        text = notification_text(row)
+        text = notification_text(store,row)
     except ValueError as exc:
         store.check_native(row,cursor,reason=str(exc))
         return
@@ -1431,7 +1425,8 @@ def offer_native_event(store, row):
         identity=write_identity(info)
         linked=delivery_peer(info,identity,route,sid)
         if store.begin_native(row['seq'],input_cursor(row),linked=linked):
-            paste_message(info,text,identity,automatic=True)
+            # The claim may have gathered further events that were waiting.
+            paste_message(info,notification_text(store,row),identity,automatic=True)
 
 
 def monitor():

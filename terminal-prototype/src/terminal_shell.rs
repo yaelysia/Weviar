@@ -20,6 +20,40 @@ pub fn wsl_launch<'a>(name: &'a str, cwd: Option<&'a Path>) -> io::Result<(PathB
         cwd.map_or_else(|| OsStr::new("~"), Path::as_os_str)]))
 }
 
+/// Run a script in a distribution. The launcher reads it from its own stdin,
+/// so neither PowerShell nor wsl.exe ever parses the user's quoting.
+pub(crate) fn wsl_script(name: &str, shell: &str, cwd: Option<&str>, script: &str) -> io::Result<(std::process::Command, String)> {
+    check_distribution(name)?;
+    let program = wsl_program().ok_or_else(|| io::Error::other("当前执行账户的 WSL 不可用。"))?;
+    let linux = cwd.filter(|dir| dir.starts_with('/'));
+    let windows = cwd.filter(|_| linux.is_none());
+    if windows.is_some_and(|dir| !Path::new(dir).is_absolute() || !Path::new(dir).is_dir()) {
+        return Err(io::Error::other("WSL 工作目录须为 Linux 绝对路径，或执行账户可访问的 Windows 绝对目录。"));
+    }
+    let mut command = std::process::Command::new(program);
+    command.args(["--distribution", name, "--cd", windows.unwrap_or("~"), "--exec", "/bin/sh"])
+        .env("WSL_UTF8", "1");
+    Ok((command, launcher(shell, linux, script)?))
+}
+
+/// A login shell supplies the PATH that an interactive user of the
+/// distribution has. It hands over to a plain shell, because `~/.bash_logout`
+/// would otherwise run last and could replace the exit code of the script.
+/// The script itself gets an empty stdin.
+fn launcher(shell: &str, cwd: Option<&str>, script: &str) -> io::Result<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let run = match shell {
+        "native" => "command -v bash >/dev/null 2>&1 && exec bash -lc 'exec bash -c \"$0\"' \"$s\" </dev/null\nexec /bin/sh -lc 'exec /bin/sh -c \"$0\"' \"$s\" </dev/null\n",
+        "bash" => "exec bash -lc 'exec bash -c \"$0\"' \"$s\" </dev/null\n",
+        "sh" => "exec /bin/sh -lc 'exec /bin/sh -c \"$0\"' \"$s\" </dev/null\n",
+        _ => return Err(io::Error::other("WSL 命令的 Shell 须为 native、bash 或 sh。")),
+    };
+    let enter = cwd.map_or_else(String::new, |dir|
+        format!("d=$(printf %s {} | base64 -d) && cd -- \"$d\" || exit 1\n", STANDARD.encode(dir)));
+    Ok(format!("{enter}s=$(base64 -d <<'WEVIAR'\n{}\nWEVIAR\n)\n[ -n \"$s\" ] || {{ echo '所选发行版缺少 base64，无法接收命令。' >&2; exit 127; }}\n{run}",
+        STANDARD.encode(script)))
+}
+
 pub(crate) fn ssh_command(name: &str) -> io::Result<String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     check_distribution(name)?;
@@ -81,6 +115,37 @@ mod tests {
         let script = String::from_utf16(&words).unwrap();
         assert!(script.contains(&format!("terminal-wsl '{}'", STANDARD.encode(distro))));
         assert!(ssh_command("Ubuntu\nDebian").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_runs_a_multiline_script_exactly_as_written() {
+        use std::{io::{Read, Seek, Write}, process::Command};
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("项目 it's $HOME");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(temp.path().join(".bash_logout"), "false\n").unwrap();
+        std::fs::write(temp.path().join(".profile"), "export FROM_PROFILE=yes\n").unwrap();
+        let script = "set -e\n[ \"$FROM_PROFILE\" = yes ]\ncat # stdin is empty, not the launcher\nprintf '%s|' \"双 引号\" '$HOME `id` \\'\npwd\nexit 7\n";
+        for shell in ["native", "bash", "sh"] {
+            let text = launcher(shell, directory.to_str(), script).unwrap();
+            let mut input = tempfile::tempfile().unwrap();
+            input.write_all(text.as_bytes()).unwrap();
+            input.rewind().unwrap();
+            let result = Command::new("/bin/sh").env("HOME", temp.path()).stdin(input).output().unwrap();
+            assert_eq!(result.status.code(), Some(7), "{shell}");
+            assert_eq!(String::from_utf8(result.stdout).unwrap(),
+                format!("双 引号|$HOME `id` \\|{}\n", directory.display()), "{shell}");
+        }
+        // A missing directory must not run the script somewhere else.
+        let text = launcher("sh", Some("/nonexistent/wevia"), "echo ran").unwrap();
+        let mut child = Command::new("/bin/sh").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        let mut output = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut output).unwrap();
+        assert_eq!((child.wait().unwrap().code(), output.as_str()), (Some(1), ""));
+        assert!(launcher("powershell", None, "exit 0").is_err());
     }
 
     #[test]

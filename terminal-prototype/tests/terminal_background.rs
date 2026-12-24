@@ -28,7 +28,9 @@ fn rpc(home: &Path, request: &Value) -> Value {
     child.stdin.take().unwrap().write_all(STANDARD.encode(request.to_string()).as_bytes()).unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "terminal-rpc exited with {}", output.status);
-    let decoded = STANDARD.decode(String::from_utf8(output.stdout).unwrap().trim()).unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.starts_with(['\r', '\n']), request["ack"] == true, "the confirmation precedes the reply");
+    let decoded = STANDARD.decode(text.trim()).unwrap();
     let reply: Value = serde_json::from_slice(&decoded).unwrap();
     assert!(reply["value"].is_object(), "{reply}");
     reply["value"].clone()
@@ -58,16 +60,12 @@ fn background_worker_inherits_normal_environment_and_records_spawn_rejection() {
     let start = json!({"op":"background-start", "request_id":id, "command":script, "cwd":home, "timeout_seconds":10});
     let first = rpc(home, &start);
     assert!(matches!(first["phase"].as_str(), Some("queued" | "running" | "complete")), "{first}");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        let status = rpc(home, &json!({"op":"background-get", "id":id}));
-        if !matches!(status["phase"].as_str(), Some("queued" | "running")) {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "{status}");
-        thread::sleep(Duration::from_millis(40));
-    };
-    assert_eq!(status["phase"], "complete", "{status}");
+    // One request covers the whole run and brings the end of the output.
+    let ended = rpc(home, &json!({"op":"background-wait", "id":id, "seconds":20}));
+    let status = ended["record"].clone();
+    assert_eq!(status["phase"], "complete", "{ended}");
+    assert_eq!(ended["stdout"], json!({"tail":"a=b", "bytes":3}));
+    assert_eq!(status, rpc(home, &json!({"op":"background-get", "id":id})));
     assert_eq!(status["exit_code"], 0);
     assert_eq!(rpc(home, &json!({"op":"background-output", "id":id, "stream":"stdout"}))["data"], "a=b");
     assert_eq!(rpc(home, &start), status);
@@ -81,4 +79,33 @@ fn background_worker_inherits_normal_environment_and_records_spawn_rejection() {
     assert!(rejected["message"].as_str().unwrap().starts_with("后台命令未启动："));
     assert_eq!(rpc(home, &json!({"op":"background-get", "id":id})), rejected);
     assert_eq!(rpc(home, &start), rejected);
+}
+
+#[test]
+fn a_repeated_short_command_returns_the_first_result_without_running_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("terminal");
+    private_directory(&home).unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let wait = |seconds: u64| rpc(&home, &json!({"op":"background-wait", "id":id, "seconds":seconds}));
+    assert_eq!(wait(0), json!({"missing":true}));
+    let script = if cfg!(windows) {
+        "Add-Content -LiteralPath runs.txt -Value x; Start-Sleep -Seconds 2; [Console]::Out.Write('结果'); exit 3"
+    } else {
+        "echo x >> runs.txt; sleep 2; printf 结果; exit 3"
+    };
+    let run = json!({"op":"run-once", "receipt":id, "ack":true, "command":script, "cwd":temp.path(), "timeout_seconds":20});
+    // The second request arrives while the command is still running.
+    let results: Vec<Value> = thread::scope(|scope| {
+        let calls: Vec<_> = (0..2).map(|_| scope.spawn(|| rpc(&home, &run))).collect();
+        calls.into_iter().map(|call| call.join().unwrap()).collect()
+    });
+    for result in results.iter().chain([&rpc(&home, &run)]) {
+        assert_eq!((&result["exit_code"], &result["stdout"]), (&json!(3), &json!("结果")), "{result}");
+    }
+    assert_eq!(std::fs::read_to_string(temp.path().join("runs.txt")).unwrap().lines().count(), 1);
+    // A lost reply is looked up through the ordinary task operations.
+    let ended = wait(0);
+    assert_eq!((&ended["record"]["exit_code"], &ended["stdout"]["tail"]), (&json!(3), &json!("结果")));
+    assert_eq!(rpc(&home, &json!({"op":"background-output", "id":id, "stream":"stdout"}))["data"], "结果");
 }

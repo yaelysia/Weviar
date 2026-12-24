@@ -201,6 +201,7 @@ function showSessionId(sid){
     $('copy-session').disabled=false;
 }
 function eventLabel(entry){
+    if(entry.task)return ['后台任务',{complete:'已完成',error:'失败',cancelled:'已取消',timed_out:'超时'}[entry.phase]||'状态未知',entry.command].filter(Boolean).join(' · ');
     const number=entry.pr?.number||entry.issue?.number;
     const kind=({issues:'Issue',issue_comment:'评论',pull_request:'PR',pull_request_review:'审查',
         pull_request_review_comment:'代码评论',push:'推送'})[entry.event]||entry.event;
@@ -217,7 +218,7 @@ function clearNotifications(){
 }
 function reviewItem(target,entry){
     const box=node('section','review-item');
-    box.append(node('strong','',eventLabel(entry)),node('time','',time(entry.received_at)));
+    box.append(node('strong','',eventLabel(entry)+(entry.merged?' 等 '+(entry.merged+1)+' 条':'')),node('time','',time(entry.received_at)));
     if(entry.purpose)box.append(node('p','',entry.purpose));
     if(entry.reason)box.append(node('p','',entry.reason));
     box.append(node('code','','事件 ID · '+entry.delivery_id));

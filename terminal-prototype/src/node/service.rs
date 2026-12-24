@@ -76,6 +76,7 @@ pub struct Node {
     storage_ready: AtomicBool,
     resource_recovery: AtomicBool,
     dispatch_recovery: AtomicBool,
+    notices: notices::Notices,
     dispatch_checked: Mutex<Option<Instant>>,
     cloud_catalogs: cloud_route::Catalogs,
     distribution_jobs: update_distribution::Jobs,
@@ -224,6 +225,7 @@ impl Node {
             storage_ready: false.into(),
             resource_recovery: false.into(),
             dispatch_recovery: false.into(),
+            notices: notices::Notices::new(state.join("task-notices")),
             dispatch_checked: Mutex::new(None),
             cloud_catalogs: Default::default(),
             distribution_jobs: Default::default(),
@@ -299,7 +301,7 @@ impl Node {
                         &node.version,
                     ));
             Ok(json!({"codex":codex==Some(true),"codex_history":codex.is_some(),
-                "terminal":term,"terminal_agent":term_agent,"claude":matches!(claude,Some(Ok(_))),
+                "terminal":term,"terminal_agent":term_agent,"command":components::command_protocol(),"claude":matches!(claude,Some(Ok(_))),
                 "claude_error":claude.and_then(Result::err).map(|e|e.to_string())}))
         });
     }
@@ -351,6 +353,7 @@ impl Node {
         caps.push(terminal_shell::WSL_CAPABILITY);
         caps.push("node.task-access.v1");
         caps.push("weviar.ai.inference.v1");
+        if agents["command"] == true { caps.push(mcp::COMMAND_V2); }
         if agents["terminal"] == true {
             caps.extend(["terminal.sessions","terminal.background.v1"]);
         }
@@ -539,6 +542,7 @@ impl Node {
         #[cfg(unix)]
         components::reap_terminal_launchers();
         self.ai_tick();
+        self.notices.resume(self);
         self.storage.reap();
         self.distribution_jobs.reap(&self.state);
         self.storage.recover_helpers(self);
@@ -1270,6 +1274,7 @@ mod cloud_route;
 mod wsl_storage;
 mod update_distribution;
 mod mcp;
+mod notices;
 mod workspace_context;
 mod project_agents;
 mod membership;
