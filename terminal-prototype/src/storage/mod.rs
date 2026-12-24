@@ -31,43 +31,14 @@ mod sftp_path;
 pub mod traffic;
 pub mod transfer;
 
-use std::ffi::{c_char, CString};
-use std::fs::File;
+use crate::system::copy_file_handle;
+use std::ffi::c_char;
 use std::io;
-
-// Python owns the original, opened file throughout this call. On Windows its
-// CRT fd is translated to the corresponding Win32 HANDLE before entering Rust.
-unsafe fn copy_file_handle(handle: isize) -> io::Result<File> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::BorrowedFd;
-        let fd = i32::try_from(handle)
-            .ok()
-            .filter(|fd| *fd >= 0)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        Ok(BorrowedFd::borrow_raw(fd).try_clone_to_owned()?.into())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::BorrowedHandle;
-        if handle == 0 || handle == -1 {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        Ok(BorrowedHandle::borrow_raw(handle as *mut _)
-            .try_clone_to_owned()?
-            .into())
-    }
-}
 
 fn export<T: serde::Serialize>(
     f: impl FnOnce() -> io::Result<T> + std::panic::UnwindSafe,
 ) -> *mut c_char {
-    std::panic::catch_unwind(f)
-        .ok()
-        .and_then(|r| r.ok())
-        .and_then(|value| CString::new(serde_json::to_vec(&value).ok()?).ok())
-        .map(CString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+    crate::system::export_json(|| f().ok())
 }
 
 /// # Safety

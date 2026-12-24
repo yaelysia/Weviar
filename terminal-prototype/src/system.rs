@@ -201,10 +201,35 @@ pub(crate) fn processes(logical: u32) -> std::io::Result<String> {
     Ok(json)
 }
 
-fn export(f: impl FnOnce() -> Option<String> + std::panic::UnwindSafe) -> *mut c_char {
-    std::panic::catch_unwind(f).ok().flatten()
-        .and_then(|s| CString::new(s).ok())
-        .map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+/// # Safety
+/// The calling adapter owns this open fd (or Win32 HANDLE) throughout the call.
+/// Only the duplicate may be dropped by Rust.
+pub(crate) unsafe fn copy_file_handle(handle: isize) -> std::io::Result<std::fs::File> {
+    use std::io::ErrorKind::InvalidInput;
+    #[cfg(unix)]
+    {
+        use std::os::fd::BorrowedFd;
+        let fd = i32::try_from(handle).ok().filter(|fd| *fd >= 0).ok_or(InvalidInput)?;
+        Ok(BorrowedFd::borrow_raw(fd).try_clone_to_owned()?.into())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::BorrowedHandle;
+        if handle == 0 || handle == -1 {
+            return Err(InvalidInput.into());
+        }
+        Ok(BorrowedHandle::borrow_raw(handle as *mut _).try_clone_to_owned()?.into())
+    }
+}
+
+// Owned, NUL-terminated ABI results only. The matching free stays in this library.
+pub(crate) fn export<T: Into<Vec<u8>>>(f: impl FnOnce() -> Option<T> + std::panic::UnwindSafe) -> *mut c_char {
+    std::panic::catch_unwind(|| CString::new(f()?).ok())
+        .ok().flatten().map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+}
+
+pub(crate) fn export_json<T: serde::Serialize>(f: impl FnOnce() -> Option<T> + std::panic::UnwindSafe) -> *mut c_char {
+    export(|| serde_json::to_vec(&f()?).ok())
 }
 
 #[no_mangle]

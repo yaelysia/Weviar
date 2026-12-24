@@ -1,21 +1,16 @@
 """Rust directory state and canonical snapshot digest for the packaged node."""
 import ctypes
-from functools import lru_cache
 import json
 
 import wevia_native_system as native
 
 
-@lru_cache(maxsize=1)
+@native.bind_once
 def _bind(lib):
     ptr = ctypes.c_void_p
-    lib.wevia_directory_new.argtypes = (ctypes.c_char_p,)
-    lib.wevia_directory_new.restype = ptr
-    lib.wevia_directory_drop.argtypes = (ptr,)
-    lib.wevia_directory_drop.restype = None
-    lib.wevia_directory_apply.argtypes = (ptr, ctypes.c_char_p)
-    lib.wevia_directory_apply.restype = ptr
-    return lib
+    native.declare(lib.wevia_directory_new, ctypes.c_char_p, restype=ptr)
+    native.declare(lib.wevia_directory_drop, ptr, restype=None)
+    native.declare(lib.wevia_directory_apply, ptr, ctypes.c_char_p, restype=ptr)
 
 
 class Directory:

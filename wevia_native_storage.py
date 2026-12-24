@@ -1,46 +1,30 @@
 """In-process adapters to the packaged Rust storage runtime."""
 import ctypes
-from functools import lru_cache
 import json
-import os
 import weakref
 
 import wevia_native_system as native
 
 Reserve = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_size_t)
 Count = ctypes.POINTER(ctypes.c_size_t)
+file_handle = native.file_handle
 
 
-@lru_cache(maxsize=1)
+@native.bind_once
 def bind(lib):
-    lib.wevia_storage_scan_traffic.argtypes = (
-        ctypes.c_ssize_t, ctypes.c_uint64, ctypes.c_int64, ctypes.c_double, ctypes.c_double, ctypes.c_bool)
-    lib.wevia_storage_scan_traffic.restype = ctypes.c_void_p
-    lib.wevia_storage_index_open.argtypes = (ctypes.c_ssize_t, ctypes.c_size_t, Reserve, Count)
-    lib.wevia_storage_index_open.restype = ctypes.c_void_p
+    ptr = ctypes.c_void_p
+    text = ctypes.c_char_p
+    size = ctypes.c_size_t
+    native.declare(lib.wevia_storage_scan_traffic, ctypes.c_ssize_t, ctypes.c_uint64, ctypes.c_int64,
+                   ctypes.c_double, ctypes.c_double, ctypes.c_bool, restype=ptr)
+    native.declare(lib.wevia_storage_index_open, ctypes.c_ssize_t, size, Reserve, Count, restype=ptr)
     if hasattr(lib, 'wevia_storage_disk_open'):
-        lib.wevia_storage_disk_open.argtypes = (ctypes.c_ssize_t, Count)
-        lib.wevia_storage_disk_open.restype = ctypes.c_void_p
-    lib.wevia_storage_index_drop.argtypes = (ctypes.c_void_p,)
-    lib.wevia_storage_index_drop.restype = None
-    lib.wevia_storage_view_new.argtypes = (ctypes.c_void_p, ctypes.c_char_p, Count)
-    lib.wevia_storage_view_new.restype = ctypes.c_void_p
-    lib.wevia_storage_view_drop.argtypes = (ctypes.c_void_p,)
-    lib.wevia_storage_view_drop.restype = None
-    lib.wevia_storage_view_page.argtypes = (
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t)
-    lib.wevia_storage_view_page.restype = ctypes.c_void_p
-    lib.wevia_storage_stream_page.argtypes = (
-        ctypes.c_ssize_t, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t)
-    lib.wevia_storage_stream_page.restype = ctypes.c_void_p
-    return lib
-
-
-def file_handle(stream):
-    if os.name == 'nt':
-        import msvcrt
-        return msvcrt.get_osfhandle(stream.fileno())
-    return stream.fileno()
+        native.declare(lib.wevia_storage_disk_open, ctypes.c_ssize_t, Count, restype=ptr)
+    native.declare(lib.wevia_storage_index_drop, ptr, restype=None)
+    native.declare(lib.wevia_storage_view_new, ptr, text, Count, restype=ptr)
+    native.declare(lib.wevia_storage_view_drop, ptr, restype=None)
+    native.declare(lib.wevia_storage_view_page, ptr, ptr, text, size, size, restype=ptr)
+    native.declare(lib.wevia_storage_stream_page, ctypes.c_ssize_t, text, text, size, size, restype=ptr)
 
 
 def scan_traffic(stream, offset, count, created, now, finished=False):
@@ -49,12 +33,7 @@ def scan_traffic(stream, offset, count, created, now, finished=False):
         return None
     ptr = bind(lib).wevia_storage_scan_traffic(file_handle(stream), offset, count if count is not None else -1,
                                               created, now, finished)
-    if not ptr:
-        raise OSError('无法读取存储传输日志。')
-    try:
-        return json.loads(ctypes.string_at(ptr))
-    finally:
-        lib.wevia_system_free(ptr)
+    return json.loads(native.take_bytes(lib, ptr, OSError, '无法读取存储传输日志。'))
 
 
 class DirectoryIndex:

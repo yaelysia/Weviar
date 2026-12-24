@@ -4,7 +4,7 @@ use serde::Deserialize;
 #[cfg(test)]
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::ffi::{c_char, CString};
+use std::ffi::c_char;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -93,21 +93,8 @@ impl Journal {
 #[no_mangle]
 pub unsafe extern "C" fn wevia_journal_open(raw: usize, offset: u64, end: u64) -> *mut Journal {
     catch_unwind(|| {
-        #[cfg(unix)]
-        let file = {
-            use std::os::fd::BorrowedFd;
-            BorrowedFd::borrow_raw(raw as i32)
-                .try_clone_to_owned()
-                .map(File::from)
-        };
-        #[cfg(windows)]
-        let file = {
-            use std::os::windows::io::BorrowedHandle;
-            BorrowedHandle::borrow_raw(raw as *mut _)
-                .try_clone_to_owned()
-                .map(File::from)
-        };
-        file.and_then(|f| Journal::new(f, offset, end))
+        crate::system::copy_file_handle(raw as isize)
+            .and_then(|f| Journal::new(f, offset, end))
             .ok()
             .map(|c| Box::into_raw(Box::new(c)))
             .unwrap_or(std::ptr::null_mut())
@@ -116,15 +103,7 @@ pub unsafe extern "C" fn wevia_journal_open(raw: usize, offset: u64, end: u64) -
 }
 #[no_mangle]
 pub unsafe extern "C" fn wevia_journal_activity(cursor: &mut Journal) -> *mut c_char {
-    catch_unwind(AssertUnwindSafe(|| {
-        cursor
-            .activity_page()
-            .ok()
-            .and_then(|s| CString::new(s).ok())
-            .map(CString::into_raw)
-            .unwrap_or(std::ptr::null_mut())
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    crate::system::export(AssertUnwindSafe(|| cursor.activity_page().ok()))
 }
 #[no_mangle]
 pub unsafe extern "C" fn wevia_journal_drop(cursor: *mut Journal) {

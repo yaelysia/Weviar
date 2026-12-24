@@ -1,7 +1,7 @@
 use super::Directory;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, CStr};
 use std::ptr;
 use std::sync::Mutex;
 
@@ -40,7 +40,7 @@ pub unsafe extern "C" fn wevia_directory_apply(
     if handle.is_null() || data.is_null() {
         return ptr::null_mut();
     }
-    let body = std::panic::catch_unwind(|| {
+    crate::system::export(|| {
         let input: Input = serde_json::from_slice(CStr::from_ptr(data).to_bytes()).ok()?;
         let mut dir = (*handle).lock().ok()?;
         let direct = input.direct.as_ref().map(|(k, v)| (k.as_str(), v));
@@ -54,10 +54,5 @@ pub unsafe extern "C" fn wevia_directory_apply(
             Ok(snapshot) => serde_json::to_string(&snapshot).ok(),
             Err(error) => Some(json!({"error":error}).to_string()),
         }
-    });
-    body.ok()
-        .flatten()
-        .and_then(|s| CString::new(s).ok())
-        .map(CString::into_raw)
-        .unwrap_or(ptr::null_mut())
+    })
 }

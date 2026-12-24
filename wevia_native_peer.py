@@ -1,6 +1,5 @@
 """Access to the in-process Rust OpenSSH control pool."""
 import ctypes
-from functools import lru_cache
 import json
 import math
 import os
@@ -17,18 +16,18 @@ _ERRORS = {'closed': '配对连接已关闭。', 'busy': '此节点的控制请�
            'timeout': '等待目标节点响应超时。', 'disconnected': '与目标节点的控制连接已断开。'}
 
 
-@lru_cache(maxsize=1)
+@native.bind_once
 def _bind(lib):
     ptr = ctypes.c_void_p
     text = ctypes.c_char_p
-    for name, args, result in (
-            ('pool_new', (), ptr), ('pool_drop', (ptr,), None), ('pool_close', (ptr,), None),
-            ('pool_reap', (ptr,), None), ('pool_forget', (ptr, text), None),
-            ('pool_channel', (ptr, text), ptr), ('channel_drop', (ptr,), None),
-            ('request', (ptr, _COMMAND, ctypes.c_uint16, text, text, ctypes.c_uint64), ptr)):
-        fn = getattr(lib, 'wevia_peer_' + name)
-        fn.argtypes, fn.restype = args, result
-    return lib
+    native.declare(lib.wevia_peer_pool_new, restype=ptr)
+    native.declare(lib.wevia_peer_pool_drop, ptr, restype=None)
+    native.declare(lib.wevia_peer_pool_close, ptr, restype=None)
+    native.declare(lib.wevia_peer_pool_reap, ptr, restype=None)
+    native.declare(lib.wevia_peer_pool_forget, ptr, text, restype=None)
+    native.declare(lib.wevia_peer_pool_channel, ptr, text, restype=ptr)
+    native.declare(lib.wevia_peer_channel_drop, ptr, restype=None)
+    native.declare(lib.wevia_peer_request, ptr, _COMMAND, ctypes.c_uint16, text, text, ctypes.c_uint64, restype=ptr)
 
 
 class Channel:

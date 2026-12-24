@@ -1,6 +1,7 @@
 """Exercise the packaged Rust system and panel interfaces through node code."""
 from pathlib import Path
 from types import SimpleNamespace
+import ctypes
 import json
 import os
 import shutil
@@ -12,7 +13,7 @@ import threading
 import time
 import weakref
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import wevia_loopback
 import wevia_manage_system as management
@@ -22,6 +23,20 @@ import wevia_native_storage as native_storage
 import wevia_cloud
 import wevia_native_panel
 from wevia_panel_events import HEARTBEAT, PanelEvents
+
+
+class NativeResultTest(unittest.TestCase):
+    def test_bad_snapshot_json_is_freed_once_but_null_is_not(self):
+        lib = Mock()
+        broken = ctypes.create_string_buffer(b'{')
+        ptr = ctypes.addressof(broken)
+        lib.wevia_system_snapshot.side_effect = [None, ptr]
+        with patch.object(native, 'library', return_value=lib):
+            with self.assertRaisesRegex(RuntimeError, '^原生系统采样失败。$'):
+                native.snapshot()
+            with self.assertRaises(json.JSONDecodeError):
+                native.snapshot()
+        lib.wevia_system_free.assert_called_once_with(ptr)
 
 
 class NativeSystemTest(unittest.TestCase):

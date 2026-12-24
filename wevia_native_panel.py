@@ -1,7 +1,6 @@
 """Build immutable Rust panel frames in the packaged node process."""
 from copy import deepcopy
 import ctypes
-from functools import lru_cache
 import json
 import threading
 import weakref
@@ -12,16 +11,12 @@ import wevia_native_system as native
 _encode = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode
 
 
-@lru_cache(maxsize=1)
+@native.bind_once
 def _bind(lib):
     ptr = ctypes.c_void_p
-    lib.wevia_panel_apply.argtypes = (ptr, ctypes.c_char_p, ctypes.c_size_t)
-    lib.wevia_panel_apply.restype = ptr
-    lib.wevia_panel_event.argtypes = (ptr, ptr)
-    lib.wevia_panel_event.restype = ptr
-    lib.wevia_panel_drop.argtypes = (ptr,)
-    lib.wevia_panel_drop.restype = None
-    return lib
+    native.declare(lib.wevia_panel_apply, ptr, ctypes.c_char_p, ctypes.c_size_t, restype=ptr)
+    native.declare(lib.wevia_panel_event, ptr, ptr, restype=ptr)
+    native.declare(lib.wevia_panel_drop, ptr, restype=None)
 
 
 class NativeFrame:
@@ -41,12 +36,7 @@ class NativeFrame:
             if previous is not None and self.patch_from is not None and self.patch_from() is previous:
                 return self.patch
             ptr = self.lib.wevia_panel_event(self.handle, previous.handle if previous is not None else None)
-            if not ptr:
-                raise RuntimeError('生成面板事件失败。')
-            try:
-                data = ctypes.string_at(ptr)
-            finally:
-                self.lib.wevia_system_free(ptr)
+            data = native.take_bytes(self.lib, ptr, RuntimeError, '生成面板事件失败。')
             if previous is None:
                 self.snapshot = data
             else:

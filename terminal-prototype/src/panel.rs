@@ -1,7 +1,7 @@
 //! Immutable panel publications. Readers retain their last publication, so a
 //! slow stream can coalesce skipped updates without keeping a replay queue.
 use std::collections::BTreeMap;
-use std::ffi::{c_char, CString};
+use std::ffi::c_char;
 use std::ptr;
 use std::sync::Arc;
 
@@ -123,11 +123,7 @@ pub unsafe extern "C" fn wevia_panel_event(
     frame: *const PanelFrame,
     previous: *const PanelFrame,
 ) -> *mut c_char {
-    std::panic::catch_unwind(|| CString::new(frame.as_ref()?.event(previous.as_ref())).ok())
-        .ok()
-        .flatten()
-        .map(CString::into_raw)
-        .unwrap_or(ptr::null_mut())
+    crate::system::export(|| Some(frame.as_ref()?.event(previous.as_ref())))
 }
 
 /// # Safety

@@ -1,6 +1,5 @@
 """Bridge native MCP routing to the node's device and pairing lookups."""
 import ctypes
-from functools import lru_cache
 import json
 from urllib.error import HTTPError
 
@@ -10,11 +9,9 @@ import wevia_native_system as native
 _CALLBACK = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_char_p)
 
 
-@lru_cache(maxsize=1)
+@native.bind_once
 def _bind(lib):
-    lib.wevia_capabilities_rpc.argtypes = (ctypes.c_char_p, _CALLBACK)
-    lib.wevia_capabilities_rpc.restype = ctypes.c_void_p
-    return lib
+    native.declare(lib.wevia_capabilities_rpc, ctypes.c_char_p, _CALLBACK, restype=ctypes.c_void_p)
 
 
 def dispatch(lib, node, request, version, route=None, bearer=None):

@@ -37,7 +37,7 @@
 - 项目登记在有效成员间同步，按成员身份区分重新入域。远端目录选择核对成员代次、已核验的探测设备 ID 和当前存储连接。项目文件和 Agent 会话各自归所属节点和执行账户。每轮解析最新目录，成员确认退出或更换身份后清除旧上下文。
 - 项目 MCP 通过 `Node::operate` 和现有同步实现登记写入，保留离线登记。绑定 Agent 时，执行节点核对当前项目、主目录和成员代次。普通派单保留只读默认、完整参数及原 `request_id` 收据。项目新协议 `project.agent.mcp.v1` 保留项目绑定。Claude 原生 ID、会话与织域 `project_id` 分开，查询及操作保留实际 `owner_account`。
 - 通用工作进程在 `agent/`。Agent 共用节点 MCP，能力目录在 `terminal-prototype/src/capabilities/`，执行适配在 `node/service/mcp/`，按需用法在 `skills/weviar/`。任务记录归设备和 OS 账户，远端写入核对连接代次。受管 Claude 会话保留 Tasks 协商与票据。验证用合成 Agent 或协议夹具。Git 与同步沿用授权、状态和冲突语义。
-- 终端沿用 portable-pty、vt100 和独立的 `workbench-terminal`。节点重启保留持久终端。原生系统接口见 `system.rs` 和 `system/`，优先复用现有 libc 与 windows-sys。Python 专项组件按需使用 ABI 3 动态库。
+- 终端沿用 portable-pty、vt100 和独立的 `workbench-terminal`。节点重启保留持久终端。原生系统接口见 `system.rs` 和 `system/`，优先复用现有 libc 与 windows-sys。Python 专项组件按需使用 ABI 3 动态库。各功能只在首次使用时声明自己的 `ctypes` 签名。`system.rs` 负责复制借用的文件句柄、导出自有字符串，`wevia_native_system.py` 复制字符串后用原库的 `wevia_system_free` 释放；借用的回调缓冲区、面板和目录等不透明句柄不走这个释放入口。
 - 织域 CC 在执行账户上浏览目录，用 PTY 跑交互式 Claude Code。网页与终端共用原生会话 ID。网页默认用聊天界面，从项目原生日志读正文，按需展开 CLI 的权限、模型和命令菜单。接回核对前台进程，按会话隔离后台回调和额度记录。网页辅助中文命令、附件、用量、额度恢复和重置卡浏览器。织域能力装在执行账户的用户级 MCP，保留既有会话、附件和任务收据归属。独立协作台的同步与验证流程服务原部署。
 - CC 原生交互通过同源 WebSocket 接入本机 Rust 代理，在已有的账户与证书校验下升级到执行端的双向连接。连续按键按序写入，画面按 PTY 修订号推送。接入失败时可用普通请求，已经发出但未确认的按键不重放，须核对画面后重新接回。已有连接不在输入途中切换线路。
 

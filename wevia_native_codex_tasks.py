@@ -1,6 +1,5 @@
 """Use the packaged task worker's durable state directly from the Claude adapter."""
 import ctypes
-from functools import lru_cache
 import json
 from pathlib import Path
 
@@ -9,13 +8,10 @@ import wevia_native_system as native
 Running = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p)
 
 
-@lru_cache(maxsize=1)
+@native.bind_once
 def bind(lib):
-    lib.wevia_codex_tasks.argtypes = (ctypes.c_char_p, Running)
-    lib.wevia_codex_tasks.restype = ctypes.c_void_p
-    lib.wevia_codex_catalog.argtypes = (ctypes.c_char_p, ctypes.c_size_t)
-    lib.wevia_codex_catalog.restype = ctypes.c_void_p
-    return lib
+    native.declare(lib.wevia_codex_tasks, ctypes.c_char_p, Running, restype=ctypes.c_void_p)
+    native.declare(lib.wevia_codex_catalog, ctypes.c_char_p, ctypes.c_size_t, restype=ctypes.c_void_p)
 
 
 def library():
@@ -56,12 +52,7 @@ def project_catalog(data):
                 for model in json.loads(data)['models'] if model.get('visibility') == 'list']
         return json.dumps(rows, ensure_ascii=False, separators=(',', ':')).encode()
     ptr = bind(lib).wevia_codex_catalog(data, len(data))
-    if not ptr:
-        raise RuntimeError('无法读取 Codex 模型目录')
-    try:
-        rows = ctypes.string_at(ptr)
-    finally:
-        lib.wevia_system_free(ptr)
+    rows = native.take_bytes(lib, ptr, RuntimeError, '无法读取 Codex 模型目录')
     if rows.startswith(b'{'):
         raise ValueError(json.loads(rows)['error'])
     return rows

@@ -1,6 +1,6 @@
 """In-process Rust system telemetry; the packaged library is versioned with the node."""
 import ctypes
-from functools import lru_cache
+from functools import lru_cache, wraps
 import json
 import os
 from pathlib import Path
@@ -15,22 +15,32 @@ LIBRARY_NAME = ('workbench_terminal_prototype.dll' if WINDOWS else
                 'libworkbench_terminal_prototype.so')
 
 
+def declare(function, *argtypes, restype):
+    function.argtypes = argtypes
+    function.restype = restype
+
+
+def bind_once(configure):
+    """Return the library after lazy setup, with a separate cache for each feature."""
+    @lru_cache(maxsize=1)
+    @wraps(configure)
+    def bind(lib):
+        configure(lib)
+        return lib
+    return bind
+
+
 def bind(path):
     lib = ctypes.CDLL(str(Path(path).resolve()))
-    lib.wevia_system_abi.argtypes = ()
-    lib.wevia_system_abi.restype = ctypes.c_uint32
+    declare(lib.wevia_system_abi, restype=ctypes.c_uint32)
     if lib.wevia_system_abi() != ABI:
         raise RuntimeError('不兼容的织域原生系统接口。')
-    lib.wevia_system_snapshot.argtypes = ()
-    lib.wevia_system_snapshot.restype = ctypes.c_void_p
-    lib.wevia_system_processes.argtypes = (ctypes.c_uint32,)
-    lib.wevia_system_processes.restype = ctypes.c_void_p
-    lib.wevia_system_terminate.argtypes = (ctypes.c_uint32, ctypes.c_uint64)
-    lib.wevia_system_terminate.restype = ctypes.c_int
-    lib.wevia_system_owner.argtypes = (ctypes.c_uint32, ctypes.c_uint16, ctypes.c_uint32, ctypes.c_uint16)
-    lib.wevia_system_owner.restype = ctypes.c_int
-    lib.wevia_system_free.argtypes = (ctypes.c_void_p,)
-    lib.wevia_system_free.restype = None
+    declare(lib.wevia_system_snapshot, restype=ctypes.c_void_p)
+    declare(lib.wevia_system_processes, ctypes.c_uint32, restype=ctypes.c_void_p)
+    declare(lib.wevia_system_terminate, ctypes.c_uint32, ctypes.c_uint64, restype=ctypes.c_int)
+    declare(lib.wevia_system_owner, ctypes.c_uint32, ctypes.c_uint16, ctypes.c_uint32, ctypes.c_uint16,
+            restype=ctypes.c_int)
+    declare(lib.wevia_system_free, ctypes.c_void_p, restype=None)
     return lib
 
 
@@ -42,14 +52,32 @@ def library():
     return bind(path) if path.is_file() else None
 
 
-def read_json(lib, name, *args):
-    ptr = getattr(lib, name)(*args)
+def file_handle(stream):
+    handle = stream.fileno()
+    if os.name == 'nt':
+        import msvcrt
+        return msvcrt.get_osfhandle(handle)
+    return handle
+
+
+def take_bytes(lib, ptr, error_type, message):
+    """Copy and release an owned Rust CString, never a handle or a borrowed callback buffer."""
     if not ptr:
-        raise RuntimeError('原生系统采样失败。')
+        raise error_type(message)
     try:
-        return json.loads(ctypes.string_at(ptr))
+        # c_void_p results are addresses. Preserve string_at's pre-read audit
+        # hook even when copying directly through a NUL-terminated char* view.
+        if isinstance(ptr, int):
+            sys.audit('ctypes.string_at', ptr, -1)
+            return ctypes.c_char_p(ptr).value
+        return ctypes.string_at(ptr)
     finally:
         lib.wevia_system_free(ptr)
+
+
+def read_json(lib, name, *args):
+    ptr = getattr(lib, name)(*args)
+    return json.loads(take_bytes(lib, ptr, RuntimeError, '原生系统采样失败。'))
 
 
 def snapshot():

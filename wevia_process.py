@@ -1,7 +1,6 @@
 """Use the node's terminal session service for background workers."""
 import ctypes
 import errno
-from functools import lru_cache
 import hashlib
 import json
 import os
@@ -100,12 +99,10 @@ def environment(env=None):
     return {**env, 'WORKBENCH_TERMINAL_HOME': str(state / 'managed-sessions')}
 
 
-@lru_cache(maxsize=1)
+@native.bind_once
 def _bind(lib):
-    lib.wevia_managed_process.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-                                         ctypes.c_char_p, ctypes.c_size_t)
-    lib.wevia_managed_process.restype = ctypes.c_void_p
-    return lib
+    text = ctypes.c_char_p
+    native.declare(lib.wevia_managed_process, text, text, text, text, ctypes.c_size_t, restype=ctypes.c_void_p)
 
 
 def _library():

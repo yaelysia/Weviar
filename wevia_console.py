@@ -43,21 +43,16 @@ def library():
                 break
     if lib is None:
         return None
-    for name in ('wevia_console_certificate', 'wevia_console_runtime'):
-        function = getattr(lib, name)
-        function.argtypes = ()
-        function.restype = ctypes.c_void_p
-    lib.wevia_console_proxy_start.argtypes = (ctypes.c_char_p,)
-    lib.wevia_console_proxy_start.restype = ctypes.c_void_p
-    lib.wevia_console_proxy_url.argtypes = (ctypes.c_void_p,)
-    lib.wevia_console_proxy_url.restype = ctypes.c_void_p
-    lib.wevia_console_proxy_drop.argtypes = (ctypes.c_void_p,)
-    lib.wevia_console_proxy_drop.restype = None
-    lib.wevia_console_read_descriptor.argtypes = (ctypes.c_char_p,)
-    lib.wevia_console_read_descriptor.restype = ctypes.c_void_p
+    declare = wevia_native_system.declare
+    ptr, text = ctypes.c_void_p, ctypes.c_char_p
+    declare(lib.wevia_console_certificate, restype=ptr)
+    declare(lib.wevia_console_runtime, restype=ptr)
+    declare(lib.wevia_console_proxy_start, text, restype=ptr)
+    declare(lib.wevia_console_proxy_url, ptr, restype=ptr)
+    declare(lib.wevia_console_proxy_drop, ptr, restype=None)
+    declare(lib.wevia_console_read_descriptor, text, restype=ptr)
     if WINDOWS:
-        lib.wevia_console_publish_descriptor.argtypes = (ctypes.c_char_p, ctypes.c_char_p)
-        lib.wevia_console_publish_descriptor.restype = ctypes.c_void_p
+        declare(lib.wevia_console_publish_descriptor, text, text, restype=ptr)
     return lib
 
 

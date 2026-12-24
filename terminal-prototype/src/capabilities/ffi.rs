@@ -1,7 +1,7 @@
 use super::{rpc, session_rpc, Component, Failure, Host};
 use serde_json::{json, Value};
 use std::ffi::{c_char, CStr, CString};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::AssertUnwindSafe;
 use std::ptr;
 
 type Callback = unsafe extern "C" fn(*const c_char) -> *const c_char;
@@ -46,7 +46,7 @@ pub unsafe extern "C" fn wevia_capabilities_rpc(input: *const c_char, cb: Callba
     if input.is_null() {
         return ptr::null_mut();
     }
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    crate::system::export_json(AssertUnwindSafe(|| {
         let v: Value = serde_json::from_slice(CStr::from_ptr(input).to_bytes()).ok()?;
         let req = &v["request"];
         let version = v["version"].as_str()?;
@@ -62,11 +62,5 @@ pub unsafe extern "C" fn wevia_capabilities_rpc(input: *const c_char, cb: Callba
             Err(Failure::Http(code, reason)) => json!({"status":code,"reason":reason}),
             Err(Failure::Invalid(error)) => json!({"error":error}),
         })
-    }));
-    result
-        .ok()
-        .flatten()
-        .and_then(|v| CString::new(v.to_string()).ok())
-        .map(CString::into_raw)
-        .unwrap_or(ptr::null_mut())
+    }))
 }

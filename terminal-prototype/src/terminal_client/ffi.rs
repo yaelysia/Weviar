@@ -2,8 +2,7 @@
 use super::MAX_FRAME;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::ffi::{c_char, CStr, CString};
-use std::panic::catch_unwind;
+use std::ffi::{c_char, CStr};
 use std::path::Path;
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -48,7 +47,7 @@ pub unsafe extern "C" fn wevia_managed_process(
     if directory.is_null() || op.is_null() || key.is_null() {
         return ptr::null_mut();
     }
-    let result = catch_unwind(|| {
+    crate::system::export_json(|| {
         let call = (|| -> Result<Value> {
             ensure!(len <= MAX_FRAME, "Process request is too large");
             let payload = if len == 0 {
@@ -67,14 +66,9 @@ pub unsafe extern "C" fn wevia_managed_process(
                 payload,
             )
         })();
-        match call {
+        Some(match call {
             Ok(v) => json!({"value":v}),
             Err(e) => json!({"error":e.to_string()}),
-        }
-    });
-    result
-        .ok()
-        .and_then(|v| CString::new(v.to_string()).ok())
-        .map(CString::into_raw)
-        .unwrap_or(ptr::null_mut())
+        })
+    })
 }

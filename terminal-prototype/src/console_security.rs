@@ -4,7 +4,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{ffi::{c_char,CStr,CString}, fs, io::{self,Read,Write}, path::{Path,PathBuf}, panic::{catch_unwind,AssertUnwindSafe}};
+use std::{ffi::{c_char,CStr}, fs, io::{self,Read,Write}, path::{Path,PathBuf}, panic::{catch_unwind,AssertUnwindSafe}};
 
 #[path = "console/private.rs"]
 mod private;
@@ -133,7 +133,7 @@ fn ffi_json(action:impl FnOnce()->Result<Value>)->*mut c_char {
         }
         value
     });
-    CString::new(value.to_string()).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+    crate::system::export_json(|| Some(value))
 }
 #[no_mangle]
 pub extern "C" fn wevia_console_certificate()->*mut c_char {ffi_json(certificate)}

@@ -4,7 +4,7 @@
 use super::{Channel, Error, Key, Pool, Reply};
 use serde::Serialize;
 use serde_json::json;
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, CStr};
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
@@ -93,7 +93,7 @@ pub unsafe extern "C" fn wevia_peer_request(
     struct Success {
         reply: Reply,
     }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Option<String> {
+    crate::system::export(AssertUnwindSafe(|| {
         let make = || {
             let args = bytes(command()).ok_or_else(|| io::Error::other("missing SSH command"))?;
             serde_json::from_slice(args).map_err(io::Error::other)
@@ -118,11 +118,5 @@ pub unsafe extern "C" fn wevia_peer_request(
             }
             .to_string(),
         )
-    }));
-    result
-        .ok()
-        .flatten()
-        .and_then(|v| CString::new(v).ok())
-        .map(CString::into_raw)
-        .unwrap_or(ptr::null_mut())
+    }))
 }
