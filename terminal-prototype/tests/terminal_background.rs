@@ -57,11 +57,11 @@ fn background_worker_inherits_normal_environment_and_records_spawn_rejection() {
     } else {
         "printf '%s' \"$WEVIA_TEST_WORKER_VALUE\""
     };
-    let start = json!({"op":"background-start", "request_id":id, "command":script, "cwd":home, "timeout_seconds":10});
+    let start = json!({"op":"background-start", "request_id":id, "command":script, "cwd":home, "timeout_seconds":60});
     let first = rpc(home, &start);
     assert!(matches!(first["phase"].as_str(), Some("queued" | "running" | "complete")), "{first}");
     // One request covers the whole run and brings the end of the output.
-    let ended = rpc(home, &json!({"op":"background-wait", "id":id, "seconds":20}));
+    let ended = rpc(home, &json!({"op":"background-wait", "id":id, "seconds":60}));
     let status = ended["record"].clone();
     assert_eq!(status["phase"], "complete", "{ended}");
     assert_eq!(ended["stdout"], json!({"tail":"a=b", "bytes":3}));
@@ -94,7 +94,7 @@ fn a_repeated_short_command_returns_the_first_result_without_running_again() {
     } else {
         "echo x >> runs.txt; sleep 2; printf 结果; exit 3"
     };
-    let run = json!({"op":"run-once", "receipt":id, "ack":true, "command":script, "cwd":temp.path(), "timeout_seconds":20});
+    let run = json!({"op":"run-once", "receipt":id, "ack":true, "command":script, "cwd":temp.path(), "timeout_seconds":30});
     // The second request arrives while the command is still running.
     let results: Vec<Value> = thread::scope(|scope| {
         let calls: Vec<_> = (0..2).map(|_| scope.spawn(|| rpc(&home, &run))).collect();

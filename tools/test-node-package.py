@@ -323,7 +323,7 @@ def verify_m2_execution(mcp, root, upgrade):
     assert truncated['stdout'] == 'abc' and truncated['stdout_truncated'], truncated
     timed = mcp('run_command', {'device': 'local', 'command': (
         'Start-Sleep -Seconds 30' if windows else '/bin/sleep 30'), 'timeout_seconds': 2})
-    assert timed['phase'] == 'timed_out' and timed['exit_code'] is None, timed
+    assert timed['phase'] == 'timed_out' and 'exit_code' not in timed, timed
     command = ("[Console]::Out.Write('started'); while (-not (Test-Path -LiteralPath 'm2-release')) { Start-Sleep -Milliseconds 100 }; "
                "[Console]::Out.Write('finished'); [Console]::Error.Write('stderr')" if windows else
                "printf started; while [ ! -f m2-release ]; do /bin/sleep .1; done; printf finished; printf stderr >&2")

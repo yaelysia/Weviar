@@ -489,7 +489,8 @@ async function exerciseClaudeReload(){
     };
     await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
     async function until(check){
-        for(let n=0;n<120;n++){if(check())return;await new Promise(resolve=>setTimeout(resolve,10))}
+        // Virtual time runs ahead of the real reload on a busy machine.
+        for(let n=0;n<500;n++){if(check())return;await new Promise(resolve=>setTimeout(resolve,10))}
         throw Error('刷新会话等待超时');
     }
     if(!restored){

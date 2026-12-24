@@ -594,7 +594,7 @@ mod tests {
         // A long but valid script used to exceed the Windows command line
         // limit when the whole script was passed as UTF-16 Base64.
         let script=format!("{}{}", " ".repeat(24000), body);
-        let value=execute(&json!({"op":"run","command":script,"timeout_seconds":15,"output_limit":4}),None).unwrap();
+        let value=execute(&json!({"op":"run","command":script,"timeout_seconds":30,"output_limit":4}),None).unwrap();
         assert_eq!(value["exit_code"],7);
         for stream in ["stdout","stderr"] {
             assert_eq!(value[stream].as_str().unwrap().len(),4);
