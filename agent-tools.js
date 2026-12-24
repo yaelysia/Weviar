@@ -41,7 +41,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
 
     /* 弹出面板。贴着打开它的按钮，Esc 或点别处关闭，焦点回到原处。 */
     const box = ui('chooser');
-    let kind = '', opener = null, category = 'recent', query = '', drawn = '', oldOpen = false;
+    let kind = '', opener = null, category = 'recent', query = '', drawn = '', oldOpen = false, composing = false;
     const triggers = {place: 'place', who: 'who', can: 'can', add: 'add', files: 'add', commands: 'add'};
     const titles = {place: '在哪做', who: '模型和思考强度', can: '权限', add: '添加', files: '引用文件', commands: '命令'};
     const touch = () => window.matchMedia('(pointer: coarse)').matches;
@@ -50,6 +50,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
         ui(triggers[kind]).setAttribute('aria-expanded', 'false');
         const typed = kind === 'files' || kind === 'commands' || kind === 'add';
         kind = drawn = '';
+        composing = false;
         box.hidden = true;
         box.replaceChildren();
         if (restore) (!typed && opener?.isConnected && !opener.disabled ? opener : ui('prompt')).focus({preventScroll: true});
@@ -86,7 +87,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
     }
     // 每种面板各自拼内容。内容没变时不重画，正在输入和正在看的位置都不动。
     function draw() {
-        if (!kind || !page()) return;
+        if (!kind || !page() || composing) return;
         const [stamp, build] = {place: placePanel, who: whoPanel, can: canPanel, add: addPanel, files: filePanel, commands: commandPanel}[kind](page());
         if (drawn === stamp) return;
         drawn = stamp;
@@ -123,12 +124,13 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
         const input = Object.assign(make('input'), {type: 'text', value: query, placeholder, autocomplete: 'off', spellcheck: false});
         input.setAttribute('aria-label', placeholder);
         input.addEventListener('input', event => { if (event.isComposing) return; query = input.value; change?.(); draw(); });
-        input.addEventListener('compositionend', () => { query = input.value; change?.(); draw(); });
+        input.addEventListener('compositionstart', () => { composing = true; });
+        input.addEventListener('compositionend', () => { composing = false; query = input.value; change?.(); draw(); });
         return make('label', 'pop-find', icon('search'), input);
     };
     // 上下移动在同一列里走，左右换列。输入框里光标到头才换列，直接打字会回到搜索框。
     function keys(event) {
-        if (event.isComposing) return;
+        if (event.isComposing || composing || event.keyCode === 229) return;
         const {key} = event, at = document.activeElement, field = at.matches('input') ? at : null;
         if (key === 'Escape') { event.stopPropagation(); event.preventDefault(); return close(true); }
         if (kind === 'can' && /^[1-9]$/.test(key)) { event.preventDefault(); return box.querySelectorAll('.opt')[key - 1]?.click(); }
@@ -207,16 +209,19 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
         return (result.windows || []).map(row => ({name: row.minutes ? row.minutes % 1440 === 0 ? row.minutes / 1440 + ' 天' : row.minutes % 60 === 0 ? row.minutes / 60 + ' 小时' : row.minutes + ' 分钟' : row.slot === 'primary' ? '主额度' : '次额度',
             left: 100 - row.used_percent, reset: row.resets_at * 1000}));
     }
-    const quotaKey = p => JSON.stringify([p.owner, p.provider]);
+    const quotaKey = p => JSON.stringify([p.owner, p.target.connection, p.provider]);
     async function loadQuota(p, force = false) {
         const key = quotaKey(p), old = quotas.get(key);
         if (!p.provider || (!p.cc && !p.target.caps.includes('agent.codex.limits.v1')) || (!force && old && Date.now() - old.at < 60000)) return;
-        quotas.set(key, {...old, at: Date.now(), loading: true});
+        const request = {...old, at: Date.now(), loading: true};
+        quotas.set(key, request);
         let next;
         try { const result = await client.invoke(p, 'limits'); next = {rows: periods(p, result), blocked: result.allowed === false}; }
         catch (failure) { next = {rows: old?.rows || [], error: failure.message}; }
+        if (quotas.get(key) !== request) return;
         quotas.set(key, {...next, at: Date.now()});
-        if (current(p)) { draw(); work(p); }
+        const shown = page();
+        if (shown && quotaKey(shown) === key) { draw(); work(shown); }
     }
     function quotaView(p) {
         const data = quotas.get(quotaKey(p));
@@ -321,13 +326,14 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
         field.focus();
         field.dispatchEvent(new Event('input', {bubbles: true}));
     }
+    const workspaceKey = p => JSON.stringify([p.owner, p.target.connection, p.dir]);
     function workspace(p, view) {
         if (!p.dir) return Promise.reject(Error('先选择目录。'));
         if (!p.panel) return Promise.reject(Error('更新这台设备的织域后才能使用。'));
         return client.manage(p, 'agent-workspace', {workspace: p.dir, view});
     }
     function filePanel(p) {
-        const key = p.target.device + '\n' + p.dir;
+        const key = workspaceKey(p);
         if (fileList?.key !== key || Date.now() - fileList.at > 30000) {
             const request = fileList = {key, at: Date.now(), files: fileList?.key === key ? fileList.files : null};
             workspace(p, 'files').then(data => { request.files = data.files; }, failure => { request.error = failure.message; }).finally(draw);
@@ -386,7 +392,9 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
     }
     function attach(items) {
         const p = page();
-        if (!p || !can.attach(p) || !items.length) return;
+        if (!p || !items.length) return;
+        if (submitting()) return WeviarUI.toast('上一条正在发送，请等回执后再添加附件。', 'warn');
+        if (!can.attach(p)) return WeviarUI.toast('这个会话暂时不能添加附件。', 'warn');
         const batch = [...p.files, ...items];
         if (batch.length > 8 || batch.reduce((sum, file) => sum + file.size, 0) > 2 * 1024 * 1024)
             return note('一次最多 8 个附件，共 2 MiB。大文件先复制到那台设备，再用 @ 引用。', true);
@@ -519,57 +527,150 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
     }
 
     /* 正在进行的一轮：过程、流式文字和请求 */
+    // Claude sends newest first and reports milliseconds. Codex appends the
+    // last updated item at the end. Only the tool itself can report progress.
+    function toolState(row, active) {
+        if (/error|fail|declined/i.test(row.status || '') || Number(row.exit_code)) return ['失败','error'];
+        if (/cancel|interrupt|stop|kill/i.test(row.status || '')) return ['已停止','none'];
+        if (/completed|success|done/i.test(row.status || '') || row.exit_code === 0) return ['已完成','good'];
+        if (active && /^(running|in_?progress)$/i.test(row.status)) return ['进行中','busy'];
+        return ['状态未知','none'];
+    }
+    function toolTime(ms) {
+        if (!(ms > 0)) return '';
+        if (ms < 1000) return Math.round(ms) + ' 毫秒';
+        return Number((ms / 1000).toFixed(1)) + ' 秒';
+    }
+    const toolTitle = row => [toolName(row.name), row.detail].filter(Boolean).join(' · ');
     function toolRow(p, row) {
-        const text = [toolName(row.name), row.detail].filter(Boolean).join('：'), failed = /error|fail/i.test(row.status || '') || row.exit_code > 0;
-        const state = failed ? create('span', '没有成功', 'meta near') : row.duration > 1 ? create('span', Math.round(row.duration) + ' 秒', 'meta') : null;
-        if (!p.cc || !p.enhanced || !row.id) return make('li', 'line', create('span', text, 'grow cut'), state);
-        const more = make('details', '', make('summary', 'line', create('span', text, 'grow cut'), state)), body = make('div');
-        more.append(body);
-        more.addEventListener('toggle', async () => {
-            if (!more.open || body.childElementCount) return;
-            body.append(create('p', '正在读取…', 'meta'));
+        const text = toolTitle(row), title = create('span', text, 'grow cut');
+        title.title = text;
+        const head = make('summary', 'line'), body = make('div');
+        const more = make('details', '', head, body);
+        const remote = p.cc && p.enhanced && row.id;
+        let version = 0, loaded = false, last, stamp;
+        async function load() {
+            if (!more.open || loaded || !current(p)) return;
+            loaded = true;
+            if (!remote) {
+                body.append(create('pre', row.detail || text, 'code'));
+                return;
+            }
+            const ticket = ++version;
+            if (!body.childElementCount) body.append(create('p', '正在读取…', 'meta'));
             try {
                 const data = await client.invoke(p, 'tool', {...ref(p), tool: row.id});
-                body.replaceChildren(...[data.path || data.command ? create('code', data.path || data.command, 'code') : null, data.before || data.after ? compare(data.before, data.after) : null,
-                    data.output ? create('pre', data.output, 'code') : null].filter(Boolean));
-                if (!body.childElementCount) body.append(create('p', '没有更多内容。', 'meta'));
-            } catch (failure) { body.replaceChildren(error(failure.message)); }
-        });
-        return make('li', '', more);
+                if (ticket !== version || !current(p)) return;
+                body.replaceChildren(...[data.path || data.command ? create('code', data.path || data.command, 'code') : null,
+                    data.before || data.after ? compare(data.before, data.after) : null,
+                    data.output ? create('pre', data.output, 'code') : null,
+                    data.truncated ? create('p', '只显示部分输出。', 'meta') : null].filter(Boolean));
+                if (!body.childElementCount) body.append(create('p', last === 'busy' ? '正在等待工具返回。' : '没有更多内容。', 'meta'));
+            } catch (failure) {
+                if (ticket !== version) return;
+                loaded = false;
+                body.replaceChildren(error(failure.message));
+            }
+        }
+        more.addEventListener('toggle', load);
+        const node = make('li', '', more);
+        function update(item, [label, tone]) {
+            const time = toolTime(item.duration);
+            if (stamp === label + time) return;
+            stamp = label + time;
+            const done = last === 'busy' && tone !== 'busy';
+            last = tone;
+            head.replaceChildren(icon('down'), title, ...(time ? [create('span', time, 'meta')] : []), badge(label,tone));
+            if (done) { loaded = false; version++; load(); }
+        }
+        return {node, update, text};
+    }
+    function drawSteps(p, list, active, count, capped) {
+        const steps = ui('steps');
+        if (!list.length) {
+            steps.replaceChildren();
+            p.toolRows = null;
+            return;
+        }
+        if (!p.toolRows) {
+            p.toolRows = new Map();
+            steps.replaceChildren(make('details', 'sub agent-steps', make('summary','line'), make('ol'), create('p','','meta')));
+        }
+        const [summary, rows, notice] = steps.firstChild.children;
+        const next = new Map(), running = [], failures = [];
+        for (const [i, row] of list.entries()) {
+            const key = row.id || '#' + i;
+            let view = p.toolRows.get(key);
+            if (!view || view.text !== toolTitle(row)) view = toolRow(p, row);
+            const state = toolState(row, active);
+            if (state[1] === 'busy') running.push(row);
+            if (state[1] === 'error') failures.push(row);
+            view.update(row, state);
+            next.set(key, view);
+            if (rows.children[i] !== view.node) rows.insertBefore(view.node, rows.children[i] || null);
+        }
+        while (rows.children.length > list.length) rows.lastChild.remove();
+        p.toolRows = next;
+        const latest = running[0] || list[0], [label, tone] = toolState(latest, active);
+        const phase = running.length > 1 ? running.length + ' 项进行中' : running.length ? label :
+            tone === 'good' ? '最近完成' : tone === 'error' ? '最近失败' : '最近操作';
+        const name = create('span', toolTitle(latest), 'grow cut');
+        name.title = name.textContent;
+        const total = (capped ? '至少 ' : '共 ') + count + ' 步';
+        const time = toolTime(latest.duration);
+        summary.replaceChildren(icon('down'), badge(phase, tone), name,
+            ...(time ? [create('span', time, 'meta')] : []),
+            ...(failures.length && tone !== 'error' ? [badge(failures.length + ' 项失败', 'error')] : []),
+            create('span', total, 'meta'));
+        notice.hidden = !capped && count <= list.length;
+        notice.textContent = notice.hidden ? '' : '只显示最近 ' + list.length + ' 步。';
     }
     function render(p, value, active) {
         if (!current(p)) return;
         p.live = value;
-        const end = nearEnd(), list = value.tools || [], steps = ui('steps');
+        const end = nearEnd(), list = value.tools || [];
         const capped = value.tool_count == null && list.length >= (p.cc ? 30 : 24), count = value.tool_count ?? list.length;
         const stamp = JSON.stringify([count, capped, list, active]);
         if (stamp !== p.stepKey) {
             p.stepKey = stamp;
-            const group = make('details', 'sub agent-steps', create('summary', (active ? '正在进行，' : '过程，') + (capped ? '至少 ' : '共 ') + count + ' 步' + (active && list[0] ? '，现在是' + toolName(list[0].name) : '')),
-                make('ol', '', ...list.map(row => toolRow(p, row))), count > list.length || capped ? create('p', '只显示最近 ' + list.length + ' 步。', 'meta') : null);
-            group.open = Boolean(steps.firstElementChild?.open);
-            steps.replaceChildren(...(list.length ? [group] : []));
+            drawSteps(p, p.cc ? list : list.slice().reverse(), active, count, capped);
         }
         const partial = active ? value.partial || '' : '';
-        if (partial !== p.partial) {
+        const textChanged = partial !== p.partial;
+        if (textChanged) {
             p.partial = partial;
-            ui('partial').replaceChildren(...(partial ? [make('div', 'said', create('p', p.label, 'sr'), renderAgentMarkdown(partial))] : []));
+            if (!partial) {
+                p.stream = null;
+                ui('partial').replaceChildren();
+            } else {
+                if (!p.stream) {
+                    const body = make('div','agent-answer');
+                    p.stream = {body, parser: new StreamingMarkdown(agentMarkdown()), nodes: []};
+                    ui('partial').replaceChildren(make('div', 'said', create('p', p.label, 'sr'), body));
+                }
+                updateStreamingBody(p.stream.body, p.stream, partial, prepareAgentBlocks);
+            }
         }
-        const requests = value.pending || [], ids = JSON.stringify([requests.map(row => row.id), Boolean(p.unsure)]);
+        const requests = value.pending || [], ids = JSON.stringify([requests, Boolean(p.unsure)]);
         p.pending = requests.length;
         if (ids !== p.questionKey) {
             p.questionKey = ids;
             ui('questions').replaceChildren(...requests.map(row => card(p, row)), ...(p.unsure ? [unsure(p)] : []));
         }
-        ui('live').hidden = !list.length && !partial && !requests.length && !p.unsure;
-        p.cancelling ||= false;
-        controls();
+        const hidden = !list.length && !partial && !requests.length && !p.unsure;
+        if (ui('live').hidden !== hidden) ui('live').hidden = hidden;
+        const controlsKey = JSON.stringify([active, p.pending, p.queued, p.mode, p.currentModel, p.currentEffort,
+            value.context?.totalTokens, value.context?.maxTokens, p.unsure, p.cancelling]);
+        if (p.controlsKey !== controlsKey) {
+            p.controlsKey = controlsKey;
+            controls();
+        }
         work(p);
-        if (end) toEnd(); else markEnd();
+        if (end) toEnd(); else markEnd(textChanged && !!partial);
     }
     function reset(p) {
         p.live = null;
-        p.stepKey = p.questionKey = p.partial = undefined;
+        p.toolRows = p.stepKey = p.questionKey = p.partial = p.stream = p.controlsKey = undefined;
         p.pending = 0;
         for (const name of ['steps', 'partial', 'questions']) ui(name).replaceChildren();
         ui('live').hidden = true;
@@ -596,12 +697,14 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
     // 侧栏跟着当前会话走。普通更新只改有变化的部分，展开的差异不会被收起。
     function work(p) { if (panel && current(p)) drawWork(false); }
     async function readDiff(p) {
-        const key = p.target.device + '\n' + p.dir, request = panel.diff = {key, loading: true, open: panel.diff?.open || new Set()};
-        const valid = () => panel?.diff === request && current(p);
+        const key = workspaceKey(p), open = panel.diff?.key === key ? panel.diff.open : new Set();
+        const request = panel.diff = {key, loading: true, open};
+        // 同目录的另一个会话也可以接收这次读取。切换账户、连接或目录后立即失效。
+        const valid = () => panel?.diff === request && page() && workspaceKey(page()) === key;
         try {
             const summary = await workspace(p, 'summary');
             if (!valid()) return;
-            p.git = summary;
+            page().git = summary;
             Object.assign(request, {summary, files: summary.git ? changes(summary.status, '') : []});
             drawWork(false);
             if (summary.git) {
@@ -627,7 +730,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
     function diffTab(p) {
         const data = panel.diff;
         if (!p.dir) return [create('p', '选好目录后可以看到改动。', 'sub')];
-        if (!data || data.key !== p.target.device + '\n' + p.dir) { readDiff(p); return [create('p', '正在读取改动…', 'sub')]; }
+        if (!data || data.key !== workspaceKey(p)) { readDiff(p); return [create('p', '正在读取改动…', 'sub')]; }
         const again = btn(data.loading ? '正在读取…' : '重新读取', () => { readDiff(p); drawWork(false); }, 'plain');
         again.disabled = data.loading;
         if (data.error) return [error(data.error), make('div', 'line', again)];
@@ -668,7 +771,7 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
     }
     // 连接的工具只在进程运行时查得到，打开这个页签才读取。
     function connections(p) {
-        const key = p.thread.thread_id;
+        const key = JSON.stringify([p.owner, p.target.connection, p.project?.id, p.thread.thread_id]);
         if (extensions?.key !== key || (!extensions.loading && Date.now() - extensions.at > 30000)) {
             const request = extensions = {key, at: Date.now(), loading: true, rows: extensions?.key === key ? extensions.rows : null};
             client.invoke(p, 'extensions', ref(p)).then(data => { request.rows = data.servers; request.error = ''; }, failure => { request.error = failure.message; })
@@ -700,5 +803,5 @@ function agentTools({ui, client, feed, page, current, controls, note, places, ch
         if (key) document.querySelector('#side [data-key="' + CSS.escape(key) + '"]')?.focus({preventScroll: true});
     }
 
-    return {reset, render, encode, work, close: () => close(), show, meter: drawMeter, can, choices: p => { if (current(p)) draw(); }};
+    return {reset, render, encode, files: drawFiles, work, close: () => close(), show, meter: drawMeter, can, choices: p => { if (current(p)) draw(); }};
 }

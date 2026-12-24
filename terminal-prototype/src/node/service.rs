@@ -351,6 +351,7 @@ impl Node {
         caps.push(terminal_shell::WSL_CAPABILITY);
         caps.push("node.task-access.v1");
         caps.push("weviar.ai.inference.v1");
+        caps.push("weviar.ai.profiles.v1");
         if agents["terminal"] == true {
             caps.extend(["terminal.sessions","terminal.background.v1"]);
         }

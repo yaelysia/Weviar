@@ -74,6 +74,9 @@
 #agents-where { gap: 2px var(--space-3) }
 .item-at>.mark { width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px }
 .list-head { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); padding: 0 4px var(--space-1) }
+#agents-nav>.list-head { position: sticky; top: 0; z-index: 1; background: var(--surface) }
+#agents-nav { scrollbar-gutter: stable; scroll-padding-top: 156px }
+#agents-log { scrollbar-gutter: stable }
 .filter { position: absolute; z-index: 15; top: 100%; left: 4px; right: 4px; max-height: 60vh; overflow: auto; padding: var(--space-3); border: 1px solid var(--line-strong); border-radius: var(--radius-md); background: var(--raised); box-shadow: var(--shadow-popover) }
 .filter h3 { margin: var(--space-3) 0 var(--space-1); font-size: var(--text-xs); font-weight: 400; color: var(--ink-muted) }
 .filter h3:first-child { margin-top: 0 }
@@ -97,10 +100,14 @@
 .said-context { margin-top: var(--space-3) }
 .said-context .code, .agent-steps .code { max-height: 280px; margin-top: 6px; overflow: auto }
 .agent-steps { margin: var(--space-3) 0 }
-.agent-steps ol { padding: var(--space-1) 0 0 var(--space-4) }
-.agent-steps li { padding: 2px 0 }
-.agent-steps summary { cursor: pointer }
-.agent-steps li summary { list-style: none }
+.agent-steps ol { margin: var(--space-1) 0 var(--space-1) var(--space-2); padding-left: var(--space-3); border-left: 1px solid var(--line); list-style: none; max-height: 42vh; overflow: auto }
+.agent-steps summary { cursor: pointer; list-style: none; flex-wrap: nowrap; padding: var(--space-1) 0 }
+.agent-steps summary:hover { color: var(--ink) }
+.agent-steps summary>.meta { white-space: nowrap }
+.agent-steps details:not([open])>summary>.i, .agent-steps:not([open])>summary>.i { transform: rotate(-90deg) }
+.agent-steps li details[open]>summary .cut { white-space: normal; overflow-wrap: anywhere }
+.agent-steps li details[open] { padding-bottom: var(--space-2) }
+.said[data-me] .said-status { text-align: right; margin-bottom: 0 }
 .ask .diff { max-height: 320px }
 .ask-question { display: grid; gap: var(--space-1) }
 .ask-question .input { width: 100% }
@@ -112,6 +119,8 @@
 .side .quota { margin-top: 6px }
 .list-back { display: none }
 @media (max-width: 640px) {
+  .agent-steps>summary.line { flex-wrap: wrap }
+  .agent-steps>summary .grow { flex-basis: 45% }
   .recent { grid-template-columns: 16px minmax(0, 1fr) auto }
   .recent>:nth-child(4), .recent>:nth-child(5) { display: none }
   .pop-two { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) }

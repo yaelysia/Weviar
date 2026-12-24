@@ -37,6 +37,88 @@ fn groups(ms: &[Value]) -> Result<Vec<Vec<Value>>> {
 }
 pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
     let mut gs = groups(history)?;
+    // Repeated catalog pages are bulky. After the model has had a chance to
+    // use a page, keep the discovered IDs and cursor. Keep compact observations
+    // and a retrievable reference for older snapshots. Never trim task receipts.
+    let earlier = gs.len().saturating_sub(2);
+    for group in &mut gs[..earlier] {
+        let (request, replies) = group.split_first_mut().unwrap();
+        let Some(calls) = request["tool_calls"].as_array() else {
+            continue;
+        };
+        for (call, reply) in calls.iter().zip(replies) {
+            let name = text(&call["function"]["name"]);
+            let Ok(mut page) = serde_json::from_str::<Value>(text(&reply["content"])) else {
+                continue;
+            };
+            if name == "read_result" && page["text"].is_string() {
+                if let Ok(args) =
+                    serde_json::from_str::<Value>(text(&call["function"]["arguments"]))
+                {
+                    page["ref"] = args["ref"].clone();
+                    page["text"] = json!(text(&page["text"]).chars().take(240).collect::<String>());
+                    page["excerpt"] = json!(true);
+                    reply["content"] = json!(page.to_string());
+                }
+                continue;
+            }
+            if page["result_ref"].is_string() && page["task"].is_null() {
+                if let Some(rows) = page["devices"].as_array_mut() {
+                    for row in rows {
+                        if let Some(fields) = row.as_object_mut() {
+                            fields.retain(|k, _| {
+                                matches!(
+                                    k.as_str(),
+                                    "id" | "name"
+                                        | "local"
+                                        | "reachable"
+                                        | "connection_state"
+                                        | "connection"
+                                )
+                            });
+                        }
+                    }
+                }
+                if let Some(fields) = page.as_object_mut() {
+                    fields.retain(|k, _| {
+                        matches!(
+                            k.as_str(),
+                            "result_ref"
+                                | "id"
+                                | "device"
+                                | "name"
+                                | "devices"
+                                | "reachable"
+                                | "connection_state"
+                                | "connection"
+                                | "version"
+                                | "platform"
+                                | "next_cursor"
+                                | "total"
+                                | "reported"
+                                | "finding"
+                                | "tasks"
+                                | "error"
+                                | "diagnostic"
+                        )
+                    });
+                }
+                page["excerpt"] = json!(true);
+                reply["content"] = json!(page.to_string());
+                continue;
+            }
+            if name != "list_capabilities" {
+                continue;
+            }
+            let Some(rows) = page["matches"].as_array() else {
+                continue;
+            };
+            if rows.iter().all(|r| r["id"].is_string()) {
+                page["matches"] = Value::Array(rows.iter().map(|r| r["id"].clone()).collect());
+                reply["content"] = json!(page.to_string());
+            }
+        }
+    }
     let mut cost: usize = gs.iter().map(|g| fit(g)).sum();
     let compacted = cost > budget;
     if compacted {
@@ -120,6 +202,24 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
     ensure!(size <= budget, "上下文仍超限");
     Ok(json!({"messages":messages,"compacted":compacted,"estimate":size}))
 }
+#[test]
+fn older_discovery_keeps_ids_and_cursor_without_repeating_descriptions() {
+    let page =
+        json!({"matches":[{"id":"device.directory.get","description":"details"}],"next_cursor":16});
+    let history = vec![
+        json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"list_capabilities"}}]}),
+        json!({"role":"tool","tool_call_id":"a","content":page.to_string()}),
+        json!({"role":"assistant","content":"ok"}),
+        json!({"role":"user","content":"next"}),
+    ];
+    let view = prepare(&history, 3000).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(text(&view["messages"][1]["content"])).unwrap(),
+        json!({"matches":["device.directory.get"],"next_cursor":16})
+    );
+    assert_eq!(history[1]["content"], page.to_string());
+}
+
 #[test]
 fn pressure_preserves_corrections_and_tool_pairs() {
     let ms = vec![

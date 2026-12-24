@@ -78,8 +78,160 @@ fn queued_wake_is_bound_to_revision_and_cannot_fire_twice() {
     assert!(rt.wake("a", &s["wait"], Arc::new(Dummy), current).is_err());
     assert!(rt.waiting().unwrap().is_empty());
 }
+#[test]
+fn successful_empty_error_and_nested_timeout_have_distinct_status() {
+    for err in [json!(""), json!(null), json!(false)] {
+        assert!(!progress::failed(&json!({"error":err,"reachable":true})));
+    }
+    let out = progress::normalize(json!({"error":json!({"error":"读取组件超时。"}).to_string()}));
+    assert_eq!(out["error"], "读取组件超时。");
+    assert_eq!(out["error_code"], "timeout");
+}
+
+#[test]
+fn parallel_lookups_coalesce_without_losing_ids_and_use_character_cursors() {
+    struct Reader(std::sync::atomic::AtomicUsize);
+    impl Host for Reader {
+        fn tools(&self) -> Vec<Value> {
+            vec![
+                json!({"function":{"name":"get_device_status"}}),
+                json!({"function":{"name":"read_result"}}),
+            ]
+        }
+        fn access(&self, _: &str, _: &Value) -> Access {
+            Access::Read
+        }
+        fn call(&self, _: &str, _: Value) -> Result<Value> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"error":"","name":"测试".repeat(420)}))
+        }
+    }
+    let host = Reader(std::sync::atomic::AtomicUsize::new(0));
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    let calls: Vec<_> = ["x", "y"]
+        .into_iter()
+        .map(|id| json!({"id":id,"function":{"name":"get_device_status","arguments":"{}"}}))
+        .collect();
+    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
+    rt.lock().unwrap().save(&s).unwrap();
+    let flag = AtomicBool::new(false);
+    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), calls, 2400)
+        .unwrap();
+    assert_eq!(host.0.load(Ordering::SeqCst), 1);
+    let mut s = rt.lock().unwrap().load("a").unwrap();
+    assert_eq!(s["messages"][2]["tool_call_id"], "x");
+    assert_eq!(s["messages"][3]["tool_call_id"], "y");
+    assert_eq!(s["events"][0]["text"], "get_device_status · 已返回");
+    let preview: Value = serde_json::from_str(text(&s["messages"][2]["content"])).unwrap();
+    assert_eq!(preview["next"], 100);
+    assert!(preview["chars"].as_u64() < preview["bytes"].as_u64());
+    let next = json!({"ref":preview["ref"],"offset":preview["next"]});
+    let calls =
+        vec![json!({"id":"z","function":{"name":"read_result","arguments":next.to_string()}})];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
+    rt.lock().unwrap().save(&s).unwrap();
+    rt.tool_round("a", &flag, &json!({}), &host, &host.tools(), calls, 2400)
+        .unwrap();
+    let s = rt.lock().unwrap().load("a").unwrap();
+    let more: Value = serde_json::from_str(text(&s["messages"][5]["content"])).unwrap();
+    assert_eq!(more["next"], 300);
+    let original = json!({"error":"","name":"测试".repeat(420)}).to_string();
+    assert_eq!(
+        format!("{}{}", text(&preview["preview"]), text(&more["text"])),
+        original.chars().take(300).collect::<String>()
+    );
+}
+
+#[test]
+fn task_followup_keeps_submission_and_observation_in_one_result() {
+    struct Submit(std::sync::atomic::AtomicUsize);
+    impl Host for Submit {
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"function":{"name":"call_capability"}})]
+        }
+        fn access(&self, _: &str, _: &Value) -> Access {
+            Access::Write
+        }
+        fn bind_condition(&self, c: &Value) -> Result<Value> {
+            Ok(c.clone())
+        }
+        fn call(&self, _: &str, _: Value) -> Result<Value> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"accepted":true,"task":{"kind":"command","id":"job42"}}))
+        }
+    }
+    let host = Submit(std::sync::atomic::AtomicUsize::new(0));
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let cfg = json!({"events":true,"revision":"r"});
+    let mut s = fixture();
+    let args = json!({"id":"terminal.background.start","follow_task":true,"arguments":{}});
+    let calls =
+        vec![json!({"id":"a1","function":{"name":"call_capability","arguments":args.to_string()}})];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
+    rt.lock().unwrap().save(&s).unwrap();
+    let flag = AtomicBool::new(false);
+    assert!(!rt
+        .tool_round("a", &flag, &cfg, &host, &host.tools(), calls.clone(), 10000)
+        .unwrap());
+    let mut s = rt.lock().unwrap().load("a").unwrap();
+    assert_eq!(s["state"], "WaitingEvent");
+    assert_eq!(s["wait"]["condition"]["task"]["id"], "job42");
+    let wait = s["wait"].take();
+    actions::settle_wait(&mut s, &wait, json!({"phase":"complete"})).unwrap();
+    s["state"] = json!("Running");
+    rt.lock().unwrap().save(&s).unwrap();
+    rt.tool_round("a", &flag, &cfg, &host, &host.tools(), calls, 10000)
+        .unwrap();
+    let s = rt.lock().unwrap().load("a").unwrap();
+    let out: Value = serde_json::from_str(text(&s["messages"][2]["content"])).unwrap();
+    assert_eq!(out["task"]["id"], "job42");
+    assert_eq!(out["observation"]["phase"], "complete");
+    assert_eq!(s["progress"]["phase"], "verified");
+    assert_eq!(host.0.load(Ordering::SeqCst), 1);
+}
+
 fn fixture() -> Value {
     json!({"id":"a","title":"测试","state":"WaitingModel","messages":[{"role":"user","content":"query"}],"events":[]})
+}
+
+#[test]
+fn old_stopped_turn_can_answer_without_restarting_work() {
+    let mut s = fixture();
+    s["state"] = json!("Cancelled");
+    s["tokens"] = json!(253297);
+    s["attempts"] = json!(22);
+    s["calls"] = json!(22);
+    let old = budget::report(&s);
+    assert_eq!(old["hit"], "tokens");
+    assert_eq!(old["can_answer"], true);
+    budget::grant(&mut s, &json!({}), true).unwrap();
+    assert_eq!(budget::closing(&s, &json!({}), &[], &[]), Some("answer"));
+    assert_eq!(s["limits"]["calls"], 23);
+    assert_eq!(s["tokens"], 253297);
+    s["inflight"] = json!({"ticket":"unknown"});
+    assert_eq!(budget::report(&s)["can_answer"], false);
+}
+
+#[test]
+fn reserve_an_answer_for_retry_or_nearby_token_limit() {
+    let mut s = fixture();
+    s["limits"] = json!({"calls":8,"attempts":10,"tokens":100000});
+    s["attempts"] = json!(9);
+    assert!(!budget::can_summarize(&s, &json!({})));
+    assert_eq!(budget::closing(&s, &json!({}), &[], &[]), Some("attempts"));
+    s["attempts"] = json!(8);
+    s["tokens"] = json!(88000);
+    s["last_cost"] = json!(5600);
+    assert_eq!(
+        budget::closing(&s, &json!({"max_tokens":1000}), &[], &[]),
+        Some("tokens")
+    );
+    s["limits"]["tokens"] = json!(0);
+    assert_eq!(
+        budget::closing(&s, &json!({"max_tokens":1000}), &[], &[]),
+        None
+    );
 }
 
 #[test]

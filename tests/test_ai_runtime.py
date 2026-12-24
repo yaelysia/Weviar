@@ -13,10 +13,12 @@ class ModelGateway(FixtureHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
 
-    def send_delta(self, delta, reason=None):
+    def send_delta(self, delta, reason=None, usage=None):
         if reason is None:
             reason = "tool_calls" if "tool_calls" in delta else "stop"
         packet = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+        if usage is not None:
+            packet["usage"] = usage
         self.wfile.write(f"data: {json.dumps(packet)}\n\ndata: [DONE]\n\n".encode())
 
 

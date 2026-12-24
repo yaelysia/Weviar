@@ -448,6 +448,7 @@
     "summary": "查询 Claude/Codex CLI、接单状态、Skill 和安装任务。",
     "read_only": true,
     "schema": {
+      "optional": ["connection"],
       "required": [
         "device"
       ]
@@ -464,6 +465,7 @@
     "profile": "device_environment",
     "read_only": true,
     "schema": {
+      "optional": ["connection"],
       "required": [
         "device"
       ]

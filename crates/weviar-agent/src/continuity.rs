@@ -103,8 +103,8 @@ pub(super) fn add_tools(cfg: &Value, tools: &mut Vec<Value>) {
             "parameters":{"type":"object","properties":{"name":{"type":"string"},"value":{"type":"string"}},"required":["name","value"]}}}));
     }
     if cfg["events"] == true {
-        tools.push(json!({"type":"function","function":{"name":"wait_for_event","description":"持久等待后继续本任务，无需轮询。必须单独调用。delay 使用 seconds，online 使用 device 完整 ID，task 使用受理时的完整 task 引用。",
-            "parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["delay","online","task"]},"seconds":{"type":"integer","minimum":1,"maximum":2592000},"device":{"type":"string"},"task":{"type":"object"}},"required":["kind"]}}}));
+        tools.push(json!({"type":"function","function":{"name":"wait_for_event","description":"持久等待后继续本任务，无需轮询。必须单独调用。delay 使用 seconds，online 使用 device 完整 ID，task 使用受理时的完整 task 引用。agent_ready 使用设备 ID 和 provider，能力公布后核实会话，默认最多 45 秒。",
+            "parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["delay","online","task","agent_ready"]},"seconds":{"type":"integer","minimum":1,"maximum":2592000},"device":{"type":"string"},"task":{"type":"object"},"provider":{"type":"string","enum":["claude","codex"]},"project":{"type":"string"}},"required":["kind"]}}}));
     }
 }
 pub(super) fn wait(args: &Value, host: &dyn Host, mut ticket: Value) -> Result<Value> {
@@ -116,6 +116,16 @@ pub(super) fn wait(args: &Value, host: &dyn Host, mut ticket: Value) -> Result<V
                 "等待秒数应在 1 到 2592000 之间"
             );
             json!({"kind":"delay","until":now()+sec})
+        }
+        "agent_ready" => {
+            let seconds = args
+                .get("seconds")
+                .map(|v| v.as_u64().unwrap_or(0))
+                .unwrap_or(45);
+            ensure!((1..=300).contains(&seconds), "Agent 等待时限为 1 到 300 秒");
+            let mut c = host.bind_condition(args)?;
+            c["until"] = json!(now() + seconds);
+            c
         }
         "online" | "task" => host.bind_condition(args)?,
         _ => bail!("未知等待类型"),
@@ -155,7 +165,13 @@ impl Runtime {
         let result = if c["kind"] == "delay" {
             (now() >= count(c, "until")).then(|| json!({"reached":true,"time":now()}))
         } else {
-            host.condition(c)?
+            match host.condition(c) {
+                Ok(result) => result,
+                Err(error) if c["kind"] == "agent_ready" && now() >= count(c, "until") => Some(
+                    json!({"error":error.to_string(),"finding":"agent_wait_timeout","device":c["device"]}),
+                ),
+                Err(error) => return Err(error),
+            }
         };
         if let Some(result) = result {
             self.request(
