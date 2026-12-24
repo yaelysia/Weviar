@@ -315,13 +315,15 @@ def verify_m2_execution(mcp, root, upgrade):
              else "printf stdout; printf stderr >&2; exit 7")
     result = mcp('run_command', {'device': 'local', 'cwd': str(root), 'command': short})
     assert result['exit_code'] == 7 and result['stdout'] == 'stdout' and result['stderr'] == 'stderr', result
-    assert not result['success'] and result['phase'] == 'error', result
+    assert result['phase'] == 'error' and 'stdout_truncated' not in result, result
+    full = mcp('run_command', {'device': 'local', 'command': 'exit 0', 'detail': 'full'})
+    assert full['success'] and full['stdout'] == '' and full['stdout_bytes'] == 0 and full['device'], full
     truncated = mcp('run_command', {'device': 'local', 'command': (
         "[Console]::Out.Write('abcdef')" if windows else 'printf abcdef'), 'output_limit': 3})
     assert truncated['stdout'] == 'abc' and truncated['stdout_truncated'], truncated
     timed = mcp('run_command', {'device': 'local', 'command': (
         'Start-Sleep -Seconds 30' if windows else '/bin/sleep 30'), 'timeout_seconds': 2})
-    assert timed['phase'] == 'timed_out' and timed['exit_code'] is None, timed
+    assert timed['phase'] == 'timed_out' and 'exit_code' not in timed, timed
     command = ("[Console]::Out.Write('started'); while (-not (Test-Path -LiteralPath 'm2-release')) { Start-Sleep -Milliseconds 100 }; "
                "[Console]::Out.Write('finished'); [Console]::Error.Write('stderr')" if windows else
                "printf started; while [ ! -f m2-release ]; do /bin/sleep .1; done; printf finished; printf stderr >&2")
@@ -541,8 +543,10 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
         assert store.owner_status(watch)['delivered']==delivered,store.owner_status(watch)
         messages = cc_terminal.chat_page(project,sid)['messages']
         notifications = [json.loads(item['text'].split('\n',1)[1]) for item in messages]
-        assert all(event['watch_id']==watch for event in notifications)
-        assert [event['issue']['number'] for event in notifications]==list(range(1,delivered+1))
+        # Events that queued up during the switch arrive merged, grouped by watch.
+        received = [(group['watch_id'],event['issue']['number']) for value in notifications
+                    for group in value.get('notices',[value]) for event in group.get('events',[group])]
+        assert received==[(watch,number) for number in range(1,delivered+1)],received
         return panel
     finally:
         # A failed terminal reattachment must not leave the independent
@@ -608,7 +612,10 @@ def verify_storage_helper(app, environment, root):
     request = {'op': 'upload', 'directory': True, 'folder': folder, 'target': folder + '/helper-check'}
     payload = (json.dumps(request) + '\n{"start":false}\n').encode()
     commands = [([str(launcher), '__storage-helper'], {**environment, 'PATH': ''})]
-    if not windows:
+    if windows:
+        wrapper = Path(__file__).resolve().parents[1] / 'terminal-prototype/src/peer_control/helper.cmd'
+        commands.append((wrapper.read_text(encoding='ascii').strip().replace('__OPERATION__', 'storage-helper'), environment))
+    else:
         commands.append(([str(home / 'storage-helper.sh')], {**environment, 'PATH': ''}))
     for argv, env in commands:
         result = subprocess.run(argv, cwd=root, env=env, timeout=20,

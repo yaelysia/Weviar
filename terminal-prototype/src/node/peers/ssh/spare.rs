@@ -4,7 +4,8 @@
 //! still owns one channel, one remote process and the original account.
 use super::*;
 use std::collections::VecDeque;
-use std::process::ChildStdin;
+use std::process::{ChildStdin, ChildStdout};
+use std::sync::mpsc::Sender;
 
 /// How long after the last request a target keeps channels ready.
 const WARM: Duration = Duration::from_secs(300);
@@ -20,50 +21,74 @@ const SLEPT: Duration = Duration::from_secs(30);
 pub(super) struct Channel {
     child: Process,
     input: ChildStdin,
-    stdout: File,
+    output: ChildStdout,
     stderr: File,
     started: Instant,
 }
 
 impl Channel {
     pub(super) fn start(argv: &[String], wrapper: &str) -> Result<Self> {
-        let stdout = tempfile::tempfile()?;
         let stderr = tempfile::tempfile()?;
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..argv.len() - 2])
             .args(["-T", "-o", "StrictHostKeyChecking=yes", "peer", wrapper])
             .env("WEVIAR_TRAFFIC", "interactive")
-            .stdin(Stdio::piped()).stdout(stdout.try_clone()?).stderr(stderr.try_clone()?);
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr.try_clone()?);
         let mut child = Process::spawn(&mut cmd)?;
         let input = child.0.inner().stdin.take().context("SSH 通道缺少输入。")?;
-        Ok(Self { child, input, stdout, stderr, started: Instant::now() })
+        let output = child.0.inner().stdout.take().context("SSH 通道缺少输出。")?;
+        Ok(Self { child, input, output, stderr, started: Instant::now() })
     }
+
+    pub(super) fn age(&self) -> Duration { self.started.elapsed() }
 
     fn alive(&mut self) -> bool {
         matches!(self.child.0.try_wait(), Ok(None))
     }
 
     /// Submit the only request of this channel. SSH may accept bytes slower
-    /// than the caller's deadline, hence a separate writer; ending the child
-    /// breaks its pipe.
-    pub(super) fn submit(self, request: Vec<u8>) -> Result<Submitted> {
-        let Self { child, mut input, stdout, stderr, .. } = self;
-        thread::Builder::new().name("terminal-rpc-input".into()).spawn(move || {
+    /// than the caller's deadline, hence a separate thread; ending the child
+    /// breaks its pipes. The reply arrives only after the request ended.
+    pub(super) fn submit(self, request: Vec<u8>, index: usize, events: Sender<Event>) -> Result<Submitted> {
+        let Self { child, mut input, mut output, stderr, .. } = self;
+        thread::Builder::new().name("terminal-rpc".into()).spawn(move || {
             let _ = input.write_all(&request).and_then(|_| input.flush());
+            drop(input);
+            let mut chunk = [0; 16 * 1024];
+            loop {
+                match output.read(&mut chunk) {
+                    Ok(n) if n > 0 => if events.send(Event(index, Some(chunk[..n].to_vec()))).is_err() { return; },
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    _ => break,
+                }
+            }
+            let _ = events.send(Event(index, None));
         })?;
-        Ok(Submitted { child, stdout, stderr })
+        Ok(Submitted { child, stderr })
     }
 }
 
+/// Output of one submitted channel, `None` when it ended.
+pub(super) struct Event(pub usize, pub Option<Vec<u8>>);
+
 pub(super) struct Submitted {
     child: Process,
-    stdout: File,
     stderr: File,
 }
 
 impl Submitted {
-    pub(super) fn wait(self, deadline: Instant, stopping: impl Fn() -> bool) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-        collect(self.child, self.stdout, self.stderr, deadline, stopping)
+    /// Its output has ended, so the process is about to exit.
+    pub(super) fn finish(&mut self) -> Result<(Option<ExitStatus>, Vec<u8>)> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            let status = self.child.0.try_wait()?;
+            if status.is_some() || Instant::now() >= deadline { break status; }
+            thread::sleep(Duration::from_millis(5));
+        };
+        self.stderr.rewind()?;
+        let mut errors = Vec::new();
+        (&self.stderr).take(64 * 1024).read_to_end(&mut errors)?;
+        Ok((status, errors))
     }
 }
 
@@ -204,7 +229,9 @@ impl Peers {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    const PLAN: Plan = Plan { budget: Duration::from_secs(20), repeatable: false, acknowledged: false };
+    const REPEATABLE: Plan = Plan { repeatable: true, acknowledged: true, ..PLAN };
 
     // Stands in for ssh and the remote helper: one line per started channel,
     // one per executed request, and a reply naming the serving process.
@@ -214,7 +241,7 @@ mod tests {
         write_json(&temp.path().join("nodes.json"), &json!([{"endpoint":id,"ssh_user":"fixture"}])).unwrap();
         let script = temp.path().join("ssh.py");
         fs::write(&script, r#"
-import base64, json, os, sys
+import base64, json, os, sys, time
 root = os.path.dirname(sys.argv[0])
 def log(name):
     with open(os.path.join(root, name), 'a') as f: f.write(f'{os.getpid()}\n')
@@ -224,7 +251,15 @@ if not data: sys.exit(1)
 request = json.loads(base64.b64decode(data))
 log('executed')
 if request.get('fail'): sys.exit(255)
-print(base64.b64encode(json.dumps({'value': {'pid': os.getpid(), 'size': len(request.get('pad', ''))}}).encode()).decode())
+if trouble := request.get('trouble'):
+    log(trouble)
+    first = len(open(os.path.join(root, trouble)).readlines()) == 1
+    if first and trouble == 'mute': time.sleep(60)
+    print(flush=True)
+    if first and trouble == 'drop': sys.exit(255)
+    if trouble == 'stall': time.sleep(60)
+print(base64.b64encode(json.dumps({'value': {'pid': os.getpid(), 'size': len(request.get('pad', ''))}}).encode()).decode(), flush=True)
+if request.get('trouble') == 'linger': time.sleep(60)
 "#).unwrap();
         let argv = vec!["python3".into(), script.to_string_lossy().into_owned(), "-tt".into(), "peer".into()];
         let peers = Peers::open(temp.path().into(), 18769, Arc::new(move |_, _| Ok(argv.clone()))).unwrap();
@@ -245,7 +280,7 @@ print(base64.b64encode(json.dumps({'value': {'pid': os.getpid(), 'size': len(req
     #[test]
     fn next_request_uses_a_ready_channel_and_an_unused_one_executes_nothing() {
         let (temp, peers, id, token) = fixture();
-        let call = |body: Value| peers.terminal_rpc(&id, "fixture", &token, "linux", &body);
+        let call = |body: Value| peers.terminal_rpc(&id, "fixture", &token, "linux", &body, PLAN);
         let first = call(json!({})).unwrap();
         let started = lines(&temp, "started", 2);
         assert_eq!(started.len(), 2);
@@ -263,14 +298,39 @@ print(base64.b64encode(json.dumps({'value': {'pid': os.getpid(), 'size': len(req
     }
 
     #[test]
+    fn a_recognizable_request_outlives_silent_and_broken_channels() {
+        let (temp, peers, id, token) = fixture();
+        let call = |trouble: &str, plan: Plan| peers.terminal_rpc(&id, "fixture", &token, "linux", &json!({"trouble":trouble}), plan);
+        let count = |trouble: &str| lines(&temp, trouble, 1).len();
+        // No confirmation: the request also goes through a second channel.
+        assert!(call("mute", REPEATABLE).is_ok());
+        assert_eq!(count("mute"), 2);
+        // Confirmed, then the connection broke: fetch the outcome again.
+        assert!(call("drop", REPEATABLE).is_ok());
+        assert_eq!(count("drop"), 2);
+        // Confirmed and still open means the command is running. Report that.
+        let lost = call("stall", Plan { budget: Duration::from_secs(4), ..REPEATABLE }).unwrap_err();
+        assert!(lost.downcast_ref::<Lost>().unwrap().received);
+        assert_eq!(count("stall"), 1);
+        // A complete reply counts even while the remote side keeps the channel.
+        let started = Instant::now();
+        assert!(call("linger", PLAN).is_ok());
+        assert!(started.elapsed() < Duration::from_secs(15));
+        // The target could not recognize this one, so it is never repeated.
+        fs::remove_file(temp.path().join("drop")).unwrap();
+        assert!(call("drop", PLAN).is_err());
+        assert_eq!(count("drop"), 1);
+    }
+
+    #[test]
     fn revoked_or_closed_peers_keep_no_channel() {
         let (temp, peers, id, token) = fixture();
         let key = (id.clone(), "fixture".to_owned(), token.clone());
-        peers.terminal_rpc(&id, "fixture", &token, "linux", &json!({})).unwrap();
+        peers.terminal_rpc(&id, "fixture", &token, "linux", &json!({}), PLAN).unwrap();
         lines(&temp, "started", 2);
         assert_eq!(lock(&peers.spares.0).lanes[&key].idle.len(), 1);
         lock(&peers.inner).pairs.get_mut(&id).unwrap().generation = "changed".into();
-        assert!(peers.terminal_rpc(&id, "fixture", &token, "linux", &json!({})).is_err());
+        assert!(peers.terminal_rpc(&id, "fixture", &token, "linux", &json!({}), PLAN).is_err());
         assert_eq!(lines(&temp, "executed", 0).len(), 1);
         peers.warm(&key, "ignored");
         assert!(lock(&peers.spares.0).lanes.is_empty());
@@ -283,7 +343,7 @@ print(base64.b64encode(json.dumps({'value': {'pid': os.getpid(), 'size': len(req
     fn dead_and_expired_channels_are_not_handed_out() {
         let (temp, peers, id, token) = fixture();
         let key = (id.clone(), "fixture".to_owned(), token.clone());
-        let call = || peers.terminal_rpc(&id, "fixture", &token, "linux", &json!({})).unwrap();
+        let call = || peers.terminal_rpc(&id, "fixture", &token, "linux", &json!({}), PLAN).unwrap();
         call();
         lines(&temp, "started", 2);
         {

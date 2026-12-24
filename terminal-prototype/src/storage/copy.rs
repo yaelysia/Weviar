@@ -563,6 +563,14 @@ impl Runtime {
                 return Ok((reply, None));
             }
         }
+        // An assigned ID only names the job. It does not promise a replay.
+        let id = match forced_id.or(requested_id.as_deref()).or(req["assigned_id"].as_str()) {
+            Some(id) => id.to_owned(),
+            None => rclone::token()?,
+        };
+        ensure!(super::dispatch_receipt::valid_id(&id), "复制任务编号无效。");
+        let stage = self.starts.enter(&id);
+        stage.at("检查来源和目标");
         let directory = req["directory"]
             .as_bool()
             .context("请选择要复制的文件或目录。")?;
@@ -593,6 +601,9 @@ impl Runtime {
         };
         let source = locations::resolve(self, host, &req["source"], &mut env, &names)?;
         let dest = locations::resolve(self, host, &req["destination"], &mut env, &names)?;
+        for peer in [&source.peer, &dest.peer].into_iter().flatten() {
+            if peer.mesh_incarnation.is_some() { host.connect_ahead(&peer.endpoint); }
+        }
         let name = &source.name;
         ensure!(
             !matches!(name.as_str(), "" | "." | ".."),
@@ -783,15 +794,15 @@ impl Runtime {
                     "StrictHostKeyChecking=yes".into(),
                     destination,
                 ]);
-                plan = json!({"op":op,"ssh":ssh,"endpoint":p.endpoint,"connection":p.connection,"platform":p.platform,"rclone":exe,"remote":dest.argument.split(':').next(),
+                plan = json!({"op":op,"ssh":ssh,"endpoint":p.endpoint,"connection":p.connection,"platform":p.platform,"native_helper":p.native_helper,"rclone":exe,"remote":dest.argument.split(':').next(),
                     "source":source.path,"folder":dest.path,"target":target.path,"directory":directory,
                     "sourceStat":{"IsDir":actual["IsDir"],"Size":actual["Size"],"ModTime":actual["ModTime"]}});
             }
         }
         let op = if directory { "copy" } else { "copyto" };
         let folder = self.folder();
-        let id=match forced_id {Some(v)=>v.to_owned(),None=>requested_id.clone().unwrap_or(rclone::token()?)};
         let task_owner=host.resource_member().ok().flatten();
+        stage.at("确认读写位置");
         let mut grants=match super::resource_transfer::acquire(self,host,&id,&exe,&env,
             (&source,source_wire.as_deref()),(&target,target_wire.as_deref()),forced_id.is_some()) {
             Ok(grants)=>grants,
@@ -838,6 +849,7 @@ impl Runtime {
             && native::plain_local_path(Path::new(&target.path)))
             .then(|| PathBuf::from(&target_identity.1));
         let mut inline = None;
+        stage.at("启动复制");
         let reply = host.authorize_copy(&binds,||{
             let _jobs=self.jobs.lock().unwrap();
             ensure!(!self.closed.load(Ordering::Acquire),"节点正在退出。");
@@ -896,6 +908,7 @@ impl Runtime {
             self.remove_history(&old)?;
             let job=folder.join(&id);
             ensure!(!job.try_exists()?,"复制任务编号已存在。");
+            stage.check()?;
             crate::node::private_directory(&job)?;
             let mut row=json!({"id":id,"name":name,"target":target.path,"phase":"running","lifetime_version":1,"lifecycle":"active","created":now,
                 "source":src,"destination":dst,"directory":directory,
@@ -905,6 +918,7 @@ impl Runtime {
             if forced_id.is_some(){row["dispatch_request_id"]=json!(id);}
             if max_file_bytes.is_some() { row["purpose"] = json!("read"); }
             if segments.is_some() { row["mode"] = json!("segmented"); }
+            if let Some(times) = stage.slow() { row["prepare_ms"] = times; }
             if let Some(parent) = proof_parent { row["source_proof_parent"] = json!(parent); }
             if !remotes.is_empty(){row["cloud_month"]=json!(chrono::DateTime::from_timestamp(now as i64,0).unwrap().format("%Y-%m").to_string());}
             // Lock before publishing the running receipt; execute the

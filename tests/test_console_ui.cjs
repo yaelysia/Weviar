@@ -489,7 +489,8 @@ async function exerciseClaudeReload(){
     };
     await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
     async function until(check){
-        for(let n=0;n<120;n++){if(check())return;await new Promise(resolve=>setTimeout(resolve,10))}
+        // Virtual time runs ahead of the real reload on a busy machine.
+        for(let n=0;n<500;n++){if(check())return;await new Promise(resolve=>setTimeout(resolve,10))}
         throw Error('刷新会话等待超时');
     }
     if(!restored){
@@ -559,6 +560,9 @@ async function exerciseClaude() {
                 {id:'n1',kind:'notice',text:'上下文已压缩'},
                 {id:'n2',kind:'notice',text:'后台任务失败'},
                 {id:'n3',kind:'notice',text:'后台任务失败'},
+                {id:'g1',kind:'github',text:'织域通知。后台任务已结束。\n'+JSON.stringify({task:{id:'t'},phase:'error',command:'make <b>test</b>'})},
+                {id:'g2',kind:'github',text:'织域通知。合并。\n'+JSON.stringify({notices:[{watch_id:'w',purpose:'',repo:'test/repo',event:'issues',
+                    events:[{action:'opened',issue:{number:8}},{action:'closed',issue:{number:9}}]},{task:{id:'t'},phase:'complete',command:'build'}]})},
                 {id:'2',kind:'assistant',text:'**原生历史**\n\n<script>alert(1)<\/script>\n\n~~~sh\npwd\n~~~'},
                 {id:'tool1',kind:'tool',text:'Read'},{id:'tool2',kind:'tool',text:'Bash'}
             ]};
@@ -629,7 +633,10 @@ async function exerciseClaude() {
     if(byId('session-search-results').querySelectorAll('button').length!==1)throw Error('旧版会话历史搜索失效');
     byId('sessions-dialog').close();
     await until(()=>byId('messages').querySelector('.body strong')?.textContent==='原生历史','原生历史没有渲染');
-    if(byId('messages').querySelectorAll('.native-notice').length!==2||
+    const notices=[...byId('messages').querySelectorAll('.native-notice')].map(item=>item.textContent);
+    if(notices[2]!=='后台任务 · 失败 · make <b>test</b>'||!notices[3].startsWith('通知 · 合并 3 条')||
+        !notices[3].includes('Issue #9 · 关闭')||!notices[3].endsWith('后台任务 · 已完成 · build'))throw Error('合并通知或任务通知显示错误：'+notices.join('|'));
+    if(notices.length!==4||
         byId('messages').querySelectorAll('.message.user').length!==1)throw Error('系统通知被重复展示或标成用户发言');
     if(byId('messages').querySelector('script')||!byId('native-panel').inert)throw Error('历史展示不安全，或默认展开了原生交互');
     if(!byId('messages').querySelector('.code-block .copy-button')||

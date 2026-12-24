@@ -1371,13 +1371,14 @@ function transferEnds(job) {
 }
 function transferState(job) {
     if (job.phase !== 'running') return job.failure?.code === 'conflict' ? ['有同名文件', 'warn']
-        : ({queued: ['排队中', 'none'], complete: ['已完成', 'none'], cancelled: ['已停止', 'none'], error: ['失败', 'error']})[job.phase] || [job.phase || '未知', 'none'];
-    return job.lifecycle === 'unknown' ? ['待核对', 'warn'] : job.lifecycle === 'recovering' ? ['正在核对', 'busy'] : ['传输中', 'busy'];
+        : ({queued: ['排队中', 'none'], complete: ['已完成', 'none'], cancelled: ['已停止', 'none'], error: [job.lifecycle === 'not_started' ? '没有开始' : '失败', 'error']})[job.phase] || [job.phase || '未知', 'none'];
+    return job.lifecycle === 'preparing' ? ['准备中', 'busy'] : job.lifecycle === 'unknown' ? ['待核对', 'warn'] : job.lifecycle === 'recovering' ? ['正在核对', 'busy'] : ['传输中', 'busy'];
 }
 const transferRatio = job => job.phase === 'complete' ? 1 : job.total > 0 ? Math.max(0, Math.min(1, (job.bytes || 0) / job.total)) : 0;
 function transferText(job) {
     const helped = job.mode === 'segmented' && job.assisted_bytes > 0 ? '其他设备协助接收 ' + resourceBytes(job.assisted_bytes) : '';
     if (job.phase !== 'running') return job.failure?.message || job.error || (job.phase !== 'complete' ? '' : [job.total > 0 && '共 ' + resourceBytes(job.total), helped].filter(Boolean).join('，'));
+    if (job.lifecycle === 'preparing') return (job.preparing ? '正在' + job.preparing + '，' : '') + '还没有开始传输';
     if (job.lifecycle === 'unknown') return job.lifecycle_error || '暂时不确定写入有没有结束，会自动再查。';
     if (job.lifecycle === 'recovering') return '正在核对写入有没有结束。';
     const all = job.total > 0 ? resourceBytes(job.total) : '';

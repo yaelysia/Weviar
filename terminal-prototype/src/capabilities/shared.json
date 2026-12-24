@@ -105,11 +105,11 @@
   "parameters": {
     "device": {
       "type": "string",
-      "description": "完整设备 ID 或 local"
+      "description": "设备名、设备 ID 或 local，重名时用 ID"
     },
     "connection": {
       "type": "string",
-      "description": "远端写入或执行必传当前 connection，本机省略"
+      "description": "远端写入或执行必传当前 connection（可用 list_devices 的短值），本机省略"
     },
     "command": {
       "type": "string",

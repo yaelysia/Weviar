@@ -356,6 +356,24 @@ pub fn terminal_agent_ready() -> bool {
         .and_then(|dir| crate::terminal_client::client(&dir,"agent-features",""))
         .is_ok_and(|(_,body)|body==b"1")
 }
+/// Peers repeat a command only when the installed helper recognizes it. That
+/// file can lag behind this node while Windows keeps it in use, so ask the
+/// file itself, once per version of it.
+pub fn command_protocol() -> bool {
+    type Seen = (Option<std::time::SystemTime>, u64, bool);
+    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let Ok(program) = data_home().map(|p| p.join("bin").join(format!("workbench{}", env::consts::EXE_SUFFIX))) else { return false };
+    let Ok(file) = fs::metadata(&program) else { return false };
+    let modified = file.modified().ok();
+    let mut seen = SEEN.lock().unwrap();
+    if let Some((at, size, supported)) = *seen {
+        if (at, size) == (modified, file.len()) { return supported; }
+    }
+    let supported = super::update::output(Command::new(&program).args(["terminal-rpc", "version"]), 5, 64)
+        .is_ok_and(|text| text.trim_ascii() == crate::terminal_agent::PROTOCOL.to_string().as_bytes());
+    *seen = Some((modified, file.len(), supported));
+    supported
+}
 pub fn show_argv(command: &[String]) -> String {
     if cfg!(windows) {
         format!(

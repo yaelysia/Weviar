@@ -2,6 +2,7 @@
 //! The adapters preserve the distinction between the access node, a managed
 //! target, and the actual owner of a storage transfer.
 use super::{identity, manage_read, manage_write, Node};
+use crate::node::service::{copies, dispatch, notices};
 use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
 
@@ -114,7 +115,9 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
             let owner=identity(node,&node.local()?);
             let mut request=json!({"source":a["source"],"destination":a["destination"],"directory":a["directory"]});
             for key in ["request_id","issued_at","executor_device","executor_connection","resume"]{if let Some(value)=a.get(key){request[key]=value.clone();}}
-            let mut result=access(node,"storage-copy",request)?;
+            let notice=notices::requested(node,a)?;
+            let mut result=node.start_copy(request)?;
+            result["access_device"]=owner.clone().into();
             if result.get("task").is_none(){
                 result["owner_device"]=owner.clone().into();
                 result["task"]=json!({"kind":"transfer","id":result["job"],"owner_device":owner,"owner_account":node.owner});
@@ -122,6 +125,11 @@ pub(super) fn invoke(node: &Node, id: &str, a: &Value) -> Result<Value> {
                     result["task"]["owner_member"]=result["task_owner"]["member"].clone();
                     result["task"]["owner_incarnation"]=result["task_owner"]["incarnation"].clone();
                 }
+            }
+            // A refused or already finished copy has nothing left to report.
+            if notice && result["dispatch_phase"]!="rejected" && !dispatch::terminal_record(&result) {
+                let copy=format!("{} → {}",copies::name(&a["source"]),a["destination"]["path"].as_str().unwrap_or("所选目录"));
+                node.notices.register(node,&mut result,a,json!({"copy":copy}));
             }
             Ok(result)
         }

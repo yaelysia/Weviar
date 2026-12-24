@@ -458,7 +458,7 @@ pub fn rpc(host: &mut impl Host, request: &Value, version: &str) -> Option<Value
         result["_meta"]["wevia/toolsetRevision"]=json!(toolset_revision(native,version,""));
     }
     if native && matches!(request["method"].as_str(), Some("initialize" | "server/discover")) {
-        result["instructions"] = "local is the connected Wevia node. Discovery grants no access. Prefer detail=brief for list_devices, browse_files and list_capabilities. Use detail=schema for exact operation arguments.".into();
+        result["instructions"] = "local is the connected Wevia node, other devices can be addressed by name. Discovery grants no access. Prefer detail=brief for list_devices, browse_files and list_capabilities. Use detail=schema for exact operation arguments.".into();
     }
     if matches!(
         request["method"].as_str(),

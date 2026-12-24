@@ -401,6 +401,9 @@ async function exerciseExplorer() {
     check(progressElements === 0 && jobRow('sample.txt') === stableJob && document.activeElement === stableCancel &&
         byId('clipboard').querySelector('button') === stableClipboard,
         'Thirty progress frames replaced interactive controls or allocated ' + progressElements + ' DOM elements');
+    storageView.receiveStatus({jobs: [{...fileJob, bytes: 0, total: 0, speed: null, lifecycle: 'preparing', preparing: '检查来源和目标'}, docsJob]});
+    check(stableJob.textContent.includes('准备中') && stableJob.textContent.includes('正在检查来源和目标') && !stableCancel.hidden,
+        'A copy that has not started was shown as transferring');
     storageView.receiveStatus({jobs: [{...fileJob, lifecycle: 'recovering'}, docsJob]});
     check(stableJob.textContent.includes('正在核对写入有没有结束') && !stableCancel.hidden && !stableCancel.disabled,
         'Recovering transfer lost its state or cancellation action');

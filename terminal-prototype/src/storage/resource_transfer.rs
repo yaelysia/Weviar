@@ -104,8 +104,10 @@ pub(super) fn prove(rt:&Runtime,loc:&Location,exe:&Path,env:&Env,alias:&str,gran
         };
         ensure!(matched,"无法确认原 SFTP 路径与资源所属节点一致。");
         if p["write"]==true{
+            let answer=token.chars().rev().collect::<String>();
+            if rt.place_witness(loc,env,alias,wire,&answer){continue;}
             let mut sample=tempfile::NamedTempFile::new()?;
-            sample.write_all(token.chars().rev().collect::<String>().as_bytes())?;
+            sample.write_all(answer.as_bytes())?;
             sample.flush()?;
             let target=format!("{at}.write");
             rclone::query(exe,env,"copyto",&[sample.path().to_str().context("无效的证明临时文件")?,&target],

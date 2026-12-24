@@ -16,6 +16,18 @@ from uuid import uuid4
 import github_events as github
 
 
+def schema_before(version):
+    text = github.SCHEMA.replace(',\n    ignore_rules TEXT, ignored INTEGER NOT NULL DEFAULT 0', '').replace(', batch INTEGER', '')
+    text = '\n'.join(line for line in text.splitlines() if 'github_match_batch' not in line)
+    if version < 4:
+        text = text.replace(', native_cursor TEXT', '')
+    if version < 3:
+        text = '\n'.join(line for line in text.replace(', expires_at REAL', '').splitlines() if 'github_delivery_expiry' not in line)
+    if version < 2:
+        text = text.replace(', issue_number INTEGER', '')
+    return text.replace('user_version=5', f'user_version={version}')
+
+
 class GithubEventCheck(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -100,13 +112,157 @@ class GithubEventCheck(unittest.TestCase):
             self.assertEqual(self.result(task)['matched'], 2)
         one = self.store.claim('route', 'session')
         self.assertEqual((one['delivery_id'], one['purpose']), (first, '提醒我审查'))
+        # An event arriving after the claim must not change what a retry sends.
+        with patch.object(github.time, 'time', return_value=1009):
+            self.post(delivery=str(uuid4()))
         restarted = github.Store(self.state)
         self.assertEqual(restarted.claim('route', 'session'), one)
+        self.assertEqual([event['delivery_id'] for event in restarted.members(one['seq'])], [first, second])
         restarted.sent(one['seq'])
-        two = restarted.claim('route', 'session')
-        self.assertEqual(two['delivery_id'], second)
-        restarted.sent(two['seq'])
+        self.assertEqual(self.result(task)['matched'], 3)
+        self.assertEqual(restarted.list('route', 'session')[0]['delivered'], 2)
+        last = restarted.claim('route', 'session')
+        self.assertEqual(len(restarted.members(last['seq'])), 1)
+        restarted.sent(last['seq'])
         self.assertIsNone(restarted.claim('route', 'session'))
+
+    def notice(self, seq):
+        head, _, value = github.notification(self.store.members(seq)).partition('\n')
+        return head, json.loads(value)
+
+    def test_ignored_author_or_marker_neither_finishes_nor_notifies_a_watch(self):
+        rules = {'ignore_authors': ['@Agent-Bot'], 'ignore_body_contains': ['<!-- agent -->']}
+        once = self.watch(event='issue_comment', request_id='b'*32, **rules)
+        stream = self.watch(event='pull_request', mode='continuous', **rules)
+        self.assertEqual(self.watch(event='issue_comment', request_id='b'*32, **rules), once)
+        with self.assertRaises(ValueError):
+            self.watch(event='issue_comment', request_id='b'*32)
+        def comment(login, body, sender=True):
+            user = {'login': login}
+            self.post('issue_comment', {'action': 'created', 'issue': {'number': 42, 'pull_request': {}},
+                'comment': {'id': 9, 'body': body, 'user': user}, **({'sender': user} if sender else {})})
+        comment('agent-bot', 'progress')
+        comment('AGENT-BOT', 'progress', sender=False)
+        comment('person', 'same account <!-- agent -->')
+        self.assertEqual(self.status(once)['status'], 'working')
+        self.assertEqual(self.store.owner_status(once)['ignored'], 3)
+        comment('person', '请看\r\n\x1b[31m第二处\ud800' + '长' * 2000)
+        result = self.result(once)
+        self.assertEqual((result['author'], result['comment']['id']), ('person', 9))
+        self.assertTrue(result['comment']['excerpt'].startswith('请看\n[31m第二处长'))
+        self.assertLessEqual(len(result['comment']['excerpt']), github.EXCERPT + 1)
+        # A push to a PR is not written by whoever once wrote its description.
+        pull = {'number': 42, 'title': 'Title', 'body': 'text <!-- agent -->'}
+        self.post(data={'action': 'opened', 'pull_request': pull, 'sender': {'login': 'person'}})
+        self.assertIsNone(self.store.claim('route', 'session'))
+        self.post(data={'action': 'synchronize', 'pull_request': pull, 'sender': {'login': 'person'}})
+        event = self.store.claim('route', 'session')
+        self.assertEqual((event['watch_id'], event['action']), (stream, 'synchronize'))
+        self.assertNotIn('excerpt', event['pr'])
+        for invalid in ({'ignore_authors': []}, {'ignore_authors': 'person'}, {'ignore_body_contains': [' ']}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.watch(**invalid)
+
+    def test_backlog_of_one_session_is_delivered_together_and_settles_together(self):
+        pulls = self.watch(mode='continuous', purpose='review the push')
+        comments = self.watch(event='issue_comment', mode='continuous', purpose='answer')
+        other = self.store.submit('route', 'other', {'repo': 'owner/project', 'event': 'pull_request', 'mode': 'continuous'})['taskId']
+        def backlog():
+            self.post()
+            for number in (1, 2):
+                self.post('issue_comment', {'action': 'created', 'issue': {'number': number}, 'comment': {'id': number, 'body': 'hello'}})
+        backlog()
+        def states(task):
+            return [event['delivery_state'] for event in self.store.owner_events(task)['events']]
+        lead = next(row for row in self.store.native_heads() if row['session'] == 'session')
+        attempt = self.store.begin_native(lead['seq'], {'source': None, 'after': 0})
+        head, value = self.notice(lead['seq'])
+        self.assertTrue(head.startswith('织域通知。') and '3 条' in head)
+        self.assertEqual([(group['watch_id'], group['purpose'], len(group['events'])) for group in value['notices']],
+                         [(pulls, 'review the push', 1), (comments, 'answer', 2)])
+        self.assertEqual(value['notices'][1]['events'][1]['comment'], {'id': 2, 'excerpt': 'hello'})
+        self.assertTrue(github.is_notification(github.notification(self.store.members(lead['seq']))))
+        self.assertEqual((states(comments), states(other)), (['unconfirmed'] * 2, ['queued']))
+        # The other watch still needs this message, so its receipt stays open.
+        self.store.owner_cancel(comments)
+        self.assertEqual(states(comments), ['unconfirmed'] * 2)
+        row, = [row for row in self.store.native_heads() if row['session'] == 'session']
+        self.assertTrue(self.store.check_native(row, attempt, reason='fixture'))
+        status = self.store.notification_status('route', 'session')
+        self.assertEqual((status['count'], status['pending'], status['reviews'][0]['merged']), (1, 0, 2))
+        entry = self.store.review_entry('route', 'session', lead['seq'], attempt['attempt'])
+        self.assertTrue(self.store.check_native(entry, attempt, skip=True))
+        self.assertEqual((states(pulls), states(comments)), (['skipped'], ['skipped'] * 2))
+        # A refused submission dissolves the group; a cancelled watch leaves it.
+        comments = self.watch(event='issue_comment', mode='continuous')
+        backlog()
+        claim = self.store.claim('route', 'session')
+        self.assertEqual(len(self.store.members(claim['seq'])), 3)
+        self.store.owner_cancel(comments)
+        self.store.release(claim['seq'])
+        self.assertEqual((states(pulls)[-1], states(comments)), ('queued', ['cancelled'] * 2))
+        self.assertEqual(self.store.claim('route', 'session'), claim)
+        self.assertEqual(len(self.store.members(claim['seq'])), 1)
+
+    def test_last_cancel_settles_the_whole_batch_in_either_order(self):
+        for reverse in (False, True):
+            tasks = [self.watch(mode='continuous') for _ in range(2)]
+            self.post()
+            lead, = self.store.native_heads()
+            self.store.begin_native(lead['seq'], {'source': None, 'after': 0})
+            if reverse:
+                tasks.reverse()
+            self.store.owner_cancel(tasks[0])
+            self.assertEqual(len(self.store.native_heads()), 1)
+            self.store.owner_cancel(tasks[1])
+            self.assertFalse(self.store.native_heads())
+            self.assertEqual(self.store.notification_status('route', 'session')['pending'], 0)
+
+    def test_large_backlog_is_split_without_losing_order(self):
+        self.watch(mode='continuous')
+        for _ in range(github.BATCH_EVENTS + 1):
+            self.post()
+        body = {'action': 'opened', 'pull_request': {'number': 42, 'title': 'T', 'body': '字' * 5000}}
+        for _ in range(16):
+            self.post(data=body)
+        seen, sizes = [], []
+        while claim := self.store.claim('route', 'session'):
+            members = self.store.members(claim['seq'])
+            sizes.append(len(members))
+            seen += [event['delivery_id'] for event in members]
+            self.assertLess(len(github.notification(members).encode()), github.BATCH_BYTES + 2000)
+            self.store.sent(claim['seq'])
+        with self.store.connection() as db:
+            self.assertEqual(seen, [row[0] for row in db.execute('SELECT delivery_id FROM github_matches ORDER BY seq')])
+        self.assertEqual(sizes[0], github.BATCH_EVENTS)
+        self.assertGreater(len(sizes), 2)
+
+    def test_finished_task_is_queued_once_beside_events_and_is_no_watch(self):
+        event = {'task': {'kind': 'command', 'id': 'c'*32}, 'command': 'make', 'phase': 'error', 'exit_code': 2, 'stderr_tail': 'bad\x1b\x7f'}
+        for _ in range(2):
+            self.store.notify('route', 'session', 'c'*32, '修好后重跑', event)
+        claim = self.store.claim('route', 'session')
+        head, value = self.notice(claim['seq'])
+        self.assertTrue(head.startswith('织域通知。') and github.is_notification(github.notification(self.store.members(claim['seq']))))
+        self.assertEqual({key: value[key] for key in ('note', 'exit_code', 'stderr_tail')},
+                         {'note': '修好后重跑', 'exit_code': 2, 'stderr_tail': 'bad'})
+        self.assertEqual(value['task'], event['task'])
+        self.store.sent(claim['seq'])
+        self.store.notify('route', 'session', 'c'*32, '', event)
+        self.assertIsNone(self.store.claim('route', 'session'))
+        self.assertEqual((self.store.list('route', 'session'), self.store.owner_list()['total']), ([], 0))
+        for identifier, value in (('not-an-id', event), ('d'*32, {}), ('d'*32, None)):
+            with self.subTest(identifier=identifier, value=value), self.assertRaises(ValueError):
+                self.store.notify('route', 'session', identifier, '', value)
+
+    def test_task_notices_distinguish_owners_and_kinds(self):
+        identifier = 'b' * 32
+        for device, kind in [('desk','command'), ('remote','command'), ('desk','transfer')]:
+            task = dict(id=identifier, owner_device=device, kind=kind)
+            for _ in range(2):
+                self.store.notify('route', 'session', identifier, '', {'task':task,'phase':'complete'})
+        claim = self.store.claim('route', 'session')
+        self.assertEqual(len(self.store.members(claim['seq'])), 3)
 
     def test_cancel_drops_queued_events_and_timeout_is_a_separate_outcome(self):
         with patch.object(github.time, 'time', return_value=1000):
@@ -179,9 +335,7 @@ class GithubEventCheck(unittest.TestCase):
 
     def test_existing_pr_watch_survives_issue_filter_schema_upgrade(self):
         with closing(sqlite3.connect(self.store.path)) as db, db:
-            original = github.SCHEMA.replace(', issue_number INTEGER', '').replace(', expires_at REAL', '')
-            original = '\n'.join(line for line in original.splitlines() if 'github_delivery_expiry' not in line)
-            db.executescript(original.replace(', native_cursor TEXT','').replace('user_version=4', 'user_version=1'))
+            db.executescript(schema_before(1))
             db.execute("INSERT INTO github_deliveries VALUES ('unmatched-before-upgrade')")
             db.execute('''INSERT INTO github_watches VALUES
                         ('github_old','route','session','owner/project',321,'pull_request','[]',42,
@@ -195,7 +349,7 @@ class GithubEventCheck(unittest.TestCase):
 
     def test_v3_pending_watch_keeps_its_identity_and_cannot_replay_a_native_claim(self):
         with closing(sqlite3.connect(self.store.path)) as db:
-            db.executescript(github.SCHEMA.replace(', native_cursor TEXT','').replace('user_version=4','user_version=3'))
+            db.executescript(schema_before(3))
             db.execute("""INSERT INTO github_watches VALUES
                 ('github_old','route','session','owner/project',321,'issues','[]',NULL,NULL,
                  'continuous','',1000,2000,'working',NULL)""")

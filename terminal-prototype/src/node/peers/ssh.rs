@@ -7,7 +7,9 @@ use std::fs::File;
 use std::io::{Read, Seek};
 use std::process::{Command, ExitStatus, Stdio};
 
+mod exchange;
 mod spare;
+pub(in crate::node) use exchange::{Lost, Plan};
 pub(super) use spare::Spares;
 
 type Credential = (String, String, String);
@@ -56,41 +58,19 @@ impl Peers {
 
     /// Execute the installed account-local helper over the selected pairing.
     /// The fixed wrapper contains no user command or path; stdin/out are ASCII.
-    pub fn terminal_rpc(&self,id:&str,user:&str,token:&str,platform:&str,payload:&Value)->Result<Value> {
+    pub(in crate::node) fn terminal_rpc(&self,id:&str,user:&str,token:&str,platform:&str,payload:&Value,plan:Plan)->Result<Value> {
         use base64::{engine::general_purpose::STANDARD,Engine};
         let wrapper=match platform {
-            "windows"=>{
-                // Hand the SSH handles straight to the bounded native reader.
-                // PowerShell's Console.In.ReadToEnd can stall before the helper
-                // even starts on Windows OpenSSH. Never replay a timed-out RPC.
-                let script=include_str!("terminal-rpc.ps1");
-                let bytes:Vec<u8>=script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-                format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",STANDARD.encode(bytes))
-            }
+            "windows"=>peer_control::windows_helper_command("terminal-rpc"),
             "linux"|"darwin"=>r#"exec "$HOME/.local/share/claude-workbench/bin/workbench" terminal-rpc"#.into(),
             _=>bail!("尚未识别执行设备平台；请先探测，或短命令使用 ssh 模式"),
         };
-        let mut argv=Some(self.ssh(id,user,token)?);
         let serialized=serde_json::to_vec(payload)?;
         ensure!(serialized.len()<=crate::terminal_agent::MAX_RPC_JSON,"终端请求过大");
-        let data=STANDARD.encode(serialized);
-        let deadline=Instant::now()+Duration::from_secs(65);
         let key=(id.to_owned(),user.to_owned(),token.to_owned());
-        let channel=match self.spares.take(&key,&wrapper) {
-            Some(channel)=>channel,
-            None=>spare::Channel::start(&argv.take().unwrap(),&wrapper)?,
-        };
-        // Connect the next channel while this request is already on its way.
-        let request=channel.submit(data.into_bytes())?;
-        self.warm(&key,&wrapper);
-        let (status,bytes,errors) = request.wait(deadline,||self.checked(&lock(&self.inner),id,user,token).is_err())
-            .context("未收到目标账户的完整执行结果；写操作可能已受理，请查询原任务，勿盲目重试")?;
+        let bytes=self.exchange(&key,&wrapper,STANDARD.encode(serialized).into_bytes(),plan)?;
         self.checked(&lock(&self.inner),id,user,token)
             .context("目标设备连接已变化。写操作可能已受理，请核对原任务。")?;
-        if status.code()==Some(255) {
-            if let Some(notice)=super::super::mesh_gateway::locked_account(&errors) {bail!("{notice}");}
-        }
-        ensure!(status.success(),"目标账户的 Workbench 结构化执行组件不可用或连接中断，请检查实际状态");
         let decoded=STANDARD.decode(std::str::from_utf8(&bytes)?.trim()).context("目标账户未返回有效结构化结果")?;
         let response:Value=serde_json::from_slice(&decoded)?;
         if let Some(error)=response["error"].as_str(){bail!("{error}");}
@@ -134,6 +114,10 @@ impl Peers {
         self.pool
             .probe_channel((id.into(), user.into(), token.into()))
             .map_err(|_| anyhow!("设备连接已变化。"))
+    }
+
+    pub(in crate::node) fn control_open(&self, id: &str, user: &str, token: &str) -> bool {
+        self.channel(id, user, token).is_ok_and(|channel| channel.is_open())
     }
 
     pub fn control(

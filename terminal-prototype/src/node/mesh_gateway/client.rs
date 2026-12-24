@@ -234,7 +234,7 @@ impl Flight {
         let relay = self.relay.take();
         self.watch_members(state, local, target, relay.as_ref(), None);
         if let Some(hop) = &relay {
-            eprintln!("Weviar member relay {}", hop.endpoint);
+            announce(format_args!("Weviar member relay {}", hop.endpoint));
         } else {
             self.report_native();
         }
@@ -245,8 +245,8 @@ impl Flight {
 
     fn report_native(&self) {
         match self.native_path {
-            b'D' => eprintln!("Weviar native path direct"),
-            b'R' => eprintln!("Weviar native path relay"),
+            b'D' => announce(format_args!("Weviar native path direct")),
+            b'R' => announce(format_args!("Weviar native path relay")),
             _ => {},
         }
     }
@@ -503,6 +503,12 @@ fn bridge_verified(state:&Path,local:&mesh::Profile,target:&mesh::Profile,routes
         }
     }
     flight.bridge(state,local,target,routes)
+}
+
+/// Probes read the route from stderr. For a raw command stderr belongs to the
+/// command, whose reader would take this line for its output.
+fn announce(route: std::fmt::Arguments) {
+    if std::env::var_os(super::RAW_SSH_DEADLINE_ENV).is_none() { eprintln!("{route}"); }
 }
 
 // Raw commands carry their caller's deadline through OpenSSH to this
