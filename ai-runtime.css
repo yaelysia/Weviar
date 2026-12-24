@@ -64,6 +64,11 @@
 .ai-form .row { flex-wrap: wrap }
 .ai-form .row .input { width: 320px }
 .ai-form .ai-catalog .input { width: 128px }
+.ai-form .ai-roles .input { width: 152px }
+.ai-roles .grow, .ai-scope { min-width: 0; overflow-wrap: anywhere }
+.ai-roles .dev { max-width: 100%; white-space: normal }
+.ai-sharing>p { margin: var(--space-2) 0 }
+.ai-form .row .input { max-width: 100% }
 .ai-key { display: grid; justify-items: end; gap: var(--space-1) }
 .clear-key { gap: 6px }
 .ai-params { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); padding: var(--space-3) 0 var(--space-2) }

@@ -3,7 +3,10 @@ use super::*;
 use std::collections::BTreeMap;
 use weviar_agent::{Access, Host, Runtime as Assistant};
 mod delegate;
+mod diagnostics;
 mod settings;
+mod sharing;
+mod vault;
 pub(super) use delegate::Worker;
 
 fn directory() -> &'static [Value] {
@@ -14,6 +17,7 @@ fn directory() -> &'static [Value] {
         // changes always come back to the panel for a specific user decision.
         for (op,description,keys) in [
             ("refresh-resources","刷新本机与成员资源状态",""),
+            ("detect-claude","重新检测本机 Claude Code 控制台，未完成前不能视为已恢复",""),
             ("set-autostart","Windows 登录时自动启动本机节点","enabled"),
             ("mesh-create","在本机创建织域",""),
             ("mesh-join-request","生成本机入域申请码，申请码只在面板显示",""),
@@ -51,12 +55,16 @@ struct PanelHost {
     revision: String,
     grants: BTreeMap<String, String>,
     workers: Vec<String>,
+    events: bool,
 }
 impl PanelHost {
     fn create(node: &Arc<Node>, settings: &settings::Settings) -> Result<Self> {
         let p = settings
             .selected()
             .context("还没有可用的模型配置，请在「设置 → 中控 AI」里填写并保存。")?;
+        if let Some(s) = &p.share {
+            s.check(node)?
+        }
         let mut grants = p.grants.clone();
         if p.devices {
             for id in ["device.directory.list", "device.directory.get"] {
@@ -68,9 +76,14 @@ impl PanelHost {
         }
         Ok(Self {
             node: node.clone(),
-            revision: settings.revision.clone(),
+            revision: settings.runtime_revision().to_string(),
             grants,
-            workers: p.workers.clone(),
+            events: p.events,
+            workers: p
+                .share
+                .as_ref()
+                .map(|s| s.hosts())
+                .unwrap_or_else(|| p.workers.clone()),
         })
     }
     fn operation(&self, name: &str, args: &Value) -> Option<&'static Value> {
@@ -139,6 +152,7 @@ impl PanelHost {
             "{}",
             result["content"][0]["text"]
                 .as_str()
+                .or_else(|| reply["error"]["message"].as_str())
                 .unwrap_or("能力调用失败")
         );
         let mut value = result
@@ -165,6 +179,12 @@ impl PanelHost {
     }
 }
 impl Host for PanelHost {
+    fn focus(&self, input: &str) -> Option<String> {
+        if !self.allowed_read("device.directory.list") {
+            return None;
+        }
+        diagnostics::focus(&mcp::snapshot(&self.node).ok()?, input)
+    }
     fn authority(&self) -> Result<Value> {
         let member = mesh::current_profile(&self.node.state)?;
         Ok(json!({"account":self.node.owner,"member":member.as_ref().map(mesh::MemberRef::from)}))
@@ -173,6 +193,23 @@ impl Host for PanelHost {
         let row = self.operation(name, args).context("未知操作")?;
         let id = row["id"].as_str().context("能力 ID 无效")?;
         let params = &*mcp::resolve(&self.node, &args["arguments"])?;
+        if args["follow_task"] == true {
+            ensure!(
+                self.events && self.allowed_read("task.record.get"),
+                "自动跟进需要事件等待与持续的任务查询权限"
+            );
+            ensure!(
+                matches!(
+                    id,
+                    "storage.transfer.start"
+                        | "agent.codex.submit"
+                        | "terminal.background.start"
+                        | "event.github.watch"
+                        | "device.component.agent_cli"
+                ),
+                "该操作不支持自动跟进"
+            );
+        }
         let definition = schema(id).context("未知操作")?;
         capabilities::ai_validate(params, &definition["inputSchema"])
             .map_err(anyhow::Error::msg)?;
@@ -227,8 +264,11 @@ impl Host for PanelHost {
             "节点正在停止"
         );
         let current = settings::Settings::load(&self.node.state.join("ai/settings.json"))?;
+        if let Some(share) = current.selected().and_then(|p| p.share.as_ref()) {
+            share.check(&self.node)?
+        }
         ensure!(
-            current.revision == self.revision,
+            current.runtime_revision() == self.revision,
             "中控 AI 的设置或权限已变化，请按当前授权恢复"
         );
         Ok(())
@@ -254,47 +294,55 @@ impl Host for PanelHost {
                 .map(|id| id.rsplit_once('.').unwrap().0)
                 .collect::<std::collections::BTreeSet<_>>();
             let names = groups.into_iter().collect::<Vec<_>>().join(", ");
-            for (name,description,properties,required) in [
-                ("list_capabilities",format!("按关键词或分组发现授权操作。分组：{names}"),json!({"query":{"type":"string"},"cursor":{"type":"integer"}}),vec![]),
-                ("describe_capability","按规范 id 取得完整工具参数与使用约束".into(),json!({"id":{"type":"string"}}),vec!["id"]),
-                ("call_capability","执行已发现的规范操作。arguments 必须满足 describe_capability 的 inputSchema，写入保留节点、连接和任务引用。".into(),json!({"id":{"type":"string"},"arguments":{"type":"object"}}),vec!["id","arguments"])
+            for (name,description) in [
+                ("list_capabilities",format!("按目标和用途搜索已授权操作，支持 device、group、available_only。detail=schema 可直接获取参数，无需逐个查。分组：{names}")),
+                ("describe_capability","一次描述一个 id、一组 group 或多个 ids（最多 20 个），已知参数无需重复查询。".into()),
             ]{
-                if name=="call_capability" && self.grants.keys().all(|k|matches!(k.as_str(),"device.directory.list"|"device.directory.get"|"project.workspace.list")){continue}
-                tools.push(json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}}))
+                tools.push(json!({"type":"function","function":{"name":name,"description":description,"parameters":capabilities::ai_discovery_schema(name)}}));
             }
+            if self.grants.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "device.directory.list" | "device.directory.get" | "project.workspace.list"
+                )
+            }) {
+                let mut props = json!({"id":{"type":"string"},"arguments":{"type":"object"}});
+                if self.events && self.allowed_read("task.record.get") {
+                    props["follow_task"] = json!({"type":"boolean","description":"需要等待结果时设为 true，单独提交复制、Codex、后台命令、GitHub 监听或 Agent 安装任务。直接按原回执跟进，结束或需要输入时继续。"});
+                }
+                tools.push(json!({"type":"function","function":{"name":"call_capability","description":"按规范 id 执行已授权操作。arguments 使用其 inputSchema，保留节点、连接和任务引用。","parameters":{"type":"object","properties":props,"required":["id","arguments"],"additionalProperties":false}}}));
+            }
+            self.add_inspections(&mut tools);
         }
         tools
     }
     fn access(&self, name: &str, args: &Value) -> Access {
+        if self.can_inspect(name) {
+            return Access::Read;
+        }
         self.operation(name, args)
             .map_or(Access::Deny, |row| self.mode(row))
     }
     fn call(&self, name: &str, args: Value) -> Result<Value> {
         self.validate()?;
-        if name == "list_capabilities" {
-            let q = args["query"].as_str().unwrap_or("").to_lowercase();
-            let rows: Vec<_> = directory()
-                .iter()
-                .filter(|row| {
-                    self.mode(row) != Access::Deny && row.to_string().to_lowercase().contains(&q)
-                })
-                .collect();
-            let pos = (args["cursor"].as_u64().unwrap_or(0) as usize).min(rows.len());
-            let end = (pos + 16).min(rows.len());
-            return Ok(
-                json!({"matches":&rows[pos..end],"total":rows.len(),"next_cursor":(end<rows.len()).then_some(end)}),
-            );
+        if matches!(name, "list_capabilities" | "describe_capability") {
+            if args.get("device").is_some() || args["available_only"] == true {
+                ensure!(
+                    self.allowed_read("device.directory.get"),
+                    "按设备筛选需要持续的设备查询权限"
+                );
+            }
+            return capabilities::ai_discover(
+                &mut self.node.as_ref(),
+                name,
+                &args,
+                directory(),
+                |id| self.grants.contains_key(id),
+            )
+            .map_err(anyhow::Error::msg);
         }
-        if name == "describe_capability" {
-            let id = args["id"]
-                .as_str()
-                .or_else(|| args["name"].as_str())
-                .unwrap_or("");
-            let row = lookup(id)
-                .or_else(|| self.operation(id, &args))
-                .filter(|r| self.mode(r) != Access::Deny)
-                .context("未授权的能力")?;
-            return schema(row["id"].as_str().unwrap()).context("未知操作");
+        if self.can_inspect(name) {
+            return self.inspect(name, &args);
         }
         let row = self
             .operation(name, &args)
@@ -313,6 +361,9 @@ impl Host for PanelHost {
         result
     }
     fn bind_condition(&self, args: &Value) -> Result<Value> {
+        if args["kind"] == "agent_ready" {
+            return self.bind_agent(args);
+        }
         let (op, device) = if args["kind"] == "task" {
             ("task.record.get", args["task"]["owner_device"].as_str())
         } else {
@@ -355,6 +406,9 @@ impl Host for PanelHost {
             self.bind_condition(c)?["identity"] == c["identity"],
             "等待对象的身份已变更"
         );
+        if c["kind"] == "agent_ready" {
+            return self.agent_ready(c);
+        }
         if c["kind"] == "online" {
             let row = self.device(c["device"].as_str().unwrap())?;
             return Ok((row["reachable"] == true).then(
@@ -417,6 +471,14 @@ impl Node {
         let dir = self.state.join("ai");
         crate::node::private_directory(&dir)?;
         let path = dir.join("settings.json");
+        if matches!(op, "save" | "delete") {
+            return Ok(self.assistant_settings(sharing::save(self, v)?));
+        }
+        let failed = if op == "sync" {
+            sharing::sync(self)?
+        } else {
+            0
+        };
         let mut config = Value::Null;
         let host;
         if matches!(op, "get" | "list" | "stop") {
@@ -425,26 +487,28 @@ impl Node {
                 revision: String::new(),
                 grants: BTreeMap::new(),
                 workers: vec![],
+                events: false,
             };
         } else {
             let guard = self.ai.lock().map_err(|_| anyhow::anyhow!("中控不可用"))?;
-            let settings = settings::Settings::load(&path)?;
+            let mut settings = settings::Settings::load(&path)?;
+            settings.migrate(&path)?;
             match op {
-                "settings" => {
+                "settings" | "sync" => {
+                    sharing::reconcile(self, &mut settings, &path)?;
                     drop(guard);
-                    return Ok(self.assistant_settings(settings.public()));
-                }
-                "save" | "delete" => {
-                    let public = settings.edit(&path, v)?;
-                    drop(guard);
-                    return Ok(self.assistant_settings(public));
+                    let mut public = self.assistant_settings(settings.public());
+                    if op == "sync" {
+                        public["failed"] = json!(failed)
+                    }
+                    return Ok(public);
                 }
                 "models" | "probe" => {
                     drop(guard);
-                    return settings.preview(v);
+                    return settings.preview(self, v);
                 }
                 _ => {
-                    if v.get("revision").is_some() {
+                    if v.get("revision").is_some() && v["revision"] != settings.runtime_revision() {
                         settings.check(v)?
                     }
                     host = PanelHost::create(self, &settings)?;
@@ -452,16 +516,33 @@ impl Node {
                         .selected()
                         .unwrap()
                         .config(!op.starts_with("memory-") && op != "append")?;
-                    config["revision"] = json!(settings.revision);
+                    config["revision"] = json!(settings.runtime_revision());
                 }
             }
         }
-        self.assistant()?.request(v, Arc::new(host), config)
+        let mut result = self.assistant()?.request(v, Arc::new(host), config)?;
+        if op == "list" && path.exists() {
+            result["revision"] = json!(settings::Settings::load(&path)?.revision);
+        }
+        Ok(result)
     }
 
     pub(super) fn ai_tick(&self) {
         if !self.ai_worker.due() {
             return;
+        }
+        if let Ok(mut last) = self.ai_worker.last_sync.lock() {
+            if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(45))
+                && !self.ai_worker.syncing.swap(true, Ordering::AcqRel)
+            {
+                *last = Some(Instant::now());
+                if let Some(node) = self.this.upgrade() {
+                    thread::spawn(move || {
+                        let _ = sharing::sync(&node);
+                        node.ai_worker.syncing.store(false, Ordering::Release);
+                    });
+                }
+            }
         }
         if !self.state.join("ai/sessions.sqlite3").exists() {
             self.ai_worker.scanning.store(false, Ordering::Release);
@@ -485,7 +566,7 @@ impl Node {
         let settings = settings::Settings::load(&path.join("settings.json"))?;
         let host = Arc::new(PanelHost::create(self, &settings)?);
         let mut cfg = settings.selected().unwrap().config(true)?;
-        cfg["revision"] = json!(settings.revision);
+        cfg["revision"] = json!(settings.runtime_revision());
         for (id, wait) in waiting {
             let _ = rt.wake(&id, &wait, host.clone(), cfg.clone());
         }

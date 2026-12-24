@@ -2,7 +2,7 @@
 
 项目级目标和工程边界见 [AGENTS.md](../AGENTS.md)。
 
-[织域中控 AI 运行时设计](ai-runtime.md)说明推理循环、权限、跨设备委托、事件等待与记忆。核心在 [weviar-agent](../crates/weviar-agent/src/)，节点适配在 [service/ai.rs](../terminal-prototype/src/node/service/ai.rs)。
+[织域中控 AI 运行时设计](ai-runtime.md)说明推理循环、权限、跨设备委托、事件等待、记忆和[共享模型](ai-runtime.md#桌面共享模型a7)。核心在 [weviar-agent](../crates/weviar-agent/src/)，节点适配在 [service/ai.rs](../terminal-prototype/src/node/service/ai.rs)。
 
 ## 节点与连接
 

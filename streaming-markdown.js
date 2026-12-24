@@ -43,12 +43,15 @@ class StreamingMarkdown {
   return {retain,html};
  }
 }
-function updateStreamingBody(body,state,text){
+function updateStreamingBody(body,state,text,prepare){
  const update=state.parser.update(text);
+ const fragment=document.createDocumentFragment();
  for(const nodes of state.nodes.splice(update.retain))for(const child of nodes)body.removeChild(child);
  for(const html of update.html){
   const template=document.createElement('template');template.innerHTML=html;
-  const nodes=Array.from(template.content.childNodes);body.append(template.content);state.nodes.push(nodes);
+  const nodes=Array.from(template.content.childNodes);fragment.append(template.content);state.nodes.push(nodes);
  }
+ if(prepare)prepare(fragment);
+ body.append(fragment);
 }
 if(typeof module!=='undefined')module.exports={StreamingMarkdown,hasReferenceDefinition};

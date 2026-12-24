@@ -88,6 +88,24 @@ def configure(route, values):
     return {'ok':True}
 
 
+def tool_summary(row):
+    summary = {k:row.get(k) for k in ('id','name','status','duration','exit_code')}
+    args = json.loads(row.get('hint_input') or '{}')
+    if isinstance(args, dict):
+        # Commands, edit contents and arbitrary MCP arguments are detail only.
+        if row['name'] in ('Bash','PowerShell','Agent','Task'):
+            hint = args.get('description')
+        elif row['name'] in ('Read','Edit','Write','MultiEdit','Glob','Grep','LS','NotebookEdit'):
+            hint = args.get('file_path') or args.get('path') or args.get('notebook_path')
+            if isinstance(hint,str):
+                hint = hint.replace('\\','/').rstrip('/').rsplit('/',1)[-1]
+        else:
+            hint = None
+        if isinstance(hint,str) and hint.strip():
+            summary['detail'] = ' '.join(hint.split())[:120]
+    return summary
+
+
 def live(project,sid,*,after=None,source=None,revision=None):
     import live_updates
     import cc_terminal
@@ -102,7 +120,11 @@ def live(project,sid,*,after=None,source=None,revision=None):
     if after is not None:
         page = cc_terminal.chat_page(project,sid,after=after,source=source)
         tail = {key:page.get(key) for key in ('source','after','before','reset')}
-        tail['messages'] = [{'role':m['kind'],'text':'[图片]' if m.get('native_images') else m.get('text','')}
+        # A forward read stops after 80 blocks, including invisible tool calls.
+        # Drain the next page even if the worker has already gone idle.
+        tail['more'] = not page.get('reset') and len(page['messages']) >= 80
+        tail['messages'] = [{'role':m['kind'],'text':'[图片]' if m.get('native_images') else m.get('text',''),
+                             **({'input_id':m['native_uuid']} if m['kind']=='user' and m.get('native_uuid') else {})}
                             for m in page['messages'] if m['kind'] in ('assistant','user')]
     native = state.get('native') or {}
     ids = state.get('turn_tool_ids', [])
@@ -118,13 +140,14 @@ def live(project,sid,*,after=None,source=None,revision=None):
         body=json.dumps(request.get('input',{}),ensure_ascii=False)
         pending.append({'id':item['id'],'name':request.get('tool_name'),'details':body[:8192],
                         'truncated':len(body)>8192})
+    queued = [path.stem for path in (wb.folder(route)/'outbox').glob('*.json')]
     return {'session_id':state.get('session_id'),'phase':state.get('phase'),'revision':stamp,'tail':tail,
             'partial':(state.get('partial_text') or '')[-24000:],
-            'pending':pending[:8], 'queued':sum(1 for _ in (wb.folder(route)/'outbox').glob('*.json')),
+            'pending':pending[:8], 'queued':len(queued), 'queued_ids':queued[:80],
+            'delivered_id':state.get('last_delivered_message_id'),
             # Previously saved turns with 30 IDs may already have lost the start.
             'tool_count':None if len(ids)>=30 else (info['tools'][0]['turn_count'] if info['tools'] else 0),
-            'tools':[{k:row.get(k) for k in ('id','name','status','duration','exit_code')}
-                     for row in info['tools']],
+            'tools':[tool_summary(row) for row in info['tools']],
             'tasks':[{k:row.get(k) for k in ('id','status','description')} for row in info['tasks'][:20]],
             'context':{k:context.get(k) for k in ('totalTokens','maxTokens','model')},
             'model':state.get('model'),'effort':state.get('effort'),'mode':native.get('permission_mode')}
@@ -137,4 +160,4 @@ def tool(project,sid,identifier):
     if not isinstance(args,dict):args={}
     return {'name':row['name'],'path':args.get('file_path'),'command':str(args.get('command') or '')[:4096],
             'before':str(args.get('old_string') or '')[:16000],'after':str(args.get('new_string') or args.get('content') or '')[:16000],
-            'output':row.get('output','')}
+            'output':row.get('output',''), 'truncated':not row.get('eof',True)}

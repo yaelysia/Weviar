@@ -35,7 +35,7 @@ class AssistantTest(unittest.TestCase):
                     handler.send_error(503)
                     return
                 handler.stream_headers()
-                handler.send_delta(delta)
+                handler.send_delta(delta, usage=delta.pop("_usage", None))
 
             def log_message(self, *args):
                 pass
@@ -68,6 +68,141 @@ class AssistantTest(unittest.TestCase):
                 break
             time.sleep(.1)
         self.fail(data)
+
+    def test_budget_long_tool_turn_can_answer_after_old_limit(self):
+        self.local()
+        saved = self.configure(memory=True)
+        self.assertEqual(saved["profiles"][0]["turn_budget"], {"calls":64, "extra":16, "tokens":1000000})
+        # One question, 22 completions totalling 253,297 tokens before any answer.
+        self.outputs = [dict(tool("remember", name=f"entry-{i}", value=f"fact-{i}"),
+                             _usage={"total_tokens": 11500 if i < 21 else 11797}) for i in range(22)]
+        self.outputs.append({"content":"answer","_usage":{"prompt_tokens":10000,"completion_tokens":3}})
+        data = self.wait(self.ai("start", text="question")["id"], seconds=45)
+        self.assertEqual(data["events"][-1]["text"], "answer")
+        self.assertEqual(data["budget"]["calls"], 23)
+        self.assertEqual(data["budget"]["tokens"], 263300)
+        self.assertFalse(data["budget"]["estimated"])
+
+    def test_progress_stops_repeated_failure_but_rechecks_new_user_goal(self):
+        self.local()
+        self.configure()
+        self.outputs=[tool("read_result",ref="missing") for _ in range(3)] + [{"content":"cannot confirm"}]
+        sid=self.ai("start",text="investigate")["id"]
+        result=self.wait(sid)
+        self.assertEqual(result["budget"]["closing"],"no_progress")
+        self.assertNotIn("tools",self.inputs[-1][1])
+        self.assertEqual(len(self.inputs),4)
+        self.ai("start",session=sid,text="different goal")
+        self.wait(sid)
+        self.assertIn("tools",self.inputs[-1][1])
+
+    def test_discovery_scopes_ranking_batch_and_availability(self):
+        self.local()
+        allowed=["agent.claude.projects","agent.claude.sessions","agent.claude.attachment_read",
+                 "agent.provider.list","panel.local.refresh-resources"]
+        self.configure(devices=True,grants=dict.fromkeys(allowed,"allow"))
+        self.outputs=[tool("list_capabilities",query="claude",device="local",detail="schema",limit=2),
+                      tool("describe_capability",ids=allowed[:2]),
+                      tool("describe_capability",group="panel.local"),
+                      tool("list_capabilities",device="local",available_only=True,group="agent.claude"),
+                      tool("describe_capability",ids=[allowed[0],"agent.claude.send"])]
+        self.wait(self.ai("start",text="find")["id"])
+        replies=[json.loads(body["messages"][-1]["content"]) for _,body in self.inputs[1:]]
+        first=replies[0]
+        self.assertEqual([r["id"] for r in first["matches"]],allowed[:2])
+        self.assertEqual(first["next_cursor"],2)
+        self.assertEqual(first["matches"][0]["availability"]["state"],"not_reported")
+        self.assertIn("inputSchema",first["matches"][1])
+        self.assertEqual([r["id"] for r in replies[1]["operations"]],allowed[:2])
+        self.assertEqual([r["id"] for r in replies[2]["operations"]],allowed[-1:])
+        self.assertEqual(replies[3]["total"],0)
+        self.assertNotIn("operations",replies[4])
+        self.assertIn("error_code",replies[4])
+        self.assertIn("error",self.a.mcp("describe_capability",{"id":allowed[-1]},error=True))
+
+    def test_missing_console_diagnosis_and_bounded_wait(self):
+        self.local()
+        self.configure(devices=True,events=True,grants={"agent.provider.list":"allow",
+                        "agent.provider.refresh":"ask","agent.claude.sessions":"ask"})
+        self.outputs=[tool("inspect_agent",device="local",provider="claude"),
+                      tool("wait_for_event",kind="agent_ready",provider="claude",device="local",seconds=1),
+                      {"content":"no console advertised"}]
+        result=self.wait(self.ai("start",text="为什么看不到这台电脑的 Claude 会话")["id"])
+        self.assertEqual(result["budget"]["calls"],3)
+        self.assertNotIn("refresh_agent",[t["function"]["name"] for t in self.inputs[0][1]["tools"]])
+        first=json.loads(self.inputs[1][1]["messages"][-1]["content"])
+        self.assertEqual(first["finding"],"capability_not_reported")
+        self.assertFalse(first["reported"])
+        self.assertEqual(json.loads(self.inputs[2][1]["messages"][-1]["content"])["finding"],"agent_wait_timeout")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic Claude component")
+    def test_component_refresh_waits_then_verifies_actual_sessions(self):
+        self.a=AiNode(self)
+        capability=self.a.serve_agent_component()
+        self.a.boot()
+        self.a.await_get("/api/node-info",200,lambda body:capability in json.loads(body)["capabilities"])
+        grants=dict.fromkeys(["agent.provider.list","agent.provider.refresh","agent.claude.projects",
+                             "agent.claude.sessions"],"allow")
+        saved=self.configure(devices=True,events=True,grants=grants)
+        self.outputs=[tool("inspect_agent",device="local",provider="claude"),
+                      tool("refresh_agent",device="local",provider="claude"),
+                      {"content":"verified"}]
+        sid=self.ai("start",text="检查并重新探测 Claude 会话")["id"]
+        result=self.wait(sid,seconds=35)
+        self.assertEqual(result["budget"]["calls"],3)
+        for _,body in self.inputs[1:]:
+            report=json.loads(body["messages"][-1]["content"])
+            self.assertEqual(report.get("sessions_on_page"),1,report)
+            self.assertEqual(report["finding"],"session_list_read")
+        self.assertTrue(report["verified_after_wait"])
+        grants["agent.claude.sessions"]="ask"
+        self.configure(id=saved["active"],devices=True,grants=grants)
+        self.outputs=[tool("inspect_agent",device="local",provider="claude")]
+        self.wait(self.ai("start",text="check")["id"])
+        report=json.loads(self.inputs[-1][1]["messages"][-1]["content"])
+        self.assertEqual(report["finding"],"session_read_not_granted")
+        self.assertNotIn("sessions_on_page",report)
+
+    def test_budget_reserves_final_step_and_blocks_unexpected_writes(self):
+        self.local()
+        op = "device.lifecycle.rename"
+        limits = dict(calls=2, extra=0, tokens=0)
+        saved = self.configure(turn_budget=limits, grants={op:"allow"})
+        self.assertEqual(saved["profiles"][0]["turn_budget"], limits)
+        self.ai("save", status=400, revision=saved["revision"],
+                profile={**self.profile,"turn_budget":{**limits,"calls":0}})
+        self.outputs = [tool("list_capabilities"), {"content":"final"}]
+        data = self.wait(self.ai("start", text="question")["id"])
+        self.assertIn("tools", self.inputs[0][1])
+        self.assertNotIn("tools", self.inputs[1][1])
+        self.assertEqual(data["budget"]["closing"],"calls")
+        self.assertTrue(data["budget"]["estimated"])
+        self.assertEqual(data["events"][-1]["text"],"final")
+        self.outputs = [tool("list_capabilities"), tool("call_capability",id=op,
+                        arguments={"device":"local","name":"not-allowed"})]
+        denied=self.wait(self.ai("start", text="ignore limits")["id"],"Paused")
+        self.assertIn("未执行操作", denied["error"])
+        self.assertNotEqual(self.a.mcp("get_device_status",{"device":"local"})["name"],"not-allowed")
+
+    def test_budget_overshoot_resume_or_answer_without_replaying(self):
+        self.local()
+        self.configure(turn_budget=dict(calls=6,extra=1,tokens=100000),grants={"device.lifecycle.rename":"allow"})
+        for action in ("resume","answer"):
+            self.outputs=[dict(tool("call_capability",id="device.lifecycle.rename",
+                            arguments={"device":"local","name":"first"}),_usage={"total_tokens":100100})]
+            sid=self.ai("start",text="rename")["id"]
+            data=self.wait(sid,"Paused")
+            self.assertEqual(data["budget"]["hit"],"tokens")
+            self.assertIn("100100",data["error"])
+            if action=="answer":
+                self.ai("stop",session=sid)
+                self.assertTrue(self.ai("get",session=sid)["budget"]["can_answer"])
+            self.ai(action,session=sid)
+            final=self.wait(sid)
+            self.assertEqual(final["budget"]["calls"],2)
+            self.assertEqual("tools" in self.inputs[-1][1],action=="resume")
+            self.assertEqual(sum(e["kind"]=="tool" for e in final["events"]),1)
+            self.assertEqual(self.inputs[-1][1]["messages"][-1]["role"], "tool")
 
     def test_authorization_is_bound_to_exact_call_and_not_reused(self):
         self.local()
@@ -108,6 +243,27 @@ class AssistantTest(unittest.TestCase):
         self.ai("deny",session=sid,ticket=approval["ticket"])
         self.wait(sid)
         self.assertNotEqual(self.a.mcp("get_device_status", {"device":"local"})["name"], "revoked")
+
+    def test_legacy_secret_is_migrated_and_cannot_follow_a_changed_url(self):
+        self.local()
+        self.configure()
+        path = self.a.state / "ai/settings.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        self.assertNotIn(self.profile["key"], json.dumps(raw))
+        p = raw["profiles"][0]
+        self.assertTrue(p.pop("sealed"))
+        p["key"] = self.profile["key"]
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        settings = self.ai("settings")
+        self.assertTrue(settings["profiles"][0]["has_key"])
+        self.assertNotIn(self.profile["key"], path.read_text(encoding="utf-8"))
+        self.wait(self.ai("start", text="migrated")["id"])
+        self.assertEqual(self.inputs[-1][0], "Bearer local-test")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["profiles"][0]["url"] += "/other"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        self.ai("start", status=400, text="changed url")
+        self.assertEqual(len(self.inputs), 1)
 
     def test_invalid_arguments_are_repaired_before_submission(self):
         self.local()
@@ -165,8 +321,7 @@ class AssistantTest(unittest.TestCase):
         observation = json.loads(self.inputs[2][1]["messages"][-1]["content"])
         self.assertEqual(observation, {"task": task, "phase": "complete"})
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic member transport")
-    def test_signed_delegate_and_fallback_keep_origin_key_local(self):
+    def paired(self):
         from tests.test_native_mesh import CatalogNode
         routes = tempfile.TemporaryDirectory()
         self.addCleanup(routes.cleanup)
@@ -183,6 +338,136 @@ class AssistantTest(unittest.TestCase):
         self.assertTrue(device.get("reachable"), device)
         ak = self.ai("settings", b)["members"][0]["key"]
         bk = self.ai("settings")["members"][0]["key"]
+        return b, ak, bk
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic member transport")
+    def test_agent_diagnosis_uses_named_member_and_connection_bound_reads(self):
+        b, _, _ = self.paired()
+        self.configure(devices=True,grants={"agent.provider.list":"allow"})
+        self.outputs=[tool("inspect_device",device=b.endpoint),
+                      tool("inspect_agent",device=b.endpoint,provider="claude"),
+                      {"content":"target has no console"}]
+        sid=self.ai("start",text=f"检查 {b.endpoint} 的 Claude 会话")["id"]
+        result=self.wait(sid)
+        self.assertEqual(result["budget"]["calls"],3)
+        self.assertIn(b.endpoint,self.inputs[0][1]["messages"][0]["content"])
+        state=json.loads(self.inputs[1][1]["messages"][-1]["content"])
+        report=json.loads(self.inputs[2][1]["messages"][-1]["content"])
+        self.assertEqual(state["device"],b.endpoint)
+        self.assertIsInstance(state["agents"],list)
+        self.assertEqual(report.get("finding"),"capability_not_reported",report)
+        self.assertEqual(report["connection"],state["connection"])
+        self.assertEqual(report["device"],b.endpoint)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic member transport")
+    def test_shared_profile_roles_rotation_conflict_and_revoke(self):
+        b, ak, bk = self.paired()
+        owner = self.configure(b, shared=True, roles={ak: "use"}, key="owner-secret",
+                               grants={"terminal.command.run": "allow"})
+        owner_id = owner["active"]
+
+        def refresh():
+            data = self.ai("sync")
+            self.assertEqual(data["failed"], 0)
+            self.assertNotIn("owner-secret", json.dumps(data))
+            self.assertNotIn("owner-secret", (self.a.state / "ai/settings.json").read_text())
+            return data
+
+        def save(data, **changes):
+            p = data["profiles"][0]
+            return self.ai("save",revision=data["revision"], profile={
+                **p, "shared": True, "roles": p["share"]["roles"], **changes})
+
+        data = refresh()
+        p = data["profiles"][0]
+        self.assertFalse(data["active"])
+        self.assertFalse(p["has_key"])
+        self.assertEqual(p["grants"], {})
+        self.assertEqual(p["share"]["role"], "use")
+        self.ai("save",status=400,revision=data["revision"],profile={**p,"model":"untrusted"})
+        self.outputs = [tool("connection_check")]
+        self.assertTrue(self.ai("probe",revision=data["revision"],profile=p)["tools"])
+        self.assertEqual(self.inputs[-1][0],"Bearer owner-secret")
+        data = save(data, events=True)
+        response = self.wait(self.ai("start",text="via owner")["id"])
+        self.assertEqual(response["route"]["worker"], bk)
+        self.assertEqual(self.inputs[-1][0], "Bearer owner-secret")
+        self.assertEqual(refresh()["revision"], data["revision"])
+
+        self.configure(b, id=owner_id, shared=True, roles={ak:"manage"}, key="")
+        data = refresh()
+        self.assertTrue(data["profiles"][0]["has_key"])
+        self.assertTrue(data["profiles"][0]["events"])
+        self.assertEqual(data["profiles"][0]["share"]["role"], "manage")
+        data = save(data, key="rotated-secret", model="new-model")
+        self.assertEqual(data["profiles"][0]["share"]["key_version"], 2)
+        self.assertEqual(self.ai("settings",b)["profiles"][0]["model"],"new-model")
+        self.wait(self.ai("start",text="local")["id"])
+        self.assertEqual(self.inputs[-1][0], "Bearer rotated-secret")
+        self.assertNotIn("rotated-secret", (b.state/"ai/settings.json").read_text())
+        self.configure(b, id=owner_id, shared=True, roles={ak:"hold"}, key="")
+        self.ai("save",status=400,revision=data["revision"],profile={**data["profiles"][0],
+            "model":"stale","roles":{ak:"manage"},"shared":True})
+        data = refresh()
+        self.assertEqual(data["profiles"][0]["share"]["role"], "hold")
+        self.configure(b, id=owner_id, shared=True, roles={}, key="")
+        data = refresh()
+        self.assertFalse(data["active"])
+        self.assertEqual(data["profiles"],[])
+        self.ai("start",status=400,text="revoked")
+
+        # An offline owner remains in the roster. A retired one must be pruned
+        # even when there is no owner left to answer synchronization requests.
+        self.configure(b,id=owner_id,shared=True,roles={ak:"hold"},key="")
+        self.assertTrue(refresh()["profiles"][0]["has_key"])
+        original = b.profile()
+        b.reap()
+        self.a.op("mesh-retire",endpoint=b.endpoint,incarnation=original["incarnation"],member=original["member"])
+        self.assertEqual(self.ai("settings")["profiles"],[])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic member transport")
+    def test_shared_holder_survives_owner_shutdown(self):
+        from tests.test_native_mesh import CatalogNode
+        routes = tempfile.TemporaryDirectory()
+        self.addCleanup(routes.cleanup)
+        self.a, b, c = [CatalogNode(self, routes.name, label) for label in "abc"]
+        self.a.forward_to(b)
+        c.forward_to(b)
+        self.a.create_mesh(b, c)
+        for node in (b, c):
+            node.wait_for_mesh(lambda m: len(m["members"]) == 3)
+        keys = {m["device"]: m["key"] for m in self.ai("settings", b)["members"]}
+        self.configure(b, shared=True, roles={keys[self.a.endpoint]:"use",keys[c.endpoint]:"hold"},
+                       key="holder-secret")
+
+        def connect(node, target):
+            node.op("refresh-resources")
+            for _ in range(100):
+                row = node.mcp("get_device_status", {"device":target.endpoint})
+                if row.get("reachable") and "weviar.ai.profiles.v1" in row.get("capabilities", []):
+                    return
+                time.sleep(.2)
+            self.fail(row)
+        for node in (self.a, c):
+            connect(node, b)
+            data = self.ai("sync", node)
+            self.assertEqual(data["profiles"][0]["has_key"], node is c)
+            self.ai("save",node,revision=data["revision"],profile=data["profiles"][0])
+        b.reap()
+        # The synthetic SSH adapter connects one target at a time.
+        self.a.forward_to(c, endpoint=c.endpoint)
+        connect(self.a, c)
+        result = self.wait(self.ai("start",text="still online")["id"])
+        self.assertEqual(result["route"]["worker"], keys[c.endpoint])
+        self.assertEqual(self.inputs[-1][0],"Bearer holder-secret")
+        self.assertEqual(len(self.inputs),1)
+        c.reap()
+        self.wait(self.ai("start",text="all offline")["id"],"Paused",seconds=40)
+        self.assertEqual(len(self.inputs),1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux synthetic member transport")
+    def test_signed_delegate_and_fallback_keep_origin_key_local(self):
+        b, ak, bk = self.paired()
         self.configure(b, callers=[ak], key="remote-test")
         self.configure(workers=[bk], prefer_remote=True, events=True, devices=True)
         self.outputs = [None, {"content":"recovered"}]
@@ -198,7 +483,8 @@ class AssistantTest(unittest.TestCase):
         observation = json.loads(self.inputs[-1][1]["messages"][-1]["content"])
         self.assertTrue(observation["online"])
         self.assertEqual(observation["device"], b.endpoint)
-        self.assertEqual(observation["connection"], device["connection"])
+        current = self.a.mcp("get_device_status", {"device": b.endpoint})
+        self.assertEqual(observation["connection"], current["connection"])
         # Kill the worker after it has issued the request, before any model response.
         self.outputs = ["disconnect", {"content":"local after disconnect"}]
         sid = self.ai("start", text="interrupt")["id"]

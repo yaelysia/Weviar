@@ -39,6 +39,62 @@ class SessionDraftCheck(unittest.TestCase):
             tail = next_page['tail']
             self.assertEqual(tail['messages'],[{'role':'assistant','text':'先查真机状态'}])
             self.assertEqual(agent_panel.live(self.project,sid,after=tail['after'],source=tail['source'])['tail']['messages'],[])
+            # A long gap can fill the first page entirely with tool blocks.
+            row['message']['content']=[dict(type='tool_use',name='Read',id=str(i)) for i in range(80)]
+            with log.open('a',encoding='utf8') as stream:
+                print(json.dumps(row),file=stream)
+                row['message']['content']='最终回复'
+                print(json.dumps(row),file=stream)
+            wb.update_state(route,phase='idle')
+            full=agent_panel.live(self.project,sid,after=tail['after'],source=tail['source'])['tail']
+            self.assertTrue(full['more'])
+            self.assertEqual(full['messages'],[])
+            last=agent_panel.live(self.project,sid,after=full['after'],source=full['source'])['tail']
+            self.assertEqual(last['messages'],[{'role':'assistant','text':'最终回复'}])
+            self.assertFalse(last['more'])
+
+    def test_idle_panel_catches_external_final_line_without_state_notification(self):
+        import agent_panel
+        import cc_terminal
+        route=sessions.new_draft(self.project)
+        sid=wb.state(route)['session_id']
+        wb.update_state(route,phase='idle')
+        log=self.fixture.workspace/'native-tail.jsonl'
+        record=json.dumps(dict(type='assistant',sessionId=sid,uuid='late',message={'content':'检查已完成'}))
+        with patch.object(cc_terminal,'transcript',return_value=log):
+            log.write_bytes(record.encode())
+            first=agent_panel.live(self.project,sid,after=0)
+            self.assertEqual(first['tail']['messages'],[])
+            self.assertEqual(first['tail']['after'],0)
+            with log.open('ab') as native:
+                native.write(b'\n')
+            last=agent_panel.live(self.project,sid,source=first['tail']['source'],after=0)
+            self.assertEqual((last['phase'],last['revision']),('idle',first['revision']))
+            self.assertEqual(last['tail']['messages'],[{'role':'assistant','text':'检查已完成'}])
+            quiet=agent_panel.live(self.project,sid,source=last['tail']['source'],after=last['tail']['after'])
+            self.assertEqual(quiet['tail']['messages'],[])
+
+    def test_panel_pairs_echo_by_input_id_and_limits_tool_summary(self):
+        import agent_panel
+        import cc_terminal
+        route = sessions.new_draft(self.project)
+        sid = wb.state(route)['session_id']
+        log = self.fixture.workspace / 'inputs.jsonl'
+        log.write_text(json.dumps(dict(type='user',sessionId=sid,uuid='second',message={'content':'同样的内容'}))+'\n', encoding='utf8')
+        tools = [dict(type='tool_use',id='a',name='Read',input={'file_path':'/private/demo.js'}),
+                 dict(type='tool_use',id='b',name='Bash',input={'description':'检查项目','command':'private'}),
+                 dict(type='tool_use',id='c',name='Edit',input={'new_string':'private'*5000})]
+        with (wb.folder(route)/'stream.jsonl').open('a',encoding='utf8') as stream:
+            print(json.dumps(dict(type='assistant',session_id=sid,message={'content':tools})),file=stream)
+            print(json.dumps(dict(type='tool_progress',session_id=sid,tool_use_id='b',elapsed_time_seconds=1.5)),file=stream)
+        wb.parse_stream(route)
+        with patch.object(cc_terminal,'transcript',return_value=log):
+            page=agent_panel.live(self.project,sid,after=0)
+        self.assertEqual(page['tail']['messages'],[{'role':'user','text':'同样的内容','input_id':'second'}])
+        large, command, read = page['tools']
+        self.assertNotIn('detail',large)
+        self.assertEqual((command['detail'],command['duration'],read['detail']),('检查项目',1500,'demo.js'))
+        self.assertNotIn('private',json.dumps(page['tools']))
 
     def test_live_tool_total_exceeds_both_display_and_history_limits(self):
         import agent_panel
@@ -103,7 +159,8 @@ class SessionDraftCheck(unittest.TestCase):
                 row=agent_panel.attach(route,{'files':[{'name':'hello.txt','data':'SGk='}],'text':'','message_mode':'queue'})
             self.assertEqual(row['session_id'],sid)
             self.assertEqual(row['attachments'][0]['name'],'hello.txt')
-            self.assertEqual(agent_panel.live(self.project,sid)['queued'],1)
+            page=agent_panel.live(self.project,sid)
+            self.assertEqual((page['queued'],page['queued_ids']),(1,[row['id']]))
 
     def test_panel_reports_what_the_cli_uses_for_the_next_message(self):
         import agent_panel

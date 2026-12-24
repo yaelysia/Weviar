@@ -30,11 +30,12 @@ const weviarHome = (() => {
     const statusNotes = {'已登记等待条件，期间不调用模型': '', '等待条件已触发，继续执行': '条件已经满足，接着做', '用户已停止': '你停止了这件事',
         '停止后续操作，等待已提交操作的回执': '已停止后面的操作，正在等已经提交的那一步返回结果', '已按当前授权重新登记原等待条件': '已按现在的权限继续等待',
         '已学习一条记忆，可在「记忆」中修改': '记住了一件事，可以在「记忆」里修改', '推理连接中断，从已确认进度切换推理设备': '推理中断，换一台设备从已确认的进度继续'};
-    const helpers = {wait_for_event: '等待条件', remember: '记住一件事', read_result: '读取较长的结果', list_capabilities: '查找可用的操作', describe_capability: '查看操作说明', call_capability: '调用操作'};
+    const helpers = {inspect_device:'查看设备概况和任务', inspect_agent:'检查 Agent 和会话', refresh_agent:'重新检测并验证会话', 'panel.local.detect-claude':'重新检测本机 Claude Code', wait_for_event: '等待条件', remember: '记住一件事', read_result: '读取较长的结果', list_capabilities: '查找可用的操作', describe_capability: '查看操作说明', call_capability: '调用操作'};
 
     let request = null, supported = false, settings = null, sessions = [], reading = null, timer = null, lastTasks = 0;
     const details = new Map();
     const call = (op, args = {}) => request({action: 'weviar-ai', op, ...args});
+    const revision = () => settings?.runtime_revision ?? settings?.revision;
     const profile = () => settings?.profiles.find(row => row.id === settings.active);
     const ready = () => supported && Boolean(profile()?.model);
     const catalog = () => settings?.catalog || [];
@@ -64,7 +65,10 @@ const weviarHome = (() => {
 
     function involved(data) {
         const ids = [], add = id => { if (id && !ids.includes(id)) ids.push(id); };
-        for (const event of data?.events || []) if (event.receipt?.task?.owner_device) add(localId(event.receipt.task.owner_device));
+        for (const event of data?.events || []) {
+            const device = event.receipt?.task?.owner_device || event.device;
+            if (device) add(localId(device));
+        }
         for (const token of [data?.approval, data?.uncertain]) if (token) add(describe(token).device);
         const wait = data?.wait?.condition;
         if (wait?.device) add(localId(wait.device));
@@ -81,7 +85,14 @@ const weviarHome = (() => {
     function sync() {
         if (!supported || reading) return reading || Promise.resolve();
         reading = (async () => {
-            const {sessions: rows} = await call('list');
+            const {sessions: rows, revision: version} = await call('list');
+            if (version && settings && settings.revision !== version) {
+                const previous = settings, next = await call('settings');
+                if (settings === previous) {
+                    settings = next;
+                    weviarAiSettings.receive(next);
+                }
+            }
             sessions = rows;
             const wanted = rows.filter((row, i) => i < RECENT || !ended(row.state)).slice(0, 12)
                 .filter(row => !(ended(row.state) && details.get(row.id)?.state === row.state));
@@ -249,6 +260,12 @@ const weviarHome = (() => {
         setText('home-lead', online + ' 台设备在线，' + (count ? count + ' 件事等你确认' : '没有等你处理的事'));
         by('home-compose').hidden = !ready();
         by('home-setup').hidden = !supported || !settings || ready();
+        if (!by('home-setup').hidden) {
+            const incoming = settings.profiles.some(p => p.share && p.share.role !== 'owner');
+            const tip = by('home-setup').querySelector('.grow');
+            const text = incoming ? '已收到共享模型，确认本机权限后就能使用。' : '连接一个模型服务后，就能把事情交给中控。其他功能不受影响。';
+            if (tip.textContent !== text) tip.textContent = text;
+        }
         setText('home-profile', profile()?.name || profile()?.model || '运行设置');
         drawWeave();
         const older = sessions.slice(RECENT).filter(row => ended(row.state));
@@ -259,7 +276,7 @@ const weviarHome = (() => {
 
     /* 等你确认 */
     async function decide(op, id, token) {
-        const data = await call(op, {session: id, ticket: token.ticket, revision: settings?.revision});
+        const data = await call(op, {session: id, ticket: token.ticket, revision: revision()});
         details.delete(id);
         await sync();
         return data;
@@ -280,6 +297,8 @@ const weviarHome = (() => {
     function waitText(condition) {
         if (condition?.kind === 'delay') return '等到 ' + WeviarUI.when(condition.until * 1000) + ' 再继续';
         if (condition?.kind === 'online') return '等 ' + deviceName(localId(condition.device)) + ' 上线后继续';
+        if (condition?.kind === 'agent_ready') return '等 ' + deviceName(localId(condition.device)) + ' 的 ' +
+            (condition.provider === 'claude' ? 'Claude Code' : 'Codex') + ' 就绪后验证会话，最晚等到 ' + WeviarUI.when(condition.until * 1000);
         return '等任务完成后继续';
     }
 
@@ -292,6 +311,23 @@ const weviarHome = (() => {
         const input = make('textarea'), send = button('', () => {}, 'send'), sendText = create('span', '发送', 'sr'), correct = btn('立即纠正', () => submit('correct'), 'plain'), tag = make('span', 'tag');
         const form = make('form', 'composer', input, make('div', 'composer-foot', tag, make('span', 'grow'), correct, send));
         const stop = btn('停止', () => submit('stop')), resume = btn('恢复', () => submit('resume')), status = make('span'), heading = create('h1', '', 'cut run-title');
+        const usageLine = create('summary', '', 'meta'), usageDetail = create('p', '', 'sub');
+        const budgetLink = () => btn('调整预算', () => {
+            if (host === 'side') WeviarUI.side.close();
+            move({active: SETTINGS, setting: 'ai'});
+            weviarAiSettings.focusBudget();
+        }, 'plain');
+        const usage = make('details', 'fold', usageLine, make('div', 'line', usageDetail, budgetLink()));
+        const fmt = n => Number(n).toLocaleString('zh-CN');
+        const used = b => (b.estimated ? '约 ' : '') + fmt(b.tokens);
+        function drawUsage(b) {
+            usage.hidden = !b;
+            if (!b) return;
+            const {limits} = b;
+            usageLine.textContent = '本轮 ' + b.calls + ' / ' + limits.calls + ' 步 · ' + used(b) + ' Token';
+            usageDetail.textContent = '请求 ' + b.attempts + ' / ' + limits.attempts + ' 次，含重试和摘要。累计 Token ' +
+                (limits.tokens ? '上限为 ' + fmt(limits.tokens) : '不设上限') + '。' + (b.estimated ? '部分用量为估算。' : '');
+        }
         const latest = btn('回到最新', () => { const box = scroller(); box.scrollTop = box.scrollHeight; }, 'latest');
         send.type = 'submit';
         send.dataset.ai = '';
@@ -328,7 +364,8 @@ const weviarHome = (() => {
             markEmpty();
             correct.hidden = !running;
             stop.hidden = !current || uncertain || ended(state) || !state;
-            resume.hidden = state !== 'Paused' || uncertain;
+            resume.hidden = state !== 'Paused' || uncertain || Boolean(data?.budget?.hit);
+            drawUsage(data?.budget);
             correct.disabled = stop.disabled = resume.disabled = busy;
             for (const control of ask.querySelectorAll('button')) control.disabled = busy;
             input.placeholder = !ready() ? '先在设置里选择模型' : uncertain ? '写下核对的结果，例如：命令已经执行，输出正常' : state === 'WaitingUser' ? '先处理上面的请求'
@@ -336,15 +373,34 @@ const weviarHome = (() => {
             const [label, tone] = data ? stateOf(data) : ['', 'none'];
             status.replaceChildren(label ? badge(label, tone) : '');
             const worker = data?.route?.worker;
-            hint.textContent = failure || (state === 'Paused' && !uncertain && data.error) || (state === 'Failed' && data.error)
-                || (worker ? '由 ' + (settings?.members?.find(row => row.key === worker)?.name || '其他设备') + ' 推理' : '');
+            const phase = running && ({verify:'已受理，正在核对结果',verified:'已取得验证结果',diagnosis:'已取得诊断信息',
+                blocked:'上一步遇到问题，正在核对原因',discovery:'正在查找可用操作'})[data?.phase];
+            hint.textContent = failure || (state === 'Paused' && !uncertain && !data.budget?.hit && data.error) || (state === 'Failed' && data.error)
+                || phase || (worker ? '由 ' + (settings?.members?.find(row => row.key === worker)?.name || '其他设备') + ' 推理' : '');
             hint.hidden = !hint.textContent;
             hint.classList.toggle('near', Boolean(failure || state === 'Failed'));
         }
 
         function drawAsk() {
+            const b = data?.budget;
+            const spent = b?.hit && data.state === 'Paused' && !data.uncertain;
+            if (spent || b?.can_answer) {
+                const key = [current, data.state, b.calls, b.attempts, b.tokens, b.hit].join('/');
+                if (ask.dataset.stamp === key) return;
+                ask.dataset.stamp = key;
+                const card = make('section','ask');
+                if (spent) {
+                    const reason = {calls:'推理步数',attempts:'请求次数',tokens:'累计 Token'}[b.hit];
+                    card.append(create('b', reason + '已达上限（' + (b.hit === 'tokens' ? used(b) : fmt(b[b.hit])) + ' / ' + fmt(b.limits[b.hit]) + '）'));
+                }
+                card.append(create('p', spent ? '可以按当前设置追加一轮预算，或只根据已有结果回答。继续调用模型可能产生费用。' : '可以只根据已有结果回答，不再执行操作。', 'sub'),
+                    make('div','line', spent ? btn('追加预算并继续', () => submit('resume'), 'ai') : null,
+                        b.can_answer ? btn('按已有结果回答', () => submit('answer')) : null, spent ? budgetLink() : null));
+                ask.replaceChildren(card);
+                return;
+            }
             const item = data?.state === 'Paused' && data.uncertain ? data.uncertain : data?.approval || data?.wait;
-            const stamp = item?.ticket ? data.state + item.ticket + (item.revision === settings?.revision) : '';
+            const stamp = item?.ticket ? data.state + item.ticket + (item.revision === revision()) : '';
             if (ask.dataset.stamp === stamp) return;
             ask.dataset.stamp = stamp;
             if (!stamp) return ask.replaceChildren();
@@ -352,7 +408,7 @@ const weviarHome = (() => {
             card.dataset.ai = '';
             card.setAttribute('aria-label', '等你确认');
             if (data.wait) {
-                const stale = item.revision !== settings?.revision;
+                const stale = item.revision !== revision();
                 card.append(make('p', '', create('b', waitText(item.condition))), create('p', stale ? '中控的权限已经改过，不会自动继续。要接着等，请按现在的权限恢复。' : '等待期间不会调用模型，关掉页面也不影响。', 'sub'),
                     make('div', 'line', stale ? act('按当前权限恢复等待', 'rearm', 'ai') : null, act('立即继续', 'continue'), act('停止等待', 'stop', 'plain')));
             } else {
@@ -377,14 +433,14 @@ const weviarHome = (() => {
             return node;
         }
         function step(event) {
-            const [, name, result] = /^(.*) · (.*)$/.exec(event.text) || [, event.text, ''], owner = event.receipt?.task?.owner_device;
+            const [, name, result] = /^(.*) · (.*)$/.exec(event.text) || [, event.text, ''], owner = event.receipt?.task?.owner_device || event.device;
             const at = owner ? cols.indexOf(localId(owner)) + 1 : 0, body = answer(), good = result === '已返回' || !result;
             let list = body.lastElementChild;
             if (!list.classList.contains('steps')) {
                 list = make('ol', 'steps');
                 body.append(list);
             }
-            const last = list.lastElementChild, key = name + result + at;
+            const last = list.lastElementChild, key = name + result + at + (event.finding || '') + (event.error_code || '');
             if (last?.dataset.key === key && !event.receipt) {
                 last.dataset.count = String(Number(last.dataset.count || 1) + 1);
                 last.children[2].textContent = last.dataset.count + ' 次';
@@ -404,6 +460,11 @@ const weviarHome = (() => {
             graph.append(dot);
             const label = at ? ['在 ', deviceTag(cols[at - 1]), ' 上' + verb(name)] : [verb(name)], task = event.receipt?.task;
             const text = make('div', '', ...(task?.id ? [make('details', '', make('summary', '', ...label), create('pre', JSON.stringify(task, null, 2), 'code'))] : label));
+            const detail = ({capability_not_reported:'设备没有提供会话入口，无法确认会话是否还在。', device_unreachable:'目前无法确认设备连接。',
+                agent_wait_timeout:'等待服务就绪超时。', session_list_read:'已读到会话目录。', no_project_selected:'没有选中项目。',
+                session_read_not_granted:'未获持续读取会话的权限。', project_read_not_granted:'未获持续读取项目的权限。'})[event.finding] ||
+                ({timeout:'读取超时，数据是否存在仍待核实。',binding_changed:'设备或账户已变更。',permission:'操作不可用或未获授权。',invalid_arguments:'操作参数有误。'})[event.error_code];
+            if (detail) text.append(create('p', detail, 'sub'));
             const row = make('li', 'step', graph, text, create('span', good ? '' : '没有成功', good ? 'meta' : 'meta near'));
             row.style.setProperty('--n', String(cols.length + 1));
             row.dataset.key = key;
@@ -492,7 +553,7 @@ const weviarHome = (() => {
             busy = true;
             controls();
             try {
-                const value = await call(op, {session: current, revision: settings?.revision, text: sent, ticket});
+                const value = await call(op, {session: current, revision: revision(), text: sent, ticket});
                 if (seq !== generation) return;
                 if (writes) { drafts.delete(current); input.value = ''; setContext(''); }
                 if (op === 'resolve' || op === 'approve' || op === 'deny') delete ask.dataset.stamp;
@@ -540,7 +601,7 @@ const weviarHome = (() => {
                 box.addEventListener('scroll', mark);
                 setContext('');
                 by('run-view').replaceChildren(make('div', 'talk-wrap', make('header', 'talk-head head', back, make('div', 'grow', heading), status, resume, stop), box,
-                    make('div', 'talk-foot', make('div', 'talk-send', latest, hint, form))));
+                    make('div', 'talk-foot', make('div', 'talk-send', latest, hint, usage, form))));
                 open(id);
             } else if (id !== current) open(id);
         }
@@ -554,7 +615,7 @@ const weviarHome = (() => {
                 header.lastChild.before(status, full);
                 const box = make('div', 'body', log, ask);
                 box.addEventListener('scroll', mark);
-                root.append(box, make('div', 'foot', make('div', 'talk-send', latest, hint, make('div', 'line side-act', resume, stop), form)));
+                root.append(box, make('div', 'foot', make('div', 'talk-send', latest, hint, usage, make('div', 'line side-act', resume, stop), form)));
                 setContext(id ? '' : subject());
             }, () => { if (host === 'side') detach(); });
             open(id);
@@ -575,7 +636,7 @@ const weviarHome = (() => {
         if (!text) return;
         by('home-send').disabled = true;
         try {
-            const data = await call('start', {session: '', revision: settings?.revision, text});
+            const data = await call('start', {session: '', revision: revision(), text});
             by('home-goal').value = '';
             move({active: HOME, run: data.id});
             sync();
@@ -647,7 +708,7 @@ const weviarHome = (() => {
             root.append(make('div', 'body', status, list, make('h3', '', '新增或修改'), form));
             async function change(op, args = {}) {
                 try {
-                    const data = await call('memory-' + op, {revision: settings?.revision, ...args});
+                    const data = await call('memory-' + op, {revision: revision(), ...args});
                     status.textContent = data.enabled ? '中控会记住你的偏好。你保存或删除过的条目，它不会再改。' : '没有开启记忆，可以在设置的「中控 AI」里打开。';
                     list.replaceChildren(...(data.memories.length ? data.memories : [null]).map(item => {
                         if (!item) return create('p', '还没有记忆。', 'sub');
@@ -687,9 +748,13 @@ const weviarAiSettings = (() => {
         const url = input('url', {type: 'url', required: true, maxLength: 2048, placeholder: 'https://api.example.com/v1'});
         const key = input('key', {type: 'password', autocomplete: 'new-password', maxLength: 4096}), model = input('model', {required: true, maxLength: 256, placeholder: '填写或从列表选择'});
         const profiles = Object.assign(make('select', 'input'), {name: 'profileId'}), models = Object.assign(make('select', 'input'), {name: 'models', hidden: true});
+        const scope = Object.assign(make('select', 'input'), {name:'shared'});
+        scope.setAttribute('aria-label','配置范围');
+        scope.append(new Option('仅本机',''), new Option('织域共享','shared'));
+        scope.addEventListener('change', () => sharing(selected() || {}));
         const effort = Object.assign(make('select', 'input'), {name: 'effort'});
         effort.append(new Option('模型默认', ''), ...[['minimal', '最低'], ['low', '低'], ['medium', '中'], ['high', '高'], ['xhigh', '最高']].map(([value, label]) => new Option(label, value)));
-        const act = (op, label, kind = '') => { const node = btn(label, () => execute(op), kind); node.dataset.act = op; return node; };
+        const act = (op, label, kind = '') => { const node = btn(label, () => { if (op !== 'save') execute(op); }, kind); node.dataset.act = op; return node; };
         const reveal = btn('显示', () => show(field('key').type === 'password'), 'plain');
         reveal.dataset.act = 'reveal';
         const clear = make('label', 'sub line clear-key', Object.assign(make('input'), {type: 'checkbox', name: 'clear_key'}), '清除保存过的密钥');
@@ -703,7 +768,7 @@ const weviarAiSettings = (() => {
         const search = Object.assign(make('input', 'input'), {type: 'search', placeholder: '筛选操作'});
         search.setAttribute('aria-label', '筛选操作');
         search.addEventListener('input', () => filter(search.value));
-        form = make('form', 'ai-form', make('h1', '', '中控 AI'), create('p', '中控把对话和获准读取的结果发送给这里设置的模型服务。配置只保存在本机。', 'sub'),
+        form = make('form', 'ai-form', make('h1', '', '中控 AI'), create('p', '中控把对话和获准读取的结果发送给这里设置的模型服务。共享配置首次使用时，选中后点保存。', 'sub'),
             make('section', 'sect', create('h2', '模型服务'),
                 row('配置', '可以保存几套，切换后点保存。', profiles, act('delete', '删除配置', 'plain')),
                 row('配置名称', '留空时用模型 ID。', input('label', {maxLength: 80})),
@@ -712,11 +777,18 @@ const weviarAiSettings = (() => {
                 row('模型', '', make('div', 'ai-key', make('div', 'line', model, act('models', '获取模型')), models)),
                 make('details', 'fold', create('summary', '思考强度和上下文'), make('div', 'ai-params', make('label', 'field', '思考强度', effort), number('window', '上下文窗口 (Token)', 4096, 2000000), number('max_tokens', '最多输出 (Token)', 1)),
                     create('p', '服务不支持调节思考强度时，保留「模型默认」。', 'meta'))),
-            make('section', 'sect', create('h2', '允许中控做什么'), create('p', '选「每次询问」时，会先把具体操作给你看。成员增减始终由你确认。', 'sub'),
+            make('section', 'sect', create('h2', '每轮推理预算'),
+                create('p', '每次提问重新计数，接近上限时会优先整理回答。只影响本机发起的任务，保存后用于下一轮或追加预算。', 'sub'),
+                make('div','ai-params', number('turn_calls','推理步数',1,512), number('turn_extra','额外请求次数',0,256), number('turn_tokens','累计 Token 上限',0,1000000000)),
+                create('p', '一步可以调用多个工具。额外请求用于重试、切换设备和摘要。累计用量包含每次发送的上下文与回复，填 0 仅限制次数。实际用量在请求返回后统计。', 'meta')),
+            make('section', 'sect', make('div','line',create('h2','共享与保管','grow'),act('sync','刷新共享配置','plain')),
+                make('div','row',make('div','grow','配置范围',make('p','ai-scope')),scope),
+                make('div','ai-sharing',create('p','','sub'),make('div','ai-roles'))),
+            make('section', 'sect', create('h2', '允许中控做什么'), create('p', '设备概览和会话诊断只合并已持续允许的查询。选「每次询问」时，会先把具体操作给你看。成员增减始终由你确认。', 'sub'),
                 make('div', '', row('查看设备和资源', '设备名称、状态和资源数据会发送给模型。', toggle('devices', '查看设备和资源')), row('查看项目和目录', '项目名称和目录路径会发送给模型。', toggle('projects', '查看项目和目录'))),
                 make('div', 'ai-groups'), make('details', 'fold', create('summary', '按单项操作设置'), make('div', 'line ai-find', search), make('div', 'ai-catalog'))),
             make('section', 'sect', create('h2', '等待、记忆和图片'),
-                row('等条件满足后继续', '等设备上线、任务完成或到点。等待期间不调用模型。', toggle('events', '等条件满足后继续')),
+                row('等条件满足后继续', '等设备上线、Agent 就绪、任务完成或到点。等待期间不调用模型。', toggle('events', '等条件满足后继续')),
                 row('记住我的偏好', '随时可以查看、修改或删除。', btn('查看记忆', () => weviarHome.memory(), 'plain'), toggle('memory', '记住我的偏好')),
                 row('把图片交给模型', '包括获准读取的图片和手机截图，需要模型支持图片。', toggle('vision', '把图片交给模型'))),
             make('details', 'fold sect', create('summary', '推理设备'), create('p', '可以让其他设备代为调用模型。对方会收到对话内容，用它自己的密钥，两边要设置相同的地址、模型和思考强度，并互相允许。', 'sub'),
@@ -735,11 +807,14 @@ const weviarAiSettings = (() => {
 
     const find = selector => form.querySelector(selector);
     function note(message = dirty ? '有没保存的改动。' : '', tone = '') {
-        const status = find('[role=status]') || find('.ai-save>p');
+        const status = find('.ai-save>p');
         status.textContent = message;
         status.classList.toggle('near', tone === 'error');
     }
-    function lock(value) { for (const op of ['models', 'probe', 'delete', 'save']) find('[data-act=' + op + ']').disabled = value; }
+    function lock(value) {
+        form.toggleAttribute('inert',value);
+        for (const op of ['models', 'probe', 'delete', 'save','sync']) find('[data-act=' + op + ']').disabled = value;
+    }
     function show(value) {
         field('key').type = value ? 'text' : 'password';
         find('[data-act=reveal]').textContent = value ? '隐藏' : '显示';
@@ -821,11 +896,87 @@ const weviarAiSettings = (() => {
         drawGroups();
     }
 
+    const accessNames = {owner: '创建者', manage: '管理配置', hold: '保管密钥', use: '只使用'};
+    const selected = () => config.profiles.find(p => p.id === field('profileId').value);
+    const sharedRoles = () => {
+        const share = selected()?.share;
+        if (!field('shared').value) return {};
+        if (share && !['owner', 'manage'].includes(share.role)) return share.roles;
+        const entries = [...form.querySelectorAll('[data-credential]')].filter(n => n.value).map(n => [n.dataset.credential, n.value]);
+        if (share?.role === 'manage') entries.push([share.local, 'manage']);
+        return Object.fromEntries(entries);
+    };
+    function sharing(profile) {
+        const share = profile.share, shared = !!field('shared').value, members = config.members || [];
+        const replica = share && share.role !== 'owner', editable = !replica || share.role === 'manage';
+        const owner = members.find(m => m.key === share?.owner);
+        field('shared').disabled = !!replica;
+        for (const k of ['label','url','key','clear_key','model','effort','window','max_tokens']) field(k).disabled = !editable;
+        field('key').closest('.row').hidden = !editable;
+        find('[data-act=models]').hidden = !editable;
+        find('[data-act=delete]').hidden = !profile.id || !!replica;
+        find('.ai-members').closest('details').hidden = shared;
+        find('.ai-sharing').hidden = !shared;
+        const protection = {dpapi: 'Windows 账户保护', service: '系统密钥环', file: '账户私有文件加密'}[profile.protection];
+        const summary = find('.ai-scope');
+        summary.replaceChildren();
+        if (share) {
+            summary.append(replica ? (owner ? WeviarUI.dev(owner.device, owner.name) : '创建端不可用') : '本机', ' 创建 · 本机权限为' + accessNames[share.role] +
+                ' · 配置版本 ' + share.version + ' · 密钥版本 ' + share.key_version);
+        } else summary.append(shared ? '保存后，获准的电脑会自动收到配置。' : '配置只保存在这台电脑上。');
+        if (protection) summary.append(' · ' + protection);
+        const rows = find('.ai-roles');
+        rows.replaceChildren();
+        if (!shared) return;
+        for (const member of members) {
+            const state = deviceState(member.device), isOwner = share?.owner === member.key;
+            const role = isOwner ? 'owner' : (share?.roles[member.key] || '');
+            const label = member.name || '未命名设备';
+            let control;
+            if (editable && !isOwner) {
+                control = make('select', 'input');
+                control.dataset.credential = member.key;
+                control.setAttribute('aria-label', label + '的共享权限');
+                for (const k of ['', 'use', 'hold', 'manage']) control.append(new Option(accessNames[k] || '禁止访问', k));
+                control.value = role;
+            } else {
+                if (!role) continue;
+                control = create('span', accessNames[role], 'sub');
+            }
+            const note = '运行账户 ' + member.account + (member.sharing === false ? ' · 需要更新织域' : '');
+            rows.append(make('div', 'row', make('div', 'grow', WeviarUI.dev(member.device, label), create('p', note)), WeviarUI.state(state.label, state.tone), control));
+        }
+        if (!rows.childElementCount) rows.append(create('p', '还没有可共享的电脑。先在「织域成员」里加入设备。', 'sub'));
+        const hint = find('.ai-sharing>p');
+        hint.textContent = editable ? '只使用会把对话交给持钥设备。保管密钥可独立推理，管理配置还可换钥和授权其他设备。操作权限与记忆由各设备分别设置。'
+            : share.role === 'use' ? '本机不保存密钥。对话会交给在线的持钥设备，全部离线时暂停推理。'
+            : '本机可以独立推理。模型和密钥由管理设备维护。';
+        if (share?.role === 'manage') hint.textContent += ' 修改共享设置时，创建端需要在线。';
+        if (share?.role === 'use' && !members.some(m => ['owner','hold','manage'].includes(m.key === share.owner ? 'owner' : share.roles[m.key]) && deviceState(m.device).tone === 'good'))
+            hint.textContent += ' 目前没有确认在线的持钥设备。';
+    }
+    async function confirmShare(profile) {
+        const old = selected()?.share;
+        if (old && !['owner','manage'].includes(old.role)) return true;
+        const changes = [];
+        for (const m of config.members || []) {
+            const next = profile.roles[m.key] || '';
+            if ((old?.roles[m.key] || '') !== next) changes.push(m.name + '（' + m.account + '）改为' + (accessNames[next] || '禁止访问'));
+        }
+        if (old && (profile.key || profile.clear_key)) changes.push(profile.clear_key ? '清除共享密钥' : '更新共享密钥');
+        if (old && !profile.shared) changes.push('停止共享，保留本机配置');
+        if (!changes.length) return true;
+        return WeviarUI.confirm({title:'确认共享设置',description:changes.join('。'),confirmLabel:'保存共享设置',
+            impact:'持钥设备会收到密钥。撤销会在同步后生效，已复制的密钥仍需在服务商处作废。'});
+    }
+
     function select(id) {
         const profile = config.profiles.find(item => item.id === id) || {window: 32768, max_tokens: 4096};
         field('profileId').value = id;
         field('label').value = profile.name || '';
         for (const name of ['url', 'model', 'effort', 'window', 'max_tokens']) field(name).value = profile[name] ?? '';
+        const budget = profile.turn_budget || {calls:64,extra:16,tokens:1000000};
+        for (const k of ['calls','extra','tokens']) field('turn_' + k).value = budget[k];
         loadAccess(profile);
         field('models').hidden = true;
         field('key').value = '';
@@ -833,41 +984,49 @@ const weviarAiSettings = (() => {
         field('key').placeholder = profile.has_key ? (profile.env_key ? '用本机的密钥文件，留空沿用' : '已保存，留空沿用') : '不需要密钥时留空';
         field('clear_key').checked = false;
         field('clear_key').closest('label').hidden = !profile.has_key;
-        find('[data-act=delete]').hidden = !id;
+        field('shared').value = profile.share ? 'shared' : '';
+        sharing(profile);
         note('');
     }
     function load(data) {
         config = {...data, catalog: data.catalog || []};
-        field('profileId').replaceChildren(...data.profiles.map(row => new Option(row.name + (row.id === data.active ? '（使用中）' : ''), row.id)), new Option('新增配置…', ''));
-        select(data.active);
+        field('profileId').replaceChildren(...data.profiles.map(row => new Option(row.name + (row.share ? ' · ' + (row.share.role === 'owner' ? '本机共享' : (data.members || []).find(m=>m.key === row.share.owner)?.name || '共享') : '') + (row.id === data.active ? '（使用中）' : ''), row.id)), new Option('新增配置…', ''));
+        const incoming = !data.active && data.profiles.find(p => p.share && p.share.role !== 'owner');
+        select(incoming ? incoming.id : data.active);
+        if (incoming) note('已收到共享配置，确认模型和本机权限后点保存。');
         dirty = false;
         lock(false);
     }
     function values() {
         const grants = {}, chosen = key => [...form.querySelectorAll('.ai-members input:checked')].filter(node => node.dataset.direction === key).map(node => node.value);
         for (const node of cells()) if (node.value) grants[node.dataset.cap] = node.value;
-        return {grants, workers: chosen('workers'), callers: chosen('callers'), ...Object.fromEntries(flags.map(flag => [flag, field(flag).checked])),
+        return {grants, shared: !!field('shared').value, roles: sharedRoles(), workers: chosen('workers'), callers: chosen('callers'), ...Object.fromEntries(flags.map(flag => [flag, field(flag).checked])),
+            turn_budget: {calls:field('turn_calls').valueAsNumber, extra:field('turn_extra').valueAsNumber, tokens:field('turn_tokens').valueAsNumber},
             id: field('profileId').value, name: field('label').value.trim(), url: field('url').value.trim(), model: field('model').value.trim(), key: field('key').value.trim(),
             clear_key: field('clear_key').checked, effort: field('effort').value, window: field('window').valueAsNumber, max_tokens: field('max_tokens').valueAsNumber};
     }
     const binding = data => { const row = data.profiles.find(item => item.id === data.active); return JSON.stringify(row && [row.id, row.url, row.model, row.devices, row.projects]); };
 
     async function execute(op) {
+        if (form.hasAttribute('inert')) return;
         const profile = values();
-        if (op === 'delete') {
-            if (!await WeviarUI.confirm({title: '删除配置', description: '删除「' + (profile.name || profile.model) + '」？', impact: '保存的密钥会一起删除，会话记录仍然保留。', confirmLabel: '删除配置'})) return;
+        if (op === 'sync') {
+            if (dirty && !await WeviarUI.confirm({title:'刷新共享配置',description:'重新读取配置并放弃没保存的改动？',confirmLabel:'刷新配置'})) return;
+        } else if (op === 'delete') {
+            if (!await WeviarUI.confirm({title: '删除配置', description: '删除「' + (profile.name || profile.model) + '」？', impact: selected()?.share ? '其他设备同步后将停止使用。已分发的密钥仍需在服务商处作废。' : '保存的密钥会一起删除，会话记录仍然保留。', confirmLabel: '删除配置'})) return;
         } else {
             if (!field('url').reportValidity()) return;
             if (op !== 'models') {
                 if (!field('window').validity.valid || !field('max_tokens').validity.valid) form.querySelector('details').open = true;
                 if (!form.reportValidity()) return;
+                if (op === 'save' && !await confirmShare(profile)) return;
             }
         }
         const seq = ++ticket;
         lock(true);
-        note({models: '正在获取模型…', probe: '正在测试，可能产生少量费用…', save: '正在保存…', delete: '正在删除…'}[op]);
+        note({sync:'正在检查其他设备…',models: '正在获取模型…', probe: '正在测试，可能产生少量费用…', save: '正在保存…', delete: '正在删除…'}[op]);
         try {
-            const data = await weviarHome.request(op, {revision: config.revision, ...(op === 'delete' ? {id: profile.id} : {profile})});
+            const data = await weviarHome.request(op, op === 'sync' ? {} : {revision: config.revision, ...(op === 'delete' ? {id: profile.id} : {profile})});
             if (seq !== ticket) return;
             if (op === 'models') {
                 field('models').replaceChildren(new Option('选择模型，共 ' + data.models.length + ' 个', ''), ...data.models.map(id => new Option(id, id)));
@@ -880,10 +1039,22 @@ const weviarAiSettings = (() => {
                 const changed = binding(data) !== binding(config);
                 load(data);
                 weviarHome.apply(data, changed);
-                note(op === 'delete' ? '已删除配置。' : '已保存。正在进行的事会按新的权限继续。');
+                if (op === 'sync') {
+                    if (profile.id && data.profiles.some(p=>p.id===profile.id)) select(profile.id);
+                    note(data.failed ? data.failed + ' 台设备未能同步，保留上次配置。' : '已检查在线设备，找到 ' + data.profiles.filter(p=>p.share).length + ' 套共享配置。', data.failed ? 'error' : '');
+                } else note(op === 'delete' ? '已删除配置。' : '已保存。' + (profile.shared ? '其他设备连接后会自动同步。' : '正在进行的事会按新的权限继续。'));
             }
         } catch (error) { if (seq === ticket) note(error.message, 'error'); }
         finally { if (seq === ticket) lock(false); }
+    }
+
+    function receive(next) {
+        if (!form || !config || form.hasAttribute('inert') || config.revision === next.revision) return;
+        if (dirty || field('key').value || form.contains(document.activeElement)) {
+            note('其他设备更新了配置。已保留当前输入，请刷新后核对。', 'error');
+            return;
+        }
+        load(next);
     }
 
     // 进入设置页时调用。有没保存的改动时保留表单。
@@ -894,8 +1065,20 @@ const weviarAiSettings = (() => {
         if (!config) { lock(true); note('正在读取…'); }
         try {
             const data = await weviarHome.request('settings');
-            if (seq === ticket && !dirty) load(data);
+            if (seq === ticket && !dirty) {
+                const changed = binding(data) !== binding(weviarHome.settings || {profiles:[]});
+                load(data);
+                weviarHome.apply(data,changed);
+            }
         } catch (error) { if (seq === ticket) note(error.message, 'error'); }
     }
-    return {open};
+    function focusBudget() {
+        requestAnimationFrame(() => {
+            if (!form) return;
+            const target = field('turn_calls');
+            target.closest('section').scrollIntoView({block:'center'});
+            target.focus({preventScroll:true});
+        });
+    }
+    return {open,receive,focusBudget};
 })();

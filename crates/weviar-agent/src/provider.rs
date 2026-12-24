@@ -67,8 +67,16 @@ const TRANSIENT_MARKERS: &[&str] = &[
 
 /// Synthetic request only. Do not execute tools, echo the provider response or send user data.
 pub fn probe(config: &Value) -> Result<Value> {
+    probe_with(config, |cfg, messages, tools| {
+        generate(cfg, messages, tools, &AtomicBool::new(false), &mut |_| {})
+    })
+}
+pub fn probe_with(
+    config: &Value,
+    run: impl FnOnce(&Value, &[Value], &[Value]) -> Result<Value>,
+) -> Result<Value> {
     let mut request = config.clone();
-    request["max_tokens"] = json!(512);
+    request["max_tokens"] = json!(512.min(config["max_tokens"].as_u64().unwrap_or(512)));
     request["timeout"] = json!(30);
     let messages = [
         json!({"role":"user","content":"请仅调用一次 connection_check 工具，参数为空对象，以验证 API 接入。"}),
@@ -76,14 +84,7 @@ pub fn probe(config: &Value) -> Result<Value> {
     let tools = [
         json!({"type":"function","function":{"name":"connection_check","description":"Verify tool support","parameters":{"type":"object","properties":{}}}}),
     ];
-    let result = generate(
-        &request,
-        &messages,
-        &tools,
-        &AtomicBool::new(false),
-        &mut |_| {},
-    )
-    .map_err(|error| {
+    let result = run(&request, &messages, &tools).map_err(|error| {
         let error = error.to_string();
         let detail = if error.starts_with("HTTP 401") || error.starts_with("HTTP 403") {
             "鉴权失败，请检查 API Key 和模型权限"

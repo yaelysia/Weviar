@@ -275,9 +275,14 @@ def snapshot(route, session_id=None, *, turn_start=None):
         if turn_start is None:
             tools = [dict(row) for row in db.execute(fields+'WHERE session=? ORDER BY rowid DESC LIMIT 100', (session_id,))]
         else:
-            tools = [dict(row) for row in db.execute('''SELECT id,name,status,duration,exit_code,
-                COUNT(*) OVER () AS turn_count FROM tools WHERE session=? AND rowid >=
-                (SELECT rowid FROM tools WHERE session=? AND id=?) ORDER BY rowid DESC LIMIT 30''',
+            # Fetch small inputs only for the displayed rows. Large edits and
+            # output stay on the detail endpoint, even during a long turn.
+            tools = [dict(row) for row in db.execute('''SELECT id,name,status,duration,exit_code,turn_count,
+                CASE WHEN length(CAST(input AS BLOB)) <= 8192 THEN input END AS hint_input
+                FROM tools JOIN (SELECT rowid AS selected, COUNT(*) OVER () AS turn_count
+                FROM tools WHERE session=? AND rowid >=
+                (SELECT rowid FROM tools WHERE session=? AND id=?) ORDER BY rowid DESC LIMIT 30)
+                ON tools.rowid=selected ORDER BY selected DESC''',
                 (session_id,session_id,turn_start))]
         tasks = [dict(row) for row in db.execute('''SELECT t.* FROM tasks t WHERE session=? AND NOT EXISTS
             (SELECT 1 FROM tasks newer WHERE newer.session=t.session AND newer.id=t.id AND newer.rowid>t.rowid)

@@ -317,6 +317,9 @@ fn availability(op: &Operation, row: &Value) -> Value {
         "note":if raw_ssh {"Raw SSH is a candidate; structured execution requires the target account's helper. Actual conditions are checked when called."}else{"Cached support/connection only; target account, paths and actual execution conditions are checked by the operation."}})
 }
 fn list(host: &mut impl Host, args: &Value) -> Result<Value,String> {
+    list_scoped(host,args,operations().iter(),true)
+}
+fn list_scoped<'a>(host:&mut impl Host,args:&Value,ops:impl Iterator<Item=&'a Operation>,public:bool)->Result<Value,String>{
     validate(args, &SCHEMA_LIST, "arguments")?;
     let q = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
     let normalized = search_words(&q);
@@ -330,7 +333,7 @@ fn list(host: &mut impl Host, args: &Value) -> Result<Value,String> {
     let overview=q.is_empty() && filter("group").is_none() && filter("detail")!=Some("schema")
         && args.get("cursor").and_then(Value::as_u64).unwrap_or(0)==0;
     let mut groups:BTreeMap<&str,(&str,usize,usize)>=BTreeMap::new();
-    for op in operations() {
+    for op in ops {
         if filter("domain").is_some_and(|v| v != op.domain()) ||
             filter("group").is_some_and(|v| v != op.group()) ||
             filter("tag").is_some_and(|v| !op.tags.iter().any(|t| t == v)) { continue; }
@@ -345,11 +348,15 @@ fn list(host: &mut impl Host, args: &Value) -> Result<Value,String> {
             stats.1+=1;
             stats.2+=if op.direct_tool.is_some(){1}else{0};
         }
-        items.push((score,op,effective));
+        // Keep high-level entry points ahead of attachment and maintenance
+        // operations on broad assistant searches. Preserve public MCP ordering.
+        let primary=!public && matches!(op.id.as_str(),"agent.claude.projects"|"agent.claude.sessions"|
+            "agent.provider.list"|"agent.codex.sessions"|"agent.provider.refresh");
+        items.push((score,primary,op,effective));
     }
     // Stable sort keeps the catalog's ID order within each rank.
     if !q.is_empty() {
-        items.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
+        items.sort_by_key(|(score,primary,..)| std::cmp::Reverse((*score,*primary)));
     }
     let total = items.len();
     let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0).min(total as u64) as usize;
@@ -358,7 +365,7 @@ fn list(host: &mut impl Host, args: &Value) -> Result<Value,String> {
     // Sort references and materialize only the requested page. A one-row
     // schema lookup must not clone every matching operation or device report.
     let detail = filter("detail");
-    let matches: Vec<_> = items.into_iter().skip(cursor).take(limit).map(|(_,op,effective)| {
+    let matches: Vec<_> = items.into_iter().skip(cursor).take(limit).map(|(_,_,op,effective)| {
         let mut row = if detail == Some("brief") { op.brief() } else { op.entry(detail == Some("schema")) };
         if let Some(device) = effective {
             row["availability"] = if detail == Some("brief") {
@@ -377,7 +384,7 @@ fn list(host: &mut impl Host, args: &Value) -> Result<Value,String> {
         result["groups"]=json!(groups.into_iter().map(|(group,(domain,total,direct_tools))|
             json!({"domain":domain,"group":group,"total":total,"direct_tools":direct_tools})).collect::<Vec<_>>());
     }
-    if args.as_object().is_some_and(Map::is_empty) {
+    if public && args.as_object().is_some_and(Map::is_empty) {
         // Preserve the exact legacy directory field and component IDs.
         result["devices"] = host.devices()?;
         result["mcp_capabilities"] = json!([CLAUDE]);
@@ -385,16 +392,25 @@ fn list(host: &mut impl Host, args: &Value) -> Result<Value,String> {
     Ok(result)
 }
 fn describe(args: &Value) -> Result<Value,String> {
+    describe_scoped(args,operations().iter(),true)
+}
+fn describe_scoped<'a>(args:&Value,ops:impl Iterator<Item=&'a Operation>,public:bool)->Result<Value,String>{
     validate(args, &SCHEMA_DESCRIBE, "arguments")?;
     if !args.as_object().is_some_and(|obj| obj.len() == 1) { return Err("请指定 id、group 或 ids 中的一项".into()); }
+    let visible:Vec<_>=ops.collect();
+    let resolve=|id:&str| {
+        if public {return find(id)}
+        visible.iter().copied().find(|op|op.id==id || op.direct_tool.as_deref()==Some(id))
+            .ok_or_else(||"操作不存在或未授权，请按关键词查找可用操作".to_owned())
+    };
     let ops: Vec<&Operation> = if let Some(id) = args.get("id").and_then(Value::as_str) {
-        vec![find(id)?]
+        vec![resolve(id)?]
     } else if let Some(group) = args.get("group").and_then(Value::as_str) {
-        let ops: Vec<_> = operations().iter().filter(|op| op.group() == group).collect();
+        let ops: Vec<_> = visible.iter().copied().filter(|op| op.group() == group).collect();
         if ops.is_empty() { return Err("未知能力组".into()); }
         ops
     } else if let Some(ids) = args.get("ids").and_then(Value::as_array) {
-        ids.iter().map(|id| find(id.as_str().unwrap())).collect::<Result<_,_>>()?
+        ids.iter().map(|id| resolve(id.as_str().unwrap())).collect::<Result<_,_>>()?
     } else { return Err("请指定 id、group 或 ids 中的一项".into()); };
     let rows = Value::Array(ops.into_iter().map(|op| op.entry(true)).collect());
     Ok(Value::Object(Map::from_iter([("operations".into(), rows)])))
@@ -402,6 +418,36 @@ fn describe(args: &Value) -> Result<Value,String> {
 fn execute(host: &mut impl Host, op: &Operation, args: &Value) -> Result<Value,String> {
     validate(args, &op.schema, "arguments")?;
     host.native_operation(&op.id, args)
+}
+
+// Assistant-only overlay. Authorization is applied BEFORE scoring, counting,
+ // grouping and paging. Never pass legacy component IDs through this view.
+pub(crate) fn ai_discovery_schema(name:&str)->Value{
+    if name=="list_capabilities" {return SCHEMA_LIST.clone()}
+    let mut s=SCHEMA_DESCRIBE.clone();
+    s["properties"].as_object_mut().unwrap().remove("capability");
+    s
+}
+pub(crate) fn ai_discover(host:&mut impl Host,name:&str,args:&Value,panel:&[Value],allow:impl Fn(&str)->bool)->Result<Value,String>{
+    let private:Vec<_>=panel.iter().filter(|r|r["id"].as_str().is_some_and(|id|id.starts_with("panel."))).map(|r|
+        Operation{
+            id:r["id"].as_str().unwrap().into(),description:r["description"].as_str().unwrap().into(),
+            summary:None,keywords:vec![],tags:vec!["panel".into()],scope:"access_node".into(),
+            required_capabilities:vec![],requires_rclone:false,direct_tool:None,
+            read_only:r["annotations"]["readOnlyHint"]==true,destructive:r["annotations"]["destructiveHint"]==true,
+            schema:r["inputSchema"].clone(),component:None,result_format:None
+        }).collect();
+    let ops=operations().iter().chain(private.iter()).filter(|op|allow(&op.id));
+    if name=="list_capabilities" {
+        let mut args=args.clone();
+        if let Some(map)=args.as_object_mut(){map.entry("detail").or_insert(json!("brief"));}
+        list_scoped(host,&args,ops,false)
+    }else{
+        if args.get("capability").is_some(){return Err("请选择规范操作 ID".into())}
+        let mut value=describe_scoped(args,ops,false)?;
+        if args["id"].is_string(){return Ok(value["operations"][0].take())}
+        Ok(value)
+    }
 }
 
 // One canonical operation ID per grant. Never expose the legacy component or a nested RPC.

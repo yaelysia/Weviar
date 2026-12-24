@@ -285,7 +285,7 @@ class NodeFixture:
                     result = health
                 elif self.path == '/api/projects':
                     result = {'projects': [{'id': 'target-project'}], 'csrf': 'synthetic-token'}
-                elif self.path == '/api/sessions?id=target-project':
+                elif self.path in ('/api/sessions?id=target-project','/api/sessions?id=target-project&refresh=0'):
                     result = {'sessions': [{'session_id': 'synthetic-session'}]}
                 elif self.path.startswith('/api/tool-image?'):
                     return self.send_body(200, b'\x89PNG\r\n\x1a\nfixture', 'image/png')
@@ -414,18 +414,18 @@ class NodeFixture:
             time.sleep(.05)
         raise AssertionError('terminal fixture did not start')
 
-    def forward_to(self, target, sftp_server=None):
+    def forward_to(self, target, sftp_server=None, *, endpoint='b' * 64):
         # The two nodes share a loopback address and therefore need different
         # ports. Execute the real owner relay with the target's private home;
         # console traffic uses raw stdio so its TLS authentication stays intact.
         # Pairings, HTTP authorization, directory exchange and operations run
         # through the release binaries on both ends.
         relay = self.home / 'ssh'
-        forward = """from pathlib import Path
+        forward = f"""from pathlib import Path
 import os, pwd, sys
 config = Path(sys.argv[sys.argv.index('-F') + 1]).read_text().splitlines()
 owner = pwd.getpwuid(os.getuid()).pw_name
-if '    HostName ' + 'b' * 64 not in config or '    User ' + owner not in config:
+if '    HostName ' + {endpoint!r} not in config or '    User ' + owner not in config:
     sys.exit(2)
 """
         target_env = {'HOME': str(target.home), 'SHELL': '/bin/sh',

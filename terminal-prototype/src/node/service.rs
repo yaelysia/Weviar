@@ -356,6 +356,7 @@ impl Node {
         caps.push("node.task-access.v1");
         caps.push("weviar.ai.inference.v1");
         if agents["command"] == true { caps.push(mcp::COMMAND_V2); }
+        caps.push("weviar.ai.profiles.v1");
         if agents["terminal"] == true {
             caps.extend(["terminal.sessions","terminal.background.v1"]);
         }

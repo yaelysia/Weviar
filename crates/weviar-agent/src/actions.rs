@@ -14,8 +14,29 @@ pub(super) fn record(s: &mut Value, call: &Value, result: Value) {
     s["answers"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"role":"tool","tool_call_id":call["id"],"content":result.to_string()}));
+        .push(json!({"role":"tool","tool_call_id":call["id"],"content":progress::normalize(result).to_string()}));
 }
+pub(super) fn settle_wait(s: &mut Value, wait: &Value, observation: Value) -> Result<()> {
+    if wait["follow_task"] == true {
+        // The submission is already durably answered. Append the observation
+        // to that same result so a restart cannot dispatch the task again.
+        let prior = s["answers"]
+            .as_array_mut()
+            .and_then(|a| a.last_mut())
+            .context("缺少原任务的受理记录")?;
+        ensure!(
+            prior["tool_call_id"] == wait["call"]["id"],
+            "等待对象与原调用不匹配"
+        );
+        let mut result: Value = serde_json::from_str(text(&prior["content"]))?;
+        result["observation"] = observation;
+        prior["content"] = json!(result.to_string());
+    } else {
+        record(s, &wait["call"], observation);
+    }
+    Ok(())
+}
+
 pub(super) fn abandon(s: &mut Value) {
     if let Some(calls) = pending(s) {
         let start = s["answers"].as_array().map_or(0, Vec::len);
@@ -30,6 +51,7 @@ pub(super) fn abandon(s: &mut Value) {
 }
 fn finish(s: &mut Value) {
     if let Value::Array(answers) = s["answers"].take() {
+        progress::complete(s, &answers);
         s["messages"].as_array_mut().unwrap().extend(answers)
     }
 }
@@ -132,7 +154,16 @@ impl Runtime {
                     .get::<_, String>(0))?);
             let mut token = json!({"ticket":ticket,"call":call,"operation":label(call),"revision":config["revision"]});
             if mode != Access::Deny && name(call) == "call_capability" {
-                if let Err(e) = parse(call).and_then(|args| host.preflight(name(call), &args)) {
+                if let Err(e) = parse(call).and_then(|args| {
+                    if args["follow_task"] == true {
+                        ensure!(
+                            config["events"] == true && calls.len() == 1,
+                            "需单独提交要等待的任务，并启用事件等待"
+                        );
+                        token["authority"] = host.authority()?;
+                    }
+                    host.preflight(name(call), &args)
+                }) {
                     record(
                         &mut s,
                         call,
@@ -144,7 +175,7 @@ impl Runtime {
                     return Ok(true);
                 }
             }
-            if mode == Access::Ask || name(call) == "wait_for_event" {
+            if mode == Access::Ask || matches!(name(call), "wait_for_event" | "refresh_agent") {
                 token["authority"] = host.authority()?
             }
             if mode == Access::Ask
@@ -214,11 +245,23 @@ impl Runtime {
                 s["inflight"] = token.clone();
                 g.save(&s)?;
             }
-            let end = if mode == Access::Read {
+            if name(call) == "refresh_agent"
+                && mode == Access::Read
+                && (calls.len() != 1 || s["pending"].is_array())
+            {
+                record(
+                    &mut s,
+                    call,
+                    json!({"error":"收到新要求或同批还有其他操作，刷新未提交。请单独调用。"}),
+                );
+                g.save(&s)?;
+                return Ok(true);
+            }
+            let end = if mode == Access::Read && name(call) != "refresh_agent" {
                 start
                     + calls[start..]
                         .iter()
-                        .take_while(|c| access(c) == Access::Read)
+                        .take_while(|c| name(c) != "refresh_agent" && access(c) == Access::Read)
                         .count()
             } else {
                 start + 1
@@ -232,14 +275,20 @@ impl Runtime {
             ensure!(mode != Access::Deny, "未获授权，不能执行此操作或绕过限制");
             if f == "read_result" {
                 let g = self.lock()?;
-                let offset = count(&args, "offset").min(i32::MAX as u64);
-                let row: String = g.db.query_row(
-                    "SELECT substr(body,?,?) FROM results WHERE session=? AND ref=?",
+                let offset = args
+                    .get("offset")
+                    .map(|x| x.as_u64().context("offset 必须是非负字符位置"))
+                    .transpose()?
+                    .unwrap_or(0);
+                ensure!(offset <= i32::MAX as u64, "offset 超出范围");
+                let (row,total):(String,u64)=g.db.query_row(
+                    "SELECT substr(body,?,?),length(body) FROM results WHERE session=? AND ref=?",
                     params![offset + 1, page, id, text(&args["ref"])],
-                    |r| r.get(0),
-                )?;
-                let next = (row.chars().count() == page).then_some(offset + page as u64);
-                return Ok(json!({"text":row,"next":next}));
+                    |r| Ok((r.get(0)?,r.get(1)?)),
+                ).context("结果引用不存在，请使用本会话返回的 ref")?;
+                ensure!(offset <= total, "offset 超过结果字符数");
+                let next = (offset + (page as u64) < total).then_some(offset + page as u64);
+                return Ok(json!({"text":row,"offset":offset,"chars":total,"next":next}));
             }
             host.validate()?;
             host.call(f, args.clone()).or_else(|error| {
@@ -251,21 +300,77 @@ impl Runtime {
                 Err(error)
             })
         };
+        // Coalesce only identical pure lookups within this contiguous read batch.
+        // Keep one response per model call ID. Never coalesce submissions or approvals.
         let results = thread::scope(|scope| {
-            let jobs = calls[start..end]
-                .iter()
-                .map(|c| scope.spawn(move || invoke(c)))
-                .collect::<Vec<_>>();
-            jobs.into_iter()
+            let mut jobs = vec![];
+            let mut slots = vec![];
+            let mut unique = HashMap::new();
+            for c in &calls[start..end] {
+                let f = name(c);
+                if mode == Access::Read
+                    && matches!(
+                        f,
+                        "list_capabilities"
+                            | "describe_capability"
+                            | "get_device_status"
+                            | "list_devices"
+                            | "list_projects"
+                            | "read_result"
+                            | "inspect_device"
+                            | "inspect_agent"
+                    )
+                {
+                    let key = (
+                        f,
+                        parse(c)
+                            .ok()
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| text(&c["function"]["arguments"]).to_owned()),
+                    );
+                    if let Some(&slot) = unique.get(&key) {
+                        slots.push(slot);
+                        continue;
+                    }
+                    unique.insert(key, jobs.len());
+                }
+                slots.push(jobs.len());
+                jobs.push(scope.spawn(move || invoke(c)));
+            }
+            let results = jobs
+                .into_iter()
                 .map(|j| {
                     j.join()
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("工具异常")))
+                        .map_err(|e| e.to_string())
                 })
+                .collect::<Vec<_>>();
+            slots
+                .into_iter()
+                .map(|i| results[i].clone())
                 .collect::<Vec<_>>()
         });
         let mut g = self.lock()?;
         check(cancel)?;
         let mut s = g.load(id)?;
+        if name(&calls[start]) == "refresh_agent" && mode == Access::Read {
+            if let Ok(response) = &results[0] {
+                if response["accepted"] == true
+                    && response["condition"]["kind"] == "agent_ready"
+                    && !s["pending"].is_array()
+                {
+                    let mut wait = token;
+                    wait["condition"] = response["condition"].clone();
+                    wait["condition"]["until"] = json!(continuity::now() + 45);
+                    s["wait"] = wait;
+                    s["state"] = json!("WaitingEvent");
+                    event(&mut s, "status", "已请求刷新，等待服务就绪后验证会话读取");
+                    g.save(&s)?;
+                    drop_job(g, id);
+                    return Ok(false);
+                }
+            }
+        }
         let tx = g.db.transaction()?;
         for (call, out) in calls[start..end].iter().zip(results) {
             let op = label(call);
@@ -276,7 +381,7 @@ impl Runtime {
                 }
                 s["inflight"] = Value::Null;
             }
-            let mut result = out.unwrap_or_else(|e| json!({"error":e.to_string()}));
+            let mut result = progress::normalize(out.unwrap_or_else(|e| json!({"error":e})));
             if let Some(Value::Array(images)) = result
                 .as_object_mut()
                 .and_then(|o| o.remove("_weviar_images"))
@@ -314,7 +419,7 @@ impl Runtime {
                 );
                 result = json!({"generated":true,"message":"申请码已显示在用户面板"});
             }
-            let status = if result.get("error").is_none() {
+            let status = if !progress::failed(&result) {
                 "已返回"
             } else {
                 "未执行或失败"
@@ -323,21 +428,79 @@ impl Runtime {
             let seq = s["events"].as_array().unwrap().len() + 1;
             let reference = format!("r{seq}");
             let body = result.to_string();
+            let archive = matches!(
+                op.as_str(),
+                "get_device_status"
+                    | "device.directory.get"
+                    | "list_devices"
+                    | "device.directory.list"
+                    | "inspect_device"
+                    | "describe_capability"
+                    | "device.logs.read"
+            );
             if body.len() > page * 4 && name(call) != "read_result" {
                 tx.execute(
                     "INSERT INTO results VALUES(?,?,?)",
                     params![id, reference, body],
                 )?;
-                result = json!({"ref":reference,"preview":body.chars().take(page).collect::<String>(),"bytes":body.len(),"task":task});
+                let chars = body.chars().count();
+                let error_code = result["error_code"].clone();
+                let next_action = result["next_action"].clone();
+                result = json!({"ref":reference,"preview":body.chars().take(page).collect::<String>(),"bytes":body.len(),"chars":chars,
+                    "next":(chars>page).then_some(page),"task":task});
+                if error_code.is_string() {
+                    result["error"] = json!("操作未成功，详细信息见预览");
+                    result["error_code"] = error_code;
+                    result["next_action"] = next_action;
+                }
+            } else if archive
+                && body.len() > 1200
+                && result.is_object()
+                && !progress::failed(&result)
+            {
+                tx.execute(
+                    "INSERT INTO results VALUES(?,?,?)",
+                    params![id, reference, body],
+                )?;
+                result["result_ref"] = json!(reference);
             }
             event(&mut s, "tool", &format!("{op} · {status}"));
+            if name(call) == "inspect_agent" {
+                s["events"][seq - 1]["finding"] = result["finding"].clone();
+                s["events"][seq - 1]["provider"] = result["provider"].clone();
+            }
+            if result["error_code"].is_string() {
+                s["events"][seq - 1]["error_code"] = result["error_code"].clone()
+            }
+            if result["device"].is_string() {
+                s["events"][seq - 1]["device"] = result["device"].clone()
+            }
             if matches!(mode, Access::Write | Access::Ask) {
                 s["events"][seq - 1]["receipt"] =
                     json!({"ticket":token["ticket"],"task":task,"call_id":call["id"]});
             }
+            if mode != Access::Deny
+                && name(call) == "call_capability"
+                && task.is_object()
+                && !progress::failed(&result)
+                && !s["pending"].is_array()
+                && s["stopping"] != true
+                && parse(call).is_ok_and(|args| args["follow_task"] == true)
+            {
+                match continuity::wait(&json!({"kind":"task","task":task}), host, token.clone()) {
+                    Ok(mut wait) => {
+                        wait["follow_task"] = json!(true);
+                        s["wait"] = wait;
+                        s["state"] = json!("WaitingEvent");
+                        event(&mut s, "status", "任务已受理，正在按原任务等待结果");
+                    }
+                    Err(e) => result["wait_error"] = json!(e.to_string()),
+                }
+            }
             record(&mut s, call, result);
         }
-        if end == calls.len() {
+        let waiting = s["state"] == "WaitingEvent";
+        if end == calls.len() && !waiting {
             finish(&mut s);
             s["state"] = json!("Running")
         }
@@ -346,7 +509,10 @@ impl Runtime {
             params![s.to_string(), id],
         )?;
         tx.commit()?;
-        Ok(true)
+        if waiting {
+            drop_job(g, id)
+        }
+        Ok(!waiting)
     }
 }
 fn drop_job(mut g: std::sync::MutexGuard<'_, Inner>, id: &str) {

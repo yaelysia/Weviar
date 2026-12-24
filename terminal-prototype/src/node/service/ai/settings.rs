@@ -4,22 +4,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{env, fs, io::Read, path::Path, time::Duration};
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Settings {
-    active: String,
+    pub(super) active: String,
     pub(super) revision: String,
-    profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_revision: Option<String>,
+    pub(super) profiles: Vec<Profile>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Profile {
-    id: String,
-    name: String,
+    pub(super) id: String,
+    pub(super) name: String,
     pub(super) url: String,
     pub(super) model: String,
-    window: u64,
-    max_tokens: u64,
-    effort: String,
+    pub(super) window: u64,
+    pub(super) max_tokens: u64,
+    // Only the origin pays from its turn budget. Never copy it from a shared profile.
+    #[serde(default = "weviar_agent::default_turn_budget")]
+    turn_budget: Value,
+    pub(super) effort: String,
     pub(super) devices: bool,
     pub(super) projects: bool,
     #[serde(default)]
@@ -36,8 +41,13 @@ pub(super) struct Profile {
     pub(super) callers: Vec<String>,
     #[serde(default)]
     pub(super) prefer_remote: bool,
+    #[serde(default, skip_serializing)]
     key: String,
-    use_env_file: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) sealed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) share: Option<super::sharing::Share>,
+    pub(super) use_env_file: bool,
 }
 
 pub(super) fn nonce() -> Result<String> {
@@ -103,8 +113,27 @@ impl Profile {
             ..Self::default()
         }
     }
-    fn secret(&self) -> Result<String> {
+    fn aad(&self) -> Vec<u8> {
+        json!(["weviar.ai.credential.v1", self.id, self.url])
+            .to_string()
+            .into_bytes()
+    }
+    pub(super) fn replace_key(&mut self, key: &str) -> Result<()> {
+        valid_key(key)?;
+        self.sealed = if key.is_empty() {
+            String::new()
+        } else {
+            super::vault::seal(&self.aad(), key)?
+        };
+        self.key.clear();
+        self.use_env_file = false;
+        Ok(())
+    }
+    pub(super) fn secret(&self) -> Result<String> {
         if !self.use_env_file {
+            if !self.sealed.is_empty() {
+                return super::vault::open(&self.aad(), &self.sealed);
+            }
             return Ok(self.key.clone());
         }
         ensure!(
@@ -129,16 +158,17 @@ impl Profile {
         };
         Ok(
             json!({"profile":self.id,"url":self.url,"model":self.model,"key":if with_key{self.secret()?}else{String::new()},
-            "window":self.window,"max_tokens":self.max_tokens,"timeout":90,"reads":reads,"effort":self.effort,
+            "window":self.window,"max_tokens":self.max_tokens,"turn_budget":weviar_agent::turn_budget(&self.turn_budget)?,"timeout":90,"shared":self.share.as_ref().map(|s|s.binding()),"remote_only":self.share.as_ref().is_some_and(|s|s.role=="use"),"reads":reads,"effort":self.effort,
             "memory":self.memory,"vision":self.vision,"events":self.events,"workers":self.workers,"prefer_remote":self.prefer_remote}),
         )
     }
     fn public(&self) -> Value {
         json!({"id":self.id,"name":self.name,"url":self.url,"model":self.model,"window":self.window,
-            "max_tokens":self.max_tokens,"devices":self.devices,"projects":self.projects,"effort":self.effort,
+            "max_tokens":self.max_tokens,"turn_budget":if self.turn_budget.is_null(){weviar_agent::default_turn_budget()}else{self.turn_budget.clone()},"devices":self.devices,"projects":self.projects,"effort":self.effort,
             "grants":self.grants,"memory":self.memory,"vision":self.vision,"events":self.events,"workers":self.workers,
             "callers":self.callers,"prefer_remote":self.prefer_remote,
-            "has_key":!self.key.is_empty()||self.use_env_file,"env_key":self.use_env_file})
+            "has_key":!self.sealed.is_empty()||!self.key.is_empty()||self.use_env_file,"env_key":self.use_env_file,
+            "protection":self.sealed.split_once(':').map(|p|p.0),"share":self.share})
     }
 
     fn models(&self) -> Result<Value> {
@@ -201,6 +231,9 @@ impl Settings {
     pub(super) fn selected(&self) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.id == self.active)
     }
+    pub(super) fn runtime_revision(&self) -> &str {
+        self.runtime_revision.as_deref().unwrap_or(&self.revision)
+    }
     pub(super) fn check(&self, v: &Value) -> Result<()> {
         ensure!(
             v["revision"].as_str() == Some(&self.revision),
@@ -209,9 +242,9 @@ impl Settings {
         Ok(())
     }
     pub(super) fn public(&self) -> Value {
-        json!({"active":self.active,"revision":self.revision,"profiles":self.profiles.iter().map(Profile::public).collect::<Vec<_>>()})
+        json!({"active":self.active,"revision":self.revision,"runtime_revision":self.runtime_revision(),"profiles":self.profiles.iter().map(Profile::public).collect::<Vec<_>>()})
     }
-    fn draft(&self, v: &Value, models_only: bool) -> Result<Profile> {
+    pub(super) fn draft(&self, v: &Value, models_only: bool) -> Result<Profile> {
         let form = &v["profile"];
         let string = |key: &str| form[key].as_str().unwrap_or("").trim().to_string();
         let id = string("id");
@@ -221,15 +254,16 @@ impl Settings {
             "配置不存在，请重新打开设置。"
         );
         let url = endpoint(&string("url"))?;
-        let mut key = string("key");
+        let key = string("key");
+        let mut sealed = String::new();
         let mut use_env_file = false;
         if key.is_empty() && form["clear_key"] != true {
-            if let Some(old) = old.filter(|p| !p.key.is_empty() || p.use_env_file) {
+            if let Some(old) = old.filter(|p| !p.sealed.is_empty() || p.use_env_file) {
                 ensure!(
                     old.url == url,
                     "地址已变更，请重新输入 API Key，或选择清除密钥。"
                 );
-                key = old.key.clone();
+                sealed = old.sealed.clone();
                 use_env_file = old.use_env_file;
             }
         }
@@ -289,6 +323,11 @@ impl Settings {
             model,
             window,
             max_tokens,
+            turn_budget: weviar_agent::turn_budget(
+                form.get("turn_budget")
+                    .or_else(|| old.map(|p| &p.turn_budget))
+                    .unwrap_or(&Value::Null),
+            )?,
             effort,
             devices: form["devices"] == true,
             projects: form["projects"] == true,
@@ -300,14 +339,36 @@ impl Settings {
             callers: members("callers")?,
             prefer_remote: form["prefer_remote"] == true,
             key,
+            sealed,
+            share: old.and_then(|p| p.share.clone()),
             use_env_file,
         })
     }
-    pub(super) fn edit(mut self, path: &Path, v: &Value) -> Result<Value> {
+    pub(super) fn edit(mut self, node: &super::Node, path: &Path, v: &Value) -> Result<Value> {
         self.check(v)?;
         match v["op"].as_str() {
             Some("save") => {
-                let p = self.draft(v, false)?;
+                let mut p = self.draft(v, false)?;
+                let old = self.profiles.iter().find(|old| old.id == p.id);
+                super::sharing::prepare(node, old, &mut p, &v["profile"])?;
+                // A turn snapshots the budget when it starts. Changing only that
+                // preference must not cancel an active request or invalidate a receipt.
+                if let Some(prev) = old.filter(|old| {
+                    old.id == self.active && old.turn_budget != p.turn_budget && p.key.is_empty()
+                }) {
+                    let mut comparison = prev.clone();
+                    comparison.turn_budget = p.turn_budget.clone();
+                    if serde_json::to_value(&comparison)? == serde_json::to_value(&p)? {
+                        self.runtime_revision = Some(self.runtime_revision().to_owned());
+                        self.profiles
+                            .iter_mut()
+                            .find(|q| q.id == p.id)
+                            .unwrap()
+                            .turn_budget = p.turn_budget;
+                        self.write(path)?;
+                        return Ok(self.public());
+                    }
+                }
                 self.active = p.id.clone();
                 if let Some(previous) = self.profiles.iter_mut().find(|old| old.id == p.id) {
                     *previous = p;
@@ -322,6 +383,13 @@ impl Settings {
                     .iter()
                     .position(|p| p.id == id)
                     .context("配置不存在")?;
+                ensure!(
+                    !self.profiles[index]
+                        .share
+                        .as_ref()
+                        .is_some_and(|s| s.role != "owner"),
+                    "共享配置只能由创建者删除"
+                );
                 self.profiles.remove(index);
                 if self.active == id {
                     self.active.clear()
@@ -329,19 +397,68 @@ impl Settings {
             }
             _ => bail!("未知设置操作"),
         }
+        self.persist(path)?;
+        Ok(self.public())
+    }
+    pub(super) fn migrate(&mut self, path: &Path) -> Result<()> {
+        if self.profiles.iter().any(|p| !p.key.is_empty()) {
+            self.persist(path)?
+        }
+        Ok(())
+    }
+    pub(super) fn persist(&mut self, path: &Path) -> Result<()> {
+        self.runtime_revision = None;
+        self.write(path)
+    }
+    // Discovering an unrelated service must not invalidate an in-flight tool
+    // approval or a durable wait belonging to the active profile.
+    pub(super) fn sync_write(&mut self, path: &Path, before: &Settings) -> Result<()> {
+        self.runtime_revision =
+            if serde_json::to_value(self.selected())? == serde_json::to_value(before.selected())? {
+                Some(before.runtime_revision().to_owned())
+            } else {
+                None
+            };
+        self.write(path)
+    }
+    fn write(&mut self, path: &Path) -> Result<()> {
+        for p in &mut self.profiles {
+            if !p.key.is_empty() {
+                let key = std::mem::take(&mut p.key);
+                p.replace_key(&key)?;
+            }
+        }
         self.revision = nonce()?;
         let data = serde_json::to_value(&self)?;
         ensure!(
             serde_json::to_vec(&data)?.len() <= 64 * 1024,
             "配置总大小超过 64 KiB，请清理不用的配置。"
         );
-        crate::console::write_private_record(path, &data).context("无法保存本机的中控 AI 设置。")?;
-        Ok(self.public())
+        crate::console::write_private_record(path, &data)
+            .context("无法保存本机的中控 AI 设置。")?;
+        Ok(())
     }
-    pub(super) fn preview(&self, v: &Value) -> Result<Value> {
+    pub(super) fn preview(&self, node: &std::sync::Arc<super::Node>, v: &Value) -> Result<Value> {
         self.check(v)?;
         let models = v["op"] == "models";
         let profile = self.draft(v, models)?;
+        if let Some(s) = &profile.share {
+            s.check(node)?;
+            if s.role == "use" || s.role == "hold" {
+                let original = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == profile.id)
+                    .context("配置已移除")?;
+                ensure!(
+                    !models && !super::sharing::changed(original, &profile, &v["profile"])?,
+                    "只能测试已保存的共享配置"
+                );
+                if s.role == "use" {
+                    return super::sharing::probe(node, self, &profile);
+                }
+            }
+        }
         if models {
             profile.models()
         } else {

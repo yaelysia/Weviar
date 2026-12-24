@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 mod ffi;
 mod local_http;
 mod catalog;
-pub(crate) use catalog::{ai_catalog,ai_schema,ai_validate};
+pub(crate) use catalog::{ai_catalog,ai_discover,ai_discovery_schema,ai_schema,ai_validate};
 mod media;
 pub(crate) use catalog::component_action;
 pub(crate) use catalog::{panel_claude_action, panel_codex};

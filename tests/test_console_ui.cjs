@@ -1072,7 +1072,8 @@ async function exerciseCodex() {
     panel.directory_self=local;
     panel.storage_devices=[{id:'local',kind:'local',path:'/folder',platform:'linux'}];
     const calls=[], jobs=[];
-    let connected=false, record, releaseModels, releaseHistory, holdHistory=false, holdList=false, releaseList, git=true, lost=true;
+    let connected=false, record, releaseModels, releaseHistory, holdHistory=false, lag=false, holdList=false, releaseList, git=true, lost=true;
+    let interrupted=false;
     window.EventSource=class {addEventListener(){} close(){}};
     window.fetch=async(_,options={})=>{
         const p=options.body && JSON.parse(options.body);
@@ -1092,8 +1093,11 @@ async function exerciseCodex() {
                     {slug:'configured-model',display_name:'GPT-8.1-Configured',supported_reasoning_levels:[{effort:'low'},{effort:'high'}]}],model:'configured-model',effort:'low'};
             }
             if(p.id==='agent.codex.history' && holdHistory) await new Promise(resolve=>{releaseHistory=resolve;});
-            if(p.id==='agent.codex.history') data={owner_account:'test',thread:{...thread,thread_id:a.thread_id},next_cursor:a.cursor?null:'older',
-                turns:[{messages:[{role:'user',text:a.cursor?'早期内容':'提问'},{role:'assistant',text:'<script>原样显示 **回复** ![图](https://example.invalid/pixel)'}]}]};
+            if(p.id==='agent.codex.history'){
+                data={owner_account:'test',thread:{...thread,thread_id:a.thread_id},next_cursor:a.cursor?null:'older',
+                    turns:lag?[]:[{messages:[{role:'user',text:a.cursor?'早期内容':'提问'},{role:'assistant',text:'<script>原样显示 **回复** ![图](https://example.invalid/pixel)'}]}]};
+                lag=false;
+            }
             if(p.id==='agent.codex.submit') {
                 if(!connected) throw Error('模拟断线');
                 if(!git && !a.skip_git_repo_check)return new Response(JSON.stringify({error:'当前目录不在 Git 工作树中'}),{status:400});
@@ -1111,7 +1115,10 @@ async function exerciseCodex() {
             if(p.operation==='agent-workspace')data=p.params.view==='files'?{files:['src/main.rs','readme.md']}:p.params.view==='diff'?{diff:'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n'}:git?{git:true,branch:'main',status:' M x',worktrees:['/fixture']}:{git:false};
             if(p.operation==='project-agent-sessions') data={sessions:[]};
             if(p.operation==='codex-task-list') data={jobs,total:jobs.length};
-            if(p.operation==='codex-task-progress') data=lost?null:record&&p.params.id===record.id?record:jobs.find(job=>job.id===p.params.id)||null;
+            if(p.operation==='codex-task-progress'){
+                if(p.params.id==='codex_wait' && !interrupted){interrupted=true;throw Error('进度读取断线');}
+                data=lost?null:record&&p.params.id===record.id?record:jobs.find(job=>job.id===p.params.id)||null;
+            }
             if(!data)return new Response(JSON.stringify({error:'没有找到这个任务'}),{status:404});
         }
         return new Response(JSON.stringify(data),{status:200});
@@ -1166,12 +1173,22 @@ async function exerciseCodex() {
     check(!submits().length,'浏览历史不应发起轮次');
     check(document.documentElement.scrollWidth<=innerWidth+1,'会话页横向溢出');
 
+    // 不只是切主导航，切到另一个会话再回来也保留翻页位置和草稿选区。
+    get('prompt').setSelectionRange(1,3);
+    item('另一个会话').click();
+    await until(()=>location.hash.endsWith('/codex/other') && !firstMessage.isConnected && !get('send').disabled,'打开另一条历史');
+    item(thread.title).click();
+    await until(()=>firstMessage.isConnected,'切回已翻页会话');
+    check(log.scrollTop===readingAt && get('prompt').selectionStart===1 && get('prompt').selectionEnd===3,'切会话丢失了阅读位置或选区');
+
     // 断线重试沿用同一个编号；换了权限或分出新会话就是另一件事。
     get('prompt').value='合成续接请求';
     const sendDisconnected=async()=>{
         const before=submits().length;
         get('send').click();
+        check(!get('prompt').value&&get('items').querySelector('.said-status')?.textContent.includes('正在发送'),'等待任务编号时没有立即回显');
         await until(()=>submits().length>before && !get('send').disabled && get('questions').textContent.includes('核对结果'),'断线提交');
+        check(get('prompt').value==='合成续接请求'&&!get('items').textContent.includes('合成续接请求'),'断线没有恢复草稿，或保留了一条假消息');
         return submits().at(-1).arguments;
     };
     const choose=async(name,label)=>{get(name).click();await until(()=>!get('chooser').hidden,name);[...get('chooser').querySelectorAll('.opt')].find(node=>node.textContent.startsWith(label)).click();};
@@ -1256,21 +1273,29 @@ async function exerciseCodex() {
     await until(()=>releaseHistory,'提交完成后读取历史');
     check(get('items').textContent.includes('合成新会话')&&get('items').textContent.includes('回执正文') && !get('items').textContent.includes('metadata') &&
         get('send').disabled,'历史返回前应显示答复，不能把机器回执暴露为对话或提前允许续接');
+    check(!get('prompt').disabled&&!get('prompt').readOnly,'等待原生记录时不能准备下一条');
+    get('prompt').value='下一轮的草稿';
+    get('prompt').dispatchEvent(new Event('input'));
+    get('compose').requestSubmit();
     const sent=submits().at(-1).arguments, sentCount=submits().length;
     check(!sent.workspace && sent.weviar_project?.directory_id==='main' && sent.weviar_project.incarnation==='current' &&
         sent.weviar_project.project_id==='demo' && sent.skip_git_repo_check && !sent.session,'项目请求丢失绑定');
     check(sent.model==='fixture-model' && sent.reasoning_effort==='low','没有带上选择的模型和强度');
     nav('devices');
-    holdHistory=false;releaseHistory();
+    lag=true;holdHistory=false;releaseHistory();
     await new Promise(resolve=>setTimeout(resolve,30));
     nav('agents');
+    await until(()=>get('status').textContent.includes('正在等待原生会话记录'),'空历史覆盖了原任务的回执');
+    check(get('items').textContent.includes('回执正文') && get('send').disabled,'历史未落盘时提前清空回执或允许续接');
     await until(()=>get('items').textContent.includes('提问') && !get('send').disabled,'读到原生记录');
+    check(get('prompt').value==='下一轮的草稿','任务结果覆盖了正在写的下一条');
     check(submits().length===sentCount,'切回后重复派单');
     check(!get('items').textContent.includes('回执正文')&&calls.filter(c=>c.id==='agent.codex.history').length>beforeHistory,'回执与原生历史重复');
     check(location.hash.endsWith('/codex/'+thread.thread_id),'完成后地址没有换成原生会话');
     await until(()=>!get('recent').hidden||true);
     get('new').click();
     await until(()=>get('recent-list').querySelector('.recent'),'最近的组合');
+    check(!get('prompt').value,'上一轮的草稿流入了新会话');
     check(get('recent-list').textContent.includes('GPT-9.2 Fixture，低，自动审核')&&get('who').textContent.includes('GPT-9.2 Fixture'),'没有记住这个目录上次的选择');
 
     // 再打开同一个会话用缓存；重新读取才会请求。
@@ -1283,9 +1308,22 @@ async function exerciseCodex() {
     // 引用文件和查看改动。
     get('add').click();
     press(get('chooser'),'引用文件@');
+    await until(()=>get('chooser').textContent.includes('main.rs'),'从添加菜单查看文件');
+    const picker=get('chooser').querySelector('input');
+    picker.focus();
+    picker.dispatchEvent(new CompositionEvent('compositionstart'));
+    picker.value='中文';
+    picker.dispatchEvent(new InputEvent('input',{isComposing:true}));
+    picker.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+    check(picker.isConnected && !get('chooser').hidden,'选词时回车误选文件');
+    picker.dispatchEvent(new CompositionEvent('compositionend'));
+    check(get('chooser').textContent.includes('没有匹配'),'选词完成后没有更新结果');
+    get('chooser').querySelector('input').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    get('prompt').value='请看 ';
+    get('prompt').dispatchEvent(new KeyboardEvent('keydown',{key:'@',cancelable:true}));
     await until(()=>get('chooser').textContent.includes('main.rs'),'文件列表');
     press(get('chooser'),'main.rssrc/');
-    check(get('prompt').value.includes('@"src/main.rs"'),'没有插入引用');
+    check(get('prompt').value==='请看 @"src/main.rs" ','句中引用没有插入到光标处');
     get('work').click();
     const side=document.getElementById('side');
     await until(()=>side.textContent.includes('main')&&side.textContent.includes('+1'),'工作区改动');
@@ -1294,6 +1332,8 @@ async function exerciseCodex() {
 
     // 等你确认的任务和普通会话在同一个列表里，用状态区分。
     jobs.push({id:'codex_wait',phase:'waiting_input',cwd:'/fixture',created_at:new Date().toISOString(),
+        progress:{tools:[{id:'old',name:'命令',detail:'旧命令',status:'completed'},
+            {id:'new',name:'命令',detail:'新的命令'+ 'x'.repeat(200),status:'inProgress'}]},
         pending:[{id:'q1',approval:true,details:{command:['npm','install'],cwd:'/fixture'},questions:[{id:'decision',options:[{label:'允许本次'},{label:'拒绝'}]}]}]});
     nodeManagement.clearTasks();
     const back=[...document.querySelectorAll('#agents-view .list-back')].find(shown);
@@ -1306,7 +1346,11 @@ async function exerciseCodex() {
     get('states').querySelector('[data-state=wait]').click();
     check(get('list').querySelectorAll('.item').length===1,'没有按状态筛选');
     get('list').querySelector('.item').click();
+    await until(()=>get('status').textContent.includes('进度读取断线'),'进度查询失败后缺少提示');
     await until(()=>get('questions').textContent.includes('Codex 想运行命令'),'任务里的请求');
+    check(!get('status').textContent && submits().length===sentCount,'恢复任务查询时重发或没有清除错误');
+    check(get('steps').querySelector('summary').textContent.includes('新的命令') && document.documentElement.scrollWidth<=innerWidth+1,
+        'Codex 最新的工具没有排在前面，或长命令挤破布局');
     check(get('questions').textContent.includes('npm install')&&location.hash.endsWith('/task/codex_wait'),'没有写明要运行的命令');
     press(get('questions'),'允许本次');
     await until(()=>calls.some(c=>c.operation==='codex-task-respond'),'提交回答');
@@ -1350,6 +1394,7 @@ async function exerciseAgents() {
     panel.storage_devices=[{id:'peer/'+id,kind:'peer',platform:'linux',connection:'v1',path:'/'},{id:'local',kind:'local',platform:'linux',path:'/'}];
     const desk={...panel.mesh.members[0],device_id:self,device_name:'Desk',available:true};
     let release,releaseSlow,holdLocal=true,failRemote=false,idle=false,question=false,pinned=false,eventStream;
+    let releaseSend, toolDone=false, rejectSend=false, duplicate=0, echoed=0;
     window.EventSource=class {constructor(){this.handlers={};eventStream=this;} addEventListener(name,run){this.handlers[name]=run;} close(){}};
     const push=value=>eventStream.handlers.snapshot({data:JSON.stringify(value)});
     window.fetch=async(_,options={})=>{
@@ -1381,11 +1426,18 @@ async function exerciseAgents() {
                 model:'claude-sample-9-3',effort:a.session==='s'||pinned?'high':null,effort_fixed:pinned,mode:a.session?'default':null,resuming:a.session==='s'&&!made('configure').length,commands:['compact']});
             case 'agent.claude.configure':case 'agent.claude.rename':case 'agent.claude.stop':case 'agent.claude.respond':case 'agent.claude.interrupt':return reply({ok:true});
             case 'agent.claude.fork':return reply({session_id:'copy'});
+            case 'agent.claude.tool':return reply({command:'echo demo',output:toolDone?'合成执行结果':''});
             case 'agent.claude.live':
                 if(idle)return reply({session_id:a.session,phase:'idle',revision:9,tools:[],tail:{source:'src',after:99,messages:[]}});
+                if(a.session==='s' && duplicate){
+                    const messages=duplicate===2 && echoed<2?[{role:'user',text:'相同消息',input_id:'repeat-'+(++echoed)}]:[];
+                    return reply({session_id:a.session,phase:'working',revision:3,queued_ids:['repeat-1'],tail:{source:'src',after:83+echoed,messages}});
+                }
                 if(a.session==='s')return reply({session_id:a.session,phase:'working',revision:1,partial:a.after===40?'先查':'',tool_count:a.revision?42:0,
-                    tools:a.revision?Array.from({length:30},(_,i)=>({id:String(i),name:'Read'})):[],
-                    tail:{source:'src',after:a.revision?82:40,messages:a.after===40&&a.revision?[{role:'user',text:'续接'},{role:'assistant',text:'先查真机状态'}]:[]}});
+                    tools:a.revision?Array.from({length:30},(_,i)=>i===1?
+                        {id:'command',name:'Bash',detail:'检查工程',duration:1500,status:toolDone?'completed':'running'}:
+                        {id:String(i),name:'Read',status:'completed'}):[],
+                    tail:{source:'src',after:a.revision?82:40,messages:a.after===40&&a.revision?[{role:'user',input_id:'queued',text:'续接'},{role:'assistant',text:'先查真机状态'}]:[]}});
                 return reply({session_id:a.session,phase:'working',partial:'合成增量',queued:1,
                     pending:[question?{id:'ask',name:'AskUserQuestion',details:JSON.stringify({questions:[{question:'怎么拆？',options:[{label:'拆成三个'},{label:'不拆'}]}]})}:
                         {id:'approval',name:'Edit',details:'{"file_path":"main.rs","old_string":"旧","new_string":"新"}'}],
@@ -1398,7 +1450,11 @@ async function exerciseAgents() {
                 return reply({messages:[{role:'assistant',text:!remote?'迟到的本机回复':a.before?'第一段':'第二段'}],before:a.before?0:14,source:'src',after:a.before?14:40});
             case 'agent.claude.create':return reply({session_id:'new'});
             case 'agent.claude.resume':return reply({session_id:a.session});
-            case 'agent.claude.send':return reply({id:'queued',session_id:a.session});
+            case 'agent.claude.send':
+                if(a.text==='续接')await new Promise(resolve=>releaseSend=resolve);
+                if(rejectSend)throw Error('模拟回执中断');
+                if(a.text==='相同消息')return reply({id:'repeat-'+(++duplicate),session_id:a.session});
+                return reply({id:'queued',session_id:a.session});
             default:throw Error('意外能力 '+p.id);
         }
     };
@@ -1441,14 +1497,28 @@ async function exerciseAgents() {
     const send=async(text,session,how='send')=>{
         get('prompt').value=text;
         await until(()=>!get('send').disabled,'可以发送');
+        get(how).focus();
         get(how).click();
         await until(()=>made('send').some(c=>c.arguments.session===session&&c.arguments.text===text),'发送 '+text);
         const request=made('send').find(c=>c.arguments.session===session&&c.arguments.text===text).arguments;
         check(request.connection==='v1' && request.owner_account==='user' && request.id==='p','发送未绑定原账户');
-        await until(()=>!get('prompt').disabled&&!get('prompt').value,'发送完成');
+        await until(()=>!get('send').disabled,'发送完成');
         return request;
     };
-    await send('续接','s');
+    const beforeProjects=made('projects').length;
+    const sending=send('续接','s');
+    await until(()=>releaseSend,'等待远端回执');
+    check(!get('prompt').value && get('items').textContent.includes('续接正在发送') && get('send').disabled,'慢连接没有本地回显');
+    check(document.activeElement===get('prompt')&&!get('prompt').readOnly,'鼠标发送后不能继续输入');
+    get('prompt').value='等回执时写的内容';
+    get('prompt').dispatchEvent(new Event('input'));
+    get('compose').requestSubmit();
+    check(made('send').length===1,'等待回执时重复提交');
+    releaseSend();
+    await sending;
+    check(get('prompt').value==='等回执时写的内容','发送成功覆盖新草稿');
+    get('prompt').value='';get('prompt').dispatchEvent(new Event('input'));
+    check(made('projects').length===beforeProjects,'续接后又读取了所有项目');
     check(made('resume').length===1,'织域以外启动的会话没有先接回');
     const adopted=made('configure').at(-1).arguments;
     check(adopted.model==='lite'&&adopted.effort===null&&adopted.mode==='default','换到不分强度的模型时没有把原来的强度去掉，或没有写明页面上显示的权限');
@@ -1461,10 +1531,48 @@ async function exerciseAgents() {
     await until(()=>get('items').textContent.includes('先查真机状态')&&!get('partial').textContent,'接着读');
     check(get('steps').textContent.includes('共 42 步') && get('steps').textContent.includes('最近 30 步'),'显示上限被当作总数');
     check(get('items').textContent.split('续接').length===2 && get('items').textContent.includes('第一段'),'丢失正文、重复回显或覆盖了翻页历史');
+    const steps=get('steps').querySelector('details');
+    check(steps.firstChild.textContent.includes('进行中运行命令 · 检查工程')&&steps.textContent.includes('1.5 秒'),'把已结束的首项当成在运行，或把毫秒当成秒');
+    steps.open=true;
+    const command=steps.querySelectorAll('li details')[1];
+    command.open=true;
+    await until(()=>command.textContent.includes('echo demo'),'按需展开命令');
+    toolDone=true;
+    await until(()=>command.textContent.includes('合成执行结果'),'完成后刷新工具输出');
+    check(command.isConnected&&command.open&&steps.open&&!steps.firstChild.textContent.includes('进行中'),'工具状态刷新丢失了展开位置或仍在显示进行中');
+    steps.open=false;
     check(shown(get('stop'))&&!shown(get('send'))&&!shown(get('steer')),'正在做事又没写内容时，发送的位置没有换成停止');
     get('prompt').value='插一句';get('prompt').dispatchEvent(new Event('input'));
     check(shown(get('steer'))&&shown(get('send'))&&get('send').textContent==='排队发送','进行中没有区分排队和立即引导');
     check((await send('插一句','s','steer')).message_mode==='steer'&&made('configure').length===1,'立即引导没有使用对应的方式，或没有改动也重新提交了设置');
+    get('prompt').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',ctrlKey:true,cancelable:true}));
+    check(get('prompt').value==='插一句','取回原文时混入了发送状态');
+    get('prompt').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',ctrlKey:true,cancelable:true}));
+    await send('相同消息','s');
+    await send('相同消息','s');
+    await until(()=>echoed===2,'接收两条同文消息');
+    check(get('items').textContent.split('相同消息').length===3 && get('items').textContent.includes('引导已提交'),'被更早的待确认项挡住，或把同文消息合成了一条');
+    rejectSend=true;
+    get('prompt').value='保留这条草稿';
+    get('send').click();
+    get('prompt').value='接着写的内容';get('prompt').dispatchEvent(new Event('input'));
+    await until(()=>get('status').textContent.includes('待核对')&&!get('send').disabled,'发送回执丢失');
+    check(get('prompt').value==='接着写的内容','失败后覆盖了正在输入的新草稿');
+    item('本机 Codex 会话').click();
+    await until(()=>get('items').textContent.includes('本机工程正文'),'切换到另一台设备的会话');
+    check(!get('prompt').value && !get('options').textContent.includes('取回上一条'),'待核对内容串到另一个会话');
+    item('远端会话').click();
+    await until(()=>get('status').textContent.includes('待核对')&&!get('send').disabled,'切回待核对的会话');
+    check(get('prompt').value==='接着写的内容','切换丢失了下一条草稿');
+    press(get('options'),'取回上一条');
+    check(get('prompt').value==='保留这条草稿','没有恢复待核对的原文');
+    press(get('options'),'切回下一条草稿');
+    check(get('prompt').value==='接着写的内容','两份草稿被混在一起');
+    press(get('options'),'取回上一条');
+    const readsAfterFailure=made('live').length;
+    await until(()=>made('live').length>readsAfterFailure,'失败后原来的任务继续跟随');
+    check(get('prompt').value==='保留这条草稿'&&!get('items').textContent.includes('保留这条草稿')&&get('status').textContent.includes('待核对'),'刷新把回执异常清掉了');
+    rejectSend=false;
     get('stop').click();
     await until(()=>made('interrupt').some(c=>c.arguments.session==='s'),'停止');
 
@@ -1525,12 +1633,12 @@ async function exerciseAgents() {
     document.getElementById('ask-accept').click();
     await until(()=>made('rename').some(c=>c.arguments.title==='新名字'&&c.arguments.session==='copy')&&get('subject').textContent==='新名字','改名');
 
-    // 会话结束后停止轮询，回到空闲。
+    // 会话结束后退出高频轮询，仍要低频补读其他入口的消息。
     idle=true;
     await until(()=>!get('phase').textContent,'回到空闲');
     const quiet=made('live').length;
     await new Promise(resolve=>setTimeout(resolve,200));
-    check(made('live').length===quiet&&!shown(get('stop')),'空闲后仍在轮询');
+    check(made('live').length===quiet&&!shown(get('stop')),'空闲后仍在高频轮询');
 
     // 一台设备读不到时保留它上次的会话，并写明是哪一台。
     failRemote=true;
@@ -1559,6 +1667,134 @@ async function exerciseAgents() {
     check([...get('chooser').querySelectorAll('[data-col=levels] .opt')].map(node=>node.textContent).join()==='高','仍列出了改不动的强度');
     check(document.documentElement.scrollWidth<=innerWidth+1,'会话页横向溢出');
 }
+// A native log may advance without a state notification, even after the worker
+// reported idle. Only the selected, visible conversation should follow it.
+async function exerciseSessionRefresh() {
+    const get=name=>document.getElementById('agents-'+name);
+    const check=(ok,why)=>{if(!ok)throw Error(why);};
+    const until=async (fn,why)=>{
+        for(let i=0;i<220;i++){if(fn())return;await new Promise(r=>setTimeout(r,20));}
+        throw Error(why+' '+get('status').textContent+' '+get('items').textContent.slice(-120));
+    };
+    const nav=key=>document.querySelector('#main-nav [data-key='+key+']').click();
+    const item=title=>[...get('list').querySelectorAll('.item')].find(row=>row.querySelector('b').textContent===title);
+    const panel={local:{name:'Desk',platform:'linux',version:'1',running:true,ssh_account:'me',
+        capabilities:['agent.claude-code.console','agent.claude.panel.v1','agent.codex.history.v1','agent.codex.delegate','terminal.background.v1']},
+        csrf:'fixture',peers:[],directory:[],storage_devices:[]};
+    const thread={thread_id:'thread',title:'外部 Codex',workspace:'/work',updated_at:Date.now()/1000};
+    let reads=0, native=0, fail=false, hold=false, late, pending=false, stream=0;
+    const prefix='# 固定开头\n\n[安全链接](https://example.com) ![图](https://example.com/image)\n\n```js\nconsole.log(1)\n```\n\n'+
+        '用于翻看的文字。\n\n'.repeat(60);
+    const writes=[], cursors=[];
+    window.EventSource=class {addEventListener(){} close(){}};
+    window.fetch=async(_,options={})=>{
+        if(!options.body)return Response.json(panel);
+        const p=JSON.parse(options.body), a=p.arguments;
+        const reply=data=>Response.json({owner_account:'me',...data});
+        if(p.action==='project-list')return reply({devices:[],projects:[]});
+        if(p.action==='storage-status'||p.action==='weviar-ai'||p.operation==='codex-task-list')return reply({jobs:[]});
+        switch(p.id){
+            case 'agent.claude.projects':return reply({projects:[{id:'p',workspace:'/demo'}]});
+            case 'agent.claude.sessions':return reply({sessions:[{session_id:'s',title:'协作台会话',phase:'idle',route_id:'r',last_modified:Date.now()}]});
+            case 'agent.claude.options':return reply({models:[]});
+            case 'agent.claude.messages':
+                // The latest page is full of tools, stripped out by the panel.
+                if(!a.before)return reply({messages:[],before:8,after:10,source:'src'});
+                return reply({messages:[{role:'assistant',text:a.before===5?'较早记录':'等检查结束'}],
+                    before:a.before===5?0:5,source:'src',after:a.before});
+            case 'agent.claude.live':{
+                cursors.push(a.after);
+                if(fail)throw Error('模拟读取中断');
+                if(hold)await new Promise(resolve=>{late=resolve;});
+                reads++;
+                const after=reads===1?10:reads===2?15:20;
+                const text=after===15?'检查通过':after===20?'任务已完成':'';
+                return reply({session_id:'s',phase:stream?'working':pending?'waiting_input':'idle',revision:1,tools:[],
+                    partial:stream?prefix+'逐步输出'.repeat(stream):'',
+                    pending:pending?[{id:'req',name:'Read',details:'{}'}]:[],
+                    tail:{source:'src',after,more:after===15,messages:after>a.after?[{role:'assistant',text}]:[]}});
+            }
+            case 'agent.codex.sessions':return reply({sessions:[thread]});
+            case 'agent.codex.history':{
+                if(!a.cursor)native++;
+                const done=native>=3;
+                return reply({thread:{...thread,status:done?'idle':'active'},next_cursor:a.cursor?null:'older',
+                    turns:[{id:a.cursor?'one':'two',status:done?'completed':'inProgress',
+                        messages:[{role:'assistant',text:a.cursor?'上轮结果':done?'最终答复':'还在处理'}]}]});
+            }
+            default:writes.push(p.id||p.action);throw Error('意外调用 '+p.id);
+        }
+    };
+    await until(()=>document.getElementById('home-view')?.offsetParent,'首页');
+    nav('agents');
+    await until(()=>item('协作台会话')&&item('外部 Codex'),'会话列表');
+    item('协作台会话').click();
+    await until(()=>reads===1 && get('items').textContent.includes('等检查结束'),'最新一页只有工具时漏掉正文');
+    await new Promise(resolve=>setTimeout(resolve,120));
+    get('older').click();
+    await until(()=>get('items').textContent.includes('较早记录'),'翻页');
+    const older=get('items').firstChild;
+    older.style.minHeight='1500px';
+    get('log').scrollTop=100;
+    get('prompt').value='保留草稿';
+    get('prompt').dispatchEvent(new Event('input'));
+    await until(()=>get('items').textContent.includes('任务已完成'),'空闲后漏掉延迟落盘的最终回复');
+    check(cursors.slice(0,3).join()==='10,10,15'&&older.isConnected&&get('log').scrollTop===100&&
+        get('prompt').value==='保留草稿'&&!get('stop').offsetParent,'刷新破坏游标、阅读位置、草稿或运行状态');
+    check(!get('latest').hidden&&get('latest').textContent.includes('新消息'),'上翻时没有新消息提醒');
+    get('latest').click();
+    check(get('latest').hidden,'跳转到底部没有清除提醒');
+    nav('devices');
+    const paused=reads;
+    await new Promise(resolve=>setTimeout(resolve,900));
+    check(reads===paused,'离开后继续请求');
+    pending=true;
+    nav('agents');
+    await until(()=>get('questions').textContent.includes('Claude Code 想'),'切回后没有发现外部审批');
+    pending=false;
+    get('reload').click();
+    await until(()=>!get('questions').textContent,'重新读取只更新了历史');
+    check(older.isConnected&&get('prompt').value==='保留草稿','手动核对状态时丢失翻页内容或草稿');
+    fail=true;
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+    await until(()=>get('status').textContent.includes('重试'),'丢失同步没有提示');
+    fail=false;
+    await until(()=>!get('status').textContent,'网络恢复后没有继续读取');
+    stream=1;
+    window.dispatchEvent(new Event('online'));
+    await until(()=>get('partial').querySelector('h1'),'开始流式输出');
+    const heading=get('partial').querySelector('h1'), log=get('log');
+    check(!get('partial').querySelector('img') && get('partial').querySelector('.agent-copy') &&
+          get('partial').querySelector('a').rel.includes('noopener'),'流式回复的图片、链接和代码处理不一致');
+    getSelection().selectAllChildren(heading);
+    log.scrollTop=log.scrollHeight-log.clientHeight-60;
+    const reading=log.scrollTop;
+    stream=2;
+    await until(()=>get('partial').textContent.includes('逐步输出逐步输出'),'更新末段');
+    check(heading.isConnected&&getSelection().toString()==='固定开头','流式刷新清掉了已经选中的段落');
+    check(log.scrollTop===reading,'刚上翻一点又被拉到底部');
+    getSelection().removeAllRanges();
+    stream=0;
+    hold=true;
+    window.dispatchEvent(new Event('online'));
+    await until(()=>late,'等待迟到请求');
+    const inFlight=cursors.length;
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+    await new Promise(resolve=>setTimeout(resolve,60));
+    check(cursors.length===inFlight,'同时恢复可见和联网产生了并发读取');
+    item('外部 Codex').click();
+    late();
+    await until(()=>get('items').textContent.includes('还在处理'),'Codex 开始跟随');
+    get('older').click();
+    await until(()=>get('items').textContent.includes('上轮结果'),'Codex 翻页');
+    const first=get('items').firstChild;
+    await until(()=>get('items').textContent.includes('最终答复'),'连续两次相同内容后漏了完成状态');
+    check(first.isConnected&&[...get('items').querySelectorAll('.agent-answer')].map(n=>n.textContent.trim()).join()==='上轮结果,最终答复'&&!get('prompt').disabled,'旧记录串页、翻页丢失或输入未恢复');
+    check(!writes.length,'只读跟随触发写入 '+writes.join());
+}
+test('会话同步在空闲后补齐正文，断线、翻页和外部任务结束后继续跟随',t=>browserCheck(t,'nodes.html',exerciseSessionRefresh));
 test('会话列表合并各台设备，Claude Code 的查看、发送、审批和分出都绑定原会话',t=>browserCheck(t,'nodes.html',exerciseAgents));
 test('Codex 原生检索、分页、续接与断线回执',t=>browserCheck(t,'nodes.html',exerciseCodex));
 test('Codex 原生对话在窄屏可操作',t=>browserCheck(t,'nodes.html',exerciseCodex,false,true));
@@ -2149,9 +2385,11 @@ async function exerciseAiRuntime() {
     const catalog=[{id:'terminal.command.run',direct_tool:'run_command',description:'执行终端命令',annotations:{readOnlyHint:false}},
         {id:'terminal.session.list',description:'列终端',annotations:{readOnlyHint:true}}];
     const events=[{kind:'user',text:'**原文**'},{kind:'tool',text:'run_command · 已返回',receipt:{task:{id:'t1',owner_device:member}}},
+        {kind:'tool',text:'inspect_agent · 已返回',device:member,finding:'capability_not_reported'},
         {kind:'assistant',text:'## 标题\n\n[织域](https://example.org) ![无图片](https://example.org/x) <img src=x>\n\n|列|\n|---|\n|值|\n\n    demo()'}];
     let mode='running', deviceTasks=[];
-    let settings={active:'',profiles:[],revision:'',catalog};
+    const members=[{device:member,name:'Server',account:'demo',key:'a'.repeat(96),sharing:true}];
+    let settings={active:'',profiles:[],revision:'',catalog,members};
     window.EventSource=class {addEventListener(){} close(){}};
     window.fetch=async (_,options={})=>{
         const p=JSON.parse(options.body||'{}');
@@ -2163,23 +2401,32 @@ async function exerciseAiRuntime() {
         if (p.action==='node-manage') result={jobs:deviceTasks,total:deviceTasks.length};
         if (p.action==='weviar-ai') {
             calls.push(p);
-            const states={running:'WaitingModel',waiting:'WaitingUser',event:'WaitingEvent',uncertain:'Paused',done:'Completed'};
+            const states={running:'WaitingModel',waiting:'WaitingUser',event:'WaitingEvent',uncertain:'Paused',spent:'Paused',done:'Completed'};
             const token={operation:'terminal.command.run',ticket:'only-once',revision:'one',call:{function:{name:'call_capability',
                 arguments:JSON.stringify({id:'terminal.command.run',arguments:{device:member,command:'pwd'}})}}};
             result={id:'one',sessions:settings.active&&calls.some(c=>c.op==='start')?[{id:'one',title:'会话',state:states[mode]}]:[],state:states[mode],events};
             if(p.op==='settings')result=settings;
+            if(p.op==='sync'){
+                const local=settings.profiles[0];
+                const shared={...local,name:'用户电脑上的远程模型',id:'remote',has_key:false,
+                    share:{owner:members[0].key,local:'me',role:'use',roles:{me:'use'},version:4,key_version:3}};
+                settings=result={...settings,profiles:[local,shared]};
+            }
             if(p.op==='models')result={models:['fixture-v1']};
             if(p.op==='probe')result={tools:true};
             if(p.op==='get' && mode==='running')result.draft='**查询中**';
             if(p.op==='get' && mode==='waiting')result.approval=token;
             if(p.op==='get' && mode==='uncertain')result.uncertain=token;
-            if(p.op==='get' && mode==='event')result.wait={ticket:'wait-1',revision:'old',condition:{kind:'online',device:member}};
+            if(p.op==='get' && mode==='spent')result.budget={hit:'tokens',can_answer:true,calls:22,attempts:22,tokens:253297,limits:{calls:24,attempts:32,tokens:250000}};
+            if(p.op==='resume'||p.op==='answer')mode='running';
+            if(p.op==='get' && mode==='event')result.wait={ticket:'wait-1',revision:'old',condition:{kind:'agent_ready',provider:'claude',until:Math.floor(Date.now()/1000)+45,device:member}};
             if(p.op==='approve'||p.op==='resolve'||p.op==='rearm')mode='running';
             if(p.op==='stop')mode='done';
             if(p.op==='memory-list')result={enabled:true,memories:[{name:'偏好',value:'文本',source:'user',pinned:true,updated:1}]};
             if(p.op==='save') {
-                if (p.profile.key!=='fixture-key' || p.profile.model!=='fixture-v1')throw Error('错误的模型配置');
-                settings=result={active:'local',revision:'one',profiles:[{...p.profile,id:'local',key:undefined,has_key:true}],catalog};
+                if ((!p.profile.id && p.profile.key!=='fixture-key') || p.profile.model!=='fixture-v1')throw Error('错误的模型配置');
+                const share=p.profile.shared?{owner:'me',role:'owner',local:'me',roles:p.profile.roles,version:1,key_version:1}:null;
+                settings=result={active:'local',revision:'one',profiles:[{...p.profile,id:'local',key:undefined,has_key:true,share}],catalog,members};
             }
         }
         return new Response(JSON.stringify(result));
@@ -2200,6 +2447,8 @@ async function exerciseAiRuntime() {
     await until(()=>config.querySelector('.ai-groups .seg'),'没有打开中控 AI 设置');
     const input=k=>config.querySelector('[name='+k+']');
     check(document.documentElement.scrollWidth<=innerWidth,'设置页横向溢出');
+    check(shown(input('turn_calls')) && input('turn_calls').value==='64' && input('turn_extra').value==='16','没有显示每轮预算');
+    input('turn_tokens').value='500000';
     const permission=()=>config.querySelector('[data-cap="terminal.command.run"]');
     check(!permission().value,'终端写权限不应默认打开');
     const mode4=label=>[...config.querySelector('.ai-groups .seg').children].find(item=>item.textContent===label);
@@ -2221,6 +2470,7 @@ async function exerciseAiRuntime() {
     press(config,'保存');
     await until(()=>config.textContent.includes('已保存'),'未能保存设置');
     check(!input('key').value,'未清除输入的密钥');
+    check(calls.find(c=>c.op==='save').profile.turn_budget.tokens===500000 && input('turn_tokens').value==='500000','累计预算没有保存或回显');
 
     // 首页提交后进入会话。
     $id('main-nav').querySelector('[data-key=home]').click();
@@ -2236,6 +2486,7 @@ async function exerciseAiRuntime() {
        log.textContent.includes('**原文**'),'Markdown、原文或资源隔离异常');
     check(log.querySelector('.step').textContent.includes('在 Server 上运行命令'),'步骤没有写明设备和动作：'+log.querySelector('.step').textContent);
     check(run.scrollWidth<=run.clientWidth+1,'中控会话横向溢出');
+    check(log.textContent.includes('设备没有提供会话入口') && !log.textContent.includes('inspect_agent'),'诊断只显示了底层工具名');
     check(shown([...run.querySelectorAll('button')].find(b=>b.textContent==='追加'))&&shown([...run.querySelectorAll('button')].find(b=>b.textContent==='立即纠正')),'运行中不能追加或纠正');
 
     // 离开再回来，不重复提交；等确认的请求在首页和会话里都能处理。
@@ -2266,9 +2517,20 @@ async function exerciseAiRuntime() {
     // 权限改过以后，等待要按现在的权限重新登记。
     mode='event';
     await until(()=>act('按当前权限恢复等待'),'权限变化后没有提示恢复等待');
+    check(run.querySelector('.ask').textContent.includes('Claude Code 就绪后验证会话'),'没有说明正在等哪个服务');
     act('按当前权限恢复等待').click();
     await until(()=>calls.some(p=>p.op==='rearm'&&p.ticket==='wait-1'),'恢复等待没有绑定原条件');
     await until(()=>[...run.querySelectorAll('button')].some(b=>b.textContent==='停止'&&shown(b)&&!b.disabled),'运行中没有停止按钮');
+    mode='spent';
+    await until(()=>act('追加预算并继续'),'用完预算后不能继续');
+    check(run.textContent.includes('253,297')&&run.textContent.includes('22 / 24 步')&&act('调整预算'),'未显示实际用量和设置入口');
+    check(run.scrollWidth<=run.clientWidth+1,'预算操作超出视口');
+    act('追加预算并继续').click();
+    await until(()=>calls.some(c=>c.op==='resume'&&c.session==='one')&&!act('追加预算并继续'),'追加预算没有恢复原会话');
+    mode='spent';
+    await until(()=>act('按已有结果回答'),'缺少只回答入口');
+    act('按已有结果回答').click();
+    await until(()=>calls.some(c=>c.op==='answer'&&c.session==='one')&&!act('按已有结果回答'),'整理答案没有指向原会话');
     press(run,'停止');
     await until(()=>run.textContent.includes('已完成'),'停止后状态没有更新');
     const stops=calls.filter(c=>c.op==='stop');
@@ -2299,6 +2561,40 @@ async function exerciseAiRuntime() {
     location.hash='#/settings/ai';
     await until(()=>shown(config)&&input('model').value==='fixture-v1','设置没有保留配置');
     check(!input('key').value&&permission().value==='ask'&&input('events').checked,'功能权限没有保留');
+
+    // 分享现有密钥需要确认，拒绝后不会发送。再次确认只提交角色，不回填密钥。
+    await tick();
+    input('shared').value='shared';
+    input('shared').dispatchEvent(new Event('change'));
+    const role=config.querySelector('[data-credential]');
+    check(shown(role)&&!role.value,'新成员被默认授权');
+    role.value='hold';
+    check(document.documentElement.scrollWidth<=innerWidth&&role.getBoundingClientRect().right<=innerWidth+1,'设备授权超出视口');
+    press(config,'保存');
+    await until(()=>$id('confirm-dialog').open,'共享密钥没有确认');
+    check($id('confirm-dialog').textContent.includes('Server'),'没有列出持钥设备');
+    $id('confirm-dialog').querySelector('[value=cancel]').click();
+    await tick();
+    check(calls.filter(c=>c.op==='save').length===1,'取消后仍发送了授权');
+    press(config,'保存');
+    await until(()=>$id('confirm-dialog').open,'第二次共享没有确认');
+    $id('confirm-accept').click();
+    await until(()=>config.querySelector('.ai-scope').textContent.includes('密钥版本 1'),'未回显共享版本');
+    const saves=calls.filter(c=>c.op==='save');
+    check(saves.length===2&&!saves[1].profile.key&&saves[1].profile.roles[members[0].key]==='hold','共享角色错误或重复发送');
+    press(config,'刷新共享配置');
+    await until(()=>input('profileId').options.length===3,'没有发现共享配置');
+    input('profileId').value='remote';
+    input('profileId').dispatchEvent(new Event('change'));
+    check(!shown(input('key'))&&input('model').disabled&&!shown(config.querySelector('[data-act=delete]')),'只使用设备可以修改密钥或服务');
+    check(config.querySelector('.ai-scope').textContent.includes('密钥版本 3')&&!input('events').disabled,'共享配置版本或本机权限有误');
+    press(config,'测试连接');
+    await until(()=>calls.filter(c=>c.op==='probe').length===2,'共享配置无法测试连接');
+    // 新设备只收到配置，须由本机决定何时启用。
+    weviarHome.apply({...settings,active:'',profiles:[settings.profiles[1]]},true);
+    $id('main-nav').querySelector('[data-key=home]').click();
+    await until(()=>shown($id('home-setup'))&&$id('home-setup').textContent.includes('已收到共享模型'),'首页没有提示共享模型');
+    check(!shown($id('home-compose')),'收到配置自动启用了模型');
 }
 test('中控离开再回来不重复派单，确认、核对和停止都指向原会话', t=>browserCheck(t,'nodes.html',exerciseAiRuntime));
 test('中控在窄屏可以首次配置、交代目标和处理确认', t=>browserCheck(t,'nodes.html',exerciseAiRuntime,false,true));

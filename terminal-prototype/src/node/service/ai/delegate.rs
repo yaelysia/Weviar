@@ -22,6 +22,9 @@ pub(in crate::node::service) struct Worker {
     jobs: Mutex<BTreeMap<String, Job>>,
     last: Mutex<Option<Instant>>,
     pub(super) scanning: AtomicBool,
+    pub(super) sync: Mutex<()>,
+    pub(super) syncing: AtomicBool,
+    pub(super) last_sync: Mutex<Option<Instant>>,
 }
 impl Worker {
     pub(super) fn due(&self) -> bool {
@@ -41,13 +44,13 @@ impl Worker {
         !self.scanning.swap(true, Ordering::AcqRel)
     }
 }
-fn identity(p: &mesh::Profile) -> String {
+pub(super) fn identity(p: &mesh::Profile) -> String {
     format!("{}{}", p.member, p.incarnation)
 }
-fn endpoint(p: &mesh::Profile) -> Value {
+pub(super) fn endpoint(p: &mesh::Profile) -> Value {
     json!({"identity":mesh::MemberRef::from(p),"account":p.ssh_access.as_ref().map(|ssh|&ssh.user)})
 }
-fn participants(node: &Node) -> Result<(mesh::Profile, Vec<mesh::Profile>)> {
+pub(super) fn participants(node: &Node) -> Result<(mesh::Profile, Vec<mesh::Profile>)> {
     let local = mesh::current_profile(&node.state)?.context("本机未入域")?;
     let members = mesh::active(&node.state)?;
     ensure!(
@@ -64,8 +67,12 @@ pub(super) fn choices(node: &Node) -> Value {
     let Ok((local, members)) = participants(node) else {
         return json!([]);
     };
-    json!(members.iter().filter(|p|p.endpoint!=local.endpoint && p.ssh_access.is_some()).map(|p|
-        json!({"key":identity(p),"name":p.name,"device":p.endpoint,"account":p.ssh_access.as_ref().map(|s|&s.user)})).collect::<Vec<_>>())
+    let rows = mcp::snapshot(node).unwrap_or_default();
+    json!(members.iter().filter(|p|p.endpoint!=local.endpoint && p.ssh_access.is_some()).map(|p|{
+        let supported=rows.iter().find(|r|r["id"]==p.endpoint && r["reachable"]==true)
+            .map(|r|r["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|c|c==sharing::CAP)));
+        json!({"key":identity(p),"name":p.name,"device":p.endpoint,"account":p.ssh_access.as_ref().map(|s|&s.user),"sharing":supported})
+    }).collect::<Vec<_>>())
 }
 pub(super) fn candidates(node: &Node, allowed: &[String]) -> Vec<String> {
     if allowed.is_empty() {
@@ -103,12 +110,12 @@ fn signed_bytes(value: &Value) -> Vec<u8> {
     bytes.extend(value.to_string().as_bytes());
     bytes
 }
-fn packet(state: &Path, value: Value) -> Result<Value> {
+pub(super) fn packet(state: &Path, value: Value) -> Result<Value> {
     let bytes = signed_bytes(&value);
     ensure!(bytes.len() <= LIMIT, "推理请求超出节点通道上限");
     Ok(json!({"signature":mesh::sign(state,&bytes)?,"payload":value}))
 }
-fn verify(peer: &mesh::Profile, wire: &Value) -> Result<Value> {
+pub(super) fn verify(peer: &mesh::Profile, wire: &Value) -> Result<Value> {
     let bytes = signed_bytes(&wire["payload"]);
     ensure!(bytes.len() <= LIMIT, "推理响应过大");
     mesh::verify(
@@ -131,6 +138,17 @@ pub(super) fn submit(
         .iter()
         .find(|p| identity(p) == key && host.workers.iter().any(|id| id == key))
         .context("未授权的推理节点")?;
+    if r.config["shared"].is_object() {
+        let settings = settings::Settings::load(&node.state.join("ai/settings.json"))?;
+        ensure!(
+            settings
+                .profiles
+                .iter()
+                .filter_map(|p| p.share.as_ref())
+                .any(|s| s.binding() == r.config["shared"] && s.permits(peer) && s.permits(&local)),
+            "共享推理设备的授权或账户已变化"
+        );
+    }
     let (generation, entry) = node.peers.pairing(&peer.endpoint)?;
     ensure!(
         entry["mesh_member"] == peer.member
@@ -146,7 +164,7 @@ pub(super) fn submit(
             "成员身份已失效"
         );
         let payload = json!({"op":op,"token":token,"from":endpoint(&local),"to":endpoint(peer),
-            "stamp":r.stamp,"url":r.config["url"],"model":r.config["model"],"data":data});
+            "stamp":r.stamp,"shared":r.config["shared"],"url":r.config["url"],"model":r.config["model"],"data":data});
         let reply = manage::invoke(
             node.as_ref(),
             &peer.endpoint,
@@ -225,6 +243,10 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
         .context("非现役发起端")?;
     let payload = verify(caller, wire)?;
     let op = payload["op"].as_str().context("缺少推理步骤")?;
+    ensure!(payload["to"] == endpoint(&local), "无效的目标设备");
+    if op == "profiles" {
+        return sharing::receive(node, &local, caller, &payload);
+    }
     let stamp = &payload["stamp"];
     ensure!(
         payload["to"] == endpoint(&local)
@@ -234,13 +256,35 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
         "失效的委托目标或代次"
     );
     let settings = settings::Settings::load(&node.state.join("ai/settings.json"))?;
-    let profile = settings.selected().context("本机没有已启用的模型服务")?;
+    let profile = if payload["shared"].is_object() {
+        let p = settings
+            .profiles
+            .iter()
+            .find(|p| {
+                p.share
+                    .as_ref()
+                    .is_some_and(|s| s.binding() == payload["shared"])
+            })
+            .context("共享版本不一致，请刷新")?;
+        let s = p.share.as_ref().unwrap();
+        s.check(node)?;
+        ensure!(s.role != "use" && s.permits(caller), "此设备不能使用该模型");
+        p
+    } else {
+        settings
+            .selected()
+            .filter(|p| p.share.is_none() && p.callers.contains(&identity(caller)))
+            .context("本机没有授权的模型服务")?
+    };
     ensure!(
-        profile.callers.contains(&identity(caller))
-            && payload["url"] == profile.url
-            && payload["model"] == profile.model,
+        payload["url"] == profile.url && payload["model"] == profile.model,
         "未授权该成员使用当前模型服务"
     );
+    let revision = profile
+        .share
+        .as_ref()
+        .map(|s| s.binding().to_string())
+        .unwrap_or_else(|| settings.runtime_revision().to_owned());
     let mut jobs = node.ai_worker.jobs.lock().unwrap();
     let token = if op == "offer" {
         ensure!(jobs.len() < 16, "推理端繁忙");
@@ -251,7 +295,7 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
                 created: Instant::now(),
                 caller: identity(caller),
                 stamp: stamp.clone(),
-                revision: settings.revision.clone(),
+                revision: revision.clone(),
                 output: Default::default(),
                 cancel: Default::default(),
                 started: false,
@@ -267,7 +311,7 @@ pub(super) fn receive(node: &Node, wire: &Value) -> Result<Value> {
     let job = jobs.get_mut(&token).context("委托已失效")?;
     ensure!(
         job.caller == identity(caller)
-            && job.revision == settings.revision
+            && job.revision == revision
             && job.stamp == *stamp
             && job.created.elapsed() < TTL,
         "委托身份或期限无效"
