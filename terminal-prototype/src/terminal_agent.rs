@@ -612,7 +612,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn powershell_reports_errors_as_text() {
-        let value=execute(&json!({"op":"run","command":"Write-Error 'plain 文本'; exit 3","timeout_seconds":30}),None).unwrap();
+        let value=execute(&json!({"op":"run","command":"Write-Error 'plain 文本' -ErrorAction Continue; exit 3","timeout_seconds":30}),None).unwrap();
         assert_eq!(value["exit_code"],3);
         let stderr=value["stderr"].as_str().unwrap();
         assert!(stderr.contains("plain 文本") && !stderr.contains("CLIXML"),"{stderr}");

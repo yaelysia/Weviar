@@ -490,11 +490,12 @@ class WindowsTerminalRpcTest(unittest.TestCase):
         self.assertIn('&&workbench.exe terminal-rpc', line)
         line = line.replace('workbench.exe', 'workbench.cmd')
         # Windows OpenSSH hands the line to cmd.exe or to a configured PowerShell.
-        for shell in (f'cmd.exe /c "{line}"', ['powershell.exe', '-NoProfile', '-c', line]):
+        # PowerShell reports every failure of a native program as 1.
+        for shell, code in ((f'cmd.exe /c "{line}"', 7), (['powershell.exe', '-NoProfile', '-c', line], 1)):
             with self.subTest(shell=shell), tempfile.TemporaryDirectory() as tmp:
-                self.relay(Path(tmp) / '项目 & (100%) !fixture!', shell)
+                self.relay(Path(tmp) / '项目 & (100%) !fixture!', shell, code)
 
-    def relay(self, home, shell):
+    def relay(self, home, shell, code):
         root = home / 'ClaudeWorkbench/bin'
         root.mkdir(parents=True)
         (root / 'workbench.cmd').write_text('@"%TEST_RPC_READER%" %*\n', encoding='ascii')
@@ -515,8 +516,8 @@ class WindowsTerminalRpcTest(unittest.TestCase):
             tail = b'ZGVm' * 11000
             stdout, stderr = proc.communicate(tail, timeout=10)
             self.assertTrue(ready, stderr)
-            self.assertEqual(proc.returncode, 7, stderr)
             self.assertEqual(stdout, b'QUJD' + tail)
+            self.assertEqual(proc.returncode, code, stderr)
 
 
 class NodeFixtureCleanupTest(unittest.TestCase):
