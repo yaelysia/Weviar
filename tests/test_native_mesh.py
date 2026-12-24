@@ -222,7 +222,7 @@ SetEnv HOME={self.home}
                     break
             except OSError:
                 time.sleep(.05)
-        (self.state / 'updates/current.json').write_text(json.dumps({'slot': self.slot, 'version': '1.2.3'}))
+        self.activate()
         (self.state / 'receiver.json').write_text(json.dumps({'port':ssh_port,'enabled':False}))
         adapter = self.state / 'pigeons'
         adapter.write_text('#!' + sys.executable + '\n' + PIGEONS)
@@ -313,14 +313,59 @@ sys.exit(ssh.wait())
         if (self.state / 'mesh/ledger.json').is_file():
             self.await_get('/api/node-health',200,lambda raw: json.loads(raw).get('mesh_ingress') is True)
 
+    def install_rclone(self, rclone, *, wrapper=None):
+        program = self.home / 'rclone'
+        if wrapper is None:
+            program.symlink_to(rclone)
+        else:
+            program.write_text(f'#!{sys.executable}\n' + wrapper)
+            program.chmod(0o700)
+
+    def start_storage(self, rclone, *, wrapper=None):
+        self.install_rclone(rclone, wrapper=wrapper)
+        (self.home / 'rclone.conf').touch()
+        self.restart()
+
     def op(self, action, **params):
-        status, body = self.request('POST','/api/nodes',json.dumps({'action':action,**params}),
-            {'Content-Type':'application/json','Origin':self.origin,'X-Workbench-Node':self.csrf},timeout=45)
-        self.test.assertEqual(status,200,body)
+        status, body = self.raw_action({'action': action, **params}, self.csrf, timeout=45)
+        self.test.assertEqual(status, 200, body)
         return json.loads(body)
+
+    def create_mesh(self, *members):
+        self.op('mesh-create')
+        for member in members:
+            self.op('mesh-accept', code=member.op('mesh-join-request')['code'])
 
     def profile(self):
         return json.loads((self.state / 'mesh/profile.json').read_text())
+
+    def member_ref(self):
+        profile = self.profile()
+        return {'device': profile['endpoint'], 'member': profile['member'],
+                'incarnation': profile['incarnation'], 'account': profile['ssh_user']}
+
+    def await_lease_peers(self, capability, *others):
+        def ready(raw):
+            peers = {peer['endpoint']: (peer.get('result') or {}).get('node') or {}
+                     for peer in json.loads(raw)['peers']}
+            return all(capability in peers.get(other.endpoint, {}).get('capabilities', [])
+                       and 'storage.resource-lease.v1' in peers[other.endpoint].get('capabilities', [])
+                       for other in others)
+
+        return self.await_get('/api/nodes', 200, ready)
+
+    def wait_for_dispatch(self, job):
+        # A remote receipt need not appear in the local panel immediately.
+        deadline = time.monotonic() + 90
+        row = {}
+        while time.monotonic() < deadline:
+            rows = self.op('storage-status')['jobs']
+            row = next((item for item in rows if item['id'] == job), {})
+            if row.get('phase') in ('complete', 'error', 'cancelled'):
+                break
+            time.sleep(.25)
+        self.test.assertEqual(row.get('phase'), 'complete', row)
+        return row
 
     def wait_for_mesh(self, matches):
         deadline=time.monotonic()+90
@@ -352,8 +397,8 @@ sys.exit(ssh.wait())
                               capture_output=True,env=env,timeout=35)
         self.test.assertEqual(result.returncode,0,result.stderr.decode(errors='replace'))
         self.test.assertEqual(result.stdout,b'workbench-member')
-        status,body=self.request('POST','/api/nodes',json.dumps({'action':'terminal-list','endpoint':target.endpoint,
-            'connection':'previous-registration'}),{'Content-Type':'application/json','Origin':self.origin,'X-Workbench-Node':self.csrf})
+        status, body = self.raw_action({'action': 'terminal-list', 'endpoint': target.endpoint,
+                                        'connection': 'previous-registration'}, self.csrf)
         self.test.assertNotEqual(status,200)
         self.test.assertIn('设备连接已变化',json.loads(body)['error'])
         return visible
@@ -424,8 +469,7 @@ class MeshTransportTest(unittest.TestCase):
     def test_managed_ssh_waits_for_slow_direct_route(self):
         with tempfile.TemporaryDirectory() as routes:
             source, destination = (MeshNode(self, routes, member) for member in 'ab')
-            source.op('mesh-create')
-            source.op('mesh-accept', code=destination.op('mesh-join-request')['code'])
+            source.create_mesh(destination)
             config = source.ssh_config(destination)
             (Path(routes) / 'delay-a-b').write_text('8')
 
@@ -464,9 +508,7 @@ class MeshTransportTest(unittest.TestCase):
             def interrupted(stage):
                 fault=Path(routes)/('drop-once-'+b.endpoint)
                 fault.write_text(stage)
-                status, _ = a.request('POST','/api/nodes',
-                    json.dumps({'action':'mesh-accept','code':ticket}),
-                    {'Content-Type':'application/json','Origin':a.origin,'X-Workbench-Node':a.csrf},timeout=45)
+                status, _ = a.raw_action({'action': 'mesh-accept', 'code': ticket}, a.csrf, timeout=45)
                 self.assertNotEqual(status,200)
                 self.assertFalse(fault.exists())
 
@@ -511,8 +553,7 @@ class MeshTransportTest(unittest.TestCase):
     def test_persisted_exit_is_delivered_after_creating_another_domain(self):
         with tempfile.TemporaryDirectory() as routes:
             a,b=(MeshNode(self,routes,ch) for ch in 'ab')
-            a.op('mesh-create')
-            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            a.create_mesh(b)
             former=b.profile()
             old_domain=json.loads(a.request('GET','/api/nodes')[1])['mesh']['domain']
             a.reap()
@@ -529,8 +570,7 @@ class MeshTransportTest(unittest.TestCase):
     def test_exit_notice_completes_after_its_recipient_also_reenrolls(self):
         with tempfile.TemporaryDirectory() as routes:
             a,b=(MeshNode(self,routes,ch) for ch in 'ab')
-            a.op('mesh-create')
-            a.op('mesh-accept',code=b.op('mesh-join-request')['code'])
+            a.create_mesh(b)
             previous={node.endpoint:node.profile()['member'] for node in (a,b)}
             for node in (a,b):
                 (Path(routes)/node.endpoint).unlink()
@@ -548,8 +588,7 @@ class MeshTransportTest(unittest.TestCase):
     def test_unchanged_roster_rechecks_an_externally_edited_authorization(self):
         with tempfile.TemporaryDirectory() as routes:
             a,b=(MeshNode(self,routes,ch) for ch in 'ab')
-            a.op('mesh-create')
-            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            a.create_mesh(b)
             authorized=a.home/'.ssh/authorized_keys'
             key=b.profile()['public_key']
             a.wait_for_mesh(lambda v:len(v['members'])==2 and key in authorized.read_text())
@@ -571,8 +610,7 @@ class MeshTransportTest(unittest.TestCase):
     def test_missing_committed_roster_suspends_and_restores_managed_ssh(self):
         with tempfile.TemporaryDirectory() as routes:
             a,b=(MeshNode(self,routes,ch) for ch in 'ab')
-            a.op('mesh-create')
-            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            a.create_mesh(b)
             key=b.profile()['public_key']
             a.reap()
             ledger=a.state/'mesh/ledger.json'
@@ -596,14 +634,12 @@ class MeshTransportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             routes = Path(folder)
             a, b, c = (MeshNode(self, routes, ch, autostart=False) for ch in 'abc')
-            for node in (a, b, c):
-                tool = node.home / 'rclone'
-                if node is b:
-                    # Keep the original reads alive long enough for a real SSH
-                    # tail to finish. No path is preselected by the fixture.
-                    # The pace is even from the first byte: a burst would be
-                    # measured as capacity that the helper then "displaced".
-                    tool.write_text(f'''#!{sys.executable}
+            a.start_storage(rclone)
+            # Keep the original reads alive long enough for a real SSH
+            # tail to finish. No path is preselected by the fixture.
+            # The pace is even from the first byte: a burst would be
+            # measured as capacity that the helper then "displaced".
+            b.start_storage(rclone, wrapper=f'''\
 import os, subprocess, sys, time
 command = [{str(rclone)!r}, *sys.argv[1:]]
 if (sys.argv[1] != 'cat' or os.getenv('WEVIAR_RANGE_DOWNLOAD') != '1' or os.getenv('WEVIAR_SPARE_RELAY')):
@@ -618,14 +654,8 @@ while data := child.stdout.read(1 << 16):
     sys.stdout.buffer.flush()
 sys.exit(child.wait())
 ''')
-                    tool.chmod(0o700)
-                else:
-                    tool.symlink_to(rclone)
-                (node.home / 'rclone.conf').touch()
-                node.restart()
-            a.op('mesh-create')
-            for node in (b, c):
-                a.op('mesh-accept', code=node.op('mesh-join-request')['code'])
+            c.start_storage(rclone)
+            a.create_mesh(b, c)
             for receiver, peer in ((c, a), (b, c), (b, a)):
                 receiver.ssh_config(peer)
             key = 'peer/' + a.endpoint
@@ -668,10 +698,8 @@ sys.exit(child.wait())
             a, b, c = (MeshNode(self, routes, ch, autostart=False) for ch in 'abc')
             attempts = b.home / 'parts.log'
             proceed = routes / 'continue-range'
-            for node in (a, b, c):
-                tool = node.home / 'rclone'
-                if node is b:
-                    tool.write_text(f'''#!{sys.executable}
+            a.start_storage(rclone)
+            b.start_storage(rclone, wrapper=f'''\
 import os, sys, time
 args = sys.argv[1:]
 # Only the actual byte-range requests are fault-injected. Path proofs
@@ -689,14 +717,8 @@ if args[0] == 'cat' and any(arg.startswith('--offset=') for arg in args):
             time.sleep(.03)
 os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
 ''')
-                    tool.chmod(0o700)
-                else:
-                    tool.symlink_to(rclone)
-                (node.home / 'rclone.conf').touch()
-                node.restart()
-            a.op('mesh-create')
-            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
-            a.op('mesh-accept', code=c.op('mesh-join-request')['code'])
+            c.start_storage(rclone)
+            a.create_mesh(b, c)
             for node in (b, c):
                 node.ssh_config(a)
             b.ssh_config(c)
@@ -779,27 +801,13 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             # SFTP creation modes; mismatched modes must still be rejected.
             a, b, c = (MeshNode(self, routes, ch, autostart=False, storage_umask=0o022) for ch in 'abc')
             for node in (a, b, c):
-                (node.home / 'rclone').symlink_to(rclone)
-                (node.home / 'rclone.conf').touch()
-                node.restart()
-            a.op('mesh-create')
-            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
-            a.op('mesh-accept', code=c.op('mesh-join-request')['code'])
-
-            def ready(node, others):
-                def matches(raw):
-                    view = json.loads(raw)
-                    peers = {p['endpoint']: (p.get('result') or {}).get('node') or {}
-                             for p in view['peers']}
-                    return all('storage.dispatch.v1' in peers.get(other.endpoint, {}).get('capabilities', [])
-                               and 'storage.resource-lease.v1' in peers[other.endpoint].get('capabilities', [])
-                               for other in others)
-                return json.loads(node.await_get('/api/nodes', 200, matches))
+                node.start_storage(rclone)
+            a.create_mesh(b, c)
 
             for left, right in ((a, b), (a, c), (c, b), (c, a)):
                 left.ssh_config(right)
-            view = ready(a, (b, c))
-            ready(c, (a, b))
+            view = json.loads(a.await_lease_peers('storage.dispatch.v1', b, c))
+            c.await_lease_peers('storage.dispatch.v1', a, b)
             locations = {p['id']: p for p in view['storage_devices']}
             source = b.home / 'dispatch-source.bin'
             content = bytes(range(256)) * 32
@@ -814,11 +822,7 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             # A different child of the destination is already reserved.
             # Destination path mapping must not lock the whole parent and
             # force an otherwise independent copy back through the caller.
-            def ref(node):
-                p=node.profile()
-                return {'device':p['endpoint'],'member':p['member'],
-                        'incarnation':p['incarnation'],'account':p['ssh_user']}
-            reserve={'executor':ref(a),'owner':ref(c)}
+            reserve = {'executor': a.member_ref(), 'owner': c.member_ref()}
             selected=bound(c,destination)
             sibling=a.op('node-manage',endpoint=c.endpoint,connection=selected['connection'],
                          operation='resource-reserve',params={**reserve,'request_id':'a'*32,
@@ -832,14 +836,7 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             self.assertEqual(reply['owner_device'], c.endpoint, reply)
             self.assertEqual(reply['job'], params['request_id'])
             self.assertEqual(a.op('storage-copy', **params)['job'], reply['job'])
-            deadline = time.monotonic() + 90
-            while time.monotonic() < deadline:
-                rows = a.op('storage-status')['jobs']
-                row = next((j for j in rows if j['id'] == reply['job']), {})
-                if row.get('phase') in ('complete', 'error', 'cancelled'):
-                    break
-                time.sleep(.25)
-            self.assertEqual(row.get('phase'), 'complete', row)
+            a.wait_for_dispatch(reply['job'])
             self.assertEqual((destination / source.name).read_bytes(), content)
             self.assertTrue((c.state / 'storage-transfers' / reply['job'] / 'job.json').is_file())
             self.assertFalse((a.state / 'storage-transfers' / reply['job']).exists())
@@ -878,13 +875,17 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             recovered = a.op('storage-copy', **retry)
             self.assertEqual(recovered['owner_device'], c.endpoint, recovered)
             self.assertEqual(recovered['job'], retry['request_id'])
-            deadline = time.monotonic() + 90
-            while time.monotonic() < deadline:
-                result = a.mcp('get_task', {'task': recovered['task']})
-                if result['phase'] in ('complete', 'error', 'cancelled'):
-                    break
-                time.sleep(.25)
-            self.assertEqual(result['phase'], 'complete', result)
+
+            def check_copy_task(task):
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline:
+                    result = a.mcp('get_task', {'task': task})
+                    if result['phase'] in ('complete', 'error', 'cancelled'):
+                        break
+                    time.sleep(.25)
+                self.assertEqual(result['phase'], 'complete', result)
+
+            check_copy_task(recovered['task'])
             self.assertEqual((retry_target / source.name).read_bytes(), content)
             self.assertEqual(a.op('storage-copy', **retry)['job'], recovered['job'])
 
@@ -903,13 +904,7 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
                 'executor_connection': locations['peer/' + c.endpoint]['connection'],
                 'request_id': '8' * 32, 'issued_at': int(time.time())})
             self.assertEqual(explicit['owner_device'], c.endpoint, explicit)
-            deadline = time.monotonic() + 90
-            while time.monotonic() < deadline:
-                result = a.mcp('get_task', {'task': explicit['task']})
-                if result['phase'] in ('complete', 'error', 'cancelled'):
-                    break
-                time.sleep(.25)
-            self.assertEqual(result['phase'], 'complete', result)
+            check_copy_task(explicit['task'])
             self.assertEqual((third_target / local_source.name).read_bytes(), content)
             deadline = time.monotonic() + 20
             changes = []
@@ -924,11 +919,7 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
 
             # A real resource-side read reservation must also exclude local
             # mkdir inside that directory, not just another copy.
-            def member_ref(node):
-                profile = node.profile()
-                return {'device':profile['endpoint'],'member':profile['member'],
-                        'incarnation':profile['incarnation'],'account':profile['ssh_user']}
-            grant_params = {'owner':member_ref(b), 'executor':member_ref(a)}
+            grant_params = {'owner': b.member_ref(), 'executor': a.member_ref()}
             reservation = a.op('node-manage', endpoint=b.endpoint,
                 connection=locations['peer/' + b.endpoint]['connection'],
                 operation='resource-reserve', params={**grant_params,
@@ -968,24 +959,15 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
                 (node.home / 'rclone.conf').write_text(f'[drive]\ntype = alias\nremote = {root}\n', encoding='utf-8')
             (a.home / 'rclone.conf').touch()
             for node in (a, b, c):
-                (node.home / 'rclone').symlink_to(rclone)
+                node.install_rclone(rclone)
                 node.restart()
-            a.op('mesh-create')
-            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
-            a.op('mesh-accept', code=c.op('mesh-join-request')['code'])
+            a.create_mesh(b, c)
             for left, right in ((a, b), (a, c), (b, a)):
                 left.ssh_config(right)
 
-            def ready(node, others):
-                def matches(raw):
-                    peers = {p['endpoint']: (p.get('result') or {}).get('node') or {}
-                             for p in json.loads(raw)['peers']}
-                    return all('storage.remote-cloud.v1' in peers.get(other.endpoint, {}).get('capabilities', [])
-                               and 'storage.resource-lease.v1' in peers[other.endpoint].get('capabilities', [])
-                               for other in others)
-                node.await_get('/api/nodes', 200, matches)
-            ready(a, (b, c))
-            ready(b, (a,))
+            a.await_lease_peers('storage.remote-cloud.v1', b, c)
+            b.await_lease_peers('storage.remote-cloud.v1', a)
+
             def discover():
                 rows = a.mcp('list_storage_sources', {'refresh': True})['sources']
                 return {r['owner_device']: r for r in rows if r['id'].startswith('cloud/')}
@@ -1048,14 +1030,7 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
                 self.assertEqual(result['owner_device'], b.endpoint, result)
                 self.assertEqual(result['job'], request_id)
                 self.assertEqual(a.mcp('copy_files', params)['job'], request_id)
-                deadline = time.monotonic() + 90
-                row = {}
-                while time.monotonic() < deadline:
-                    row = next((j for j in a.op('storage-status')['jobs'] if j['id'] == request_id), {})
-                    if row.get('phase') in ('complete', 'error', 'cancelled'):
-                        break
-                    time.sleep(.25)
-                self.assertEqual(row.get('phase'), 'complete', row)
+                row = a.wait_for_dispatch(request_id)
                 self.assertTrue((b.state / 'storage-transfers' / request_id / 'job.json').is_file())
                 self.assertFalse((a.state / 'storage-transfers' / request_id).exists())
                 return row
@@ -1147,27 +1122,21 @@ sys.exit(2)
                                 NO_PROXY='localhost,127.0.0.1',
                                 no_proxy='localhost,127.0.0.1')
             startup_failure = fixture / 'sftp-startup-failure'
-            for node in (a,b,c):
-                (node.app/'wevia-release.json').write_text(json.dumps({**manifest,'version':'1.2.3'}))
-                program = node.home / 'rclone'
-                if node is a:
-                    program.write_text(f'#!{sys.executable}\n' + '\n'.join([
-                        'import os, sys',
-                        'args = sys.argv[1:]',
-                        'if args and args[0] == "copyto" and any(arg.startswith("wevia_stage:") for arg in args):',
-                        '    try:',
-                        f'        with open({str(startup_failure)!r}, "x") as marker: marker.write("once")',
-                        '    except FileExistsError: pass',
-                        '    else:',
-                        '        print("CRITICAL: Failed to create file system for destination: error receiving version packet from server: unexpected EOF", file=sys.stderr)',
-                        '        sys.exit(1)',
-                        f'os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])',
-                    ]) + '\n')
-                    program.chmod(0o700)
-                else:
-                    program.symlink_to(rclone)
-                (node.home/'rclone.conf').touch()
-                node.restart()
+            wrapper = '\n'.join([
+                'import os, sys',
+                'args = sys.argv[1:]',
+                'if args and args[0] == "copyto" and any(arg.startswith("wevia_stage:") for arg in args):',
+                '    try:',
+                f'        with open({str(startup_failure)!r}, "x") as marker: marker.write("once")',
+                '    except FileExistsError: pass',
+                '    else:',
+                '        print("CRITICAL: Failed to create file system for destination: error receiving version packet from server: unexpected EOF", file=sys.stderr)',
+                '        sys.exit(1)',
+                f'os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])',
+            ]) + '\n'
+            for node in (a, b, c):
+                (node.app / 'wevia-release.json').write_text(json.dumps({**manifest, 'version': '1.2.3'}))
+                node.start_storage(rclone, wrapper=wrapper if node is a else None)
 
             def stop_current(node):
                 # A successful trial or rollback starts a new PID, which is
@@ -1181,9 +1150,7 @@ sys.exit(2)
                         time.sleep(.05)
             self.addCleanup(stop_current,b)
             self.addCleanup(stop_current,c)
-            a.op('mesh-create')
-            a.op('mesh-accept',code=b.op('mesh-join-request')['code'])
-            a.op('mesh-accept',code=c.op('mesh-join-request')['code'])
+            a.create_mesh(b, c)
             for left,right in ((a,b),(a,c),(b,a)):
                 left.ssh_config(right)
             def bound(node,other,cap):
@@ -1230,10 +1197,7 @@ sys.exit(2)
 
             # The receiving node, not the provider, owns the installation
             # input. Exercise a full-length corrupt scratch file first.
-            def member(node):
-                p=node.profile()
-                return {'device':p['endpoint'],'member':p['member'],'incarnation':p['incarnation'],'account':p['ssh_user']}
-            bad={'id':'4'*32,'provider':member(a),'recipient':member(b),'package':package}
+            bad = {'id': '4' * 32, 'provider': a.member_ref(), 'recipient': b.member_ref(), 'package': package}
             prepared=a.op('node-manage',endpoint=b.endpoint,connection=conn_b,
                           operation='update-stage-prepare',params={'request':bad})
             self.assertEqual(prepared['phase'],'prepared')
@@ -1330,9 +1294,8 @@ sys.exit(2)
             a,b=(MeshNode(self,routes,ch,autostart=False,storage_umask=0o022) for ch in 'ab')
             materializing=b.home/'archive-materializing'
             permit=b.home/'archive-permit'
-            (a.home/'rclone').symlink_to(rclone)
-            wrapper=b.home/'rclone'
-            wrapper.write_text(f'#!{sys.executable}\n' + '\n'.join([
+            a.install_rclone(rclone)
+            b.install_rclone(rclone, wrapper='\n'.join([
                 'import os,sys,time',
                 'from pathlib import Path',
                 'args=sys.argv[1:]',
@@ -1345,12 +1308,10 @@ sys.exit(2)
                 f'os.execv({str(rclone)!r},[{str(rclone)!r},*args])',
                 ''
             ]))
-            wrapper.chmod(0o700)
-            for node in (a,b):
-                (node.home/'rclone.conf').touch()
+            for node in (a, b):
+                (node.home / 'rclone.conf').touch()
                 node.restart()
-            a.op('mesh-create')
-            a.op('mesh-accept',code=b.op('mesh-join-request')['code'])
+            a.create_mesh(b)
             a.ssh_config(b)
             def ready(raw):
                 peer=next((p for p in json.loads(raw)['peers'] if p['endpoint']==b.endpoint),{})
@@ -1360,10 +1321,7 @@ sys.exit(2)
             connection=device['connection']
             def bound(path):
                 return {'source':device['id'],'connection':connection,'path':str(path)}
-            def member(node):
-                p=node.profile()
-                return {'device':p['endpoint'],'member':p['member'],'incarnation':p['incarnation'],'account':p['ssh_user']}
-            binding={'owner':member(b),'executor':member(a)}
+            binding = {'owner': b.member_ref(), 'executor': a.member_ref()}
             def manage(operation,params):
                 return a.op('node-manage',endpoint=b.endpoint,connection=connection,operation=operation,params=params)
             def release(id):
@@ -1493,26 +1451,19 @@ sys.exit(2)
             stat_log = a.home / 'rclone-cli-stat.log'
             body_log = a.home / 'rclone-bounded-body.log'
             mkdir_log = a.home / 'rclone-cli-mkdir.log'
-            for node in (a, b):
-                program = node.home / 'rclone'
-                if node is a:
-                    program.write_text(
-                        f'#!{sys.executable}\nimport os, sys\nfrom pathlib import Path\n'
-                        'args = sys.argv[1:]\n'
-                        'if args and args[0] == "lsjson" and "--stat" in args and any(a.startswith("wevia_") for a in args):\n'
-                        f'    with Path({str(stat_log)!r}).open("a") as log: log.write("stat\\n")\n'
-                        'if args and args[0] == "cat" and "--count=1048577" in args and any(a.startswith("wevia_") for a in args):\n'
-                        f'    with Path({str(body_log)!r}).open("a") as log: log.write("body\\n")\n'
-                        'if args and args[0] == "mkdir":\n'
-                        f'    with Path({str(mkdir_log)!r}).open("a") as log: log.write("mkdir\\n")\n'
-                        f'os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])\n')
-                    program.chmod(0o700)
-                else:
-                    program.symlink_to(rclone)
-                (node.home / 'rclone.conf').touch()
-                node.restart()
-            a.op('mesh-create')
-            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            wrapper = (
+                'import os, sys\nfrom pathlib import Path\n'
+                'args = sys.argv[1:]\n'
+                'if args and args[0] == "lsjson" and "--stat" in args and any(a.startswith("wevia_") for a in args):\n'
+                f'    with Path({str(stat_log)!r}).open("a") as log: log.write("stat\\n")\n'
+                'if args and args[0] == "cat" and "--count=1048577" in args and any(a.startswith("wevia_") for a in args):\n'
+                f'    with Path({str(body_log)!r}).open("a") as log: log.write("body\\n")\n'
+                'if args and args[0] == "mkdir":\n'
+                f'    with Path({str(mkdir_log)!r}).open("a") as log: log.write("mkdir\\n")\n'
+                f'os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])\n')
+            a.start_storage(rclone, wrapper=wrapper)
+            b.start_storage(rclone)
+            a.create_mesh(b)
 
             def probed(data):
                 return any(p['endpoint'] == b.endpoint and
@@ -1530,15 +1481,19 @@ sys.exit(2)
             (folder / 'member.bin').write_bytes(payload)
             dest = a.home / 'received'
             dest.mkdir()
-            job = a.op('storage-copy', source={**bound,'path':str(folder / 'member.bin')},
-                       destination={'source':'local','path':str(dest)}, directory=False)['job']
-            deadline = time.monotonic() + 60
-            while True:
-                row = next(j for j in a.op('storage-status')['jobs'] if j['id'] == job)
-                if row['phase'] != 'running' or time.monotonic() >= deadline:
-                    break
-                time.sleep(.1)
-            self.assertEqual(row['phase'], 'complete', row)
+
+            def copy_to_local(source, *, directory):
+                job = a.op('storage-copy', source={**bound, 'path': str(source)},
+                           destination={'source': 'local', 'path': str(dest)}, directory=directory)['job']
+                deadline = time.monotonic() + 60
+                while True:
+                    row = next(j for j in a.op('storage-status')['jobs'] if j['id'] == job)
+                    if row['phase'] != 'running' or time.monotonic() >= deadline:
+                        break
+                    time.sleep(.1)
+                self.assertEqual(row['phase'], 'complete', row)
+
+            copy_to_local(folder / 'member.bin', directory=False)
             self.assertEqual((dest / 'member.bin').read_bytes(), payload)
 
             location = {**bound,'path':str(folder)}
@@ -1566,15 +1521,7 @@ sys.exit(2)
                 if not empty:
                     (source / 'file.txt').write_text('payload')
                 before = mkdir_log.read_text().splitlines() if mkdir_log.exists() else []
-                reply = a.op('storage-copy', source={**bound, 'path':str(source)},
-                    destination={'source':'local', 'path':str(dest)}, directory=True)
-                deadline = time.monotonic() + 60
-                while True:
-                    row = next(j for j in a.op('storage-status')['jobs'] if j['id'] == reply['job'])
-                    if row['phase'] != 'running' or time.monotonic() >= deadline:
-                        break
-                    time.sleep(.1)
-                self.assertEqual(row['phase'], 'complete', row)
+                copy_to_local(source, directory=True)
                 self.assertTrue((dest / source.name).is_dir())
                 after = mkdir_log.read_text().splitlines() if mkdir_log.exists() else []
                 self.assertEqual(len(after) - len(before), int(empty))
@@ -1720,8 +1667,7 @@ sys.exit(2)
             (c.state / 'pigeons').write_text(
                 f'#!{sys.executable}\nfrom pathlib import Path\nPath({str(legacy_started)!r}).touch()\n' + PIGEONS)
             c.restart()
-            a.op('mesh-create')
-            a.op('mesh-accept',code=b.op('mesh-join-request')['code'])
+            a.create_mesh(b)
             b.reap()
             a.op('mesh-accept',code=c.op('mesh-join-request')['code'])
             a.reap()
@@ -1808,10 +1754,7 @@ def check_project_storage_paths(test, node, source, base):
     csrf = json.loads(node.await_get('/api/nodes', 200))['csrf']
 
     def request(action, **payload):
-        status, raw = node.request('POST', '/api/nodes', json.dumps({'action':action, **payload}),
-                                   {'Content-Type':'application/json', 'Origin':node.origin,
-                                    'X-Workbench-Node':csrf}, timeout=45)
-        return status, json.loads(raw)
+        return node.action({'action': action, **payload}, csrf, timeout=45)
 
     def lookup(path, *, native_input=False, directory=True):
         location = {**source, 'path':str(path)}
@@ -1872,7 +1815,7 @@ class ProjectStoragePathsTest(NodeFixture, unittest.TestCase):
         if not program:
             self.skipTest('requires the packaged Rclone')
         self.prepare(self.addCleanup)
-        (self.state / 'updates/current.json').write_text(json.dumps({'slot':self.slot, 'version':'1.2.3'}))
+        self.activate()
         (self.home / 'rclone.conf').touch()
         self.start(PATH=os.pathsep.join([str(self.home), str(Path(program).resolve(strict=True).parent)]))
         check_project_storage_paths(self, self, {'source':'local'}, self.home / 'picker-fixture')
@@ -1896,7 +1839,7 @@ class CatalogNode(MeshNode):
         adapter = self.state/'pigeons'
         adapter.write_text('#!' + sys.executable + '\n' + PIGEONS)
         adapter.chmod(0o700)
-        (self.state/'updates/current.json').write_text(json.dumps({'slot':self.slot, 'version':'1.2.3'}))
+        self.activate()
         self.restart()
 
     def await_projects(self, matches):
@@ -1927,8 +1870,7 @@ class ProjectRegistryTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as routes:
             a, b = (CatalogNode(self, routes, letter) for letter in 'ab')
-            a.op('mesh-create')
-            a.op('mesh-accept', code=b.op('mesh-join-request')['code'])
+            a.create_mesh(b)
             # Project sync uses the authenticated member channel even with SSH paused.
             a.op('disable')
             a.await_get('/api/nodes', 200, lambda raw: json.loads(raw)['local']['ssh_enabled'] is False)

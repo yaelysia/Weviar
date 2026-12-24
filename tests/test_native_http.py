@@ -1,5 +1,6 @@
 """Exercise the installed Rust server in a synthetic slot with an empty PATH."""
 from http.client import HTTPConnection, HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -8,10 +9,35 @@ import sys
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
 from tests.ports import free_port
+
+
+class FixtureHandler(BaseHTTPRequestHandler):
+    @classmethod
+    def serve(cls, test):
+        server = ThreadingHTTPServer(('127.0.0.1', 0), cls)
+        test.addCleanup(server.server_close)
+        # shutdown() would wait forever if the serving thread failed to start.
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        test.addCleanup(server.shutdown)
+        return f'http://127.0.0.1:{server.server_port}'
+
+    def read_body(self):
+        return self.rfile.read(int(self.headers['Content-Length']))
+
+    def send_body(self, status, body=b'', content_type=None):
+        # Frame even empty rejections so persistent clients can read the next response.
+        self.send_response(status)
+        if content_type:
+            self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
 
 
 class NodeFixture:
@@ -39,6 +65,10 @@ class NodeFixture:
         self.home.mkdir()
         self.port = free_port()
         self.origin = f'http://127.0.0.1:{self.port}'
+
+    def activate(self):
+        (self.state / 'updates/current.json').write_text(
+            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
 
     def start(self, *, process_umask=None, **env_overrides):
         env = {
@@ -183,12 +213,15 @@ class NodeFixture:
             raise AssertionError(result)
         return result['structuredContent']
 
-    def action(self, op, token, *, timeout=3):
-        status, body = self.request(
+    def raw_action(self, op, token, *, timeout=3):
+        return self.request(
             'POST', '/api/nodes', json.dumps(op),
             {'Content-Type': 'application/json', 'Origin': self.origin, 'X-Workbench-Node': token},
             timeout=timeout,
         )
+
+    def action(self, op, token, *, timeout=3):
+        status, body = self.raw_action(op, token, timeout=timeout)
         return status, json.loads(body)
 
     def transport(self, endpoint):
@@ -212,9 +245,7 @@ class NodeFixture:
         pigeons.chmod(0o700)
 
     def serve_agent_component(self):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import pwd
-        import threading
 
         capability = 'agent.claude-code.console'
         manifest = Path(__file__).resolve().parents[1] / 'wevia-capabilities.json'
@@ -240,13 +271,16 @@ class NodeFixture:
             identity=wevia_console.Identity(console_state)
         self.cleanup(identity.close)
 
-        class Component(BaseHTTPRequestHandler):
+        class Component(FixtureHandler):
             # Let each client close its framed response connection first.
             protocol_version = 'HTTP/1.1'
 
+            def send_json(self, result, *, valid=True):
+                self.send_body(200 if valid else 400, json.dumps(result).encode(), 'application/json')
+
             def do_GET(self):
-                if self.headers.get('X-Wevia-Console')!=getattr(self.server,'console_credential','missing'):
-                    self.send_response(403);self.send_header('Content-Length','0');self.end_headers();return
+                if self.headers.get('X-Wevia-Console') != getattr(self.server, 'console_credential', 'missing'):
+                    return self.send_body(403)
                 if self.path == '/health':
                     result = health
                 elif self.path == '/api/projects':
@@ -254,49 +288,26 @@ class NodeFixture:
                 elif self.path == '/api/sessions?id=target-project':
                     result = {'sessions': [{'session_id': 'synthetic-session'}]}
                 elif self.path.startswith('/api/tool-image?'):
-                    payload = b'\x89PNG\r\n\x1a\nfixture'
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'image/png')
-                    self.send_header('Content-Length', str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    return
+                    return self.send_body(200, b'\x89PNG\r\n\x1a\nfixture', 'image/png')
                 elif self.path.startswith('/api/models?'):
                     result = {'model_catalog': {'models': [{'value':'fixture'}]}}
-
                 else:
-                    self.send_error(404)
-                    return
-                payload = json.dumps(result).encode()
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                    return self.send_error(404)
+                self.send_json(result)
 
             def do_POST(self):
-                request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                request = json.loads(self.read_body())
                 if self.path == '/api/agent-configure':
                     valid=(self.headers.get('X-Workspace-Token')=='synthetic-token' and
                            request=={'id':'target-project','session':'synthetic-session','model':'fixture','effort':'low','mode':'plan'})
-                    payload=json.dumps({'ok':valid}).encode()
-                    self.send_response(200 if valid else 400)
-                    self.send_header('Content-Length',str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    return
+                    return self.send_body(200 if valid else 400, json.dumps({'ok': valid}).encode())
                 if self.path == '/api/runtime-apply':
                     valid = (self.headers.get('X-Workspace-Token') == 'synthetic-token' and
                              self.headers.get('Origin') == 'https://' + self.headers.get('Host') and
                              request == {'id':'target-project','session':'synthetic-session',
                                          'settings':{'model':'fixture','effort':'high'}})
-                    payload = json.dumps({'runtime':{'applied':request['settings']}} if valid else {'error':'invalid settings'}).encode()
-                    self.send_response(200 if valid else 400)
-                    self.send_header('Content-Type','application/json')
-                    self.send_header('Content-Length',str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    return
+                    result = {'runtime': {'applied': request['settings']}} if valid else {'error': 'invalid settings'}
+                    return self.send_json(result, valid=valid)
                 if self.path == '/api/github-owner':
                     valid = self.headers.get('X-Wevia-Github-Owner') == 'synthetic-owner'
                     args = request['arguments']
@@ -320,19 +331,9 @@ class NodeFixture:
                         result = store.owner_events(args['task_id'], args['offset'], args['limit'])
                     else:
                         result = {'running': True, **store.public_configuration()}
-                    payload=json.dumps(result).encode()
-                    self.send_response(200 if valid else 400)
-                    self.send_header('Content-Type','application/json')
-                    self.send_header('Content-Length',str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    return
+                    return self.send_json(result, valid=valid)
                 if self.path != '/mcp/fixture-session' or self.headers.get('Authorization') != 'Bearer synthetic-session-token':
-                    # Keep rejected responses framed for persistent clients.
-                    self.send_response(401)
-                    self.send_header('Content-Length', '0')
-                    self.end_headers()
-                    return
+                    return self.send_body(401)
                 method=request.get('method')
                 if method=='server/discover':
                     result={'capabilities':{'tools':{}},'_meta':{'wevia/toolsetRevision':'a'*64}}
@@ -344,16 +345,8 @@ class NodeFixture:
                 elif method=='tools/call' and request['params']['name']=='wait_for_github_event':
                     result=store.submit('fixture-session','synthetic-session',request['params']['arguments'])
                 else:
-                    self.send_response(400)
-                    self.send_header('Content-Length','0')
-                    self.end_headers()
-                    return
-                payload=json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}).encode()
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                    return self.send_body(400)
+                self.send_json({'jsonrpc': '2.0', 'id': request['id'], 'result': result})
 
             def log_message(self, *unused):
                 pass
@@ -568,8 +561,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.prepare(self.addCleanup)
 
     def test_m0_catalog_and_local_device_without_optional_adapters(self):
-        (self.state / 'updates/current.json').write_text(
-            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.activate()
         self.start()
         self.await_get('/api/nodes', 200)
         code, data = self.request('POST', '/mcp', json.dumps({
@@ -627,8 +619,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(code, 403)
 
     def test_brief_directory_and_explicit_structured_result_are_independent(self):
-        (self.state / 'updates/current.json').write_text(
-            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.activate()
         self.start()
         self.await_get('/api/nodes', 200)
         def call(params):
@@ -654,8 +645,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(bad['content'][0]['type'],'text')
 
     def test_m1_existing_local_management_operations(self):
-        (self.state / 'updates/current.json').write_text(
-            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.activate()
         self.start()
         self.await_get('/api/nodes', 200)
 
@@ -692,8 +682,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         # Exercise paths containing cmd metacharacters as well as spaces.
         self.home = self.home / 'profile & !fixture!'
         self.home.mkdir()
-        (self.state / 'updates/current.json').write_text(
-            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.activate()
         self.start()
         info = self.await_get('/api/node-info', 200, lambda body:
                               'node.management.windows-pipe.v2' in json.loads(body)['capabilities'])
@@ -776,8 +765,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         (self.state / 'ssh_ed25519').write_text('fixture', encoding='utf-8')
         (self.state / 'receiver.json').write_text(json.dumps({
             'enabled': False, 'port': 22, 'member_gateway': True}), encoding='utf-8')
-        (self.state / 'updates/current.json').write_text(
-            json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.activate()
         self.start(WEVIA_TEST_FIXTURES=str(self.home))
         capability = 'node.management.windows-forward.v1'
         info = json.loads(self.await_get('/api/node-info', 200, lambda raw:
@@ -942,8 +930,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertEqual(self.request('GET', '/api/node-info')[0], 503)
         self.assertEqual(self.request('GET', '/')[0], 503)
 
-        pointer = self.state / 'updates/current.json'
-        pointer.write_text(json.dumps({'slot': self.slot, 'version': '1.2.3'}), encoding='utf-8')
+        self.activate()
         panel = json.loads(self.await_get('/api/nodes', 200))
         csrf = panel['csrf']
         self.assertEqual(self.request('GET', '/'), (200, b'fixture panel'))
@@ -1031,8 +1018,7 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         for node, endpoint, name in [(target, target_id, 'target'), (self, source_id, 'source')]:
             node.transport(endpoint)
             (node.state / 'device.json').write_text(json.dumps({'name': name}), encoding='utf-8')
-            (node.state / 'updates/current.json').write_text(
-                json.dumps({'version': '1.2.3', 'slot': node.slot}), encoding='utf-8')
+            node.activate()
             node.start()
             node.await_get('/api/node-health', 200, lambda data: json.loads(data)['endpoint'] == endpoint)
 

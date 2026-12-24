@@ -186,17 +186,16 @@ class ProjectAgentMcpTest(unittest.TestCase):
         node = NodeFixture()
         node.prepare(self.addCleanup)
         capability = node.serve_agent_component()
-        (node.state/'updates/current.json').write_text(json.dumps({'slot':node.slot,'version':'1.2.3'}))
+        node.activate()
         node.start()
         node.await_get('/api/node-info',200,lambda raw:capability in json.loads(raw)['capabilities'])
         device = node.mcp('get_device_status',{'device':'local'})
         owner = device['ssh_account']
         handle = {'device':'local','owner_account':owner,'id':'target-project','session':'synthetic-session'}
-        headers={'Content-Type':'application/json','Origin':node.origin,
-                 'X-Workbench-Node':json.loads(node.await_get('/api/nodes',200))['csrf']}
+        csrf = json.loads(node.await_get('/api/nodes', 200))['csrf']
         def configure(mode):
-            return node.request('POST','/api/nodes',json.dumps({'action':'agent-claude','id':'agent.claude.configure',
-                'arguments':{**handle,'mode':mode,'model':'fixture','effort':'low'}}),headers)
+            return node.raw_action({'action': 'agent-claude', 'id': 'agent.claude.configure',
+                'arguments': {**handle, 'mode': mode, 'model': 'fixture', 'effort': 'low'}}, csrf)
         code,body=configure('plan')
         self.assertEqual(code,200,body)
         self.assertTrue(json.loads(body)['ok'])

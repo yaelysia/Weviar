@@ -1,12 +1,37 @@
 """Exercise a real panel turn without a provider account or any real peers."""
 import json
 import os
-import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from tests.test_native_http import NodeFixture
+from tests.test_native_http import FixtureHandler, NodeFixture
+
+
+class ModelGateway(FixtureHandler):
+    def stream_headers(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+    def send_delta(self, delta, reason=None):
+        if reason is None:
+            reason = "tool_calls" if "tool_calls" in delta else "stop"
+        packet = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+        self.wfile.write(f"data: {json.dumps(packet)}\n\ndata: [DONE]\n\n".encode())
+
+
+class AiNode(NodeFixture):
+    def __init__(self, test, **settings):
+        self.prepare(test.addCleanup)
+        self.activate()
+        self.env = dict(WEVIA_AI_URL="", WEVIA_AI_MODEL="", WEVIA_AI_KEY_FILE="", WEVIA_AI_READS="")
+        self.env.update(settings)
+
+    def boot(self):
+        self.start(**self.env)
+        panel = json.loads(self.await_get("/api/nodes", 200))
+        self.csrf = panel["csrf"]
+        return panel
 
 
 class AiPanel(unittest.TestCase):
@@ -14,7 +39,7 @@ class AiPanel(unittest.TestCase):
         calls = []
         secret = "synthetic-key-only"
 
-        class Gateway(BaseHTTPRequestHandler):
+        class Gateway(ModelGateway):
             def do_GET(self):
                 calls.append((self.path, self.headers.get("Authorization"), {}))
                 self.send_response(200)
@@ -22,45 +47,29 @@ class AiPanel(unittest.TestCase):
                 self.wfile.write(b'{"data":[{"id":"demo-model"}]}')
 
             def do_POST(self):
-                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                data = json.loads(self.read_body())
                 calls.append((self.path, self.headers.get("Authorization"), data))
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
+                self.stream_headers()
                 if data["tools"][0]["function"]["name"] == "connection_check":
                     delta = {"tool_calls": [{"index": 0, "id": "probe", "type": "function",
                               "function": {"name": "connection_check", "arguments": "{}"}}]}
-                    finish = "tool_calls"
                 else:
-                    delta, finish = {"content": "ready"}, "stop"
-                packet = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-                self.wfile.write(f"data: {json.dumps(packet)}\n\ndata: [DONE]\n\n".encode())
+                    delta = {"content": "ready"}
+                self.send_delta(delta)
 
-        model = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
-        self.addCleanup(model.server_close)
-        self.addCleanup(model.shutdown)
-        threading.Thread(target=model.serve_forever, daemon=True).start()
-        node = NodeFixture()
-        node.prepare(self.addCleanup)
-        (node.state / "updates/current.json").write_text(
-            json.dumps({"slot": node.slot, "version": "1.2.3"}), encoding="utf-8")
-
-        def boot():
-            node.start(WEVIA_AI_URL="", WEVIA_AI_MODEL="", WEVIA_AI_KEY_FILE="", WEVIA_AI_READS="",
-                       NO_PROXY="127.0.0.1")
-            return json.loads(node.await_get("/api/nodes", 200))["csrf"]
-
-        csrf = boot()
+        model = Gateway.serve(self)
+        node = AiNode(self, NO_PROXY="127.0.0.1")
+        node.boot()
         revision = ""
 
         def action(op, expected=200, **args):
-            status, result = node.action(dict(action="weviar-ai", op=op, revision=revision, **args), csrf)
+            status, result = node.action(dict(action="weviar-ai", op=op, revision=revision, **args), node.csrf)
             self.assertNotIn(secret, json.dumps(result))
             self.assertEqual(status, expected, result)
             return result
 
         self.assertFalse(action("settings")["profiles"])
-        profile = dict(url=f"http://127.0.0.1:{model.server_port}/v1/", model="", key=secret,
+        profile = dict(url=model + "/v1/", model="", key=secret,
                        devices=True, projects=False, window=32768, max_tokens=2048, effort="high")
         self.assertEqual(action("models", profile=profile)["models"], ["demo-model"])
         self.assertEqual(calls[-1][:2], ("/v1/models", "Bearer " + secret))
@@ -92,7 +101,7 @@ class AiPanel(unittest.TestCase):
         self.assertIn("list_devices", tools)
         self.assertNotIn("list_projects", tools)
         node.reap()
-        csrf = boot()
+        node.boot()
         self.assertEqual(action("settings"), saved)
         self.assertTrue(action("probe", profile=profile)["tools"])
         self.assertEqual(calls[-1][1], "Bearer " + secret)
@@ -110,55 +119,38 @@ class AiPanel(unittest.TestCase):
     def test_panel_round_trip(self):
         calls = []
 
-        class Model(BaseHTTPRequestHandler):
+        class Model(ModelGateway):
             def do_POST(self):
-                calls.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
+                calls.append(json.loads(self.read_body()))
+                self.stream_headers()
                 if len(calls) == 1:
                     delta = {"role": "assistant", "tool_calls": [{
                         "index": 0, "id": "device-query", "type": "function",
                         "function": {"name": "list_devices", "arguments": "{}"}}]}
-                    reason = "tool_calls"
                 elif len(calls) in (2, 5):
                     delta = {"role": "assistant", "content": "历史输出" * 3500}
-                    reason = "stop"
                 elif len(calls) == 3:
                     delta = {"role": "assistant", "content": "此前已查询设备"}
-                    reason = "stop"
                 elif len(calls) == 6:
                     delta = {"role": "assistant", "content": ""}
-                    reason = "stop"
                 elif len(calls) == 7:
                     # A truncated response must not trigger an operation.
                     delta = {"role": "assistant", "tool_calls": [{
                         "index": 0, "type": "function", "id": "partial",
                         "function": {"name": "list_devices", "arguments": "{"}}]}
-                    reason = "length"
+                    return self.send_delta(delta, "length")
                 else:
                     delta = {"role": "assistant", "content": "查询完成"}
-                    reason = "stop"
-                data = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
-                self.wfile.write(f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n".encode())
+                self.send_delta(delta)
 
-        model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
-        self.addCleanup(model.server_close)
-        self.addCleanup(model.shutdown)
-        threading.Thread(target=model.serve_forever, daemon=True).start()
-        node = NodeFixture()
-        node.prepare(self.addCleanup)
-        (node.state / "updates/current.json").write_text(
-            json.dumps({"slot": node.slot, "version": "1.2.3"}), encoding="utf-8")
-        settings = dict(WEVIA_AI_URL=f"http://127.0.0.1:{model.server_port}/chat/completions",
-                   WEVIA_AI_MODEL="synthetic", WEVIA_AI_KEY_FILE="", WEVIA_AI_READS="1",
-                   WEVIA_AI_WINDOW="32768", NO_PROXY="127.0.0.1")
-        node.start(**settings)
-        panel = json.loads(node.await_get("/api/nodes", 200))
+        model = Model.serve(self)
+        node = AiNode(self, WEVIA_AI_URL=model + "/chat/completions", WEVIA_AI_MODEL="synthetic",
+                      WEVIA_AI_READS="1", WEVIA_AI_WINDOW="32768", NO_PROXY="127.0.0.1")
+        panel = node.boot()
         self.assertTrue(panel["ai_runtime"])
 
         def action(op, **args):
-            status, result = node.action(dict(action="weviar-ai", op=op, **args), panel["csrf"])
+            status, result = node.action(dict(action="weviar-ai", op=op, **args), node.csrf)
             self.assertEqual(status, 200, result)
             return result
 
@@ -195,8 +187,7 @@ class AiPanel(unittest.TestCase):
         self.assertTrue(any("摘要未生效" in e["text"] for e in result["events"]))
         self.assertEqual(len(calls), 7)
         node.reap()
-        node.start(**settings)
-        panel = json.loads(node.await_get("/api/nodes", 200))
+        node.boot()
         wait("Paused")
         action("resume", session=session)
         result = wait()

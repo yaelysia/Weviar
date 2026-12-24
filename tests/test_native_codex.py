@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import codex_tasks
+from tests.test_native_http import FixtureHandler
 from wevia_platform import ARCH, SUFFIX
 
 
@@ -184,6 +185,20 @@ class NativeCodexTest(unittest.TestCase):
         self.assertEqual(child.wait(12), 0)
         return json.loads((self.target/'status.json').read_bytes())
 
+    def project_endpoint(self, context, observed=None):
+        class ProjectNode(FixtureHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.read_body()
+                if observed is not None:
+                    observed.append((self.path, json.loads(body)['params']['arguments']))
+                result = {'isError': False, 'structuredContent': context}
+                self.send_body(200, json.dumps({'result': result}).encode())
+
+        return ProjectNode.serve(self) + '/mcp'
+
     def test_owner_service_runs_native_questions_approval_resume_fork_and_review(self):
         import base64
         (self.root/'scenario').write_text('owned', encoding='utf-8')
@@ -284,29 +299,12 @@ class NativeCodexTest(unittest.TestCase):
 
         # A caller using MCP with a raw native thread ID must recover its
         # execution-local project association, even without the project page.
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        import threading
         observed = []
         root_path = str(self.root)
-        class ProjectNode(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-            def do_POST(self):
-                rpc = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-                observed.append((self.path, rpc['params']['arguments']))
-                data = {'project':{'id':'fixture_project'}, 'execution_device':'node_a','mcp_access_device':'node_a',
-                        'working_directory':root_path, 'main_directory_id':'dir', 'directories':[]}
-                payload = json.dumps({'result':{'isError':False, 'structuredContent':data}}).encode()
-                self.send_response(200)
-                self.send_header('Content-Length',str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-        node = ThreadingHTTPServer(('127.0.0.1',0), ProjectNode)
-        self.addCleanup(node.server_close)
-        threading.Thread(target=node.serve_forever,daemon=True).start()
-        self.addCleanup(node.shutdown)
-        binding = {'id':'fixture_project', 'execution_device':'node_a', 'main_directory':'dir','path':root_path,
-                   'mcp_url':f'http://127.0.0.1:{node.server_port}/mcp'}
+        context = {'project': {'id': 'fixture_project'}, 'execution_device': 'node_a', 'mcp_access_device': 'node_a',
+                   'working_directory': root_path, 'main_directory_id': 'dir', 'directories': []}
+        binding = {'id': 'fixture_project', 'execution_device': 'node_a', 'main_directory': 'dir', 'path': root_path,
+                   'mcp_url': self.project_endpoint(context, observed)}
         source = '00000000-0000-4000-8000-000000000002'
         association = home/'codex-tasks'/'threads'/source/'project.json'
         association.parent.mkdir(parents=True, exist_ok=True)
@@ -444,9 +442,6 @@ class NativeCodexTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == 'nt', 'directory symlink fixture requires Unix')
     def test_project_rejects_retargeted_main_directory_before_starting_model(self):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        import threading
-
         original = self.root / 'original'
         redirected = self.root / 'redirected'
         original.mkdir()
@@ -458,21 +453,7 @@ class NativeCodexTest(unittest.TestCase):
         context = {'project':{'id':binding['id']}, 'execution_device':'node_a', 'mcp_access_device':'node_a',
                    'working_directory':str(main), 'main_directory_id':'main', 'directories':[
                        {'id':'main', 'path':str(main), 'access':'local', 'native_available':True}]}
-        class ProjectNode(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-            def do_POST(self):
-                self.rfile.read(int(self.headers['Content-Length']))
-                payload = json.dumps({'result':{'isError':False, 'structuredContent':context}}).encode()
-                self.send_response(200)
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-        node = ThreadingHTTPServer(('127.0.0.1', 0), ProjectNode)
-        self.addCleanup(node.server_close)
-        threading.Thread(target=node.serve_forever, daemon=True).start()
-        self.addCleanup(node.shutdown)
-        binding['mcp_url'] = f'http://127.0.0.1:{node.server_port}/mcp'
+        binding['mcp_url'] = self.project_endpoint(context)
         self.request.update(workspace=str(original), cwd=str(original),
                             project_binding=binding, project_mcp_url=binding['mcp_url'])
         (self.root/'scenario').write_text('project-live', encoding='utf-8')

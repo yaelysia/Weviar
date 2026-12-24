@@ -5,8 +5,8 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from tests.test_native_http import NodeFixture
+
+from tests.test_ai_runtime import AiNode, ModelGateway
 
 
 def tool(function, **args):
@@ -22,9 +22,9 @@ class AssistantTest(unittest.TestCase):
         self.release = threading.Event()
         self.addCleanup(self.release.set)
 
-        class Gateway(BaseHTTPRequestHandler):
+        class Gateway(ModelGateway):
             def do_POST(handler):
-                body = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+                body = json.loads(handler.read_body())
                 self.inputs.append((handler.headers.get("Authorization"), body))
                 delta = self.outputs.pop(0) if self.outputs else {"content": "ok"}
                 if delta == "disconnect":
@@ -34,33 +34,19 @@ class AssistantTest(unittest.TestCase):
                 if delta is None:
                     handler.send_error(503)
                     return
-                reason = "tool_calls" if "tool_calls" in delta else "stop"
-                data = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
-                handler.send_response(200)
-                handler.send_header("Content-Type", "text/event-stream")
-                handler.end_headers()
-                handler.wfile.write(f"data: {json.dumps(data)}\n\ndata: [DONE]\n\n".encode())
+                handler.stream_headers()
+                handler.send_delta(delta)
 
             def log_message(self, *args):
                 pass
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.profile = dict(url=f"http://127.0.0.1:{server.server_port}/v1", model="demo",
+        model = Gateway.serve(self)
+        self.profile = dict(url=model + "/v1", model="demo",
                             key="local-test", window=32768, max_tokens=2048)
 
     def local(self):
-        self.a = NodeFixture()
-        self.a.prepare(self.addCleanup)
-        (self.a.state / "updates/current.json").write_text(
-            json.dumps({"slot": self.a.slot, "version": "1.2.3"}), encoding="utf-8")
-        self.boot()
-
-    def boot(self):
-        self.a.start(WEVIA_AI_URL="", WEVIA_AI_MODEL="", WEVIA_AI_KEY_FILE="", WEVIA_AI_READS="")
-        self.a.csrf = json.loads(self.a.await_get("/api/nodes", 200))["csrf"]
+        self.a = AiNode(self)
+        self.a.boot()
 
     def ai(self, op, node=None, status=200, **params):
         node = node or self.a
@@ -152,7 +138,7 @@ class AssistantTest(unittest.TestCase):
         self.ai("memory-save", name="style", value="preferred")
         self.assertEqual(len(self.inputs), 2)
         self.a.reap()
-        self.boot()
+        self.a.boot()
         self.wait(sid)
         self.assertEqual(len(self.inputs), 3)
         self.assertIn("preferred", json.dumps(self.inputs[-1][1]))
@@ -186,8 +172,7 @@ class AssistantTest(unittest.TestCase):
         self.addCleanup(routes.cleanup)
         self.a, b = [CatalogNode(self, routes.name, label) for label in "ab"]
         self.a.forward_to(b)
-        self.a.op("mesh-create")
-        self.a.op("mesh-accept", code=b.op("mesh-join-request")["code"])
+        self.a.create_mesh(b)
         b.wait_for_mesh(lambda m: len(m["members"]) == 2)
         self.a.op("refresh-resources")
         for _ in range(100):
