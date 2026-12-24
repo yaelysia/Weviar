@@ -47,16 +47,21 @@ internal data class ConnectionReport(val hint: String, val summary: String, val 
             val rows = state.optJSONObject("connectivity")?.optJSONArray("direct") ?: return "未启用"
             val peers = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
             if (peers.isEmpty()) return "尚未协商"
-            val shifting = { side: String -> peers.any { it.optJSONObject(side)?.optBoolean("port_per_destination") == true } }
             val last = peers.minBy { it.optLong("seconds_ago") }
             val result = when {
                 last.optBoolean("open") -> "已打通"
                 last.isNull("error") -> "已关闭"
-                last.isNull("local") -> "本机未取得公网地址"
-                last.optJSONObject("remote")?.optInt("addresses") == 0 -> "对方未取得公网地址"
+                last.isNull("local") -> "未取得本机协商结果"
+                last.optJSONObject("remote")?.optInt("addresses") == 0 -> "对方未提供地址"
                 else -> "未打通"
             }
-            val network = if (shifting("local")) "本机网络按目标更换端口" else "本机端口固定"
+            // A peer's previous sample may belong to another network. Describe
+            // only the negotiation above, including a missing STUN result.
+            val network = when (last.optJSONObject("local")?.opt("port_per_destination")) {
+                true -> "本机按目标更换端口"
+                false -> "本次未观察到本机端口变化"
+                else -> "本机端口变化未知"
+            }
             return "${peers.count { it.optBoolean("open") }}/${peers.size} 台 · 最近一次$result · $network"
         }
 
