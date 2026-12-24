@@ -57,10 +57,7 @@ fn launcher(shell: &str, cwd: Option<&str>, script: &str) -> io::Result<String> 
 pub(crate) fn ssh_command(name: &str) -> io::Result<String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     check_distribution(name)?;
-    let name = STANDARD.encode(name);
-    let script = format!(r#"& (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ClaudeWorkbench\bin\workbench.exe') terminal-wsl '{name}'; exit $LASTEXITCODE"#);
-    let script: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    Ok(format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}", STANDARD.encode(script)))
+    Ok(crate::peer_control::windows_helper_command(&format!("terminal-wsl {}", STANDARD.encode(name))))
 }
 
 #[cfg(windows)]
@@ -109,11 +106,7 @@ mod tests {
     fn ssh_encodes_distribution_as_data() {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let distro = "发行版 with ' spaces";
-        let command = ssh_command(distro).unwrap();
-        let bytes = STANDARD.decode(command.split_whitespace().last().unwrap()).unwrap();
-        let words: Vec<_> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-        let script = String::from_utf16(&words).unwrap();
-        assert!(script.contains(&format!("terminal-wsl '{}'", STANDARD.encode(distro))));
+        assert!(ssh_command(distro).unwrap().ends_with(&format!("&&workbench.exe terminal-wsl {}\"", STANDARD.encode(distro))));
         assert!(ssh_command("Ubuntu\nDebian").is_err());
     }
 

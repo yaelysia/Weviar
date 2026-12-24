@@ -612,7 +612,10 @@ def verify_storage_helper(app, environment, root):
     request = {'op': 'upload', 'directory': True, 'folder': folder, 'target': folder + '/helper-check'}
     payload = (json.dumps(request) + '\n{"start":false}\n').encode()
     commands = [([str(launcher), '__storage-helper'], {**environment, 'PATH': ''})]
-    if not windows:
+    if windows:
+        wrapper = Path(__file__).resolve().parents[1] / 'terminal-prototype/src/peer_control/helper.cmd'
+        commands.append((wrapper.read_text(encoding='ascii').strip().replace('__OPERATION__', 'storage-helper'), environment))
+    else:
         commands.append(([str(home / 'storage-helper.sh')], {**environment, 'PATH': ''}))
     for argv, env in commands:
         result = subprocess.run(argv, cwd=root, env=env, timeout=20,

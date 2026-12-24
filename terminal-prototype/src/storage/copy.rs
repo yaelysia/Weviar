@@ -783,7 +783,7 @@ impl Runtime {
                     "StrictHostKeyChecking=yes".into(),
                     destination,
                 ]);
-                plan = json!({"op":op,"ssh":ssh,"endpoint":p.endpoint,"connection":p.connection,"platform":p.platform,"rclone":exe,"remote":dest.argument.split(':').next(),
+                plan = json!({"op":op,"ssh":ssh,"endpoint":p.endpoint,"connection":p.connection,"platform":p.platform,"native_helper":p.native_helper,"rclone":exe,"remote":dest.argument.split(':').next(),
                     "source":source.path,"folder":dest.path,"target":target.path,"directory":directory,
                     "sourceStat":{"IsDir":actual["IsDir"],"Size":actual["Size"],"ModTime":actual["ModTime"]}});
             }

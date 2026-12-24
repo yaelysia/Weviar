@@ -193,7 +193,7 @@ impl Session {
         }else{
             let (p,argv)=args.split_first().context("缺少 SSH 程序。")?;
             let mut launch=super::lifetime::Launch::new(folder,"helper",p,true)?;
-            launch.command().args(argv).arg(helper::helper_command(plan["platform"].as_str().unwrap_or("")));
+            launch.command().args(argv).arg(helper::helper_command(plan["platform"].as_str().unwrap_or(""),plan["native_helper"]==true));
             launch
         };
         launch.command().stdout(Stdio::piped());
@@ -427,7 +427,7 @@ pub(super) fn run(plan: &Value, folder: &Path, log: &mut File) -> Result<Option<
 }
 
 /// One authenticated recovery exchange; it never resends START or copy data.
-pub(super) fn recover(folder: &Path, args: &[String], expected: &Value) -> Result<()> {
+pub(super) fn recover(folder: &Path, args: &[String], expected: &Value, native_helper: bool) -> Result<()> {
     use crate::agent::transport::ChildGroup;
     let journal = folder.join("job.json");
     let job = crate::node::json_file(&journal)?;
@@ -436,7 +436,7 @@ pub(super) fn recover(folder: &Path, args: &[String], expected: &Value) -> Resul
     let (program, args) = args.split_first().context("缺少 SSH 程序。")?;
     let mut output = tempfile::tempfile()?;
     let mut command = std::process::Command::new(program);
-    command.args(args).arg(helper::helper_command(expected["platform"].as_str().unwrap_or("")))
+    command.args(args).arg(helper::helper_command(expected["platform"].as_str().unwrap_or(""),native_helper))
         .stdin(Stdio::piped()).stdout(output.try_clone()?).stderr(Stdio::null());
     let mut child = ChildGroup::spawn(&mut command)?;
     helper::send(child.inner().stdin.as_mut().unwrap(), &json!({"op":op,"nonce":expected["nonce"]}))?;

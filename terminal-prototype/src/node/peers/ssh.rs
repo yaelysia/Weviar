@@ -61,14 +61,7 @@ impl Peers {
     pub(in crate::node) fn terminal_rpc(&self,id:&str,user:&str,token:&str,platform:&str,payload:&Value,plan:Plan)->Result<Value> {
         use base64::{engine::general_purpose::STANDARD,Engine};
         let wrapper=match platform {
-            "windows"=>{
-                // Hand the SSH handles straight to the bounded native reader.
-                // PowerShell's Console.In.ReadToEnd can stall before the helper
-                // even starts on Windows OpenSSH.
-                let script=include_str!("terminal-rpc.ps1");
-                let bytes:Vec<u8>=script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-                format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",STANDARD.encode(bytes))
-            }
+            "windows"=>peer_control::windows_helper_command("terminal-rpc"),
             "linux"|"darwin"=>r#"exec "$HOME/.local/share/claude-workbench/bin/workbench" terminal-rpc"#.into(),
             _=>bail!("尚未识别执行设备平台；请先探测，或短命令使用 ssh 模式"),
         };

@@ -726,7 +726,7 @@ mod tests {
             fn device(&self)->Value {json!({"endpoint":self.local.endpoint,"name":"A3 executor fixture","platform":std::env::consts::OS})}
             fn peers(&self)->Result<Vec<Peer>> {
                 Ok(vec![Peer{endpoint:self.target.endpoint.clone(),name:"Android fixture".into(),
-                    platform:"android".into(),status:"online".into(),connection:self.connection.clone(),can_transfer:true,
+                    platform:"android".into(),status:"online".into(),connection:self.connection.clone(),can_transfer:true,native_helper:false,
                     mesh_member:Some(self.target.member.clone()),mesh_incarnation:Some(self.target.incarnation.clone())}])
             }
             fn ssh(&self,_:&str,_:&str)->Result<Vec<String>> {anyhow::bail!("native fixture does not use SSH")}

@@ -45,8 +45,11 @@ pub fn install(app: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn helper_command(platform: &str) -> String {
-    if platform == "windows" {
+/// `native` says that the receiving account's `workbench` starts the helper.
+pub(super) fn helper_command(platform: &str, native: bool) -> String {
+    if platform == "windows" && native {
+        crate::peer_control::windows_helper_command("storage-helper")
+    } else if platform == "windows" {
         use base64::Engine;
         let script = r#"$ErrorActionPreference='Stop';$b=Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $env:LOCALAPPDATA 'ClaudeWorkbench\storage-helper-v1.json')|ConvertFrom-Json;if(!$b.native){exit 1};$p=New-Object Diagnostics.ProcessStartInfo;$p.FileName=$b.native;$p.Arguments='__storage-helper';$p.UseShellExecute=$false;$c=[Diagnostics.Process]::Start($p);$c.WaitForExit();exit $c.ExitCode"#;
         format!(
@@ -61,6 +64,14 @@ pub(super) fn helper_command(platform: &str) -> String {
     } else {
         r#"exec "$HOME/.local/share/claude-workbench/storage-helper.sh""#.into()
     }
+}
+
+/// Run the installed node's helper on this process's streams.
+pub fn run_installed() -> io::Result<i32> {
+    let binding = crate::node::data_home().and_then(|home| crate::node::json_file(&home.join("storage-helper-v1.json")))
+        .map_err(io::Error::other)?;
+    let program = binding["native"].as_str().ok_or_else(|| io::Error::other("存储辅助程序尚未安装。"))?;
+    Ok(Command::new(program).arg("__storage-helper").status()?.code().unwrap_or(1))
 }
 
 pub(super) fn native_path(raw: &str) -> Result<PathBuf> {

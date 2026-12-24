@@ -21,6 +21,8 @@ pub struct Peer {
     pub status: String,
     pub connection: String,
     pub can_transfer: bool,
+    /// Its `workbench` command starts the storage helper.
+    pub native_helper: bool,
     pub mesh_member: Option<String>,
     pub mesh_incarnation: Option<String>,
 }
@@ -311,13 +313,16 @@ impl Runtime {
             if requests.len() == 2 { break; }
         }
         if requests.is_empty() || self.helper_recovery.swap(true,Ordering::AcqRel) { return; }
+        let native = host.peers().unwrap_or_default().into_iter().filter(|peer|peer.native_helper)
+            .map(|peer|peer.endpoint).collect::<Vec<_>>();
         let busy = Arc::clone(&self.helper_recovery);
         std::thread::spawn(move || {
             struct Reset(Arc<AtomicBool>);
             impl Drop for Reset { fn drop(&mut self) { self.0.store(false,Ordering::Release); } }
             let _reset = Reset(busy);
             for (folder,ssh,expected) in requests {
-                let _ = super::controller::recover(&folder, &ssh, &expected);
+                let native = native.iter().any(|endpoint|expected["endpoint"]==*endpoint);
+                let _ = super::controller::recover(&folder, &ssh, &expected, native);
                 let _ = receipt(&folder);
             }
         });

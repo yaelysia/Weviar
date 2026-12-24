@@ -8,9 +8,7 @@ use anyhow::{bail,ensure,Context,Result};
 use serde_json::{json,Value};
 use std::time::Duration;
 
-/// Repeatable short commands with a receipt, WSL and bash scripts, and waiting
-/// for a background command to end.
-pub(in crate::node::service) const COMMAND_V2: &str = "terminal.command.v2";
+pub(in crate::node::service) use crate::terminal_agent::COMMAND_V2;
 
 pub(super) struct Target {
     pub(super) id:String,

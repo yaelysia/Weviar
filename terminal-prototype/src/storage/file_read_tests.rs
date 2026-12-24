@@ -317,7 +317,7 @@ impl Fixture {
         let endpoint = "b".repeat(64);
         *self.host.peer.lock().unwrap() = Some(Peer { endpoint:endpoint.clone(), name:"peer".into(),
             platform:"linux".into(), status:"online".into(), connection:"generation-one".into(),
-            can_transfer:false, mesh_member:None, mesh_incarnation:None });
+            can_transfer:false, native_helper:false, mesh_member:None, mesh_incarnation:None });
         *self.host.account.lock().unwrap() = "alice".into();
         json!({"source":format!("peer/{endpoint}"),"path":"/notes.txt","connection":"generation-one"})
     }

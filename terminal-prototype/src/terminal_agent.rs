@@ -17,8 +17,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// 2: receipts for short commands, WSL and bash scripts, `background-wait`.
+/// 2: receipts for short commands, WSL and bash scripts, `background-wait`
+/// and, next to `terminal-rpc`, the `storage-helper` operation.
 pub const PROTOCOL: u32 = 2;
+/// Advertised by nodes whose installed helper answers with this protocol.
+pub(crate) const COMMAND_V2: &str = "terminal.command.v2";
 const MAX_OUTPUT: u64 = 65536;
 // The public MCP endpoint accepts up to 4 MiB of JSON. SSH adds Base64
 // framing and Windows PowerShell may append a transport CRLF.
@@ -88,8 +91,9 @@ fn shell(v: &Value) -> Result<Command> {
             // Read the user's UTF-8 script from a bounded anonymous input file
             // so Base64 expansion cannot reject a valid long command.
             let code=r#"$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $global:LASTEXITCODE=0; & ([ScriptBlock]::Create(([IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::UTF8)).ReadToEnd())); if (-not $?) { if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}; exit 1 }; exit $LASTEXITCODE"#;
-            let bytes:Vec<_>=code.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            cmd.args(["-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",&STANDARD.encode(bytes)]).stdin(input_file(script)?);
+            // Security software treats an encoded command as suspicious, and
+            // PowerShell reports its errors as CLIXML instead of text.
+            cmd.args(["-NoLogo","-NoProfile","-NonInteractive","-Command",code]).stdin(input_file(script)?);
             cmd
         }
         _ => bail!("目标系统不支持所选 Shell"),
@@ -601,5 +605,16 @@ mod tests {
             assert_eq!(value[format!("{stream}_bytes").as_str()],100000);
             assert_eq!(value[format!("{stream}_truncated").as_str()],true);
         }
+    }
+
+    /// PowerShell serializes its errors as CLIXML when it was started with an
+    /// encoded command. Agents then pay for markup instead of the message.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_reports_errors_as_text() {
+        let value=execute(&json!({"op":"run","command":"Write-Error 'plain 文本'; exit 3","timeout_seconds":30}),None).unwrap();
+        assert_eq!(value["exit_code"],3);
+        let stderr=value["stderr"].as_str().unwrap();
+        assert!(stderr.contains("plain 文本") && !stderr.contains("CLIXML"),"{stderr}");
     }
 }

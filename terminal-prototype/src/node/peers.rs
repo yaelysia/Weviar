@@ -838,6 +838,9 @@ impl Peers {
                     can_transfer: info["capabilities"]
                         .as_array()
                         .is_some_and(|caps| caps.iter().any(|s| s == "storage.peer-transfer.v1")),
+                    native_helper: info["capabilities"]
+                        .as_array()
+                        .is_some_and(|caps| caps.iter().any(|s| s == crate::terminal_agent::COMMAND_V2)),
                 }
             })
             .collect()
