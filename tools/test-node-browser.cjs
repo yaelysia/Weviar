@@ -84,26 +84,27 @@ async function main() {
         await cdp('Network.enable');
         const navigation = await cdp('Page.navigate', {url: origin + '/'});
         assert(!navigation.errorText, navigation.errorText);
+        const files = '#main-nav [data-key="storage"]';
         await waitFor('the homepage to display this node', () => evaluate(`
-            document.querySelector('#current-device')?.textContent === ${JSON.stringify(nodeName)} &&
+            document.querySelector('#host-name')?.textContent === ${JSON.stringify(nodeName)} &&
             document.querySelector('#current-device')?.dataset.tone === 'good' &&
             document.querySelector('#current-device')?.getClientRects().length > 0 &&
-            !!document.querySelector('#workspace-tabs [data-key="storage"] button')`));
-        await evaluate(`document.querySelector('#workspace-tabs [data-key="storage"] button').click()`);
-        const edit = '#storage-panes button[aria-label="编辑路径"]';
+            document.querySelector(${JSON.stringify(files)})?.getClientRects().length > 0`));
+        await evaluate(`document.querySelector(${JSON.stringify(files)}).click()`);
+        const edit = '#storage-panes .fx-path button[aria-label="输入路径"]';
         await waitFor('the storage page and its directory control', () => evaluate(`
             document.querySelector('#storage-view')?.hidden === false &&
             document.querySelector(${JSON.stringify(edit)})?.getClientRects().length > 0`));
         await evaluate(`(() => {
             document.querySelector(${JSON.stringify(edit)}).click();
-            const input = document.querySelector('#storage-panes input[aria-label="输入目录路径"]');
+            const input = document.querySelector('#storage-panes .fx-path input[aria-label="输入路径"]');
             input.value = ${JSON.stringify(directory)};
             input.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
         })()`);
         await waitFor('the fixture file in the requested directory', () => evaluate(`
             [...document.querySelectorAll('#storage-panes [data-path]')].some(row =>
                 row.dataset.path === ${JSON.stringify(path.join(directory, filename))} &&
-                row.querySelector('.name')?.textContent === ${JSON.stringify(filename)} && row.getClientRects().length > 0)`));
+                row.querySelector('.fx-name')?.textContent === ${JSON.stringify(filename)} && row.getClientRects().length > 0)`));
         assert.deepEqual(failures, [], 'The packaged page reported browser errors.');
         console.log('Packaged browser smoke passed: node information and local directory browsing.');
     } catch (error) {

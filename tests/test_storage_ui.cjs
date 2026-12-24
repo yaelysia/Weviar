@@ -761,7 +761,9 @@ async function exerciseSelection() {
     const drive = {id: 'remote/drive', kind: 'remote', name: '云盘', path: '', status: 'configured'};
     let names = ['a.txt', 'b.txt', 'c.txt', 'd.txt'], refuse = '', offline = false;
     const copies = [], jobs = [];
-    const file = (folder, name, i) => ({name, path: folder + '/' + name, directory: false, size: (i + 1) * 1024, type: 'txt', modified: '2026-12-22T23:48:01.5+08:00'});
+    // The file list shows browser-local time, even when the API sends a UTC timestamp.
+    const modified = new Date(2026, 11, 22, 23, 48, 1, 500).toISOString();
+    const file = (folder, name, i) => ({name, path: folder + '/' + name, directory: false, size: (i + 1) * 1024, type: 'txt', modified});
     window.fetch = async (url, options) => {
         let data;
         if (!options.body) data = {local: {name: '本机', platform: 'linux', capabilities: []}, csrf: 'fixture', peers: [], directory: [], storage_devices: [local]};

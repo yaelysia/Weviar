@@ -1078,7 +1078,8 @@ def verify(package, require_rclone=False, browser=False, smoke=False):
             devices = subprocess.run([str(cli), 'devices'], env=environment, capture_output=True, check=True, timeout=5)
             assert b'DEVICE ID' in devices.stdout
             html = verify_page_assets(opener, origin, app / 'app/web')
-            assert '织域更新' in html and '退出织域' in html
+            assert 'id="manage-batch"' in html and '>更新设备</button>' in html, 'Missing device update control'
+            assert 'id="mesh-leave"' in html and '>退出织域</button>' in html, 'Missing leave control'
             if browser:
                 # The SSE check renames the node; use its current state for the UI assertion.
                 with opener.open(origin + '/api/nodes', timeout=5) as response:
