@@ -2,6 +2,7 @@
 //! references point to existing command workers, storage jobs and management
 //! receipts. There is no second scheduler or copy of their state.
 use super::{identity,manage_read,manage_write,Node};
+use crate::node::service::notices;
 use crate::node::peers::{Lost,Plan};
 use crate::terminal_agent;
 use anyhow::{bail,ensure,Context,Result};
@@ -208,13 +209,8 @@ fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
         ensure!(a["shell"]!="ssh","原生 SSH 模式不支持 wsl_distribution");
         ensure!(target.command_v2,"目标设备需要更新后才能直接用 bash 或在 WSL 发行版中执行命令");
     }
-    let notice=op=="background-start" && a.get("notify_session").is_some();
-    if notice {
-        ensure!(target.command_v2,"目标设备需要更新后才能在任务结束时通知会话");
-        ensure!(a["notify_note"].as_str().unwrap_or("").chars().count()<=500,"notify_note 过长，请控制在 500 字内");
-        // An unknown session must fail before the command starts.
-        node.notice_session(&a["notify_session"])?;
-    }
+    let notice=op=="background-start" && notices::requested(node,a)?;
+    ensure!(!notice || target.command_v2,"目标设备需要更新后才能在任务结束时通知会话");
     if op=="run" {return run(node,&target,a);}
     if !target.local() && a.get("session_id").is_some() {
         ensure!(a["owner_account"].is_string(),"远端已存在的终端须携带原执行账户");
@@ -237,11 +233,8 @@ fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
         result["task"]=target.reference("command",&result["id"],None);
         result["operations"]=json!(["get","output","cancel"]);
         if notice && matches!(result["phase"].as_str(),Some("queued"|"running"|"unknown")) {
-            // The command is running either way. Report a lost notice as such.
-            match node.notices.add(node,&result["task"],a) {
-                Ok(())=>result["notify"]="registered".into(),
-                Err(e)=>result["notify_error"]=format!("任务已启动，未能登记完成通知：{e}").into(),
-            }
+            let command=notices::excerpt(a["command"].as_str().unwrap_or(""));
+            node.notices.register(node,&mut result,a,json!({"command":command}));
         }
     }
     Ok(result)

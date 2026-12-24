@@ -77,6 +77,7 @@ pub struct Node {
     resource_recovery: AtomicBool,
     dispatch_recovery: AtomicBool,
     notices: notices::Notices,
+    copies: copies::Copies,
     dispatch_checked: Mutex<Option<Instant>>,
     cloud_catalogs: cloud_route::Catalogs,
     distribution_jobs: update_distribution::Jobs,
@@ -226,6 +227,7 @@ impl Node {
             resource_recovery: false.into(),
             dispatch_recovery: false.into(),
             notices: notices::Notices::new(state.join("task-notices")),
+            copies: copies::Copies::new(state.join("copy-starts")),
             dispatch_checked: Mutex::new(None),
             cloud_catalogs: Default::default(),
             distribution_jobs: Default::default(),
@@ -542,6 +544,8 @@ impl Node {
         #[cfg(unix)]
         components::reap_terminal_launchers();
         self.ai_tick();
+        // Settle interrupted starts before their receipts can expire.
+        let _ = self.copies.maintain(self);
         self.notices.resume(self);
         self.storage.reap();
         self.distribution_jobs.reap(&self.state);
@@ -612,7 +616,7 @@ impl Node {
             !self.exit.load(Ordering::Acquire)
                 && !l.busy
                 && !self.transition(l, false)?
-                && !self.storage.copying()?,
+                && !self.copying()?,
             "节点正在更新、复制或变更接入。"
         );
         Ok(())
@@ -733,8 +737,8 @@ impl Node {
             "storage-cloud-route" => self.storage.cloud_owned_operation(self,&v["params"]),
             "storage-wsl-read" => self.wsl_owned_read(&v["params"]),
             "storage-copy" => self.dispatch_copy(v),
-            "storage-status" => self.dispatch_view(),
-            "storage-results" | "storage-cancel" => self.dispatch_access(op,v),
+            "storage-status" => self.with_starting_copies(self.dispatch_view()?),
+            "storage-results" | "storage-cancel" => match self.copy_access(v)? { None => self.dispatch_access(op,v), Some(reply) => Ok(reply) },
             "storage-transfer-prepare" | "storage-transfer-submit" | "storage-transfer-receipt" => self.dispatch_receive(op,&v["params"]),
             "storage-resource-reserve" => {
                 let p=&v["params"];
@@ -807,7 +811,7 @@ impl Node {
                 );
                 if op != "update-check" {
                     ensure!(
-                        !l.busy && !self.storage.copying()?,
+                        !l.busy && !self.copying()?,
                         "请等本机接入或复制操作结束后再更新。"
                     );
                 }
@@ -1096,6 +1100,14 @@ impl runtime::Host for Node {
         let info=entry["result"].get("node").filter(|v|v.is_object()).unwrap_or(&entry["last_node"]);
         Ok(info["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v=="storage.path-proof.v1")))
     }
+    fn connect_ahead(&self,endpoint:&str){
+        let (Some(node),id)=(self.this.upgrade(),endpoint.to_owned()) else{return;};
+        let Ok((generation,entry))=self.peers.pairing(&id) else{return;};
+        if self.peers.control_open(&id,entry["ssh_user"].as_str().unwrap_or(""),&generation){return;}
+        // A small read opens the shared channel. The request that needs it
+        // waits for this connection instead of starting its own afterwards.
+        thread::spawn(move||{let _=manage::invoke(node.as_ref(),&id,"task-management-list",&json!({}),&json!(generation));});
+    }
     fn resource_peer(&self,peer:&runtime::Peer,op:&str,params:&Value)->Result<Value>{
         manage::invoke(self,&peer.endpoint,op,params,&json!(peer.connection))
     }
@@ -1161,7 +1173,10 @@ impl manage::Host for Node {
     fn operate(&self, r: &Value) -> Result<Value> {
         Node::operate(self, r)
     }
-    fn owned_storage(&self,r:&Value)->Result<Value>{self.storage.operate(self,r)}
+    fn owned_storage(&self,r:&Value)->Result<Value>{
+        if r["action"]=="storage-status" {return self.with_starting_copies(self.storage.operate(self,r)?);}
+        match self.copy_access(r)? {None=>self.storage.operate(self,r),Some(reply)=>Ok(reply)}
+    }
     fn update_distributions(&self)->Value{self.distributions_snapshot()}
     fn terminal(&self, id: &str, a: &str, sid: &str) -> Result<Value> {
         Node::terminal(self, id, a, sid, None, None)
@@ -1189,7 +1204,7 @@ impl manage::Host for Node {
     }
     fn manage_flags(&self) -> Result<(bool, bool)> {
         let mut l = self.lifecycle.lock().unwrap();
-        Ok((self.transition(&mut l, false)?, self.storage.copying()?))
+        Ok((self.transition(&mut l, false)?, self.copying()?))
     }
     fn manage_peer(&self, id: &str) -> Result<Option<(Value, Value)>> {
         Ok(self.peers.pairing(id).ok().map(|(t, p)| (p, json!(t))))
@@ -1275,6 +1290,7 @@ mod wsl_storage;
 mod update_distribution;
 mod mcp;
 mod notices;
+mod copies;
 mod workspace_context;
 mod project_agents;
 mod membership;

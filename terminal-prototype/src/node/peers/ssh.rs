@@ -116,6 +116,10 @@ impl Peers {
             .map_err(|_| anyhow!("设备连接已变化。"))
     }
 
+    pub(in crate::node) fn control_open(&self, id: &str, user: &str, token: &str) -> bool {
+        self.channel(id, user, token).is_ok_and(|channel| channel.is_open())
+    }
+
     pub fn control(
         &self,
         id: &str,

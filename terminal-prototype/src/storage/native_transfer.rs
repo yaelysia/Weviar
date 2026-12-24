@@ -38,7 +38,10 @@ fn native_identity(member:&MemberRef,location:&Value)->Result<(String,String)> {
 pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<MemberRef>,dest_member:Option<MemberRef>)->Result<Value> {
     ensure!(source_member.is_some()!=dest_member.is_some(),"请选择手机与实际执行桌面之间的复制。");
     let directory=req["directory"].as_bool().context("请选择文件或目录。")?;
-    let id=match req["request_id"].as_str() {Some(id)=>{ensure!(token(id),"复制 request_id 必须为32位小写十六进制。");id.to_owned()},None=>rclone::token()?};
+    let id=match req["request_id"].as_str() {Some(id)=>{ensure!(token(id),"复制 request_id 必须为32位小写十六进制。");id.to_owned()},
+        None=>match req["assigned_id"].as_str() {Some(id)=>{ensure!(token(id),"复制任务编号无效。");id.to_owned()},None=>rclone::token()?}};
+    let stage=rt.starts.enter(&id);
+    stage.at("检查手机与桌面路径");
     let folder=rt.folder(); let job=folder.join(&id); let request=original(req);let request_fingerprint=fingerprint(req);
     let existing=rt.task_record(&id)?;
     if let Some(old)=&existing {
@@ -125,6 +128,7 @@ pub(super) fn start(rt:&Runtime,host:&impl Host,req:&Value,source_member:Option<
         let flags=ledger.flags(&cloud_scopes,&jobs,&folder,clock,
             if directory{None}else{source_stat["size"].as_u64()},&std::env::var("RCLONE_DISABLE").unwrap_or_default(),None)?;
         drop(ledger);
+        stage.check()?;
         rt.remove_history(&old)?;
         crate::node::private_directory(&job)?;
         if job.join("cancel").exists(){fs::remove_file(job.join("cancel"))?;}

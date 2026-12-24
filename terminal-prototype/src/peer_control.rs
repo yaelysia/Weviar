@@ -593,6 +593,12 @@ impl Channel {
         self.request_active(command, port, route, payload, start, timeout, windows_forward)
     }
 
+    /// Connected, or about to be.
+    pub(crate) fn is_open(&self) -> bool {
+        let state = lock(&self.state);
+        state.busy || state.transport.is_some()
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         lock(&self.state).closed
     }

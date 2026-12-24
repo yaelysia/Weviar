@@ -1615,6 +1615,23 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertIsInstance(results['entries'], list)
         self.assertTrue(self.mcp('cancel_transfer', {'owner_device': receipt['owner_device'], 'job': job})['accepted'])
 
+        self.serve_agent_component()
+        (directory / 'notice.bin').write_bytes(payload)
+        args.update(source={**bound, 'path': str(directory / 'notice.bin')}, notify_note='next step')
+        self.assertIn('error', self.mcp('copy_files', {**args, 'notify_session': 'unknown-session'}, error=True))
+        self.assertFalse((destination / 'notice.bin').exists())
+        receipt = self.mcp('copy_files', {**args, 'notify_session': 'synthetic-session'})
+        self.assertEqual(receipt.get('notify'), 'registered', receipt)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and any((self.state / 'task-notices').iterdir()):
+            time.sleep(.05)
+        claim = self.github_store.claim('fixture-session', 'synthetic-session')
+        event, = self.github_store.members(claim['seq'])
+        self.assertEqual({key: event[key] for key in ('purpose', 'phase', 'copy')},
+                         {'purpose': 'next step', 'phase': 'complete', 'copy': f'notice.bin → {destination}'})
+        self.assertEqual(event['task']['id'], receipt['job'])
+        self.assertEqual((destination / 'notice.bin').read_bytes(), payload)
+
         # A package-sized directory is otherwise eligible for the archive helper.
         # File-based local backend options must keep uploads on Rclone as well.
         upload = self.home / 'upload'

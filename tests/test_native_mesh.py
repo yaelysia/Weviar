@@ -800,8 +800,16 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             # This positive test proves dispatch with equivalent native and
             # SFTP creation modes; mismatched modes must still be rejected.
             a, b, c = (MeshNode(self, routes, ch, autostart=False, storage_umask=0o022) for ch in 'abc')
+            # Path proofs answer over the session that resolved the path. A new
+            # Rclone process per proof costs seconds on a distant connection.
+            proofs = Path(routes) / 'proof-processes.log'
+            wrapper = '\n'.join([
+                'import os, sys', 'args = sys.argv[1:]',
+                'if any(".wevia-resource-" in arg for arg in args):',
+                f'    with open({str(proofs)!r}, "a") as log: log.write(args[0] + "\\n")',
+                f'os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])']) + '\n'
             for node in (a, b, c):
-                node.start_storage(rclone)
+                node.start_storage(rclone, wrapper=wrapper)
             a.create_mesh(b, c)
 
             for left, right in ((a, b), (a, c), (c, b), (c, a)):
@@ -837,6 +845,7 @@ os.execv({str(rclone)!r}, [{str(rclone)!r}, *args])
             self.assertEqual(reply['job'], params['request_id'])
             self.assertEqual(a.op('storage-copy', **params)['job'], reply['job'])
             a.wait_for_dispatch(reply['job'])
+            self.assertFalse(proofs.exists(), proofs.exists() and proofs.read_text())
             self.assertEqual((destination / source.name).read_bytes(), content)
             self.assertTrue((c.state / 'storage-transfers' / reply['job'] / 'job.json').is_file())
             self.assertFalse((a.state / 'storage-transfers' / reply['job']).exists())

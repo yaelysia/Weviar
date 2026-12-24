@@ -43,6 +43,8 @@ pub trait Host {
     fn resource_path_proof(&self,_peer:&Peer)->Result<bool>{Ok(false)}
     fn resource_peer(&self,_peer:&Peer,_op:&str,_params:&Value)->Result<Value>{bail!("目标不支持受管资源占用。")}
     fn resource_member(&self)->Result<Option<super::reservation::MemberRef>>{Ok(None)}
+    /// Connect the channel of later resource requests while other checks run.
+    fn connect_ahead(&self,_endpoint:&str){}
     fn authorize_copy(
         &self,
         bindings: &[(String, String)],
@@ -60,6 +62,7 @@ pub struct Runtime {
     pub(super) sftp_paths: super::sftp_path::Pool,
     pub(super) browse_cache: Arc<super::browse::Cache>,
     pub(super) read_cache: super::file_read::Cache,
+    pub(crate) starts: Arc<super::starts::Starts>,
     pub(super) ledger: Mutex<cloud::Ledger>,
     remotes: Mutex<Option<(String, Instant, Vec<String>)>>,
     pub(super) cloud_revision: Mutex<Option<(String,String)>>,
@@ -203,6 +206,7 @@ impl Runtime {
             sftp_paths: Default::default(),
             browse_cache: Default::default(),
             read_cache: Default::default(),
+            starts: Default::default(),
             remotes: Mutex::new(None),
             cloud_revision: Mutex::new(None),
             capacities: Arc::default(),

@@ -202,6 +202,16 @@ impl Runtime {
         Ok(Endpoint{owner,native,wire,name:loc.name,object_id:v.get("object_id").filter(|v|!v.is_null()).cloned(),cloud:None,wsl:false})
     }
 
+    /// The copy reads its source through Rclone. Start that reader while the
+    /// path is still being verified; the result of this first look is not used.
+    pub(crate) fn dispatch_reader(&self,host:&impl Host,ep:&Endpoint)->Result<()>{
+        let peers=host.peers()?;
+        let peer=peers.iter().find(|p|p.endpoint==ep.owner.device&&p.mesh_incarnation.as_deref()==Some(ep.owner.incarnation.as_str())).context("执行端无法访问选定成员。")?;
+        let mut env=Env::new();
+        let loc=locations::resolve(self,host,&json!({"source":format!("peer/{}",peer.endpoint),"path":ep.wire,"connection":peer.connection}),&mut env,&[])?;
+        self.pooled_query(&self.program()?,&env,&loc,&loc.argument,"stat").map(drop)
+    }
+
     /// Rebind only to the current incarnation and pairing on this executor.
     /// The executor subsequently acquires its own resource grants in copy_impl.
     pub(crate) fn dispatch_location(&self,host:&impl Host,ep:&Endpoint,local:&MemberRef,write:bool)->Result<Value>{

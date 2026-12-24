@@ -674,7 +674,7 @@
   },
   {
     "id": "storage.transfer.start",
-    "description": "从 source 复制到 destination 目录，普通设备复制优先目标拉取、其次来源推送；云盘任务由凭据所属节点执行，不同节点云盘之间暂不支持直接复制。返回实际执行节点及任务 ID。仅新版远端派单接受 request_id 与 issued_at；重试必须使用同一编号、时间和选择，未知回执不得重新派发。Copy files.",
+    "description": "从 source 复制到 destination 目录，普通设备复制优先目标拉取、其次来源推送；云盘任务由凭据所属节点执行，不同节点云盘之间暂不支持直接复制。返回实际执行节点及任务 ID。45 秒内没检查完时返回 lifecycle=preparing 的任务，节点继续完成，结果用 get_task 查询。填 notify_session 时，复制结束后通知该 Claude 会话。仅新版远端派单接受 request_id 与 issued_at；重试必须使用同一编号、时间和选择，未知回执不得重新派发。Copy files.",
     "keywords": [
       "复制文件",
       "传输文件",
@@ -688,7 +688,7 @@
     ],
     "scope": "access_node",
     "direct_tool": "copy_files",
-    "summary": "复制到目录，返回执行节点和任务 ID。云盘由所属端执行，不跨节点云盘复制。结果未知时查原回执，勿重发。",
+    "summary": "复制到目录，返回执行节点和任务 ID，检查过久时先返回准备中的任务。大文件填 notify_session 等通知，不必轮询。云盘由所属端执行，不跨节点云盘复制。结果未知时查原任务，勿重发。",
     "read_only": false,
     "destructive": true,
     "schema": {
@@ -915,6 +915,15 @@
         "resume": {
           "type": "boolean",
           "description": "查询原任务和收据后，以相同编号和参数恢复原生任务"
+        },
+        "notify_session": {
+          "type": "string",
+          "description": "复制结束时通知的 Claude 会话 ID，要求同 start_background_command"
+        },
+        "notify_note": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "随通知送回的说明"
         }
       },
       "required": [

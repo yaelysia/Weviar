@@ -1,7 +1,7 @@
-//! Completion notices for background commands. The access node waits for the
-//! task on its owner and hands one message to the queue that already delivers
+//! Completion notices for background commands and copies. The access node waits
+//! for the task on its owner and hands one message to the queue that already delivers
 //! GitHub events to a Claude session. It survives restarts of either node.
-use super::{manage::Host, mcp, Node};
+use super::{dispatch::terminal_record, manage::Host, mcp, Node};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -17,6 +17,8 @@ const MAX_PENDING: usize = 64;
 /// One remote wait. A finished command is reported at once, a silent
 /// connection is noticed after this.
 const REMOTE_WAIT: u64 = 240;
+/// Copies are read from this node's own records, which follow the executor.
+const COPY_POLL: Duration = Duration::from_secs(2);
 /// Background commands end after at most seven days when they have a limit.
 const KEEP: u64 = 8 * 24 * 60 * 60;
 
@@ -31,11 +33,20 @@ fn now() -> u64 {
 }
 
 /// The first words of a script identify it well enough.
-fn excerpt(command: &str) -> String {
+pub(super) fn excerpt(command: &str) -> String {
     let line = command.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
     let mut text: String = line.chars().take(160).collect();
     if text.len() < command.trim().len() { text.push('…'); }
     text
+}
+
+/// Whether the caller wants a notice. An unknown session must fail before the
+/// task starts.
+pub(super) fn requested(node: &Node, args: &Value) -> Result<bool> {
+    if args.get("notify_session").is_none() { return Ok(false); }
+    ensure!(args["notify_note"].as_str().unwrap_or("").chars().count() <= 500, "notify_note 过长，请控制在 500 字内");
+    node.notice_session(&args["notify_session"])?;
+    Ok(true)
 }
 
 impl Notices {
@@ -58,8 +69,16 @@ impl Notices {
         *pending = Some(found);
     }
 
+    /// The task is running either way. Report a lost notice as such.
+    pub(super) fn register(&self, node: &Node, result: &mut Value, args: &Value, subject: Value) {
+        match self.add(node, &result["task"], args, subject) {
+            Ok(()) => result["notify"] = "registered".into(),
+            Err(e) => result["notify_error"] = format!("任务已启动，未能登记完成通知：{e}").into(),
+        }
+    }
+
     /// Registering the same task again keeps the first notice.
-    pub(super) fn add(&self, node: &Node, task: &Value, args: &Value) -> Result<()> {
+    fn add(&self, node: &Node, task: &Value, args: &Value, subject: Value) -> Result<()> {
         self.resume(node);
         let id = task["id"].as_str().context("任务缺少 ID")?.to_owned();
         let mut pending = self.pending.lock().unwrap();
@@ -69,7 +88,7 @@ impl Notices {
         crate::node::private_directory(&self.directory)?;
         let path = self.directory.join(format!("{id}.json"));
         crate::node::write_json(&path, &json!({"task":task,"session":args["notify_session"],"created":now(),
-            "command":excerpt(args["command"].as_str().unwrap_or("")),"note":args["notify_note"].as_str().unwrap_or("")}))?;
+            "subject":subject,"note":args["notify_note"].as_str().unwrap_or("")}))?;
         watch(node.this.clone(), path)?;
         pending.insert(id);
         Ok(())
@@ -133,6 +152,15 @@ fn stopping(node: &Node) -> bool {
 fn outcome(node: &Node, notice: &Value) -> Result<Option<Value>> {
     let task = &notice["task"];
     let age = now().saturating_sub(notice["created"].as_u64().unwrap_or(0));
+    if task["kind"] == "transfer" {
+        let record = match node.copy_record(task["id"].as_str().unwrap_or(""))? {
+            Some(row) if terminal_record(&row) => row,
+            _ if age > KEEP => json!({"phase":"unknown","error":"长时间没有确认结果，请查询原任务"}),
+            None => json!({"phase":"unknown","error":"找不到复制记录，请查询目标目录"}),
+            Some(_) => { thread::sleep(COPY_POLL); return Ok(None); }
+        };
+        return Ok(Some(copy_event(notice, &record, age)));
+    }
     let reply = match mcp::wait_command(node, task, REMOTE_WAIT) {
         Err(_) if age > KEEP => json!({"record":{"phase":"unknown","message":"长时间无法联系任务所在设备，请查询原任务"}}),
         // The submission can still be on its way.
@@ -146,11 +174,34 @@ fn outcome(node: &Node, notice: &Value) -> Result<Option<Value>> {
     Ok(Some(event(notice, &reply)))
 }
 
+fn opening(notice: &Value, record: &Value) -> Value {
+    let mut event = json!({"task":notice["task"],"phase":record["phase"]});
+    for (key, value) in notice["subject"].as_object().into_iter().flatten() { event[key] = value.clone(); }
+    event
+}
+
+/// The executor may have been chosen after the notice was registered.
+fn copy_event(notice: &Value, record: &Value, seconds: u64) -> Value {
+    let mut event = opening(notice, record);
+    event["seconds"] = seconds.into();
+    let owner = &record["task_owner"];
+    if owner.is_object() {
+        for (field, key) in [("owner_device","device"),("owner_account","account"),("owner_member","member"),("owner_incarnation","incarnation")] {
+            event["task"][field] = owner[key].clone();
+        }
+    }
+    for reason in [&record["failure"]["message"], &record["error"]] {
+        if reason.is_string() { event["error"] = reason.clone(); break; }
+    }
+    if record["lifecycle"] == "not_started" { event["not_started"] = true.into(); }
+    event
+}
+
 /// Everything a session usually asks for next: outcome, duration and the end
 /// of the output. The task reference leads to the rest.
 fn event(notice: &Value, reply: &Value) -> Value {
     let record = &reply["record"];
-    let mut event = json!({"task":notice["task"],"command":notice["command"],"phase":record["phase"]});
+    let mut event = opening(notice, record);
     for key in ["exit_code", "message"] {
         if !record[key].is_null() { event[key] = record[key].clone(); }
     }
@@ -179,11 +230,22 @@ mod tests {
 
     #[test]
     fn event_reports_the_outcome_without_empty_or_repeated_fields() {
-        let notice = json!({"task":{"id":"t"},"command":excerpt("\n  cargo test -j 4\necho done\n")});
+        let notice = json!({"task":{"id":"t"},"subject":{"command":excerpt("\n  cargo test -j 4\necho done\n")}});
         let reply = json!({"record":{"phase":"error","exit_code":101,"started":10.2,"finished":75.9,"cancel_requested":false},
             "stdout":{"tail":"tail","bytes":90000},"stderr":{"tail":"","bytes":0}});
         assert_eq!(event(&notice, &reply), json!({"task":{"id":"t"},"command":"cargo test -j 4…","phase":"error",
             "exit_code":101,"seconds":66,"stdout_tail":"tail","stdout_bytes":90000}));
         assert_eq!(excerpt("exit 0"), "exit 0");
+    }
+
+    #[test]
+    fn copy_event_names_the_executor_and_the_reason() {
+        let notice = json!({"task":{"id":"t","kind":"transfer","owner_device":"access","owner_account":"a"},"subject":{"copy":"a.bin → /dir"}});
+        let owner = json!({"device":"executor","account":"b","member":"m","incarnation":"i"});
+        assert_eq!(copy_event(&notice, &json!({"phase":"complete","task_owner":owner,"error":null}), 75),
+            json!({"task":{"id":"t","kind":"transfer","owner_device":"executor","owner_account":"b","owner_member":"m","owner_incarnation":"i"},
+                "copy":"a.bin → /dir","phase":"complete","seconds":75}));
+        let failed = copy_event(&notice, &json!({"phase":"error","lifecycle":"not_started","error":"目标不存在"}), 60);
+        assert_eq!((&failed["error"], &failed["not_started"], &failed["task"]), (&json!("目标不存在"), &json!(true), &notice["task"]));
     }
 }
