@@ -442,7 +442,7 @@ if '    HostName ' + {endpoint!r} not in config or '    User ' + owner not in co
                     "    request.seek(0)\n"
                     "    drop = Path(__file__).with_suffix('.drop')\n"
                     "    if drop.exists():  # the connection breaks after the request was executed\n"
-                    "        drop.unlink()\n"
+                    "        if not drop.stat().st_size: drop.unlink()\n"
                     "        subprocess.run([helper, 'terminal-rpc'], stdin=request, stdout=subprocess.DEVNULL, env=target_env)\n"
                     "        sys.exit(255)\n"
                     "    os.dup2(request.fileno(), 0)\n"
@@ -1429,6 +1429,19 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
                          {'phase': 'error', 'exit_code': 3, 'stdout': f"it's {target.home}"})
         self.assertFalse((self.home / 'ssh.drop').exists())
         self.assertEqual((target.home / 'runs').read_text(), 'run\n')
+        # Lose every reply including the retries. The receipt must still
+        # identify a single execution and support the advertised reads.
+        drop = self.home / 'ssh.drop'
+        drop.write_bytes(b'all')
+        try:
+            lost = self.mcp('run_command', {**remote, 'shell': 'bash', 'cwd': str(target.home), 'command': script})
+        finally:
+            drop.unlink(missing_ok=True)
+        self.assertEqual(lost['phase'], 'unknown')
+        recovered = self.mcp('get_task', {'task': lost['task']})
+        self.assertEqual(recovered['record']['exit_code'], 3)
+        self.assertEqual(recovered['operations'], ['get', 'output'])
+        self.assertEqual((target.home / 'runs').read_text(), 'run\nrun\n')
         self.assertIn('error', self.mcp('run_command', {'device': 'missing', 'command': 'exit 0'}, error=True))
 
         gate = 'while [ ! -f notice-release ]; do /bin/sleep .1; done; printf finished; exit 4'

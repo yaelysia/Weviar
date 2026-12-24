@@ -174,7 +174,7 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
     Ok(target)
 }
 pub(super) fn wrap(target:&Target,kind:&str,row:Value,category:Option<&str>)->Value {
-    let ops=if kind=="management" || (kind=="transfer" && !target.task_access) {json!(["get","output"])}
+    let ops=if kind=="management" || (kind=="transfer" && !target.task_access) || (kind=="command" && row["short"]==true) {json!(["get","output"])}
         else if kind=="codex" {json!(["get","output","cancel","respond"])}
         else{json!(["get","output","cancel"])};
     let streams=match kind {"command"=>json!(["stdout","stderr"]),"codex"=>json!(["result","events","stderr"]),"github"=>json!(["events"]),"transfer" if target.task_access=>json!(["results","log"]),_=>json!(["log"])};

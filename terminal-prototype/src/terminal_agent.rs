@@ -283,7 +283,7 @@ fn run_short(v:&Value)->Result<Value> {
     prune_runs(&root,&dir);
     let mut cmd=shell(v)?;
     node::write_json(&request,&spec)?;
-    let mut row=json!({"id":id,"phase":"running","created":now()});
+    let mut row=json!({"id":id,"phase":"running","created":now(),"short":true});
     node::write_json(&path,&row)?;
     let result=capture_short(&mut cmd,timeout,limit,||false);
     match &result {

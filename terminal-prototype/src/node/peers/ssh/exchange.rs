@@ -101,6 +101,11 @@ impl Peers {
             if transport && plan.repeatable && attempts.len() < if received { ATTEMPTS } else { 2 } {
                 next = Some(Instant::now() + RETRY);
             } else if !attempts.iter().any(|attempt| attempt.open) {
+                // An exhausted transport can lose every reply after execution,
+                // just like a deadline. Preserve the caller's receipt path.
+                if plan.acknowledged && (transport || received) {
+                    return Err(Lost { received }.into());
+                }
                 bail!("目标账户的 Workbench 结构化执行组件不可用或连接中断，请检查实际状态");
             }
         }
