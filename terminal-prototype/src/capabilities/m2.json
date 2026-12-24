@@ -1,7 +1,7 @@
 [
   {
     "id": "terminal.command.run",
-    "description": "执行短命令并返回退出码、分别的 stdout/stderr、字节数、截断和超时状态；默认 15 秒，最长 30 秒。Run a short command on the selected account.",
+    "description": "执行短命令并返回退出码与分别的 stdout/stderr；默认 15 秒，最长 30 秒。多行脚本和引号按原文传入，不需要 base64 或再包一层 Shell。结果省略空输出和未发生的截断，返回 task 时用 get_task 查询原命令。Run a short command on the selected account.",
     "keywords": [
       "运行命令",
       "远端执行",
@@ -18,7 +18,7 @@
       "terminal.command.v1"
     ],
     "direct_tool": "run_command",
-    "summary": "执行短命令，返回退出码、标准输出、错误、截断和超时状态。",
+    "summary": "执行短命令或多行脚本，可直接进入 WSL，返回退出码和输出。",
     "read_only": false,
     "destructive": true,
     "schema": {
@@ -28,10 +28,23 @@
           "enum": [
             "native",
             "sh",
+            "bash",
             "powershell",
             "ssh"
           ],
-          "description": "native：Unix /bin/sh、Windows PowerShell；sh/powershell 显式选择；ssh：仅远端原生 SSH 命令，不需要目标 helper、不可另传 cwd，超时/SSH 255 代表远端结果未知。"
+          "description": "native：Unix /bin/sh、Windows PowerShell、WSL 登录 bash；sh/bash/powershell 显式选择；ssh：仅远端原生 SSH 命令，不需要目标 helper、不可另传 cwd，超时/SSH 255 代表远端结果未知。"
+        },
+        "wsl_distribution": {
+          "type": "string",
+          "description": "在 Windows 设备的这个 WSL 发行版中执行，cwd 可填 Linux 绝对路径，默认为 Linux 主目录。"
+        },
+        "detail": {
+          "type": "string",
+          "enum": [
+            "brief",
+            "full"
+          ],
+          "description": "默认 brief；full 另含设备、账户、字节数等全部字段。"
         },
         "timeout_seconds": {
           "type": "integer",
@@ -273,7 +286,7 @@
   },
   {
     "id": "terminal.background.start",
-    "description": "在实际执行账户的独立持久进程服务启动后台命令；请求 ID 为任务 ID，重复相同请求不重跑。断开控制节点后继续运行，使用返回的 task 查询。Start durable command.",
+    "description": "在实际执行账户的独立持久进程服务启动后台命令；请求 ID 为任务 ID，重复相同请求不重跑。断开控制节点后继续运行。填 notify_session 时，命令结束后把退出码和输出末尾发给该 Claude 会话，不必轮询；否则用返回的 task 查询。Start durable command.",
     "keywords": [
       "后台命令",
       "后台执行",
@@ -299,9 +312,23 @@
           "enum": [
             "native",
             "sh",
+            "bash",
             "powershell"
           ],
-          "description": "native、sh 或 powershell。"
+          "description": "同 run_command，不含 ssh。"
+        },
+        "wsl_distribution": {
+          "type": "string",
+          "description": "在 Windows 设备的这个 WSL 发行版中执行，cwd 可填 Linux 绝对路径。"
+        },
+        "notify_session": {
+          "type": "string",
+          "description": "结束时通知的 Claude 会话 ID，须在当前接入节点上，本会话取环境变量 CLAUDE_CODE_SESSION_ID。会话停止时通知排队，不自动启动 Claude。"
+        },
+        "notify_note": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "随通知送回的说明，写明结束后做什么。"
         },
         "request_id": {
           "type": "string",

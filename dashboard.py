@@ -205,6 +205,37 @@ def submit_github_watch(route, arguments, *, expected_session=None):
     return github_events.Store(wb.STATE).submit(route, session, arguments, before_create=check_new_watch)
 
 
+def session_route(project, session):
+    session = sessions.validate_id(session)
+    route = sessions.resolve(project, session)
+    if not route:
+        # A terminal-only session may never have had a dashboard route.
+        # Verify the native log in this account and project before indexing it.
+        if (not wb.NODE_STATE or sessions.project_id(project)!=project
+                or not native_features.project_transcript(Path(wb.config(project)['workspace']),session)):
+            raise ValueError('当前项目找不到该原生会话，请核对项目和会话 ID')
+        route = sessions.create(project,session,fresh=False)
+    return route
+
+
+def notice_route(session):
+    """A session knows its own ID but not which project it is listed under."""
+    session = sessions.validate_id(session)
+    for rescan in (False, True):
+        if rescan:
+            wb.NATIVE_PROJECT_SCAN_AT = float('-inf')
+        projects = [row['id'] for row in wb.projects()]
+        for project in projects:
+            if route := sessions.runtime(project, session):
+                return route
+        for project in projects:
+            try:
+                return session_route(project, session)
+            except ValueError:
+                continue
+    raise ValueError(f'接入节点的当前账户中找不到会话 {session}。notify_session 须为此节点上 Claude 会话的 CLAUDE_CODE_SESSION_ID')
+
+
 def github_owner_operation(operation, arguments):
     store = github_events.Store(wb.STATE)
     if not isinstance(arguments, dict):
@@ -226,19 +257,18 @@ def github_owner_operation(operation, arguments):
         request_id = arguments.get('request_id')
         if not isinstance(session,str) or not isinstance(request_id,str) or not re.fullmatch('[a-f0-9]{32}',request_id):
             raise ValueError('请选择原生会话并提供监听提交 ID')
-        session = sessions.validate_id(session)
-        project = arguments.get('id')
-        route = sessions.resolve(project, session)
-        if not route:
-            # A terminal-only session may never have had a dashboard route.
-            # Verify the native log in this account and project before indexing it.
-            if (not wb.NODE_STATE or sessions.project_id(project)!=project
-                    or not native_features.project_transcript(Path(wb.config(project)['workspace']),session)):
-                raise ValueError('当前项目找不到该原生会话，请核对项目和会话 ID')
-            route = sessions.create(project,session,fresh=False)
+        route = session_route(arguments.get('id'), session)
         params = {k: v for k, v in arguments.items() if k not in ('id', 'session')}
         task = submit_github_watch(route, params, expected_session=session)
         return store.owner_status(task['taskId'])
+    if operation in ('task_session', 'task_notice'):
+        session = arguments.get('session')
+        route = notice_route(session)
+        if operation == 'task_notice':
+            event = arguments.get('event')
+            task = event.get('task') if isinstance(event, dict) else None
+            store.notify(route, session, task.get('id') if isinstance(task, dict) else None, arguments.get('note'), event)
+        return {'session': session}
     raise ValueError('未知监听操作')
 
 

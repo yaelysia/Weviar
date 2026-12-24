@@ -2,12 +2,13 @@
 //! metadata alone. Storage locations and remote management keep their
 //! distinct SSH-account semantics.
 use super::{manage, storage, Node};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 mod m1;
 mod m2;
+pub(super) use m2::COMMAND_V2;
 mod m3;
 mod m4;
 
@@ -194,6 +195,35 @@ mod tests {
     }
 
     #[test]
+    fn short_handles_expand_to_one_identity_or_are_refused() {
+        let (a,b,c) = ("a1".repeat(32),format!("a1a1a1a1{}","b".repeat(56)),"c".repeat(64));
+        let rows = [json!({"id":a,"name":"Desk","connection":"d".repeat(32)}),
+            json!({"id":b,"name":"Server","connection":format!("dddddddddddd{}","e".repeat(20))}),
+            json!({"id":c,"name":"server","connection":"f".repeat(32)})];
+        let expanded = |args:Value| { assert!(shortened(&args),"{args}"); let mut args=args; expand(&mut args,&rows).map(|_|args) };
+        assert_eq!(expanded(json!({"device":"desk","connection":"ffffffffffff","command":"device"})).unwrap(),
+            json!({"device":a,"connection":"f".repeat(32),"command":"device"}));
+        assert_eq!(expanded(json!({"task":{"owner_device":"cccccccc"},"source":{"source":"peer/Server","path":"peer/Desk"}})).unwrap(),
+            json!({"task":{"owner_device":c},"source":{"source":format!("peer/{b}"),"path":"peer/Desk"}}));
+        // An exact name wins over spelling; otherwise two matches are an error.
+        assert_eq!(expanded(json!({"device":"server"})).unwrap()["device"],c);
+        for unclear in ["SERVER","a1a1a1a1","missing"] {
+            assert!(expanded(json!({"device":unclear})).is_err(),"{unclear}");
+        }
+        // Old or unclear generations never become a current one.
+        for stale in ["0123456789ab","dddddddddddd"] {
+            assert_eq!(expanded(json!({"device":"Desk","connection":stale})).unwrap()["connection"],stale);
+        }
+        for whole in [json!({"device":"local"}),json!({"device":a,"connection":"d".repeat(32)}),
+            json!({"device":a,"connection":"stale"}),json!({"location":{"source":"local","path":"/"}})] {
+            assert!(!shortened(&whole),"{whole}");
+        }
+        let page = device_page(rows.to_vec(),&json!({"detail":"brief"}));
+        assert_eq!(page["devices"][0]["connection"],"dddddddddddd");
+        assert_eq!(page["devices"][0]["id"],a);
+    }
+
+    #[test]
     fn brief_directory_keeps_ambiguous_paths_native_references_and_cursor() {
         let mut page = json!({"next":{"native":"opaque"},"connection":"current","entries":[
             {"name":"same","directory":false,"object_id":"one","path_error":"ambiguous","path":"x","size":12},
@@ -337,6 +367,11 @@ fn device_page(mut rows:Vec<Value>, args:&Value) -> Value {
                     "id"|"name"|"platform"|"version"|"membership"|"local"|"paired"|
                     "connection"|"connection_state"|"reachable"|"ssh_account"|"checked_at"|"confirmed_at")
                     || (with_resources && field == "resources"));
+                // Every operation accepts this prefix of the same generation.
+                if let Some(short) = fields.get("connection").and_then(Value::as_str)
+                    .filter(|c| c.len()==32 && hex(c)).map(|c| c[..SHORT_CONNECTION].to_owned()) {
+                    fields.insert("connection".into(), short.into());
+                }
             } else if !with_resources {
                 fields.remove("resources");
             }
@@ -458,7 +493,81 @@ fn claude_panel_projects_chat_without_inline_media_or_component_settings() {
     assert!(!page.to_string().contains("private"));
 }
 
+/// Wait on the owner of a background command. The local owner is asked in short
+/// steps, so that a stopping node does not have to wait for the command.
+pub(super) fn wait_command(node:&Node, task:&Value, seconds:u64) -> Result<Value> {
+    ensure!(task["kind"]=="command" && task["owner_account"].is_string(),"任务引用无效");
+    let target = m2::select(node, task, "owner_device", false)?;
+    target.terminal(node, "background-wait", &json!({"id":task["id"],
+        "seconds":if target.local() {1} else {seconds}}))
+}
+
+/// Agents may name a device, or shorten its ID and connection. Everything below
+/// this point sees complete identities. An unclear handle is refused here.
+pub(super) fn resolve<'a>(node:&Node, args:&'a Value) -> Result<std::borrow::Cow<'a,Value>> {
+    if !shortened(args) { return Ok(std::borrow::Cow::Borrowed(args)); }
+    let rows = snapshot(node)?;
+    let mut args = args.clone();
+    expand(&mut args, &rows)?;
+    Ok(std::borrow::Cow::Owned(args))
+}
+const DEVICE_KEYS: [&str;4] = ["device","owner_device","executor_device","execution_device"];
+const NESTED_KEYS: [&str;4] = ["task","source","destination","location"];
+const SHORT_CONNECTION: usize = 12;
+fn hex(text:&str) -> bool { !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
+fn whole_device(text:&str) -> bool { text.is_empty() || text=="local" || (text.len()==64 && hex(text)) }
+fn part_connection(text:&str) -> bool { (8..32).contains(&text.len()) && hex(text) }
+fn shortened(args:&Value) -> bool {
+    args.as_object().is_some_and(|fields| fields.iter().any(|(key,value)| match (key.as_str(),value.as_str()) {
+        (key,Some(text)) if DEVICE_KEYS.contains(&key) => !whole_device(text),
+        ("connection"|"executor_connection",Some(text)) => part_connection(text),
+        ("source",Some(text)) => text.strip_prefix("peer/").is_some_and(|id| !whole_device(id)),
+        (key,None) if NESTED_KEYS.contains(&key) => shortened(value),
+        _ => false,
+    }))
+}
+fn expand(args:&mut Value, rows:&[Value]) -> Result<()> {
+    for (key,value) in args.as_object_mut().into_iter().flatten() {
+        let Some(text) = value.as_str().map(str::to_owned) else {
+            if NESTED_KEYS.contains(&key.as_str()) { expand(value,rows)?; }
+            continue;
+        };
+        if DEVICE_KEYS.contains(&key.as_str()) {
+            if !whole_device(&text) { *value = device_id(&text,rows)?.into(); }
+        } else if key=="source" {
+            if let Some(name) = text.strip_prefix("peer/").filter(|id| !whole_device(id)) {
+                *value = format!("peer/{}",device_id(name,rows)?).into();
+            }
+        } else if matches!(key.as_str(),"connection"|"executor_connection") && part_connection(&text) {
+            // An outdated prefix stays as it is and fails the usual check.
+            let mut found = rows.iter().filter_map(|row| row["connection"].as_str()).filter(|c| c.starts_with(&text));
+            if let (Some(whole),None) = (found.next(),found.next()) { *value = whole.into(); }
+        }
+    }
+    Ok(())
+}
+fn device_id<'a>(handle:&str, rows:&'a [Value]) -> Result<&'a str> {
+    let folded = handle.trim().to_lowercase();
+    let select = |test:&dyn Fn(&str,&str)->bool| rows.iter().filter(|row|
+        test(row["name"].as_str().unwrap_or(""),row["id"].as_str().unwrap_or(""))).collect::<Vec<_>>();
+    let mut found = select(&|name,_| name==handle);
+    if found.is_empty() { found = select(&|name,_| name.to_lowercase()==folded); }
+    if handle.len()>=8 && hex(handle) {
+        for row in select(&|_,id| id.starts_with(handle)) {
+            if !found.iter().any(|other| other["id"]==row["id"]) { found.push(row); }
+        }
+    }
+    match found.as_slice() {
+        [row] => row["id"].as_str().context("设备缺少 ID"),
+        [] => bail!("找不到设备 {handle}，请用 list_devices 核对名称或 ID"),
+        rows => bail!("{handle} 对应多台设备，请改用设备 ID：{}", rows.iter().map(|row|
+            format!("{}（{}）",row["id"].as_str().unwrap_or("").chars().take(12).collect::<String>(),
+                row["name"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("、")),
+    }
+}
+
 pub(super) fn invoke(node:&Node,id:&str,args:&Value) -> Result<Value> {
+    let args = &*resolve(node,args)?;
     if let Some((action, write)) = crate::capabilities::component_action(id) {
         let target = m2::select(node, args, "device", write)?;
         let mut params = args.as_object().context("组件参数无效")?.clone();

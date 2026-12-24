@@ -17,6 +17,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// 2: receipts for short commands, WSL and bash scripts, `background-wait`
+/// and, next to `terminal-rpc`, the `storage-helper` operation.
+pub const PROTOCOL: u32 = 2;
+/// Advertised by nodes whose installed helper answers with this protocol.
+pub(crate) const COMMAND_V2: &str = "terminal.command.v2";
 const MAX_OUTPUT: u64 = 65536;
 // The public MCP endpoint accepts up to 4 MiB of JSON. SSH adds Base64
 // framing and Windows PowerShell may append a transport CRLF.
@@ -45,14 +50,28 @@ fn cwd(v: &Value) -> Result<Option<PathBuf>> {
     ensure!(path.is_absolute() && path.is_dir(), "工作目录必须是执行账户可访问的绝对目录");
     Ok(Some(path))
 }
+fn input_file(text: &str) -> Result<File> {
+    let mut input=tempfile::tempfile()?;
+    input.write_all(text.as_bytes())?;
+    input.rewind()?;
+    Ok(input)
+}
 fn shell(v: &Value) -> Result<Command> {
     let script = string(v,"command")?;
     ensure!(!script.trim().is_empty() && script.len() <= 32768 && !script.contains('\0'), "命令为空或过长");
     let kind = v.get("shell").map(|s|s.as_str().context("Shell 类型无效")).transpose()?.unwrap_or("native");
+    if let Some(name) = v.get("wsl_distribution") {
+        let dir = v.get("cwd").map(|s|s.as_str().context("工作目录无效")).transpose()?;
+        let (mut cmd, launcher) = crate::terminal_shell::wsl_script(name.as_str().context("WSL 发行版名称无效")?, kind, dir, script)?;
+        cmd.stdin(input_file(&launcher)?).current_dir(std::env::home_dir().context("找不到执行账户主目录")?);
+        return Ok(cmd);
+    }
     let kind = if kind=="native" { if cfg!(windows) {"powershell"}else{"sh"} } else {kind};
     let mut cmd = match kind {
-        "sh" if !cfg!(windows) => {
-            let mut cmd=Command::new("/bin/sh");
+        "sh" | "bash" if !cfg!(windows) => {
+            // A service environment may have a minimal PATH.
+            let system=Path::new("/bin/bash");
+            let mut cmd=Command::new(if kind=="sh" {Path::new("/bin/sh")} else if system.is_file() {system} else {Path::new("bash")});
             cmd.args(["-c",script]).stdin(Stdio::null());
             cmd
         }
@@ -71,12 +90,10 @@ fn shell(v: &Value) -> Result<Command> {
             // Windows limits the entire command line to 32,767 UTF-16 units.
             // Read the user's UTF-8 script from a bounded anonymous input file
             // so Base64 expansion cannot reject a valid long command.
-            let mut input=tempfile::tempfile()?;
-            input.write_all(script.as_bytes())?;
-            input.rewind()?;
             let code=r#"$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $global:LASTEXITCODE=0; & ([ScriptBlock]::Create(([IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::UTF8)).ReadToEnd())); if (-not $?) { if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}; exit 1 }; exit $LASTEXITCODE"#;
-            let bytes:Vec<_>=code.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            cmd.args(["-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",&STANDARD.encode(bytes)]).stdin(input);
+            // Security software treats an encoded command as suspicious, and
+            // PowerShell reports its errors as CLIXML instead of text.
+            cmd.args(["-NoLogo","-NoProfile","-NonInteractive","-Command",code]).stdin(input_file(script)?);
             cmd
         }
         _ => bail!("目标系统不支持所选 Shell"),
@@ -146,12 +163,17 @@ pub(crate) fn page(file:&mut File, offset:u64, limit:u64, format:&str)->Result<V
     Ok(json!({"data":data,"encoding":if format=="base64"{"base64"}else{"utf-8-lossy"},
         "offset":offset,"next_offset":next,"bytes":bytes.len(),"size":size,"more":next<size}))
 }
-fn root()->Result<PathBuf> {
+/// Short commands keep their result this long. A reply lost on the way is
+/// fetched again under the same ID instead of running the command twice.
+const RUN_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+const TAIL: u64 = 2048;
+fn root()->Result<PathBuf> { store("command-jobs") }
+fn store(name:&str)->Result<PathBuf> {
     let home=terminal::home()?;
     node::private_directory(&home)?;
     #[cfg(unix)]
     terminal::check_directory(&home)?;
-    let root=home.join("command-jobs");
+    let root=home.join(name);
     node::private_directory(&root)?;
     #[cfg(unix)]
     terminal::check_directory(&root)?;
@@ -160,6 +182,15 @@ fn root()->Result<PathBuf> {
 fn job_dir(id:&str)->Result<PathBuf> {
     ensure!(hex(id,32),"后台任务 ID 无效");
     Ok(root()?.join(id))
+}
+/// Background jobs and short commands share one ID space for queries.
+fn find_job(id:&str)->Result<PathBuf> {
+    let dir=job_dir(id)?;
+    if !dir.is_dir() {
+        let short=store("command-runs")?.join(id);
+        if short.is_dir() {return Ok(short);}
+    }
+    Ok(dir)
 }
 fn active(v:&Value)->bool {
     matches!(v["phase"].as_str(),Some("queued"|"running"))
@@ -175,8 +206,10 @@ fn status_at(dir:&Path)->Result<Value> {
     if active(&v) && !held(&dir.join("submission.lock"))? && !held(&dir.join("runner.lock"))? {
         // The detached service is also the authority during worker startup.
         // A lost service/worker is not evidence of a successful or failed command.
-        let alive=terminal::client(&terminal::home()?,"process-status",string(&v,"worker_key")?)
-            .ok().and_then(|(_,b)|serde_json::from_slice::<Value>(&b).ok())
+        // A short command has no worker beyond the process holding its lock.
+        let home=terminal::home()?;
+        let alive=v["worker_key"].as_str().and_then(|key|terminal::client(&home,"process-status",key).ok())
+            .and_then(|(_,b)|serde_json::from_slice::<Value>(&b).ok())
             .is_some_and(|r|r["running"]==true);
         v=record(dir)?;
         if active(&v) && !alive && !held(&dir.join("runner.lock"))? && !held(&dir.join("submission.lock"))? {
@@ -214,6 +247,99 @@ pub(crate) fn managed_payload(dir:&Path,worker:&Path,args:&[&str])->Result<Strin
     let payload=fields.join("\0");
     ensure!(payload.len()<=terminal::MAX_FRAME,"后台执行环境过大");
     Ok(payload)
+}
+/// `receipt` makes the command repeatable: the same ID waits for the first run
+/// and returns its result, it never starts a second process. Callers send it as
+/// `run-once`, which a helper that ignores receipts refuses.
+fn run_short(v:&Value)->Result<Value> {
+    let timeout=number(v,"timeout_seconds",15,1,30)?;
+    let limit=number(v,"output_limit",32768,1,MAX_OUTPUT)?;
+    let Some(id)=v.get("receipt") else {return capture_short(&mut shell(v)?,timeout,limit,||false);};
+    let id=id.as_str().filter(|id|hex(id,32)).context("命令回执 ID 无效")?;
+    let root=store("command-runs")?;
+    let dir=root.join(id);
+    node::private_directory(&dir)?;
+    #[cfg(unix)]
+    terminal::check_directory(&dir)?;
+    let patience=Instant::now()+Duration::from_secs(timeout+5);
+    let runner=loop {
+        match lock(&dir.join("runner.lock")) {
+            Ok(guard)=>break guard,
+            Err(_) if Instant::now()<patience=>std::thread::sleep(Duration::from_millis(50)),
+            Err(_)=>return status_at(&dir),
+        }
+    };
+    let (request,path)=(dir.join("request.json"),dir.join("status.json"));
+    let mut spec=v.clone();
+    for key in ["op","receipt"] {spec.as_object_mut().context("命令参数无效")?.remove(key);}
+    if request.is_file() {
+        ensure!(node::json_file(&request)?==spec,"同一命令回执 ID 已用于不同命令");
+        // The record precedes the process. Without it nothing was started.
+        if path.is_file() {
+            drop(runner);
+            return status_at(&dir);
+        }
+    }
+    prune_runs(&root,&dir);
+    let mut cmd=shell(v)?;
+    node::write_json(&request,&spec)?;
+    let mut row=json!({"id":id,"phase":"running","created":now(),"short":true});
+    node::write_json(&path,&row)?;
+    let result=capture_short(&mut cmd,timeout,limit,||false);
+    match &result {
+        Ok(v)=>{
+            for (k,value) in v.as_object().unwrap() {row[k]=value.clone();}
+            for stream in ["stdout","stderr"] {
+                let _=fs::write(dir.join(format!("{stream}.log")),v[stream].as_str().unwrap_or(""));
+            }
+        }
+        Err(e)=>{row["phase"]="error".into();row["message"]=e.to_string().into();}
+    }
+    row["finished"]=now().into();
+    // The caller still gets a finished command's result when only its copy fails.
+    if let Err(e)=node::write_json(&path,&row) {eprintln!("Command receipt: {e}");}
+    result
+}
+fn prune_runs(root:&Path,current:&Path) {
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let old=entry.metadata().and_then(|m|m.modified()).ok()
+            .and_then(|at|at.elapsed().ok()).is_some_and(|age|age>RUN_KEEP);
+        if old && entry.path()!=current && hex(&entry.file_name().to_string_lossy(),32) {
+            let _=fs::remove_dir_all(entry.path());
+        }
+    }
+}
+/// Hold one request until the job ends, so that nobody has to poll for it.
+fn wait(v:&Value)->Result<Value> {
+    let dir=find_job(string(v,"id")?)?;
+    let end=Instant::now()+Duration::from_secs(number(v,"seconds",30,0,600)?);
+    if !dir.join("status.json").is_file() {return Ok(json!({"missing":true}));}
+    let status=loop {
+        // Checking the worker costs a service request; the record is a file.
+        let status=status_at(&dir)?;
+        if !active(&status) || Instant::now()>=end {break status;}
+        let check=end.min(Instant::now()+Duration::from_secs(5));
+        while Instant::now()<check && active(&record(&dir)?) {std::thread::sleep(Duration::from_millis(200));}
+    };
+    let mut result=json!({"record":status});
+    if !active(&result["record"]) {
+        for stream in ["stdout","stderr"] {result[stream]=tail(&dir.join(format!("{stream}.log")))?;}
+    }
+    Ok(result)
+}
+fn tail(path:&Path)->Result<Value> {
+    let mut file=match File::open(path) {
+        Ok(file)=>file,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(json!({"tail":"","bytes":0})),
+        Err(e)=>return Err(e.into()),
+    };
+    let size=file.metadata()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(TAIL)))?;
+    let mut bytes=Vec::new();
+    file.take(TAIL).read_to_end(&mut bytes)?;
+    // Do not begin inside a multibyte character.
+    let start=if size>TAIL {bytes.iter().take(3).take_while(|b|(**b&0xc0)==0x80).count()} else {0};
+    Ok(json!({"tail":String::from_utf8_lossy(&bytes[start..]),"bytes":size}))
 }
 fn start(v:&Value,worker:Option<&Path>)->Result<Value> {
     let id=string(v,"request_id")?;
@@ -322,7 +448,7 @@ fn list(v:&Value)->Result<Value> {
         "next_cursor":(offset+limit<total).then_some(offset+limit)}))
 }
 fn output(v:&Value)->Result<Value> {
-    let dir=job_dir(string(v,"id")?)?;
+    let dir=find_job(string(v,"id")?)?;
     let status=status_at(&dir)?;
     let stream=string(v,"stream")?;
     ensure!(matches!(stream,"stdout"|"stderr"),"请选择 stdout 或 stderr");
@@ -383,7 +509,7 @@ pub fn execute(v:&Value,worker_path:Option<&Path>)->Result<Value> {
     let op=string(v,"op")?;
     if op.starts_with("codex-") {return crate::agent::owned::execute(v,worker_path);}
     match op {
-        "run"=>capture_short(&mut shell(v)?,number(v,"timeout_seconds",15,1,30)?,number(v,"output_limit",32768,1,MAX_OUTPUT)?,||false),
+        "run"|"run-once"=>run_short(v),
         "session-shells"=>{
             let names=crate::terminal_shell::distributions();
             let persistent_wsl=!names.is_empty() && terminal::home().and_then(|dir|terminal::client(&dir,"wsl-features", ""))
@@ -398,7 +524,8 @@ pub fn execute(v:&Value,worker_path:Option<&Path>)->Result<Value> {
         "session-close"=>terminal_op(v,"close"),
         "background-start"=>start(v,worker_path),
         "background-list"=>list(v),
-        "background-get"=>status_at(&job_dir(string(v,"id")?)?),
+        "background-get"=>status_at(&find_job(string(v,"id")?)?),
+        "background-wait"=>wait(v),
         "background-output"=>output(v),
         "background-cancel"=>{
             let dir=job_dir(string(v,"id")?)?;
@@ -419,7 +546,13 @@ pub fn cli()->Result<()> {
     ensure!(data.len() as u64<=MAX_REQUEST,"终端请求过大");
     let decoded=STANDARD.decode(std::str::from_utf8(&data)?.trim())?;
     ensure!(decoded.len()<=MAX_RPC_JSON,"终端请求过大");
-    let request:Value=serde_json::from_slice(&decoded)?;
+    let mut request:Value=serde_json::from_slice(&decoded)?;
+    // An empty line tells the caller that its request arrived in full. Older
+    // callers do not ask for it, and the reply is trimmed either way.
+    if request.as_object_mut().and_then(|fields|fields.remove("ack")).is_some_and(|ack|ack==true) {
+        println!();
+        io::stdout().flush()?;
+    }
     let exe=env::current_exe()?;
     let reply=match execute(&request,Some(&exe)) {
         Ok(value)=>json!({"value":value}),
@@ -465,12 +598,23 @@ mod tests {
         // A long but valid script used to exceed the Windows command line
         // limit when the whole script was passed as UTF-16 Base64.
         let script=format!("{}{}", " ".repeat(24000), body);
-        let value=execute(&json!({"op":"run","command":script,"timeout_seconds":15,"output_limit":4}),None).unwrap();
+        let value=execute(&json!({"op":"run","command":script,"timeout_seconds":30,"output_limit":4}),None).unwrap();
         assert_eq!(value["exit_code"],7);
         for stream in ["stdout","stderr"] {
             assert_eq!(value[stream].as_str().unwrap().len(),4);
             assert_eq!(value[format!("{stream}_bytes").as_str()],100000);
             assert_eq!(value[format!("{stream}_truncated").as_str()],true);
         }
+    }
+
+    /// PowerShell serializes its errors as CLIXML when it was started with an
+    /// encoded command. Agents then pay for markup instead of the message.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_reports_errors_as_text() {
+        let value=execute(&json!({"op":"run","command":"Write-Error 'plain 文本' -ErrorAction Continue; exit 3","timeout_seconds":30}),None).unwrap();
+        assert_eq!(value["exit_code"],3);
+        let stderr=value["stderr"].as_str().unwrap();
+        assert!(stderr.contains("plain 文本") && !stderr.contains("CLIXML"),"{stderr}");
     }
 }

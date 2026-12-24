@@ -55,7 +55,7 @@
   },
   {
     "id": "event.github.watch",
-    "description": "为目标项目的 Claude 原生会话登记 GitHub Webhook 监听，无需打开控制台。once 返回下一条匹配事件，continuous 在指定窗口内逐条通知原会话。没有可投递终端时事件排队，不自动启动 Claude。使用 list_tasks/get_task/get_task_output/cancel_task 跟进。Register durable GitHub watch.",
+    "description": "为目标项目的 Claude 原生会话登记 GitHub Webhook 监听，无需打开控制台。once 返回下一条匹配事件，continuous 在指定窗口内通知原会话，会话忙时积压的事件合并为一条。没有可投递终端时事件排队，不自动启动 Claude。自己也会在该仓库发言时，用 ignore_authors 或 ignore_body_contains 排除自己。使用 list_tasks/get_task/get_task_output/cancel_task 跟进。Register durable GitHub watch.",
     "keywords": [
       "GitHub 监听",
       "PR 评论",
@@ -127,13 +127,31 @@
             "continuous"
           ],
           "default": "once",
-          "description": "once 等一次，continuous 在窗口内逐条投递"
+          "description": "once 等一次，continuous 在窗口内持续投递"
         },
         "timeout_seconds": {
           "type": "integer",
           "minimum": 1,
           "maximum": 9007199254740991,
           "description": "从登记起等待多少秒，默认3600。"
+        },
+        "ignore_authors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 20,
+          "description": "忽略这些 GitHub 登录名触发的事件，不分大小写。"
+        },
+        "ignore_body_contains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 20,
+          "description": "忽略本次评论、审查或新建正文包含任一文本的事件。与他人共用账号时，在自己发布的正文里加固定标记并填在这里。"
         },
         "purpose": {
           "type": "string",

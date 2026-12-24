@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 const MAX_SESSIONS: usize = 6;
 const IDLE: Duration = Duration::from_secs(120);
 
-// SFTP v3, as used by OpenSSH. REALPATH and bounded owner witness checks.
+// SFTP v3, as used by OpenSSH. REALPATH and the small files of a path proof.
 fn frame(input: &mut impl Write, payload: &[u8]) -> io::Result<()> {
     input.write_all(&(payload.len() as u32).to_be_bytes())?;
     input.write_all(payload)?;
@@ -156,9 +156,57 @@ fn witness(input: &mut impl Write, output: &mut impl Read, path: &str, expected:
     Some(answers == [Some(true); 3])
 }
 
+/// Create the answer to an owner's write challenge. An existing file is never
+/// touched. `false` means that no file of ours is left behind.
+fn place(input: &mut impl Write, output: &mut impl Read, path: &str, content: &[u8; 32],
+    serial: &mut u32) -> Option<bool> {
+    let first = serial.checked_add(1)?;
+    *serial = serial.checked_add(4)?;
+    let length = u32::try_from(path.len()).ok()?.to_be_bytes();
+    let mut open = vec![3]; // SSH_FXP_OPEN, WRITE | CREAT | EXCL, no attributes
+    open.extend(first.to_be_bytes());
+    open.extend(length);
+    open.extend(path.as_bytes());
+    open.extend(0x2au32.to_be_bytes());
+    open.extend(0u32.to_be_bytes());
+    frame(input, &open).ok()?;
+    let handle = reply(output)?;
+    if handle[1..5] != first.to_be_bytes() { return None; }
+    if handle[0] == 101 { return Some(false); }
+    if handle[0] != 102 { return None; }
+
+    let mut write = vec![6];
+    write.extend((first + 1).to_be_bytes());
+    write.extend(&handle[5..]);
+    write.extend(0u64.to_be_bytes());
+    write.extend(32u32.to_be_bytes());
+    write.extend(content);
+    frame(input, &write).ok()?;
+    let mut close = vec![4];
+    close.extend((first + 2).to_be_bytes());
+    close.extend(&handle[5..]);
+    frame(input, &close).ok()?;
+    let mut status = [None; 2];
+    for _ in 0..2 {
+        let packet = reply(output)?;
+        let slot = u32::from_be_bytes(packet[1..5].try_into().ok()?).checked_sub(first + 1)? as usize;
+        let item = status.get_mut(slot)?;
+        if packet[0] != 101 || item.is_some() { return None; }
+        *item = Some(packet.get(5..9)? == [0; 4]);
+    }
+    if status == [Some(true); 2] { return Some(true); }
+    let mut remove = vec![13];
+    remove.extend((first + 3).to_be_bytes());
+    remove.extend(length);
+    remove.extend(path.as_bytes());
+    frame(input, &remove).ok()?;
+    (reply(output)?[1..5] == (first + 3).to_be_bytes()).then_some(false)
+}
+
 enum Request {
     Paths(Vec<String>, mpsc::SyncSender<Option<Paths>>),
     Witness(String, [u8; 32], mpsc::SyncSender<Option<bool>>),
+    Place(String, [u8; 32], mpsc::SyncSender<Option<bool>>),
 }
 
 enum Outcome<T = Paths> { Complete(T), Failed, Busy }
@@ -191,6 +239,10 @@ impl Session {
                     }
                     Request::Witness(path, expected, response) => {
                         let result = witness(&mut input, &mut output, &path, &expected, &mut serial);
+                        if response.send(result).is_err() || result.is_none() { break; }
+                    }
+                    Request::Place(path, content, response) => {
+                        let result = place(&mut input, &mut output, &path, &content, &mut serial);
                         if response.send(result).is_err() || result.is_none() { break; }
                     }
                 }
@@ -365,9 +417,10 @@ impl Pool {
 
 impl Runtime {
     // Only use the original SFTP connection that just resolved this path.
-    // Missing or busy sessions leave the existing bounded Rclone read intact.
-    pub(super) fn check_witness(&self, loc: &super::locations::Location, env: &super::rclone::Env,
-        alias: &str, wire: &str, token: &str) -> Option<bool> {
+    // Missing or busy sessions leave the existing bounded Rclone path intact.
+    // The inner `None` means that the binding was replaced meanwhile.
+    fn proof(&self, loc: &super::locations::Location, env: &super::rclone::Env, alias: &str, wire: &str,
+        task: impl FnOnce(mpsc::SyncSender<Option<bool>>) -> Request) -> Option<Option<bool>> {
         let peer = loc.peer.as_ref()?;
         if !wire.starts_with('/') || wire.starts_with("//") || wire.len() > 32768
             || !wire.rsplit('/').next()?.strip_prefix(".wevia-resource-").is_some_and(super::dispatch_receipt::valid_id)
@@ -375,7 +428,6 @@ impl Runtime {
             || !super::copy::sftp_path(loc, &format!("{alias}:{wire}"), "").ok()?.1 {
             return None;
         }
-        let expected = token.as_bytes().try_into().ok()?;
         let ssh = env.get(&format!("RCLONE_CONFIG_{}_SSH", alias.to_ascii_uppercase()))?;
         let binding = self.peer_cache_key(peer, "sftp-realpath")?;
         let session = {
@@ -388,13 +440,13 @@ impl Runtime {
             entry.session.clone()
         };
         let deadline = Instant::now() + Duration::from_secs(crate::node::mesh_gateway::SSH_PROBE_TIMEOUT_SECS);
-        let outcome = session.exchange(deadline, |send| Request::Witness(wire.to_owned(), expected, send));
+        let outcome = session.exchange(deadline, task);
         let mut state = self.sftp_paths.0.lock().unwrap();
-        if !state.current(&peer.endpoint, &session) { return Some(false); }
+        if !state.current(&peer.endpoint, &session) { return Some(None); }
         match outcome {
-            Outcome::Complete(matched) => {
+            Outcome::Complete(answer) => {
                 state.entries.get_mut(&peer.endpoint)?.used = Instant::now();
-                Some(matched)
+                Some(Some(answer))
             }
             Outcome::Busy => None,
             Outcome::Failed => {
@@ -402,6 +454,21 @@ impl Runtime {
                 None
             }
         }
+    }
+
+    pub(super) fn check_witness(&self, loc: &super::locations::Location, env: &super::rclone::Env,
+        alias: &str, wire: &str, token: &str) -> Option<bool> {
+        let expected = token.as_bytes().try_into().ok()?;
+        self.proof(loc, env, alias, wire, |send| Request::Witness(wire.to_owned(), expected, send))
+            .map(|answer| answer.unwrap_or(false))
+    }
+
+    /// Answer the write challenge that belongs to a witness. Without a
+    /// confirmation the caller falls back to Rclone, which reports the reason.
+    pub(super) fn place_witness(&self, loc: &super::locations::Location, env: &super::rclone::Env,
+        alias: &str, wire: &str, content: &str) -> bool {
+        let Ok(bytes) = content.as_bytes().try_into() else { return false; };
+        self.proof(loc, env, alias, wire, |send| Request::Place(format!("{wire}.write"), bytes, send)) == Some(Some(true))
     }
 
     pub(super) fn resolve_sftp_paths(&self, peer: &Peer, ssh: &[String], paths: &[String]) -> Paths {
@@ -464,6 +531,47 @@ mod tests {
         assert_eq!(check(&expected[..31], true, 13), Some(false));
         assert_eq!(check(&expected, true, 9), None);
         assert_eq!(check(&expected, true, 12), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_answer_is_created_once_and_never_replaces_a_file() {
+        let Some(server) = ["/usr/lib/openssh/sftp-server", "/usr/libexec/sftp-server", "/usr/lib/ssh/sftp-server"]
+            .into_iter().find(|path| std::path::Path::new(path).is_file()) else { return };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("证明 file.write");
+        let mut child = Command::new(server).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (mut input, mut output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        initialize(&mut input, &mut output).unwrap();
+        let mut serial = 0;
+        let mut answer = |path: &std::path::Path, byte| place(&mut input, &mut output, path.to_str().unwrap(), &[byte; 32], &mut serial);
+        assert_eq!(answer(&path, b'a'), Some(true));
+        assert_eq!(answer(&path, b'b'), Some(false));
+        assert_eq!(std::fs::read(&path).unwrap(), [b'a'; 32]);
+        assert_eq!(answer(&temp.path().join("missing/file"), b'a'), Some(false));
+        // The session stays usable after a refusal.
+        assert_eq!(answer(&temp.path().join("next"), b'c'), Some(true));
+        drop(input);
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_answer_is_removed_before_the_fallback() {
+        let mut responses = Vec::new();
+        for (kind, id, field) in [(102u8, 1u32, 1u32), (101, 3, 0), (101, 2, 4), (101, 4, 0)] {
+            let mut packet = vec![kind];
+            packet.extend(id.to_be_bytes());
+            packet.extend(field.to_be_bytes());
+            if kind == 102 { packet.push(b'h'); }
+            frame(&mut responses, &packet).unwrap();
+        }
+        let mut sent = Vec::new();
+        assert_eq!(place(&mut sent, &mut responses.as_slice(), "/proof", &[b'a'; 32], &mut 0), Some(false));
+        let mut packets = sent.as_slice();
+        let kinds: Vec<u8> = std::iter::from_fn(|| reply(&mut packets).map(|packet| packet[0])).collect();
+        assert_eq!(kinds, [3, 6, 4, 13]);
+        // A connection lost after OPEN leaves the outcome open.
+        assert_eq!(place(&mut Vec::new(), &mut &responses[..14], "/proof", &[b'a'; 32], &mut 0), None);
     }
 
     #[test]

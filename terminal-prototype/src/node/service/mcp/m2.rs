@@ -2,9 +2,14 @@
 //! references point to existing command workers, storage jobs and management
 //! receipts. There is no second scheduler or copy of their state.
 use super::{identity,manage_read,manage_write,Node};
+use crate::node::service::notices;
+use crate::node::peers::{Lost,Plan};
 use crate::terminal_agent;
 use anyhow::{bail,ensure,Context,Result};
 use serde_json::{json,Value};
+use std::time::Duration;
+
+pub(in crate::node::service) use crate::terminal_agent::COMMAND_V2;
 
 pub(super) struct Target {
     pub(super) id:String,
@@ -14,6 +19,7 @@ pub(super) struct Target {
     task_access:bool,
     transfer_ref:bool,
     structured_terminal:bool,
+    command_v2:bool,
     wsl_terminal:bool,
     project_agent_mcp:bool,
     codex_control:bool,
@@ -54,7 +60,26 @@ impl Target {
             &json!(self.connection))
     }
 
-    fn local(&self)->bool {self.connection.is_none()}
+    fn plan(&self,op:&str,body:&Value)->Plan {
+        // MCP clients drop a call after 60 seconds and then know nothing about
+        // it. Leave time to connect, but report before that.
+        let seconds=match op {
+            "run"=>(body["timeout_seconds"].as_u64().unwrap_or(15)+22).min(50),
+            "background-wait"=>body["seconds"].as_u64().unwrap_or(0)+30,
+            _ if op.starts_with("codex-")=>65,
+            _=>50,
+        };
+        Plan {budget:Duration::from_secs(seconds),acknowledged:self.command_v2,
+            repeatable:match op {
+                "run"=>body["receipt"].is_string(),
+                // The request ID already makes a submission idempotent.
+                "background-start"|"background-get"|"background-list"|"background-output"|"background-wait"
+                    |"session-shells"|"session-list"|"session-read"|"codex-get"|"codex-list"|"codex-output"=>true,
+                _=>false,
+            }}
+    }
+
+    pub(super) fn local(&self)->bool {self.connection.is_none()}
     fn args(&self)->Value {json!({"device":self.id,"connection":self.connection})}
     pub(super) fn reference(&self,kind:&str,id:&Value,category:Option<&str>)->Value {
         let mut result=json!({"kind":kind,"id":id,"owner_device":self.id,"owner_account":self.account});
@@ -84,7 +109,7 @@ impl Target {
     pub(super) fn terminal(&self,node:&Node,op:&str,args:&Value)->Result<Value> {
         let mut body=args.clone();
         let map=body.as_object_mut().context("终端参数无效")?;
-        for field in ["device","connection","owner_account"] {map.remove(field);}
+        for field in ["device","connection","owner_account","detail","notify_session","notify_note"] {map.remove(field);}
         body["op"]=json!(op);
         if self.local() && matches!(op,"codex-sessions"|"codex-history") {
             crate::agent::node_read(&body,op=="codex-history")
@@ -102,7 +127,10 @@ impl Target {
             node.peers.terminal_raw(&self.id,&self.account,self.connection.as_deref().unwrap(),script,
                 body["timeout_seconds"].as_u64().unwrap_or(15),body["output_limit"].as_u64().unwrap_or(32768))
         } else {
-            node.peers.terminal_rpc(&self.id,&self.account,self.connection.as_deref().unwrap(),&self.platform,&body)
+            if self.command_v2 {body["ack"]=true.into();}
+            // The advertised protocol may be outdated right after a rollback.
+            if op=="run" && body["receipt"].is_string() {body["op"]="run-once".into();}
+            node.peers.terminal_rpc(&self.id,&self.account,self.connection.as_deref().unwrap(),&self.platform,&body,self.plan(op,&body))
         }
     }
 }
@@ -113,7 +141,7 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
     let target=if id=="local" || id==own {
         ensure!(args["connection"].is_null(),"本机目标不应携带远端连接代次");
         Target{id:own,account:node.owner.clone(),connection:None,platform:local["platform"].as_str().unwrap_or("").into(),
-            task_access:true,transfer_ref:true,structured_terminal:true,wsl_terminal:cfg!(windows),project_agent_mcp:true,codex_control:false}
+            task_access:true,transfer_ref:true,structured_terminal:true,command_v2:true,wsl_terminal:cfg!(windows),project_agent_mcp:true,codex_control:false}
     } else {
         let (generation,peer)=node.peers.pairing(id)?;
         if write || !args["connection"].is_null() {
@@ -124,6 +152,7 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
         let advertises=|name:&str| reported["capabilities"].as_array().is_some_and(|caps|caps.iter().any(|v|v==name));
         Target{id:id.into(),account,connection:Some(generation),platform:reported["platform"].as_str().unwrap_or("").into(),
             task_access:advertises("node.task-access.v1"),transfer_ref:advertises("storage.task-ref.v1"),structured_terminal:advertises("terminal.command.v1"),
+            command_v2:advertises(COMMAND_V2),
             wsl_terminal:advertises(crate::terminal_shell::WSL_CAPABILITY),
             codex_control:reported["control_version"]==1 && advertises("node.management.v1") &&
                 advertises("agent.codex.control.v1"),
@@ -145,7 +174,7 @@ pub(super) fn select(node:&Node,args:&Value,key:&str,write:bool)->Result<Target>
     Ok(target)
 }
 pub(super) fn wrap(target:&Target,kind:&str,row:Value,category:Option<&str>)->Value {
-    let ops=if kind=="management" || (kind=="transfer" && !target.task_access) {json!(["get","output"])}
+    let ops=if kind=="management" || (kind=="transfer" && !target.task_access) || (kind=="command" && row["short"]==true) {json!(["get","output"])}
         else if kind=="codex" {json!(["get","output","cancel","respond"])}
         else{json!(["get","output","cancel"])};
     let streams=match kind {"command"=>json!(["stdout","stderr"]),"codex"=>json!(["result","events","stderr"]),"github"=>json!(["events"]),"transfer" if target.task_access=>json!(["results","log"]),_=>json!(["log"])};
@@ -176,6 +205,13 @@ fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
     if op=="session-create" && a.get("wsl_distribution").is_some() {
         ensure!(target.wsl_terminal,"目标设备尚未提供 WSL 终端选择。");
     }
+    if matches!(op,"run"|"background-start") && (a.get("wsl_distribution").is_some() || a["shell"]=="bash") {
+        ensure!(a["shell"]!="ssh","原生 SSH 模式不支持 wsl_distribution");
+        ensure!(target.command_v2,"目标设备需要更新后才能直接用 bash 或在 WSL 发行版中执行命令");
+    }
+    let notice=op=="background-start" && notices::requested(node,a)?;
+    ensure!(!notice || target.command_v2,"目标设备需要更新后才能在任务结束时通知会话");
+    if op=="run" {return run(node,&target,a);}
     if !target.local() && a.get("session_id").is_some() {
         ensure!(a["owner_account"].is_string(),"远端已存在的终端须携带原执行账户");
     }
@@ -196,8 +232,60 @@ fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
     if op=="background-start" {
         result["task"]=target.reference("command",&result["id"],None);
         result["operations"]=json!(["get","output","cancel"]);
+        // A short job can finish before the start reply arrives. Its final
+        // record is still readable and the session queue deduplicates retries.
+        if notice {
+            let command=notices::excerpt(a["command"].as_str().unwrap_or(""));
+            node.notices.register(node,&mut result,a,json!({"command":command}));
+        }
     }
     Ok(result)
+}
+/// A reply that got lost leaves a task reference, not a guess.
+fn run(node:&Node,target:&Target,a:&Value)->Result<Value> {
+    let mut body=a.clone();
+    let receipt=target.command_v2 && !target.local() && a["shell"]!="ssh";
+    if receipt {
+        let mut id=[0u8;16];
+        getrandom::getrandom(&mut id).map_err(|e|anyhow::anyhow!("{e}"))?;
+        body["receipt"]=id.iter().map(|b|format!("{b:02x}")).collect::<String>().into();
+    }
+    let mut result=match target.terminal(node,"run",&body) {
+        Err(error) if receipt && error.is::<Lost>()=>{
+            let received=error.downcast_ref::<Lost>().is_some_and(|lost|lost.received);
+            json!({"phase":"unknown","exit_code":null,"success":null,"remote_may_continue":true,"message":if received
+                {"目标设备已收到命令，尚未收到结果。用 get_task 查询此任务，不要重新执行。"}
+                else {"未确认目标设备收到命令。用 get_task 查询此任务。暂时找不到记录也不能排除命令仍在途中，请勿重复执行。"}})
+        }
+        other=>other?,
+    };
+    // A repeated request finds the recorded reason instead of the first error.
+    if let (true,Some(message))=(result["phase"]=="error" && result["exit_code"].is_null(),result["message"].as_str()) {bail!("{message}");}
+    if receipt && matches!(result["phase"].as_str(),Some("unknown"|"running")) {
+        result["task"]=target.reference("command",&body["receipt"],None);
+    }
+    if a["detail"]!="full" {return Ok(brief(&result));}
+    result["device"]=json!(target.id);
+    result["owner_account"]=json!(target.account);
+    if let Some(c)=&target.connection {result["connection"]=json!(c);}
+    Ok(result)
+}
+/// Absent fields mean: no exit code, empty output, nothing truncated.
+fn brief(full:&Value)->Value {
+    let mut result=json!({"phase":full["phase"]});
+    for key in ["exit_code","message","task","remote_may_continue"] {
+        if !full[key].is_null() {result[key]=full[key].clone();}
+    }
+    for stream in ["stdout","stderr"] {
+        if full[stream].as_str().is_some_and(|text|!text.is_empty()) {result[stream]=full[stream].clone();}
+        let truncated=format!("{stream}_truncated");
+        if full[&truncated]==true {
+            let bytes=format!("{stream}_bytes");
+            result[&bytes]=full[&bytes].clone();
+            result[truncated]=true.into();
+        }
+    }
+    result
 }
 fn management_row(node:&Node,target:&Target,id:&Value,category:&str)->Result<Value> {
     ensure!(matches!(category,"codex"|"claude-code"|"power"),"未知管理任务类别");
@@ -343,7 +431,7 @@ mod project_protocol_tests {
     #[test]
     fn project_operations_require_the_new_remote_protocol_without_affecting_task_references() {
         let mut target=Target{id:"remote".into(),account:"owner".into(),connection:Some("generation".into()),
-            platform:"linux".into(),task_access:true,transfer_ref:true,structured_terminal:true,wsl_terminal:false,project_agent_mcp:false,codex_control:false};
+            platform:"linux".into(),task_access:true,transfer_ref:true,structured_terminal:true,command_v2:true,wsl_terminal:false,project_agent_mcp:false,codex_control:false};
         assert!(target.require_project_protocol().unwrap_err().to_string().contains("更新目标节点"));
         // Existing owner tasks on older nodes keep their ordinary reference
         // contract; the protocol gate is only in project_management.

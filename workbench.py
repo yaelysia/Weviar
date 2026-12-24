@@ -958,9 +958,9 @@ def offer_github_event(route):
     event = store.claim(route, state_now['session_id'])
     if not event:
         return
-    seq = event.pop('seq')
+    seq = event['seq']
     identifier = github_events.message_id(event)
-    text = github_events.notification(event)
+    text = github_events.notification(store.members(seq))
     message = {'id': identifier, 'text': text, 'at': now(), 'origin': 'github_event', 'message_mode': 'queue',
                'expected_session_id': state_now['session_id']}
     receipt = rpc(route, 'message', message=message)

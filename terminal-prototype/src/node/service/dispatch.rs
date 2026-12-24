@@ -33,7 +33,25 @@ fn task(s:&Submission)->Value{
         "owner_member":s.executor.member,"owner_incarnation":s.executor.incarnation})
 }
 
-fn terminal_record(v:&Value)->bool{
+fn dispatched(mut row:Value)->Result<(Submission,Value)>{
+    let request=row.get_mut("request").context("派单回执缺少请求。")?.take();
+    let s:Submission=serde_json::from_value(request)?;
+    let mut record=row.get_mut("result").and_then(|result|result.get_mut("record"))
+        .map(Value::take).unwrap_or_default();
+    if !record.is_object(){
+        record=json!({"id":s.request_id,"name":s.source.name,"created":s.issued_at,
+            "directory":s.directory,"phase":if row["phase"]=="rejected"{"error"}else{"running"},
+            "lifecycle":"dispatch_pending","error":row["result"]["error"]});
+    }
+    record["dispatch_phase"]=row["phase"].clone();
+    if !terminal_record(&record)&&(row["result"]["stale"]==true||row["phase"]=="unknown"||row["phase"]=="pending"){
+        record["lifecycle"]=json!("unknown");
+        record["lifecycle_error"]=json!("远端回执尚未确认，保留任务编号以核实实际执行状态。");
+    }
+    Ok((s,record))
+}
+
+pub(super) fn terminal_record(v:&Value)->bool{
     matches!(v["phase"].as_str(),Some("complete"|"error"|"cancelled"))
 }
 
@@ -136,8 +154,9 @@ impl Node {
         let supplied=v.get("request_id").filter(|v|!v.is_null());
         let id=match supplied{
             Some(v)=>v.as_str().filter(|s|receipts::valid_id(s)).context("派单 request_id 无效。")?.to_owned(),
-            None=>storage::rclone::token()?
+            None=>match v["assigned_id"].as_str(){Some(id) if receipts::valid_id(id)=>id.to_owned(),_=>storage::rclone::token()?}
         };
+        let stage=self.storage.starts.enter(&id);
         let issued=if supplied.is_some(){receipts::issued_at(v)?}else{receipts::clock()};
         if supplied.is_some(){
             let prior=Journal::open(&self.state,true)?.get(&id)?;
@@ -173,10 +192,21 @@ impl Node {
         if let (Some(a),Some(b))=(&owned_source,&owned_destination){
             ensure!(a.owner==b.owner,"两个位置需要由不同节点执行，无法直接复制。");
         }
+        stage.at("确认两端路径");
+        for id in &peer_ids{storage::runtime::Host::connect_ahead(self,id);}
         let selected=(||->Result<(Endpoint,Endpoint)>{
-            let from=match owned_source{Some(ep)=>ep,None=>self.storage.dispatch_endpoint(self,&v["source"],false,&origin)?};
-            let to=match owned_destination{Some(ep)=>ep,None=>self.storage.dispatch_endpoint(self,&v["destination"],true,&origin)?};
-            Ok((from,to))
+            let from=||match owned_source{Some(ep)=>Ok(ep),None=>self.storage.dispatch_endpoint(self,&v["source"],false,&origin)};
+            let to=||match owned_destination{Some(ep)=>Ok(ep),None=>self.storage.dispatch_endpoint(self,&v["destination"],true,&origin)};
+            // Two devices answer independently. One device has one session.
+            if peer_ids.len()==2 && peer_ids[0]!=peer_ids[1]{
+                return thread::scope(|scope|{
+                    let to=scope.spawn(to);
+                    let from=from();
+                    let to=to.join().map_err(|_|anyhow::anyhow!("路径检查失败。"))?;
+                    Ok((from?,to?))
+                });
+            }
+            Ok((from()?,to()?))
         })();
         let (from,to)=match selected{
             Ok(pair)=>pair,
@@ -212,12 +242,15 @@ impl Node {
             let s=Submission{request_id:id.clone(),issued_at:issued,origin:origin.clone(),executor:executor.clone(),
                 source:from.clone(),destination:to.clone(),directory,selection:selection(v)};
             let envelope=serde_json::to_value(&s)?;
+            stage.at("询问执行节点");
             let prepare=self.dispatch_rpc(executor,"transfer-prepare",&json!({"submission":envelope}));
             match prepare{
                 Ok(r) if r["ready"]==true=>(),
                 Ok(r)=>{failures.push(r["error"].as_str().unwrap_or("执行端未就绪。").to_owned());continue;}
                 Err(e)=>{failures.push(e.to_string());continue;}
             }
+            stage.check()?;
+            stage.at("提交任务");
             let (row,new)=Journal::open(&self.state,true)?.begin(&envelope,receipts::clock())?;
             if !new{return Ok(self.dispatch_result(&s,&row));}
             return self.submit_dispatch(&s,&envelope);
@@ -256,6 +289,23 @@ impl Node {
         drop(journal);
         if row["phase"]!="rejected"{self.invalidate_dispatch(s);}
         return Ok(self.dispatch_result(s,&row));
+    }
+
+    /// The checks of an executor need up to three connections to the other
+    /// device. Open them together, not each in front of its first use.
+    fn dispatch_connect(&self,s:&Submission){
+        if MemberRef::local(&self.state).ok().as_ref()!=Some(&s.executor)||s.origin.check(&self.state).is_err(){return;}
+        for endpoint in [&s.source,&s.destination]{
+            if endpoint.owner!=s.executor&&endpoint.owner.check(&self.state).is_ok(){
+                storage::runtime::Host::connect_ahead(self,&endpoint.owner.device);
+            }
+        }
+        if s.source.owner!=s.executor&&s.source.cloud.is_none()&&!s.source.wsl{
+            if let Some(node)=self.this.upgrade(){
+                let source=s.source.clone();
+                thread::spawn(move||{let _=node.storage.dispatch_reader(node.as_ref(),&source);});
+            }
+        }
     }
 
     fn dispatch_validate(&self,s:&Submission)->Result<Value>{
@@ -300,6 +350,7 @@ impl Node {
         }
         let s:Submission=serde_json::from_value(p["submission"].clone())?;
         if op=="storage-transfer-prepare"{
+            self.dispatch_connect(&s);
             self.dispatch_validate(&s)?;
             return Ok(json!({"ready":true}));
         }
@@ -392,29 +443,26 @@ impl Node {
         let mut finished=0;
         let peers=self.peers.storage_peers();
         let rows = Journal::open(&self.state,true)?.rows()?;
-        for mut row in rows {
-            let request = row.get_mut("request").context("派单回执缺少请求。")?.take();
-            let s: Submission = serde_json::from_value(request)?;
-            let mut record=row.get_mut("result").and_then(|result| result.get_mut("record"))
-                .map(Value::take).unwrap_or_default();
-            if !record.is_object(){
-                record=json!({"id":s.request_id,"name":s.source.name,"created":s.issued_at,
-                    "directory":s.directory,"phase":if row["phase"]=="rejected"{"error"}else{"running"},
-                    "lifecycle":"dispatch_pending","error":row["result"]["error"]});
-            }
+        for row in rows {
+            let (s,mut record)=dispatched(row)?;
             if terminal_record(&record){finished+=1;if finished>12{continue;}}
             self.project_dispatch(&s,&mut record);
             record["owner_device"]=json!(s.executor.device);
             record["owner"]=serde_json::to_value(&s.executor)?;
             record["owner_name"]=json!(peers.iter().find(|p|p.endpoint==s.executor.device).map(|p|p.name.clone()).unwrap_or_else(||s.executor.device.chars().take(8).collect()));
-            record["dispatch_phase"]=row["phase"].clone();
-            if !terminal_record(&record)&&(row["result"]["stale"]==true||row["phase"]=="unknown"||row["phase"]=="pending"){
-                record["lifecycle"]=json!("unknown");
-                record["lifecycle_error"]=json!("远端回执尚未确认，保留任务编号以核实实际执行状态。");
-            }
             jobs.push(record);
         }
         Ok(status)
+    }
+
+    /// The last known state of a copy that this node handed to another one.
+    pub(super) fn dispatched_copy(&self,id:&str)->Result<Option<Value>>{
+        if !self.state.join("storage-dispatch-out").is_dir(){return Ok(None);}
+        let Some(row)=Journal::open(&self.state,true)?.get(id)? else{return Ok(None);};
+        let (s,mut record)=dispatched(row)?;
+        self.project_dispatch(&s,&mut record);
+        record["task_owner"]=serde_json::to_value(&s.executor)?;
+        Ok(Some(record))
     }
 
     pub(super) fn dispatch_access(&self,op:&str,v:&Value)->Result<Value>{

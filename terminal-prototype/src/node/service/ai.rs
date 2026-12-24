@@ -273,7 +273,7 @@ impl Host for PanelHost {
     fn preflight(&self, name: &str, args: &Value) -> Result<()> {
         let row = self.operation(name, args).context("未知操作")?;
         let id = row["id"].as_str().context("能力 ID 无效")?;
-        let params = &args["arguments"];
+        let params = &*mcp::resolve(&self.node, &args["arguments"])?;
         if args["follow_task"] == true {
             ensure!(
                 self.events && self.allowed_read("task.record.get"),
@@ -316,7 +316,7 @@ impl Host for PanelHost {
         if self.validate().is_err() || self.mode(lookup("task.record.get")?) != Access::Read {
             return None;
         }
-        let p = &args["arguments"];
+        let p = &*mcp::resolve(&self.node, &args["arguments"]).ok()?;
         let request = p["request_id"].as_str()?;
         let (kind, id) = match self.operation(name, args)?["id"].as_str()? {
             "agent.codex.submit" => ("codex", format!("codex_{request}")),

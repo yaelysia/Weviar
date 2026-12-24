@@ -132,6 +132,17 @@ pub(crate) fn windows_pipe_command(port: u16, native: bool) -> String {
     format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}", STANDARD.encode(bytes))
 }
 
+/// Start the account's installed helper on a Windows SSH host. An encoded
+/// PowerShell command here would look like malware to security software on both
+/// ends, and it takes longer to start. The wrapper works with cmd.exe and
+/// PowerShell as the default SSH shell, for any profile directory: PowerShell
+/// drops quotes around a path without spaces, so the program is started from
+/// its own directory. The operation must not need quoting.
+pub(crate) fn windows_helper_command(operation: &str) -> String {
+    debug_assert!(operation.bytes().all(|c| c.is_ascii_alphanumeric() || b" -+/=".contains(&c)));
+    include_str!("peer_control/helper.cmd").trim().replace("__OPERATION__", operation)
+}
+
 #[derive(Debug)]
 pub enum Error {
     Closed,
@@ -580,6 +591,12 @@ impl Channel {
         let start = Instant::now();
         let _active = self.acquire(timeout)?;
         self.request_active(command, port, route, payload, start, timeout, windows_forward)
+    }
+
+    /// Connected, or about to be.
+    pub(crate) fn is_open(&self) -> bool {
+        let state = lock(&self.state);
+        state.busy || state.transport.is_some()
     }
 
     pub(crate) fn is_closed(&self) -> bool {
