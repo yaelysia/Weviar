@@ -36,6 +36,10 @@ pub(crate) struct Client {
     roster_digest: Mutex<String>,
     via: Option<MemberRef>,
     control: Option<(Child, RpcClient)>,
+    /// The broker opened this session on its own direct path, as it reported
+    /// for that very connection, and when a path was last asked for.
+    near: bool,
+    asked: std::time::Instant,
 }
 
 impl Client {
@@ -53,7 +57,8 @@ impl Client {
         let trust = NativeTrust::from_verified_view(&view)?;
         let tls = NativeTls::new(local.clone(), &credentials, trust.clone())?;
         Ok(Self { state:state.into(), target, local, tls, trust,
-            via:None, roster_digest:Mutex::new(snapshot.digest), control:None })
+            via:None, roster_digest:Mutex::new(snapshot.digest), control:None,
+            near:false, asked:std::time::Instant::now() })
     }
 
     fn current(&self) -> Result<()> {
@@ -72,6 +77,14 @@ impl Client {
         Ok(())
     }
 
+    /// The protocol of a phone cannot move an open session to a direct path
+    /// found later. Between two requests a new session can take its place.
+    async fn outdated(&mut self) -> bool {
+        if self.near || self.asked.elapsed() < Duration::from_millis(500) { return false; }
+        self.asked = std::time::Instant::now();
+        node::transport::broker::nearby(&self.state, &self.target.endpoint).await
+    }
+
     async fn connect(&mut self, deadline: tokio::time::Instant, trace: &mut Timing, class: node::transport::broker::Class)
         -> Result<(Child, AuthenticatedIo<tokio_rustls::client::TlsStream<Pipe>>)> {
         self.via = None;
@@ -87,7 +100,12 @@ impl Client {
             ensure!(stream.is_some(),"本机常驻端点已关闭。");
             Ok(stream)
         })).await.map_err(|_|RpcError::before(ErrorCode::DeadlineExceeded,"原生通道拨号超时。"))??;
+        // Only the connection in use counts. Shortly after a path was found
+        // the broker still opens streams on the previous, longer one.
+        self.near = via.is_none() && matches!(broker, Some((_, b'W', _)));
+        self.asked = std::time::Instant::now();
         self.via = via;
+        trace.nearby(self.near);
         let (child, mut stream): (Child, Pipe) = if let Some((socket, route, reused)) = broker {
             trace.path(route, reused);
             (None, Box::new(socket))
@@ -320,7 +338,7 @@ mod tests {
         let changes=trust.changes();
         let client=Client {state:state.into(),target:local.clone(),local:local.clone(),
             tls:NativeTls::new(local,&credentials,trust.clone())?,trust,
-            via:None, roster_digest:Mutex::new(snapshot.digest.clone()),control:None};
+            via:None, roster_digest:Mutex::new(snapshot.digest.clone()),control:None,near:false,asked:std::time::Instant::now()};
         client.current()?;
         client.current()?;
         assert!(!changes.has_changed()?);

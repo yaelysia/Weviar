@@ -62,9 +62,8 @@ pub(super) struct Submitted {
 }
 
 impl Submitted {
-    pub(super) fn wait(self, deadline: Instant, stopping: impl Fn() -> bool) -> Result<(ExitStatus, Vec<u8>)> {
-        let (status, output, _) = collect(self.child, self.stdout, self.stderr, deadline, stopping)?;
-        Ok((status, output))
+    pub(super) fn wait(self, deadline: Instant, stopping: impl Fn() -> bool) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+        collect(self.child, self.stdout, self.stderr, deadline, stopping)
     }
 }
 

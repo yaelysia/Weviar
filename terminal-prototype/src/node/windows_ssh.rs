@@ -4,6 +4,8 @@ use std::{io, net::{Ipv4Addr, SocketAddr, TcpStream}, path::Path, ptr, thread, t
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_SERVICE_ALREADY_RUNNING,
         ERROR_SERVICE_DISABLED, ERROR_SERVICE_DOES_NOT_EXIST, WAIT_OBJECT_0},
+    NetworkManagement::NetManagement::{NERR_Success, NetApiBufferFree, NetUserGetInfo, NetUserModalsGet,
+        UF_LOCKOUT, USER_INFO_1, USER_MODALS_INFO_3},
     System::{
         Services::*,
         StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, USEROBJECTFLAGS, UOI_FLAGS},
@@ -44,6 +46,34 @@ pub(super) fn interactive_desktop() -> bool {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain([0]).collect()
+}
+
+/// Memory returned by the account functions of Windows.
+struct Buffer(*mut u8);
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if !self.0.is_null() { unsafe { NetApiBufferFree(self.0.cast()) }; }
+    }
+}
+
+/// Wrong passwords from any program, such as Chrome testing for an empty one,
+/// make Windows refuse every login of a local account, public keys included.
+/// Returns the longest wait in minutes, or 0 if it is unknown or an
+/// administrator has to unlock the account.
+pub(super) fn locked_minutes(account: &str) -> Option<u32> {
+    let account = wide(account);
+    let mut user = Buffer(ptr::null_mut());
+    let read = unsafe { NetUserGetInfo(ptr::null(), account.as_ptr(), 1, &mut user.0) };
+    if read != NERR_Success || user.0.is_null()
+        || unsafe { (*user.0.cast::<USER_INFO_1>()).usri1_flags } & UF_LOCKOUT == 0 { return None; }
+    let mut policy = Buffer(ptr::null_mut());
+    let read = unsafe { NetUserModalsGet(ptr::null(), 3, &mut policy.0) };
+    if read != NERR_Success || policy.0.is_null() { return Some(0); }
+    match unsafe { (*policy.0.cast::<USER_MODALS_INFO_3>()).usrmod3_lockout_duration } {
+        u32::MAX => Some(0),
+        seconds => Some(seconds.div_ceil(60)),
+    }
 }
 
 fn alert(message: &str, buttons: u32) -> i32 {
@@ -197,6 +227,7 @@ pub fn first_launch(state: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::NetworkManagement::NetManagement::NetUserModalsSet;
 
     #[test]
     fn preflight_checks_the_configured_port() {
@@ -204,6 +235,89 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let settings = serde_json::json!({"port": port});
         assert!(check_listener(transport::receiver_port(&settings)).is_ok());
+    }
+
+    /// The next test changes the lockout policy of the whole machine. CI has to
+    /// ask for it by name, and only on a machine that is discarded afterwards:
+    /// GITHUB_ACTIONS is set on somebody's own runner as well.
+    fn disposable_machine() -> bool {
+        if std::env::var("WEVIAR_DISPOSABLE_MACHINE").as_deref() != Ok("1") { return false; }
+        assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(), Ok("github-hosted"),
+            "refusing to change the account policy of a machine that is kept");
+        true
+    }
+
+    fn net(args: &[&str]) -> bool {
+        std::process::Command::new("net").args(args).output().is_ok_and(|done| done.status.success())
+    }
+
+    /// Lockout duration and observation window in seconds, and the threshold.
+    fn policy() -> [u32; 3] {
+        let mut found = Buffer(ptr::null_mut());
+        assert_eq!(unsafe { NetUserModalsGet(ptr::null(), 3, &mut found.0) }, NERR_Success);
+        let info = unsafe { &*found.0.cast::<USER_MODALS_INFO_3>() };
+        [info.usrmod3_lockout_duration, info.usrmod3_lockout_observation_window, info.usrmod3_lockout_threshold]
+    }
+
+    fn set_policy([duration, window, threshold]: [u32; 3]) -> bool {
+        let info = USER_MODALS_INFO_3 { usrmod3_lockout_duration: duration,
+            usrmod3_lockout_observation_window: window, usrmod3_lockout_threshold: threshold };
+        unsafe { NetUserModalsSet(ptr::null(), 3, (&raw const info).cast(), ptr::null_mut()) == NERR_Success }
+    }
+
+    /// An account that three wrong passwords lock. Dropping it, also after a
+    /// failed assertion, removes the account and restores the policy.
+    struct Lockable { name: String, created: bool, before: [u32; 3] }
+
+    impl Lockable {
+        fn new() -> Self {
+            let mut account = Self { name: format!("wevia-{}", std::process::id()), created: false, before: policy() };
+            assert!(set_policy([600, 600, 3]));
+            account.created = net(&["user", &account.name, "Fixture-7d1f!", "/add"]);
+            assert!(account.created);
+            account
+        }
+    }
+
+    impl Drop for Lockable {
+        fn drop(&mut self) {
+            let removed = !self.created || net(&["user", &self.name, "/delete"]);
+            let restored = set_policy(self.before);
+            if !(removed && restored) { eprintln!("account removed: {removed}, policy restored: {restored}"); }
+        }
+    }
+
+    #[test]
+    fn wrong_passwords_are_reported_until_the_account_is_unlocked() {
+        use windows_sys::Win32::Security::{LogonUserW, LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT};
+        if !disposable_machine() { return; }
+        let before = policy();
+        let mut names = Vec::new();
+        for interrupted in [true, false] {
+            let outcome = std::panic::catch_unwind(|| {
+                let account = Lockable::new();
+                let name = account.name.as_str();
+                assert_eq!(policy(), [600, 600, 3]);
+                assert_eq!(locked_minutes(name), None);
+                if interrupted { std::panic::resume_unwind(Box::new(account.name.clone())); }
+                for _ in 0..4 {
+                    let mut token = ptr::null_mut();
+                    assert_eq!(0, unsafe { LogonUserW(wide(name).as_ptr(), wide(".").as_ptr(), wide("wrong").as_ptr(),
+                        LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, &mut token) });
+                }
+                assert_eq!(locked_minutes(name), Some(10));
+                assert!(net(&["user", name, "/active:yes"]));
+                assert_eq!(locked_minutes(name), None);
+                account.name.clone()
+            });
+            assert_eq!(policy(), before, "the policy was not restored");
+            names.push(match outcome {
+                Err(stopped) if interrupted => *stopped.downcast::<String>().unwrap(),
+                Err(failed) => std::panic::resume_unwind(failed),
+                Ok(name) => name,
+            });
+        }
+        assert!(names.iter().all(|name| !net(&["user", name])), "an account was left behind");
     }
 
     #[test]

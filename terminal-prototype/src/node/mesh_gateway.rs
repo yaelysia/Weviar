@@ -351,10 +351,11 @@ impl Gateway {
             ensure!(req.departing.is_none(), "无效的织域请求。");
             mesh::verify(&h.member,&transcript("client",&h,&nonce,&local_hash,&supplied)?,&req.signature)?;
         }
-        let respond = |socket:&mut TcpStream,reply:Reply| -> Result<()> {
+        let answer = |socket:&mut TcpStream,reply:Reply,account_locked:Option<u32>| -> Result<()> {
             let signature=sign_for(&self.state,&local,&receipt(&h,&nonce,&reply)?)?;
-            write(socket,&SignedReply {reply,signature},PROOF_LIMIT)
+            write(socket,&SignedReply {reply,signature,account_locked},PROOF_LIMIT)
         };
+        let respond = |socket:&mut TcpStream,reply:Reply| answer(socket,reply,None);
         ensure!(!self.closed.load(Ordering::Acquire), "节点已停止接入。");
         if h.action == Action::Depart {
             let old = req.departing.as_ref().context("缺少退出身份。")?;
@@ -484,7 +485,8 @@ impl Gateway {
                 "成员已退役。");
             live.insert(id,Stream { endpoint:h.from.clone(),member:h.member.clone(),incarnation:h.incarnation.clone(),socket:socket.try_clone()?,sshd:Some(service.try_clone()?),member_relay:false, native:false });
         }
-        let result = respond(&mut socket,reply);
+        // Still hand over the stream. sshd decides, and the lock may just end.
+        let result = answer(&mut socket,reply,account_locked());
         drop(verification);
         let result=result.and_then(|_| bridge_ssh(socket,service,Some(&self.state)));
         self.streams.lock().unwrap().remove(&id);
@@ -495,6 +497,28 @@ impl Gateway {
 fn apply_revocations(node:&Node)->bool {
     let _ = node.apply_mesh();
     node.mesh_revocations_applied()
+}
+
+#[cfg(windows)]
+fn account_locked() -> Option<u32> {
+    super::windows_ssh::locked_minutes(&super::manage::account_name().ok()?)
+}
+#[cfg(not(windows))]
+fn account_locked() -> Option<u32> { None }
+
+const LOCKED: &str = "的 Windows 账户因多次密码错误被锁定，";
+
+/// sshd only closes the connection of a locked account. The SSH proxy prints
+/// this next to it, and `locked_account` finds it again in a failed login.
+pub(super) fn locked_notice(name:&str, minutes:u32) -> String {
+    match minutes {
+        0 => format!("{name} {LOCKED}恢复时间未知，可由管理员解锁。"),
+        n => format!("{name} {LOCKED}最长约 {n} 分钟后自动恢复。"),
+    }
+}
+
+pub(super) fn locked_account(stderr:&[u8]) -> Option<String> {
+    String::from_utf8_lossy(stderr).lines().find(|line|line.contains(LOCKED)).map(|line|line.trim().to_owned())
 }
 
 fn connect_ssh(port:u16) -> Result<TcpStream> {

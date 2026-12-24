@@ -76,7 +76,21 @@ jobs:
           command -v nft || sudo apt-get install -y -qq nftables
           binary=$(cargo test --locked --manifest-path crates/weviar-core/Cargo.toml --features network --lib --no-run \
             --message-format=json | jq -r 'select(.executable != null and .target.name == "weviar_core").executable')
-          for policy in accept drop; do bash tests/nat_lab.sh "$binary" "$policy"; done
+          echo "LAB_BINARY=$binary" >> "$GITHUB_ENV"
+          # 端口固定，结果是确定的，必须一次通过。
+          for policy in accept drop; do bash tests/nat_lab.sh "$binary" $policy; done
+      # 一侧像不少移动网络那样为每个目标随机更换端口。正常代码单次也有约 4% 的概率碰不上，
+      # 因此每种情形最多试三次。三次都不通的概率不足万分之一，按回归处理。
+      - name: 随机更换端口的打洞实验
+        run: |
+          for route in "accept a" "drop b"; do
+            for try in 1 2 3; do
+              if bash tests/nat_lab.sh "$LAB_BINARY" $route; then continue 2; fi
+              echo "::warning::「$route」第 $try 次没有打通"
+            done
+            echo "::error::「$route」连续三次没有打通，不是偶然"
+            exit 1
+          done
       - name: 验证中控 AI 的对话、工具与存档
         run: cargo test --locked --manifest-path crates/weviar-agent/Cargo.toml
   native:
@@ -99,6 +113,9 @@ jobs:
           save-if: ${{ env.SAVE_CACHE }}
           cache-on-failure: true
       - name: 编译并测试原生运行时
+        env:
+          # 账户锁定测试会改整机策略，只允许在用完即弃的托管机器上运行。
+          WEVIAR_DISPOSABLE_MACHINE: '1'
         run: cargo test --locked --manifest-path terminal-prototype/Cargo.toml
       - name: 用 Git 2.34.1 验证本地派单、项目上下文和历史对齐
         if: runner.os == 'Linux'

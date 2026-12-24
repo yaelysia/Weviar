@@ -397,6 +397,9 @@ fn exchange_on(
     network_stage("member_auth", authenticating);
     if matches!(action,Action::Sync|Action::Ssh) {flight.timer.take();}
     ensure!(action != Action::Ssh || reply.applied,"目标尚未应用织域变更。");
+    if let Some(minutes) = signed.account_locked.filter(|_|action == Action::Ssh) {
+        eprintln!("{}", super::locked_notice(&target.name, minutes));
+    }
     Ok((flight, reply))
 }
 

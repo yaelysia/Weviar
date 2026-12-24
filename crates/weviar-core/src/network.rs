@@ -256,7 +256,7 @@ impl NativeNode {
             let running = self.inner.running.lock().map_err(|_| anyhow!("核心状态不可用。"))?;
             let endpoint = running.as_ref().map(|r| iroh_transport::address(&r.endpoint));
             let connectivity = running.as_ref().map(|r| json!({"run_epoch":r.epoch,
-                "direct_only":r.direct_only, "relay":iroh_transport::relay_status(&r.endpoint),
+                "direct_only":r.direct_only, "direct":direct_report(&r.endpoint), "relay":iroh_transport::relay_status(&r.endpoint),
                 "network_change_notifications":self.inner.network_change_count.load(Ordering::Relaxed),
                 "last_network_change_ms":self.inner.last_network_change_ms.load(Ordering::Relaxed)}));
             (running.is_some(), endpoint, connectivity)
@@ -632,6 +632,17 @@ impl Drop for PendingConnection {
     fn drop(&mut self) {
         if !self.established { links::close_legacy(&self.connection); }
     }
+}
+
+/// Shows why a peer is reached from afar. Two routers that both assign a port
+/// per destination, for instance, leave only a relay.
+fn direct_report(endpoint: &iroh_transport::Dialer) -> Value {
+    let kind = |seen: Option<(usize, bool)>| seen.map(|(addresses, shifting)|
+        json!({"addresses":addresses, "port_per_destination":shifting}));
+    endpoint.direct.as_ref().map_or(Value::Null, |path| path.report().into_iter().map(|(peer, open, last)|
+        json!({"endpoint":peer.to_string(), "open":open, "seconds_ago":last.at.elapsed().as_secs(),
+            "started_here":last.started, "local":kind(last.local), "remote":kind(last.remote),
+            "error":last.error})).collect())
 }
 
 /// A direct path became ready after this connection was made. Its running
