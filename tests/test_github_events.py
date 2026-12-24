@@ -204,6 +204,20 @@ class GithubEventCheck(unittest.TestCase):
         self.assertEqual(self.store.claim('route', 'session'), claim)
         self.assertEqual(len(self.store.members(claim['seq'])), 1)
 
+    def test_last_cancel_settles_the_whole_batch_in_either_order(self):
+        for reverse in (False, True):
+            tasks = [self.watch(mode='continuous') for _ in range(2)]
+            self.post()
+            lead, = self.store.native_heads()
+            self.store.begin_native(lead['seq'], {'source': None, 'after': 0})
+            if reverse:
+                tasks.reverse()
+            self.store.owner_cancel(tasks[0])
+            self.assertEqual(len(self.store.native_heads()), 1)
+            self.store.owner_cancel(tasks[1])
+            self.assertFalse(self.store.native_heads())
+            self.assertEqual(self.store.notification_status('route', 'session')['pending'], 0)
+
     def test_large_backlog_is_split_without_losing_order(self):
         self.watch(mode='continuous')
         for _ in range(github.BATCH_EVENTS + 1):
@@ -240,6 +254,15 @@ class GithubEventCheck(unittest.TestCase):
         for identifier, value in (('not-an-id', event), ('d'*32, {}), ('d'*32, None)):
             with self.subTest(identifier=identifier, value=value), self.assertRaises(ValueError):
                 self.store.notify('route', 'session', identifier, '', value)
+
+    def test_task_notices_distinguish_owners_and_kinds(self):
+        identifier = 'b' * 32
+        for device, kind in [('desk','command'), ('remote','command'), ('desk','transfer')]:
+            task = dict(id=identifier, owner_device=device, kind=kind)
+            for _ in range(2):
+                self.store.notify('route', 'session', identifier, '', {'task':task,'phase':'complete'})
+        claim = self.store.claim('route', 'session')
+        self.assertEqual(len(self.store.members(claim['seq'])), 3)
 
     def test_cancel_drops_queued_events_and_timeout_is_a_separate_outcome(self):
         with patch.object(github.time, 'time', return_value=1000):

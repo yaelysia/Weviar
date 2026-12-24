@@ -232,7 +232,9 @@ fn terminal(node:&Node,id:&str,a:&Value)->Result<Value> {
     if op=="background-start" {
         result["task"]=target.reference("command",&result["id"],None);
         result["operations"]=json!(["get","output","cancel"]);
-        if notice && matches!(result["phase"].as_str(),Some("queued"|"running"|"unknown")) {
+        // A short job can finish before the start reply arrives. Its final
+        // record is still readable and the session queue deduplicates retries.
+        if notice {
             let command=notices::excerpt(a["command"].as_str().unwrap_or(""));
             node.notices.register(node,&mut result,a,json!({"command":command}));
         }
@@ -253,7 +255,7 @@ fn run(node:&Node,target:&Target,a:&Value)->Result<Value> {
             let received=error.downcast_ref::<Lost>().is_some_and(|lost|lost.received);
             json!({"phase":"unknown","exit_code":null,"success":null,"remote_may_continue":true,"message":if received
                 {"目标设备已收到命令，尚未收到结果。用 get_task 查询此任务，不要重新执行。"}
-                else {"未确认目标设备收到命令。用 get_task 查询此任务，提示找不到任务时命令没有执行，可以重新提交。"}})
+                else {"未确认目标设备收到命令。用 get_task 查询此任务。暂时找不到记录也不能排除命令仍在途中，请勿重复执行。"}})
         }
         other=>other?,
     };

@@ -184,12 +184,18 @@ impl Copies {
     fn finish(&self, node: &impl Starter, id: &str, entry: &Entry, stage: Stage) {
         let mut result = catch_unwind(AssertUnwindSafe(|| node.run(&entry.request)))
             .unwrap_or_else(|_| Err(anyhow!("复制准备意外中断。")));
+        // Serialize the last cancellation check with find() and removal from
+        // active. Later cancellations must go to the actual job. Never hold
+        // the state lock across a potentially remote stop.
+        let mut state = self.state.lock().unwrap();
         if let Ok(reply) = &mut result {
-            // Too late to prevent the start, so stop what was started.
-            if stage.cancelled() { node.stop(id); }
+            if stage.cancelled() {
+                drop(state);
+                node.stop(id);
+                state = self.state.lock().unwrap();
+            }
             if let Some(times) = stage.slow() { reply["prepare_ms"] = times; }
         }
-        let mut state = self.state.lock().unwrap();
         state.active.remove(id);
         let mut outcome = entry.outcome.lock().unwrap();
         if outcome.announced {
@@ -221,9 +227,12 @@ impl Copies {
         row
     }
 
-    fn find(&self, node: &impl Starter, id: &str) -> Result<Option<Found>> {
+    fn find(&self, node: &impl Starter, id: &str, cancel: bool) -> Result<Option<Found>> {
         let state = self.load(node)?;
-        if let Some(entry) = state.active.get(id) { return Ok(Some(Found::Pending(Self::pending(node, id, entry)))); }
+        if let Some(entry) = state.active.get(id) {
+            if cancel { node.starts().cancel(id); }
+            return Ok(Some(Found::Pending(Self::pending(node, id, entry))));
+        }
         Ok(state.records.as_ref().and_then(|rows| rows.get(id)).map(|row| match row["phase"].as_str() {
             Some("error" | "cancelled") => Found::Ended(Self::ended(row)),
             _ => Found::Started,
@@ -278,11 +287,11 @@ impl Node {
         if !v["owner"].is_null() && MemberRef::local(&self.state).ok().and_then(|own| serde_json::to_value(own).ok()).as_ref() != Some(&v["owner"]) {
             return Ok(None);
         }
-        let Some(found) = self.copies.find(self, id)? else { return Ok(None) };
         let operation = v["action"].as_str().unwrap_or("");
+        let Some(found) = self.copies.find(self, id, operation == "storage-cancel")? else { return Ok(None) };
         Ok(match (operation, found) {
             ("storage-transfer-record", Found::Pending(row) | Found::Ended(row)) => Some(row),
-            ("storage-cancel", Found::Pending(_)) => { self.storage.starts.cancel(id); Some(json!({"accepted":true})) }
+            ("storage-cancel", Found::Pending(_)) => Some(json!({"accepted":true})),
             ("storage-cancel", Found::Ended(_)) => Some(json!({"accepted":false,"message":"复制没有开始，无需取消。"})),
             ("storage-results", Found::Pending(_) | Found::Ended(_)) => Some(json!({"entries":[],"next":null})),
             (_, Found::Started) => match self.dispatched_copy(id)? {
@@ -338,7 +347,7 @@ mod tests {
     }
     fn settled(node: &Fixture, id: &str) -> Found {
         for _ in 0..500 {
-            match node.copies.find(node, id).unwrap().unwrap() {
+            match node.copies.find(node, id, false).unwrap().unwrap() {
                 Found::Pending(_) => thread::sleep(Duration::from_millis(10)),
                 found => return found,
             }
@@ -353,7 +362,7 @@ mod tests {
         answers.send(Ok(json!("accepted"))).unwrap();
         let reply = node.copies.start(&node, request()).unwrap();
         assert_eq!(reply["reply"], "accepted");
-        assert!(node.copies.find(&*node, reply["job"].as_str().unwrap()).unwrap().is_none());
+        assert!(node.copies.find(&*node, reply["job"].as_str().unwrap(), false).unwrap().is_none());
         // The caller still receives the original error type.
         answers.send(Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())).unwrap();
         assert!(node.copies.start(&node, request()).unwrap_err().is::<std::io::Error>());
@@ -393,7 +402,7 @@ mod tests {
         for (answer, stopped) in [(Err(anyhow!("复制已在准备期间取消")), false), (Ok(json!("accepted")), true)] {
             let reply = node.copies.start(&node, request()).unwrap();
             let id = reply["job"].as_str().unwrap();
-            node.starts.cancel(id);
+            assert!(matches!(node.copies.find(&*node, id, true).unwrap(), Some(Found::Pending(_))));
             answers.send(answer).unwrap();
             match settled(&node, id) {
                 Found::Ended(row) => assert!(!stopped && row["phase"] == "cancelled"),
@@ -412,7 +421,7 @@ mod tests {
             let (node, _next) = fixture(temp.path(), 10);
             node.exists.store(exists, Ordering::Release);
             node.copies.maintain(&*node).unwrap();
-            match node.copies.find(&*node, &id).unwrap().unwrap() {
+            match node.copies.find(&*node, &id, false).unwrap().unwrap() {
                 Found::Ended(row) => assert!(!exists && row["error"].as_str().unwrap().contains("没有开始")),
                 Found::Started => assert!(exists),
                 Found::Pending(_) => panic!("nothing prepares this copy anymore"),

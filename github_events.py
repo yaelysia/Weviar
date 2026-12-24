@@ -451,15 +451,27 @@ class Store:
     @staticmethod
     def _cancel(db, row):
         now = time.time()
-        if row['status']=='working' and now<row['deadline']:
+        if (row['status']=='working' and now<row['deadline']) or db.execute(
+                """SELECT 1 FROM github_matches WHERE watch_id=?
+                   AND state IN ('queued','sending','unconfirmed','review') LIMIT 1""", (row['id'],)).fetchone():
             db.execute("UPDATE github_watches SET status='cancelled',finished_at=? WHERE id=?",(now,row['id']))
         # A claim survives receiver restarts. Stop retries of unacknowledged
         # sends too, while allowing an already in-flight acknowledgement below.
         # A combined notification that also serves another watch runs its course.
-        db.execute("""UPDATE github_matches SET state='cancelled' WHERE watch_id=? AND state IN ('queued','sending','unconfirmed','review')
-                   AND NOT EXISTS (SELECT 1 FROM github_matches o JOIN github_watches w ON w.id=o.watch_id
-                       WHERE (o.batch=coalesce(github_matches.batch,github_matches.seq) OR o.seq=github_matches.batch)
-                       AND w.id!=github_matches.watch_id AND w.status!='cancelled')""",
+        # Once the last subscriber cancels, also retire the other members.
+        # A member without its lead has no cursor to confirm or retry.
+        db.execute("""WITH affected AS (
+                       SELECT DISTINCT coalesce(batch,seq) AS lead FROM github_matches
+                       WHERE watch_id=? AND state IN ('queued','sending','unconfirmed','review')
+                   )
+                   UPDATE github_matches SET state='cancelled'
+                   WHERE state IN ('queued','sending','unconfirmed','review')
+                     AND coalesce(batch,seq) IN (
+                       SELECT a.lead FROM affected a WHERE NOT EXISTS (
+                           SELECT 1 FROM github_matches o JOIN github_watches w ON w.id=o.watch_id
+                           WHERE (o.seq=a.lead OR o.batch=a.lead) AND w.status!='cancelled'
+                       )
+                     )""",
                    (row['id'],))
 
     def cancel(self,route,session,task):
@@ -580,7 +592,12 @@ class Store:
         notice is kept once, whatever became of its first submission."""
         if not isinstance(notice, str) or not re.fullmatch(r'[a-f0-9]{32}', notice) or not isinstance(event, dict) or not isinstance(event.get('task'), dict):
             raise ValueError('无效的任务通知')
-        identifier, now = 'task_' + notice, time.time()
+        # A request ID is local to its task kind and execution account.
+        task = event['task']
+        if task.get('id') != notice:
+            raise ValueError('任务通知编号不一致')
+        identity = json.dumps(task, sort_keys=True, separators=(',', ':')).encode()
+        identifier, now = 'task_' + hashlib.sha256(identity).hexdigest(), time.time()
         event = {key: printable(value) if isinstance(value, str) else value for key, value in event.items()} | {'received_at': timestamp(now)}
         with self.connection(write=True) as db:
             if db.execute('INSERT OR IGNORE INTO github_deliveries (id) VALUES (?)', (identifier,)).rowcount:

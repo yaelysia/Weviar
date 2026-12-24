@@ -1437,14 +1437,15 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         self.assertIn('error', self.mcp('start_background_command', {**remote, **notify, 'cwd': str(target.home),
             'notify_session': 'unknown-session', 'request_id': refused}, error=True))
         self.assertFalse((target.home / 'terminal-fixture/command-jobs' / refused).exists())
-        tasks = {}
+        tasks = []
+        shared_id = uuid.uuid4().hex
         for binding, home in ((remote, target.home), ({'device': 'local'}, self.home)):
-            args = {**binding, **notify, 'cwd': str(home), 'request_id': uuid.uuid4().hex}
+            args = {**binding, **notify, 'cwd': str(home), 'request_id': shared_id}
             receipt = self.mcp('start_background_command', args)
             self.assertEqual(receipt.get('notify'), 'registered', receipt)
-            tasks[args['request_id']] = receipt['task']
+            tasks.append(receipt['task'])
         pending = self.state / 'task-notices'
-        self.assertEqual({path.stem for path in pending.iterdir()}, set(tasks))
+        self.assertCountEqual([json.loads(path.read_text(encoding='utf-8'))['task'] for path in pending.glob('*.json')], tasks)
         self.reap()
         self.start()
         self.await_get('/api/nodes', 200)
@@ -1455,11 +1456,18 @@ class NativeHttpTest(NodeFixture, unittest.TestCase):
         while time.monotonic() < deadline and any(pending.iterdir()):
             time.sleep(.1)
         self.assertEqual(list(pending.iterdir()), [])
+        # A retry can already see a final job. Registration must still work
+        # without duplicating either device's original delivery.
+        replay = self.mcp('start_background_command', args)
+        self.assertEqual((replay['phase'], replay.get('notify')), ('error', 'registered'))
+        while time.monotonic() < deadline and any(pending.iterdir()):
+            time.sleep(.1)
+        self.assertEqual(list(pending.iterdir()), [])
         events = []
         while claim := self.github_store.claim('fixture-session', 'synthetic-session'):
             events += self.github_store.members(claim['seq'])
             self.github_store.sent(claim['seq'])
-        self.assertEqual({event['task']['id']: event['task'] for event in events}, tasks)
+        self.assertCountEqual([event['task'] for event in events], tasks)
         for event in events:
             self.assertEqual((event['purpose'], event['phase'], event['exit_code'], event['stdout_tail']),
                              ('continue here', 'error', 4, 'finished'))

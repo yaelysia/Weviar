@@ -4,6 +4,7 @@
 use super::{dispatch::terminal_record, manage::Host, mcp, Node};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
@@ -80,13 +81,19 @@ impl Notices {
     /// Registering the same task again keeps the first notice.
     fn add(&self, node: &Node, task: &Value, args: &Value, subject: Value) -> Result<()> {
         self.resume(node);
-        let id = task["id"].as_str().context("任务缺少 ID")?.to_owned();
+        task["id"].as_str().context("任务缺少 ID")?;
+        // The same request ID can belong to unrelated devices or task kinds.
+        let id = format!("{:x}", Sha256::digest(serde_json::to_vec(task)?));
         let mut pending = self.pending.lock().unwrap();
         let pending = pending.as_mut().context("完成通知尚未就绪")?;
-        if pending.contains(&id) { return Ok(()); }
+        let path = self.directory.join(format!("{id}.json"));
+        if pending.contains(&id) {
+            let saved = crate::node::json_file(&path)?;
+            ensure!(saved["session"] == args["notify_session"], "该任务已登记到其他会话");
+            return Ok(());
+        }
         ensure!(pending.len() < MAX_PENDING, "等待完成通知的任务过多");
         crate::node::private_directory(&self.directory)?;
-        let path = self.directory.join(format!("{id}.json"));
         crate::node::write_json(&path, &json!({"task":task,"session":args["notify_session"],"created":now(),
             "subject":subject,"note":args["notify_note"].as_str().unwrap_or("")}))?;
         watch(node.this.clone(), path)?;
@@ -95,8 +102,9 @@ impl Notices {
     }
 
     fn done(&self, path: &Path) {
+        let mut pending = self.pending.lock().unwrap();
         let _ = fs::remove_file(path);
-        if let (Some(pending), Some(id)) = (self.pending.lock().unwrap().as_mut(), path.file_stem().and_then(|v| v.to_str())) {
+        if let (Some(pending), Some(id)) = (pending.as_mut(), path.file_stem().and_then(|v| v.to_str())) {
             pending.remove(id);
         }
     }
