@@ -543,8 +543,10 @@ def switch_with_running_worker(state_path, version, slot, origin, dashboard):
         assert store.owner_status(watch)['delivered']==delivered,store.owner_status(watch)
         messages = cc_terminal.chat_page(project,sid)['messages']
         notifications = [json.loads(item['text'].split('\n',1)[1]) for item in messages]
-        assert all(event['watch_id']==watch for event in notifications)
-        assert [event['issue']['number'] for event in notifications]==list(range(1,delivered+1))
+        # Events that queued up during the switch arrive merged, grouped by watch.
+        received = [(group['watch_id'],event['issue']['number']) for value in notifications
+                    for group in value.get('notices',[value]) for event in group.get('events',[group])]
+        assert received==[(watch,number) for number in range(1,delivered+1)],received
         return panel
     finally:
         # A failed terminal reattachment must not leave the independent
