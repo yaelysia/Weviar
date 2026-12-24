@@ -45,14 +45,23 @@ pub(super) fn abandon(s: &mut Value) {
         }
         finish(s);
     }
+    if s["tracking"] == "watching" {
+        s["tracking"] = json!("interrupted")
+    }
     for key in ["approval", "once", "wait", "images"] {
         s[key] = Value::Null
     }
 }
 fn finish(s: &mut Value) {
     if let Value::Array(answers) = s["answers"].take() {
-        progress::complete(s, &answers);
-        s["messages"].as_array_mut().unwrap().extend(answers)
+        if s["hide_pending"] != true {
+            progress::complete(s, &answers);
+        }
+        s["messages"].as_array_mut().unwrap().extend(answers);
+        if s["hide_pending"].take() == true {
+            s["private_before"] = json!(s["messages"].as_array().unwrap().len());
+            s["retired_refs"] = json!(s["events"].as_array().unwrap().len());
+        }
     }
 }
 fn parse(call: &Value) -> Result<Value> {
@@ -129,11 +138,11 @@ impl Runtime {
             }
             match name(call) {
                 "read_result" | "list_capabilities" | "describe_capability" => Access::Read,
-                "wait_for_event" | "remember" => Access::Write,
+                "wait_for_event" | "watch_session" | "remember" => Access::Write,
                 f => parse(call).map_or(Access::Deny, |args| host.access(f, &args)),
             }
         };
-        let (start, end, mode, token) = {
+        let (start, end, mode, token, retired) = {
             let g = self.lock()?;
             check(cancel)?;
             let mut s = g.load(id)?;
@@ -175,7 +184,17 @@ impl Runtime {
                     return Ok(true);
                 }
             }
-            if mode == Access::Ask || matches!(name(call), "wait_for_event" | "refresh_agent") {
+            if s["hide_pending"] == true && matches!(mode, Access::Write | Access::Ask) {
+                record(&mut s, call, json!({"error":"权限已变化，未执行旧请求"}));
+                g.save(&s)?;
+                return Ok(true);
+            }
+            if mode == Access::Ask
+                || matches!(
+                    name(call),
+                    "wait_for_event" | "watch_session" | "refresh_agent"
+                )
+            {
                 token["authority"] = host.authority()?
             }
             if mode == Access::Ask
@@ -204,8 +223,8 @@ impl Runtime {
                     g.save(&s)?;
                     return Ok(true);
                 }
-                if name(call) == "wait_for_event" {
-                    if start + 1 != calls.len() {
+                if matches!(name(call), "wait_for_event" | "watch_session") {
+                    if calls.len() != 1 {
                         record(
                             &mut s,
                             call,
@@ -214,9 +233,22 @@ impl Runtime {
                         g.save(&s)?;
                         return Ok(true);
                     }
-                    match parse(call).and_then(|args| continuity::wait(&args, host, token.clone()))
-                    {
+                    match parse(call).and_then(|args| {
+                        if name(call) == "watch_session" {
+                            continuity::watch(&s, &args, host, token.clone())
+                        } else {
+                            continuity::wait(&args, host, token.clone())
+                        }
+                    }) {
                         Ok(wait) => {
+                            if name(call) == "watch_session" {
+                                s["tracking"] = json!("watching");
+                                event(
+                                    &mut s,
+                                    "status",
+                                    "已开始跟踪指定会话，结束、异常或需要输入时会通知你",
+                                );
+                            }
                             s["wait"] = wait;
                             s["state"] = json!("WaitingEvent");
                             event(&mut s, "status", "已登记等待条件，期间不调用模型");
@@ -266,7 +298,7 @@ impl Runtime {
             } else {
                 start + 1
             };
-            (start, end, mode, token)
+            (start, end, mode, token, count(&s, "retired_refs"))
         };
         let invoke = |call: &Value| -> Result<Value> {
             check(cancel)?;
@@ -274,6 +306,15 @@ impl Runtime {
             let args = parse(call)?;
             ensure!(mode != Access::Deny, "未获授权，不能执行此操作或绕过限制");
             if f == "read_result" {
+                let key = text(&args["ref"]);
+                if retired > 0 {
+                    ensure!(
+                        key.strip_prefix('r')
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .is_some_and(|n| n > retired),
+                        "原结果授权已收紧，请按当前权限重新查询"
+                    );
+                }
                 let g = self.lock()?;
                 let offset = args
                     .get("offset")
@@ -427,6 +468,7 @@ impl Runtime {
             let task = result["task"].clone();
             let seq = s["events"].as_array().unwrap().len() + 1;
             let reference = format!("r{seq}");
+            let brief = evidence::observe(&mut s, &op, &mut result, seq);
             let body = result.to_string();
             let archive = matches!(
                 op.as_str(),
@@ -448,6 +490,13 @@ impl Runtime {
                 let next_action = result["next_action"].clone();
                 result = json!({"ref":reference,"preview":body.chars().take(page).collect::<String>(),"bytes":body.len(),"chars":chars,
                     "next":(chars>page).then_some(page),"task":task});
+                if let Some(view) = brief.filter(|v| v.to_string().len() <= page * 4) {
+                    result.as_object_mut().unwrap().remove("preview");
+                    result["summary"] = view;
+                    result["next"] = json!(0);
+                } else {
+                    evidence::cover(&mut s, &reference, 0, chars.min(page) as u64);
+                }
                 if error_code.is_string() {
                     result["error"] = json!("操作未成功，详细信息见预览");
                     result["error_code"] = error_code;
@@ -462,7 +511,23 @@ impl Runtime {
                     "INSERT INTO results VALUES(?,?,?)",
                     params![id, reference, body],
                 )?;
+                evidence::cover(&mut s, &reference, 0, body.chars().count() as u64);
                 result["result_ref"] = json!(reference);
+            }
+            if op == "read_result" && result["text"].is_string() {
+                let args = parse(call)?;
+                let offset = count(&result, "offset");
+                let fresh = evidence::cover(
+                    &mut s,
+                    text(&args["ref"]),
+                    offset,
+                    offset + text(&result["text"]).chars().count() as u64,
+                );
+                if !fresh {
+                    result["already_read"] = json!(true);
+                    result["next_action"] =
+                        json!("此范围已读过。请用已有事实，必要时查询最新状态。");
+                }
             }
             event(&mut s, "tool", &format!("{op} · {status}"));
             if name(call) == "inspect_agent" {

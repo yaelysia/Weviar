@@ -2394,7 +2394,7 @@ async function exerciseAiRuntime() {
         if (p.action==='node-manage') result={jobs:deviceTasks,total:deviceTasks.length};
         if (p.action==='weviar-ai') {
             calls.push(p);
-            const states={running:'WaitingModel',waiting:'WaitingUser',event:'WaitingEvent',uncertain:'Paused',spent:'Paused',done:'Completed'};
+            const states={running:'WaitingModel',waiting:'WaitingUser',event:'WaitingEvent',tracking:'WaitingEvent',uncertain:'Paused',spent:'Paused',done:'Completed'};
             const token={operation:'terminal.command.run',ticket:'only-once',revision:'one',call:{function:{name:'call_capability',
                 arguments:JSON.stringify({id:'terminal.command.run',arguments:{device:member,command:'pwd'}})}}};
             result={id:'one',sessions:settings.active&&calls.some(c=>c.op==='start')?[{id:'one',title:'会话',state:states[mode]}]:[],state:states[mode],events};
@@ -2412,6 +2412,9 @@ async function exerciseAiRuntime() {
             if(p.op==='get' && mode==='uncertain')result.uncertain=token;
             if(p.op==='get' && mode==='spent')result.budget={hit:'tokens',can_answer:true,calls:22,attempts:22,tokens:253297,limits:{calls:24,attempts:32,tokens:250000}};
             if(p.op==='resume'||p.op==='answer')mode='running';
+            if(p.op==='get' && mode==='tracking') Object.assign(result,{
+                skills:['会话管理','持续跟踪'],activity:{tools:2},budget:{calls:2,attempts:2,tokens:3000,limits:{calls:64,attempts:80,tokens:1000000}},
+                wait:{ticket:'watch',revision:'one',condition:{kind:'session',device:member,trigger:'progress',until:Math.floor(Date.now()/1000)+90,target:{provider:'claude',project:'Demo',session_ref:{session:'fixture-session'}}}}});
             if(p.op==='get' && mode==='event')result.wait={ticket:'wait-1',revision:'old',condition:{kind:'agent_ready',provider:'claude',until:Math.floor(Date.now()/1000)+45,device:member}};
             if(p.op==='approve'||p.op==='resolve'||p.op==='rearm')mode='running';
             if(p.op==='stop')mode='done';
@@ -2507,6 +2510,11 @@ async function exerciseAiRuntime() {
     press(run,'提交核对结果');
     await until(()=>calls.some(p=>p.op==='resolve'&&p.ticket==='only-once'&&p.text==='已经执行，输出正常'),'核对结果没有绑定原操作');
 
+    mode='tracking';
+    await until(()=>act('停止跟踪'),'会话跟踪没有专用停止按钮');
+    check(run.querySelector('.ask').textContent.includes('Demo')&&run.textContent.includes('有新进展')&&run.textContent.includes('会话管理、持续跟踪')&&run.textContent.includes('调用工具 2 次'),'目标、触发条件或使用详情缺失');
+    check(run.querySelector('.ask a').getAttribute('href')==='#/sessions/'+member+'/claude/fixture-session','原会话链接指向错误对象');
+    check(run.scrollWidth<=run.clientWidth+1,'跟踪卡片超出视口');
     // 权限改过以后，等待要按现在的权限重新登记。
     mode='event';
     await until(()=>act('按当前权限恢复等待'),'权限变化后没有提示恢复等待');
@@ -2536,7 +2544,7 @@ async function exerciseAiRuntime() {
     query.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
     await until(()=>calls.filter(c=>c.op==='start').length===2,'侧栏没有提交');
     const start=calls.filter(c=>c.op==='start').at(-1);
-    check(start.session===''&&start.text.startsWith('看看谁占着显存')&&start.text.includes('正在看：Server'),'没有另开一段对话，或没有带上正在看的设备');
+    check(start.session===''&&start.text==='看看谁占着显存'&&start.page?.device===member&&start.page.kind==='devices','没有另开一段对话，或没有带上正在看的设备');
     check(shown($id('side'))&&shown($id('device-view')),'从其他页面交代时离开了原来的页面');
     document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     check(!shown($id('side')),'Esc 没有关闭侧栏');

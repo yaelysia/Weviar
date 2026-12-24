@@ -20,7 +20,12 @@ pub(super) fn normalize(mut v: Value) -> Value {
     };
     let inner = serde_json::from_str::<Value>(reason).unwrap_or_default();
     let reason = inner["error"].as_str().unwrap_or(reason);
-    let (code, next) = if reason.contains("未公布") {
+    let (code, next) = if reason.contains("操作不存在或未授权") {
+        (
+            "unavailable",
+            "未找到当前可用的操作。检查规范 ID，不能据此断定权限缺失。",
+        )
+    } else if reason.contains("未公布") {
         (
             "capability_not_reported",
             "先解释目标设备未公布所需能力，核对服务状态，勿直接重试同一接口。",
@@ -70,6 +75,18 @@ fn observation(call: &Value, out: &Value) -> (u64, u64) {
         ] {
             fields.remove(k);
         }
+        if f["name"] == "find_sessions" {
+            for row in fields
+                .get_mut("active")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(m) = row.as_object_mut() {
+                    m.remove("target");
+                }
+            }
+        }
         if f["name"] == "get_device_status" {
             fields.remove("resources");
         }
@@ -99,6 +116,17 @@ pub(super) fn complete(s: &mut Value, answers: &[Value]) {
     let mut verified = false;
     let mut diagnostic = false;
     let mut off_target = false;
+    let mut auxiliary = true;
+    let mut pages = false;
+    let mut new_page = false;
+    let mut located = false;
+    let mut no_active = false;
+    let mut outcome = false;
+    let mut has_receipt = false;
+    if !s["activity"].is_object() {
+        s["activity"] = json!({})
+    }
+    s["activity"]["tools"] = json!(count(&s["activity"], "tools") + calls.len() as u64);
     for (call, response) in calls.iter().zip(answers) {
         let Ok(out) = serde_json::from_str::<Value>(text(&response["content"])) else {
             continue;
@@ -106,11 +134,33 @@ pub(super) fn complete(s: &mut Value, answers: &[Value]) {
         let name = text(&call["function"]["name"]);
         discovered &= matches!(name, "list_capabilities" | "describe_capability");
         failures &= failed(&out);
-        verify |= out["accepted"] == true || out["task"].is_object();
-        verified |=
-            out["observation"]["phase"].is_string() || out["finding"] == "session_list_read";
+        let page = name == "read_result";
+        let lookup = matches!(name, "list_capabilities" | "describe_capability");
+        auxiliary &= page || lookup;
+        pages |= page;
+        new_page |= page && !failed(&out) && out["already_read"] != true;
+        if page || lookup {
+            let kind = if page { "pages" } else { "lookups" };
+            s["activity"][kind] = json!(count(&s["activity"], kind) + 1);
+        }
+        located |=
+            name == "find_sessions" && out["active"].as_array().is_some_and(|a| !a.is_empty());
+        no_active |= name == "find_sessions"
+            && out["active"].as_array().is_some_and(Vec::is_empty)
+            && out["coverage"]["claude"]["complete"] == true
+            && out["coverage"]["codex"]["complete"] == true;
+        outcome |= name == "watch_session"
+            && !failed(&out)
+            && out["finding"].is_string()
+            && out["finding"] != "timeout";
+        has_receipt |= out["accepted"] == true;
+        verify |= (out["accepted"] == true
+            || (out["task"].is_object() && !out["phase"].is_string()))
+            && !out["observation"].is_object();
+        verified |= out["observation"]["phase"].is_string() || outcome;
         diagnostic |= out["finding"].is_string() || out["error_code"] == "capability_not_reported";
-        waiting |= name == "wait_for_event" || name == "refresh_agent";
+        waiting |=
+            matches!(name, "wait_for_event" | "refresh_agent" | "watch_session") && !failed(&out);
         if let (Some(focus), Some(device)) = (
             s["focus"].as_str(),
             out["device"]
@@ -121,17 +171,22 @@ pub(super) fn complete(s: &mut Value, answers: &[Value]) {
         }
         let (key, value) = observation(call, &out);
         let previous = recent.iter().rev().find(|item| item[0] == key);
-        changed |= previous.is_none_or(|v| v[1] != value);
+        changed |= out["already_read"] != true && previous.is_none_or(|v| v[1] != value);
         recent.push(json!([key, value]));
     }
     if recent.len() > 16 {
         recent.drain(..recent.len() - 16);
     }
     let streak = |k: &str, yes: bool| if yes { count(&p, k) + 1 } else { 0 };
-    let stagnant = streak("stagnant", !changed && !waiting && !verify);
+    let stagnant = streak("stagnant", !changed && !waiting && !has_receipt);
     let errors = streak("errors", failures);
     let catalog = streak("catalog", discovered);
-    let phase = if verified {
+    let exploring = streak("exploring", auxiliary);
+    let phase = if located {
+        "located"
+    } else if no_active {
+        "no_active"
+    } else if verified {
         "verified"
     } else if verify {
         "verify"
@@ -144,9 +199,14 @@ pub(super) fn complete(s: &mut Value, answers: &[Value]) {
     } else {
         "observed"
     };
-    let close = stagnant >= 3 || (errors >= 3 && !changed);
+    // Sequential reading may be the goal (file/log review). Bound directory
+    // wandering and re-reading while allowing a genuine advance through a snapshot.
+    let close = stagnant >= 3
+        || (errors >= 3 && !changed)
+        || catalog >= 5
+        || (exploring >= 6 && (!pages || !new_page || s["tracking"] == "located"));
     s["progress"] = json!({"phase":phase,"recent":recent,"stagnant":stagnant,"errors":errors,
-        "catalog":catalog,"off_target":off_target,"close":close});
+        "catalog":catalog,"exploring":exploring,"off_target":off_target,"close":close});
 }
 
 pub(super) fn guide(s: &Value, messages: &mut [Value]) {
@@ -161,7 +221,13 @@ pub(super) fn guide(s: &Value, messages: &mut [Value]) {
     if p["off_target"] == true {
         guide.push_str("上次读取涉及其他设备，请检查是否偏离指定目标。")
     }
-    if count(p, "catalog") >= 2 {
+    if s["tracking"] == "located" && s["targets"].as_array().is_some_and(|a| !a.is_empty()) {
+        guide.push_str("已找到候选会话。需要跟踪且目标明确时，立即按 target 登记 watch_session。没有该工具时先说明限制，不要继续翻历史。");
+    }
+    if s["tracking"] == "ended" {
+        guide.push_str("本次跟踪已触发或到期，按最新观察报告结果和未确认部分，不自动重新登记。")
+    }
+    if count(p, "catalog") >= 2 || count(p, "exploring") >= 3 {
         guide.push_str("已连续查询目录。优先直接使用已知操作或一次获取所需参数，不要遍历无关工具。")
     }
     if count(p, "stagnant") > 0 || count(p, "errors") > 0 {
@@ -170,6 +236,7 @@ pub(super) fn guide(s: &Value, messages: &mut [Value]) {
         )
     }
     guide.push_str(match text(&p["phase"]) {
+        "no_active"=>"目标项目在指定设备上的两类活跃会话已核实为空。若用户只要求跟踪正在运行的会话，直接报告查询范围、空闲状态和未登记原因，不要改查服务、历史或其他设备。若另有明确要求，继续处理。",
         "verify" => "上一步仅受理。核实原回执或等待结果，不能重复提交，也不能宣称已完成。",
         "verified" => "已取得验证结果，先回答用户，说明验证的范围和仍未确认的部分。",
         "diagnosis" => "已有诊断证据，先说明直接原因和不确定之处，再决定是否需要进一步检查。",

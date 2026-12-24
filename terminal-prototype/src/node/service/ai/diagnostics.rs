@@ -21,7 +21,7 @@ pub(super) fn focus(rows: &[Value], input: &str) -> Option<String> {
     let first = targets.next()?;
     targets.next().is_none().then(|| first.to_owned())
 }
-fn target(rows: &[Value], name: &str, allow_names: bool) -> Result<Value> {
+pub(super) fn target(rows: &[Value], name: &str, allow_names: bool) -> Result<Value> {
     if let Some(row) = rows
         .iter()
         .find(|r| r["id"] == name || (name == "local" && r["local"] == true))
@@ -75,7 +75,7 @@ fn selected_project(list: &Value, wanted: Option<&str>) -> Result<Option<String>
         None
     })
 }
-impl PanelHost {
+impl Policy {
     pub(super) fn allowed_read(&self, id: &str) -> bool {
         lookup(id).is_some_and(|r| self.mode(r) == Access::Read)
     }
@@ -101,13 +101,15 @@ impl PanelHost {
             }else{
                 required.push("provider");
                 props["provider"]=json!({"type":"string","enum":["claude","codex"]});
-                props["project"]=json!({"type":"string","description":"可选的 Claude 项目 ID，不填使用已选项目"});
+                props["project"]=json!({"type":"string","description":"可选的 Claude 原生项目 id，取 session_ref.id，不是织域项目或目录 ID。省略使用已选项目"});
             }
             tools.push(json!({"type":"function","function":{"name":name,"description":desc,"parameters":{"type":"object","properties":props,"required":required,"additionalProperties":false}}}))
         }
     }
     // Pin every constituent call to the same execution account and connection.
-    fn inspect_read(&self, row: &Value, id: &str, mut args: Value) -> Result<Value> {
+}
+impl PanelHost {
+    pub(super) fn inspect_read(&self, row: &Value, id: &str, mut args: Value) -> Result<Value> {
         ensure!(self.allowed_read(id), "需要单独授权 {id}");
         self.validate()?;
         let device = row["id"].as_str().context("无效设备")?;

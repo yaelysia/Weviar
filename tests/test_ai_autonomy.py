@@ -120,6 +120,32 @@ class AssistantTest(unittest.TestCase):
         self.assertIn("error_code",replies[4])
         self.assertIn("error",self.a.mcp("describe_capability",{"id":allowed[-1]},error=True))
 
+    def test_session_guidance_and_revocation_at_the_panel(self):
+        self.local()
+        grants = {"project.agent.sessions":"allow", "agent.claude.state":"allow"}
+        saved = self.configure(devices=True, projects=True, events=True, memory=True, grants=grants)
+        self.outputs = [tool("watch_session",target="invented"),
+                        tool("remember",name="example",value="synthetic-only"), {"content":"prior-answer"}]
+        sid = self.ai("start", text="跟踪这个会话", page={"kind":"projects","project_id":"demo","ignored":"hidden"})["id"]
+        result = self.wait(sid)
+        self.assertIn("持续跟踪",result["skills"])
+        self.assertIn("项目管理",result["skills"])
+        first = self.inputs[0][1]
+        self.assertTrue({"find_sessions","watch_session"} <= {t["function"]["name"] for t in first["tools"]})
+        self.assertIn("demo",first["messages"][1]["content"])
+        self.assertNotIn("hidden",first["messages"][1]["content"])
+        self.assertIn("跟踪对象不在本轮",self.inputs[1][1]["messages"][-1]["content"])
+        self.assertIn("synthetic-only", json.dumps(self.inputs[2][1]["messages"]))
+        grants["agent.claude.state"]="ask"
+        self.ai("save",revision=saved["revision"],profile={**self.profile,"id":saved["active"],
+                "devices":True,"projects":True,"events":True,"memory":True,"grants":grants})
+        self.outputs=[{"content":"new answer"}]
+        self.wait(self.ai("start",session=sid,text="还有什么")["id"])
+        latest=self.inputs[-1][1]
+        self.assertNotIn("watch_session",{t["function"]["name"] for t in latest["tools"]})
+        self.assertNotIn("synthetic-only",json.dumps(latest["messages"]))
+        self.assertNotIn("prior-answer",json.dumps(latest["messages"]))
+
     def test_missing_console_diagnosis_and_bounded_wait(self):
         self.local()
         self.configure(devices=True,events=True,grants={"agent.provider.list":"allow",

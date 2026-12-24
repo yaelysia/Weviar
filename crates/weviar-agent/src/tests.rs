@@ -196,6 +196,135 @@ fn fixture() -> Value {
 }
 
 #[test]
+fn parallel_session_results_remain_watchable_and_stop_only_cancels_the_wait() {
+    struct Bound;
+    impl Host for Bound {
+        fn tools(&self) -> Vec<Value> {
+            vec![json!({"function":{"name":"watch_session"}})]
+        }
+        fn call(&self, _: &str, _: Value) -> Result<Value> {
+            panic!("watching must never dispatch an action")
+        }
+        fn bind_condition(&self, c: &Value) -> Result<Value> {
+            let mut c = c.clone();
+            c["identity"] = json!(["a", "m", "generation", "owner"]);
+            Ok(c)
+        }
+    }
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["skills"] = json!(["持续跟踪"]);
+    for (i, id) in ["a", "b"].iter().enumerate() {
+        let mut view = json!({"device":id,"project_id":"p","active":[{"device":id,"project_id":"p","identity":[id,"m","generation","owner"],"provider":"claude","watchable":true}]});
+        evidence::observe(&mut s, "find_sessions", &mut view, i + 1);
+        assert!(view["active"][0].get("identity").is_none());
+    }
+    assert_eq!(s["targets"].as_array().unwrap().len(), 2);
+    assert!(continuity::watch(&s, &json!({"target":"s2-1"}), &Bound, json!({})).is_err());
+    let calls = vec![
+        json!({"id":"w","function":{"name":"watch_session","arguments":json!({"target":"s1-1"}).to_string()}}),
+    ];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
+    rt.lock().unwrap().save(&s).unwrap();
+    rt.tool_round(
+        "a",
+        &AtomicBool::new(false),
+        &json!({"events":true}),
+        &Bound,
+        &Bound.tools(),
+        calls,
+        30000,
+    )
+    .unwrap();
+    let waiting = rt.waiting().unwrap();
+    assert_eq!(waiting[0].1["condition"]["device"], "a");
+    rt.request(
+        &json!({"op":"stop","session":"a"}),
+        Arc::new(Bound),
+        Value::Null,
+    )
+    .unwrap();
+    assert!(rt.waiting().unwrap().is_empty());
+    assert_eq!(
+        rt.lock().unwrap().load("a").unwrap()["tracking"],
+        "interrupted"
+    );
+}
+
+#[test]
+fn reduced_permissions_exclude_old_tool_content_and_block_saved_pages() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = json!({"id":"a","events":[{"kind":"tool"}],"policy":{"agent.claude.state":"allow"},
+        "messages":[{"role":"system","content":SYSTEM},{"role":"user","content":"只看当前项目"},
+            {"role":"assistant","content":"private reply"},{"role":"tool","content":"private data"}],
+        "summary":{"text":"private summary"},"facts":{"state":"private facts"}});
+    let cfg = json!({"grants":{"agent.claude.state":"ask"}});
+    continuity::restrict(&mut s, &cfg);
+    let flag = AtomicBool::new(false);
+    let history = rt.history(&s, &cfg, 10000, &flag, &Dummy).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1]["content"], "只看当前项目");
+    assert!(s["facts"].is_null() && s["summary"].is_null());
+    let args = json!({"ref":"r1"});
+    let calls =
+        vec![json!({"id":"x","function":{"name":"read_result","arguments":args.to_string()}})];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls}));
+    let g = rt.lock().unwrap();
+    g.db.execute("INSERT INTO results VALUES('a','r1','private data')", [])
+        .unwrap();
+    g.save(&s).unwrap();
+    drop(g);
+    rt.tool_round(
+        "a",
+        &flag,
+        &cfg,
+        &Dummy,
+        &[json!({"function":{"name":"read_result"}})],
+        calls,
+        20000,
+    )
+    .unwrap();
+    let s = rt.lock().unwrap().load("a").unwrap();
+    let result = text(&s["messages"][5]["content"]);
+    assert!(result.contains("授权已收紧") && !result.contains("private data"));
+}
+
+#[test]
+fn old_project_page_and_batch_schema_survive_when_window_has_room() {
+    let page = json!({"text":format!("{}project-id",".".repeat(1500)),"next":2000});
+    let schema = json!({"result_ref":"r9","operations":[{"id":"test","inputSchema":{"required":["target"]}}]});
+    let history = vec![
+        json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"read_result","arguments":"{}"}},{"id":"b","function":{"name":"describe_capability"}}]}),
+        json!({"role":"tool","tool_call_id":"a","content":page.to_string()}),
+        json!({"role":"tool","tool_call_id":"b","content":schema.to_string()}),
+        json!({"role":"assistant","content":"observed"}),
+        json!({"role":"user","content":"next"}),
+    ];
+    let view = context::prepare(&history, 10000).unwrap();
+    assert_eq!(view["messages"], json!(history));
+}
+
+#[test]
+fn repeated_pages_cannot_reset_stagnation_by_changing_offset() {
+    let mut s = fixture();
+    for i in 0..3 {
+        let args = json!({"ref":"r1","offset":i*300});
+        push(
+            &mut s,
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"read_result","arguments":args.to_string()}}]}),
+        );
+        progress::complete(
+            &mut s,
+            &[json!({"content":json!({"already_read":true,"offset":i*300}).to_string()})],
+        );
+    }
+    assert_eq!(s["progress"]["close"], true);
+    assert_eq!(s["activity"]["pages"], 3);
+    let error = progress::normalize(json!({"error":"操作不存在或未授权，请按关键词查找可用操作"}));
+    assert_eq!(error["error_code"], "unavailable");
+}
+
+#[test]
 fn old_stopped_turn_can_answer_without_restarting_work() {
     let mut s = fixture();
     s["state"] = json!("Cancelled");

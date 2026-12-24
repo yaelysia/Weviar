@@ -11,7 +11,7 @@ const weviarHome = (() => {
     const active = state => ['Running', 'WaitingModel', 'WaitingTool', 'Recovering'].includes(state);
     const ended = state => ['Completed', 'Cancelled', 'Failed'].includes(state);
     // 能力目录里的说明是写给 Agent 看的，常用操作在这里换成短句，其余取说明的第一句。
-    const verbs = {'device.directory.list': '查看设备列表', 'device.directory.get': '查看设备状态', 'system.resources.get': '读取资源数据',
+    const verbs = {'agent.claude.state': '查看 Claude 会话状态', 'device.directory.list': '查看设备列表', 'device.directory.get': '查看设备状态', 'system.resources.get': '读取资源数据',
         'storage.source.list': '查看有哪些位置', 'storage.directory.browse': '浏览文件夹', 'storage.file.info': '查看文件信息', 'storage.file.read': '读取文件',
         'storage.directory.create': '新建文件夹', 'storage.transfer.start': '复制文件', 'storage.transfer.list': '查看复制任务', 'storage.transfer.results': '查看复制结果',
         'storage.transfer.cancel': '停止复制', 'storage.transfer.log': '查看复制日志', 'storage.cloud.capacity': '查看云盘容量', 'storage.cloud.summary': '查看云盘用量', 'storage.cloud.set_policy': '修改云盘限额',
@@ -30,7 +30,7 @@ const weviarHome = (() => {
     const statusNotes = {'已登记等待条件，期间不调用模型': '', '等待条件已触发，继续执行': '条件已经满足，接着做', '用户已停止': '你停止了这件事',
         '停止后续操作，等待已提交操作的回执': '已停止后面的操作，正在等已经提交的那一步返回结果', '已按当前授权重新登记原等待条件': '已按现在的权限继续等待',
         '已学习一条记忆，可在「记忆」中修改': '记住了一件事，可以在「记忆」里修改', '推理连接中断，从已确认进度切换推理设备': '推理中断，换一台设备从已确认的进度继续'};
-    const helpers = {inspect_device:'查看设备概况和任务', inspect_agent:'检查 Agent 和会话', refresh_agent:'重新检测并验证会话', 'panel.local.detect-claude':'重新检测本机 Claude Code', wait_for_event: '等待条件', remember: '记住一件事', read_result: '读取较长的结果', list_capabilities: '查找可用的操作', describe_capability: '查看操作说明', call_capability: '调用操作'};
+    const helpers = {find_sessions:'查找运行中的项目会话', watch_session:'跟踪会话', inspect_device:'查看设备概况和任务', inspect_agent:'检查 Agent 和会话', refresh_agent:'重新检测并验证会话', 'panel.local.detect-claude':'重新检测本机 Claude Code', wait_for_event: '等待条件', remember: '记住一件事', read_result: '读取较长的结果', list_capabilities: '查找可用的操作', describe_capability: '查看操作说明', call_capability: '调用操作'};
 
     let request = null, supported = false, settings = null, sessions = [], reading = null, timer = null, lastTasks = 0;
     const details = new Map();
@@ -77,6 +77,9 @@ const weviarHome = (() => {
     }
 
     function stateOf(data) {
+        if (data?.state === 'WaitingEvent' && data.wait?.problem) return ['需要核对', 'warn'];
+        if (data?.state === 'WaitingEvent' && data.wait?.condition?.kind === 'session') return ['跟踪中', 'busy'];
+        if (data?.tracking === 'not_registered' && data.state === 'Completed') return ['仅查到状态', 'warn'];
         if (data?.state === 'Paused' && data.uncertain) return ['待核对', 'warn'];
         return runStates[data?.state] || ['', 'none'];
     }
@@ -295,6 +298,10 @@ const weviarHome = (() => {
     }
 
     function waitText(condition) {
+        if (condition?.kind === 'session') {
+            const target = condition.target, agent = target.provider === 'claude' ? 'Claude Code' : 'Codex';
+            return '正在跟踪 ' + deviceName(localId(condition.device)) + ' 上' + (target.project ? '「' + target.project + '」的 ' : '的 ') + agent + ' 会话';
+        }
         if (condition?.kind === 'delay') return '等到 ' + WeviarUI.when(condition.until * 1000) + ' 再继续';
         if (condition?.kind === 'online') return '等 ' + deviceName(localId(condition.device)) + ' 上线后继续';
         if (condition?.kind === 'agent_ready') return '等 ' + deviceName(localId(condition.device)) + ' 的 ' +
@@ -317,13 +324,17 @@ const weviarHome = (() => {
             move({active: SETTINGS, setting: 'ai'});
             weviarAiSettings.focusBudget();
         }, 'plain');
-        const usage = make('details', 'fold', usageLine, make('div', 'line', usageDetail, budgetLink()));
+        const toolsDetail = create('p', '', 'sub');
+        const usage = make('details', 'fold', usageLine, toolsDetail, make('div', 'line', usageDetail, budgetLink()));
         const fmt = n => Number(n).toLocaleString('zh-CN');
         const used = b => (b.estimated ? '约 ' : '') + fmt(b.tokens);
         function drawUsage(b) {
             usage.hidden = !b;
             if (!b) return;
             const {limits} = b;
+            const a = data.activity;
+            toolsDetail.textContent = [data.skills?.join('、'), a && '调用工具 ' + (a.tools || 0) + ' 次，其中查目录 ' + (a.lookups || 0) + ' 次、翻页 ' + (a.pages || 0) + ' 次。'].filter(Boolean).join(' · ');
+            toolsDetail.hidden = !toolsDetail.textContent;
             usageLine.textContent = '本轮 ' + b.calls + ' / ' + limits.calls + ' 步 · ' + used(b) + ' Token';
             usageDetail.textContent = '请求 ' + b.attempts + ' / ' + limits.attempts + ' 次，含重试和摘要。累计 Token ' +
                 (limits.tokens ? '上限为 ' + fmt(limits.tokens) : '不设上限') + '。' + (b.estimated ? '部分用量为估算。' : '');
@@ -343,10 +354,11 @@ const weviarHome = (() => {
         const scroller = () => log.closest('.scroll, .body');
         const sendOp = () => data?.state === 'Paused' && data.uncertain ? 'resolve' : active(data?.state) ? 'append' : 'start';
 
-        // 侧栏里可以附上正在看的对象。它作为文字附在消息末尾，点叉就不带。
-        let context = '';
+        // 选择时冻结页面引用，不把其他设备的名称当成用户指令。
+        let context = '', attachedPage = null;
         function setContext(text) {
             context = text;
+            attachedPage = text ? pageContext() : null;
             tag.hidden = !text;
             if (!text) return tag.replaceChildren();
             const drop = button('', () => setContext(''));
@@ -363,7 +375,7 @@ const weviarHome = (() => {
             sendText.textContent = send.title = uncertain ? '提交核对结果' : running ? '追加' : '发送';
             markEmpty();
             correct.hidden = !running;
-            stop.hidden = !current || uncertain || ended(state) || !state;
+            stop.hidden = !current || uncertain || ended(state) || !state || data?.wait?.condition?.kind === 'session';
             resume.hidden = state !== 'Paused' || uncertain || Boolean(data?.budget?.hit);
             drawUsage(data?.budget);
             correct.disabled = stop.disabled = resume.disabled = busy;
@@ -373,7 +385,7 @@ const weviarHome = (() => {
             const [label, tone] = data ? stateOf(data) : ['', 'none'];
             status.replaceChildren(label ? badge(label, tone) : '');
             const worker = data?.route?.worker;
-            const phase = running && ({verify:'已受理，正在核对结果',verified:'已取得验证结果',diagnosis:'已取得诊断信息',
+            const phase = running && ({located:'已找到运行中的会话',verify:'已受理，正在核对结果',verified:'已取得验证结果',diagnosis:'已取得诊断信息',
                 blocked:'上一步遇到问题，正在核对原因',discovery:'正在查找可用操作'})[data?.phase];
             hint.textContent = failure || (state === 'Paused' && !uncertain && !data.budget?.hit && data.error) || (state === 'Failed' && data.error)
                 || phase || (worker ? '由 ' + (settings?.members?.find(row => row.key === worker)?.name || '其他设备') + ' 推理' : '');
@@ -400,7 +412,7 @@ const weviarHome = (() => {
                 return;
             }
             const item = data?.state === 'Paused' && data.uncertain ? data.uncertain : data?.approval || data?.wait;
-            const stamp = item?.ticket ? data.state + item.ticket + (item.revision === revision()) : '';
+            const stamp = item?.ticket ? data.state + item.ticket + (item.revision === revision()) + (item.notice || '') + (item.problem || '') : '';
             if (ask.dataset.stamp === stamp) return;
             ask.dataset.stamp = stamp;
             if (!stamp) return ask.replaceChildren();
@@ -408,9 +420,22 @@ const weviarHome = (() => {
             card.dataset.ai = '';
             card.setAttribute('aria-label', '等你确认');
             if (data.wait) {
-                const stale = item.revision !== revision();
-                card.append(make('p', '', create('b', waitText(item.condition))), create('p', stale ? '中控的权限已经改过，不会自动继续。要接着等，请按现在的权限恢复。' : '等待期间不会调用模型，关掉页面也不影响。', 'sub'),
-                    make('div', 'line', stale ? act('按当前权限恢复等待', 'rearm', 'ai') : null, act('立即继续', 'continue'), act('停止等待', 'stop', 'plain')));
+                const stale = item.revision !== revision() || item.problem;
+                const c = item.condition, watching = c.kind === 'session';
+                card.setAttribute('aria-label', watching ? '会话跟踪' : '等待条件');
+                card.append(make('p', '', create('b', waitText(c))));
+                if (watching) {
+                    const extra = {progress:'、有新进展',disconnect:'、连接中断'}[c.trigger] || '';
+                    const t = c.target, sid = t.session_ref?.session || t.task?.id;
+                    if (sid) {
+                        const path = [localId(c.device), t.session_ref ? 'claude' : 'task', sid].map(encodeURIComponent).join('/');
+                        card.append(link('#/sessions/' + path, 'link', create('span','打开原会话')));
+                    }
+                    card.append(create('p', '结束、异常、需要输入' + extra + '时继续，最晚等到 ' + WeviarUI.when(c.until * 1000) + '。', 'sub'));
+                }
+                card.append(create('p', item.problem || (stale ? '中控的权限已经改过，不会自动继续。要接着等，请按现在的权限恢复。' :
+                    item.notice || '等待期间不会调用模型，关掉页面也不影响。' + (watching ? '停止跟踪不会停止原会话。' : '')), stale || item.notice ? 'sub near' : 'sub'),
+                    make('div', 'line', stale ? act('按当前权限恢复等待', 'rearm', 'ai') : null, act('立即继续', 'continue'), act(watching ? '停止跟踪' : '停止等待', 'stop', 'plain')));
             } else {
                 const what = describe(item), uncertain = Boolean(data.uncertain), at = what.device ? deviceTag(what.device) : null;
                 const more = make('details', 'sub', create('summary', '完整参数'), create('pre', '操作 ' + what.name + '\n' + what.raw, 'code'));
@@ -463,7 +488,7 @@ const weviarHome = (() => {
             const detail = ({capability_not_reported:'设备没有提供会话入口，无法确认会话是否还在。', device_unreachable:'目前无法确认设备连接。',
                 agent_wait_timeout:'等待服务就绪超时。', session_list_read:'已读到会话目录。', no_project_selected:'没有选中项目。',
                 session_read_not_granted:'未获持续读取会话的权限。', project_read_not_granted:'未获持续读取项目的权限。'})[event.finding] ||
-                ({timeout:'读取超时，数据是否存在仍待核实。',binding_changed:'设备或账户已变更。',permission:'操作不可用或未获授权。',invalid_arguments:'操作参数有误。'})[event.error_code];
+                ({unavailable:'未找到当前可用的操作。',timeout:'读取超时，数据是否存在仍待核实。',binding_changed:'设备或账户已变更。',permission:'操作不可用或未获授权。',invalid_arguments:'操作参数有误。'})[event.error_code];
             if (detail) text.append(create('p', detail, 'sub'));
             const row = make('li', 'step', graph, text, create('span', good ? '' : '没有成功', good ? 'meta' : 'meta near'));
             row.style.setProperty('--n', String(cols.length + 1));
@@ -547,13 +572,13 @@ const weviarHome = (() => {
             const writes = ['start', 'append', 'correct', 'resolve'].includes(op), text = writes ? input.value.trim() : '';
             if (writes && !text) return input.focus();
             if (op === 'resolve') ticket = data.uncertain.ticket;
-            const sent = writes && context && op === 'start' && !current ? text + '\n\n（正在看：' + context + '）' : text;
+            const attached = context && op === 'start' && !current ? attachedPage : undefined;
             const seq = ++generation;
             clearTimeout(poll);
             busy = true;
             controls();
             try {
-                const value = await call(op, {session: current, revision: revision(), text: sent, ticket});
+                const value = await call(op, {session: current, revision: revision(), text, page: attached, ticket});
                 if (seq !== generation) return;
                 if (writes) { drafts.delete(current); input.value = ''; setContext(''); }
                 if (op === 'resolve' || op === 'approve' || op === 'deny') delete ask.dataset.stamp;
@@ -625,7 +650,20 @@ const weviarHome = (() => {
     })();
 
     // 中控栏在其他页面上，用一句话说明用户正在看什么。
+    function pageContext() {
+        const parts = trails[layout.active] || [];
+        const kind = layout.active;
+        if (kind === DEVICE) return {kind, device:layout.selected};
+        if (kind === PROJECTS) return {kind,project_id:parts[0]};
+        if (kind === AGENTS) return {kind,device:parts[0],provider:parts[1],session:parts[2]};
+        return {kind,path:subject()};
+    }
+
     function subject() {
+        if (layout.active === AGENTS) {
+            const [device, agent, session] = trails[AGENTS] || [];
+            if (device && session) return deviceName(localId(device)) + ' 的 ' + (agent === 'claude' ? 'Claude Code' : 'Codex') + ' 会话';
+        }
         if (layout.active === DEVICE && !layout.all) return deviceName(layout.selected);
         if (layout.active === STORAGE) return storageView.where?.() || '';
         if (layout.active === PROJECTS) return projectView.context?.() || '';
@@ -726,7 +764,7 @@ const weviarHome = (() => {
         });
     }
 
-    return {start, show, refresh, apply, load, memory, origin, waiting, get settings() { return settings; }, request: (op, args) => call(op, args), get supported() { return supported; }};
+    return {start, show, refresh, apply, load, memory, origin, waiting, verb, get settings() { return settings; }, request: (op, args) => call(op, args), get supported() { return supported; }};
 })();
 
 /* 设置里的「中控 AI」。保存过的密钥不会回到页面。改动先留在表单里，点保存才生效。 */
@@ -788,7 +826,8 @@ const weviarAiSettings = (() => {
                 make('div', '', row('查看设备和资源', '设备名称、状态和资源数据会发送给模型。', toggle('devices', '查看设备和资源')), row('查看项目和目录', '项目名称和目录路径会发送给模型。', toggle('projects', '查看项目和目录'))),
                 make('div', 'ai-groups'), make('details', 'fold', create('summary', '按单项操作设置'), make('div', 'line ai-find', search), make('div', 'ai-catalog'))),
             make('section', 'sect', create('h2', '等待、记忆和图片'),
-                row('等条件满足后继续', '等设备上线、Agent 就绪、任务完成或到点。等待期间不调用模型。', toggle('events', '等条件满足后继续')),
+                row('等条件满足后继续', '支持跟踪 Claude Code 会话和 Codex 任务，也可以等设备上线、Agent 就绪或到点。跟踪需要持续允许对应的项目和状态查询。等待期间不调用模型。', toggle('events', '等条件满足后继续')),
+                create('p', '', 'sub ai-watch-access'),
                 row('记住我的偏好', '随时可以查看、修改或删除。', btn('查看记忆', () => weviarHome.memory(), 'plain'), toggle('memory', '记住我的偏好')),
                 row('把图片交给模型', '包括获准读取的图片和手机截图，需要模型支持图片。', toggle('vision', '把图片交给模型'))),
             make('details', 'fold sect', create('summary', '推理设备'), create('p', '可以让其他设备代为调用模型。对方会收到对话内容，用它自己的密钥，两边要设置相同的地址、模型和思考强度，并互相允许。', 'sub'),
@@ -797,6 +836,7 @@ const weviarAiSettings = (() => {
         form.noValidate = true;
         form.addEventListener('submit', event => { event.preventDefault(); execute('save'); });
         form.addEventListener('input', event => { if (event.target.name !== 'models' && event.target !== search) { dirty = true; note(); } });
+        form.addEventListener('change', drawWatchAccess);
         profiles.addEventListener('change', () => { select(profiles.value); dirty = true; });
         models.addEventListener('change', () => { if (models.value) model.value = models.value; });
         url.addEventListener('input', () => { models.hidden = true; });
@@ -831,7 +871,19 @@ const weviarAiSettings = (() => {
         if (reads.length && every(reads, node => node.value === 'allow') && every(writes, node => !node.value)) return 'read';
         return every(list, node => node.value === (node.options.length === 3 ? 'allow' : 'ask')) ? 'allow' : null;
     }
+    function drawWatchAccess() {
+        const note = find('.ai-watch-access');
+        note.hidden = !field('events').checked;
+        if (note.hidden) return;
+        const needs = [['Claude Code', ['project.agent.sessions', 'agent.claude.state']], ['Codex', ['task.record.list', 'task.record.get']]];
+        const common = [!field('devices').checked && '查看设备和资源', !field('projects').checked && '查看项目和目录'].filter(Boolean);
+        note.textContent = needs.map(([name, ids]) => {
+            const missing = [...common, ...ids.filter(id => find('[data-cap="' + id + '"]')?.value !== 'allow').map(weviarHome.verb)];
+            return name + (missing.length ? ' 跟踪还需始终允许「' + missing.join('」「') + '」' : ' 可以跟踪');
+        }).join('。') + '。';
+    }
     function drawGroups() {
+        drawWatchAccess();
         for (const seg of form.querySelectorAll('.ai-groups .seg')) {
             const mode = groupMode(cells().filter(node => node.dataset.group === seg.dataset.group));
             for (const item of seg.children) item.setAttribute('aria-pressed', String(item.dataset.mode === mode));

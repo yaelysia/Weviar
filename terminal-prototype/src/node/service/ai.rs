@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use weviar_agent::{Access, Host, Runtime as Assistant};
 mod delegate;
 mod diagnostics;
+mod sessions;
 mod settings;
 mod sharing;
 mod vault;
@@ -50,21 +51,14 @@ fn schema(id: &str) -> Option<Value> {
     }
 }
 
-struct PanelHost {
-    node: Arc<Node>,
-    revision: String,
+#[derive(Default)]
+struct Policy {
     grants: BTreeMap<String, String>,
-    workers: Vec<String>,
     events: bool,
 }
-impl PanelHost {
-    fn create(node: &Arc<Node>, settings: &settings::Settings) -> Result<Self> {
-        let p = settings
-            .selected()
-            .context("还没有可用的模型配置，请在「设置 → 中控 AI」里填写并保存。")?;
-        if let Some(s) = &p.share {
-            s.check(node)?
-        }
+
+impl Policy {
+    fn from_profile(p: &settings::Profile) -> Self {
         let mut grants = p.grants.clone();
         if p.devices {
             for id in ["device.directory.list", "device.directory.get"] {
@@ -74,23 +68,9 @@ impl PanelHost {
         if p.projects {
             grants.insert("project.workspace.list".into(), "allow".into());
         }
-        Ok(Self {
-            node: node.clone(),
-            revision: settings.runtime_revision().to_string(),
+        Self {
             grants,
             events: p.events,
-            workers: p
-                .share
-                .as_ref()
-                .map(|s| s.hosts())
-                .unwrap_or_else(|| p.workers.clone()),
-        })
-    }
-    fn operation(&self, name: &str, args: &Value) -> Option<&'static Value> {
-        if name == "call_capability" {
-            lookup(args["id"].as_str()?)
-        } else {
-            directory().iter().find(|row| row["direct_tool"] == name)
         }
     }
     fn mode(&self, row: &Value) -> Access {
@@ -106,6 +86,92 @@ impl PanelHost {
             _ => Access::Deny,
         }
     }
+    fn tools(&self) -> Vec<Value> {
+        let mut tools = Vec::new();
+        // Keep high-frequency entry points small. Everything else is discoverable.
+        for id in [
+            "device.directory.list",
+            "device.directory.get",
+            "project.workspace.list",
+        ] {
+            if !self.grants.contains_key(id) {
+                continue;
+            }
+            let t = schema(id).unwrap();
+            tools.push(json!({"type":"function","function":{"name":t["direct_tool"],"description":lookup(id).unwrap()["description"],"parameters":t["inputSchema"]}}));
+        }
+        if !self.grants.is_empty() {
+            let groups = self
+                .grants
+                .keys()
+                .map(|id| id.rsplit_once('.').unwrap().0)
+                .collect::<std::collections::BTreeSet<_>>();
+            let names = groups.into_iter().collect::<Vec<_>>().join(", ");
+            for (name,description) in [
+                ("list_capabilities",format!("按目标和用途搜索已授权操作，支持 device、group、available_only。detail=schema 可直接获取参数，无需逐个查。分组：{names}")),
+                ("describe_capability","一次描述一个 id、一组 group 或多个 ids（最多 20 个），已知参数无需重复查询。".into()),
+            ]{
+                tools.push(json!({"type":"function","function":{"name":name,"description":description,"parameters":capabilities::ai_discovery_schema(name)}}));
+            }
+            if self.grants.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "device.directory.list" | "device.directory.get" | "project.workspace.list"
+                )
+            }) {
+                let mut props = json!({"id":{"type":"string"},"arguments":{"type":"object"}});
+                if self.events && self.allowed_read("task.record.get") {
+                    props["follow_task"] = json!({"type":"boolean","description":"需要等待结果时设为 true，单独提交复制、Codex、后台命令、GitHub 监听或 Agent 安装任务。直接按原回执跟进，结束或需要输入时继续。"});
+                }
+                tools.push(json!({"type":"function","function":{"name":"call_capability","description":"按规范 id 执行已授权操作。arguments 使用其 inputSchema，保留节点、连接和任务引用。","parameters":{"type":"object","properties":props,"required":["id","arguments"],"additionalProperties":false}}}));
+            }
+            self.add_inspections(&mut tools);
+            tools.extend(self.session_tools());
+        }
+        tools
+    }
+}
+
+impl std::ops::Deref for PanelHost {
+    type Target = Policy;
+    fn deref(&self) -> &Policy {
+        &self.policy
+    }
+}
+struct PanelHost {
+    node: Arc<Node>,
+    revision: String,
+    policy: Policy,
+    workers: Vec<String>,
+}
+impl PanelHost {
+    fn create(node: &Arc<Node>, settings: &settings::Settings) -> Result<Self> {
+        let p = settings
+            .selected()
+            .context("还没有可用的模型配置，请在「设置 → 中控 AI」里填写并保存。")?;
+        if let Some(s) = &p.share {
+            s.check(node)?
+        }
+
+        Ok(Self {
+            node: node.clone(),
+            revision: settings.runtime_revision().to_string(),
+            policy: Policy::from_profile(p),
+            workers: p
+                .share
+                .as_ref()
+                .map(|s| s.hosts())
+                .unwrap_or_else(|| p.workers.clone()),
+        })
+    }
+    fn operation(&self, name: &str, args: &Value) -> Option<&'static Value> {
+        if name == "call_capability" {
+            lookup(args["id"].as_str()?)
+        } else {
+            directory().iter().find(|row| row["direct_tool"] == name)
+        }
+    }
+
     fn device(&self, id: &str) -> Result<Value> {
         mcp::snapshot(&self.node)?
             .into_iter()
@@ -179,6 +245,21 @@ impl PanelHost {
     }
 }
 impl Host for PanelHost {
+    fn environment(&self) -> Value {
+        if !self.allowed_read("device.directory.list") {
+            return Value::Null;
+        }
+        let Ok(rows) = mcp::snapshot(&self.node) else {
+            return Value::Null;
+        };
+        let devices: Vec<_> = rows
+            .iter()
+            .filter(|r| r["local"] == true || r["reachable"] == true)
+            .take(16)
+            .map(|r| json!({"name":r["name"],"origin":r["local"]}))
+            .collect();
+        json!({"online_sample":devices,"events":self.events})
+    }
     fn focus(&self, input: &str) -> Option<String> {
         if !self.allowed_read("device.directory.list") {
             return None;
@@ -274,50 +355,10 @@ impl Host for PanelHost {
         Ok(())
     }
     fn tools(&self) -> Vec<Value> {
-        let mut tools = Vec::new();
-        // Keep high-frequency entry points small. Everything else is discoverable.
-        for id in [
-            "device.directory.list",
-            "device.directory.get",
-            "project.workspace.list",
-        ] {
-            if !self.grants.contains_key(id) {
-                continue;
-            }
-            let t = schema(id).unwrap();
-            tools.push(json!({"type":"function","function":{"name":t["direct_tool"],"description":lookup(id).unwrap()["description"],"parameters":t["inputSchema"]}}));
-        }
-        if !self.grants.is_empty() {
-            let groups = self
-                .grants
-                .keys()
-                .map(|id| id.rsplit_once('.').unwrap().0)
-                .collect::<std::collections::BTreeSet<_>>();
-            let names = groups.into_iter().collect::<Vec<_>>().join(", ");
-            for (name,description) in [
-                ("list_capabilities",format!("按目标和用途搜索已授权操作，支持 device、group、available_only。detail=schema 可直接获取参数，无需逐个查。分组：{names}")),
-                ("describe_capability","一次描述一个 id、一组 group 或多个 ids（最多 20 个），已知参数无需重复查询。".into()),
-            ]{
-                tools.push(json!({"type":"function","function":{"name":name,"description":description,"parameters":capabilities::ai_discovery_schema(name)}}));
-            }
-            if self.grants.keys().any(|k| {
-                !matches!(
-                    k.as_str(),
-                    "device.directory.list" | "device.directory.get" | "project.workspace.list"
-                )
-            }) {
-                let mut props = json!({"id":{"type":"string"},"arguments":{"type":"object"}});
-                if self.events && self.allowed_read("task.record.get") {
-                    props["follow_task"] = json!({"type":"boolean","description":"需要等待结果时设为 true，单独提交复制、Codex、后台命令、GitHub 监听或 Agent 安装任务。直接按原回执跟进，结束或需要输入时继续。"});
-                }
-                tools.push(json!({"type":"function","function":{"name":"call_capability","description":"按规范 id 执行已授权操作。arguments 使用其 inputSchema，保留节点、连接和任务引用。","parameters":{"type":"object","properties":props,"required":["id","arguments"],"additionalProperties":false}}}));
-            }
-            self.add_inspections(&mut tools);
-        }
-        tools
+        self.policy.tools()
     }
     fn access(&self, name: &str, args: &Value) -> Access {
-        if self.can_inspect(name) {
+        if self.can_inspect(name) || (name == "find_sessions" && self.can_find()) {
             return Access::Read;
         }
         self.operation(name, args)
@@ -341,6 +382,9 @@ impl Host for PanelHost {
             )
             .map_err(anyhow::Error::msg);
         }
+        if name == "find_sessions" {
+            return self.find_sessions(&args);
+        }
         if self.can_inspect(name) {
             return self.inspect(name, &args);
         }
@@ -361,6 +405,9 @@ impl Host for PanelHost {
         result
     }
     fn bind_condition(&self, args: &Value) -> Result<Value> {
+        if args["kind"] == "session" {
+            return self.bind_session(args);
+        }
         if args["kind"] == "agent_ready" {
             return self.bind_agent(args);
         }
@@ -406,6 +453,9 @@ impl Host for PanelHost {
             self.bind_condition(c)?["identity"] == c["identity"],
             "等待对象的身份已变更"
         );
+        if c["kind"] == "session" {
+            return self.session_condition(c);
+        }
         if c["kind"] == "agent_ready" {
             return self.agent_ready(c);
         }
@@ -485,9 +535,8 @@ impl Node {
             host = PanelHost {
                 node: self.clone(),
                 revision: String::new(),
-                grants: BTreeMap::new(),
+                policy: Policy::default(),
                 workers: vec![],
-                events: false,
             };
         } else {
             let guard = self.ai.lock().map_err(|_| anyhow::anyhow!("中控不可用"))?;
@@ -568,7 +617,9 @@ impl Node {
         let mut cfg = settings.selected().unwrap().config(true)?;
         cfg["revision"] = json!(settings.runtime_revision());
         for (id, wait) in waiting {
-            let _ = rt.wake(&id, &wait, host.clone(), cfg.clone());
+            if rt.wake(&id, &wait, host.clone(), cfg.clone()).is_err() {
+                rt.note_wait_error(&id, &wait)?;
+            }
         }
         Ok(())
     }

@@ -12,10 +12,50 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS memories(
         scope TEXT, name TEXT, detail TEXT, source TEXT, updated INTEGER, pinned INTEGER,
-        PRIMARY KEY(scope,name));",
+        PRIMARY KEY(scope,name));
+        CREATE TABLE IF NOT EXISTS memory_access(
+        scope TEXT, name TEXT, policy TEXT, PRIMARY KEY(scope,name));",
     )?;
     Ok(())
 }
+// Grants can be tightened independently of the endpoint and basic directory toggles.
+// Keep local history intact, but retire old references, derivatives and summaries together.
+pub(super) fn restrict(s: &mut Value, cfg: &Value) {
+    if !cfg["grants"].is_object() {
+        return;
+    }
+    let old = &s["policy"];
+    let reduced =
+        old.as_object()
+            .map_or(s["messages"].as_array().is_some_and(|m| m.len() > 1), |p| {
+                p.iter().any(|(key, mode)| {
+                    cfg["grants"][key].is_null()
+                        || (mode == "allow" && cfg["grants"][key] != "allow")
+                })
+            });
+    if reduced {
+        s["private_before"] = json!(s["messages"].as_array().unwrap().len());
+        s["retired_refs"] = json!(s["events"].as_array().unwrap().len());
+        if actions::pending(s).is_some() {
+            s["hide_pending"] = json!(true)
+        }
+        for key in [
+            "facts", "targets", "progress", "images", "summary", "page", "coverage", "tracking",
+        ] {
+            s[key] = Value::Null
+        }
+        event(
+            s,
+            "status",
+            "已按当前权限隔离此前的工具结果与摘要，保留你的要求",
+        );
+    }
+    s["policy"] = cfg["grants"].clone();
+}
+fn memory_policy(cfg: &Value) -> String {
+    json!([cfg["reads"], cfg["grants"], cfg["vision"]]).to_string()
+}
+
 fn scope(cfg: &Value) -> String {
     json!([cfg["profile"], cfg["url"], cfg["model"]]).to_string()
 }
@@ -59,9 +99,17 @@ pub(super) fn learn(db: &Connection, cfg: &Value, id: &str, args: &Value) -> Res
         "记忆名称或正文无效"
     );
     let scope = scope(cfg);
-    let saved=db.execute("INSERT INTO memories VALUES(?,?,?,?,?,0) ON CONFLICT(scope,name) DO UPDATE SET
+    let tx = db.unchecked_transaction()?;
+    let saved=tx.execute("INSERT INTO memories VALUES(?,?,?,?,?,0) ON CONFLICT(scope,name) DO UPDATE SET
         detail=excluded.detail,source=excluded.source,updated=excluded.updated WHERE memories.pinned=0",
         params![scope,name,value,id,now()])?;
+    if saved == 1 {
+        tx.execute(
+            "INSERT OR REPLACE INTO memory_access VALUES(?,?,?)",
+            params![scope, name, memory_policy(cfg)],
+        )?;
+    }
+    tx.commit()?;
     Ok(json!({"saved":saved==1,"user_override":saved==0}))
 }
 pub(super) fn inject(
@@ -70,10 +118,19 @@ pub(super) fn inject(
     messages: &mut Vec<Value>,
     budget: usize,
 ) -> Result<()> {
-    let mut q=db.prepare("SELECT name,detail FROM memories WHERE scope=? AND detail!='' AND (pinned=1 OR updated>=?) ORDER BY pinned DESC,updated DESC,name LIMIT 40")?;
-    let rows = q.query_map(params![scope(cfg), now().saturating_sub(90 * 86400)], |r| {
-        Ok(json!([r.get::<_, String>(0)?, r.get::<_, String>(1)?]))
-    })?;
+    let mut q = db.prepare(
+        "SELECT name,detail FROM memories LEFT JOIN memory_access USING(scope,name)
+        WHERE scope=? AND detail!='' AND (pinned=1 OR (updated>=? AND policy=?))
+        ORDER BY pinned DESC,updated DESC,name LIMIT 40",
+    )?;
+    let rows = q.query_map(
+        params![
+            scope(cfg),
+            now().saturating_sub(90 * 86400),
+            memory_policy(cfg)
+        ],
+        |r| Ok(json!([r.get::<_, String>(0)?, r.get::<_, String>(1)?])),
+    )?;
     let mut memories = vec![];
     let used = messages.iter().map(context::estimate).sum::<usize>();
     let mut free = (budget / 8)
@@ -106,6 +163,37 @@ pub(super) fn add_tools(cfg: &Value, tools: &mut Vec<Value>) {
         tools.push(json!({"type":"function","function":{"name":"wait_for_event","description":"持久等待后继续本任务，无需轮询。必须单独调用。delay 使用 seconds，online 使用 device 完整 ID，task 使用受理时的完整 task 引用。agent_ready 使用设备 ID 和 provider，能力公布后核实会话，默认最多 45 秒。",
             "parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["delay","online","task","agent_ready"]},"seconds":{"type":"integer","minimum":1,"maximum":2592000},"device":{"type":"string"},"task":{"type":"object"},"provider":{"type":"string","enum":["claude","codex"]},"project":{"type":"string"}},"required":["kind"]}}}));
     }
+}
+pub(super) fn watch(s: &Value, args: &Value, host: &dyn Host, mut ticket: Value) -> Result<Value> {
+    let target = args["target"]
+        .as_str()
+        .context("需要 find_sessions 返回的 target")?;
+    let row = s["targets"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["target"] == target))
+        .context("跟踪对象不在本轮活动会话中，请重新定位")?;
+    ensure!(
+        row["watchable"] == true,
+        "未授权持续读取此对象，无法登记跟踪"
+    );
+    let seconds = args
+        .get("seconds")
+        .map_or(Some(86400), Value::as_u64)
+        .context("等待秒数无效")?;
+    ensure!((1..=2592000).contains(&seconds), "等待上限为 30 天");
+    let trigger = args
+        .get("trigger")
+        .map_or(Some("attention"), Value::as_str)
+        .context("无效触发条件")?;
+    ensure!(
+        matches!(trigger, "attention" | "progress" | "disconnect"),
+        "不支持的跟踪条件"
+    );
+    let mut c=host.bind_condition(&json!({"kind":"session","target":row,"trigger":trigger,"device":row["device"],"until":now()+seconds}))?;
+    ensure!(c["identity"] == row["identity"], "会话所属设备或账户已变化");
+    c["since"] = json!(now());
+    ticket["condition"] = c;
+    Ok(ticket)
 }
 pub(super) fn wait(args: &Value, host: &dyn Host, mut ticket: Value) -> Result<Value> {
     let condition = match text(&args["kind"]) {
@@ -148,6 +236,25 @@ impl Runtime {
         }
         Ok(list)
     }
+    pub fn note_wait_error(&self, id: &str, wait: &Value) -> Result<()> {
+        self.wait_notice(id, wait, Some("检查等待条件失败，正在重试"), false)
+    }
+    fn wait_problem(&self, id: &str, wait: &Value, note: &str) -> Result<()> {
+        self.wait_notice(id, wait, Some(note), true)
+    }
+    fn wait_notice(&self, id: &str, wait: &Value, note: Option<&str>, blocked: bool) -> Result<()> {
+        let k = if blocked { "problem" } else { "notice" };
+        if wait[k] == json!(note) {
+            return Ok(());
+        }
+        let g = self.lock()?;
+        let mut live = g.load(id)?;
+        if live["state"] == "WaitingEvent" && live["wait"] == *wait {
+            live["wait"][k] = json!(note);
+            g.save(&live)?;
+        }
+        Ok(())
+    }
     pub fn wake(
         self: &Arc<Self>,
         id: &str,
@@ -157,9 +264,12 @@ impl Runtime {
     ) -> Result<()> {
         if cfg["events"] != true
             || wait["revision"] != cfg["revision"]
-            || wait["authority"] != host.authority()?
+            || wait["problem"].is_string()
         {
             return Ok(());
+        }
+        if wait["authority"] != host.authority()? {
+            return self.wait_problem(id, wait, "本机账户或成员身份已变化，请核对后恢复等待");
         }
         let c = &wait["condition"];
         let result = if c["kind"] == "delay" {
@@ -170,9 +280,34 @@ impl Runtime {
                 Err(error) if c["kind"] == "agent_ready" && now() >= count(c, "until") => Some(
                     json!({"error":error.to_string(),"finding":"agent_wait_timeout","device":c["device"]}),
                 ),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    let msg = error.to_string();
+                    if ["身份", "账户", "授权", "代次", "已不在当前目录"]
+                        .iter()
+                        .any(|s| msg.contains(s))
+                    {
+                        return self.wait_problem(
+                            id,
+                            wait,
+                            "等待对象的身份、账户或授权已变化，请核对后恢复等待",
+                        );
+                    }
+                    if c["kind"] == "session"
+                        && (c["trigger"] == "disconnect" || now() >= count(c, "until"))
+                    {
+                        Some(
+                            json!({"finding":if now()>=count(c,"until") {"timeout"}else{"unreachable"},"error":"未取得会话状态，不能确认已结束"}),
+                        )
+                    } else {
+                        self.wait_notice(id, wait, Some("暂时无法读取目标，正在重试"), false)?;
+                        return Ok(());
+                    }
+                }
             }
         };
+        if result.is_none() && wait["notice"].is_string() {
+            self.wait_notice(id, wait, None, false)?;
+        }
         if let Some(result) = result {
             self.request(
                 &json!({"op":"wake","session":id,"ticket":wait["ticket"],"observation":result}),

@@ -158,7 +158,7 @@ impl Profile {
         };
         Ok(
             json!({"profile":self.id,"url":self.url,"model":self.model,"key":if with_key{self.secret()?}else{String::new()},
-            "window":self.window,"max_tokens":self.max_tokens,"turn_budget":weviar_agent::turn_budget(&self.turn_budget)?,"timeout":90,"shared":self.share.as_ref().map(|s|s.binding()),"remote_only":self.share.as_ref().is_some_and(|s|s.role=="use"),"reads":reads,"effort":self.effort,
+            "window":self.window,"max_tokens":self.max_tokens,"turn_budget":weviar_agent::turn_budget(&self.turn_budget)?,"timeout":90,"shared":self.share.as_ref().map(|s|s.binding()),"remote_only":self.share.as_ref().is_some_and(|s|s.role=="use"),"reads":reads,"grants":self.grants,"effort":self.effort,
             "memory":self.memory,"vision":self.vision,"events":self.events,"workers":self.workers,"prefer_remote":self.prefer_remote}),
         )
     }

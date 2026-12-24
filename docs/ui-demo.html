@@ -777,7 +777,7 @@ function run([, id]) {
   const frame = (title, st, body, foot, tools = '') => `<div class="talk-wrap"><header class="talk-head head">${back}<div class="grow"><h1 class="cut" style="font-size:var(--text-lg)">${title}</h1></div>${st}${tools}</header><div class="scroll" data-keep="run"><div class="talk">${body}</div></div><div class="talk-foot">${foot}</div></div>`;
   if (id === 'cert') return frame('vps-tokyo 上线后更新证书', state('等条件'), said('me', '等 vps-tokyo 上线以后，把网站证书更新掉。') + said('中控', `<p>已经记下。等待期间不会调用模型，关掉页面也不影响。</p>
     <div class="ask" data-ai><p><b>等 ${dev('vps')} 上线后继续</b></p><p class="sub">最后在线是昨天 22:10。上线后我会先核对证书到期时间，更新前再问你。</p><div class="line"><button class="btn" data-do="toast:示例页没有连接模型，继续等待">立即继续</button><button class="btn plain" data-do="toast:示例页不改变等待条件">停止等待</button></div></div>`), composer('more', '补充要求', {ai: 1}));
-  if (id !== 'eval') return frame('较早的会话', state('已完成'), said('me', '示例会话') + said('中控', '<p>这里显示完整的历史对话。示例页只准备了首页最上面两件中控的事。</p>'), composer('more', '继续这件事', {ai: 1}));
+  if (id !== 'eval') return frame('较早的会话', state('已完成'), said('me', '示例会话') + said('中控', '<p>这里显示完整的历史对话。示例页只准备了首页最上面两件中控的事。</p><details class="fold"><summary class="meta">本轮 3 / 64 步 · 6,180 Token</summary><p class="sub">会话管理、持续跟踪 · 调用工具 2 次，其中查目录 0 次、翻页 0 次。</p></details>'), composer('more', '继续这件事', {ai: 1}));
   const list = [
     {to: 1, t: `确认 ${dev('nas')} 和 ${dev('lab')} 在线，空间足够`, time: '14:30'},
     {to: 1, t: `在 ${dev('nas')} 找到最近一次训练的 18 个日志文件，共 4.2 GiB`, time: '14:30', more: '目录 /volume1/训练记录/run-0417\n最近修改 昨天 23:48'},

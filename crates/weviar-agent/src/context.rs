@@ -40,6 +40,7 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
     // Repeated catalog pages are bulky. After the model has had a chance to
     // use a page, keep the discovered IDs and cursor. Keep compact observations
     // and a retrievable reference for older snapshots. Never trim task receipts.
+    let pressure = gs.iter().map(|g| fit(g)).sum::<usize>() > budget;
     let earlier = gs.len().saturating_sub(2);
     for group in &mut gs[..earlier] {
         let (request, replies) = group.split_first_mut().unwrap();
@@ -51,6 +52,9 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
             let Ok(mut page) = serde_json::from_str::<Value>(text(&reply["content"])) else {
                 continue;
             };
+            if !pressure && name != "list_capabilities" {
+                continue;
+            }
             if name == "read_result" && page["text"].is_string() {
                 if let Ok(args) =
                     serde_json::from_str::<Value>(text(&call["function"]["arguments"]))
@@ -62,7 +66,10 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
                 }
                 continue;
             }
-            if page["result_ref"].is_string() && page["task"].is_null() {
+            if page["result_ref"].is_string()
+                && page["task"].is_null()
+                && !page["operations"].is_array()
+            {
                 if let Some(rows) = page["devices"].as_array_mut() {
                     for row in rows {
                         if let Some(fields) = row.as_object_mut() {
@@ -130,6 +137,13 @@ pub fn prepare(history: &[Value], budget: usize) -> Result<Value> {
             for m in g.iter_mut().skip(1) {
                 let body = text(&m["content"]);
                 if body.len() > 1200 && i + 1 < n {
+                    if serde_json::from_str::<Value>(body).is_ok_and(|v| {
+                        v["task"].is_object()
+                            || v["operations"].is_array()
+                            || v["summary"].is_object()
+                    }) {
+                        continue;
+                    }
                     let before = estimate(m);
                     m["content"] = json!(format!(
                         "历史结果节选，完整内容保存在会话记录。{}",
