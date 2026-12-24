@@ -1,6 +1,6 @@
 {
-  "version": "1.2.1-alpha.7",
-  "alpha_checks": ["ui", "updates"],
+  "version": "1.2.1",
+  "android_sha256": "9b66b21b64a7e873ec6071370005f3debf4d3ea60153d97c11a913a5fd4fc146",
   "node_runtime": "rust",
   "repository": "yaelysia/Weviar",
   "archives": {
