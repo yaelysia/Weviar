@@ -934,9 +934,15 @@ fn situation(
         object.insert("environment".into(), environment.clone());
     }
     if config["memory"] == true {
-        let memory = continuity::snapshot(db)?;
+        let (memory, omitted) = continuity::snapshot(db)?;
         if !memory.is_null() {
             object.insert("memory".into(), memory);
+        }
+        if omitted > 0 {
+            object.insert(
+                "memory_omitted".into(),
+                json!(continuity::omitted_memory_note(omitted)),
+            );
         }
     }
     Ok(Value::Object(object))

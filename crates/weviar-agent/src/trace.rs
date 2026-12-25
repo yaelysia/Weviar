@@ -93,6 +93,36 @@ pub(super) fn note(op: &str, r: &Value) -> String {
     String::new()
 }
 
+fn prefixed_token(text: &str, prefix: &str, allowed: impl Fn(u8) -> bool, min: usize) -> bool {
+    text.match_indices(prefix).any(|(at, _)| {
+        if text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return false;
+        }
+        text[at + prefix.len()..]
+            .bytes()
+            .take_while(|b| allowed(*b))
+            .count()
+            >= min
+    })
+}
+
+fn has_private_key_header(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(at) = rest.find("-----begin ") {
+        let after = &rest[at + 11..];
+        let line = after.split('\n').next().unwrap_or(after);
+        if line.contains("private key-----") {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 pub(super) fn sanitize(v: &mut Value) {
     match v {
         Value::Object(o) => {
@@ -150,24 +180,33 @@ pub(super) fn sanitize(v: &mut Value) {
         }
         Value::String(val) => {
             let lower = val.to_ascii_lowercase();
-            if [
-                "data:image/",
-                "authorization:",
-                "bearer ",
-                "-----begin private",
-                "-----begin openssh",
-                "api_key=",
-                "password=",
-                "sk-proj-",
-                "sk-ant-",
-                "api-key:",
-                "api_key\":",
-                "password\":",
-                "access_token\":",
-                "-----begin rsa private",
-            ]
-            .iter()
-            .any(|k| lower.contains(k))
+            let provider_prefix = ["ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-"]
+                .iter()
+                .any(|prefix| prefixed_token(&lower, prefix, |_| true, 0));
+            if provider_prefix
+                || prefixed_token(&lower, "sk-", |b| b.is_ascii_alphanumeric(), 16)
+                || prefixed_token(
+                    val,
+                    "AKIA",
+                    |b| b.is_ascii_uppercase() || b.is_ascii_digit(),
+                    16,
+                )
+                || has_private_key_header(&lower)
+                || [
+                    "data:image/",
+                    "authorization:",
+                    "bearer ",
+                    "api_key=",
+                    "password=",
+                    "sk-proj-",
+                    "sk-ant-",
+                    "api-key:",
+                    "api_key\":",
+                    "password\":",
+                    "access_token\":",
+                ]
+                .iter()
+                .any(|k| lower.contains(k))
                 || (val.len() > 512
                     && val
                         .bytes()

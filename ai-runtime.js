@@ -712,7 +712,6 @@ const weviarHome = (() => {
         }
         function append(event) {
             if (event.kind === 'user') {
-                if (event.notice) return;
                 const node = make('div', 'said', create('div', event.text, 'said-text'));
                 if (event.image_count) node.append(make('div','line sub',icon('image'),event.image_count+' 张图片'));
                 node.dataset.me = '';

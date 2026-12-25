@@ -277,14 +277,6 @@ impl Runtime {
                 g.save(&s)?;
                 return Ok(true);
             }
-            if name(call) == "recall" && mode == Access::Read {
-                let result = parse(call)
-                    .and_then(|args| continuity::recall(&g.db, config, &args))
-                    .unwrap_or_else(|e| json!({"error":e.to_string()}));
-                record(&mut s, call, result);
-                g.save(&s)?;
-                return Ok(true);
-            }
             if mode == Access::Ask
                 || matches!(
                     name(call),
@@ -342,7 +334,11 @@ impl Runtime {
                         }
                         let note = continuity::note(&args)?;
                         if args["kind"] == "task" {
-                            if let Some(existing) = continuity::find_task_wait(&s, &args["task"]) {
+                            if let Some(existing) = continuity::update_task_wait_note(
+                                &mut s,
+                                &args["task"],
+                                note.as_deref(),
+                            ) {
                                 return Ok(continuity::registration_ack(&existing));
                             }
                         }
@@ -427,6 +423,10 @@ impl Runtime {
                     );
                 }
                 return self.read_result(id, &args, cap);
+            }
+            if f == "recall" {
+                let g = self.lock()?;
+                return continuity::recall(&g.db, config, &args);
             }
             host.validate()?;
             let (op, params) = host.canonical(f, &args)?;

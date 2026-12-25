@@ -2551,7 +2551,7 @@ fn stop_during_submission_clears_stopping_and_keeps_wait_wakeable() {
     assert_eq!(stopping["state"], "Running");
     assert_eq!(stopping["stopping"], true);
     {
-        let mut g = rt.lock().unwrap();
+        let g = rt.lock().unwrap();
         let mut current = g.load("a").unwrap();
         current["inflight"] = Value::Null;
         g.save(&current).unwrap();
@@ -2608,7 +2608,7 @@ fn pending_during_registration_keeps_follow_and_stopping_reports_wait_error() {
         fn call(&self, _: &str, _: Value) -> Result<Value> {
             if self.inject {
                 if let Some(rt) = self.runtime.lock().unwrap().as_ref() {
-                    let mut g = rt.lock()?;
+                    let g = rt.lock()?;
                     let mut s = g.load("a")?;
                     s["pending"] = json!([{"role":"user","content":"追加要求"}]);
                     g.save(&s)?;
@@ -3260,7 +3260,7 @@ fn list_marks_waiting_problem_for_problem_or_stale_revision() {
     assert_eq!(stale["sessions"][0]["waiting"], 1);
     assert_eq!(stale["sessions"][0]["waiting_problem"], true);
     {
-        let mut g = rt.lock().unwrap();
+        let g = rt.lock().unwrap();
         let mut current = g.load("a").unwrap();
         current["waits"][0]["revision"] = json!("new");
         current["waits"][0]["problem"] = json!("检查等待条件失败，请核对");
@@ -3269,7 +3269,7 @@ fn list_marks_waiting_problem_for_problem_or_stale_revision() {
     let problem = list("new");
     assert_eq!(problem["sessions"][0]["waiting_problem"], true);
     {
-        let mut g = rt.lock().unwrap();
+        let g = rt.lock().unwrap();
         let mut current = g.load("a").unwrap();
         current["waits"][0]["problem"] = Value::Null;
         g.save(&current).unwrap();
@@ -3373,7 +3373,8 @@ fn old_memories_merge_in_one_transaction_and_are_idempotent() {
         assert_eq!(row("both-pinned").0, "新固定");
         assert_eq!(row("deleted").0, "");
         assert!(row("deleted").3);
-        let snapshot = continuity::snapshot(&g.db).unwrap();
+        let (snapshot, omitted) = continuity::snapshot(&g.db).unwrap();
+        assert_eq!(omitted, 0);
         let names: Vec<&str> = snapshot
             .as_array()
             .unwrap()
@@ -3381,7 +3382,7 @@ fn old_memories_merge_in_one_transaction_and_are_idempotent() {
             .map(|item| item["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["both-pinned", "pinned-wins", "user-kept"]);
-        snapshot
+        (snapshot, omitted)
     };
     let host = ScriptHost::new();
     let cfg = json!({"memory": true});
@@ -3450,7 +3451,8 @@ fn memory_snapshot_has_stable_order_and_90_day_rule() {
         "fact",
         None,
     );
-    let out = continuity::snapshot(&g.db).unwrap();
+    let (out, omitted) = continuity::snapshot(&g.db).unwrap();
+    assert_eq!(omitted, 0);
     let names: Vec<&str> = out
         .as_array()
         .unwrap()
@@ -3465,7 +3467,7 @@ fn memory_snapshot_has_stable_order_and_90_day_rule() {
         .unwrap();
     g.db.execute("UPDATE memories SET updated=? WHERE name='p1'", params![now + 100])
         .unwrap();
-    assert_eq!(continuity::snapshot(&g.db).unwrap(), out);
+    assert_eq!(continuity::snapshot(&g.db).unwrap(), (out, omitted));
 }
 
 #[test]
@@ -3484,7 +3486,8 @@ fn memory_snapshot_caps_2000_and_lists_oversized_howto_by_name_and_device() {
     );
     memory_row(&g.db, "b-short", "短步骤", now, false, "howto", Some("dev-2"));
     memory_row(&g.db, "p", "偏好正文", now, false, "preference", None);
-    let out = continuity::snapshot(&g.db).unwrap();
+    let (out, omitted) = continuity::snapshot(&g.db).unwrap();
+    assert_eq!(omitted, 0);
     assert!(
         context::estimate(&out) <= 2000,
         "estimate {}",
@@ -3567,7 +3570,7 @@ fn remember_tool_rejects_secrets_resolves_devices_and_keeps_one_row_per_name() {
     host.device_ids.insert("local".into(), "dev-local".into());
     let cfg = json!({"memory":true,"model":"mock","url":"http://localhost"});
     let flag = AtomicBool::new(false);
-    let mut attempt = |session: &str, call_id: &str, args: Value| -> Value {
+    let attempt = |session: &str, call_id: &str, args: Value| -> Value {
         let mut s = fixture();
         s["id"] = json!(session);
         s["state"] = json!("Completed");
@@ -3733,7 +3736,8 @@ fn exited_device_id_is_preserved_without_resolving_on_list_snapshot_or_same_devi
     .unwrap();
     let list = continuity::manage(&g.db, &cfg, &NoResolve, &json!({"op":"memory-list"})).unwrap();
     assert_eq!(list["memories"][0]["device"], "old-device-id");
-    let snapshot = continuity::snapshot(&g.db).unwrap();
+    let (snapshot, omitted) = continuity::snapshot(&g.db).unwrap();
+    assert_eq!(omitted, 0);
     assert_eq!(snapshot[0]["device"], "old-device-id");
     let saved = continuity::manage(
         &g.db,
@@ -3848,4 +3852,306 @@ fn memories_are_shared_across_models_and_context_delta_reports_changes() {
     assert!(!d1["memory"].to_string().contains("旧步骤"), "{d1}");
     let d2 = delta(&messages[2]);
     assert_eq!(d2["memory"], Value::Null);
+}
+
+#[test]
+fn recall_runs_in_mixed_read_batches_without_host_call() {
+    struct BatchHost {
+        dealt: Mutex<Vec<String>>,
+    }
+    impl Host for BatchHost {
+        fn tools(&self) -> Vec<Value> {
+            vec![tool_def("list_devices"), tool_def("recall")]
+        }
+        fn call(&self, name: &str, _: Value) -> Result<Value> {
+            self.dealt.lock().unwrap().push(name.to_owned());
+            ensure!(name == "list_devices", "recall 不应交给 host.call");
+            Ok(json!({"devices":[{"id":"d"}]}))
+        }
+    }
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    {
+        let g = rt.lock().unwrap();
+        let now = continuity::now();
+        memory_row(&g.db, "部署步骤", "运行 rustup update", now, true, "howto", None);
+        memory_row(&g.db, "日志位置", "查看 /var/log/app.log", now, true, "fact", None);
+    }
+    let cfg = json!({"memory":true,"model":"mock","url":"http://localhost"});
+    let host = BatchHost {
+        dealt: Mutex::new(Vec::new()),
+    };
+    let cases = [
+        vec![
+            json!({"id":"c1","function":{"name":"list_devices","arguments":"{}"}}),
+            json!({"id":"c2","function":{"name":"recall","arguments":json!({"query":"rustup"}).to_string()}}),
+        ],
+        vec![
+            json!({"id":"c1","function":{"name":"recall","arguments":json!({"query":"rustup"}).to_string()}}),
+            json!({"id":"c2","function":{"name":"list_devices","arguments":"{}"}}),
+            json!({"id":"c3","function":{"name":"recall","arguments":json!({"query":"日志"}).to_string()}}),
+        ],
+    ];
+    for (index, calls) in cases.into_iter().enumerate() {
+        let id = format!("s{index}");
+        let mut s = fixture();
+        s["id"] = json!(id);
+        s["state"] = json!("Completed");
+        push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+        rt.lock().unwrap().save(&s).unwrap();
+        rt.tool_round(
+            &id,
+            &AtomicBool::new(false),
+            &cfg,
+            &host,
+            &host.tools(),
+            calls.clone(),
+            100000,
+        )
+        .unwrap();
+        let s = rt.lock().unwrap().load(&id).unwrap();
+        let answers: Vec<Value> = calls
+            .iter()
+            .map(|call| tool_answer(&s, text(&call["id"])))
+            .collect();
+        if index == 0 {
+            assert_eq!(answers[0]["devices"].as_array().unwrap().len(), 1);
+            assert_eq!(answers[1]["total"], 1);
+            assert_eq!(answers[1]["matches"][0]["name"], "部署步骤");
+        } else {
+            assert_eq!(answers[0]["total"], 1);
+            assert_eq!(answers[0]["matches"][0]["name"], "部署步骤");
+            assert_eq!(answers[1]["devices"].as_array().unwrap().len(), 1);
+            assert_eq!(answers[2]["total"], 1);
+            assert_eq!(answers[2]["matches"][0]["name"], "日志位置");
+        }
+    }
+    let dealt = host.dealt.lock().unwrap();
+    assert_eq!(dealt.iter().filter(|name| *name == "list_devices").count(), 2);
+    assert!(!dealt.iter().any(|name| name == "recall"), "{dealt:?}");
+}
+
+#[test]
+fn wait_for_event_task_note_updates_existing_auto_wait_detail() {
+    let cfg = wake_cfg("r");
+    let task = task_ref("command", "cmd1");
+    let mut host = ScriptHost::new();
+    host.device_names.insert("d".into(), "HY".into());
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let mut s = fixture();
+    s["state"] = json!("Running");
+    let auto =
+        continuity::push_task_wait(&mut s, &host, &cfg, &json!({"ticket":"t1"}), &task, Some("echo hi"))
+            .unwrap();
+    assert_eq!(text(&auto["detail"]), "等 HY 上的后台命令结束：echo hi");
+    let calls = vec![json!({"id":"w","function":{"name":"wait_for_event","arguments":json!({"kind":"task","task":task,"note":"完成后检查日志"}).to_string()}})];
+    push(&mut s, json!({"role":"assistant","tool_calls":calls.clone()}));
+    rt.lock().unwrap().save(&s).unwrap();
+    rt.tool_round(
+        "a",
+        &AtomicBool::new(false),
+        &cfg,
+        &host,
+        &[tool_def("wait_for_event")],
+        calls,
+        100000,
+    )
+    .unwrap();
+    let s = rt.lock().unwrap().load("a").unwrap();
+    let waits = s["waits"].as_array().unwrap();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0]["ticket"], auto["ticket"]);
+    assert_eq!(
+        text(&waits[0]["detail"]),
+        "等 HY 上的后台命令结束：echo hi；完成后检查日志"
+    );
+    let ack = tool_answer(&s, "w");
+    assert_eq!(ack["registered"], true);
+    assert_eq!(ack["wait"], auto["ticket"]);
+    assert_eq!(ack["detail"], waits[0]["detail"]);
+}
+
+#[test]
+fn shared_sanitizer_redacts_tokens_and_keeps_ordinary_text() {
+    let masked = "[已隐藏敏感内容或媒体]";
+    for secret in [
+        "用 sk-1234567890abcdef 调用",
+        "sk-abcdefghijklmnopqrstuvwx",
+        "ghp_1234567890abcdef",
+        "gho_1234567890abcdef",
+        "ghs_1234567890abcdef",
+        "github_pat_1234567890abcdef",
+        "glpat-1234567890abcdef",
+        "xoxb-1234567890abcdef",
+        "xoxp-1234567890abcdef",
+        "AKIAABCDEFGHIJKLMNOP",
+        "-----BEGIN PRIVATE KEY-----\nMIIB",
+        "-----BEGIN EC PRIVATE KEY-----\nMIIB",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+    ] {
+        let mut v = json!({"name":"x","value":secret});
+        trace::sanitize(&mut v);
+        assert_eq!(v["value"], masked, "{secret}");
+    }
+    for safe in [
+        "用 gh auth token 查看",
+        "task-1234",
+        "risk-based",
+        "sk-short",
+        "AKIA1234",
+        "-----BEGIN CERTIFICATE-----",
+    ] {
+        let mut v = json!(safe);
+        trace::sanitize(&mut v);
+        assert_eq!(v, json!(safe), "{safe}");
+    }
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let host = ScriptHost::new();
+    let cfg = json!({"memory":true});
+    let g = rt.lock().unwrap();
+    let saved = continuity::learn(
+        &g.db,
+        &host,
+        &cfg,
+        "sess",
+        &json!({"name":"说明","value":"用 gh auth token 查看；task-1234；risk-based","kind":"fact"}),
+    )
+    .unwrap();
+    assert_eq!(saved["saved"], true);
+    let error = continuity::learn(
+        &g.db,
+        &host,
+        &cfg,
+        "sess",
+        &json!({"name":"密钥","value":"ghp_1234567890abcdef","kind":"fact"}),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("密钥或敏感内容"), "{error}");
+}
+
+#[test]
+fn memory_snapshot_reports_omitted_count_for_recall_within_limit() {
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let g = rt.lock().unwrap();
+    let now = continuity::now();
+    for i in 0..15 {
+        memory_row(
+            &g.db,
+            &format!("偏好{i:02}"),
+            &"内容".repeat(200),
+            now,
+            false,
+            "preference",
+            None,
+        );
+    }
+    let (entries, omitted) = continuity::snapshot(&g.db).unwrap();
+    assert!(omitted > 0);
+    let entries = entries.as_array().unwrap();
+    assert!(!entries.is_empty() && entries.len() + omitted == 15);
+    let section = json!({
+        "memory": entries,
+        "memory_omitted": continuity::omitted_memory_note(omitted),
+    });
+    assert!(
+        context::estimate(&section) <= 2000,
+        "estimate {}",
+        context::estimate(&section)
+    );
+    let cfg = json!({"memory":true});
+    let context = situation(&g.db, &fixture(), &cfg, &Value::Null).unwrap();
+    assert_eq!(context["memory"].as_array().unwrap().len(), entries.len());
+    assert_eq!(context["memory_omitted"], continuity::omitted_memory_note(omitted));
+    let hint = text(&context["memory_omitted"]);
+    assert!(hint.contains(&omitted.to_string()) && hint.contains("recall"), "{hint}");
+    assert_eq!(
+        continuity::snapshot(&g.db).unwrap(),
+        (Value::Array(entries.to_vec()), omitted)
+    );
+    assert_eq!(
+        situation(&g.db, &fixture(), &cfg, &Value::Null).unwrap(),
+        context
+    );
+    drop(g);
+    let rt = Runtime::open(Path::new(":memory:")).unwrap();
+    let g = rt.lock().unwrap();
+    memory_row(&g.db, "巨型偏好", &"长".repeat(4000), now, false, "preference", None);
+    let (entries, omitted) = continuity::snapshot(&g.db).unwrap();
+    assert!(entries.is_null());
+    assert_eq!(omitted, 1);
+    let context = situation(&g.db, &fixture(), &cfg, &Value::Null).unwrap();
+    assert!(context.get("memory").is_none(), "{context}");
+    assert_eq!(context["memory_omitted"], continuity::omitted_memory_note(1));
+    assert!(context::estimate(&json!({"memory_omitted":context["memory_omitted"]})) <= 2000);
+}
+
+#[test]
+fn wait_descriptions_keep_cjk_latin_spacing_and_remove_cjk_spaces() {
+    let mut host = ScriptHost::new();
+    host.device_names.insert("d".into(), "HY".into());
+    assert_eq!(
+        continuity::detail(
+            &json!({"kind":"task","device":"d","task":{"kind":"command"}}),
+            Some(&host),
+            None,
+            None
+        ),
+        "等 HY 上的后台命令结束"
+    );
+    assert_eq!(
+        continuity::detail(
+            &json!({"kind":"task","task":{"kind":"command"}}),
+            Some(&host),
+            None,
+            None
+        ),
+        "等后台命令结束"
+    );
+    assert_eq!(
+        continuity::detail(
+            &json!({"kind":"task","device":"d","task":{"kind":"codex"}}),
+            Some(&host),
+            None,
+            None
+        ),
+        "等 HY 上的 Codex 任务结束"
+    );
+    let mut chinese = ScriptHost::new();
+    chinese.device_names.insert("d".into(), "开发机".into());
+    assert_eq!(
+        continuity::detail(
+            &json!({"kind":"online","device":"d"}),
+            Some(&chinese),
+            None,
+            None
+        ),
+        "等开发机上线后继续"
+    );
+    assert_eq!(
+        continuity::detail(
+            &json!({"kind":"online","device":"d"}),
+            Some(&chinese),
+            None,
+            Some("上线后检查")
+        ),
+        "等开发机上线后继续；上线后检查"
+    );
+    assert_eq!(
+        continuity::detail(
+            &json!({"kind":"agent_ready","device":"d","provider":"codex"}),
+            Some(&chinese),
+            None,
+            None
+        ),
+        "等开发机的 Codex 就绪后验证会话"
+    );
+    assert_eq!(
+        continuity::detail(
+            &json!({"kind":"session","target":{"device":"d","project":"演示项目","provider":"claude"}}),
+            Some(&chinese),
+            None,
+            None
+        ),
+        "跟踪开发机上「演示项目」的 Claude Code 会话"
+    );
 }

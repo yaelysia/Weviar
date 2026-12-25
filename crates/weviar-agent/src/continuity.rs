@@ -340,27 +340,47 @@ fn memory_object(entry: &MemoryEntry, with_detail: bool) -> Value {
 
 const MEMORY_TOKEN_LIMIT: usize = 2000;
 
+pub(super) fn omitted_memory_note(count: usize) -> String {
+    format!("另有 {count} 条未放入，可用 recall 查找")
+}
+
 fn fits_entries(entries: &[Value]) -> bool {
     context::estimate(&Value::Array(entries.to_vec())) <= MEMORY_TOKEN_LIMIT
 }
 
-fn push_snapshot_entry(out: &mut Vec<Value>, entry: &MemoryEntry) {
+fn memory_section(entries: &[Value], omitted: usize) -> Value {
+    let mut object = serde_json::Map::new();
+    if !entries.is_empty() {
+        object.insert("memory".into(), Value::Array(entries.to_vec()));
+    }
+    if omitted > 0 {
+        object.insert(
+            "memory_omitted".into(),
+            json!(omitted_memory_note(omitted)),
+        );
+    }
+    Value::Object(object)
+}
+
+fn push_snapshot_entry(out: &mut Vec<Value>, entry: &MemoryEntry) -> bool {
     let mut candidate = out.clone();
     candidate.push(memory_object(entry, true));
     if fits_entries(&candidate) {
         *out = candidate;
-        return;
+        return true;
     }
     if entry.kind == "howto" {
         let mut candidate = out.clone();
         candidate.push(memory_object(entry, false));
         if fits_entries(&candidate) {
             *out = candidate;
+            return true;
         }
     }
+    false
 }
 
-pub(super) fn snapshot(db: &Connection) -> Result<Value> {
+pub(super) fn snapshot(db: &Connection) -> Result<(Value, usize)> {
     let cutoff = now().saturating_sub(90 * 86400);
     let rows = {
         let mut q = db.prepare(
@@ -398,19 +418,29 @@ pub(super) fn snapshot(db: &Connection) -> Result<Value> {
         }
     }
     let mut memories = vec![];
+    let mut omitted = 0usize;
     for entry in pinned
         .iter()
         .chain(preference.iter())
         .chain(fact.iter())
         .chain(howto.iter())
     {
-        push_snapshot_entry(&mut memories, entry);
+        if !push_snapshot_entry(&mut memories, entry) {
+            omitted += 1;
+        }
     }
-    Ok(if memories.is_empty() {
+    while !memories.is_empty()
+        && context::estimate(&memory_section(&memories, omitted)) > MEMORY_TOKEN_LIMIT
+    {
+        memories.pop();
+        omitted += 1;
+    }
+    let value = if memories.is_empty() {
         Value::Null
     } else {
         Value::Array(memories)
-    })
+    };
+    Ok((value, omitted))
 }
 
 pub(super) fn recall(db: &Connection, cfg: &Value, args: &Value) -> Result<Value> {
@@ -550,6 +580,20 @@ pub(super) fn note(args: &Value) -> Result<Option<String>> {
 fn provider_name(provider: &str) -> &'static str {
     if provider == "claude" { "Claude Code" } else { "Codex" }
 }
+fn tidy_spaces(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ' '
+            && out.chars().next_back().is_some_and(|p| !p.is_ascii())
+            && chars.peek().is_some_and(|n| !n.is_ascii())
+        {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
 pub(super) fn detail(
     condition: &Value,
     host: Option<&dyn Host>,
@@ -619,7 +663,7 @@ pub(super) fn detail(
         }
         _ => "等待条件满足后继续".into(),
     };
-    let mut text = base;
+    let mut text = tidy_spaces(&base);
     if let Some(note) = note.map(str::trim).filter(|value| !value.is_empty()) {
         let note = sanitize_text(note);
         if !note.is_empty() {
@@ -675,6 +719,29 @@ pub(super) fn find_task_wait(s: &Value, task: &Value) -> Option<Value> {
         wait["condition"]["kind"] == "task"
             && same_task(&wait["condition"]["task"], task)
     }).cloned()
+}
+pub(super) fn update_task_wait_note(
+    s: &mut Value,
+    task: &Value,
+    note: Option<&str>,
+) -> Option<Value> {
+    let waits = s["waits"].as_array_mut()?;
+    let wait = waits.iter_mut().find(|wait| {
+        wait["condition"]["kind"] == "task" && same_task(&wait["condition"]["task"], task)
+    })?;
+    if let Some(note) = note.map(str::trim).filter(|value| !value.is_empty()) {
+        let note = sanitize_text(note);
+        if !note.is_empty() {
+            let detail = text(&wait["detail"]).to_owned();
+            let suffix = format!("；{note}");
+            if detail.is_empty() {
+                wait["detail"] = json!(note);
+            } else if !detail.ends_with(&suffix) {
+                wait["detail"] = json!(format!("{detail}{suffix}"));
+            }
+        }
+    }
+    Some(wait.clone())
 }
 pub(super) fn remove_task_wait(s: &mut Value, task: &Value) -> bool {
     let Some(waits) = s["waits"].as_array_mut() else {
